@@ -904,11 +904,32 @@ impl<R: Renderer + 'static> TexturePool<R> {
         self.sync_remaps(memory_manager, cache);
         if let Some(tex) = &self.pool.items()[id as usize] {
             if Arc::ptr_eq(tex, expected) && !tex.is_disposed() {
-                tex.touch_used_seq(self.pool.context().sequence_number());
+                let ctx = self.pool.context();
+                tex.touch_used_seq(ctx.sequence_number());
+                tex.touch_used_frame(ctx.frame_number());
                 return true;
             }
         }
         false
+    }
+
+    /// Fast empty-slot validation: returns `true` if descriptor `id` is out of
+    /// bounds or still marked invalid/empty after syncing pool modifications,
+    /// letting indirect texture arrays skip trailing zero slots in O(1).
+    #[inline]
+    pub fn is_slot_empty_unchanged(
+        &mut self,
+        id: i32,
+        memory_manager: &MemoryManager,
+        cache: &mut TextureCache<R>,
+    ) -> bool {
+        if !self.pool.is_valid_id(id) {
+            return true;
+        }
+        self.sync_if_needed(cache);
+        self.sync_remaps(memory_manager, cache);
+        let idx = id as usize;
+        self.pool.items()[idx].is_none() && self.is_invalid_slot(idx)
     }
 
     /// Resolve descriptor `id` to its cached texture, creating it through
@@ -949,7 +970,9 @@ impl<R: Renderer + 'static> TexturePool<R> {
                 if diag {
                     TP_GET_HIT_CNT.fetch_add(1, AtomicOrdering::Relaxed);
                 }
-                tex.touch_used_seq(self.pool.context().sequence_number());
+                let ctx = self.pool.context();
+                tex.touch_used_seq(ctx.sequence_number());
+                tex.touch_used_frame(ctx.frame_number());
                 return Some(Arc::clone(tex));
             }
             self.pool.items_mut()[idx] = None;

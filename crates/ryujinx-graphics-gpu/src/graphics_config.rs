@@ -26,6 +26,11 @@ pub enum VramUsageMode {
 pub struct GraphicsConfig {
     /// Resolution scale.
     pub res_scale: f32,
+    /// When `true`, dynamically targets true native 4K (`3840x2160`) output:
+    /// native 4K Switch 2 games stay at `1.0x`, while sub-4K Switch 2 (`1620p`,
+    /// `1440p`, `1080p`) and Switch 1 (`1080p`, `900p`, `720p`) titles scale
+    /// cleanly to exact `3840x2160` without overscaling native 4K surfaces.
+    pub target_4k: bool,
     /// Max anisotropy. Values range from 0--16. Set to -1 to let the game decide.
     pub max_anisotropy: f32,
     /// Base directory used to write shader code dumps. `None` disables dumping.
@@ -72,6 +77,7 @@ impl Default for GraphicsConfig {
     fn default() -> Self {
         Self {
             res_scale: 1.0,
+            target_4k: false,
             max_anisotropy: -1.0,
             shaders_dump_path: None,
             fast_gpu_time: true,

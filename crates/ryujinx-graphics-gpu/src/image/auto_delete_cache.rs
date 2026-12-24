@@ -101,14 +101,28 @@ impl<R: Renderer> AutoDeleteCache<R> {
         cpu_memory_size: u64,
         mode: VramUsageMode,
     ) {
+        let low_vram = maximum_gpu_memory > 0 && maximum_gpu_memory <= 6 * GIB;
         let (scale_factor, min_cap, max_cap, count_cap) = match mode {
             VramUsageMode::Conservative => (
-                0.25_f32,
+                if low_vram { 0.20_f32 } else { 0.25_f32 },
                 CONSERVATIVE_MIN_TEXTURE_SIZE_CAPACITY,
-                1536 * 1024 * 1024,
+                if low_vram {
+                    1024 * 1024 * 1024
+                } else {
+                    1536 * 1024 * 1024
+                },
                 768,
             ),
-            VramUsageMode::Balanced => (0.40_f32, MIN_TEXTURE_SIZE_CAPACITY, 4 * GIB, 1536),
+            VramUsageMode::Balanced => (
+                if low_vram { 0.30_f32 } else { 0.40_f32 },
+                MIN_TEXTURE_SIZE_CAPACITY,
+                if low_vram {
+                    1280 * 1024 * 1024
+                } else {
+                    4 * GIB
+                },
+                1536,
+            ),
             VramUsageMode::Aggressive => (0.60_f32, MIN_TEXTURE_SIZE_CAPACITY, 6 * GIB, 2048),
             VramUsageMode::HighEnd => (0.75_f32, GIB, 12 * GIB, 4096),
         };
@@ -198,6 +212,171 @@ impl<R: Renderer> AutoDeleteCache<R> {
         }
     }
 
+    /// Add `texture` to the cache and stamp `cur_frame`, protecting recently
+    /// used textures (`< min_idle_frames` old) from memory-budget eviction while
+    /// still enforcing the hard `max_capacity` count ceiling.
+    pub fn add_with_frame(
+        &mut self,
+        texture: &Arc<Texture<R>>,
+        cur_frame: u64,
+        min_idle_frames: u64,
+    ) -> Option<Arc<Texture<R>>> {
+        texture.touch_used_frame(cur_frame);
+        let accounted = texture.cache_accounting_size();
+        texture.set_cached_accounting_size(accounted);
+        self.total_size = self.total_size.saturating_add(accounted);
+
+        texture.increment_reference_count();
+        let node = self.textures.push_back(Arc::clone(texture));
+        texture.set_cache_node(Some(node));
+
+        if self.textures.len() > self.max_capacity {
+            return self.evict_one_eligible(cur_frame, 0);
+        }
+        if self.total_size > self.max_cache_memory_usage
+            && self.textures.len() >= MIN_COUNT_FOR_DELETION
+        {
+            return self.evict_one_eligible(cur_frame, min_idle_frames);
+        }
+        None
+    }
+
+    /// Move `texture` to the most-recently-used position and stamp `cur_frame`
+    /// (or add it if not yet cached), protecting active-frame textures from
+    /// mid-frame eviction.
+    pub fn lift_with_frame(
+        &mut self,
+        texture: &Arc<Texture<R>>,
+        cur_frame: u64,
+        min_idle_frames: u64,
+    ) -> Option<Arc<Texture<R>>> {
+        if let Some(node) = texture.cache_node() {
+            texture.touch_used_frame(cur_frame);
+            self.textures.move_to_back(node);
+
+            if self.total_size > self.max_cache_memory_usage
+                && self.textures.len() >= MIN_COUNT_FOR_DELETION
+            {
+                self.evict_one_eligible(cur_frame, min_idle_frames)
+            } else {
+                None
+            }
+        } else {
+            self.add_with_frame(texture, cur_frame, min_idle_frames)
+        }
+    }
+
+    /// Evict at most one non-actively-bound texture that has been idle for at
+    /// least `min_idle_frames` frames.
+    fn evict_one_eligible(
+        &mut self,
+        cur_frame: u64,
+        min_idle_frames: u64,
+    ) -> Option<Arc<Texture<R>>> {
+        let max_scan = self.textures.len().min(32);
+        for _ in 0..max_scan {
+            let front = self.textures.front().map(Arc::clone)?;
+            let age = cur_frame.saturating_sub(front.last_used_frame());
+            let required_idle = if min_idle_frames > 0 && front.is_astc() {
+                min_idle_frames.saturating_mul(3)
+            } else {
+                min_idle_frames
+            };
+            if front.is_actively_bound() || (required_idle > 0 && age < required_idle) {
+                if let Some(node) = front.cache_node() {
+                    self.textures.move_to_back(node);
+                }
+                continue;
+            }
+            return self.remove_least_used_texture();
+        }
+        None
+    }
+
+    /// Evict oldest non-actively-bound textures until `total_size <= target_bytes`
+    /// (or at most `max_evict` textures have been evicted), returning every
+    /// evicted texture whose reference count reached zero. Keeps a small floor
+    /// of 4 textures so huge 4K / shadow-atlas allocations can still be reclaimed
+    /// even when fewer than `MIN_COUNT_FOR_DELETION` textures are cached.
+    pub fn evict_to_target(&mut self, target_bytes: u64, max_evict: usize) -> Vec<Arc<Texture<R>>> {
+        self.evict_to_target_idle(target_bytes, max_evict, 0, 0)
+    }
+
+    /// Evict oldest non-actively-bound textures that have been untouched for at
+    /// least `min_idle_frames` presented frames (3x longer for ASTC textures to
+    /// avoid costly CPU re-decodes), stopping once `total_size <= target_bytes`
+    /// or `max_evict` entries have been evicted.
+    pub fn evict_to_target_idle(
+        &mut self,
+        target_bytes: u64,
+        max_evict: usize,
+        cur_frame: u64,
+        min_idle_frames: u64,
+    ) -> Vec<Arc<Texture<R>>> {
+        const MIN_COUNT_FOR_PRESSURE: usize = 4;
+        let mut evicted = Vec::new();
+        let mut evicted_count = 0usize;
+        let max_scan = self.textures.len().min(max_evict.saturating_mul(4).max(32));
+        let mut scanned = 0usize;
+        while self.total_size > target_bytes
+            && self.textures.len() > MIN_COUNT_FOR_PRESSURE
+            && evicted_count < max_evict
+            && scanned < max_scan
+        {
+            scanned += 1;
+            let Some(front) = self.textures.front().map(Arc::clone) else {
+                break;
+            };
+            let age = cur_frame.saturating_sub(front.last_used_frame());
+            let required_idle = if min_idle_frames > 0 && front.is_astc() {
+                min_idle_frames.saturating_mul(3)
+            } else {
+                min_idle_frames
+            };
+            if front.is_actively_bound() || (required_idle > 0 && age < required_idle) {
+                if let Some(node) = front.cache_node() {
+                    self.textures.move_to_back(node);
+                }
+                continue;
+            }
+            evicted_count += 1;
+            if let Some(dead) = self.remove_least_used_texture() {
+                evicted.push(dead);
+            }
+        }
+        evicted
+    }
+
+    /// Evict oldest non-actively-bound textures while `total_size` exceeds the
+    /// configured `max_cache_memory_usage` budget (handles single large 4K /
+    /// shadow-atlas allocations that require reclaiming multiple older entries).
+    pub fn evict_over_budget(&mut self, max_evict: usize) -> Vec<Arc<Texture<R>>> {
+        self.evict_over_budget_idle(max_evict, 0, 0)
+    }
+
+    /// Frame-age-aware variant of [`Self::evict_over_budget`] that refuses to
+    /// evict textures used within the last `min_idle_frames` presented frames,
+    /// preventing active 4K render targets and swapchain backbuffers from
+    /// thrashing with synchronous GPU-to-CPU flushes.
+    pub fn evict_over_budget_idle(
+        &mut self,
+        max_evict: usize,
+        cur_frame: u64,
+        min_idle_frames: u64,
+    ) -> Vec<Arc<Texture<R>>> {
+        if self.total_size <= self.max_cache_memory_usage
+            || self.textures.len() < MIN_COUNT_FOR_DELETION
+        {
+            return Vec::new();
+        }
+        self.evict_to_target_idle(
+            self.max_cache_memory_usage,
+            max_evict,
+            cur_frame,
+            min_idle_frames,
+        )
+    }
+
     /// Remove a specific `texture` from the cache, returning `true` if it was
     /// present and removed. When `flush` is set, modified data is flushed back
     /// first. Mirrors C# `AutoDeleteCache.Remove`.
@@ -248,6 +427,19 @@ impl<R: Renderer> AutoDeleteCache<R> {
     /// Iterate the cached textures, least- to most-recently used.
     pub fn iter(&self) -> impl Iterator<Item = &Arc<Texture<R>>> {
         self.textures.iter()
+    }
+
+    /// Drain all cached texture entries without flushing back to guest memory,
+    /// clearing LRU nodes and accounting totals for session teardown.
+    pub fn drain_all(&mut self) -> Vec<Arc<Texture<R>>> {
+        let mut drained = Vec::with_capacity(self.textures.len());
+        while let Some(tex) = self.textures.pop_front() {
+            let _ = tex.take_cached_accounting_size();
+            tex.set_cache_node(None);
+            drained.push(tex);
+        }
+        self.total_size = 0;
+        drained
     }
 }
 
@@ -415,5 +607,60 @@ mod tests {
         assert!(c.max_capacity < b.max_capacity);
         assert!(b.max_capacity < a.max_capacity);
         assert!(a.max_capacity < h.max_capacity);
+    }
+
+    #[test]
+    fn evict_to_target_drains_multiple_entries_for_large_textures() {
+        let mut cache = AutoDeleteCache::<MockRenderer>::new();
+        // 30 textures of 64 MiB each -> 1920 MiB (< MIN_COUNT_FOR_DELETION=32).
+        for _ in 0..30 {
+            let tex = make_texture(64 * 1024 * 1024);
+            cache.add(&tex);
+        }
+        assert_eq!(cache.len(), 30);
+        let target = 1024 * 1024 * 1024u64;
+        let evicted = cache.evict_to_target(target, 20);
+        assert!(
+            evicted.len() >= 14,
+            "evict_to_target must reclaim multiple large entries"
+        );
+        assert!(
+            cache.total_size() <= target,
+            "cache drained down to target (got {} MiB)",
+            cache.total_size() / (1024 * 1024)
+        );
+    }
+
+    #[test]
+    fn evict_to_target_idle_protects_recent_frames_and_evicts_stale() {
+        let mut cache = AutoDeleteCache::<MockRenderer>::new();
+        // 10 stale textures from frame 1 (64 MiB each) + 10 hot textures from frame 100.
+        let mut stale = Vec::new();
+        for _ in 0..10 {
+            let tex = make_texture(64 * 1024 * 1024);
+            tex.touch_used_frame(1);
+            cache.add(&tex);
+            stale.push(tex);
+        }
+        let mut hot = Vec::new();
+        for _ in 0..10 {
+            let tex = make_texture(64 * 1024 * 1024);
+            tex.touch_used_frame(100);
+            cache.add(&tex);
+            hot.push(tex);
+        }
+
+        // At frame 102 with min_idle_frames = 60, only the 10 stale textures may
+        // be evicted; all 10 hot textures must survive untouched.
+        let evicted = cache.evict_to_target_idle(256 * 1024 * 1024, 32, 102, 60);
+        assert_eq!(evicted.len(), 10, "expected all 10 stale textures evicted");
+        assert!(
+            stale.iter().all(|t| t.cache_node().is_none()),
+            "every stale texture must be evicted"
+        );
+        assert!(
+            hot.iter().all(|t| t.cache_node().is_some()),
+            "recently used active-frame textures must never be evicted"
+        );
     }
 }

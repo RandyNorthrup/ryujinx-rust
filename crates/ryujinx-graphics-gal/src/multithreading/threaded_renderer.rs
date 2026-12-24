@@ -50,6 +50,9 @@ pub struct DirectBackendHooks {
     /// Query a buffer's immutable Vulkan 64-bit device address directly on the
     /// calling thread without flushing or synchronizing the render thread.
     pub get_buffer_device_address: Arc<dyn Fn(BufferHandle) -> u64 + Send + Sync>,
+    /// Query live `(used_vram_mib, budget_vram_mib)` on the calling thread
+    /// without stalling the render thread (cached at 4 Hz by the backend).
+    pub vram_usage_mib: Arc<dyn Fn() -> (u64, u64) + Send + Sync>,
 }
 
 /// A render-thread-backed window proxy.
@@ -433,6 +436,9 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
     }
 
     fn flush_caches(&self) {
+        if self.stream.thread().is_closed() {
+            return;
+        }
         self.stream.invoke(|r| r.flush_caches());
     }
 
@@ -441,7 +447,18 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
     }
 
     fn dump_diag_stats(&self) {
+        if self.stream.thread().is_closed() {
+            return;
+        }
         self.stream.invoke(|r| r.dump_diag_stats());
+    }
+
+    fn vram_usage_mib(&self) -> (u64, u64) {
+        self.hooks.as_ref().map_or((0, 0), |h| (h.vram_usage_mib)())
+    }
+
+    fn shutdown(&self) {
+        self.stream.shutdown();
     }
 
     // -- Lifecycle hooks --

@@ -129,6 +129,7 @@ impl VulkanRenderer {
         let dev_wait = Arc::clone(&self.device);
         let dev_cur = Arc::clone(&self.device);
         let dev_bg = Arc::clone(&self.device);
+        let dev_vram = Arc::clone(&self.device);
         let bufs_read = Arc::clone(&self.buffers);
         let bufs_bda = Arc::clone(&self.buffers);
         ryujinx_graphics_gal::multithreading::DirectBackendHooks {
@@ -149,6 +150,7 @@ impl VulkanRenderer {
                 bufs_read.get_data_synced(handle, offset, size)
             }),
             get_buffer_device_address: Arc::new(move |handle| bufs_bda.get_device_address(handle)),
+            vram_usage_mib: Arc::new(move || dev_vram.vram_usage_mib()),
         }
     }
 
@@ -347,8 +349,13 @@ impl BackendRenderer for VulkanRenderer {
 
     fn dump_diag_stats(&self) {
         BufferRegistry::dump_diag_stats();
+        crate::cb_pool::dump_desc_diag_stats();
         crate::queries::dump_diag_stats();
         self.device.dump_diag_stats();
+    }
+
+    fn vram_usage_mib(&self) -> (u64, u64) {
+        self.device.vram_usage_mib()
     }
 
     // -- Buffers (functional: host-visible, mapped) --

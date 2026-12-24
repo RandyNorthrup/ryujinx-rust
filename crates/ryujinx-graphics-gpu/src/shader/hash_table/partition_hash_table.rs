@@ -7,6 +7,8 @@
 //! for "partial" entries that indicate a prefix match occurred and the
 //! search should continue at a larger data size.
 
+use std::sync::Arc;
+
 use super::data_accessor::DataAccessor;
 use super::hash_state::HashState;
 use super::smart_data_accessor::SmartDataAccessor;
@@ -28,8 +30,10 @@ struct Entry<T> {
     hash: u32,
     /// If partial, the size of the sub-region. Zero for full entries.
     own_size: usize,
-    /// Data used to compute the hash.
-    data: Vec<u8>,
+    /// Shared immutable shader bytecode used to compute the hash (`Arc<[u8]>`
+    /// so partial entries across smaller size buckets share the same backing
+    /// allocation in O(1) instead of deep-cloning megabytes of shader code).
+    data: Arc<[u8]>,
     /// Item associated (only meaningful for full entries).
     item: Option<T>,
 }
@@ -93,7 +97,7 @@ impl<T: Clone> PartitionHashTable<T> {
     }
 
     /// Gets an existing item, or adds a new one if not present.
-    pub fn get_or_add(&mut self, data: Vec<u8>, data_hash: u32, item: T) -> T {
+    pub fn get_or_add(&mut self, data: Arc<[u8]>, data_hash: u32, item: T) -> T {
         if let Some(existing) = self.try_find_item_by_hash(data_hash, &data) {
             return existing;
         }
@@ -112,7 +116,7 @@ impl<T: Clone> PartitionHashTable<T> {
     /// Adds an item to the table.
     ///
     /// Returns true if added, false if data already present.
-    pub fn add(&mut self, data: Vec<u8>, data_hash: u32, item: T) -> bool {
+    pub fn add(&mut self, data: Arc<[u8]>, data_hash: u32, item: T) -> bool {
         if self.try_find_item_by_hash(data_hash, &data).is_some() {
             return false;
         }
@@ -131,7 +135,7 @@ impl<T: Clone> PartitionHashTable<T> {
     /// Adds a partial entry with a pre-computed hash.
     pub fn add_partial_with_hash(
         &mut self,
-        owner_data: Vec<u8>,
+        owner_data: Arc<[u8]>,
         data_hash: u32,
         own_size: usize,
     ) -> bool {
@@ -151,7 +155,7 @@ impl<T: Clone> PartitionHashTable<T> {
     }
 
     /// Adds a partial entry (computes hash automatically).
-    pub fn add_partial(&mut self, owner_data: Vec<u8>, own_size: usize) -> bool {
+    pub fn add_partial(&mut self, owner_data: Arc<[u8]>, own_size: usize) -> bool {
         let hash = HashState::calc_hash(&owner_data[..own_size]);
         self.add_partial_with_hash(owner_data, hash, own_size)
     }
@@ -161,12 +165,12 @@ impl<T: Clone> PartitionHashTable<T> {
         for bucket in &self.buckets {
             if let Some(ref inline) = bucket.inline_entry {
                 if !inline.is_partial() {
-                    new_table.add_partial(inline.data.clone(), new_entry_size);
+                    new_table.add_partial(Arc::clone(&inline.data), new_entry_size);
                 }
 
                 for entry in &bucket.more_entries {
                     if !entry.is_partial() {
-                        new_table.add_partial(entry.data.clone(), new_entry_size);
+                        new_table.add_partial(Arc::clone(&entry.data), new_entry_size);
                     }
                 }
             }
@@ -189,28 +193,31 @@ impl<T: Clone> PartitionHashTable<T> {
             return (SearchResult::NotFound, None, None);
         }
 
-        // Need to copy the span because we'll be borrowing self.
-        let data_span = data_span.to_vec();
-
         if let Some(bucket) = self.bucket_for_hash(data_hash) {
             if let Some(ref inline) = bucket.inline_entry {
-                if inline.hash == data_hash && inline.get_data() == data_span.as_slice() {
-                    let result = if inline.is_partial() {
-                        SearchResult::FoundPartial
+                if inline.hash == data_hash && inline.get_data() == data_span {
+                    return if inline.is_partial() {
+                        (SearchResult::FoundPartial, None, None)
                     } else {
-                        SearchResult::FoundFull
+                        (
+                            SearchResult::FoundFull,
+                            inline.item.clone(),
+                            Some(inline.data.to_vec()),
+                        )
                     };
-                    return (result, inline.item.clone(), Some(inline.data.clone()));
                 }
 
                 for entry in &bucket.more_entries {
-                    if entry.hash == data_hash && entry.get_data() == data_span.as_slice() {
-                        let result = if entry.is_partial() {
-                            SearchResult::FoundPartial
+                    if entry.hash == data_hash && entry.get_data() == data_span {
+                        return if entry.is_partial() {
+                            (SearchResult::FoundPartial, None, None)
                         } else {
-                            SearchResult::FoundFull
+                            (
+                                SearchResult::FoundFull,
+                                entry.item.clone(),
+                                Some(entry.data.to_vec()),
+                            )
                         };
-                        return (result, entry.item.clone(), Some(entry.data.clone()));
                     }
                 }
             }
@@ -245,7 +252,7 @@ impl<T: Clone> PartitionHashTable<T> {
     }
 
     /// Finds an item by hash and data (full entries only).
-    fn try_find_item_by_hash(&self, data_hash: u32, data: &[u8]) -> Option<T> {
+    pub(crate) fn try_find_item_by_hash(&self, data_hash: u32, data: &[u8]) -> Option<T> {
         if self.count == 0 {
             return None;
         }
@@ -349,11 +356,11 @@ mod tests {
     #[test]
     fn add_and_retrieve() {
         let mut table = PartitionHashTable::new();
-        let data = vec![1u8, 2, 3, 4];
+        let data: Arc<[u8]> = Arc::from([1u8, 2, 3, 4]);
         let hash = HashState::calc_hash(&data);
 
-        assert!(table.add(data.clone(), hash, 42));
-        assert!(!table.add(data.clone(), hash, 99)); // duplicate
+        assert!(table.add(Arc::clone(&data), hash, 42));
+        assert!(!table.add(Arc::clone(&data), hash, 99)); // duplicate
 
         let found = table.try_find_item_by_hash(hash, &data);
         assert_eq!(found, Some(42));
@@ -362,10 +369,10 @@ mod tests {
     #[test]
     fn get_or_add_returns_existing() {
         let mut table = PartitionHashTable::new();
-        let data = vec![10u8, 20, 30];
+        let data: Arc<[u8]> = Arc::from([10u8, 20, 30]);
         let hash = HashState::calc_hash(&data);
 
-        let item1 = table.get_or_add(data.clone(), hash, 100);
+        let item1 = table.get_or_add(Arc::clone(&data), hash, 100);
         assert_eq!(item1, 100);
 
         let item2 = table.get_or_add(data, hash, 200);
@@ -375,9 +382,9 @@ mod tests {
     #[test]
     fn partial_entries() {
         let mut table = PartitionHashTable::<i32>::new();
-        let data = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
+        let data: Arc<[u8]> = Arc::from([1u8, 2, 3, 4, 5, 6, 7, 8]);
 
-        assert!(table.add_partial(data.clone(), 4));
+        assert!(table.add_partial(Arc::clone(&data), 4));
         assert!(!table.add_partial(data, 4)); // duplicate
 
         assert_eq!(table.count(), 1);
@@ -398,7 +405,7 @@ mod tests {
     fn many_entries_triggers_rebuild() {
         let mut table = PartitionHashTable::new();
         for i in 0u32..50 {
-            let data = i.to_le_bytes().to_vec();
+            let data: Arc<[u8]> = Arc::from(i.to_le_bytes());
             let hash = HashState::calc_hash(&data);
             table.add(data, hash, i);
         }

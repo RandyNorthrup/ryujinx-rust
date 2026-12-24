@@ -389,6 +389,8 @@ pub struct CliOverrides {
     pub custom_refresh_rate: Option<u32>,
     /// Explicit `--resolution-scale` override (`0.5..=8.0`).
     pub resolution_scale: Option<f32>,
+    /// Explicit `--native-4k` override (auto-targets `3840x2160` without overscaling native 4K).
+    pub target_4k: Option<bool>,
     /// Explicit `--show-hud` override.
     pub show_hud: Option<bool>,
     /// Explicit `--no-async-shaders` override (`Some(false)`).
@@ -463,6 +465,9 @@ impl LaunchOptions {
         }
         if let Some(scale) = self.cli_overrides.resolution_scale {
             effective.res_scale = sanitize_res_scale(scale);
+        }
+        if let Some(t4k) = self.cli_overrides.target_4k {
+            effective.target_4k = t4k;
         }
         if let Some(hud) = self.cli_overrides.show_hud {
             effective.show_hud = hud;
@@ -748,12 +753,12 @@ impl PreparedSession {
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("");
+        let console_family = crate::compat_report::ConsoleFamily::detect(title_id, rom_ext);
+        let is_switch2 = matches!(console_family, crate::compat_report::ConsoleFamily::Switch2);
         crate::crash_report::set_active_session_context(
             Some(title_id),
             Some(&title_name),
-            Some(crate::compat_report::ConsoleFamily::detect(
-                title_id, rom_ext,
-            )),
+            Some(console_family),
             Some(&effective_backend),
         );
 
@@ -798,9 +803,20 @@ impl PreparedSession {
             exec.set_pptc_cache_path(Some(pptc_path));
         }
         let view = exec.space().memory_view();
-        let res_scale = sanitize_res_scale(config.res_scale);
+        let res_scale = if config.target_4k && opts.cli_overrides.resolution_scale.is_none() {
+            if is_switch2 {
+                1.0
+            } else if config.docked_mode {
+                2.0
+            } else {
+                3.0
+            }
+        } else {
+            sanitize_res_scale(config.res_scale)
+        };
         let gfx_config = GraphicsConfig {
             res_scale,
+            target_4k: config.target_4k && opts.cli_overrides.resolution_scale.is_none(),
             max_anisotropy: config.max_anisotropy,
             enable_texture_recompression: config.enable_texture_recompression,
             enable_macro_hle: config.enable_macro_hle,
@@ -892,6 +908,7 @@ impl PreparedSession {
         boot_config.user_channel = Some(Arc::clone(&user_channel));
         boot_config.gsv_video_decoder =
             Some(ryujinx_hle::gsv_video::ffmpeg_gsv_video_decoder_factory());
+        boot_config.switch2 = is_switch2;
 
         let host = ServiceHost::boot(boot_config);
         host.set_docked(config.docked_mode);
@@ -1494,11 +1511,14 @@ pub fn run_headless(
 
 fn apply_vulkan_window_settings(vw: &VulkanWindow, config: &EmulatorConfig) {
     let gal_vsync = match config.vsync_mode {
-        ryujinx_common::configuration::VSyncMode::Switch
-        | ryujinx_common::configuration::VSyncMode::Custom => {
+        ryujinx_common::configuration::VSyncMode::Switch => ryujinx_graphics_gal::VSyncMode::Switch,
+        // Above 60 Hz (e.g. Switch 2's 120 Hz target), bypass host swapchain FIFO
+        // so a 60 Hz desktop monitor cannot cap `VsyncCompositor`'s precision pacer.
+        ryujinx_common::configuration::VSyncMode::Custom if config.custom_vsync_interval <= 60 => {
             ryujinx_graphics_gal::VSyncMode::Switch
         }
-        ryujinx_common::configuration::VSyncMode::Unbounded => {
+        ryujinx_common::configuration::VSyncMode::Custom
+        | ryujinx_common::configuration::VSyncMode::Unbounded => {
             ryujinx_graphics_gal::VSyncMode::Unbounded
         }
     };

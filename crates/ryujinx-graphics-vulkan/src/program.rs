@@ -8,8 +8,8 @@
 //! Mirrors C# `Ryujinx.Graphics.Vulkan.ShaderCollection`.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use ash::vk;
 use ryujinx_graphics_gal::{Program, ProgramLinkStatus, ShaderInfo, ShaderSource, ShaderStage};
@@ -26,11 +26,15 @@ static NEXT_PROGRAM_ID: AtomicU64 = AtomicU64::new(1);
 /// Maximum set-0 UBO binding index tracked for tight static-access clamping.
 pub(crate) const MAX_TRACKED_UBO_BINDINGS: usize = 128;
 
-/// A compiled shader program (one `vk::ShaderModule` per provided stage).
+/// A compiled shader program containing one `vk::ShaderModule` per stage.
+///
+/// Modules are materialized lazily on first bind so large warm disk shader
+/// caches do not commit multi-GiB driver IR heaps for shaders unused in the
+/// current scene.
 pub struct VulkanProgram {
     id: u64,
     device: Arc<VulkanDevice>,
-    modules: Vec<(ShaderStage, vk::ShaderModule)>,
+    modules: OnceLock<Vec<(ShaderStage, vk::ShaderModule)>>,
     /// Pre-built multi-set pipeline layout from `ShaderInfo::resource_layout`,
     /// or `None` when created without an explicit resource layout (unit tests
     /// using set-0 embedded SPIR-V).
@@ -42,7 +46,12 @@ pub struct VulkanProgram {
     /// (`5347`), meaning draws/dispatches with this program can dereference raw
     /// `VkDeviceAddress` pointers without explicit descriptor-set bindings.
     uses_bda: bool,
-    /// The SPIR-V each module was built from, retained for disk shader caching.
+    /// True if any stage declares SPIR-V subgroup capabilities (`GroupNonUniform*`)
+    /// or `Subgroup*` built-ins, requiring compute `required_subgroup_size = 32`
+    /// on variable-width subgroup architectures (e.g. Intel Xe-LP).
+    uses_subgroups: bool,
+    /// The SPIR-V each stage was built from, retained for lazy module creation
+    /// and disk shader caching.
     spirv: Arc<Vec<(ShaderStage, Vec<u8>)>>,
 }
 
@@ -145,6 +154,55 @@ const fn spirv_uses_bda(words: &[u32]) -> bool {
             return true;
         }
         if op == 15 || op == 54 {
+            break;
+        }
+        pos += wc;
+    }
+    false
+}
+
+/// Scan SPIR-V capability and decoration headers for subgroup capabilities
+/// (`GroupNonUniform*`, `SubgroupBallotKHR`, `SubgroupVoteKHR`) or `BuiltIn`
+/// subgroup decorations (`SubgroupSize`, `SubgroupLocalInvocationId`, masks).
+///
+/// Compute shaders that do NOT use any subgroup operations or built-ins are
+/// invariant to subgroup width, allowing variable-SIMD drivers (e.g. Intel Xe)
+/// to compile native SIMD16/SIMD8 without forced SIMD32 register spilling.
+const fn spirv_uses_subgroups(words: &[u32]) -> bool {
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return false;
+    }
+    let mut pos = 5usize;
+    while pos < words.len() {
+        let header = words[pos];
+        let wc = (header >> 16) as usize;
+        let op = header & 0xFFFF;
+        if wc == 0 || pos + wc > words.len() {
+            break;
+        }
+        // OpCapability (17)
+        if op == 17 && wc >= 2 {
+            let cap = words[pos + 1];
+            if matches!(cap, 61..=69 | 4423 | 4431 | 5297) {
+                return true;
+            }
+        }
+        // OpDecorate (71) BuiltIn (11)
+        if op == 71 && wc >= 4 && words[pos + 2] == 11 {
+            let bi = words[pos + 3];
+            if matches!(bi, 36..=41 | 4416..=4420) {
+                return true;
+            }
+        }
+        // OpMemberDecorate (72) BuiltIn (11)
+        if op == 72 && wc >= 5 && words[pos + 3] == 11 {
+            let bi = words[pos + 4];
+            if matches!(bi, 36..=41 | 4416..=4420) {
+                return true;
+            }
+        }
+        // OpFunction (54) marks the end of all headers/decorations.
+        if op == 54 {
             break;
         }
         pos += wc;
@@ -454,34 +512,30 @@ impl VulkanProgram {
         shaders: &[ShaderSource],
         info: Option<&ShaderInfo>,
     ) -> Result<Self, VulkanError> {
-        let mut modules = Vec::new();
         let mut spirv = Vec::new();
         let mut image_view_types: HashMap<(u32, u32), vk::ImageViewType> = HashMap::new();
         let mut ubo_used_sizes = [0u32; MAX_TRACKED_UBO_BINDINGS];
         let mut uses_bda = false;
+        let mut uses_subgroups = false;
         for shader in shaders {
             let Some(bytes) = shader.binary_code.as_ref() else {
                 continue;
             };
+            if bytes.len() < 20 || bytes.len() % 4 != 0 {
+                return Err(VulkanError::Vk(vk::Result::ERROR_INITIALIZATION_FAILED));
+            }
             let words: Vec<u32> = bytes
                 .chunks_exact(4)
                 .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
+            if words[0] != 0x0723_0203 {
+                return Err(VulkanError::Vk(vk::Result::ERROR_INITIALIZATION_FAILED));
+            }
             uses_bda |= spirv_uses_bda(&words);
+            uses_subgroups |= spirv_uses_subgroups(&words);
             extract_spirv_image_view_types(&words, &mut image_view_types);
             extract_spirv_ubo_used_sizes(&words, &mut ubo_used_sizes);
-            match device.create_shader_module(&words) {
-                Ok(module) => {
-                    modules.push((shader.stage, module));
-                    spirv.push((shader.stage, bytes.clone()));
-                }
-                Err(e) => {
-                    for (_, m) in &modules {
-                        device.destroy_shader_module(*m);
-                    }
-                    return Err(e);
-                }
-            }
+            spirv.push((shader.stage, bytes.clone()));
         }
 
         let layout_entry = if let Some(info) = info {
@@ -519,10 +573,11 @@ impl VulkanProgram {
         Ok(Self {
             id,
             device,
-            modules,
+            modules: OnceLock::new(),
             layout_entry,
             ubo_used_sizes: Arc::new(ubo_used_sizes),
             uses_bda,
+            uses_subgroups,
             spirv: Arc::new(spirv),
         })
     }
@@ -539,16 +594,42 @@ impl VulkanProgram {
         self.uses_bda
     }
 
-    /// The compiled shader modules, keyed by stage.
+    /// True if any stage in this program uses subgroup capabilities or built-ins.
+    #[must_use]
+    pub const fn uses_subgroups(&self) -> bool {
+        self.uses_subgroups
+    }
+
+    /// The compiled shader modules, keyed by stage (created lazily on first use).
     #[must_use]
     pub fn modules(&self) -> &[(ShaderStage, vk::ShaderModule)] {
-        &self.modules
+        self.modules.get_or_init(|| {
+            let mut built = Vec::with_capacity(self.spirv.len());
+            for (stage, bytes) in self.spirv.iter() {
+                let words: Vec<u32> = bytes
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                match self.device.create_shader_module(&words) {
+                    Ok(module) => built.push((*stage, module)),
+                    Err(err) => {
+                        tracing::error!(
+                            target: "vulkan",
+                            ?stage,
+                            %err,
+                            "lazy vkCreateShaderModule failed"
+                        );
+                    }
+                }
+            }
+            built
+        })
     }
 
     /// The module for `stage`, if present.
     #[must_use]
     pub fn module_for(&self, stage: ShaderStage) -> Option<vk::ShaderModule> {
-        self.modules
+        self.modules()
             .iter()
             .find(|(s, _)| *s == stage)
             .map(|(_, m)| *m)
@@ -569,7 +650,7 @@ impl VulkanProgram {
 
 impl Program for VulkanProgram {
     fn check_program_link(&self, _blocking: bool) -> ProgramLinkStatus {
-        if self.modules.is_empty() {
+        if self.spirv.is_empty() {
             ProgramLinkStatus::Failure
         } else {
             ProgramLinkStatus::Success
@@ -585,14 +666,28 @@ impl Program for VulkanProgram {
     }
 
     fn prewarm_compute_pipeline(&self) {
-        let Some(comp_mod) = self.module_for(ShaderStage::Compute) else {
-            return;
-        };
         let Some(ref layout_entry) = self.layout_entry else {
             return;
         };
-        self.device
-            .prewarm_compute_pipeline(self.id, comp_mod, layout_entry.pipeline_layout);
+        let Some((_, bytes)) = self.spirv.iter().find(|(s, _)| *s == ShaderStage::Compute) else {
+            return;
+        };
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        // Per Vulkan spec §10.1, `vkDestroyShaderModule` is valid immediately
+        // after `vkCreateComputePipelines` completes; destroying the temporary
+        // module right away avoids retaining driver SPIR-V IR heaps in RAM.
+        if let Ok(comp_mod) = self.device.create_shader_module(&words) {
+            self.device.prewarm_compute_pipeline(
+                self.id,
+                comp_mod,
+                layout_entry.pipeline_layout,
+                self.uses_subgroups,
+            );
+            self.device.destroy_shader_module(comp_mod);
+        }
     }
 
     fn as_any(&self) -> &dyn core::any::Any {
@@ -603,9 +698,11 @@ impl Program for VulkanProgram {
 impl Drop for VulkanProgram {
     fn drop(&mut self) {
         self.device.evict_program_pipelines(self.id);
-        for (_, module) in &self.modules {
-            self.device
-                .defer_drop(DeferredResource::ShaderModule(*module), 0);
+        if let Some(mods) = self.modules.get() {
+            for (_, module) in mods {
+                self.device
+                    .defer_drop(DeferredResource::ShaderModule(*module), 0);
+            }
         }
     }
 }
@@ -830,5 +927,36 @@ mod tests {
         assert_eq!(sizes[1], 192);
         assert_eq!(sizes[2], u32::MAX);
         assert_eq!(sizes[3], 0);
+    }
+
+    #[test]
+    fn detects_subgroup_capabilities_and_builtins_in_spirv() {
+        use super::spirv_uses_subgroups;
+
+        const fn op(opcode: u32, wc: u32) -> u32 {
+            (wc << 16) | opcode
+        }
+
+        let plain = [0x0723_0203, 0x0001_0300, 0, 10, 0, op(17, 2), 1, op(54, 1)];
+        assert!(!spirv_uses_subgroups(&plain));
+
+        // OpCapability GroupNonUniformShuffle (65)
+        let with_cap = [0x0723_0203, 0x0001_0300, 0, 10, 0, op(17, 2), 65, op(54, 1)];
+        assert!(spirv_uses_subgroups(&with_cap));
+
+        // OpDecorate %5 BuiltIn(11) SubgroupLocalInvocationId(41)
+        let with_builtin = [
+            0x0723_0203,
+            0x0001_0300,
+            0,
+            10,
+            0,
+            op(71, 4),
+            5,
+            11,
+            41,
+            op(54, 1),
+        ];
+        assert!(spirv_uses_subgroups(&with_builtin));
     }
 }

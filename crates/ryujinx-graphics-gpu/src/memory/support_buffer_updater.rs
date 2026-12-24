@@ -129,6 +129,13 @@ impl SupportBufferUpdater {
 
     // -- public API --
 
+    /// Returns the currently configured output render target scale (`render_scale[0].x`).
+    #[inline]
+    #[must_use]
+    pub const fn render_target_scale(&self) -> f32 {
+        self.data.render_scale[0].x
+    }
+
     /// Sets the scale of all output render targets.
     pub fn set_render_target_scale(&mut self, scale: f32) {
         if self.data.render_scale[0].x != scale {
@@ -301,6 +308,18 @@ impl SupportBufferUpdater {
     ) -> Option<Arc<[u8; crate::constants::AMPERE_ROOT_TABLE_BYTES]>> {
         self.root_table_active
             .then(|| Arc::new(self.root_table_data))
+    }
+
+    /// Returns a zero-heap-allocation copy of the 2048-byte Ampere hardware root
+    /// table (`c[24..31]`) when active, or `None` when unused.
+    #[inline]
+    #[must_use]
+    pub const fn root_table_copy(&self) -> Option<[u8; crate::constants::AMPERE_ROOT_TABLE_BYTES]> {
+        if self.root_table_active {
+            Some(self.root_table_data)
+        } else {
+            None
+        }
     }
 
     /// Reads one 32-bit word from the CPU mirror of the Ampere hardware root table

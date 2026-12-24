@@ -256,6 +256,8 @@ struct PipelineState {
     program_id: u64,
     /// True if any stage in the bound program uses `PhysicalStorageBufferAddresses`.
     program_uses_bda: bool,
+    /// True if any stage in the bound program uses SPIR-V subgroup ops/built-ins.
+    program_uses_subgroups: bool,
     /// Shader modules of the bound program, by stage.
     modules: Vec<(ShaderStage, vk::ShaderModule)>,
     /// Pre-built multi-set layout from `ShaderInfo`, or `None` for legacy set-0 shaders.
@@ -342,6 +344,7 @@ impl Default for PipelineState {
         Self {
             program_id: 0,
             program_uses_bda: false,
+            program_uses_subgroups: false,
             modules: Vec::new(),
             layout_entry: None,
             ubo_used_sizes: None,
@@ -3160,6 +3163,7 @@ impl VulkanPipeline {
                 if ryujinx_common::performance_counter::perf_prof::enabled() {
                     ryujinx_common::performance_counter::perf_prof::record_vk_desc_alloc();
                 }
+                crate::cb_pool::record_desc_alloc_set(set_idx);
                 allocated
             };
 
@@ -3972,11 +3976,22 @@ impl VulkanPipeline {
                     // all backing arrays outlive `update_descriptor_sets`.
                     unsafe { dev.update_descriptor_sets(writes, &[]) };
                 }
-                if extra_cache_key.is_some() {
-                    // Already registered in `persistent_extra_sets` at allocation time.
+                if let Some((extra_layout, arr_id, arr_ver)) = extra_cache_key {
+                    rec.record_persistent_extra_refs(
+                        &self.device,
+                        (extra_layout, arr_id, arr_ver),
+                        img_infos,
+                        texel_views,
+                    );
                 } else if let Some(key) = inline_cache_key {
                     if is_persistent_eligible {
-                        rec.record_persistent_refs(key, img_infos, texel_views, buf_infos);
+                        rec.record_persistent_refs(
+                            &self.device,
+                            key,
+                            img_infos,
+                            texel_views,
+                            buf_infos,
+                        );
                         if use_alt_slot {
                             rec.insert_persistent_set_alt(key, set);
                         } else {
@@ -5313,6 +5328,7 @@ impl VulkanPipeline {
                     pipeline_layout: layout_entry.pipeline_layout,
                 },
                 comp,
+                state.program_uses_subgroups,
             )
             .expect("cached compute pipeline");
 
@@ -5516,6 +5532,7 @@ impl Pipeline for VulkanPipeline {
         }
         state.program_id = pid;
         state.program_uses_bda = program.uses_bda();
+        state.program_uses_subgroups = program.uses_subgroups();
         state.modules = program.modules().to_vec();
         state.layout_entry = program.layout_entry();
         state.ubo_used_sizes = Some(program.ubo_used_sizes());

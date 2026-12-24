@@ -102,6 +102,16 @@ test("SQL schema defines games, reports, rate_limits, dumps, honest tiers, and b
     assert.ok(m5.includes("'ingame'"));
     assert.ok(m5.includes("'menus'"));
 
+    const m7 = fs.readFileSync(
+        path.join(rootDir, "migrations", "0007_v040_native_4k_telemetry.sql"),
+        "utf8"
+    );
+    assert.ok(!m7.includes("status = 'perfect'"), "No unproven 'perfect' claims in v0.4.0 migration");
+    assert.ok(!m7.includes(", 'perfect',"), "No unproven 'perfect' report claims in v0.4.0 migration");
+    assert.ok(m7.includes("3840x2160"));
+    assert.ok(m7.includes("040077201be50000"));
+    assert.ok(m7.includes("0100f43008c44000"));
+
     const workerSrc = fs.readFileSync(path.join(rootDir, "src", "index.ts"), "utf8");
     assert.ok(workerSrc.includes("https://img-eshop.cdn.nintendo.net"));
     assert.ok(workerSrc.includes("https://assets.nintendo.com"));

@@ -17,7 +17,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+use ryujinx_common::utilities::utc_time::utc_now_rfc3339;
 use serde::{Deserialize, Serialize};
 
 use crate::config::EmulatorConfig;
@@ -181,7 +181,7 @@ impl CompatibilityReport {
 
         Self {
             schema_version: 1,
-            created_at: Utc::now().to_rfc3339(),
+            created_at: utc_now_rfc3339(),
             emulator_version: env!("CARGO_PKG_VERSION").to_owned(),
             console,
             title_id: format!("{:016x}", entry.meta.title_id),

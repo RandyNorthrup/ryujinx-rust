@@ -8,6 +8,8 @@
 //! its own hash table, with smaller tables populated by "partial" entries
 //! from larger ones for prefix-guided binary search.
 
+use std::sync::Arc;
+
 use super::data_accessor::DataAccessor;
 use super::hash_state::HashState;
 use super::partition_hash_table::{PartitionHashTable, SearchResult};
@@ -63,6 +65,20 @@ impl<T: Clone> PartitionedHashTable<T> {
         // Binary search for the size entry.
         let index = self.binary_search(data_len);
 
+        // Fast path: if this exact shader bytecode already exists at `data_len`
+        // (common when multiple pipeline specializations share a vertex or
+        // fragment stage), return its ID immediately without re-hashing every
+        // smaller size bucket.
+        if index < self.size_table.len() && self.size_table[index].size == data_len {
+            let full_hash = HashState::calc_hash(&data);
+            if let Some(existing) = self.size_table[index]
+                .table
+                .try_find_item_by_hash(full_hash, &data)
+            {
+                return existing;
+            }
+        }
+
         let entry_index =
             if index < self.size_table.len() && self.size_table[index].size == data_len {
                 index
@@ -90,7 +106,10 @@ impl<T: Clone> PartitionedHashTable<T> {
                 insert_at
             };
 
-        // Add partial entries to all smaller tables.
+        let data: Arc<[u8]> = Arc::from(data);
+
+        // Add partial entries to all smaller tables (O(1) Arc refcount clone,
+        // zero byte copying).
         let mut hash_state = HashState::new();
 
         for i in 0..entry_index {
@@ -100,7 +119,7 @@ impl<T: Clone> PartitionedHashTable<T> {
             let sub_hash = hash_state.finalize(data_slice);
             self.size_table[i]
                 .table
-                .add_partial_with_hash(data.clone(), sub_hash, sub_size);
+                .add_partial_with_hash(Arc::clone(&data), sub_hash, sub_size);
         }
 
         // Add the full entry.

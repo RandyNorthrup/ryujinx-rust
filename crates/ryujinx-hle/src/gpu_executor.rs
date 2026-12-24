@@ -542,9 +542,11 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
     }
 
     /// Stop the GPU thread and wait for it to exit, flushing any pending
-    /// shader cache writes and disposing GPU process caches.
+    /// shader cache writes and disposing GPU process caches. Idempotent.
     pub fn stop(&self) {
-        self.running.store(false, Ordering::Release);
+        if !self.running.swap(false, Ordering::AcqRel) {
+            return;
+        }
         // Interrupt aborts any remaining entries in `dispatch_calls` and wakes
         // `wait_for_commands` so `GPU.MainThread` exits promptly.
         self.device.interrupt();
@@ -557,6 +559,7 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
         // every channel drops cleanly and flushes diagnostics / shader caches.
         self.device.clear_on_stop();
         self.channels.lock().clear();
+        self.address_spaces.lock().clear();
         self.context.dispose();
     }
 

@@ -285,6 +285,17 @@ pub trait BackendRenderer {
     /// Emit backend memory/resource diagnostic summary to stderr (enabled when
     /// `RYUJINX_DIAG_STATS=1`). Default implementation is a no-op.
     fn dump_diag_stats(&self) {}
+
+    /// Returns live `(used_vram_mib, budget_vram_mib)` for the primary
+    /// device-local VRAM heap, or `(0, 0)` when unavailable.
+    fn vram_usage_mib(&self) -> (u64, u64) {
+        (0, 0)
+    }
+
+    /// Deterministically drains and joins any backend render thread before
+    /// process exit so Vulkan/driver resources tear down cleanly. Default is a
+    /// no-op.
+    fn shutdown(&self) {}
 }
 
 /// A [`BackendRenderer`] that is also `Send + Sync`.

@@ -230,20 +230,20 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
             self.rebuild_cache();
         }
 
-        // Pre-warm all non-HMMA cached compute `VkPipeline`s in parallel across
-        // worker threads before gameplay begins (skipping HMMA DLSS tensor
-        // shaders that HLE replaces), then persist `vulkan_pso.bin` so future
-        // sessions load them in milliseconds with zero runtime compute PSO stalls.
+        // Pre-warm cached non-HMMA compute `VkPipeline`s in parallel across
+        // worker threads (sorted smallest SPIR-V first) before gameplay begins.
+        // Already-cached binaries in `vulkan_pso.bin` hit in <0.5ms each even
+        // for >64 KiB shaders, while the 4s deadline keeps cold startup snappy.
         if self.active() && self.capabilities.api == TargetApi::Vulkan {
-            let compute_programs: Vec<Arc<dyn Program>> = self
+            let mut compute_entries: Vec<(usize, Arc<dyn Program>)> = self
                 .program_list
                 .values()
-                .filter_map(|(prog, host_bin)| {
-                    let small_enough = host_bin.is_empty() || host_bin.len() <= 65_536;
-                    (prog.shaders.len() == 1 && !prog.uses_hmma && small_enough)
-                        .then(|| Arc::clone(&prog.host_program))
-                })
+                .filter(|(prog, _)| prog.shaders.len() == 1 && !prog.uses_hmma)
+                .map(|(prog, host_bin)| (host_bin.len(), Arc::clone(&prog.host_program)))
                 .collect();
+            compute_entries.sort_unstable_by_key(|(len, _)| *len);
+            let compute_programs: Vec<Arc<dyn Program>> =
+                compute_entries.into_iter().map(|(_, p)| p).collect();
             if !compute_programs.is_empty() {
                 let prewarm_t0 = std::time::Instant::now();
                 let total_comp = compute_programs.len();
@@ -252,7 +252,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
                 let num_threads = std::thread::available_parallelism()
                     .map_or(4, |n| (n.get() / 2).clamp(2, 8))
                     .min(total_comp);
-                let deadline = prewarm_t0 + std::time::Duration::from_secs(3);
+                let deadline = prewarm_t0 + std::time::Duration::from_secs(4);
                 let warmed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let mut prewarm_workers = Vec::with_capacity(num_threads);
                 for w in 0..num_threads {

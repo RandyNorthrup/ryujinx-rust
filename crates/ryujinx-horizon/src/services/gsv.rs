@@ -1566,9 +1566,23 @@ impl IpcService for GsvDisplaySession {
                 let mask = self.slot_mask_for(layer_handle);
                 ServiceReply::ok(mask.to_le_bytes().to_vec())
             }
-            // 106 QueryDisplayColorMode / RefreshMode(display_name) -> u64 bitmask in {1, 2, 4, 8}.
+            // 106 QueryDisplayResolutionTier(display_name) -> u64 enum in {1, 2, 4, 8}:
+            //   1 = 720p (1280x720), 2 = 1080p (1920x1080),
+            //   4 = 1440p (2560x1440), 8 = 2160p / 4K (3840x2160).
             // Returning 0 causes `nn::vi` (`0x568c38`, bitmask `0x8b` over `val - 1`) to abort with `0x1472`.
-            106 => ServiceReply::ok(1u64.to_le_bytes().to_vec()),
+            106 => {
+                let (_, h) = self.displays.lock().resolution();
+                let tier: u64 = if h >= 2160 {
+                    8
+                } else if h >= 1440 {
+                    4
+                } else if h >= 1080 {
+                    2
+                } else {
+                    1
+                };
+                ServiceReply::ok(tier.to_le_bytes().to_vec())
+            }
             // 354 -> 8 bytes (rep_w=3).
             354 => ServiceReply::ok(vec![0u8; 8]),
             // 228 / 229 Present / SubmitLayerFrame(u64 layer_handle, u32 slot, u32 image_handle, u32 unk, u32 crop_dims, ...)
@@ -3801,5 +3815,29 @@ mod tests {
         let r_next = session.dispatch(&syncpt_ctx(201, &reg_next, &empty_req));
         assert_eq!(r_next.result, 0);
         assert!(r_next.defer_wait_event.is_none());
+    }
+
+    #[test]
+    fn display_106_returns_valid_bitmask_tier_for_4k_and_handheld() {
+        let displays: SharedDisplay =
+            Arc::new(Mutex::new(crate::services::display::DisplayManager::new()));
+        displays.lock().set_switch2(true);
+        displays.lock().set_docked(true);
+        let mut session = GsvDisplaySession::new(Arc::clone(&displays), GsvSharedState::new(None));
+        let empty_req = HipcMessage::default();
+
+        // Switch 2 Docked (3840x2160) -> tier 8 (2160p, bit 7 set in 0x8b).
+        let rep_4k = session.dispatch(&syncpt_ctx(106, &[], &empty_req));
+        assert_eq!(rep_4k.result, 0);
+        let tier_4k = u64::from_le_bytes(rep_4k.output[..8].try_into().unwrap());
+        assert_eq!(tier_4k, 8);
+        assert_ne!((0x8bu64 >> (tier_4k - 1)) & 1, 0);
+
+        // Switch 2 Handheld (1920x1080) -> tier 2 (1080p, bit 1 set in 0x8b).
+        displays.lock().set_docked(false);
+        let rep_1080 = session.dispatch(&syncpt_ctx(106, &[], &empty_req));
+        let tier_1080 = u64::from_le_bytes(rep_1080.output[..8].try_into().unwrap());
+        assert_eq!(tier_1080, 2);
+        assert_ne!((0x8bu64 >> (tier_1080 - 1)) & 1, 0);
     }
 }

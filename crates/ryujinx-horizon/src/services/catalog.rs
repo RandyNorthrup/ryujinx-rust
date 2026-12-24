@@ -14,10 +14,10 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use chrono::{Datelike as _, Local, Timelike as _};
 use image::ExtendedColorType;
 use image::codecs::jpeg::JpegEncoder;
 use parking_lot::Mutex;
+use ryujinx_common::utilities::utc_time::UtcDateTime;
 use sha2::{Digest as _, Sha256};
 
 use crate::services::UNKNOWN_COMMAND;
@@ -363,13 +363,13 @@ impl Caps {
     /// 0x20-byte `ApplicationAlbumEntry` response.
     fn save_screenshot(&self, rgba: &[u8]) -> [u8; 0x20] {
         let title_id = *self.program_id.lock();
-        let now = Local::now();
-        let year = u16::try_from(now.year()).unwrap_or(2026);
-        let month = u8::try_from(now.month()).unwrap_or(1);
-        let day = u8::try_from(now.day()).unwrap_or(1);
-        let hour = u8::try_from(now.hour()).unwrap_or(0);
-        let minute = u8::try_from(now.minute()).unwrap_or(0);
-        let second = u8::try_from(now.second()).unwrap_or(0);
+        let now = UtcDateTime::now();
+        let year = u16::try_from(now.year).unwrap_or(2026);
+        let month = now.month;
+        let day = now.day;
+        let hour = now.hour;
+        let minute = now.minute;
+        let second = now.second;
         let mut unique_id: u8 = 0;
 
         if let Some(sd_root) = &self.sd_card_root {

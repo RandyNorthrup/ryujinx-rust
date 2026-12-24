@@ -547,6 +547,12 @@ struct TextureState<R: Renderer> {
     always_flush_on_overlap: bool,
     /// Increments when the host texture is swapped or removed from pools.
     invalidated_sequence: i32,
+    /// If the most recent GPU write to this storage texture occurred through a
+    /// format-reinterpreted child view (e.g. `R11G11B10Float` rendered over an
+    /// `R16G16Float` backing image), records that view's guest format so scaled
+    /// blits (`copy_slice_to`, `set_scale`, `flush`) reinterpret the raw bits in
+    /// the written format instead of converting from the backing format.
+    last_written_format: Option<Format>,
 }
 
 /// A bidirectional copy-dependency link from one slice of this storage texture
@@ -730,6 +736,12 @@ pub struct Texture<R: Renderer> {
     cached_accounting_bytes: AtomicU64,
     /// Last `GpuContext::sequence_number()` at which this texture was bound/used.
     last_used_seq: AtomicI32,
+    /// Last `GpuContext::frame_number()` at which this texture was bound, lifted,
+    /// presented, or sampled (immune to intra-frame `sequence_number` churn).
+    last_used_frame: AtomicU64,
+    /// Whether this texture uses a guest ASTC format (expensive CPU re-decode on
+    /// hosts without native ASTC support).
+    is_astc_format: bool,
     /// Whether this texture was exposed in a direct-from-pool bindless table
     /// (shared with its `TextureGroup` so dirty callbacks only bump the
     /// direct-bindless dirty generation when actually exposed).
@@ -821,7 +833,7 @@ impl<R: Renderer> Texture<R> {
         let layers = info.get_layers();
         let can_force_aniso = can_texture_force_anisotropy(&info);
         let scale_factor = if scale_mode == TextureScaleMode::Scaled {
-            context.config().res_scale
+            context.effective_res_scale()
         } else {
             1.0
         };
@@ -860,6 +872,7 @@ impl<R: Renderer> Texture<R> {
                 changed_mapping: false,
                 always_flush_on_overlap: false,
                 invalidated_sequence: 0,
+                last_written_format: None,
             }),
             reference_count: AtomicI32::new(0),
             disposed: AtomicBool::new(false),
@@ -881,6 +894,8 @@ impl<R: Renderer> Texture<R> {
             host_memory_bytes: AtomicU64::new(0),
             cached_accounting_bytes: AtomicU64::new(0),
             last_used_seq: AtomicI32::new(0),
+            last_used_frame: AtomicU64::new(0),
+            is_astc_format: info.format_info.format.is_astc(),
             in_direct_bindless: Arc::new(AtomicBool::new(false)),
             sparse_vt: None,
             va_stamp_valid: AtomicBool::new(false),
@@ -948,6 +963,7 @@ impl<R: Renderer> Texture<R> {
                 changed_mapping: false,
                 always_flush_on_overlap: false,
                 invalidated_sequence: 0,
+                last_written_format: None,
             }),
             reference_count: AtomicI32::new(0),
             disposed: AtomicBool::new(false),
@@ -969,6 +985,8 @@ impl<R: Renderer> Texture<R> {
             host_memory_bytes: AtomicU64::new(0),
             cached_accounting_bytes: AtomicU64::new(0),
             last_used_seq: AtomicI32::new(0),
+            last_used_frame: AtomicU64::new(0),
+            is_astc_format: info.format_info.format.is_astc(),
             in_direct_bindless: Arc::new(AtomicBool::new(false)),
             sparse_vt: Some(Mutex::new(sparse_state)),
             va_stamp_valid: AtomicBool::new(false),
@@ -1034,6 +1052,7 @@ impl<R: Renderer> Texture<R> {
                 changed_mapping: false,
                 always_flush_on_overlap: false,
                 invalidated_sequence: 0,
+                last_written_format: None,
             }),
             reference_count: AtomicI32::new(0),
             disposed: AtomicBool::new(false),
@@ -1055,6 +1074,8 @@ impl<R: Renderer> Texture<R> {
             host_memory_bytes: AtomicU64::new(0),
             cached_accounting_bytes: AtomicU64::new(0),
             last_used_seq: AtomicI32::new(0),
+            last_used_frame: AtomicU64::new(0),
+            is_astc_format: info.format_info.format.is_astc(),
             in_direct_bindless: Arc::new(AtomicBool::new(false)),
             sparse_vt: None,
             va_stamp_valid: AtomicBool::new(false),
@@ -1220,6 +1241,26 @@ impl<R: Renderer> Texture<R> {
     #[must_use]
     pub fn last_used_seq(&self) -> i32 {
         self.last_used_seq.load(Ordering::Relaxed)
+    }
+
+    /// Stamp the presented frame number at which this texture was last used.
+    #[inline]
+    pub fn touch_used_frame(&self, frame: u64) {
+        self.last_used_frame.store(frame, Ordering::Relaxed);
+    }
+
+    /// Last presented frame number at which this texture was bound/lifted/sampled.
+    #[inline]
+    #[must_use]
+    pub fn last_used_frame(&self) -> u64 {
+        self.last_used_frame.load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` if this texture uses a guest ASTC compressed format.
+    #[inline]
+    #[must_use]
+    pub const fn is_astc(&self) -> bool {
+        self.is_astc_format
     }
 
     /// Mark this texture (and its root storage, if a view) as referenced by a
@@ -1645,6 +1686,47 @@ impl<R: Renderer> Texture<R> {
         }
     }
 
+    /// Unconditionally releases owned host textures and breaks all strong
+    /// `Arc<Texture<R>>` ownership cycles (`views`, `parent_storage`,
+    /// `copy_deps`, `group`, `pool_owners`, `sparse_vt`) during session
+    /// teardown so `GpuContext` and `VulkanDevice` always drop before `exit()`.
+    pub fn dispose_for_shutdown(&self) {
+        if self.disposed.swap(true, Ordering::AcqRel) {
+            // Still break any remaining cyclic links in case a view or parent
+            // was left attached when disposed via normal refcount teardown.
+            self.pool_owners.write().clear();
+            *self.group.write() = None;
+            {
+                let mut deps = self.copy_deps.lock();
+                deps.links.clear();
+                deps.deferred.clear();
+            }
+            let views = std::mem::take(&mut *self.views.write());
+            *self.parent_storage.write() = None;
+            for view in views {
+                view.dispose_for_shutdown();
+            }
+            return;
+        }
+        self.set_cache_node(None);
+        self.pool_owners.write().clear();
+        if let Some(ref sparse_mtx) = self.sparse_vt {
+            sparse_mtx.lock().clear_all_handles();
+        }
+        self.release_host_textures();
+        *self.group.write() = None;
+        {
+            let mut deps = self.copy_deps.lock();
+            deps.links.clear();
+            deps.deferred.clear();
+        }
+        let views = std::mem::take(&mut *self.views.write());
+        *self.parent_storage.write() = None;
+        for view in views {
+            view.dispose_for_shutdown();
+        }
+    }
+
     /// Decrements the reference count, disposing host textures and detaching
     /// from any parent view storage when it reaches zero. Returns `true` if
     /// disposed (so the cache can also drop the texture from its range index).
@@ -1824,6 +1906,7 @@ impl<R: Renderer> Texture<R> {
         let dst_scale = dest.scale_factor();
         let src_info = self.info();
         let dst_info = dest.info();
+        let src_written_fmt = self.state.read().last_written_format;
         let needs_scale_blit = (src_scale - dst_scale).abs() > f32::EPSILON
             && can_scale_blit_info(&src_info)
             && can_scale_blit_info(&dst_info)
@@ -1834,8 +1917,10 @@ impl<R: Renderer> Texture<R> {
             let recomp = self.context.config().enable_texture_recompression;
             let src_ci = get_create_info_with_recompression(&src_info, caps, src_scale, recomp);
             let dst_ci = get_create_info_with_recompression(&dst_info, caps, dst_scale, recomp);
-            let linear_filter = !src_info.format_info.format.is_depth_or_stencil();
-            return self.with_host_texture(|src_host| {
+            let override_format = resolve_blit_format(&src_ci, &dst_ci, src_written_fmt);
+            let eff_fmt = override_format.unwrap_or(src_ci.format);
+            let linear_filter = !eff_fmt.is_depth_or_stencil() && !eff_fmt.is_int();
+            let copied = self.with_host_texture(|src_host| {
                 let Some(src_host) = src_host else {
                     return false;
                 };
@@ -1853,12 +1938,21 @@ impl<R: Renderer> Texture<R> {
                         dst_layer,
                         dst_level,
                         linear_filter,
+                        override_format,
                     );
                     true
                 })
             });
+            if copied {
+                let dst_written = override_format.filter(|&f| f != dst_ci.format);
+                let mut ds = dest.state.write();
+                if ds.last_written_format != dst_written {
+                    ds.last_written_format = dst_written;
+                }
+            }
+            return copied;
         }
-        self.with_host_texture(|src_host| {
+        let copied = self.with_host_texture(|src_host| {
             let Some(src_host) = src_host else {
                 return false;
             };
@@ -1871,7 +1965,20 @@ impl<R: Renderer> Texture<R> {
                 );
                 true
             })
-        })
+        });
+        if copied {
+            let eff = src_written_fmt.unwrap_or(src_info.format_info.format);
+            let dst_written = (eff != dst_info.format_info.format
+                && src_info.format_info.bytes_per_pixel == dst_info.format_info.bytes_per_pixel
+                && !eff.is_depth_or_stencil()
+                && !dst_info.format_info.is_compressed())
+            .then_some(eff);
+            let mut ds = dest.state.write();
+            if ds.last_written_format != dst_written {
+                ds.last_written_format = dst_written;
+            }
+        }
+        copied
     }
 
     /// Record a deferred copy from `src` onto `(dst_layer, dst_level)` of this
@@ -2059,6 +2166,18 @@ impl<R: Renderer> Texture<R> {
         } else {
             (&sb, lb, lvlb, &sa, la, lvla)
         };
+
+        // Upgrade an `Eligible` peer texture (such as a multi-mip post-process
+        // sampler created without `WITH_UPSCALE`) to match its scaled render-target
+        // source at mip 0 so slice copies execute 1:1 at full 4K detail.
+        if slvl == 0
+            && dlvl == 0
+            && src.scale_mode() == TextureScaleMode::Scaled
+            && dst.scale_mode() == TextureScaleMode::Eligible
+            && (dst.scale_factor() - src.scale_factor()).abs() > f32::EPSILON
+        {
+            dst.set_scale(src.scale_factor());
+        }
 
         src.synchronize_memory();
         let src_modified = src.is_gpu_modified();
@@ -2419,6 +2538,7 @@ impl<R: Renderer> Texture<R> {
             return false;
         }
         let scale = state.scale_factor;
+        state.last_written_format = None;
         if (scale - 1.0).abs() <= f32::EPSILON {
             if let Some(host_texture) = state.host_texture.as_ref() {
                 host_texture.set_data(host_data);
@@ -2443,7 +2563,7 @@ impl<R: Renderer> Texture<R> {
         {
             staging.set_data(host_data);
             if can_scale_blit_info(&info) {
-                blit_host_texture_scaled(staging, &src_ci, host_tex, &dst_ci, &info);
+                blit_host_texture_scaled(staging, &src_ci, host_tex, &dst_ci, &info, None);
             }
             true
         } else {
@@ -2476,6 +2596,7 @@ impl<R: Renderer> Texture<R> {
             return false;
         }
         let scale = state.scale_factor;
+        state.last_written_format = None;
         if (scale - 1.0).abs() <= f32::EPSILON {
             if let Some(host_texture) = state.host_texture.as_ref() {
                 host_texture.set_data_slice(host_data);
@@ -2500,7 +2621,7 @@ impl<R: Renderer> Texture<R> {
         {
             staging.set_data_slice(host_data);
             if can_scale_blit_info(&info) {
-                blit_host_texture_scaled(staging, &src_ci, host_tex, &dst_ci, &info);
+                blit_host_texture_scaled(staging, &src_ci, host_tex, &dst_ci, &info, None);
             }
             true
         } else {
@@ -3085,13 +3206,23 @@ impl<R: Renderer> Texture<R> {
                 let TextureState {
                     host_texture,
                     flush_host_texture,
+                    last_written_format,
                     ..
                 } = &*state;
                 if let (Some(host_tex), Some(flush_tex)) =
                     (host_texture.as_ref(), flush_host_texture.as_ref())
                 {
                     if can_scale_blit_info(&info) {
-                        blit_host_texture_scaled(host_tex, &src_ci, flush_tex, &dst_ci, &info);
+                        let override_fmt =
+                            resolve_blit_format(&src_ci, &dst_ci, *last_written_format);
+                        blit_host_texture_scaled(
+                            host_tex,
+                            &src_ci,
+                            flush_tex,
+                            &dst_ci,
+                            &info,
+                            override_fmt,
+                        );
                     }
                     flush_tex.get_data()
                 } else {
@@ -3182,6 +3313,31 @@ impl<R: Renderer> Texture<R> {
         }
     }
 
+    /// Records the guest format of the most recent GPU write on this texture's
+    /// root storage so scaled blits preserve raw bits across format-aliased views
+    /// (e.g. `R11G11B10Float` rendered over an `R16G16Float` backing image).
+    fn record_storage_written_format(&self, info: &TextureInfo) {
+        if self.is_view_texture {
+            if let Some(storage) = self.parent_storage.read().clone() {
+                let mut ss = storage.state.write();
+                let s_fmt = ss.info.format_info;
+                let v_fmt = info.format_info;
+                let next = (v_fmt.format != s_fmt.format
+                    && v_fmt.bytes_per_pixel == s_fmt.bytes_per_pixel
+                    && !v_fmt.is_compressed()
+                    && !s_fmt.is_compressed()
+                    && !v_fmt.format.is_depth_or_stencil()
+                    && !s_fmt.format.is_depth_or_stencil())
+                .then_some(v_fmt.format);
+                if ss.last_written_format != next {
+                    ss.last_written_format = next;
+                }
+            }
+        } else if self.state.read().last_written_format.is_some() {
+            self.state.write().last_written_format = None;
+        }
+    }
+
     /// Signal that the GPU modified this texture's region. Mirrors C#
     /// `Texture.SignalModified`. No-op if no group is attached.
     pub fn signal_modified(&self)
@@ -3191,8 +3347,14 @@ impl<R: Renderer> Texture<R> {
         let info = {
             let mut state = self.state.write();
             state.current_data = None;
+            if !self.is_view_texture {
+                state.last_written_format = None;
+            }
             state.info
         };
+        if self.is_view_texture {
+            self.record_storage_written_format(&info);
+        }
         let slices = info.get_slices();
         let levels = info.levels;
         self.with_group(|g| {
@@ -3246,6 +3408,9 @@ impl<R: Renderer> Texture<R> {
         let info = self.info();
         let slices = info.get_slices();
         let levels = info.levels;
+        if bound {
+            self.record_storage_written_format(&info);
+        }
         if let Some(storage) = self.storage_texture_from_ref() {
             if bound {
                 storage.active_bind_count.fetch_add(1, Ordering::AcqRel);
@@ -3406,13 +3571,22 @@ impl<R: Renderer> Texture<R> {
             let TextureState {
                 host_texture,
                 flush_host_texture,
+                last_written_format,
                 ..
             } = &*state;
             if let (Some(host), Some(flush_tex)) =
                 (host_texture.as_ref(), flush_host_texture.as_ref())
             {
                 if can_scale_blit_info(&info) {
-                    blit_host_texture_scaled(host, &src_ci, flush_tex, &dst_ci, &info);
+                    let override_fmt = resolve_blit_format(&src_ci, &dst_ci, *last_written_format);
+                    blit_host_texture_scaled(
+                        host,
+                        &src_ci,
+                        flush_tex,
+                        &dst_ci,
+                        &info,
+                        override_fmt,
+                    );
                 }
                 flush_tex.copy_to_buffer(buf_range, 0, 0, info.stride);
             }
@@ -3761,7 +3935,16 @@ impl<R: Renderer> Texture<R> {
                 let new_host = self.context.renderer().create_texture(new_ci);
                 if (state.has_data || gpu_modified) && can_scale_blit_info(&info) {
                     if let Some(old_host) = state.host_texture.as_ref() {
-                        blit_host_texture_scaled(old_host, &old_ci, &new_host, &new_ci, &info);
+                        let override_fmt =
+                            resolve_blit_format(&old_ci, &new_ci, state.last_written_format);
+                        blit_host_texture_scaled(
+                            old_host,
+                            &old_ci,
+                            &new_host,
+                            &new_ci,
+                            &info,
+                            override_fmt,
+                        );
                     }
                 }
                 if let Some(old) = state.host_texture.replace(new_host) {
@@ -3974,8 +4157,39 @@ fn can_scale_blit_info(info: &TextureInfo) -> bool {
         )
 }
 
+/// Chooses a common uncompressed color format for scaled blits when `src_ci`
+/// and `dst_ci` alias different same-bpp formats or when `src` was most recently
+/// written through a format-reinterpreted view (`preferred`).
+///
+/// Prevents `vkCmdBlitImage` from converting raw aliased bits across unrelated
+/// formats (for example decoding `R11G11B10Float` pixels as `R16G16Float`, which
+/// zeroes Blue and injects `NaN`/huge Green values on 2x->1x rescaling).
+fn resolve_blit_format(
+    src_ci: &TextureCreateInfo,
+    dst_ci: &TextureCreateInfo,
+    preferred: Option<Format>,
+) -> Option<Format> {
+    let compatible_color = src_ci.block_width == 1
+        && src_ci.block_height == 1
+        && dst_ci.block_width == 1
+        && dst_ci.block_height == 1
+        && src_ci.bytes_per_pixel == dst_ci.bytes_per_pixel
+        && !src_ci.format.is_depth_or_stencil()
+        && !dst_ci.format.is_depth_or_stencil();
+    if !compatible_color {
+        return None;
+    }
+    if let Some(pref) = preferred {
+        if !pref.is_depth_or_stencil() && (pref != src_ci.format || pref != dst_ci.format) {
+            return Some(pref);
+        }
+    }
+    (src_ci.format != dst_ci.format).then_some(dst_ci.format)
+}
+
 /// Blits a single `(layer, level)` slice from `src` to `dst`, using direct
-/// `copy_to_region` for `(0, 0)` and lightweight single-slice views otherwise.
+/// `copy_to_region` for `(0, 0)` without format reinterpretation and lightweight
+/// single-slice (optionally format-reinterpreted) views otherwise.
 #[allow(clippy::too_many_arguments)]
 fn blit_single_slice<T: ryujinx_graphics_gal::Texture>(
     src: &T,
@@ -3987,6 +4201,7 @@ fn blit_single_slice<T: ryujinx_graphics_gal::Texture>(
     dst_layer: i32,
     dst_level: i32,
     linear_filter: bool,
+    override_format: Option<Format>,
 ) {
     let sw = (src_ci.width >> src_level.max(0)).max(1);
     let sh = (src_ci.height >> src_level.max(0)).max(1);
@@ -3994,27 +4209,48 @@ fn blit_single_slice<T: ryujinx_graphics_gal::Texture>(
     let dh = (dst_ci.height >> dst_level.max(0)).max(1);
     let src_ext = Extents2D::new(0, 0, sw, sh);
     let dst_ext = Extents2D::new(0, 0, dw, dh);
-    if src_layer == 0 && src_level == 0 && dst_layer == 0 && dst_level == 0 {
+    let src_fmt = override_format.unwrap_or(src_ci.format);
+    let dst_fmt = override_format.unwrap_or(dst_ci.format);
+    let linear_filter = linear_filter
+        && !src_fmt.is_depth_or_stencil()
+        && !dst_fmt.is_depth_or_stencil()
+        && !src_fmt.is_int()
+        && !dst_fmt.is_int();
+    let need_src_view = src_layer != 0 || src_level != 0 || src_fmt != src_ci.format;
+    let need_dst_view = dst_layer != 0 || dst_level != 0 || dst_fmt != dst_ci.format;
+    if !need_src_view && !need_dst_view {
         src.copy_to_region(dst, src_ext, dst_ext, linear_filter);
         return;
     }
-    let mut s_info = *src_ci;
-    s_info.target = Target::Texture2D;
-    s_info.width = sw;
-    s_info.height = sh;
-    s_info.depth = 1;
-    s_info.levels = 1;
-    let mut d_info = *dst_ci;
-    d_info.target = Target::Texture2D;
-    d_info.width = dw;
-    d_info.height = dh;
-    d_info.depth = 1;
-    d_info.levels = 1;
-    let s_view = src.create_view(s_info, src_layer, src_level);
-    let d_view = dst.create_view(d_info, dst_layer, dst_level);
-    s_view.copy_to_region(&d_view, src_ext, dst_ext, linear_filter);
-    s_view.release();
-    d_view.release();
+    let s_view = need_src_view.then(|| {
+        let mut s_info = *src_ci;
+        s_info.target = Target::Texture2D;
+        s_info.width = sw;
+        s_info.height = sh;
+        s_info.depth = 1;
+        s_info.levels = 1;
+        s_info.format = src_fmt;
+        src.create_view(s_info, src_layer, src_level)
+    });
+    let d_view = need_dst_view.then(|| {
+        let mut d_info = *dst_ci;
+        d_info.target = Target::Texture2D;
+        d_info.width = dw;
+        d_info.height = dh;
+        d_info.depth = 1;
+        d_info.levels = 1;
+        d_info.format = dst_fmt;
+        dst.create_view(d_info, dst_layer, dst_level)
+    });
+    let s_ref = s_view.as_ref().unwrap_or(src);
+    let d_ref = d_view.as_ref().unwrap_or(dst);
+    s_ref.copy_to_region(d_ref, src_ext, dst_ext, linear_filter);
+    if let Some(v) = s_view {
+        v.release();
+    }
+    if let Some(v) = d_view {
+        v.release();
+    }
 }
 
 /// Blits all common layers and mip levels from `src` to `dst` when rescaling a
@@ -4025,8 +4261,10 @@ fn blit_host_texture_scaled<T: ryujinx_graphics_gal::Texture>(
     dst: &T,
     dst_ci: &TextureCreateInfo,
     info: &TextureInfo,
+    override_format: Option<Format>,
 ) {
-    let linear_filter = !info.format_info.format.is_depth_or_stencil();
+    let eff_fmt = override_format.unwrap_or(info.format_info.format);
+    let linear_filter = !eff_fmt.is_depth_or_stencil() && !eff_fmt.is_int();
     let levels = src_ci.levels.min(dst_ci.levels).max(1);
     let layers = info.get_layers().max(1);
     for level in 0..levels {
@@ -4041,6 +4279,7 @@ fn blit_host_texture_scaled<T: ryujinx_graphics_gal::Texture>(
                 layer,
                 level,
                 linear_filter,
+                override_format,
             );
         }
     }
@@ -4731,5 +4970,124 @@ mod tests {
             |h| h.map(gpu_tests::MockTexture::format),
         );
         assert_eq!(cached_fmt, Some(Format::R8G8B8A8Unorm));
+    }
+
+    #[test]
+    fn resolve_blit_format_preserves_view_and_cross_format_aliases() {
+        let mut src_ci = TextureCreateInfo {
+            width: 1920,
+            height: 1080,
+            depth: 1,
+            levels: 1,
+            samples: 1,
+            block_width: 1,
+            block_height: 1,
+            bytes_per_pixel: 4,
+            format: Format::R16G16Float,
+            depth_stencil_mode: DepthStencilMode::Depth,
+            target: Target::Texture2D,
+            swizzle_r: SwizzleComponent::Red,
+            swizzle_g: SwizzleComponent::Green,
+            swizzle_b: SwizzleComponent::Blue,
+            swizzle_a: SwizzleComponent::Alpha,
+        };
+        let dst_ci = TextureCreateInfo {
+            width: 960,
+            height: 540,
+            format: Format::R11G11B10Float,
+            ..src_ci
+        };
+
+        // Cross-format same-bpp alias (R16G16Float -> R11G11B10Float) picks R11G11B10Float.
+        assert_eq!(
+            resolve_blit_format(&src_ci, &dst_ci, None),
+            Some(Format::R11G11B10Float)
+        );
+        // View-written R11G11B10Float on R16G16Float storage -> R16G16Float peer preserves R11G11B10Float.
+        let same_backing_dst = TextureCreateInfo {
+            width: 960,
+            height: 540,
+            format: Format::R16G16Float,
+            ..src_ci
+        };
+        assert_eq!(
+            resolve_blit_format(&src_ci, &same_backing_dst, Some(Format::R11G11B10Float)),
+            Some(Format::R11G11B10Float)
+        );
+        // Same format with no view override takes the zero-view fast path.
+        src_ci.format = Format::R11G11B10Float;
+        assert_eq!(resolve_blit_format(&src_ci, &dst_ci, None), None);
+    }
+
+    #[test]
+    fn view_write_records_storage_written_format_and_upgrades_eligible_copy_peer() {
+        let ctx = Arc::new(gpu_tests::make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x80000));
+        let mut storage_info = make_info(64, 32, Target::Texture2D);
+        storage_info.format_info = FormatInfo::new(Format::R16G16Float, 1, 1, 4, 2);
+        let size_info = SizeInfo::new_linear(64 * 32 * 4);
+
+        let storage = Texture::new(
+            Arc::clone(&ctx),
+            Arc::clone(&pm),
+            storage_info,
+            size_info.clone(),
+            MultiRange::single(0x1000, 64 * 32 * 4),
+            TextureScaleMode::Eligible,
+        );
+        storage.create_default_host_texture();
+        storage.initialize_group(false, false);
+        storage.set_scale(2.0);
+
+        let mut view_info = storage_info;
+        view_info.format_info = FormatInfo::new(Format::R11G11B10Float, 1, 1, 4, 3);
+        let view = storage
+            .create_view(
+                view_info,
+                size_info.clone(),
+                MultiRange::single(0x1000, 64 * 32 * 4),
+                0,
+                0,
+            )
+            .expect("create R11G11B10Float view over R16G16Float storage");
+        view.signal_modified();
+        assert_eq!(
+            storage.state.read().last_written_format,
+            Some(Format::R11G11B10Float)
+        );
+
+        let peer_eligible = Texture::new(
+            Arc::clone(&ctx),
+            Arc::clone(&pm),
+            view_info,
+            size_info.clone(),
+            MultiRange::single(0x1000, 64 * 32 * 4),
+            TextureScaleMode::Eligible,
+        );
+        peer_eligible.create_default_host_texture();
+        peer_eligible.initialize_group(false, false);
+
+        let _ = Texture::link_slice_copy_dependency(&storage, 0, 0, &peer_eligible, 0, 0, true);
+        assert_eq!(peer_eligible.scale_mode(), TextureScaleMode::Scaled);
+        assert_eq!(peer_eligible.scale_factor(), 2.0);
+        // Peer has R11G11B10Float backing matching the view-written format -> no extra override needed.
+        assert_eq!(peer_eligible.state.read().last_written_format, None);
+
+        // An `Undesired` peer stays 1.0x and still receives a format-safe scaled blit.
+        let peer_undesired = Texture::new(
+            ctx,
+            pm,
+            view_info,
+            size_info,
+            MultiRange::single(0x1000, 64 * 32 * 4),
+            TextureScaleMode::Undesired,
+        );
+        peer_undesired.create_default_host_texture();
+        peer_undesired.initialize_group(false, false);
+        let _ = Texture::link_slice_copy_dependency(&storage, 0, 0, &peer_undesired, 0, 0, true);
+        assert_eq!(peer_undesired.scale_mode(), TextureScaleMode::Undesired);
+        assert_eq!(peer_undesired.scale_factor(), 1.0);
+        assert_eq!(peer_undesired.state.read().last_written_format, None);
     }
 }

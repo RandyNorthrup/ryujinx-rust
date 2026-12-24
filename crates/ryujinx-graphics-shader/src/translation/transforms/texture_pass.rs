@@ -32,6 +32,32 @@ pub const fn is_enabled(
     true
 }
 
+/// Runs the texture pass across all basic blocks of a function so SSA
+/// replacements (`TextureSizeUnscale`, `SnormNormalization`) update uses across
+/// branch and loop boundaries too.
+///
+/// # Panics
+///
+/// Panics if a texture operation node is not actually a `TextureOp` variant.
+pub fn run_pass_blocks(
+    hfm: &mut HelperFunctionManager,
+    resource_manager: &mut ResourceManager,
+    gpu_accessor: &dyn GpuAccessor,
+    blocks: &mut [BasicBlock],
+    stage: ShaderStage,
+) {
+    for blk_index in 0..blocks.len() {
+        run_pass_in_blocks(
+            hfm,
+            resource_manager,
+            gpu_accessor,
+            blocks,
+            blk_index,
+            stage,
+        );
+    }
+}
+
 /// Runs the texture pass over a single block.
 ///
 /// # Panics
@@ -44,28 +70,74 @@ pub fn run_pass(
     block: &mut BasicBlock,
     stage: ShaderStage,
 ) {
+    run_pass_in_blocks(
+        hfm,
+        resource_manager,
+        gpu_accessor,
+        std::slice::from_mut(block),
+        0,
+        stage,
+    );
+}
+
+fn run_pass_in_blocks(
+    hfm: &mut HelperFunctionManager,
+    resource_manager: &mut ResourceManager,
+    gpu_accessor: &dyn GpuAccessor,
+    blocks: &mut [BasicBlock],
+    blk_index: usize,
+    stage: ShaderStage,
+) {
     let mut i = 0;
-    while i < block.operations.len() {
-        if block.operations[i].as_texture_op().is_none() {
+    while i < blocks[blk_index].operations.len() {
+        if blocks[blk_index].operations[i].as_texture_op().is_none() {
             i += 1;
             continue;
         }
 
-        i = insert_texel_fetch_scale(hfm, resource_manager, block, stage, i);
-        i = insert_texture_size_unscale(hfm, resource_manager, block, stage, i);
+        i = insert_texel_fetch_scale(hfm, resource_manager, &mut blocks[blk_index], stage, i);
+        i = insert_texture_size_unscale(hfm, resource_manager, blocks, blk_index, stage, i);
 
-        let inst = block.operations[i].as_texture_op().unwrap().op.inst;
+        let inst = blocks[blk_index].operations[i]
+            .as_texture_op()
+            .unwrap()
+            .op
+            .inst;
 
         if inst == Instruction::TEXTURE_SAMPLE {
-            i = insert_coord_normalization(hfm, resource_manager, gpu_accessor, block, stage, i);
-            i = insert_coord_gather_bias(resource_manager, gpu_accessor, block, i);
-            i = insert_const_offsets(resource_manager, gpu_accessor, block, stage, i);
+            i = insert_coord_normalization(
+                hfm,
+                resource_manager,
+                gpu_accessor,
+                blocks,
+                blk_index,
+                stage,
+                i,
+            );
+            i = insert_coord_gather_bias(resource_manager, gpu_accessor, &mut blocks[blk_index], i);
+            i = insert_const_offsets(
+                resource_manager,
+                gpu_accessor,
+                &mut blocks[blk_index],
+                stage,
+                i,
+            );
 
-            if let Some(tex_op) = block.operations.get(i).and_then(IrNode::as_texture_op) {
+            if let Some(tex_op) = blocks[blk_index]
+                .operations
+                .get(i)
+                .and_then(IrNode::as_texture_op)
+            {
                 if tex_op.sampler_type == SamplerType::TEXTURE_BUFFER
                     && !gpu_accessor.query_host_supports_snorm_buffer_texture_format()
                 {
-                    i = insert_snorm_normalization(resource_manager, gpu_accessor, block, i);
+                    i = insert_snorm_normalization(
+                        resource_manager,
+                        gpu_accessor,
+                        blocks,
+                        blk_index,
+                        i,
+                    );
                 }
             }
         }
@@ -195,11 +267,12 @@ fn insert_texel_fetch_scale(
 fn insert_texture_size_unscale(
     hfm: &mut HelperFunctionManager,
     resource_manager: &ResourceManager,
-    block: &mut BasicBlock,
+    blocks: &mut [BasicBlock],
+    blk_index: usize,
     stage: ShaderStage,
     idx: usize,
 ) -> usize {
-    let tex_op = block.operations[idx].as_texture_op().unwrap();
+    let tex_op = blocks[blk_index].operations[idx].as_texture_op().unwrap();
     let is_bindless = tex_op.flags.contains(TextureFlags::BINDLESS);
     let is_indexed =
         resource_manager.is_array_of_textures_or_images(tex_op.set, tex_op.binding, false);
@@ -223,7 +296,7 @@ fn insert_texture_size_unscale(
     let function_id = hfm.get_or_create_function_id(HelperFunctionName::TextureSizeUnscale);
     let sampler_index = resource_manager.find_texture_descriptor_index(binding);
 
-    let dests: Vec<Operand> = block.operations[idx]
+    let dests: Vec<Operand> = blocks[blk_index].operations[idx]
         .as_texture_op()
         .unwrap()
         .op
@@ -235,9 +308,9 @@ fn insert_texture_size_unscale(
     for dest in dests.iter().rev() {
         let unscaled_size = emitter_context::local();
 
-        // Replace all uses of `dest` with `unscaled_size` in subsequent
-        // operations (simulates C# `dest.UseOps` replacement).
-        replace_uses_after(block, after + 1, *dest, unscaled_size);
+        // Replace all downstream uses of `dest` across all basic blocks in the
+        // function (simulates C# `dest.UseOps` replacement).
+        replace_uses_in_blocks(blocks, blk_index, after + 1, *dest, unscaled_size);
 
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let call_args = vec![
@@ -247,7 +320,7 @@ fn insert_texture_size_unscale(
         ];
 
         after += 1;
-        block.operations.insert(
+        blocks[blk_index].operations.insert(
             after,
             IrNode::Op(Operation::new(
                 Instruction::CALL,
@@ -272,11 +345,12 @@ fn insert_coord_normalization(
     hfm: &mut HelperFunctionManager,
     resource_manager: &mut ResourceManager,
     gpu_accessor: &dyn GpuAccessor,
-    block: &mut BasicBlock,
+    blocks: &mut [BasicBlock],
+    blk_index: usize,
     stage: ShaderStage,
     idx: usize,
 ) -> usize {
-    let tex_op = block.operations[idx].as_texture_op().unwrap();
+    let tex_op = blocks[blk_index].operations[idx].as_texture_op().unwrap();
     let is_bindless = tex_op.flags.contains(TextureFlags::BINDLESS);
     let is_indexed =
         resource_manager.is_array_of_textures_or_images(tex_op.set, tex_op.binding, false);
@@ -293,7 +367,7 @@ fn insert_coord_normalization(
         return idx;
     };
 
-    let int_coords = block.operations[idx]
+    let int_coords = blocks[blk_index].operations[idx]
         .as_texture_op()
         .unwrap()
         .flags
@@ -304,7 +378,7 @@ fn insert_coord_normalization(
         return idx;
     }
 
-    let tex_op = block.operations[idx].as_texture_op().unwrap();
+    let tex_op = blocks[blk_index].operations[idx].as_texture_op().unwrap();
     let sampler_type = tex_op.sampler_type;
     let format = tex_op.format;
     let flags = tex_op.flags;
@@ -340,21 +414,21 @@ fn insert_coord_normalization(
         )));
 
         let query_idx = cur;
-        block.operations.insert(cur, tex_size_op);
+        blocks[blk_index].operations.insert(cur, tex_size_op);
         cur += 1;
 
         resource_manager.set_usage_flags_for_texture_query(tex_binding, sampler_type);
 
-        let source = *block.operations[cur]
+        let source = *blocks[blk_index].operations[cur]
             .as_texture_op()
             .unwrap()
             .op
             .source(index);
 
         let coord_normalized = emitter_context::local();
-        let i2f_result = generate_i2f(block, &mut cur, coord_size);
+        let i2f_result = generate_i2f(&mut blocks[blk_index], &mut cur, coord_size);
 
-        block.operations.insert(
+        blocks[blk_index].operations.insert(
             cur,
             IrNode::Op(Operation::new(
                 Instruction::FP32 | Instruction::DIVIDE,
@@ -365,14 +439,16 @@ fn insert_coord_normalization(
         );
         cur += 1;
 
-        let tex_op = block.operations[cur].as_texture_op_mut().unwrap();
+        let tex_op = blocks[blk_index].operations[cur]
+            .as_texture_op_mut()
+            .unwrap();
         tex_op.set_source(index, coord_normalized);
 
         // Run unscale on the texture size query we just inserted at `query_idx`.
         // Any CALL ops inserted immediately after `query_idx` shift `cur` forward.
-        let prev_len = block.operations.len();
-        insert_texture_size_unscale(hfm, resource_manager, block, stage, query_idx);
-        cur += block.operations.len() - prev_len;
+        let prev_len = blocks[blk_index].operations.len();
+        insert_texture_size_unscale(hfm, resource_manager, blocks, blk_index, stage, query_idx);
+        cur += blocks[blk_index].operations.len() - prev_len;
     }
 
     cur
@@ -836,10 +912,11 @@ fn extract_and_replace_offsets(
 fn insert_snorm_normalization(
     resource_manager: &ResourceManager,
     gpu_accessor: &dyn GpuAccessor,
-    block: &mut BasicBlock,
+    blocks: &mut [BasicBlock],
+    blk_index: usize,
     idx: usize,
 ) -> usize {
-    let tex_op = block.operations[idx].as_texture_op().unwrap();
+    let tex_op = blocks[blk_index].operations[idx].as_texture_op().unwrap();
     if tex_op.flags.contains(TextureFlags::BINDLESS) {
         return idx;
     }
@@ -867,7 +944,7 @@ fn insert_snorm_normalization(
         return idx;
     }
 
-    let dests: Vec<Operand> = block.operations[idx]
+    let dests: Vec<Operand> = blocks[blk_index].operations[idx]
         .as_texture_op()
         .unwrap()
         .op
@@ -879,12 +956,12 @@ fn insert_snorm_normalization(
         let conv_dest = emitter_context::local();
         let norm_dest = emitter_context::local();
 
-        // Replace downstream uses of `dest` with `norm_dest` before
+        // Replace downstream uses of `dest` across all basic blocks before
         // inserting the conversion (same as C#: replace uses first).
-        replace_uses_after(block, after + 1, *dest, norm_dest);
+        replace_uses_in_blocks(blocks, blk_index, after + 1, *dest, norm_dest);
 
         after += 1;
-        block.operations.insert(
+        blocks[blk_index].operations.insert(
             after,
             IrNode::Op(Operation::new(
                 Instruction::CONVERT_S32_TO_FP32,
@@ -898,7 +975,7 @@ fn insert_snorm_normalization(
         let scale = 1.0_f32 / max_positive as f32;
 
         after += 1;
-        block.operations.insert(
+        blocks[blk_index].operations.insert(
             after,
             IrNode::Op(Operation::new(
                 Instruction::FP32 | Instruction::MULTIPLY,
@@ -1065,8 +1142,24 @@ fn insert_texture_lod(
     tex_sizes
 }
 
+/// Replaces all uses of `old_operand` with `new_operand` across all basic
+/// blocks in `blocks` (starting from `start_idx` in `def_blk_index`, and from
+/// operation 0 in every other block). Simulates C# `dest.UseOps`.
+fn replace_uses_in_blocks(
+    blocks: &mut [BasicBlock],
+    def_blk_index: usize,
+    start_idx: usize,
+    old_operand: Operand,
+    new_operand: Operand,
+) {
+    for (idx, block) in blocks.iter_mut().enumerate() {
+        let from = if idx == def_blk_index { start_idx } else { 0 };
+        replace_uses_after(block, from, old_operand, new_operand);
+    }
+}
+
 /// Replaces all uses of `old_operand` with `new_operand` in operations
-/// starting from `start_idx` in the block. Simulates C# `dest.UseOps`.
+/// starting from `start_idx` in the block.
 fn replace_uses_after(
     block: &mut BasicBlock,
     start_idx: usize,
@@ -1224,6 +1317,62 @@ mod tests {
         assert_eq!(
             block.operations[8].as_texture_op().unwrap().op.inst,
             Instruction::TEXTURE_SAMPLE
+        );
+    }
+
+    #[test]
+    fn texture_size_unscale_replaces_uses_across_basic_blocks() {
+        let accessor = Arc::new(UnnormalizedGpuAccessor);
+        let stage = ShaderStage::Fragment;
+        let mut hfm = HelperFunctionManager::new(Vec::new(), stage);
+        let mut rm = ResourceManager::new(stage, accessor.clone(), None);
+
+        let pair = rm.get_texture_or_image_binding(
+            Instruction::TEXTURE_QUERY_SIZE,
+            SamplerType::TEXTURE_2D,
+            TextureFormat::Unknown,
+            TextureFlags::NONE,
+            0,
+            8,
+            1,
+            false,
+        );
+
+        let queried_w = emitter_context::local();
+        let query_op = TextureOperation::new(
+            Instruction::TEXTURE_QUERY_SIZE,
+            SamplerType::TEXTURE_2D,
+            TextureFormat::Unknown,
+            TextureFlags::NONE,
+            pair.set_index,
+            pair.binding,
+            0,
+            vec![queried_w],
+            vec![Operand::constant(0)],
+        );
+
+        let mut blk0 = BasicBlock::new();
+        blk0.operations.push(IrNode::TextureOp(Box::new(query_op)));
+
+        let used_in_blk1 = emitter_context::local();
+        let mut blk1 = BasicBlock::new();
+        blk1.operations.push(IrNode::Op(Operation::new(
+            Instruction::CONVERT_S32_TO_FP32,
+            0,
+            vec![used_in_blk1],
+            vec![queried_w],
+        )));
+
+        let mut blocks = vec![blk0, blk1];
+        run_pass_blocks(&mut hfm, &mut rm, accessor.as_ref(), &mut blocks, stage);
+
+        let call_op = blocks[0].operations[1].as_operation().unwrap();
+        assert_eq!(call_op.inst, Instruction::CALL);
+        let unscaled = call_op.dests[0];
+        assert_ne!(unscaled, queried_w);
+        assert_eq!(
+            blocks[1].operations[0].as_operation().unwrap().sources[0],
+            unscaled
         );
     }
 }

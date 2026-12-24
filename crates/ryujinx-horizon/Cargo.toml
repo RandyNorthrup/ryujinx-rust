@@ -27,7 +27,6 @@ serde_json = { workspace = true }
 # `acc` id-token cache: a real HS256 JWT (pure-Rust RustCrypto, no native `ring`).
 sha2 = { workspace = true }
 hmac = { workspace = true }
-chrono = { workspace = true }
 image = { workspace = true, default-features = false, features = ["jpeg"] }
 bitflags = { workspace = true }
 byteorder = { workspace = true }

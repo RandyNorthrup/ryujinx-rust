@@ -820,23 +820,13 @@ impl<R: Renderer + 'static> ComputeClass<R> {
             {
                 let bm: &crate::memory::BufferManager = deps.buffer_manager;
                 let mm = deps.memory_manager;
-                let read_cbuf_word =
-                    |_stage_index: usize, cbuf_slot: i32, word_offset: i32| -> i32 {
-                        if cbuf_slot < 0 || (cbuf_slot as usize) >= TOTAL_CP_UNIFORM_BUFFERS {
-                            return 0;
-                        }
-                        let bounds = bm.get_uniform_buffer_bounds(true, 0, cbuf_slot as usize);
-                        let byte_off = u64::from(word_offset as u32) * 4;
-                        let mut bytes = [0u8; 4];
-                        if read_bounds_bytes(mm, bounds, byte_off, &mut bytes) {
-                            i32::from_le_bytes(bytes)
-                        } else {
-                            0
-                        }
-                    };
+                let reader = ComputeCbufReader {
+                    buffer_manager: bm,
+                    memory_manager: mm,
+                };
                 let _ = deps.texture_manager.commit_compute_bindings(
                     deps.context.renderer(),
-                    read_cbuf_word,
+                    reader,
                     mm,
                     deps.physical_memory,
                     deps.texture_pool_cache,
@@ -1358,22 +1348,13 @@ impl<R: Renderer + 'static> ComputeClass<R> {
         {
             let bm: &crate::memory::BufferManager = deps.buffer_manager;
             let mm = deps.memory_manager;
-            let read_cbuf_word = |_stage_index: usize, cbuf_slot: i32, word_offset: i32| -> i32 {
-                if cbuf_slot < 0 || (cbuf_slot as usize) >= TOTAL_CP_UNIFORM_BUFFERS {
-                    return 0;
-                }
-                let bounds = bm.get_uniform_buffer_bounds(true, 0, cbuf_slot as usize);
-                let byte_off = u64::from(word_offset as u32) * 4;
-                let mut bytes = [0u8; 4];
-                if read_bounds_bytes(mm, bounds, byte_off, &mut bytes) {
-                    i32::from_le_bytes(bytes)
-                } else {
-                    0
-                }
+            let reader = ComputeCbufReader {
+                buffer_manager: bm,
+                memory_manager: mm,
             };
             let _ = deps.texture_manager.commit_compute_bindings(
                 deps.context.renderer(),
-                read_cbuf_word,
+                reader,
                 mm,
                 deps.physical_memory,
                 deps.texture_pool_cache,
@@ -1491,6 +1472,93 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                 qmd.release1_reduction_format(),
             );
         }
+    }
+}
+
+/// Bulk constant-buffer reader for compute texture/image binding commits.
+struct ComputeCbufReader<'a> {
+    buffer_manager: &'a crate::memory::BufferManager,
+    memory_manager: &'a crate::memory::MemoryManager,
+}
+
+impl crate::image::texture_bindings_manager::CbufWordReader for ComputeCbufReader<'_> {
+    #[inline]
+    fn read_word(&self, _stage_index: usize, cbuf_slot: i32, word_offset: i32) -> i32 {
+        if cbuf_slot < 0 || (cbuf_slot as usize) >= TOTAL_CP_UNIFORM_BUFFERS {
+            return 0;
+        }
+        let bounds = self
+            .buffer_manager
+            .get_uniform_buffer_bounds(true, 0, cbuf_slot as usize);
+        let byte_off = u64::from(word_offset as u32) * 4;
+        let mut bytes = [0u8; 4];
+        if read_bounds_bytes(self.memory_manager, bounds, byte_off, &mut bytes) {
+            i32::from_le_bytes(bytes)
+        } else {
+            0
+        }
+    }
+
+    fn read_words_strided(
+        &self,
+        stage_index: usize,
+        cbuf_slot: i32,
+        start_word: i32,
+        word_stride: i32,
+        out: &mut [i32],
+    ) {
+        if out.is_empty() {
+            return;
+        }
+        if cbuf_slot < 0 || (cbuf_slot as usize) >= TOTAL_CP_UNIFORM_BUFFERS {
+            out.fill(0);
+            return;
+        }
+        if start_word < 0 || word_stride <= 0 {
+            for (i, dst) in out.iter_mut().enumerate() {
+                *dst = self.read_word(
+                    stage_index,
+                    cbuf_slot,
+                    start_word.wrapping_add((i as i32).wrapping_mul(word_stride)),
+                );
+            }
+            return;
+        }
+        let stride_u = word_stride as usize;
+        let span_words = (out.len() - 1).saturating_mul(stride_u).saturating_add(1);
+        let span_bytes = span_words.saturating_mul(4);
+        if span_bytes > 262_144 {
+            for (i, dst) in out.iter_mut().enumerate() {
+                *dst = self.read_word(
+                    stage_index,
+                    cbuf_slot,
+                    start_word.wrapping_add((i as i32).wrapping_mul(word_stride)),
+                );
+            }
+            return;
+        }
+        let bounds = self
+            .buffer_manager
+            .get_uniform_buffer_bounds(true, 0, cbuf_slot as usize);
+        let byte_off = (start_word as u64) * 4;
+        thread_local! {
+            static CP_CBUF_BULK_SCRATCH: std::cell::RefCell<Vec<u8>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        CP_CBUF_BULK_SCRATCH.with(|cell| {
+            let mut raw = cell.borrow_mut();
+            if raw.len() < span_bytes {
+                raw.resize(span_bytes, 0);
+            }
+            let buf = &mut raw[..span_bytes];
+            buf.fill(0);
+            let _ = read_bounds_bytes(self.memory_manager, bounds, byte_off, buf);
+            let byte_stride = stride_u * 4;
+            for (i, dst) in out.iter_mut().enumerate() {
+                let off = i * byte_stride;
+                *dst = i32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+            }
+        });
     }
 }
 

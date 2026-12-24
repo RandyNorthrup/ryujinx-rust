@@ -51,15 +51,13 @@ pub fn run_pass(ctx: &mut TransformContext<'_>) {
 
     // TexturePass: always enabled.
     if texture_pass::is_enabled(ctx.gpu_accessor, stage, target_language, used_features) {
-        for blk_index in 0..ctx.blocks.len() {
-            texture_pass::run_pass(
-                ctx.hfm,
-                ctx.resource_manager,
-                ctx.gpu_accessor,
-                &mut ctx.blocks[blk_index],
-                stage,
-            );
-        }
+        texture_pass::run_pass_blocks(
+            ctx.hfm,
+            ctx.resource_manager,
+            ctx.gpu_accessor,
+            ctx.blocks,
+            stage,
+        );
     }
 
     // SharedStoreSmallIntCas: compute + shared memory.

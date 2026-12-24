@@ -35,7 +35,6 @@ byteorder = { workspace = true }
 parking_lot = { workspace = true }
 crossbeam = { workspace = true }
 tokio = { workspace = true }
-chrono = { workspace = true }
 uuid = { workspace = true }
 regex = { workspace = true }
 memmap2 = { workspace = true }

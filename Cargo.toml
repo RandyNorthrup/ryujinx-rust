@@ -48,11 +48,10 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
-repository = "https://github.com/RandyNorthrup/ryujinx-rust"
 
 [workspace.dependencies]
 # Error handling
@@ -66,7 +65,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rmp-serde = "1"
 
 # CLI
 clap = { version = "4", features = ["derive"] }
@@ -113,9 +111,6 @@ zstd = { version = "0.13", default-features = false, features = ["pkg-config"] }
 # UUID
 uuid = { version = "1", features = ["v4"] }
 
-# Date/Time
-chrono = { version = "0.4", features = ["serde"] }
-
 # Config
 config = "0.15"
 
@@ -128,7 +123,6 @@ csv = "1"
 
 # Image processing
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "ico", "bmp", "webp"] }
-resvg = "0.44"
 
 # Vulkan
 ash = "0.38"
@@ -161,7 +155,6 @@ gilrs = "0.11"
 sdl3 = "0.17"
 
 # JIT / Code generation
-cranelift = "0.130"
 cranelift-codegen = { version = "0.130", features = ["x86", "arm64"] }
 cranelift-module = "0.130"
 cranelift-jit = "0.130"
@@ -174,16 +167,10 @@ ffmpeg-next = "8"
 
 # Networking
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-trust-dns-resolver = "0.24"
-igd-next = "0.15"
-jsonwebtoken = "9"
 
 # UI
 iced = { version = "0.14", features = ["tokio", "image"] }
 rfd = "0.15"
-
-# Discord
-discord-rich-presence = "0.2"
 
 # Platform
 libc = "0.2"
@@ -214,35 +201,35 @@ syn = { version = "2", features = ["full"] }
 quote = "1"
 
 # Internal crates
-ryujinx-common = { version = "0.3.0", path = "crates/ryujinx-common" }
-ryujinx-memory = { version = "0.3.0", path = "crates/ryujinx-memory" }
-ryujinx-cpu = { version = "0.3.0", path = "crates/ryujinx-cpu" }
-ryujinx-horizon-common = { version = "0.3.0", path = "crates/ryujinx-horizon-common" }
-ryujinx-kernel = { version = "0.3.0", path = "crates/ryujinx-kernel" }
-armeilleure = { version = "0.3.0", path = "crates/armeilleure" }
-ryujinx-graphics-gal = { version = "0.3.0", path = "crates/ryujinx-graphics-gal" }
-ryujinx-graphics-gpu = { version = "0.3.0", path = "crates/ryujinx-graphics-gpu" }
-ryujinx-graphics-device = { version = "0.3.0", path = "crates/ryujinx-graphics-device" }
-ryujinx-graphics-shader = { version = "0.3.0", path = "crates/ryujinx-graphics-shader" }
-ryujinx-graphics-texture = { version = "0.3.0", path = "crates/ryujinx-graphics-texture" }
-ryujinx-graphics-vulkan = { version = "0.3.0", path = "crates/ryujinx-graphics-vulkan" }
-ryujinx-graphics-opengl = { version = "0.3.0", path = "crates/ryujinx-graphics-opengl" }
-ryujinx-graphics-renderdoc = { version = "0.3.0", path = "crates/ryujinx-graphics-renderdoc" }
-ryujinx-graphics-host1x = { version = "0.3.0", path = "crates/ryujinx-graphics-host1x" }
-ryujinx-graphics-nvdec = { version = "0.3.0", path = "crates/ryujinx-graphics-nvdec" }
-ryujinx-graphics-vic = { version = "0.3.0", path = "crates/ryujinx-graphics-vic" }
-ryujinx-graphics-video = { version = "0.3.0", path = "crates/ryujinx-graphics-video" }
-ryujinx-audio = { version = "0.3.0", path = "crates/ryujinx-audio", features = ["backend-cpal", "codec-opus"] }
-ryujinx-input = { version = "0.3.0", path = "crates/ryujinx-input" }
-ryujinx-hle = { version = "0.3.0", path = "crates/ryujinx-hle" }
-ryujinx-horizon = { version = "0.3.0", path = "crates/ryujinx-horizon" }
-ryujinx-libhac = { version = "0.3.0", path = "crates/ryujinx-libhac" }
-ryujinx-sdl3-common = { version = "0.3.0", path = "crates/ryujinx-sdl3-common" }
-spv-generator = { version = "0.3.0", path = "crates/spv-generator" }
-ryujinx-hle-macros = { version = "0.3.0", path = "crates/ryujinx-hle-macros" }
-ryujinx-horizon-macros = { version = "0.3.0", path = "crates/ryujinx-horizon-macros" }
-ryujinx-horizon-kernel-macros = { version = "0.3.0", path = "crates/ryujinx-horizon-kernel-macros" }
-ryujinx-locale-macros = { version = "0.3.0", path = "crates/ryujinx-locale-macros" }
+ryujinx-common = { version = "0.4.0", path = "crates/ryujinx-common" }
+ryujinx-memory = { version = "0.4.0", path = "crates/ryujinx-memory" }
+ryujinx-cpu = { version = "0.4.0", path = "crates/ryujinx-cpu" }
+ryujinx-horizon-common = { version = "0.4.0", path = "crates/ryujinx-horizon-common" }
+ryujinx-kernel = { version = "0.4.0", path = "crates/ryujinx-kernel" }
+armeilleure = { version = "0.4.0", path = "crates/armeilleure" }
+ryujinx-graphics-gal = { version = "0.4.0", path = "crates/ryujinx-graphics-gal" }
+ryujinx-graphics-gpu = { version = "0.4.0", path = "crates/ryujinx-graphics-gpu" }
+ryujinx-graphics-device = { version = "0.4.0", path = "crates/ryujinx-graphics-device" }
+ryujinx-graphics-shader = { version = "0.4.0", path = "crates/ryujinx-graphics-shader" }
+ryujinx-graphics-texture = { version = "0.4.0", path = "crates/ryujinx-graphics-texture" }
+ryujinx-graphics-vulkan = { version = "0.4.0", path = "crates/ryujinx-graphics-vulkan" }
+ryujinx-graphics-opengl = { version = "0.4.0", path = "crates/ryujinx-graphics-opengl" }
+ryujinx-graphics-renderdoc = { version = "0.4.0", path = "crates/ryujinx-graphics-renderdoc" }
+ryujinx-graphics-host1x = { version = "0.4.0", path = "crates/ryujinx-graphics-host1x" }
+ryujinx-graphics-nvdec = { version = "0.4.0", path = "crates/ryujinx-graphics-nvdec" }
+ryujinx-graphics-vic = { version = "0.4.0", path = "crates/ryujinx-graphics-vic" }
+ryujinx-graphics-video = { version = "0.4.0", path = "crates/ryujinx-graphics-video" }
+ryujinx-audio = { version = "0.4.0", path = "crates/ryujinx-audio", features = ["backend-cpal", "codec-opus"] }
+ryujinx-input = { version = "0.4.0", path = "crates/ryujinx-input" }
+ryujinx-hle = { version = "0.4.0", path = "crates/ryujinx-hle" }
+ryujinx-horizon = { version = "0.4.0", path = "crates/ryujinx-horizon" }
+ryujinx-libhac = { version = "0.4.0", path = "crates/ryujinx-libhac" }
+ryujinx-sdl3-common = { version = "0.4.0", path = "crates/ryujinx-sdl3-common" }
+spv-generator = { version = "0.4.0", path = "crates/spv-generator" }
+ryujinx-hle-macros = { version = "0.4.0", path = "crates/ryujinx-hle-macros" }
+ryujinx-horizon-macros = { version = "0.4.0", path = "crates/ryujinx-horizon-macros" }
+ryujinx-horizon-kernel-macros = { version = "0.4.0", path = "crates/ryujinx-horizon-kernel-macros" }
+ryujinx-locale-macros = { version = "0.4.0", path = "crates/ryujinx-locale-macros" }
 
 [package]
 name = "ryujinx"
@@ -278,7 +265,6 @@ ryujinx-locale-macros = { workspace = true }
 
 # External
 anyhow = { workspace = true }
-chrono = { workspace = true }
 clap = { workspace = true }
 image = { workspace = true }
 memmap2 = { workspace = true }

@@ -338,6 +338,7 @@ struct OptionalDeviceExtensions {
     primitive_topology_list_restart: bool,
     subgroup_size_control: bool,
     shader_stencil_export: bool,
+    viewport_array2: bool,
     graphics_pipeline_library: bool,
     extended_dynamic_state: bool,
     extended_dynamic_state2: bool,
@@ -523,6 +524,11 @@ pub struct VulkanDevice {
     /// Lock-free mirror of `CommandRecorder::retired_submission_id` for zero-lock
     /// buffer hazard fast-path checks in `BufferRegistry::set_data`.
     retired_submission_atomic: std::sync::atomic::AtomicU64,
+    /// Monotonic base instant for throttling repeated non-blocking fence polls.
+    epoch_instant: std::time::Instant,
+    /// Microseconds since `epoch_instant` of the last non-blocking fence poll
+    /// (`0` = never polled or reset by a new submission/retirement).
+    last_nonblocking_reclaim_us: std::sync::atomic::AtomicU64,
     /// Highest submission id that executed a graphics draw or compute dispatch
     /// whose SPIR-V uses `PhysicalStorageBufferAddresses` (BDA), so
     /// `BufferRegistry::set_data` orders CPU updates to BDA-exposed buffers
@@ -630,6 +636,25 @@ pub struct VulkanDevice {
     /// Cached `(last_sample_instant, used_mib, budget_mib)` for `VK_EXT_memory_budget`
     /// so HUD and VRAM eviction checks stay zero-overhead per frame.
     vram_budget_cache: parking_lot::Mutex<(std::time::Instant, u64, u64)>,
+    /// Index of the primary (largest) `DEVICE_LOCAL` Vulkan memory heap.
+    /// Tracking only the primary heap avoids double-counting small 256 MiB
+    /// host-visible `PCIe` BAR apertures on discrete NVIDIA/AMD GPUs.
+    primary_vram_heap_index: Option<usize>,
+    /// Physical byte size of the primary `DEVICE_LOCAL` VRAM heap.
+    primary_vram_bytes: u64,
+    /// Bitmask of Vulkan memory type indices that are NOT `DEVICE_LOCAL`
+    /// (e.g., NVIDIA's `memoryTypes[0]` GPU-accessible system RAM heap used as
+    /// a zero-crash overflow fallback for `IMAGE_TILING_OPTIMAL` textures on
+    /// 4 GiB discrete GPUs).
+    non_device_local_type_mask: u32,
+    /// Microseconds since `epoch_instant` of the last blocking OOM flush+wait,
+    /// throttling repeated pipeline stalls when spilling overflow textures.
+    last_oom_reclaim_us: std::sync::atomic::AtomicU64,
+    /// Number of `GpuOnly` / sparse allocations spilled into non-`DEVICE_LOCAL`
+    /// system memory after VRAM exhaustion.
+    vram_spill_count: std::sync::atomic::AtomicU64,
+    /// Cumulative bytes spilled into non-`DEVICE_LOCAL` system memory.
+    vram_spill_bytes: std::sync::atomic::AtomicU64,
     /// Hardware-counter query capabilities (precise occlusion, pipeline
     /// statistics, and transform-feedback-stream queries).
     counter_caps: CounterCapabilities,
@@ -657,11 +682,13 @@ pub struct VulkanDevice {
     /// Required subgroup size pinned on compute pipelines via `VK_EXT_subgroup_size_control`
     /// (`Some(32)` to match Maxwell's 32-lane warp on variable-width GPUs like Intel Gen12+).
     compute_required_subgroup_size: Option<u32>,
-    /// True when the physical device exposes a `DEVICE_LOCAL | HOST_VISIBLE |
-    /// HOST_COHERENT | HOST_CACHED` unified-memory heap (e.g. Intel Gen12+ Iris Xe
-    /// shared LLC), enabling full-speed WB CPU reads & LLC-snooped GPU access on
-    /// host-visible buffers without uncached WC read stalls.
-    unified_host_cached: bool,
+    /// True when persistently-mapped `VulkanBuffer`s and staging chunks should
+    /// allocate from `MemoryLocation::GpuToCpu` (`HOST_VISIBLE | HOST_COHERENT |
+    /// HOST_CACHED`): always true on unified-LLC iGPUs, and true on discrete GPUs
+    /// with a small non-ReBAR `PCIe` BAR (`<= 512 MiB`) or `<= 6 GiB` VRAM to
+    /// avoid BAR OOM stalls, preserve physical VRAM for textures, and eliminate
+    /// uncached write-combined (WC) CPU reads.
+    prefer_cached_host_buffers: bool,
     /// Lock-free cached GAL [`Format`] -> host-supported `VERTEX_BUFFER` `VkFormat`
     /// mapping (`i32::MIN` = uncached).
     vertex_format_cache: Box<[std::sync::atomic::AtomicI32; 256]>,
@@ -786,6 +813,8 @@ bitflags::bitflags! {
         const DUAL_SRC_BLEND = 1 << 37;
         /// Core `shaderStorageImageWriteWithoutFormat` (formatless compute `imageStore`).
         const SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT = 1 << 38;
+        /// `VK_NV_viewport_array2` (`gl_ViewportMaskNV` output when `multiViewport` is enabled).
+        const VIEWPORT_ARRAY2 = 1 << 39;
     }
 }
 
@@ -808,6 +837,7 @@ impl DeviceFeatures {
         shader_output_layer: bool,
         shader_output_viewport_index: bool,
         shader_stencil_export: bool,
+        viewport_array2: bool,
         graphics_pipeline_library: bool,
         gpl_fast_linking: bool,
         extended_dynamic_state: bool,
@@ -869,6 +899,7 @@ impl DeviceFeatures {
             shader_output_viewport_index,
         );
         set.set(Self::SHADER_STENCIL_EXPORT, shader_stencil_export);
+        set.set(Self::VIEWPORT_ARRAY2, viewport_array2);
         set.set(Self::GRAPHICS_PIPELINE_LIBRARY, graphics_pipeline_library);
         set.set(Self::GPL_FAST_LINKING, gpl_fast_linking);
         set.set(Self::EXTENDED_DYNAMIC_STATE, extended_dynamic_state);
@@ -987,10 +1018,15 @@ impl VulkanDevice {
         // later destroy the returned instance.
         let instance = unsafe { entry.create_instance(&instance_info, None) }?;
 
-        // To prefer a present-capable device, probe present support against a
-        // throwaway headless surface during selection (then destroy it).
-        let surface_fn = (prefer_present && headless_supported)
-            .then(|| ash::khr::surface::Instance::new(&entry, &instance));
+        // Probe headless surface support against a throwaway headless surface.
+        // On Linux NVIDIA proprietary drivers, the Vulkan loader/layers may
+        // advertise `VK_EXT_headless_surface` at the instance level even when
+        // the selected physical device's graphics queue cannot present to it;
+        // probing `get_physical_device_surface_support` ensures headless
+        // presentation uses the direct download/flush fallback instead of
+        // failing every frame with `SwapchainUnsupported`.
+        let surface_fn =
+            headless_supported.then(|| ash::khr::surface::Instance::new(&entry, &instance));
         let probe_surface = surface_fn.as_ref().and_then(|_| {
             let headless = ash::ext::headless_surface::Instance::new(&entry, &instance);
             // SAFETY: valid (empty) create info; destroyed just below.
@@ -999,12 +1035,26 @@ impl VulkanDevice {
             }
             .ok()
         });
-        let present_probe = surface_fn.as_ref().zip(probe_surface);
+        let headless_probe = surface_fn.as_ref().zip(probe_surface);
+        let present_probe = if prefer_present { headless_probe } else { None };
 
         let selection = Self::select_device(&instance, present_probe);
 
+        let headless_surface_supported = match (&selection, headless_probe) {
+            (Ok((pdevice, qfi, _)), Some((sf, surface))) => {
+                // SAFETY: `pdevice`/`surface` belong to this instance.
+                let supported =
+                    unsafe { sf.get_physical_device_surface_support(*pdevice, *qfi, surface) }
+                        .unwrap_or(false);
+                supported
+                    && unsafe { sf.get_physical_device_surface_formats(*pdevice, surface) }
+                        .is_ok_and(|fmts| !fmts.is_empty())
+            }
+            _ => false,
+        };
+
         // Destroy the throwaway probe surface (the swapchain makes its own).
-        if let Some((sf, surface)) = present_probe {
+        if let Some((sf, surface)) = headless_probe {
             // SAFETY: `surface` was created above; no swapchain references it.
             unsafe { sf.destroy_surface(surface, None) };
         }
@@ -1034,6 +1084,7 @@ impl VulkanDevice {
         let list_restart_ext = exts.primitive_topology_list_restart;
         let subgroup_size_control_ext = exts.subgroup_size_control;
         let shader_stencil_export_ext = exts.shader_stencil_export;
+        let viewport_array2_ext = exts.viewport_array2;
         let gpl_ext = exts.graphics_pipeline_library;
         let eds1_ext = exts.extended_dynamic_state;
         let eds2_ext = exts.extended_dynamic_state2;
@@ -1403,11 +1454,72 @@ impl VulkanDevice {
         // requested above; index 0 always exists for a created queue.
         let queue = unsafe { device.get_device_queue(queue_family_index, 0) };
 
+        // Inspect physical device memory heaps and types once so the allocator,
+        // `VK_EXT_memory_budget` queries, and overflow spill fallback know the
+        // exact primary VRAM heap (without double-counting discrete 256 MiB
+        // PCIe BAR apertures) and which memory types reside in system RAM.
+        // SAFETY: `physical_device` came from `instance`.
+        let phys_mem_props =
+            unsafe { instance.get_physical_device_memory_properties(physical_device) };
+        let heap_count =
+            (phys_mem_props.memory_heap_count as usize).min(phys_mem_props.memory_heaps.len());
+        let (primary_vram_heap_index, primary_vram_bytes) = phys_mem_props.memory_heaps
+            [..heap_count]
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .max_by_key(|(_, h)| h.size)
+            .map_or((None, 0), |(idx, h)| (Some(idx), h.size));
+        let mt_count =
+            (phys_mem_props.memory_type_count as usize).min(phys_mem_props.memory_types.len());
+        let mut non_device_local_type_mask = 0u32;
+        let mut unified_host_cached = false;
+        let mut host_coherent_cached = false;
+        let mut max_device_local_host_visible_heap_bytes = 0u64;
+        let want_unified = vk::MemoryPropertyFlags::DEVICE_LOCAL
+            | vk::MemoryPropertyFlags::HOST_VISIBLE
+            | vk::MemoryPropertyFlags::HOST_COHERENT
+            | vk::MemoryPropertyFlags::HOST_CACHED;
+        let want_host_cached = vk::MemoryPropertyFlags::HOST_VISIBLE
+            | vk::MemoryPropertyFlags::HOST_COHERENT
+            | vk::MemoryPropertyFlags::HOST_CACHED;
+        let want_bar =
+            vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE;
+        for (i, mt) in phys_mem_props.memory_types[..mt_count].iter().enumerate() {
+            if !mt
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                && i < 32
+            {
+                non_device_local_type_mask |= 1u32 << i;
+            }
+            if mt.property_flags.contains(want_unified) {
+                unified_host_cached = true;
+            }
+            if mt.property_flags.contains(want_host_cached) {
+                host_coherent_cached = true;
+            }
+            if mt.property_flags.contains(want_bar) {
+                let heap_idx = mt.heap_index as usize;
+                if heap_idx < heap_count {
+                    max_device_local_host_visible_heap_bytes =
+                        max_device_local_host_visible_heap_bytes
+                            .max(phys_mem_props.memory_heaps[heap_idx].size);
+                }
+            }
+        }
+        let small_pcie_bar = max_device_local_host_visible_heap_bytes > 0
+            && max_device_local_host_visible_heap_bytes <= 512 * 1024 * 1024;
+        let low_vram_vdev = primary_vram_bytes > 0 && primary_vram_bytes <= 6 * 1024 * 1024 * 1024;
+        let prefer_cached_host_buffers =
+            unified_host_cached || (host_coherent_cached && (small_pcie_bar || low_vram_vdev));
+
         let mut allocator = Self::create_allocator(
             &instance,
             &device,
             physical_device,
             buffer_device_address_supported,
+            primary_vram_bytes,
         )?;
         let dummy = DummyResources::new(
             &device,
@@ -1535,6 +1647,8 @@ impl VulkanDevice {
             recorder: parking_lot::Mutex::new(recorder),
             current_submission_atomic: std::sync::atomic::AtomicU64::new(1),
             retired_submission_atomic: std::sync::atomic::AtomicU64::new(0),
+            epoch_instant: std::time::Instant::now(),
+            last_nonblocking_reclaim_us: std::sync::atomic::AtomicU64::new(0),
             last_bda_submission_atomic: std::sync::atomic::AtomicU64::new(0),
             mirror_epoch_atomic: std::sync::atomic::AtomicU64::new(1),
             has_deferred_mirrors: std::sync::atomic::AtomicBool::new(false),
@@ -1565,7 +1679,7 @@ impl VulkanDevice {
             physical_device,
             device_name,
             swapchain_supported,
-            headless_surface_supported: headless_supported,
+            headless_surface_supported,
             transform_feedback,
             conditional_rendering,
             extended_dynamic_state,
@@ -1581,6 +1695,12 @@ impl VulkanDevice {
                 0,
                 0,
             )),
+            primary_vram_heap_index,
+            primary_vram_bytes,
+            non_device_local_type_mask,
+            last_oom_reclaim_us: std::sync::atomic::AtomicU64::new(0),
+            vram_spill_count: std::sync::atomic::AtomicU64::new(0),
+            vram_spill_bytes: std::sync::atomic::AtomicU64::new(0),
             counter_caps,
             features: DeviceFeatures::from_enabled(
                 &enabled_features,
@@ -1597,6 +1717,7 @@ impl VulkanDevice {
                 vk12_supported.shader_output_layer != 0,
                 vk12_supported.shader_output_viewport_index != 0,
                 shader_stencil_export_ext,
+                viewport_array2_ext && enabled_features.multi_viewport != 0,
                 gpl_supported,
                 gpl_fast_linking,
                 eds1_supported,
@@ -1627,17 +1748,7 @@ impl VulkanDevice {
             non_uab_descriptor_limits,
             subgroup_size,
             compute_required_subgroup_size,
-            unified_host_cached: {
-                // SAFETY: `physical_device` came from `instance`.
-                let mp = unsafe { instance.get_physical_device_memory_properties(physical_device) };
-                let want = vk::MemoryPropertyFlags::DEVICE_LOCAL
-                    | vk::MemoryPropertyFlags::HOST_VISIBLE
-                    | vk::MemoryPropertyFlags::HOST_COHERENT
-                    | vk::MemoryPropertyFlags::HOST_CACHED;
-                mp.memory_types[..mp.memory_type_count as usize]
-                    .iter()
-                    .any(|mt| mt.property_flags.contains(want))
-            },
+            prefer_cached_host_buffers,
             vertex_format_cache: Box::new(std::array::from_fn(|_| {
                 std::sync::atomic::AtomicI32::new(i32::MIN)
             })),
@@ -1730,6 +1841,7 @@ impl VulkanDevice {
             has_extension(&device_exts, ash::ext::subgroup_size_control::NAME);
         let shader_stencil_export =
             has_extension(&device_exts, ash::ext::shader_stencil_export::NAME);
+        let viewport_array2 = has_extension(&device_exts, ash::nv::viewport_array2::NAME);
         let graphics_pipeline_library =
             has_extension(&device_exts, ash::khr::pipeline_library::NAME)
                 && has_extension(&device_exts, ash::ext::graphics_pipeline_library::NAME);
@@ -1776,6 +1888,9 @@ impl VulkanDevice {
         if shader_stencil_export {
             ptrs.push(ash::ext::shader_stencil_export::NAME.as_ptr());
         }
+        if viewport_array2 {
+            ptrs.push(ash::nv::viewport_array2::NAME.as_ptr());
+        }
         if graphics_pipeline_library {
             ptrs.push(ash::khr::pipeline_library::NAME.as_ptr());
             ptrs.push(ash::ext::graphics_pipeline_library::NAME.as_ptr());
@@ -1821,6 +1936,7 @@ impl VulkanDevice {
             primitive_topology_list_restart,
             subgroup_size_control,
             shader_stencil_export,
+            viewport_array2,
             graphics_pipeline_library,
             extended_dynamic_state,
             extended_dynamic_state2,
@@ -1958,22 +2074,28 @@ impl VulkanDevice {
     }
 
     /// Create the device-memory allocator backing texture/buffer allocations.
+    /// Uses tighter 32 MiB device / 16 MiB host slabs on `<= 6 GiB` discrete
+    /// GPUs to cut suballocator fragmentation slack by ~300–450 MiB at 4K.
     fn create_allocator(
         instance: &Instance,
         device: &Device,
         physical_device: vk::PhysicalDevice,
         buffer_device_address: bool,
+        primary_vram_bytes: u64,
     ) -> Result<Allocator, VulkanError> {
+        let (device_slab, host_slab) =
+            if primary_vram_bytes > 0 && primary_vram_bytes <= 6 * 1024 * 1024 * 1024 {
+                (32 * 1024 * 1024, 16 * 1024 * 1024)
+            } else {
+                (64 * 1024 * 1024, 32 * 1024 * 1024)
+            };
         Allocator::new(&AllocatorCreateDesc {
             instance: instance.clone(),
             device: device.clone(),
             physical_device,
             debug_settings: gpu_allocator::AllocatorDebugSettings::default(),
             buffer_device_address,
-            allocation_sizes: gpu_allocator::AllocationSizes::new(
-                64 * 1024 * 1024,
-                32 * 1024 * 1024,
-            ),
+            allocation_sizes: gpu_allocator::AllocationSizes::new(device_slab, host_slab),
         })
         .map_err(|e| VulkanError::Allocator(e.to_string()))
     }
@@ -2037,26 +2159,27 @@ impl VulkanDevice {
             .ok_or(VulkanError::NoSuitableDevice)
     }
 
-    /// Whether the physical device exposes a unified `DEVICE_LOCAL | HOST_VISIBLE |
-    /// HOST_COHERENT | HOST_CACHED` memory type (e.g. Intel Gen12 shared LLC).
-    #[inline]
-    #[must_use]
-    pub(crate) const fn has_unified_host_cached(&self) -> bool {
-        self.unified_host_cached
-    }
-
     /// Optimal `gpu_allocator::MemoryLocation` for persistently-mapped GPU buffers
-    /// and staging rings: prefers `GpuToCpu` on unified-LLC iGPUs (`DEVICE_LOCAL |
-    /// HOST_CACHED | HOST_COHERENT`, avoiding 300 MB/s uncached WC read stalls)
-    /// and `CpuToGpu` on discrete GPUs.
+    /// and staging rings: prefers `GpuToCpu` (`HOST_VISIBLE | HOST_COHERENT |
+    /// HOST_CACHED`) on unified-LLC iGPUs and small-BAR / low-VRAM discrete GPUs
+    /// (avoiding uncached WC CPU reads and 246 MiB BAR exhaustion), and `CpuToGpu`
+    /// on large-ReBAR discrete GPUs.
     #[inline]
     #[must_use]
     pub(crate) const fn host_buffer_location(&self) -> gpu_allocator::MemoryLocation {
-        if self.unified_host_cached {
+        if self.prefer_cached_host_buffers {
             gpu_allocator::MemoryLocation::GpuToCpu
         } else {
             gpu_allocator::MemoryLocation::CpuToGpu
         }
+    }
+
+    /// True when [`Self::host_buffer_location`] backs buffers with `HOST_CACHED`
+    /// write-back memory (fast CPU reads without uncached WC stalls).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn host_buffers_are_cached(&self) -> bool {
+        self.prefer_cached_host_buffers
     }
 
     /// The selected device's human-readable name.
@@ -2529,9 +2652,17 @@ impl VulkanDevice {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Returns live `(used_vram_mib, budget_vram_mib)` across device-local heaps
-    /// (queried via `VK_EXT_memory_budget` at up to 4 Hz, falling back to heap
-    /// sizes when the extension is unavailable).
+    /// Returns `true` when the primary `DEVICE_LOCAL` VRAM heap is `<= 6 GiB`
+    /// (e.g., 4 GiB GTX 1650 / RX 6400 / entry laptop GPUs).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_low_vram_device(&self) -> bool {
+        self.primary_vram_bytes > 0 && self.primary_vram_bytes <= 6 * 1024 * 1024 * 1024
+    }
+
+    /// Returns live `(used_vram_mib, budget_vram_mib)` for the primary
+    /// device-local VRAM heap (queried via `VK_EXT_memory_budget` at up to
+    /// 4 Hz, falling back to heap size when the extension is unavailable).
     #[must_use]
     pub fn vram_usage_mib(&self) -> (u64, u64) {
         const REFRESH: std::time::Duration = std::time::Duration::from_millis(250);
@@ -2552,34 +2683,47 @@ impl VulkanDevice {
             }
             let props = mem_props2.memory_properties;
             let count = (props.memory_heap_count as usize).min(props.memory_heaps.len());
-            let mut used_bytes = 0u64;
-            let mut budget_bytes = 0u64;
-            for i in 0..count {
-                if props.memory_heaps[i]
-                    .flags
-                    .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
-                {
-                    used_bytes = used_bytes.saturating_add(budget_props.heap_usage[i]);
-                    budget_bytes = budget_bytes.saturating_add(budget_props.heap_budget[i]);
-                }
-            }
+            let (used_bytes, budget_bytes) = self
+                .primary_vram_heap_index
+                .filter(|&i| i < count)
+                .map_or_else(
+                    || {
+                        let mut used = 0u64;
+                        let mut budget = 0u64;
+                        for i in 0..count {
+                            if props.memory_heaps[i]
+                                .flags
+                                .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+                            {
+                                used = used.saturating_add(budget_props.heap_usage[i]);
+                                budget = budget.saturating_add(budget_props.heap_budget[i]);
+                            }
+                        }
+                        (used, budget)
+                    },
+                    |idx| (budget_props.heap_usage[idx], budget_props.heap_budget[idx]),
+                );
             let used_mib = used_bytes / (1024 * 1024);
             let budget_mib = budget_bytes / (1024 * 1024);
             *self.vram_budget_cache.lock() = (std::time::Instant::now(), used_mib, budget_mib);
             (used_mib, budget_mib)
         } else {
-            // SAFETY: `physical_device` came from `instance`.
-            let props = unsafe {
-                self.instance
-                    .get_physical_device_memory_properties(self.physical_device)
+            let total_bytes = if self.primary_vram_bytes > 0 {
+                self.primary_vram_bytes
+            } else {
+                // SAFETY: `physical_device` came from `instance`.
+                let props = unsafe {
+                    self.instance
+                        .get_physical_device_memory_properties(self.physical_device)
+                };
+                let count = (props.memory_heap_count as usize).min(props.memory_heaps.len());
+                props.memory_heaps[..count]
+                    .iter()
+                    .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+                    .map(|h| h.size)
+                    .max()
+                    .unwrap_or(0)
             };
-            let count = (props.memory_heap_count as usize).min(props.memory_heaps.len());
-            let mut total_bytes = 0u64;
-            for heap in &props.memory_heaps[..count] {
-                if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
-                    total_bytes = total_bytes.saturating_add(heap.size);
-                }
-            }
             let total_mib = total_bytes / (1024 * 1024);
             *self.vram_budget_cache.lock() = (std::time::Instant::now(), 0, total_mib);
             (0, total_mib)
@@ -2737,6 +2881,7 @@ impl VulkanDevice {
         program_id: u64,
         module: vk::ShaderModule,
         pipeline_layout: vk::PipelineLayout,
+        uses_subgroups: bool,
     ) {
         let key = crate::pipeline_cache::ComputePipelineKey {
             program_id,
@@ -2745,10 +2890,14 @@ impl VulkanDevice {
         if self.pso_cache().contains_compute(key) {
             return;
         }
-        let mut subgroup_size_info = self.compute_required_subgroup_size().map(|sz| {
-            vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-                .required_subgroup_size(sz)
-        });
+        let mut subgroup_size_info = if uses_subgroups {
+            self.compute_required_subgroup_size().map(|sz| {
+                vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                    .required_subgroup_size(sz)
+            })
+        } else {
+            None
+        };
         let mut stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(module)
@@ -2905,6 +3054,8 @@ impl VulkanDevice {
     pub(crate) fn set_current_submission_id_fast(&self, id: u64) {
         self.current_submission_atomic
             .store(id, std::sync::atomic::Ordering::Release);
+        self.last_nonblocking_reclaim_us
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Lock-free snapshot of the highest retired GPU submission id.
@@ -2919,6 +3070,8 @@ impl VulkanDevice {
     pub(crate) fn set_retired_submission_id_fast(&self, id: u64) {
         self.retired_submission_atomic
             .fetch_max(id, std::sync::atomic::Ordering::AcqRel);
+        self.last_nonblocking_reclaim_us
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Record that submission `sub_id` invoked a shader using
@@ -3130,6 +3283,22 @@ impl VulkanDevice {
         self.dummy.image_view
     }
 
+    /// Returns `true` if `view` is null or any device-owned permanent dummy
+    /// `VkImageView` (which lives until device teardown and never retires via
+    /// `defer_drop`, so persistent descriptor reverse maps can skip it).
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_dummy_image_view(&self, view: vk::ImageView) -> bool {
+        view == vk::ImageView::null()
+            || view == self.dummy.image_view
+            || view == self.dummy.image_view_2d_array
+            || view == self.dummy.image_view_cube
+            || self.dummy.image_view_cube_array == Some(view)
+            || view == self.dummy.image_view_1d
+            || view == self.dummy.image_view_1d_array
+            || view == self.dummy.image_view_3d
+    }
+
     /// Fallback 1x1 black image view matching the shader's declared
     /// `VkImageViewType` (`1D`, `1D_ARRAY`, `2D`, `2D_ARRAY`, `3D`, `CUBE`,
     /// `CUBE_ARRAY`) so unbound descriptor slots never violate
@@ -3267,18 +3436,65 @@ impl VulkanDevice {
         self.recorder.lock().reclaim_nonblocking(self)
     }
 
+    /// Throttled variant of [`Self::reclaim_nonblocking`] for hot buffer upload
+    /// loops (`BufferRegistry::set_data`): skips locking `recorder` and issuing
+    /// WDDM `vkGetFenceStatus` calls when an earlier non-blocking poll already
+    /// ran within the last 200 µs without a new submission or retirement.
+    #[inline]
+    #[must_use]
+    pub(crate) fn reclaim_nonblocking_throttled(&self) -> u64 {
+        const POLL_INTERVAL_US: u64 = 200;
+        let now_us = u64::try_from(self.epoch_instant.elapsed().as_micros())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let last_us = self
+            .last_nonblocking_reclaim_us
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if last_us != 0 && now_us.saturating_sub(last_us) < POLL_INTERVAL_US {
+            return self.retired_submission_id_fast();
+        }
+        self.last_nonblocking_reclaim_us
+            .store(now_us, std::sync::atomic::Ordering::Relaxed);
+        self.recorder.lock().reclaim_nonblocking(self)
+    }
+
     /// Flush all pending GPU work, wait for retirement of all deferred resources,
     /// and release idle cached staging chunks to recover memory under OOM pressure.
     pub(crate) fn reclaim_memory_under_pressure(&self) {
+        let now_us = u64::try_from(self.epoch_instant.elapsed().as_micros())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        self.last_oom_reclaim_us
+            .store(now_us, std::sync::atomic::Ordering::Relaxed);
         let mut rec = self.recorder.lock();
         let _ = rec.flush_and_wait(self);
         rec.release_free_staging(self);
     }
 
+    /// Runs [`Self::reclaim_memory_under_pressure`] at most once per 250 ms so
+    /// burst overflow spilling into system RAM on 4 GiB GPUs does not stall the
+    /// entire GPU pipeline on every allocation. Returns `true` if reclamation ran.
+    fn reclaim_memory_under_pressure_throttled(&self) -> bool {
+        const COOLDOWN_US: u64 = 250_000;
+        let now_us = u64::try_from(self.epoch_instant.elapsed().as_micros())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let last_us = self
+            .last_oom_reclaim_us
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if last_us != 0 && now_us.saturating_sub(last_us) < COOLDOWN_US {
+            return false;
+        }
+        self.reclaim_memory_under_pressure();
+        true
+    }
+
     /// Allocates Vulkan device memory with staged OOM recovery: non-blocking
-    /// retirement, full deferred reclamation + staging release, exact-size
-    /// dedicated allocation, and optional fallback memory location.
-    #[allow(clippy::too_many_arguments)]
+    /// retirement, throttled full deferred reclamation + staging release,
+    /// exact-size dedicated allocation, optional host-visible fallback, and
+    /// GPU-accessible non-`DEVICE_LOCAL` system-RAM overflow fallback (e.g.
+    /// NVIDIA `memoryTypes[0]` for `IMAGE_TILING_OPTIMAL` textures on 4 GiB GPUs).
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn allocate_resilient(
         &self,
         name: &'static str,
@@ -3290,7 +3506,8 @@ impl VulkanDevice {
     ) -> Result<gpu_allocator::vulkan::Allocation, VulkanError> {
         use gpu_allocator::vulkan::{AllocationCreateDesc, AllocationScheme};
 
-        let try_alloc = |loc: gpu_allocator::MemoryLocation,
+        let try_alloc = |reqs: vk::MemoryRequirements,
+                         loc: gpu_allocator::MemoryLocation,
                          scheme: AllocationScheme|
          -> Result<
             gpu_allocator::vulkan::Allocation,
@@ -3303,42 +3520,131 @@ impl VulkanDevice {
                 .expect("lock")
                 .allocate(&AllocationCreateDesc {
                     name,
-                    requirements,
+                    requirements: reqs,
                     location: loc,
                     linear,
                     allocation_scheme: scheme,
                 })
         };
 
-        // Allocate very large resources (>= 32 MiB) directly so they do not
-        // fragment or pin oversized suballocator blocks when freed.
-        let initial_scheme = if requirements.size >= 32 * 1024 * 1024 || name == "texture_ded" {
+        // Allocate large resources directly so they do not fragment or pin
+        // oversized suballocator slabs when freed (16 MiB on <= 6 GiB GPUs,
+        // 32 MiB on larger GPUs).
+        let dedicated_threshold = if self.is_low_vram_device() {
+            16 * 1024 * 1024
+        } else {
+            32 * 1024 * 1024
+        };
+        let initial_scheme = if requirements.size >= dedicated_threshold || name == "texture_ded" {
             dedicated
         } else {
             AllocationScheme::GpuAllocatorManaged
         };
 
-        if let Ok(alloc) = try_alloc(location, initial_scheme) {
+        if let Ok(alloc) = try_alloc(requirements, location, initial_scheme) {
             return Ok(alloc);
         }
 
         let _ = self.reclaim_nonblocking();
-        if let Ok(alloc) = try_alloc(location, initial_scheme) {
+        if let Ok(alloc) = try_alloc(requirements, location, initial_scheme) {
             return Ok(alloc);
         }
 
-        self.reclaim_memory_under_pressure();
-        if let Ok(alloc) = try_alloc(location, initial_scheme) {
-            return Ok(alloc);
+        let reclaimed_full = self.reclaim_memory_under_pressure_throttled();
+        if reclaimed_full {
+            if let Ok(alloc) = try_alloc(requirements, location, initial_scheme) {
+                return Ok(alloc);
+            }
         }
 
-        if let Ok(alloc) = try_alloc(location, dedicated) {
+        if let Ok(alloc) = try_alloc(requirements, location, dedicated) {
             return Ok(alloc);
         }
 
         if let Some(alt) = fallback_location {
-            if let Ok(alloc) = try_alloc(alt, dedicated) {
+            if let Ok(alloc) = try_alloc(requirements, alt, dedicated) {
                 return Ok(alloc);
+            }
+        }
+
+        // Discrete GPU system-RAM overflow fallback: on NVIDIA/AMD, `OPTIMAL`
+        // images do not support `HOST_VISIBLE` (`CpuToGpu`) memory types, but
+        // do expose a non-`DEVICE_LOCAL`, non-`HOST_VISIBLE` system-RAM memory
+        // type (e.g. NVIDIA `memoryTypes[0]`, Heap 1) selected by masking out
+        // `DEVICE_LOCAL` bits and requesting `MemoryLocation::Unknown`.
+        let spill_bits = if location == gpu_allocator::MemoryLocation::GpuOnly {
+            requirements.memory_type_bits & self.non_device_local_type_mask
+        } else {
+            0
+        };
+        if spill_bits != 0 {
+            let mut spill_reqs = requirements;
+            spill_reqs.memory_type_bits = spill_bits;
+            let spill_alloc = try_alloc(
+                spill_reqs,
+                gpu_allocator::MemoryLocation::Unknown,
+                initial_scheme,
+            )
+            .or_else(|_| {
+                try_alloc(
+                    spill_reqs,
+                    gpu_allocator::MemoryLocation::Unknown,
+                    dedicated,
+                )
+            });
+            if let Ok(alloc) = spill_alloc {
+                let cnt = self
+                    .vram_spill_count
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                let total_bytes = self
+                    .vram_spill_bytes
+                    .fetch_add(alloc.size(), std::sync::atomic::Ordering::Relaxed)
+                    + alloc.size();
+                if cnt == 1 {
+                    let (used_mib, budget_mib) = self.vram_usage_mib();
+                    tracing::info!(
+                        name,
+                        req_bytes = requirements.size,
+                        used_mib,
+                        budget_mib,
+                        total_spill_mib = total_bytes / (1024 * 1024),
+                        "VRAM full; spilling overflow GPU resource to system memory"
+                    );
+                }
+                return Ok(alloc);
+            }
+        }
+
+        // If full blocking reclamation was skipped by the 250 ms throttle and
+        // overflow fallback was unavailable or failed, force one full drain now.
+        if !reclaimed_full {
+            self.reclaim_memory_under_pressure();
+            if let Ok(alloc) = try_alloc(requirements, location, initial_scheme) {
+                return Ok(alloc);
+            }
+            if let Ok(alloc) = try_alloc(requirements, location, dedicated) {
+                return Ok(alloc);
+            }
+            if let Some(alt) = fallback_location {
+                if let Ok(alloc) = try_alloc(requirements, alt, dedicated) {
+                    return Ok(alloc);
+                }
+            }
+            if spill_bits != 0 {
+                let mut spill_reqs = requirements;
+                spill_reqs.memory_type_bits = spill_bits;
+                if let Ok(alloc) = try_alloc(
+                    spill_reqs,
+                    gpu_allocator::MemoryLocation::Unknown,
+                    dedicated,
+                ) {
+                    self.vram_spill_count
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.vram_spill_bytes
+                        .fetch_add(alloc.size(), std::sync::atomic::Ordering::Relaxed);
+                    return Ok(alloc);
+                }
             }
         }
 
@@ -3381,7 +3687,8 @@ impl VulkanDevice {
             top_allocs = %top_allocs,
             "Vulkan memory allocation failed after OOM reclamation"
         );
-        try_alloc(location, dedicated).map_err(|e| VulkanError::Allocator(e.to_string()))
+        try_alloc(requirements, location, dedicated)
+            .map_err(|e| VulkanError::Allocator(e.to_string()))
     }
 
     /// Print a live Vulkan memory & allocator breakdown to stderr (`RYUJINX_DIAG_STATS=1`).
@@ -3415,8 +3722,15 @@ impl VulkanDevice {
                     .take(10)
                     .map(|(sz, n)| format!("{n}={}MiB", sz / (1024 * 1024)))
                     .collect();
+                let spill_cnt = self
+                    .vram_spill_count
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let spill_mib = self
+                    .vram_spill_bytes
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    / (1024 * 1024);
                 eprintln!(
-                    "[diag-vk] vram={used_mib}/{budget_mib}MiB | alloc={}MiB reserved={}MiB blocks={} allocs={} | by_name=[{}] | top=[{}]",
+                    "[diag-vk] vram={used_mib}/{budget_mib}MiB spill={spill_cnt}({spill_mib}MiB) | alloc={}MiB reserved={}MiB blocks={} allocs={} | by_name=[{}] | top=[{}]",
                     report.total_allocated_bytes / (1024 * 1024),
                     report.total_reserved_bytes / (1024 * 1024),
                     report.blocks.len(),
@@ -3738,12 +4052,18 @@ impl VulkanDevice {
         };
         let limits = props.limits;
 
-        // Sum the device-local heaps for the cache memory budget.
-        let device_local_memory: u64 = mem.memory_heaps[..mem.memory_heap_count as usize]
-            .iter()
-            .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-            .map(|h| h.size)
-            .sum();
+        // Report the primary `DEVICE_LOCAL` VRAM heap (avoiding double-counting
+        // discrete 256 MiB host-visible BAR apertures on NVIDIA/AMD).
+        let device_local_memory: u64 = if self.primary_vram_bytes > 0 {
+            self.primary_vram_bytes
+        } else {
+            mem.memory_heaps[..mem.memory_heap_count as usize]
+                .iter()
+                .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+                .map(|h| h.size)
+                .max()
+                .unwrap_or(0)
+        };
 
         let compressed_flags = vk::FormatFeatureFlags::SAMPLED_IMAGE
             | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
@@ -3893,6 +4213,7 @@ impl VulkanDevice {
         caps.supports_viewport_index_vertex_tessellation = self
             .features
             .contains(DeviceFeatures::SHADER_OUTPUT_VIEWPORT_INDEX);
+        caps.supports_viewport_mask = self.features.contains(DeviceFeatures::VIEWPORT_ARRAY2);
         caps.supports_cubemap_view = features.image_cube_array == vk::TRUE;
         caps.supports_shader_barrier_divergence = !is_intel;
         caps.supports_shader_float16 = self.features.contains(DeviceFeatures::SHADER_FLOAT16);
@@ -9162,6 +9483,37 @@ impl VulkanDevice {
         Ok((image, mem_reqs, sparse_reqs))
     }
 
+    /// Finds a non-`DEVICE_LOCAL` memory type index matching `type_bits` for
+    /// overflow system-RAM spilling (preferring GPU-accessible non-`HOST_VISIBLE`
+    /// system RAM such as NVIDIA `memoryTypes[0]` over host-visible types).
+    pub(crate) fn find_non_device_local_memory_type(&self, type_bits: u32) -> Option<u32> {
+        let masked = type_bits & self.non_device_local_type_mask;
+        if masked == 0 {
+            return None;
+        }
+        // SAFETY: `physical_device` came from `instance`.
+        let props = unsafe {
+            self.instance
+                .get_physical_device_memory_properties(self.physical_device)
+        };
+        let count = (props.memory_type_count as usize).min(props.memory_types.len());
+        for (i, mt) in props.memory_types[..count].iter().enumerate() {
+            if (masked & (1u32 << i)) != 0
+                && !mt
+                    .property_flags
+                    .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+            {
+                return u32::try_from(i).ok();
+            }
+        }
+        for i in 0..count {
+            if (masked & (1u32 << i)) != 0 {
+                return u32::try_from(i).ok();
+            }
+        }
+        None
+    }
+
     /// Allocates a raw non-dedicated `VkDeviceMemory` slab for sparse page bindings.
     pub(crate) fn allocate_raw_memory(
         &self,
@@ -9173,6 +9525,68 @@ impl VulkanDevice {
             .memory_type_index(memory_type_index);
         // SAFETY: valid allocate info; caller frees via `DeferredResource::SparseImage`.
         Ok(unsafe { self.device.allocate_memory(&info, None) }?)
+    }
+
+    /// Allocates a sparse image backing slab with staged OOM recovery and
+    /// optional fallback to a non-`DEVICE_LOCAL` system-RAM memory type.
+    pub(crate) fn allocate_sparse_memory_resilient(
+        &self,
+        size: u64,
+        primary_type: u32,
+        fallback_type: Option<u32>,
+    ) -> Result<vk::DeviceMemory, VulkanError> {
+        if let Ok(mem) = self.allocate_raw_memory(size, primary_type) {
+            return Ok(mem);
+        }
+        let _ = self.reclaim_nonblocking();
+        if let Ok(mem) = self.allocate_raw_memory(size, primary_type) {
+            return Ok(mem);
+        }
+        let reclaimed_full = self.reclaim_memory_under_pressure_throttled();
+        if reclaimed_full {
+            if let Ok(mem) = self.allocate_raw_memory(size, primary_type) {
+                return Ok(mem);
+            }
+        }
+        if let Some(fb) = fallback_type {
+            if let Ok(mem) = self.allocate_raw_memory(size, fb) {
+                let cnt = self
+                    .vram_spill_count
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                let total_bytes = self
+                    .vram_spill_bytes
+                    .fetch_add(size, std::sync::atomic::Ordering::Relaxed)
+                    + size;
+                if cnt == 1 {
+                    let (used_mib, budget_mib) = self.vram_usage_mib();
+                    tracing::info!(
+                        slab_bytes = size,
+                        used_mib,
+                        budget_mib,
+                        total_spill_mib = total_bytes / (1024 * 1024),
+                        "VRAM full; spilling sparse texture slab to system memory"
+                    );
+                }
+                return Ok(mem);
+            }
+        }
+        if !reclaimed_full {
+            self.reclaim_memory_under_pressure();
+            if let Ok(mem) = self.allocate_raw_memory(size, primary_type) {
+                return Ok(mem);
+            }
+            if let Some(fb) = fallback_type {
+                if let Ok(mem) = self.allocate_raw_memory(size, fb) {
+                    self.vram_spill_count
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.vram_spill_bytes
+                        .fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(mem);
+                }
+            }
+        }
+        self.allocate_raw_memory(size, primary_type)
     }
 
     /// Binds one or more sparse image blocks and/or opaque mip-tail ranges via

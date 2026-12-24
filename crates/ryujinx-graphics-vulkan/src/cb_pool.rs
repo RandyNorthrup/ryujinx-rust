@@ -367,16 +367,63 @@ const PERSISTENT_EXTRA_MAX_SETS: usize = 128;
 
 /// A cross-command-buffer / cross-frame persistent Set 4+ bindless descriptor
 /// set owning a dedicated 1-set `VkDescriptorPool` so stale arrays retire
+/// Per-entry persistent Set 4+ bindless descriptor set owning a dedicated
+/// 1-set `VkDescriptorPool` so old bindless snapshots can be retired
 /// independently without fragmenting the device-global UAB heap.
 #[derive(Clone, Copy)]
 struct PersistentExtraSet {
     version: u64,
-    view_gen: u64,
     var_count: Option<u32>,
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
     reserved_descs: u64,
     last_used_sub_id: u64,
+}
+
+type ExtraSetRefKey = (vk::DescriptorSetLayout, u64, u64);
+type ExtraRefMap = HashMap<u64, Vec<ExtraSetRefKey>, BuildHasherDefault<FastDescKeyHasher>>;
+
+static DESC_DIAG_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static DESC_ALLOC_SET0: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DESC_ALLOC_SET1: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DESC_ALLOC_SET2: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DESC_ALLOC_SET3: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DESC_ALLOC_SET4P: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DESC_PERS_RETIRE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DESC_EXTRA_EVICT_HANDLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn record_desc_alloc_set(set_idx: usize) {
+    if !*DESC_DIAG_ENABLED.get_or_init(|| std::env::var_os("RYUJINX_DIAG_STATS").is_some()) {
+        return;
+    }
+    let ctr = match set_idx {
+        0 => &DESC_ALLOC_SET0,
+        1 => &DESC_ALLOC_SET1,
+        2 => &DESC_ALLOC_SET2,
+        3 => &DESC_ALLOC_SET3,
+        _ => &DESC_ALLOC_SET4P,
+    };
+    ctr.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Print per-set descriptor allocation breakdown when `RYUJINX_DIAG_STATS=1`.
+pub(crate) fn dump_desc_diag_stats() {
+    if !*DESC_DIAG_ENABLED.get_or_init(|| std::env::var_os("RYUJINX_DIAG_STATS").is_some()) {
+        return;
+    }
+    let s0 = DESC_ALLOC_SET0.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let s1 = DESC_ALLOC_SET1.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let s2 = DESC_ALLOC_SET2.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let s3 = DESC_ALLOC_SET3.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let s4 = DESC_ALLOC_SET4P.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let pr = DESC_PERS_RETIRE.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let ee = DESC_EXTRA_EVICT_HANDLE.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if s0 + s1 + s2 + s3 + s4 + pr + ee > 0 {
+        eprintln!(
+            "[diag-desc] alloc=[s0={s0} s1={s1} s2={s2} s3={s3} s4+={s4}] pers_retire={pr} extra_evict={ee}"
+        );
+    }
 }
 
 /// Pending multi-draw occlusion span queued for batch GPU OR-reduction.
@@ -470,10 +517,12 @@ pub struct CommandRecorder {
     in_buffer_upload_batch: bool,
     /// Pipeline stages to release when flushing the active buffer upload batch.
     buffer_upload_stages: vk::PipelineStageFlags,
-    /// Buffers already written in the active upload batch (used to emit a
-    /// lightweight `TRANSFER -> TRANSFER` barrier if the same buffer is updated
-    /// twice consecutively before flushing).
-    pending_upload_bufs: Vec<vk::Buffer>,
+    /// Buffer byte ranges `(dst, start, end)` already written in the active
+    /// upload batch (used to emit a `TRANSFER -> TRANSFER` WAW barrier ONLY
+    /// when a subsequent write actually overlaps an earlier range in the same
+    /// buffer, eliminating thousands of redundant WAW barriers across disjoint
+    /// UBO/SSBO ring-buffer slices).
+    pending_upload_ranges: Vec<(vk::Buffer, u64, u64)>,
     /// Active hardware conditional rendering predicate `(buffer, byte_offset, inverted)`
     /// applied to subsequent draws/clears until `end_host_conditional_rendering`.
     pending_conditional_render: Option<(vk::Buffer, u64, bool)>,
@@ -532,9 +581,12 @@ pub struct CommandRecorder {
     /// Cross-CB / cross-frame persistent Set 4+ bindless descriptor sets keyed
     /// by `(set_layout, array_id)`.
     persistent_extra_sets: HashMap<(vk::DescriptorSetLayout, u64), PersistentExtraSet>,
-    /// Monotonic generation bumped whenever an `ImageView`, `BufferView`, or
-    /// `Sampler` is retired in `defer_drop`, invalidating stale Set 4+ entries.
-    persistent_extra_view_gen: u64,
+    /// Reverse index: raw `VkImageView` -> persistent Set 4+ `(layout, arr_id, version)` keys referencing it.
+    persistent_extra_ref_img_views: ExtraRefMap,
+    /// Reverse index: raw `VkBufferView` -> persistent Set 4+ `(layout, arr_id, version)` keys referencing it.
+    persistent_extra_ref_buf_views: ExtraRefMap,
+    /// Reverse index: raw `VkSampler` -> persistent Set 4+ `(layout, arr_id, version)` keys referencing it.
+    persistent_extra_ref_samplers: ExtraRefMap,
     /// Total `UPDATE_AFTER_BIND` descriptors currently reserved inside live
     /// `persistent_extra_sets` pools.
     persistent_extra_uab_reserved: u64,
@@ -667,7 +719,7 @@ impl CommandRecorder {
             pending_compute_post_barrier: false,
             in_buffer_upload_batch: false,
             buffer_upload_stages: vk::PipelineStageFlags::empty(),
-            pending_upload_bufs: Vec::new(),
+            pending_upload_ranges: Vec::new(),
             pending_conditional_render: None,
             occ_pool: vk::QueryPool::null(),
             occ_shadow_buf: vk::Buffer::null(),
@@ -688,7 +740,9 @@ impl CommandRecorder {
             persistent_pools: Vec::new(),
             persistent_active_pool: 0,
             persistent_extra_sets: HashMap::new(),
-            persistent_extra_view_gen: 1,
+            persistent_extra_ref_img_views: ExtraRefMap::default(),
+            persistent_extra_ref_buf_views: ExtraRefMap::default(),
+            persistent_extra_ref_samplers: ExtraRefMap::default(),
             persistent_extra_uab_reserved: 0,
             persistent_retired_pools: Vec::new(),
             persistent_retired_uab_reserved: 0,
@@ -1529,7 +1583,7 @@ impl CommandRecorder {
             return;
         }
         self.in_buffer_upload_batch = false;
-        self.pending_upload_bufs.clear();
+        self.pending_upload_ranges.clear();
         let stages = self.buffer_upload_stages;
         self.buffer_upload_stages = vk::PipelineStageFlags::empty();
         if let Some(idx) = self.active_slot {
@@ -1567,14 +1621,22 @@ impl CommandRecorder {
         &mut self,
         device: &VulkanDevice,
         dst: vk::Buffer,
+        offset: u64,
+        len: u64,
         stages: vk::PipelineStageFlags,
     ) -> Result<(usize, vk::CommandBuffer), VulkanError> {
         self.end_render_pass_reason(device, 1);
         let (idx, cmd) = self.ensure_recording_raw(device)?;
         self.flush_compute_post_barrier(device);
+        let end = offset.saturating_add(len);
         if self.in_buffer_upload_batch {
             self.buffer_upload_stages |= stages;
-            if self.pending_upload_bufs.contains(&dst) {
+            let overlaps = self.pending_upload_ranges.len() >= 256
+                || self
+                    .pending_upload_ranges
+                    .iter()
+                    .any(|&(b, s, e)| b == dst && offset < e && s < end);
+            if overlaps {
                 let waw_barrier = vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                     .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
@@ -1590,8 +1652,7 @@ impl CommandRecorder {
                         &[],
                     );
                 }
-            } else {
-                self.pending_upload_bufs.push(dst);
+                self.pending_upload_ranges.clear();
             }
         } else {
             let pre_barrier = vk::MemoryBarrier::default()
@@ -1611,9 +1672,9 @@ impl CommandRecorder {
             }
             self.in_buffer_upload_batch = true;
             self.buffer_upload_stages = stages;
-            self.pending_upload_bufs.clear();
-            self.pending_upload_bufs.push(dst);
+            self.pending_upload_ranges.clear();
         }
+        self.pending_upload_ranges.push((dst, offset, end));
         self.gpu_dirty_since_full_barrier = true;
         self.gpu_dirty_since_tex_barrier = true;
         Ok((idx, cmd))
@@ -1671,7 +1732,7 @@ impl CommandRecorder {
     ) -> Result<(usize, vk::CommandBuffer), VulkanError> {
         let pair = self.ensure_recording_raw(device)?;
         self.in_buffer_upload_batch = false;
-        self.pending_upload_bufs.clear();
+        self.pending_upload_ranges.clear();
         self.buffer_upload_stages = vk::PipelineStageFlags::empty();
         self.pending_compute_post_barrier = false;
         Ok(pair)
@@ -1961,7 +2022,9 @@ impl CommandRecorder {
             }
             let dev = device.device();
             for (src_buf, src_off, dst_buf, dst_off, len) in copies {
-                if let Ok((_, cmd)) = self.begin_buffer_upload_in_batch(device, dst_buf, stages) {
+                if let Ok((_, cmd)) =
+                    self.begin_buffer_upload_in_batch(device, dst_buf, dst_off, len, stages)
+                {
                     let region = vk::BufferCopy::default()
                         .src_offset(src_off)
                         .dst_offset(dst_off)
@@ -2353,11 +2416,7 @@ impl CommandRecorder {
     ) -> bool {
         self.persistent_extra_sets
             .get(&(layout, arr_id))
-            .is_some_and(|e| {
-                e.version == arr_ver
-                    && e.view_gen == self.persistent_extra_view_gen
-                    && e.var_count == var_count
-            })
+            .is_some_and(|e| e.version == arr_ver && e.var_count == var_count)
     }
 
     /// Look up a cached cross-frame Set 4+ bindless descriptor set, bumping its
@@ -2370,16 +2429,56 @@ impl CommandRecorder {
         var_count: Option<u32>,
     ) -> Option<vk::DescriptorSet> {
         let entry = self.persistent_extra_sets.get_mut(&(layout, arr_id))?;
-        if entry.version == arr_ver
-            && entry.view_gen == self.persistent_extra_view_gen
-            && entry.var_count == var_count
-        {
+        if entry.version == arr_ver && entry.var_count == var_count {
             if self.current_submission_id > entry.last_used_sub_id {
                 entry.last_used_sub_id = self.current_submission_id;
             }
             Some(entry.set)
         } else {
             None
+        }
+    }
+
+    /// Record every live non-dummy Vulkan image view, sampler, and texel buffer
+    /// view embedded into a newly populated Set 4+ persistent descriptor set so
+    /// `defer_drop` evicts ONLY the specific Set 4+ entries referencing a retired
+    /// handle (skipping permanent device dummy handles to avoid O(N^2) scans).
+    pub fn record_persistent_extra_refs(
+        &mut self,
+        device: &VulkanDevice,
+        key: (vk::DescriptorSetLayout, u64, u64),
+        img_infos: &[vk::DescriptorImageInfo],
+        texel_views: &[vk::BufferView],
+    ) {
+        #[inline]
+        fn push_extra_ref(map: &mut ExtraRefMap, raw: u64, key: ExtraSetRefKey) {
+            let entry = map.entry(raw).or_default();
+            if entry.last().copied() != Some(key) {
+                entry.push(key);
+            }
+        }
+        let dummy_sampler = device.dummy_sampler();
+        let dummy_bv = device.dummy_buffer_view();
+        for info in img_infos {
+            if !device.is_dummy_image_view(info.image_view) {
+                push_extra_ref(
+                    &mut self.persistent_extra_ref_img_views,
+                    info.image_view.as_raw(),
+                    key,
+                );
+            }
+            if info.sampler != vk::Sampler::null() && info.sampler != dummy_sampler {
+                push_extra_ref(
+                    &mut self.persistent_extra_ref_samplers,
+                    info.sampler.as_raw(),
+                    key,
+                );
+            }
+        }
+        for &bv in texel_views {
+            if bv != vk::BufferView::null() && bv != dummy_bv {
+                push_extra_ref(&mut self.persistent_extra_ref_buf_views, bv.as_raw(), key);
+            }
         }
     }
 
@@ -2477,7 +2576,6 @@ impl CommandRecorder {
                                 (layout, arr_id),
                                 PersistentExtraSet {
                                     version: arr_ver,
-                                    view_gen: self.persistent_extra_view_gen,
                                     var_count: variable_count,
                                     pool: dp,
                                     set,
@@ -2610,6 +2708,9 @@ impl CommandRecorder {
     /// Clear `persistent_sets` and move all live persistent pools onto the
     /// fence-tracked retirement queue.
     fn retire_persistent_descriptor_pools(&mut self) {
+        if *DESC_DIAG_ENABLED.get_or_init(|| std::env::var_os("RYUJINX_DIAG_STATS").is_some()) {
+            DESC_PERS_RETIRE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         self.persistent_sets.clear();
         self.persistent_sets_alt.clear();
         self.persistent_ref_img_views.clear();
@@ -2630,11 +2731,12 @@ impl CommandRecorder {
         self.persistent_active_pool = 0;
     }
 
-    /// Record every Vulkan handle embedded into a newly cached persistent set so
-    /// `defer_drop` evicts ONLY the entries referencing a retired handle instead
-    /// of flushing the entire persistent cache.
+    /// Record every live non-dummy Vulkan handle embedded into a newly cached
+    /// persistent set so `defer_drop` evicts ONLY the entries referencing a
+    /// retired handle instead of flushing the entire persistent cache.
     pub fn record_persistent_refs(
         &mut self,
+        device: &VulkanDevice,
         key: DescSetKey,
         img_infos: &[vk::DescriptorImageInfo],
         texel_views: &[vk::BufferView],
@@ -2647,15 +2749,18 @@ impl CommandRecorder {
                 entry.push(key);
             }
         }
+        let dummy_sampler = device.dummy_sampler();
+        let dummy_bv = device.dummy_buffer_view();
+        let dummy_buf = device.dummy_buffer();
         for info in img_infos {
-            if info.image_view != vk::ImageView::null() {
+            if !device.is_dummy_image_view(info.image_view) {
                 push_ref(
                     &mut self.persistent_ref_img_views,
                     info.image_view.as_raw(),
                     key,
                 );
             }
-            if info.sampler != vk::Sampler::null() {
+            if info.sampler != vk::Sampler::null() && info.sampler != dummy_sampler {
                 push_ref(
                     &mut self.persistent_ref_samplers,
                     info.sampler.as_raw(),
@@ -2664,12 +2769,12 @@ impl CommandRecorder {
             }
         }
         for &bv in texel_views {
-            if bv != vk::BufferView::null() {
+            if bv != vk::BufferView::null() && bv != dummy_bv {
                 push_ref(&mut self.persistent_ref_buf_views, bv.as_raw(), key);
             }
         }
         for info in buf_infos {
-            if info.buffer != vk::Buffer::null() {
+            if info.buffer != vk::Buffer::null() && info.buffer != dummy_buf {
                 push_ref(&mut self.persistent_ref_buffers, info.buffer.as_raw(), key);
             }
         }
@@ -2998,28 +3103,61 @@ impl CommandRecorder {
         byte_weight: u64,
     ) {
         device.unregister_deferred_handle(&resource);
-        let evicted_keys = match &resource {
+        let (evicted_keys, evicted_extra_keys) = match &resource {
             DeferredResource::ImageView(v) => {
-                self.persistent_extra_view_gen = self.persistent_extra_view_gen.wrapping_add(1);
-                self.persistent_ref_img_views.remove(&v.as_raw())
+                let raw = v.as_raw();
+                (
+                    self.persistent_ref_img_views.remove(&raw),
+                    self.persistent_extra_ref_img_views.remove(&raw),
+                )
             }
             DeferredResource::BufferView(v) => {
-                self.persistent_extra_view_gen = self.persistent_extra_view_gen.wrapping_add(1);
-                self.persistent_ref_buf_views.remove(&v.as_raw())
+                let raw = v.as_raw();
+                (
+                    self.persistent_ref_buf_views.remove(&raw),
+                    self.persistent_extra_ref_buf_views.remove(&raw),
+                )
             }
             DeferredResource::Sampler(s) => {
-                self.persistent_extra_view_gen = self.persistent_extra_view_gen.wrapping_add(1);
-                self.persistent_ref_samplers.remove(&s.as_raw())
+                let raw = s.as_raw();
+                (
+                    self.persistent_ref_samplers.remove(&raw),
+                    self.persistent_extra_ref_samplers.remove(&raw),
+                )
             }
             DeferredResource::Buffer(b, _) | DeferredResource::ImportedBuffer(b, _) => {
-                self.persistent_ref_buffers.remove(&b.as_raw())
+                (self.persistent_ref_buffers.remove(&b.as_raw()), None)
             }
-            _ => None,
+            _ => (None, None),
         };
         if let Some(keys) = evicted_keys {
             for key in keys {
                 self.persistent_sets.remove(&key);
                 self.persistent_sets_alt.remove(&key);
+            }
+        }
+        if let Some(extra_keys) = evicted_extra_keys {
+            let diag =
+                *DESC_DIAG_ENABLED.get_or_init(|| std::env::var_os("RYUJINX_DIAG_STATS").is_some());
+            for (layout, arr_id, ver) in extra_keys {
+                let matches = self
+                    .persistent_extra_sets
+                    .get(&(layout, arr_id))
+                    .is_some_and(|e| e.version == ver);
+                if matches {
+                    if let Some(entry) = self.persistent_extra_sets.remove(&(layout, arr_id)) {
+                        if diag {
+                            DESC_EXTRA_EVICT_HANDLE
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        self.retire_persistent_extra_entry(device, entry);
+                    }
+                }
+            }
+            if self.persistent_extra_sets.is_empty() {
+                self.persistent_extra_ref_img_views.clear();
+                self.persistent_extra_ref_buf_views.clear();
+                self.persistent_extra_ref_samplers.clear();
             }
         }
         if self.destroyed {
@@ -3457,6 +3595,9 @@ impl CommandRecorder {
             // SAFETY: all GPU work completed via `flush_and_wait`.
             unsafe { dev.destroy_descriptor_pool(entry.pool, None) };
         }
+        self.persistent_extra_ref_img_views.clear();
+        self.persistent_extra_ref_buf_views.clear();
+        self.persistent_extra_ref_samplers.clear();
         self.persistent_extra_uab_reserved = 0;
         for dp in self.persistent_pools.drain(..) {
             // SAFETY: all GPU work completed via `flush_and_wait`.

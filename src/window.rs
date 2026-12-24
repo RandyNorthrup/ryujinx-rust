@@ -207,12 +207,16 @@ impl WindowRunner {
     fn cycle_vsync(&self) {
         let next = self.compositor_control.cycle_vsync_mode();
         if let Some(ref vw) = self.vulkan_window {
+            let custom_hz = self.compositor_control.custom_vsync_hz();
             let gal_mode = match next {
-                ryujinx_common::configuration::VSyncMode::Switch
-                | ryujinx_common::configuration::VSyncMode::Custom => {
+                ryujinx_common::configuration::VSyncMode::Switch => {
                     ryujinx_graphics_gal::VSyncMode::Switch
                 }
-                ryujinx_common::configuration::VSyncMode::Unbounded => {
+                ryujinx_common::configuration::VSyncMode::Custom if custom_hz <= 60 => {
+                    ryujinx_graphics_gal::VSyncMode::Switch
+                }
+                ryujinx_common::configuration::VSyncMode::Custom
+                | ryujinx_common::configuration::VSyncMode::Unbounded => {
                     ryujinx_graphics_gal::VSyncMode::Unbounded
                 }
             };

@@ -22,6 +22,8 @@ pub const MIN_RES_SCALE: f32 = 0.5;
 pub const MAX_RES_SCALE: f32 = 8.0;
 /// Preset resolution scale multipliers surfaced in the UI.
 pub const RES_SCALE_PRESETS: &[f32] = &[0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0];
+/// Preset custom target refresh rates in Hz (including Switch 2's 120 Hz max).
+pub const REFRESH_RATE_PRESETS: &[u32] = &[30, 60, 120, 144, 240];
 
 /// Persistent VRAM texture-cache eviction policy (`Config.json`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -104,6 +106,11 @@ pub struct EmulatorConfig {
     /// Resolution scale multiplier (`0.5`..=`8.0`; `1.0` = native, `2.0` = 2x/4K).
     #[serde(default = "default_res_scale")]
     pub res_scale: f32,
+    /// Dynamically target true native 4K (`3840x2160`) output across both Switch 2
+    /// and Switch 1 titles (keeps already-4K Switch 2 games at `1.0x` while cleanly
+    /// scaling sub-4K titles to `3840x2160`).
+    #[serde(default)]
+    pub target_4k: bool,
     /// Maximum anisotropic filtering (`-1.0` = Auto, `2.0`, `4.0`, `8.0`, `16.0`).
     pub max_anisotropy: f32,
     /// Post-processing anti-aliasing mode.
@@ -281,6 +288,7 @@ impl Default for EmulatorConfig {
             vsync_mode: VSyncMode::Switch,
             custom_vsync_interval: default_custom_vsync_interval(),
             res_scale: default_res_scale(),
+            target_4k: false,
             max_anisotropy: -1.0,
             anti_aliasing: AntiAliasing::None,
             scaling_filter: ScalingFilter::Bilinear,
@@ -338,7 +346,7 @@ impl Default for EmulatorConfig {
 }
 
 const fn default_custom_vsync_interval() -> u32 {
-    60
+    120
 }
 
 const fn default_res_scale() -> f32 {
@@ -407,6 +415,9 @@ pub struct GameConfigOverride {
     /// Override internal resolution scale (`0.5`..=`8.0`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub res_scale: Option<f32>,
+    /// Override automatic Native 4K (`3840x2160`) target mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_4k: Option<bool>,
     /// Override maximum anisotropic filtering.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_anisotropy: Option<f32>,
@@ -466,6 +477,7 @@ impl GameConfigOverride {
             && self.vsync_mode.is_none()
             && self.custom_vsync_interval.is_none()
             && self.res_scale.is_none()
+            && self.target_4k.is_none()
             && self.max_anisotropy.is_none()
             && self.anti_aliasing.is_none()
             && self.scaling_filter.is_none()
@@ -576,6 +588,9 @@ impl GameConfigOverride {
         }
         if let Some(v) = self.res_scale {
             out.res_scale = sanitize_res_scale(v);
+        }
+        if let Some(v) = self.target_4k {
+            out.target_4k = v;
         }
         if let Some(v) = self.max_anisotropy {
             out.max_anisotropy = v;

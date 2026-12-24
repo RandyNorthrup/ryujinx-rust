@@ -281,6 +281,8 @@ pub enum BigPictureCommand {
     CycleVsync,
     /// Cycle internal resolution scale preset.
     CycleResScale,
+    /// Toggle automatic Native 4K (`3840x2160`) resolution scaling.
+    ToggleTarget4k,
     /// Toggle Switch 2 Joy-Con 2 Optical Mouse Mode (`F12`).
     ToggleJoycon2Mouse,
     /// Toggle Dark / Light Switch 2 theme.
@@ -296,7 +298,7 @@ pub enum BigPictureCommand {
 /// Number of selectable rows inside the Game Options overlay.
 const GAME_OPTIONS_COUNT: usize = 9;
 /// Number of selectable rows inside the Quick Settings overlay.
-const QUICK_SETTINGS_COUNT: usize = 8;
+const QUICK_SETTINGS_COUNT: usize = 9;
 
 /// Interactive state machine for Switch 2 Big Picture Mode.
 #[derive(Debug, Clone)]
@@ -725,9 +727,10 @@ impl BigPictureState {
                 1 => Some(BigPictureCommand::CycleBackend),
                 2 => Some(BigPictureCommand::CycleVsync),
                 3 => Some(BigPictureCommand::CycleResScale),
-                4 => Some(BigPictureCommand::ToggleJoycon2Mouse),
-                5 => Some(BigPictureCommand::ToggleTheme),
-                6 => Some(BigPictureCommand::RefreshLibrary),
+                4 => Some(BigPictureCommand::ToggleTarget4k),
+                5 => Some(BigPictureCommand::ToggleJoycon2Mouse),
+                6 => Some(BigPictureCommand::ToggleTheme),
+                7 => Some(BigPictureCommand::RefreshLibrary),
                 _ => {
                     self.overlay = BigPictureOverlay::None;
                     None
@@ -967,14 +970,19 @@ pub fn view_big_picture<'a, M: Clone + 'a>(props: &BigPictureViewProps<'a, M>) -
         .selected_card
         .min(filtered.len().saturating_sub(1));
 
-    let time_str = chrono::Local::now().format("%H:%M").to_string();
+    let now = ryujinx_common::utilities::utc_time::UtcDateTime::now();
+    let time_str = format!("{:02}:{:02} UTC", now.hour, now.minute);
     let pad_label = if props.connected_gamepads.is_empty() {
         "KB / Mouse".to_owned()
     } else {
         format!("PAD x{}", props.connected_gamepads.len())
     };
     let mode_label = if props.config.docked_mode {
-        "DOCKED 1080p"
+        if props.config.target_4k {
+            "DOCKED 4K"
+        } else {
+            "DOCKED 1080p"
+        }
     } else {
         "HANDHELD 720p"
     };
@@ -1531,22 +1539,33 @@ fn render_quick_settings_overlay<'a, M: Clone + 'a>(
         ryujinx_common::configuration::GraphicsBackend::OpenGl => "OpenGL",
     };
     let vsync = match props.config.vsync_mode {
-        ryujinx_common::configuration::VSyncMode::Switch => "Switch (60 Hz)",
-        ryujinx_common::configuration::VSyncMode::Unbounded => "Unbounded (Off)",
-        ryujinx_common::configuration::VSyncMode::Custom => "Custom",
+        ryujinx_common::configuration::VSyncMode::Switch => "Switch (60 Hz)".to_owned(),
+        ryujinx_common::configuration::VSyncMode::Unbounded => "Unbounded (Off)".to_owned(),
+        ryujinx_common::configuration::VSyncMode::Custom => {
+            let hz = props.config.custom_vsync_interval;
+            if hz == 120 {
+                "Custom (120 Hz — S2 Max)".to_owned()
+            } else {
+                format!("Custom ({hz} Hz)")
+            }
+        }
     };
     let rows = [
         format!(
             "Console Mode: {}",
             if props.config.docked_mode {
-                "Docked (1080p)"
+                "Docked (4K S2 / 1080p S1)"
             } else {
-                "Handheld (720p)"
+                "Handheld (1080p S2 / 720p S1)"
             }
         ),
         format!("Graphics Backend: {backend}"),
         format!("VSync Pacing: {vsync}"),
         format!("Resolution Scale: {:.2}x", props.config.res_scale),
+        format!(
+            "Native 4K Auto (3840x2160): {}",
+            if props.config.target_4k { "ON" } else { "OFF" }
+        ),
         format!(
             "Switch 2 Joy-Con 2 Optical Mouse (F12): {}",
             if props.config.joycon2_mouse_mode {

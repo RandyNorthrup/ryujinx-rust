@@ -80,11 +80,11 @@ use ryujinx_common::utilities::bit_utils;
 // ---------------------------------------------------------------------------
 
 /// Size of the channel-wide direct-mapped physical buffer cache.
-const PHYS_BUF_CACHE_LEN: usize = 256;
+const PHYS_BUF_CACHE_LEN: usize = 1024;
 
 #[inline]
 const fn phys_buf_hash(addr: u64) -> usize {
-    (((addr >> 14) ^ (addr >> 22)) as usize) & (PHYS_BUF_CACHE_LEN - 1)
+    (((addr >> 14) ^ (addr >> 24)) as usize) & (PHYS_BUF_CACHE_LEN - 1)
 }
 
 /// Cached host [`BufferRange`] + owning [`Buffer`] for one single-subrange
@@ -714,6 +714,50 @@ impl BufferManager {
     }
 
     // -----------------------------------------------------------------------
+    // Contiguous fast-path / multi-range virtual buffer translation
+    // -----------------------------------------------------------------------
+
+    /// Translates `[gpu_va, gpu_va + size)` using the O(1) contiguous path
+    /// (with `phys_buf_cache` lookup) when all pages are physically contiguous,
+    /// and falls back to [`BufferCache::translate_and_create_multi_buffers`]
+    /// when a guest virtual buffer spans non-contiguous physical pages or has a
+    /// trailing unmapped tail.
+    #[inline]
+    fn translate_buffer_range(
+        &self,
+        buffer_cache: &mut BufferCache,
+        memory_manager: &MemoryManager,
+        gpu_va: u64,
+        size: u64,
+        stage: BufferStage,
+    ) -> MultiRange {
+        if gpu_va == 0 {
+            return MultiRange::single(PTE_UNMAPPED, size);
+        }
+        if size == 0 {
+            return buffer_cache.translate_and_create_buffer(memory_manager, gpu_va, 0, stage);
+        }
+        let cache_gen = buffer_cache.generation();
+        if usize::try_from(size).is_ok_and(|sz| memory_manager.is_contiguous(gpu_va, sz)) {
+            let pa = memory_manager.translate(gpu_va);
+            if pa == PTE_UNMAPPED {
+                MultiRange::single(PTE_UNMAPPED, size)
+            } else if self.last_cache_generation == cache_gen
+                && self.phys_buf_cache[phys_buf_hash(pa)]
+                    .as_ref()
+                    .is_some_and(|b| b.fully_contains(pa, size))
+            {
+                MultiRange::single(pa, size)
+            } else {
+                buffer_cache.create_buffer(pa, size, stage);
+                MultiRange::single(pa, size)
+            }
+        } else {
+            buffer_cache.translate_and_create_multi_buffers(memory_manager, gpu_va, size, stage)
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Index buffer
     // -----------------------------------------------------------------------
 
@@ -736,7 +780,8 @@ impl BufferManager {
             }
             return;
         }
-        let range = buffer_cache.translate_and_create_buffer(
+        let range = self.translate_buffer_range(
+            buffer_cache,
             memory_manager,
             gpu_va,
             size,
@@ -795,7 +840,8 @@ impl BufferManager {
             }
             return;
         }
-        let range = buffer_cache.translate_and_create_buffer(
+        let range = self.translate_buffer_range(
+            buffer_cache,
             memory_manager,
             gpu_va,
             size,
@@ -923,7 +969,8 @@ impl BufferManager {
         gpu_va: u64,
         size: u64,
     ) {
-        let range = buffer_cache.translate_and_create_buffer(
+        let range = self.translate_buffer_range(
+            buffer_cache,
             memory_manager,
             gpu_va,
             size,
@@ -1015,31 +1062,13 @@ impl BufferManager {
         if self.gp_uniform_buffers[stage].last_ubo_va[index] == key {
             return;
         }
-        let range = if gpu_va == 0 {
-            MultiRange::single(PTE_UNMAPPED, size)
-        } else if self.last_cache_generation == cache_gen
-            && usize::try_from(size).is_ok_and(|sz| memory_manager.is_contiguous(gpu_va, sz))
-        {
-            let pa = memory_manager.translate(gpu_va);
-            if pa == PTE_UNMAPPED {
-                MultiRange::single(PTE_UNMAPPED, size)
-            } else if self.phys_buf_cache[phys_buf_hash(pa)]
-                .as_ref()
-                .is_some_and(|b| b.fully_contains(pa, size))
-            {
-                MultiRange::single(pa, size)
-            } else {
-                buffer_cache.create_buffer(pa, size, BufferStage::from_graphics_stage_index(stage));
-                MultiRange::single(pa, size)
-            }
-        } else {
-            buffer_cache.translate_and_create_buffer(
-                memory_manager,
-                gpu_va,
-                size,
-                BufferStage::from_graphics_stage_index(stage),
-            )
-        };
+        let range = self.translate_buffer_range(
+            buffer_cache,
+            memory_manager,
+            gpu_va,
+            size,
+            BufferStage::from_graphics_stage_index(stage),
+        );
         self.gp_uniform_buffers[stage].last_ubo_va[index] =
             (gpu_va, size, remap_gen, buffer_cache.generation());
 
@@ -2053,6 +2082,52 @@ mod tests {
         assert_eq!(
             BufferStage::from_graphics_stage_index(99),
             BufferStage::None
+        );
+    }
+
+    #[test]
+    fn non_contiguous_vertex_and_index_buffers_preserve_all_physical_segments() {
+        use crate::memory::PteKind;
+        use crate::memory::buffer::tests_support::make_test_deps;
+
+        let (renderer, phys, ctx) = make_test_deps(0x20000);
+        phys.write_untracked(0x1000, &[0x11, 0x22, 0x33, 0x44]);
+        phys.write_untracked(0x9000, &[0xAA, 0xBB, 0xCC, 0xDD]);
+
+        let mm = MemoryManager::new(Box::new(Arc::clone(&phys)));
+        // Map one contiguous 8 KiB GPU VA range onto two discontiguous physical pages.
+        mm.map(0x1000, 0x8000_0000, 0x1000, PteKind::Pitch);
+        mm.map(0x9000, 0x8000_1000, 0x1000, PteKind::Pitch);
+
+        let mut cache = BufferCache::new(renderer.clone(), phys, ctx);
+        let mut bm = BufferManager::new();
+
+        bm.set_vertex_buffer(&mut cache, &mm, 0, 0x8000_0000, 0x2000, 16, 0);
+        assert_eq!(bm.vertex_buffer_range(0).count(), 2);
+        let vb_stitched = cache.get_buffer_range_from_multi(
+            bm.vertex_buffer_range(0),
+            BufferStage::VertexBuffer,
+            false,
+        );
+        assert_eq!(
+            renderer.get_buffer_data(vb_stitched.handle, vb_stitched.offset, 4),
+            vec![0x11, 0x22, 0x33, 0x44]
+        );
+        assert_eq!(
+            renderer.get_buffer_data(vb_stitched.handle, vb_stitched.offset + 0x1000, 4),
+            vec![0xAA, 0xBB, 0xCC, 0xDD]
+        );
+
+        bm.set_index_buffer(&mut cache, &mm, 0x8000_0000, 0x2000, IndexType::UShort);
+        assert_eq!(bm.index_buffer.range.count(), 2);
+        let ib_stitched = cache.get_buffer_range_from_multi(
+            &bm.index_buffer.range,
+            BufferStage::IndexBuffer,
+            false,
+        );
+        assert_eq!(
+            renderer.get_buffer_data(ib_stitched.handle, ib_stitched.offset + 0x1000, 4),
+            vec![0xAA, 0xBB, 0xCC, 0xDD]
         );
     }
 }

@@ -242,29 +242,38 @@ impl ImageArray for VulkanImageArray {
         let Ok(start) = usize::try_from(index) else {
             return;
         };
-        let updates: Vec<ImageArraySlot> = images
-            .iter()
-            .map(|tex| {
-                let (bv, bh) = tex.buffer_view_and_handle();
-                if bv != vk::BufferView::null() || self.is_buffer {
-                    ImageArraySlot {
-                        image_view: vk::ImageView::null(),
-                        image: vk::Image::null(),
-                        buffer_view: bv,
-                        buffer_handle: bh,
-                        is_buffer: true,
-                    }
-                } else {
-                    ImageArraySlot {
-                        image_view: tex.storage_view(),
-                        image: tex.image(),
-                        buffer_view: vk::BufferView::null(),
-                        buffer_handle: ryujinx_graphics_gal::BufferHandle::NULL,
-                        is_buffer: false,
-                    }
+        if images.is_empty() {
+            return;
+        }
+        let make_slot = |tex: &Self::Texture| -> ImageArraySlot {
+            let (bv, bh) = tex.buffer_view_and_handle();
+            if bv != vk::BufferView::null() || self.is_buffer {
+                ImageArraySlot {
+                    image_view: vk::ImageView::null(),
+                    image: vk::Image::null(),
+                    buffer_view: bv,
+                    buffer_handle: bh,
+                    is_buffer: true,
                 }
-            })
-            .collect();
+            } else {
+                ImageArraySlot {
+                    image_view: tex.storage_view(),
+                    image: tex.image(),
+                    buffer_view: vk::BufferView::null(),
+                    buffer_handle: ryujinx_graphics_gal::BufferHandle::NULL,
+                    is_buffer: false,
+                }
+            }
+        };
+        let mut single_buf = [ImageArraySlot::default(); 1];
+        let vec_buf: Vec<ImageArraySlot>;
+        let updates: &[ImageArraySlot] = if images.len() == 1 {
+            single_buf[0] = make_slot(images[0]);
+            &single_buf
+        } else {
+            vec_buf = images.iter().map(|tex| make_slot(tex)).collect();
+            &vec_buf
+        };
         let mut guard = self.slots.lock().expect("image array lock");
         let grows = start + updates.len() > guard.1;
         let changed = grows
@@ -287,7 +296,7 @@ impl ImageArray for VulkanImageArray {
         let state = &mut *guard;
         let slots = Arc::make_mut(&mut state.3);
         let live_imgs = Arc::make_mut(&mut state.4);
-        for (offset, slot) in updates.into_iter().enumerate() {
+        for (offset, &slot) in updates.iter().enumerate() {
             let idx = start + offset;
             if slot.image_view == vk::ImageView::null()
                 && slot.buffer_view == vk::BufferView::null()
@@ -469,32 +478,48 @@ impl TextureArray for VulkanTextureArray {
     }
 
     fn set_textures(&self, index: i32, textures: &[&Self::Texture]) {
-        let Ok(start) = usize::try_from(index) else {
-            return;
-        };
-        let updates: Vec<(
+        type TexUpdate = (
             vk::ImageView,
             vk::Image,
             vk::BufferView,
             ryujinx_graphics_gal::BufferHandle,
             bool,
-        )> = textures
-            .iter()
-            .map(|tex| {
-                let (bv, bh) = tex.buffer_view_and_handle();
-                if bv != vk::BufferView::null() || self.is_buffer {
-                    (vk::ImageView::null(), vk::Image::null(), bv, bh, true)
-                } else {
-                    (
-                        tex.sampled_view(),
-                        tex.image(),
-                        vk::BufferView::null(),
-                        ryujinx_graphics_gal::BufferHandle::NULL,
-                        false,
-                    )
-                }
-            })
-            .collect();
+        );
+        let Ok(start) = usize::try_from(index) else {
+            return;
+        };
+        if textures.is_empty() {
+            return;
+        }
+        let make_upd = |tex: &Self::Texture| -> TexUpdate {
+            let (bv, bh) = tex.buffer_view_and_handle();
+            if bv != vk::BufferView::null() || self.is_buffer {
+                (vk::ImageView::null(), vk::Image::null(), bv, bh, true)
+            } else {
+                (
+                    tex.sampled_view(),
+                    tex.image(),
+                    vk::BufferView::null(),
+                    ryujinx_graphics_gal::BufferHandle::NULL,
+                    false,
+                )
+            }
+        };
+        let mut single_buf: [TexUpdate; 1] = [(
+            vk::ImageView::null(),
+            vk::Image::null(),
+            vk::BufferView::null(),
+            ryujinx_graphics_gal::BufferHandle::NULL,
+            false,
+        )];
+        let vec_buf: Vec<TexUpdate>;
+        let updates: &[TexUpdate] = if textures.len() == 1 {
+            single_buf[0] = make_upd(textures[0]);
+            &single_buf
+        } else {
+            vec_buf = textures.iter().map(|tex| make_upd(tex)).collect();
+            &vec_buf
+        };
         let mut guard = self.slots.lock().expect("texture array lock");
         let grows = start + updates.len() > guard.1;
         let changed = grows
@@ -528,7 +553,7 @@ impl TextureArray for VulkanTextureArray {
         let state = &mut *guard;
         let slots = Arc::make_mut(&mut state.3);
         let live_imgs = Arc::make_mut(&mut state.4);
-        for (offset, (iv, img, bv, bh, is_buf)) in updates.into_iter().enumerate() {
+        for (offset, &(iv, img, bv, bh, is_buf)) in updates.iter().enumerate() {
             let idx = start + offset;
             let sampler = slots.get(&idx).map_or(vk::Sampler::null(), |s| s.sampler);
             if iv == vk::ImageView::null()

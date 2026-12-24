@@ -40,7 +40,7 @@ const FILE_FORMAT_VERSION_MINOR: u16 = 2;
 const FILE_FORMAT_VERSION_PACKED: u32 =
     ((FILE_FORMAT_VERSION_MAJOR as u32) << 16) | FILE_FORMAT_VERSION_MINOR as u32;
 /// Shader codegen version; changing this invalidates cached host SPIR-V & PSOs.
-pub const CODEGEN_VERSION: u32 = 7381;
+pub const CODEGEN_VERSION: u32 = 7382;
 
 const SHARED_TOC_FILE_NAME: &str = "shared.toc";
 const SHARED_DATA_FILE_NAME: &str = "shared.data";

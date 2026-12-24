@@ -291,6 +291,9 @@ pub struct StateUpdater<R: Renderer + 'static> {
     is_ampere: bool,
     /// Last bound `(vs_or_mesh_va, fs_va)` for `RYUJINX_FRAME_DUMP`.
     last_shader_vas: (u64, u64),
+    /// Last effective resolution scale observed during `update()`, so dynamic
+    /// `target_4k` updates immediately re-evaluate bound render targets.
+    last_res_scale: f32,
     /// Per-group cumulative time (ns) when `RYUJINX_DIAG_STATS=1`.
     diag_group_ns: [u64; STATE_GROUP_COUNT],
     /// Per-group invocation count when `RYUJINX_DIAG_STATS=1`.
@@ -558,6 +561,7 @@ where
             prev_rt_no_alpha_mask: 0,
             is_ampere: false,
             last_shader_vas: (0, 0),
+            last_res_scale: 0.0,
             diag_group_ns: [0; STATE_GROUP_COUNT],
             diag_group_calls: [0; STATE_GROUP_COUNT],
             rt_color_cache: [const { None }; RT_COLOR_CACHE_LEN],
@@ -661,6 +665,11 @@ where
     ) {
         if self.is_ampere {
             deps.support_buffer_updater.ensure_root_table_initialized();
+        }
+        let cur_res_scale = deps.context.effective_res_scale();
+        if (cur_res_scale - self.last_res_scale).abs() > f32::EPSILON {
+            self.last_res_scale = cur_res_scale;
+            self.update_tracker.force_dirty(RENDER_TARGET_STATE_INDEX);
         }
         let caps = deps.context.capabilities();
 
@@ -996,21 +1005,16 @@ where
 
         let buffer_manager: &BufferManager = deps.buffer_manager;
         let memory_manager: &MemoryManager = deps.memory_manager;
-        let root_table = deps.support_buffer_updater.root_table_snapshot();
-        let read_cbuf_word = |stage_index: usize, cbuf_slot: i32, word_offset: i32| -> i32 {
-            read_packed_texture_id(
-                buffer_manager,
-                memory_manager,
-                root_table.as_deref(),
-                stage_index,
-                cbuf_slot,
-                word_offset,
-            )
+        let root_table = deps.support_buffer_updater.root_table_copy();
+        let reader = GraphicsCbufReader {
+            buffer_manager,
+            memory_manager,
+            root_table,
         };
 
         deps.texture_manager.commit_graphics_bindings(
             deps.context.renderer(),
-            read_cbuf_word,
+            reader,
             memory_manager,
             deps.physical_memory,
             deps.texture_pool_cache,
@@ -2479,7 +2483,7 @@ where
         single_use: Option<usize>,
     ) {
         let capabilities = deps.context.capabilities();
-        let res_scale = deps.context.config().res_scale;
+        let res_scale = deps.context.effective_res_scale();
 
         let rt_control = state.field::<RtControl>(offset_of!(ThreedClassState, rt_control));
 
@@ -2524,7 +2528,7 @@ where
         let mut clip_region_height = i32::MAX;
 
         let remap_gen = deps.memory_manager.remap_generation();
-        let inv_gen = crate::image::texture::global_texture_invalidate_gen();
+        let mut rt_gen = deps.texture_cache.rt_cache_generation();
         let rt_layered = self.vtg_writes_rt_layer || layered;
 
         let mut changed_scale = false;
@@ -2568,29 +2572,30 @@ where
                 samples_in_y,
                 size_hint_width,
                 remap_gen,
-                inv_gen,
+                inv_gen: rt_gen,
             };
             let color_slot = rt_addr_hash(
                 color_key.gpu_address,
                 color_key.format_raw ^ (fixed_layer as u32),
                 RT_COLOR_CACHE_LEN - 1,
             );
-            let cached_color = if discard {
-                None
-            } else {
-                self.rt_color_cache[color_slot]
-                    .as_ref()
-                    .and_then(|(k, t, iseq)| {
-                        if *k == color_key && !t.is_disposed() && t.invalidated_sequence() == *iseq
-                        {
-                            t.synchronize_memory();
-                            Some(Arc::clone(t))
+            let cached_color = self.rt_color_cache[color_slot]
+                .as_ref()
+                .and_then(|(k, t, iseq)| {
+                    if *k == color_key && !t.is_disposed() && t.invalidated_sequence() == *iseq {
+                        if discard {
+                            t.discard_data();
                         } else {
-                            None
+                            t.synchronize_memory();
                         }
-                    })
-            };
-            let color = if cached_color.is_some() {
+                        Some(Arc::clone(t))
+                    } else {
+                        None
+                    }
+                });
+            let color = if let Some(ref tex) = cached_color {
+                deps.texture_cache.lift(tex);
+                rt_gen = deps.texture_cache.rt_cache_generation();
                 cached_color
             } else {
                 let found = find_or_create_rt_color(
@@ -2604,10 +2609,10 @@ where
                     samples_in_y,
                     size_hint_width,
                 );
+                rt_gen = deps.texture_cache.rt_cache_generation();
                 if let Some(ref tex) = found {
-                    let cur_inv_gen = crate::image::texture::global_texture_invalidate_gen();
                     let mut store_key = color_key;
-                    store_key.inv_gen = cur_inv_gen;
+                    store_key.inv_gen = rt_gen;
                     self.rt_color_cache[color_slot] =
                         Some((store_key, Arc::clone(tex), tex.invalidated_sequence()));
                 }
@@ -2649,7 +2654,6 @@ where
             let ds_fmt = state.field::<u32>(DS + offset_of!(DsRegs, format));
             let ds_layout = state.field::<u32>(DS + offset_of!(DsRegs, memory_layout));
             let ds_layer_size = state.field::<i32>(DS + offset_of!(DsRegs, layer_size));
-            let cur_inv_gen = crate::image::texture::global_texture_invalidate_gen();
             let ds_key = RtDsLookupKey {
                 gpu_address: ds_addr,
                 width: ds_size.width,
@@ -2665,22 +2669,23 @@ where
                 samples_in_y,
                 size_hint_width,
                 remap_gen,
-                inv_gen: cur_inv_gen,
+                inv_gen: rt_gen,
             };
             let ds_slot = rt_addr_hash(ds_addr, ds_fmt ^ (fixed_layer as u32), RT_DS_CACHE_LEN - 1);
-            let cached_ds = if discard {
-                None
-            } else {
-                self.rt_ds_cache[ds_slot].as_ref().and_then(|(k, t, iseq)| {
-                    if *k == ds_key && !t.is_disposed() && t.invalidated_sequence() == *iseq {
-                        t.synchronize_memory();
-                        Some(Arc::clone(t))
+            let cached_ds = self.rt_ds_cache[ds_slot].as_ref().and_then(|(k, t, iseq)| {
+                if *k == ds_key && !t.is_disposed() && t.invalidated_sequence() == *iseq {
+                    if discard {
+                        t.discard_data();
                     } else {
-                        None
+                        t.synchronize_memory();
                     }
-                })
-            };
-            depth_stencil = if cached_ds.is_some() {
+                    Some(Arc::clone(t))
+                } else {
+                    None
+                }
+            });
+            depth_stencil = if let Some(ref tex) = cached_ds {
+                deps.texture_cache.lift(tex);
                 cached_ds
             } else {
                 let found = find_or_create_rt_depth_stencil(
@@ -2696,9 +2701,9 @@ where
                     size_hint_width,
                 );
                 if let Some(ref tex) = found {
-                    let post_inv_gen = crate::image::texture::global_texture_invalidate_gen();
+                    let post_rt_gen = deps.texture_cache.rt_cache_generation();
                     let mut store_key = ds_key;
-                    store_key.inv_gen = post_inv_gen;
+                    store_key.inv_gen = post_rt_gen;
                     self.rt_ds_cache[ds_slot] =
                         Some((store_key, Arc::clone(tex), tex.invalidated_sequence()));
                 }
@@ -3475,6 +3480,140 @@ fn constant_buffer_use_mask(buffer_manager: &BufferManager, is_compute: bool, st
     }
 }
 
+/// Zero-allocation constant-buffer reader for graphics texture/image binding commits.
+struct GraphicsCbufReader<'a> {
+    buffer_manager: &'a BufferManager,
+    memory_manager: &'a MemoryManager,
+    root_table: Option<[u8; crate::constants::AMPERE_ROOT_TABLE_BYTES]>,
+}
+
+impl crate::image::texture_bindings_manager::CbufWordReader for GraphicsCbufReader<'_> {
+    #[inline]
+    fn read_word(&self, stage_index: usize, cbuf_slot: i32, word_offset: i32) -> i32 {
+        read_packed_texture_id(
+            self.buffer_manager,
+            self.memory_manager,
+            self.root_table.as_ref(),
+            stage_index,
+            cbuf_slot,
+            word_offset,
+        )
+    }
+
+    fn read_words_strided(
+        &self,
+        stage_index: usize,
+        cbuf_slot: i32,
+        start_word: i32,
+        word_stride: i32,
+        out: &mut [i32],
+    ) {
+        if out.is_empty() {
+            return;
+        }
+        if cbuf_slot == crate::constants::AMPERE_ROOT_TABLE_SLOT {
+            let Some(ref rt) = self.root_table else {
+                out.fill(0);
+                return;
+            };
+            for (i, dst) in out.iter_mut().enumerate() {
+                let w = start_word.wrapping_add((i as i32).wrapping_mul(word_stride));
+                let byte_off = usize::try_from(w).ok().and_then(|idx| idx.checked_mul(4));
+                *dst = match byte_off {
+                    Some(off) if off + 4 <= rt.len() => {
+                        i32::from_le_bytes([rt[off], rt[off + 1], rt[off + 2], rt[off + 3]])
+                    }
+                    _ => 0,
+                };
+            }
+            return;
+        }
+        if cbuf_slot < 0 || (cbuf_slot as usize) >= crate::constants::TOTAL_GP_UNIFORM_BUFFERS {
+            out.fill(0);
+            return;
+        }
+        let stage = stage_index.saturating_sub(1);
+        if stage >= SHADER_STAGES
+            || self
+                .buffer_manager
+                .get_graphics_uniform_buffer_use_mask(stage)
+                & (1u32 << cbuf_slot)
+                == 0
+        {
+            out.fill(0);
+            return;
+        }
+        if start_word < 0 || word_stride <= 0 {
+            for (i, dst) in out.iter_mut().enumerate() {
+                *dst = self.read_word(
+                    stage_index,
+                    cbuf_slot,
+                    start_word.wrapping_add((i as i32).wrapping_mul(word_stride)),
+                );
+            }
+            return;
+        }
+        let stride_u = word_stride as usize;
+        let span_words = (out.len() - 1).saturating_mul(stride_u).saturating_add(1);
+        let span_bytes = span_words.saturating_mul(4);
+        if span_bytes > 262_144 {
+            for (i, dst) in out.iter_mut().enumerate() {
+                *dst = self.read_word(
+                    stage_index,
+                    cbuf_slot,
+                    start_word.wrapping_add((i as i32).wrapping_mul(word_stride)),
+                );
+            }
+            return;
+        }
+
+        use ryujinx_memory::range::AddressRange as _;
+        let bounds =
+            self.buffer_manager
+                .get_uniform_buffer_bounds(false, stage, cbuf_slot as usize);
+        let byte_off = (start_word as u64) * 4;
+        thread_local! {
+            static CBUF_BULK_SCRATCH: std::cell::RefCell<Vec<u8>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        CBUF_BULK_SCRATCH.with(|cell| {
+            let mut raw = cell.borrow_mut();
+            if raw.len() < span_bytes {
+                raw.resize(span_bytes, 0);
+            }
+            let buf = &mut raw[..span_bytes];
+            buf.fill(0);
+            let mut rem = byte_off;
+            let mut written = 0usize;
+            for i in 0..bounds.range.count() {
+                let sub = bounds.range.get_sub_range(i);
+                if rem >= sub.size() {
+                    rem -= sub.size();
+                    continue;
+                }
+                let avail = (sub.size() - rem) as usize;
+                let take = avail.min(span_bytes - written);
+                if sub.address() != crate::memory::memory_manager::PTE_UNMAPPED {
+                    self.memory_manager.physical().read(
+                        sub.address().wrapping_add(rem),
+                        &mut buf[written..written + take],
+                    );
+                }
+                written += take;
+                rem = 0;
+                if written == span_bytes {
+                    break;
+                }
+            }
+            let byte_stride = stride_u * 4;
+            for (i, dst) in out.iter_mut().enumerate() {
+                let off = i * byte_stride;
+                *dst = i32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+            }
+        });
+    }
+}
+
 /// Reads a packed texture/sampler handle out of the bound constant buffers.
 ///
 /// C# resolves the constant buffer per shader stage
@@ -3681,6 +3820,17 @@ fn find_or_create_rt_color<R: Renderer + 'static>(
     if cpu_va == crate::memory::PTE_UNMAPPED {
         return None;
     }
+    if let Some(existing) =
+        texture_cache.find_matching_texture_fast(cpu_va, &info, flags, memory_manager)
+    {
+        if discard {
+            existing.discard_data();
+        } else {
+            existing.synchronize_memory();
+        }
+        texture_cache.lift(&existing);
+        return Some(existing);
+    }
     let size_info = info.calculate_size_info(layer_size);
     let map_stamp =
         memory_manager.snapshot_va_mapping_stamp(info.gpu_address, size_info.total_size as u64);
@@ -3691,7 +3841,9 @@ fn find_or_create_rt_color<R: Renderer + 'static>(
     if texture.info().gpu_address == info.gpu_address && !texture.changed_mapping() {
         texture.set_va_mapping_stamp(map_stamp);
     }
-    texture.synchronize_memory();
+    if !discard {
+        texture.synchronize_memory();
+    }
     Some(texture)
 }
 
@@ -3792,6 +3944,17 @@ fn find_or_create_rt_depth_stencil<R: Renderer + 'static>(
     if cpu_va == crate::memory::PTE_UNMAPPED {
         return None;
     }
+    if let Some(existing) =
+        texture_cache.find_matching_texture_fast(cpu_va, &info, flags, memory_manager)
+    {
+        if discard {
+            existing.discard_data();
+        } else {
+            existing.synchronize_memory();
+        }
+        texture_cache.lift(&existing);
+        return Some(existing);
+    }
     let size_info = info.calculate_size_info(layer_size);
     let map_stamp =
         memory_manager.snapshot_va_mapping_stamp(info.gpu_address, size_info.total_size as u64);
@@ -3802,7 +3965,9 @@ fn find_or_create_rt_depth_stencil<R: Renderer + 'static>(
     if texture.info().gpu_address == info.gpu_address && !texture.changed_mapping() {
         texture.set_va_mapping_stamp(map_stamp);
     }
-    texture.synchronize_memory();
+    if !discard {
+        texture.synchronize_memory();
+    }
     Some(texture)
 }
 
@@ -4972,8 +5137,10 @@ mod tests {
             0x1FFF,
         );
 
-        // 1. Small-index (UShort, raw 1) indexed draw: wraps vb_size and clamps
-        //    to `0x10000 * stride`, keeping the vertex stream synchronized.
+        // 1. Small-index (UShort, raw 1) indexed draw: wraps vb_size, clamps
+        //    to `0x10000 * stride`, and trims trailing unmapped GPU pages to
+        //    the 2 mapped pages (`0x2000`), keeping the vertex stream
+        //    synchronized without extending past mapped physical memory.
         wr(
             &mut fx.state,
             offset_of!(ThreedClassState, index_buffer_state)
@@ -4986,7 +5153,7 @@ mod tests {
             ryujinx_memory::range::AddressRange::size(
                 &fx.bm.vertex_buffer_range(0).get_sub_range(0)
             ),
-            0x10000 * 8
+            0x2000
         );
 
         // 2. Non-indexed draw: wraps vb_size and uses `count * stride`.

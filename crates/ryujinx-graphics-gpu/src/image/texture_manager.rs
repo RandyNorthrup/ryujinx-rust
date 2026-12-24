@@ -27,7 +27,7 @@ use super::sampler::Sampler;
 use super::sampler_pool_cache::SamplerPoolCache;
 use super::texture::Texture;
 use super::texture_binding_info::TextureBindingInfo;
-use super::texture_bindings_manager::{BindingsCommit, TextureBindingsManager};
+use super::texture_bindings_manager::{BindingsCommit, CbufWordReader, TextureBindingsManager};
 use super::texture_cache::TextureCache;
 use super::texture_pool_cache::TexturePoolCache;
 use crate::constants::TOTAL_RENDER_TARGETS;
@@ -570,8 +570,18 @@ impl<R: Renderer + 'static> TextureManager<R> {
 
         let src_fmt = src.info().format_info.format;
         let src_is_srgb = matches!(src_fmt, Format::R8G8B8A8Srgb | Format::B8G8R8A8Srgb);
+        let eff_scale = src.context().effective_res_scale();
         let mut any_blitted = false;
         for dst in &upscale_dsts {
+            if eff_scale > 1.0
+                && matches!(
+                    dst.scale_mode(),
+                    TextureScaleMode::Eligible | TextureScaleMode::Scaled
+                )
+                && (dst.scale_factor() - eff_scale).abs() > f32::EPSILON
+            {
+                dst.set_scale(eff_scale);
+            }
             let dst_fmt = dst.info().format_info.format;
             let dst_is_srgb = matches!(dst_fmt, Format::R8G8B8A8Srgb | Format::B8G8R8A8Srgb);
             let apply_srgb_to_linear = srgb_to_linear && !src_is_srgb && !dst_is_srgb;
@@ -1068,7 +1078,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
     pub fn commit_compute_bindings(
         &mut self,
         renderer: &R,
-        read_cbuf_word: impl Fn(usize, i32, i32) -> i32,
+        read_cbuf_word: impl CbufWordReader,
         memory_manager: &MemoryManager,
         physical_memory: &Arc<PhysicalMemory>,
         texture_pool_cache: &mut TexturePoolCache<R>,
@@ -1110,7 +1120,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
     pub fn commit_graphics_bindings(
         &mut self,
         renderer: &R,
-        read_cbuf_word: impl Fn(usize, i32, i32) -> i32,
+        read_cbuf_word: impl CbufWordReader,
         memory_manager: &MemoryManager,
         physical_memory: &Arc<PhysicalMemory>,
         texture_pool_cache: &mut TexturePoolCache<R>,

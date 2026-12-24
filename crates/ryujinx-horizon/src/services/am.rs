@@ -254,6 +254,10 @@ pub struct AppletStateMachine {
     focus: FocusState,
     operation_mode: OperationMode,
     performance_mode: PerformanceMode,
+    /// Whether the running title is a Switch 2 (`Ounce`) application, reporting
+    /// native 4K (`3840x2160`) docked / 1080p (`1920x1080`) handheld default
+    /// display resolutions via `GetDefaultDisplayResolution`.
+    switch2: bool,
     /// Signalled while a lifecycle message is queued; the guest fetches it via
     /// `ICommonStateGetter::GetEventHandle` and waits on it to know when to
     /// `ReceiveMessage`. Mirrors C# `AppletStateMgr.MessageEvent`.
@@ -274,6 +278,7 @@ impl Default for AppletStateMachine {
             focus: FocusState::InFocus,
             operation_mode: OperationMode::Console,
             performance_mode: PerformanceMode::Boost,
+            switch2: false,
             message_event: ServiceEvent::new(),
         }
     }
@@ -338,6 +343,18 @@ impl AppletStateMachine {
     #[must_use]
     pub const fn operation_mode(&self) -> OperationMode {
         self.operation_mode
+    }
+
+    /// Enables Switch 2 (`Ounce`) native 4K docked (`3840x2160`) / 1080p
+    /// handheld (`1920x1080`) default display resolution reporting.
+    pub const fn set_switch2(&mut self, switch2: bool) {
+        self.switch2 = switch2;
+    }
+
+    /// Whether Switch 2 (`Ounce`) native 4K display reporting is enabled.
+    #[must_use]
+    pub const fn is_switch2(&self) -> bool {
+        self.switch2
     }
 
     /// Change operation mode (and matching performance mode), enqueuing the
@@ -562,15 +579,22 @@ impl IpcService for CommonStateGetter {
                 self.vr_mode_enabled = false;
                 ServiceReply::ok(vec![])
             }
-            // GetDefaultDisplayResolution() -> (u32 width, u32 height): docked
-            // (Console operation mode) is 1920x1080, handheld is 1280x720 -- C#
-            // `AndroidSurfaceComposerClient.GetDisplayInfo` keyed on docked mode.
+            // GetDefaultDisplayResolution() -> (u32 width, u32 height): Switch 2
+            // docked reports native 4K (3840x2160) and handheld 1920x1080; Switch 1
+            // docked reports 1920x1080 and handheld 1280x720.
             csg_command::GET_DEFAULT_DISPLAY_RESOLUTION => {
-                let docked = matches!(
-                    self.applet.lock().expect("applet state").operation_mode(),
-                    OperationMode::Console
-                );
-                let (width, height): (u32, u32) = if docked { (1920, 1080) } else { (1280, 720) };
+                let (switch2, docked) = {
+                    let st = self.applet.lock().expect("applet state");
+                    (
+                        st.is_switch2(),
+                        matches!(st.operation_mode(), OperationMode::Console),
+                    )
+                };
+                let (width, height): (u32, u32) = match (switch2, docked) {
+                    (true, true) => (3840, 2160),
+                    (true, false) | (false, true) => (1920, 1080),
+                    (false, false) => (1280, 720),
+                };
                 let mut out = width.to_le_bytes().to_vec();
                 out.extend_from_slice(&height.to_le_bytes());
                 ServiceReply::ok(out)

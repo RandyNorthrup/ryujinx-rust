@@ -37,6 +37,9 @@ pub type SharedDisplay = Arc<Mutex<DisplayManager>>;
 pub struct CompositorControl {
     /// Encoded [`VSyncMode`]: `0 = Switch`, `1 = Unbounded`, `2 = Custom`.
     vsync_mode: AtomicU8,
+    /// Native console refresh rate in Hz used when `vsync_mode == VSyncMode::Switch`
+    /// (`60` for Switch 1, up to `120` for Switch 2 `Ounce`).
+    native_refresh_hz: AtomicU32,
     /// Custom target refresh rate in Hz (`1..=1000`).
     custom_vsync_hz: AtomicU32,
     /// Whether Turbo Mode is currently active (`F4`).
@@ -52,18 +55,51 @@ impl CompositorControl {
     const VSYNC_UNBOUNDED: u8 = 1;
     const VSYNC_CUSTOM: u8 = 2;
 
-    /// Creates a new control block initialized to `(vsync_mode, custom_vsync_hz, turbo_multiplier)`.
+    /// Creates a new control block initialized to `(vsync_mode, custom_vsync_hz, turbo_multiplier)`
+    /// with a 60 Hz native Switch refresh cadence.
     #[must_use]
     pub fn new(vsync_mode: VSyncMode, custom_vsync_hz: u32, turbo_multiplier: f32) -> Self {
+        Self::with_native_refresh_hz(
+            vsync_mode,
+            VsyncCompositor::SWITCH1_REFRESH_HZ,
+            custom_vsync_hz,
+            turbo_multiplier,
+        )
+    }
+
+    /// Creates a new control block with an explicit native console refresh rate
+    /// (`60` Hz for Switch 1, `120` Hz for Switch 2 max refresh).
+    #[must_use]
+    pub fn with_native_refresh_hz(
+        vsync_mode: VSyncMode,
+        native_refresh_hz: u32,
+        custom_vsync_hz: u32,
+        turbo_multiplier: f32,
+    ) -> Self {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let mult_x100 = (turbo_multiplier.clamp(1.25, 4.0) * 100.0).round() as u32;
         Self {
             vsync_mode: AtomicU8::new(Self::encode_mode(vsync_mode)),
+            native_refresh_hz: AtomicU32::new(native_refresh_hz.clamp(1, 1000)),
             custom_vsync_hz: AtomicU32::new(custom_vsync_hz.clamp(1, 1000)),
             turbo_enabled: AtomicBool::new(false),
             turbo_multiplier_x100: AtomicU32::new(mult_x100.clamp(125, 400)),
             paused: AtomicBool::new(false),
         }
+    }
+
+    /// Returns the native console refresh rate in Hz (`60` for Switch 1, up to `120` for Switch 2).
+    #[must_use]
+    pub fn native_refresh_hz(&self) -> u32 {
+        self.native_refresh_hz
+            .load(Ordering::Acquire)
+            .clamp(1, 1000)
+    }
+
+    /// Updates the native console refresh rate in Hz live.
+    pub fn set_native_refresh_hz(&self, hz: u32) {
+        self.native_refresh_hz
+            .store(hz.clamp(1, 1000), Ordering::Release);
     }
 
     const fn encode_mode(mode: VSyncMode) -> u8 {
@@ -138,12 +174,20 @@ impl CompositorControl {
     }
 
     /// Returns the base unscaled guest-time frame interval in nanoseconds
-    /// (`16.666 ms` for Switch, `1e9 / custom_hz` for Custom).
+    /// (`16.666 ms` at 60 Hz Switch 1, `8.333 ms` at 120 Hz Switch 2, or
+    /// `1e9 / custom_hz` for Custom).
     #[must_use]
     pub fn base_guest_interval_ns(&self) -> u64 {
         match self.vsync_mode() {
             VSyncMode::Custom => 1_000_000_000 / u64::from(self.custom_vsync_hz()),
-            VSyncMode::Switch | VSyncMode::Unbounded => VsyncCompositor::FRAME_INTERVAL_NS,
+            VSyncMode::Switch | VSyncMode::Unbounded => {
+                let hz = self.native_refresh_hz();
+                if hz == VsyncCompositor::SWITCH1_REFRESH_HZ {
+                    VsyncCompositor::FRAME_INTERVAL_NS
+                } else {
+                    1_000_000_000 / u64::from(hz)
+                }
+            }
         }
     }
 
@@ -195,8 +239,14 @@ pub struct VsyncCompositor {
 }
 
 impl VsyncCompositor {
-    /// The Switch display refreshes at 60 Hz (16.666 ms per frame).
+    /// Original Switch (`NX`) display refresh rate (60 Hz).
+    pub const SWITCH1_REFRESH_HZ: u32 = 60;
+    /// Nintendo Switch 2 (`Ounce`) maximum display refresh rate (120 Hz).
+    pub const SWITCH2_MAX_REFRESH_HZ: u32 = 120;
+    /// The Switch 1 display refreshes at 60 Hz (16.666 ms per frame).
     const FRAME_INTERVAL_NS: u64 = 16_666_667;
+    /// The Switch 2 display maximum refresh cadence at 120 Hz (8.333 ms per frame).
+    pub const SWITCH2_FRAME_INTERVAL_NS: u64 = 8_333_333;
 
     /// Wait until `next_vsync_wall` (one `wall_interval_ns` real-time display
     /// refresh tick, never stalled by background or sibling-thread JIT
@@ -210,9 +260,10 @@ impl VsyncCompositor {
     ) {
         let interval = Duration::from_nanos(wall_interval_ns.max(1_000_000));
         // Sleep via a high-resolution waitable timer for the bulk of the
-        // interval and briefly spin for the final ~2.5 ms so Windows wake jitter
-        // never overshoots 30/60 Hz Switch display deadlines.
-        let spin_margin = Duration::from_micros(2500);
+        // interval and briefly spin for the final fraction (up to 2.5 ms at
+        // 60 Hz, capped to 1/4 of the frame interval at 120/240 Hz) so host
+        // wake jitter never overshoots 30/60/120 Hz display deadlines.
+        let spin_margin = Duration::from_micros(2500).min(interval / 4);
         while !stop.load(Ordering::Acquire) {
             let now = std::time::Instant::now();
             let Some(remaining) = next_vsync_wall.checked_duration_since(now) else {
@@ -593,6 +644,7 @@ pub enum DisplayError {
 
 /// The display manager: opens displays and their layers.
 #[derive(Debug, Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct DisplayManager {
     /// Compositor-side displays (where layers live) -- C# `SurfaceFlinger`.
     displays: HashMap<u64, Display>,
@@ -636,8 +688,12 @@ pub struct DisplayManager {
     /// Shared `nvmap` table (shared with `nvdrv` sessions) used to resolve
     /// queued `NvGraphicBuffer` handles to guest CPU addresses for presentation.
     nvmap: Option<Arc<Mutex<super::nvmap::NvMap>>>,
-    /// Whether the console is currently docked (`1920x1080`) vs handheld (`1280x720`).
+    /// Whether the console is currently docked (`1920x1080` on Switch 1,
+    /// `3840x2160` on Switch 2) vs handheld (`1280x720` / `1920x1080`).
     docked: bool,
+    /// Whether the booted application is a Switch 2 (`Ounce`) title, enabling
+    /// native 4K (`3840x2160`) docked / 1080p (`1920x1080`) handheld modes.
+    switch2: bool,
 }
 
 impl DisplayManager {
@@ -647,9 +703,15 @@ impl DisplayManager {
         Self::default()
     }
 
-    /// Sets whether the console is currently docked (`1920x1080`) or handheld (`1280x720`).
+    /// Sets whether the console is currently docked or handheld.
     pub const fn set_docked(&mut self, docked: bool) {
         self.docked = docked;
+    }
+
+    /// Enables or disables Switch 2 (`Ounce`) native 4K docked (`3840x2160`)
+    /// and 1080p handheld (`1920x1080`) display modes.
+    pub const fn set_switch2(&mut self, switch2: bool) {
+        self.switch2 = switch2;
     }
 
     /// Returns whether the console is currently docked.
@@ -658,13 +720,24 @@ impl DisplayManager {
         self.docked
     }
 
-    /// Returns the active display resolution (`1920x1080` docked, `1280x720` handheld).
+    /// Returns the docked resolution (`3840x2160` on Switch 2, `1920x1080` on Switch 1).
+    #[must_use]
+    pub const fn docked_resolution(&self) -> (u64, u64) {
+        if self.switch2 {
+            DOCKED_RESOLUTION_S2
+        } else {
+            DOCKED_RESOLUTION
+        }
+    }
+
+    /// Returns the active display resolution (`3840x2160` docked / `1920x1080`
+    /// handheld on Switch 2; `1920x1080` docked / `1280x720` handheld on Switch 1).
     #[must_use]
     pub const fn resolution(&self) -> (u64, u64) {
-        if self.docked {
-            DOCKED_RESOLUTION
-        } else {
-            HANDHELD_RESOLUTION
+        match (self.switch2, self.docked) {
+            (true, true) => DOCKED_RESOLUTION_S2,
+            (true, false) | (false, true) => DOCKED_RESOLUTION,
+            (false, false) => HANDHELD_RESOLUTION,
         }
     }
 
@@ -1031,11 +1104,14 @@ mod system_command {
     pub const GET_DISPLAY_MODE: u32 = 3200;
 }
 
-/// The resolution `vi` reports for a display in handheld (undocked) mode.
+/// The resolution `vi` reports for a display in handheld (undocked) mode on Switch 1.
 const HANDHELD_RESOLUTION: (u64, u64) = (1280, 720);
 
-/// The resolution `vi` reports for a display in docked console mode.
+/// The resolution `vi` reports for a display in docked Switch 1 / handheld Switch 2 mode.
 const DOCKED_RESOLUTION: (u64, u64) = (1920, 1080);
+
+/// The resolution `vi` reports for a display in docked Switch 2 (`Ounce`) 4K TV mode.
+const DOCKED_RESOLUTION_S2: (u64, u64) = (3840, 2160);
 
 /// The refresh rate `GetDisplayMode` reports (Hz).
 const DISPLAY_REFRESH_RATE: f32 = 60.0;
@@ -1191,7 +1267,7 @@ impl ApplicationDisplayService {
 ///
 /// Reports the primary `"Default"` display as a 0x60-byte `nn::vi::DisplayInfo`
 /// struct, matching C# `ApplicationDisplayService.ListDisplays`.
-fn list_displays_reply(ctx: &ServiceContext) -> ServiceReply {
+fn list_displays_reply(ctx: &ServiceContext, docked_res: (u64, u64)) -> ServiceReply {
     const DISPLAY_INFO_SIZE: usize = 0x60;
     let max_entries = ctx
         .request
@@ -1207,8 +1283,8 @@ fn list_displays_reply(ctx: &ServiceContext) -> ServiceReply {
     info[..7].copy_from_slice(b"Default");
     info[0x40] = 1; // LayerLimitEnabled = true
     info[0x48..0x50].copy_from_slice(&1u64.to_le_bytes()); // LayerLimitMax = 1
-    info[0x50..0x58].copy_from_slice(&DOCKED_RESOLUTION.0.to_le_bytes()); // Width = 1920
-    info[0x58..0x60].copy_from_slice(&DOCKED_RESOLUTION.1.to_le_bytes()); // Height = 1080
+    info[0x50..0x58].copy_from_slice(&docked_res.0.to_le_bytes()); // Width (1920 S1 / 3840 S2)
+    info[0x58..0x60].copy_from_slice(&docked_res.1.to_le_bytes()); // Height (1080 S1 / 2160 S2)
     ServiceReply {
         output: 1u64.to_le_bytes().to_vec(),
         recv_data: info,
@@ -1315,7 +1391,7 @@ impl IpcService for ApplicationDisplayService {
         let mut displays = self.displays.lock();
         match ctx.command_id {
             // ListDisplays() -> (u64 count, buffer<nn::vi::DisplayInfo, 6>).
-            vi_command::LIST_DISPLAYS => list_displays_reply(ctx),
+            vi_command::LIST_DISPLAYS => list_displays_reply(ctx, displays.docked_resolution()),
             vi_command::OPEN_DISPLAY => {
                 // C# `OpenDisplay` reads at most the first 8 bytes of the
                 // `nn::vi::DisplayName` block, keeping only printable ASCII --
@@ -2202,6 +2278,19 @@ mod tests {
         assert!(ctrl.paused());
         ctrl.set_paused(false);
         assert!(!ctrl.paused());
+
+        // Switch 2 native 120 Hz display cadence (8.333 ms per refresh).
+        let s2_ctrl = super::CompositorControl::with_native_refresh_hz(
+            VSyncMode::Switch,
+            super::VsyncCompositor::SWITCH2_MAX_REFRESH_HZ,
+            120,
+            2.0,
+        );
+        assert_eq!(s2_ctrl.native_refresh_hz(), 120);
+        assert_eq!(
+            s2_ctrl.effective_pacing(),
+            (false, super::VsyncCompositor::SWITCH2_FRAME_INTERVAL_NS)
+        );
     }
 
     #[test]

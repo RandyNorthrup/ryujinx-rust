@@ -816,7 +816,7 @@ export default {
                 return jsonResponse({
                     ok: true,
                     service: "switchemu-compat-portal",
-                    version: env.PORTAL_VERSION ?? "0.3.0",
+                    version: env.PORTAL_VERSION ?? "0.4.0",
                 });
             }
             if (path === "/api/stats" && request.method === "GET") {

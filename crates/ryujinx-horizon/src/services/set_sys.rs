@@ -299,10 +299,13 @@ impl IpcService for SetSys {
                 lang[..5].copy_from_slice(b"en-US");
                 ServiceReply::ok(lang.to_vec())
             }
-            // GetTvSettings(31) -> TvSettings (0x20 bytes; 1080p, Stereo, RGB Full).
+            // GetTvSettings(31) -> TvSettings (0x20 bytes; TvResolution::Auto=0,
+            // RgbRange::Auto=0, gamma=1.0, contrast_ratio=1.0).
             31 => {
                 let mut tv = vec![0u8; 0x20];
-                tv[4..8].copy_from_slice(&2u32.to_le_bytes()); // TvResolution = 1080p
+                tv[4..8].copy_from_slice(&0u32.to_le_bytes()); // TvResolution = Auto (selects native 1080p S1 / 2160p S2)
+                tv[0x18..0x1C].copy_from_slice(&1.0f32.to_le_bytes()); // tv_gamma = 1.0
+                tv[0x1C..0x20].copy_from_slice(&1.0f32.to_le_bytes()); // contrast_ratio = 1.0
                 ServiceReply::ok(tv)
             }
             // GetAudioOutputMode(35) / GetPlatformRegion(99) / GetRegionCode(146) -> s32 (1).

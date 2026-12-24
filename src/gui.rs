@@ -48,9 +48,9 @@ use crate::compat_report::{
 };
 use crate::config::{
     CHEAT_ARCHIVE_URL, DRAM_SIZE_OPTIONS, EmulatorConfig, GameConfigOverride, MAX_RES_SCALE,
-    MIN_RES_SCALE, RES_SCALE_PRESETS, VramUsageModeConfig, download_and_install_cheat_archive,
-    install_cheat_archive_zip, install_firmware, install_keys, install_mod_zip,
-    sanitize_dram_size_gib, sanitize_res_scale,
+    MIN_RES_SCALE, REFRESH_RATE_PRESETS, RES_SCALE_PRESETS, VramUsageModeConfig,
+    download_and_install_cheat_archive, install_cheat_archive_zip, install_firmware, install_keys,
+    install_mod_zip, sanitize_dram_size_gib, sanitize_res_scale,
 };
 use crate::crash_report::{
     CrashDumpRecord, DIAGNOSTIC_DUMP_API_URL, DISCORD_INVITE_URL, DiagnosticDumpBundle,
@@ -566,6 +566,7 @@ enum Message {
     SelectScaling(UiScaling),
     FsrLevelChanged(i32),
     ResScaleChanged(f32),
+    ToggleTarget4k(bool),
     CustomVsyncHzChanged(u32),
     ToggleAsyncShaders(bool),
     ToggleSkipDraw(bool),
@@ -1072,6 +1073,10 @@ impl RyujinxGui {
             Message::FsrLevelChanged(v) => self.config.scaling_filter_level = v,
             Message::ResScaleChanged(v) => {
                 self.config.res_scale = sanitize_res_scale((v * 4.0).round() / 4.0);
+            }
+            Message::ToggleTarget4k(v) => {
+                self.config.target_4k = v;
+                let _ = self.config.save(&self.data_dir);
             }
             Message::CustomVsyncHzChanged(hz) => {
                 self.config.custom_vsync_interval = hz.clamp(15, 360);
@@ -2078,6 +2083,14 @@ impl RyujinxGui {
                 self.config.res_scale = QUICK_SCALES[(pos + 1) % QUICK_SCALES.len()];
                 let _ = self.config.save(&self.data_dir);
             }
+            BigPictureCommand::ToggleTarget4k => {
+                self.config.target_4k = !self.config.target_4k;
+                let _ = self.config.save(&self.data_dir);
+                self.big_picture.banner = Some(format!(
+                    "Native 4K Auto (3840x2160): {}",
+                    if self.config.target_4k { "ON" } else { "OFF" }
+                ));
+            }
             BigPictureCommand::ToggleJoycon2Mouse => {
                 self.config.joycon2_mouse_mode = !self.config.joycon2_mouse_mode;
                 let _ = self.config.save(&self.data_dir);
@@ -2837,6 +2850,25 @@ impl RyujinxGui {
                     );
                 }
 
+                let mut hz_preset_row = row![].spacing(4);
+                for &hz in REFRESH_RATE_PRESETS {
+                    let active = self.config.custom_vsync_interval == hz;
+                    let label = if hz == 120 {
+                        "120 Hz (S2 Max)".to_owned()
+                    } else {
+                        format!("{hz} Hz")
+                    };
+                    hz_preset_row = hz_preset_row.push(
+                        button(text(label).size(12))
+                            .style(if active {
+                                button::primary
+                            } else {
+                                button::secondary
+                            })
+                            .on_press(Message::CustomVsyncHzChanged(hz)),
+                    );
+                }
+
                 column![
                     text("GPU Renderer & Presentation").size(18),
                     row![
@@ -2871,6 +2903,7 @@ impl RyujinxGui {
                             Message::CustomVsyncHzChanged
                         )
                         .width(240),
+                        hz_preset_row,
                     ]
                     .spacing(10)
                     .align_y(Alignment::Center),
@@ -2893,6 +2926,9 @@ impl RyujinxGui {
                     row![text("Scale Presets:").width(180), preset_row]
                         .spacing(10)
                         .align_y(Alignment::Center),
+                    checkbox(self.config.target_4k)
+                        .label("Native 4K Auto (3840x2160 — auto-scales sub-4K Switch 1 & 2 titles without overscaling native 4K)")
+                        .on_toggle(Message::ToggleTarget4k),
                     row![
                         text("Anisotropic Filtering:").width(180),
                         pick_list(

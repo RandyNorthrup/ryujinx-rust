@@ -44,6 +44,10 @@ static RPE_BUF_BREAK_SPARSE: AtomicU64 = AtomicU64::new(0);
 static RPE_BUF_BREAK_GPU_WR: AtomicU64 = AtomicU64::new(0);
 static RPE_BUF_BREAK_STG: AtomicU64 = AtomicU64::new(0);
 static RPE_BUF_BREAK_BYTES: AtomicU64 = AtomicU64::new(0);
+static SET_DATA_CPU_DIRECT: AtomicU64 = AtomicU64::new(0);
+static SET_DATA_GPU_RANGE: AtomicU64 = AtomicU64::new(0);
+static SET_DATA_GPU_BDA_ONLY: AtomicU64 = AtomicU64::new(0);
+static SET_DATA_GPU_SPARSE: AtomicU64 = AtomicU64::new(0);
 
 use ash::vk;
 use gpu_allocator::MemoryLocation;
@@ -369,7 +373,7 @@ impl VulkanBuffer {
         if device.buffer_device_address_supported() {
             usage |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
         }
-        let is_host_cached = device.has_unified_host_cached();
+        let is_host_cached = device.host_buffers_are_cached();
         let min_align = if sparse_compatible { 65_536 } else { 1 };
         let (buffer, allocation) = device.create_host_buffer_aligned(
             size.max(1),
@@ -534,7 +538,7 @@ impl VulkanBuffer {
             composite_cache: Vec::new(),
             canonical_gpu_update_sub: 0,
             shadow_pages: HashMap::new(),
-            is_host_cached: device.has_unified_host_cached(),
+            is_host_cached: device.host_buffers_are_cached(),
             sparse_backings: Some(backings),
             is_sparse_aliased: false,
             bda_exposed: false,
@@ -765,9 +769,36 @@ impl VulkanBuffer {
         }
     }
 
+    /// Remove any tracked `shadow_pages` overlapping `[offset, offset + len)`
+    /// (used for large GPU uploads > 64 KiB that `try_composite_mirror` never
+    /// composites, avoiding wasteful 4 KiB heap snapshots).
+    #[inline]
+    fn invalidate_shadow_pages_range(&mut self, offset: usize, len: usize) {
+        if self.shadow_pages.is_empty() || len == 0 {
+            return;
+        }
+        let end = offset.saturating_add(len).min(self.size);
+        if offset >= end {
+            return;
+        }
+        let first_page = offset / SHADOW_PAGE_SIZE;
+        let last_page = (end - 1) / SHADOW_PAGE_SIZE;
+        for page in first_page..=last_page {
+            self.shadow_pages.remove(&page);
+        }
+    }
+
     /// Lazily snapshot and update sparse 4 KiB `shadow_pages` for an in-flight
     /// CPU-sourced GPU upload (mirror or staging copy) **before** `mark_gpu_update`.
     fn update_shadow_pages_for_gpu_write(&mut self, retired: u64, offset: usize, data: &[u8]) {
+        if !self.is_host_cached {
+            // Never read back from uncached write-combined (WC) PCIe BAR memory
+            // on discrete GPUs (~15 MB/s per 4 KiB page); drop any stale shadow
+            // pages in the overwritten range so `try_composite_mirror` falls back
+            // cleanly to mirror draining.
+            self.invalidate_shadow_pages_range(offset, data.len());
+            return;
+        }
         let end = offset.saturating_add(data.len()).min(self.size);
         if offset >= end {
             return;
@@ -1502,11 +1533,18 @@ impl BufferRegistry {
             } else {
                 0
             };
+            let diag_sd = diag_rpe_bcp_enabled();
             let res = if buffer.is_sparse() {
+                if diag_sd {
+                    SET_DATA_GPU_SPARSE.fetch_add(1, AtomicOrdering::Relaxed);
+                }
                 Some((buffer.handle(), len, current_sub, false, 3u8))
             } else if let Some((max_sub, covered_in_current)) =
                 buffer.range_in_use_state(retired, current_sub, offset, len)
             {
+                if diag_sd {
+                    SET_DATA_GPU_RANGE.fetch_add(1, AtomicOrdering::Relaxed);
+                }
                 let eff_sub = max_sub.max(bda_active_sub);
                 // Mid-pass staging mirrors NEVER mutate canonical `vk_buf` on CPU
                 // until `end_render_pass_reason` drains them with a full shader->transfer
@@ -1530,6 +1568,9 @@ impl BufferRegistry {
                     mirror_code,
                 ))
             } else if bda_active_sub > 0 {
+                if diag_sd {
+                    SET_DATA_GPU_BDA_ONLY.fetch_add(1, AtomicOrdering::Relaxed);
+                }
                 let mirror_code = if len > 1_048_576 {
                     1u8
                 } else if buffer.is_sparse_aliased {
@@ -1539,6 +1580,9 @@ impl BufferRegistry {
                 };
                 Some((buffer.handle(), len, bda_active_sub, false, mirror_code))
             } else {
+                if diag_sd {
+                    SET_DATA_CPU_DIRECT.fetch_add(1, AtomicOrdering::Relaxed);
+                }
                 if buffer.is_quad_index_source {
                     buffer.prune_pending_updates(retired);
                 }
@@ -1560,9 +1604,10 @@ impl BufferRegistry {
             // Only poll fences when every referencing submission is already
             // submitted (`max_sub < current_sub`); a range referenced by the
             // still-recording command buffer (`max_sub >= current_sub`) cannot
-            // possibly have retired yet.
+            // possibly have retired yet. Throttle repeated `NOT_READY` polls to
+            // avoid 200k+ WDDM `vkGetFenceStatus` locks in tight upload bursts.
             let new_retired = if max_sub < current_sub {
-                let polled = device.recorder().reclaim_nonblocking(&device);
+                let polled = device.reclaim_nonblocking_throttled();
                 if polled > retired {
                     let mut buffers = self.buffers.lock().expect("buffers");
                     if let Some(buffer) = buffers.get_mut(handle) {
@@ -1644,7 +1689,11 @@ impl BufferRegistry {
             if let Some(sub_id) = sub_id {
                 let mut buffers = self.buffers.lock().expect("buffers");
                 let backings = if let Some(buffer) = buffers.get_mut(handle) {
-                    buffer.update_shadow_pages_for_gpu_write(new_retired, offset, slice);
+                    if len <= 65_536 {
+                        buffer.update_shadow_pages_for_gpu_write(new_retired, offset, slice);
+                    } else {
+                        buffer.invalidate_shadow_pages_range(offset, len);
+                    }
                     buffer.canonical_gpu_update_sub = buffer.canonical_gpu_update_sub.max(sub_id);
                     buffer.mark_gpu_update(sub_id, new_retired, offset, slice);
                     if !(covered_in_current && sub_id == current_sub) {
@@ -1694,13 +1743,15 @@ impl BufferRegistry {
         let stages = buffer_pipeline_stages(device);
         let len = data.len();
 
-        if len <= 65_536 && offset % 4 == 0 && len % 4 == 0 {
+        if len <= 4_096 && offset % 4 == 0 && len % 4 == 0 {
             let mut rec = device.recorder();
-            let (_, cmd) = rec.begin_buffer_upload_in_batch(device, dst, stages).ok()?;
+            let (_, cmd) = rec
+                .begin_buffer_upload_in_batch(device, dst, offset, len as u64, stages)
+                .ok()?;
             let sub_id = rec.current_submission_id();
             // SAFETY: `cmd` is recording outside a render pass with the batch
             // pre-barrier already emitted; `offset` and `data.len()` are
-            // multiples of 4 and `<= 65536`.
+            // multiples of 4 and `<= 4096`.
             unsafe {
                 dev.cmd_update_buffer(cmd, dst, offset, data);
             }
@@ -1710,7 +1761,9 @@ impl BufferRegistry {
         }
 
         let mut rec = device.recorder();
-        let (_, cmd) = rec.begin_buffer_upload_in_batch(device, dst, stages).ok()?;
+        let (_, cmd) = rec
+            .begin_buffer_upload_in_batch(device, dst, offset, len as u64, stages)
+            .ok()?;
         let sub_id = rec.current_submission_id();
 
         let mut dedicated: Option<(vk::Buffer, Allocation)> = None;
@@ -1722,7 +1775,7 @@ impl BufferRegistry {
                     .create_host_buffer(
                         len,
                         vk::BufferUsageFlags::TRANSFER_SRC,
-                        MemoryLocation::CpuToGpu,
+                        device.host_buffer_location(),
                     )
                     .ok()?;
                 let ptr = alloc.mapped_ptr()?.as_ptr().cast::<u8>();
@@ -2877,6 +2930,15 @@ impl BufferRegistry {
                 "[diag-rpe-buf] mirror_ok={mok} breaks={} ({:.1}MiB big={bbig} quad={bquad} sparse={bsp} gpu_wr={bgw} stg={bstg})",
                 bbig + bquad + bsp + bgw + bstg,
                 bbytes as f64 / (1024.0 * 1024.0),
+            );
+        }
+        let sd_cpu = SET_DATA_CPU_DIRECT.swap(0, AtomicOrdering::Relaxed);
+        let sd_rng = SET_DATA_GPU_RANGE.swap(0, AtomicOrdering::Relaxed);
+        let sd_bda = SET_DATA_GPU_BDA_ONLY.swap(0, AtomicOrdering::Relaxed);
+        let sd_sp = SET_DATA_GPU_SPARSE.swap(0, AtomicOrdering::Relaxed);
+        if sd_cpu + sd_rng + sd_bda + sd_sp > 0 {
+            eprintln!(
+                "[diag-set-data] cpu={sd_cpu} gpu_range={sd_rng} gpu_bda_only={sd_bda} gpu_sparse={sd_sp}"
             );
         }
     }

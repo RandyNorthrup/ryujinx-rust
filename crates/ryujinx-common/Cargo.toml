@@ -23,7 +23,6 @@ static_assertions = { workspace = true }
 xxhash-rust = { workspace = true }
 regex = { workspace = true }
 uuid = { workspace = true }
-chrono = { workspace = true }
 config = { workspace = true }
 memmap2 = { workspace = true }
 csv = { workspace = true }

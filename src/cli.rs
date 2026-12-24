@@ -129,13 +129,18 @@ pub struct CliArgs {
     #[arg(long, value_enum)]
     pub vsync_mode: Option<CliVSyncMode>,
 
-    /// Custom target refresh rate in Hz when `--vsync-mode custom` is active.
+    /// Custom target refresh rate in Hz when `--vsync-mode custom` is active (default: `120` Hz for Switch 2 max refresh).
     #[arg(long)]
     pub custom_refresh_rate: Option<u32>,
 
     /// Internal resolution scale multiplier (`0.5`..=`8.0`, e.g. `0.75`, `1.5`, `2.0`, `4.0`).
     #[arg(long)]
     pub resolution_scale: Option<f32>,
+
+    /// Automatically target true native 4K (`3840x2160`) output across Switch 1 & Switch 2
+    /// titles without overscaling already-4K Switch 2 games.
+    #[arg(long)]
+    pub native_4k: bool,
 
     /// Show the in-window Vulkan performance HUD overlay (`F3` toggles at runtime).
     #[arg(long)]
@@ -419,5 +424,9 @@ mod tests {
             dump_custom.export_dump,
             Some(Some(std::path::PathBuf::from("/tmp/out.zip")))
         );
+
+        let native4k = CliArgs::try_parse_from(["ryujinx", "/games/starfox.nup", "--native-4k"])
+            .expect("parse native-4k flag");
+        assert!(native4k.native_4k);
     }
 }

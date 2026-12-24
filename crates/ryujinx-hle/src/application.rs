@@ -614,6 +614,81 @@ const NUP_DISK_CACHE_THRESHOLD_BYTES: u64 = 128 * 1024 * 1024;
 /// Process-unique counter for ephemeral disk-backed `.nup` cache files.
 static NEXT_NUP_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
+/// Selects a temp directory suitable for materializing a decompressed `.nup`
+/// extent of `uncompressed_size` bytes.
+///
+/// On Linux/Unix, `std::env::temp_dir()` is commonly `/tmp` on a RAM-backed
+/// `tmpfs` capped at 50% of physical RAM (e.g. 7.8 GiB on a 16 GiB host).
+/// Streaming a 10-20 GiB Switch 2 archive (such as *Orbitals*) into `/tmp`
+/// exhausts `tmpfs` with `ENOSPC` and starves host RAM. Prefer disk-backed
+/// directories (`/var/tmp`, `$XDG_CACHE_HOME`, `$HOME/.cache`) that have
+/// sufficient free space (`uncompressed_size + 256 MiB` headroom) before
+/// falling back to `std::env::temp_dir()`.
+fn select_nup_temp_dir(uncompressed_size: u64) -> PathBuf {
+    if let Some(override_dir) = std::env::var_os("RYUJINX_NUP_TEMP_DIR") {
+        let p = PathBuf::from(override_dir);
+        if p.is_dir() {
+            return p;
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        const HEADROOM_BYTES: u64 = 256 * 1024 * 1024;
+        let required = uncompressed_size.saturating_add(HEADROOM_BYTES);
+
+        let mut candidates: Vec<PathBuf> = Vec::with_capacity(5);
+        // Honor an explicit non-`/tmp` `TMPDIR` first, then FHS disk-backed
+        // `/var/tmp`, then user cache directories, and finally `temp_dir()`.
+        if let Some(tmpdir) = std::env::var_os("TMPDIR") {
+            let p = PathBuf::from(tmpdir);
+            if p != std::path::Path::new("/tmp") && p.is_dir() {
+                candidates.push(p);
+            }
+        }
+        let var_tmp = PathBuf::from("/var/tmp");
+        if var_tmp.is_dir() && !candidates.contains(&var_tmp) {
+            candidates.push(var_tmp);
+        }
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
+            let p = PathBuf::from(xdg);
+            if p.is_dir() && !candidates.contains(&p) {
+                candidates.push(p);
+            }
+        } else if let Some(home) = std::env::var_os("HOME") {
+            let p = PathBuf::from(home).join(".cache");
+            if p.is_dir() && !candidates.contains(&p) {
+                candidates.push(p);
+            }
+        }
+        let fallback = std::env::temp_dir();
+        if fallback.is_dir() && !candidates.contains(&fallback) {
+            candidates.push(fallback.clone());
+        }
+
+        let mut best: Option<(PathBuf, u64)> = None;
+        for dir in candidates {
+            let free = ryujinx_common::system_interop::host_volume_space(&dir, true).unwrap_or(0);
+            if free >= required {
+                return dir;
+            }
+            if best.as_ref().is_none_or(|(_, best_free)| free > *best_free) {
+                best = Some((dir, free));
+            }
+        }
+        if let Some((dir, _)) = best {
+            return dir;
+        }
+        fallback
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = uncompressed_size;
+        std::env::temp_dir()
+    }
+}
+
 /// An ephemeral, OS-page-cached temp file holding a decompressed
 /// multi-hundred-MB or multi-GB `.nup` extent, served via lock-free positioned
 /// reads (`seek_read` / `read_at`) with zero `unsafe` code.
@@ -626,13 +701,7 @@ struct DiskCachedExtent {
 }
 
 impl DiskCachedExtent {
-    fn create_from_extent(
-        whole: &[u8],
-        extent_offset: u64,
-        extent_size: u64,
-        uncompressed_size: u64,
-        codec: NupCodec,
-    ) -> Option<Self> {
+    fn open_temp_file(uncompressed_size: u64) -> Option<(std::fs::File, PathBuf)> {
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true).write(true).create_new(true);
         #[cfg(windows)]
@@ -645,21 +714,36 @@ impl DiskCachedExtent {
             opts.custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
         }
 
+        let temp_dir = select_nup_temp_dir(uncompressed_size);
         let pid = std::process::id();
-        let mut opened: Option<(std::fs::File, PathBuf)> = None;
         for _ in 0..16 {
             let id = NEXT_NUP_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("switchemu_nup_{pid}_{id}.bin"));
+            let path = temp_dir.join(format!("switchemu_nup_{pid}_{id}.bin"));
             match opts.open(&path) {
-                Ok(file) => {
-                    opened = Some((file, path));
-                    break;
-                }
+                Ok(file) => return Some((file, path)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(_) => return None,
+                Err(e) => {
+                    tracing::warn!(
+                        dir = %temp_dir.display(),
+                        uncompressed_size,
+                        error = %e,
+                        "failed to open ephemeral disk cache file for NUP extent"
+                    );
+                    return None;
+                }
             }
         }
-        let (mut file, path) = opened?;
+        None
+    }
+
+    fn create_from_extent(
+        whole: &[u8],
+        extent_offset: u64,
+        extent_size: u64,
+        uncompressed_size: u64,
+        codec: NupCodec,
+    ) -> Option<Self> {
+        let (mut file, path) = Self::open_temp_file(uncompressed_size)?;
         #[cfg(unix)]
         {
             // Unlink immediately on Unix so the kernel reclaims the inode
@@ -674,7 +758,7 @@ impl DiskCachedExtent {
             let _ = std::fs::remove_file(&path);
             return None;
         }
-        let write_ok = {
+        let write_res: Result<(), String> = {
             let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, &file);
             copy_nup_extent_to_writer(
                 whole,
@@ -684,10 +768,16 @@ impl DiskCachedExtent {
                 codec,
                 &mut writer,
             )
-            .is_ok()
-                && writer.flush().is_ok()
+            .map_err(|e| e.to_string())
+            .and_then(|()| writer.flush().map_err(|e| e.to_string()))
         };
-        if !write_ok {
+        if let Err(e) = write_res {
+            tracing::warn!(
+                path = %path.display(),
+                uncompressed_size,
+                error = %e,
+                "failed to stream compressed NUP extent to disk cache"
+            );
             drop(file);
             let _ = std::fs::remove_file(&path);
             return None;
@@ -718,29 +808,7 @@ impl DiskCachedExtent {
                 if extent_offset.saturating_add(extent_size) > *len {
                     return None;
                 }
-                let mut opts = std::fs::OpenOptions::new();
-                opts.read(true).write(true).create_new(true);
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::OpenOptionsExt;
-                    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
-                    opts.custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
-                }
-                let pid = std::process::id();
-                let mut opened: Option<(std::fs::File, PathBuf)> = None;
-                for _ in 0..16 {
-                    let id = NEXT_NUP_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-                    let path = std::env::temp_dir().join(format!("switchemu_nup_{pid}_{id}.bin"));
-                    match opts.open(&path) {
-                        Ok(f) => {
-                            opened = Some((f, path));
-                            break;
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                        Err(_) => return None,
-                    }
-                }
-                let (mut dst_file, path) = opened?;
+                let (mut dst_file, path) = Self::open_temp_file(uncompressed_size)?;
                 #[cfg(unix)]
                 {
                     let _ = std::fs::remove_file(&path);
@@ -756,7 +824,7 @@ impl DiskCachedExtent {
                     offset: extent_offset,
                     remaining: extent_size,
                 };
-                let write_ok = {
+                let write_res: Result<(), String> = {
                     let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, &dst_file);
                     copy_nup_extent_from_reader(
                         reader,
@@ -765,10 +833,16 @@ impl DiskCachedExtent {
                         codec,
                         &mut writer,
                     )
-                    .is_ok()
-                        && writer.flush().is_ok()
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| writer.flush().map_err(|e| e.to_string()))
                 };
-                if !write_ok {
+                if let Err(e) = write_res {
+                    tracing::warn!(
+                        path = %path.display(),
+                        uncompressed_size,
+                        error = %e,
+                        "failed to stream compressed NUP extent from file to disk cache"
+                    );
                     drop(dst_file);
                     let _ = std::fs::remove_file(&path);
                     return None;
@@ -1182,14 +1256,15 @@ impl DataStorage for NupRomFsStorage {
                             }
                         }
                         NupCodec::Zstd | NupCodec::Lz4Block => {
-                            let (hit_or_slot, disk_threshold) = {
+                            let (hit_or_slot, disk_threshold, max_ram_bytes) = {
                                 let mut cache = self.cache.lock();
                                 let thresh = cache.disk_threshold;
+                                let max_ram = cache.max_ram_bytes;
                                 let res = cache
                                     .get(ext_idx)
                                     .map_or_else(|| Err(cache.acquire_inflight(ext_idx)), Ok);
                                 drop(cache);
-                                (res, thresh)
+                                (res, thresh, max_ram)
                             };
                             let plain = match hit_or_slot {
                                 Ok(hit) => hit,
@@ -1209,7 +1284,9 @@ impl DataStorage for NupRomFsStorage {
                                                 )
                                             {
                                                 CachedNupExtent::Disk(mapped)
-                                            } else {
+                                            } else if ext.size
+                                                <= u64::try_from(max_ram_bytes).unwrap_or(u64::MAX)
+                                            {
                                                 let Some(dec) = self.backing.decompress_extent(
                                                     ext.extent_offset,
                                                     ext.extent_size,
@@ -1220,6 +1297,15 @@ impl DataStorage for NupRomFsStorage {
                                                     return false;
                                                 };
                                                 CachedNupExtent::Ram(dec)
+                                            } else {
+                                                tracing::error!(
+                                                    ext_idx,
+                                                    uncompressed_size = ext.size,
+                                                    max_ram_bytes,
+                                                    "disk-backed NUP extent cache failed and extent exceeds RAM cache budget"
+                                                );
+                                                self.cache.lock().cancel_inflight(ext_idx);
+                                                return false;
                                             }
                                         } else {
                                             let Some(dec) = self.backing.decompress_extent(
@@ -3373,5 +3459,36 @@ mod tests {
         assert_eq!(picked.version, 1_835_008);
 
         assert!(super::select_bundled_patch_cnmt(&cnmts, 0x0100_1111_2222_0000).is_none());
+    }
+
+    #[test]
+    fn select_nup_temp_dir_returns_existing_disk_dir() {
+        let dir = super::select_nup_temp_dir(16 * 1024 * 1024 * 1024);
+        assert!(
+            dir.is_dir(),
+            "selected NUP temp dir {} does not exist",
+            dir.display()
+        );
+        #[cfg(unix)]
+        if std::path::Path::new("/var/tmp").is_dir()
+            && std::env::var_os("RYUJINX_NUP_TEMP_DIR").is_none()
+            && std::env::var_os("TMPDIR").is_none()
+        {
+            // When `/var/tmp` exists on Unix, multi-GB extents should avoid
+            // RAM-backed `/tmp` `tmpfs` if `/var/tmp` has more or sufficient space.
+            let var_tmp_free = ryujinx_common::system_interop::host_volume_space(
+                std::path::Path::new("/var/tmp"),
+                true,
+            )
+            .unwrap_or(0);
+            let tmp_free = ryujinx_common::system_interop::host_volume_space(
+                std::path::Path::new("/tmp"),
+                true,
+            )
+            .unwrap_or(0);
+            if var_tmp_free >= tmp_free {
+                assert_ne!(dir, std::path::Path::new("/tmp"));
+            }
+        }
     }
 }

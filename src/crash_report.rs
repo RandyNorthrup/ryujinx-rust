@@ -21,8 +21,8 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
 use parking_lot::Mutex;
+use ryujinx_common::utilities::utc_time::{utc_now_compact_stamp, utc_now_hms, utc_now_rfc3339};
 use serde::{Deserialize, Serialize};
 use tracing::field::{Field, Visit};
 use tracing_subscriber::Layer;
@@ -118,7 +118,7 @@ pub fn configure_log_file(data_dir: &Path) {
         let header = format!(
             "=== SwitchEmu v{} session started {} ({} {}) ===\n",
             env!("CARGO_PKG_VERSION"),
-            Utc::now().to_rfc3339(),
+            utc_now_rfc3339(),
             host_os_label(),
             std::env::consts::ARCH,
         );
@@ -245,7 +245,7 @@ where
         event.record(&mut visitor);
         let line = format!(
             "[{}] {} {}: {}",
-            Utc::now().format("%H:%M:%S"),
+            utc_now_hms(),
             meta.level(),
             meta.target(),
             visitor.message
@@ -309,7 +309,7 @@ pub fn install_panic_hook(data_dir: &Path) {
 
         let record = CrashDumpRecord {
             schema_version: 1,
-            created_at: Utc::now().to_rfc3339(),
+            created_at: utc_now_rfc3339(),
             emulator_version: env!("CARGO_PKG_VERSION").to_owned(),
             os: host_os_label(),
             cpu_arch: std::env::consts::ARCH.to_owned(),
@@ -321,7 +321,7 @@ pub fn install_panic_hook(data_dir: &Path) {
         };
 
         if std::fs::create_dir_all(&dumps_dir).is_ok() {
-            let stamp = Utc::now().format("%Y%m%d_%H%M%S");
+            let stamp = utc_now_compact_stamp();
             let file_name = format!("crash_{stamp}.json");
             let crash_path = dumps_dir.join(&file_name);
             if let Ok(json) = serde_json::to_string_pretty(&record) {
@@ -570,7 +570,7 @@ impl DiagnosticDumpBundle {
 
         Self {
             schema_version: 1,
-            created_at: Utc::now().to_rfc3339(),
+            created_at: utc_now_rfc3339(),
             kind,
             emulator_version: env!("CARGO_PKG_VERSION").to_owned(),
             console,
@@ -674,7 +674,7 @@ impl DiagnosticDumpBundle {
             let dir = crash_dumps_dir(data_dir);
             std::fs::create_dir_all(&dir)
                 .with_context(|| format!("create crash_dumps dir {}", dir.display()))?;
-            let stamp = Utc::now().format("%Y%m%d_%H%M%S");
+            let stamp = utc_now_compact_stamp();
             dir.join(format!("switchemu_dump_{stamp}.zip"))
         };
 

@@ -41,6 +41,8 @@ struct SparseImageState {
     height: u32,
     layers: u32,
     mem_type_index: u32,
+    fallback_mem_type_index: Option<u32>,
+    low_vram: bool,
     block_alignment: u64,
     granularity: vk::Extent3D,
     mip_tail_first_lod: u32,
@@ -64,21 +66,24 @@ impl SparseImageState {
                 return Ok((slab.memory, off));
             }
         }
-        // Grow slabs from 4 MiB -> 8 MiB -> 16 MiB so small sparse textures use
-        // minimal VRAM while multi-hundred-MiB virtual textures stay well under
-        // `maxMemoryAllocationCount`.
+        // Grow slabs from 4 MiB -> 8 MiB -> 16 MiB (capped at 8 MiB on <= 6 GiB
+        // GPUs to limit sparse slack) so small sparse textures use minimal VRAM
+        // while large virtual textures stay well under `maxMemoryAllocationCount`.
         let target_slab: u64 = match self.slabs.len() {
             0 => 4 * 1024 * 1024,
             1 => 8 * 1024 * 1024,
+            _ if self.low_vram => 8 * 1024 * 1024,
             _ => 16 * 1024 * 1024,
         };
         let slab_size = aligned
             .max(target_slab)
             .div_ceil(align)
             .saturating_mul(align);
-        let memory = self
-            .device
-            .allocate_raw_memory(slab_size, self.mem_type_index)?;
+        let memory = self.device.allocate_sparse_memory_resilient(
+            slab_size,
+            self.mem_type_index,
+            self.fallback_mem_type_index,
+        )?;
         self.slabs.push(SparseSlab {
             memory,
             size: slab_size,
@@ -730,6 +735,8 @@ impl VulkanTexture {
             device.defer_drop(DeferredResource::Image(image, None), 0);
             return Self::from_create_info(device, info);
         };
+        let fallback_mem_type_index =
+            device.find_non_device_local_memory_type(mem_reqs.memory_type_bits);
 
         let Some(color_req) = sparse_reqs.iter().find(|r| {
             r.format_properties
@@ -776,6 +783,8 @@ impl VulkanTexture {
             height,
             layers,
             mem_type_index,
+            fallback_mem_type_index,
+            low_vram: device.is_low_vram_device(),
             block_alignment,
             granularity,
             mip_tail_first_lod: color_req.image_mip_tail_first_lod,

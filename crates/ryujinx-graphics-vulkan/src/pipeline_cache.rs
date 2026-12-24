@@ -1851,15 +1851,20 @@ impl PipelineCacheStore {
         device: &VulkanDevice,
         key: ComputePipelineKey,
         module: vk::ShaderModule,
+        uses_subgroups: bool,
     ) -> Result<vk::Pipeline, VulkanError> {
         if let Some(&pipe) = self.compute.get(&key) {
             return Ok(pipe);
         }
 
-        let mut subgroup_size_info = device.compute_required_subgroup_size().map(|sz| {
-            vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-                .required_subgroup_size(sz)
-        });
+        let mut subgroup_size_info = if uses_subgroups {
+            device.compute_required_subgroup_size().map(|sz| {
+                vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                    .required_subgroup_size(sz)
+            })
+        } else {
+            None
+        };
         let mut stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(module)

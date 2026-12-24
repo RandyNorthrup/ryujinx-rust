@@ -319,6 +319,7 @@ pub fn run() -> Result<()> {
             vsync_mode: cli_vsync,
             custom_refresh_rate: args.custom_refresh_rate,
             resolution_scale: args.resolution_scale,
+            target_4k: args.native_4k.then_some(true),
             show_hud: args.show_hud.then_some(true),
             async_shaders: args.no_async_shaders.then_some(false),
             skip_draw_while_compiling: args.async_skip_draw.then_some(true),

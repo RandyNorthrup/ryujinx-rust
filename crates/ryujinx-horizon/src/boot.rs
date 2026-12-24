@@ -188,6 +188,10 @@ pub struct BootConfig {
     /// Optional host elementary-stream video decoder factory backing Switch 2
     /// (`Ounce`) `GSV` `VideoDecoderSession` (`H.264`, `VP8`, `HEVC`, `VP9`, `AV1`).
     pub gsv_video_decoder: Option<crate::services::gsv::GsvVideoDecoderFactory>,
+    /// Whether the booted application is a Switch 2 (`Ounce`) title, enabling
+    /// native 4K (`3840x2160`) docked / 1080p (`1920x1080`) handheld display
+    /// reporting across `vi` and `am`.
+    pub switch2: bool,
 }
 
 /// A placeholder guest-memory accessor for the audio services.
@@ -235,6 +239,7 @@ impl Default for BootConfig {
             user_channel: None,
             keyboard_default_text: None,
             gsv_video_decoder: None,
+            switch2: false,
         }
     }
 }
@@ -316,7 +321,9 @@ fn register_factory(
 /// (C# `SurfaceFlinger` presenting through the device's `Gpu`); headless boots
 /// keep the immediate-recycle null compositor.
 fn build_display_stack(config: &BootConfig) -> (SharedDisplay, ServiceEvent) {
-    let displays: SharedDisplay = Arc::new(parking_lot::Mutex::new(DisplayManager::new()));
+    let mut mgr = DisplayManager::new();
+    mgr.set_switch2(config.switch2);
+    let displays: SharedDisplay = Arc::new(parking_lot::Mutex::new(mgr));
     if let (Some(gpu), Some(syncpoints)) = (&config.gpu_backend, &config.gpu_syncpoints) {
         displays
             .lock()
@@ -342,6 +349,7 @@ impl ServiceHost {
         // messages and signalling the message event -- so an application's first
         // wait on that event returns rather than blocking forever.
         let mut applet_state = AppletStateMachine::new();
+        applet_state.set_switch2(config.switch2);
         applet_state.signal_initial_focus();
         let applet: SharedApplet = Arc::new(Mutex::new(applet_state));
         let log_mgr = LogManager::new();

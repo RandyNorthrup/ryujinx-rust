@@ -106,6 +106,11 @@ pub struct TextureCache<R: Renderer> {
     /// enters or leaves the range index (used by `BdaPageTable` to avoid pinning
     /// gigabytes of swizzled texture DRAM as zero-copy BDA host slabs).
     large_bl_gen: u64,
+    /// Monotonic generation bumped only when render-target / overlapping texture
+    /// lookups in `StateUpdater` could change (new non-sampler texture, new
+    /// overlapping texture, unmap overlap, or non-disposed removal), avoiding
+    /// RT cache thrashing from unrelated sampled-texture pool evictions.
+    rt_cache_gen: u64,
     /// Live native sparse virtual textures (`SPARSE_BINDING | SPARSE_RESIDENCY`),
     /// synced in place via [`Self::sync_sparse_textures`] on page-table remaps,
     /// DMA writes, or tracked CPU writes.
@@ -121,13 +126,18 @@ pub struct TextureCache<R: Renderer> {
     sampler_lru_bytes: u64,
     /// Soft host VRAM budget for sampled pool textures (tuned by `VramUsageMode`).
     sampler_budget_bytes: u64,
+    /// Last presented frame number at which live `VK_EXT_memory_budget` pressure
+    /// eviction was evaluated (rate-limited across real frames, not intra-frame
+    /// `sequence_number` bumps).
+    last_vram_pressure_frame: u64,
 }
 
 impl<R: Renderer> TextureCache<R> {
     /// Create an empty texture cache for the given context/memory.
     #[must_use]
     pub fn new(context: Arc<GpuContext<R>>, physical_memory: Arc<PhysicalMemory>) -> Self {
-        let sampler_budget_bytes = Self::sampler_budget_for_mode(context.config().vram_usage_mode);
+        let sampler_budget_bytes =
+            Self::sampler_budget_for_mode(context.config().vram_usage_mode, 0);
         Self {
             context,
             physical_memory,
@@ -135,22 +145,108 @@ impl<R: Renderer> TextureCache<R> {
             partially_mapped_textures: Vec::new(),
             cache: AutoDeleteCache::new(),
             large_bl_gen: 0,
+            rt_cache_gen: 1,
             sparse_textures: Vec::new(),
             last_sparse_remap_gen: u64::MAX,
             last_sparse_dirty_gen: u64::MAX,
             sampler_lru: VecDeque::new(),
             sampler_lru_bytes: 0,
             sampler_budget_bytes,
+            last_vram_pressure_frame: u64::MAX,
         }
     }
 
-    const fn sampler_budget_for_mode(mode: crate::graphics_config::VramUsageMode) -> u64 {
+    const fn sampler_budget_for_mode(
+        mode: crate::graphics_config::VramUsageMode,
+        maximum_gpu_memory: u64,
+    ) -> u64 {
         const MIB: u64 = 1024 * 1024;
-        match mode {
-            crate::graphics_config::VramUsageMode::Conservative => 1536 * MIB,
-            crate::graphics_config::VramUsageMode::Balanced => 3584 * MIB,
-            crate::graphics_config::VramUsageMode::Aggressive => 5120 * MIB,
-            crate::graphics_config::VramUsageMode::HighEnd => 10240 * MIB,
+        let (pct, min_cap, max_cap) = match mode {
+            crate::graphics_config::VramUsageMode::Conservative => (30u64, 512 * MIB, 1536 * MIB),
+            crate::graphics_config::VramUsageMode::Balanced => (50u64, 1024 * MIB, 3584 * MIB),
+            crate::graphics_config::VramUsageMode::Aggressive => (65u64, 1536 * MIB, 5120 * MIB),
+            crate::graphics_config::VramUsageMode::HighEnd => (80u64, 2048 * MIB, 10240 * MIB),
+        };
+        if maximum_gpu_memory == 0 {
+            return max_cap;
+        }
+        let scaled = (maximum_gpu_memory / 100).saturating_mul(pct);
+        if scaled < min_cap {
+            min_cap
+        } else if scaled > max_cap {
+            max_cap
+        } else {
+            scaled
+        }
+    }
+
+    /// Proactively trims genuinely stale cached textures whenever live host VRAM
+    /// usage (`VK_EXT_memory_budget`) crosses 92% of the OS-reported budget or
+    /// drops below 192 MiB of headroom, rate-limited by real presented frames so
+    /// active 4K render targets, swapchain backbuffers, and ASTC arrays never
+    /// thrash with synchronous GPU-to-CPU flushes.
+    fn evict_for_vram_pressure(&mut self) {
+        let cur_frame = self.context.frame_number();
+        if self.last_vram_pressure_frame != u64::MAX
+            && cur_frame.saturating_sub(self.last_vram_pressure_frame) < 15
+        {
+            return;
+        }
+        self.last_vram_pressure_frame = cur_frame;
+
+        let (used_mib, budget_mib) = self.context.renderer().vram_usage_mib();
+        if budget_mib == 0 {
+            return;
+        }
+        let high_water = (budget_mib * 92) / 100;
+        let headroom = budget_mib.saturating_sub(used_mib);
+        if used_mib < high_water && headroom >= 192 {
+            return;
+        }
+
+        // 1. Drain genuinely idle (>= 60 frames untouched) AutoDeleteCache
+        // textures down to 75% of budget without touching active-frame 4K RTs,
+        // backbuffers, or previous-frame auto-exposure targets.
+        let target_auto = (self.cache.max_cache_memory_usage() * 3) / 4;
+        let evicted = self
+            .cache
+            .evict_to_target_idle(target_auto, 32, cur_frame, 60);
+        for dead in evicted {
+            self.remove_texture_from_cache(&dead);
+        }
+
+        // 2. Trim genuinely idle non-bindless sampled textures down to 85% of
+        // budget, keeping active textures (>= 90 frames) and CPU-decoded ASTC
+        // arrays (>= 240 frames) resident.
+        let target_sampler = (self.sampler_budget_bytes * 85) / 100;
+        if self.sampler_lru_bytes > target_sampler {
+            let mut scanned = 0usize;
+            let max_scan = self.sampler_lru.len().min(128);
+            while self.sampler_lru_bytes > target_sampler && scanned < max_scan {
+                let Some((weak, entry_bytes)) = self.sampler_lru.pop_front() else {
+                    break;
+                };
+                scanned += 1;
+                let Some(tex) = weak.upgrade() else {
+                    self.sampler_lru_bytes = self.sampler_lru_bytes.saturating_sub(entry_bytes);
+                    continue;
+                };
+                if tex.is_disposed() {
+                    self.sampler_lru_bytes = self.sampler_lru_bytes.saturating_sub(entry_bytes);
+                    continue;
+                }
+                let min_idle = if tex.is_astc() { 240 } else { 90 };
+                if tex.is_direct_bindless()
+                    || tex.is_actively_bound()
+                    || tex.is_gpu_modified()
+                    || cur_frame.saturating_sub(tex.last_used_frame()) < min_idle
+                {
+                    self.sampler_lru.push_back((weak, entry_bytes));
+                    continue;
+                }
+                self.sampler_lru_bytes = self.sampler_lru_bytes.saturating_sub(entry_bytes);
+                tex.remove_from_pools();
+            }
         }
     }
 
@@ -163,7 +259,9 @@ impl<R: Renderer> TextureCache<R> {
             return;
         }
         let cur_seq = self.context.sequence_number();
+        let cur_frame = self.context.frame_number();
         texture.touch_used_seq(cur_seq);
+        texture.touch_used_frame(cur_frame);
         self.sampler_lru.push_back((Arc::downgrade(texture), bytes));
         self.sampler_lru_bytes = self.sampler_lru_bytes.saturating_add(bytes);
 
@@ -171,10 +269,11 @@ impl<R: Renderer> TextureCache<R> {
             return;
         }
         let target_bytes = (self.sampler_budget_bytes * 7) / 8;
-        let min_idle_seqs: i32 = if self.sampler_lru_bytes > (self.sampler_budget_bytes * 3) / 2 {
-            60
+        let base_idle_frames: u64 = if self.sampler_lru_bytes > (self.sampler_budget_bytes * 3) / 2
+        {
+            30
         } else {
-            300
+            120
         };
         let mut scanned = 0usize;
         let max_scan = self.sampler_lru.len().min(256);
@@ -191,10 +290,15 @@ impl<R: Renderer> TextureCache<R> {
                 self.sampler_lru_bytes = self.sampler_lru_bytes.saturating_sub(entry_bytes);
                 continue;
             }
+            let min_idle = if tex.is_astc() {
+                base_idle_frames.max(240)
+            } else {
+                base_idle_frames
+            };
             if tex.is_direct_bindless()
                 || tex.is_actively_bound()
                 || tex.is_gpu_modified()
-                || cur_seq.wrapping_sub(tex.last_used_seq()) < min_idle_seqs
+                || cur_frame.saturating_sub(tex.last_used_frame()) < min_idle
             {
                 self.sampler_lru.push_back((weak, entry_bytes));
                 continue;
@@ -431,6 +535,9 @@ impl<R: Renderer> TextureCache<R> {
         if overlaps.is_empty() && self.partially_mapped_textures.is_empty() {
             return Vec::new();
         }
+        if !overlaps.is_empty() {
+            self.rt_cache_gen = self.rt_cache_gen.wrapping_add(1);
+        }
         for tex in &overlaps {
             let already = self
                 .partially_mapped_textures
@@ -463,7 +570,7 @@ impl<R: Renderer> TextureCache<R> {
     pub fn initialize(&mut self, cpu_memory_size: u64) {
         let maximum_gpu_memory = self.context.capabilities().maximum_gpu_memory;
         let mode = self.context.config().vram_usage_mode;
-        self.sampler_budget_bytes = Self::sampler_budget_for_mode(mode);
+        self.sampler_budget_bytes = Self::sampler_budget_for_mode(mode, maximum_gpu_memory);
         self.cache
             .initialize_with_mode(maximum_gpu_memory, cpu_memory_size, mode);
     }
@@ -506,6 +613,13 @@ impl<R: Renderer> TextureCache<R> {
     #[must_use]
     pub const fn large_block_linear_generation(&self) -> u64 {
         self.large_bl_gen
+    }
+
+    /// Generation counter for render-target / overlapping texture cache state.
+    #[inline]
+    #[must_use]
+    pub const fn rt_cache_generation(&self) -> u64 {
+        self.rt_cache_gen
     }
 
     /// Returns sorted, merged `[start_pa, end_pa)` physical intervals covered
@@ -560,6 +674,32 @@ impl<R: Renderer> TextureCache<R> {
     #[must_use]
     pub fn indexed_count(&self) -> usize {
         self.textures.count()
+    }
+
+    /// Releases every cached texture and breaks all `Arc<Texture<R>>` parent/view
+    /// and copy-dependency cycles so `GpuContext`, `ThreadedRenderer`, and
+    /// `VulkanDevice` drop deterministically on session shutdown.
+    pub fn dispose(&mut self) {
+        let mut to_dispose = self.cache.drain_all();
+        self.textures.for_each_overlap_range(0, u64::MAX, |c| {
+            to_dispose.push(Arc::clone(&c.texture));
+        });
+        self.textures = MultiRangeList::new();
+        for w in self.sparse_textures.drain(..) {
+            if let Some(tex) = w.upgrade() {
+                to_dispose.push(tex);
+            }
+        }
+        for (w, _) in self.sampler_lru.drain(..) {
+            if let Some(tex) = w.upgrade() {
+                to_dispose.push(tex);
+            }
+        }
+        self.sampler_lru_bytes = 0;
+        self.partially_mapped_textures.clear();
+        for tex in to_dispose {
+            tex.dispose_for_shutdown();
+        }
     }
 
     /// Print a live `TextureCache` breakdown to stderr (`RYUJINX_DIAG_STATS=1`).
@@ -651,7 +791,11 @@ impl<R: Renderer> TextureCache<R> {
     /// keeping it alive (and removing any evicted texture from the range index).
     /// Mirrors C# `TextureCache.Lift`.
     pub fn lift(&mut self, texture: &Arc<Texture<R>>) {
-        if let Some(evicted) = self.cache.lift(texture) {
+        let cur_frame = self.context.frame_number();
+        if let Some(evicted) = self.cache.lift_with_frame(texture, cur_frame, 8) {
+            self.remove_texture_from_cache(&evicted);
+        }
+        for evicted in self.cache.evict_over_budget_idle(16, cur_frame, 8) {
             self.remove_texture_from_cache(&evicted);
         }
     }
@@ -944,6 +1088,7 @@ impl<R: Renderer> TextureCache<R> {
                         }
                     }
                     self.add_to_index(&view);
+                    self.rt_cache_gen = self.rt_cache_gen.wrapping_add(1);
                     return Some(view);
                 }
             }
@@ -1004,12 +1149,15 @@ impl<R: Renderer> TextureCache<R> {
                     self.remove_texture_from_cache(&evicted);
                 }
                 self.add_to_index(&texture);
+                self.rt_cache_gen = self.rt_cache_gen.wrapping_add(1);
                 return Some(texture);
             }
 
             // Create a new storage texture and link any reverse-compatible or
             // slice-copy-compatible overlapping textures (such as a GOB-aligned
             // render target overlapped by a cropped swapchain presentation buffer).
+            self.evict_for_vram_pressure();
+            let caps = self.context.capabilities();
             let texture = Texture::new(
                 Arc::clone(&self.context),
                 Arc::clone(&self.physical_memory),
@@ -1054,7 +1202,14 @@ impl<R: Renderer> TextureCache<R> {
             let mut to_evict: Vec<usize> = Vec::new();
             let mut to_clear_modified: Vec<usize> = Vec::new();
             let mut to_remove_from_pools: Vec<usize> = Vec::new();
-            let retain_transient_aliases = overlaps.len() <= 32;
+            let max_transient_aliases = if caps.maximum_gpu_memory > 0
+                && caps.maximum_gpu_memory <= 6 * 1024 * 1024 * 1024
+            {
+                4
+            } else {
+                32
+            };
+            let retain_transient_aliases = overlaps.len() <= max_transient_aliases;
             for (idx, (overlap, &(rev_compat, _, _))) in
                 overlaps.iter().zip(rev_info.iter()).enumerate()
             {
@@ -1161,13 +1316,21 @@ impl<R: Renderer> TextureCache<R> {
 
             if is_sampler {
                 self.track_sampled_texture(&texture);
-            } else if let Some(evicted) = self.cache.add(&texture) {
-                self.remove_texture_from_cache(&evicted);
+            } else {
+                let cur_frame = self.context.frame_number();
+                if let Some(evicted) = self.cache.add_with_frame(&texture, cur_frame, 8) {
+                    self.remove_texture_from_cache(&evicted);
+                }
+                for evicted in self.cache.evict_over_budget_idle(16, cur_frame, 8) {
+                    self.remove_texture_from_cache(&evicted);
+                }
             }
             self.add_to_index(&texture);
+            self.rt_cache_gen = self.rt_cache_gen.wrapping_add(1);
             return Some(texture);
         }
 
+        self.evict_for_vram_pressure();
         let texture = Texture::new(
             Arc::clone(&self.context),
             Arc::clone(&self.physical_memory),
@@ -1190,8 +1353,15 @@ impl<R: Renderer> TextureCache<R> {
         // automatic-deletion cache.
         if is_sampler {
             self.track_sampled_texture(&texture);
-        } else if let Some(evicted) = self.cache.add(&texture) {
-            self.remove_texture_from_cache(&evicted);
+        } else {
+            let cur_frame = self.context.frame_number();
+            if let Some(evicted) = self.cache.add_with_frame(&texture, cur_frame, 8) {
+                self.remove_texture_from_cache(&evicted);
+            }
+            for evicted in self.cache.evict_over_budget_idle(16, cur_frame, 8) {
+                self.remove_texture_from_cache(&evicted);
+            }
+            self.rt_cache_gen = self.rt_cache_gen.wrapping_add(1);
         }
         self.add_to_index(&texture);
 
@@ -1607,8 +1777,13 @@ impl<R: Renderer> TextureCache<R> {
             range,
         };
         let removed = self.textures.remove(&key);
-        if removed && is_large_bl {
-            self.large_bl_gen = self.large_bl_gen.wrapping_add(1);
+        if removed {
+            if is_large_bl {
+                self.large_bl_gen = self.large_bl_gen.wrapping_add(1);
+            }
+            if !texture.is_disposed() {
+                self.rt_cache_gen = self.rt_cache_gen.wrapping_add(1);
+            }
         }
         removed
     }
@@ -2482,6 +2657,91 @@ mod tests {
             second
                 .with_host_texture(|h| h.map(ryujinx_graphics_gal::Texture::width))
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn sampler_budget_scales_with_physical_vram() {
+        use crate::graphics_config::VramUsageMode;
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+
+        let b_4g =
+            TextureCache::<MockRenderer>::sampler_budget_for_mode(VramUsageMode::Balanced, 4 * GIB);
+        let c_4g = TextureCache::<MockRenderer>::sampler_budget_for_mode(
+            VramUsageMode::Conservative,
+            4 * GIB,
+        );
+        let b_16g = TextureCache::<MockRenderer>::sampler_budget_for_mode(
+            VramUsageMode::Balanced,
+            16 * GIB,
+        );
+
+        assert!(
+            b_4g <= 2048 * MIB,
+            "4 GiB GPU balanced sampler budget must stay well under 4 GiB VRAM (got {} MiB)",
+            b_4g / MIB
+        );
+        assert!(c_4g < b_4g);
+        assert_eq!(
+            b_16g,
+            3584 * MIB,
+            "16 GiB GPU preserves original 3584 MiB balanced ceiling"
+        );
+    }
+
+    #[test]
+    fn dispose_breaks_parent_view_arc_cycles_and_releases_gpu_context() {
+        let ctx = Arc::new(make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x100_000));
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+
+        let tex_info = info(64, 64, 1, Target::Texture2D, rgba8());
+        let size_info = ryujinx_graphics_texture::size_info::SizeInfo::new_linear(64 * 64 * 4);
+        let range = MultiRange::single(0x1000, (64 * 64 * 4) as u64);
+
+        let parent = Texture::new(
+            Arc::clone(&ctx),
+            Arc::clone(&pm),
+            tex_info,
+            size_info.clone(),
+            range.clone(),
+            TextureScaleMode::Undesired,
+        );
+        parent.create_default_host_texture();
+        parent.initialize_group(false, false);
+        let view = parent
+            .create_view(tex_info, size_info, range, 0, 0)
+            .expect("create view");
+        cache.add_to_index(&parent);
+        cache.lift(&parent);
+        cache.add_to_index(&view);
+        cache.lift(&view);
+        let weak_parent = Arc::downgrade(&parent);
+        let weak_view = Arc::downgrade(&view);
+        drop(parent);
+        drop(view);
+
+        // Before dispose, parent <-> view strong Arc cycle keeps both alive.
+        assert!(weak_parent.upgrade().is_some());
+        assert!(weak_view.upgrade().is_some());
+
+        cache.dispose();
+        drop(cache);
+
+        assert!(
+            weak_parent.upgrade().is_none(),
+            "TextureCache::dispose must break parent/view Arc cycle"
+        );
+        assert!(
+            weak_view.upgrade().is_none(),
+            "TextureCache::dispose must drop view Arc cleanly"
+        );
+        assert_eq!(
+            Arc::strong_count(&ctx),
+            1,
+            "GpuContext strong count must return to 1 after TextureCache::dispose"
         );
     }
 }

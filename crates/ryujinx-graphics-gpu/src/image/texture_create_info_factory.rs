@@ -43,8 +43,17 @@ pub fn get_create_info_with_recompression(
     let mut levels = info.levels;
 
     if (scale - 1.0).abs() > f32::EPSILON {
-        width = ((width as f32 * scale).ceil() as i32).max(1);
-        height = ((height as f32 * scale).ceil() as i32).max(1);
+        let scale_dim = |d: i32| -> i32 {
+            let scaled = d as f32 * scale;
+            let rounded = if (scaled - scaled.round()).abs() < 1e-3 {
+                scaled.round() as i32
+            } else {
+                scaled.ceil() as i32
+            };
+            rounded.max(1)
+        };
+        width = scale_dim(width);
+        height = scale_dim(height);
         if scale < 1.0 && levels > 1 {
             let max_dim = width
                 .max(height)

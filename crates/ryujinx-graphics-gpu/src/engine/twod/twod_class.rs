@@ -407,6 +407,14 @@ impl<R: Renderer + 'static> TwodClass<R> {
 
         if src_texture.info().samples() > 1 || dst_texture.info().samples() > 1 {
             src_texture.propagate_scale(&dst_texture);
+        } else if src_texture.scale_mode() == crate::image::TextureScaleMode::Scaled
+            && matches!(
+                dst_texture.scale_mode(),
+                crate::image::TextureScaleMode::Eligible | crate::image::TextureScaleMode::Scaled
+            )
+            && (dst_texture.scale_factor() - src_texture.scale_factor()).abs() > f32::EPSILON
+        {
+            dst_texture.set_scale(src_texture.scale_factor());
         }
         let scale = src_texture.scale_factor();
         let dst_scale = dst_texture.scale_factor();

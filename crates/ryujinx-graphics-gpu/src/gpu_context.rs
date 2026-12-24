@@ -11,7 +11,7 @@
 
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, ThreadId};
 
@@ -97,10 +97,17 @@ pub struct GpuContext<R: Renderer> {
     // -- Timing --
     /// First GPU timestamp (subtracted for guest-relative time).
     first_timestamp: u64,
+    /// Monotonically increasing presented frame counter (incremented strictly
+    /// once per [`present`](Self::present), unlike `sequence_number` which
+    /// advances on every compute dispatch, semaphore, and DMA transfer).
+    frame_number: AtomicU64,
     /// Monotonically increasing modification sequence.
     modified_sequence: AtomicI64,
     /// Graphics configuration.
     config: GraphicsConfig,
+    /// Active runtime resolution scale (`f32::to_bits`), initialized from
+    /// `config.res_scale` and dynamically refined when `config.target_4k` is enabled.
+    effective_res_scale_bits: AtomicU32,
 
     // -- Thread tracking --
     /// Thread ID of the GPU thread. Set by [`set_gpu_thread`](Self::set_gpu_thread).
@@ -167,7 +174,9 @@ impl<R: Renderer> GpuContext<R> {
             deferred_actions: Mutex::new(VecDeque::new()),
             physical_memory_registry: RwLock::new(HashMap::new()),
             first_timestamp,
+            frame_number: AtomicU64::new(0),
             modified_sequence: AtomicI64::new(0),
+            effective_res_scale_bits: AtomicU32::new(config.res_scale.to_bits()),
             config,
             gpu_thread: Mutex::new(None),
             capabilities: OnceLock::new(),
@@ -203,6 +212,49 @@ impl<R: Renderer> GpuContext<R> {
     #[must_use]
     pub fn is_ampere(&self) -> bool {
         self.is_ampere.load(Ordering::Acquire)
+    }
+
+    /// Returns the active runtime resolution scale multiplier.
+    #[inline]
+    #[must_use]
+    pub fn effective_res_scale(&self) -> f32 {
+        f32::from_bits(self.effective_res_scale_bits.load(Ordering::Acquire))
+    }
+
+    /// Updates the active runtime resolution scale multiplier (`0.5..=8.0`).
+    pub fn set_effective_res_scale(&self, scale: f32) {
+        let clamped = if scale.is_finite() && scale > 0.0 {
+            scale.clamp(0.5, 8.0)
+        } else {
+            1.0
+        };
+        self.effective_res_scale_bits
+            .store(clamped.to_bits(), Ordering::Release);
+    }
+
+    /// Computes the exact resolution-scale factor needed to bring a guest
+    /// presentation viewport `(vis_w, vis_h)` inside a `(backing_w, backing_h)`
+    /// surface to native 4K (`3840x2160`) without overscaling surfaces that are
+    /// already 4K or exceeding 8K backing dimensions.
+    #[must_use]
+    pub fn compute_4k_target_scale(vis_w: i32, vis_h: i32, backing_w: i32, backing_h: i32) -> f32 {
+        if vis_w <= 0 || vis_h <= 0 || vis_w >= 3840 || vis_h >= 2160 {
+            return 1.0;
+        }
+        let ideal = match (vis_w, vis_h) {
+            (2880, 1620) => 4.0 / 3.0,
+            (2560, 1440) => 1.5,
+            (1920, 1080) => 2.0,
+            (1600, 900) => 2.4,
+            (1280, 720) => 3.0,
+            _ => (3840.0 / vis_w as f32)
+                .min(2160.0 / vis_h as f32)
+                .clamp(1.0, 4.0),
+        };
+        let bw = backing_w.max(vis_w) as f32;
+        let bh = backing_h.max(vis_h) as f32;
+        let max_by_backing = (8192.0 / bw).min(4608.0 / bh).max(1.0);
+        ideal.min(max_by_backing).clamp(1.0, 4.0)
     }
 
     /// Increments the GPU-write epoch (called on compute dispatches and BDA/SSBO
@@ -284,6 +336,19 @@ impl<R: Renderer> GpuContext<R> {
     /// Returns the current sequence number.
     pub fn sequence_number(&self) -> i32 {
         self.sequence_number.load(Ordering::Acquire)
+    }
+
+    /// Returns the number of frames presented so far on this GPU context.
+    #[inline]
+    #[must_use]
+    pub fn frame_number(&self) -> u64 {
+        self.frame_number.load(Ordering::Relaxed)
+    }
+
+    /// Advances the presented frame counter by 1 (called once per present, and
+    /// exposed for deterministic cache-eviction tests).
+    pub fn advance_frame(&self) -> u64 {
+        self.frame_number.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     /// Returns the current sync number.
@@ -385,11 +450,29 @@ impl<R: Renderer> GpuContext<R> {
     }
 
     /// Disposes context-owned GPU resources (mirrors C# `GpuContext.Dispose`).
+    /// Explicitly breaks `TextureCache` parent/view/copy-dependency `Arc` cycles
+    /// and shuts down the backend render thread so `VulkanDevice` tears down
+    /// deterministically before process exit (preventing Linux NVIDIA driver
+    /// `SIGSEGV` crashes during `libc::exit`).
     pub fn dispose(&self) {
         self.support_buffer_updater.lock().dispose(&*self.renderer);
+        let tex_caches: Vec<_> = self
+            .texture_caches
+            .lock()
+            .drain()
+            .map(|(_, tc)| tc)
+            .collect();
+        for tc in tex_caches {
+            tc.lock().dispose();
+        }
         self.process_caches.lock().clear();
-        self.texture_caches.lock().clear();
+        self.sync_actions.lock().clear();
+        self.syncpoint_actions.lock().clear();
+        self.deferred_actions.lock().clear();
+        self.buffer_migrations.lock().clear();
+        self.physical_memory_registry.write().clear();
         self.renderer.flush_caches();
+        self.renderer.shutdown();
     }
 
     /// Returns (creating on first use) the shared [`TextureCache`] for
@@ -442,7 +525,22 @@ impl<R: Renderer> GpuContext<R> {
         let Some(mut pt) = self.window.dequeue_frame() else {
             return false;
         };
+        let cur_frame = self.advance_frame();
         pt.info.ampere_gob = self.is_ampere();
+
+        if self.config.target_4k {
+            let crop_w = (pt.crop.right - pt.crop.left).abs();
+            let crop_h = (pt.crop.bottom - pt.crop.top).abs();
+            let vis_w = if crop_w > 0 { crop_w } else { pt.info.width };
+            let vis_h = if crop_h > 0 { crop_h } else { pt.info.height };
+            if vis_w >= 640 && vis_h >= 360 {
+                let desired =
+                    Self::compute_4k_target_scale(vis_w, vis_h, pt.info.width, pt.info.height);
+                if (desired - self.effective_res_scale()).abs() > 0.01 {
+                    self.set_effective_res_scale(desired);
+                }
+            }
+        }
 
         (pt.acquire_callback)(&*pt.user_obj);
 
@@ -470,7 +568,7 @@ impl<R: Renderer> GpuContext<R> {
             };
             let texture = {
                 let mut tc = texture_cache.lock();
-                tc.find_present_texture(addr, &pt.info).or_else(|| {
+                let found = tc.find_present_texture(addr, &pt.info).or_else(|| {
                     tc.find_or_create_texture(
                         addr,
                         pt.info,
@@ -478,7 +576,11 @@ impl<R: Renderer> GpuContext<R> {
                         Some(pt.range.clone()),
                         0,
                     )
-                })
+                });
+                if let Some(ref tex) = found {
+                    tex.touch_used_frame(cur_frame);
+                }
+                found
             };
             if trace {
                 let after_count = texture_cache.lock().indexed_count();
@@ -504,11 +606,19 @@ impl<R: Renderer> GpuContext<R> {
                 texture.synchronize_memory();
 
                 let scale = texture.scale_factor();
+                let scale_extent = |v: i32| -> i32 {
+                    let scaled = v as f32 * scale;
+                    if (scaled - scaled.round()).abs() < 1e-3 {
+                        scaled.round() as i32
+                    } else {
+                        scaled.ceil() as i32
+                    }
+                };
                 let mut crop = ImageCrop {
                     left: (pt.crop.left as f32 * scale) as i32,
-                    right: (pt.crop.right as f32 * scale).ceil() as i32,
+                    right: scale_extent(pt.crop.right),
                     top: (pt.crop.top as f32 * scale) as i32,
-                    bottom: (pt.crop.bottom as f32 * scale).ceil() as i32,
+                    bottom: scale_extent(pt.crop.bottom),
                     flip_x: pt.crop.flip_x,
                     flip_y: pt.crop.flip_y,
                     is_stretched: pt.crop.is_stretched,
@@ -519,12 +629,10 @@ impl<R: Renderer> GpuContext<R> {
                 let tex_info = texture.info();
                 if tex_info.width > pt.info.width || tex_info.height > pt.info.height {
                     if crop.top == 0 && crop.bottom == 0 {
-                        crop.bottom =
-                            (tex_info.height.min(pt.info.height) as f32 * scale).ceil() as i32;
+                        crop.bottom = scale_extent(tex_info.height.min(pt.info.height));
                     }
                     if crop.left == 0 && crop.right == 0 {
-                        crop.right =
-                            (tex_info.width.min(pt.info.width) as f32 * scale).ceil() as i32;
+                        crop.right = scale_extent(tex_info.width.min(pt.info.width));
                     }
                 }
 
@@ -1505,5 +1613,44 @@ pub(crate) mod tests {
         ctx.set_gpu_thread();
         let caps = ctx.capabilities();
         assert_eq!(caps.api, TargetApi::OpenGl);
+    }
+
+    #[test]
+    fn compute_4k_target_scale_maps_standard_resolutions_without_overscaling() {
+        assert!(
+            (GpuContext::<MockRenderer>::compute_4k_target_scale(3840, 2160, 3840, 2160) - 1.0)
+                .abs()
+                < 1e-4
+        );
+        assert!(
+            (GpuContext::<MockRenderer>::compute_4k_target_scale(2880, 1620, 3840, 2160)
+                - (4.0 / 3.0))
+                .abs()
+                < 1e-4
+        );
+        assert!(
+            (GpuContext::<MockRenderer>::compute_4k_target_scale(2560, 1440, 3840, 2160) - 1.5)
+                .abs()
+                < 1e-4
+        );
+        assert!(
+            (GpuContext::<MockRenderer>::compute_4k_target_scale(1920, 1080, 3840, 2160) - 2.0)
+                .abs()
+                < 1e-4
+        );
+        assert!(
+            (GpuContext::<MockRenderer>::compute_4k_target_scale(1600, 900, 1920, 1080) - 2.4)
+                .abs()
+                < 1e-4
+        );
+        assert!(
+            (GpuContext::<MockRenderer>::compute_4k_target_scale(1280, 720, 1920, 1080) - 3.0)
+                .abs()
+                < 1e-4
+        );
+        // Clamped so a 3840x2160 backing surface with a 1280x720 crop never exceeds 8192x4608.
+        let clamped = GpuContext::<MockRenderer>::compute_4k_target_scale(1280, 720, 3840, 2160);
+        assert!(clamped <= (8192.0 / 3840.0) + 1e-4);
+        assert!(clamped >= 2.0);
     }
 }

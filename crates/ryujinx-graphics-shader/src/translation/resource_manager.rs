@@ -452,21 +452,17 @@ impl ResourceManager {
         coherent: bool,
         separate: bool,
     ) -> SetBindingPair {
-        let dimensions = if sampler_type == SamplerType::NONE {
-            0
-        } else {
-            sampler_type.dimensions()
-        };
-
         let mut usage_flags = TextureUsageFlags::NONE;
 
         if int_coords {
             usage_flags |= TextureUsageFlags::NEEDS_SCALE_VALUE;
 
+            let base_type = SamplerType::from_bits(sampler_type.bits() & SamplerType::MASK);
             let can_scale = self.stage.supports_render_scale()
                 && array_length == 1
                 && !write
-                && dimensions == 2;
+                && !separate
+                && base_type == SamplerType::TEXTURE_2D;
 
             if !can_scale {
                 usage_flags |= TextureUsageFlags::RES_SCALE_UNSUPPORTED;
@@ -612,9 +608,11 @@ impl ResourceManager {
         if let (Some(info), Some(mut meta)) = (selected_info, selected_meta) {
             meta.usage_flags |= TextureUsageFlags::NEEDS_SCALE_VALUE;
 
-            let dims = sampler_type.dimensions();
-            let can_scale =
-                self.stage.supports_render_scale() && info.array_length == 1 && dims == 2;
+            let base_type = SamplerType::from_bits(sampler_type.bits() & SamplerType::MASK);
+            let can_scale = self.stage.supports_render_scale()
+                && info.array_length == 1
+                && !info.separate
+                && base_type == SamplerType::TEXTURE_2D;
 
             if !can_scale {
                 meta.usage_flags |= TextureUsageFlags::RES_SCALE_UNSUPPORTED;
