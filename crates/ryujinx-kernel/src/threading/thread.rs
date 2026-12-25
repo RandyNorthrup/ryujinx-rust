@@ -5,9 +5,12 @@
 //! fields the scheduler needs; the full guest register context is added with CPU
 //! integration in Phase 6.
 
+use std::sync::Arc;
+
 use super::ThreadId;
 use super::thread_context::KThreadContext;
 use super::thread_sched_state::ThreadSchedState;
+use super::wait_result::{WaitKind, WaitResultSlot};
 
 /// Lowest (numerically highest) valid priority.
 pub const LOWEST_PRIORITY: usize = 63;
@@ -74,6 +77,10 @@ pub struct KThread {
     pub pinned_saved_preferred_core: i32,
     /// Original `affinity_mask` saved before pinning (restored on unpin).
     pub pinned_saved_affinity_mask: u64,
+    /// The wait the thread is currently blocked in.
+    pub(crate) wait_kind: WaitKind,
+    /// Host-side mailbox its waker publishes the wait result to, if attached.
+    pub(crate) wait_result_slot: Option<Arc<WaitResultSlot>>,
 }
 
 impl KThread {
@@ -118,6 +125,8 @@ impl KThread {
             pinned_saved_base_priority: priority,
             pinned_saved_preferred_core: pref_i32,
             pinned_saved_affinity_mask: 1u64 << preferred_core,
+            wait_kind: WaitKind::Plain,
+            wait_result_slot: None,
         }
     }
 

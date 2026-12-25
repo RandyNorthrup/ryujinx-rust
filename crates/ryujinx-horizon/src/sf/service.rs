@@ -10,7 +10,7 @@
 //! dispatch.
 
 use super::cmif::{self, CmifInHeader};
-use super::hipc::{HipcError, HipcMessage};
+use super::hipc::{HipcError, HipcMessage, HipcStaticDescriptor};
 
 /// The decoded request handed to a service command handler.
 pub struct ServiceContext<'a> {
@@ -155,6 +155,20 @@ pub struct ServiceReply {
     /// fallback) so a guest thread waits out shader compilation without holding
     /// global IPC/kernel locks or exhausting `nvnSyncWait` timeouts.
     pub defer_wait_event: Option<super::event::ServiceEvent>,
+    /// What to answer instead if [`defer_sleep_ns`](Self::defer_sleep_ns) expires
+    /// before [`defer_wait_event`](Self::defer_wait_event) signals, for commands
+    /// whose result depends on how the wait ended. Such a command must not
+    /// transfer handles. `None` leaves the reply standing either way.
+    pub defer_timeout: Option<DeferredTimeoutReply>,
+}
+
+/// The parts of a [`ServiceReply`] that differ when a deferred wait times out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeferredTimeoutReply {
+    /// Replaces [`ServiceReply::output`].
+    pub output: Vec<u8>,
+    /// Replaces [`ServiceReply::recv_data`].
+    pub recv_data: Vec<u8>,
 }
 
 impl ServiceReply {
@@ -410,18 +424,14 @@ pub fn dispatch_parsed(
 /// handles in the special header).
 #[must_use]
 pub fn encode_tipc_reply(reply: &ServiceReply) -> Vec<u8> {
-    let mut raw_data = Vec::with_capacity(4 + reply.output.len());
-    raw_data.extend_from_slice(&reply.result.to_le_bytes());
-    raw_data.extend_from_slice(&reply.output);
-    HipcMessage {
-        kind: 0,
-        raw_data,
-        copy_handles: reply.copy_handles.clone(),
-        move_handles: reply.move_handles.clone(),
-        send_pid: None,
-        ..HipcMessage::default()
-    }
-    .encode()
+    encode_reply_parts(
+        TIPC_COMMAND_BASE,
+        reply.result,
+        &reply.output,
+        reply.copy_handles.clone(),
+        reply.move_handles.clone(),
+        Vec::new(),
+    )
 }
 
 /// Encode a [`ServiceReply`] into a HIPC reply packet of the given `kind`.
@@ -436,6 +446,36 @@ pub fn encode_reply(kind: u16, reply: &ServiceReply) -> Vec<u8> {
         copy_handles: reply.copy_handles.clone(),
         move_handles: reply.move_handles.clone(),
         send_pid: None,
+        ..HipcMessage::default()
+    }
+    .encode()
+}
+
+/// Encode the reply to a request of `request_kind` (CMIF, or TIPC from
+/// [`TIPC_COMMAND_BASE`]) in one pass, consuming the handles and the `X`
+/// descriptors it carries.
+pub(crate) fn encode_reply_parts(
+    request_kind: u16,
+    result: u32,
+    output: &[u8],
+    copy_handles: Vec<u32>,
+    move_handles: Vec<u32>,
+    send_statics: Vec<HipcStaticDescriptor>,
+) -> Vec<u8> {
+    let (kind, raw_data) = if request_kind >= TIPC_COMMAND_BASE {
+        let mut raw = Vec::with_capacity(4 + output.len());
+        raw.extend_from_slice(&result.to_le_bytes());
+        raw.extend_from_slice(output);
+        (0, raw)
+    } else {
+        (request_kind, cmif::build_response(result, output))
+    };
+    HipcMessage {
+        kind,
+        send_statics,
+        copy_handles,
+        move_handles,
+        raw_data,
         ..HipcMessage::default()
     }
     .encode()

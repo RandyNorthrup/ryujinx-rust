@@ -12,20 +12,51 @@
 //! Mirrors C# `Ryujinx.Horizon.Sm` (`ServiceManager`) + `ServerManager`.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use super::cmif::CmifInHeader;
 use super::event::ServiceEvent;
-use super::hipc::HipcMessage;
+use super::hipc::{HipcMessage, HipcStaticDescriptor};
 use super::memory::ServiceMemory;
 use super::service::{
     DispatchError, IpcService, RequestMemory, ServiceContext, ServiceReply, dispatch_parsed,
-    encode_reply, encode_tipc_reply,
+    encode_reply, encode_reply_parts,
 };
 
 /// Factory producing an independent per-session [`IpcService`] instance for
 /// each `sm.GetServiceHandle` connection (e.g. `nvdrv:*` per-session fd tables,
 /// `fsp-srv` per-session PIDs).
 pub type ServiceFactory = Box<dyn Fn() -> Box<dyn IpcService> + Send>;
+
+/// A host-side hook run on every service tick.
+type TickHook = Box<dyn FnMut() + Send>;
+
+/// The host-side per-tick hooks registered with a [`ServerManager`], runnable
+/// without holding whatever lock guards the manager.
+///
+/// Each hook works on state behind its own lock (the hid block, the renderer
+/// table, ...), so running one alongside IPC dispatch is safe, and a slow
+/// command never delays input or audio pacing.
+#[derive(Clone, Default)]
+pub struct TickHooks(Arc<Mutex<Vec<TickHook>>>);
+
+impl TickHooks {
+    fn push(&self, hook: TickHook) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(hook);
+    }
+
+    /// Runs every registered hook, in registration order. Hooks must not
+    /// register further hooks.
+    pub fn run(&self) {
+        let mut hooks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        for hook in hooks.iter_mut() {
+            hook();
+        }
+    }
+}
 
 /// A reference-counted slot storing a live [`IpcService`] or [`Domain`].
 ///
@@ -170,6 +201,32 @@ mod domain_request {
 /// Size of the `CmifDomainInHeader` / `CmifDomainOutHeader` (both 16 bytes).
 const DOMAIN_HEADER_SIZE: usize = 16;
 
+/// A decoded `CmifDomainInHeader`.
+struct DomainInHeader {
+    /// One of [`domain_request`].
+    request_type: u8,
+    /// Number of in-object ids following the inner message.
+    in_object_count: usize,
+    /// Byte length of the inner CMIF message.
+    data_size: usize,
+    /// The addressed object.
+    object_id: i32,
+}
+
+impl DomainInHeader {
+    /// Decodes the header leading a domain request's raw data, or `None` if the
+    /// data is too short to hold one.
+    fn parse(raw: &[u8]) -> Option<Self> {
+        let header: &[u8; DOMAIN_HEADER_SIZE] = raw.get(..DOMAIN_HEADER_SIZE)?.try_into().ok()?;
+        Some(Self {
+            request_type: header[0],
+            in_object_count: usize::from(header[1]),
+            data_size: usize::from(u16::from_le_bytes([header[2], header[3]])),
+            object_id: i32::from_le_bytes([header[4], header[5], header[6], header[7]]),
+        })
+    }
+}
+
 /// One object multiplexed within a [`Domain`]: either a singleton registered
 /// named service or a refcounted object slot in [`ServerManager::object_slots`].
 #[derive(Clone, Copy)]
@@ -262,9 +319,9 @@ pub struct ServerManager {
     /// `svcCloseHandle` call to release the kernel handle itself.
     closed_by_ipc: HashSet<u32>,
     /// Host-side per-tick hooks (the C# frontend's `AppHost.UpdateFrame` work:
-    /// input polling into the hid shared memory). The executor invokes
-    /// [`Self::tick`] periodically while the guest runs.
-    tick_hooks: Vec<Box<dyn FnMut() + Send>>,
+    /// input polling into the hid shared memory). The executor runs
+    /// [`Self::tick_hooks`] periodically while the guest runs.
+    tick_hooks: TickHooks,
     next_handle: u32,
     next_slot_id: u64,
 }
@@ -294,6 +351,18 @@ pub struct ProcessReply {
     /// Optional event the calling guest thread should park on off-core after
     /// writing the reply (`ServiceReply::defer_wait_event`).
     pub defer_wait_event: Option<ServiceEvent>,
+    /// What the bridge must write over the reply if that wait times out
+    /// (`ServiceReply::defer_timeout`).
+    pub defer_timeout: Option<TimeoutReply>,
+}
+
+/// The encoded alternative to a [`ProcessReply`] whose deferred wait timed out.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TimeoutReply {
+    /// Replaces [`ProcessReply::reply`].
+    pub reply: Vec<u8>,
+    /// Replaces [`ProcessReply::recv_data`].
+    pub recv_data: Vec<u8>,
 }
 
 impl ProcessReply {
@@ -307,6 +376,7 @@ impl ProcessReply {
             guest_writes: Vec::new(),
             defer_sleep_ns: 0,
             defer_wait_event: None,
+            defer_timeout: None,
         }
     }
 }
@@ -324,7 +394,7 @@ impl ServerManager {
             events: HashMap::new(),
             memories: HashMap::new(),
             closed_by_ipc: HashSet::new(),
-            tick_hooks: Vec::new(),
+            tick_hooks: TickHooks::default(),
             // Handles start above the reserved `sm` port.
             next_handle: SM_HANDLE + 1,
             next_slot_id: 1,
@@ -404,17 +474,22 @@ impl ServerManager {
     }
 
     /// Registers a host-side per-tick hook (see the `tick_hooks` field).
-    pub fn register_tick_hook(&mut self, hook: Box<dyn FnMut() + Send>) {
+    pub fn register_tick_hook(&self, hook: Box<dyn FnMut() + Send>) {
         self.tick_hooks.push(hook);
+    }
+
+    /// A shared handle to the registered per-tick hooks, for running them
+    /// without exclusive access to this manager.
+    #[must_use]
+    pub fn tick_hooks(&self) -> TickHooks {
+        self.tick_hooks.clone()
     }
 
     /// Runs every registered per-tick hook. The executor calls this
     /// periodically while the guest runs — the analogue of the C# frontend's
     /// input loop calling `NpadManager.Update` between frames.
-    pub fn tick(&mut self) {
-        for hook in &mut self.tick_hooks {
-            hook();
-        }
+    pub fn tick(&self) {
+        self.tick_hooks.run();
     }
 
     /// Allocates a fresh HLE handle guaranteed disjoint from `KHandleTable`
@@ -614,15 +689,34 @@ impl ServerManager {
         send_data: Vec<Vec<u8>>,
         memory: Option<&dyn RequestMemory>,
     ) -> Result<ProcessReply, ServerError> {
-        if handle == SM_HANDLE {
-            return Ok(ProcessReply::reply_only(self.process_sm(request)?));
-        }
-
-        // Parse once so input objects (passed as move handles) can be resolved
-        // against the registered sub-objects before dispatching. The resolved
-        // send-buffer contents ride on the message so the service can read them.
+        // The resolved send-buffer contents ride on the message so the service
+        // can read them.
         let mut message = HipcMessage::parse(request).map_err(DispatchError::from)?;
         message.send_data = send_data;
+        self.process_message(handle, &mut message, memory)
+    }
+
+    /// Like [`process_with_send_buffers`](Self::process_with_send_buffers), for a
+    /// caller that already decoded the request, with the resolved send-buffer
+    /// contents in [`HipcMessage::send_data`].
+    ///
+    /// A domain request is unwrapped in place instead of copied: `message` keeps
+    /// its kind and buffer descriptors, but its raw data comes back reduced to the
+    /// inner CMIF message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] for an unknown handle/service or a malformed
+    /// request, as [`process`](Self::process).
+    pub fn process_message(
+        &mut self,
+        handle: u32,
+        message: &mut HipcMessage,
+        memory: Option<&dyn RequestMemory>,
+    ) -> Result<ProcessReply, ServerError> {
+        if handle == SM_HANDLE {
+            return Ok(ProcessReply::reply_only(self.process_sm(message)?));
+        }
 
         // A Close (CommandType.Close, type 2) tears down this session handle and
         // replies Success, mirroring C# `ServerSessionManager.ProcessRequest`.
@@ -648,26 +742,24 @@ impl ServerManager {
         // manager itself, not the target service.
         if is_control_request(message.kind) {
             return Ok(ProcessReply::reply_only(
-                self.process_control(handle, &message),
+                self.process_control(handle, message),
             ));
         }
 
         // A command whose out-pointer data travels by `C` recv-list needs the
         // reply to carry matching `X` descriptors (see [`reply_pointer_statics`]).
-        let reply_statics = reply_pointer_statics(&message);
+        let reply_statics = reply_pointer_statics(message);
 
         // A domain session multiplexes several objects over the handle: the
         // request carries a domain header selecting which object to dispatch to.
         if let SessionRef::Domain(domain_id) = session_ref {
-            let mut out = self.process_domain_request(domain_id, &message, memory)?;
-            attach_reply_statics(&mut out.reply, &reply_statics);
-            return Ok(out);
+            return self.process_domain_request(domain_id, message, reply_statics, memory);
         }
 
         // Dispatch to the singleton named service or the refcounted object the
         // handle refers to, collecting the reply plus any sub-objects / events /
         // shared memories the command created.
-        let (kind, mut reply, pending) = match session_ref {
+        let (kind, reply, pending) = match session_ref {
             SessionRef::Named(name) => {
                 // Singleton named service and object_slots are disjoint maps.
                 let in_objects =
@@ -677,7 +769,7 @@ impl ServerManager {
                     .get_mut(&name)
                     .ok_or(ServerError::UnknownService)?;
                 let (kind, reply) =
-                    dispatch_parsed(service.as_mut(), &message, &in_objects, memory)?;
+                    dispatch_parsed(service.as_mut(), message, &in_objects, memory)?;
                 (kind, reply, Pending::take_from(service.as_mut()))
             }
             SessionRef::Object(slot_id) => {
@@ -689,8 +781,7 @@ impl ServerManager {
                     .ok_or(ServerError::UnknownHandle)?;
                 let in_objects =
                     resolve_objects(&self.sessions, &self.object_slots, &message.move_handles);
-                let dispatched =
-                    dispatch_parsed(slot.value.as_mut(), &message, &in_objects, memory);
+                let dispatched = dispatch_parsed(slot.value.as_mut(), message, &in_objects, memory);
                 drop(in_objects);
                 let result = dispatched
                     .map(|(kind, reply)| (kind, reply, Pending::take_from(slot.value.as_mut())));
@@ -703,42 +794,49 @@ impl ServerManager {
         // Register each new sub-object/session (move handle), copied session,
         // and event / memory region (copy handles), handing the assigned
         // handles to the caller.
+        let mut move_handles = reply.move_handles;
+        let mut copy_handles = reply.copy_handles;
         for object in pending.objects.into_iter().chain(pending.sessions) {
-            let object_handle = self.register_object(object);
-            reply.move_handles.push(object_handle);
+            move_handles.push(self.register_object(object));
         }
         for session in pending.copy_sessions {
-            reply.copy_handles.push(self.register_object(session));
+            copy_handles.push(self.register_object(session));
         }
         for event in pending.events {
-            reply.copy_handles.push(self.register_event(event));
+            copy_handles.push(self.register_event(event));
         }
         for event in pending.move_events {
-            reply.move_handles.push(self.register_event(event));
+            move_handles.push(self.register_event(event));
         }
         for memory in pending.memories {
-            reply.copy_handles.push(self.register_memory(memory));
+            copy_handles.push(self.register_memory(memory));
         }
-        let recv_data = std::mem::take(&mut reply.recv_data);
-        let inline_recv_data = std::mem::take(&mut reply.inline_recv_data);
-        let guest_writes = std::mem::take(&mut reply.guest_writes);
-        let defer_sleep_ns = reply.defer_sleep_ns;
-        let defer_wait_event = reply.defer_wait_event.take();
-        let mut encoded = if kind >= TIPC_COMMAND_BASE {
-            encode_tipc_reply(&reply)
-        } else {
-            encode_reply(kind, &reply)
-        };
-        if kind < TIPC_COMMAND_BASE {
-            attach_reply_statics(&mut encoded, &reply_statics);
-        }
+        let defer_timeout = reply.defer_timeout.map(|timeout| TimeoutReply {
+            reply: encode_reply_parts(
+                kind,
+                reply.result,
+                &timeout.output,
+                Vec::new(),
+                Vec::new(),
+                reply_statics.clone(),
+            ),
+            recv_data: timeout.recv_data,
+        });
         Ok(ProcessReply {
-            reply: encoded,
-            recv_data,
-            inline_recv_data,
-            guest_writes,
-            defer_sleep_ns,
-            defer_wait_event,
+            reply: encode_reply_parts(
+                kind,
+                reply.result,
+                &reply.output,
+                copy_handles,
+                move_handles,
+                reply_statics,
+            ),
+            recv_data: reply.recv_data,
+            inline_recv_data: reply.inline_recv_data,
+            guest_writes: reply.guest_writes,
+            defer_sleep_ns: reply.defer_sleep_ns,
+            defer_wait_event: reply.defer_wait_event,
+            defer_timeout,
         })
     }
 
@@ -775,16 +873,15 @@ impl ServerManager {
     /// the HIPC message type minus [`TIPC_COMMAND_BASE`] and there is no CMIF
     /// (`SFCI`) header, the request args follow the headers directly. Older callers
     /// (and the in-tree tests) use CMIF (type 4). Detect by the message type.
-    fn process_sm(&mut self, request: &[u8]) -> Result<Vec<u8>, ServerError> {
-        let msg = HipcMessage::parse(request).map_err(DispatchError::from)?;
+    fn process_sm(&mut self, msg: &HipcMessage) -> Result<Vec<u8>, ServerError> {
         if msg.kind == HIPC_CLOSE_COMMAND {
             return Ok(encode_reply(msg.kind, &ServiceReply::ok(vec![])));
         }
         if is_control_request(msg.kind) {
-            return Ok(self.process_control(SM_HANDLE, &msg));
+            return Ok(self.process_control(SM_HANDLE, msg));
         }
         if msg.kind >= TIPC_COMMAND_BASE {
-            return Ok(self.process_sm_tipc(&msg));
+            return Ok(self.process_sm_tipc(msg));
         }
 
         let header = CmifInHeader::parse(&msg.raw_data).map_err(DispatchError::from)?;
@@ -997,28 +1094,22 @@ impl ServerManager {
 
     /// Dispatch a request to a domain session: parse the domain header, route the
     /// inner message to the addressed object (or release it), and frame the reply
-    /// with the domain out header plus any out-object ids the command produced.
+    /// with the domain out header, any out-object ids the command produced, and
+    /// the `X` descriptors in `statics`.
     fn process_domain_request(
         &mut self,
         domain_id: u64,
-        message: &HipcMessage,
+        message: &mut HipcMessage,
+        statics: Vec<HipcStaticDescriptor>,
         memory: Option<&dyn RequestMemory>,
     ) -> Result<ProcessReply, ServerError> {
-        let raw = &message.raw_data;
-        if raw.len() < DOMAIN_HEADER_SIZE {
-            return Ok(ProcessReply::reply_only(domain_reply(
+        let Some(header) = DomainInHeader::parse(&message.raw_data) else {
+            return Ok(domain_status_reply(
                 message.kind,
                 ResultModule::SF_INVALID_HEADER_SIZE,
-                &[],
-                &[],
-                &[],
-                &[],
-            )));
-        }
-        let req_type = raw[0];
-        let in_object_count = usize::from(raw[1]);
-        let data_size = usize::from(u16::from_le_bytes([raw[2], raw[3]]));
-        let object_id = i32::from_le_bytes(raw[4..8].try_into().expect("4 bytes"));
+                statics,
+            ));
+        };
 
         // Take the domain slot out so its objects do not alias `self` while a
         // request is being dispatched.
@@ -1027,36 +1118,23 @@ impl ServerManager {
             .remove(&domain_id)
             .ok_or(ServerError::UnknownHandle)?;
 
-        let reply = match req_type {
+        let reply = match header.request_type {
             domain_request::CLOSE => {
-                if let Some(DomainObject::Object(obj_id)) = slot.value.objects.remove(&object_id) {
+                if let Some(DomainObject::Object(obj_id)) =
+                    slot.value.objects.remove(&header.object_id)
+                {
                     self.release_object_slot(obj_id);
                 }
-                Ok(ProcessReply::reply_only(domain_reply(
-                    message.kind,
-                    0,
-                    &[],
-                    &[],
-                    &[],
-                    &[],
-                )))
+                Ok(domain_status_reply(message.kind, 0, statics))
             }
-            domain_request::SEND_MESSAGE => self.dispatch_domain_message(
-                &mut slot.value,
-                message,
-                object_id,
-                data_size,
-                in_object_count,
-                memory,
-            ),
-            _ => Ok(ProcessReply::reply_only(domain_reply(
+            domain_request::SEND_MESSAGE => {
+                self.dispatch_domain_message(&mut slot.value, &header, message, statics, memory)
+            }
+            _ => Ok(domain_status_reply(
                 message.kind,
                 ResultModule::SF_INVALID_IN_HEADER,
-                &[],
-                &[],
-                &[],
-                &[],
-            ))),
+                statics,
+            )),
         };
 
         self.domain_slots.insert(domain_id, slot);
@@ -1064,104 +1142,53 @@ impl ServerManager {
     }
 
     /// Dispatch a domain `SendMessage`: route the inner CMIF message to the object
-    /// `object_id` in `domain`, registering any out sub-objects as new domain
-    /// objects (their ids go in the reply) and events/memory as copy handles.
+    /// `header` addresses in `domain`, registering any out sub-objects as new
+    /// domain objects (their ids go in the reply) and events/memory as copy
+    /// handles.
     fn dispatch_domain_message(
         &mut self,
         domain: &mut Domain,
-        message: &HipcMessage,
-        object_id: i32,
-        data_size: usize,
-        in_object_count: usize,
+        header: &DomainInHeader,
+        message: &mut HipcMessage,
+        statics: Vec<HipcStaticDescriptor>,
         memory: Option<&dyn RequestMemory>,
     ) -> Result<ProcessReply, ServerError> {
-        let raw = &message.raw_data;
-        let data_end = DOMAIN_HEADER_SIZE + data_size;
-        if data_end > raw.len() {
-            return Ok(ProcessReply::reply_only(domain_reply(
-                message.kind,
-                ResultModule::SF_INVALID_HEADER_SIZE,
-                &[],
-                &[],
-                &[],
-                &[],
-            )));
-        }
-        // The inner CMIF message carries ALL the outer message's buffer
-        // descriptors, pid, AND copy/move handles (the domain header sits above
-        // them). Dropping copy/move handles broke domain commands that accept
-        // transfer memory / event handles (e.g. nvdrv::Initialize over a domain).
-        let inner = HipcMessage {
-            kind: 4,
-            raw_data: raw[DOMAIN_HEADER_SIZE..data_end].to_vec(),
-            send_buffers: message.send_buffers.clone(),
-            recv_buffers: message.recv_buffers.clone(),
-            exch_buffers: message.exch_buffers.clone(),
-            send_statics: message.send_statics.clone(),
-            recv_list: message.recv_list.clone(),
-            send_pid: message.send_pid,
-            copy_handles: message.copy_handles.clone(),
-            move_handles: message.move_handles.clone(),
-            send_data: message.send_data.clone(),
-        };
+        let kind = message.kind;
         // The in-object ids (each an i32) follow the inner message.
-        let mut in_ids = Vec::with_capacity(in_object_count);
-        for i in 0..in_object_count {
-            let off = data_end + i * 4;
-            let Some(bytes) = raw.get(off..off + 4) else {
-                return Ok(ProcessReply::reply_only(domain_reply(
-                    message.kind,
-                    ResultModule::SF_INVALID_HEADER_SIZE,
-                    &[],
-                    &[],
-                    &[],
-                    &[],
-                )));
-            };
-            in_ids.push(i32::from_le_bytes(bytes.try_into().expect("4 bytes")));
-        }
+        let data_end = DOMAIN_HEADER_SIZE + header.data_size;
+        let Some(id_bytes) = message
+            .raw_data
+            .get(data_end..data_end + header.in_object_count * 4)
+        else {
+            return Ok(domain_status_reply(
+                kind,
+                ResultModule::SF_INVALID_HEADER_SIZE,
+                statics,
+            ));
+        };
+        let in_ids: Vec<i32> = id_bytes
+            .chunks_exact(4)
+            .map(|id| i32::from_le_bytes([id[0], id[1], id[2], id[3]]))
+            .collect();
 
-        let Some(target) = domain.objects.get(&object_id).copied() else {
-            return Ok(ProcessReply::reply_only(domain_reply(
-                message.kind,
+        let Some(target) = domain.objects.get(&header.object_id).copied() else {
+            return Ok(domain_status_reply(
+                kind,
                 ResultModule::SF_TARGET_NOT_FOUND,
-                &[],
-                &[],
-                &[],
-                &[],
-            )));
+                statics,
+            ));
         };
-        let (reply, pending) = match target {
-            DomainObject::Named(name) => {
-                let in_objects =
-                    resolve_domain_objects(&domain.objects, &self.object_slots, &in_ids);
-                let Some(service) = self.services.get_mut(&name) else {
-                    return Err(ServerError::UnknownService);
-                };
-                let dispatched = dispatch_parsed(service.as_mut(), &inner, &in_objects, memory);
-                drop(in_objects);
-                dispatched
-                    .map(|(_, reply)| (reply, Pending::take_from(service.as_mut())))
-                    .map_err(ServerError::from)?
-            }
-            DomainObject::Object(slot_id) => {
-                // Temporarily remove the target slot from `object_slots` so input
-                // objects (other slots in `object_slots`) resolve without aliasing.
-                let mut obj_slot = self
-                    .object_slots
-                    .remove(&slot_id)
-                    .ok_or(ServerError::UnknownHandle)?;
-                let in_objects =
-                    resolve_domain_objects(&domain.objects, &self.object_slots, &in_ids);
-                let dispatched =
-                    dispatch_parsed(obj_slot.value.as_mut(), &inner, &in_objects, memory);
-                drop(in_objects);
-                let result = dispatched
-                    .map(|(_, reply)| (reply, Pending::take_from(obj_slot.value.as_mut())));
-                self.object_slots.insert(slot_id, obj_slot);
-                result.map_err(ServerError::from)?
-            }
-        };
+
+        // Strip the domain framing to leave the inner CMIF message, which keeps
+        // ALL the outer message's buffer descriptors and contents, pid, AND
+        // copy/move handles (domain commands accept transfer memory / event
+        // handles too, e.g. nvdrv::Initialize over a domain).
+        message.raw_data.truncate(data_end);
+        message.raw_data.drain(..DOMAIN_HEADER_SIZE);
+        message.kind = 4;
+        let dispatched = self.dispatch_domain_object(domain, target, &in_ids, message, memory);
+        message.kind = kind;
+        let (reply, pending) = dispatched?;
 
         // Out sub-objects become new refcounted domain objects (ids returned in
         // the reply); standalone sessions (e.g. Switch 2 `GetGraphicsSupervisor`)
@@ -1193,21 +1220,76 @@ impl ServerManager {
             copy_handles.push(self.register_memory(memory));
         }
 
+        let defer_timeout = reply.defer_timeout.map(|timeout| TimeoutReply {
+            reply: domain_reply(
+                kind,
+                reply.result,
+                &timeout.output,
+                &[],
+                Vec::new(),
+                Vec::new(),
+                statics.clone(),
+            ),
+            recv_data: timeout.recv_data,
+        });
         Ok(ProcessReply {
             reply: domain_reply(
-                message.kind,
+                kind,
                 reply.result,
                 &reply.output,
                 &out_ids,
-                &copy_handles,
-                &move_handles,
+                copy_handles,
+                move_handles,
+                statics,
             ),
             recv_data: reply.recv_data,
             inline_recv_data: reply.inline_recv_data,
             guest_writes: reply.guest_writes,
             defer_sleep_ns: reply.defer_sleep_ns,
             defer_wait_event: reply.defer_wait_event,
+            defer_timeout,
         })
+    }
+
+    /// Run the unwrapped `message` on the domain object `target`, collecting the
+    /// reply and whatever the command created.
+    fn dispatch_domain_object(
+        &mut self,
+        domain: &Domain,
+        target: DomainObject,
+        in_ids: &[i32],
+        message: &HipcMessage,
+        memory: Option<&dyn RequestMemory>,
+    ) -> Result<(ServiceReply, Pending), ServerError> {
+        match target {
+            DomainObject::Named(name) => {
+                let in_objects =
+                    resolve_domain_objects(&domain.objects, &self.object_slots, in_ids);
+                let service = self
+                    .services
+                    .get_mut(&name)
+                    .ok_or(ServerError::UnknownService)?;
+                let (_, reply) = dispatch_parsed(service.as_mut(), message, &in_objects, memory)?;
+                Ok((reply, Pending::take_from(service.as_mut())))
+            }
+            DomainObject::Object(slot_id) => {
+                // Temporarily remove the target slot from `object_slots` so input
+                // objects (other slots in `object_slots`) resolve without aliasing.
+                let mut obj_slot = self
+                    .object_slots
+                    .remove(&slot_id)
+                    .ok_or(ServerError::UnknownHandle)?;
+                let in_objects =
+                    resolve_domain_objects(&domain.objects, &self.object_slots, in_ids);
+                let dispatched =
+                    dispatch_parsed(obj_slot.value.as_mut(), message, &in_objects, memory);
+                drop(in_objects);
+                let result = dispatched
+                    .map(|(_, reply)| (reply, Pending::take_from(obj_slot.value.as_mut())));
+                self.object_slots.insert(slot_id, obj_slot);
+                result.map_err(ServerError::from)
+            }
+        }
     }
 }
 
@@ -1238,7 +1320,7 @@ fn resolve_domain_objects<'a>(
 /// aborted 2162-0001 in `nn::applet::ReadFromStorage` exactly this way). The
 /// data itself is written directly to the client's `C` buffer address, so each
 /// descriptor points there.
-fn reply_pointer_statics(message: &HipcMessage) -> Vec<super::hipc::HipcStaticDescriptor> {
+fn reply_pointer_statics(message: &HipcMessage) -> Vec<HipcStaticDescriptor> {
     if message.recv_list.is_empty()
         || !message.recv_buffers.iter().all(|b| b.address == 0)
         || !matches!(message.kind, 4 | 6)
@@ -1249,7 +1331,7 @@ fn reply_pointer_statics(message: &HipcMessage) -> Vec<super::hipc::HipcStaticDe
         .recv_list
         .iter()
         .enumerate()
-        .map(|(i, c)| super::hipc::HipcStaticDescriptor {
+        .map(|(i, c)| HipcStaticDescriptor {
             address: c.address,
             size: u16::try_from(c.size).unwrap_or(u16::MAX),
             index: u8::try_from(i).unwrap_or(u8::MAX),
@@ -1257,18 +1339,22 @@ fn reply_pointer_statics(message: &HipcMessage) -> Vec<super::hipc::HipcStaticDe
         .collect()
 }
 
-/// Insert `statics` into an already-encoded HIPC `reply` as its send-static
-/// (`X`) descriptors (see [`reply_pointer_statics`]). No-op when `statics` is
-/// empty or the reply does not parse (error frames pass through unchanged).
-fn attach_reply_statics(reply: &mut Vec<u8>, statics: &[super::hipc::HipcStaticDescriptor]) {
-    if statics.is_empty() {
-        return;
-    }
-    let Ok(mut message) = HipcMessage::parse(reply) else {
-        return;
-    };
-    message.send_statics = statics.to_vec();
-    *reply = message.encode();
+/// Frame a domain reply carrying only a `result` (and the request's `X`
+/// descriptors, see [`reply_pointer_statics`]).
+fn domain_status_reply(
+    kind: u16,
+    result: u32,
+    send_statics: Vec<HipcStaticDescriptor>,
+) -> ProcessReply {
+    ProcessReply::reply_only(domain_reply(
+        kind,
+        result,
+        &[],
+        &[],
+        Vec::new(),
+        Vec::new(),
+        send_statics,
+    ))
 }
 
 /// Frame a domain reply as the client parses it: the 16-byte domain out header
@@ -1278,8 +1364,9 @@ fn domain_reply(
     result: u32,
     output: &[u8],
     out_ids: &[i32],
-    copy_handles: &[u32],
-    move_handles: &[u32],
+    copy_handles: Vec<u32>,
+    move_handles: Vec<u32>,
+    send_statics: Vec<HipcStaticDescriptor>,
 ) -> Vec<u8> {
     let mut raw = Vec::with_capacity(DOMAIN_HEADER_SIZE + output.len() + out_ids.len() * 4);
     // CmifDomainOutHeader: the out-object count, then padding to 16 bytes.
@@ -1296,8 +1383,9 @@ fn domain_reply(
     HipcMessage {
         kind,
         raw_data: raw,
-        copy_handles: copy_handles.to_vec(),
-        move_handles: move_handles.to_vec(),
+        send_statics,
+        copy_handles,
+        move_handles,
         ..HipcMessage::default()
     }
     .encode()
@@ -1846,6 +1934,63 @@ mod tests {
         );
         let cmif = &reply.raw_data[super::DOMAIN_HEADER_SIZE..];
         assert_eq!(CmifOutHeader::parse(cmif).unwrap().result, 0);
+    }
+
+    /// A decoded request dispatches without being copied, and keeps the kind and
+    /// descriptors the CPU<->service bridge reads afterward.
+    #[test]
+    fn process_message_unwraps_a_domain_request_in_place() {
+        use crate::sf::hipc::HipcBufferDescriptor;
+
+        fn check_buffer(ctx: &ServiceContext) -> ServiceReply {
+            assert_eq!(ctx.request.kind, 4);
+            assert_eq!(ctx.request.send_data, vec![vec![7u8; 32]]);
+            assert_eq!(ctx.request.copy_handles, vec![0x1234]);
+            ServiceReply::ok(ctx.input[..4].to_vec())
+        }
+
+        let mut server = ServerManager::new();
+        server.register_service("buf", Box::new(FnService(check_buffer)));
+        let handle = handle_for(&mut server, "buf");
+        server.process(handle, &control_req(0)).unwrap(); // convert to domain
+
+        let mut message = HipcMessage::parse(&domain_send(1, 3, &9u32.to_le_bytes())).unwrap();
+        message.kind = 6; // RequestWithContext
+        message.copy_handles = vec![0x1234];
+        message.recv_buffers = vec![HipcBufferDescriptor {
+            address: 0x9000,
+            size: 0x40,
+            mode: 0,
+        }];
+        message.send_data = vec![vec![7u8; 32]];
+        let out = server.process_message(handle, &mut message, None).unwrap();
+
+        assert_eq!(message.kind, 6);
+        assert_eq!(message.out_buffer(0), Some((0x9000, 0x40)));
+        let reply = HipcMessage::parse(&out.reply).unwrap();
+        assert_eq!(reply.kind, 6);
+        let cmif = &reply.raw_data[super::DOMAIN_HEADER_SIZE..];
+        assert_eq!(CmifOutHeader::parse(cmif).unwrap().result, 0);
+        assert_eq!(&cmif[16..20], &9u32.to_le_bytes());
+    }
+
+    /// Tick hooks run through a shared handle while the manager is borrowed.
+    #[test]
+    fn tick_hooks_run_without_the_manager() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let ticks = Arc::new(AtomicU32::new(0));
+        let mut server = ServerManager::new();
+        let hooks = server.tick_hooks();
+        let counter = Arc::clone(&ticks);
+        server.register_tick_hook(Box::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }));
+        let busy = &mut server;
+        hooks.run();
+        busy.tick();
+        assert_eq!(ticks.load(Ordering::Relaxed), 2);
     }
 
     /// Build a domain `Close` request releasing `object_id`.

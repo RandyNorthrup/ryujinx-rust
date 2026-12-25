@@ -31,12 +31,12 @@ use super::inst_emit_simd_helper::{
     SaturatingFlags, SaturatingNarrowFlags, X86_PADD_INSTRUCTION, X86_PCMPEQ_INSTRUCTION,
     X86_PCMPGT_INSTRUCTION, X86_PMAXS_INSTRUCTION, X86_PMAXU_INSTRUCTION, X86_PMINS_INSTRUCTION,
     X86_PMINU_INSTRUCTION, X86_PMOVSXINSTRUCTION, X86_PMOVZX_INSTRUCTION, X86_PSUB_INSTRUCTION,
-    emit_count_set_bits_8, emit_saturating_binary_op, emit_saturating_narrow_op,
-    emit_saturating_unary_op_sx, emit_scalar_binary_op_zx, emit_scalar_unary_op_sx,
-    emit_ssse3_vector_pairwise_op, emit_vector_across_vector_op_sx,
-    emit_vector_across_vector_op_zx, emit_vector_binary_op_by_elem_zx, emit_vector_binary_op_sx,
-    emit_vector_binary_op_zx, emit_vector_extract, emit_vector_extract_sx, emit_vector_extract_zx,
-    emit_vector_insert, emit_vector_long_across_vector_op_sx, emit_vector_long_across_vector_op_zx,
+    emit_saturating_binary_op, emit_saturating_narrow_op, emit_saturating_unary_op_sx,
+    emit_scalar_binary_op_zx, emit_scalar_unary_op_sx, emit_ssse3_vector_pairwise_op,
+    emit_vector_across_vector_op_sx, emit_vector_across_vector_op_zx,
+    emit_vector_binary_op_by_elem_zx, emit_vector_binary_op_sx, emit_vector_binary_op_zx,
+    emit_vector_extract, emit_vector_extract_sx, emit_vector_extract_zx, emit_vector_insert,
+    emit_vector_long_across_vector_op_sx, emit_vector_long_across_vector_op_zx,
     emit_vector_pairwise_op_sx, emit_vector_pairwise_op_zx, emit_vector_ternary_op_by_elem_zx,
     emit_vector_ternary_op_sx, emit_vector_ternary_op_zx, emit_vector_unary_op_sx,
     emit_vector_widen_binary_op_by_elem_sx, emit_vector_widen_binary_op_by_elem_zx,
@@ -863,17 +863,30 @@ pub fn emit_cnt_v(ctx: &mut ArmEmitterContext) {
     let rn = op.simd_rn();
     let reg_size = op.register_size();
 
-    let elems: u32 = if reg_size == RegisterSize::Simd128 {
-        16
-    } else {
-        8
-    };
+    let n = get_vec(ctx, rn as i32);
 
-    let mut res = ctx.ctx.vector_zero();
-    for index in 0..elems {
-        let ne = emit_vector_extract_zx(ctx, rn, index, 0);
-        let de = emit_count_set_bits_8(ctx, ne);
-        res = emit_vector_insert(ctx, res, de, index, 0);
+    // Number of set bits in each 4-bit value, 15 down to 0. A byte's count is the
+    // sum for its two nibbles.
+    let table = x86_get_elements(
+        ctx,
+        0x04_03_03_02_03_02_02_01_i64,
+        0x03_02_02_01_02_01_01_00_i64,
+    );
+    let mask_low = x86_get_all_elements_i32(ctx, 0x0f_0f_0f_0f);
+
+    let lo = ctx.ctx.add_intrinsic(Intrinsic::X86_PAND, &[n, mask_low]);
+    let lo_count = ctx.ctx.add_intrinsic(Intrinsic::X86_PSHUFB, &[table, lo]);
+
+    let c4 = ctx.ctx.const_i32(4);
+    let hi = ctx.ctx.add_intrinsic(Intrinsic::X86_PSRLW, &[n, c4]);
+    let hi = ctx.ctx.add_intrinsic(Intrinsic::X86_PAND, &[hi, mask_low]);
+    let hi_count = ctx.ctx.add_intrinsic(Intrinsic::X86_PSHUFB, &[table, hi]);
+
+    let mut res = ctx
+        .ctx
+        .add_intrinsic(Intrinsic::X86_PADDB, &[lo_count, hi_count]);
+    if reg_size == RegisterSize::Simd64 {
+        res = ctx.ctx.vector_zero_upper64(res);
     }
 
     let d = get_vec(ctx, rd as i32);

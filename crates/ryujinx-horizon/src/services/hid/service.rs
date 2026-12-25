@@ -26,7 +26,7 @@ use super::npad_devices::{MAX_CONTROLLERS, MotionInput, NpadDevices, npad_id_to_
 use super::shared_memory::HidSharedMemory;
 use crate::services::UNKNOWN_COMMAND;
 use crate::sf::event::ServiceEvent;
-use crate::sf::memory::{MemorySource, ServiceMemory};
+use crate::sf::memory::{MemorySource, PublishCursor, ServiceMemory};
 use crate::sf::service::{IpcService, ServiceContext, ServiceReply};
 use ryujinx_input::{
     GamepadButtonInputId, GamepadDriver, GamepadStateSnapshot, Key, KeyboardStateSnapshot,
@@ -46,6 +46,10 @@ impl MemorySource for Mutex<HidState> {
 
     fn copy_into(&self, dst: &mut [u8]) {
         self.lock().shared_memory.serialize_into(dst);
+    }
+
+    fn publish_into(&self, dst: &mut [u8], cursor: &mut PublishCursor) {
+        self.lock().shared_memory.publish_into(dst, cursor);
     }
 }
 

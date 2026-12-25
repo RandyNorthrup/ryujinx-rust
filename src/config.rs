@@ -51,6 +51,17 @@ impl VramUsageModeConfig {
             Self::HighEnd => ryujinx_hle::gpu_executor::VramUsageMode::HighEnd,
         }
     }
+
+    /// Converts from the GPU layer's [`ryujinx_hle::gpu_executor::VramUsageMode`].
+    #[must_use]
+    pub const fn from_gpu(mode: ryujinx_hle::gpu_executor::VramUsageMode) -> Self {
+        match mode {
+            ryujinx_hle::gpu_executor::VramUsageMode::Conservative => Self::Conservative,
+            ryujinx_hle::gpu_executor::VramUsageMode::Balanced => Self::Balanced,
+            ryujinx_hle::gpu_executor::VramUsageMode::Aggressive => Self::Aggressive,
+            ryujinx_hle::gpu_executor::VramUsageMode::HighEnd => Self::HighEnd,
+        }
+    }
 }
 
 /// Supported Switch DRAM sizes (`4`, `6`, `8`, or `12` GiB).
@@ -75,6 +86,23 @@ pub fn sanitize_res_scale(scale: f32) -> f32 {
         1.0
     } else {
         scale.clamp(MIN_RES_SCALE, MAX_RES_SCALE)
+    }
+}
+
+/// Default target refresh rate (Hz) for Auto-Adjust Performance tuning.
+const fn default_auto_target_fps() -> u32 {
+    60
+}
+
+/// Sanitizes an Auto-Adjust Performance target refresh rate into `[30, 240]` Hz.
+#[must_use]
+pub const fn sanitize_auto_target_fps(fps: u32) -> u32 {
+    if fps < 30 {
+        30
+    } else if fps > 240 {
+        240
+    } else {
+        fps
     }
 }
 
@@ -111,6 +139,13 @@ pub struct EmulatorConfig {
     /// scaling sub-4K titles to `3840x2160`).
     #[serde(default)]
     pub target_4k: bool,
+    /// Automatically profile host GPU/VRAM/CPU at startup and dynamically adapt
+    /// resolution scale with hysteresis to sustain `auto_target_fps`.
+    #[serde(default)]
+    pub auto_performance_tune: bool,
+    /// Target frame rate in Hz for `auto_performance_tune` (`30`, `60`, `120`, `144`).
+    #[serde(default = "default_auto_target_fps")]
+    pub auto_target_fps: u32,
     /// Maximum anisotropic filtering (`-1.0` = Auto, `2.0`, `4.0`, `8.0`, `16.0`).
     pub max_anisotropy: f32,
     /// Post-processing anti-aliasing mode.
@@ -289,6 +324,8 @@ impl Default for EmulatorConfig {
             custom_vsync_interval: default_custom_vsync_interval(),
             res_scale: default_res_scale(),
             target_4k: false,
+            auto_performance_tune: false,
+            auto_target_fps: default_auto_target_fps(),
             max_anisotropy: -1.0,
             anti_aliasing: AntiAliasing::None,
             scaling_filter: ScalingFilter::Bilinear,
@@ -418,6 +455,9 @@ pub struct GameConfigOverride {
     /// Override automatic Native 4K (`3840x2160`) target mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_4k: Option<bool>,
+    /// Override automatic hardware + dynamic performance tuning.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_performance_tune: Option<bool>,
     /// Override maximum anisotropic filtering.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_anisotropy: Option<f32>,
@@ -478,6 +518,7 @@ impl GameConfigOverride {
             && self.custom_vsync_interval.is_none()
             && self.res_scale.is_none()
             && self.target_4k.is_none()
+            && self.auto_performance_tune.is_none()
             && self.max_anisotropy.is_none()
             && self.anti_aliasing.is_none()
             && self.scaling_filter.is_none()
@@ -591,6 +632,9 @@ impl GameConfigOverride {
         }
         if let Some(v) = self.target_4k {
             out.target_4k = v;
+        }
+        if let Some(v) = self.auto_performance_tune {
+            out.auto_performance_tune = v;
         }
         if let Some(v) = self.max_anisotropy {
             out.max_anisotropy = v;

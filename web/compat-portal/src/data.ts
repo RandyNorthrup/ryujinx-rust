@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Randy Northrup
 // D1 reads behind the SEO and agent-facing pages, plus the wording derived from them.
 
-import type { AppEnv, GameRow, ReportRow } from "./index.ts";
+import type { AppEnv, BenchmarkRow, GameRow, ReportRow } from "./index.ts";
 import { clip, fmtInt, plural } from "./lib/text.ts";
 import { nameWithConsole, tierOf } from "./site.ts";
 
@@ -92,7 +92,7 @@ export async function loadStats(env: AppEnv): Promise<PortalStats> {
         verified_media_count: 0,
         box_art_count: 0,
         updated_at: "",
-        portal_version: env.PORTAL_VERSION ?? "0.4.0",
+        portal_version: env.PORTAL_VERSION ?? "0.5.0",
     };
     stats.lab_reports = stats.total_reports - stats.community_reports;
 
@@ -125,6 +125,7 @@ export type PublicReport = Omit<ReportRow, "sanitized_log" | "log_expires_at">;
 
 export interface GamePageData {
     game: GameRow;
+    benchmarks: BenchmarkRow[];
     reports: PublicReport[];
     /** Other catalog entries with the same name (regional releases, re-releases). */
     sameName: Pick<GameRow, "title_id" | "name" | "console" | "status" | "release_date">[];
@@ -136,7 +137,21 @@ export async function loadGamePage(env: AppEnv, titleId: string): Promise<GamePa
     if (!game) {
         return null;
     }
-    const [reports, sameName, related] = await Promise.all([
+    const [benchmarks, reports, sameName, related] = await Promise.all([
+        env.DB.prepare(
+            `SELECT id, title_id, gpu_tier, gpu_vendor, os, quality_preset, resolution,
+                    docked, resolution_scale, texture_recompression, auto_tune,
+                    avg_fps, p50_ms, p95_ms, low1_fps, peak_ram_mb, peak_vram_mb,
+                    target_30hz_pass, target_60hz_pass, target_120hz_pass, target_144hz_pass,
+                    recommended_for_hz, emulator_version, scene, measured_at
+             FROM game_benchmarks
+             WHERE title_id = ?1
+             ORDER BY gpu_vendor ASC, resolution_scale ASC, quality_preset ASC`
+        )
+            .bind(titleId)
+            .all<BenchmarkRow>()
+            .then((r) => r.results)
+            .catch(() => [] as BenchmarkRow[]),
         env.DB.prepare(
             `SELECT ${REPORT_COLUMNS} FROM reports WHERE title_id = ?1 ORDER BY created_at DESC LIMIT 20`
         )
@@ -158,7 +173,7 @@ export async function loadGamePage(env: AppEnv, titleId: string): Promise<GamePa
             .bind(game.console, titleId, game.publisher)
             .all<GamePageData["related"][number]>(),
     ]);
-    return { game, reports: reports.results, sameName: sameName.results, related: related.results };
+    return { game, benchmarks, reports: reports.results, sameName: sameName.results, related: related.results };
 }
 
 /** Same ordering as the portal's default "Tested & Featured" sort, so the first paint matches the SPA. */
@@ -375,6 +390,62 @@ export function speedCaveat(g: FpsFields & Pick<GameRow, "switch_hw_target_hz">)
         return null;
     }
     return `That is less than half of the game's ${g.switch_hw_target_hz} Hz target on real hardware, so expect slow gameplay at this resolution on a similar PC.`;
+}
+
+export const REFRESH_TARGETS = [30, 60, 120, 144] as const;
+export type RefreshTargetHz = (typeof REFRESH_TARGETS)[number];
+
+const PRESET_ORDER: Record<string, number> = {
+    "720p": 1,
+    "900p": 2,
+    "1080p": 3,
+    "1440p": 4,
+    "1620p": 5,
+    "4K": 6,
+    "Auto-Tune": 3.5,
+};
+
+export function meetsRefreshTarget(fps: number, targetHz: RefreshTargetHz): boolean {
+    return fps >= targetHz * 0.95;
+}
+
+export interface GpuHzRecommendation {
+    gpu_tier: string;
+    gpu_vendor: string;
+    os: string;
+    byHz: Record<RefreshTargetHz, { preset: string; fps: number; met: boolean }>;
+}
+
+/**
+ * Picks the highest verified quality preset meeting >= 95% of each refresh target (30/60/120/144 Hz)
+ * per GPU tier, falling back to the fastest tested preset when below target.
+ */
+export function recommendPresetsByGpu(benchmarks: BenchmarkRow[]): GpuHzRecommendation[] {
+    const groups = new Map<string, BenchmarkRow[]>();
+    for (const row of benchmarks) {
+        const list = groups.get(row.gpu_tier) ?? [];
+        list.push(row);
+        groups.set(row.gpu_tier, list);
+    }
+    const rank = (row: BenchmarkRow): number =>
+        (PRESET_ORDER[row.quality_preset] ?? row.resolution_scale * 2) * 1000 + row.avg_fps;
+    const out: GpuHzRecommendation[] = [];
+    for (const [gpu_tier, rows] of groups) {
+        const first = rows[0]!;
+        const byHz = {} as Record<RefreshTargetHz, { preset: string; fps: number; met: boolean }>;
+        for (const hz of REFRESH_TARGETS) {
+            const passing = rows.filter((r) => meetsRefreshTarget(r.avg_fps, hz));
+            if (passing.length > 0) {
+                const best = passing.sort((a, b) => rank(b) - rank(a))[0]!;
+                byHz[hz] = { preset: best.quality_preset, fps: best.avg_fps, met: true };
+            } else {
+                const fastest = [...rows].sort((a, b) => b.avg_fps - a.avg_fps)[0]!;
+                byHz[hz] = { preset: fastest.quality_preset, fps: fastest.avg_fps, met: false };
+            }
+        }
+        out.push({ gpu_tier, gpu_vendor: first.gpu_vendor, os: first.os, byHz });
+    }
+    return out;
 }
 
 /** One or two factual sentences about a title. Used for meta descriptions, Markdown and llms files. */

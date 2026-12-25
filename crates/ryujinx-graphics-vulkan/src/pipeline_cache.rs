@@ -153,6 +153,88 @@ impl PipelineLayoutKey {
     }
 }
 
+/// Bindings a program can access, as bitmasks over binding indices.
+///
+/// The frontend leaves bindings from earlier programs in place, so consulting
+/// these keeps stale buffers out of per-draw resolution, hazard marking, and
+/// mirror-conflict checks. Bindings past the mask width count as used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayoutUsage {
+    /// Uniform-buffer bindings.
+    pub uniform_buffers: u128,
+    /// Storage-buffer bindings.
+    pub storage_buffers: u128,
+    /// Uniform and storage texel-buffer bindings.
+    pub texel_buffers: u128,
+    /// Non-empty descriptor sets, by set index.
+    pub sets: u64,
+    /// Whether any storage image or storage texel buffer is declared.
+    pub storage_images: bool,
+}
+
+impl LayoutUsage {
+    /// Usage of a program without layout information: anything may be accessed.
+    pub const ANY: Self = Self {
+        uniform_buffers: u128::MAX,
+        storage_buffers: u128::MAX,
+        texel_buffers: u128::MAX,
+        sets: u64::MAX,
+        storage_images: true,
+    };
+
+    /// Whether `binding` is set in `mask`.
+    #[inline]
+    #[must_use]
+    pub const fn has_binding(mask: u128, binding: u32) -> bool {
+        binding >= u128::BITS || mask & (1u128 << binding) != 0
+    }
+
+    /// Whether descriptor set `set` is declared.
+    #[inline]
+    #[must_use]
+    pub const fn has_set(&self, set: u32) -> bool {
+        set >= u64::BITS || self.sets & (1u64 << set) != 0
+    }
+
+    /// Collect the usage declared by `key`.
+    fn from_key(key: &PipelineLayoutKey) -> Self {
+        let mut usage = Self {
+            uniform_buffers: 0,
+            storage_buffers: 0,
+            texel_buffers: 0,
+            sets: 0,
+            storage_images: false,
+        };
+        for (set, specs) in key.sets.iter().enumerate() {
+            if !specs.is_empty() && set < 64 {
+                usage.sets |= 1u64 << set;
+            }
+            for spec in specs {
+                let ty = spec.descriptor_type();
+                usage.storage_images |= matches!(
+                    ty,
+                    vk::DescriptorType::STORAGE_IMAGE | vk::DescriptorType::STORAGE_TEXEL_BUFFER
+                );
+                let mask = match ty {
+                    vk::DescriptorType::UNIFORM_BUFFER => &mut usage.uniform_buffers,
+                    vk::DescriptorType::STORAGE_BUFFER => &mut usage.storage_buffers,
+                    vk::DescriptorType::UNIFORM_TEXEL_BUFFER
+                    | vk::DescriptorType::STORAGE_TEXEL_BUFFER => &mut usage.texel_buffers,
+                    _ => continue,
+                };
+                let end = spec
+                    .binding
+                    .saturating_add(spec.count.max(1))
+                    .min(u128::BITS);
+                for binding in spec.binding..end {
+                    *mask |= 1u128 << binding;
+                }
+            }
+        }
+        usage
+    }
+}
+
 /// Cached pipeline layout entry owning its `VkPipelineLayout` and per-set
 /// `VkDescriptorSetLayout` handles.
 pub struct PipelineLayoutEntry {
@@ -171,6 +253,8 @@ pub struct PipelineLayoutEntry {
     /// Whether set 0 was created with `VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR`
     /// so `vkCmdPushDescriptorSetKHR` replaces per-draw pool allocations.
     pub set0_is_push_descriptor: bool,
+    /// Which bindings the shaders behind this layout can actually access.
+    pub usage: LayoutUsage,
     /// The combined Vulkan pipeline layout.
     pub pipeline_layout: vk::PipelineLayout,
 }
@@ -434,6 +518,7 @@ impl PipelineLayoutCache {
             set_update_after_bind,
             set_variable_count,
             set0_is_push_descriptor,
+            usage: LayoutUsage::from_key(&key),
             pipeline_layout,
         });
         self.pipeline_layouts.insert(key, Arc::clone(&entry));
@@ -508,6 +593,22 @@ pub struct ColorBlendAttachmentKey {
 }
 
 impl ColorBlendAttachmentKey {
+    /// The state of an attachment that blending cannot affect: blending off with
+    /// default factors, keeping only `write_mask`.
+    #[must_use]
+    const fn without_blending(write_mask: u32) -> Self {
+        Self {
+            enable: false,
+            src_color: vk::BlendFactor::ONE.as_raw(),
+            dst_color: vk::BlendFactor::ZERO.as_raw(),
+            color_op: vk::BlendOp::ADD.as_raw(),
+            src_alpha: vk::BlendFactor::ONE.as_raw(),
+            dst_alpha: vk::BlendFactor::ZERO.as_raw(),
+            alpha_op: vk::BlendOp::ADD.as_raw(),
+            write_mask,
+        }
+    }
+
     /// Convert from [`BlendState`].
     #[must_use]
     pub(crate) const fn from_blend(b: &BlendState) -> Self {
@@ -693,6 +794,63 @@ impl GraphicsPipelineKey {
             self.depth_bias_enable = false;
         }
     }
+
+    /// Resets state that the compiled pipeline cannot observe to fixed values.
+    ///
+    /// The guest leaves stale blend factors, logic ops, patch sizes, and line
+    /// widths behind while the feature using them is off. Keying on them compiles
+    /// (and fast-links) identical pipelines over and over.
+    fn canonicalize_inert_state(
+        &mut self,
+        stages: &[(ShaderStage, vk::ShaderModule)],
+        independent_blend: bool,
+    ) {
+        let topology = vk::PrimitiveTopology::from_raw(self.topology_raw);
+        if topology != vk::PrimitiveTopology::PATCH_LIST {
+            self.patch_control_points = 0;
+        }
+        if !self.logic_op_enable {
+            self.logic_op_raw = vk::LogicOp::COPY.as_raw();
+        }
+        let color_count = usize::from(self.render_pass_key.color_count);
+        for (i, blend) in self.color_blends.iter_mut().enumerate() {
+            let bound = i < color_count
+                && self.render_pass_key.color_formats.get(i).copied()
+                    != Some(vk::Format::UNDEFINED);
+            if !bound {
+                // Without `independentBlend` slot 0 supplies every attachment's
+                // state, so it stays meaningful even when nothing is bound there.
+                if independent_blend || i > 0 {
+                    *blend = ColorBlendAttachmentKey::without_blending(0);
+                }
+            } else if !blend.enable || blend.write_mask == 0 {
+                *blend = ColorBlendAttachmentKey::without_blending(blend.write_mask);
+            }
+        }
+        // Filled triangles and points ignore line width; a geometry or
+        // tessellation stage could still turn them into lines.
+        let may_emit_lines = stages.iter().any(|&(stage, _)| {
+            matches!(
+                stage,
+                ShaderStage::Geometry
+                    | ShaderStage::TessellationControl
+                    | ShaderStage::TessellationEvaluation
+            )
+        });
+        let filled_class = matches!(
+            topology,
+            vk::PrimitiveTopology::POINT_LIST
+                | vk::PrimitiveTopology::TRIANGLE_LIST
+                | vk::PrimitiveTopology::TRIANGLE_STRIP
+                | vk::PrimitiveTopology::TRIANGLE_FAN
+        );
+        if filled_class
+            && !may_emit_lines
+            && self.polygon_mode_raw == vk::PolygonMode::FILL.as_raw()
+        {
+            self.line_width_bits = 1.0f32.to_bits();
+        }
+    }
 }
 
 /// Static inputs needed on a graphics pipeline cache miss (not part of hash
@@ -783,6 +941,9 @@ pub struct PipelineCacheStore {
     gpl_pre_rast: HashMap<GplPreRastKey, vk::Pipeline>,
     gpl_frag_shader: HashMap<GplFragShaderKey, vk::Pipeline>,
     gpl_frag_output: HashMap<GplFragOutputKey, vk::Pipeline>,
+    /// Set after a background worker queued into any of the `ready_*` lists, so
+    /// lookups only lock those while something is waiting in them.
+    async_ready: Arc<AtomicBool>,
     /// Background-optimized LTO pipelines ready to swap into `graphics`.
     ready_lto: Arc<Mutex<Vec<(GraphicsPipelineKey, vk::Pipeline)>>>,
     /// Keys that already have an async background LTO job submitted.
@@ -791,10 +952,12 @@ pub struct PipelineCacheStore {
     /// `skip_draw_while_compiling` is enabled).
     ready_pre_rast: Arc<Mutex<Vec<(GplPreRastKey, vk::Pipeline)>>>,
     pre_rast_submitted: HashSet<GplPreRastKey>,
+    failed_pre_rast: Arc<Mutex<HashSet<GplPreRastKey>>>,
     /// Background-compiled GPL fragment shader libraries (used when
     /// `skip_draw_while_compiling` is enabled).
     ready_frag_shader: Arc<Mutex<Vec<(GplFragShaderKey, vk::Pipeline)>>>,
     frag_shader_submitted: HashSet<GplFragShaderKey>,
+    failed_frag_shader: Arc<Mutex<HashSet<GplFragShaderKey>>>,
     /// Fast-link pipelines superseded by background LTO pipelines, queued for
     /// deferred destruction once the GPU command buffer finishes.
     retired_replaced: Vec<DeferredResource>,
@@ -817,12 +980,15 @@ impl Default for PipelineCacheStore {
             gpl_pre_rast: HashMap::new(),
             gpl_frag_shader: HashMap::new(),
             gpl_frag_output: HashMap::new(),
+            async_ready: Arc::new(AtomicBool::new(false)),
             ready_lto: Arc::new(Mutex::new(Vec::new())),
             lto_submitted: HashSet::new(),
             ready_pre_rast: Arc::new(Mutex::new(Vec::new())),
             pre_rast_submitted: HashSet::new(),
+            failed_pre_rast: Arc::new(Mutex::new(HashSet::new())),
             ready_frag_shader: Arc::new(Mutex::new(Vec::new())),
             frag_shader_submitted: HashSet::new(),
+            failed_frag_shader: Arc::new(Mutex::new(HashSet::new())),
             retired_replaced: Vec::new(),
             lto_guard: Arc::new(RwLock::new(())),
             evicted_programs: Arc::new(Mutex::new(HashSet::new())),
@@ -835,6 +1001,13 @@ impl PipelineCacheStore {
     /// Swaps any background-completed LTO pipelines and async GPL shader
     /// libraries into the live caches, queuing superseded pipelines for drop.
     fn absorb_ready_lto(&mut self) {
+        // Cleared before draining: a worker queueing during the drain sets the flag
+        // again and is picked up by the next lookup.
+        if !self.async_ready.load(Ordering::Acquire)
+            || !self.async_ready.swap(false, Ordering::AcqRel)
+        {
+            return;
+        }
         {
             let mut ready_pre = self.ready_pre_rast.lock();
             for (key, lib) in ready_pre.drain(..) {
@@ -897,6 +1070,7 @@ impl PipelineCacheStore {
         let eds1 = device.extended_dynamic_state_supported();
         let eds2 = device.extended_dynamic_state2_supported();
         key.canonicalize_for_eds(eds1, eds2);
+        key.canonicalize_inert_state(inputs.stages, device.independent_blend_supported());
         self.absorb_ready_lto();
         if let Some(&pipe) = self.graphics.get(&key) {
             return Ok(Some(pipe));
@@ -929,7 +1103,12 @@ impl PipelineCacheStore {
                     return Ok(Some(pipe));
                 }
                 Ok(None) => return Ok(None),
-                Err(_) => {}
+                Err(e) => {
+                    tracing::debug!(
+                        "GPL graphics pipeline creation failed (program_id={}): {e}; falling back to monolithic",
+                        key.program_id
+                    );
+                }
             }
         }
 
@@ -962,6 +1141,7 @@ impl PipelineCacheStore {
         let eds1 = device.extended_dynamic_state_supported();
         let eds2 = device.extended_dynamic_state2_supported();
         key.canonicalize_for_eds(eds1, eds2);
+        key.canonicalize_inert_state(inputs.stages, device.independent_blend_supported());
         self.absorb_ready_lto();
         if let Some(&pipe) = self.graphics.get(&key) {
             return Ok(pipe);
@@ -1251,6 +1431,7 @@ impl PipelineCacheStore {
         }
 
         let infos = [gp_info];
+        let _fg_pso = device.begin_foreground_pso_compile();
         // SAFETY: all referenced handles (`stages`, `layout`, `render_pass`) are live.
         let pipeline = unsafe {
             device
@@ -1281,7 +1462,7 @@ impl PipelineCacheStore {
 
     /// Builds or reuses the 4 `VK_EXT_graphics_pipeline_library` parts, fast-links
     /// an executable pipeline immediately, and dispatches a background LTO link job
-    /// on the device's private `lto_pipeline_cache`. When `allow_skip_draw` is true
+    /// on the device's `lto_pipeline_cache`. When `allow_skip_draw` is true
     /// and a shader library is not yet compiled, dispatches its compilation off the
     /// GPU thread and returns `Ok(None)`.
     fn try_create_graphics_gpl_sync(
@@ -1325,6 +1506,8 @@ impl PipelineCacheStore {
     ) -> Result<Option<vk::Pipeline>, VulkanError> {
         let dev = device.device();
         let cache = device.pipeline_cache_handle();
+        // Pre-rasterization libraries always go here, whichever thread compiles them, so
+        // a later miss finds everything the driver has compiled before.
         let lto_cache = device.lto_pipeline_cache_handle();
         // Pure GPL fast-link (`LIBRARY_KHR`) without `RETAIN_LINK_TIME_OPTIMIZATION_INFO_EXT`:
         // avoids retaining driver-internal LLVM/IGC IR across every shader library
@@ -1490,11 +1673,28 @@ impl PipelineCacheStore {
             );
         }
         let allow_tess = is_patch_list && has_tcs;
+        // Skip repeated synchronous GPL driver retries for libraries that already
+        // failed non-OOM compilation; caller falls back cleanly to monolithic.
+        if !allow_skip_draw
+            && (self.failed_pre_rast.lock().contains(&pre_key)
+                || self.failed_frag_shader.lock().contains(&fs_key))
+        {
+            return Err(VulkanError::Vk(vk::Result::ERROR_UNKNOWN));
+        }
+        let is_oom = |err: &VulkanError| {
+            matches!(
+                err,
+                VulkanError::Vk(
+                    vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+                )
+            )
+        };
         // Fast dual-stage parallel compile: when BOTH shader libraries miss in
         // synchronous mode, compile pre-rasterization on the dedicated normal-priority
-        // sync worker (private `lto_cache`) while compiling fragment simultaneously
+        // sync worker (into `lto_cache`) while compiling fragment simultaneously
         // on `GPU.MainThread` (`cache`). Cuts cold/scene-transition PSO spikes ~2x.
         if !allow_skip_draw && pre_lib_opt.is_none() && fs_lib_opt.is_none() {
+            let _fg_pso = device.begin_foreground_pso_compile();
             let pre_stages_owned: Vec<(vk::ShaderStageFlags, vk::ShaderModule)> = inputs
                 .stages
                 .iter()
@@ -1570,13 +1770,27 @@ impl PipelineCacheStore {
                 }
                 (Ok(pre_lib), Err(e)) => {
                     self.gpl_pre_rast.insert(pre_key, pre_lib);
+                    if !is_oom(&e) {
+                        self.failed_frag_shader.lock().insert(fs_key);
+                    }
                     return Err(e);
                 }
                 (Err(e), Ok(fs_lib)) => {
                     self.gpl_frag_shader.insert(fs_key, fs_lib);
+                    if !is_oom(&e) {
+                        self.failed_pre_rast.lock().insert(pre_key);
+                    }
                     return Err(e);
                 }
-                (Err(e), Err(_)) => return Err(e),
+                (Err(e), Err(fe)) => {
+                    if !is_oom(&e) {
+                        self.failed_pre_rast.lock().insert(pre_key);
+                    }
+                    if !is_oom(&fe) {
+                        self.failed_frag_shader.lock().insert(fs_key);
+                    }
+                    return Err(e);
+                }
             }
         } else {
             if pre_lib_opt.is_none() {
@@ -1608,10 +1822,16 @@ impl PipelineCacheStore {
                 let wide_lines_sup = device.wide_lines_supported();
                 let render_pass = inputs.render_pass;
                 if allow_skip_draw {
+                    if self.failed_pre_rast.lock().contains(&pre_key) {
+                        self.pre_rast_submitted.remove(&pre_key);
+                        return Err(VulkanError::Vk(vk::Result::ERROR_UNKNOWN));
+                    }
                     if self.pre_rast_submitted.insert(pre_key.clone()) {
                         let bg_dev = dev.clone();
                         let bg_key = pre_key.clone();
                         let bg_ready = Arc::clone(&self.ready_pre_rast);
+                        let bg_signal = Arc::clone(&self.async_ready);
+                        let bg_failed = Arc::clone(&self.failed_pre_rast);
                         let bg_guard = Arc::clone(&self.lto_guard);
                         let bg_evicted = Arc::clone(&self.evicted_programs);
                         let bg_destroyed = Arc::clone(&self.destroyed);
@@ -1632,7 +1852,7 @@ impl PipelineCacheStore {
                             {
                                 return;
                             }
-                            if let Ok(lib) = build_gpl_pre_rast_library(
+                            match build_gpl_pre_rast_library(
                                 &bg_dev,
                                 lto_cache,
                                 lib_flags,
@@ -1646,14 +1866,24 @@ impl PipelineCacheStore {
                                 eds1,
                                 eds2,
                             ) {
-                                bg_ready.lock().push((bg_key, lib));
+                                Ok(lib) => {
+                                    bg_ready.lock().push((bg_key, lib));
+                                    bg_signal.store(true, Ordering::Release);
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "background GPL pre-raster library failed (program_id={bg_prog_id}): {e}"
+                                    );
+                                    bg_failed.lock().insert(bg_key);
+                                }
                             }
                         }));
                     }
                 } else {
-                    let lib = build_gpl_pre_rast_library(
+                    let _fg_pso = device.begin_foreground_pso_compile();
+                    let lib = match build_gpl_pre_rast_library(
                         dev,
-                        cache,
+                        lto_cache,
                         lib_flags,
                         &pre_key,
                         &pre_stages_owned,
@@ -1664,7 +1894,15 @@ impl PipelineCacheStore {
                         wide_lines_sup,
                         eds1,
                         eds2,
-                    )?;
+                    ) {
+                        Ok(lib) => lib,
+                        Err(e) => {
+                            if !is_oom(&e) {
+                                self.failed_pre_rast.lock().insert(pre_key);
+                            }
+                            return Err(e);
+                        }
+                    };
                     self.gpl_pre_rast.insert(pre_key, lib);
                     pre_lib_opt = Some(lib);
                 }
@@ -1681,10 +1919,16 @@ impl PipelineCacheStore {
                 let alpha_to_one_sup = device.alpha_to_one_supported();
                 let render_pass = inputs.render_pass;
                 if allow_skip_draw {
+                    if self.failed_frag_shader.lock().contains(&fs_key) {
+                        self.frag_shader_submitted.remove(&fs_key);
+                        return Err(VulkanError::Vk(vk::Result::ERROR_UNKNOWN));
+                    }
                     if self.frag_shader_submitted.insert(fs_key.clone()) {
                         let bg_dev = dev.clone();
                         let bg_key = fs_key.clone();
                         let bg_ready = Arc::clone(&self.ready_frag_shader);
+                        let bg_signal = Arc::clone(&self.async_ready);
+                        let bg_failed = Arc::clone(&self.failed_frag_shader);
                         let bg_guard = Arc::clone(&self.lto_guard);
                         let bg_evicted = Arc::clone(&self.evicted_programs);
                         let bg_destroyed = Arc::clone(&self.destroyed);
@@ -1705,7 +1949,7 @@ impl PipelineCacheStore {
                             {
                                 return;
                             }
-                            if let Ok(lib) = build_gpl_frag_shader_library(
+                            match build_gpl_frag_shader_library(
                                 &bg_dev,
                                 lto_cache,
                                 lib_flags,
@@ -1715,12 +1959,22 @@ impl PipelineCacheStore {
                                 alpha_to_one_sup,
                                 eds1,
                             ) {
-                                bg_ready.lock().push((bg_key, lib));
+                                Ok(lib) => {
+                                    bg_ready.lock().push((bg_key, lib));
+                                    bg_signal.store(true, Ordering::Release);
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "background GPL fragment library failed (program_id={bg_prog_id}): {e}"
+                                    );
+                                    bg_failed.lock().insert(bg_key);
+                                }
                             }
                         }));
                     }
                 } else {
-                    let lib = build_gpl_frag_shader_library(
+                    let _fg_pso = device.begin_foreground_pso_compile();
+                    let lib = match build_gpl_frag_shader_library(
                         dev,
                         cache,
                         lib_flags,
@@ -1729,7 +1983,15 @@ impl PipelineCacheStore {
                         render_pass,
                         alpha_to_one_sup,
                         eds1,
-                    )?;
+                    ) {
+                        Ok(lib) => lib,
+                        Err(e) => {
+                            if !is_oom(&e) {
+                                self.failed_frag_shader.lock().insert(fs_key);
+                            }
+                            return Err(e);
+                        }
+                    };
                     self.gpl_frag_shader.insert(fs_key, lib);
                     fs_lib_opt = Some(lib);
                 }
@@ -1857,43 +2119,29 @@ impl PipelineCacheStore {
             return Ok(pipe);
         }
 
-        let mut subgroup_size_info = if uses_subgroups {
-            device.compute_required_subgroup_size().map(|sz| {
-                vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-                    .required_subgroup_size(sz)
-            })
-        } else {
-            None
-        };
-        let mut stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(module)
-            .name(c"main");
-        if let Some(ref mut sg_info) = subgroup_size_info {
-            stage = stage.push_next(sg_info);
-        }
-        let info = [vk::ComputePipelineCreateInfo::default()
-            .stage(stage)
-            .layout(key.pipeline_layout)];
+        let subgroup_size = device
+            .compute_required_subgroup_size()
+            .filter(|_| uses_subgroups);
         let perf_on = ryujinx_common::performance_counter::perf_prof::enabled();
         let diag_on = {
             static DIAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             *DIAG.get_or_init(|| std::env::var_os("RYUJINX_DIAG_STATS").is_some())
         };
         let t0 = (perf_on || diag_on).then(std::time::Instant::now);
-        // SAFETY: `module` and `key.pipeline_layout` are live.
-        let pipeline = unsafe {
-            device
-                .device()
-                .create_compute_pipelines(device.pipeline_cache_handle(), &info, None)
-        }
-        .map_err(|(_, e)| VulkanError::Vk(e))
+        let _fg_pso = device.begin_foreground_pso_compile();
+        let pipeline = create_compute_pipeline(
+            device.device(),
+            device.lto_pipeline_cache_handle(),
+            module,
+            key.pipeline_layout,
+            subgroup_size,
+        )
         .step_ctx(|| {
             format!(
                 "create cached compute pipeline (program_id={})",
                 key.program_id
             )
-        })?[0];
+        })?;
         if let Some(t0) = t0 {
             let elapsed_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
             if perf_on {
@@ -1909,10 +2157,6 @@ impl PipelineCacheStore {
             }
         }
 
-        if pipeline == vk::Pipeline::null() {
-            return Err(VulkanError::Vk(vk::Result::ERROR_UNKNOWN));
-        }
-
         self.compute.insert(key, pipeline);
         device.record_pipeline_compiled();
         Ok(pipeline)
@@ -1922,6 +2166,18 @@ impl PipelineCacheStore {
     #[must_use]
     pub fn contains_compute(&self, key: ComputePipelineKey) -> bool {
         self.compute.contains_key(&key)
+    }
+
+    /// The cached compute `VkPipeline` for `key`.
+    #[must_use]
+    pub fn get_compute(&self, key: ComputePipelineKey) -> Option<vk::Pipeline> {
+        self.compute.get(&key).copied()
+    }
+
+    /// Make background library compiles that have not started yet return without doing
+    /// anything (called before their threads are joined at teardown).
+    pub(crate) fn cancel_queued_compiles(&self) {
+        self.destroyed.store(true, Ordering::Release);
     }
 
     /// Inserts a compute `VkPipeline` pre-compiled off-lock during disk shader
@@ -1972,6 +2228,9 @@ impl PipelineCacheStore {
         }
         self.pre_rast_submitted
             .retain(|k| k.program_id != program_id);
+        self.failed_pre_rast
+            .lock()
+            .retain(|k| k.program_id != program_id);
         {
             let mut ready = self.ready_frag_shader.lock();
             ready.retain(|(k, pipe)| {
@@ -1984,6 +2243,9 @@ impl PipelineCacheStore {
             });
         }
         self.frag_shader_submitted
+            .retain(|k| k.program_id != program_id);
+        self.failed_frag_shader
+            .lock()
             .retain(|k| k.program_id != program_id);
         self.lto_submitted.retain(|k| k.program_id != program_id);
         self.graphics.retain(|k, &mut pipe| {
@@ -2050,6 +2312,8 @@ impl PipelineCacheStore {
             // SAFETY: device is idle during teardown.
             unsafe { dev.destroy_pipeline(pipe, None) };
         }
+        self.failed_pre_rast.lock().clear();
+        self.failed_frag_shader.lock().clear();
         for res in self.retired_replaced.drain(..) {
             if let DeferredResource::Pipeline(pipe) = res {
                 // SAFETY: device is idle during teardown.
@@ -2081,6 +2345,40 @@ impl PipelineCacheStore {
             unsafe { dev.destroy_pipeline(pipe, None) };
         }
     }
+}
+
+/// Compile a compute pipeline running the `main` function of `module`.
+///
+/// `module` and `layout` must belong to `dev`, as must `cache` unless it is null.
+pub(crate) fn create_compute_pipeline(
+    dev: &ash::Device,
+    cache: vk::PipelineCache,
+    module: vk::ShaderModule,
+    layout: vk::PipelineLayout,
+    subgroup_size: Option<u32>,
+) -> Result<vk::Pipeline, vk::Result> {
+    let mut subgroup_info = subgroup_size.map(|size| {
+        vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            .required_subgroup_size(size)
+    });
+    let mut stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(module)
+        .name(c"main");
+    if let Some(info) = subgroup_info.as_mut() {
+        stage = stage.push_next(info);
+    }
+    let info = vk::ComputePipelineCreateInfo::default()
+        .stage(stage)
+        .layout(layout);
+    // SAFETY: the caller passes live handles; pipeline caches synchronize internally.
+    let pipelines =
+        unsafe { dev.create_compute_pipelines(cache, &[info], None) }.map_err(|(_, e)| e)?;
+    pipelines
+        .first()
+        .copied()
+        .filter(|&pipeline| pipeline != vk::Pipeline::null())
+        .ok_or(vk::Result::ERROR_UNKNOWN)
 }
 
 /// Replace dual-source blend factors (`SRC1_*`) with single-source equivalents
@@ -2401,8 +2699,8 @@ mod tests {
     use ryujinx_graphics_gal::ShaderStage;
 
     use super::{
-        ColorBlendAttachmentKey, GraphicsPipelineCreateInputs, PipelineLayoutKey,
-        make_graphics_pipeline_key,
+        BindingSpec, ColorBlendAttachmentKey, GraphicsPipelineCreateInputs, LayoutUsage,
+        PipelineLayoutKey, make_graphics_pipeline_key,
     };
     use crate::device::{BlendState, DepthStencilState, RasterizerState, VulkanDevice};
     use crate::render_pass::{MAX_COLOR_ATTACHMENTS, RenderPassKey};
@@ -2539,6 +2837,85 @@ mod tests {
     }
 
     #[test]
+    fn layout_usage_lists_only_declared_bindings() {
+        let spec = |binding, ty, count| {
+            BindingSpec::new(binding, ty, count, vk::ShaderStageFlags::ALL_GRAPHICS)
+        };
+        let key = PipelineLayoutKey {
+            sets: vec![
+                vec![spec(0, vk::DescriptorType::UNIFORM_BUFFER, 1)],
+                vec![spec(3, vk::DescriptorType::STORAGE_BUFFER, 2)],
+                vec![],
+                vec![spec(1, vk::DescriptorType::STORAGE_IMAGE, 1)],
+            ],
+        };
+        let usage = LayoutUsage::from_key(&key);
+        assert_eq!(usage.uniform_buffers, 0b1);
+        assert_eq!(usage.storage_buffers, 0b1_1000);
+        assert_eq!(usage.texel_buffers, 0);
+        assert!(usage.storage_images);
+        assert!(usage.has_set(1) && !usage.has_set(2) && !usage.has_set(4));
+        assert!(!LayoutUsage::has_binding(usage.storage_buffers, 2));
+        // Bindings the masks cannot represent are always treated as used.
+        assert!(LayoutUsage::has_binding(0, 128));
+    }
+
+    #[test]
+    fn inert_state_does_not_split_pipeline_keys() {
+        let mut color_formats = [vk::Format::UNDEFINED; MAX_COLOR_ATTACHMENTS];
+        color_formats[0] = vk::Format::R8G8B8A8_UNORM;
+        let rp_key = RenderPassKey {
+            color_count: 1,
+            color_formats,
+            depth_stencil_format: vk::Format::UNDEFINED,
+            samples: vk::SampleCountFlags::TYPE_1,
+            clear_mask: 0,
+            general_subpass_mask: 0,
+        };
+        let stages = [(ShaderStage::Vertex, vk::ShaderModule::null())];
+        let make = |enable: bool, stale: bool| {
+            let mut blends = [ColorBlendAttachmentKey::from_blend(&BlendState::default());
+                MAX_COLOR_ATTACHMENTS];
+            blends[0].enable = enable;
+            if stale {
+                blends[0].src_color = vk::BlendFactor::DST_COLOR.as_raw();
+                blends[5].write_mask = 0x3;
+            }
+            let raster = RasterizerState {
+                line_width: if stale { 4.0 } else { 1.0 },
+                ..RasterizerState::default()
+            };
+            let mut key = make_graphics_pipeline_key(
+                7,
+                vk::PipelineLayout::null(),
+                rp_key,
+                vk::PrimitiveTopology::TRIANGLE_LIST,
+                false,
+                if stale { 3 } else { 1 },
+                Vec::new(),
+                Vec::new(),
+                &raster,
+                &DepthStencilState::default(),
+                false,
+                if stale {
+                    vk::LogicOp::XOR
+                } else {
+                    vk::LogicOp::COPY
+                },
+                false,
+                false,
+                blends,
+                1,
+            );
+            key.canonicalize_inert_state(&stages, true);
+            key
+        };
+        assert_eq!(make(false, false), make(false, true));
+        // The same stale factor matters once blending is on.
+        assert_ne!(make(true, false), make(true, true));
+    }
+
+    #[test]
     fn eds_deduplicates_cull_depth_stencil_and_topology_pipelines() {
         let Ok(device) = VulkanDevice::new() else {
             return;
@@ -2656,5 +3033,77 @@ mod tests {
         }
         device.destroy_shader_module(vert);
         device.destroy_shader_module(frag);
+    }
+
+    #[test]
+    fn gpl_fast_link_handles_depth_only_without_fragment_shader() {
+        let Ok(device) = VulkanDevice::new() else {
+            return;
+        };
+        let vert = device.create_shader_module(FXAA_VERT_SPV).unwrap();
+        let layout_entry = device
+            .layout_cache()
+            .get_or_create(
+                device.device(),
+                PipelineLayoutKey { sets: vec![vec![]] },
+                false,
+                false,
+                false,
+                0,
+                crate::pipeline_cache::NonUabDescriptorLimits::CONSERVATIVE,
+            )
+            .expect("empty layout");
+        let rp_key = RenderPassKey {
+            color_count: 0,
+            color_formats: [vk::Format::UNDEFINED; MAX_COLOR_ATTACHMENTS],
+            depth_stencil_format: vk::Format::D32_SFLOAT,
+            samples: vk::SampleCountFlags::TYPE_1,
+            clear_mask: 0,
+            general_subpass_mask: 0,
+        };
+        let rp = device
+            .rp_cache()
+            .get_or_create_render_pass(device.device(), rp_key)
+            .expect("depth-only render pass");
+        let blends =
+            [ColorBlendAttachmentKey::from_blend(&BlendState::default()); MAX_COLOR_ATTACHMENTS];
+        let stages = [(ShaderStage::Vertex, vert)];
+        let inputs = GraphicsPipelineCreateInputs {
+            stages: &stages,
+            render_pass: rp,
+        };
+        let key = make_graphics_pipeline_key(
+            101,
+            layout_entry.pipeline_layout,
+            rp_key,
+            vk::PrimitiveTopology::TRIANGLE_LIST,
+            false,
+            1,
+            Vec::new(),
+            Vec::new(),
+            &RasterizerState::default(),
+            &DepthStencilState {
+                depth_test: true,
+                depth_write: true,
+                depth_compare: vk::CompareOp::LESS,
+                ..DepthStencilState::default()
+            },
+            false,
+            vk::LogicOp::COPY,
+            false,
+            false,
+            blends,
+            1,
+        );
+        let pipe = device
+            .pso_cache()
+            .get_or_create_graphics(&device, key, &inputs)
+            .expect("depth-only GPL or fallback pipeline");
+        assert_ne!(pipe, vk::Pipeline::null());
+        let retired = device.pso_cache().evict_program(101);
+        for res in retired {
+            device.recorder().defer_drop(&device, res, 0);
+        }
+        device.destroy_shader_module(vert);
     }
 }

@@ -248,6 +248,19 @@ impl<R: Renderer + 'static, T1, T2: Copy + Default> Pool<R, T1, T2> {
     /// Calls `invalidate_range` for every modified region detected by the
     /// tracking handle.
     pub fn synchronize_memory(&mut self, invalidate_range: &dyn Fn(&mut Self, u64, u64)) {
+        self.synchronize_memory_checked(&|pool, addr, sz| {
+            invalidate_range(pool, addr, sz);
+            true
+        });
+    }
+
+    /// Synchronize host state with guest memory, advancing
+    /// `modified_sequence_number` only when at least one dirty range callback
+    /// reports an actual descriptor change (`returns true`).
+    pub fn synchronize_memory_checked(
+        &mut self,
+        invalidate_range: &dyn Fn(&mut Self, u64, u64) -> bool,
+    ) {
         self.modified = false;
 
         // Collect modified ranges first (borrow checker).
@@ -272,10 +285,14 @@ impl<R: Renderer + 'static, T1, T2: Copy + Default> Pool<R, T1, T2> {
         let ranges = ranges.into_inner();
 
         if !ranges.is_empty() {
+            let mut any_changed = false;
             for (addr, sz) in ranges {
-                invalidate_range(self, addr, sz);
+                any_changed |= invalidate_range(self, addr, sz);
             }
-            self.update_modified_sequence();
+            if any_changed {
+                self.modified = true;
+                self.update_modified_sequence();
+            }
         }
     }
 
@@ -388,5 +405,21 @@ mod tests {
         });
         assert_eq!(*deleted.borrow(), vec![42, 99]);
         assert!(pool.items().iter().all(std::option::Option::is_none));
+    }
+
+    #[test]
+    fn pool_synchronize_memory_checked_skips_bump_when_unchanged() {
+        let mut pool = make_pool(4);
+        pool.set_sequence_number(5);
+        let before = pool.modified_sequence_number();
+        pool.synchronize_memory_checked(&|_, _, _| false);
+        assert_eq!(
+            pool.modified_sequence_number(),
+            before,
+            "unchanged dirty page must not bump modified_sequence_number"
+        );
+        pool.memory_tracking.force_dirty(0x1000, 0x100);
+        pool.synchronize_memory_checked(&|_, _, _| true);
+        assert_eq!(pool.modified_sequence_number(), 5);
     }
 }

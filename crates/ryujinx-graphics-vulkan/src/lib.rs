@@ -3,7 +3,7 @@
 
 //! The Vulkan backend for the GAL (graphics abstraction layer).
 //!
-//! Built on [`ash`] + [`gpu_allocator`]. [`VulkanDevice`] brings up the
+//! Built on [`ash`]. [`VulkanDevice`] brings up the
 //! instance/device/queue/allocator; the GAL `Renderer` implementation and the
 //! resource/pipeline/render-pass machinery are layered on top.
 //!
@@ -19,10 +19,13 @@
 
 pub mod buffer;
 pub mod cb_pool;
+mod compute_prewarm;
 pub mod device;
+mod driver_cache;
 pub mod effects;
 pub mod format_table;
 pub mod hud;
+pub mod memory;
 mod msaa_copy;
 pub mod pipeline;
 pub mod pipeline_cache;

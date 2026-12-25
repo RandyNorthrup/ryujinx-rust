@@ -196,11 +196,17 @@ impl VirtualRegion {
         result
     }
 
-    /// Updates the protection for this virtual region. Returns `true` if the
-    /// protection changed.
-    ///
-    /// Mirrors C# `VirtualRegion.UpdateProtection`.
-    pub fn update_protection(&self, tracking: &MemoryTrackingInner) -> bool {
+    /// Whether `permission` is the protection last applied to this region.
+    pub(crate) fn has_permission(&self, permission: MemoryPermission) -> bool {
+        *self.last_permission.lock() == permission
+    }
+
+    /// Computes and records any protection change for this virtual region
+    /// without calling `tracking_reprotect` yet. Returns
+    /// `Some((address, size, permission, guest))` when the permission changed so
+    /// multi-page callers holding `tracking_lock` can coalesce contiguous
+    /// identical updates into a single OS `mprotect`/`VirtualProtect` call.
+    pub(crate) fn update_protection_deferred(&self) -> Option<(u64, u64, MemoryPermission, bool)> {
         let permission = self.get_required_permission();
 
         let changed = {
@@ -214,10 +220,23 @@ impl VirtualRegion {
         };
 
         if changed {
-            tracking.protect_virtual_region(self.address, self.size(), permission, self.guest);
+            Some((self.address, self.size(), permission, self.guest))
+        } else {
+            None
         }
+    }
 
-        changed
+    /// Updates the protection for this virtual region. Returns `true` if the
+    /// protection changed.
+    ///
+    /// Mirrors C# `VirtualRegion.UpdateProtection`.
+    pub fn update_protection(&self, tracking: &MemoryTrackingInner) -> bool {
+        if let Some((addr, size, permission, guest)) = self.update_protection_deferred() {
+            tracking.protect_virtual_region(addr, size, permission, guest);
+            true
+        } else {
+            false
+        }
     }
 
     /// Removes a handle from this virtual region. If there are no handles

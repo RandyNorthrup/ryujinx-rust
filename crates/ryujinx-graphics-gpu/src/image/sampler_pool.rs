@@ -113,7 +113,8 @@ impl<R: Renderer + 'static> SamplerPool<R> {
 
             self.pool.set_sequence_number(ctx_seq);
 
-            self.pool.synchronize_memory(&Self::invalidate_range_impl);
+            self.pool
+                .synchronize_memory_checked(&Self::invalidate_range_impl);
             if let Some(t0) = t0 {
                 SP_GET_SYNC_CNT.fetch_add(1, AtomicOrdering::Relaxed);
                 SP_GET_SYNC_NS.fetch_add(
@@ -123,6 +124,21 @@ impl<R: Renderer + 'static> SamplerPool<R> {
             }
         }
 
+        self.get_synced_inner(id, diag)
+    }
+
+    /// Pre-synced variant of [`Self::get`] for callers that already called
+    /// [`Self::check_modified`] during the current draw/dispatch commit.
+    #[inline]
+    pub fn get_synced(&mut self, id: i32) -> Option<&Sampler<R>> {
+        if !self.pool.is_valid_id(id) {
+            return None;
+        }
+        self.get_synced_inner(id, sp_diag_enabled())
+    }
+
+    #[inline]
+    fn get_synced_inner(&mut self, id: i32, diag: bool) -> Option<&Sampler<R>> {
         let idx = id as usize;
 
         if self.pool.items()[idx].is_none() {
@@ -184,7 +200,8 @@ impl<R: Renderer + 'static> SamplerPool<R> {
                 self.pool.update_modified_sequence();
             }
 
-            self.pool.synchronize_memory(&Self::invalidate_range_impl);
+            self.pool
+                .synchronize_memory_checked(&Self::invalidate_range_impl);
         }
 
         self.pool.modified_sequence_number()
@@ -195,21 +212,22 @@ impl<R: Renderer + 'static> SamplerPool<R> {
         self.pool.was_modified(seq_number)
     }
 
-    /// Invalidation callback for `synchronize_memory`.
+    /// Invalidation callback for `synchronize_memory_checked`. Returns `true`
+    /// only when at least one cached sampler descriptor actually changed.
     fn invalidate_range_impl(
         pool: &mut Pool<R, Sampler<R>, SamplerDescriptor>,
         address: u64,
         size: u64,
-    ) {
+    ) -> bool {
         let pool_address = pool.address();
         let end_address = address + size;
         let mut addr = address;
+        let mut any_changed = false;
 
         while addr < end_address {
             let id = ((addr - pool_address) / DESCRIPTOR_SIZE) as usize;
 
-            if let Some(ref sampler) = pool.items()[id] {
-                let _ = sampler; // need to check descriptor equality
+            if pool.items().get(id).is_some_and(Option::is_some) {
                 let descriptor = pool.get_descriptor(id as i32);
 
                 if descriptor == pool.descriptor_cache()[id] {
@@ -221,10 +239,12 @@ impl<R: Renderer + 'static> SamplerPool<R> {
                     s.dispose();
                 }
                 pool.items_mut()[id] = None;
+                any_changed = true;
             }
 
             addr += DESCRIPTOR_SIZE;
         }
+        any_changed
     }
 
     /// Dispose all samplers.

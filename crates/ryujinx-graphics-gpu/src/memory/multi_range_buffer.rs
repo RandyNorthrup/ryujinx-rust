@@ -273,6 +273,13 @@ impl VirtualBufferDependency for MultiRangeBuffer {
         self.modification_sequence_number.load(Ordering::Acquire)
     }
 
+    fn has_modified_region(&self, address: u64, size: u64) -> bool {
+        self.modified_ranges
+            .read()
+            .as_ref()
+            .is_some_and(|ranges| ranges.has_range(address, size))
+    }
+
     fn consume_modified_region(&self, address: u64, size: u64, action: &dyn Fn(u64, u64)) {
         Self::consume_modified_region(self, address, size, action);
     }

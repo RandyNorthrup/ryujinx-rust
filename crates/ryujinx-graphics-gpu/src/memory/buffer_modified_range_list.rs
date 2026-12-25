@@ -10,8 +10,9 @@
 //! Corresponds to C# `Ryujinx.Graphics.Gpu.Memory.BufferModifiedRangeList`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use parking_lot::RwLock;
+use parking_lot::{Condvar, Mutex, RwLock};
 
 use super::buffer_migration::{BufferFlushAction, BufferMigration, BufferMigrationSpan};
 
@@ -48,6 +49,90 @@ impl BufferModifiedRange {
 }
 
 // ---------------------------------------------------------------------------
+// InFlightFlushes
+// ---------------------------------------------------------------------------
+
+/// Write-backs that already left the range list but whose bytes have not
+/// reached guest memory yet.
+///
+/// Flushes run without holding the range list lock, so between removing a range
+/// and writing its bytes guest memory is stale while the list no longer says
+/// so. Anyone about to read, upload or overwrite that guest memory waits here.
+#[derive(Default)]
+struct InFlightFlushes {
+    /// Mirror of `spans.len()`, keeping the idle case lock-free.
+    count: AtomicUsize,
+    /// `(first address, end address)` of each pending write-back.
+    spans: Mutex<Vec<(u64, u64)>>,
+    /// Signalled whenever write-backs land.
+    landed: Condvar,
+}
+
+impl InFlightFlushes {
+    /// Record `(address, size)` write-backs until the returned guard drops.
+    ///
+    /// Must be called before releasing the range list lock under which the
+    /// ranges were removed, so whoever sees them gone also sees them here.
+    fn begin(&self, flushes: &[(u64, u64)]) -> InFlightGuard<'_> {
+        let flushes: Vec<(u64, u64)> = flushes
+            .iter()
+            .map(|&(address, size)| (address, address.saturating_add(size)))
+            .collect();
+        let mut spans = self.spans.lock();
+        spans.extend_from_slice(&flushes);
+        self.count.store(spans.len(), Ordering::Release);
+        drop(spans);
+        InFlightGuard {
+            owner: self,
+            flushes,
+        }
+    }
+
+    /// Whether a pending write-back overlaps `[address, end_address)`.
+    fn overlaps(&self, address: u64, end_address: u64) -> bool {
+        self.count.load(Ordering::Acquire) != 0
+            && Self::any_overlap(&self.spans.lock(), address, end_address)
+    }
+
+    /// Block until no pending write-back overlaps `[address, end_address)`.
+    fn wait(&self, address: u64, end_address: u64) {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut spans = self.spans.lock();
+        while Self::any_overlap(&spans, address, end_address) {
+            self.landed.wait(&mut spans);
+        }
+    }
+
+    fn any_overlap(spans: &[(u64, u64)], address: u64, end_address: u64) -> bool {
+        spans
+            .iter()
+            .any(|&(start, end)| start < end_address && address < end)
+    }
+}
+
+/// Keeps write-backs listed in [`InFlightFlushes`] while they run.
+struct InFlightGuard<'a> {
+    owner: &'a InFlightFlushes,
+    flushes: Vec<(u64, u64)>,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut spans = self.owner.spans.lock();
+        for flush in &self.flushes {
+            if let Some(index) = spans.iter().position(|span| span == flush) {
+                spans.swap_remove(index);
+            }
+        }
+        self.owner.count.store(spans.len(), Ordering::Release);
+        drop(spans);
+        self.owner.landed.notify_all();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // BufferModifiedRangeList
 // ---------------------------------------------------------------------------
 
@@ -58,6 +143,8 @@ impl BufferModifiedRange {
 pub struct BufferModifiedRangeList {
     /// The sorted ranges. Protected by `RwLock` for concurrent access.
     ranges: RwLock<Vec<BufferModifiedRange>>,
+    /// Write-backs removed from `ranges` that have not landed yet.
+    in_flight: InFlightFlushes,
     /// Flush action for the parent buffer.
     flush_action: BufferFlushAction,
     /// Source migration (if any). Set during buffer merges.
@@ -87,6 +174,7 @@ impl BufferModifiedRangeList {
     ) -> Self {
         Self {
             ranges: RwLock::new(Vec::with_capacity(8)),
+            in_flight: InFlightFlushes::default(),
             flush_action,
             source: RwLock::new(None),
             migration_target: RwLock::new(None),
@@ -122,21 +210,16 @@ impl BufferModifiedRangeList {
         let sync_number = (self.sync_number_fn)();
         let mut ranges = self.ranges.write();
 
-        // Find overlapping range indices.
-        let overlaps: Vec<usize> = ranges
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.overlaps_with(address, end_address))
-            .map(|(i, _)| i)
-            .collect();
+        // `ranges` is sorted by `address` and non-overlapping, so all entries
+        // overlapping `[address, end_address)` form a single contiguous slice
+        // `ranges[first..first + count]`.
+        let first = ranges.partition_point(|r| r.end_address() <= address);
+        let count = ranges[first..].partition_point(|r| r.address < end_address);
 
-        if overlaps.is_empty() {
-            // No overlap -- insert sorted.
-            let pos = ranges
-                .binary_search_by_key(&address, |r| r.address)
-                .unwrap_or_else(|p| p);
+        if count == 0 {
+            // No overlap -- `first` is already the sorted insertion index.
             ranges.insert(
-                pos,
+                first,
                 BufferModifiedRange {
                     address,
                     size,
@@ -147,8 +230,8 @@ impl BufferModifiedRangeList {
             return;
         }
 
-        if overlaps.len() == 1 {
-            let idx = overlaps[0];
+        if count == 1 {
+            let idx = first;
             let r = &ranges[idx];
 
             if r.address == address && r.end_address() == end_address {
@@ -231,47 +314,35 @@ impl BufferModifiedRangeList {
             return;
         }
 
-        // Multiple overlaps.
-        let first_idx = overlaps[0];
-        let last_idx = *overlaps.last().unwrap();
+        // Multiple overlaps (`first..first + count`).
+        let first_idx = first;
+        let last_idx = first + count - 1;
+        let keep_first = ranges[first_idx].address < address;
+        let last_end = ranges[last_idx].end_address();
+        let keep_last = last_end > end_address;
 
         // Trim first if it extends before our range.
-        if ranges[first_idx].address < address {
+        if keep_first {
             ranges[first_idx].size = address - ranges[first_idx].address;
         }
 
         // Trim last if it extends after our range.
-        let last_end = ranges[last_idx].end_address();
-        if last_end > end_address {
+        if keep_last {
             ranges[last_idx].address = end_address;
             ranges[last_idx].size = last_end - end_address;
         }
 
         // Remove fully covered ranges (between trimmed first and last).
-        let remove_start = if ranges[first_idx].address < address {
-            first_idx + 1
-        } else {
-            first_idx
-        };
-        let remove_end = if ranges
-            .get(last_idx)
-            .is_some_and(|r| r.address >= end_address)
-        {
-            last_idx
-        } else {
-            last_idx + 1
-        };
+        let remove_start = if keep_first { first_idx + 1 } else { first_idx };
+        let remove_end = if keep_last { last_idx } else { last_idx + 1 };
 
         if remove_start < remove_end {
             ranges.drain(remove_start..remove_end);
         }
 
-        // Insert the new range at the right position.
-        let pos = ranges
-            .binary_search_by_key(&address, |r| r.address)
-            .unwrap_or_else(|p| p);
+        // `remove_start` is the exact sorted position for the new range.
         ranges.insert(
-            pos,
+            remove_start,
             BufferModifiedRange {
                 address,
                 size,
@@ -283,6 +354,9 @@ impl BufferModifiedRangeList {
 
     /// Calls `action` for sub-ranges of `[address, address+size)` that are
     /// NOT covered by any modified range. Used for loading unmodified data.
+    ///
+    /// Waits for write-backs into the region that are still in flight, so the
+    /// loaded guest bytes never predate GPU data that just left the list.
     pub fn exclude_modified_regions(&self, address: u64, size: u64, action: &dyn Fn(u64, u64)) {
         // Compute uncovered sub-ranges under the read lock, then release it
         // BEFORE invoking `action`: `action` (e.g. `Buffer::is_modified`) may
@@ -295,9 +369,10 @@ impl BufferModifiedRangeList {
             let mut out = Vec::new();
             let mut current = address;
 
-            for r in ranges.iter() {
-                if !r.overlaps_with(address, end) {
-                    continue;
+            let first = ranges.partition_point(|r| r.end_address() <= address);
+            for r in &ranges[first..] {
+                if r.address >= end {
+                    break;
                 }
                 if r.address > current {
                     out.push((current, r.address - current));
@@ -316,6 +391,7 @@ impl BufferModifiedRangeList {
             }
             out
         };
+        self.in_flight.wait(address, address.saturating_add(size));
 
         for (addr, len) in sub_ranges {
             action(addr, len);
@@ -333,9 +409,11 @@ impl BufferModifiedRangeList {
         let matched: Vec<(u64, u64)> = {
             let ranges = self.ranges.read();
             let end = address.saturating_add(size);
-            ranges
+            let first = ranges.partition_point(|r| r.end_address() <= address);
+            ranges[first..]
                 .iter()
-                .filter(|r| r.overlaps_with(address, end) && r.sync_number == sync_number)
+                .take_while(|r| r.address < end)
+                .filter(|r| r.sync_number == sync_number)
                 .map(|r| (r.address, r.size))
                 .collect()
         };
@@ -351,9 +429,10 @@ impl BufferModifiedRangeList {
         let overlaps: Vec<(u64, u64)> = {
             let ranges = self.ranges.read();
             let end = address + size;
-            ranges
+            let first = ranges.partition_point(|r| r.end_address() <= address);
+            ranges[first..]
                 .iter()
-                .filter(|r| r.overlaps_with(address, end))
+                .take_while(|r| r.address < end)
                 .map(|r| (r.address, r.size))
                 .collect()
         };
@@ -366,8 +445,20 @@ impl BufferModifiedRangeList {
     /// Query if a range exists within the specified region.
     pub fn has_range(&self, address: u64, size: u64) -> bool {
         let ranges = self.ranges.read();
-        let end = address + size;
-        ranges.iter().any(|r| r.overlaps_with(address, end))
+        let end = address.saturating_add(size);
+        let first = ranges.partition_point(|r| r.end_address() <= address);
+        ranges.get(first).is_some_and(|r| r.address < end)
+    }
+
+    /// Whether guest memory in `[address, address + size)` is stale: covered by
+    /// a modified range, or by a write-back that has not landed yet.
+    pub fn is_guest_stale(&self, address: u64, size: u64) -> bool {
+        // The list must be checked first: a range moves from the list to
+        // `in_flight`, never back.
+        self.has_range(address, size)
+            || self
+                .in_flight
+                .overlaps(address, address.saturating_add(size))
     }
 
     /// Perform the given range action, or one from a migration that overlaps
@@ -413,6 +504,9 @@ impl BufferModifiedRangeList {
     /// contiguous runs in a single readback each, and returns `(removed_spans,
     /// has_newer_remaining)` so the caller can lift page protection on all
     /// coalesced sibling pages at once.
+    ///
+    /// Only returns once every write-back into the requested range has landed,
+    /// including ones another thread's coalesced flush is still running.
     pub fn wait_for_and_flush_ranges_coalesced(
         &self,
         address: u64,
@@ -510,6 +604,7 @@ impl BufferModifiedRangeList {
         };
 
         if highest_diff == i64::MIN {
+            self.in_flight.wait(address, end_address);
             return (Vec::new(), has_current_or_future);
         }
 
@@ -523,12 +618,10 @@ impl BufferModifiedRangeList {
         // to flush unlocked. If GPU.MainThread concurrently bumped an
         // overlapping range's `sync_number` beyond `wait_sync` during Phase 2,
         // still flush the completed `wait_sync` GPU data back to guest RAM while
-        // preserving the newer range entry in `self.ranges`.
-        let (mut to_flush, mut removed_spans, has_newer_remaining): (
-            Vec<(u64, u64)>,
-            Vec<(u64, u64)>,
-            bool,
-        ) = {
+        // preserving the newer range entry in `self.ranges`. The spans are
+        // coalesced in ascending address order and listed as in flight before
+        // the lock is released.
+        let (to_flush, landing, removed_spans, has_newer_remaining) = {
             let mut ranges = self.ranges.write();
             let mut spans = Vec::new();
             let mut removed = Vec::new();
@@ -563,24 +656,23 @@ impl BufferModifiedRangeList {
                     }
                 }
             }
-            (spans, removed, newer)
+            removed.reverse();
+            let mut merged: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+            for (addr, len) in spans.into_iter().rev() {
+                if let Some(last) = merged.last_mut() {
+                    if last.0.saturating_add(last.1) == addr {
+                        last.1 = last.1.saturating_add(len);
+                        continue;
+                    }
+                }
+                merged.push((addr, len));
+            }
+            let landing = self.in_flight.begin(&merged);
+            (merged, landing, removed, newer)
         };
 
-        // Phase 4: coalesce contiguous spans in ascending address order and run
-        // flush actions with NO locks held.
-        to_flush.reverse();
-        removed_spans.reverse();
-        let mut merged_flush: Vec<(u64, u64)> = Vec::with_capacity(to_flush.len());
-        for (addr, len) in to_flush {
-            if let Some(last) = merged_flush.last_mut() {
-                if last.0.saturating_add(last.1) == addr {
-                    last.1 = last.1.saturating_add(len);
-                    continue;
-                }
-            }
-            merged_flush.push((addr, len));
-        }
-        for (clamp_addr, clamp_size) in merged_flush {
+        // Phase 4: run flush actions with NO locks held.
+        for (clamp_addr, clamp_size) in to_flush {
             self.range_action_with_migration(
                 clamp_addr,
                 clamp_size,
@@ -588,6 +680,10 @@ impl BufferModifiedRangeList {
                 &*self.flush_action,
             );
         }
+        // Release our own write-backs before waiting for other threads', so two
+        // overlapping flushes can never wait for each other.
+        drop(landing);
+        self.in_flight.wait(address, end_address);
 
         (removed_spans, has_newer_remaining)
     }
@@ -612,6 +708,9 @@ impl BufferModifiedRangeList {
         current_sync: u64,
     ) {
         let inherited: Vec<BufferModifiedRange> = from.ranges.read().clone();
+        // Ranges that already left `from` are not inherited, so nothing would
+        // make users of this list wait for them later.
+        from.wait_for_write_backs();
         let old_migration = from.source.write().take();
 
         let span = BufferMigrationSpan::new(
@@ -681,14 +780,9 @@ impl BufferModifiedRangeList {
         *self.source.write() = Some(migration);
     }
 
-    /// Remove a source migration.
-    pub fn remove_migration(&self, migration_sync: u64) {
-        let mut source = self.source.write();
-        if let Some(m) = source.as_ref() {
-            if m.sync_number == migration_sync {
-                *source = None;
-            }
-        }
+    /// Block until every write-back that is under way has landed.
+    pub fn wait_for_write_backs(&self) {
+        self.in_flight.wait(0, u64::MAX);
     }
 
     // -----------------------------------------------------------------------
@@ -696,7 +790,17 @@ impl BufferModifiedRangeList {
     // -----------------------------------------------------------------------
 
     /// Clear all modified ranges within `[address, address+size)`.
+    ///
+    /// Callers do this because the region's guest bytes are being replaced, so
+    /// this also waits for write-backs into the region that are still in
+    /// flight: landing later, they would undo the replacement.
     pub fn clear(&self, address: u64, size: u64) {
+        self.clear_entries(address, size);
+        self.in_flight.wait(address, address.saturating_add(size));
+    }
+
+    /// Drop or trim the list entries overlapping `[address, address+size)`.
+    fn clear_entries(&self, address: u64, size: u64) {
         let end_address = address + size;
         let mut ranges = self.ranges.write();
 
@@ -1059,6 +1163,60 @@ mod tests {
         assert!(!flush_log.lock().unwrap().is_empty());
         // Range should be removed.
         assert_eq!(list.count(), 0);
+    }
+
+    #[test]
+    fn sibling_access_waits_for_in_flight_coalesced_flush() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicBool;
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let landed = Arc::new(AtomicBool::new(false));
+
+        let (entered_cb, release_cb, landed_cb) = (
+            Arc::clone(&entered),
+            Arc::clone(&release),
+            Arc::clone(&landed),
+        );
+        let list = Arc::new(BufferModifiedRangeList::new(
+            Box::new(move |_, _, _| {
+                entered_cb.wait();
+                release_cb.wait();
+                landed_cb.store(true, Ordering::Release);
+            }),
+            Box::new(|| 1),
+        ));
+        list.signal_modified(0x1000, 0x2000);
+
+        // Flushing the first page also takes the second one along.
+        let flusher_list = Arc::clone(&list);
+        let flusher = std::thread::spawn(move || {
+            flusher_list.wait_for_and_flush_ranges_coalesced(0x1000, 0x1000, 0x10000, 5, &|_| {});
+        });
+        entered.wait();
+
+        // The second page left the list, but its bytes have not landed.
+        assert!(!list.has_range(0x2000, 0x1000));
+        assert!(list.is_guest_stale(0x2000, 0x1000));
+        assert!(!list.is_guest_stale(0x3000, 0x1000));
+        // Unrelated regions are not held up.
+        list.clear(0x3000, 0x1000);
+
+        let reader_list = Arc::clone(&list);
+        let reader_landed = Arc::clone(&landed);
+        let reader = std::thread::spawn(move || {
+            reader_list.wait_for_and_flush_ranges(0x2000, 0x1000, 5, &|_| {});
+            assert!(
+                reader_landed.load(Ordering::Acquire),
+                "a sibling page access must not return before its bytes landed"
+            );
+        });
+
+        release.wait();
+        flusher.join().expect("flusher");
+        reader.join().expect("reader");
+        assert!(!list.is_guest_stale(0x1000, 0x2000));
     }
 
     #[test]

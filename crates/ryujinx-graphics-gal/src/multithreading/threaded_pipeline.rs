@@ -530,7 +530,12 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
         self.stream.push(RenderCmd::EndTransformFeedback);
     }
 
-    // -- Host conditional rendering (return values -> invoke) --
+    // -- Host conditional rendering --
+    //
+    // Never waits for the render thread. The backend evaluates a queued predicate
+    // exactly even if the GPU cannot, and a counter reported earlier exists by the time
+    // the predicate executes. Without support (or before the first counter has shown
+    // whether there is any), the caller resolves the condition on the CPU.
 
     fn try_host_conditional_rendering_value(
         &self,
@@ -538,13 +543,16 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
         compare: u64,
         is_equal: bool,
     ) -> bool {
-        let slot = Arc::clone(value.slot());
-        self.stream.invoke(move |r| {
-            slot.get().is_some_and(|inner| {
-                r.pipeline()
-                    .try_host_conditional_rendering_value(inner, compare, is_equal)
-            })
-        })
+        let supported = self.stream.supports_host_predicate(value.slot());
+        if supported {
+            self.stream
+                .push(RenderCmd::BeginHostConditionalRenderingValue {
+                    value: Arc::clone(value.slot()),
+                    compare,
+                    is_equal,
+                });
+        }
+        supported
     }
 
     fn try_host_conditional_rendering_event(
@@ -553,15 +561,17 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
         compare: &Self::CounterEvent,
         is_equal: bool,
     ) -> bool {
-        let value_slot = Arc::clone(value.slot());
-        let compare_slot = Arc::clone(compare.slot());
-        self.stream
-            .invoke(move |r| match (value_slot.get(), compare_slot.get()) {
-                (Some(v), Some(c)) => r
-                    .pipeline()
-                    .try_host_conditional_rendering_event(v, c, is_equal),
-                _ => false,
-            })
+        let supported = self.stream.supports_host_predicate(value.slot())
+            && self.stream.supports_host_predicate(compare.slot());
+        if supported {
+            self.stream
+                .push(RenderCmd::BeginHostConditionalRenderingEvent {
+                    value: Arc::clone(value.slot()),
+                    compare: Arc::clone(compare.slot()),
+                    is_equal,
+                });
+        }
+        supported
     }
 
     fn end_host_conditional_rendering(&self) {

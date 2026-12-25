@@ -88,7 +88,7 @@ impl VulkanRenderer {
         self.device.set_async_pipeline_compile(enabled);
     }
 
-    /// Enables or disables optional Eden/Yuzu-style skip-draw while new GPL
+    /// Enables or disables optional async skip-draw while new GPL
     /// shader libraries compile off the GPU thread.
     pub fn set_skip_draw_while_compiling(&self, enabled: bool) {
         self.device.set_skip_draw_while_compiling(enabled);
@@ -130,13 +130,18 @@ impl VulkanRenderer {
         let dev_cur = Arc::clone(&self.device);
         let dev_bg = Arc::clone(&self.device);
         let dev_vram = Arc::clone(&self.device);
+        let dev_spill = Arc::clone(&self.device);
+        let dev_fg_pso = Arc::clone(&self.device);
+        let dev_flush = Arc::clone(&self.device);
+        let dev_shutdown = Arc::clone(&self.device);
+        let dev_finish = Arc::clone(&self.device);
         let bufs_read = Arc::clone(&self.buffers);
         let bufs_bda = Arc::clone(&self.buffers);
         ryujinx_graphics_gal::multithreading::DirectBackendHooks {
             wait_sync: Arc::new(move |id| {
                 dev_wait.wait_sync(id);
             }),
-            get_current_sync: Arc::new(move || dev_cur.recorder().current_sync()),
+            get_current_sync: Arc::new(move || dev_cur.highest_retired_sync_fast()),
             background_action: Arc::new(move |action, always_bg| {
                 if always_bg || dev_bg.async_pipeline_compile() {
                     dev_bg.spawn_background(action);
@@ -151,6 +156,11 @@ impl VulkanRenderer {
             }),
             get_buffer_device_address: Arc::new(move |handle| bufs_bda.get_device_address(handle)),
             vram_usage_mib: Arc::new(move || dev_vram.vram_usage_mib()),
+            vram_spill_bytes: Arc::new(move || dev_spill.vram_spill_bytes()),
+            is_foreground_pso_compiling: Arc::new(move || dev_fg_pso.is_foreground_pso_compiling()),
+            flush_caches: Arc::new(move || dev_flush.save_pipeline_cache_in_background()),
+            begin_shutdown: Arc::new(move || dev_shutdown.begin_shutdown()),
+            finish_caches: Arc::new(move || dev_finish.finish_pipeline_cache()),
         }
     }
 
@@ -206,9 +216,8 @@ impl VulkanRenderer {
             create_texture_array: Arc::new(VulkanTextureArray::new),
             create_buffer: Arc::new(move |size, access| {
                 let size = usize::try_from(size).unwrap_or(0);
-                let sparse_compatible = access.contains(BufferAccess::SPARSE_COMPATIBLE);
                 alloc_registry
-                    .create_with_access(&alloc_device, size, sparse_compatible)
+                    .create_with_access(&alloc_device, size, access)
                     .expect("create buffer")
             }),
             create_buffer_from_host_memory: Arc::new(move |host_ptr, size| {
@@ -325,6 +334,9 @@ impl BackendRenderer for VulkanRenderer {
     // -- Sync / lifecycle hooks --
 
     fn create_sync(&self, id: u64, strict: bool) {
+        if self.device.is_shutting_down() {
+            return;
+        }
         self.device.recorder().create_sync(&self.device, id, strict);
     }
     fn update_counters(&self) {
@@ -347,6 +359,15 @@ impl BackendRenderer for VulkanRenderer {
         self.device.save_pipeline_cache();
     }
 
+    fn begin_shutdown(&self) {
+        self.device.begin_shutdown();
+    }
+
+    fn shutdown(&self) {
+        self.device.begin_shutdown();
+        self.device.finish_pipeline_cache();
+    }
+
     fn dump_diag_stats(&self) {
         BufferRegistry::dump_diag_stats();
         crate::cb_pool::dump_desc_diag_stats();
@@ -358,13 +379,20 @@ impl BackendRenderer for VulkanRenderer {
         self.device.vram_usage_mib()
     }
 
-    // -- Buffers (functional: host-visible, mapped) --
+    fn vram_spill_bytes(&self) -> u64 {
+        self.device.vram_spill_bytes()
+    }
+
+    fn is_foreground_pso_compiling(&self) -> bool {
+        self.device.is_foreground_pso_compiling()
+    }
+
+    // -- Buffers (functional: placed according to `BufferAccess`) --
 
     fn create_buffer(&self, size: i32, access: BufferAccess) -> BufferHandle {
         let size = usize::try_from(size).unwrap_or(0);
-        let sparse_compatible = access.contains(BufferAccess::SPARSE_COMPATIBLE);
         self.buffers
-            .create_with_access(&self.device, size, sparse_compatible)
+            .create_with_access(&self.device, size, access)
             .expect("create buffer")
     }
 
@@ -397,6 +425,9 @@ impl BackendRenderer for VulkanRenderer {
     }
 
     fn set_buffer_data(&self, buffer: BufferHandle, offset: i32, data: &[u8]) {
+        if self.device.is_shutting_down() {
+            return;
+        }
         let offset = usize::try_from(offset).unwrap_or(0);
         self.buffers.set_data(buffer, offset, data);
     }
@@ -436,6 +467,9 @@ impl BackendRenderer for VulkanRenderer {
 
 impl Drop for VulkanRenderer {
     fn drop(&mut self) {
+        // Nothing is dispatched anymore, so do not start further compute compiles while
+        // the remaining resources are released.
+        self.device.compute_prewarm().cancel();
         // Free any buffers still registered before the device tears down.
         self.buffers.clear(&self.device);
     }

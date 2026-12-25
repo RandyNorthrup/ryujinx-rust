@@ -34,6 +34,8 @@ use crate::constants::{
     TOTAL_VERTEX_BUFFERS, TOTAL_VIEWPORTS,
 };
 use crate::engine::DeviceStateWithShadow;
+use crate::engine::guest_write_journal::GuestWriteJournal;
+use crate::engine::mapped_size_cache::MappedSizeCache;
 use crate::engine::types::{ColorFormat, GpuVa, SamplerIndex, SbDescriptor, ZetaFormat};
 use crate::gpu_context::GpuContext;
 use crate::image::format_table::try_get_attrib_format;
@@ -176,6 +178,8 @@ pub struct StateUpdaterDeps<'a, R: Renderer + 'static> {
     pub shader_cache: &'a mut ShaderCache<R>,
     /// The support buffer updater (C# `_context.SupportBufferUpdater`).
     pub support_buffer_updater: &'a mut SupportBufferUpdater,
+    /// Journal of engine writes that `buffer_cache` has not been searched for.
+    pub guest_writes: &'a GuestWriteJournal,
 }
 
 // ---------------------------------------------------------------------------
@@ -191,7 +195,7 @@ const RT_DS_CACHE_LEN: usize = 16;
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RtColorLookupKey {
     gpu_address: u64,
-    width_or_stride: i32,
+    resolved_width: i32,
     height: i32,
     depth: i32,
     format_raw: u32,
@@ -201,7 +205,6 @@ struct RtColorLookupKey {
     fixed_layer: i32,
     samples_in_x: i32,
     samples_in_y: i32,
-    size_hint_width: i32,
     remap_gen: u64,
     inv_gen: u64,
 }
@@ -210,7 +213,7 @@ struct RtColorLookupKey {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RtDsLookupKey {
     gpu_address: u64,
-    width: i32,
+    resolved_width: i32,
     height: i32,
     depth: u16,
     ds_is_layered: bool,
@@ -221,25 +224,40 @@ struct RtDsLookupKey {
     fixed_layer: i32,
     samples_in_x: i32,
     samples_in_y: i32,
-    size_hint_width: i32,
     remap_gen: u64,
     inv_gen: u64,
 }
 
-/// Cached vertex-buffer slot register snapshot to skip unchanged/disabled VB
-/// slots inside `update_vertex_buffer_state`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct CachedVbSlot {
-    enable: bool,
-    address: u64,
-    vb_size: u64,
-    stride: i32,
-    divisor: i32,
-    instanced: bool,
-    size_ctx: (u32, u32, u32, bool, bool, bool, i32, i32),
-    remap_gen: u64,
-    buf_cache_gen: u64,
-    is_mapped: bool,
+/// The binding last programmed for a vertex-buffer slot, so that
+/// `update_vertex_buffer_state` can skip slots whose effective binding did not
+/// change (even if the registers or draw parameters it derives from did).
+#[derive(Clone, Copy)]
+enum CachedVbSlot {
+    Disabled,
+    Enabled {
+        address: u64,
+        size: u64,
+        stride: i32,
+        divisor: i32,
+        remap_gen: u64,
+        buf_cache_gen: u64,
+        is_mapped: bool,
+    },
+}
+
+/// Keeps a render target alive in the texture cache.
+///
+/// Once per frame is enough: eviction skips textures that are bound or were
+/// used within the last few frames, while every further lift would scan the
+/// eviction list again whenever the cache is over budget.
+fn lift_render_target<R: Renderer + 'static>(
+    texture_cache: &mut TextureCache<R>,
+    texture: &Arc<Texture<R>>,
+    frame: u64,
+) {
+    if texture.last_used_frame() != frame || texture.cache_node().is_none() {
+        texture_cache.lift(texture);
+    }
 }
 
 #[inline]
@@ -259,6 +277,8 @@ pub struct StateUpdater<R: Renderer + 'static> {
     /// The currently bound cached shader program. Its specialization state is
     /// the C# `_shaderSpecState`.
     current_shader: Option<Arc<CachedShaderProgram>>,
+    /// Whether a compute dispatch replaced the host program of `current_shader`.
+    program_replaced: bool,
 
     /// Whether the fragment shader reads `gl_FragCoord` (C# `_fsReadsFragCoord`).
     fs_reads_frag_coord: bool,
@@ -303,8 +323,13 @@ pub struct StateUpdater<R: Renderer + 'static> {
     rt_color_cache: [Option<(RtColorLookupKey, Arc<Texture<R>>, i32)>; RT_COLOR_CACHE_LEN],
     /// Direct-mapped cache for depth-stencil render target lookups.
     rt_ds_cache: [Option<(RtDsLookupKey, Arc<Texture<R>>, i32)>; RT_DS_CACHE_LEN],
-    /// Per-slot cached vertex buffer register state to skip unchanged/disabled slots.
+    /// Last programmed binding of each vertex buffer slot.
     vb_slot_cache: [Option<CachedVbSlot>; TOTAL_VERTEX_BUFFERS],
+    /// Attribute registers and vertex buffer enable mask the host vertex
+    /// attributes were last programmed from.
+    vertex_attribs_source: Option<([VertexAttribState; 32], u32)>,
+    /// Memoized mapped sizes behind storage and vertex buffer addresses.
+    mapped_sizes: MappedSizeCache,
 
     /// The updater itself stores no renderer objects; `R` only flows through
     /// the per-call [`StateUpdaterDeps`].
@@ -547,6 +572,7 @@ where
             update_tracker,
             pipeline: default_pipeline_state(),
             current_shader: None,
+            program_replaced: false,
             fs_reads_frag_coord: false,
             vs_uses_draw_parameters: false,
             vtg_writes_rt_layer: false,
@@ -567,6 +593,8 @@ where
             rt_color_cache: [const { None }; RT_COLOR_CACHE_LEN],
             rt_ds_cache: [const { None }; RT_DS_CACHE_LEN],
             vb_slot_cache: [None; TOTAL_VERTEX_BUFFERS],
+            vertex_attribs_source: None,
+            mapped_sizes: MappedSizeCache::new(),
             _renderer: core::marker::PhantomData,
         }
     }
@@ -612,6 +640,8 @@ where
         // `TextureManager::rebind` / `BufferManager::rebind` cleared them.
         self.current_shader = None;
         self.vb_slot_cache = [None; TOTAL_VERTEX_BUFFERS];
+        // Another channel may have programmed its own attributes meanwhile.
+        self.vertex_attribs_source = None;
     }
 
     /// Forces the shaders to be rebound on the next draw. Mirrors C#
@@ -619,6 +649,15 @@ where
     pub fn force_shader_update(&mut self) {
         self.update_tracker.force_dirty(SHADER_STATE_INDEX);
         self.current_shader = None;
+    }
+
+    /// Notes that a compute dispatch bound its own program on the host pipeline.
+    ///
+    /// The graphics shaders did not change with that, so the next draw only has
+    /// to bind their program again. A [`Self::force_shader_update`] (what C# does
+    /// here) would look all of them up and set their bindings again instead.
+    pub const fn notify_compute_dispatch(&mut self) {
+        self.program_replaced = true;
     }
 
     /// Forces a register group as dirty, by index. Mirrors C#
@@ -727,11 +766,15 @@ where
             let index_type = read_index_type_raw(state);
             let first_vertex = state.field::<u32>(offset_of!(ThreedClassState, first_vertex));
 
-            if self.prev_index_type != index_type || self.prev_first_vertex != first_vertex {
+            // The first vertex only matters for sizes that are derived from the
+            // range of a small index type (see `compute_vertex_buffer_size`).
+            if self.prev_index_type != index_type
+                || (is_small_index_type(index_type) && self.prev_first_vertex != first_vertex)
+            {
                 self.update_tracker.force_dirty(VERTEX_BUFFER_STATE_INDEX);
-                self.prev_index_type = index_type;
-                self.prev_first_vertex = first_vertex;
             }
+            self.prev_index_type = index_type;
+            self.prev_first_vertex = first_vertex;
         }
 
         let tf_enable = read_bool(state, offset_of!(ThreedClassState, tf_enable))
@@ -767,8 +810,9 @@ where
 
         // If any state that the shader depends on changed, then we may need to
         // compile/bind a different version of the shader for the new state.
-        if let Some(shader) = self.current_shader.clone() {
-            if spec.has_changed() {
+        let program_replaced = std::mem::take(&mut self.program_replaced);
+        if let Some(shader) = &self.current_shader {
+            if spec.has_changed() || program_replaced {
                 let matches = {
                     let buffer_manager: &BufferManager = deps.buffer_manager;
                     let cb_use_mask = |is_compute: bool, stage: usize| {
@@ -789,6 +833,8 @@ where
                 if !matches {
                     // Shader must be reloaded. vtg_writes_rt_layer should not change.
                     self.update_shader_state(state, draw_state, spec, deps);
+                } else if program_replaced {
+                    Self::bind_host_program(shader, deps);
                 }
             }
         }
@@ -961,12 +1007,15 @@ where
             .is_some_and(|s| s.uses_global_bda)
             && capabilities.supports_buffer_device_address
         {
+            let sequence = deps
+                .guest_writes
+                .prepare_bda_sync(deps.context.sequence_number(), deps.buffer_cache);
             deps.support_buffer_updater.sync_bda_page_table(
                 deps.context.renderer(),
                 deps.buffer_cache,
                 deps.texture_cache,
                 deps.memory_manager,
-                deps.context.sequence_number(),
+                sequence,
             );
         }
         let t_buf = prof.then(std::time::Instant::now);
@@ -1005,11 +1054,11 @@ where
 
         let buffer_manager: &BufferManager = deps.buffer_manager;
         let memory_manager: &MemoryManager = deps.memory_manager;
-        let root_table = deps.support_buffer_updater.root_table_copy();
+        let root_table = deps.support_buffer_updater.root_table_snapshot();
         let reader = GraphicsCbufReader {
             buffer_manager,
             memory_manager,
-            root_table,
+            root_table: root_table.as_deref(),
         };
 
         deps.texture_manager.commit_graphics_bindings(
@@ -1028,7 +1077,7 @@ where
 
     /// Updates storage buffer bindings. Mirrors C#
     /// `StateUpdater.UpdateStorageBuffers`.
-    fn update_storage_buffers(&self, deps: &mut StateUpdaterDeps<'_, R>) {
+    fn update_storage_buffers(&mut self, deps: &mut StateUpdaterDeps<'_, R>) {
         let Some(shader) = &self.current_shader else {
             return;
         };
@@ -1100,18 +1149,26 @@ where
                     // (non-zero upper half or bogus hundreds-of-MiB low word).
                     let raw = u64::from(sb_descriptor.size as u32);
                     if raw <= 64 * 1024 * 1024
-                        && deps.memory_manager.get_mapped_size(sb_va, raw) == raw
+                        && self
+                            .mapped_sizes
+                            .get_mapped_size(deps.memory_manager, sb_va, raw)
+                            == raw
                     {
                         raw as u32
                     } else {
-                        deps.memory_manager
-                            .get_mapped_size(sb_va, MAX_UNKNOWN_STORAGE_SIZE)
-                            as u32
+                        self.mapped_sizes.get_mapped_size(
+                            deps.memory_manager,
+                            sb_va,
+                            MAX_UNKNOWN_STORAGE_SIZE,
+                        ) as u32
                     }
                 } else {
                     // TODO: Use full mapped size and somehow speed up buffer sync.
-                    deps.memory_manager
-                        .get_mapped_size(sb_va, MAX_UNKNOWN_STORAGE_SIZE) as u32
+                    self.mapped_sizes.get_mapped_size(
+                        deps.memory_manager,
+                        sb_va,
+                        MAX_UNKNOWN_STORAGE_SIZE,
+                    ) as u32
                 };
 
                 deps.buffer_manager.set_graphics_storage_buffer(
@@ -1596,6 +1653,14 @@ where
         spec: &mut SpecializationStateUpdater<R>,
         deps: &mut StateUpdaterDeps<'_, R>,
     ) {
+        let attrib_state = state
+            .field::<[VertexAttribState; 32]>(offset_of!(ThreedClassState, vertex_attrib_state));
+        let source = Some((attrib_state, self.vb_enable_mask));
+        if self.vertex_attribs_source == source {
+            return;
+        }
+        self.vertex_attribs_source = source;
+
         let capabilities = deps.context.capabilities();
         let vertex_attribs = Self::compute_vertex_attribs(
             state,
@@ -1610,8 +1675,6 @@ where
             .pipeline()
             .set_vertex_attribs(&vertex_attribs);
 
-        let attrib_state = state
-            .field::<[VertexAttribState; 32]>(offset_of!(ThreedClassState, vertex_attrib_state));
         spec.set_attribute_types(&attrib_state);
     }
 
@@ -1804,25 +1867,6 @@ where
         let first_instance = state.field::<u32>(offset_of!(ThreedClassState, first_instance));
         let remap_gen = deps.memory_manager.remap_generation();
         let buf_cache_gen = deps.buffer_cache.generation();
-        let has_inline_ib = draw_state.ib_streamer.has_inline_index_data();
-        let size_ctx = (
-            index_type_raw,
-            first_vertex,
-            first_instance,
-            has_inline_ib,
-            draw_state.draw_indexed,
-            draw_state.draw_indirect,
-            if draw_state.draw_indexed {
-                0
-            } else {
-                draw_state.draw_first_vertex
-            },
-            if draw_state.draw_indexed {
-                0
-            } else {
-                draw_state.draw_vertex_count
-            },
-        );
         let mut vb_enable_mask = 0u32;
 
         for index in 0..TOTAL_VERTEX_BUFFERS {
@@ -1832,9 +1876,7 @@ where
             );
 
             if !vertex_buffer.unpack_enable() {
-                if self.vb_slot_cache[index].is_some_and(|c| {
-                    !c.enable && c.remap_gen == remap_gen && c.buf_cache_gen == buf_cache_gen
-                }) {
+                if matches!(self.vb_slot_cache[index], Some(CachedVbSlot::Disabled)) {
                     continue;
                 }
                 self.pipeline.vertex_buffers[index] = BufferPipelineDescriptor {
@@ -1851,18 +1893,7 @@ where
                     0,
                     0,
                 );
-                self.vb_slot_cache[index] = Some(CachedVbSlot {
-                    enable: false,
-                    address: 0,
-                    vb_size: 0,
-                    stride: 0,
-                    divisor: 0,
-                    instanced: false,
-                    size_ctx,
-                    remap_gen,
-                    buf_cache_gen: deps.buffer_cache.generation(),
-                    is_mapped: false,
-                });
+                self.vb_slot_cache[index] = Some(CachedVbSlot::Disabled);
 
                 continue;
             }
@@ -1907,18 +1938,37 @@ where
                 end_address.pack().wrapping_sub(address).wrapping_add(1)
             };
 
-            if let Some(c) = self.vb_slot_cache[index] {
-                if c.enable
-                    && c.address == address
-                    && c.vb_size == vb_size
-                    && c.stride == stride
-                    && c.divisor == divisor
-                    && c.instanced == instanced
-                    && c.size_ctx == size_ctx
-                    && c.remap_gen == remap_gen
-                    && c.buf_cache_gen == buf_cache_gen
+            let size = compute_vertex_buffer_size(
+                deps.memory_manager,
+                &mut self.mapped_sizes,
+                address,
+                vb_size,
+                stride,
+                index_type_raw,
+                first_vertex,
+                first_instance,
+                draw_state,
+                instanced,
+            );
+
+            if let Some(CachedVbSlot::Enabled {
+                address: bound_address,
+                size: bound_size,
+                stride: bound_stride,
+                divisor: bound_divisor,
+                remap_gen: bound_remap_gen,
+                buf_cache_gen: bound_buf_cache_gen,
+                is_mapped,
+            }) = self.vb_slot_cache[index]
+            {
+                if bound_address == address
+                    && bound_size == size
+                    && bound_stride == stride
+                    && bound_divisor == divisor
+                    && bound_remap_gen == remap_gen
+                    && bound_buf_cache_gen == buf_cache_gen
                 {
-                    if c.is_mapped {
+                    if is_mapped {
                         vb_enable_mask |= 1u32 << index;
                     }
                     continue;
@@ -1930,18 +1980,6 @@ where
             if is_mapped {
                 vb_enable_mask |= 1u32 << index;
             }
-
-            let size = compute_vertex_buffer_size(
-                deps.memory_manager,
-                address,
-                vb_size,
-                stride,
-                index_type_raw,
-                first_vertex,
-                first_instance,
-                draw_state,
-                instanced,
-            );
 
             self.pipeline.vertex_buffers[index] = BufferPipelineDescriptor {
                 enable: is_mapped,
@@ -1957,14 +1995,11 @@ where
                 stride,
                 divisor,
             );
-            self.vb_slot_cache[index] = Some(CachedVbSlot {
-                enable: true,
+            self.vb_slot_cache[index] = Some(CachedVbSlot::Enabled {
                 address,
-                vb_size,
+                size,
                 stride,
                 divisor,
-                instanced,
-                size_ctx,
                 remap_gen,
                 buf_cache_gen: deps.buffer_cache.generation(),
                 is_mapped,
@@ -2527,6 +2562,7 @@ where
         let mut clip_region_width = i32::MAX;
         let mut clip_region_height = i32::MAX;
 
+        let frame = deps.context.frame_number();
         let remap_gen = deps.memory_manager.remap_generation();
         let mut rt_gen = deps.texture_cache.rt_cache_generation();
         let rt_layered = self.vtg_writes_rt_layer || layered;
@@ -2558,9 +2594,18 @@ where
                 rt_no_alpha_mask |= 1u32 << index;
             }
 
+            let color_is_linear = color_regs.memory_layout.unpack_is_linear();
+            let color_bpp = i32::from(color_format_info(color_regs.format_raw).bytes_per_pixel);
+            let color_raw_w = if color_is_linear {
+                color_regs.width_or_stride / color_bpp
+            } else {
+                color_regs.width_or_stride
+            };
+            let resolved_width =
+                get_minimum_width_in_gob(color_raw_w, size_hint_width, color_bpp, color_is_linear);
             let color_key = RtColorLookupKey {
                 gpu_address: color_regs.address.pack(),
-                width_or_stride: color_regs.width_or_stride,
+                resolved_width,
                 height: color_regs.height,
                 depth: color_regs.depth,
                 format_raw: color_regs.format_raw,
@@ -2570,7 +2615,6 @@ where
                 fixed_layer,
                 samples_in_x,
                 samples_in_y,
-                size_hint_width,
                 remap_gen,
                 inv_gen: rt_gen,
             };
@@ -2594,7 +2638,7 @@ where
                     }
                 });
             let color = if let Some(ref tex) = cached_color {
-                deps.texture_cache.lift(tex);
+                lift_render_target(deps.texture_cache, tex, frame);
                 rt_gen = deps.texture_cache.rt_cache_generation();
                 cached_color
             } else {
@@ -2654,9 +2698,12 @@ where
             let ds_fmt = state.field::<u32>(DS + offset_of!(DsRegs, format));
             let ds_layout = state.field::<u32>(DS + offset_of!(DsRegs, memory_layout));
             let ds_layer_size = state.field::<i32>(DS + offset_of!(DsRegs, layer_size));
+            let ds_bpp = i32::from(zeta_format_info(ds_fmt).bytes_per_pixel);
+            let ds_resolved_width =
+                get_minimum_width_in_gob(ds_size.width, size_hint_width, ds_bpp, false);
             let ds_key = RtDsLookupKey {
                 gpu_address: ds_addr,
-                width: ds_size.width,
+                resolved_width: ds_resolved_width,
                 height: ds_size.height,
                 depth: ds_size.depth,
                 ds_is_layered: ds_size.unpack_is_layered(),
@@ -2667,7 +2714,6 @@ where
                 fixed_layer,
                 samples_in_x,
                 samples_in_y,
-                size_hint_width,
                 remap_gen,
                 inv_gen: rt_gen,
             };
@@ -2685,7 +2731,7 @@ where
                 }
             });
             depth_stencil = if let Some(ref tex) = cached_ds {
-                deps.texture_cache.lift(tex);
+                lift_render_target(deps.texture_cache, tex, frame);
                 cached_ds
             } else {
                 let found = find_or_create_rt_depth_stencil(
@@ -2833,37 +2879,71 @@ where
                 .maximum_id
         };
 
-        // C# collects these inside ShaderCache.GetGraphicsShader; the Rust
-        // cache takes them as parameters.
-        let transform_feedback_descriptors = get_transform_feedback_descriptors(state);
-        self.update_pipeline_info(state, spec, deps);
-
         let mesh_enabled = self.is_ampere
             && (state.field::<u32>(offset_of!(ThreedClassState, mesh_control)) & 1) != 0;
+        let mesh_key = (mesh_enabled && addresses_array[1] != 0).then(|| {
+            let (task_va, mesh_va) = if addresses_array[3] != 0 {
+                (addresses_array[1], addresses_array[3])
+            } else {
+                (0, addresses_array[1])
+            };
+            crate::shader::AmpereMeshKey {
+                task_va,
+                mesh_va,
+                gs_sph_va: addresses_array[4],
+                frag_va: addresses_array[5],
+                mesh_shader_a: state.field::<u32>(offset_of!(ThreedClassState, mesh_shader_a)),
+                mesh_shader_b: state.field::<u32>(offset_of!(ThreedClassState, mesh_shader_b)),
+                mesh_init_shader: state
+                    .field::<u32>(offset_of!(ThreedClassState, mesh_init_shader)),
+            }
+        });
+        self.last_shader_vas = mesh_key
+            .as_ref()
+            .map_or((addresses.vertex_b, addresses.fragment), |key| {
+                (key.mesh_va, key.frag_va)
+            });
 
-        let gs = {
+        // Programs used before are found without the state that is only needed to
+        // compile one.
+        let used = {
+            let buffer_manager: &BufferManager = deps.buffer_manager;
+            let cb_use_mask = |is_compute: bool, stage: usize| {
+                constant_buffer_use_mask(buffer_manager, is_compute, stage)
+            };
+            if let Some(key) = &mesh_key {
+                deps.shader_cache.find_used_ampere_mesh_shader(
+                    capabilities,
+                    spec.pool_state(),
+                    spec.graphics_state(),
+                    key,
+                    &cb_use_mask,
+                )
+            } else {
+                deps.shader_cache.find_used_graphics_shader(
+                    capabilities,
+                    spec.pool_state(),
+                    spec.graphics_state(),
+                    &addresses,
+                    &cb_use_mask,
+                )
+            }
+        };
+
+        let gs = if let Some(gs) = used {
+            gs
+        } else {
+            // C# collects these inside ShaderCache.GetGraphicsShader; the Rust
+            // cache takes them as parameters.
+            let transform_feedback_descriptors = get_transform_feedback_descriptors(state);
+            self.update_pipeline_info(state, spec, deps);
+
             let buffer_manager: &BufferManager = deps.buffer_manager;
             let cb_use_mask = |is_compute: bool, stage: usize| {
                 constant_buffer_use_mask(buffer_manager, is_compute, stage)
             };
 
-            if mesh_enabled && addresses_array[1] != 0 {
-                let (task_va, mesh_va) = if addresses_array[3] != 0 {
-                    (addresses_array[1], addresses_array[3])
-                } else {
-                    (0, addresses_array[1])
-                };
-                self.last_shader_vas = (mesh_va, addresses_array[5]);
-                let key = crate::shader::AmpereMeshKey {
-                    task_va,
-                    mesh_va,
-                    gs_sph_va: addresses_array[4],
-                    frag_va: addresses_array[5],
-                    mesh_shader_a: state.field::<u32>(offset_of!(ThreedClassState, mesh_shader_a)),
-                    mesh_shader_b: state.field::<u32>(offset_of!(ThreedClassState, mesh_shader_b)),
-                    mesh_init_shader: state
-                        .field::<u32>(offset_of!(ThreedClassState, mesh_init_shader)),
-                };
+            if let Some(key) = mesh_key {
                 deps.shader_cache.get_ampere_mesh_shader(
                     capabilities,
                     spec.pool_state(),
@@ -2877,7 +2957,6 @@ where
                     deps.support_buffer_updater.root_table_snapshot(),
                 )
             } else {
-                self.last_shader_vas = (addresses.vertex_b, addresses.fragment);
                 deps.shader_cache.get_graphics_shader(
                     capabilities,
                     spec.pool_state(),
@@ -2897,6 +2976,8 @@ where
 
         // Consume the modified flag for spec state so that it isn't checked again.
         spec.set_shader(&gs);
+        // All paths below bind the program.
+        self.program_replaced = false;
 
         let same_shader = self
             .current_shader
@@ -2905,9 +2986,7 @@ where
         if same_shader {
             // Shader identity is unchanged; only re-bind the host program in case
             // a compute dispatch invalidated graphics program state.
-            if let Some(program) = gs.host_program.as_any().downcast_ref::<R::Program>() {
-                deps.context.renderer().pipeline().set_program(program);
-            }
+            Self::bind_host_program(&gs, deps);
             return;
         }
 
@@ -3019,12 +3098,18 @@ where
             draw_state.vertex_passthrough = None;
         }
 
-        // The shader cache hands the host program back type-erased; the
-        // backend pipeline binds the renderer's concrete program type (the
-        // same `Program::as_any` bridge `ThreeDClass::resolve_host_program`
-        // uses). The downcast cannot fail in practice, since the same
-        // renderer both compiles and binds the program.
-        if let Some(program) = gs.host_program.as_any().downcast_ref::<R::Program>() {
+        Self::bind_host_program(&gs, deps);
+    }
+
+    /// Binds the host program of `shader` on the pipeline.
+    ///
+    /// The shader cache hands the host program back type-erased; the
+    /// backend pipeline binds the renderer's concrete program type (the
+    /// same `Program::as_any` bridge `ThreeDClass::resolve_host_program`
+    /// uses). The downcast cannot fail in practice, since the same
+    /// renderer both compiles and binds the program.
+    fn bind_host_program(shader: &CachedShaderProgram, deps: &StateUpdaterDeps<'_, R>) {
+        if let Some(program) = shader.host_program.as_any().downcast_ref::<R::Program>() {
             deps.context.renderer().pipeline().set_program(program);
         } else {
             tracing::debug!(target: "gpu", "Host program type does not match the renderer backend.");
@@ -3344,6 +3429,12 @@ fn get_transform_feedback_descriptors(state: &State) -> Option<Vec<TransformFeed
 // Size heuristics (pure, unit tested)
 // ---------------------------------------------------------------------------
 
+/// Whether the raw index type register value stands for less than 32 bits
+/// (0 = `UByte`, 1 = `UShort`).
+const fn is_small_index_type(index_type_raw: u32) -> bool {
+    index_type_raw == 0 || index_type_raw == 1
+}
+
 /// Computes the bound size of one vertex buffer (the size heuristics of C#
 /// `UpdateVertexBufferState`): indexed and inline-index draws start from the
 /// end-address size, optionally clamped by the small-index-type maximum or the
@@ -3351,6 +3442,7 @@ fn get_transform_feedback_descriptors(state: &State) -> Option<Vec<TransformFeed
 /// from the vertex count and stride.
 fn compute_vertex_buffer_size(
     memory_manager: &MemoryManager,
+    mapped_sizes: &mut MappedSizeCache,
     address: u64,
     vb_size: u64,
     stride: i32,
@@ -3360,7 +3452,7 @@ fn compute_vertex_buffer_size(
     draw_state: &DrawState,
     instanced: bool,
 ) -> u64 {
-    let index_type_small = index_type_raw == 0 || index_type_raw == 1;
+    let index_type_small = is_small_index_type(index_type_raw);
 
     if draw_state.ib_streamer.has_inline_index_data()
         || draw_state.draw_indexed
@@ -3391,7 +3483,7 @@ fn compute_vertex_buffer_size(
             // applications might set the "end address" of the vertex buffer to
             // the end of the GPU address space, which would result in a
             // several GBs large buffer.
-            size = memory_manager.get_mapped_size(address, size);
+            size = mapped_sizes.get_mapped_size(memory_manager, address, size);
         }
 
         size
@@ -3408,7 +3500,7 @@ fn compute_vertex_buffer_size(
 
         let mut size = vb_size.min(guessed);
         if size > VERTEX_BUFFER_SIZE_TO_MAPPED_SIZE_THRESHOLD {
-            size = memory_manager.get_mapped_size(address, size);
+            size = mapped_sizes.get_mapped_size(memory_manager, address, size);
         }
         size
     }
@@ -3484,7 +3576,7 @@ fn constant_buffer_use_mask(buffer_manager: &BufferManager, is_compute: bool, st
 struct GraphicsCbufReader<'a> {
     buffer_manager: &'a BufferManager,
     memory_manager: &'a MemoryManager,
-    root_table: Option<[u8; crate::constants::AMPERE_ROOT_TABLE_BYTES]>,
+    root_table: Option<&'a [u8; crate::constants::AMPERE_ROOT_TABLE_BYTES]>,
 }
 
 impl crate::image::texture_bindings_manager::CbufWordReader for GraphicsCbufReader<'_> {
@@ -3493,7 +3585,7 @@ impl crate::image::texture_bindings_manager::CbufWordReader for GraphicsCbufRead
         read_packed_texture_id(
             self.buffer_manager,
             self.memory_manager,
-            self.root_table.as_ref(),
+            self.root_table,
             stage_index,
             cbuf_slot,
             word_offset,
@@ -3512,7 +3604,7 @@ impl crate::image::texture_bindings_manager::CbufWordReader for GraphicsCbufRead
             return;
         }
         if cbuf_slot == crate::constants::AMPERE_ROOT_TABLE_SLOT {
-            let Some(ref rt) = self.root_table else {
+            let Some(rt) = self.root_table else {
                 out.fill(0);
                 return;
             };
@@ -4273,6 +4365,7 @@ mod tests {
         state: State,
         draw: DrawState,
         updater: StateUpdater<MockRenderer>,
+        guest_writes: GuestWriteJournal,
     }
 
     fn make_fx() -> Fx {
@@ -4300,6 +4393,7 @@ mod tests {
             draw: DrawState::new(),
             updater: StateUpdater::new(),
             bm: BufferManager::new(),
+            guest_writes: GuestWriteJournal::default(),
             ctx,
             phys,
             mm,
@@ -4322,6 +4416,7 @@ mod tests {
                 sampler_pool_cache: &mut $fx.spc,
                 shader_cache: &mut $fx.sc,
                 support_buffer_updater: &mut $fx.sbu,
+                guest_writes: &$fx.guest_writes,
             }
         };
     }
@@ -5024,50 +5119,88 @@ mod tests {
     #[test]
     fn vertex_buffer_size_indexed_small_index_type_clamps_the_size() {
         let fx = make_fx();
+        let mut sizes = MappedSizeCache::new();
         let mut draw = DrawState::new();
         draw.draw_indexed = true;
 
         // UShort (raw 1): max = (0x10000 + first_vertex) * stride.
-        let size =
-            compute_vertex_buffer_size(&fx.mm, 0x1000, 0x10_0000_0000, 4, 1, 2, 0, &draw, false);
+        let size = compute_vertex_buffer_size(
+            &fx.mm,
+            &mut sizes,
+            0x1000,
+            0x10_0000_0000,
+            4,
+            1,
+            2,
+            0,
+            &draw,
+            false,
+        );
         assert_eq!(size, (0x10000 + 2) * 4);
 
         // UByte (raw 0): max = 0x100 * stride.
-        let size =
-            compute_vertex_buffer_size(&fx.mm, 0x1000, 0x10_0000_0000, 4, 0, 0, 0, &draw, false);
+        let size = compute_vertex_buffer_size(
+            &fx.mm,
+            &mut sizes,
+            0x1000,
+            0x10_0000_0000,
+            4,
+            0,
+            0,
+            0,
+            &draw,
+            false,
+        );
         assert_eq!(size, 0x100 * 4);
 
         // UInt (raw 2) is not small: no clamp below the mapped-size threshold.
-        let size = compute_vertex_buffer_size(&fx.mm, 0x1000, 0x1000, 4, 2, 0, 0, &draw, false);
+        let size = compute_vertex_buffer_size(
+            &fx.mm, &mut sizes, 0x1000, 0x1000, 4, 2, 0, 0, &draw, false,
+        );
         assert_eq!(size, 0x1000);
     }
 
     #[test]
     fn vertex_buffer_size_above_threshold_clamps_to_the_mapped_size() {
         let fx = make_fx();
+        let mut sizes = MappedSizeCache::new();
         let mut draw = DrawState::new();
         draw.draw_indexed = true;
 
         // Map a single page; a UInt-indexed 512 MB buffer clamps to it.
         fx.mm.map(0x2000, 0x1000, 0x1000, PteKind::Pitch);
-        let size =
-            compute_vertex_buffer_size(&fx.mm, 0x1000, 512 * 1024 * 1024, 4, 2, 0, 0, &draw, false);
+        let size = compute_vertex_buffer_size(
+            &fx.mm,
+            &mut sizes,
+            0x1000,
+            512 * 1024 * 1024,
+            4,
+            2,
+            0,
+            0,
+            &draw,
+            false,
+        );
         assert_eq!(size, 0x1000);
     }
 
     #[test]
     fn vertex_buffer_size_non_indexed_uses_count_times_stride() {
         let fx = make_fx();
+        let mut sizes = MappedSizeCache::new();
         let mut draw = DrawState::new();
         draw.draw_first_vertex = 2;
         draw.draw_vertex_count = 3;
 
         // (first_instance + first_vertex + count) * stride = (1+2+3)*16 = 96.
-        let size = compute_vertex_buffer_size(&fx.mm, 0x1000, 0x1000, 16, 2, 0, 1, &draw, false);
+        let size = compute_vertex_buffer_size(
+            &fx.mm, &mut sizes, 0x1000, 0x1000, 16, 2, 0, 1, &draw, false,
+        );
         assert_eq!(size, 96);
 
         // Clamped by the end-address size when smaller.
-        let size = compute_vertex_buffer_size(&fx.mm, 0x1000, 64, 16, 2, 0, 1, &draw, false);
+        let size =
+            compute_vertex_buffer_size(&fx.mm, &mut sizes, 0x1000, 64, 16, 2, 0, 1, &draw, false);
         assert_eq!(size, 64);
     }
 
@@ -5110,6 +5243,110 @@ mod tests {
         assert!(!fx.updater.pipeline_state().vertex_buffers[1].enable);
         // The enable-mask change re-ran the vertex attribute update.
         assert_eq!(fx.updater.pipeline_state().vertex_attrib_count, 16);
+    }
+
+    /// Slot deduplication compares effective bindings: a slot is only skipped
+    /// while the range it would bind is unchanged.
+    #[test]
+    fn vertex_buffer_slots_rebind_exactly_when_the_effective_binding_changes() {
+        const VB0: usize = offset_of!(ThreedClassState, vertex_buffer_state);
+        const LOW: usize = VB0 + offset_of!(VertexBufferState, address) + 4;
+
+        fn bound(fx: &Fx) -> (u64, u64) {
+            use ryujinx_memory::range::AddressRange as _;
+            let sub = fx.bm.vertex_buffer_range(0).get_sub_range(0);
+            (sub.address(), sub.size())
+        }
+
+        let mut fx = make_fx();
+        fx.mm.map(0x2000, 0x1000, 0x2000, PteKind::Pitch);
+        wr(
+            &mut fx.state,
+            VB0 + offset_of!(VertexBufferState, control),
+            16 | (1 << 12),
+        );
+        wr(&mut fx.state, LOW, 0x1000);
+        wr(
+            &mut fx.state,
+            offset_of!(ThreedClassState, vertex_buffer_end_address) + 4,
+            0x2FFF,
+        );
+        fx.draw.draw_vertex_count = 4;
+        run_group(&mut fx, VERTEX_BUFFER_STATE_INDEX);
+        assert_eq!(bound(&fx), (0x2000, 64));
+
+        // Same registers, more vertices: the bound size must grow.
+        fx.draw.draw_vertex_count = 8;
+        run_group(&mut fx, VERTEX_BUFFER_STATE_INDEX);
+        assert_eq!(bound(&fx), (0x2000, 128));
+
+        // Different inputs that still add up to the same range.
+        fx.draw.draw_first_vertex = 3;
+        fx.draw.draw_vertex_count = 5;
+        run_group(&mut fx, VERTEX_BUFFER_STATE_INDEX);
+        assert_eq!(bound(&fx), (0x2000, 128));
+
+        // Address change.
+        wr(&mut fx.state, LOW, 0x1100);
+        run_group(&mut fx, VERTEX_BUFFER_STATE_INDEX);
+        assert_eq!(bound(&fx), (0x2100, 128));
+
+        // Same registers, remapped to other physical memory.
+        fx.mm.map(0x8000, 0x1000, 0x2000, PteKind::Pitch);
+        run_group(&mut fx, VERTEX_BUFFER_STATE_INDEX);
+        assert_eq!(bound(&fx), (0x8100, 128));
+
+        // Disabled, then enabled again with the original binding.
+        wr(
+            &mut fx.state,
+            VB0 + offset_of!(VertexBufferState, control),
+            16,
+        );
+        run_group(&mut fx, VERTEX_BUFFER_STATE_INDEX);
+        assert_eq!(fx.updater.vb_enable_mask, 0);
+        assert!(!fx.updater.pipeline_state().vertex_buffers[0].enable);
+        wr(
+            &mut fx.state,
+            VB0 + offset_of!(VertexBufferState, control),
+            16 | (1 << 12),
+        );
+        run_group(&mut fx, VERTEX_BUFFER_STATE_INDEX);
+        assert_eq!(fx.updater.vb_enable_mask, 1);
+        assert_eq!(bound(&fx), (0x8100, 128));
+    }
+
+    /// Vertex attributes are reprogrammed when a register, the enable mask, or
+    /// the active channel changed, and only then.
+    #[test]
+    fn vertex_attribs_are_reprogrammed_only_when_their_source_changes() {
+        const ATTRIB0: usize = offset_of!(ThreedClassState, vertex_attrib_state);
+        const VERTEX_ATTRIB_INDEX: usize = 1;
+
+        let mut fx = make_fx();
+        fx.updater.vb_enable_mask = 1;
+        // R32Float at offset 0, then at offset 4.
+        wr(&mut fx.state, ATTRIB0, 0x3a40_0000);
+        run_group(&mut fx, VERTEX_ATTRIB_INDEX);
+        assert_eq!(fx.updater.pipeline_state().vertex_attribs[0].offset, 0);
+        wr(&mut fx.state, ATTRIB0, 0x3a40_0000 | (4 << 7));
+        run_group(&mut fx, VERTEX_ATTRIB_INDEX);
+        assert_eq!(fx.updater.pipeline_state().vertex_attribs[0].offset, 4);
+
+        // Unchanged source: the mirror is left alone.
+        fx.updater.pipeline.vertex_attribs[0].offset = 99;
+        run_group(&mut fx, VERTEX_ATTRIB_INDEX);
+        assert_eq!(fx.updater.pipeline_state().vertex_attribs[0].offset, 99);
+
+        // The enable mask decides between a real and a dummy attribute.
+        fx.updater.vb_enable_mask = 0;
+        run_group(&mut fx, VERTEX_ATTRIB_INDEX);
+        assert!(fx.updater.pipeline_state().vertex_attribs[0].is_zero);
+
+        // A channel switch invalidates whatever the host currently has.
+        fx.updater.pipeline.vertex_attribs[0].offset = 99;
+        fx.updater.set_all_dirty();
+        run_group(&mut fx, VERTEX_ATTRIB_INDEX);
+        assert_eq!(fx.updater.pipeline_state().vertex_attribs[0].offset, 0);
     }
 
     #[test]
@@ -5616,5 +5853,14 @@ mod tests {
         assert!(fx.updater.is_group_dirty(SHADER_STATE_INDEX));
         assert!(fx.updater.is_group_dirty(RENDER_TARGET_STATE_INDEX));
         assert!(fx.updater.current_shader.is_none());
+    }
+
+    #[test]
+    fn compute_dispatch_only_marks_the_program_as_replaced() {
+        let mut fx = make_fx();
+        fx.updater.update_tracker.update(u64::MAX, |_| {});
+        fx.updater.notify_compute_dispatch();
+        assert!(fx.updater.program_replaced);
+        assert!(!fx.updater.is_group_dirty(SHADER_STATE_INDEX));
     }
 }

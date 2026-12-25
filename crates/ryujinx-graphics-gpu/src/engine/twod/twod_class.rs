@@ -98,7 +98,7 @@ impl<R: Renderer + 'static> TwodClass<R> {
         let state = self.state.state();
 
         let Some(dst_copy_texture) = state.dst_texture() else {
-            if std::env::var_os("RYUJINX_VDEC_TRACE").is_some() {
+            if crate::engine::vdec_trace_enabled() {
                 eprintln!(
                     "[gsv-twod-skip] dst_texture=None dst_fmt={:#x} src_fmt={:#x} src_va={:#x} dst_va={:#x}",
                     state.set_dst_format,
@@ -126,7 +126,7 @@ impl<R: Renderer + 'static> TwodClass<R> {
             }
         }
         let Some(mut src_copy_texture) = state.src_texture() else {
-            if std::env::var_os("RYUJINX_VDEC_TRACE").is_some() {
+            if crate::engine::vdec_trace_enabled() {
                 eprintln!(
                     "[gsv-twod-skip] src_texture=None dst_fmt={:#x} src_fmt={:#x} src_va={:#x} dst_va={:#x}",
                     state.set_dst_format,
@@ -139,7 +139,7 @@ impl<R: Renderer + 'static> TwodClass<R> {
             }
             return;
         };
-        if std::env::var_os("RYUJINX_VDEC_TRACE").is_some()
+        if crate::engine::vdec_trace_enabled()
             && (src_copy_texture.address.pack() >= 0xc0_0000_0000
                 || dst_copy_texture.address.pack() >= 0xc0_0000_0000)
         {
@@ -263,6 +263,7 @@ impl<R: Renderer + 'static> TwodClass<R> {
                     prefer_scaling: false,
                     size_hint_width: src_x2,
                     skip_sync: false,
+                    discard_data: false,
                 },
             )
             .or_else(|| {
@@ -340,6 +341,25 @@ impl<R: Renderer + 'static> TwodClass<R> {
         };
 
         let prefer_scaling = src_texture.scale_mode() == crate::image::TextureScaleMode::Scaled;
+        let dst_bpp = i32::from(dst_format.bytes_per_pixel).max(1);
+        let dst_is_linear = bool::from(dst_copy_texture.linear_layout);
+        let dst_raw_w = if dst_is_linear {
+            dst_copy_texture.stride / dst_bpp
+        } else {
+            dst_copy_texture.width
+        };
+        let dst_resolved_w = crate::image::texture_cache::get_minimum_width_in_gob(
+            dst_raw_w,
+            dst_x2,
+            dst_bpp,
+            dst_is_linear,
+        );
+        let dst_discard = !dst_format.format.is_depth_or_stencil()
+            && dst_copy_texture.depth <= 1
+            && dst_x1 == 0
+            && dst_y1 == 0
+            && dst_x2 == dst_resolved_w
+            && dst_y2 == dst_copy_texture.height;
         let dst_texture = if bitwise_same_bpp {
             texture_cache
                 .find_same_bpp_texture_for_copy(
@@ -362,6 +382,7 @@ impl<R: Renderer + 'static> TwodClass<R> {
                             prefer_scaling,
                             size_hint_width: dst_x2,
                             skip_sync: true,
+                            discard_data: dst_discard,
                         },
                     )
                 })
@@ -377,6 +398,7 @@ impl<R: Renderer + 'static> TwodClass<R> {
                     prefer_scaling,
                     size_hint_width: dst_x2,
                     skip_sync: true,
+                    discard_data: dst_discard,
                 },
             )
         };

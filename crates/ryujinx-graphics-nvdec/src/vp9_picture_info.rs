@@ -15,8 +15,7 @@ pub const PICTURE_INFO_SIZE: usize = 0x100;
 pub const ENTROPY_PROBS_SIZE: usize = 0xEA0;
 
 /// Byte offsets inside the NVDEC `EntropyProbs` buffer (`0xEA0` bytes), matching
-/// Tegra T210 NVDEC hardware layout (verified against C# `EntropyProbs.cs` and
-/// Yuzu `vp9_types.h`).
+/// Tegra T210 NVDEC hardware layout (verified against C# `EntropyProbs.cs`).
 mod entropy_field {
     pub const MB_SEGMENT_TREE_PROBS: usize = 0x0387;
     pub const SEGMENT_PRED_PROBS: usize = 0x038E;

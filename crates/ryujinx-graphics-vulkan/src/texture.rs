@@ -11,6 +11,7 @@
 //! cached framebuffers referencing its attachment view and defers Vulkan
 //! resource destruction until in-flight GPU submissions retire.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use ash::vk;
@@ -180,13 +181,72 @@ impl SparseImageState {
     }
 }
 
-type BlitScratchEntry = (
-    u32,
-    u32,
-    vk::Format,
-    vk::Image,
-    gpu_allocator::vulkan::Allocation,
-);
+type BlitScratchEntry = (u32, u32, vk::Format, vk::Image, crate::memory::Allocation);
+
+/// Exact `vkCreateImageView` parameters identifying one view of an image.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ImageViewKey {
+    view_type: vk::ImageViewType,
+    format: vk::Format,
+    aspect: vk::ImageAspectFlags,
+    swizzle: [vk::ComponentSwizzle; 4],
+    base_level: u32,
+    levels: u32,
+    base_layer: u32,
+    layers: u32,
+    usage: vk::ImageUsageFlags,
+}
+
+impl ImageViewKey {
+    #[allow(clippy::too_many_arguments)]
+    const fn new(
+        view_type: vk::ImageViewType,
+        format: vk::Format,
+        aspect: vk::ImageAspectFlags,
+        swizzle: vk::ComponentMapping,
+        base_level: u32,
+        levels: u32,
+        base_layer: u32,
+        layers: u32,
+        usage: vk::ImageUsageFlags,
+    ) -> Self {
+        Self {
+            view_type,
+            format,
+            aspect,
+            swizzle: [swizzle.r, swizzle.g, swizzle.b, swizzle.a],
+            base_level,
+            levels,
+            base_layer,
+            layers,
+            usage,
+        }
+    }
+
+    fn create(
+        &self,
+        device: &VulkanDevice,
+        image: vk::Image,
+    ) -> Result<vk::ImageView, VulkanError> {
+        let [r, g, b, a] = self.swizzle;
+        device.create_image_view(
+            image,
+            self.view_type,
+            self.format,
+            self.aspect,
+            vk::ComponentMapping { r, g, b, a },
+            self.base_level,
+            self.levels,
+            self.base_layer,
+            self.layers,
+            self.usage,
+        )
+    }
+}
+
+/// Views cached per image before further ones fall back to being owned (and
+/// destroyed) by the texture that created them.
+const MAX_CACHED_VIEWS: usize = 256;
 
 /// Shared ownership of a backing `VkImage` + allocation so child texture views
 /// (`create_view`) keep the underlying image alive even if the parent drops.
@@ -194,7 +254,7 @@ struct ImageBacking {
     device: Arc<VulkanDevice>,
     image: vk::Image,
     image_vk_format: vk::Format,
-    allocation: Option<gpu_allocator::vulkan::Allocation>,
+    allocation: Option<crate::memory::Allocation>,
     sparse: Option<parking_lot::Mutex<SparseImageState>>,
     byte_weight: u64,
     /// Cached scratch image for format-reinterpreted source views
@@ -207,9 +267,34 @@ struct ImageBacking {
     /// (`image_vk_format != view.vk_format`) in `copy_to_region` (e.g. `UNORM`
     /// over `SRGB` or `A2B10G10R10_UNORM` over `B10G11R11_UFLOAT`).
     dst_blit_scratch: Mutex<Option<BlitScratchEntry>>,
+    /// Every distinct view created over `image`, kept until the image itself is
+    /// destroyed. The frontend drops and recreates identical views constantly
+    /// (sRGB/UNORM or 2D/array aliases of one texture, per-blit subresource
+    /// views); a fresh `VkImageView` each time would evict every descriptor set
+    /// and framebuffer referencing the old one.
+    views: parking_lot::Mutex<Vec<(ImageViewKey, vk::ImageView)>>,
 }
 
 impl ImageBacking {
+    /// Return the cached view matching `key`, creating it on first use.
+    #[allow(clippy::significant_drop_tightening)]
+    fn acquire_view(&self, key: ImageViewKey) -> Result<vk::ImageView, VulkanError> {
+        let mut views = self.views.lock();
+        if let Some(&(_, view)) = views.iter().find(|(k, _)| *k == key) {
+            return Ok(view);
+        }
+        let view = key.create(&self.device, self.image)?;
+        if views.len() < MAX_CACHED_VIEWS {
+            views.push((key, view));
+        }
+        Ok(view)
+    }
+
+    /// Whether `view` lives as long as this image rather than a single texture.
+    fn owns_view(&self, view: vk::ImageView) -> bool {
+        self.views.lock().iter().any(|&(_, v)| v == view)
+    }
+
     fn get_or_alloc_blit_scratch(
         &self,
         is_dst: bool,
@@ -274,6 +359,10 @@ impl Drop for ImageBacking {
                     );
                 }
             }
+        }
+        for (_, view) in std::mem::take(self.views.get_mut()) {
+            self.device.invalidate_view_framebuffers(view);
+            self.device.defer_drop(DeferredResource::ImageView(view), 0);
         }
         if self.image != vk::Image::null() {
             if let Some(sparse_mtx) = self.sparse.take() {
@@ -344,7 +433,7 @@ pub struct VulkanTexture {
     requested_samples: u32,
     samples: vk::SampleCountFlags,
     /// The image's current layout, updated by uploads/downloads/draws.
-    layout: Arc<Mutex<vk::ImageLayout>>,
+    layout: ImageLayoutCell,
     /// The renderer's buffer registry (for `copy_to_buffer` and `set_storage`).
     buffers: Option<Arc<crate::buffer::BufferRegistry>>,
     /// The image's full aspect mask (`COLOR`, `DEPTH`, `STENCIL`, or `DEPTH | STENCIL`).
@@ -361,6 +450,41 @@ pub struct VulkanTexture {
         u64,
         ryujinx_graphics_gal::BufferHandle,
     )>,
+}
+
+/// Tracked layout of an image, shared by all textures viewing it.
+#[derive(Clone)]
+pub(crate) struct ImageLayoutCell(Arc<AtomicU32>);
+
+impl ImageLayoutCell {
+    fn new(layout: vk::ImageLayout) -> Self {
+        Self(Arc::new(AtomicU32::new(Self::to_bits(layout))))
+    }
+
+    const fn to_bits(layout: vk::ImageLayout) -> u32 {
+        u32::from_ne_bytes(layout.as_raw().to_ne_bytes())
+    }
+
+    /// The current layout.
+    #[inline]
+    #[must_use]
+    pub(crate) fn get(&self) -> vk::ImageLayout {
+        let bits = self.0.load(Ordering::Acquire);
+        vk::ImageLayout::from_raw(i32::from_ne_bytes(bits.to_ne_bytes()))
+    }
+
+    /// Overwrite the current layout.
+    #[inline]
+    pub(crate) fn set(&self, layout: vk::ImageLayout) {
+        self.0.store(Self::to_bits(layout), Ordering::Release);
+    }
+
+    /// Whether both cells track the same image.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 /// Whether `m` is an identity component swizzle (`IDENTITY` or `R/G/B/A`).
@@ -837,26 +961,6 @@ impl VulkanTexture {
         }
 
         let swizzle = component_mapping_for_format(info.format, vk_format, info);
-        let sampled_view = device.create_image_view(
-            image,
-            view_type,
-            vk_format,
-            aspect,
-            swizzle,
-            0,
-            levels,
-            0,
-            layers,
-            vk::ImageUsageFlags::SAMPLED,
-        )?;
-        let _ = device.transition_image_to_general(
-            image,
-            vk::ImageLayout::UNDEFINED,
-            aspect,
-            levels,
-            layers,
-        );
-
         let backing = Arc::new(ImageBacking {
             device: Arc::clone(&device),
             image,
@@ -866,7 +970,26 @@ impl VulkanTexture {
             byte_weight: 0,
             src_blit_scratch: Mutex::new(None),
             dst_blit_scratch: Mutex::new(None),
+            views: parking_lot::Mutex::new(Vec::new()),
         });
+        let sampled_view = backing.acquire_view(ImageViewKey::new(
+            view_type,
+            vk_format,
+            aspect,
+            swizzle,
+            0,
+            levels,
+            0,
+            layers,
+            vk::ImageUsageFlags::SAMPLED,
+        ))?;
+        let _ = device.transition_image_to_general(
+            image,
+            vk::ImageLayout::UNDEFINED,
+            aspect,
+            levels,
+            layers,
+        );
         Ok(Self {
             device,
             backing: Some(backing),
@@ -891,7 +1014,7 @@ impl VulkanTexture {
             gal_format: info.format,
             requested_samples: 1,
             samples: vk::SampleCountFlags::TYPE_1,
-            layout: Arc::new(Mutex::new(vk::ImageLayout::GENERAL)),
+            layout: ImageLayoutCell::new(vk::ImageLayout::GENERAL),
             buffers: None,
             aspect,
             texel_format: vk::Format::UNDEFINED,
@@ -905,7 +1028,7 @@ impl VulkanTexture {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn create_image_texture(
         device: Arc<VulkanDevice>,
         width: u32,
@@ -925,10 +1048,40 @@ impl VulkanTexture {
         flags: vk::ImageCreateFlags,
         swizzle: vk::ComponentMapping,
     ) -> Result<Self, VulkanError> {
-        let levels = levels.max(1);
+        let max_dim = if image_type == vk::ImageType::TYPE_3D {
+            2048u32
+        } else {
+            16_384u32
+        };
+        let width = width.clamp(1, max_dim);
+        let height = height.clamp(1, max_dim);
+        let depth = depth.clamp(1, 2048);
+        let layers = layers.clamp(1, 2048);
+        let max_extent = width
+            .max(height)
+            .max(if image_type == vk::ImageType::TYPE_3D {
+                depth
+            } else {
+                1
+            });
+        let max_mips = (32 - max_extent.leading_zeros()).max(1);
+        let levels = levels.clamp(1, max_mips);
         let (image, allocation) = device.create_image_2d(
             width, height, depth, image_type, vk_format, usage, levels, layers, samples, flags,
         )?;
+        let byte_weight =
+            (vk_format_image_byte_size(vk_format, width, height) as u64) * u64::from(layers);
+        let backing = Arc::new(ImageBacking {
+            device: Arc::clone(&device),
+            image,
+            image_vk_format: vk_format,
+            allocation: Some(allocation),
+            sparse: None,
+            byte_weight,
+            src_blit_scratch: Mutex::new(None),
+            dst_blit_scratch: Mutex::new(None),
+            views: parking_lot::Mutex::new(Vec::with_capacity(2)),
+        });
         let identity = vk::ComponentMapping::default();
         let fmt_feats = device.optimal_tiling_features(vk_format);
         let can_storage = fmt_feats.contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
@@ -939,8 +1092,7 @@ impl VulkanTexture {
         if sampled_view_is_storage {
             sampled_usage |= vk::ImageUsageFlags::STORAGE;
         }
-        let sampled_view = device.create_image_view(
-            image,
+        let sampled_view = backing.acquire_view(ImageViewKey::new(
             view_type,
             vk_format,
             sampled_aspect,
@@ -950,7 +1102,7 @@ impl VulkanTexture {
             0,
             layers,
             sampled_usage,
-        )?;
+        ))?;
         let mut att_usage = vk::ImageUsageFlags::empty();
         if aspect == vk::ImageAspectFlags::COLOR {
             if fmt_feats.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
@@ -984,8 +1136,7 @@ impl VulkanTexture {
             } else {
                 vk::ImageViewType::TYPE_2D
             };
-            device.create_image_view(
-                image,
+            backing.acquire_view(ImageViewKey::new(
                 att_view_type,
                 vk_format,
                 aspect,
@@ -995,7 +1146,7 @@ impl VulkanTexture {
                 0,
                 layers,
                 att_usage,
-            )?
+            ))?
         } else if !att_usage.is_empty()
             && image_type == vk::ImageType::TYPE_3D
             && flags.contains(vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE)
@@ -1007,8 +1158,7 @@ impl VulkanTexture {
             } else {
                 vk::ImageViewType::TYPE_2D
             };
-            device.create_image_view(
-                image,
+            backing.acquire_view(ImageViewKey::new(
                 att_view_type,
                 vk_format,
                 aspect,
@@ -1018,13 +1168,11 @@ impl VulkanTexture {
                 0,
                 depth,
                 att_usage,
-            )?
+            ))?
         } else {
             sampled_view
         };
         let distinct_attachment_view = attachment_view != sampled_view;
-        let byte_weight =
-            (vk_format_image_byte_size(vk_format, width, height) as u64) * u64::from(layers);
 
         // Transition immediately to GENERAL on the batched command buffer so
         // render passes (LOAD_OP_LOAD + GENERAL) and sampled descriptors are
@@ -1038,16 +1186,6 @@ impl VulkanTexture {
         );
         let initial_layout = vk::ImageLayout::GENERAL;
 
-        let backing = Arc::new(ImageBacking {
-            device: Arc::clone(&device),
-            image,
-            image_vk_format: vk_format,
-            allocation: Some(allocation),
-            sparse: None,
-            byte_weight,
-            src_blit_scratch: Mutex::new(None),
-            dst_blit_scratch: Mutex::new(None),
-        });
         Ok(Self {
             device,
             backing: Some(backing),
@@ -1072,7 +1210,7 @@ impl VulkanTexture {
             gal_format,
             requested_samples,
             samples,
-            layout: Arc::new(Mutex::new(initial_layout)),
+            layout: ImageLayoutCell::new(initial_layout),
             buffers: None,
             aspect,
             texel_format: vk::Format::UNDEFINED,
@@ -1116,7 +1254,7 @@ impl VulkanTexture {
             gal_format: format,
             requested_samples: 1,
             samples: vk::SampleCountFlags::TYPE_1,
-            layout: Arc::new(Mutex::new(vk::ImageLayout::UNDEFINED)),
+            layout: ImageLayoutCell::new(vk::ImageLayout::UNDEFINED),
             buffers: None,
             aspect: vk::ImageAspectFlags::COLOR,
             texel_format: texel_vk_format(format),
@@ -1278,6 +1416,15 @@ impl VulkanTexture {
         self.sampled_view
     }
 
+    /// Return the view of the backing image matching `key`, shared with every
+    /// other texture over the same image.
+    fn acquire_view(&self, key: ImageViewKey) -> Result<vk::ImageView, VulkanError> {
+        self.backing.as_ref().map_or_else(
+            || key.create(&self.device, self.image),
+            |backing| backing.acquire_view(key),
+        )
+    }
+
     /// Persistent identity-swizzle `VkImageView` for `STORAGE_IMAGE` descriptors
     /// (`VUID-VkDescriptorImageInfo-imageView-00343` forbids non-identity swizzles
     /// on storage images; mirrors C# `TextureView.GetIdentityImageView`).
@@ -1298,8 +1445,7 @@ impl VulkanTexture {
         }
         let storage_usage =
             (self.image_usage & vk::ImageUsageFlags::SAMPLED) | vk::ImageUsageFlags::STORAGE;
-        let Ok(created) = self.device.create_image_view(
-            self.image,
+        let Ok(created) = self.acquire_view(ImageViewKey::new(
             self.view_type,
             self.vk_format,
             self.aspect,
@@ -1309,15 +1455,19 @@ impl VulkanTexture {
             self.base_layer,
             self.layers,
             storage_usage,
-        ) else {
+        )) else {
             return self.sampled_view;
         };
         if self.storage_identity_view.set(created).is_ok() {
             return created;
         }
-        self.device
-            .defer_drop(DeferredResource::ImageView(created), 0);
-        *self.storage_identity_view.get().expect("initialized above")
+        let current = *self.storage_identity_view.get().expect("initialized above");
+        if created != current {
+            // Lost an initialization race with an uncached view.
+            self.device
+                .defer_drop(DeferredResource::ImageView(created), 0);
+        }
+        current
     }
 
     /// Persistent `VkImageView` for render-target / depth-stencil attachment binding.
@@ -1412,6 +1562,31 @@ impl VulkanTexture {
         self.buffer_view.lock().expect("buffer-view lock").0
     }
 
+    /// The current `(VkBufferView, BufferHandle, offset, byte_len)` of a buffer
+    /// texture so draws and dispatches can mark exactly the bytes the view
+    /// exposes as used for the active submission id.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the buffer-view lock is poisoned.
+    #[must_use]
+    pub(crate) fn buffer_view_and_range(
+        &self,
+    ) -> (
+        vk::BufferView,
+        ryujinx_graphics_gal::BufferHandle,
+        usize,
+        usize,
+    ) {
+        let guard = self.buffer_view.lock().expect("buffer-view lock");
+        (
+            guard.0,
+            guard.4,
+            usize::try_from(guard.2).unwrap_or(0),
+            usize::try_from(guard.3).unwrap_or(0),
+        )
+    }
+
     /// The current `(VkBufferView, BufferHandle)` of a buffer texture so
     /// draws and dispatches can mark the underlying buffer used for the active
     /// submission id.
@@ -1428,28 +1603,20 @@ impl VulkanTexture {
     }
 
     /// The image's current tracked layout.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the layout lock is poisoned.
     #[must_use]
     pub(crate) fn current_layout(&self) -> vk::ImageLayout {
-        *self.layout.lock().expect("layout lock")
+        self.layout.get()
     }
 
     /// Overwrite the tracked layout (after an external transition, e.g. present).
-    ///
-    /// # Panics
-    ///
-    /// Panics if the layout lock is poisoned.
     pub(crate) fn set_layout(&self, new: vk::ImageLayout) {
-        *self.layout.lock().expect("layout lock") = new;
+        self.layout.set(new);
     }
 
-    /// A shared handle to the tracked layout cell.
+    /// The tracked layout cell shared by all views of the image.
     #[must_use]
-    pub(crate) fn layout_cell(&self) -> Arc<Mutex<vk::ImageLayout>> {
-        Arc::clone(&self.layout)
+    pub(crate) const fn layout_cell(&self) -> &ImageLayoutCell {
+        &self.layout
     }
 
     /// Upload `pixels` into the texture (batched, no CPU wait).
@@ -1457,15 +1624,11 @@ impl VulkanTexture {
     /// # Errors
     ///
     /// Returns [`VulkanError`] if the upload fails.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the layout lock is poisoned.
     pub fn upload(&self, pixels: &[u8]) -> Result<(), VulkanError> {
         if self.image == vk::Image::null() || pixels.is_empty() {
             return Ok(());
         }
-        let initial_layout = *self.layout.lock().expect("layout lock");
+        let initial_layout = self.layout.get();
         let (base_arr_layer, base_z_off) = self.resolve_slice_layer_z(0, 0);
         if self.levels <= 1 && self.layers <= 1 {
             let new = self.device.upload_image_bytes(
@@ -1482,7 +1645,7 @@ impl VulkanTexture {
                 base_z_off,
                 pixels,
             )?;
-            *self.layout.lock().expect("layout lock") = new;
+            self.layout.set(new);
             return Ok(());
         }
         // Multi-mip / multi-layer upload: guest `convert_to_host_compatible_format`
@@ -1547,7 +1710,7 @@ impl VulkanTexture {
                     if self.is_3d_image { 1 } else { self.layers },
                     &slices,
                 )?;
-                *self.layout.lock().expect("layout lock") = final_layout;
+                self.layout.set(final_layout);
                 return Ok(());
             }
         }
@@ -1584,7 +1747,7 @@ impl VulkanTexture {
                 offset += slice_len;
             }
         }
-        *self.layout.lock().expect("layout lock") = final_layout;
+        self.layout.set(final_layout);
         Ok(())
     }
 
@@ -1594,15 +1757,11 @@ impl VulkanTexture {
     /// # Errors
     ///
     /// Returns [`VulkanError`] if the download fails.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the layout lock is poisoned.
     pub fn download(&self) -> Result<Vec<u8>, VulkanError> {
         if self.image == vk::Image::null() {
             return Ok(Vec::new());
         }
-        let old = *self.layout.lock().expect("layout lock");
+        let old = self.layout.get();
         let (arr_layer, z_off) = self.resolve_slice_layer_z(0, 0);
         let (data, new) = self.device.download_image_subresources(
             self.image,
@@ -1619,7 +1778,7 @@ impl VulkanTexture {
             self.layers,
             z_off,
         )?;
-        *self.layout.lock().expect("layout lock") = new;
+        self.layout.set(new);
         Ok(data)
     }
 }
@@ -1672,6 +1831,140 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
 
     fn set_data(&self, data: Vec<u8>) {
         self.upload(&data).expect("texture upload");
+    }
+
+    fn supports_clear_zero(&self) -> bool {
+        let (bw, bh, _) = vk_format_block_info(self.vk_format);
+        let combined_ds = matches!(
+            self.vk_format,
+            vk::Format::D16_UNORM_S8_UINT
+                | vk::Format::D24_UNORM_S8_UINT
+                | vk::Format::D32_SFLOAT_S8_UINT
+        );
+        if self.image == vk::Image::null()
+            || !self.image_usage.contains(vk::ImageUsageFlags::TRANSFER_DST)
+            || self.samples != vk::SampleCountFlags::TYPE_1
+            || bw > 1
+            || bh > 1
+            || self.vk_format == vk::Format::E5B9G9R9_UFLOAT_PACK32
+            || (self.is_3d_image && self.view_type != vk::ImageViewType::TYPE_3D)
+            || (combined_ds
+                && !self
+                    .aspect
+                    .contains(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL))
+        {
+            return false;
+        }
+        self.backing
+            .as_ref()
+            .is_some_and(|b| b.sparse.is_none() && b.image_vk_format == self.vk_format)
+    }
+
+    fn clear_zero(&self) -> bool {
+        if !self.supports_clear_zero() {
+            return false;
+        }
+        let range = vk::ImageSubresourceRange::default()
+            .aspect_mask(self.aspect)
+            .base_mip_level(self.base_level)
+            .level_count(self.levels.max(1))
+            .base_array_layer(if self.is_3d_image { 0 } else { self.base_layer })
+            .layer_count(if self.is_3d_image {
+                1
+            } else {
+                self.layers.max(1)
+            });
+        // Discard prior contents via `UNDEFINED` so the transition is valid even
+        // if `record_batched` ends an open render pass or flushes a deferred clear
+        // on this image before recording our barrier, while still ordering all
+        // prior GPU writes before `TRANSFER_WRITE` to prevent WAW hazards.
+        let image_stages = crate::device::image_access_stages(self.aspect);
+        let src_access = vk::AccessFlags::MEMORY_WRITE;
+        let to_dst = vk::ImageMemoryBarrier::default()
+            .src_access_mask(src_access)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(self.image)
+            .subresource_range(range);
+        let to_gen = vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(self.image)
+            .subresource_range(range);
+        let dev = self.device.device();
+        let image = self.image;
+        let is_color = self.aspect.contains(vk::ImageAspectFlags::COLOR);
+        let is_int = self.gal_format.is_int();
+        if self
+            .device
+            .record_batched(|cmd| {
+                // SAFETY: `cmd` is recording outside any render pass (`record_batched`),
+                // `image` is a live non-sparse non-compressed image with `TRANSFER_DST`
+                // usage, and `range` matches its aspect/levels/layers.
+                unsafe {
+                    dev.cmd_pipeline_barrier(
+                        cmd,
+                        image_stages,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[to_dst],
+                    );
+                    if is_color {
+                        let clear_val = if is_int {
+                            vk::ClearColorValue {
+                                uint32: [0, 0, 0, 0],
+                            }
+                        } else {
+                            vk::ClearColorValue {
+                                float32: [0.0, 0.0, 0.0, 0.0],
+                            }
+                        };
+                        dev.cmd_clear_color_image(
+                            cmd,
+                            image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &clear_val,
+                            &[range],
+                        );
+                    } else {
+                        let clear_val = vk::ClearDepthStencilValue {
+                            depth: 0.0,
+                            stencil: 0,
+                        };
+                        dev.cmd_clear_depth_stencil_image(
+                            cmd,
+                            image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &clear_val,
+                            &[range],
+                        );
+                    }
+                    dev.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TRANSFER,
+                        image_stages,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[to_gen],
+                    );
+                }
+            })
+            .is_err()
+        {
+            return false;
+        }
+        self.set_layout(vk::ImageLayout::GENERAL);
+        true
     }
 
     fn set_data_slice(&self, data: &[u8]) {
@@ -2602,9 +2895,7 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
                 };
                 let (sv_usage, av_usage, mut sv_is_storage) = compute_usages(view_vk_format);
                 let sv = self
-                    .device
-                    .create_image_view(
-                        self.image,
+                    .acquire_view(ImageViewKey::new(
                         view_type,
                         view_vk_format,
                         sampled_aspect,
@@ -2614,7 +2905,7 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
                         base_layer,
                         view_layers,
                         sv_usage,
-                    )
+                    ))
                     .or_else(|err| {
                         tracing::debug!(
                             ?err,
@@ -2626,8 +2917,7 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
                         );
                         let (fb_sv_usage, _, fb_is_storage) = compute_usages(self.vk_format);
                         sv_is_storage = fb_is_storage;
-                        self.device.create_image_view(
-                            self.image,
+                        self.acquire_view(ImageViewKey::new(
                             view_type,
                             self.vk_format,
                             sampled_aspect,
@@ -2637,7 +2927,7 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
                             base_layer,
                             view_layers,
                             fb_sv_usage,
-                        )
+                        ))
                     })
                     .unwrap_or_else(|err| {
                         tracing::warn!(
@@ -2676,35 +2966,32 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
                     } else {
                         vk::ImageViewType::TYPE_2D
                     };
-                    self.device
-                        .create_image_view(
-                            self.image,
+                    self.acquire_view(ImageViewKey::new(
+                        att_ty,
+                        view_vk_format,
+                        self.aspect,
+                        vk::ComponentMapping::default(),
+                        base_level,
+                        1,
+                        base_layer,
+                        att_layers,
+                        av_usage,
+                    ))
+                    .or_else(|_| {
+                        let (_, fb_av_usage, _) = compute_usages(self.vk_format);
+                        self.acquire_view(ImageViewKey::new(
                             att_ty,
-                            view_vk_format,
+                            self.vk_format,
                             self.aspect,
                             vk::ComponentMapping::default(),
                             base_level,
                             1,
                             base_layer,
                             att_layers,
-                            av_usage,
-                        )
-                        .or_else(|_| {
-                            let (_, fb_av_usage, _) = compute_usages(self.vk_format);
-                            self.device.create_image_view(
-                                self.image,
-                                att_ty,
-                                self.vk_format,
-                                self.aspect,
-                                vk::ComponentMapping::default(),
-                                base_level,
-                                1,
-                                base_layer,
-                                att_layers,
-                                fb_av_usage,
-                            )
-                        })
-                        .unwrap_or(sv)
+                            fb_av_usage,
+                        ))
+                    })
+                    .unwrap_or(sv)
                 } else {
                     sv
                 };
@@ -2734,7 +3021,7 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
             gal_format: info.format,
             requested_samples: self.requested_samples,
             samples: self.samples,
-            layout: Arc::clone(&self.layout),
+            layout: self.layout.clone(),
             buffers: self.buffers.clone(),
             aspect: self.aspect,
             texel_format: vk::Format::UNDEFINED,
@@ -2915,8 +3202,9 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         let Some(registry) = self.buffers.as_ref() else {
             return;
         };
-        let sub_id = self.device.recorder().current_submission_id();
-        let Some((vk_buffer, buf_size)) = registry.vk_buffer_marked(buffer.handle, sub_id) else {
+        // Creating the view is not a GPU use: draws mark the bytes they read, so
+        // CPU updates elsewhere in the buffer keep their direct-write fast path.
+        let Some((vk_buffer, buf_size)) = registry.vk_buffer_and_size(buffer.handle) else {
             return;
         };
         let raw_offset = u64::try_from(buffer.offset).unwrap_or(0);
@@ -2974,7 +3262,13 @@ impl Drop for VulkanTexture {
             self.device
                 .defer_drop(DeferredResource::BufferView(view), 0);
         }
-        if self.attachment_view != vk::ImageView::null() {
+        // Views cached on the image outlive this texture; only overflow views
+        // created past `MAX_CACHED_VIEWS` are owned here.
+        let owned = |view: vk::ImageView| {
+            view != vk::ImageView::null()
+                && !self.backing.as_ref().is_some_and(|b| b.owns_view(view))
+        };
+        if owned(self.attachment_view) {
             self.device
                 .invalidate_view_framebuffers(self.attachment_view);
             if self.distinct_attachment_view {
@@ -2983,7 +3277,7 @@ impl Drop for VulkanTexture {
             }
         }
         if let Some(&view) = self.storage_identity_view.get() {
-            if view != vk::ImageView::null() {
+            if owned(view) && view != self.sampled_view && view != self.attachment_view {
                 self.device.defer_drop(DeferredResource::ImageView(view), 0);
             }
         }
@@ -2992,12 +3286,13 @@ impl Drop for VulkanTexture {
                 self.device.defer_drop(DeferredResource::ImageView(view), 0);
             }
         }
-        if self.sampled_view != vk::ImageView::null() {
+        if owned(self.sampled_view) {
             self.device
                 .defer_drop(DeferredResource::ImageView(self.sampled_view), 0);
         }
         // `self.backing` drops here; if this was the last reference, its `Drop`
-        // defers image + allocation cleanup until the active CB retires.
+        // defers cached views + image + allocation cleanup until the active CB
+        // retires.
     }
 }
 
@@ -3274,6 +3569,66 @@ mod tests {
                 "set_data_layer_level must preserve 3D slice z={z}"
             );
         }
+    }
+
+    #[test]
+    fn recreated_views_share_one_handle_until_the_image_dies() {
+        use ryujinx_graphics_gal::{
+            DepthStencilMode, Format, SwizzleComponent, Target, Texture as _, TextureCreateInfo,
+        };
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let unorm = TextureCreateInfo {
+            width: 8,
+            height: 8,
+            depth: 1,
+            levels: 1,
+            samples: 1,
+            block_width: 1,
+            block_height: 1,
+            bytes_per_pixel: 4,
+            format: Format::R8G8B8A8Unorm,
+            depth_stencil_mode: DepthStencilMode::Depth,
+            target: Target::Texture2D,
+            swizzle_r: SwizzleComponent::Red,
+            swizzle_g: SwizzleComponent::Green,
+            swizzle_b: SwizzleComponent::Blue,
+            swizzle_a: SwizzleComponent::Alpha,
+        };
+        let srgb = TextureCreateInfo {
+            format: Format::R8G8B8A8Srgb,
+            ..unorm
+        };
+        let parent = VulkanTexture::from_create_info(Arc::clone(&device), &unorm).expect("image");
+        let live_gen = device.live_handles_gen();
+
+        // Alternating aliases, as when one texture is sampled both ways each frame.
+        let first = parent.create_view(srgb, 0, 0);
+        let srgb_view = first.sampled_view();
+        assert_ne!(srgb_view, parent.sampled_view());
+        drop(first);
+        for _ in 0..4 {
+            assert_eq!(
+                parent.create_view(unorm, 0, 0).sampled_view(),
+                parent.sampled_view()
+            );
+            assert_eq!(parent.create_view(srgb, 0, 0).sampled_view(), srgb_view);
+        }
+        assert_eq!(
+            device.live_handles_gen(),
+            live_gen,
+            "dropping an aliased view must not invalidate cached bindings"
+        );
+
+        // A child keeps the image, and therefore every view of it, alive.
+        let child = parent.create_view(srgb, 0, 0);
+        drop(parent);
+        assert!(device.is_image_view_live(srgb_view));
+        drop(child);
+        assert!(!device.is_image_view_live(srgb_view));
     }
 
     #[test]
@@ -3859,5 +4214,77 @@ mod tests {
         assert!((lr - 0.2145).abs() < 0.005, "srgb->lin R={lr}");
         assert!((lg - 0.00234).abs() < 0.005, "srgb->lin G={lg}");
         assert!((lb - 0.0509).abs() < 0.005, "srgb->lin B={lb}");
+    }
+
+    #[test]
+    fn clear_zero_zeros_color_int_and_depth_textures_and_rejects_compressed() {
+        use ryujinx_graphics_gal::{
+            DepthStencilMode, Format, SwizzleComponent, Target, Texture as _, TextureCreateInfo,
+        };
+        let Ok(device) = VulkanDevice::new() else {
+            return;
+        };
+        let device = Arc::new(device);
+
+        for (format, fill_byte) in [
+            (Format::R8G8B8A8Srgb, 0x7Fu8),
+            (Format::R32Uint, 0xABu8),
+            (Format::D32Float, 0x3Fu8),
+        ] {
+            let info = TextureCreateInfo {
+                width: 16,
+                height: 16,
+                depth: 1,
+                levels: 1,
+                samples: 1,
+                block_width: 1,
+                block_height: 1,
+                bytes_per_pixel: 4,
+                format,
+                depth_stencil_mode: DepthStencilMode::Depth,
+                target: Target::Texture2D,
+                swizzle_r: SwizzleComponent::Red,
+                swizzle_g: SwizzleComponent::Green,
+                swizzle_b: SwizzleComponent::Blue,
+                swizzle_a: SwizzleComponent::Alpha,
+            };
+            let tex = VulkanTexture::from_create_info(Arc::clone(&device), &info)
+                .expect("create clear_zero test texture");
+            assert!(
+                tex.supports_clear_zero(),
+                "{format:?} must support clear_zero"
+            );
+            tex.set_data(vec![fill_byte; 16 * 16 * 4]);
+            assert!(tex.clear_zero(), "{format:?} clear_zero must succeed");
+            let readback = tex.get_data();
+            assert_eq!(readback.len(), 16 * 16 * 4);
+            assert!(
+                readback.iter().all(|&b| b == 0),
+                "{format:?} readback must be all zeros after clear_zero"
+            );
+        }
+
+        // Compressed textures must report `supports_clear_zero() == false`.
+        let bc7_info = TextureCreateInfo {
+            width: 16,
+            height: 16,
+            depth: 1,
+            levels: 1,
+            samples: 1,
+            block_width: 4,
+            block_height: 4,
+            bytes_per_pixel: 16,
+            format: Format::Bc7Unorm,
+            depth_stencil_mode: DepthStencilMode::Depth,
+            target: Target::Texture2D,
+            swizzle_r: SwizzleComponent::Red,
+            swizzle_g: SwizzleComponent::Green,
+            swizzle_b: SwizzleComponent::Blue,
+            swizzle_a: SwizzleComponent::Alpha,
+        };
+        if let Ok(bc7) = VulkanTexture::from_create_info(Arc::clone(&device), &bc7_info) {
+            assert!(!bc7.supports_clear_zero());
+            assert!(!bc7.clear_zero());
+        }
     }
 }

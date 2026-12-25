@@ -33,8 +33,8 @@ use core::ffi::c_void;
 #[cfg(unix)]
 use core::ffi::{c_int, c_void};
 #[cfg(windows)]
-use core::sync::atomic::{AtomicBool, AtomicPtr};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::cell::Cell;
 use std::sync::{Once, RwLock, Weak};
 
@@ -80,6 +80,20 @@ pub type TrackingConsult = dyn Fn(u64, u64, bool) -> bool + Send + Sync;
 /// contend on the registry lock or spuriously fail with `SIGSEGV`.
 static TRACKING_CONSULTS: RwLock<Vec<(u64, u64, Weak<TrackingConsult>)>> = RwLock::new(Vec::new());
 
+/// One registered window, published for lock-free lookup.
+struct PrimaryWindow {
+    base: u64,
+    span: u64,
+    consult: Weak<TrackingConsult>,
+}
+
+/// The most recently registered window: the running guest process's, unless
+/// several are live at once. Faults inside it skip [`TRACKING_CONSULTS`].
+///
+/// A handler may be reading the pointee at any time, so replaced entries are
+/// never freed; that leaks a few dozen bytes per guest process started.
+static PRIMARY_WINDOW: AtomicPtr<PrimaryWindow> = AtomicPtr::new(core::ptr::null_mut());
+
 /// Register a memory-tracking consultant for the guest window at host `base`.
 ///
 /// The window spans `span` bytes; faults inside it are offered to `consult`
@@ -96,6 +110,13 @@ pub fn register_tracking_consult(base: u64, span: u64, consult: &std::sync::Arc<
         .expect("tracking consult registry poisoned");
     slots.retain(|(_, _, weak)| weak.strong_count() > 0);
     slots.push((base, span, std::sync::Arc::downgrade(consult)));
+    drop(slots);
+    let primary = Box::leak(Box::new(PrimaryWindow {
+        base,
+        span,
+        consult: std::sync::Arc::downgrade(consult),
+    }));
+    PRIMARY_WINDOW.store(primary, Ordering::Release);
 }
 
 /// Offer a guest-window fault to the registered tracking consultants.
@@ -106,7 +127,21 @@ pub fn register_tracking_consult(base: u64, span: u64, consult: &std::sync::Arc<
 /// `tracking_lock` and calls `mprotect`). Multiple guest threads faulting
 /// concurrently on tracked pages therefore serialize cleanly inside
 /// `MemoryTracking` instead of failing `try_lock` and crashing with `SIGSEGV`.
+///
+/// The usual case, a fault in the running process's own window, takes no lock at
+/// all. The `Weak` upgrade stays even there: owners unregister by dropping their
+/// `Arc`, so holding a strong reference is what keeps the consultant alive for
+/// the duration of the call.
 fn consult_tracking(fault_host: u64, is_write: bool) -> bool {
+    // SAFETY: a non-null `PRIMARY_WINDOW` points to a leaked, never mutated
+    // `PrimaryWindow`.
+    if let Some(primary) = unsafe { PRIMARY_WINDOW.load(Ordering::Acquire).as_ref() } {
+        if let Some(guest_va) = classify_guest_fault(fault_host, primary.base, primary.span) {
+            if let Some(consult) = primary.consult.upgrade() {
+                return consult(guest_va, 1, is_write);
+            }
+        }
+    }
     let matched: Option<(u64, std::sync::Arc<TrackingConsult>)> = {
         let Ok(slots) = TRACKING_CONSULTS.read() else {
             return false;
@@ -922,8 +957,39 @@ impl SigBuf {
 #[cfg(test)]
 mod tests {
     use super::{GUEST_BASE, GUEST_SPAN};
-    use super::{SigBuf, classify_guest_fault, record_window, set_current_guest_pc};
+    use super::{
+        SigBuf, TrackingConsult, classify_guest_fault, consult_tracking, record_window,
+        register_tracking_consult, set_current_guest_pc,
+    };
     use core::sync::atomic::Ordering;
+
+    /// Every live window is consulted whether or not it is the primary one, and
+    /// a dropped owner stops claiming faults immediately.
+    #[test]
+    fn faults_reach_the_owning_window_until_it_is_dropped() {
+        use std::sync::Arc;
+
+        // Address ranges no real reservation in this process occupies.
+        const OLDER: u64 = 0xFFFF_1000_0000_0000;
+        const NEWER: u64 = 0xFFFF_2000_0000_0000;
+        const SPAN: u64 = 0x10_0000;
+        let claims = |expected_va: u64| -> Arc<TrackingConsult> {
+            Arc::new(move |va, size, write| va == expected_va && size == 1 && write)
+        };
+        let older = claims(0x1234);
+        let newer = claims(0x5678);
+        register_tracking_consult(OLDER, SPAN, &older);
+        register_tracking_consult(NEWER, SPAN, &newer);
+
+        assert!(consult_tracking(NEWER + 0x5678, true));
+        assert!(!consult_tracking(NEWER + 0x5678, false), "not claimed");
+        assert!(consult_tracking(OLDER + 0x1234, true));
+        assert!(!consult_tracking(NEWER + SPAN, true), "past the window");
+
+        drop(newer);
+        assert!(!consult_tracking(NEWER + 0x5678, true));
+        assert!(consult_tracking(OLDER + 0x1234, true));
+    }
 
     #[test]
     fn classifies_a_null_dereference_as_guest_va_zero() {

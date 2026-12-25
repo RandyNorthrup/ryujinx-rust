@@ -158,6 +158,15 @@ pub struct CliArgs {
     #[arg(long)]
     pub texture_recompression: bool,
 
+    /// Automatically tune GPU/VRAM/shader settings for this PC and dynamically
+    /// adjust internal resolution scale at runtime to sustain target FPS.
+    #[arg(long)]
+    pub auto_tune: bool,
+
+    /// Target frame rate in Hz for `--auto-tune` (`30`, `60`, `120`, `144`; default `60`).
+    #[arg(long)]
+    pub auto_target_fps: Option<u32>,
+
     /// VRAM texture-cache budget policy (`conservative`, `balanced`, `aggressive`, `high-end`).
     #[arg(long, value_enum)]
     pub vram_mode: Option<CliVramMode>,

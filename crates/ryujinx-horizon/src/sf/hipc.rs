@@ -295,6 +295,18 @@ impl HipcMessage {
         Ok(msg)
     }
 
+    /// Whether an encoded packet carries any copied or moved handle, read from
+    /// its headers without decoding the rest.
+    #[must_use]
+    pub fn packet_has_handles(data: &[u8]) -> bool {
+        let word = |index: usize| {
+            data.get(index * WORD..(index + 1) * WORD)
+                .map_or(0, LittleEndian::read_u32)
+        };
+        // Special header: bit 0 = send-PID, then the copy and move counts.
+        word(1) >> 31 == 1 && (word(2) >> 1) & 0xFF != 0
+    }
+
     /// C# `IpcMessage.GetBufferType0x21`: the effective input buffer at `index` --
     /// the `X` pointer (send-static) descriptor when present and non-null, else
     /// the `A` (send/map-alias) descriptor. Auto-select input buffers small enough
@@ -395,7 +407,8 @@ impl HipcMessage {
             | ((recv_list_flags & 0xF) << 10)
             | (u32::from(has_special) << 31);
 
-        let mut out = Vec::new();
+        let mut out =
+            Vec::with_capacity(descriptors_end + raw_words * WORD + recv_list_count * 2 * WORD);
         let push_u32 = |v: u32, out: &mut Vec<u8>| out.extend_from_slice(&v.to_le_bytes());
         push_u32(word0, &mut out);
         push_u32(word1, &mut out);
@@ -524,6 +537,26 @@ mod tests {
             msg,
             "all other fields round-trip"
         );
+    }
+
+    #[test]
+    fn packet_has_handles_matches_a_full_parse() {
+        let packet = |send_pid, copy_handles: &[u32], move_handles: &[u32]| {
+            HipcMessage {
+                kind: 4,
+                send_pid,
+                copy_handles: copy_handles.to_vec(),
+                move_handles: move_handles.to_vec(),
+                raw_data: super::super::cmif::build_response(0, &[]),
+                ..HipcMessage::default()
+            }
+            .encode()
+        };
+        assert!(!HipcMessage::packet_has_handles(&packet(None, &[], &[])));
+        assert!(!HipcMessage::packet_has_handles(&packet(Some(7), &[], &[])));
+        assert!(HipcMessage::packet_has_handles(&packet(None, &[1], &[])));
+        assert!(HipcMessage::packet_has_handles(&packet(Some(7), &[], &[2])));
+        assert!(!HipcMessage::packet_has_handles(&[]));
     }
 
     #[test]

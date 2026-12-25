@@ -73,6 +73,12 @@ impl NativeContext {
     /// (`ARMeilleure/State/ExecutionContext.cs:8`).
     pub const MIN_COUNT_FOR_CHECK: i32 = 4000;
 
+    /// Most native host frames of guest calls JIT'd code nests before it unwinds
+    /// to the dispatcher instead. Frames are typically a few hundred bytes, so
+    /// this leaves nearly all of a guest thread's host stack to the supervisor
+    /// call handlers that run on top of them.
+    pub const MAX_CALL_DEPTH: i32 = 64;
+
     /// Allocate a new zero-initialized native context.
     #[must_use]
     pub fn new() -> Self {
@@ -365,6 +371,13 @@ impl NativeContext {
     /// Write the running flag.
     pub fn set_running(&self, value: bool) {
         self.storage_mut().running = i32::from(value);
+    }
+
+    /// Read the call depth: how many native guest call frames are on the host
+    /// stack. Always `0` outside JIT'd code.
+    #[must_use]
+    pub fn call_depth(&self) -> i32 {
+        self.storage().call_depth
     }
 
     /// Reset the call depth to zero.

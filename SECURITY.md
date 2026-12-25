@@ -6,8 +6,8 @@
 
 | Version | Supported |
 | ------- | --------- |
-| `0.1.x` / `main` | Yes |
-| `< 0.1.0` (pre-release) | No |
+| `0.4.x` / `main` | Yes |
+| `< 0.4.0` | No |
 
 ## Reporting a Vulnerability Privately
 
@@ -44,16 +44,16 @@ For the complete threat model, trust boundaries, and security assurance case, se
 ### Cryptography & Transport Security
 - **Host Network / TLS**: All host TLS connections use [`rustls`](https://crates.io/crates/rustls) (`0.23`, `ring` backend) enforcing TLS 1.2+ and TLS 1.3 with Perfect Forward Secrecy (ECDHE), AEAD ciphers, and standard WebPKI certificate verification. Weak algorithms (MD5, SHA-1, RC4, DES, 3DES, SSLv3, TLS 1.0/1.1) are not used for host security.
 - **Cryptographic Agility & Credentials**: Cipher suites are negotiated dynamically by `rustls`; user-supplied console keys (`prod.keys`, `title.keys`) and certificates are read from external user-configured paths and never hardcoded or committed to source control.
-- **Console Interoperability Primitives**: Decryption of Nintendo Switch content formats (NCA/XCI/NSP) uses audited RustCrypto crates (`aes`, `ctr`, `xts-mode`, `sha2`, `cmac`, `hmac`) strictly matching console format specifications.
-- **Randomness**: Host security tokens and UUIDs use OS-backed CSPRNG entropy (`uuid` v4 / `getrandom`); no user passwords are stored by this application.
+- **Console Interoperability Primitives**: Decryption of Nintendo Switch 1 & Switch 2 content formats (NCA/XCI/NSP/NUP) uses audited RustCrypto crates (`aes`, `ctr`, `xts-mode`, `sha2`, `cmac`, `hmac`) strictly matching console format specifications.
+- **Randomness**: Guest CSPRNG (`spl` / `csrng`) draws directly from the host OS cryptographic PRNG via `rustls`/`ring` `SystemRandom`, and host diagnostic/report IDs use `uuid` v4 (`getrandom`); no user passwords are stored by this application.
 
 ### Automated Security Scanning & Hardening
-- **Static Analysis**: GitHub CodeQL (`+security-extended,security-and-quality` across Rust, Python, and GitHub Actions), `cargo clippy --workspace --all-targets` (`pedantic` + `nursery` + `#![deny(warnings)]`), and OpenSSF Scorecard run automatically on pushes, pull requests, and weekly schedules.
-- **Dynamic Analysis**: Automated CI runs debug-assertion tests (with Rust integer overflow and bounds checks active), `proptest` property-based fuzzing, and AddressSanitizer (`-Zsanitizer=address`) on untrusted-input parser crates.
-- **Supply Chain & Dependency Monitoring**: `cargo-deny` (`bans`, `licenses`, `sources`, `advisories`), Dependabot security updates (`cargo` + `github-actions`), GitHub Secret Scanning with Push Protection, SHA-pinned GitHub Actions, and signed GitHub Release provenance attestations + CycloneDX/SPDX SBOMs.
+- **Static Analysis**: GitHub CodeQL (`+security-extended,security-and-quality` across Rust, Python, and GitHub Actions), `cargo clippy --workspace --all-targets --locked` (`#![deny(warnings)]`), and OpenSSF Scorecard run automatically on pushes, pull requests, and weekly schedules.
+- **Dynamic Analysis**: Automated CI runs debug-assertion tests (with Rust integer overflow and bounds checks active), `proptest` property-based fuzzing, and AddressSanitizer (`-Zsanitizer=address`) on untrusted-input parser and memory crates.
+- **Supply Chain & Dependency Monitoring**: `cargo-deny` (`bans`, `licenses`, `sources`, `advisories`), Dependabot security updates (`cargo` + `github-actions`), GitHub Secret Scanning with Push Protection, SHA-pinned GitHub Actions, SSH-signed release tags (`v0.4.0+`), and Sigstore/GitHub Release provenance attestations + **SPDX 2.3** SBOMs.
 
 ## Secure Configuration Guidance for Users
 
-- Obtain `prod.keys`, `title.keys`, and firmware exclusively from your own Nintendo Switch hardware and keep your data directory (`~/.config/Ryujinx` or `%APPDATA%\Ryujinx`) readable only by your OS user account.
-- Download release binaries only over HTTPS from the official [GitHub Releases](https://github.com/RandyNorthrup/ryujinx-rust/releases) page and verify their `SHA256SUMS.txt` digest and GitHub Artifact Attestation (`gh attestation verify`).
+- Obtain `prod.keys`, `title.keys`, and firmware exclusively from your own Nintendo Switch / Switch 2 hardware and keep your data directory (`~/.config/Ryujinx` or `%APPDATA%\Ryujinx`) readable only by your OS user account.
+- Download release binaries only over HTTPS from official [GitHub Releases](https://github.com/RandyNorthrup/ryujinx-rust/releases) or our [Self-Hosted Forgejo Mirror](https://git.switchemu.dev/RandyNorthrup/ryujinx-rust/releases) and verify their `SHA256SUMS.txt` digest and GitHub Artifact Attestation (`gh attestation verify`).
 - Only install mods, cheats, or LAN LDN rooms from trusted sources.

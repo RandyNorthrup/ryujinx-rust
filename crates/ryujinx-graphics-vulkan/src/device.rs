@@ -6,7 +6,7 @@
 //! [`VulkanDevice`] loads the Vulkan loader, creates an instance, selects a
 //! physical device (preferring a discrete GPU, but happily using a software
 //! rasterizer such as Mesa `llvmpipe`), creates a logical device with a
-//! graphics+compute queue, and owns a [`gpu_allocator`] heap for device memory.
+//! graphics+compute queue, and owns the allocator for device memory.
 //! Everything else in the backend (textures, buffers, pipelines, render passes)
 //! is built on this.
 
@@ -16,8 +16,11 @@ use std::sync::{Arc, Mutex};
 
 use ash::vk::Handle as _;
 use ash::{Device, Entry, Instance, vk};
-use gpu_allocator::vulkan::{Allocator, AllocatorCreateDesc};
 use ryujinx_graphics_gal::{Capabilities, TargetApi};
+
+use crate::compute_prewarm::ComputePrewarmer;
+use crate::driver_cache::DriverPipelineCache;
+use crate::memory::Allocator;
 
 /// Errors from Vulkan bring-up.
 #[derive(Debug, thiserror::Error)]
@@ -79,20 +82,20 @@ impl<T, E: Into<VulkanError>> StepContext<T> for Result<T, E> {
 /// `DescriptorSetUpdater` dummy bindings + `PipelineBase` empty vertex buffer).
 struct DummyResources {
     buffer: vk::Buffer,
-    buffer_alloc: Option<gpu_allocator::vulkan::Allocation>,
+    buffer_alloc: Option<crate::memory::Allocation>,
     buffer_view: vk::BufferView,
     image: vk::Image,
-    image_alloc: Option<gpu_allocator::vulkan::Allocation>,
+    image_alloc: Option<crate::memory::Allocation>,
     image_view: vk::ImageView,
     image_view_2d_array: vk::ImageView,
     image_view_cube: vk::ImageView,
     image_view_cube_array: Option<vk::ImageView>,
     image_1d: vk::Image,
-    image_1d_alloc: Option<gpu_allocator::vulkan::Allocation>,
+    image_1d_alloc: Option<crate::memory::Allocation>,
     image_view_1d: vk::ImageView,
     image_view_1d_array: vk::ImageView,
     image_3d: vk::Image,
-    image_3d_alloc: Option<gpu_allocator::vulkan::Allocation>,
+    image_3d_alloc: Option<crate::memory::Allocation>,
     image_view_3d: vk::ImageView,
     sampler: vk::Sampler,
 }
@@ -160,7 +163,7 @@ impl DummyResources {
              ty: vk::ImageType,
              layers: u32,
              flags: vk::ImageCreateFlags|
-             -> Result<(vk::Image, gpu_allocator::vulkan::Allocation), VulkanError> {
+             -> Result<(vk::Image, crate::memory::Allocation), VulkanError> {
                 let info = vk::ImageCreateInfo::default()
                     .flags(flags)
                     .image_type(ty)
@@ -354,21 +357,80 @@ struct OptionalDeviceExtensions {
 
 /// Lowers the current worker thread's OS scheduling priority so background LTO
 /// pipeline compilation never steals CPU time from `GPU.MainThread` or guest cores.
-#[cfg_attr(not(windows), allow(clippy::missing_const_for_fn))]
 fn lower_current_thread_priority() {
-    #[cfg(windows)]
-    {
-        const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetCurrentThread() -> isize;
-            fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+    ryujinx_common::system_interop::lower_current_thread_priority();
+}
+
+/// Tracks foreground `gal-render` pipeline compilations so background compute
+/// pre-warming yields CPU cores, driver locks, and driver compiler memory to them.
+pub(crate) struct ForegroundCompiles {
+    /// Number of compilations currently in flight.
+    active: std::sync::atomic::AtomicUsize,
+    /// Microseconds since `epoch` when the latest compilation finished (`0` if none
+    /// yet).
+    last_end_us: std::sync::atomic::AtomicU64,
+    epoch: std::time::Instant,
+}
+
+impl Default for ForegroundCompiles {
+    fn default() -> Self {
+        Self {
+            active: std::sync::atomic::AtomicUsize::new(0),
+            last_end_us: std::sync::atomic::AtomicU64::new(0),
+            epoch: std::time::Instant::now(),
         }
-        // SAFETY: `GetCurrentThread` returns a pseudo-handle for the calling thread;
-        // `SetThreadPriority` with `THREAD_PRIORITY_BELOW_NORMAL` is always valid.
-        unsafe {
-            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-        }
+    }
+}
+
+impl ForegroundCompiles {
+    /// Cooldown after a compilation, so multi-PSO burst frames finish before
+    /// background pre-warm resumes.
+    const COOLDOWN_US: u64 = 200_000;
+
+    pub(crate) fn begin(&self) {
+        self.active
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    pub(crate) fn end(&self) {
+        self.last_end_us
+            .store(self.now_us().max(1), std::sync::atomic::Ordering::Release);
+        self.active
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Whether a compilation is in flight or finished within the cooldown.
+    pub(crate) fn is_busy(&self) -> bool {
+        self.is_active()
+            || (self.last_end_us.load(std::sync::atomic::Ordering::Acquire) != 0
+                && self.idle_us() < Self::COOLDOWN_US)
+    }
+
+    /// Whether a compilation is in flight.
+    fn is_active(&self) -> bool {
+        self.active.load(std::sync::atomic::Ordering::Acquire) > 0
+    }
+
+    /// Microseconds since the latest compilation finished, or since the device was
+    /// created if there was none.
+    fn idle_us(&self) -> u64 {
+        self.now_us()
+            .saturating_sub(self.last_end_us.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    fn now_us(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+}
+
+/// RAII guard marking an active foreground `gal-render` pipeline compilation.
+pub(crate) struct ForegroundPsoGuard<'a> {
+    compiles: &'a ForegroundCompiles,
+}
+
+impl Drop for ForegroundPsoGuard<'_> {
+    fn drop(&mut self) {
+        self.compiles.end();
     }
 }
 
@@ -377,6 +439,7 @@ fn lower_current_thread_priority() {
 pub(crate) struct BackgroundWorkerPool {
     tx: Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
     workers: Vec<std::thread::JoinHandle<()>>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl BackgroundWorkerPool {
@@ -384,9 +447,11 @@ impl BackgroundWorkerPool {
         let count = num_threads.clamp(1, 2);
         let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
         let shared_rx = Arc::new(Mutex::new(rx));
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut workers = Vec::with_capacity(count);
         for idx in 0..count {
             let rx_clone = Arc::clone(&shared_rx);
+            let cancel_clone = Arc::clone(&cancelled);
             if let Ok(handle) = std::thread::Builder::new()
                 .name(format!("{name_prefix}{idx}"))
                 .spawn(move || {
@@ -401,7 +466,11 @@ impl BackgroundWorkerPool {
                             guard.recv()
                         };
                         match job {
-                            Ok(task) => task(),
+                            Ok(task) => {
+                                if !cancel_clone.load(std::sync::atomic::Ordering::Acquire) {
+                                    task();
+                                }
+                            }
                             Err(_) => break,
                         }
                     }
@@ -413,7 +482,15 @@ impl BackgroundWorkerPool {
         Self {
             tx: Some(tx),
             workers,
+            cancelled,
         }
+    }
+
+    /// Drop every job that has not started yet, and all later ones, without running
+    /// them. Does not wait for the jobs that are running.
+    fn cancel_queued(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub(crate) fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
@@ -515,6 +592,7 @@ pub(crate) struct SamplerCacheKey {
 ///
 /// Dropping it drains GPU work and tears down caches, resources, the allocator,
 /// the device, and the instance in strict Vulkan dependency order.
+#[allow(clippy::struct_excessive_bools)]
 pub struct VulkanDevice {
     /// Batched command buffer pool, active render pass tracker, and sync manager.
     recorder: parking_lot::Mutex<crate::cb_pool::CommandRecorder>,
@@ -524,6 +602,13 @@ pub struct VulkanDevice {
     /// Lock-free mirror of `CommandRecorder::retired_submission_id` for zero-lock
     /// buffer hazard fast-path checks in `BufferRegistry::set_data`.
     retired_submission_atomic: std::sync::atomic::AtomicU64,
+    /// Lock-free mirror of `CommandRecorder::highest_retired_sync` for zero-lock
+    /// `get_current_sync` and fast-path `wait_sync`.
+    highest_retired_sync_atomic: std::sync::atomic::AtomicU64,
+    /// Leaf read-mostly mirror of `CommandRecorder::syncs` (`guest_sync_id -> sub_id`)
+    /// so `wait_sync` can resolve submitted syncs and wait directly on `timeline_sem`
+    /// without ever acquiring `self.recorder`. Lock order: ALWAYS `recorder -> sync_sub_map`.
+    sync_sub_map: parking_lot::RwLock<std::collections::HashMap<u64, u64>>,
     /// Monotonic base instant for throttling repeated non-blocking fence polls.
     epoch_instant: std::time::Instant,
     /// Microseconds since `epoch_instant` of the last non-blocking fence poll
@@ -541,6 +626,13 @@ pub struct VulkanDevice {
     /// queued mid-render-pass buffer mirror copies waiting to flush to canonical
     /// `VkBuffer`s (lets BDA draws skip closing open render passes when clean).
     has_deferred_mirrors: std::sync::atomic::AtomicBool,
+    /// Lock-free flag indicating whether any queued mid-render-pass buffer
+    /// mirror targets a `bda_exposed` buffer, so non-BDA UBO/VB mirrors never
+    /// force BDA draws to shatter open render passes.
+    has_bda_deferred_mirrors: std::sync::atomic::AtomicBool,
+    /// Lock-free mirror of `CommandRecorder::strict_flush_pending`, letting draws
+    /// check for a deferred strict sync without an extra recorder lock.
+    strict_flush_pending: std::sync::atomic::AtomicBool,
     /// Monotonic generation bumped whenever a buffer mirror is drained or a
     /// buffer is deleted/cleared, allowing `VulkanPipeline::resolve_buffers_for_draw`
     /// to reuse resolved `(vk::Buffer, offset, len)` entries across draws in the same `sub_id`.
@@ -584,17 +676,28 @@ pub struct VulkanDevice {
     dummy: DummyResources,
     /// Device-memory allocator (dropped before the device).
     allocator: Option<Mutex<Allocator>>,
-    /// Driver-level pipeline-state-object cache: reused across all foreground
-    /// graphics + compute pipeline creation so the driver can reuse compiled state.
-    /// Destroyed in `Drop`.
+    /// Driver-level pipeline-state-object cache for foreground graphics pipelines
+    /// (everything `lto_pipeline_cache` does not cover). Destroyed in `Drop`.
     pipeline_cache: vk::PipelineCache,
-    /// Dedicated background-LTO `VkPipelineCache` so async GPL link-time
-    /// optimization never contends on the driver's internal `pipeline_cache`
-    /// mutex with `GPU.MainThread`. Merged into `pipeline_cache` at shutdown.
+    /// Second `VkPipelineCache` for work that also happens off the render thread:
+    /// compute pipelines, pre-rasterization libraries, and background library
+    /// compiles. Each of those kinds always uses this cache, so whatever one thread
+    /// compiled is found by all others.
     lto_pipeline_cache: vk::PipelineCache,
-    /// Optional on-disk persistence path for `pipeline_cache` (`vulkan_pso.bin`),
-    /// loaded via `vkMergePipelineCaches` at session start and saved on `Drop`.
-    pipeline_cache_path: parking_lot::Mutex<Option<std::path::PathBuf>>,
+    /// Loads and saves both caches (`vulkan_pso.bin`).
+    driver_cache: Arc<DriverPipelineCache>,
+    /// Compiles compute pipelines ahead of their first dispatch.
+    compute_prewarm: Arc<ComputePrewarmer>,
+    /// Set once the session is over: rendering is skipped, resources are still freed.
+    shutting_down: std::sync::atomic::AtomicBool,
+    /// Compute pipeline a dispatch may be waiting for in `compute_prewarm`, so that
+    /// [`Self::begin_shutdown`] can end the wait.
+    claiming_compute: parking_lot::Mutex<Option<crate::pipeline_cache::ComputePipelineKey>>,
+    /// Held while `driver_cache` is being saved; `true` once that has happened.
+    cache_saved: Arc<parking_lot::Mutex<bool>>,
+    /// Microseconds since `epoch_instant` of the last background save of
+    /// `driver_cache` (`0` if none yet).
+    last_cache_save_us: std::sync::atomic::AtomicU64,
     /// Logical device.
     device: Device,
     /// The graphics+compute queue.
@@ -655,6 +758,8 @@ pub struct VulkanDevice {
     vram_spill_count: std::sync::atomic::AtomicU64,
     /// Cumulative bytes spilled into non-`DEVICE_LOCAL` system memory.
     vram_spill_bytes: std::sync::atomic::AtomicU64,
+    /// Foreground `gal-render` PSO compilations, which `compute_prewarm` yields to.
+    foreground_compiles: Arc<ForegroundCompiles>,
     /// Hardware-counter query capabilities (precise occlusion, pipeline
     /// statistics, and transform-feedback-stream queries).
     counter_caps: CounterCapabilities,
@@ -670,6 +775,7 @@ pub struct VulkanDevice {
     min_texel_buffer_offset_alignment: u64,
     max_texel_buffer_elements: u32,
     max_storage_buffer_range: u64,
+    max_memory_allocation_count: u32,
     max_vertex_attrib_divisor: u32,
     non_coherent_atom_size: u64,
     /// Global `UPDATE_AFTER_BIND` descriptor pool budget (`maxUpdateAfterBindDescriptorsInAllPools`).
@@ -689,6 +795,23 @@ pub struct VulkanDevice {
     /// avoid BAR OOM stalls, preserve physical VRAM for textures, and eliminate
     /// uncached write-combined (WC) CPU reads.
     prefer_cached_host_buffers: bool,
+    /// True when GPU-heavy guest buffers belong in `DEVICE_LOCAL` memory the CPU
+    /// does not map: discrete GPUs, where every access to host memory crosses
+    /// `PCIe`. Unified memory is already local to both sides.
+    guest_buffers_in_vram: bool,
+    /// Bytes of guest buffers currently placed in VRAM.
+    vram_buffer_bytes: std::sync::atomic::AtomicU64,
+    /// Part of `vram_buffer_bytes` that the cached driver usage in
+    /// `vram_budget_cache` does not include yet.
+    vram_buffer_bytes_unseen: std::sync::atomic::AtomicU64,
+    /// Bumped by every draw or dispatch that may write through raw device
+    /// addresses, which leaves no trace on the buffers it writes.
+    bda_write_gen: std::sync::atomic::AtomicU64,
+    /// Set once a sparse buffer exists, since two buffer handles can then name the
+    /// same memory.
+    has_sparse_buffers: std::sync::atomic::AtomicBool,
+    /// Reusable objects for [`Self::read_retired_buffer`].
+    buffer_readback: parking_lot::Mutex<Option<BufferReadback>>,
     /// Lock-free cached GAL [`Format`] -> host-supported `VERTEX_BUFFER` `VkFormat`
     /// mapping (`i32::MIN` = uncached).
     vertex_format_cache: Box<[std::sync::atomic::AtomicI32; 256]>,
@@ -704,11 +827,9 @@ pub struct VulkanDevice {
     supported_sample_counts: vk::SampleCountFlags,
     /// Toggle for async/GPL fast-link pipeline compilation (configurable per game).
     async_pipeline_compile: std::sync::atomic::AtomicBool,
-    /// Optional Eden/Yuzu-style async skip-draw toggle: skip drawing for 1 frame
+    /// Optional async skip-draw toggle: skip drawing for 1 frame
     /// while a brand-new GPL shader library compiles off the GPU thread.
     skip_draw_while_compiling: std::sync::atomic::AtomicBool,
-    /// Total graphics/compute pipelines compiled this session (HUD telemetry).
-    compiled_pipelines: std::sync::atomic::AtomicU64,
     /// Number of background pipeline/LTO compile jobs currently running.
     compiling_pipelines: Arc<std::sync::atomic::AtomicU64>,
     /// Number of pipelines created via `VK_EXT_graphics_pipeline_library` fast-link.
@@ -722,6 +843,68 @@ pub struct VulkanDevice {
     instance: Instance,
     /// The Vulkan loader entry (kept alive for the instance's lifetime).
     entry: Entry,
+}
+
+/// VRAM that guest buffers must leave free, so textures and render targets never
+/// run out because of them.
+const VRAM_BUFFER_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// How long teardown waits for compute pipelines that are being compiled.
+const COMPUTE_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Largest staging buffer kept between [`VulkanDevice::read_retired_buffer`] calls.
+const MAX_RETAINED_READBACK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Command buffer, fence, and staging memory for copying device-local buffers
+/// back to the CPU outside the batched command recorder.
+struct BufferReadback {
+    pool: vk::CommandPool,
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    /// Mapped staging buffer and its size.
+    staging: Option<(vk::Buffer, crate::memory::Allocation, usize)>,
+}
+
+impl BufferReadback {
+    fn new(device: &Device, queue_family_index: u32) -> Result<Self, VulkanError> {
+        let pool_info = vk::CommandPoolCreateInfo::default()
+            .queue_family_index(queue_family_index)
+            .flags(
+                vk::CommandPoolCreateFlags::TRANSIENT
+                    | vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER,
+            );
+        // SAFETY: valid create info; destroyed in `VulkanDevice::drop`.
+        let pool = unsafe { device.create_command_pool(&pool_info, None) }?;
+        let alloc_info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: `pool` was just created on this device.
+        let cmd = unsafe { device.allocate_command_buffers(&alloc_info) }.map(|cmds| cmds[0]);
+        // SAFETY: valid create info; destroyed in `VulkanDevice::drop`.
+        let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) };
+        match (cmd, fence) {
+            (Ok(cmd), Ok(fence)) => Ok(Self {
+                pool,
+                cmd,
+                fence,
+                staging: None,
+            }),
+            (cmd, fence) => {
+                // SAFETY: neither object has been used.
+                unsafe {
+                    if let Ok(fence) = fence {
+                        device.destroy_fence(fence, None);
+                    }
+                    device.destroy_command_pool(pool, None);
+                }
+                let err = cmd.err().or_else(|| fence.err());
+                Err(VulkanError::Vk(
+                    err.unwrap_or(vk::Result::ERROR_INITIALIZATION_FAILED),
+                ))
+            }
+        }
+    }
 }
 
 bitflags::bitflags! {
@@ -1520,7 +1703,7 @@ impl VulkanDevice {
             physical_device,
             buffer_device_address_supported,
             primary_vram_bytes,
-        )?;
+        );
         let dummy = DummyResources::new(
             &device,
             &mut allocator,
@@ -1565,8 +1748,9 @@ impl VulkanDevice {
             && enabled_features.sparse_residency_image2_d != 0
             && queue_can_sparse;
 
-        // Driver pipeline-state-object caches: foreground cache + dedicated
-        // background LTO cache (eliminates driver mutex contention on Intel/AMD).
+        // Driver pipeline-state-object caches: one for the render thread and one for
+        // everything that is also compiled elsewhere (less driver mutex contention on
+        // Intel/AMD).
         // SAFETY: valid create info; destroyed in `Drop` before the device.
         let pipeline_cache =
             unsafe { device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }
@@ -1574,6 +1758,18 @@ impl VulkanDevice {
         let lto_pipeline_cache =
             unsafe { device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }
                 .unwrap_or(vk::PipelineCache::null());
+        let driver_cache = Arc::new(DriverPipelineCache::new(
+            device.clone(),
+            pipeline_cache,
+            lto_pipeline_cache,
+        ));
+        let foreground_compiles = Arc::new(ForegroundCompiles::default());
+        let compute_prewarm = Arc::new(ComputePrewarmer::new(
+            device.clone(),
+            lto_pipeline_cache,
+            Arc::clone(&driver_cache),
+            Arc::clone(&foreground_compiles),
+        ));
 
         let mut initial_live = LiveDescriptorHandles::default();
         initial_live.image_views.insert(dummy.image_view.as_raw());
@@ -1616,11 +1812,15 @@ impl VulkanDevice {
         let max_texel_buffer_elements = phys_props.limits.max_texel_buffer_elements.max(65_536);
         let max_storage_buffer_range =
             u64::from(phys_props.limits.max_storage_buffer_range).max(65_536);
+        let max_memory_allocation_count = phys_props.limits.max_memory_allocation_count;
         let non_coherent_atom_size = phys_props.limits.non_coherent_atom_size.max(1);
         let supported_sample_counts = (phys_props.limits.framebuffer_color_sample_counts
             & phys_props.limits.framebuffer_depth_sample_counts
             & phys_props.limits.framebuffer_stencil_sample_counts)
             | vk::SampleCountFlags::TYPE_1;
+
+        let guest_buffers_in_vram =
+            !unified_host_cached && phys_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU;
 
         let timeline_sem = if timeline_semaphore {
             let mut type_info = vk::SemaphoreTypeCreateInfo::default()
@@ -1647,11 +1847,15 @@ impl VulkanDevice {
             recorder: parking_lot::Mutex::new(recorder),
             current_submission_atomic: std::sync::atomic::AtomicU64::new(1),
             retired_submission_atomic: std::sync::atomic::AtomicU64::new(0),
+            highest_retired_sync_atomic: std::sync::atomic::AtomicU64::new(0),
+            sync_sub_map: parking_lot::RwLock::new(std::collections::HashMap::new()),
             epoch_instant: std::time::Instant::now(),
             last_nonblocking_reclaim_us: std::sync::atomic::AtomicU64::new(0),
             last_bda_submission_atomic: std::sync::atomic::AtomicU64::new(0),
             mirror_epoch_atomic: std::sync::atomic::AtomicU64::new(1),
             has_deferred_mirrors: std::sync::atomic::AtomicBool::new(false),
+            has_bda_deferred_mirrors: std::sync::atomic::AtomicBool::new(false),
+            strict_flush_pending: std::sync::atomic::AtomicBool::new(false),
             buf_resolve_gen_atomic: std::sync::atomic::AtomicU64::new(1),
             mirror_bucket_gen: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(1)),
             mirror_write_gen_atomic: std::sync::atomic::AtomicU64::new(1),
@@ -1672,7 +1876,12 @@ impl VulkanDevice {
             allocator: Some(Mutex::new(allocator)),
             pipeline_cache,
             lto_pipeline_cache,
-            pipeline_cache_path: parking_lot::Mutex::new(None),
+            driver_cache,
+            compute_prewarm,
+            shutting_down: std::sync::atomic::AtomicBool::new(false),
+            claiming_compute: parking_lot::Mutex::new(None),
+            cache_saved: Arc::new(parking_lot::Mutex::new(false)),
+            last_cache_save_us: std::sync::atomic::AtomicU64::new(0),
             device,
             queue,
             queue_family_index,
@@ -1701,6 +1910,7 @@ impl VulkanDevice {
             last_oom_reclaim_us: std::sync::atomic::AtomicU64::new(0),
             vram_spill_count: std::sync::atomic::AtomicU64::new(0),
             vram_spill_bytes: std::sync::atomic::AtomicU64::new(0),
+            foreground_compiles,
             counter_caps,
             features: DeviceFeatures::from_enabled(
                 &enabled_features,
@@ -1742,6 +1952,7 @@ impl VulkanDevice {
             min_texel_buffer_offset_alignment,
             max_texel_buffer_elements,
             max_storage_buffer_range,
+            max_memory_allocation_count,
             max_vertex_attrib_divisor,
             non_coherent_atom_size,
             max_uab_descriptors_in_all_pools,
@@ -1749,6 +1960,12 @@ impl VulkanDevice {
             subgroup_size,
             compute_required_subgroup_size,
             prefer_cached_host_buffers,
+            guest_buffers_in_vram,
+            vram_buffer_bytes: std::sync::atomic::AtomicU64::new(0),
+            vram_buffer_bytes_unseen: std::sync::atomic::AtomicU64::new(0),
+            bda_write_gen: std::sync::atomic::AtomicU64::new(0),
+            has_sparse_buffers: std::sync::atomic::AtomicBool::new(false),
+            buffer_readback: parking_lot::Mutex::new(None),
             vertex_format_cache: Box::new(std::array::from_fn(|_| {
                 std::sync::atomic::AtomicI32::new(i32::MIN)
             })),
@@ -1757,7 +1974,6 @@ impl VulkanDevice {
             supported_sample_counts,
             async_pipeline_compile: std::sync::atomic::AtomicBool::new(true),
             skip_draw_while_compiling: std::sync::atomic::AtomicBool::new(false),
-            compiled_pipelines: std::sync::atomic::AtomicU64::new(0),
             compiling_pipelines: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             gpl_fast_links: std::sync::atomic::AtomicU64::new(0),
             worker_pool: Some(BackgroundWorkerPool::new(
@@ -2074,30 +2290,29 @@ impl VulkanDevice {
     }
 
     /// Create the device-memory allocator backing texture/buffer allocations.
-    /// Uses tighter 32 MiB device / 16 MiB host slabs on `<= 6 GiB` discrete
-    /// GPUs to cut suballocator fragmentation slack by ~300–450 MiB at 4K.
+    /// Uses tighter 16 MiB device / 8 MiB host slabs on `<= 6 GiB` discrete
+    /// GPUs to slash suballocator slab fragmentation slack on 4 GiB cards at 4K.
     fn create_allocator(
         instance: &Instance,
         device: &Device,
         physical_device: vk::PhysicalDevice,
         buffer_device_address: bool,
         primary_vram_bytes: u64,
-    ) -> Result<Allocator, VulkanError> {
+    ) -> Allocator {
         let (device_slab, host_slab) =
             if primary_vram_bytes > 0 && primary_vram_bytes <= 6 * 1024 * 1024 * 1024 {
-                (32 * 1024 * 1024, 16 * 1024 * 1024)
+                (16 * 1024 * 1024, 8 * 1024 * 1024)
             } else {
                 (64 * 1024 * 1024, 32 * 1024 * 1024)
             };
-        Allocator::new(&AllocatorCreateDesc {
-            instance: instance.clone(),
-            device: device.clone(),
+        Allocator::new(
+            instance,
+            device,
             physical_device,
-            debug_settings: gpu_allocator::AllocatorDebugSettings::default(),
             buffer_device_address,
-            allocation_sizes: gpu_allocator::AllocationSizes::new(device_slab, host_slab),
-        })
-        .map_err(|e| VulkanError::Allocator(e.to_string()))
+            device_slab,
+            host_slab,
+        )
     }
 
     /// Select a physical device with a graphics+compute queue. Prefers a discrete
@@ -2527,7 +2742,7 @@ impl VulkanDevice {
     /// the backing memory type is not `HOST_COHERENT`.
     pub(crate) fn flush_allocation(
         &self,
-        alloc: &gpu_allocator::vulkan::Allocation,
+        alloc: &crate::memory::Allocation,
         offset: u64,
         size: u64,
     ) {
@@ -2563,7 +2778,7 @@ impl VulkanDevice {
     /// backing memory type is not `HOST_COHERENT`.
     pub(crate) fn invalidate_allocation(
         &self,
-        alloc: &gpu_allocator::vulkan::Allocation,
+        alloc: &crate::memory::Allocation,
         offset: u64,
         size: u64,
     ) {
@@ -2660,6 +2875,17 @@ impl VulkanDevice {
         self.primary_vram_bytes > 0 && self.primary_vram_bytes <= 6 * 1024 * 1024 * 1024
     }
 
+    /// Returns `true` when the primary discrete `DEVICE_LOCAL` VRAM heap is
+    /// `<= 4.5 GiB` (e.g. 4 GiB GTX 1650 / RX 6400) with a separate system-RAM
+    /// overflow heap.
+    #[inline]
+    #[must_use]
+    const fn is_very_low_vram_discrete(&self) -> bool {
+        self.non_device_local_type_mask != 0
+            && self.primary_vram_bytes > 0
+            && self.primary_vram_bytes <= 4608 * 1024 * 1024
+    }
+
     /// Returns live `(used_vram_mib, budget_vram_mib)` for the primary
     /// device-local VRAM heap (queried via `VK_EXT_memory_budget` at up to
     /// 4 Hz, falling back to heap size when the extension is unavailable).
@@ -2705,6 +2931,8 @@ impl VulkanDevice {
                 );
             let used_mib = used_bytes / (1024 * 1024);
             let budget_mib = budget_bytes / (1024 * 1024);
+            self.vram_buffer_bytes_unseen
+                .store(0, std::sync::atomic::Ordering::Relaxed);
             *self.vram_budget_cache.lock() = (std::time::Instant::now(), used_mib, budget_mib);
             (used_mib, budget_mib)
         } else {
@@ -2730,6 +2958,82 @@ impl VulkanDevice {
         }
     }
 
+    /// Reserve VRAM for a guest buffer, or return `false` when it has to stay in
+    /// host memory: on unified memory, when free VRAM cannot be measured, or when
+    /// it would cut into the headroom or share kept for textures and render targets.
+    fn reserve_vram_buffer(&self, bytes: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.guest_buffers_in_vram || !self.memory_budget_supported() {
+            return false;
+        }
+        let (used_mib, budget_mib) = self.vram_usage_mib();
+        let budget = budget_mib.saturating_mul(1024 * 1024);
+        let used = used_mib.saturating_mul(1024 * 1024);
+        // Textures cannot evict buffers later, so buffers never get most of a
+        // small card even while it is still empty.
+        let share = if self.is_low_vram_device() {
+            budget / 4
+        } else {
+            budget / 2
+        };
+        let projected = used
+            .saturating_add(self.vram_buffer_bytes_unseen.load(Relaxed))
+            .saturating_add(bytes)
+            .saturating_add(VRAM_BUFFER_HEADROOM_BYTES);
+        let total = self.vram_buffer_bytes.load(Relaxed).saturating_add(bytes);
+        let fits = projected <= budget && total <= share;
+        if fits {
+            self.vram_buffer_bytes_unseen.fetch_add(bytes, Relaxed);
+            self.vram_buffer_bytes.fetch_add(bytes, Relaxed);
+        }
+        fits
+    }
+
+    /// Place guest buffers in VRAM on any device, so tests cover that path without
+    /// a discrete GPU.
+    #[cfg(test)]
+    pub(crate) const fn force_vram_buffers(&mut self) {
+        self.guest_buffers_in_vram = true;
+    }
+
+    /// Bytes of guest buffers currently placed in VRAM.
+    #[cfg(test)]
+    pub(crate) fn vram_buffer_bytes(&self) -> u64 {
+        self.vram_buffer_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Return the reservation of a guest buffer created by
+    /// [`Self::try_create_vram_buffer`].
+    pub(crate) fn release_vram_buffer(&self, bytes: u64) {
+        self.vram_buffer_bytes
+            .fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Note a draw or dispatch that may write through raw device addresses.
+    #[inline]
+    pub(crate) fn note_bda_write(&self) {
+        self.bda_write_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Number of draws and dispatches so far that may have written through raw
+    /// device addresses.
+    #[inline]
+    #[must_use]
+    pub(crate) fn bda_write_gen_fast(&self) -> u64 {
+        self.bda_write_gen
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether two buffer handles may name the same memory.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_sparse_buffers(&self) -> bool {
+        self.has_sparse_buffers
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Submits a background task to this device's bounded worker pool.
     pub(crate) fn spawn_background(&self, job: Box<dyn FnOnce() + Send>) {
         if let Some(ref pool) = self.worker_pool {
@@ -2750,8 +3054,7 @@ impl VulkanDevice {
     }
 
     pub(crate) fn record_pipeline_compiled(&self) {
-        self.compiled_pipelines
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.driver_cache.record_compiled();
     }
 
     pub(crate) fn record_gpl_fast_link(&self) {
@@ -2772,8 +3075,7 @@ impl VulkanDevice {
     #[must_use]
     pub fn pipeline_stats(&self) -> (u64, u64, u64) {
         (
-            self.compiled_pipelines
-                .load(std::sync::atomic::Ordering::Relaxed),
+            self.driver_cache.compiled(),
             self.compiling_pipelines
                 .load(std::sync::atomic::Ordering::Relaxed),
             self.gpl_fast_links
@@ -2819,174 +3121,208 @@ impl VulkanDevice {
         self.transform_feedback.as_ref()
     }
 
+    /// Cumulative bytes spilled from `DEVICE_LOCAL` VRAM into system memory.
+    #[must_use]
+    pub(crate) fn vram_spill_bytes(&self) -> u64 {
+        self.vram_spill_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The driver-level foreground `VkPipelineCache` handle.
     #[must_use]
     pub(crate) const fn pipeline_cache_handle(&self) -> vk::PipelineCache {
         self.pipeline_cache
     }
 
-    /// Dedicated background-LTO `VkPipelineCache` handle (never shared with
-    /// foreground `GPU.MainThread` calls, eliminating driver mutex stalls).
+    /// The `VkPipelineCache` for compute pipelines, pre-rasterization libraries, and
+    /// background library compiles, on every thread that compiles them.
     #[must_use]
     pub(crate) const fn lto_pipeline_cache_handle(&self) -> vk::PipelineCache {
         self.lto_pipeline_cache
     }
 
-    /// Configures an on-disk persistence file for the driver's `VkPipelineCache`.
-    ///
-    /// If `path` already exists, its serialized driver PSO cache blob is loaded
-    /// into a temporary `VkPipelineCache` and merged into `self.pipeline_cache`
-    /// via `vkMergePipelineCaches` (per the Vulkan spec, drivers safely ignore
-    /// stale or mismatched headers). On [`Drop`], updated cache data is written
-    /// back to `path`.
-    pub fn set_pipeline_cache_path(&self, path: std::path::PathBuf) {
-        if self.pipeline_cache == vk::PipelineCache::null() {
-            return;
-        }
-        if let Ok(bytes) = std::fs::read(&path) {
-            if !bytes.is_empty() {
-                let info = vk::PipelineCacheCreateInfo::default().initial_data(&bytes);
-                // SAFETY: `self.device` is live and `info.p_initial_data` points to `bytes`
-                // for the duration of `create_pipeline_cache`.
-                if let Ok(loaded) = unsafe { self.device.create_pipeline_cache(&info, None) } {
-                    let srcs = [loaded];
-                    // SAFETY: both `self.pipeline_cache` and `loaded` belong to `self.device`;
-                    // called at session init before concurrent pipeline compilation begins.
-                    let _ = unsafe {
-                        self.device
-                            .merge_pipeline_caches(self.pipeline_cache, &srcs)
-                    };
-                    if self.lto_pipeline_cache != vk::PipelineCache::null() {
-                        // SAFETY: `self.lto_pipeline_cache` and `loaded` belong to `self.device`;
-                        // seeding it lets parallel GPL pre-rast builds hit warm disk PSOs too.
-                        let _ = unsafe {
-                            self.device
-                                .merge_pipeline_caches(self.lto_pipeline_cache, &srcs)
-                        };
-                    }
-                    // SAFETY: `loaded` is no longer referenced after `merge_pipeline_caches`.
-                    unsafe { self.device.destroy_pipeline_cache(loaded, None) };
-                }
-            }
-        }
-        *self.pipeline_cache_path.lock() = Some(path);
+    /// Compiles compute pipelines ahead of their first dispatch.
+    #[must_use]
+    pub(crate) const fn compute_prewarm(&self) -> &Arc<ComputePrewarmer> {
+        &self.compute_prewarm
     }
 
-    /// Pre-compiles a compute `VkPipeline` off-lock (safe to invoke in parallel
-    /// from disk-cache worker threads), using a dedicated per-call
-    /// `VkPipelineCache` merged back into `self.pipeline_cache` so Intel/AMD/NV
-    /// drivers compile concurrently with zero internal mutex contention.
-    pub(crate) fn prewarm_compute_pipeline(
-        &self,
-        program_id: u64,
-        module: vk::ShaderModule,
-        pipeline_layout: vk::PipelineLayout,
-        uses_subgroups: bool,
-    ) {
-        let key = crate::pipeline_cache::ComputePipelineKey {
-            program_id,
-            pipeline_layout,
-        };
-        if self.pso_cache().contains_compute(key) {
-            return;
-        }
-        let mut subgroup_size_info = if uses_subgroups {
-            self.compute_required_subgroup_size().map(|sz| {
-                vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-                    .required_subgroup_size(sz)
-            })
-        } else {
-            None
-        };
-        let mut stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(module)
-            .name(c"main");
-        if let Some(ref mut sg_info) = subgroup_size_info {
-            stage = stage.push_next(sg_info);
-        }
-        let info = [vk::ComputePipelineCreateInfo::default()
-            .stage(stage)
-            .layout(pipeline_layout)];
-        // Create a dedicated local pipeline cache seeded from the disk cache if
-        // available? No — an empty per-call cache compiles lock-free on any
-        // thread, and `merge_pipeline_caches` folds its binary into the main
-        // cache right before `save_pipeline_cache` persists `vulkan_pso.bin`.
-        // Wait: if `self.pipeline_cache` already has a warm disk entry for this
-        // SPIR-V shader, passing `self.pipeline_cache` directly hits the warm
-        // disk entry in <0.1ms! Per Vulkan 1.0–1.3 spec, `pipelineCache` in
-        // `vkCreateComputePipelines` is NOT externally synchronized (internally
-        // synchronized by the ICD), while `vkMergePipelineCaches` requires
-        // exclusive dst access. So passing `self.pipeline_cache` directly BOTH
-        // hits warm `vulkan_pso.bin` blobs AND stores newly compiled blobs!
-        // SAFETY: `module`, `pipeline_layout`, and `self.pipeline_cache` are live.
-        let Ok(pipes) = (unsafe {
-            self.device
-                .create_compute_pipelines(self.pipeline_cache, &info, None)
-        }) else {
-            return;
-        };
-        let Some(&pipeline) = pipes.first() else {
-            return;
-        };
-        if pipeline == vk::Pipeline::null() {
-            return;
-        }
-        let dup = self.pso_cache().insert_prewarmed_compute(key, pipeline);
-        if let Some(dup_pipe) = dup {
-            // SAFETY: duplicate handle never bound to any command buffer.
-            unsafe { self.device.destroy_pipeline(dup_pipe, None) };
-        } else {
-            self.record_pipeline_compiled();
-        }
+    /// Whether [`Self::begin_shutdown`] was called.
+    #[must_use]
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutting_down
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Serializes the driver's `VkPipelineCache` to the configured persistence
-    /// path (if any). Safe to call multiple times or from [`Drop`].
-    pub fn save_pipeline_cache(&self) {
-        if self.pipeline_cache == vk::PipelineCache::null() {
-            return;
-        }
-        let Some(path) = self.pipeline_cache_path.lock().clone() else {
-            return;
-        };
-        if self.lto_pipeline_cache != vk::PipelineCache::null() && !self.skip_draw_while_compiling()
+    /// Stop rendering and queued shader work so teardown finishes promptly while
+    /// resource drops still execute cleanly.
+    pub(crate) fn begin_shutdown(&self) {
+        if self
+            .shutting_down
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
         {
-            let srcs = [self.lto_pipeline_cache];
-            // SAFETY: both caches belong to `self.device`; when `skip_draw_while_compiling`
-            // is off, `lto_pipeline_cache` is only written synchronously during draws (idle now).
-            let _ = unsafe {
-                self.device
-                    .merge_pipeline_caches(self.pipeline_cache, &srcs)
-            };
-        }
-        // SAFETY: `self.pipeline_cache` is live on `self.device`.
-        let Ok(data) = (unsafe { self.device.get_pipeline_cache_data(self.pipeline_cache) }) else {
             return;
+        }
+        // `sync_gpl_worker` keeps running: the render thread waits for its results.
+        if let Some(pool) = &self.worker_pool {
+            pool.cancel_queued();
+        }
+        // Drop queued compute jobs immediately; running ones drain in `Drop`.
+        let _ = self.compute_prewarm.stop(std::time::Duration::ZERO);
+        let claiming = self.claiming_compute.lock();
+        if let Some(key) = *claiming {
+            self.compute_prewarm.release(key);
+        }
+    }
+
+    /// Like [`ComputePrewarmer::claim`], but gives up waiting on shutdown.
+    fn claim_compute(
+        &self,
+        key: crate::pipeline_cache::ComputePipelineKey,
+    ) -> Option<vk::Pipeline> {
+        *self.claiming_compute.lock() = Some(key);
+        let claimed = if self.is_shutting_down() {
+            None
+        } else {
+            self.compute_prewarm.claim(key)
         };
-        if data.is_empty() {
+        *self.claiming_compute.lock() = None;
+        claimed
+    }
+
+    /// The compute pipeline for `key`, compiled now unless that already happened ahead
+    /// of time. Waits if another thread is compiling it right now; returns `Ok(None)`
+    /// if shutdown began before compilation started.
+    pub(crate) fn compute_pipeline(
+        &self,
+        key: crate::pipeline_cache::ComputePipelineKey,
+        module: vk::ShaderModule,
+        uses_subgroups: bool,
+    ) -> Result<Option<vk::Pipeline>, VulkanError> {
+        if self.is_shutting_down() {
+            return Ok(None);
+        }
+        let cached = self.pso_cache().get_compute(key);
+        if let Some(pipeline) = cached {
+            return Ok(Some(pipeline));
+        }
+        let _fg_pso = self.begin_foreground_pso_compile();
+        let claim_t0 =
+            ryujinx_common::performance_counter::perf_prof::enabled().then(std::time::Instant::now);
+        let claimed = self.claim_compute(key);
+        if let Some(pipeline) = claimed {
+            // Waiting for a worker stalls rendering just like compiling here does.
+            if let Some(waited) = claim_t0
+                .map(|t0| t0.elapsed())
+                .filter(|waited| waited.as_millis() > 0)
+            {
+                ryujinx_common::performance_counter::perf_prof::record_vk_pso_compile(
+                    u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX),
+                );
+            }
+            let _ = self.pso_cache().insert_prewarmed_compute(key, pipeline);
+            return Ok(Some(pipeline));
+        }
+        if self.is_shutting_down() {
+            self.compute_prewarm.release(key);
+            return Ok(None);
+        }
+        let _in_use = self.driver_cache.try_begin_lto_compile();
+        let result = self
+            .pso_cache()
+            .get_or_create_compute(self, key, module, uses_subgroups)
+            .map(Some);
+        self.compute_prewarm.release(key);
+        result
+    }
+
+    /// Configures an on-disk persistence file for the driver's pipeline caches.
+    ///
+    /// If `path` already exists, its contents are loaded into the caches (drivers
+    /// safely ignore stale or mismatched data). Compiled pipelines are written back
+    /// to `path` after bursts of compiles and on [`Drop`]. Call this at session
+    /// init, before pipelines are compiled concurrently.
+    pub fn set_pipeline_cache_path(&self, path: std::path::PathBuf) {
+        self.driver_cache.open(path);
+    }
+
+    /// Marks the start of a foreground `gal-render` PSO compilation.
+    pub(crate) fn begin_foreground_pso_compile(&self) -> ForegroundPsoGuard<'_> {
+        self.foreground_compiles.begin();
+        ForegroundPsoGuard {
+            compiles: &self.foreground_compiles,
+        }
+    }
+
+    /// Returns `true` while foreground PSO compilation is active or within a
+    /// `200 ms` post-compile cooldown window so background pre-warm workers
+    /// never compete with burst gameplay shader compilation.
+    #[must_use]
+    pub fn is_foreground_pso_compiling(&self) -> bool {
+        self.foreground_compiles.is_busy()
+    }
+
+    /// Serializes everything compiled so far to the configured persistence path (if
+    /// any). Safe to call multiple times, from any thread, and while other threads
+    /// compile pipelines: `lto_pipeline_cache` is left for the next save if a compute
+    /// pipeline is being compiled against it, instead of waiting for the driver.
+    pub fn save_pipeline_cache(&self) {
+        Self::save_driver_cache(&self.driver_cache, &self.cache_saved, false);
+    }
+
+    /// Start [`Self::save_pipeline_cache`] on a worker thread. The save is dropped if
+    /// [`Self::begin_shutdown`] gets there first; [`Self::finish_pipeline_cache`] makes
+    /// up for that.
+    pub(crate) fn save_pipeline_cache_in_background(&self) {
+        let driver_cache = Arc::clone(&self.driver_cache);
+        let cache_saved = Arc::clone(&self.cache_saved);
+        self.spawn_background(Box::new(move || {
+            Self::save_driver_cache(&driver_cache, &cache_saved, false);
+        }));
+    }
+
+    /// The last save of a session: waits for one that is running, and only writes the
+    /// file again (over 100 MiB for some games) if it is out of date.
+    pub(crate) fn finish_pipeline_cache(&self) {
+        Self::save_driver_cache(&self.driver_cache, &self.cache_saved, true);
+    }
+
+    fn save_driver_cache(
+        driver_cache: &DriverPipelineCache,
+        cache_saved: &parking_lot::Mutex<bool>,
+        only_if_outdated: bool,
+    ) {
+        let mut saved = cache_saved.lock();
+        if only_if_outdated && *saved && !driver_cache.has_unsaved() {
             return;
         }
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
-            }
+        driver_cache.save();
+        *saved = true;
+    }
+
+    /// Save the pipeline caches on a worker thread once a burst of compiles is over,
+    /// so that a crash or a killed process does not throw its pipelines away.
+    ///
+    /// Background compiles count as part of the burst: some drivers keep the cache
+    /// locked meanwhile. The compute workers save their own progress.
+    fn save_pipeline_cache_when_settled(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        const SETTLE_US: u64 = 5_000_000;
+        const INTERVAL_US: u64 = 60_000_000;
+        if !self.driver_cache.has_unsaved() || self.foreground_compiles.is_active() {
+            return;
         }
-        let tmp_name = format!(
-            "{}.{}.tmp",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("vulkan_pso.bin"),
-            std::process::id()
-        );
-        let tmp_path = path.with_file_name(tmp_name);
-        if std::fs::write(&tmp_path, &data).is_ok() {
-            let _ = std::fs::remove_file(&path);
-            if std::fs::rename(&tmp_path, &path).is_err() {
-                let _ = std::fs::write(&path, &data);
-                let _ = std::fs::remove_file(&tmp_path);
-            }
+        let now_us = u64::try_from(self.epoch_instant.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let last_save_us = self.last_cache_save_us.load(Relaxed);
+        if self.foreground_compiles.idle_us() < SETTLE_US
+            || now_us.saturating_sub(last_save_us) < INTERVAL_US
+            || self.compiling_pipelines.load(Relaxed) > 0
+            || self.compute_prewarm.has_active_workers()
+        {
+            return;
         }
+        self.last_cache_save_us.store(now_us, Relaxed);
+        self.save_pipeline_cache_in_background();
     }
 
     /// Cached host-supported `VERTEX_BUFFER` [`vk::Format`] for a GAL vertex
@@ -3074,6 +3410,51 @@ impl VulkanDevice {
             .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Lock-free snapshot of the highest retired guest sync id.
+    #[inline]
+    #[must_use]
+    pub(crate) fn highest_retired_sync_fast(&self) -> u64 {
+        self.highest_retired_sync_atomic
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Update the lock-free highest retired guest sync id monotonically.
+    #[inline]
+    pub(crate) fn set_highest_retired_sync_fast(&self, id: u64) {
+        self.highest_retired_sync_atomic
+            .fetch_max(id, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Publish `(sync_id -> sub_id)` into the lock-free `wait_sync` lookup map.
+    #[inline]
+    pub(crate) fn record_sync_sub(&self, sync_id: u64, sub_id: u64) {
+        self.sync_sub_map.write().insert(sync_id, sub_id);
+    }
+
+    /// Prune retired entries from `sync_sub_map` after advancing
+    /// `highest_retired_sync_atomic`.
+    pub(crate) fn prune_sync_sub_map(&self, retired_sub: u64) {
+        let mut map = self.sync_sub_map.write();
+        if map.is_empty() {
+            return;
+        }
+        let mut highest = self.highest_retired_sync_fast();
+        map.retain(|&sync_id, &mut sub_id| {
+            if sub_id <= retired_sub {
+                if sync_id > highest {
+                    highest = sync_id;
+                }
+                false
+            } else {
+                true
+            }
+        });
+        drop(map);
+        if highest > 0 {
+            self.set_highest_retired_sync_fast(highest);
+        }
+    }
+
     /// Record that submission `sub_id` invoked a shader using
     /// `PhysicalStorageBufferAddresses` (BDA).
     #[inline]
@@ -3100,6 +3481,7 @@ impl VulkanDevice {
 
     /// Lock-free query of whether any mid-render-pass mirror copies are queued
     /// and awaiting flush back into canonical `VkBuffer`s.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) fn has_deferred_mirrors_fast(&self) -> bool {
@@ -3112,6 +3494,38 @@ impl VulkanDevice {
     pub(crate) fn set_has_deferred_mirrors(&self, has: bool) {
         self.has_deferred_mirrors
             .store(has, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Lock-free query of whether any queued mid-render-pass mirror copy
+    /// targets a BDA-exposed buffer.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_bda_deferred_mirrors_fast(&self) -> bool {
+        self.has_bda_deferred_mirrors
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Update the lock-free BDA deferred-mirror presence flag.
+    #[inline]
+    pub(crate) fn set_has_bda_deferred_mirrors(&self, has: bool) {
+        self.has_bda_deferred_mirrors
+            .store(has, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Lock-free query of whether a strict guest sync is waiting for the open
+    /// render pass to end before its command buffer is submitted.
+    #[inline]
+    #[must_use]
+    pub(crate) fn strict_flush_pending_fast(&self) -> bool {
+        self.strict_flush_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Update the lock-free deferred strict-sync flag (called by `CommandRecorder`).
+    #[inline]
+    pub(crate) fn set_strict_flush_pending(&self, pending: bool) {
+        self.strict_flush_pending
+            .store(pending, std::sync::atomic::Ordering::Release);
     }
 
     /// Increment the mid-render-pass buffer mirror epoch after flushing all
@@ -3150,6 +3564,30 @@ impl VulkanDevice {
         self.mirror_bucket_gen[bucket].load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Bit of `handle`'s mirror-generation bucket, for building the mask passed
+    /// to [`Self::mirror_bucket_sum_fast`].
+    #[inline]
+    #[must_use]
+    pub(crate) const fn mirror_bucket_bit(handle: ryujinx_graphics_gal::BufferHandle) -> u64 {
+        1u64 << (handle.as_raw() & 63)
+    }
+
+    /// Sum of the mirror generations of every bucket in `mask`. Generations only
+    /// grow, so an unchanged sum means no buffer in those buckets was mirrored.
+    #[inline]
+    #[must_use]
+    pub(crate) fn mirror_bucket_sum_fast(&self, mut mask: u64) -> u64 {
+        let mut sum = 0u64;
+        while mask != 0 {
+            let bucket = mask.trailing_zeros() as usize;
+            sum = sum.wrapping_add(
+                self.mirror_bucket_gen[bucket].load(std::sync::atomic::Ordering::Acquire),
+            );
+            mask &= mask - 1;
+        }
+        sum
+    }
+
     /// Lock-free counter bumped whenever a `VkBuffer` is deleted or cleared.
     #[inline]
     #[must_use]
@@ -3175,9 +3613,15 @@ impl VulkanDevice {
 
     /// Bump only the bucket mirror generation for `handle` when a mid-pass mirror
     /// is recorded, keeping unrelated handles warm in `ResolvedBindings`.
+    ///
+    /// The global counter moves both before and after the bucket: a reader that
+    /// sees the new bucket value also sees the counter change, and a reader that
+    /// just missed the bucket value is sent back to check it again.
     #[inline]
     pub(crate) fn bump_mirror_bucket_gen(&self, handle: ryujinx_graphics_gal::BufferHandle) {
         let bucket = usize::try_from(handle.as_raw() & 63).unwrap_or(0);
+        self.mirror_write_gen_atomic
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.mirror_bucket_gen[bucket].fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.mirror_write_gen_atomic
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -3359,10 +3803,28 @@ impl VulkanDevice {
     }
 
     /// Wait until all GPU work prior to guest sync `id` has completed.
-    /// Uses the Vulkan 1.2 timeline semaphore outside the `recorder` lock so
-    /// guest CPU threads never stall `GPU.MainThread` during buffer readbacks.
+    /// Uses the Vulkan 1.2 timeline semaphore and leaf `sync_sub_map` outside
+    /// the `recorder` lock so guest CPU threads and `GPU.MainThread` never
+    /// contend on `self.recorder` during buffer/query readbacks unless the
+    /// target submission is still actively recording and needs a flush.
     pub(crate) fn wait_sync(&self, id: u64) {
+        if id == 0 || id <= self.highest_retired_sync_fast() {
+            return;
+        }
         if self.timeline_sem != vk::Semaphore::null() {
+            let maybe_sub = self.sync_sub_map.read().get(&id).copied();
+            match maybe_sub {
+                None => return,
+                Some(sub_id) => {
+                    if sub_id == 0 || sub_id <= self.retired_submission_id_fast() {
+                        return;
+                    }
+                    if sub_id < self.current_submission_id_fast() {
+                        let _ = self.wait_timeline_value(sub_id, 4);
+                        return;
+                    }
+                }
+            }
             let target_sub = self.recorder.lock().prepare_wait_sync(self, id);
             if let Some(sub_id) = target_sub {
                 let _ = self.wait_timeline_value(sub_id, 4);
@@ -3466,27 +3928,40 @@ impl VulkanDevice {
             .max(1);
         self.last_oom_reclaim_us
             .store(now_us, std::sync::atomic::Ordering::Relaxed);
-        let mut rec = self.recorder.lock();
-        let _ = rec.flush_and_wait(self);
-        rec.release_free_staging(self);
+        {
+            let mut rec = self.recorder.lock();
+            let _ = rec.flush_and_wait(self);
+            rec.release_free_staging(self);
+        }
+        if let Some(allocator) = self.allocator.as_ref() {
+            let _ = allocator
+                .lock()
+                .expect("allocator lock")
+                .reclaim_empty_blocks();
+        }
     }
 
-    /// Runs [`Self::reclaim_memory_under_pressure`] at most once per 250 ms so
-    /// burst overflow spilling into system RAM on 4 GiB GPUs does not stall the
-    /// entire GPU pipeline on every allocation. Returns `true` if reclamation ran.
-    fn reclaim_memory_under_pressure_throttled(&self) -> bool {
-        const COOLDOWN_US: u64 = 250_000;
+    /// Runs [`Self::reclaim_memory_under_pressure`] at most once per
+    /// `cooldown_us` microseconds so burst overflow spilling into system RAM on
+    /// 4 GiB GPUs does not stall the entire GPU pipeline on every allocation.
+    /// Returns `true` if reclamation ran.
+    fn reclaim_memory_under_pressure_with_cooldown(&self, cooldown_us: u64) -> bool {
         let now_us = u64::try_from(self.epoch_instant.elapsed().as_micros())
             .unwrap_or(u64::MAX)
             .max(1);
         let last_us = self
             .last_oom_reclaim_us
             .load(std::sync::atomic::Ordering::Relaxed);
-        if last_us != 0 && now_us.saturating_sub(last_us) < COOLDOWN_US {
+        if last_us != 0 && now_us.saturating_sub(last_us) < cooldown_us {
             return false;
         }
         self.reclaim_memory_under_pressure();
         true
+    }
+
+    /// Runs [`Self::reclaim_memory_under_pressure`] at most once per 250 ms.
+    fn reclaim_memory_under_pressure_throttled(&self) -> bool {
+        self.reclaim_memory_under_pressure_with_cooldown(250_000)
     }
 
     /// Allocates Vulkan device memory with staged OOM recovery: non-blocking
@@ -3503,43 +3978,99 @@ impl VulkanDevice {
         linear: bool,
         dedicated: gpu_allocator::vulkan::AllocationScheme,
         fallback_location: Option<gpu_allocator::MemoryLocation>,
-    ) -> Result<gpu_allocator::vulkan::Allocation, VulkanError> {
+    ) -> Result<crate::memory::Allocation, VulkanError> {
         use gpu_allocator::vulkan::{AllocationCreateDesc, AllocationScheme};
 
-        let try_alloc = |reqs: vk::MemoryRequirements,
-                         loc: gpu_allocator::MemoryLocation,
-                         scheme: AllocationScheme|
-         -> Result<
-            gpu_allocator::vulkan::Allocation,
-            gpu_allocator::AllocationError,
-        > {
-            self.allocator
-                .as_ref()
-                .expect("allocator")
-                .lock()
-                .expect("lock")
-                .allocate(&AllocationCreateDesc {
-                    name,
-                    requirements: reqs,
-                    location: loc,
-                    linear,
-                    allocation_scheme: scheme,
-                })
-        };
+        let try_alloc =
+            |reqs: vk::MemoryRequirements,
+             loc: gpu_allocator::MemoryLocation,
+             scheme: AllocationScheme|
+             -> Result<crate::memory::Allocation, gpu_allocator::AllocationError> {
+                self.allocator
+                    .as_ref()
+                    .expect("allocator")
+                    .lock()
+                    .expect("lock")
+                    .allocate(&AllocationCreateDesc {
+                        name,
+                        requirements: reqs,
+                        location: loc,
+                        linear,
+                        allocation_scheme: scheme,
+                    })
+            };
 
         // Allocate large resources directly so they do not fragment or pin
-        // oversized suballocator slabs when freed (16 MiB on <= 6 GiB GPUs,
-        // 32 MiB on larger GPUs).
+        // oversized suballocator slabs when freed (4 MiB on <= 6 GiB GPUs with
+        // ample allocation limits so 4K/2K textures and RTs return 100% of
+        // their VRAM immediately on eviction; 16 MiB on low-limit <= 6 GiB
+        // GPUs; 32 MiB on > 6 GiB GPUs).
         let dedicated_threshold = if self.is_low_vram_device() {
-            16 * 1024 * 1024
+            if self.max_memory_allocation_count >= 4096 {
+                4 * 1024 * 1024
+            } else {
+                16 * 1024 * 1024
+            }
         } else {
             32 * 1024 * 1024
         };
-        let initial_scheme = if requirements.size >= dedicated_threshold || name == "texture_ded" {
-            dedicated
+        let is_high_prio_rt = name == "texture_rt";
+        let initial_scheme =
+            if requirements.size >= dedicated_threshold || name == "texture_ded" || is_high_prio_rt
+            {
+                dedicated
+            } else {
+                AllocationScheme::GpuAllocatorManaged
+            };
+
+        // On 4 GiB discrete GPUs, reserve the last 96 MiB of fast GDDR5 for
+        // high-priority 4K Render Targets / Depth Buffers (`texture_rt`) and
+        // small hot textures by routing large (`>= 8 MiB`) read-only non-RT
+        // sampled textures (e.g. BC7/ASTC terrain/skybox arrays) to L2-cached
+        // system RAM once headroom dips below 96 MiB, preventing hard VRAM
+        // exhaustion (`ERROR_DEVICE_LOST`) and PCIe spilling of active 4K RTs.
+        let spill_bits = if location == gpu_allocator::MemoryLocation::GpuOnly {
+            requirements.memory_type_bits & self.non_device_local_type_mask
         } else {
-            AllocationScheme::GpuAllocatorManaged
+            0
         };
+        if !is_high_prio_rt
+            && name == "texture"
+            && spill_bits != 0
+            && requirements.size >= 8 * 1024 * 1024
+            && self.is_very_low_vram_discrete()
+        {
+            let (used_mib, budget_mib) = self.vram_usage_mib();
+            if budget_mib > 0 && budget_mib.saturating_sub(used_mib) < 96 {
+                let mut spill_reqs = requirements;
+                spill_reqs.memory_type_bits = spill_bits;
+                if let Ok(alloc) = try_alloc(
+                    spill_reqs,
+                    gpu_allocator::MemoryLocation::Unknown,
+                    dedicated,
+                ) {
+                    let cnt = self
+                        .vram_spill_count
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        + 1;
+                    let total_bytes = self
+                        .vram_spill_bytes
+                        .fetch_add(alloc.size(), std::sync::atomic::Ordering::Relaxed)
+                        + alloc.size();
+                    if cnt == 1 {
+                        tracing::info!(
+                            name,
+                            req_bytes = requirements.size,
+                            used_mib,
+                            budget_mib,
+                            total_spill_mib = total_bytes / (1024 * 1024),
+                            "VRAM RT reserve active; routing overflow sampled texture to system memory"
+                        );
+                    }
+                    return Ok(alloc);
+                }
+            }
+        }
 
         if let Ok(alloc) = try_alloc(requirements, location, initial_scheme) {
             return Ok(alloc);
@@ -3550,7 +4081,14 @@ impl VulkanDevice {
             return Ok(alloc);
         }
 
-        let reclaimed_full = self.reclaim_memory_under_pressure_throttled();
+        // High-priority 4K render targets/depth buffers use a shorter 50 ms
+        // reclaim cooldown (vs 250 ms for sampled textures) so active ROP
+        // writes stay in fast GDDR5 without stalling back-to-back during bursts.
+        let reclaimed_full = if is_high_prio_rt {
+            self.reclaim_memory_under_pressure_with_cooldown(50_000)
+        } else {
+            self.reclaim_memory_under_pressure_throttled()
+        };
         if reclaimed_full {
             if let Ok(alloc) = try_alloc(requirements, location, initial_scheme) {
                 return Ok(alloc);
@@ -3572,11 +4110,6 @@ impl VulkanDevice {
         // do expose a non-`DEVICE_LOCAL`, non-`HOST_VISIBLE` system-RAM memory
         // type (e.g. NVIDIA `memoryTypes[0]`, Heap 1) selected by masking out
         // `DEVICE_LOCAL` bits and requesting `MemoryLocation::Unknown`.
-        let spill_bits = if location == gpu_allocator::MemoryLocation::GpuOnly {
-            requirements.memory_type_bits & self.non_device_local_type_mask
-        } else {
-            0
-        };
         if spill_bits != 0 {
             let mut spill_reqs = requirements;
             spill_reqs.memory_type_bits = spill_bits;
@@ -3655,13 +4188,13 @@ impl VulkanDevice {
                 .expect("allocator")
                 .lock()
                 .expect("lock")
-                .generate_report();
+                .report();
             let mut by_name: std::collections::HashMap<&str, (usize, u64)> =
                 std::collections::HashMap::new();
-            for a in &report.allocations {
-                let entry = by_name.entry(a.name.as_str()).or_insert((0, 0));
+            for &(alloc_name, size) in &report.allocations {
+                let entry = by_name.entry(alloc_name).or_insert((0, 0));
                 entry.0 += 1;
-                entry.1 += a.size;
+                entry.1 += size;
             }
             let mut summary: Vec<String> = by_name
                 .into_iter()
@@ -3669,9 +4202,9 @@ impl VulkanDevice {
                 .collect();
             summary.sort();
             (
-                report.total_allocated_bytes / (1024 * 1024),
-                report.total_reserved_bytes / (1024 * 1024),
-                report.blocks.len(),
+                report.allocated_bytes / (1024 * 1024),
+                report.reserved_bytes / (1024 * 1024),
+                report.block_count,
                 summary.join(", "),
             )
         };
@@ -3696,19 +4229,19 @@ impl VulkanDevice {
         let (used_mib, budget_mib) = self.vram_usage_mib();
         if let Some(allocator) = self.allocator.as_ref() {
             if let Ok(guard) = allocator.lock() {
-                let report = guard.generate_report();
-                let mut by_name: std::collections::HashMap<String, (usize, u64)> =
+                let report = guard.report();
+                let mut by_name: std::collections::HashMap<&str, (usize, u64)> =
                     std::collections::HashMap::new();
-                let mut largest: Vec<(u64, String)> = Vec::new();
-                for a in &report.allocations {
-                    let entry = by_name.entry(a.name.clone()).or_insert((0, 0));
+                let mut largest: Vec<(u64, &str)> = Vec::new();
+                for &(name, size) in &report.allocations {
+                    let entry = by_name.entry(name).or_insert((0, 0));
                     entry.0 += 1;
-                    entry.1 = entry.1.saturating_add(a.size);
-                    if a.size >= 4 * 1024 * 1024 {
-                        largest.push((a.size, a.name.clone()));
+                    entry.1 = entry.1.saturating_add(size);
+                    if size >= 4 * 1024 * 1024 {
+                        largest.push((size, name));
                     }
                 }
-                let mut groups: Vec<(u64, usize, String)> =
+                let mut groups: Vec<(u64, usize, &str)> =
                     by_name.into_iter().map(|(n, (c, sz))| (sz, c, n)).collect();
                 groups.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
                 let summary: Vec<String> = groups
@@ -3731,9 +4264,9 @@ impl VulkanDevice {
                     / (1024 * 1024);
                 eprintln!(
                     "[diag-vk] vram={used_mib}/{budget_mib}MiB spill={spill_cnt}({spill_mib}MiB) | alloc={}MiB reserved={}MiB blocks={} allocs={} | by_name=[{}] | top=[{}]",
-                    report.total_allocated_bytes / (1024 * 1024),
-                    report.total_reserved_bytes / (1024 * 1024),
-                    report.blocks.len(),
+                    report.allocated_bytes / (1024 * 1024),
+                    report.reserved_bytes / (1024 * 1024),
+                    report.block_count,
                     report.allocations.len(),
                     summary.join(", "),
                     top_str.join(", "),
@@ -3765,6 +4298,7 @@ impl VulkanDevice {
     where
         F: FnOnce(&ash::Device, vk::CommandBuffer, vk::DescriptorSet, Option<vk::DescriptorSet>),
     {
+        self.save_pipeline_cache_when_settled();
         let mut rec = self.recorder.lock();
         // Keep any open frame draws and the present pass in a single command
         // buffer submission (1 WDDM `vkQueueSubmit` per frame instead of 2).
@@ -3856,7 +4390,13 @@ impl VulkanDevice {
     pub(crate) fn evict_program_pipelines(&self, program_id: u64) {
         self.pso_evict_gen
             .fetch_add(1, std::sync::atomic::Ordering::Release);
-        let retired = self.pso_cache.lock().evict_program(program_id);
+        let mut retired = self.pso_cache.lock().evict_program(program_id);
+        retired.extend(
+            self.compute_prewarm
+                .evict(program_id)
+                .into_iter()
+                .map(crate::cb_pool::DeferredResource::Pipeline),
+        );
         if !retired.is_empty() {
             let mut rec = self.recorder.lock();
             for res in retired {
@@ -3865,14 +4405,36 @@ impl VulkanDevice {
         }
     }
 
-    /// Record commands onto the active batched command buffer outside any render
-    /// pass (ending an open render pass first, with NO CPU wait).
+    /// Record image-only commands onto the active batched command buffer outside
+    /// any render pass (ending an open render pass first, with NO CPU wait).
+    ///
+    /// Queued guest-buffer mirror copies stay queued: `record` must not read or
+    /// write a guest `VkBuffer` (use [`Self::record_batched_with_buffers`]).
     ///
     /// # Errors
     ///
     /// Returns [`VulkanError`] if command buffer rental or auto-flush fails.
     #[track_caller]
     pub(crate) fn record_batched(
+        &self,
+        record: impl FnOnce(vk::CommandBuffer),
+    ) -> Result<(), VulkanError> {
+        let mut rec = self.recorder.lock();
+        rec.end_render_pass_keep_mirrors(self, 4);
+        let (_, cmd) = rec.ensure_recording(self)?;
+        record(cmd);
+        rec.note_command(self)
+    }
+
+    /// Variant of [`Self::record_batched`] for commands that access guest
+    /// buffers: queued mirror copies are written back first so `record` sees, and
+    /// cannot be overwritten by, earlier CPU updates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VulkanError`] if command buffer rental or auto-flush fails.
+    #[track_caller]
+    pub(crate) fn record_batched_with_buffers(
         &self,
         record: impl FnOnce(vk::CommandBuffer),
     ) -> Result<(), VulkanError> {
@@ -4202,6 +4764,9 @@ impl VulkanDevice {
         caps.supports_snorm_buffer_texture_format =
             crate::format_table::supports_snorm_texel_buffers(&self.instance, self.physical_device);
         caps.needs_fragment_output_specialization = false;
+        // Lets the driver contract multiply-add chains. Position and explicitly
+        // precise chains keep `NoContraction` in the generated SPIR-V.
+        caps.reduce_shader_precision = true;
         caps.supports_separate_sampler = true;
         caps.supports_mismatching_view_format = true;
         caps.supports_geometry_shader = features.geometry_shader == vk::TRUE;
@@ -4278,7 +4843,7 @@ impl VulkanDevice {
     /// # Panics
     ///
     /// Panics if the readback allocation is not host-mapped (it is requested
-    /// `GpuToCpu`, which `gpu_allocator` always maps).
+    /// `GpuToCpu`, which the allocator always maps).
     pub fn clear_and_read_back(
         &self,
         width: u32,
@@ -4386,7 +4951,7 @@ impl VulkanDevice {
     /// # Panics
     ///
     /// Panics if a host-visible allocation is not mapped (always mapped by
-    /// `gpu_allocator` for `CpuToGpu`/`GpuToCpu`).
+    /// the allocator for `CpuToGpu`/`GpuToCpu`).
     #[allow(clippy::too_many_lines)] // Linear GPU resource setup + teardown.
     pub fn texture_round_trip(
         &self,
@@ -6587,7 +7152,7 @@ impl VulkanDevice {
         layers: u32,
         samples: vk::SampleCountFlags,
         flags: vk::ImageCreateFlags,
-    ) -> Result<(vk::Image, gpu_allocator::vulkan::Allocation), VulkanError> {
+    ) -> Result<(vk::Image, crate::memory::Allocation), VulkanError> {
         use gpu_allocator::MemoryLocation;
         use gpu_allocator::vulkan::AllocationScheme;
 
@@ -6625,8 +7190,16 @@ impl VulkanDevice {
         let image = unsafe { self.device.create_image(&info, None) }?;
         // SAFETY: image created above on this device.
         let reqs = unsafe { self.device.get_image_memory_requirements(image) };
+        let is_rt = usage.intersects(
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        );
+        let alloc_name = if is_rt && reqs.size >= 4 * 1024 * 1024 {
+            "texture_rt"
+        } else {
+            "texture"
+        };
         let allocation = match self.allocate_resilient(
-            "texture",
+            alloc_name,
             reqs,
             MemoryLocation::GpuOnly,
             false,
@@ -6868,6 +7441,7 @@ impl VulkanDevice {
         if ryujinx_common::performance_counter::perf_prof::enabled() {
             ryujinx_common::performance_counter::perf_prof::record_vk_img_transfer();
         }
+        let stages = image_access_stages(src_aspect | dst_aspect);
         self.record_batched(|cmd| {
             if same_subresource {
                 let to_gen = Self::subresource_barrier(
@@ -6890,7 +7464,7 @@ impl VulkanDevice {
                 unsafe {
                     device.cmd_pipeline_barrier(
                         cmd,
-                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        stages,
                         vk::PipelineStageFlags::TRANSFER,
                         vk::DependencyFlags::empty(),
                         &[],
@@ -6908,7 +7482,7 @@ impl VulkanDevice {
                     device.cmd_pipeline_barrier(
                         cmd,
                         vk::PipelineStageFlags::TRANSFER,
-                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        stages,
                         vk::DependencyFlags::empty(),
                         &[],
                         &[],
@@ -6952,7 +7526,7 @@ impl VulkanDevice {
                 unsafe {
                     device.cmd_pipeline_barrier(
                         cmd,
-                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        stages,
                         vk::PipelineStageFlags::TRANSFER,
                         vk::DependencyFlags::empty(),
                         &[],
@@ -6970,7 +7544,7 @@ impl VulkanDevice {
                     device.cmd_pipeline_barrier(
                         cmd,
                         vk::PipelineStageFlags::TRANSFER,
-                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        stages,
                         vk::DependencyFlags::empty(),
                         &[],
                         &[],
@@ -7104,13 +7678,14 @@ impl VulkanDevice {
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             vk::ImageLayout::GENERAL,
         );
+        let stages = image_access_stages(src_aspect | dst_aspect);
         let res = self.record_batched(|cmd| {
             // SAFETY: recorded onto the active command buffer outside a render pass;
             // `scratch` is deferred for destruction after this submission retires.
             unsafe {
                 device.cmd_pipeline_barrier(
                     cmd,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    stages,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::DependencyFlags::empty(),
                     &[],
@@ -7143,7 +7718,7 @@ impl VulkanDevice {
                 device.cmd_pipeline_barrier(
                     cmd,
                     vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    stages,
                     vk::DependencyFlags::empty(),
                     &[],
                     &[],
@@ -7208,6 +7783,7 @@ impl VulkanDevice {
         if ryujinx_common::performance_counter::perf_prof::enabled() {
             ryujinx_common::performance_counter::perf_prof::record_vk_img_transfer();
         }
+        let stages = image_access_stages(vk::ImageAspectFlags::COLOR);
         self.record_batched(|cmd| {
             let to_src = Self::subresource_barrier(
                 src,
@@ -7245,7 +7821,7 @@ impl VulkanDevice {
             unsafe {
                 device.cmd_pipeline_barrier(
                     cmd,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    stages,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::DependencyFlags::empty(),
                     &[],
@@ -7263,7 +7839,7 @@ impl VulkanDevice {
                 device.cmd_pipeline_barrier(
                     cmd,
                     vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    stages,
                     vk::DependencyFlags::empty(),
                     &[],
                     &[],
@@ -7354,6 +7930,7 @@ impl VulkanDevice {
         if ryujinx_common::performance_counter::perf_prof::enabled() {
             ryujinx_common::performance_counter::perf_prof::record_vk_img_transfer();
         }
+        let stages = image_access_stages(src_aspect | dst_aspect);
         self.record_batched(|cmd| {
             if same_subresource {
                 let to_gen = Self::subresource_barrier(
@@ -7376,7 +7953,7 @@ impl VulkanDevice {
                 unsafe {
                     device.cmd_pipeline_barrier(
                         cmd,
-                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        stages,
                         vk::PipelineStageFlags::TRANSFER,
                         vk::DependencyFlags::empty(),
                         &[],
@@ -7395,7 +7972,7 @@ impl VulkanDevice {
                     device.cmd_pipeline_barrier(
                         cmd,
                         vk::PipelineStageFlags::TRANSFER,
-                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        stages,
                         vk::DependencyFlags::empty(),
                         &[],
                         &[],
@@ -7439,7 +8016,7 @@ impl VulkanDevice {
                 unsafe {
                     device.cmd_pipeline_barrier(
                         cmd,
-                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        stages,
                         vk::PipelineStageFlags::TRANSFER,
                         vk::DependencyFlags::empty(),
                         &[],
@@ -7458,7 +8035,7 @@ impl VulkanDevice {
                     device.cmd_pipeline_barrier(
                         cmd,
                         vk::PipelineStageFlags::TRANSFER,
-                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        stages,
                         vk::DependencyFlags::empty(),
                         &[],
                         &[],
@@ -7478,7 +8055,7 @@ impl VulkanDevice {
         width: u32,
         height: u32,
         usage: vk::ImageUsageFlags,
-    ) -> Result<(vk::Image, gpu_allocator::vulkan::Allocation), VulkanError> {
+    ) -> Result<(vk::Image, crate::memory::Allocation), VulkanError> {
         use gpu_allocator::MemoryLocation;
         use gpu_allocator::vulkan::{AllocationCreateDesc, AllocationScheme};
 
@@ -7527,7 +8104,7 @@ impl VulkanDevice {
     pub(crate) fn destroy_image_alloc(
         &self,
         image: vk::Image,
-        allocation: gpu_allocator::vulkan::Allocation,
+        allocation: crate::memory::Allocation,
     ) {
         // SAFETY: `image` was created by this device and is destroyed once.
         unsafe { self.device.destroy_image(image, None) };
@@ -7653,7 +8230,7 @@ impl VulkanDevice {
                 height
             };
             let mut rec = self.recorder.lock();
-            rec.end_render_pass_reason(self, 7);
+            rec.end_render_pass_keep_mirrors(self, 7);
             let mut y0 = 0u32;
             while y0 < height {
                 let rows = strip_rows.min(height - y0);
@@ -7672,8 +8249,7 @@ impl VulkanDevice {
                     // SAFETY: `cmd` is recording outside a render pass.
                     unsafe { cmd_barrier(device, cmd, &to_dst) };
                 }
-                let mut dedicated_staging: Option<(vk::Buffer, gpu_allocator::vulkan::Allocation)> =
-                    None;
+                let mut dedicated_staging: Option<(vk::Buffer, crate::memory::Allocation)> = None;
                 let (staging, staging_offset, dst_ptr) =
                     if let Some((buf, off, ptr)) = rec.alloc_staging(self, chunk_bytes, 256)? {
                         (buf, off, ptr)
@@ -7803,12 +8379,12 @@ impl VulkanDevice {
         };
 
         let mut rec = self.recorder.lock();
-        rec.end_render_pass_reason(self, 7);
+        rec.end_render_pass_keep_mirrors(self, 7);
         let (_, cmd) = rec.ensure_recording(self)?;
 
         // Fast path: sub-allocate from the persistently-mapped staging ring
-        // (zero `vkCreateBuffer` / `gpu_allocator` / `vkDestroyBuffer` churn).
-        let mut dedicated_staging: Option<(vk::Buffer, gpu_allocator::vulkan::Allocation)> = None;
+        // (zero `vkCreateBuffer` / allocator / `vkDestroyBuffer` churn).
+        let mut dedicated_staging: Option<(vk::Buffer, crate::memory::Allocation)> = None;
         let (staging, staging_offset, dst_ptr) =
             if let Some((buf, off, ptr)) = rec.alloc_staging(self, byte_len, 256)? {
                 (buf, off, ptr)
@@ -7984,7 +8560,7 @@ impl VulkanDevice {
         };
 
         let mut rec = self.recorder.lock();
-        rec.end_render_pass_reason(self, 7);
+        rec.end_render_pass_keep_mirrors(self, 7);
         let (_, cmd) = rec.ensure_recording(self)?;
         // SAFETY: `cmd` is recording outside a render pass.
         unsafe { cmd_barrier(device, cmd, &to_dst) };
@@ -8008,8 +8584,7 @@ impl VulkanDevice {
                 continue;
             }
 
-            let mut dedicated_staging: Option<(vk::Buffer, gpu_allocator::vulkan::Allocation)> =
-                None;
+            let mut dedicated_staging: Option<(vk::Buffer, crate::memory::Allocation)> = None;
             let (staging, staging_offset, dst_ptr) =
                 if let Some((buf, off, ptr)) = rec.alloc_staging(self, chunk_bytes, 256)? {
                     (buf, off, ptr)
@@ -8173,10 +8748,9 @@ impl VulkanDevice {
             let stencil_off = (depth_len + 15) & !15;
             let byte_len = stencil_off + stencil_plane.len();
             let mut rec = self.recorder.lock();
-            rec.end_render_pass_reason(self, 7);
+            rec.end_render_pass_keep_mirrors(self, 7);
             let (_, cmd) = rec.ensure_recording(self)?;
-            let mut dedicated_staging: Option<(vk::Buffer, gpu_allocator::vulkan::Allocation)> =
-                None;
+            let mut dedicated_staging: Option<(vk::Buffer, crate::memory::Allocation)> = None;
             let (staging, staging_offset, dst_ptr) =
                 if let Some((buf, off, ptr)) = rec.alloc_staging(self, byte_len, 256)? {
                     (buf, off, ptr)
@@ -8276,10 +8850,10 @@ impl VulkanDevice {
             aspect
         };
         let mut rec = self.recorder.lock();
-        rec.end_render_pass_reason(self, 7);
+        rec.end_render_pass_keep_mirrors(self, 7);
         let (_, cmd) = rec.ensure_recording(self)?;
 
-        let mut dedicated_staging: Option<(vk::Buffer, gpu_allocator::vulkan::Allocation)> = None;
+        let mut dedicated_staging: Option<(vk::Buffer, crate::memory::Allocation)> = None;
         let (staging, staging_offset, dst_ptr) =
             if let Some((buf, off, ptr)) = rec.alloc_staging(self, byte_len, 256)? {
                 (buf, off, ptr)
@@ -8412,7 +8986,7 @@ impl VulkanDevice {
             );
 
         let mut rec = self.recorder.lock();
-        rec.end_render_pass_reason(self, 7);
+        rec.end_render_pass_keep_mirrors(self, 7);
         let (_, cmd) = rec.ensure_recording(self)?;
         // SAFETY: `cmd` is recording outside a render pass.
         unsafe { cmd_barrier(device, cmd, &to_dst) };
@@ -8436,8 +9010,7 @@ impl VulkanDevice {
                 continue;
             }
 
-            let mut dedicated_staging: Option<(vk::Buffer, gpu_allocator::vulkan::Allocation)> =
-                None;
+            let mut dedicated_staging: Option<(vk::Buffer, crate::memory::Allocation)> = None;
             let (staging, staging_offset, dst_ptr) =
                 if let Some((buf, off, ptr)) = rec.alloc_staging(self, chunk_bytes, 256)? {
                     (buf, off, ptr)
@@ -8582,7 +9155,7 @@ impl VulkanDevice {
                 height,
                 depth: 1,
             })];
-        self.record_batched(|cmd| {
+        self.record_batched_with_buffers(|cmd| {
             let to_src = Self::subresource_barrier(
                 image,
                 aspect,
@@ -9048,7 +9621,7 @@ impl VulkanDevice {
         width: u32,
         height: u32,
         format: vk::Format,
-    ) -> Result<(vk::Image, gpu_allocator::vulkan::Allocation), VulkanError> {
+    ) -> Result<(vk::Image, crate::memory::Allocation), VulkanError> {
         use gpu_allocator::MemoryLocation;
         use gpu_allocator::vulkan::{AllocationCreateDesc, AllocationScheme};
 
@@ -9221,7 +9794,7 @@ impl VulkanDevice {
         byte_len: usize,
         usage: vk::BufferUsageFlags,
         location: gpu_allocator::MemoryLocation,
-    ) -> Result<(vk::Buffer, gpu_allocator::vulkan::Allocation), VulkanError> {
+    ) -> Result<(vk::Buffer, crate::memory::Allocation), VulkanError> {
         self.create_host_buffer_aligned(byte_len, usage, location, 1)
     }
 
@@ -9234,27 +9807,10 @@ impl VulkanDevice {
         usage: vk::BufferUsageFlags,
         location: gpu_allocator::MemoryLocation,
         min_alignment: u64,
-    ) -> Result<(vk::Buffer, gpu_allocator::vulkan::Allocation), VulkanError> {
+    ) -> Result<(vk::Buffer, crate::memory::Allocation), VulkanError> {
         use gpu_allocator::vulkan::AllocationScheme;
         let align = min_alignment.max(1);
-        let alloc_len = if align > 1 {
-            let len64 = byte_len.max(1) as u64;
-            len64.div_ceil(align).saturating_mul(align)
-        } else {
-            byte_len.max(1) as u64
-        };
-        let info = vk::BufferCreateInfo::default()
-            .size(alloc_len)
-            .usage(usage)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        // SAFETY: valid create info; ownership transferred to the caller.
-        let buffer = unsafe { self.device.create_buffer(&info, None) }?;
-        // SAFETY: buffer just created.
-        let mut reqs = unsafe { self.device.get_buffer_memory_requirements(buffer) };
-        if align > 1 {
-            reqs.alignment = reqs.alignment.max(align);
-            reqs.size = reqs.size.div_ceil(align).saturating_mul(align);
-        }
+        let (buffer, reqs) = self.create_unbound_buffer(byte_len, usage, align)?;
         let fallback = match location {
             gpu_allocator::MemoryLocation::GpuToCpu => {
                 Some(gpu_allocator::MemoryLocation::CpuToGpu)
@@ -9294,6 +9850,218 @@ impl VulkanDevice {
         Ok((buffer, allocation))
     }
 
+    /// Create a buffer without memory, returning it with its requirements widened
+    /// to `align`.
+    fn create_unbound_buffer(
+        &self,
+        byte_len: usize,
+        usage: vk::BufferUsageFlags,
+        align: u64,
+    ) -> Result<(vk::Buffer, vk::MemoryRequirements), VulkanError> {
+        let len = byte_len.max(1) as u64;
+        let info = vk::BufferCreateInfo::default()
+            .size(if align > 1 {
+                len.div_ceil(align).saturating_mul(align)
+            } else {
+                len
+            })
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: valid create info; ownership transferred to the caller.
+        let buffer = unsafe { self.device.create_buffer(&info, None) }?;
+        // SAFETY: buffer just created.
+        let mut reqs = unsafe { self.device.get_buffer_memory_requirements(buffer) };
+        if align > 1 {
+            reqs.alignment = reqs.alignment.max(align);
+            reqs.size = reqs.size.div_ceil(align).saturating_mul(align);
+        }
+        Ok((buffer, reqs))
+    }
+
+    /// Create a guest buffer in `DEVICE_LOCAL` memory, or return `None` when it has
+    /// to live in host memory instead.
+    ///
+    /// Unlike [`Self::create_host_buffer_aligned`] this never reclaims memory or
+    /// spills: falling back to host memory is cheaper than either. The caller owes
+    /// a [`Self::release_vram_buffer`] of `byte_len` once the buffer is deleted.
+    pub(crate) fn try_create_vram_buffer(
+        &self,
+        byte_len: usize,
+        usage: vk::BufferUsageFlags,
+        min_alignment: u64,
+    ) -> Option<(vk::Buffer, crate::memory::Allocation)> {
+        if !self.reserve_vram_buffer(byte_len as u64) {
+            return None;
+        }
+        let created = self.create_vram_buffer(byte_len, usage, min_alignment.max(1));
+        if created.is_none() {
+            self.release_vram_buffer(byte_len as u64);
+        }
+        created
+    }
+
+    fn create_vram_buffer(
+        &self,
+        byte_len: usize,
+        usage: vk::BufferUsageFlags,
+        align: u64,
+    ) -> Option<(vk::Buffer, crate::memory::Allocation)> {
+        use gpu_allocator::vulkan::{AllocationCreateDesc, AllocationScheme};
+        const DEDICATED_BYTES: u64 = 4 * 1024 * 1024;
+
+        let (buffer, reqs) = self.create_unbound_buffer(byte_len, usage, align).ok()?;
+        // Memory backing sparse buffers must not be a dedicated allocation
+        // (VUID-VkSparseMemoryBind-memory-01098).
+        let dedicated =
+            align == 1 && reqs.size >= DEDICATED_BYTES && self.max_memory_allocation_count >= 4096;
+        let allocation = self
+            .allocator
+            .as_ref()
+            .expect("allocator")
+            .lock()
+            .expect("lock")
+            .allocate(&AllocationCreateDesc {
+                name: "guest_buffer",
+                requirements: reqs,
+                location: gpu_allocator::MemoryLocation::GpuOnly,
+                linear: true,
+                allocation_scheme: if dedicated {
+                    AllocationScheme::DedicatedBuffer(buffer)
+                } else {
+                    AllocationScheme::GpuAllocatorManaged
+                },
+            });
+        let Ok(allocation) = allocation else {
+            // SAFETY: `buffer` was never bound or used.
+            unsafe { self.device.destroy_buffer(buffer, None) };
+            return None;
+        };
+        let bound = allocation
+            .memory_properties()
+            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            // SAFETY: the allocation satisfies the requirements of `buffer`.
+            && unsafe {
+                self.device
+                    .bind_buffer_memory(buffer, allocation.memory(), allocation.offset())
+            }
+            .is_ok();
+        if !bound {
+            self.destroy_buffer_alloc(buffer, allocation);
+            return None;
+        }
+        Some((buffer, allocation))
+    }
+
+    /// Copy `len` bytes at `offset` of `src` back to the CPU without touching the
+    /// batched command recorder, so other threads can keep recording.
+    ///
+    /// Only sees writes of submissions that have already retired. The caller keeps
+    /// `src` alive during the call.
+    pub(crate) fn read_retired_buffer(
+        &self,
+        src: vk::Buffer,
+        offset: usize,
+        len: usize,
+    ) -> Result<Vec<u8>, VulkanError> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        if self.timeline_sem == vk::Semaphore::null() {
+            return Err(VulkanError::Vk(vk::Result::ERROR_FEATURE_NOT_PRESENT));
+        }
+        let mut guard = self.buffer_readback.lock();
+        if guard.is_none() {
+            *guard = Some(BufferReadback::new(&self.device, self.queue_family_index)?);
+        }
+        let ctx = guard.as_mut().expect("initialized above");
+        if ctx.staging.as_ref().is_none_or(|&(_, _, cap)| cap < len) {
+            if let Some((buf, alloc, _)) = ctx.staging.take() {
+                self.destroy_buffer_alloc(buf, alloc);
+            }
+            let cap = len.max(65_536);
+            let (buf, alloc) = self.create_host_buffer(
+                cap,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                gpu_allocator::MemoryLocation::GpuToCpu,
+            )?;
+            ctx.staging = Some((buf, alloc, cap));
+        }
+        let (staging, alloc, cap) = ctx.staging.as_ref().expect("allocated above");
+
+        let dev = &self.device;
+        let cmd = ctx.cmd;
+        let region = [vk::BufferCopy {
+            src_offset: offset as u64,
+            dst_offset: 0,
+            size: len as u64,
+        }];
+        let to_host = [vk::BufferMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(*staging)
+            .offset(0)
+            .size(len as u64)];
+        let begin_info = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: the previous use of `cmd` was waited on below, its pool allows
+        // resets, and both buffers cover the copied range.
+        unsafe {
+            dev.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
+            dev.begin_command_buffer(cmd, &begin_info)?;
+            dev.cmd_copy_buffer(cmd, src, *staging, &region);
+            dev.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[],
+                &to_host,
+                &[],
+            );
+            dev.end_command_buffer(cmd)?;
+        }
+        // Waiting on the timeline value of the last retired submission returns at
+        // once and makes everything written up to it visible to the copy, without
+        // a barrier that would also wait for newer work.
+        let cmds = [cmd];
+        let wait_sems = [self.timeline_sem];
+        let wait_vals = [self.retired_submission_id_fast()];
+        let wait_stages = [vk::PipelineStageFlags::TRANSFER];
+        let mut timeline_info =
+            vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wait_vals);
+        let submit = [vk::SubmitInfo::default()
+            .command_buffers(&cmds)
+            .wait_semaphores(&wait_sems)
+            .wait_dst_stage_mask(&wait_stages)
+            .push_next(&mut timeline_info)];
+        {
+            let _rec = self.recorder.lock();
+            // SAFETY: queue access is synchronized through `self.recorder`; `cmd` is
+            // executable and the fence unsignaled.
+            unsafe { dev.queue_submit(self.queue, &submit, ctx.fence) }?;
+        }
+        // SAFETY: the fence was submitted above.
+        unsafe {
+            dev.wait_for_fences(&[ctx.fence], true, u64::MAX)?;
+            dev.reset_fences(&[ctx.fence])?;
+        }
+        self.invalidate_allocation(alloc, 0, len as u64);
+        let ptr = alloc
+            .mapped_ptr()
+            .ok_or(VulkanError::Vk(vk::Result::ERROR_MEMORY_MAP_FAILED))?;
+        // SAFETY: the copy completed and the mapping covers `len` bytes.
+        let data = unsafe { std::slice::from_raw_parts(ptr.as_ptr().cast::<u8>(), len).to_vec() };
+        if *cap > MAX_RETAINED_READBACK_BYTES {
+            if let Some((buf, alloc, _)) = ctx.staging.take() {
+                self.destroy_buffer_alloc(buf, alloc);
+            }
+        }
+        drop(guard);
+        Ok(data)
+    }
+
     /// Creates a zero-copy virtual sparse `VkBuffer` and binds its 64 KiB pages
     /// onto existing backing `VkDeviceMemory` ranges via `vkQueueBindSparse`.
     pub(crate) fn create_sparse_buffer(
@@ -9313,6 +10081,8 @@ impl VulkanDevice {
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: valid sparse create info; destroyed on error below or owned by caller.
         let buffer = unsafe { self.device.create_buffer(&info, None) }?;
+        self.has_sparse_buffers
+            .store(true, std::sync::atomic::Ordering::Release);
         if !binds.is_empty() {
             let buf_bind = [vk::SparseBufferMemoryBindInfo::default()
                 .buffer(buffer)
@@ -9925,7 +10695,7 @@ impl VulkanDevice {
     pub(crate) fn destroy_buffer_alloc(
         &self,
         buffer: vk::Buffer,
-        allocation: gpu_allocator::vulkan::Allocation,
+        allocation: crate::memory::Allocation,
     ) {
         // SAFETY: `buffer` created by this device, destroyed once.
         unsafe { self.device.destroy_buffer(buffer, None) };
@@ -10077,6 +10847,10 @@ impl VulkanDevice {
 impl Drop for VulkanDevice {
     fn drop(&mut self) {
         // 0. Join background worker threads before destroying any Vulkan handles.
+        //    Queued compiles are dropped; ones already running are kept, so that
+        //    their result still makes it into `vulkan_pso.bin`.
+        let compute_idle = self.compute_prewarm.stop(COMPUTE_DRAIN_TIMEOUT);
+        self.pso_cache.lock().cancel_queued_compiles();
         if let Some(mut pool) = self.sync_gpl_worker.take() {
             pool.shutdown();
         }
@@ -10097,13 +10871,26 @@ impl Drop for VulkanDevice {
                     .destroy_semaphore(self.sparse_timeline_sem, None);
             };
         }
+        let readback = self.buffer_readback.lock().take();
+        if let Some(readback) = readback {
+            // SAFETY: every readback was waited on before its call returned.
+            unsafe {
+                self.device.destroy_fence(readback.fence, None);
+                self.device.destroy_command_pool(readback.pool, None);
+            }
+            if let Some((buf, alloc, _)) = readback.staging {
+                self.destroy_buffer_alloc(buf, alloc);
+            }
+        }
         // 2. Destroy cached pipelines, layouts, framebuffers, render passes, and samplers.
         let msaa_copy = self.msaa_copy.lock().take();
         if let Some(mut msaa_copy) = msaa_copy {
             msaa_copy.destroy(self);
         }
         self.pso_cache.lock().destroy(self);
-        self.layout_cache.lock().destroy(self);
+        if compute_idle {
+            self.layout_cache.lock().destroy(self);
+        }
         self.rp_cache.lock().destroy(self);
         for (_, (sampler, _)) in self.sampler_cache.lock().drain() {
             self.destroy_sampler(sampler);
@@ -10112,23 +10899,23 @@ impl Drop for VulkanDevice {
         if let Some(allocator) = self.allocator.as_ref() {
             self.dummy.destroy(&self.device, allocator);
         }
-        // 4. Persist `vulkan_pso.bin` before teardown (`save_pipeline_cache`
-        //    merges `lto_pipeline_cache` once if needed, avoiding double-merging
-        //    identical driver blobs on Intel Vulkan).
-        if self.pipeline_cache != vk::PipelineCache::null()
-            && self.lto_pipeline_cache != vk::PipelineCache::null()
-            && self.skip_draw_while_compiling()
-        {
-            let srcs = [self.lto_pipeline_cache];
-            // SAFETY: both caches belong to `self.device` and all workers have exited.
-            let _ = unsafe {
-                self.device
-                    .merge_pipeline_caches(self.pipeline_cache, &srcs)
-            };
+        // 4. Persist `vulkan_pso.bin` before teardown. Merging a cache that is still
+        //    being compiled against would block until the driver is done.
+        if compute_idle {
+            self.save_pipeline_cache();
+        } else {
+            self.driver_cache.save_without_lto();
         }
-        self.save_pipeline_cache();
         // 5. The allocator must be dropped before the device it allocated from.
         self.allocator = None;
+        if !compute_idle {
+            // The driver is stuck in a very long compile. Leave it the device, the
+            // caches, the layouts, and the loaded driver library instead of delaying
+            // exit any further.
+            tracing::warn!("compute pipeline still compiling at shutdown; leaking the device");
+            std::mem::forget(self.entry.clone());
+            return;
+        }
         // SAFETY: GPU is completely idle and all child objects are destroyed.
         unsafe {
             self.device
@@ -10175,8 +10962,8 @@ fn image_barrier(
 }
 
 /// A conservative color-image layout-transition barrier for any old/new layout
-/// (over-synchronizes with `MEMORY_READ|MEMORY_WRITE` access; paired with
-/// `ALL_COMMANDS` stages in [`cmd_barrier`]).
+/// (over-synchronizes with `MEMORY_READ|MEMORY_WRITE` access; paired with the
+/// stages chosen by [`cmd_barrier`]).
 fn general_barrier(
     image: vk::Image,
     old: vk::ImageLayout,
@@ -10199,8 +10986,8 @@ fn general_barrier(
 }
 
 /// A conservative depth/stencil-image layout-transition barrier for `aspect`
-/// (mirrors [`general_barrier`] but for non-colour aspects; paired with the
-/// `ALL_COMMANDS` stages in [`cmd_barrier`]).
+/// (mirrors [`general_barrier`] but for non-color aspects; paired with the stages
+/// chosen by [`cmd_barrier`]).
 #[cfg(test)]
 fn depth_stencil_barrier(
     image: vk::Image,
@@ -10449,18 +11236,46 @@ fn region_full(width: u32, height: u32) -> vk::BufferImageCopy {
         })
 }
 
-/// Record a conservative pipeline barrier for `barrier` (`ALL_COMMANDS` stages).
+/// Pipeline stages that can access an image of `aspect`: shaders, transfers, and
+/// the attachment stages of that kind of image. Vertex fetch and indirect reads
+/// are left out, so image barriers do not hold them up.
+pub(crate) fn image_access_stages(aspect: vk::ImageAspectFlags) -> vk::PipelineStageFlags {
+    let mut stages = vk::PipelineStageFlags::VERTEX_SHADER
+        | vk::PipelineStageFlags::TESSELLATION_CONTROL_SHADER
+        | vk::PipelineStageFlags::TESSELLATION_EVALUATION_SHADER
+        | vk::PipelineStageFlags::GEOMETRY_SHADER
+        | vk::PipelineStageFlags::FRAGMENT_SHADER
+        | vk::PipelineStageFlags::COMPUTE_SHADER
+        | vk::PipelineStageFlags::TRANSFER;
+    if aspect.contains(vk::ImageAspectFlags::COLOR) {
+        stages |= vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+    }
+    if aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
+        stages |= vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+            | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
+    }
+    stages
+}
+
+/// Record a pipeline barrier for `barrier`, with stages derived from its image
+/// aspect and layouts (`TRANSFER_*` layouts are only accessed by transfers).
 ///
 /// # Safety
 ///
 /// `cmd` must be a command buffer in the recording state on `device`.
 unsafe fn cmd_barrier(device: &Device, cmd: vk::CommandBuffer, barrier: &vk::ImageMemoryBarrier) {
+    let stages_for = |layout: vk::ImageLayout| match layout {
+        vk::ImageLayout::TRANSFER_SRC_OPTIMAL | vk::ImageLayout::TRANSFER_DST_OPTIMAL => {
+            vk::PipelineStageFlags::TRANSFER
+        }
+        _ => image_access_stages(barrier.subresource_range.aspect_mask),
+    };
     // SAFETY: per the function contract, `cmd` is recording.
     unsafe {
         device.cmd_pipeline_barrier(
             cmd,
-            vk::PipelineStageFlags::ALL_COMMANDS,
-            vk::PipelineStageFlags::ALL_COMMANDS,
+            stages_for(barrier.old_layout),
+            stages_for(barrier.new_layout),
             vk::DependencyFlags::empty(),
             &[],
             &[],
@@ -10478,7 +11293,7 @@ fn device_name(raw: &[c_char]) -> String {
 
 /// Copy `data` into a host-mapped allocation (a no-op if not mapped).
 #[cfg(test)]
-fn copy_into_mapped(alloc: &gpu_allocator::vulkan::Allocation, data: &[u8]) {
+fn copy_into_mapped(alloc: &crate::memory::Allocation, data: &[u8]) {
     if let Some(ptr) = alloc.mapped_ptr() {
         // SAFETY: the allocation is host-mapped and sized for at least `data`.
         unsafe {
@@ -11087,5 +11902,60 @@ mod tests {
         }
         dev.destroy_buffer_alloc(pad_buf, pad_buf_alloc);
         dev.destroy_image_alloc(pad_img, pad_img_alloc);
+    }
+
+    #[test]
+    fn foreground_pso_guard_tracks_active_compiles() {
+        let Ok(dev) = VulkanDevice::new() else {
+            return;
+        };
+        assert!(!dev.is_foreground_pso_compiling());
+        {
+            let _fg = dev.begin_foreground_pso_compile();
+            assert!(dev.is_foreground_pso_compiling());
+            assert!(dev.foreground_compiles.is_active());
+        }
+        assert!(!dev.foreground_compiles.is_active());
+        // Post-compile cooldown keeps `is_foreground_pso_compiling()` active briefly.
+        assert!(dev.is_foreground_pso_compiling());
+        dev.foreground_compiles
+            .last_end_us
+            .store(0, std::sync::atomic::Ordering::Release);
+        assert!(!dev.is_foreground_pso_compiling());
+    }
+
+    #[test]
+    fn small_resources_do_not_reserve_oversized_memory_blocks() {
+        use ash::vk;
+
+        let Ok(dev) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let report = || {
+            let allocator = dev.allocator.as_ref().expect("allocator");
+            allocator.lock().expect("lock").report()
+        };
+        let before = report();
+        let (buffer, alloc) = dev
+            .create_host_buffer(
+                65_536,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                gpu_allocator::MemoryLocation::GpuOnly,
+            )
+            .expect("buffer");
+        let after = report();
+        assert_eq!(after.allocations.len(), before.allocations.len() + 1);
+        // No block is larger than asked for, unlike the fixed 256 MiB ones of
+        // `gpu_allocator` 0.27.
+        let max_block = 64 * 1024 * 1024;
+        assert!(
+            after.reserved_bytes <= after.block_count as u64 * max_block,
+            "{} bytes reserved in {} blocks",
+            after.reserved_bytes,
+            after.block_count,
+        );
+        dev.destroy_buffer_alloc(buffer, alloc);
+        assert_eq!(report().allocated_bytes, before.allocated_bytes);
     }
 }

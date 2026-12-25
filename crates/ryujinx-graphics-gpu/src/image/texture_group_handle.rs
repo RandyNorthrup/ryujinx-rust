@@ -21,11 +21,11 @@ use super::texture_dependency::TextureDependency;
 
 // -- Constants --
 
-const FLUSH_BALANCE_INCREMENT: i32 = 6;
-const FLUSH_BALANCE_WRITE_COST: i32 = 1;
-const FLUSH_BALANCE_THRESHOLD: i32 = 7;
-const FLUSH_BALANCE_MAX: i32 = 60;
-const FLUSH_BALANCE_MIN: i32 = -10;
+pub(super) const FLUSH_BALANCE_INCREMENT: i32 = 6;
+pub(super) const FLUSH_BALANCE_WRITE_COST: i32 = 1;
+pub(super) const FLUSH_BALANCE_THRESHOLD: i32 = 7;
+pub(super) const FLUSH_BALANCE_MAX: i32 = 60;
+pub(super) const FLUSH_BALANCE_MIN: i32 = -10;
 
 /// Mutable state accessed from both GPU and tracking-signal threads.
 struct HandleState {

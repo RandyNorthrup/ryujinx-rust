@@ -14,9 +14,10 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use tracing::warn;
 
@@ -39,6 +40,7 @@ use crate::shader::disk_cache::{
     BackgroundDiskCacheWriter, DiskCacheHostStorage, ParallelDiskCacheLoader, pack_shader_binaries,
 };
 use crate::shader::hash_table::DataAccessor;
+use crate::shader::shader_code_watch::ShaderCodeWatch;
 use crate::shader::{
     AmpereMeshProgram, CachedShaderProgram, CachedShaderStage, ComputeShaderCacheHashTable,
     GpuAccessor, GpuAccessorState, GpuChannelComputeState, GpuChannelGraphicsState,
@@ -96,6 +98,16 @@ pub type StateChangeCallback = dyn Fn(ShaderCacheState, i32, i32) + Send + Sync;
 // ShaderCache
 // ---------------------------------------------------------------------------
 
+/// Compute shader programs that were used at one GPU virtual address.
+#[derive(Default)]
+struct ComputeVariants {
+    /// Programs for the different code and specialization states, most recently
+    /// used first.
+    programs: Vec<Arc<CachedShaderProgram>>,
+    /// Tells which of `programs` match the guest code without reading it.
+    code: ShaderCodeWatch,
+}
+
 /// Runtime shader cache.
 ///
 /// Manages compilation, caching and retrieval of GPU shader programs.
@@ -110,7 +122,7 @@ pub struct ShaderCache<R: Renderer> {
     dumper: ShaderDumper,
     /// Compute shader programs keyed by GPU virtual address (multi-variant to
     /// prevent specialization ping-pong across bindless/state permutations).
-    cp_programs: HashMap<u64, Vec<Arc<CachedShaderProgram>>>,
+    cp_programs: HashMap<u64, ComputeVariants>,
     /// Graphics shader programs keyed by shader addresses (multi-variant to
     /// prevent specialization ping-pong across pipeline/attribute/texture permutations).
     gp_programs: HashMap<ShaderAddresses, Vec<Arc<CachedShaderProgram>>>,
@@ -128,6 +140,13 @@ pub struct ShaderCache<R: Renderer> {
     disk_cache_host_storage: DiskCacheHostStorage,
     /// Background disk cache writer (None if caching disabled).
     cache_writer: Option<BackgroundDiskCacheWriter>,
+    /// Low-priority thread handing the compute pipelines left over after the
+    /// synchronous startup pre-warm deadline to the backend, which compiles them
+    /// in the background and makes way for `gal-render`'s own compiles. Stopped
+    /// with a bounded wait on shutdown.
+    bg_prewarm_cancel: Arc<AtomicBool>,
+    bg_prewarm_done: Arc<(Mutex<bool>, Condvar)>,
+    bg_prewarm_worker: Option<std::thread::JoinHandle<()>>,
     /// Callback fired on shader cache state changes.
     state_change_callback: Option<Arc<StateChangeCallback>>,
 }
@@ -170,6 +189,9 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             disk_cache_path,
             disk_cache_host_storage: host_storage,
             cache_writer,
+            bg_prewarm_cancel: Arc::new(AtomicBool::new(false)),
+            bg_prewarm_done: Arc::new((Mutex::new(true), Condvar::new())),
+            bg_prewarm_worker: None,
             state_change_callback: None,
         }
     }
@@ -262,7 +284,53 @@ impl<R: Renderer + 'static> ShaderCache<R> {
                 is_ampere,
             );
 
-            loader.load_shaders();
+            let remaining_prewarm = loader.load_shaders();
+
+            if let Some((progs, next_idx)) = remaining_prewarm {
+                self.stop_background_prewarm();
+                self.bg_prewarm_cancel.store(false, Ordering::Release);
+                let total = progs.len();
+                let start_done = next_idx.load(Ordering::Relaxed);
+                let remaining = total.saturating_sub(start_done);
+                if remaining > 0 {
+                    tracing::info!(
+                        "Continuing async compute pipeline pre-warm for {remaining} remaining shaders."
+                    );
+                    let progs = Arc::clone(&progs);
+                    let next_idx = Arc::clone(&next_idx);
+                    let cancel = Arc::clone(&self.bg_prewarm_cancel);
+                    let done_signal = Arc::new((Mutex::new(false), Condvar::new()));
+                    let worker_done = Arc::clone(&done_signal);
+                    if let Ok(h) = std::thread::Builder::new()
+                        .name("GPU.CompPrewarmBg".to_string())
+                        .stack_size(8 * 1024 * 1024)
+                        .spawn(move || {
+                            struct DoneGuard(Arc<(Mutex<bool>, Condvar)>);
+                            impl Drop for DoneGuard {
+                                fn drop(&mut self) {
+                                    let (lock, cvar) = &*self.0;
+                                    *lock.lock() = true;
+                                    cvar.notify_all();
+                                }
+                            }
+                            let _done_guard = DoneGuard(worker_done);
+                            ryujinx_common::system_interop::lower_current_thread_priority();
+
+                            // This only queues them; the backend paces the compiles.
+                            while !cancel.load(Ordering::Acquire) {
+                                let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                                if i >= progs.len() {
+                                    break;
+                                }
+                                progs[i].prewarm_compute_pipeline_background();
+                            }
+                        })
+                    {
+                        self.bg_prewarm_done = done_signal;
+                        self.bg_prewarm_worker = Some(h);
+                    }
+                }
+            }
 
             let error_count = loader.error_count;
             if error_count != 0 {
@@ -522,19 +590,22 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             is_ampere,
         );
         // Fast path: check direct multi-variant lookup (MRU-ordered).
-        if let Some(variants) = self.cp_programs.get_mut(&gpu_va) {
-            for idx in 0..variants.len() {
-                if Self::is_compute_shader_equal(
-                    code_accessor,
+        if let Some(ComputeVariants { programs, code }) = self.cp_programs.get_mut(&gpu_va) {
+            for idx in 0..programs.len() {
+                let cached = &programs[idx];
+                // The state is much cheaper to check than the code.
+                if cached.specialization_state.matches_compute(
                     pool_state,
                     compute_state,
-                    &variants[idx],
+                    true,
                     cb_use_mask_provider,
-                ) {
+                ) && code.is_code_equal(memory_manager, gpu_va, cached, || {
+                    Self::is_code_equal(&cached.shaders[0], code_accessor)
+                }) {
                     if idx != 0 {
-                        variants.swap(0, idx);
+                        programs.swap(0, idx);
                     }
-                    return Arc::clone(&variants[0]);
+                    return Arc::clone(&programs[0]);
                 }
             }
         }
@@ -549,7 +620,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
                 cb_use_mask_provider,
             ) {
                 Self::insert_unique_variant(
-                    self.cp_programs.entry(gpu_va).or_default(),
+                    &mut self.cp_programs.entry(gpu_va).or_default().programs,
                     Arc::clone(&program),
                 );
                 return program;
@@ -633,7 +704,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
 
         self.enqueue_program_to_save(&cp_shader, Arc::clone(&host_program), &shader_sources);
         Self::insert_unique_variant(
-            self.cp_programs.entry(gpu_va).or_default(),
+            &mut self.cp_programs.entry(gpu_va).or_default().programs,
             Arc::clone(&cp_shader),
         );
 
@@ -643,6 +714,59 @@ impl<R: Renderer + 'static> ShaderCache<R> {
     // -----------------------------------------------------------------------
     // Graphics shader lookup
     // -----------------------------------------------------------------------
+
+    /// Looks for a graphics program that was used at `addresses` before and
+    /// matches the current state.
+    ///
+    /// Unlike [`Self::get_graphics_shader`], which has to be called on a miss,
+    /// this does not need any of the state that only matters for compiling.
+    pub fn find_used_graphics_shader(
+        &mut self,
+        capabilities: &Capabilities,
+        pool_state: &GpuChannelPoolState,
+        graphics_state: &GpuChannelGraphicsState,
+        addresses: &ShaderAddresses,
+        cb_use_mask_provider: &dyn Fn(bool, usize) -> u32,
+    ) -> Option<Arc<CachedShaderProgram>> {
+        if Self::dump_glsl_targets().is_some() {
+            // Dumping happens on the regular path.
+            return None;
+        }
+        self.find_graphics_variant(
+            capabilities,
+            pool_state,
+            graphics_state,
+            addresses,
+            cb_use_mask_provider,
+        )
+    }
+
+    /// Direct multi-variant lookup (MRU-ordered).
+    fn find_graphics_variant(
+        &mut self,
+        capabilities: &Capabilities,
+        pool_state: &GpuChannelPoolState,
+        graphics_state: &GpuChannelGraphicsState,
+        addresses: &ShaderAddresses,
+        cb_use_mask_provider: &dyn Fn(bool, usize) -> u32,
+    ) -> Option<Arc<CachedShaderProgram>> {
+        let may_convert = Self::may_convert_vtg_to_compute(capabilities);
+        let variants = self.gp_programs.get_mut(addresses)?;
+        let idx = variants.iter().position(|cached| {
+            Self::is_graphics_shader_equal(
+                capabilities,
+                pool_state,
+                graphics_state,
+                cached,
+                may_convert,
+                cb_use_mask_provider,
+            )
+        })?;
+        if idx != 0 {
+            variants.swap(0, idx);
+        }
+        Some(Arc::clone(&variants[0]))
+    }
 
     /// Gets a graphics shader program from the cache.
     ///
@@ -677,23 +801,15 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         );
         let may_convert = Self::may_convert_vtg_to_compute(capabilities);
 
-        // Fast path: direct multi-variant lookup (MRU-ordered).
-        if let Some(variants) = self.gp_programs.get_mut(&addresses) {
-            for idx in 0..variants.len() {
-                if Self::is_graphics_shader_equal(
-                    capabilities,
-                    pool_state,
-                    graphics_state,
-                    &variants[idx],
-                    may_convert,
-                    cb_use_mask_provider,
-                ) {
-                    if idx != 0 {
-                        variants.swap(0, idx);
-                    }
-                    return Arc::clone(&variants[0]);
-                }
-            }
+        // Fast path: programs already used at these addresses.
+        if let Some(program) = self.find_graphics_variant(
+            capabilities,
+            pool_state,
+            graphics_state,
+            &addresses,
+            cb_use_mask_provider,
+        ) {
+            return program;
         }
 
         // Lazy guest code accessors, one per non-zero stage address: only the
@@ -1041,6 +1157,47 @@ impl<R: Renderer + 'static> ShaderCache<R> {
     // Ampere Task + Mesh shader lookup
     // -----------------------------------------------------------------------
 
+    /// State that Ampere Task + Mesh programs are specialized for.
+    ///
+    /// Mesh/Task shaders never consume vertex attribute formats; normalizing
+    /// `attribute_types` keeps intervening VS draws from thrashing specialization.
+    fn mesh_graphics_state(graphics_state: &GpuChannelGraphicsState) -> GpuChannelGraphicsState {
+        let mut mesh_graphics_state = *graphics_state;
+        mesh_graphics_state.attribute_types = Default::default();
+        mesh_graphics_state
+    }
+
+    /// Looks for an Ampere Task + Mesh program that was used with `key` before
+    /// and matches the current state.
+    ///
+    /// Unlike [`Self::get_ampere_mesh_shader`], which has to be called on a miss,
+    /// this does not need any of the state that only matters for compiling.
+    #[must_use]
+    pub fn find_used_ampere_mesh_shader(
+        &self,
+        capabilities: &Capabilities,
+        pool_state: &GpuChannelPoolState,
+        graphics_state: &GpuChannelGraphicsState,
+        key: &AmpereMeshKey,
+        cb_use_mask_provider: &dyn Fn(bool, usize) -> u32,
+    ) -> Option<Arc<CachedShaderProgram>> {
+        let mesh_graphics_state = Self::mesh_graphics_state(graphics_state);
+        self.mesh_programs
+            .get(key)?
+            .iter()
+            .find(|existing| {
+                Self::is_graphics_shader_equal(
+                    capabilities,
+                    pool_state,
+                    &mesh_graphics_state,
+                    existing,
+                    false,
+                    cb_use_mask_provider,
+                )
+            })
+            .cloned()
+    }
+
     /// Gets (or compiles) a compute-emulated Ampere (`NVC797`) Task + Mesh
     /// shader pipeline paired with its passthrough VS + Fragment graphics program.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1064,25 +1221,16 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         use ryujinx_graphics_shader::translation::resource_reservations::ResourceReservations;
         use ryujinx_graphics_shader::translation::shader_header::ShaderHeader;
 
-        // Mesh/Task shaders never consume vertex attribute formats; normalize
-        // `attribute_types` so intervening VS draws do not thrash specialization.
-        let mut mesh_graphics_state = *graphics_state;
-        mesh_graphics_state.attribute_types = Default::default();
-
-        if let Some(variants) = self.mesh_programs.get(&key) {
-            for existing in variants {
-                if Self::is_graphics_shader_equal(
-                    capabilities,
-                    pool_state,
-                    &mesh_graphics_state,
-                    existing,
-                    false,
-                    cb_use_mask_provider,
-                ) {
-                    return Arc::clone(existing);
-                }
-            }
+        if let Some(program) = self.find_used_ampere_mesh_shader(
+            capabilities,
+            pool_state,
+            graphics_state,
+            &key,
+            cb_use_mask_provider,
+        ) {
+            return program;
         }
+        let mesh_graphics_state = Self::mesh_graphics_state(graphics_state);
 
         let buffer_manager = Arc::new(buffer_manager.clone_uniform_binding_state());
         let api = capabilities.api;
@@ -1591,25 +1739,6 @@ impl<R: Renderer + 'static> ShaderCache<R> {
     // Shader equality checks
     // -----------------------------------------------------------------------
 
-    /// Checks if a cached compute shader matches the current state.
-    fn is_compute_shader_equal(
-        code_accessor: &ShaderCodeAccessor<'_>,
-        pool_state: &GpuChannelPoolState,
-        compute_state: &GpuChannelComputeState,
-        cached: &CachedShaderProgram,
-        cb_use_mask_provider: &dyn Fn(bool, usize) -> u32,
-    ) -> bool {
-        if Self::is_code_equal(&cached.shaders[0], code_accessor) {
-            return cached.specialization_state.matches_compute(
-                pool_state,
-                compute_state,
-                true,
-                cb_use_mask_provider,
-            );
-        }
-        false
-    }
-
     /// Checks if cached graphics shaders match the current state.
     fn is_graphics_shader_equal(
         capabilities: &Capabilities,
@@ -1698,8 +1827,37 @@ impl<R: Renderer + 'static> ShaderCache<R> {
     }
 }
 
+impl<R: Renderer> ShaderCache<R> {
+    /// Stops handing compute pipelines to the backend for background pre-warming
+    /// and waits up to `250 ms` for the thread doing so, detaching it if it is
+    /// stuck.
+    ///
+    /// The backend may still be compiling what it already got. That does not hold
+    /// up `flush_caches`: while a compute pipeline is being compiled, the Vulkan
+    /// backend saves `vulkan_pso.bin` without the cache that compile is using. It
+    /// drops the rest of its queue together with the renderer.
+    pub fn stop_background_prewarm(&mut self) {
+        const STOP_TIMEOUT: Duration = Duration::from_millis(250);
+        self.bg_prewarm_cancel.store(true, Ordering::Release);
+        let Some(handle) = self.bg_prewarm_worker.take() else {
+            return;
+        };
+        let (lock, cvar) = &*self.bg_prewarm_done;
+        let mut done = lock.lock();
+        if !*done {
+            let _ = cvar.wait_for(&mut done, STOP_TIMEOUT);
+        }
+        let finished = *done;
+        drop(done);
+        if finished {
+            let _ = handle.join();
+        }
+    }
+}
+
 impl<R: Renderer> Drop for ShaderCache<R> {
     fn drop(&mut self) {
+        self.stop_background_prewarm();
         // Flush any remaining compiled programs to the background writer before
         // shutting it down so newly translated shaders survive short runs too.
         while let Some(program_to_save) = self.programs_to_save_queue.pop_front() {
@@ -2478,5 +2636,37 @@ mod tests {
     fn disk_cache_host_storage_disabled_by_default() {
         let storage = DiskCacheHostStorage::new(None);
         assert!(!storage.cache_enabled());
+    }
+
+    #[test]
+    fn stop_background_prewarm_is_bounded_on_slow_worker() {
+        let ctx = Arc::new(GpuContext::new(
+            MockRenderer,
+            crate::graphics_config::GraphicsConfig::default(),
+            ryujinx_common::configuration::DirtyHacks::default(),
+        ));
+        ctx.set_gpu_thread();
+        let renderer = ctx.renderer_arc();
+        let mut cache = ShaderCache::new(ctx, renderer);
+
+        let done_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_done = Arc::clone(&done_signal);
+        let h = std::thread::spawn(move || {
+            // Simulate a multi-second driver shader compile in flight at exit.
+            std::thread::sleep(Duration::from_secs(3));
+            let (lock, cvar) = &*worker_done;
+            *lock.lock() = true;
+            cvar.notify_all();
+        });
+        cache.bg_prewarm_done = done_signal;
+        cache.bg_prewarm_worker = Some(h);
+
+        let t0 = std::time::Instant::now();
+        cache.stop_background_prewarm();
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "stop_background_prewarm must detach cleanly instead of blocking exit on slow driver compiles"
+        );
+        assert!(cache.bg_prewarm_worker.is_none());
     }
 }

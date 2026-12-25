@@ -202,6 +202,16 @@ impl Mme2Inst {
         }
     }
 
+    /// Whether ALU lane `lane` computes `ZERO = ADD(ZERO, ZERO)`.
+    #[inline]
+    const fn is_lane_idle(&self, lane: usize) -> bool {
+        let alu = self.alu[lane];
+        alu.op == alu_op::ADD
+            && alu.dst == reg::ZERO
+            && alu.src[0] == reg::ZERO
+            && alu.src[1] == reg::ZERO
+    }
+
     #[inline]
     const fn uses_reg(&self, r: u8) -> bool {
         self.pred == r
@@ -231,6 +241,31 @@ pub trait Mme2Target: IDeviceState {
     fn notify_dma_write(&mut self, _gpu_va: u64, _byte_len: u64) {}
 }
 
+/// Precomputed 4-bit lane masks `[when_pred_is_zero, when_pred_is_nonzero]` for
+/// each of the 16 `PRED_LANES` modes (`bit i = 1` means lane `i` executes).
+const PRED_LANE_MASKS: [[u8; 2]; 16] = {
+    let mut table = [[0u8; 2]; 16];
+    let mut m = 0usize;
+    while m < 16 {
+        let lanes = PRED_LANES[m];
+        let mut z = 0u8;
+        let mut nz = 0u8;
+        let mut i = 0usize;
+        while i < 4 {
+            if lanes[i] != b'F' {
+                z |= 1 << i;
+            }
+            if lanes[i] != b'T' {
+                nz |= 1 << i;
+            }
+            i += 1;
+        }
+        table[m] = [z, nz];
+        m += 1;
+    }
+    table
+};
+
 /// Lazily populated per-PC decoded `MMEv2` instruction slot verified against
 /// the raw 96-bit word triple in O(1) without hashing the full 256 KiB macro RAM.
 #[derive(Clone, Copy)]
@@ -240,6 +275,14 @@ struct DecodedMme2Slot {
     w1: u32,
     w2: u32,
     inst: Mme2Inst,
+    has_load0: bool,
+    has_load1: bool,
+    has_out: bool,
+    /// ALU lanes that are `ZERO = ADD(ZERO, ZERO)`, the encoding of an unused
+    /// lane (bit `i` = lane `i`).
+    idle_lanes: u8,
+    pred_z_mask: u8,
+    pred_nz_mask: u8,
 }
 
 impl Default for DecodedMme2Slot {
@@ -250,6 +293,12 @@ impl Default for DecodedMme2Slot {
             w1: 0,
             w2: 0,
             inst: Mme2Inst::decode(0, 0, 0),
+            has_load0: false,
+            has_load1: false,
+            has_out: false,
+            idle_lanes: 0,
+            pred_z_mask: 0xF,
+            pred_nz_mask: 0xF,
         }
     }
 }
@@ -278,8 +327,9 @@ pub struct Mme2SharedState {
     /// Lazily populated per-PC `Mme2Inst` decode cache indexed directly by `ip`
     /// (O(1) verification against the 3 raw words, zero full-RAM hashing).
     decoded_slots: Vec<DecodedMme2Slot>,
-    /// Reusable parameter load FIFO avoiding per-macro heap allocations.
-    scratch_load_queue: VecDeque<u32>,
+    /// Reusable LIFO stack holding `MME_DMA_READ_FIFOED` words ahead of the
+    /// caller's parameter FIFO (avoids copying `fifo` on 99.9%+ of macro calls).
+    scratch_dma_front: Vec<u32>,
     /// Reusable scratch buffer for contiguous bulk DMA word reads.
     scratch_dma_bytes: Vec<u8>,
     /// Active GPU VA of a 12-byte GPU-written indirect compute dispatch grid
@@ -309,7 +359,7 @@ impl Mme2SharedState {
             synced_bda_write_epoch: 0,
             flushed_pa_ranges: Vec::new(),
             decoded_slots: Vec::new(),
-            scratch_load_queue: VecDeque::with_capacity(64),
+            scratch_dma_front: Vec::with_capacity(64),
             scratch_dma_bytes: Vec::new(),
             indirect_grid_gpu_va: None,
         }
@@ -385,6 +435,11 @@ impl Mme2SharedState {
         memory: Option<&MemoryManager>,
         sync: Option<&SynchronizationManager>,
     ) -> bool {
+        if !(dma_offsets::SET_MME_MEM_ADDRESS_A..=dma_offsets::SET_MME_DATA_FIFO_CONFIG)
+            .contains(&offset)
+        {
+            return false;
+        }
         let udata = data as u32;
         match offset {
             dma_offsets::SET_MME_MEM_ADDRESS_A => {
@@ -488,9 +543,7 @@ impl Mme2SharedState {
                     }
                     return true;
                 }
-                if let Some(mm) = memory
-                    && mm.is_mapped(base_va)
-                {
+                if let Some(mm) = memory.filter(|mm| mm.is_mapped(base_va)) {
                     let op = udata & 0x7;
                     let signed = ((udata >> 4) & 0x3) == 1;
                     let size_8 = ((udata >> 8) & 1) != 0;
@@ -705,20 +758,15 @@ impl Mme2Exec {
     }
 
     #[inline]
-    fn load_pred(&self, inst: &Mme2Inst) -> u8 {
-        if inst.pred_mode == 0 {
+    fn load_pred_fast(&self, slot: &DecodedMme2Slot) -> u8 {
+        if slot.inst.pred_mode == 0 {
             return 0xF;
         }
-        let val = self.load_reg(inst, None, inst.pred);
-        let lanes = PRED_LANES[(inst.pred_mode & 0xF) as usize];
-        let suppressed = if val != 0 { b'T' } else { b'F' };
-        let mut mask = 0u8;
-        for (i, &lane) in lanes.iter().enumerate() {
-            if lane != suppressed {
-                mask |= 1 << i;
-            }
+        if self.load_reg(&slot.inst, None, slot.inst.pred) != 0 {
+            slot.pred_nz_mask
+        } else {
+            slot.pred_z_mask
         }
-        mask
     }
 
     #[inline]
@@ -760,16 +808,16 @@ pub fn execute_mme2(
         return;
     }
 
-    // Ensure per-PC decode slot table is sized once and reuse
-    // `shared.scratch_load_queue` across invocations (zero per-macro heap
-    // allocations and O(1) lazy instruction decoding with zero full-RAM hashing).
+    // Ensure per-PC decode slot table is sized once. Read `arg0` and `fifo`
+    // directly without copying into a temporary `VecDeque` (using a reusable
+    // `dma_front` LIFO stack only when `MME_DMA_READ_FIFOED` injects words).
     shared.ensure_decoded_slots(total_insts);
-    let mut load_queue = std::mem::take(&mut shared.scratch_load_queue);
-    load_queue.clear();
-    load_queue.push_back(arg0 as u32);
-    while let Some(word) = fifo.pop_front() {
-        load_queue.push_back(word.word as u32);
-    }
+    let mut dma_front = std::mem::take(&mut shared.scratch_dma_front);
+    dma_front.clear();
+    let mut arg0_pending = Some(arg0 as u32);
+
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let trace = *TRACE.get_or_init(|| std::env::var_os("RYUJINX_GPU_METHOD_TRACE").is_some());
 
     let mut exec = Mme2Exec::new(start_inst);
     let mut end_next = false;
@@ -787,26 +835,49 @@ pub fn execute_mme2(
         let w2 = code[base + 2] as u32;
         let slot = &mut shared.decoded_slots[exec.ip];
         if !slot.valid || slot.w0 != w0 || slot.w1 != w1 || slot.w2 != w2 {
+            let decoded = Mme2Inst::decode(w0, w1, w2);
+            let masks = PRED_LANE_MASKS[(decoded.pred_mode & 0xF) as usize];
             slot.w0 = w0;
             slot.w1 = w1;
             slot.w2 = w2;
-            slot.inst = Mme2Inst::decode(w0, w1, w2);
+            slot.inst = decoded;
+            slot.has_load0 = decoded.uses_reg(reg::LOAD0) || decoded.uses_out(out_op::LOAD0);
+            slot.has_load1 = decoded.uses_reg(reg::LOAD1) || decoded.uses_out(out_op::LOAD1);
+            slot.has_out = decoded.out[0].mthd != out_op::NONE
+                || decoded.out[0].emit != out_op::NONE
+                || decoded.out[1].mthd != out_op::NONE
+                || decoded.out[1].emit != out_op::NONE;
+            slot.idle_lanes =
+                u8::from(decoded.is_lane_idle(0)) | (u8::from(decoded.is_lane_idle(1)) << 1);
+            slot.pred_z_mask = masks[0];
+            slot.pred_nz_mask = masks[1];
             slot.valid = true;
         }
-        let inst = slot.inst;
+        let slot_copy = *slot;
+        let inst = slot_copy.inst;
         exec.next_ip = exec.ip + 1;
 
         // Fetch LOAD0 / LOAD1 if referenced by any predicate, ALU, or output slot.
-        let has_load0 = inst.uses_reg(reg::LOAD0) || inst.uses_out(out_op::LOAD0);
-        let has_load1 = inst.uses_reg(reg::LOAD1) || inst.uses_out(out_op::LOAD1);
-        if has_load0 {
-            exec.load[0] = load_queue.pop_front().unwrap_or(0);
+        if slot_copy.has_load0 {
+            exec.load[0] = if let Some(w) = dma_front.pop() {
+                w
+            } else if let Some(a0) = arg0_pending.take() {
+                a0
+            } else {
+                fifo.pop_front().map_or(0, |fw| fw.word as u32)
+            };
         }
-        if has_load1 {
-            exec.load[1] = load_queue.pop_front().unwrap_or(0);
+        if slot_copy.has_load1 {
+            exec.load[1] = if let Some(w) = dma_front.pop() {
+                w
+            } else if let Some(a0) = arg0_pending.take() {
+                a0
+            } else {
+                fifo.pop_front().map_or(0, |fw| fw.word as u32)
+            };
         }
 
-        let pred = exec.load_pred(&inst);
+        let pred = exec.load_pred_fast(&slot_copy);
         let mut cond_branch_taken = false;
 
         // Execute ALU0 and ALU1 against the pre-instruction register file
@@ -816,6 +887,12 @@ pub fn execute_mme2(
         let mut pending_writes: [(bool, u8, u32); 2] = [(false, 0, 0); 2];
         for alu_idx in 0..2 {
             if (pred & (1 << alu_idx)) == 0 {
+                continue;
+            }
+            if (slot_copy.idle_lanes & (1 << alu_idx)) != 0 {
+                // 0 + 0: no carry, no register written.
+                exec.alu_res[alu_idx] = 0;
+                exec.alu_carry = 0;
                 continue;
             }
             let alu = inst.alu[alu_idx];
@@ -874,7 +951,7 @@ pub fn execute_mme2(
                                 if i < 4 {
                                     preview[i] = word;
                                 }
-                                load_queue.push_front(word);
+                                dma_front.push(word);
                             }
                             if crate::frame_dump::is_active() {
                                 eprintln!(
@@ -984,30 +1061,31 @@ pub fn execute_mme2(
         }
 
         // Execute OUT0 and OUT1.
-        for out_idx in 0..2 {
-            if (pred & (1 << (out_idx + 2))) == 0 {
-                continue;
-            }
-            let out = inst.out[out_idx];
-            if out.mthd != out_op::NONE {
-                let data = exec.load_out(&inst, out.mthd);
-                exec.mthd_byte = ((data & 0xFFF) << 2) as u16;
-                exec.mthd_inc = ((data >> 12) & 0xF) as u8;
-            }
-            if out.emit != out_op::NONE {
-                let data = exec.load_out(&inst, out.emit) as i32;
-                let byte_off = i32::from(exec.mthd_byte);
-                static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                if *TRACE.get_or_init(|| std::env::var_os("RYUJINX_GPU_METHOD_TRACE").is_some()) {
-                    eprintln!(
-                        "[mme2-emit] ip={:#x} off={byte_off:#x} data={:#x}",
-                        exec.ip, data as u32
-                    );
+        if slot_copy.has_out {
+            for out_idx in 0..2 {
+                if (pred & (1 << (out_idx + 2))) == 0 {
+                    continue;
                 }
-                if !shared.handle_dma_method(byte_off, data, state, memory, sync) {
-                    state.write(byte_off, data);
+                let out = inst.out[out_idx];
+                if out.mthd != out_op::NONE {
+                    let data = exec.load_out(&inst, out.mthd);
+                    exec.mthd_byte = ((data & 0xFFF) << 2) as u16;
+                    exec.mthd_inc = ((data >> 12) & 0xF) as u8;
                 }
-                exec.mthd_byte = exec.mthd_byte.wrapping_add(u16::from(exec.mthd_inc) * 4);
+                if out.emit != out_op::NONE {
+                    let data = exec.load_out(&inst, out.emit) as i32;
+                    let byte_off = i32::from(exec.mthd_byte);
+                    if trace {
+                        eprintln!(
+                            "[mme2-emit] ip={:#x} off={byte_off:#x} data={:#x}",
+                            exec.ip, data as u32
+                        );
+                    }
+                    if !shared.handle_dma_method(byte_off, data, state, memory, sync) {
+                        state.write(byte_off, data);
+                    }
+                    exec.mthd_byte = exec.mthd_byte.wrapping_add(u16::from(exec.mthd_inc) * 4);
+                }
             }
         }
 
@@ -1030,8 +1108,9 @@ pub fn execute_mme2(
         exec.ip = exec.next_ip;
     }
 
-    load_queue.clear();
-    shared.scratch_load_queue = load_queue;
+    fifo.clear();
+    dma_front.clear();
+    shared.scratch_dma_front = dma_front;
 }
 
 #[cfg(test)]

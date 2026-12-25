@@ -23,6 +23,7 @@ mod shader_cache;
 mod shader_cache_hash_table;
 mod shader_cache_state;
 mod shader_code_accessor;
+mod shader_code_watch;
 mod shader_dump_paths;
 mod shader_dumper;
 mod shader_info_builder;

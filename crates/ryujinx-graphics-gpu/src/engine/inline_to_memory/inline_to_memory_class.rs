@@ -18,6 +18,7 @@ use ryujinx_graphics_texture::offset_calculator::OffsetCalculator;
 use ryujinx_memory::range::AddressRange;
 
 use super::inline_to_memory_class_state::InlineToMemoryClassState;
+use crate::engine::guest_write_journal::GuestWriteJournal;
 use crate::gpu_channel::GpuChannel;
 use crate::gpu_context::GpuContext;
 use crate::image::texture_cache::TextureCache;
@@ -43,6 +44,8 @@ pub struct InlineToMemoryClass<R: Renderer> {
     channel: Arc<GpuChannel>,
     /// Backing register state.
     state: DeviceState<InlineToMemoryClassState>,
+    /// Where finished transfers are recorded.
+    guest_writes: Arc<GuestWriteJournal>,
 
     // -- Transfer state --
     /// Whether the destination layout is linear.
@@ -96,6 +99,7 @@ impl<R: Renderer + 'static> InlineToMemoryClass<R> {
             context,
             channel,
             state: DeviceState::new(),
+            guest_writes: Arc::default(),
             is_linear: false,
             offset: 0,
             size: 0,
@@ -117,6 +121,11 @@ impl<R: Renderer + 'static> InlineToMemoryClass<R> {
     /// Creates a new standalone Inline-to-Memory engine instance.
     pub fn new_standalone(context: Arc<GpuContext<R>>, channel: Arc<GpuChannel>) -> Self {
         Self::new(context, channel, true)
+    }
+
+    /// Records finished transfers in `guest_writes` from now on.
+    pub fn share_guest_writes(&mut self, guest_writes: Arc<GuestWriteJournal>) {
+        self.guest_writes = guest_writes;
     }
 
     /// Reads a register value at the given byte offset.
@@ -291,7 +300,9 @@ impl<R: Renderer + 'static> InlineToMemoryClass<R> {
                     }
                 }
             }
-            self.context.advance_sequence();
+            self.guest_writes
+                .record_gpu_va(&mm, self.dst_gpu_va, len as u64);
+            self.guest_writes.advance_sequence(&self.context);
         } else {
             // Block-linear (or multi-line linear) path.
             // Try direct texture region upload for block-linear destinations
@@ -693,6 +704,47 @@ mod tests {
         let w1 = i32::from_ne_bytes([data[4], data[5], data[6], data[7]]);
         assert_eq!(w0, 0xAABBCCDD_u32 as i32);
         assert_eq!(w1, 0x11223344_u32 as i32);
+    }
+
+    /// A finished upload advances the sequence number, but is recorded, so it does
+    /// not cause another search for guest writes. Transfers that are not recorded
+    /// do.
+    #[test]
+    fn only_recorded_transfers_avoid_a_search_for_guest_writes() {
+        use crate::memory::buffer::tests_support::make_test_deps;
+
+        let (renderer, phys, buffer_ctx) = make_test_deps(0x10000);
+        let buffer_cache = BufferCache::new(renderer, phys, buffer_ctx);
+        let ctx = make_context();
+        let (channel, mm) = make_channel_with_mm(0x10000);
+        let journal = Arc::new(GuestWriteJournal::default());
+        let mut engine = InlineToMemoryClass::<MockRenderer>::new(Arc::clone(&ctx), channel, true);
+        engine.share_guest_writes(Arc::clone(&journal));
+        engine.state.state_mut().line_length_in = 8;
+        engine.state.state_mut().line_count = 1;
+        engine.state.state_mut().offset_out = 0x1000;
+        engine.state.state_mut().set_dst_width = 64;
+        engine.state.state_mut().set_dst_height = 8;
+
+        let searched = journal.prepare_bda_sync(ctx.sequence_number(), &buffer_cache);
+        for value in 1..4 {
+            engine.write(offsets::LAUNCH_DMA, 1);
+            // Word by word, as macros do.
+            engine.write(offsets::LOAD_INLINE_DATA, value);
+            engine.write(offsets::LOAD_INLINE_DATA, -value);
+            assert_eq!(mm.get_span(0x1000, 4, false), value.to_le_bytes());
+            assert_ne!(ctx.sequence_number(), searched);
+            assert_eq!(
+                journal.prepare_bda_sync(ctx.sequence_number(), &buffer_cache),
+                searched
+            );
+        }
+
+        engine.write(offsets::LAUNCH_DMA, 0);
+        engine.load_inline_data(&[1, 2]);
+        assert!(engine.finished);
+        let current = ctx.sequence_number();
+        assert_eq!(journal.prepare_bda_sync(current, &buffer_cache), current);
     }
 
     #[test]

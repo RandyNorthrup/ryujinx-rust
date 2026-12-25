@@ -294,6 +294,46 @@ impl WinChunk {
     }
 }
 
+/// A growable list whose first `N` items live on the stack.
+///
+/// Page-protection changes run inside the fault handler for every tracked guest
+/// store and nearly always touch a single span, so they must not reach for the
+/// heap.
+#[cfg(windows)]
+struct SpanList<T, const N: usize> {
+    inline: [T; N],
+    inline_len: usize,
+    spilled: Vec<T>,
+}
+
+#[cfg(windows)]
+impl<T: Copy + Default, const N: usize> SpanList<T, N> {
+    fn new() -> Self {
+        Self {
+            inline: [T::default(); N],
+            inline_len: 0,
+            spilled: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, item: T) {
+        if self.inline_len < N {
+            self.inline[self.inline_len] = item;
+            self.inline_len += 1;
+        } else {
+            self.spilled.push(item);
+        }
+    }
+
+    /// The items, in insertion order.
+    fn iter(&self) -> impl Iterator<Item = T> + '_ {
+        self.inline[..self.inline_len]
+            .iter()
+            .chain(&self.spilled)
+            .copied()
+    }
+}
+
 /// Windows placeholder/view partition, `64 KiB..=1 MiB` chunk pool, and
 /// non-default page-protection ledger.
 ///
@@ -459,16 +499,16 @@ impl WinMappingState {
             .range(..=start)
             .next_back()
             .map_or(start, |(&k, _)| k);
-        let overlapping: Vec<(u64, u64, u32)> = self
-            .protections
-            .range(first_key..end)
-            .filter(|&(_, &(p_end, _))| p_end > start)
-            .map(|(&s, &(e, p))| (s, e, p))
-            .collect();
+        let mut overlapping = SpanList::<(u64, u64, u32), 4>::new();
+        for (&s, &(e, p)) in self.protections.range(first_key..end) {
+            if e > start {
+                overlapping.push((s, e, p));
+            }
+        }
 
         let mut ins_start = start;
         let mut ins_end = end;
-        for (s, e, p) in overlapping {
+        for (s, e, p) in overlapping.iter() {
             self.protections.remove(&s);
             if s < start {
                 if p == prot && prot != PAGE_READWRITE {
@@ -752,6 +792,45 @@ impl HostReservation {
         // `is_mapped` where it matters), and is async-signal-safe.
         unsafe {
             libc::mprotect(self.base.add(start).cast(), end - start, prot);
+        }
+    }
+
+    /// Releases physical backing pages in `[pa, pa + pages_count * PAGE_SIZE)`
+    /// back to the OS on Linux via `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)`.
+    ///
+    /// Called only when the kernel physical page allocator's reference count for
+    /// those pages has dropped to zero, reclaiming `shmem-rss` immediately and
+    /// guaranteeing zero-filled pages on future allocation.
+    fn decommit_physical(&self, pa: u64, pages_count: u64) {
+        #[cfg(target_os = "linux")]
+        {
+            let Some(byte_len) = pages_count.checked_mul(PAGE_SIZE) else {
+                return;
+            };
+            let Some(end) = pa.checked_add(byte_len) else {
+                return;
+            };
+            if byte_len == 0 || end > self.backing_size as u64 {
+                return;
+            }
+            if let (Ok(off), Ok(len)) = (libc::off_t::try_from(pa), libc::off_t::try_from(byte_len))
+            {
+                // SAFETY: `self.backing_fd` is a valid anonymous `memfd` sized to
+                // `self.backing_size` and `[off, off + len)` is within bounds and
+                // unreferenced by any guest mapping.
+                unsafe {
+                    libc::fallocate(
+                        self.backing_fd,
+                        libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                        off,
+                        len,
+                    );
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (pa, pages_count);
         }
     }
 }
@@ -1954,7 +2033,7 @@ impl HostReservation {
             .range(..=req_start)
             .next_back()
             .map_or(req_start, |(&k, _)| k);
-        let mut applied: Vec<(u64, u64)> = Vec::new();
+        let mut applied = SpanList::<(u64, u64), 4>::new();
         for (&s, seg) in state.segments.range(first_key..req_end) {
             if seg.backing_pa.is_none() || seg.end <= req_start {
                 continue;
@@ -1998,7 +2077,7 @@ impl HostReservation {
                 applied.push((sub_s, sub_e));
             }
         }
-        for (sub_s, sub_e) in applied {
+        for (sub_s, sub_e) in applied.iter() {
             state.set_protection(sub_s, sub_e, prot);
         }
     }
@@ -2211,6 +2290,147 @@ impl HostReservation {
                 );
             }
         }
+    }
+
+    /// Lock-free, zero-copy check of whether every mapped byte in `[va, va + len)`
+    /// is zero, scanning the unprotected linear DRAM backing view directly with
+    /// relaxed atomic loads (safe under concurrent guest writes; unmapped pages
+    /// count as zero, matching [`Self::read_bytes_backing`]).
+    #[inline]
+    fn is_range_zero_backing(&self, va: u64, len: usize) -> bool {
+        #[inline]
+        unsafe fn raw_slice_is_zero_atomic(mut ptr: *const u8, mut len: usize) -> bool {
+            use std::sync::atomic::{AtomicU8, AtomicU64};
+            // Align `ptr` to 8 bytes via relaxed `AtomicU8` loads.
+            while len > 0 && ((ptr as usize) & 7) != 0 {
+                // SAFETY: `ptr` lies within a committed backing run.
+                let b = unsafe { (*ptr.cast::<AtomicU8>()).load(Ordering::Relaxed) };
+                if b != 0 {
+                    return false;
+                }
+                // SAFETY: advancing within `[ptr, ptr + len)`.
+                ptr = unsafe { ptr.add(1) };
+                len -= 1;
+            }
+            // 64-byte unrolled relaxed `AtomicU64` scan (8 words / cache line).
+            while len >= 64 {
+                // SAFETY: `ptr` is 8-byte aligned with at least 64 committed bytes.
+                #[allow(clippy::cast_ptr_alignment)]
+                let p = ptr.cast::<AtomicU64>();
+                let w = unsafe {
+                    (*p).load(Ordering::Relaxed)
+                        | (*p.add(1)).load(Ordering::Relaxed)
+                        | (*p.add(2)).load(Ordering::Relaxed)
+                        | (*p.add(3)).load(Ordering::Relaxed)
+                        | (*p.add(4)).load(Ordering::Relaxed)
+                        | (*p.add(5)).load(Ordering::Relaxed)
+                        | (*p.add(6)).load(Ordering::Relaxed)
+                        | (*p.add(7)).load(Ordering::Relaxed)
+                };
+                if w != 0 {
+                    return false;
+                }
+                // SAFETY: advancing within `[ptr, ptr + len)`.
+                ptr = unsafe { ptr.add(64) };
+                len -= 64;
+            }
+            while len >= 8 {
+                // SAFETY: `ptr` is 8-byte aligned with at least 8 committed bytes.
+                #[allow(clippy::cast_ptr_alignment)]
+                let w = unsafe { (*ptr.cast::<AtomicU64>()).load(Ordering::Relaxed) };
+                if w != 0 {
+                    return false;
+                }
+                // SAFETY: advancing within `[ptr, ptr + len)`.
+                ptr = unsafe { ptr.add(8) };
+                len -= 8;
+            }
+            while len > 0 {
+                // SAFETY: `ptr` lies within a committed backing run.
+                let b = unsafe { (*ptr.cast::<AtomicU8>()).load(Ordering::Relaxed) };
+                if b != 0 {
+                    return false;
+                }
+                // SAFETY: advancing within `[ptr, ptr + len)`.
+                ptr = unsafe { ptr.add(1) };
+                len -= 1;
+            }
+            true
+        }
+
+        if len == 0 {
+            return true;
+        }
+        let page_off = (va & (PAGE_SIZE - 1)) as usize;
+        if page_off + len <= PAGE {
+            if self.contains(va) {
+                let pa = self.backing_table.get_page((va >> 12) as usize);
+                if pa != UNMAPPED_PA {
+                    // SAFETY: `[pa, pa + PAGE)` is committed in `backing_base`.
+                    return unsafe {
+                        raw_slice_is_zero_atomic(
+                            self.backing_base.add((pa as usize) + page_off),
+                            len,
+                        )
+                    };
+                }
+            }
+            return true;
+        }
+
+        let mut off = 0usize;
+        let mut run_pa = UNMAPPED_PA;
+        let mut run_len = 0usize;
+        while off < len {
+            let cur = va.wrapping_add(off as u64);
+            let cur_page_off = (cur & (PAGE_SIZE - 1)) as usize;
+            let chunk = (PAGE - cur_page_off).min(len - off);
+            let pa_page = if self.contains(cur) {
+                self.backing_table.get_page((cur >> 12) as usize)
+            } else {
+                UNMAPPED_PA
+            };
+            if pa_page == UNMAPPED_PA {
+                if run_len != 0 {
+                    // SAFETY: `[run_pa, run_pa + run_len)` is committed in `backing_base`.
+                    if !unsafe {
+                        raw_slice_is_zero_atomic(self.backing_base.add(run_pa as usize), run_len)
+                    } {
+                        return false;
+                    }
+                    run_len = 0;
+                    run_pa = UNMAPPED_PA;
+                }
+            } else {
+                let pa = pa_page + cur_page_off as u64;
+                if run_pa != UNMAPPED_PA && run_pa + run_len as u64 == pa {
+                    run_len += chunk;
+                } else {
+                    if run_len != 0 {
+                        // SAFETY: `[run_pa, run_pa + run_len)` is committed in `backing_base`.
+                        if !unsafe {
+                            raw_slice_is_zero_atomic(
+                                self.backing_base.add(run_pa as usize),
+                                run_len,
+                            )
+                        } {
+                            return false;
+                        }
+                    }
+                    run_pa = pa;
+                    run_len = chunk;
+                }
+            }
+            off += chunk;
+        }
+        if run_len != 0 {
+            // SAFETY: `[run_pa, run_pa + run_len)` is committed in `backing_base`.
+            if !unsafe { raw_slice_is_zero_atomic(self.backing_base.add(run_pa as usize), run_len) }
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// Writes `data` at guest `va` through the unprotected backing RW view
@@ -2495,10 +2715,85 @@ impl GuestMemoryView {
         self.reservation.write_bytes(va, data);
     }
 
+    /// Lock-free atomic 32-bit acquire load at mapped 4-byte-aligned guest `va`.
+    #[must_use]
+    pub fn atomic_load_u32(&self, va: u64) -> Option<u32> {
+        if (va & 3) != 0 || !self.reservation.contains(va) || !self.reservation.is_mapped(va) {
+            return None;
+        }
+        // SAFETY: `self.reservation.base` is page-aligned and `va` is 4-byte aligned and mapped.
+        #[allow(clippy::cast_ptr_alignment)]
+        let atom = unsafe { &*self.reservation.host_ptr(va).cast::<AtomicU32>() };
+        Some(u32::from_le(atom.load(Ordering::Acquire)))
+    }
+
+    /// Lock-free atomic 32-bit release store at mapped 4-byte-aligned guest `va`.
+    #[must_use]
+    pub fn atomic_store_u32(&self, va: u64, value: u32) -> bool {
+        if (va & 3) != 0 || !self.reservation.contains(va) || !self.reservation.is_mapped(va) {
+            return false;
+        }
+        // SAFETY: `self.reservation.base` is page-aligned and `va` is 4-byte aligned and mapped.
+        #[allow(clippy::cast_ptr_alignment)]
+        let atom = unsafe { &*self.reservation.host_ptr(va).cast::<AtomicU32>() };
+        atom.store(value.to_le(), Ordering::Release);
+        true
+    }
+
+    /// Lock-free atomic 32-bit CAS at mapped 4-byte-aligned guest `va`.
+    #[must_use]
+    pub fn atomic_compare_exchange_u32(
+        &self,
+        va: u64,
+        current: u32,
+        new: u32,
+    ) -> Option<Result<u32, u32>> {
+        if (va & 3) != 0 || !self.reservation.contains(va) || !self.reservation.is_mapped(va) {
+            return None;
+        }
+        // SAFETY: `self.reservation.base` is page-aligned and `va` is 4-byte aligned and mapped.
+        #[allow(clippy::cast_ptr_alignment)]
+        let atom = unsafe { &*self.reservation.host_ptr(va).cast::<AtomicU32>() };
+        Some(
+            atom.compare_exchange(
+                current.to_le(),
+                new.to_le(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map(u32::from_le)
+            .map_err(u32::from_le),
+        )
+    }
+
+    /// Lock-free atomic 64-bit acquire load at mapped 8-byte-aligned guest `va`.
+    #[must_use]
+    pub fn atomic_load_u64(&self, va: u64) -> Option<u64> {
+        if (va & 7) != 0 || !self.reservation.contains(va) || !self.reservation.is_mapped(va) {
+            return None;
+        }
+        // SAFETY: `self.reservation.base` is page-aligned and `va` is 8-byte aligned and mapped.
+        #[allow(clippy::cast_ptr_alignment)]
+        let atom = unsafe {
+            &*self
+                .reservation
+                .host_ptr(va)
+                .cast::<std::sync::atomic::AtomicU64>()
+        };
+        Some(u64::from_le(atom.load(Ordering::Acquire)))
+    }
+
     /// Read `buf.len()` bytes at guest `va` through the unprotected physical
     /// backing alias, bypassing guest page protections (`PAGE_NOACCESS`).
     pub fn read_backing(&self, va: u64, buf: &mut [u8]) {
         self.reservation.read_bytes_backing(va, buf);
+    }
+
+    /// Lock-free, zero-copy check of whether every mapped byte in `[va, va + len)`
+    /// is zero, scanning the unprotected linear DRAM backing alias directly.
+    #[must_use]
+    pub fn is_range_zero_backing(&self, va: u64, len: usize) -> bool {
+        self.reservation.is_range_zero_backing(va, len)
     }
 
     /// Read `size` bytes at guest `va` through the unprotected physical backing
@@ -2856,6 +3151,24 @@ impl HostMappedAddressSpace {
     pub fn shared_backend(&self) -> Box<dyn PageTableBackend> {
         Box::new(HostPageTableBackend {
             reservation: Arc::clone(&self.reservation),
+        })
+    }
+
+    /// Returns a weak-referenced callback that releases freed physical guest
+    /// pages back to the OS (`fallocate(FALLOC_FL_PUNCH_HOLE)` on Linux `memfd`)
+    /// without extending the lifetime of the backing reservation.
+    #[must_use]
+    pub fn decommit_physical_callback(&self) -> Arc<dyn Fn(u64, u64) + Send + Sync> {
+        let weak = Arc::downgrade(&self.reservation);
+        Arc::new(move |pa, pages_count| {
+            #[cfg(unix)]
+            if let Some(res) = weak.upgrade() {
+                res.decommit_physical(pa, pages_count);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (&weak, pa, pages_count);
+            }
         })
     }
 
@@ -3712,6 +4025,40 @@ mod tests {
         assert_eq!(ctx.get_v(7), idx);
     }
 
+    /// A protection change across more spans than fit inline must still apply to,
+    /// and be recorded for, every one of them.
+    #[cfg(windows)]
+    #[test]
+    fn protection_ledger_handles_more_spans_than_fit_inline() {
+        use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE};
+
+        let mut list = super::SpanList::<(u64, u64), 4>::new();
+        for i in 0..9u64 {
+            list.push((i, i + 1));
+        }
+        assert!(list.iter().eq((0..9u64).map(|i| (i, i + 1))));
+
+        let mut state = super::WinMappingState::new(0x100_0000, 0, 0);
+        // Ten isolated read-only pages, then one change covering all but the
+        // outer two.
+        for i in 0..10u64 {
+            state.set_protection(i * 0x2000, i * 0x2000 + 0x1000, PAGE_READONLY);
+        }
+        assert_eq!(state.protections.len(), 10);
+        state.set_protection(0x2000, 0x1_2000, PAGE_NOACCESS);
+        let ledger: Vec<_> = state.protections.iter().map(|(&s, &v)| (s, v)).collect();
+        assert_eq!(
+            ledger,
+            vec![
+                (0, (0x1000, PAGE_READONLY)),
+                (0x2000, (0x1_2000, PAGE_NOACCESS)),
+                (0x1_2000, (0x1_3000, PAGE_READONLY)),
+            ]
+        );
+        state.set_protection(0, 0x2_0000, PAGE_READWRITE);
+        assert!(state.protections.is_empty());
+    }
+
     #[test]
     fn backing_alias_bypasses_noaccess_reprotect_and_stays_coherent() {
         let mut space = HostMappedAddressSpace::new(4);
@@ -3997,5 +4344,91 @@ mod tests {
             assert!(state.chunk_host_allocs.is_empty());
             assert_eq!(state.free_chunk_spans.len(), 1);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn decommit_physical_punches_memfd_hole_and_zeroes_reaccess() {
+        use super::KPageList;
+
+        let mut space = HostMappedAddressSpace::new(4);
+        let va = (space.page_table().layout().alias_region_start + 0x10_0000) & !0xF_FFFF;
+        let pa = 0x8000_0000u64;
+        let pages = 256u64; // 1 MiB
+        let byte_len = (pages * PAGE_SIZE) as usize;
+
+        let mut list = KPageList::new();
+        list.add_range(pa, pages);
+        space
+            .page_table_mut()
+            .map_physical_memory(va, pages * PAGE_SIZE, &list)
+            .expect("map 1 MiB");
+
+        // Dirty every page so Linux allocates tmpfs/shmem blocks in `backing_fd`.
+        let payload = vec![0xA5u8; byte_len];
+        space.write_bytes(va, &payload);
+
+        let blocks_of = |fd: libc::c_int| -> i64 {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let rc = unsafe { libc::fstat(fd, &raw mut st) };
+            assert_eq!(rc, 0);
+            st.st_blocks
+        };
+        let before = blocks_of(space.reservation.backing_fd);
+        let expected_blocks = i64::try_from(byte_len / 512).unwrap_or(i64::MAX);
+        assert!(
+            before >= expected_blocks,
+            "expected >= {expected_blocks} 512B blocks committed before punch, got {before}",
+        );
+
+        let cb = space.decommit_physical_callback();
+        cb(pa, pages);
+
+        let after = blocks_of(space.reservation.backing_fd);
+        assert!(
+            after < before,
+            "expected memfd blocks to drop after decommit_physical (before={before}, after={after})"
+        );
+
+        let mut check = vec![0xFFu8; 4096];
+        space.read_bytes(va, &mut check);
+        assert!(
+            check.iter().all(|&b| b == 0),
+            "punched memfd page must zero-fill on next access"
+        );
+    }
+
+    #[test]
+    fn is_range_zero_backing_detects_zero_nonzero_and_unmapped_spans() {
+        use super::{GuestMemoryView, KPageList};
+        use std::sync::Arc;
+
+        let mut space = HostMappedAddressSpace::new(4);
+        let va = (space.page_table().layout().alias_region_start + 0x20_0000) & !0xF_FFFF;
+        let len = 3 * PAGE_SIZE;
+        let mut list = KPageList::new();
+        list.add_range(0x8400_0000, 3);
+        space
+            .page_table_mut()
+            .map_physical_memory(va, len, &list)
+            .expect("map 3 pages");
+        let view = GuestMemoryView {
+            reservation: Arc::clone(&space.reservation),
+        };
+
+        // Freshly mapped pages + unmapped tail must report all-zero.
+        assert!(view.is_range_zero_backing(va, (4 * PAGE_SIZE) as usize));
+        // Unaligned sub-page span must also work.
+        assert!(view.is_range_zero_backing(va + 3, 97));
+
+        // Write a single non-zero byte near the end of page 2.
+        view.write_backing(va + 2 * PAGE_SIZE + 4093, &[1]);
+        assert!(!view.is_range_zero_backing(va, (3 * PAGE_SIZE) as usize));
+        // Earlier zero pages remain all-zero.
+        assert!(view.is_range_zero_backing(va, (2 * PAGE_SIZE) as usize));
+
+        // Clear the byte back to zero and verify all-zero again.
+        view.write_backing(va + 2 * PAGE_SIZE + 4093, &[0]);
+        assert!(view.is_range_zero_backing(va, (3 * PAGE_SIZE) as usize));
     }
 }

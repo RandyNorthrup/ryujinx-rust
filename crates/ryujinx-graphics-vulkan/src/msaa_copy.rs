@@ -24,9 +24,9 @@
 use std::collections::HashMap;
 use std::ffi::CStr;
 
+use crate::memory::Allocation;
 use ash::vk;
 use gpu_allocator::MemoryLocation;
-use gpu_allocator::vulkan::Allocation;
 
 use crate::cb_pool::DeferredResource;
 use crate::device::{VulkanDevice, VulkanError};

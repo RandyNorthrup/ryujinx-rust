@@ -31,7 +31,8 @@ use super::devices::{
 use super::npad::{
     DeviceType, NpadCommonState, NpadGcTriggerState, NpadSystemProperties, SixAxisSensorState,
 };
-use super::ring_lifo::RingLifo;
+use super::ring_lifo::{RingLifo, RingRevision};
+use crate::sf::memory::PublishCursor;
 
 /// Total size of the HID shared memory.
 pub const SHARED_MEMORY_SIZE: usize = 0x40000;
@@ -73,6 +74,24 @@ const FOOTER_UI_ATTRIBUTES_OFFSET: usize = 0x41A8;
 const FOOTER_UI_TYPE_OFFSET: usize = 0x41AC;
 /// Offset of the (never-written) `GcTrigger` ring.
 const GC_TRIGGER_OFFSET: usize = 0x4228;
+
+/// Driven rings outside the npads (debug pad, touch, mouse, keyboard).
+const TOP_LEVEL_RINGS: usize = 4;
+/// Driven common-state rings per npad.
+const NPAD_COMMON_RINGS: usize = 7;
+/// Driven rings per npad, the six six-axis ones included.
+const NPAD_RINGS: usize = NPAD_COMMON_RINGS + 6;
+/// Ring revisions a [`PublishCursor`] tracks for the whole block.
+const PUBLISHED_RINGS: usize = TOP_LEVEL_RINGS + NPAD_COUNT * NPAD_RINGS;
+
+/// Writes `bytes` at `offset` unless they are already there, so unchanged fields
+/// never dirty the cache lines guest threads are reading.
+fn update_bytes(block: &mut [u8], offset: usize, bytes: &[u8]) {
+    let field = &mut block[offset..offset + bytes.len()];
+    if *field != *bytes {
+        field.copy_from_slice(bytes);
+    }
+}
 
 bitflags! {
     /// The controller style(s) an npad presents. Port of C# `NpadStyleTag`.
@@ -199,15 +218,30 @@ impl NpadInternalState {
     /// Serializes this npad into `block` (its `0x5000`-byte region) at the
     /// exact C# `NpadInternalState` offsets.
     fn write_into(&self, block: &mut [u8]) {
-        block[0..4].copy_from_slice(&self.style_set.bits().to_le_bytes());
-        block[4..8].copy_from_slice(&self.joy_assignment_mode.to_le_bytes());
+        self.publish_into(block, &mut [RingRevision::default(); NPAD_RINGS]);
+
+        // The GcTrigger ring is present but never written (its serialized
+        // header still carries `bufferCount = 17`, as after `Create()`).
+        let gc_size = RingLifo::<NpadGcTriggerState>::byte_size();
+        RingLifo::<NpadGcTriggerState>::new()
+            .write_into(&mut block[GC_TRIGGER_OFFSET..GC_TRIGGER_OFFSET + gc_size]);
+        // LarkTypes/LuciaType/SixAxisSensorProperties (0x43E0..0x43F8) stay 0.
+    }
+
+    /// Brings `block`, which held this npad's rings as of `published` (one
+    /// revision per driven ring), up to date. Never touches the undriven
+    /// `GcTrigger` ring.
+    fn publish_into(&self, block: &mut [u8], published: &mut [RingRevision]) {
+        update_bytes(block, 0, &self.style_set.bits().to_le_bytes());
+        update_bytes(block, 4, &self.joy_assignment_mode.to_le_bytes());
         for (i, c) in self.full_key_color.iter().enumerate() {
-            block[8 + i * 4..12 + i * 4].copy_from_slice(&c.to_le_bytes());
+            update_bytes(block, 8 + i * 4, &c.to_le_bytes());
         }
         for (i, c) in self.joy_color.iter().enumerate() {
-            block[0x14 + i * 4..0x18 + i * 4].copy_from_slice(&c.to_le_bytes());
+            update_bytes(block, 0x14 + i * 4, &c.to_le_bytes());
         }
 
+        let (common_published, six_published) = published.split_at_mut(NPAD_COMMON_RINGS);
         let common_size = RingLifo::<NpadCommonState>::byte_size();
         let commons = [
             &self.full_key,
@@ -218,9 +252,9 @@ impl NpadInternalState {
             &self.palma,
             &self.system_ext,
         ];
-        for (i, ring) in commons.into_iter().enumerate() {
+        for (i, (ring, revision)) in commons.into_iter().zip(common_published).enumerate() {
             let base = COMMON_RING_BASE + i * common_size;
-            ring.write_into(&mut block[base..base + common_size]);
+            ring.publish_into(&mut block[base..base + common_size], revision);
         }
 
         let six_size = RingLifo::<SixAxisSensorState>::byte_size();
@@ -232,17 +266,26 @@ impl NpadInternalState {
             &self.joy_left_six_axis,
             &self.joy_right_six_axis,
         ];
-        for (i, ring) in sixes.into_iter().enumerate() {
+        for (i, (ring, revision)) in sixes.into_iter().zip(six_published).enumerate() {
             let base = SIX_AXIS_RING_BASE + i * six_size;
-            ring.write_into(&mut block[base..base + six_size]);
+            ring.publish_into(&mut block[base..base + six_size], revision);
         }
 
-        block[DEVICE_TYPE_OFFSET..DEVICE_TYPE_OFFSET + 4]
-            .copy_from_slice(&self.device_type.bits().to_le_bytes());
-        block[SYSTEM_PROPERTIES_OFFSET..SYSTEM_PROPERTIES_OFFSET + 8]
-            .copy_from_slice(&self.system_properties.bits().to_le_bytes());
-        block[SYSTEM_BUTTON_PROPERTIES_OFFSET..SYSTEM_BUTTON_PROPERTIES_OFFSET + 4]
-            .copy_from_slice(&self.system_button_properties.to_le_bytes());
+        update_bytes(
+            block,
+            DEVICE_TYPE_OFFSET,
+            &self.device_type.bits().to_le_bytes(),
+        );
+        update_bytes(
+            block,
+            SYSTEM_PROPERTIES_OFFSET,
+            &self.system_properties.bits().to_le_bytes(),
+        );
+        update_bytes(
+            block,
+            SYSTEM_BUTTON_PROPERTIES_OFFSET,
+            &self.system_button_properties.to_le_bytes(),
+        );
         for (i, level) in [
             self.battery_level_joy_dual,
             self.battery_level_joy_left,
@@ -251,19 +294,14 @@ impl NpadInternalState {
         .into_iter()
         .enumerate()
         {
-            let base = BATTERY_LEVEL_OFFSET + i * 4;
-            block[base..base + 4].copy_from_slice(&level.to_le_bytes());
+            update_bytes(block, BATTERY_LEVEL_OFFSET + i * 4, &level.to_le_bytes());
         }
-        block[FOOTER_UI_ATTRIBUTES_OFFSET..FOOTER_UI_ATTRIBUTES_OFFSET + 4]
-            .copy_from_slice(&self.applet_footer_ui_attributes.to_le_bytes());
-        block[FOOTER_UI_TYPE_OFFSET] = self.applet_footer_ui_type;
-
-        // The GcTrigger ring is present but never written (its serialized
-        // header still carries `bufferCount = 17`, as after `Create()`).
-        let gc_size = RingLifo::<NpadGcTriggerState>::byte_size();
-        RingLifo::<NpadGcTriggerState>::new()
-            .write_into(&mut block[GC_TRIGGER_OFFSET..GC_TRIGGER_OFFSET + gc_size]);
-        // LarkTypes/LuciaType/SixAxisSensorProperties (0x43E0..0x43F8) stay 0.
+        update_bytes(
+            block,
+            FOOTER_UI_ATTRIBUTES_OFFSET,
+            &self.applet_footer_ui_attributes.to_le_bytes(),
+        );
+        update_bytes(block, FOOTER_UI_TYPE_OFFSET, &[self.applet_footer_ui_type]);
     }
 }
 
@@ -417,10 +455,53 @@ impl HidSharedMemory {
         RingLifo::<MouseState>::new().write_into(
             &mut block[DEBUG_MOUSE_SECTION_OFFSET..DEBUG_MOUSE_SECTION_OFFSET + mouse_size],
         );
-        // NpadCondition = { 0, 1, holdType (0=Vertical, 1=Horizontal), 1 }.
+        self.update_condition(block);
+    }
+
+    /// Brings the live mapping `block`, last published through `cursor`, up to
+    /// date.
+    ///
+    /// Every tick appends one sample to each ring (disconnected npads included,
+    /// as on hardware), so rewriting only those samples and the ring positions
+    /// replaces a `256 KiB` copy with a few kilobytes.
+    pub fn publish_into(&self, block: &mut [u8], cursor: &mut PublishCursor) {
+        if block.len() < SHARED_MEMORY_SIZE {
+            return;
+        }
+        if cursor.sections.len() != PUBLISHED_RINGS {
+            // First publish to this mapping: the undriven sections are only ever
+            // written here.
+            self.serialize_into(block);
+            cursor.sections.clear();
+            cursor
+                .sections
+                .resize(PUBLISHED_RINGS, RingRevision::default());
+        }
+        let (top_level, npads) = cursor.sections.split_at_mut(TOP_LEVEL_RINGS);
+        self.debug_pad
+            .publish_into(&mut block[DEBUG_PAD_SECTION_OFFSET..], &mut top_level[0]);
+        self.touch_screen
+            .publish_into(&mut block[TOUCH_SECTION_OFFSET..], &mut top_level[1]);
+        self.mouse
+            .publish_into(&mut block[MOUSE_SECTION_OFFSET..], &mut top_level[2]);
+        self.keyboard
+            .publish_into(&mut block[KEYBOARD_SECTION_OFFSET..], &mut top_level[3]);
+        for (i, (npad, published)) in self
+            .npads
+            .iter()
+            .zip(npads.chunks_exact_mut(NPAD_RINGS))
+            .enumerate()
+        {
+            let base = NPAD_SECTION_OFFSET + i * NPAD_STRIDE;
+            npad.publish_into(&mut block[base..base + NPAD_STRIDE], published);
+        }
+        self.update_condition(block);
+    }
+
+    /// Writes `NpadCondition` = `{ 0, 1, holdType (0=Vertical, 1=Horizontal), 1 }`.
+    fn update_condition(&self, block: &mut [u8]) {
         for (i, word) in [0u32, 1, self.joy_hold_type, 1].into_iter().enumerate() {
-            let base = CONDITION_SECTION_OFFSET + i * 4;
-            block[base..base + 4].copy_from_slice(&word.to_le_bytes());
+            update_bytes(block, CONDITION_SECTION_OFFSET + i * 4, &word.to_le_bytes());
         }
     }
 
@@ -527,6 +608,53 @@ mod tests {
         assert_eq!(u32_at(&block, 0x3E20C), 1);
         // Handheld npad (index 8) sits at 0x9A00 + 8 * 0x5000 = 0x31A00.
         assert_eq!(NPAD_SECTION_OFFSET + 8 * NPAD_STRIDE, 0x31A00);
+    }
+
+    /// A mapping kept current through a cursor always equals a full
+    /// serialization: across ordinary ticks, more ticks than a ring holds, and an
+    /// npad reset by a reconnect.
+    #[test]
+    fn incremental_publish_matches_full_serialization() {
+        use crate::sf::memory::PublishCursor;
+
+        fn tick(shared: &mut HidSharedMemory, n: u64) {
+            shared.update_empty_touch();
+            shared.update_debug_pad();
+            for npad in &mut shared.npads {
+                let sampling_number = npad.full_key.latest().sampling_number + 1;
+                let state = NpadCommonState {
+                    sampling_number,
+                    buttons: crate::services::hid::npad::NpadButton::from_bits_truncate(n),
+                    ..NpadCommonState::default()
+                };
+                npad.full_key.write(state);
+                npad.system_ext.write(state);
+                npad.joy_right_six_axis.write(SixAxisSensorState {
+                    sampling_number,
+                    delta_time: n,
+                    ..SixAxisSensorState::default()
+                });
+            }
+        }
+
+        let mut shared = HidSharedMemory::new();
+        let mut cursor = PublishCursor::default();
+        let mut live = vec![0u8; super::SHARED_MEMORY_SIZE];
+        for n in 1..=50u64 {
+            // Some publishes cover several ticks, one covers more than a ring.
+            for i in 0..[1, 1, 4, 1, 20][usize::try_from(n % 5).unwrap()] {
+                tick(&mut shared, n * 100 + i);
+            }
+            if n % 7 == 0 {
+                shared.npads[3] = NpadInternalState::new();
+                shared.npads[3].style_set = NpadStyleTag::JOY_DUAL;
+                shared.npads[3].battery_level_joy_left = 4;
+                shared.joy_hold_type ^= 1;
+                tick(&mut shared, n);
+            }
+            shared.publish_into(&mut live, &mut cursor);
+            assert_eq!(live, shared.serialize(), "publish {n}");
+        }
     }
 
     /// A fresh npad is disconnected with every ring empty but `Create()`d.

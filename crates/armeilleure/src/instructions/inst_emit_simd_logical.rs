@@ -17,12 +17,12 @@
 )]
 
 use crate::decoders::{OpCode, RegisterSize};
-use crate::intermediate_repr::{Intrinsic, OperandId};
+use crate::intermediate_repr::Intrinsic;
 use crate::translation::ArmEmitterContext;
 
 use super::inst_emit_helper::get_vec;
 use super::inst_emit_simd_helper::{
-    emit_vector_extract_zx, emit_vector_insert, x86_get_all_elements_i64, x86_get_scalar_i64,
+    emit_vector_insert, x86_get_all_elements_i64, x86_get_elements, x86_get_scalar_i64,
 };
 
 // =========================================================================
@@ -318,47 +318,33 @@ pub fn emit_orr_vi(ctx: &mut ArmEmitterContext) {
 pub fn emit_rbit_v(ctx: &mut ArmEmitterContext) {
     let op = read_simd_op(ctx);
 
-    let elems = if op.is_simd128 { 16_u32 } else { 8_u32 };
+    let n = get_vec(ctx, op.rn as i32);
 
-    let mut res = ctx.ctx.vector_zero();
-    for index in 0..elems {
-        let ne = emit_vector_extract_zx(ctx, op.rn, index, 0);
-        let de = emit_reverse_bits_8(ctx, ne);
-        res = emit_vector_insert(ctx, res, de, index, 0);
+    // The bit reversal of each 4-bit value, 15 down to 0. Reversing a byte
+    // reverses both nibbles and swaps them.
+    let table = x86_get_elements(
+        ctx,
+        0x0f_07_0b_03_0d_05_09_01_i64,
+        0x0e_06_0a_02_0c_04_08_00_i64,
+    );
+    let mask_low = x86_get_all_elements_i64(ctx, 0x0f0f_0f0f_0f0f_0f0f_i64);
+    let c4 = ctx.ctx.const_i32(4);
+
+    let lo = ctx.ctx.add_intrinsic(Intrinsic::X86_PAND, &[n, mask_low]);
+    let lo = ctx.ctx.add_intrinsic(Intrinsic::X86_PSHUFB, &[table, lo]);
+    // The table values fit in a nibble, so no bit crosses a byte boundary here.
+    let new_hi = ctx.ctx.add_intrinsic(Intrinsic::X86_PSLLW, &[lo, c4]);
+
+    let hi = ctx.ctx.add_intrinsic(Intrinsic::X86_PSRLW, &[n, c4]);
+    let hi = ctx.ctx.add_intrinsic(Intrinsic::X86_PAND, &[hi, mask_low]);
+    let new_lo = ctx.ctx.add_intrinsic(Intrinsic::X86_PSHUFB, &[table, hi]);
+
+    let mut res = ctx.ctx.add_intrinsic(Intrinsic::X86_POR, &[new_hi, new_lo]);
+    if op.is_simd64 {
+        res = ctx.ctx.vector_zero_upper64(res);
     }
     let d = get_vec(ctx, op.rd as i32);
     ctx.ctx.copy_to(d, res);
-}
-
-fn emit_reverse_bits_8(ctx: &mut ArmEmitterContext, op: OperandId) -> OperandId {
-    let c_aa = ctx.ctx.const_i64(0xAA);
-    let c_55 = ctx.ctx.const_i64(0x55);
-    let c_cc = ctx.ctx.const_i64(0xCC);
-    let c_33 = ctx.ctx.const_i64(0x33);
-    let c_0f = ctx.ctx.const_i64(0x0F);
-    let c1 = ctx.ctx.const_i64(1);
-    let c2 = ctx.ctx.const_i64(2);
-    let c4 = ctx.ctx.const_i64(4);
-
-    // swap adjacent bits
-    let t1 = ctx.ctx.bitwise_and(op, c_aa);
-    let t1 = ctx.ctx.shift_right_ui(t1, c1);
-    let t2 = ctx.ctx.bitwise_and(op, c_55);
-    let t2 = ctx.ctx.shift_left(t2, c1);
-    let val = ctx.ctx.bitwise_or(t1, t2);
-
-    // swap adjacent pairs
-    let t1 = ctx.ctx.bitwise_and(val, c_cc);
-    let t1 = ctx.ctx.shift_right_ui(t1, c2);
-    let t2 = ctx.ctx.bitwise_and(val, c_33);
-    let t2 = ctx.ctx.shift_left(t2, c2);
-    let val = ctx.ctx.bitwise_or(t1, t2);
-
-    // swap nibbles
-    let t1 = ctx.ctx.shift_right_ui(val, c4);
-    let t2 = ctx.ctx.bitwise_and(val, c_0f);
-    let t2 = ctx.ctx.shift_left(t2, c4);
-    ctx.ctx.bitwise_or(t1, t2)
 }
 
 // =========================================================================
@@ -474,7 +460,6 @@ struct SimdOp {
     rd: u32,
     size: u32,
     is_simd64: bool,
-    is_simd128: bool,
 }
 
 struct SimdRegOp {
@@ -492,7 +477,6 @@ fn read_simd_op(ctx: &ArmEmitterContext) -> SimdOp {
         rn: op.simd_rn(),
         size: op.simd_size(),
         is_simd64: op.register_size() == RegisterSize::Simd64,
-        is_simd128: op.register_size() == RegisterSize::Simd128,
     }
 }
 

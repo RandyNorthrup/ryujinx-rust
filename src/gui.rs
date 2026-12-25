@@ -567,6 +567,9 @@ enum Message {
     FsrLevelChanged(i32),
     ResScaleChanged(f32),
     ToggleTarget4k(bool),
+    ToggleAutoPerfTune(bool),
+    SelectAutoTargetFps(u32),
+    RunHardwareAutoTune,
     CustomVsyncHzChanged(u32),
     ToggleAsyncShaders(bool),
     ToggleSkipDraw(bool),
@@ -1077,6 +1080,41 @@ impl RyujinxGui {
             Message::ToggleTarget4k(v) => {
                 self.config.target_4k = v;
                 let _ = self.config.save(&self.data_dir);
+            }
+            Message::ToggleAutoPerfTune(v) => {
+                self.config.auto_performance_tune = v;
+                let _ = self.config.save(&self.data_dir);
+                self.status = format!(
+                    "Auto-Adjust Performance ({} Hz): {}",
+                    self.config.auto_target_fps,
+                    if v { "ON" } else { "OFF" }
+                );
+            }
+            Message::SelectAutoTargetFps(fps) => {
+                self.config.auto_target_fps = crate::config::sanitize_auto_target_fps(fps);
+                let _ = self.config.save(&self.data_dir);
+            }
+            Message::RunHardwareAutoTune => {
+                let rec = ryujinx_hle::gpu_executor::probe_hardware_auto_tune(
+                    self.config.auto_target_fps,
+                );
+                self.config.vram_usage_mode = VramUsageModeConfig::from_gpu(rec.vram_usage_mode);
+                self.config.res_scale = sanitize_res_scale(rec.res_scale);
+                self.config.target_4k = rec.target_4k;
+                self.config.enable_texture_recompression = rec.enable_texture_recompression;
+                self.config.enable_async_shader_compile = rec.enable_async_shader_compile;
+                self.config.auto_performance_tune = true;
+                let _ = self.config.save(&self.data_dir);
+                self.status = format!(
+                    "Auto-tuned for {} ({} MiB VRAM, {}) -> {:?} VRAM, {:.2}x scale, 4K={}, dynamic {} Hz",
+                    rec.gpu_name,
+                    rec.vram_budget_mib,
+                    rec.tier_label,
+                    self.config.vram_usage_mode,
+                    self.config.res_scale,
+                    if self.config.target_4k { "ON" } else { "OFF" },
+                    self.config.auto_target_fps,
+                );
             }
             Message::CustomVsyncHzChanged(hz) => {
                 self.config.custom_vsync_interval = hz.clamp(15, 360);
@@ -2024,6 +2062,10 @@ impl RyujinxGui {
                 self.big_picture.banner =
                     Some(format!("Opened SwitchEmu Discord ({DISCORD_INVITE_URL})"));
             }
+            BigPictureCommand::OpenGitHubStar => {
+                let _ = open_url_in_browser(GITHUB_REPO_URL);
+                self.big_picture.banner = Some(format!("Opened {GITHUB_REPO_URL}"));
+            }
             BigPictureCommand::ManageTitleDesktop(idx) => {
                 self.big_picture_mode = false;
                 if idx < self.games.len() {
@@ -2089,6 +2131,19 @@ impl RyujinxGui {
                 self.big_picture.banner = Some(format!(
                     "Native 4K Auto (3840x2160): {}",
                     if self.config.target_4k { "ON" } else { "OFF" }
+                ));
+            }
+            BigPictureCommand::ToggleAutoPerfTune => {
+                self.config.auto_performance_tune = !self.config.auto_performance_tune;
+                let _ = self.config.save(&self.data_dir);
+                self.big_picture.banner = Some(format!(
+                    "Auto-Adjust Performance ({} Hz): {}",
+                    self.config.auto_target_fps,
+                    if self.config.auto_performance_tune {
+                        "ON"
+                    } else {
+                        "OFF"
+                    }
                 ));
             }
             BigPictureCommand::ToggleJoycon2Mouse => {
@@ -2929,6 +2984,22 @@ impl RyujinxGui {
                     checkbox(self.config.target_4k)
                         .label("Native 4K Auto (3840x2160 — auto-scales sub-4K Switch 1 & 2 titles without overscaling native 4K)")
                         .on_toggle(Message::ToggleTarget4k),
+                    checkbox(self.config.auto_performance_tune)
+                        .label("Auto-Adjust Performance (Hardware Auto-Profile + Runtime Dynamic Resolution Scaling)")
+                        .on_toggle(Message::ToggleAutoPerfTune),
+                    row![
+                        text("Auto-Tune Target FPS:").width(180),
+                        pick_list(
+                            REFRESH_RATE_PRESETS,
+                            Some(self.config.auto_target_fps),
+                            Message::SelectAutoTargetFps,
+                        ),
+                        button(text("Auto-Tune Now (Optimize for This PC)").size(13))
+                            .style(button::primary)
+                            .on_press(Message::RunHardwareAutoTune),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
                     row![
                         text("Anisotropic Filtering:").width(180),
                         pick_list(
@@ -4372,7 +4443,7 @@ impl RyujinxGui {
                         button(text("Compatibility DB").size(12))
                             .style(button::secondary)
                             .on_press(Message::OpenCompatPortal),
-                        button(text("GitHub Repo").size(12))
+                        button(text("Star on GitHub").size(12))
                             .style(button::secondary)
                             .on_press(Message::OpenExternalUrl(GITHUB_REPO_URL)),
                     ]
@@ -4446,6 +4517,9 @@ impl RyujinxGui {
                     button(text("GitHub Issues").size(13))
                         .style(button::secondary)
                         .on_press(Message::OpenExternalUrl(GITHUB_ISSUES_URL)),
+                    button(text("Star on GitHub").size(13))
+                        .style(button::secondary)
+                        .on_press(Message::OpenExternalUrl(GITHUB_REPO_URL)),
                     button(text("Documentation Wiki").size(13))
                         .style(button::secondary)
                         .on_press(Message::OpenExternalUrl(WIKI_URL)),

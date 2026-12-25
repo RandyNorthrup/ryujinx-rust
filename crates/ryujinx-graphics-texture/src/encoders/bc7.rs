@@ -17,14 +17,23 @@
 //! 3. Exact projection extremes -> 1-pass fast endpoint selection -> branchless
 //!    p-bit parity selection -> reciprocal-scaled 4-bit index quantization.
 //! 4. Direct shift-based 128-bit Mode 6 packing.
+//!
+//! On x86 CPUs with AVX2 the same algorithm runs eight blocks at a time in
+//! `bc7_simd`, with bit-identical output. The scalar encoder here is the
+//! portable fallback and the reference for that path.
 
 const BLOCK_WIDTH: usize = 4;
 const BLOCK_HEIGHT: usize = 4;
 const BLOCK_BYTES: usize = 16;
 
-/// Parallelize block encoding across scoped worker threads when at least this
-/// many 4x4 blocks are encoded for a single surface.
+/// Minimum number of 4x4 blocks in one [`encode_bc7`] call before the scalar
+/// encoder is spread across the worker pool.
 const PARALLEL_BLOCK_THRESHOLD: usize = 256;
+
+/// [`PARALLEL_BLOCK_THRESHOLD`] for the AVX2 encoder. At 10-20 ns per block,
+/// waking the pool costs more than encoding smaller images on the caller.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+const PARALLEL_BLOCK_THRESHOLD_AVX2: usize = 4096;
 
 /// Total BC7-compressed byte size for an image of `width`x`height`x`depth`
 /// with `levels` mip levels and `layers` array layers.
@@ -60,12 +69,56 @@ pub fn encode_bc7(
 ) -> Vec<u8> {
     let out_size = query_encoded_size(width, height, depth, levels, layers);
     let mut output = vec![0u8; out_size];
+    if out_size == 0 {
+        return output;
+    }
 
-    let workers = std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1)
-        .clamp(1, 12);
+    let workers = crate::worker_pool::worker_threads();
 
+    struct SurfaceBand {
+        in_off: usize,
+        in_len: usize,
+        out_off: usize,
+        out_len: usize,
+        w: usize,
+        h: usize,
+        bw: usize,
+        row_start: usize,
+        row_end: usize,
+    }
+
+    let total_blocks = out_size / BLOCK_BYTES;
+    if workers <= 1 || total_blocks < parallel_block_threshold() {
+        let (mut w, mut h, mut d) = (width, height, depth);
+        let mut in_off = 0usize;
+        let mut out_off = 0usize;
+        for _ in 0..levels {
+            let bw = w.div_ceil(BLOCK_WIDTH);
+            let bh = h.div_ceil(BLOCK_HEIGHT);
+            let in_surface_bytes = w * h * 4;
+            let out_surface_bytes = bw * bh * BLOCK_BYTES;
+            for _ in 0..layers {
+                for _ in 0..d {
+                    let src_end = (in_off + in_surface_bytes).min(data.len());
+                    let src = if in_off < src_end {
+                        &data[in_off..src_end]
+                    } else {
+                        &[]
+                    };
+                    let dst = &mut output[out_off..out_off + out_surface_bytes];
+                    encode_block_rows(src, dst, w, h, bw, 0, bh);
+                    in_off += in_surface_bytes;
+                    out_off += out_surface_bytes;
+                }
+            }
+            w = (w >> 1).max(1);
+            h = (h >> 1).max(1);
+            d = (d >> 1).max(1);
+        }
+        return output;
+    }
+
+    let mut tasks: Vec<SurfaceBand> = Vec::with_capacity(levels * layers * 4);
     let (mut w, mut h, mut d) = (width, height, depth);
     let mut in_off = 0usize;
     let mut out_off = 0usize;
@@ -74,18 +127,33 @@ pub fn encode_bc7(
         let bw = w.div_ceil(BLOCK_WIDTH);
         let bh = h.div_ceil(BLOCK_HEIGHT);
         let in_surface_bytes = w * h * 4;
-        let out_surface_bytes = bw * bh * BLOCK_BYTES;
+        let row_bytes = bw * BLOCK_BYTES;
+        let out_surface_bytes = bh * row_bytes;
+        // Aim for ~256 blocks per work-stealing strip so large single surfaces
+        // and multi-layer arrays both balance cleanly across all cores.
+        let rows_per_task = (256usize / bw.max(1)).max(1).min(bh.max(1));
 
         for _ in 0..layers {
             for _ in 0..d {
-                let src_end = (in_off + in_surface_bytes).min(data.len());
-                let src = if in_off < src_end {
-                    &data[in_off..src_end]
-                } else {
-                    &[]
-                };
-                let dst = &mut output[out_off..out_off + out_surface_bytes];
-                encode_surface(src, dst, w, h, bw, bh, workers);
+                let mut row_start = 0usize;
+                let mut slice_out = out_off;
+                while row_start < bh {
+                    let row_end = (row_start + rows_per_task).min(bh);
+                    let slice_len = (row_end - row_start) * row_bytes;
+                    tasks.push(SurfaceBand {
+                        in_off,
+                        in_len: in_surface_bytes,
+                        out_off: slice_out,
+                        out_len: slice_len,
+                        w,
+                        h,
+                        bw,
+                        row_start,
+                        row_end,
+                    });
+                    slice_out += slice_len;
+                    row_start = row_end;
+                }
                 in_off += in_surface_bytes;
                 out_off += out_surface_bytes;
             }
@@ -95,45 +163,93 @@ pub fn encode_bc7(
         h = (h >> 1).max(1);
         d = (d >> 1).max(1);
     }
+    debug_assert_eq!(out_off, out_size);
+
+    #[derive(Clone, Copy)]
+    struct SendMutPtr(*mut u8);
+    // SAFETY: Every `SurfaceBand` targets a strictly disjoint `[out_off..out_off + out_len)`
+    // byte range inside `output`.
+    unsafe impl Send for SendMutPtr {}
+    unsafe impl Sync for SendMutPtr {}
+
+    let out_ptr = SendMutPtr(output.as_mut_ptr());
+    crate::worker_pool::parallel_for(tasks.len(), |idx| {
+        let t = &tasks[idx];
+        let src_end = (t.in_off + t.in_len).min(data.len());
+        let src = if t.in_off < src_end {
+            &data[t.in_off..src_end]
+        } else {
+            &[]
+        };
+        let ptr = out_ptr;
+        // SAFETY: `SurfaceBand` intervals are strictly non-overlapping within `0..out_size`.
+        let dst = unsafe { std::slice::from_raw_parts_mut(ptr.0.add(t.out_off), t.out_len) };
+        encode_block_rows(src, dst, t.w, t.h, t.bw, t.row_start, t.row_end);
+    });
 
     output
 }
 
-fn encode_surface(
+/// Encode `bc7_rows` rows of 4x4 BC7 Mode 6 blocks from a tightly-packed
+/// `width x band_height` RGBA8 strip directly into `dst` (used by fused
+/// L1/L2-resident [`crate::decoders::astc::decode_to_bc7`]).
+#[inline]
+pub(crate) fn encode_block_rows_band(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    band_height: usize,
+    bw: usize,
+    bc7_rows: usize,
+) {
+    encode_block_rows(src, dst, width, band_height, bw, 0, bc7_rows);
+}
+
+/// Whether the AVX2 batch encoder can run on this CPU (detected once).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline]
+fn avx2_available() -> bool {
+    static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVX2.get_or_init(|| std::is_x86_feature_detected!("avx2"))
+}
+
+#[inline]
+fn parallel_block_threshold() -> usize {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if avx2_available() {
+        return PARALLEL_BLOCK_THRESHOLD_AVX2;
+    }
+    PARALLEL_BLOCK_THRESHOLD
+}
+
+/// Encode block rows `row_start..row_end` of a tightly-packed `width x height`
+/// RGBA8 surface into `dst`, using AVX2 when available.
+///
+/// Truncated surfaces always take the scalar path, which substitutes opaque
+/// black for missing texels.
+fn encode_block_rows(
     src: &[u8],
     dst: &mut [u8],
     width: usize,
     height: usize,
     bw: usize,
-    bh: usize,
-    workers: usize,
+    row_start: usize,
+    row_end: usize,
 ) {
-    let total_blocks = bw * bh;
-    if workers <= 1 || total_blocks < PARALLEL_BLOCK_THRESHOLD || bh < 4 {
-        encode_block_rows(src, dst, width, height, bw, 0, bh);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if avx2_available() && src.len() >= width * height * 4 {
+        debug_assert_eq!(bw, width.div_ceil(BLOCK_WIDTH));
+        // SAFETY: AVX2 support was just verified.
+        unsafe {
+            super::bc7_simd::encode_block_rows_avx2(src, dst, width, height, row_start, row_end);
+        }
         return;
     }
-
-    let rows_per_worker = bh.div_ceil(workers).max(1);
-    let row_bytes = bw * BLOCK_BYTES;
-
-    std::thread::scope(|scope| {
-        let mut rem = dst;
-        let mut row_start = 0usize;
-        while row_start < bh {
-            let row_end = (row_start + rows_per_worker).min(bh);
-            let slice_len = (row_end - row_start) * row_bytes;
-            let (band, rest) = rem.split_at_mut(slice_len);
-            rem = rest;
-            scope.spawn(move || {
-                encode_block_rows(src, band, width, height, bw, row_start, row_end);
-            });
-            row_start = row_end;
-        }
-    });
+    encode_block_rows_scalar(src, dst, width, height, bw, row_start, row_end);
 }
 
-fn encode_block_rows(
+/// Portable encoder and bit-exact reference for the AVX2 path.
+fn encode_block_rows_scalar(
     src: &[u8],
     dst: &mut [u8],
     width: usize,
@@ -244,7 +360,7 @@ fn pack_mode6_direct(q0: [u8; 4], q1: [u8; 4], p0: u8, p1: u8, indices: &[u8; 16
     (low, high)
 }
 
-/// Ultra-fast single-block BC7 Mode 6 encoder (~30 ns/block on a single core).
+/// Scalar single-block BC7 Mode 6 encoder.
 #[inline(always)]
 fn encode_block_mode6_fast(pixels: &[[u8; 4]; 16]) -> (u64, u64) {
     // 1. Single-pass per-channel bounding box.
@@ -593,5 +709,307 @@ mod tests {
             4.0 / (dt_ms / 1000.0)
         );
         assert!(psnr > 45.0, "expected >45 dB PSNR, got {psnr:.2} dB");
+    }
+
+    /// SplitMix64: deterministic test data without a dependency.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            (self.next() >> 32) % n
+        }
+
+        fn rgba(&mut self) -> [u8; 4] {
+            (self.next() as u32).to_le_bytes()
+        }
+    }
+
+    type Block = [[u8; 4]; 16];
+
+    /// Block families that together reach every branch of the encoder.
+    const BLOCK_KINDS: u64 = 12;
+
+    fn test_block(kind: u64, rng: &mut Rng) -> Block {
+        let (a, b) = (rng.rgba(), rng.rgba());
+        let split = rng.below(17) as usize;
+        let amplitude = 1 + rng.below(64);
+        let channels = rng.below(16);
+        let slope: [i32; 8] = std::array::from_fn(|_| rng.below(41) as i32 - 20);
+        std::array::from_fn(|t| {
+            let noise = rng.rgba();
+            let jitter: [u8; 4] = std::array::from_fn(|_| rng.below(amplitude) as u8);
+            std::array::from_fn(|c| {
+                let selected = (channels >> c) & 1 == 1;
+                match kind {
+                    // Constant colour.
+                    0 => a[c],
+                    // Opaque and translucent white noise.
+                    1 if c == 3 => 255,
+                    1 | 2 => noise[c],
+                    // Low-contrast texture, opaque and translucent.
+                    3 if c == 3 => 255,
+                    3 | 4 => a[c].saturating_add(jitter[c]),
+                    // Two colours with every possible population split.
+                    5 => [a[c], b[c]][usize::from(t < split)],
+                    // Black/white corners: the largest possible axis.
+                    6 => 255 * u8::from((t < split) == selected),
+                    7 => 255 * (noise[c] & 1),
+                    // Planar gradients, including anti-correlated channels.
+                    8 => {
+                        let (x, y) = ((t % 4) as i32, (t / 4) as i32);
+                        (i32::from(a[c]) + slope[c] * x + slope[c + 4] * y).clamp(0, 255) as u8
+                    }
+                    // Only some channels vary (dominant-channel choice, alpha-only).
+                    9 => a[c].saturating_add(if selected { jitter[c] } else { 0 }),
+                    // Greyscale: the RGB spreads always tie.
+                    10 => a[0].saturating_add(jitter[0]),
+                    // One-step differences: p-bit ties and coincident endpoints.
+                    _ => a[c] ^ (noise[c] & 1),
+                }
+            })
+        })
+    }
+
+    /// Lay out `blocks` as an image `blocks_per_row` blocks wide.
+    fn tile_blocks(blocks: &[Block], blocks_per_row: usize) -> Vec<u8> {
+        assert_eq!(blocks.len() % blocks_per_row, 0);
+        let mut rgba = Vec::with_capacity(blocks.len() * 64);
+        for row in blocks.chunks_exact(blocks_per_row) {
+            for y in 0..4 {
+                for block in row {
+                    rgba.extend_from_slice(block[y * 4..y * 4 + 4].as_flattened());
+                }
+            }
+        }
+        rgba
+    }
+
+    fn encode_scalar(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
+        let (bw, bh) = (w.div_ceil(4), h.div_ceil(4));
+        let mut out = vec![0u8; bw * bh * BLOCK_BYTES];
+        encode_block_rows_scalar(rgba, &mut out, w, h, bw, 0, bh);
+        out
+    }
+
+    fn encode_dispatched(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
+        let (bw, bh) = (w.div_ceil(4), h.div_ceil(4));
+        let mut out = vec![0u8; bw * bh * BLOCK_BYTES];
+        encode_block_rows_band(rgba, &mut out, w, h, bw, bh);
+        out
+    }
+
+    /// The dispatched encoder (AVX2 where available) must match the scalar one.
+    #[test]
+    fn bc7_dispatched_matches_scalar_on_130k_blocks() {
+        const BLOCKS_PER_ROW: usize = 128;
+        const BLOCKS: usize = BLOCKS_PER_ROW * 84;
+        let mut rng = Rng(1);
+
+        // One family per image, then all families mixed within each batch.
+        for kind in 0..=BLOCK_KINDS {
+            let blocks: Vec<Block> = (0..BLOCKS)
+                .map(|_| {
+                    let kind = if kind == BLOCK_KINDS {
+                        rng.below(BLOCK_KINDS)
+                    } else {
+                        kind
+                    };
+                    test_block(kind, &mut rng)
+                })
+                .collect();
+            let rgba = tile_blocks(&blocks, BLOCKS_PER_ROW);
+            let (w, h) = (BLOCKS_PER_ROW * 4, BLOCKS / BLOCKS_PER_ROW * 4);
+            let scalar = encode_scalar(&rgba, w, h);
+            let dispatched = encode_dispatched(&rgba, w, h);
+            for (i, block) in blocks.iter().enumerate() {
+                let range = i * BLOCK_BYTES..(i + 1) * BLOCK_BYTES;
+                assert_eq!(
+                    dispatched[range.clone()],
+                    scalar[range],
+                    "kind {kind} block {i} diverged: {block:?}"
+                );
+            }
+        }
+    }
+
+    /// A block's encoding must not depend on its neighbours or batch position.
+    #[test]
+    fn bc7_single_block_images_match_scalar_and_batched_encoding() {
+        let mut rng = Rng(2);
+        let blocks: Vec<Block> = (0..64 * BLOCK_KINDS)
+            .map(|i| test_block(i % BLOCK_KINDS, &mut rng))
+            .collect();
+        let batched = encode_dispatched(&tile_blocks(&blocks, 64), 256, blocks.len() / 16);
+        for (block, batched) in blocks.iter().zip(batched.chunks_exact(BLOCK_BYTES)) {
+            let (low, high) = encode_block_mode6_fast(block);
+            let expected = [low.to_le_bytes(), high.to_le_bytes()].concat();
+            assert_eq!(encode_bc7(block.as_flattened(), 4, 4, 1, 1, 1), expected);
+            assert_eq!(batched, expected);
+        }
+    }
+
+    #[test]
+    fn bc7_dispatched_matches_scalar_for_every_edge_size() {
+        let mut rng = Rng(3);
+        for w in 1..=70usize {
+            for h in 1..=9usize {
+                let rgba: Vec<u8> = (0..w * h).flat_map(|_| rng.rgba()).collect();
+                assert_eq!(
+                    encode_dispatched(&rgba, w, h),
+                    encode_scalar(&rgba, w, h),
+                    "{w}x{h}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bc7_dispatched_matches_scalar_on_row_subranges_and_truncated_input() {
+        let (w, h) = (75usize, 30usize);
+        let (bw, bh) = (w.div_ceil(4), h.div_ceil(4));
+        let row_bytes = bw * BLOCK_BYTES;
+        let mut rng = Rng(4);
+        let rgba: Vec<u8> = (0..w * h).flat_map(|_| rng.rgba()).collect();
+
+        let whole = encode_scalar(&rgba, w, h);
+        for start in 0..bh {
+            for end in start..=bh {
+                let mut out = vec![0u8; (end - start) * row_bytes];
+                encode_block_rows(&rgba, &mut out, w, h, bw, start, end);
+                assert_eq!(out, whole[start * row_bytes..end * row_bytes]);
+            }
+        }
+
+        for len in [0, 1, 3, 4, 301, rgba.len() / 2, rgba.len() - 1] {
+            let truncated = &rgba[..len];
+            assert_eq!(
+                encode_dispatched(truncated, w, h),
+                encode_scalar(truncated, w, h),
+                "{len} source bytes"
+            );
+        }
+    }
+
+    /// Mips, layers and depth slices through the worker pool.
+    #[test]
+    fn bc7_parallel_mip_chain_matches_scalar_surfaces() {
+        let (w, h, d, levels, layers) = (517usize, 259usize, 2usize, 5usize, 2usize);
+        let mut rng = Rng(5);
+        let mut rgba = Vec::new();
+        let mut expected = Vec::new();
+        for l in 0..levels {
+            let (lw, lh, ld) = ((w >> l).max(1), (h >> l).max(1), (d >> l).max(1));
+            for _ in 0..layers * ld {
+                let base = rng.rgba();
+                let surface: Vec<u8> = (0..lw * lh)
+                    .flat_map(|_| base.map(|c| c.saturating_add(rng.below(24) as u8)))
+                    .collect();
+                expected.extend(encode_scalar(&surface, lw, lh));
+                rgba.extend(surface);
+            }
+        }
+        assert!(expected.len() / BLOCK_BYTES >= parallel_block_threshold());
+        assert_eq!(encode_bc7(&rgba, w, h, d, levels, layers), expected);
+    }
+
+    #[test]
+    fn bc7_dispatched_matches_scalar_on_astc_decoded_blocks() {
+        use crate::decoders::astc::{BlockSize, decode_to_bc7, decode_to_rgba8};
+
+        let mut rng = Rng(6);
+        let mut varied_blocks = 0usize;
+        for (bw, bh) in [
+            (4usize, 4usize),
+            (5, 5),
+            (6, 6),
+            (8, 5),
+            (8, 8),
+            (10, 10),
+            (12, 12),
+        ] {
+            // Random ASTC blocks: a mix of every valid mode and error blocks. The odd
+            // size also covers partial blocks on both edges.
+            let (w, h) = (bw * 24 + 3, bh * 16 + 1);
+            let astc: Vec<u8> = (0..w.div_ceil(bw) * h.div_ceil(bh) * 2)
+                .flat_map(|_| rng.next().to_le_bytes())
+                .collect();
+            let block_size = || BlockSize {
+                width: bw,
+                height: bh,
+            };
+            let rgba = decode_to_rgba8(&astc, block_size(), w, h, 1, 1, 1).data;
+            let scalar = encode_scalar(&rgba, w, h);
+            // Constant blocks have all-zero indices.
+            varied_blocks += scalar
+                .chunks_exact(BLOCK_BYTES)
+                .filter(|block| block[9..].iter().any(|&b| b != 0))
+                .count();
+            assert_eq!(encode_dispatched(&rgba, w, h), scalar, "ASTC {bw}x{bh}");
+            assert_eq!(
+                decode_to_bc7(&astc, block_size(), w, h, 1, 1, 1),
+                scalar,
+                "fused ASTC {bw}x{bh}"
+            );
+        }
+        assert!(varied_blocks > 1000, "only {varied_blocks} varied blocks");
+    }
+
+    /// Prints throughput with `--nocapture`; only the output is asserted.
+    #[test]
+    fn bc7_dispatched_vs_scalar_throughput() {
+        const SIZE: usize = 512;
+        let mut rng = Rng(7);
+        let families: [(&str, u64); 4] = [
+            ("constant", 0),
+            ("opaque texture", 3),
+            ("alpha texture", 4),
+            ("noise", 2),
+        ];
+        for (name, kind) in families {
+            let blocks: Vec<Block> = (0..SIZE * SIZE / 16)
+                .map(|_| test_block(kind, &mut rng))
+                .collect();
+            let rgba = tile_blocks(&blocks, SIZE / 4);
+            let best_ns = |reps: usize, encode: &mut dyn FnMut()| {
+                let mut best = f64::INFINITY;
+                for _ in 0..reps {
+                    let start = std::time::Instant::now();
+                    encode();
+                    best = best.min(start.elapsed().as_secs_f64());
+                }
+                best * 1e9 / blocks.len() as f64
+            };
+            // The single-core runs reuse their output so that they time only the
+            // encoder; `encode_bc7` always allocates.
+            let (bw, bh) = (SIZE / 4, SIZE / 4);
+            let mut scalar = vec![0u8; blocks.len() * BLOCK_BYTES];
+            let mut single = scalar.clone();
+            let mut pool = Vec::new();
+            let scalar_ns = best_ns(3, &mut || {
+                encode_block_rows_scalar(&rgba, &mut scalar, SIZE, SIZE, bw, 0, bh);
+            });
+            let single_ns = best_ns(10, &mut || {
+                encode_block_rows(&rgba, &mut single, SIZE, SIZE, bw, 0, bh);
+            });
+            let pool_ns = best_ns(10, &mut || {
+                pool = encode_bc7(&rgba, SIZE, SIZE, 1, 1, 1);
+            });
+            assert_eq!(single, scalar);
+            assert_eq!(pool, scalar);
+            eprintln!(
+                "BC7 {name:>14}: scalar {scalar_ns:6.1} ns/block, dispatched {single_ns:5.1} \
+                 ({:.1}x), worker pool {pool_ns:5.1} ({:.1}x)",
+                scalar_ns / single_ns,
+                scalar_ns / pool_ns
+            );
+        }
     }
 }

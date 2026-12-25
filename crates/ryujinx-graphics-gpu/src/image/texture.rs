@@ -143,7 +143,6 @@ use ryujinx_graphics_gal::{
     TextureCreateInfo,
 };
 use ryujinx_graphics_texture::decoders::{astc, bc6, bc7, bcn, etc2};
-use ryujinx_graphics_texture::encoders::bc7 as bc7_encoder;
 use ryujinx_graphics_texture::layout_converter::{
     convert_block_linear_to_linear_multilevel_with_order, convert_linear_strided_to_linear,
     convert_linear_to_block_linear_multilevel_with_order, convert_linear_to_linear_strided,
@@ -157,10 +156,15 @@ use ryujinx_graphics_texture::size_info::SizeInfo;
 use ryujinx_memory::range::MultiRange;
 
 use crate::gpu_context::GpuContext;
+use crate::image::host_data_cache::{self, HostDataKey};
 use crate::image::lru_list::NodeId;
 use crate::image::texture_compatibility;
 use crate::image::texture_create_info_factory::get_create_info_with_recompression;
 use crate::image::texture_group::TextureGroup;
+use crate::image::texture_group_handle::{
+    FLUSH_BALANCE_INCREMENT, FLUSH_BALANCE_MAX, FLUSH_BALANCE_MIN, FLUSH_BALANCE_THRESHOLD,
+    FLUSH_BALANCE_WRITE_COST,
+};
 use crate::image::{
     TextureInfo, TextureMatchQuality, TextureScaleMode, TextureSearchFlags,
     TextureViewCompatibility,
@@ -305,28 +309,20 @@ fn convert_host_incompatible_format(
 
     // ASTC is unsupported on essentially all desktop GPUs.
     if !caps.supports_astc_compression && format.is_astc() {
-        let decoded = astc::decode_to_rgba8(
-            &linear,
-            astc::BlockSize {
-                width: block_width as usize,
-                height: block_height as usize,
-            },
-            w,
-            h,
-            d,
-            lv,
-            ly,
-        );
+        let block = astc::BlockSize {
+            width: block_width as usize,
+            height: block_height as usize,
+        };
 
         if texture_compatibility::can_recompress_astc_to_bc7(
             target,
             caps,
             enable_texture_recompression,
         ) {
-            return bc7_encoder::encode_bc7(&decoded.data, w, h, d, lv, ly);
+            return astc::decode_to_bc7(&linear, block, w, h, d, lv, ly);
         }
 
-        return decoded.data;
+        return astc::decode_to_rgba8(&linear, block, w, h, d, lv, ly).data;
     }
 
     // ETC2 is likewise unsupported on desktop GPUs.
@@ -600,6 +596,22 @@ struct TextureReadbackState {
     sync_action_registered: bool,
     /// Host sync number at which `flush_buffer` contains the latest GPU write.
     flushed_sync: u64,
+    /// Balance of CPU reads to copies into `flush_buffer`, following the flush
+    /// balance of texture group handles.
+    flush_balance: i32,
+}
+
+impl TextureReadbackState {
+    fn modify_flush_balance(&mut self, modifier: i32) {
+        self.flush_balance =
+            (self.flush_balance + modifier).clamp(FLUSH_BALANCE_MIN, FLUSH_BALANCE_MAX);
+    }
+
+    /// Whether the CPU reads the texture often enough to make its content
+    /// available as soon as possible.
+    const fn is_read_often(&self) -> bool {
+        self.flush_balance - FLUSH_BALANCE_WRITE_COST > FLUSH_BALANCE_THRESHOLD
+    }
 }
 
 impl Default for TextureReadbackState {
@@ -609,6 +621,8 @@ impl Default for TextureReadbackState {
             flush_buffer_size: 0,
             sync_action_registered: false,
             flushed_sync: 0,
+            // Linear textures are presumed to be used for readback initially.
+            flush_balance: FLUSH_BALANCE_THRESHOLD + FLUSH_BALANCE_INCREMENT,
         }
     }
 }
@@ -676,6 +690,9 @@ pub struct Texture<R: Renderer> {
     is_view_texture: bool,
     /// Immutable flag caching `info.is_linear` at creation for lock-free fast-path checks.
     is_linear_hint: bool,
+    /// Immutable flag caching `info.target == Target::TextureBuffer` at creation
+    /// so binding commits classify slots without locking or copying `TextureInfo`.
+    is_buffer_hint: bool,
 
     // -- Mutable state --
     state: RwLock<TextureState<R>>,
@@ -689,7 +706,7 @@ pub struct Texture<R: Renderer> {
     /// means all CPU tracking handles are clean so `synchronize_memory` exits in ~1 ns.
     group_dirty: Arc<AtomicBool>,
     /// Lock-free mirror of `!copy_deps.deferred.is_empty()`.
-    has_deferred_copies: AtomicBool,
+    has_deferred_copies: Arc<AtomicBool>,
     /// Lock-free mirror of `!copy_deps.links.is_empty()` for root storage textures.
     has_copy_links: AtomicBool,
     /// Lock-free hint that `signal_modified()` has already marked this root
@@ -756,6 +773,18 @@ pub struct Texture<R: Renderer> {
     va_stamp_remap: AtomicU64,
     va_stamp_l0_start: AtomicU64,
     va_stamp_l0_end: AtomicU64,
+    /// Whether ASTC data is re-encoded to BC7 for this texture. Fixed before the
+    /// host texture is created and shared by its views, so that a decision made
+    /// under VRAM pressure never applies to textures that already exist.
+    recompress_astc: AtomicBool,
+    /// Presented frame at which a 1x staging texture was last needed.
+    staging_used_frame: AtomicU64,
+    /// Whether `TextureCache` already tracks this texture for VRAM pressure
+    /// eviction independently of the `AutoDeleteCache`.
+    pressure_tracked: AtomicBool,
+    /// Whether this texture was created to be sampled, with content from guest
+    /// memory, rather than as a render target or copy destination.
+    sampler_owned: AtomicBool,
 }
 
 impl<R: Renderer> Drop for Texture<R> {
@@ -774,14 +803,20 @@ unsafe impl<R: Renderer> Sync for Texture<R> {}
 
 /// Shared cross-thread invalidation queue owned by a [`TexturePool`](crate::image::texture_pool::TexturePool).
 ///
-/// Mirrors the thread-safe side of C# `TexturePool.ForceRemove` /
-/// `TexturePool.QueueUpdateMapping`: `TextureCache::memory_unmapped_handler`
-/// and overlap eviction push invalidated pool slot IDs here without needing
-/// exclusive access to the channel's `TexturePoolCache`.
+/// Mirrors the thread-safe side of C# `TexturePool.ForceRemove` (`pending_ids`)
+/// and `TexturePool.QueueUpdateMapping` (`pending_remaps`):
+/// `TextureCache::memory_unmapped_handler` and overlap eviction push pool slot
+/// IDs here without needing exclusive access to the channel's
+/// `TexturePoolCache`.
 #[derive(Default)]
 pub(crate) struct TexturePoolInvalidator {
+    /// Slots whose texture must be dropped unconditionally.
     pending_ids: Mutex<Vec<i32>>,
     has_pending: AtomicBool,
+    /// Slots whose GPU VA mapping may have changed and must be compared against
+    /// the texture's physical range before deciding whether to drop it.
+    pending_remaps: Mutex<Vec<i32>>,
+    has_pending_remaps: AtomicBool,
 }
 
 impl TexturePoolInvalidator {
@@ -803,6 +838,26 @@ impl TexturePoolInvalidator {
             return Vec::new();
         }
         std::mem::take(&mut *self.pending_ids.lock())
+    }
+
+    /// Queue pool entry `id` for a mapping check on next pool use.
+    pub(crate) fn push_remap(&self, id: i32) {
+        self.pending_remaps.lock().push(id);
+        self.has_pending_remaps.store(true, Ordering::Release);
+    }
+
+    /// Fast-path lock-free check for pending mapping checks.
+    #[inline]
+    pub(crate) fn has_pending_remaps(&self) -> bool {
+        self.has_pending_remaps.load(Ordering::Acquire)
+    }
+
+    /// Drain all slot IDs queued for a mapping check.
+    pub(crate) fn take_pending_remaps(&self) -> Vec<i32> {
+        if !self.has_pending_remaps.swap(false, Ordering::AcqRel) {
+            return Vec::new();
+        }
+        std::mem::take(&mut *self.pending_remaps.lock())
     }
 }
 
@@ -838,6 +893,7 @@ impl<R: Renderer> Texture<R> {
             1.0
         };
 
+        let recompress_astc = AtomicBool::new(context.config().enable_texture_recompression);
         let tex = Arc::new(Self {
             context,
             physical_memory,
@@ -847,6 +903,7 @@ impl<R: Renderer> Texture<R> {
             first_level: 0,
             is_view_texture: false,
             is_linear_hint: info.is_linear,
+            is_buffer_hint: info.target == Target::TextureBuffer,
             state: RwLock::new(TextureState {
                 info,
                 host_texture: None,
@@ -877,7 +934,7 @@ impl<R: Renderer> Texture<R> {
             reference_count: AtomicI32::new(0),
             disposed: AtomicBool::new(false),
             group_dirty: Arc::new(AtomicBool::new(true)),
-            has_deferred_copies: AtomicBool::new(false),
+            has_deferred_copies: Arc::new(AtomicBool::new(false)),
             has_copy_links: AtomicBool::new(false),
             gpu_modified_fast: AtomicBool::new(false),
             self_weak: RwLock::new(Weak::new()),
@@ -902,6 +959,10 @@ impl<R: Renderer> Texture<R> {
             va_stamp_remap: AtomicU64::new(0),
             va_stamp_l0_start: AtomicU64::new(0),
             va_stamp_l0_end: AtomicU64::new(0),
+            recompress_astc,
+            staging_used_frame: AtomicU64::new(0),
+            pressure_tracked: AtomicBool::new(false),
+            sampler_owned: AtomicBool::new(false),
         });
 
         // Self-referential: storage points to self.
@@ -929,6 +990,7 @@ impl<R: Renderer> Texture<R> {
             Arc::clone(&physical_memory),
         );
 
+        let recompress_astc = AtomicBool::new(context.config().enable_texture_recompression);
         let tex = Arc::new(Self {
             context,
             physical_memory,
@@ -938,6 +1000,7 @@ impl<R: Renderer> Texture<R> {
             first_level: 0,
             is_view_texture: false,
             is_linear_hint: info.is_linear,
+            is_buffer_hint: info.target == Target::TextureBuffer,
             state: RwLock::new(TextureState {
                 info,
                 host_texture: None,
@@ -968,7 +1031,7 @@ impl<R: Renderer> Texture<R> {
             reference_count: AtomicI32::new(0),
             disposed: AtomicBool::new(false),
             group_dirty: Arc::new(AtomicBool::new(false)),
-            has_deferred_copies: AtomicBool::new(false),
+            has_deferred_copies: Arc::new(AtomicBool::new(false)),
             has_copy_links: AtomicBool::new(false),
             gpu_modified_fast: AtomicBool::new(false),
             self_weak: RwLock::new(Weak::new()),
@@ -993,6 +1056,10 @@ impl<R: Renderer> Texture<R> {
             va_stamp_remap: AtomicU64::new(0),
             va_stamp_l0_start: AtomicU64::new(0),
             va_stamp_l0_end: AtomicU64::new(0),
+            recompress_astc,
+            staging_used_frame: AtomicU64::new(0),
+            pressure_tracked: AtomicBool::new(false),
+            sampler_owned: AtomicBool::new(false),
         });
 
         *tex.self_weak.write() = Arc::downgrade(&tex);
@@ -1013,11 +1080,14 @@ impl<R: Renderer> Texture<R> {
         first_level: i32,
         scale_factor: f32,
         scale_mode: TextureScaleMode,
+        group_dirty: Arc<AtomicBool>,
+        has_deferred_copies: Arc<AtomicBool>,
     ) -> Arc<Self> {
         let depth = info.get_depth();
         let layers = info.get_layers();
         let can_force_aniso = can_texture_force_anisotropy(&info);
 
+        let recompress_astc = AtomicBool::new(context.config().enable_texture_recompression);
         let tex = Arc::new(Self {
             context,
             physical_memory,
@@ -1027,6 +1097,7 @@ impl<R: Renderer> Texture<R> {
             first_level,
             is_view_texture: true,
             is_linear_hint: info.is_linear,
+            is_buffer_hint: info.target == Target::TextureBuffer,
             state: RwLock::new(TextureState {
                 info,
                 host_texture: None,
@@ -1056,8 +1127,8 @@ impl<R: Renderer> Texture<R> {
             }),
             reference_count: AtomicI32::new(0),
             disposed: AtomicBool::new(false),
-            group_dirty: Arc::new(AtomicBool::new(true)),
-            has_deferred_copies: AtomicBool::new(false),
+            group_dirty,
+            has_deferred_copies,
             has_copy_links: AtomicBool::new(false),
             gpu_modified_fast: AtomicBool::new(false),
             self_weak: RwLock::new(Weak::new()),
@@ -1082,6 +1153,10 @@ impl<R: Renderer> Texture<R> {
             va_stamp_remap: AtomicU64::new(0),
             va_stamp_l0_start: AtomicU64::new(0),
             va_stamp_l0_end: AtomicU64::new(0),
+            recompress_astc,
+            staging_used_frame: AtomicU64::new(0),
+            pressure_tracked: AtomicBool::new(false),
+            sampler_owned: AtomicBool::new(false),
         });
 
         *tex.self_weak.write() = Arc::downgrade(&tex);
@@ -1152,6 +1227,14 @@ impl<R: Renderer> Texture<R> {
         self.range.read().clone()
     }
 
+    /// Whether this texture's physical `MultiRange` equals `range`, without
+    /// cloning (heap-allocating) the stored range.
+    #[inline]
+    #[must_use]
+    pub fn range_equals(&self, range: &MultiRange) -> bool {
+        *self.range.read() == *range
+    }
+
     /// Returns `true` if any sub-range in this texture's physical `MultiRange`
     /// is unmapped (`PTE_UNMAPPED`), without cloning the range.
     #[inline]
@@ -1170,6 +1253,19 @@ impl<R: Renderer> Texture<R> {
         self.va_stamp_l0_start.store(stamp.1, Ordering::Relaxed);
         self.va_stamp_l0_end.store(stamp.2, Ordering::Relaxed);
         self.va_stamp_valid.store(true, Ordering::Release);
+    }
+
+    /// Clears `changed_mapping` after a caller compared the live GPU page table
+    /// at this texture's `gpu_address` with its physical range and found them
+    /// equal, making the texture eligible for the O(1) lookup path again.
+    ///
+    /// Safe against a concurrent unmap: that thread bumps the page-table
+    /// generations after this point (so any stamp recorded here stops matching)
+    /// and then sets `changed_mapping` again from [`Self::update_pool_mappings`].
+    pub(crate) fn note_mapping_verified(&self) {
+        if self.changed_mapping() {
+            self.state.write().changed_mapping = false;
+        }
     }
 
     /// Returns `true` if `memory_manager`'s GPU VA page-table mapping over this
@@ -1213,7 +1309,8 @@ impl<R: Renderer> Texture<R> {
     #[inline]
     #[must_use]
     pub fn cache_accounting_size(&self) -> u64 {
-        if self.is_view_texture || self.is_sparse_virtual() {
+        // Buffer textures are views over `BufferCache` storage and own no memory.
+        if self.is_view_texture || self.is_buffer_hint || self.is_sparse_virtual() {
             return 0;
         }
         let host = self.host_memory_bytes.load(Ordering::Acquire);
@@ -1233,7 +1330,9 @@ impl<R: Renderer> Texture<R> {
     /// Stamp the GPU sequence number at which this texture was last used.
     #[inline]
     pub fn touch_used_seq(&self, seq: i32) {
-        self.last_used_seq.store(seq, Ordering::Relaxed);
+        if self.last_used_seq.load(Ordering::Relaxed) != seq {
+            self.last_used_seq.store(seq, Ordering::Relaxed);
+        }
     }
 
     /// Last GPU sequence number at which this texture was bound/used.
@@ -1244,9 +1343,20 @@ impl<R: Renderer> Texture<R> {
     }
 
     /// Stamp the presented frame number at which this texture was last used.
+    ///
+    /// Using a view also stamps its root storage: only storage textures are
+    /// tracked by the VRAM budgets, and they must not look idle while sampled
+    /// exclusively through views.
     #[inline]
     pub fn touch_used_frame(&self, frame: u64) {
-        self.last_used_frame.store(frame, Ordering::Relaxed);
+        if self.last_used_frame.load(Ordering::Relaxed) != frame {
+            self.last_used_frame.store(frame, Ordering::Relaxed);
+            if self.is_view_texture {
+                if let Some(storage) = self.parent_storage.read().as_ref() {
+                    storage.last_used_frame.store(frame, Ordering::Relaxed);
+                }
+            }
+        }
     }
 
     /// Last presented frame number at which this texture was bound/lifted/sampled.
@@ -1261,6 +1371,73 @@ impl<R: Renderer> Texture<R> {
     #[must_use]
     pub const fn is_astc(&self) -> bool {
         self.is_astc_format
+    }
+
+    /// Whether ASTC data of this texture is re-encoded to BC7 for the host.
+    #[inline]
+    #[must_use]
+    pub fn recompresses_astc(&self) -> bool {
+        self.recompress_astc.load(Ordering::Relaxed)
+    }
+
+    /// Choose whether ASTC data of this texture is re-encoded to BC7. Has to be
+    /// called before the host texture is created, whose format depends on it.
+    pub(crate) fn set_recompress_astc(&self, recompress: bool) {
+        debug_assert!(!self.host_texture_present());
+        self.recompress_astc.store(recompress, Ordering::Relaxed);
+    }
+
+    /// Mark this texture as tracked for VRAM pressure eviction, or not. Returns
+    /// the previous state.
+    pub(crate) fn set_pressure_tracked(&self, tracked: bool) -> bool {
+        self.pressure_tracked.swap(tracked, Ordering::Relaxed)
+    }
+
+    /// Mark this texture as created for sampling.
+    pub(crate) fn mark_sampler_owned(&self) {
+        self.sampler_owned.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether this texture was created for sampling.
+    #[must_use]
+    pub(crate) fn is_sampler_owned(&self) -> bool {
+        self.sampler_owned.load(Ordering::Relaxed)
+    }
+
+    /// Whether the current content could be loaded again from guest memory after
+    /// [`Self::flush_if_modified`], so that dropping the host texture loses nothing.
+    #[must_use]
+    pub fn is_restorable(&self) -> bool {
+        let info = self.info();
+        if !texture_compatibility::can_texture_flush(
+            &info,
+            self.context.capabilities(),
+            self.recompresses_astc(),
+        ) {
+            return false;
+        }
+        // A pending copy clears the modified flag of every slice, including those
+        // it does not overwrite.
+        if self.has_deferred_copies() && info.get_slices() * info.levels > 1 {
+            return false;
+        }
+        // GPU data is not flushed over newer CPU writes, not even next to them.
+        !(self.is_gpu_modified() && self.check_modified(false))
+    }
+
+    /// Returns `true` if this is a `Target::TextureBuffer` texture (lock-free).
+    #[inline]
+    #[must_use]
+    pub const fn is_buffer_texture(&self) -> bool {
+        self.is_buffer_hint
+    }
+
+    /// Reads `(scale_factor, invalidated_sequence)` under a single lock.
+    #[inline]
+    #[must_use]
+    pub(crate) fn binding_state(&self) -> (f32, i32) {
+        let state = self.state.read();
+        (state.scale_factor, state.invalidated_sequence)
     }
 
     /// Mark this texture (and its root storage, if a view) as referenced by a
@@ -1302,7 +1479,7 @@ impl<R: Renderer> Texture<R> {
         let Some(ref sparse_mtx) = self.sparse_vt else {
             return;
         };
-        let enable_recompression = self.context.config().enable_texture_recompression;
+        let enable_recompression = self.recompresses_astc();
         let uploads = {
             let mut sparse = sparse_mtx.lock();
             sparse.sync(
@@ -1381,6 +1558,17 @@ impl<R: Renderer> Texture<R> {
         self.state.read().host_texture.is_some()
     }
 
+    /// [`Self::invalidated_sequence`] of the current host texture, or `None` if
+    /// there is no host texture.
+    #[must_use]
+    pub fn host_texture_sequence(&self) -> Option<i32> {
+        let state = self.state.read();
+        state
+            .host_texture
+            .is_some()
+            .then_some(state.invalidated_sequence)
+    }
+
     /// Run `f` with a reference to the host texture (or `None` if not yet
     /// allocated), holding the state read-lock for the call. This is how the
     /// binding layer passes the host texture to the backend pipeline without
@@ -1428,7 +1616,7 @@ impl<R: Renderer> Texture<R> {
         {
             if let Some(host) = state.host_texture.as_ref() {
                 let caps = self.context.capabilities();
-                let recomp = self.context.config().enable_texture_recompression;
+                let recomp = self.recompresses_astc();
                 let mut create_info = get_create_info_with_recompression(
                     &state.info,
                     caps,
@@ -1499,7 +1687,7 @@ impl<R: Renderer> Texture<R> {
             if !hit {
                 if let Some(host) = state.host_texture.as_ref() {
                     let caps = self.context.capabilities();
-                    let recomp = self.context.config().enable_texture_recompression;
+                    let recomp = self.recompresses_astc();
                     // Translate raw guest override format (e.g. `Astc4x4Unorm`) through
                     // `to_host_compatible_format` so desktop GPUs without native ASTC
                     // create a compatible `Bc7Unorm` / `R8G8B8A8Unorm` view.
@@ -1589,8 +1777,22 @@ impl<R: Renderer> Texture<R> {
             {
                 owners.swap_remove(pos);
             }
+            if owners.is_empty() {
+                self.in_direct_bindless.store(false, Ordering::Release);
+            }
         }
         self.decrement_reference_count()
+    }
+
+    /// Removes all pool-owner entries belonging to `pool_address` (used when an
+    /// evicted `TexturePool` is disposed), clearing `in_direct_bindless` once no
+    /// live pool owns this texture so VRAM pressure eviction can reclaim it.
+    pub(crate) fn clear_pool_owners_for(&self, pool_address: u64) {
+        let mut owners = self.pool_owners.write();
+        owners.retain(|o| o.pool_address != pool_address);
+        if owners.is_empty() {
+            self.in_direct_bindless.store(false, Ordering::Release);
+        }
     }
 
     /// Forcibly queues removal of this texture from every pool slot that
@@ -1598,6 +1800,7 @@ impl<R: Renderer> Texture<R> {
     /// refresh (mirrors C# `Texture.RemoveFromPools`).
     pub fn remove_from_pools(&self) {
         let owners = std::mem::take(&mut *self.pool_owners.write());
+        self.in_direct_bindless.store(false, Ordering::Release);
         for owner in owners {
             if let Some(inv) = owner.invalidator.upgrade() {
                 inv.push(owner.id);
@@ -1606,6 +1809,64 @@ impl<R: Renderer> Texture<R> {
         let mut state = self.state.write();
         state.invalidated_sequence = state.invalidated_sequence.wrapping_add(1);
         bump_global_texture_invalidate_gen();
+    }
+
+    /// [`Self::remove_from_pools`] for this storage texture and all of its views,
+    /// each of which keeps the host image alive.
+    pub(crate) fn remove_family_from_pools(&self) {
+        for view in self.child_views() {
+            view.remove_from_pools();
+        }
+        self.remove_from_pools();
+    }
+
+    /// The views created over this storage texture.
+    pub(crate) fn child_views(&self) -> Vec<Arc<Self>> {
+        self.views.read().clone()
+    }
+
+    /// Release the 1x staging textures of a resolution-scaled texture if they were
+    /// not needed for `min_idle_frames` frames, and return their size in bytes.
+    ///
+    /// They only hold data during an upload or a flush and are created again on
+    /// demand, so this never loses content.
+    pub(crate) fn release_idle_staging(&self, cur_frame: u64, min_idle_frames: u64) -> u64 {
+        if cur_frame.saturating_sub(self.staging_used_frame.load(Ordering::Relaxed))
+            < min_idle_frames
+        {
+            return 0;
+        }
+        {
+            let state = self.state.read();
+            if state.flush_host_texture.is_none() && state.set_host_texture.is_none() {
+                return 0;
+            }
+        }
+        let (staging, info) = {
+            let mut state = self.state.write();
+            (
+                [
+                    state.flush_host_texture.take(),
+                    state.set_host_texture.take(),
+                ],
+                state.info,
+            )
+        };
+        let caps = self.context.capabilities();
+        let create_info =
+            get_create_info_with_recompression(&info, caps, 1.0, self.recompresses_astc());
+        let mut released = 0u64;
+        for texture in staging.into_iter().flatten() {
+            ryujinx_graphics_gal::Texture::release(&texture);
+            released = released.saturating_add(compute_host_memory_bytes(&create_info));
+        }
+        released
+    }
+
+    /// Note that a 1x staging texture is about to be used.
+    fn touch_staging(&self) {
+        self.staging_used_frame
+            .store(self.context.frame_number(), Ordering::Relaxed);
     }
 
     /// Called from non-GPU threads when any physical pages backing this texture
@@ -1627,14 +1888,22 @@ impl<R: Renderer> Texture<R> {
         }
     }
 
-    /// Queue pool-slot re-resolution after a GPU VA unmap/remap completes
-    /// (mirrors C# `Texture.UpdatePoolMappings`).
+    /// Queue a mapping check for every pool slot that references this texture
+    /// after a GPU VA unmap/remap completes (mirrors C#
+    /// `Texture.UpdatePoolMappings`).
+    ///
+    /// The pools keep the texture when its pages turn out not to have moved.
+    /// Unmapped ranges are matched by *physical* address, so remapping one
+    /// sparse tile also reports every dense texture aliasing the same memory;
+    /// dropping those outright would destroy, reload and (for ASTC) re-decode
+    /// them on every remap.
     pub fn update_pool_mappings(&self) {
-        {
-            let mut state = self.state.write();
-            state.changed_mapping = true;
+        self.state.write().changed_mapping = true;
+        for owner in self.pool_owners.read().iter() {
+            if let Some(inv) = owner.invalidator.upgrade() {
+                inv.push_remap(owner.id);
+            }
         }
-        self.remove_from_pools();
     }
 
     /// Returns true if exactly one reference remains.
@@ -1791,7 +2060,10 @@ impl<R: Renderer> Texture<R> {
             first_level,
             scale_factor,
             scale_mode,
+            Arc::clone(&storage.group_dirty),
+            Arc::clone(&storage.has_deferred_copies),
         );
+        view.set_recompress_astc(storage.recompresses_astc());
         let create_info = view.make_create_info();
         let host_view = storage.with_host_texture(|host| {
             host.map(|h| {
@@ -1902,6 +2174,15 @@ impl<R: Renderer> Texture<R> {
         if std::ptr::eq(self, dest) {
             return false;
         }
+        if self.is_astc_format
+            && dest.is_astc_format
+            && self.recompresses_astc() != dest.recompresses_astc()
+        {
+            // One is BC7 and the other RGBA8, which cannot be copied into each
+            // other. The GPU never writes ASTC data, so guest memory has it too.
+            dest.synchronize_full();
+            return true;
+        }
         let src_scale = self.scale_factor();
         let dst_scale = dest.scale_factor();
         let src_info = self.info();
@@ -1914,7 +2195,7 @@ impl<R: Renderer> Texture<R> {
                 == dst_info.format_info.format.is_depth_or_stencil();
         if needs_scale_blit {
             let caps = self.context.capabilities();
-            let recomp = self.context.config().enable_texture_recompression;
+            let recomp = self.recompresses_astc();
             let src_ci = get_create_info_with_recompression(&src_info, caps, src_scale, recomp);
             let dst_ci = get_create_info_with_recompression(&dst_info, caps, dst_scale, recomp);
             let override_format = resolve_blit_format(&src_ci, &dst_ci, src_written_fmt);
@@ -2023,6 +2304,11 @@ impl<R: Renderer> Texture<R> {
         let Some(storage) = self.storage_texture_from_ref() else {
             return;
         };
+        if !storage.has_copy_links.load(Ordering::Acquire)
+            && !storage.has_deferred_copies.load(Ordering::Acquire)
+        {
+            return;
+        }
         let end_layer = first_layer + slices;
         let end_level = first_level + levels;
         let targets: Vec<(Arc<Self>, i32, i32, i32, i32)> = {
@@ -2115,6 +2401,29 @@ impl<R: Renderer> Texture<R> {
         b_level: i32,
         copy_a_to_b: bool,
     ) -> bool {
+        Self::link_slice_copy_dependency_opt(
+            a,
+            a_layer,
+            a_level,
+            b,
+            b_layer,
+            b_level,
+            copy_a_to_b,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn link_slice_copy_dependency_opt(
+        a: &Arc<Self>,
+        a_layer: i32,
+        a_level: i32,
+        b: &Arc<Self>,
+        b_layer: i32,
+        b_level: i32,
+        copy_a_to_b: bool,
+        copy_initial: bool,
+    ) -> bool {
         let sa = a.storage_texture();
         let sb = b.storage_texture();
         if Arc::ptr_eq(&sa, &sb) {
@@ -2179,6 +2488,10 @@ impl<R: Renderer> Texture<R> {
             dst.set_scale(src.scale_factor());
         }
 
+        if !copy_initial {
+            return false;
+        }
+
         src.synchronize_memory();
         let src_modified = src.is_gpu_modified();
         let should_copy = !src.check_modified(false) && (src_modified || !dst.is_gpu_modified());
@@ -2219,13 +2532,34 @@ impl<R: Renderer> Texture<R> {
         first_level: i32,
         copy_parent_to_child: bool,
     ) -> bool {
+        Self::link_view_copy_dependency_opt(
+            parent,
+            child,
+            first_layer,
+            first_level,
+            copy_parent_to_child,
+            true,
+        )
+    }
+
+    /// Like [`Self::link_view_copy_dependency`], optionally skipping the
+    /// initial pixel copy when the newly created target is about to be fully
+    /// overwritten (`TextureSearchFlags::DISCARD_DATA`).
+    pub fn link_view_copy_dependency_opt(
+        parent: &Arc<Self>,
+        child: &Arc<Self>,
+        first_layer: i32,
+        first_level: i32,
+        copy_parent_to_child: bool,
+        copy_initial: bool,
+    ) -> bool {
         let child_info = child.info();
         let slices = child_info.get_slices().max(1);
         let levels = child_info.levels.max(1);
         let mut any_copied = false;
         for layer in 0..slices {
             for level in 0..levels {
-                any_copied |= Self::link_slice_copy_dependency(
+                any_copied |= Self::link_slice_copy_dependency_opt(
                     parent,
                     first_layer + layer,
                     first_level + level,
@@ -2233,6 +2567,7 @@ impl<R: Renderer> Texture<R> {
                     layer,
                     level,
                     copy_parent_to_child,
+                    copy_initial,
                 );
             }
         }
@@ -2270,6 +2605,18 @@ impl<R: Renderer> Texture<R> {
         b: &Arc<Self>,
         copy_a_to_b: bool,
     ) -> (bool, bool) {
+        Self::link_layout_incompatible_copy_dependencies_opt(a, b, copy_a_to_b, true)
+    }
+
+    /// Like [`Self::link_layout_incompatible_copy_dependencies`], optionally
+    /// skipping the initial pixel copy when the newly created target is about
+    /// to be fully overwritten (`TextureSearchFlags::DISCARD_DATA`).
+    pub fn link_layout_incompatible_copy_dependencies_opt(
+        a: &Arc<Self>,
+        b: &Arc<Self>,
+        copy_a_to_b: bool,
+        copy_initial: bool,
+    ) -> (bool, bool) {
         let sa = a.storage_texture();
         let sb = b.storage_texture();
         if Arc::ptr_eq(&sa, &sb) {
@@ -2299,7 +2646,7 @@ impl<R: Renderer> Texture<R> {
                 ) && texture_compatibility::copy_size_matches(&info_a, &info_b, level_a, level_b)
                 {
                     any_linked = true;
-                    any_copied |= Self::link_slice_copy_dependency(
+                    any_copied |= Self::link_slice_copy_dependency_opt(
                         &sa,
                         layer_a,
                         level_a,
@@ -2307,6 +2654,7 @@ impl<R: Renderer> Texture<R> {
                         layer_b,
                         level_b,
                         copy_a_to_b,
+                        copy_initial,
                     );
                 }
             }
@@ -2409,29 +2757,16 @@ impl<R: Renderer> Texture<R> {
     /// pending deferred GPU-to-GPU slice copies from overlapping alias textures.
     /// Mirrors C# `Texture.SynchronizeMemory`. No-op if no group is attached.
     pub fn synchronize_memory(&self) {
-        // Lock-free ~1 ns fast path for clean root storage textures (99.9%+ of
-        // per-draw texture binds and bindless array entries).
-        if !self.is_view_texture
-            && !self.group_dirty.load(Ordering::Acquire)
+        // Lock-free ~1 ns fast path for BOTH root storage textures and view
+        // textures (views share their parent storage's `group_dirty` and
+        // `has_deferred_copies` atomics).
+        if !self.group_dirty.load(Ordering::Acquire)
             && !self.has_deferred_copies.load(Ordering::Acquire)
         {
             return;
         }
         if self.is_view_texture {
-            let storage_opt = {
-                let guard = self.parent_storage.read();
-                match guard.as_ref() {
-                    Some(storage)
-                        if !storage.is_view_texture
-                            && !storage.group_dirty.load(Ordering::Acquire)
-                            && !storage.has_deferred_copies.load(Ordering::Acquire) =>
-                    {
-                        return;
-                    }
-                    Some(storage) => Some(Arc::clone(storage)),
-                    None => None,
-                }
-            };
+            let storage_opt = self.parent_storage.read().clone();
             if let Some(storage) = storage_opt {
                 storage.synchronize_memory();
                 return;
@@ -2548,9 +2883,10 @@ impl<R: Renderer> Texture<R> {
         }
         let info = state.info;
         let caps = self.context.capabilities();
-        let recomp = self.context.config().enable_texture_recompression;
+        let recomp = self.recompresses_astc();
         let src_ci = get_create_info_with_recompression(&info, caps, 1.0, recomp);
         let dst_ci = get_create_info_with_recompression(&info, caps, scale, recomp);
+        self.touch_staging();
         if state.set_host_texture.is_none() {
             state.set_host_texture = Some(self.context.renderer().create_texture(src_ci));
         }
@@ -2606,9 +2942,10 @@ impl<R: Renderer> Texture<R> {
         }
         let info = state.info;
         let caps = self.context.capabilities();
-        let recomp = self.context.config().enable_texture_recompression;
+        let recomp = self.recompresses_astc();
         let src_ci = get_create_info_with_recompression(&info, caps, 1.0, recomp);
         let dst_ci = get_create_info_with_recompression(&info, caps, scale, recomp);
+        self.touch_staging();
         if state.set_host_texture.is_none() {
             state.set_host_texture = Some(self.context.renderer().create_texture(src_ci));
         }
@@ -2650,7 +2987,7 @@ impl<R: Renderer> Texture<R> {
                 layers: info.get_layers(),
             },
             self.context.capabilities(),
-            self.context.config().enable_texture_recompression,
+            self.recompresses_astc(),
         );
         let uploaded = self.upload_1x_host_data(host_data);
         if uploaded {
@@ -2669,9 +3006,13 @@ impl<R: Renderer> Texture<R> {
         if self.has_deferred_copies.swap(false, Ordering::AcqRel) {
             self.copy_deps.lock().deferred.clear();
         }
-        self.with_group(TextureGroup::reprotect_all);
-        self.group_dirty.store(false, Ordering::Release);
-        self.state.write().has_data = true;
+        if self.group_dirty.load(Ordering::Acquire) {
+            self.group_dirty.store(false, Ordering::Release);
+            self.with_group(TextureGroup::reprotect_all);
+        }
+        if !self.state.read().has_data {
+            self.state.write().has_data = true;
+        }
     }
 
     /// Fully synchronizes guest -> host memory: reads the texture's guest data,
@@ -2689,9 +3030,81 @@ impl<R: Renderer> Texture<R> {
     pub fn synchronize_full(&self) {
         const MAX_BYTE_CMP_BYTES_BL: usize = 64 * 1024 * 1024;
         const MAX_BYTE_CMP_BYTES_LINEAR: usize = 128 * 1024 * 1024;
+        const GPU_CLEAR_ZERO_MIN_BYTES: usize = 256 * 1024;
         let diag_t0 =
             ryujinx_common::performance_counter::perf_prof::enabled().then(std::time::Instant::now);
-        let data = self.physical_memory.get_span_multi(&self.range(), false);
+        let range = self.range();
+        let total_bytes = range.total_size() as usize;
+
+        // Zero-allocation GPU clear fast path for freshly zero-initialized
+        // multi-MiB uncompressed render targets, depth buffers, and shadow
+        // atlases: verifies guest bytes via a 64 KiB stack scan and clears the
+        // host image on GPU via `vkCmdClearColorImage`/`vkCmdClearDepthStencilImage`
+        // (eliminating 2x multi-MiB CPU Vec allocations, deswizzle, and Vulkan
+        // staging buffer transfers).
+        if total_bytes >= GPU_CLEAR_ZERO_MIN_BYTES {
+            let can_try_gpu_zero = {
+                let state = self.state.read();
+                let next_count = state.update_count.saturating_add(1);
+                let max_cmp_bytes = if state.info.is_linear {
+                    MAX_BYTE_CMP_BYTES_LINEAR
+                } else {
+                    MAX_BYTE_CMP_BYTES_BL
+                };
+                let needs_cmp_history =
+                    next_count >= BYTE_COMPARISON_SWITCH_THRESHOLD && total_bytes <= max_cmp_bytes;
+                !needs_cmp_history
+                    && !state.info.format_info.is_compressed()
+                    && !needs_host_format_conversion(
+                        state.info.format_info.format,
+                        state.info.target,
+                        self.context.capabilities(),
+                    )
+                    && state
+                        .host_texture
+                        .as_ref()
+                        .is_some_and(ryujinx_graphics_gal::Texture::supports_clear_zero)
+            };
+            if can_try_gpu_zero && self.physical_memory.is_range_all_zero_multi(&range) {
+                let cleared_info = {
+                    let mut state = self.state.write();
+                    let cleared = state
+                        .host_texture
+                        .as_ref()
+                        .is_some_and(ryujinx_graphics_gal::Texture::clear_zero);
+                    if cleared {
+                        state.update_count = state.update_count.saturating_add(1);
+                        state.last_written_format = None;
+                        state.current_data = None;
+                        state.has_data = true;
+                        Some(state.info)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(info) = cleared_info {
+                    if let Some(t0) = diag_t0 {
+                        let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(0);
+                        let addr =
+                            ryujinx_memory::range::AddressRange::address(&range.get_sub_range(0));
+                        record_diag_texture_upload(
+                            addr,
+                            info.width,
+                            info.height,
+                            info.get_layers(),
+                            info.levels,
+                            info.is_linear,
+                            info.format_info.format,
+                            total_bytes as u64,
+                            ns,
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+
+        let data = self.physical_memory.get_span_multi(&range, false);
 
         let (info, scale, prev_data_opt, should_store_cmp) = {
             let mut state = self.state.write();
@@ -2977,7 +3390,7 @@ impl<R: Renderer> Texture<R> {
         }
 
         if !did_partial_or_skip {
-            let host_data = self.convert_to_host_compatible_format(&data, 0, false);
+            let host_data = self.convert_full_to_host_data(&data);
             let _ = self.upload_1x_host_data(host_data);
             let mut state = self.state.write();
             state.has_data = true;
@@ -3000,6 +3413,28 @@ impl<R: Renderer> Texture<R> {
                 ns,
             );
         }
+    }
+
+    /// Converts the complete guest contents to host format, reusing a previous
+    /// CPU ASTC decode of identical guest bytes when one is still cached.
+    fn convert_full_to_host_data(&self, data: &[u8]) -> Vec<u8> {
+        let info = self.info();
+        let caps = self.context.capabilities();
+        if caps.supports_astc_compression
+            || !self.is_astc_format
+            || data.len() < host_data_cache::MIN_GUEST_BYTES
+        {
+            return self.convert_to_host_compatible_format(data, 0, false);
+        }
+        let recompress = texture_compatibility::can_recompress_astc_to_bc7(
+            info.target,
+            caps,
+            self.recompresses_astc(),
+        );
+        let key = HostDataKey::for_texture(&info, &self.size_info, data, recompress);
+        host_data_cache::get_or_convert(key, || {
+            self.convert_to_host_compatible_format(data, 0, false)
+        })
     }
 
     /// Whether the texture has had its data loaded from guest memory.
@@ -3085,7 +3520,7 @@ impl<R: Renderer> Texture<R> {
                 layers,
             },
             self.context.capabilities(),
-            self.context.config().enable_texture_recompression,
+            self.recompresses_astc(),
         )
     }
 
@@ -3197,9 +3632,10 @@ impl<R: Renderer> Texture<R> {
                 let info = state.info;
                 let scale = state.scale_factor;
                 let caps = self.context.capabilities();
-                let recomp = self.context.config().enable_texture_recompression;
+                let recomp = self.recompresses_astc();
                 let src_ci = get_create_info_with_recompression(&info, caps, scale, recomp);
                 let dst_ci = get_create_info_with_recompression(&info, caps, 1.0, recomp);
+                self.touch_staging();
                 if state.flush_host_texture.is_none() {
                     state.flush_host_texture = Some(self.context.renderer().create_texture(dst_ci));
                 }
@@ -3303,7 +3739,7 @@ impl<R: Renderer> Texture<R> {
     /// (host-incompatible and multisample textures cannot be flushed).
     pub fn flush_tracked(&self, tracked: bool) {
         let info = self.info();
-        let enable_recompression = self.context.config().enable_texture_recompression;
+        let enable_recompression = self.recompresses_astc();
         if crate::image::texture_compatibility::can_texture_flush(
             &info,
             self.context.capabilities(),
@@ -3372,7 +3808,7 @@ impl<R: Renderer> Texture<R> {
             }
         }
         if !self.is_sparse_virtual() && super::sparse_virtual_texture::has_active_sparse_pages() {
-            super::sparse_virtual_texture::notify_gpu_modified_range(&self.range());
+            super::sparse_virtual_texture::notify_gpu_modified_range(&self.range.read());
         }
     }
 
@@ -3434,7 +3870,7 @@ impl<R: Renderer> Texture<R> {
             storage.schedule_linear_readback(!bound);
         }
         if !bound && !self.is_sparse_virtual() {
-            super::sparse_virtual_texture::notify_gpu_modified_range(&self.range());
+            super::sparse_virtual_texture::notify_gpu_modified_range(&self.range.read());
         }
     }
 
@@ -3485,23 +3921,25 @@ impl<R: Renderer> Texture<R> {
             && info.height > 0
     }
 
-    /// Queue a GPU-to-CPU linear readback sync action, optionally forcing a host
-    /// sync immediately (used when unbinding a linear render target).
-    fn schedule_linear_readback(&self, force_sync: bool)
+    /// Queue a GPU-to-CPU linear readback sync action.
+    ///
+    /// On `unbind` from being a render target, a texture that the CPU reads often
+    /// gets its host sync right away (C# `TextureGroupHandle.SignalModifying`).
+    /// Any other is copied along with the next host sync, which the guest has to
+    /// wait for before reading anyway: forcing one for each unbind would split up
+    /// the frame for nothing.
+    fn schedule_linear_readback(&self, unbind: bool)
     where
         R: 'static,
     {
         if !self.supports_linear_readback() {
             return;
         }
-        let need_register = {
+        let (need_register, force_sync) = {
             let mut rb = self.readback.lock();
-            if rb.sync_action_registered {
-                false
-            } else {
-                rb.sync_action_registered = true;
-                true
-            }
+            let need_register = !rb.sync_action_registered;
+            rb.sync_action_registered = true;
+            (need_register, unbind && rb.is_read_often())
         };
         if need_register {
             let weak = self.self_weak.read().clone();
@@ -3551,6 +3989,7 @@ impl<R: Renderer> Texture<R> {
                     self.context.renderer().delete_buffer(old);
                 }
             }
+            rb.modify_flush_balance(-FLUSH_BALANCE_WRITE_COST);
             rb.flush_buffer
         };
         let buf_range = BufferRange::new(fb, 0, needed as i32);
@@ -3562,9 +4001,10 @@ impl<R: Renderer> Texture<R> {
         } else {
             let mut state = self.state.write();
             let caps = self.context.capabilities();
-            let recomp = self.context.config().enable_texture_recompression;
+            let recomp = self.recompresses_astc();
             let src_ci = get_create_info_with_recompression(&info, caps, scale, recomp);
             let dst_ci = get_create_info_with_recompression(&info, caps, 1.0, recomp);
+            self.touch_staging();
             if state.flush_host_texture.is_none() {
                 state.flush_host_texture = Some(self.context.renderer().create_texture(dst_ci));
             }
@@ -3615,7 +4055,8 @@ impl<R: Renderer> Texture<R> {
             return;
         }
         let (fb, fb_size, sync) = {
-            let rb = self.readback.lock();
+            let mut rb = self.readback.lock();
+            rb.modify_flush_balance(FLUSH_BALANCE_INCREMENT);
             (rb.flush_buffer, rb.flush_buffer_size, rb.flushed_sync)
         };
         if fb == BufferHandle::NULL || fb_size == 0 {
@@ -3717,7 +4158,7 @@ impl<R: Renderer> Texture<R> {
         let state = self.state.read();
         let mut result = TextureViewCompatibility::Full;
 
-        let enable_recompression = self.context.config().enable_texture_recompression;
+        let enable_recompression = self.recompresses_astc();
         result = texture_compatibility::propagate_view_compatibility(
             result,
             texture_compatibility::view_format_compatible(
@@ -3865,6 +4306,16 @@ impl<R: Renderer> Texture<R> {
     /// Blacklists this texture from scaling and resets scale to 1. Mirrors C#
     /// `Texture.BlacklistScale`.
     pub fn blacklist_scale(&self) {
+        // Blacklisting is permanent and `set_scale` mirrors it onto every view,
+        // so repeat calls (one per storage-image bind) have nothing to do.
+        {
+            let state = self.state.read();
+            if state.scale_mode == TextureScaleMode::Blacklisted
+                && (state.scale_factor - 1.0).abs() <= f32::EPSILON
+            {
+                return;
+            }
+        }
         if let Some(parent) = self.parent_storage.read().clone() {
             parent.blacklist_scale();
             return;
@@ -3926,7 +4377,7 @@ impl<R: Renderer> Texture<R> {
             if scale_changed && state.host_texture.is_some() {
                 let info = state.info;
                 let caps = self.context.capabilities();
-                let recomp = self.context.config().enable_texture_recompression;
+                let recomp = self.recompresses_astc();
                 let old_ci = get_create_info_with_recompression(&info, caps, old_scale, recomp);
                 let new_ci =
                     get_create_info_with_recompression(&info, caps, effective_scale, recomp);
@@ -3984,7 +4435,7 @@ impl<R: Renderer> Texture<R> {
         for view in views_snapshot {
             let view_info = view.info();
             let new_view_host = if let Some(caps_ref) = caps {
-                let recomp = self.context.config().enable_texture_recompression;
+                let recomp = self.recompresses_astc();
                 let view_ci = get_create_info_with_recompression(
                     &view_info,
                     caps_ref,
@@ -4052,7 +4503,7 @@ impl<R: Renderer> Texture<R> {
     pub fn make_create_info(&self) -> TextureCreateInfo {
         let state = self.state.read();
         let caps = self.context.capabilities();
-        let recomp = self.context.config().enable_texture_recompression;
+        let recomp = self.recompresses_astc();
         get_create_info_with_recompression(&state.info, caps, state.scale_factor, recomp)
     }
 
@@ -4878,6 +5329,38 @@ mod tests {
         );
     }
 
+    /// Textures created before and after recompression turned on have different
+    /// host formats, so their data has to come from guest memory.
+    #[test]
+    fn astc_copies_between_different_host_formats_reload_from_guest() {
+        let ctx = Arc::new(gpu_tests::make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x10000));
+        let mut info = make_info(32, 32, Target::Texture2D);
+        info.format_info = FormatInfo::new(Format::Astc4x4Unorm, 4, 4, 16, 4);
+        let make = |recompress: bool| {
+            let tex = Texture::new(
+                Arc::clone(&ctx),
+                Arc::clone(&pm),
+                info,
+                info.calculate_size_info(0),
+                MultiRange::single(0x1000, 32 * 32),
+                TextureScaleMode::Blacklisted,
+            );
+            tex.set_recompress_astc(recompress);
+            tex.create_default_host_texture();
+            tex
+        };
+        let (bc7, rgba8) = (make(true), make(false));
+        assert!(bc7.recompresses_astc() && !rgba8.recompresses_astc());
+
+        assert!(!rgba8.has_data());
+        assert!(bc7.copy_slice_to(&rgba8, 0, 0, 0, 0));
+        assert!(rgba8.has_data());
+        let decoded = rgba8.with_host_texture(|h| h.map(ryujinx_graphics_gal::Texture::get_data));
+        assert_eq!(decoded.map(|d| d.len()), Some(32 * 32 * 4));
+    }
+
     #[test]
     fn propagate_scale_and_scaled_upload_readback_paths() {
         let ctx = Arc::new(gpu_tests::make_test_gpu_context());
@@ -4919,6 +5402,13 @@ mod tests {
         a.synchronize_full();
         let readback = a.get_texture_data_from_gpu();
         assert_eq!(readback.len(), 32 * 16 * 4);
+
+        // Both can be released once idle, and come back when needed.
+        assert_eq!(a.release_idle_staging(3, 4), 0, "used too recently");
+        assert_eq!(a.release_idle_staging(4, 4), 2 * 32 * 16 * 4);
+        assert_eq!(a.release_idle_staging(4, 4), 0, "nothing left");
+        assert_eq!(a.get_texture_data_from_gpu(), readback);
+        assert_eq!(a.release_idle_staging(4, 4), 32 * 16 * 4);
 
         // Blacklist propagation reverts peer back to 1.0x.
         b.blacklist_scale();
@@ -5089,5 +5579,19 @@ mod tests {
         assert_eq!(peer_undesired.scale_mode(), TextureScaleMode::Undesired);
         assert_eq!(peer_undesired.scale_factor(), 1.0);
         assert_eq!(peer_undesired.state.read().last_written_format, None);
+    }
+
+    #[test]
+    fn linear_readback_is_only_rushed_while_the_cpu_reads() {
+        let mut readback = TextureReadbackState::default();
+        assert!(readback.is_read_often(), "presumed for linear textures");
+
+        for _ in 0..FLUSH_BALANCE_INCREMENT {
+            readback.modify_flush_balance(-FLUSH_BALANCE_WRITE_COST);
+        }
+        assert!(!readback.is_read_often(), "copied in vain a few times");
+
+        readback.modify_flush_balance(FLUSH_BALANCE_INCREMENT);
+        assert!(readback.is_read_often(), "read again");
     }
 }

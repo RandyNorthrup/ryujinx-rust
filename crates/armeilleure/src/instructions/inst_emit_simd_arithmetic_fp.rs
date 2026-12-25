@@ -29,15 +29,15 @@ use crate::translation::ArmEmitterContext;
 use super::inst_emit_helper::get_vec;
 use super::inst_emit_simd_helper::{
     emit_float_abs, emit_round_by_rmode, emit_scalar_binary_op_by_elem_f, emit_scalar_binary_op_f,
-    emit_scalar_binary_op_f_intrinsic, emit_scalar_ternary_op_by_elem_f, emit_scalar_unary_op_f,
-    emit_scalar_unary_op_f_intrinsic, emit_soft_float_call, emit_sse2_scalar_pairwise_op_f,
-    emit_sse2_vector_across_vector_op_f, emit_sse2_vector_max_min_op_f,
-    emit_sse2_vector_pairwise_op_f, emit_sse41_max_min_num_op_f, emit_sse41_process_nans_op_f,
-    emit_sse41_recip_step_select_op_f, emit_sse41_round_32_exp8_op_f, emit_sse41_scalar_round_op_f,
-    emit_sse41_vector_round_op_f, emit_vector_binary_op_by_elem_f, emit_vector_binary_op_f,
-    emit_vector_binary_op_f_intrinsic, emit_vector_unary_op_f, emit_vector_unary_op_f_intrinsic,
-    fp_rounding_mode, read_simd_op, read_simd_reg_elem_f_op, read_simd_reg_op, read_simd_reg_ra_op,
-    x86_get_all_elements_f32, x86_get_all_elements_f64, x86_get_scalar_f32, x86_get_scalar_f64,
+    emit_scalar_binary_op_f_intrinsic, emit_scalar_unary_op_f, emit_scalar_unary_op_f_intrinsic,
+    emit_soft_float_call, emit_sse2_scalar_pairwise_op_f, emit_sse2_vector_across_vector_op_f,
+    emit_sse2_vector_max_min_op_f, emit_sse2_vector_pairwise_op_f, emit_sse41_max_min_num_op_f,
+    emit_sse41_process_nans_op_f, emit_sse41_recip_step_select_op_f, emit_sse41_round_32_exp8_op_f,
+    emit_sse41_scalar_round_op_f, emit_sse41_vector_round_op_f, emit_vector_binary_op_by_elem_f,
+    emit_vector_binary_op_f, emit_vector_binary_op_f_intrinsic, emit_vector_unary_op_f,
+    emit_vector_unary_op_f_intrinsic, fp_rounding_mode, read_simd_op, read_simd_reg_elem_f_op,
+    read_simd_reg_op, read_simd_reg_ra_op, x86_get_all_elements_f32, x86_get_all_elements_f64,
+    x86_get_scalar_f32, x86_get_scalar_f64,
 };
 
 // =========================================================================
@@ -261,13 +261,15 @@ pub fn emit_fmadd_s(ctx: &mut ArmEmitterContext) {
 
     if op.size == 0 {
         // a + n*m
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_MULSS, &[n, m]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_ADDSS, &[a, res]);
+        let res = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_VFMADD231SS, &[a, n, m]);
         let res = ctx.ctx.vector_zero_upper96(res);
         ctx.ctx.copy_to(d, res);
     } else {
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_MULSD, &[n, m]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_ADDSD, &[a, res]);
+        let res = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_VFMADD231SD, &[a, n, m]);
         let res = ctx.ctx.vector_zero_upper64(res);
         ctx.ctx.copy_to(d, res);
     }
@@ -489,12 +491,33 @@ pub fn emit_fminv_v(ctx: &mut ArmEmitterContext) {
 // Fmla -- Floating-point Fused Multiply-Add (to accumulator)
 // =========================================================================
 
+/// Emit a scalar fused `Rd op= Rn * Rm[index]` with the given `VF[N]MADD231`
+/// intrinsic, which the code generator lowers to a host FMA when there is one.
+fn emit_scalar_fused_by_elem(ctx: &mut ArmEmitterContext, inst32: Intrinsic, inst64: Intrinsic) {
+    let op = read_simd_reg_elem_f_op(ctx);
+    let d = get_vec(ctx, op.rd as i32);
+    let n = get_vec(ctx, op.rn as i32);
+    let m = get_vec(ctx, op.rm as i32);
+
+    if op.size & 1 == 0 {
+        // Only lane 0 of the shuffled multiplier is used.
+        let lane = ctx.ctx.const_i32(op.index as i32);
+        let me = ctx.ctx.add_intrinsic(Intrinsic::X86_SHUFPS, &[m, m, lane]);
+        let res = ctx.ctx.add_intrinsic(inst32, &[d, n, me]);
+        let res = ctx.ctx.vector_zero_upper96(res);
+        ctx.ctx.copy_to(d, res);
+    } else {
+        let lane = ctx.ctx.const_i32(op.index as i32);
+        let me = ctx.ctx.add_intrinsic(Intrinsic::X86_SHUFPD, &[m, m, lane]);
+        let res = ctx.ctx.add_intrinsic(inst64, &[d, n, me]);
+        let res = ctx.ctx.vector_zero_upper64(res);
+        ctx.ctx.copy_to(d, res);
+    }
+}
+
 pub fn emit_fmla_se(ctx: &mut ArmEmitterContext) {
     // Scalar by-element fused multiply-add: Rd += Rn * Rm[index]
-    emit_scalar_ternary_op_by_elem_f(ctx, |c, op1, op2, op3| {
-        let prod = c.ctx.multiply(op2, op3);
-        c.ctx.add(op1, prod)
-    });
+    emit_scalar_fused_by_elem(ctx, Intrinsic::X86_VFMADD231SS, Intrinsic::X86_VFMADD231SD);
 }
 
 pub fn emit_fmla_v(ctx: &mut ArmEmitterContext) {
@@ -505,8 +528,9 @@ pub fn emit_fmla_v(ctx: &mut ArmEmitterContext) {
     let size_f = op.size & 1;
 
     if size_f == 0 {
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_MULPS, &[n, m]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_ADDPS, &[d, res]);
+        let res = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_VFMADD231PS, &[d, n, m]);
         let res = if op.is_simd64 {
             ctx.ctx.vector_zero_upper64(res)
         } else {
@@ -514,8 +538,9 @@ pub fn emit_fmla_v(ctx: &mut ArmEmitterContext) {
         };
         ctx.ctx.copy_to(d, res);
     } else {
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_MULPD, &[n, m]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_ADDPD, &[d, res]);
+        let res = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_VFMADD231PD, &[d, n, m]);
         ctx.ctx.copy_to(d, res);
     }
 }
@@ -531,8 +556,9 @@ pub fn emit_fmla_ve(ctx: &mut ArmEmitterContext) {
         let shuffle_mask = (op.index | op.index << 2 | op.index << 4 | op.index << 6) as i32;
         let sm = ctx.ctx.const_i32(shuffle_mask);
         let res = ctx.ctx.add_intrinsic(Intrinsic::X86_SHUFPS, &[m, m, sm]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_MULPS, &[n, res]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_ADDPS, &[d, res]);
+        let res = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_VFMADD231PS, &[d, n, res]);
         let res = if op.bytes_count == 8 {
             ctx.ctx.vector_zero_upper64(res)
         } else {
@@ -543,8 +569,9 @@ pub fn emit_fmla_ve(ctx: &mut ArmEmitterContext) {
         let shuffle_mask = (op.index | op.index << 1) as i32;
         let sm = ctx.ctx.const_i32(shuffle_mask);
         let res = ctx.ctx.add_intrinsic(Intrinsic::X86_SHUFPD, &[m, m, sm]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_MULPD, &[n, res]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_ADDPD, &[d, res]);
+        let res = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_VFMADD231PD, &[d, n, res]);
         ctx.ctx.copy_to(d, res);
     }
 }
@@ -554,10 +581,12 @@ pub fn emit_fmla_ve(ctx: &mut ArmEmitterContext) {
 // =========================================================================
 
 pub fn emit_fmls_se(ctx: &mut ArmEmitterContext) {
-    emit_scalar_ternary_op_by_elem_f(ctx, |c, op1, op2, op3| {
-        let prod = c.ctx.multiply(op2, op3);
-        c.ctx.subtract(op1, prod)
-    });
+    // Scalar by-element fused multiply-subtract: Rd -= Rn * Rm[index]
+    emit_scalar_fused_by_elem(
+        ctx,
+        Intrinsic::X86_VFNMADD231SS,
+        Intrinsic::X86_VFNMADD231SD,
+    );
 }
 
 pub fn emit_fmls_v(ctx: &mut ArmEmitterContext) {
@@ -568,8 +597,9 @@ pub fn emit_fmls_v(ctx: &mut ArmEmitterContext) {
     let size_f = op.size & 1;
 
     if size_f == 0 {
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_MULPS, &[n, m]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_SUBPS, &[d, res]);
+        let res = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_VFNMADD231PS, &[d, n, m]);
         let res = if op.is_simd64 {
             ctx.ctx.vector_zero_upper64(res)
         } else {
@@ -577,8 +607,9 @@ pub fn emit_fmls_v(ctx: &mut ArmEmitterContext) {
         };
         ctx.ctx.copy_to(d, res);
     } else {
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_MULPD, &[n, m]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_SUBPD, &[d, res]);
+        let res = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_VFNMADD231PD, &[d, n, m]);
         ctx.ctx.copy_to(d, res);
     }
 }
@@ -594,8 +625,9 @@ pub fn emit_fmls_ve(ctx: &mut ArmEmitterContext) {
         let shuffle_mask = (op.index | op.index << 2 | op.index << 4 | op.index << 6) as i32;
         let sm = ctx.ctx.const_i32(shuffle_mask);
         let res = ctx.ctx.add_intrinsic(Intrinsic::X86_SHUFPS, &[m, m, sm]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_MULPS, &[n, res]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_SUBPS, &[d, res]);
+        let res = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_VFNMADD231PS, &[d, n, res]);
         let res = if op.bytes_count == 8 {
             ctx.ctx.vector_zero_upper64(res)
         } else {
@@ -606,8 +638,9 @@ pub fn emit_fmls_ve(ctx: &mut ArmEmitterContext) {
         let shuffle_mask = (op.index | op.index << 1) as i32;
         let sm = ctx.ctx.const_i32(shuffle_mask);
         let res = ctx.ctx.add_intrinsic(Intrinsic::X86_SHUFPD, &[m, m, sm]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_MULPD, &[n, res]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_SUBPD, &[d, res]);
+        let res = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_VFNMADD231PD, &[d, n, res]);
         ctx.ctx.copy_to(d, res);
     }
 }
@@ -625,13 +658,15 @@ pub fn emit_fmsub_s(ctx: &mut ArmEmitterContext) {
 
     if op.size == 0 {
         // a - n*m
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_MULSS, &[n, m]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_SUBSS, &[a, res]);
+        let res = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_VFNMADD231SS, &[a, n, m]);
         let res = ctx.ctx.vector_zero_upper96(res);
         ctx.ctx.copy_to(d, res);
     } else {
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_MULSD, &[n, m]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_SUBSD, &[a, res]);
+        let res = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_VFNMADD231SD, &[a, n, m]);
         let res = ctx.ctx.vector_zero_upper64(res);
         ctx.ctx.copy_to(d, res);
     }
@@ -799,15 +834,17 @@ pub fn emit_fnmadd_s(ctx: &mut ArmEmitterContext) {
         // -a - n*m
         let mask = x86_get_scalar_f32(ctx, -0f32);
         let a_neg = ctx.ctx.add_intrinsic(Intrinsic::X86_XORPS, &[mask, a]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_MULSS, &[n, m]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_SUBSS, &[a_neg, res]);
+        let res = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_VFNMADD231SS, &[a_neg, n, m]);
         let res = ctx.ctx.vector_zero_upper96(res);
         ctx.ctx.copy_to(d, res);
     } else {
         let mask = x86_get_scalar_f64(ctx, -0f64);
         let a_neg = ctx.ctx.add_intrinsic(Intrinsic::X86_XORPD, &[mask, a]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_MULSD, &[n, m]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_SUBSD, &[a_neg, res]);
+        let res = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_VFNMADD231SD, &[a_neg, n, m]);
         let res = ctx.ctx.vector_zero_upper64(res);
         ctx.ctx.copy_to(d, res);
     }
@@ -828,15 +865,17 @@ pub fn emit_fnmsub_s(ctx: &mut ArmEmitterContext) {
         // -a + n*m
         let mask = x86_get_scalar_f32(ctx, -0f32);
         let a_neg = ctx.ctx.add_intrinsic(Intrinsic::X86_XORPS, &[mask, a]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_MULSS, &[n, m]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_ADDSS, &[a_neg, res]);
+        let res = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_VFMADD231SS, &[a_neg, n, m]);
         let res = ctx.ctx.vector_zero_upper96(res);
         ctx.ctx.copy_to(d, res);
     } else {
         let mask = x86_get_scalar_f64(ctx, -0f64);
         let a_neg = ctx.ctx.add_intrinsic(Intrinsic::X86_XORPD, &[mask, a]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_MULSD, &[n, m]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_ADDSD, &[a_neg, res]);
+        let res = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_VFMADD231SD, &[a_neg, n, m]);
         let res = ctx.ctx.vector_zero_upper64(res);
         ctx.ctx.copy_to(d, res);
     }
@@ -910,16 +949,18 @@ pub fn emit_frecps_s(ctx: &mut ArmEmitterContext) {
 
     if size_f == 0 {
         let mask = x86_get_scalar_f32(ctx, 2f32);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_MULSS, &[n, m]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_SUBSS, &[mask, res]);
+        let res = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_VFNMADD231SS, &[mask, n, m]);
         let res = emit_sse41_recip_step_select_op_f(ctx, n, m, res, mask, true, size_f);
         let res = ctx.ctx.vector_zero_upper96(res);
         let d = get_vec(ctx, op.rd as i32);
         ctx.ctx.copy_to(d, res);
     } else {
         let mask = x86_get_scalar_f64(ctx, 2f64);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_MULSD, &[n, m]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_SUBSD, &[mask, res]);
+        let res = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_VFNMADD231SD, &[mask, n, m]);
         let res = emit_sse41_recip_step_select_op_f(ctx, n, m, res, mask, true, size_f);
         let res = ctx.ctx.vector_zero_upper64(res);
         let d = get_vec(ctx, op.rd as i32);
@@ -935,8 +976,9 @@ pub fn emit_frecps_v(ctx: &mut ArmEmitterContext) {
 
     if size_f == 0 {
         let mask = x86_get_all_elements_f32(ctx, 2f32);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_MULPS, &[n, m]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_SUBPS, &[mask, res]);
+        let res = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_VFNMADD231PS, &[mask, n, m]);
         let res = emit_sse41_recip_step_select_op_f(ctx, n, m, res, mask, false, size_f);
         let res = if op.is_simd64 {
             ctx.ctx.vector_zero_upper64(res)
@@ -947,8 +989,9 @@ pub fn emit_frecps_v(ctx: &mut ArmEmitterContext) {
         ctx.ctx.copy_to(d, res);
     } else {
         let mask = x86_get_all_elements_f64(ctx, 2f64);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_MULPD, &[n, m]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_SUBPD, &[mask, res]);
+        let res = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_VFNMADD231PD, &[mask, n, m]);
         let res = emit_sse41_recip_step_select_op_f(ctx, n, m, res, mask, false, size_f);
         let d = get_vec(ctx, op.rd as i32);
         ctx.ctx.copy_to(d, res);
@@ -1120,10 +1163,9 @@ pub fn emit_frsqrts_s(ctx: &mut ArmEmitterContext) {
         let mask_three = x86_get_scalar_f32(ctx, 3f32);
         let mask_one_half = x86_get_scalar_f32(ctx, 1.5f32);
 
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_MULSS, &[n, m]);
         let res = ctx
             .ctx
-            .add_intrinsic(Intrinsic::X86_SUBSS, &[mask_three, res]);
+            .add_intrinsic(Intrinsic::X86_VFNMADD231SS, &[mask_three, n, m]);
         let res = ctx
             .ctx
             .add_intrinsic(Intrinsic::X86_MULSS, &[mask_half, res]);
@@ -1136,10 +1178,9 @@ pub fn emit_frsqrts_s(ctx: &mut ArmEmitterContext) {
         let mask_three = x86_get_scalar_f64(ctx, 3f64);
         let mask_one_half = x86_get_scalar_f64(ctx, 1.5f64);
 
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_MULSD, &[n, m]);
         let res = ctx
             .ctx
-            .add_intrinsic(Intrinsic::X86_SUBSD, &[mask_three, res]);
+            .add_intrinsic(Intrinsic::X86_VFNMADD231SD, &[mask_three, n, m]);
         let res = ctx
             .ctx
             .add_intrinsic(Intrinsic::X86_MULSD, &[mask_half, res]);
@@ -1161,10 +1202,9 @@ pub fn emit_frsqrts_v(ctx: &mut ArmEmitterContext) {
         let mask_three = x86_get_all_elements_f32(ctx, 3f32);
         let mask_one_half = x86_get_all_elements_f32(ctx, 1.5f32);
 
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_MULPS, &[n, m]);
         let res = ctx
             .ctx
-            .add_intrinsic(Intrinsic::X86_SUBPS, &[mask_three, res]);
+            .add_intrinsic(Intrinsic::X86_VFNMADD231PS, &[mask_three, n, m]);
         let res = ctx
             .ctx
             .add_intrinsic(Intrinsic::X86_MULPS, &[mask_half, res]);
@@ -1181,10 +1221,9 @@ pub fn emit_frsqrts_v(ctx: &mut ArmEmitterContext) {
         let mask_three = x86_get_all_elements_f64(ctx, 3f64);
         let mask_one_half = x86_get_all_elements_f64(ctx, 1.5f64);
 
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_MULPD, &[n, m]);
         let res = ctx
             .ctx
-            .add_intrinsic(Intrinsic::X86_SUBPD, &[mask_three, res]);
+            .add_intrinsic(Intrinsic::X86_VFNMADD231PD, &[mask_three, n, m]);
         let res = ctx
             .ctx
             .add_intrinsic(Intrinsic::X86_MULPD, &[mask_half, res]);

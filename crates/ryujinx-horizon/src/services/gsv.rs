@@ -185,6 +185,37 @@ impl GsvBridge {
             ack,
         });
         self.sync_syncpt_shms();
+        if let Some(syncpoints) = &self.syncpoints {
+            let weak = Arc::downgrade(self);
+            syncpoints.set_increment_observer(Arc::new(move |id| {
+                if let Some(bridge) = weak.upgrade() {
+                    bridge.publish_syncpoint(id);
+                }
+            }));
+        }
+    }
+
+    /// Publish one syncpoint's live counter into every registered shared-memory
+    /// value table (the single-counter form of
+    /// [`sync_syncpt_shms`](Self::sync_syncpt_shms), without the doorbell work).
+    pub fn publish_syncpoint(&self, id: usize) {
+        if id >= MAX_SYNCPOINTS {
+            return;
+        }
+        let bindings = self.syncpt_shms.lock();
+        if bindings.is_empty() {
+            return;
+        }
+        // Read under the lock: publishers are then ordered like the values they
+        // read, so a table entry never moves backwards.
+        let Some(value) = self.syncpoints.as_ref().and_then(|s| s.read(id)) else {
+            return;
+        };
+        let bytes = u64::from(value).to_le_bytes();
+        for binding in bindings.iter() {
+            self.guest_memory
+                .write(binding.ro_va + 0x40 + id as u64 * 8, &bytes);
+        }
     }
 
     /// Refresh all Switch 2 syncpoint shared-memory value tables from the live
@@ -3746,6 +3777,49 @@ mod tests {
             input,
             request,
         }
+    }
+
+    #[test]
+    fn publish_syncpoint_updates_only_that_counter_in_the_value_table() {
+        /// Flat guest RAM starting at address 0.
+        struct FlatMemory(Mutex<Vec<u8>>);
+        impl AudioMemoryManager for FlatMemory {
+            fn read(&self, address: u64, dst: &mut [u8]) {
+                let start = usize::try_from(address).unwrap();
+                dst.copy_from_slice(&self.0.lock()[start..start + dst.len()]);
+            }
+            fn write(&self, address: u64, src: &[u8]) {
+                let start = usize::try_from(address).unwrap();
+                self.0.lock()[start..start + src.len()].copy_from_slice(src);
+            }
+        }
+        const RO_VA: u64 = 0x2000;
+
+        let syncpoints = Arc::new(LocalSyncpoints::new());
+        let memory = Arc::new(FlatMemory(Mutex::new(vec![0; 0x4000])));
+        let bridge = GsvBridge::new(
+            None,
+            Some(Arc::clone(&syncpoints) as Arc<dyn GpuSyncpoints>),
+            Arc::clone(&memory) as Arc<dyn AudioMemoryManager>,
+            None,
+        );
+        let (doorbell, ack) = (ServiceEvent::new(), ServiceEvent::new());
+        bridge.register_syncpt_shm(0, RO_VA, doorbell, ack.clone());
+        let counter = |id: u64| {
+            let mut bytes = [0u8; 8];
+            memory.read(RO_VA + 0x40 + id * 8, &mut bytes);
+            u64::from_le_bytes(bytes)
+        };
+
+        syncpoints.increment(3);
+        syncpoints.increment(4);
+        bridge.publish_syncpoint(3);
+        assert_eq!((counter(3), counter(4)), (1, 0));
+        assert!(!ack.is_signaled(), "no doorbell was rung");
+
+        bridge.publish_syncpoint(MAX_SYNCPOINTS);
+        bridge.sync_syncpt_shms();
+        assert_eq!((counter(3), counter(4)), (1, 1));
     }
 
     #[test]

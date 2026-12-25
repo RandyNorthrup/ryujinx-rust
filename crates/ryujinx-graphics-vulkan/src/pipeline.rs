@@ -14,17 +14,21 @@
 #![allow(clippy::wildcard_imports)] // The GAL Pipeline trait references many types.
 
 use std::collections::{BTreeMap, HashMap};
+use std::hash::BuildHasherDefault;
 use std::sync::{Arc, Mutex};
 
 use ash::vk::{self, Handle as _};
 use ryujinx_graphics_gal::*;
 
 use crate::buffer::BufferRegistry;
-use crate::cb_pool::{ActiveRenderPass, BoundDynamicGraphicsState, DeferredResource};
+use crate::cb_pool::{
+    ActiveRenderPass, BoundDynamicGraphicsState, ComputeAccesses, DeferredResource,
+    FastDescKeyHasher,
+};
 use crate::device::{BlendState, DepthStencilState, RasterizerState, VulkanDevice, VulkanError};
 use crate::pipeline_cache::{
     BindingSpec, ColorBlendAttachmentKey, ComputePipelineKey, GraphicsPipelineCreateInputs,
-    PipelineLayoutEntry, PipelineLayoutKey, VertexAttribKey, VertexBindingKey,
+    LayoutUsage, PipelineLayoutEntry, PipelineLayoutKey, VertexAttribKey, VertexBindingKey,
     make_graphics_pipeline_key,
 };
 use crate::program::MAX_TRACKED_UBO_BINDINGS;
@@ -33,11 +37,34 @@ use crate::render_pass::{FramebufferKey, MAX_COLOR_ATTACHMENTS, RenderPassKey};
 use crate::resources::{
     ImageArraySlot, TextureArraySlot, VulkanCounterEvent, VulkanImageArray, VulkanTextureArray,
 };
+use crate::texture::ImageLayoutCell;
 use crate::{VulkanProgram, VulkanSampler, VulkanTexture};
 
 /// Maximum uniform buffer range clamped for Vulkan `maxUniformBufferRange`
 /// compatibility (64 KiB is the Vulkan 1.0/1.2 minimum guaranteed limit on NVIDIA).
 const MAX_UBO_RANGE: u64 = 65_536;
+
+/// Pipelines remembered by content fingerprint before the front cache restarts.
+const MAX_FRONT_PSOS: usize = 8192;
+
+/// Distinguishes the second descriptor set kept for the same bindless contents
+/// (see the Intel same-handle rebind workaround in `bind_descriptor_sets`).
+const ALT_SET_SALT: u64 = 0xA5A5_3C3C_5A5A_C3C3;
+
+/// Most descriptors a single push can hold without spilling to the heap.
+const MAX_STACK_WRITES: usize = 32;
+
+/// `v`'s bits, zero-extended for hashing.
+#[inline]
+fn raw_bits(v: i32) -> u64 {
+    u64::from(u32::from_ne_bytes(v.to_ne_bytes()))
+}
+
+/// Whether the vertex shader described by `input_mask` reads location `loc`.
+#[inline]
+const fn reads_input(input_mask: u64, loc: usize) -> bool {
+    loc >= 64 || input_mask & (1u64 << loc) != 0
+}
 
 /// One bound color or depth-stencil attachment snapshot.
 #[derive(Clone)]
@@ -53,7 +80,46 @@ struct BoundAttachment {
     base_layer: u32,
     layers: u32,
     is_3d_image: bool,
-    layout: Arc<Mutex<vk::ImageLayout>>,
+    layout: ImageLayoutCell,
+}
+
+impl BoundAttachment {
+    /// Snapshot `texture`, or `None` if it cannot be rendered to.
+    fn from_texture(texture: &VulkanTexture) -> Option<Self> {
+        if texture.attachment_view() == vk::ImageView::null() {
+            return None;
+        }
+        Some(Self {
+            image: texture.image(),
+            view: texture.attachment_view(),
+            format: texture.vk_format(),
+            samples: texture.samples(),
+            aspect: texture.aspect(),
+            width: texture.width(),
+            height: texture.height(),
+            base_level: texture.base_level(),
+            base_layer: texture.base_layer(),
+            layers: texture.attachment_layers(),
+            is_3d_image: texture.is_3d_image(),
+            layout: texture.layout_cell().clone(),
+        })
+    }
+
+    /// Whether [`Self::from_texture`] would return this same attachment again.
+    fn is_texture(&self, texture: &VulkanTexture) -> bool {
+        self.view == texture.attachment_view()
+            && self.image == texture.image()
+            && self.layout.is_same(texture.layout_cell())
+            && self.format == texture.vk_format()
+            && self.samples == texture.samples()
+            && self.aspect == texture.aspect()
+            && self.width == texture.width()
+            && self.height == texture.height()
+            && self.base_level == texture.base_level()
+            && self.base_layer == texture.base_layer()
+            && self.layers == texture.attachment_layers()
+            && self.is_3d_image == texture.is_3d_image()
+    }
 }
 
 type SeparateTextureArray = (
@@ -192,13 +258,48 @@ impl<T, const N: usize> BindingMap<T, N> {
             .chain(self.overflow.iter().map(|(&k, v)| (k, v)))
     }
 
-    fn values_mut(&mut self) -> impl Iterator<Item = &mut T> + '_ {
-        let active = &self.active;
-        let _ = active;
-        self.slots
-            .iter_mut()
-            .filter_map(Option::as_mut)
-            .chain(self.overflow.values_mut())
+    /// Bind `next` at `key` (or unbind it for `None`), returning whether that
+    /// changed anything.
+    fn replace_if_changed(&mut self, key: u32, next: Option<T>) -> bool
+    where
+        T: PartialEq,
+    {
+        if self.get(&key) == next.as_ref() {
+            return false;
+        }
+        match next {
+            Some(value) => self.insert(key, value),
+            None => self.remove(&key),
+        }
+        true
+    }
+
+    /// Visit every bound value mutably, touching only the active slots.
+    fn for_each_mut(&mut self, mut f: impl FnMut(&mut T)) {
+        for &k in &self.active {
+            if let Some(v) = self.slots[k as usize].as_mut() {
+                f(v);
+            }
+        }
+        self.overflow.values_mut().for_each(f);
+    }
+}
+
+/// A texel-buffer binding and the byte range its `VkBufferView` exposes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TexelBinding {
+    view: vk::BufferView,
+    handle: BufferHandle,
+    offset: usize,
+    /// `0` means the rest of the buffer.
+    len: usize,
+}
+
+impl TexelBinding {
+    /// Length for `BufferRegistry` range marking, where `usize::MAX` is the
+    /// whole buffer.
+    const fn mark_len(&self) -> usize {
+        if self.len == 0 { usize::MAX } else { self.len }
     }
 }
 
@@ -210,16 +311,18 @@ struct StageTextureBindings {
     /// Sampled-texture bindings keyed by descriptor binding index as `(view, sampler, image)`.
     textures: BindingMap<(vk::ImageView, vk::Sampler, vk::Image), 256>,
     /// Buffer-texture (`UNIFORM_TEXEL_BUFFER`) bindings keyed by binding index.
-    texel_buffers: BindingMap<(vk::BufferView, BufferHandle)>,
+    texel_buffers: BindingMap<TexelBinding>,
     /// Storage-image (`STORAGE_IMAGE`) bindings keyed by binding index as `(view, image)`.
     images: BindingMap<(vk::ImageView, vk::Image)>,
     /// Buffer-image (`STORAGE_TEXEL_BUFFER`) bindings keyed by binding index.
-    image_buffers: BindingMap<(vk::BufferView, BufferHandle)>,
+    image_buffers: BindingMap<TexelBinding>,
     /// Separate-set (`set >= 4`) texture/sampler/texel-buffer arrays keyed by
-    /// descriptor set index as `(array_id, version, sparse_slots)`.
+    /// descriptor set index as `(fingerprint_lo, fingerprint_hi, has_buffers,
+    /// sparse_slots, live_images)`.
     separate_texture_arrays: HashMap<u32, SeparateTextureArray>,
     /// Separate-set (`set >= 4`) storage-image/buffer-image arrays keyed by
-    /// descriptor set index as `(array_id, version, sparse_slots)`.
+    /// descriptor set index as `(fingerprint_lo, fingerprint_hi, has_buffers,
+    /// sparse_slots, live_images)`.
     separate_image_arrays: HashMap<u32, SeparateImageArray>,
     /// Last `VulkanDevice::live_handles_gen()` at which all inline bindings were verified live.
     validated_live_gen: u64,
@@ -256,8 +359,17 @@ struct PipelineState {
     program_id: u64,
     /// True if any stage in the bound program uses `PhysicalStorageBufferAddresses`.
     program_uses_bda: bool,
+    /// True if any stage in the bound program may write through such an address.
+    program_writes_bda: bool,
     /// True if any stage in the bound program uses SPIR-V subgroup ops/built-ins.
     program_uses_subgroups: bool,
+    /// True if any stage in the bound program selects a viewport. Otherwise only
+    /// viewport and scissor 0 are ever used.
+    program_uses_viewport_index: bool,
+    /// Bindings the bound program can access.
+    program_usage: LayoutUsage,
+    /// Vertex input locations the bound program reads (see [`reads_input`]).
+    vertex_input_mask: u64,
     /// Shader modules of the bound program, by stage.
     modules: Vec<(ShaderStage, vk::ShaderModule)>,
     /// Pre-built multi-set layout from `ShaderInfo`, or `None` for legacy set-0 shaders.
@@ -327,6 +439,16 @@ struct PipelineState {
     /// Cached last graphics `VkPipeline` + `(pso_evict_gen, topology, primitive_restart, vp_count)`
     /// cleared whenever any pipeline-affecting setter modifies state.
     cached_pso: Option<(u64, vk::PrimitiveTopology, bool, u32, vk::Pipeline)>,
+    /// Pipelines by fingerprint of all state compiled into them, so switching
+    /// between already-compiled pipelines needs no key construction, `pso_cache`
+    /// lock, or vertex-binding rebuild. Valid for `pso_front_gen`.
+    pso_front: HashMap<(u64, u64), vk::Pipeline, BuildHasherDefault<FastDescKeyHasher>>,
+    /// `VulkanDevice::pso_evict_gen()` the `pso_front` entries were stored under.
+    pso_front_gen: u64,
+    /// Cached vertex-input fingerprint and the `vertex_input_mask` it covers.
+    vertex_fingerprint: Option<(u64, (u64, u64))>,
+    /// Cached fingerprint of `blends`.
+    blend_fingerprint: Option<(u64, u64)>,
     /// Monotonic counter bumped whenever any dynamic graphics state setter mutates
     /// state, enabling `execute_draw` to skip rebuilding & memcmp-ing the 720-byte
     /// `BoundDynamicGraphicsState` on unchanged consecutive draws.
@@ -344,7 +466,11 @@ impl Default for PipelineState {
         Self {
             program_id: 0,
             program_uses_bda: false,
+            program_writes_bda: false,
             program_uses_subgroups: false,
+            program_uses_viewport_index: true,
+            program_usage: LayoutUsage::ANY,
+            vertex_input_mask: u64::MAX,
             modules: Vec::new(),
             layout_entry: None,
             ubo_used_sizes: None,
@@ -378,6 +504,10 @@ impl Default for PipelineState {
             cached_fb: None,
             cached_general_mask: None,
             cached_pso: None,
+            pso_front: HashMap::default(),
+            pso_front_gen: 0,
+            vertex_fingerprint: None,
+            blend_fingerprint: None,
             dyn_state_gen: 1,
             ubo_gen: 1,
             ssbo_gen: 1,
@@ -419,7 +549,7 @@ impl PipelineState {
         let dummy_sampler = device.dummy_sampler();
         let dummy_bv = device.dummy_buffer_view();
         let live = device.lock_live_handles();
-        for (v, s, img) in tb.textures.values_mut() {
+        tb.textures.for_each_mut(|(v, s, img)| {
             if *v != vk::ImageView::null() && *v != dummy_view && !live.is_image_view_live(*v) {
                 *v = vk::ImageView::null();
                 *img = vk::Image::null();
@@ -427,26 +557,143 @@ impl PipelineState {
             if *s != vk::Sampler::null() && *s != dummy_sampler {
                 *s = live.sampler_or_dummy(*s);
             }
-        }
-        for (v, img) in tb.images.values_mut() {
+        });
+        tb.images.for_each_mut(|(v, img)| {
             if *v != vk::ImageView::null() && *v != dummy_view && !live.is_image_view_live(*v) {
                 *v = vk::ImageView::null();
                 *img = vk::Image::null();
             }
-        }
-        for (bv, _) in tb.texel_buffers.values_mut() {
-            if *bv != vk::BufferView::null() && *bv != dummy_bv {
-                *bv = live.buffer_view_or_dummy(*bv);
+        });
+        let check_texel = |t: &mut TexelBinding| {
+            if t.view != vk::BufferView::null() && t.view != dummy_bv {
+                t.view = live.buffer_view_or_dummy(t.view);
             }
-        }
-        for (bv, _) in tb.image_buffers.values_mut() {
-            if *bv != vk::BufferView::null() && *bv != dummy_bv {
-                *bv = live.buffer_view_or_dummy(*bv);
-            }
-        }
+        };
+        tb.texel_buffers.for_each_mut(check_texel);
+        tb.image_buffers.for_each_mut(check_texel);
         drop(live);
         tb.validated_live_gen = cur_gen;
     }
+
+    /// Fingerprint of the vertex attributes the shader reads and the layout of
+    /// the vertex buffers they come from.
+    fn vertex_input_fingerprint(&mut self) -> (u64, u64) {
+        let input_mask = self.vertex_input_mask;
+        if let Some((mask, fingerprint)) = self.vertex_fingerprint {
+            if mask == input_mask {
+                return fingerprint;
+            }
+        }
+        let mut hasher = SetContentHasher::new(1);
+        let mut buffers_read = 0u64;
+        for (loc, attrib) in self.vertex_attribs.iter().enumerate() {
+            if !reads_input(input_mask, loc) {
+                continue;
+            }
+            hasher.mix(((loc as u64) << 32) | raw_bits(attrib.buffer_index));
+            hasher.mix(
+                ((attrib.format as u64) << 33)
+                    | (u64::from(attrib.is_zero) << 32)
+                    | raw_bits(attrib.offset),
+            );
+            if !attrib.is_zero {
+                if let Ok(index @ 0..=63) = u32::try_from(attrib.buffer_index) {
+                    buffers_read |= 1u64 << index;
+                }
+            }
+        }
+        for (i, vb) in self.vertex_buffers.iter().enumerate().take(64) {
+            if buffers_read & (1u64 << i) != 0 {
+                hasher.mix(((i as u64) << 1) | u64::from(vb.buffer.handle == BufferHandle::NULL));
+                hasher.mix((raw_bits(vb.stride) << 32) | raw_bits(vb.divisor));
+            }
+        }
+        let fingerprint = hasher.finish();
+        self.vertex_fingerprint = Some((input_mask, fingerprint));
+        fingerprint
+    }
+
+    /// Fingerprint of the per-target blend state (dynamic constants excluded).
+    fn blend_state_fingerprint(&mut self) -> (u64, u64) {
+        if let Some(fingerprint) = self.blend_fingerprint {
+            return fingerprint;
+        }
+        let mut hasher = SetContentHasher::new(2);
+        for blend in &self.blends {
+            let write_mask = u64::from(blend.write_mask.as_raw());
+            if blend.enable && write_mask != 0 {
+                hasher.mix((write_mask << 1) | 1);
+                for (a, b) in [
+                    (blend.src_color.as_raw(), blend.dst_color.as_raw()),
+                    (blend.src_alpha.as_raw(), blend.dst_alpha.as_raw()),
+                    (blend.color_op.as_raw(), blend.alpha_op.as_raw()),
+                ] {
+                    hasher.mix((raw_bits(a) << 32) | raw_bits(b));
+                }
+            } else {
+                hasher.mix(write_mask << 1);
+            }
+        }
+        let fingerprint = hasher.finish();
+        self.blend_fingerprint = Some(fingerprint);
+        fingerprint
+    }
+
+    /// Fingerprint of everything compiled into the graphics pipeline, assuming
+    /// `VK_EXT_extended_dynamic_state` 1 and 2 supply the rest dynamically.
+    fn pso_fingerprint(
+        &mut self,
+        rp_key: &RenderPassKey,
+        layout: vk::PipelineLayout,
+        topology_class: vk::PrimitiveTopology,
+        viewport_count: u32,
+    ) -> (u64, u64) {
+        let vertex = self.vertex_input_fingerprint();
+        let blend = self.blend_state_fingerprint();
+        let mut hasher = SetContentHasher::new(3);
+        hasher.mix(self.program_id);
+        hasher.mix(layout.as_raw());
+        for format in rp_key.color_formats {
+            hasher.mix(raw_bits(format.as_raw()));
+        }
+        hasher.mix((u64::from(rp_key.color_count) << 32) | u64::from(rp_key.samples.as_raw()));
+        hasher.mix(raw_bits(rp_key.depth_stencil_format.as_raw()));
+        hasher.mix((u64::from(viewport_count) << 32) | raw_bits(topology_class.as_raw()));
+        hasher.mix(
+            (u64::from(self.patch_control_points) << 32)
+                | u64::from(self.rasterizer.line_width.to_bits()),
+        );
+        let flags = [
+            self.rasterizer.discard,
+            self.rasterizer.depth_clamp,
+            self.rasterizer.negative_one_to_one,
+            self.logic_op_enable,
+            self.alpha_to_coverage_enable,
+            self.alpha_to_one_enable,
+        ]
+        .into_iter()
+        .fold(0u64, |bits, flag| (bits << 1) | u64::from(flag));
+        hasher.mix(
+            (flags << 40)
+                | (raw_bits(self.rasterizer.polygon_mode.as_raw()) << 8)
+                | raw_bits(self.logic_op.as_raw()),
+        );
+        for part in [vertex.0, vertex.1, blend.0, blend.1] {
+            hasher.mix(part);
+        }
+        hasher.finish()
+    }
+
+    /// Look up an already-compiled pipeline by fingerprint, discarding the front
+    /// cache first if pipelines were evicted since it was filled.
+    fn front_pso(&mut self, evict_gen: u64, fingerprint: (u64, u64)) -> Option<vk::Pipeline> {
+        if self.pso_front_gen != evict_gen || self.pso_front.len() >= MAX_FRONT_PSOS {
+            self.pso_front.clear();
+            self.pso_front_gen = evict_gen;
+        }
+        self.pso_front.get(&fingerprint).copied()
+    }
+
     /// Compute the bitmask of bound render targets whose `vk::Image` is
     /// simultaneously bound as a sampled texture or storage image (requiring
     /// `GENERAL` layout during subpass 0 instead of `*_ATTACHMENT_OPTIMAL`).
@@ -730,14 +977,29 @@ struct ResolvedBindings {
     ssbo_valid: bool,
     fast_ssbo_gen: u64,
     fast_ssbo_mirror_gen: u64,
+    /// `LayoutUsage::storage_buffers` the SSBO group was resolved for.
+    fast_ssbo_usage: u128,
+    /// Mirror-bucket `(mask, generation_sum)` of the SSBO group's buffers.
+    ssbo_buckets: (u64, u64),
     texel_valid: bool,
     fast_texel_gen: u64,
     fast_texel_mirror_gen: u64,
     fast_texel_is_compute: bool,
+    /// `LayoutUsage::{texel_buffers, sets}` the texel group was resolved for.
+    fast_texel_usage: (u128, u64),
+    /// Mirror-bucket `(mask, generation_sum)` of the texel group's buffers.
+    texel_buckets: (u64, u64),
     vb_ib_valid: bool,
     fast_vb_ib_gen: u64,
     fast_vb_ib_mirror_gen: u64,
     fast_vb_ib_is_indexed: bool,
+    /// `vertex_input_mask` the vertex/index group was resolved for.
+    fast_vb_ib_inputs: u64,
+    /// Mirror-bucket `(mask, generation_sum)` of the vertex/index buffers.
+    vb_ib_buckets: (u64, u64),
+    /// Whether a vertex buffer the shader reads no longer exists, so its
+    /// attributes must be redirected to the zero buffer in the pipeline itself.
+    vb_unresolved: bool,
     /// Monotonic counters bumped when `ubos` / `ssbos` are actually re-populated,
     /// enabling Set 0 and Set 1 descriptor-key hash caching independently.
     ubo_resolved_gen: u64,
@@ -781,7 +1043,7 @@ type IndexedQuadBuffer = (
     vk::Buffer,
     u64,
     u32,
-    Option<(gpu_allocator::vulkan::Allocation, u64)>,
+    Option<(crate::memory::Allocation, u64)>,
 );
 
 type DescSetKey = (vk::DescriptorSetLayout, u64, u64);
@@ -812,6 +1074,8 @@ struct DrawScratch {
     resolved: ResolvedBindings,
     desc: DescriptorWriteScratch,
     quad_raw_scratch: Vec<u8>,
+    /// Accesses of the compute dispatch being recorded.
+    compute_accesses: ComputeAccesses,
 }
 
 /// Fast 128-bit content hasher (two independent 64-bit accumulators) used to
@@ -1128,7 +1392,7 @@ impl MaskedClearCache {
 /// `vkDestroyBuffer`, and repeated CPU index conversion).
 struct QuadIndexRing {
     buffer: vk::Buffer,
-    allocation: Option<gpu_allocator::vulkan::Allocation>,
+    allocation: Option<crate::memory::Allocation>,
     capacity: usize,
     cursor: usize,
     /// `(handle_raw, byte_offset, byte_len, idx_ty_discrim, write_gen) -> (ring_offset, out_indices)`
@@ -1278,11 +1542,11 @@ pub struct VulkanPipeline {
     /// Persistent 4-slot transform-feedback counter buffer (`64` bytes, 16-byte stride)
     /// so consecutive draws while transform feedback is active append instead of
     /// overwriting offset 0.
-    tf_counter_buf: Option<(vk::Buffer, gpu_allocator::vulkan::Allocation)>,
+    tf_counter_buf: Option<(vk::Buffer, crate::memory::Allocation)>,
     /// Persistent 1:1 occlusion shadow predicate buffer (`(QUERY_POOL_SLOTS + 1 + 4096)`
     /// `u32` slots = `278,532` bytes) used by `VK_EXT_conditional_rendering` so
     /// single- and multi-draw occlusion queries execute on GPU with zero CPU stalls.
-    cond_pred_buf: Option<(vk::Buffer, gpu_allocator::vulkan::Allocation)>,
+    cond_pred_buf: Option<(vk::Buffer, crate::memory::Allocation)>,
     /// GPU compute reducer for multi-slot occlusion conditional rendering.
     cond_pred_reducer: Option<CondPredReducer>,
     /// Reusable draw/dispatch binding and descriptor-write scratch buffers.
@@ -1585,7 +1849,7 @@ impl VulkanPipeline {
         divisor: f64,
     ) -> crate::resources::VulkanCounterEvent {
         let span = self.counters.report_async(counter_type, divisor);
-        if counter_type == CounterType::SamplesPassed {
+        if counter_type == CounterType::SamplesPassed && !self.device.is_shutting_down() {
             if let Some(reducer) = self.cond_pred_reducer.as_ref() {
                 if let Some((_pool, segs)) = span.own_multi_occlusion_segments() {
                     let dst_slot = reducer.next_dst_slot();
@@ -1599,6 +1863,7 @@ impl VulkanPipeline {
             }
         }
         crate::resources::VulkanCounterEvent::from_async(span)
+            .with_host_conditional_rendering(self.cond_pred_buf.is_some())
     }
 
     /// Synchronously resolves the current counter span for `counter_type`
@@ -1732,6 +1997,7 @@ impl VulkanPipeline {
                 | DrawKind::IndexedIndirectCount { .. }
         );
         let is_simple_draw = matches!(kind, DrawKind::Direct { .. } | DrawKind::Indexed { .. });
+        let usage = state.program_usage;
         let buf_resolve_gen = self.device.buf_resolve_gen_fast();
         let mirror_write_gen = self.device.mirror_write_gen_fast();
 
@@ -1758,23 +2024,45 @@ impl VulkanPipeline {
             && resolved.fast_ubo_program_id == state.program_id
             && (state.uniform_buffers.is_empty()
                 || resolved.fast_ubo_mirror_gen == mirror_write_gen));
+        // A mirrored write leaves a group intact unless it hit one of the buckets
+        // holding the group's own buffers.
+        let unmirrored = |stamp: u64, (mask, sum): (u64, u64)| {
+            stamp == mirror_write_gen || self.device.mirror_bucket_sum_fast(mask) == sum
+        };
         let need_ssbos = !(resolved.ssbo_valid
             && resolved.fast_ssbo_gen == state.ssbo_gen
-            && (state.storage_buffers.is_empty()
-                || resolved.fast_ssbo_mirror_gen == mirror_write_gen));
-        let no_texels = tb.texel_buffers.is_empty()
-            && tb.image_buffers.is_empty()
-            && tb.separate_texture_arrays.is_empty()
-            && tb.separate_image_arrays.is_empty();
+            && resolved.fast_ssbo_usage == usage.storage_buffers
+            && unmirrored(resolved.fast_ssbo_mirror_gen, resolved.ssbo_buckets));
         let need_texels = !(resolved.texel_valid
             && resolved.fast_texel_is_compute == is_compute
             && resolved.fast_texel_gen == tb.texel_gen
-            && (no_texels || resolved.fast_texel_mirror_gen == mirror_write_gen));
+            && resolved.fast_texel_usage == (usage.texel_buffers, usage.sets)
+            && unmirrored(resolved.fast_texel_mirror_gen, resolved.texel_buckets));
         let need_vb_ib = build_pso_keys
             || !(resolved.vb_ib_valid
                 && resolved.fast_vb_ib_gen == state.vb_ib_gen
                 && resolved.fast_vb_ib_is_indexed == is_indexed
-                && resolved.fast_vb_ib_mirror_gen == mirror_write_gen);
+                && resolved.fast_vb_ib_inputs == state.vertex_input_mask
+                && unmirrored(resolved.fast_vb_ib_mirror_gen, resolved.vb_ib_buckets));
+        if !need_ssbos {
+            resolved.fast_ssbo_mirror_gen = mirror_write_gen;
+        }
+        if !need_texels {
+            resolved.fast_texel_mirror_gen = mirror_write_gen;
+        }
+        if !need_vb_ib {
+            resolved.fast_vb_ib_mirror_gen = mirror_write_gen;
+        }
+        // Bucket stamp for a group resolved below. If any mirror was recorded in
+        // the meantime the stamp could miss it, so store one that never matches.
+        let bucket_stamp = |mask: u64| {
+            let sum = self.device.mirror_bucket_sum_fast(mask);
+            if self.device.mirror_write_gen_fast() == mirror_write_gen {
+                (mask, sum)
+            } else {
+                (0, u64::MAX)
+            }
+        };
         let need_extra = !is_simple_draw || state.tf_active;
 
         if !need_ubos && !need_ssbos && !need_texels && !need_vb_ib && !need_extra {
@@ -1807,6 +2095,9 @@ impl VulkanPipeline {
             let cached_ubos = &mut resolved.cached_ubos;
             let ubo_sizes = state.ubo_used_sizes.as_deref();
             for (binding, range) in state.uniform_buffers.iter() {
+                if !LayoutUsage::has_binding(usage.uniform_buffers, binding) {
+                    continue;
+                }
                 let ubo_cap = ubo_sizes
                     .and_then(|s| s.get(binding as usize).copied())
                     .filter(|&v| v > 0 && u64::from(v) < MAX_UBO_RANGE)
@@ -1899,7 +2190,12 @@ impl VulkanPipeline {
             let ssbo_written = &mut resolved.ssbo_written;
             let cached_ssbos = &mut resolved.cached_ssbos;
             let max_ssbo_range = self.device.max_storage_buffer_range();
+            let mut buckets = 0u64;
             for (binding, range) in state.storage_buffers.iter() {
+                if !LayoutUsage::has_binding(usage.storage_buffers, binding) {
+                    continue;
+                }
+                buckets |= VulkanDevice::mirror_bucket_bit(range.handle);
                 let off_usize = usize::try_from(range.offset).unwrap_or(0);
                 let bgen = self.device.mirror_bucket_gen_fast(range.handle);
                 if let Some(&(c_rng, c_bgen, (buf, off, len), mark_len)) =
@@ -1951,6 +2247,7 @@ impl VulkanPipeline {
                                     off_usize,
                                     mark_len,
                                 );
+                                bg.mark_shader_writable_from(range.handle, off_usize);
                                 ssbo_written.push((range.handle, off_usize, mark_len));
                             }
                             ssbos.insert(binding, (buf, off, len));
@@ -1962,52 +2259,53 @@ impl VulkanPipeline {
             resolved.ssbo_valid = true;
             resolved.fast_ssbo_gen = state.ssbo_gen;
             resolved.fast_ssbo_mirror_gen = mirror_write_gen;
+            resolved.fast_ssbo_usage = usage.storage_buffers;
+            resolved.ssbo_buckets = bucket_stamp(buckets);
         }
 
         // 1c. Texel-buffer & storage-texel-buffer backing stores (inline and
-        //     separate Set 4+ arrays). Marking them whole guarantees `set_data`
-        //     never overwrites mapped buffer memory via CPU memcpy while active
-        //     or in-flight draws still sample the `VkBufferView`.
+        //     separate Set 4+ arrays). Marking the bytes each view exposes (whole
+        //     buffers for arrays) guarantees `set_data` never overwrites them via
+        //     CPU memcpy while active or in-flight draws still sample the view.
         if need_texels {
             resolved.texel_valid = false;
             resolved.texel_used.clear();
             resolved.texel_written.clear();
             let texel_used = &mut resolved.texel_used;
             let texel_written = &mut resolved.texel_written;
-            for &(_, bh) in tb.texel_buffers.values() {
-                if bh != BufferHandle::NULL {
+            let mut buckets = 0u64;
+            let inline = [(&tb.texel_buffers, false), (&tb.image_buffers, true)];
+            for (bindings, writable) in inline {
+                for (binding, texel) in bindings.iter() {
+                    if texel.handle == BufferHandle::NULL
+                        || !LayoutUsage::has_binding(usage.texel_buffers, binding)
+                    {
+                        continue;
+                    }
+                    let (handle, offset, len) = (texel.handle, texel.offset, texel.len);
+                    buckets |= VulkanDevice::mirror_bucket_bit(handle);
                     let bg = buffers_guard
                         .get_or_insert_with(|| self.buffers.lock_guard(retired, mirror_epoch));
-                    if bg.needs_mirror_flush_whole(bh) {
+                    if bg.needs_mirror_flush_range(handle, offset, len) {
                         resolved.cached_sub_id = 0;
                         resolved.invalidate_groups();
                         return false;
                     }
-                    bg.mark_whole_used(bh, sub_id);
-                    texel_used.push((bh, 0, usize::MAX));
-                }
-            }
-            for &(_, bh) in tb.image_buffers.values() {
-                if bh != BufferHandle::NULL {
-                    let bg = buffers_guard
-                        .get_or_insert_with(|| self.buffers.lock_guard(retired, mirror_epoch));
-                    if bg.needs_mirror_flush_whole(bh) {
-                        resolved.cached_sub_id = 0;
-                        resolved.invalidate_groups();
-                        return false;
+                    let _ = bg.vk_buffer_marked_range(handle, sub_id, offset, len);
+                    texel_used.push((handle, offset, texel.mark_len()));
+                    if writable {
+                        bg.mark_gpu_written_range(handle, sub_id, offset, len);
+                        texel_written.push((handle, offset, texel.mark_len()));
                     }
-                    bg.mark_whole_used(bh, sub_id);
-                    bg.mark_gpu_written(bh, sub_id);
-                    texel_used.push((bh, 0, usize::MAX));
-                    texel_written.push((bh, 0, usize::MAX));
                 }
             }
-            for (_, _, has_bufs, slots, _) in tb.separate_texture_arrays.values() {
-                if !*has_bufs {
+            for (&set, (_, _, has_bufs, slots, _)) in &tb.separate_texture_arrays {
+                if !*has_bufs || !usage.has_set(set) {
                     continue;
                 }
                 for slot in slots.values() {
                     if slot.is_buffer && slot.buffer_handle != BufferHandle::NULL {
+                        buckets |= VulkanDevice::mirror_bucket_bit(slot.buffer_handle);
                         let bg = buffers_guard
                             .get_or_insert_with(|| self.buffers.lock_guard(retired, mirror_epoch));
                         if bg.needs_mirror_flush_whole(slot.buffer_handle) {
@@ -2020,12 +2318,13 @@ impl VulkanPipeline {
                     }
                 }
             }
-            for (_, _, has_bufs, slots, _) in tb.separate_image_arrays.values() {
-                if !*has_bufs {
+            for (&set, (_, _, has_bufs, slots, _)) in &tb.separate_image_arrays {
+                if !*has_bufs || !usage.has_set(set) {
                     continue;
                 }
                 for slot in slots.values() {
                     if slot.is_buffer && slot.buffer_handle != BufferHandle::NULL {
+                        buckets |= VulkanDevice::mirror_bucket_bit(slot.buffer_handle);
                         let bg = buffers_guard
                             .get_or_insert_with(|| self.buffers.lock_guard(retired, mirror_epoch));
                         if bg.needs_mirror_flush_whole(slot.buffer_handle) {
@@ -2044,6 +2343,8 @@ impl VulkanPipeline {
             resolved.fast_texel_is_compute = is_compute;
             resolved.fast_texel_gen = tb.texel_gen;
             resolved.fast_texel_mirror_gen = mirror_write_gen;
+            resolved.fast_texel_usage = (usage.texel_buffers, usage.sets);
+            resolved.texel_buckets = bucket_stamp(buckets);
         }
 
         // 2 & 3. Vertex buffers, attributes, and index buffer.
@@ -2063,22 +2364,38 @@ impl VulkanPipeline {
             let cached_vbs = &mut resolved.cached_vbs;
             let cached_ib = &mut resolved.cached_ib;
             let mut valid_vb_mask: u64 = 0;
+            let mut buckets = 0u64;
+            let mut unresolved = false;
 
-            if !state.vertex_attribs.is_empty() {
+            // Only attributes the shader reads matter: the guest always programs
+            // all 16, and the rest usually point at stale vertex buffers.
+            let inputs = state.vertex_input_mask;
+            let mut wanted_slots: u64 = 0;
+            for (loc, a) in state.vertex_attribs.iter().enumerate() {
+                if a.is_zero || !reads_input(inputs, loc) {
+                    continue;
+                }
+                if let Ok(index @ 0..=62) = u32::try_from(a.buffer_index) {
+                    wanted_slots |= 1u64 << (index + 1);
+                }
+            }
+
+            if wanted_slots != 0 {
                 if cached_vbs.len() < state.vertex_buffers.len() {
                     cached_vbs.resize(state.vertex_buffers.len(), None);
                 }
-                for (i, vb) in state.vertex_buffers.iter().enumerate() {
-                    if vb.buffer.handle == BufferHandle::NULL {
+                for (i, vb) in state.vertex_buffers.iter().enumerate().take(63) {
+                    if vb.buffer.handle == BufferHandle::NULL
+                        || wanted_slots & (1u64 << (i + 1)) == 0
+                    {
                         continue;
                     }
+                    buckets |= VulkanDevice::mirror_bucket_bit(vb.buffer.handle);
                     let off_usize = usize::try_from(vb.buffer.offset).unwrap_or(0);
                     let bgen = self.device.mirror_bucket_gen_fast(vb.buffer.handle);
-                    let resolved_vb = if let Some((c_rng, c_bgen, buf, off, eff_len)) =
-                        cached_vbs[i]
-                        && c_rng == vb.buffer
-                        && c_bgen == bgen
-                    {
+                    let vb_entry = cached_vbs[i]
+                        .filter(|&(c_rng, c_bgen, ..)| c_rng == vb.buffer && c_bgen == bgen);
+                    let resolved_vb = if let Some((_, _, buf, off, eff_len)) = vb_entry {
                         vb_ib_used.push((vb.buffer.handle, off_usize, eff_len));
                         Some((buf, off))
                     } else {
@@ -2144,6 +2461,8 @@ impl VulkanPipeline {
                         if slot < 64 {
                             valid_vb_mask |= 1u64 << slot;
                         }
+                    } else {
+                        unresolved = true;
                     }
                 }
             }
@@ -2151,6 +2470,9 @@ impl VulkanPipeline {
             let mut needs_zero_binding = false;
             if build_pso_keys {
                 for (loc, a) in state.vertex_attribs.iter().enumerate() {
+                    if !reads_input(inputs, loc) {
+                        continue;
+                    }
                     let vk_fmt = self.device.vertex_vk_format(a.format);
                     if vk_fmt == vk::Format::UNDEFINED {
                         continue;
@@ -2189,7 +2511,10 @@ impl VulkanPipeline {
                     }
                 }
             } else {
-                for a in &state.vertex_attribs {
+                for (loc, a) in state.vertex_attribs.iter().enumerate() {
+                    if !reads_input(inputs, loc) {
+                        continue;
+                    }
                     if a.is_zero {
                         needs_zero_binding = true;
                         break;
@@ -2222,6 +2547,12 @@ impl VulkanPipeline {
             let mut index_buffer = None;
             if is_indexed {
                 if let Some((range, idx_ty)) = state.index_buffer {
+                    let hit_ib = cached_ib.filter(|&(c_rng, c_ty, c_bgen, ..)| {
+                        c_rng == range
+                            && c_ty == idx_ty
+                            && c_bgen == self.device.mirror_bucket_gen_fast(range.handle)
+                    });
+                    buckets |= VulkanDevice::mirror_bucket_bit(range.handle);
                     let off_usize = usize::try_from(range.offset).unwrap_or(0);
                     let req_usize = usize::try_from(range.size).unwrap_or(0);
                     let vk_ty = index_type_to_vk(idx_ty);
@@ -2252,11 +2583,7 @@ impl VulkanPipeline {
                                 uint8_expand = Some((range.handle, off, byte_len));
                             }
                         }
-                    } else if let Some((c_rng, c_ty, c_bgen, buf, off, eff_len)) = *cached_ib
-                        && c_rng == range
-                        && c_ty == idx_ty
-                        && c_bgen == self.device.mirror_bucket_gen_fast(range.handle)
-                    {
+                    } else if let Some((_, _, _, buf, off, eff_len)) = hit_ib {
                         vb_ib_used.push((range.handle, off_usize, eff_len));
                         index_buffer = Some((buf, off, vk_ty));
                     } else {
@@ -2299,11 +2626,14 @@ impl VulkanPipeline {
                 }
             }
             resolved.index_buffer = index_buffer;
+            resolved.vb_unresolved = unresolved;
             if uint8_expand.is_none() {
                 resolved.vb_ib_valid = true;
                 resolved.fast_vb_ib_gen = state.vb_ib_gen;
                 resolved.fast_vb_ib_mirror_gen = mirror_write_gen;
                 resolved.fast_vb_ib_is_indexed = is_indexed;
+                resolved.fast_vb_ib_inputs = inputs;
+                resolved.vb_ib_buckets = bucket_stamp(buckets);
             }
         }
 
@@ -2437,8 +2767,38 @@ impl VulkanPipeline {
         true
     }
 
-    /// Compute the per-command-buffer cache key for a Set 4+ bindless array
-    /// descriptor set (or an all-dummy Set 0..3 set when `live` is absent).
+    /// Resolve all buffer bindings for a draw or dispatch, writing queued mirrors
+    /// back and resolving once more if a binding needs the canonical buffer.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_buffers_or_drain(
+        &self,
+        state: &PipelineState,
+        kind: &DrawKind,
+        is_compute: bool,
+        sub_id: u64,
+        retired: u64,
+        build_pso_keys: bool,
+        resolved: &mut ResolvedBindings,
+    ) {
+        for _ in 0..2 {
+            if self.resolve_buffers_for_draw(
+                state,
+                kind,
+                is_compute,
+                sub_id,
+                retired,
+                self.device.mirror_epoch_fast(),
+                build_pso_keys,
+                resolved,
+            ) {
+                break;
+            }
+            self.device.end_render_pass_reason(5);
+        }
+    }
+
+    /// Compute the persistent-cache key for a Set 4+ bindless array descriptor
+    /// set (or an all-dummy Set 0..3 set when `live` is absent).
     fn descriptor_set_cache_key(
         layout_entry: &PipelineLayoutEntry,
         tb: &StageTextureBindings,
@@ -2456,16 +2816,16 @@ impl VulkanPipeline {
                     )
                 })
             });
-            let (arr_id, arr_ver) = if is_image_set {
+            let (hash_lo, hash_hi) = if is_image_set {
                 tb.separate_image_arrays
                     .get(&set_u32)
-                    .map_or((0, 0), |&(id, ver, _, _, _)| (id, ver))
+                    .map_or((0, 0), |&(lo, hi, _, _, _)| (lo, hi))
             } else {
                 tb.separate_texture_arrays
                     .get(&set_u32)
-                    .map_or((0, 0), |&(id, ver, _, _, _)| (id, ver))
+                    .map_or((0, 0), |&(lo, hi, _, _, _)| (lo, hi))
             };
-            Some((layout_entry.set_layouts[set_idx], arr_id, arr_ver))
+            Some((layout_entry.set_layouts[set_idx], hash_lo, hash_hi))
         } else {
             let is_all_dummy = match set_idx {
                 0 => resolved.ubos.is_empty(),
@@ -2691,7 +3051,7 @@ impl VulkanPipeline {
                             let rbv = tb
                                 .texel_buffers
                                 .get(&(spec.binding + i))
-                                .map_or(dummy_bv, |&(bv, _)| bv);
+                                .map_or(dummy_bv, |t| t.view);
                             let bv = if rbv == vk::BufferView::null() || rbv == dummy_bv {
                                 dummy_bv
                             } else {
@@ -2705,7 +3065,7 @@ impl VulkanPipeline {
                             let rbv = tb
                                 .texel_buffers
                                 .get(&(spec.binding + i))
-                                .map_or(dummy_bv, |&(bv, _)| bv);
+                                .map_or(dummy_bv, |t| t.view);
                             let bv = if rbv == vk::BufferView::null() || rbv == dummy_bv {
                                 dummy_bv
                             } else {
@@ -2723,7 +3083,7 @@ impl VulkanPipeline {
                                 .image_buffers
                                 .get(&b)
                                 .or_else(|| tb.texel_buffers.get(&b))
-                                .map_or(dummy_bv, |&(bv, _)| bv);
+                                .map_or(dummy_bv, |t| t.view);
                             let bv = if rbv == vk::BufferView::null() || rbv == dummy_bv {
                                 dummy_bv
                             } else {
@@ -2739,7 +3099,7 @@ impl VulkanPipeline {
                                 .image_buffers
                                 .get(&b)
                                 .or_else(|| tb.texel_buffers.get(&b))
-                                .map_or(dummy_bv, |&(bv, _)| bv);
+                                .map_or(dummy_bv, |t| t.view);
                             let bv = if rbv == vk::BufferView::null() || rbv == dummy_bv {
                                 dummy_bv
                             } else {
@@ -2890,9 +3250,8 @@ impl VulkanPipeline {
                 .get(set_idx)
                 .copied()
                 .unwrap_or(false);
-            let is_persistent_img_set = !is_extra_set
+            let is_image_set = !is_extra_set
                 && !use_push
-                && !update_after_bind
                 && (set_idx == 2 || set_idx == 3)
                 && specs.iter().all(|s| {
                     !matches!(
@@ -2900,6 +3259,10 @@ impl VulkanPipeline {
                         vk::DescriptorType::UNIFORM_BUFFER | vk::DescriptorType::STORAGE_BUFFER
                     )
                 });
+            let is_persistent_img_set = is_image_set && !update_after_bind;
+            // Inline arrays too large for regular pools share the bindless set
+            // cache instead of being rebuilt in every command buffer.
+            let is_persistent_uab_set = is_image_set && update_after_bind;
             let is_persistent_ssbo_set = !is_extra_set
                 && !use_push
                 && !update_after_bind
@@ -2957,12 +3320,12 @@ impl VulkanPipeline {
                             l == set_layout && rgen == resolved.ssbo_resolved_gen
                         })
                         .map(|(_, _, k)| k),
-                    2 if is_persistent_img_set => last_set2_slot
+                    2 if is_image_set => last_set2_slot
                         .filter(|&(l, tgen, lgen, _)| {
                             l == set_layout && tgen == tb.textures_gen && lgen == cur_live_gen
                         })
                         .map(|(_, _, _, k)| k),
-                    3 if is_persistent_img_set => last_set3_slot
+                    3 if is_image_set => last_set3_slot
                         .filter(|&(l, igen, tgen, lgen, _)| {
                             l == set_layout
                                 && igen == tb.images_gen
@@ -3001,7 +3364,7 @@ impl VulkanPipeline {
                             desc.last_set1 =
                                 Some((set_layout, resolved.ssbo_resolved_gen, computed));
                         }
-                        2 if is_persistent_img_set => {
+                        2 if is_image_set => {
                             let val = Some((set_layout, tb.textures_gen, cur_live_gen, computed));
                             if is_compute {
                                 desc.last_set2_comp = val;
@@ -3009,7 +3372,7 @@ impl VulkanPipeline {
                                 desc.last_set2 = val;
                             }
                         }
-                        3 if is_persistent_img_set => {
+                        3 if is_image_set => {
                             let val = Some((
                                 set_layout,
                                 tb.images_gen,
@@ -3033,9 +3396,12 @@ impl VulkanPipeline {
             let var_desc_count =
                 Self::effective_variable_descriptor_count(layout_entry, tb, set_idx);
             let mut use_alt_slot = false;
+            let mut set0_still_pushed = false;
+            let mut persistent_extra_key: Option<DescSetKey> = None;
             let set = if use_push {
                 let (_, h1, h2) =
                     inline_cache_key.unwrap_or((vk::DescriptorSetLayout::null(), 0, 0));
+                set0_still_pushed = rec.push_set0_is_live(bind_point, layout_entry.pipeline_layout);
                 if !rec.should_push_descriptor_set0(
                     bind_point,
                     layout_entry.pipeline_layout,
@@ -3050,7 +3416,9 @@ impl VulkanPipeline {
                     rec.get_persistent_extra_set(key.0, key.1, key.2, var_desc_count)
                 } else {
                     inline_cache_key.and_then(|key| {
-                        if is_persistent_eligible {
+                        if is_persistent_uab_set {
+                            rec.get_persistent_extra_set(key.0, key.1, key.2, None)
+                        } else if is_persistent_eligible {
                             rec.get_persistent_set(key)
                         } else {
                             rec.get_cached_inline_set(key)
@@ -3076,7 +3444,14 @@ impl VulkanPipeline {
                         use_alt_slot = true;
                         inline_cache_key
                             .and_then(|key| {
-                                if is_persistent_eligible {
+                                if is_persistent_uab_set {
+                                    rec.get_persistent_extra_set(
+                                        key.0,
+                                        key.1 ^ ALT_SET_SALT,
+                                        key.2,
+                                        None,
+                                    )
+                                } else if is_persistent_eligible {
                                     rec.get_persistent_set_alt(key)
                                 } else {
                                     rec.get_cached_inline_set_alt(key)
@@ -3132,12 +3507,19 @@ impl VulkanPipeline {
                         required_counts.push((ty, cnt));
                     }
                 }
-                let allocated = if let Some((extra_layout, arr_id, arr_ver)) = extra_cache_key {
+                let bindless_key = extra_cache_key.or_else(|| {
+                    let salt = if use_alt_slot { ALT_SET_SALT } else { 0 };
+                    inline_cache_key
+                        .filter(|_| is_persistent_uab_set)
+                        .map(|(l, lo, hi)| (l, lo ^ salt, hi))
+                });
+                let allocated = if let Some((layout, hash_lo, hash_hi)) = bindless_key {
+                    persistent_extra_key = bindless_key;
                     rec.allocate_persistent_extra_set(
                         &self.device,
-                        extra_layout,
-                        arr_id,
-                        arr_ver,
+                        layout,
+                        hash_lo,
+                        hash_hi,
                         min_desc,
                         update_after_bind,
                         required_counts,
@@ -3803,7 +4185,7 @@ impl VulkanPipeline {
                                         .map_or(dummy_bv, |slot| slot.buffer_view)
                                 } else {
                                     let b = spec.binding + i;
-                                    tb.texel_buffers.get(&b).map_or(dummy_bv, |&(bv, _)| bv)
+                                    tb.texel_buffers.get(&b).map_or(dummy_bv, |t| t.view)
                                 };
                                 let bv = if raw_bv == vk::BufferView::null() || raw_bv == dummy_bv {
                                     dummy_bv
@@ -3892,7 +4274,7 @@ impl VulkanPipeline {
                                     tb.image_buffers
                                         .get(&b)
                                         .or_else(|| tb.texel_buffers.get(&b))
-                                        .map_or(dummy_bv, |&(bv, _)| bv)
+                                        .map_or(dummy_bv, |t| t.view)
                                 };
                                 let bv = if raw_bv == vk::BufferView::null() || raw_bv == dummy_bv {
                                     dummy_bv
@@ -3943,9 +4325,33 @@ impl VulkanPipeline {
                     _ => base.texel_buffer_view(&texel_views[start..start + len]),
                 }
             };
-            let mut stack_writes = [vk::WriteDescriptorSet::default(); 32];
+            let mut stack_writes = [vk::WriteDescriptorSet::default(); MAX_STACK_WRITES];
             let heap_writes: Vec<vk::WriteDescriptorSet>;
-            let writes: &[vk::WriteDescriptorSet] = if write_runs.len() <= stack_writes.len() {
+            let buffers_only = img_infos.is_empty() && texel_views.is_empty();
+            // Earlier pushes under the same layout stay in effect, so push only the
+            // bindings whose buffer range changed (usually one per-draw UBO).
+            let push_changes_only = set0_still_pushed
+                && buffers_only
+                && specs.len() == buf_infos.len()
+                && specs.len() <= MAX_STACK_WRITES
+                && rec.pushed_set0_buffers(bind_point).len() == buf_infos.len();
+            let writes: &[vk::WriteDescriptorSet] = if push_changes_only {
+                let pushed = rec.pushed_set0_buffers(bind_point);
+                let mut changed = 0;
+                for ((spec, new), old) in specs.iter().zip(buf_infos.iter()).zip(pushed.iter()) {
+                    if new.buffer != old.buffer
+                        || new.offset != old.offset
+                        || new.range != old.range
+                    {
+                        stack_writes[changed] = vk::WriteDescriptorSet::default()
+                            .dst_binding(spec.binding)
+                            .descriptor_type(spec.descriptor_type())
+                            .buffer_info(std::slice::from_ref(new));
+                        changed += 1;
+                    }
+                }
+                &stack_writes[..changed]
+            } else if write_runs.len() <= stack_writes.len() {
                 for (dst, run) in stack_writes.iter_mut().zip(write_runs.iter()) {
                     *dst = make_write(run);
                 }
@@ -3970,19 +4376,19 @@ impl VulkanPipeline {
                         );
                     }
                 }
+                let pushed = rec.pushed_set0_buffers(bind_point);
+                pushed.clear();
+                if buffers_only {
+                    pushed.extend_from_slice(buf_infos);
+                }
             } else {
                 if !writes.is_empty() {
                     // SAFETY: `set` was allocated from the active slot's pool and
                     // all backing arrays outlive `update_descriptor_sets`.
                     unsafe { dev.update_descriptor_sets(writes, &[]) };
                 }
-                if let Some((extra_layout, arr_id, arr_ver)) = extra_cache_key {
-                    rec.record_persistent_extra_refs(
-                        &self.device,
-                        (extra_layout, arr_id, arr_ver),
-                        img_infos,
-                        texel_views,
-                    );
+                if let Some(key) = persistent_extra_key {
+                    rec.record_persistent_extra_refs(&self.device, key, img_infos, texel_views);
                 } else if let Some(key) = inline_cache_key {
                     if is_persistent_eligible {
                         rec.record_persistent_refs(
@@ -4031,6 +4437,9 @@ impl VulkanPipeline {
     /// indirect-count draws.
     #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
     fn execute_draw(&self, kind: &DrawKind) {
+        if self.device.is_shutting_down() {
+            return;
+        }
         let prof = ryujinx_common::performance_counter::perf_prof::enabled();
         let draw_t0 = prof.then(std::time::Instant::now);
         // 1. Borrow pipeline state directly without cloning its HashMaps/Vecs.
@@ -4069,37 +4478,22 @@ impl VulkanPipeline {
         let fb_gen = self.device.live_handles_gen();
         state.ensure_live_handles_validated(&self.device, fb_gen, false);
         let gen_mask = state.general_subpass_mask();
-        let Some((rp_key, extent, target)) = Some(
-            if let Some((cached_gen, cached_rp, cached_ext, cached_target)) = state.cached_fb {
-                if cached_gen == fb_gen && cached_rp.general_subpass_mask == gen_mask {
-                    (cached_rp, cached_ext, cached_target)
-                } else {
-                    let Some((rp_key, fb_key, extent, _)) =
-                        state.framebuffer_spec(&self.device, gen_mask)
-                    else {
-                        state.cached_fb = None;
-                        return;
-                    };
-                    let target = self
-                        .get_render_pass_target(rp_key, fb_key, extent)
-                        .expect("cached render pass / framebuffer");
-                    state.cached_fb = Some((fb_gen, rp_key, extent, target));
-                    (rp_key, extent, target)
-                }
-            } else {
-                let Some((rp_key, fb_key, extent, _)) =
-                    state.framebuffer_spec(&self.device, gen_mask)
-                else {
-                    return;
-                };
-                let target = self
-                    .get_render_pass_target(rp_key, fb_key, extent)
-                    .expect("cached render pass / framebuffer");
-                state.cached_fb = Some((fb_gen, rp_key, extent, target));
-                (rp_key, extent, target)
-            },
-        ) else {
-            return;
+        let cached_target = state.cached_fb.filter(|&(cached_gen, cached_rp, _, _)| {
+            cached_gen == fb_gen && cached_rp.general_subpass_mask == gen_mask
+        });
+        let (rp_key, extent, target) = if let Some((_, rp_key, extent, target)) = cached_target {
+            (rp_key, extent, target)
+        } else {
+            state.cached_fb = None;
+            let Some((rp_key, fb_key, extent, _)) = state.framebuffer_spec(&self.device, gen_mask)
+            else {
+                return;
+            };
+            let target = self
+                .get_render_pass_target(rp_key, fb_key, extent)
+                .expect("cached render pass / framebuffer");
+            state.cached_fb = Some((fb_gen, rp_key, extent, target));
+            (rp_key, extent, target)
         };
         let layout_entry = self
             .resolve_pipeline_layout(&state, vk::ShaderStageFlags::ALL_GRAPHICS)
@@ -4109,6 +4503,11 @@ impl VulkanPipeline {
         //    ring-buffered counter query slots BEFORE locking the recorder, and
         //    resolve all buffer handles outside the recorder lock so `buffers`
         //    and `recorder` never nest.
+        if self.device.strict_flush_pending_fast() {
+            self.device
+                .recorder()
+                .flush_strict_sync_before_draw(&self.device, &target);
+        }
         let sub_id = self.device.current_submission_id_fast();
         let retired = self.device.retired_submission_id_fast();
         let batched_queries = self.counters.begin_batched_draw(state.tf_active, sub_id);
@@ -4122,7 +4521,13 @@ impl VulkanPipeline {
                     | DrawKind::IndexedIndirect { .. }
                     | DrawKind::IndexedIndirectCount { .. }
             );
-        let vp_count = state.viewports.len().max(state.scissors.len()).clamp(1, 16);
+        // The guest always programs 16 viewports, but without a viewport-selecting
+        // shader stage only the first one is ever used.
+        let vp_count = if state.program_uses_viewport_index {
+            state.viewports.len().max(state.scissors.len()).clamp(1, 16)
+        } else {
+            1
+        };
         let vp_count_u32 = u32::try_from(vp_count).unwrap_or(1);
         let pso_gen = self.device.pso_evict_gen();
         let eds1 = self.device.extended_dynamic_state_supported();
@@ -4153,38 +4558,57 @@ impl VulkanPipeline {
                     && cached_vp == vp_count_u32
             },
         );
+        // With all remaining state dynamic, a content fingerprint finds pipelines
+        // compiled earlier without rebuilding their full key.
+        let pso_fingerprint = if !pso_cache_hit && eds1 && eds2 {
+            Some(state.pso_fingerprint(
+                &rp_key,
+                layout_entry.pipeline_layout,
+                topo_key,
+                vp_count_u32,
+            ))
+        } else {
+            None
+        };
+        let mut ready_pso = if pso_cache_hit {
+            state.cached_pso.map(|(_, _, _, _, pipe)| pipe)
+        } else if let Some(fingerprint) = pso_fingerprint {
+            state.front_pso(pso_gen, fingerprint)
+        } else {
+            None
+        };
 
         // If this draw's shader dereferences raw `PhysicalStorageBuffer` (BDA)
-        // pointers and any mid-render-pass buffer mirrors are pending, drain them
-        // into canonical `VkBuffer`s ONCE before resolving bindings so BDA reads
-        // see exact up-to-date memory while non-BDA draws keep the pass open.
-        if state.program_uses_bda && self.device.has_deferred_mirrors_fast() {
+        // pointers and any mid-render-pass mirror targeting a BDA-exposed buffer
+        // is pending, drain mirrors into canonical `VkBuffer`s ONCE before
+        // resolving bindings so BDA reads see up-to-date memory while non-BDA
+        // UBO/VB mirrors never shatter open render passes.
+        if state.program_uses_bda && self.device.has_bda_deferred_mirrors_fast() {
             self.device.end_render_pass_reason(5);
         }
 
         let mut scratch = self.scratch.lock();
         let rbuf_t0 = prof.then(std::time::Instant::now);
-        let mirror_epoch = self.device.mirror_epoch_fast();
-        if !self.resolve_buffers_for_draw(
+        self.resolve_buffers_or_drain(
             &state,
             kind,
             false,
             sub_id,
             retired,
-            mirror_epoch,
-            !pso_cache_hit,
+            ready_pso.is_none(),
             &mut scratch.resolved,
-        ) {
-            self.device.end_render_pass_reason(5);
-            let new_epoch = self.device.mirror_epoch_fast();
-            let _ = self.resolve_buffers_for_draw(
+        );
+        if ready_pso.is_some() && scratch.resolved.vb_unresolved {
+            // The ready pipeline fetches from a vertex buffer that is gone: build
+            // one that reads those attributes from the zero buffer instead.
+            ready_pso = None;
+            self.resolve_buffers_or_drain(
                 &state,
                 kind,
                 false,
                 sub_id,
                 retired,
-                new_epoch,
-                !pso_cache_hit,
+                true,
                 &mut scratch.resolved,
             );
         }
@@ -4263,82 +4687,65 @@ impl VulkanPipeline {
             }
         }
 
-        // 5. Build dynamic viewport/scissor lists on the stack (zero heap alloc).
-        let default_vp = vk::Viewport {
-            x: 0.0,
-            y: 0.0,
-            width: extent.width as f32,
-            height: extent.height as f32,
-            min_depth: 0.0,
-            max_depth: 1.0,
-        };
-        let default_sc = vk::Rect2D {
-            offset: vk::Offset2D { x: 0, y: 0 },
-            extent,
-        };
-        let mut viewports = [default_vp; 16];
-        let mut scissors = [default_sc; 16];
-        for i in 0..vp_count {
-            if let Some(&vp) = state.viewports.get(i).or_else(|| state.viewports.last()) {
-                viewports[i] = vp;
+        // 5. Compile or look up the graphics `VkPipeline` if none was ready.
+        let (vk_pipeline, retired_pipes) = if let Some(ready) = ready_pso {
+            if !pso_cache_hit {
+                state.cached_pso = Some((pso_gen, topo_key, restart_key, vp_count_u32, ready));
             }
-            if let Some(&sc) = state.scissors.get(i).or_else(|| state.scissors.last()) {
-                scissors[i] = sc;
-            }
-        }
-
-        // 6. Look up or compile cached graphics `VkPipeline`.
-        let (vk_pipeline, retired_pipes) =
-            if let Some((_, _, _, _, cached_pipe)) = state.cached_pso.filter(|_| pso_cache_hit) {
-                (Some(cached_pipe), Vec::new())
-            } else {
-                let color_blends =
-                    std::array::from_fn(|i| ColorBlendAttachmentKey::from_blend(&state.blends[i]));
-                let pso_key = make_graphics_pipeline_key(
-                    state.program_id,
-                    layout_entry.pipeline_layout,
-                    rp_key,
-                    topology,
-                    primitive_restart,
-                    state.patch_control_points,
-                    std::mem::take(&mut scratch.resolved.vb_bindings),
-                    std::mem::take(&mut scratch.resolved.attrib_keys),
-                    &state.rasterizer,
-                    &state.depth_stencil,
-                    state.logic_op_enable,
-                    state.logic_op,
-                    state.alpha_to_coverage_enable,
-                    state.alpha_to_one_enable,
-                    color_blends,
-                    vp_count_u32,
-                );
-                let mut cache = self.device.pso_cache();
-                let pipe = match cache.get_or_create_graphics_optional(
-                    &self.device,
-                    pso_key,
-                    &GraphicsPipelineCreateInputs {
-                        stages: &state.modules,
-                        render_pass: target.render_pass,
-                    },
-                ) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        tracing::error!(
-                            "graphics pipeline creation failed (program_id={}): {e}",
-                            state.program_id
-                        );
-                        None
-                    }
-                };
-                let retired = cache.drain_retired();
-                drop(cache);
-                if let Some(p) = pipe {
-                    state.cached_pso = Some((pso_gen, topo_key, restart_key, vp_count_u32, p));
+            (Some(ready), Vec::new())
+        } else {
+            let color_blends =
+                std::array::from_fn(|i| ColorBlendAttachmentKey::from_blend(&state.blends[i]));
+            let pso_key = make_graphics_pipeline_key(
+                state.program_id,
+                layout_entry.pipeline_layout,
+                rp_key,
+                topology,
+                primitive_restart,
+                state.patch_control_points,
+                std::mem::take(&mut scratch.resolved.vb_bindings),
+                std::mem::take(&mut scratch.resolved.attrib_keys),
+                &state.rasterizer,
+                &state.depth_stencil,
+                state.logic_op_enable,
+                state.logic_op,
+                state.alpha_to_coverage_enable,
+                state.alpha_to_one_enable,
+                color_blends,
+                vp_count_u32,
+            );
+            let mut cache = self.device.pso_cache();
+            let pipe = match cache.get_or_create_graphics_optional(
+                &self.device,
+                pso_key,
+                &GraphicsPipelineCreateInputs {
+                    stages: &state.modules,
+                    render_pass: target.render_pass,
+                },
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::error!(
+                        "graphics pipeline creation failed (program_id={}): {e}",
+                        state.program_id
+                    );
+                    None
                 }
-                (pipe, retired)
             };
+            let retired = cache.drain_retired();
+            drop(cache);
+            // A pipeline built around a missing vertex buffer is only right for
+            // this draw; everything else can be reused by later draws.
+            state.cached_pso = pipe
+                .filter(|_| !scratch.resolved.vb_unresolved)
+                .map(|p| (pso_gen, topo_key, restart_key, vp_count_u32, p));
+            if let (Some((.., p)), Some(fingerprint)) = (state.cached_pso, pso_fingerprint) {
+                state.pso_front.insert(fingerprint, p);
+            }
+            (pipe, retired)
+        };
 
-        // 7. Record into the batched command buffer.
+        // 6. Record into the batched command buffer.
         let dev = self.device.device();
         let tf_ext = self.device.transform_feedback_loader();
         let mut rec = self.device.recorder();
@@ -4346,7 +4753,7 @@ impl VulkanPipeline {
             rec.defer_drop(&self.device, res, 0);
         }
 
-        // Optional Eden/Yuzu skip-draw mode: shader library is compiling off-thread.
+        // Optional async skip-draw mode: shader library is compiling off-thread.
         let Some(vk_pipeline) = vk_pipeline else {
             drop(rec);
             self.counters.cancel_batched_draw(&batched_queries);
@@ -4419,7 +4826,7 @@ impl VulkanPipeline {
         // Emit only changed dynamic states matching the bound pipeline's dynamic set.
         let has_ds = rp_key.has_depth_stencil();
         let dyn_key = (
-            state.dyn_state_gen,
+            (state.dyn_state_gen << 1) | u64::from(vp_count > 1),
             has_ds,
             topology,
             primitive_restart,
@@ -4444,6 +4851,33 @@ impl VulkanPipeline {
                 };
             let sf = state.depth_stencil.stencil_front;
             let sb = state.depth_stencil.stencil_back;
+            // Clamp every scissor to the active framebuffer `extent` to satisfy
+            // Vulkan §8.4 (`renderArea` containment): Maxwell disabled-scissor
+            // defaults (`0xffff x 0xffff`) or oversized guest scissors would
+            // otherwise allow fragments past the color target width and trigger
+            // NVIDIA Turing/Ampere `Xid 13: WIDTH CT Violation` (`DEVICE_LOST`).
+            let default_vp = vk::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: extent.width as f32,
+                height: extent.height as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            };
+            let default_sc = vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent,
+            };
+            let mut viewports = [default_vp; 16];
+            let mut scissors = [default_sc; 16];
+            for i in 0..vp_count {
+                if let Some(&vp) = state.viewports.get(i).or_else(|| state.viewports.last()) {
+                    viewports[i] = vp;
+                }
+                if let Some(&sc) = state.scissors.get(i).or_else(|| state.scissors.last()) {
+                    scissors[i] = clamp_scissor_to_extent(sc, extent);
+                }
+            }
             let mut vp_bits = [[0u32; 6]; 16];
             let mut sc_rects = [vk::Rect2D::default(); 16];
             for i in 0..vp_count {
@@ -4694,11 +5128,9 @@ impl VulkanPipeline {
         }
         let resolved = &scratch.resolved;
 
-        // Bind vertex buffers (deduplicated & coalesced into contiguous runs).
-        if !resolved.vertex_buffers.is_empty()
-            && rec.should_bind_vertex_buffers(&resolved.vertex_buffers)
-        {
-            let vbs = &resolved.vertex_buffers;
+        // Bind the vertex buffers that changed, coalesced into contiguous runs.
+        if let Some(changed) = rec.changed_vertex_buffers(&resolved.vertex_buffers) {
+            let vbs = &resolved.vertex_buffers[changed];
             let mut idx = 0;
             while idx < vbs.len() {
                 let first_slot = vbs[idx].0;
@@ -4822,27 +5254,7 @@ impl VulkanPipeline {
         }
 
         // Begin hardware conditional rendering inside the active subpass if armed.
-        let active_cond = rec
-            .pending_conditional_render()
-            .and_then(|(buf, off, inv)| {
-                self.device
-                    .conditional_rendering_loader()
-                    .map(|loader| (loader, buf, off, inv))
-            });
-        if let Some((cr, pred_buf, pred_off, inverted)) = active_cond {
-            let flags = if inverted {
-                vk::ConditionalRenderingFlagsEXT::INVERTED
-            } else {
-                vk::ConditionalRenderingFlagsEXT::empty()
-            };
-            let begin_info = vk::ConditionalRenderingBeginInfoEXT::default()
-                .buffer(pred_buf)
-                .offset(pred_off)
-                .flags(flags);
-            // SAFETY: `cmd` is recording inside a render pass; `pred_buf` is live
-            // and 4-byte aligned; matched with `cmd_end_conditional_rendering` below.
-            unsafe { (cr.fp().cmd_begin_conditional_rendering_ext)(cmd, &raw const begin_info) };
-        }
+        let predicate = self.begin_predicate(&rec, cmd);
 
         // Emit draw command.
         // SAFETY: pipeline, descriptors, vertex/index/indirect buffers are bound inside an active RP.
@@ -4952,10 +5364,7 @@ impl VulkanPipeline {
         }
 
         // End hardware conditional rendering inside the same subpass.
-        if let Some((cr, _, _, _)) = active_cond {
-            // SAFETY: matches `cmd_begin_conditional_rendering` immediately above.
-            unsafe { (cr.fp().cmd_end_conditional_rendering_ext)(cmd) };
-        }
+        Self::end_predicate(predicate, cmd);
 
         // End transform feedback (persist write offsets into counter buffers).
         if use_tf {
@@ -4998,9 +5407,24 @@ impl VulkanPipeline {
             }
         }
 
+        // Later barriers must order anything this draw's shaders may have written.
+        if layout_entry.usage.storage_images
+            || (layout_entry.usage.storage_buffers != 0 && !resolved.ssbo_written.is_empty())
+            || !resolved.extra_written.is_empty()
+            || state.program_uses_bda
+        {
+            rec.note_graphics_shader_writes();
+        }
+
         let actual_sub_id = rec.current_submission_id();
+        if actual_sub_id != sub_id {
+            rec.retag_staging(sub_id, actual_sub_id);
+        }
         if state.program_uses_bda {
             self.device.record_bda_submission(actual_sub_id);
+        }
+        if state.program_writes_bda {
+            self.device.note_bda_write();
         }
         if !batched_queries.queries().is_empty() {
             self.counters.note_actual_sub_id(actual_sub_id);
@@ -5024,12 +5448,15 @@ impl VulkanPipeline {
         }
         drop(scratch);
 
-        // Keep tracked attachment layouts in sync (`GENERAL`).
-        for att in state.colors.iter().flatten() {
-            *att.layout.lock().expect("color layout") = vk::ImageLayout::GENERAL;
-        }
-        if let Some(ds) = &state.depth_stencil_target {
-            *ds.layout.lock().expect("ds layout") = vk::ImageLayout::GENERAL;
+        // Keep tracked attachment layouts in sync (`GENERAL`). Every path leaves
+        // images in `GENERAL`, so the first draw on a target is enough.
+        if cached_target.is_none() {
+            for att in state.colors.iter().flatten() {
+                att.layout.set(vk::ImageLayout::GENERAL);
+            }
+            if let Some(ds) = &state.depth_stencil_target {
+                ds.layout.set(vk::ImageLayout::GENERAL);
+            }
         }
         drop(state);
         if let Some(t0) = draw_t0 {
@@ -5042,6 +5469,9 @@ impl VulkanPipeline {
     /// Read the actual draw count for fallback indirect-count draws when
     /// Vulkan 1.2 `drawIndirectCount` is unavailable.
     fn fallback_indirect_count(&self, parameter_buffer: BufferRange, max_draw_count: i32) -> i32 {
+        if self.device.is_shutting_down() {
+            return 0;
+        }
         let data = self.buffers.get_data(
             parameter_buffer.handle,
             usize::try_from(parameter_buffer.offset).unwrap_or(0),
@@ -5304,6 +5734,9 @@ impl VulkanPipeline {
         direct: Option<(u32, u32, u32)>,
         indirect: Option<BufferRange>,
     ) {
+        if self.device.is_shutting_down() {
+            return;
+        }
         let (gx, gy, gz) = direct.unwrap_or((0, 0, 0));
         let mut state = self.state.lock();
         let Some(comp) = state
@@ -5318,11 +5751,9 @@ impl VulkanPipeline {
         let layout_entry = self
             .resolve_pipeline_layout(&state, vk::ShaderStageFlags::COMPUTE)
             .expect("cached compute pipeline layout");
-        let vk_pipeline = self
+        let Some(vk_pipeline) = self
             .device
-            .pso_cache()
-            .get_or_create_compute(
-                &self.device,
+            .compute_pipeline(
                 ComputePipelineKey {
                     program_id: state.program_id,
                     pipeline_layout: layout_entry.pipeline_layout,
@@ -5330,27 +5761,30 @@ impl VulkanPipeline {
                 comp,
                 state.program_uses_subgroups,
             )
-            .expect("cached compute pipeline");
+            .expect("cached compute pipeline")
+        else {
+            return;
+        };
 
-        // Compute always runs outside a render pass; close any open render pass
-        // first so any deferred mid-pass buffer mirror copies flush to canonical
-        // `VkBuffer`s before compute resolves buffer bindings.
-        self.device
-            .recorder()
-            .end_render_pass_reason(&self.device, 3);
+        // Compute always runs outside a render pass. Queued mirror copies can stay
+        // queued: uniform buffers resolve to their staging mirrors, and a binding
+        // that needs the canonical buffer drains them during resolution below.
+        {
+            let mut rec = self.device.recorder();
+            rec.flush_strict_sync(&self.device);
+            rec.end_render_pass_keep_mirrors(&self.device, 3);
+        }
+        // If this shader dereferences raw `PhysicalStorageBuffer` (BDA) pointers
+        // and a queued mirror targets a BDA-exposed buffer, write mirrors back
+        // before resolving bindings so BDA reads see up-to-date memory.
+        if state.program_uses_bda && self.device.has_bda_deferred_mirrors_fast() {
+            self.device.end_render_pass_reason(5);
+        }
         // Pre-resolve buffer bindings outside the recorder lock (lock-free ids).
         let live_gen = self.device.live_handles_gen();
         state.ensure_live_handles_validated(&self.device, live_gen, true);
         let sub_id = self.device.current_submission_id_fast();
         let retired = self.device.retired_submission_id_fast();
-        let mirror_epoch = self.device.mirror_epoch_fast();
-        // If this draw's shader dereferences raw `PhysicalStorageBuffer` (BDA)
-        // pointers and any mid-render-pass buffer mirrors are pending, drain them
-        // into canonical `VkBuffer`s ONCE before resolving bindings so BDA reads
-        // see exact up-to-date memory while non-BDA draws keep the pass open.
-        if state.program_uses_bda && self.device.has_deferred_mirrors_fast() {
-            self.device.end_render_pass_reason(5);
-        }
 
         let mut scratch = self.scratch.lock();
         let draw_kind = indirect.map_or(
@@ -5362,29 +5796,15 @@ impl VulkanPipeline {
             },
             |buffer| DrawKind::Indirect { buffer },
         );
-        if !self.resolve_buffers_for_draw(
+        self.resolve_buffers_or_drain(
             &state,
             &draw_kind,
             true,
             sub_id,
             retired,
-            mirror_epoch,
             false,
             &mut scratch.resolved,
-        ) {
-            self.device.end_render_pass_reason(5);
-            let new_epoch = self.device.mirror_epoch_fast();
-            let _ = self.resolve_buffers_for_draw(
-                &state,
-                &draw_kind,
-                true,
-                sub_id,
-                retired,
-                new_epoch,
-                false,
-                &mut scratch.resolved,
-            );
-        }
+        );
         let indirect_vk = if indirect.is_some() {
             let Some(pair) = scratch.resolved.indirect_buffer else {
                 return;
@@ -5396,7 +5816,7 @@ impl VulkanPipeline {
 
         let dev = self.device.device();
         let mut rec = self.device.recorder();
-        rec.end_render_pass_reason(&self.device, 3);
+        rec.end_render_pass_keep_mirrors(&self.device, 3);
         let est_uab =
             Self::estimated_uab_descriptors(&rec, &layout_entry, &state.comp, &scratch.resolved);
         if est_uab > 0 {
@@ -5423,54 +5843,66 @@ impl VulkanPipeline {
         )
         .expect("bind compute descriptor sets");
 
-        let (pre_src_stages, pre_barrier) = if had_prev_compute {
-            // Back-to-back compute dispatch: narrow COMPUTE -> COMPUTE barrier
-            // avoids draining graphics/transfer pipelines on every pass.
-            (
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                    .dst_access_mask(
-                        vk::AccessFlags::SHADER_READ
-                            | vk::AccessFlags::SHADER_WRITE
-                            | vk::AccessFlags::UNIFORM_READ
-                            | vk::AccessFlags::INDIRECT_COMMAND_READ,
-                    ),
-            )
-        } else {
-            (
-                vk::PipelineStageFlags::ALL_GRAPHICS
-                    | vk::PipelineStageFlags::COMPUTE_SHADER
-                    | vk::PipelineStageFlags::TRANSFER
-                    | vk::PipelineStageFlags::DRAW_INDIRECT,
-                vk::MemoryBarrier::default()
-                    .src_access_mask(
-                        vk::AccessFlags::COLOR_ATTACHMENT_WRITE
-                            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
-                            | vk::AccessFlags::SHADER_WRITE
-                            | vk::AccessFlags::TRANSFER_WRITE,
-                    )
-                    .dst_access_mask(
-                        vk::AccessFlags::SHADER_READ
-                            | vk::AccessFlags::SHADER_WRITE
-                            | vk::AccessFlags::UNIFORM_READ
-                            | vk::AccessFlags::INDIRECT_COMMAND_READ,
-                    ),
-            )
-        };
-        // SAFETY: compute pipeline and descriptors are bound; pre-barrier orders
-        // prior writes to compute reads, and the post-barrier is deferred lazily
-        // via `mark_compute_dispatched()` until a non-compute consumer or CB flush.
+        collect_compute_accesses(
+            &state,
+            indirect,
+            self.device.has_sparse_buffers(),
+            &mut scratch.compute_accesses,
+        );
+        if rec.needs_compute_barrier(&scratch.compute_accesses, had_prev_compute) {
+            let (pre_src_stages, pre_barrier) = if had_prev_compute {
+                // Back-to-back compute dispatch: narrow COMPUTE -> COMPUTE barrier
+                // avoids draining graphics/transfer pipelines on every pass.
+                (
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(
+                            vk::AccessFlags::SHADER_READ
+                                | vk::AccessFlags::SHADER_WRITE
+                                | vk::AccessFlags::UNIFORM_READ
+                                | vk::AccessFlags::INDIRECT_COMMAND_READ,
+                        ),
+                )
+            } else {
+                (
+                    vk::PipelineStageFlags::ALL_GRAPHICS
+                        | vk::PipelineStageFlags::COMPUTE_SHADER
+                        | vk::PipelineStageFlags::TRANSFER
+                        | vk::PipelineStageFlags::DRAW_INDIRECT,
+                    vk::MemoryBarrier::default()
+                        .src_access_mask(
+                            vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+                                | vk::AccessFlags::SHADER_WRITE
+                                | vk::AccessFlags::TRANSFER_WRITE,
+                        )
+                        .dst_access_mask(
+                            vk::AccessFlags::SHADER_READ
+                                | vk::AccessFlags::SHADER_WRITE
+                                | vk::AccessFlags::UNIFORM_READ
+                                | vk::AccessFlags::INDIRECT_COMMAND_READ,
+                        ),
+                )
+            };
+            // SAFETY: `cmd` is recording outside a render pass; the barrier orders
+            // prior writes before the accesses of this dispatch.
+            unsafe {
+                dev.cmd_pipeline_barrier(
+                    cmd,
+                    pre_src_stages,
+                    vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::DRAW_INDIRECT,
+                    vk::DependencyFlags::empty(),
+                    &[pre_barrier],
+                    &[],
+                    &[],
+                );
+            }
+        }
+        // SAFETY: compute pipeline and descriptors are bound, and the post-barrier is
+        // deferred via `mark_compute_dispatched()` until a non-compute consumer or CB
+        // flush.
         unsafe {
-            dev.cmd_pipeline_barrier(
-                cmd,
-                pre_src_stages,
-                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::DRAW_INDIRECT,
-                vk::DependencyFlags::empty(),
-                &[pre_barrier],
-                &[],
-                &[],
-            );
             if let Some((ind_buf, ind_off)) = indirect_vk {
                 dev.cmd_dispatch_indirect(cmd, ind_buf, ind_off);
             } else {
@@ -5482,8 +5914,14 @@ impl VulkanPipeline {
             ryujinx_common::performance_counter::perf_prof::record_vk_compute();
         }
         let actual_sub_id = rec.current_submission_id();
+        if actual_sub_id != sub_id {
+            rec.retag_staging(sub_id, actual_sub_id);
+        }
         if state.program_uses_bda {
             self.device.record_bda_submission(actual_sub_id);
+        }
+        if state.program_writes_bda {
+            self.device.note_bda_write();
         }
         let actual_retired = rec.retired_submission_id();
         let compute_weight = if indirect.is_some() {
@@ -5516,6 +5954,107 @@ impl VulkanPipeline {
     }
 }
 
+/// List the memory a dispatch with the bindings in `state` can touch.
+///
+/// Raw device addresses and bindless arrays reach memory no binding names, and
+/// `may_alias` means two handles can name the same memory: neither can be listed.
+fn collect_compute_accesses(
+    state: &PipelineState,
+    indirect: Option<BufferRange>,
+    may_alias: bool,
+    out: &mut ComputeAccesses,
+) {
+    out.clear();
+    let usage = state.program_usage;
+    let tb = &state.comp;
+    let bindless = tb
+        .separate_texture_arrays
+        .keys()
+        .chain(tb.separate_image_arrays.keys())
+        .any(|&set| usage.has_set(set));
+    if state.program_uses_bda || bindless || may_alias {
+        out.set_opaque();
+        return;
+    }
+    let start_of = |range: &BufferRange| u64::try_from(range.offset).unwrap_or(0);
+    let end_of = |range: &BufferRange| match u64::try_from(range.size) {
+        Ok(size) if size > 0 => start_of(range).saturating_add(size),
+        _ => u64::MAX,
+    };
+    for (binding, range) in state.uniform_buffers.iter() {
+        if LayoutUsage::has_binding(usage.uniform_buffers, binding) {
+            out.add_buffer(range.handle.as_raw(), start_of(range), end_of(range), false);
+        }
+    }
+    for (binding, range) in state.storage_buffers.iter() {
+        if LayoutUsage::has_binding(usage.storage_buffers, binding) {
+            // Shaders see the rest of the buffer, not just the declared size.
+            out.add_buffer(
+                range.handle.as_raw(),
+                start_of(range),
+                u64::MAX,
+                range.write,
+            );
+        }
+    }
+    for (texels, written) in [(&tb.texel_buffers, false), (&tb.image_buffers, true)] {
+        for (binding, texel) in texels.iter() {
+            if LayoutUsage::has_binding(usage.texel_buffers, binding) {
+                let start = texel.offset as u64;
+                let end = if texel.len == 0 {
+                    u64::MAX
+                } else {
+                    start.saturating_add(texel.len as u64)
+                };
+                out.add_buffer(texel.handle.as_raw(), start, end, written);
+            }
+        }
+    }
+    for &(_, _, image) in tb.textures.values() {
+        out.add_image(image, false);
+    }
+    if usage.storage_images {
+        for &(_, image) in tb.images.values() {
+            out.add_image(image, true);
+        }
+    }
+    if let Some(range) = &indirect {
+        out.add_buffer(range.handle.as_raw(), start_of(range), end_of(range), false);
+    }
+}
+
+/// The texel-buffer binding for `texture` (null view for ordinary images).
+fn texel_binding_of(texture: &VulkanTexture) -> TexelBinding {
+    let (view, handle, offset, len) = texture.buffer_view_and_range();
+    TexelBinding {
+        view,
+        handle,
+        offset,
+        len,
+    }
+}
+
+/// Intersect a dynamic scissor rectangle with the active framebuffer `extent`
+/// (`[0, extent.width] x [0, extent.height]`) per Vulkan §8.4 so oversized
+/// guest scissors cannot rasterize past a bound attachment's dimensions.
+fn clamp_scissor_to_extent(sc: vk::Rect2D, extent: vk::Extent2D) -> vk::Rect2D {
+    let max_x = i32::try_from(extent.width).unwrap_or(i32::MAX);
+    let max_y = i32::try_from(extent.height).unwrap_or(i32::MAX);
+    let x0 = sc.offset.x.clamp(0, max_x);
+    let y0 = sc.offset.y.clamp(0, max_y);
+    let sc_w = i32::try_from(sc.extent.width).unwrap_or(i32::MAX);
+    let sc_h = i32::try_from(sc.extent.height).unwrap_or(i32::MAX);
+    let x1 = sc.offset.x.saturating_add(sc_w).clamp(x0, max_x);
+    let y1 = sc.offset.y.saturating_add(sc_h).clamp(y0, max_y);
+    vk::Rect2D {
+        offset: vk::Offset2D { x: x0, y: y0 },
+        extent: vk::Extent2D {
+            width: u32::try_from(x1 - x0).unwrap_or(0),
+            height: u32::try_from(y1 - y0).unwrap_or(0),
+        },
+    }
+}
+
 impl Pipeline for VulkanPipeline {
     type Texture = VulkanTexture;
     type Sampler = VulkanSampler;
@@ -5532,9 +6071,17 @@ impl Pipeline for VulkanPipeline {
         }
         state.program_id = pid;
         state.program_uses_bda = program.uses_bda();
+        state.program_writes_bda = program.writes_bda();
         state.program_uses_subgroups = program.uses_subgroups();
-        state.modules = program.modules().to_vec();
+        state.program_uses_viewport_index = program.uses_viewport_index();
+        state.vertex_input_mask = program.vertex_input_mask();
+        state.modules.clear();
+        state.modules.extend_from_slice(program.modules());
         state.layout_entry = program.layout_entry();
+        state.program_usage = state
+            .layout_entry
+            .as_ref()
+            .map_or(LayoutUsage::ANY, |entry| entry.usage);
         state.ubo_used_sizes = Some(program.ubo_used_sizes());
         state.cached_pso = None;
     }
@@ -5545,55 +6092,40 @@ impl Pipeline for VulkanPipeline {
         depth_stencil: Option<&Self::Texture>,
     ) {
         let mut state = self.state.lock();
+        let colors = &colors[..colors.len().min(MAX_COLOR_ATTACHMENTS)];
+        let same = |bound: Option<&BoundAttachment>, next: Option<&VulkanTexture>| {
+            let next = next.filter(|rt| rt.attachment_view() != vk::ImageView::null());
+            match (bound, next) {
+                (Some(bound), Some(next)) => bound.is_texture(next),
+                (None, None) => true,
+                _ => false,
+            }
+        };
+        // Rebinding the current targets keeps everything derived from them. A
+        // destroyed view invalidates that separately, through `live_handles_gen`.
+        if same(state.depth_stencil_target.as_ref(), depth_stencil)
+            && (0..colors.len().max(state.colors.len())).all(|i| {
+                same(
+                    state.colors.get(i).and_then(Option::as_ref),
+                    colors.get(i).copied().flatten(),
+                )
+            })
+        {
+            return;
+        }
         state.cached_fb = None;
         state.cached_general_mask = None;
         state.cached_pso = None;
         state.colors.clear();
-        for slot in colors.iter().take(MAX_COLOR_ATTACHMENTS) {
-            let bound = slot.and_then(|rt| {
-                if rt.attachment_view() == vk::ImageView::null() {
-                    None
-                } else {
-                    Some(BoundAttachment {
-                        image: rt.image(),
-                        view: rt.attachment_view(),
-                        format: rt.vk_format(),
-                        samples: rt.samples(),
-                        aspect: rt.aspect(),
-                        width: rt.width(),
-                        height: rt.height(),
-                        base_level: rt.base_level(),
-                        base_layer: rt.base_layer(),
-                        layers: rt.attachment_layers(),
-                        is_3d_image: rt.is_3d_image(),
-                        layout: rt.layout_cell(),
-                    })
-                }
-            });
-            state.colors.push(bound);
-        }
+        state.colors.extend(
+            colors
+                .iter()
+                .map(|slot| slot.and_then(BoundAttachment::from_texture)),
+        );
         while state.colors.last().is_some_and(Option::is_none) {
             state.colors.pop();
         }
-        state.depth_stencil_target = depth_stencil.and_then(|ds| {
-            if ds.attachment_view() == vk::ImageView::null() {
-                return None;
-            }
-            Some(BoundAttachment {
-                image: ds.image(),
-                view: ds.attachment_view(),
-                format: ds.vk_format(),
-                samples: ds.samples(),
-                aspect: ds.aspect(),
-                width: ds.width(),
-                height: ds.height(),
-                base_level: ds.base_level(),
-                base_layer: ds.base_layer(),
-                layers: ds.attachment_layers(),
-                is_3d_image: ds.is_3d_image(),
-                layout: ds.layout_cell(),
-            })
-        });
+        state.depth_stencil_target = depth_stencil.and_then(BoundAttachment::from_texture);
     }
 
     #[allow(clippy::too_many_lines)]
@@ -5606,7 +6138,7 @@ impl Pipeline for VulkanPipeline {
         color: ColorF,
     ) {
         let mask = component_mask & 0xf;
-        if mask == 0 {
+        if mask == 0 || self.device.is_shutting_down() {
             return;
         }
         let Ok(att_idx) = usize::try_from(index) else {
@@ -5616,7 +6148,7 @@ impl Pipeline for VulkanPipeline {
         let Some(att) = state.colors.get(att_idx).and_then(Option::as_ref) else {
             return;
         };
-        let att_layout = Arc::clone(&att.layout);
+        let att_layout = att.layout.clone();
         if mask != 0xf {
             // `vkCmdClearAttachments` ignores pipeline color write masks, so
             // partial-channel clears must render a masked fullscreen triangle
@@ -5710,7 +6242,9 @@ impl Pipeline for VulkanPipeline {
                             0,
                             &pc_bytes,
                         );
+                        let predicate = self.begin_predicate(&rec, cmd);
                         dev.cmd_draw(cmd, 3, 1, 0, 0);
+                        Self::end_predicate(predicate, cmd);
                     }
                     let _ = rec.note_command(&self.device);
                 }
@@ -5772,7 +6306,9 @@ impl Pipeline for VulkanPipeline {
                                     0,
                                     &pc_bytes,
                                 );
+                                let predicate = self.begin_predicate(&rec, cmd);
                                 dev.cmd_draw(cmd, 3, 1, 0, 0);
+                                Self::end_predicate(predicate, cmd);
                             }
                             rec.end_render_pass(&self.device);
                             let _ = rec.note_command(&self.device);
@@ -5784,7 +6320,7 @@ impl Pipeline for VulkanPipeline {
                         .defer_drop(DeferredResource::ImageView(slice_view), 0);
                 }
             }
-            *att_layout.lock().expect("color layout") = vk::ImageLayout::GENERAL;
+            att_layout.set(vk::ImageLayout::GENERAL);
             return;
         }
         let Some((rp_key, fb_key, extent, fb_layers)) = state.framebuffer_spec(&self.device, 0)
@@ -5831,31 +6367,11 @@ impl Pipeline for VulkanPipeline {
                     ryujinx_common::performance_counter::perf_prof::record_vk_clear_color();
                 }
                 drop(rec);
-                *att_layout.lock().expect("color layout") = vk::ImageLayout::GENERAL;
+                att_layout.set(vk::ImageLayout::GENERAL);
                 return;
             }
             if let Ok((_, cmd)) = rec.begin_render_pass(&self.device, target) {
-                let active_cond = rec
-                    .pending_conditional_render()
-                    .and_then(|(buf, off, inv)| {
-                        self.device
-                            .conditional_rendering_loader()
-                            .map(|loader| (loader, buf, off, inv))
-                    });
-                if let Some((cr, pred_buf, pred_off, inverted)) = active_cond {
-                    let begin_info = vk::ConditionalRenderingBeginInfoEXT::default()
-                        .buffer(pred_buf)
-                        .offset(pred_off)
-                        .flags(if inverted {
-                            vk::ConditionalRenderingFlagsEXT::INVERTED
-                        } else {
-                            vk::ConditionalRenderingFlagsEXT::empty()
-                        });
-                    // SAFETY: `cmd` is inside a render pass; matched immediately below.
-                    unsafe {
-                        (cr.fp().cmd_begin_conditional_rendering_ext)(cmd, &raw const begin_info);
-                    }
-                }
+                let predicate = self.begin_predicate(&rec, cmd);
                 // SAFETY: `cmd` is inside a render pass with valid color attachment `att_idx`.
                 unsafe {
                     self.device
@@ -5865,14 +6381,11 @@ impl Pipeline for VulkanPipeline {
                 if ryujinx_common::performance_counter::perf_prof::enabled() {
                     ryujinx_common::performance_counter::perf_prof::record_vk_clear_color();
                 }
-                if let Some((cr, _, _, _)) = active_cond {
-                    // SAFETY: matches `cmd_begin_conditional_rendering` above.
-                    unsafe { (cr.fp().cmd_end_conditional_rendering_ext)(cmd) };
-                }
+                Self::end_predicate(predicate, cmd);
                 let _ = rec.note_command(&self.device);
             }
         }
-        *att_layout.lock().expect("color layout") = vk::ImageLayout::GENERAL;
+        att_layout.set(vk::ImageLayout::GENERAL);
     }
 
     #[allow(clippy::too_many_lines)]
@@ -5885,6 +6398,9 @@ impl Pipeline for VulkanPipeline {
         stencil_value: i32,
         stencil_mask: i32,
     ) {
+        if self.device.is_shutting_down() {
+            return;
+        }
         let state = self.state.lock();
         let Some(ds) = &state.depth_stencil_target else {
             return;
@@ -5892,7 +6408,7 @@ impl Pipeline for VulkanPipeline {
         if !self.device.is_image_view_live(ds.view) {
             return;
         }
-        let ds_layout = Arc::clone(&ds.layout);
+        let ds_layout = ds.layout.clone();
         let smask = mask_bits(stencil_mask) & 0xff;
         let has_depth = depth_mask && ds.aspect.contains(vk::ImageAspectFlags::DEPTH);
         let has_stencil = smask != 0 && ds.aspect.contains(vk::ImageAspectFlags::STENCIL);
@@ -5992,7 +6508,9 @@ impl Pipeline for VulkanPipeline {
                             0,
                             &pc_bytes,
                         );
+                        let predicate = self.begin_predicate(&rec, cmd);
                         dev.cmd_draw(cmd, 3, 1, 0, 0);
+                        Self::end_predicate(predicate, cmd);
                     }
                     let _ = rec.note_command(&self.device);
                 }
@@ -6063,7 +6581,9 @@ impl Pipeline for VulkanPipeline {
                                     0,
                                     &pc_bytes,
                                 );
+                                let predicate = self.begin_predicate(&rec, cmd);
                                 dev.cmd_draw(cmd, 3, 1, 0, 0);
+                                Self::end_predicate(predicate, cmd);
                             }
                             rec.end_render_pass(&self.device);
                             let _ = rec.note_command(&self.device);
@@ -6075,7 +6595,7 @@ impl Pipeline for VulkanPipeline {
                         .defer_drop(DeferredResource::ImageView(slice_view), 0);
                 }
             }
-            *ds_layout.lock().expect("ds layout") = vk::ImageLayout::GENERAL;
+            ds_layout.set(vk::ImageLayout::GENERAL);
             return;
         }
         let mut clear_aspect = vk::ImageAspectFlags::empty();
@@ -6135,32 +6655,12 @@ impl Pipeline for VulkanPipeline {
                         ryujinx_common::performance_counter::perf_prof::record_vk_clear_ds();
                     }
                     drop(rec);
-                    *ds_layout.lock().expect("ds layout") = vk::ImageLayout::GENERAL;
+                    ds_layout.set(vk::ImageLayout::GENERAL);
                     return;
                 }
             }
             if let Ok((_, cmd)) = rec.begin_render_pass(&self.device, target) {
-                let active_cond = rec
-                    .pending_conditional_render()
-                    .and_then(|(buf, off, inv)| {
-                        self.device
-                            .conditional_rendering_loader()
-                            .map(|loader| (loader, buf, off, inv))
-                    });
-                if let Some((cr, pred_buf, pred_off, inverted)) = active_cond {
-                    let begin_info = vk::ConditionalRenderingBeginInfoEXT::default()
-                        .buffer(pred_buf)
-                        .offset(pred_off)
-                        .flags(if inverted {
-                            vk::ConditionalRenderingFlagsEXT::INVERTED
-                        } else {
-                            vk::ConditionalRenderingFlagsEXT::empty()
-                        });
-                    // SAFETY: `cmd` is inside a render pass; matched immediately below.
-                    unsafe {
-                        (cr.fp().cmd_begin_conditional_rendering_ext)(cmd, &raw const begin_info);
-                    }
-                }
+                let predicate = self.begin_predicate(&rec, cmd);
                 // SAFETY: `cmd` is inside a render pass with a depth-stencil attachment.
                 unsafe {
                     self.device
@@ -6170,14 +6670,11 @@ impl Pipeline for VulkanPipeline {
                 if ryujinx_common::performance_counter::perf_prof::enabled() {
                     ryujinx_common::performance_counter::perf_prof::record_vk_clear_ds();
                 }
-                if let Some((cr, _, _, _)) = active_cond {
-                    // SAFETY: matches `cmd_begin_conditional_rendering` above.
-                    unsafe { (cr.fp().cmd_end_conditional_rendering_ext)(cmd) };
-                }
+                Self::end_predicate(predicate, cmd);
                 let _ = rec.note_command(&self.device);
             }
         }
-        *ds_layout.lock().expect("ds layout") = vk::ImageLayout::GENERAL;
+        ds_layout.set(vk::ImageLayout::GENERAL);
     }
 
     fn draw(&self, vertex_count: i32, instance_count: i32, first_vertex: i32, first_instance: i32) {
@@ -6348,6 +6845,7 @@ impl Pipeline for VulkanPipeline {
         state.blends[idx].write_mask = write_mask;
         if pso_changed {
             state.cached_pso = None;
+            state.blend_fingerprint = None;
         }
         if const_changed {
             state.dyn_state_gen = state.dyn_state_gen.wrapping_add(1);
@@ -6547,6 +7045,7 @@ impl Pipeline for VulkanPipeline {
         }
         if changed {
             state.cached_pso = None;
+            state.blend_fingerprint = None;
         }
     }
 
@@ -6630,6 +7129,7 @@ impl Pipeline for VulkanPipeline {
         state.vertex_attribs.clear();
         state.vertex_attribs.extend_from_slice(vertex_attribs);
         state.cached_pso = None;
+        state.vertex_fingerprint = None;
         state.vb_ib_gen = state.vb_ib_gen.wrapping_add(1);
     }
 
@@ -6653,29 +7153,48 @@ impl Pipeline for VulkanPipeline {
         state.vertex_buffers.extend_from_slice(vertex_buffers);
         if layout_changed {
             state.cached_pso = None;
+            state.vertex_fingerprint = None;
         }
         state.vb_ib_gen = state.vb_ib_gen.wrapping_add(1);
     }
 
     fn set_viewports(&self, viewports: &[Viewport]) {
+        const MAX_VP_BOUND: f32 = 65_536.0;
+        const MAX_VP_DIM: f32 = 32_768.0;
+        let sanitize_bound = |v: f32| {
+            if v.is_finite() {
+                v.clamp(-MAX_VP_BOUND, MAX_VP_BOUND)
+            } else {
+                0.0
+            }
+        };
+        let sanitize_dim = |v: f32| {
+            if !v.is_finite() || v == 0.0 {
+                1.0
+            } else {
+                v.clamp(-MAX_VP_DIM, MAX_VP_DIM)
+            }
+        };
         let mut buf = [vk::Viewport::default(); 16];
         let count = viewports.len().min(16);
         for (dst, v) in buf.iter_mut().zip(viewports.iter().take(count)) {
+            let min_d = if v.depth_near.is_finite() {
+                v.depth_near.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let max_d = if v.depth_far.is_finite() {
+                v.depth_far.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
             *dst = vk::Viewport {
-                x: v.region.x,
-                y: v.region.y,
-                width: if v.region.width == 0.0 {
-                    1.0
-                } else {
-                    v.region.width
-                },
-                height: if v.region.height == 0.0 {
-                    1.0
-                } else {
-                    v.region.height
-                },
-                min_depth: v.depth_near.clamp(0.0, 1.0),
-                max_depth: v.depth_far.clamp(0.0, 1.0),
+                x: sanitize_bound(v.region.x),
+                y: sanitize_bound(v.region.y),
+                width: sanitize_dim(v.region.width),
+                height: sanitize_dim(v.region.height),
+                min_depth: min_d,
+                max_depth: max_d,
             };
         }
         let mut state = self.state.lock();
@@ -6710,8 +7229,8 @@ impl Pipeline for VulkanPipeline {
         let Ok(binding) = u32::try_from(binding) else {
             return;
         };
-        let (bv, bh) = texture.buffer_view_and_handle();
-        let entry = if bv == vk::BufferView::null() {
+        let texel = texel_binding_of(texture);
+        let entry = if texel.view == vk::BufferView::null() {
             Some((texture.storage_view(), texture.image()))
         } else {
             None
@@ -6732,14 +7251,14 @@ impl Pipeline for VulkanPipeline {
             tb.images_gen = tb.images_gen.wrapping_add(1);
         } else {
             let had_img = tb.images.get(&binding).is_some();
-            if !had_img && tb.image_buffers.get(&binding).copied() == Some((bv, bh)) {
+            if !had_img && tb.image_buffers.get(&binding).copied() == Some(texel) {
                 drop(st);
                 return;
             }
             if had_img {
                 tb.images.remove(&binding);
             }
-            tb.image_buffers.insert(binding, (bv, bh));
+            tb.image_buffers.insert(binding, texel);
             tb.images_gen = tb.images_gen.wrapping_add(1);
             tb.texel_gen = tb.texel_gen.wrapping_add(1);
         }
@@ -6753,24 +7272,33 @@ impl Pipeline for VulkanPipeline {
         let snapshot = array.snapshot();
         let mut st = self.state.lock();
         let tb = st.bindings_mut(stage == ShaderStage::Compute);
-        tb.validated_live_gen = 0;
+        let mut images_changed = false;
+        let mut buffers_changed = false;
         for (i, slot) in snapshot.into_iter().enumerate() {
             let b = base.saturating_add(u32::try_from(i).unwrap_or(0));
             if slot.is_buffer {
-                if slot.buffer_view == vk::BufferView::null() {
-                    tb.image_buffers.remove(&b);
-                } else {
-                    tb.image_buffers
-                        .insert(b, (slot.buffer_view, slot.buffer_handle));
-                }
-            } else if slot.image_view == vk::ImageView::null() {
-                tb.images.remove(&b);
+                let next = (slot.buffer_view != vk::BufferView::null()).then_some(TexelBinding {
+                    view: slot.buffer_view,
+                    handle: slot.buffer_handle,
+                    offset: 0,
+                    len: 0,
+                });
+                buffers_changed |= tb.image_buffers.replace_if_changed(b, next);
             } else {
-                tb.images.insert(b, (slot.image_view, slot.image));
+                let next = (slot.image_view != vk::ImageView::null())
+                    .then_some((slot.image_view, slot.image));
+                images_changed |= tb.images.replace_if_changed(b, next);
             }
         }
-        tb.images_gen = tb.images_gen.wrapping_add(1);
-        tb.texel_gen = tb.texel_gen.wrapping_add(1);
+        // Rebinding the same array every draw must not invalidate the resolved
+        // descriptors or trigger another liveness check.
+        if images_changed || buffers_changed {
+            tb.validated_live_gen = 0;
+            tb.images_gen = tb.images_gen.wrapping_add(1);
+        }
+        if buffers_changed {
+            tb.texel_gen = tb.texel_gen.wrapping_add(1);
+        }
         drop(st);
     }
 
@@ -6796,8 +7324,8 @@ impl Pipeline for VulkanPipeline {
         let Ok(binding) = u32::try_from(binding) else {
             return;
         };
-        let (bv, bh) = texture.buffer_view_and_handle();
-        let entry = if bv == vk::BufferView::null() {
+        let texel = texel_binding_of(texture);
+        let entry = if texel.view == vk::BufferView::null() {
             let sampler_handle =
                 sampler.map_or_else(|| self.device.dummy_sampler(), VulkanSampler::handle);
             Some((texture.sampled_view(), sampler_handle, texture.image()))
@@ -6820,14 +7348,14 @@ impl Pipeline for VulkanPipeline {
             tb.textures_gen = tb.textures_gen.wrapping_add(1);
         } else {
             let had_tex = tb.textures.get(&binding).is_some();
-            if !had_tex && tb.texel_buffers.get(&binding).copied() == Some((bv, bh)) {
+            if !had_tex && tb.texel_buffers.get(&binding).copied() == Some(texel) {
                 drop(st);
                 return;
             }
             if had_tex {
                 tb.textures.remove(&binding);
             }
-            tb.texel_buffers.insert(binding, (bv, bh));
+            tb.texel_buffers.insert(binding, texel);
             tb.textures_gen = tb.textures_gen.wrapping_add(1);
             tb.texel_gen = tb.texel_gen.wrapping_add(1);
         }
@@ -6864,27 +7392,34 @@ impl Pipeline for VulkanPipeline {
         let snapshot = array.snapshot();
         let mut st = self.state.lock();
         let tb = st.bindings_mut(stage == ShaderStage::Compute);
-        tb.validated_live_gen = 0;
+        let mut textures_changed = false;
+        let mut buffers_changed = false;
         for (i, slot) in snapshot.into_iter().enumerate() {
             let b = base.saturating_add(u32::try_from(i).unwrap_or(0));
             if slot.is_buffer {
-                if slot.buffer_view == vk::BufferView::null() {
-                    tb.texel_buffers.remove(&b);
-                } else {
-                    tb.texel_buffers
-                        .insert(b, (slot.buffer_view, slot.buffer_handle));
-                }
-            } else if slot.image_view == vk::ImageView::null()
-                && slot.sampler == vk::Sampler::null()
-            {
-                tb.textures.remove(&b);
+                let next = (slot.buffer_view != vk::BufferView::null()).then_some(TexelBinding {
+                    view: slot.buffer_view,
+                    handle: slot.buffer_handle,
+                    offset: 0,
+                    len: 0,
+                });
+                buffers_changed |= tb.texel_buffers.replace_if_changed(b, next);
             } else {
-                tb.textures
-                    .insert(b, (slot.image_view, slot.sampler, slot.image));
+                let bound =
+                    slot.image_view != vk::ImageView::null() || slot.sampler != vk::Sampler::null();
+                let next = bound.then_some((slot.image_view, slot.sampler, slot.image));
+                textures_changed |= tb.textures.replace_if_changed(b, next);
             }
         }
-        tb.textures_gen = tb.textures_gen.wrapping_add(1);
-        tb.texel_gen = tb.texel_gen.wrapping_add(1);
+        // Rebinding the same array every draw must not invalidate the resolved
+        // descriptors or trigger another liveness check.
+        if textures_changed || buffers_changed {
+            tb.validated_live_gen = 0;
+            tb.textures_gen = tb.textures_gen.wrapping_add(1);
+        }
+        if buffers_changed {
+            tb.texel_gen = tb.texel_gen.wrapping_add(1);
+        }
         drop(st);
     }
 
@@ -6951,16 +7486,27 @@ impl Pipeline for VulkanPipeline {
     }
 
     fn barrier(&self) {
-        let dev = self.device.device();
-        let mut rec = self.device.recorder();
-        rec.flush_pending_clear(&self.device);
-        if !rec.consume_full_barrier_needed() {
+        if self.device.is_shutting_down() {
             return;
         }
-        if ryujinx_common::performance_counter::perf_prof::enabled() {
-            ryujinx_common::performance_counter::perf_prof::record_vk_barrier_all();
-        }
+        // Compute dispatches, transfers, and render passes already order their own
+        // writes against every later consumer (`flush_compute_post_barrier`, the
+        // transfer post-barriers, and the subpass `0 -> EXTERNAL` dependency). The
+        // exception is storage written by graphics shaders and then read by fixed
+        // function stages, which only an explicit barrier covers.
+        let dev = self.device.device();
+        let mut rec = self.device.recorder();
+        rec.force_compute_barrier();
+        let dirty = rec.consume_full_barrier_needed();
         if let Some(cmd) = rec.active_cmd_in_render_pass() {
+            rec.request_full_barrier_after_pass();
+            if !dirty || !rec.open_pass_has_self_hazard() {
+                return;
+            }
+            rec.clear_pending_texture_barrier();
+            if ryujinx_common::performance_counter::perf_prof::enabled() {
+                ryujinx_common::performance_counter::perf_prof::record_vk_barrier_all();
+            }
             // Stay inside the active render pass using the subpass 0 -> 0 self-dependency
             // so we avoid ending/reopening the render pass and reloading all attachments.
             let barrier = vk::MemoryBarrier::default()
@@ -6995,7 +7541,13 @@ impl Pipeline for VulkanPipeline {
             }
             return;
         }
+        if !rec.has_unsynced_graphics_writes() {
+            return;
+        }
         if let Ok((_, cmd)) = rec.ensure_recording_for_superset_barrier(&self.device) {
+            if ryujinx_common::performance_counter::perf_prof::enabled() {
+                ryujinx_common::performance_counter::perf_prof::record_vk_barrier_all();
+            }
             let barrier = vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
                 .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
@@ -7014,6 +7566,7 @@ impl Pipeline for VulkanPipeline {
                     &[],
                 );
             }
+            rec.clear_unsynced_graphics_writes();
             let _ = rec.note_barrier_command(&self.device);
         }
     }
@@ -7023,137 +7576,17 @@ impl Pipeline for VulkanPipeline {
     }
 
     fn texture_barrier(&self) {
-        let dev = self.device.device();
-        let mut rec = self.device.recorder();
-        rec.flush_pending_clear(&self.device);
-        if !rec.consume_tex_barrier_needed(false) {
+        if self.device.is_shutting_down() {
             return;
         }
-        if ryujinx_common::performance_counter::perf_prof::enabled() {
-            ryujinx_common::performance_counter::perf_prof::record_vk_barrier_tex();
-        }
-        if let Some(cmd) = rec.active_cmd_in_render_pass() {
-            // In-render-pass subpass 0 -> 0 self-dependency barrier: preserves the open
-            // render pass, avoids draining mid-pass buffer mirrors, and avoids DRAM reloads.
-            let barrier = vk::MemoryBarrier::default()
-                .src_access_mask(
-                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE
-                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
-                        | vk::AccessFlags::SHADER_WRITE,
-                )
-                .dst_access_mask(
-                    vk::AccessFlags::SHADER_READ
-                        | vk::AccessFlags::SHADER_WRITE
-                        | vk::AccessFlags::COLOR_ATTACHMENT_READ
-                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
-                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
-                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                );
-            // SAFETY: `cmd` is inside a render pass whose `dep_self` covers `ALL_GRAPHICS`.
-            unsafe {
-                dev.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS
-                        | vk::PipelineStageFlags::FRAGMENT_SHADER
-                        | vk::PipelineStageFlags::VERTEX_SHADER,
-                    vk::PipelineStageFlags::VERTEX_SHADER
-                        | vk::PipelineStageFlags::FRAGMENT_SHADER
-                        | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
-                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS
-                        | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                    vk::DependencyFlags::empty(),
-                    &[barrier],
-                    &[],
-                    &[],
-                );
-            }
-            return;
-        }
-        if let Ok((_, cmd)) = rec.ensure_recording_for_barrier(&self.device) {
-            let barrier = vk::MemoryBarrier::default()
-                .src_access_mask(
-                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE
-                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
-                        | vk::AccessFlags::SHADER_WRITE
-                        | vk::AccessFlags::TRANSFER_WRITE,
-                )
-                .dst_access_mask(
-                    vk::AccessFlags::SHADER_READ
-                        | vk::AccessFlags::SHADER_WRITE
-                        | vk::AccessFlags::COLOR_ATTACHMENT_READ
-                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
-                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
-                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
-                        | vk::AccessFlags::TRANSFER_READ
-                        | vk::AccessFlags::TRANSFER_WRITE,
-                );
-            let stages = vk::PipelineStageFlags::ALL_GRAPHICS
-                | vk::PipelineStageFlags::COMPUTE_SHADER
-                | vk::PipelineStageFlags::TRANSFER;
-            // SAFETY: `cmd` is recording outside a render pass.
-            unsafe {
-                dev.cmd_pipeline_barrier(
-                    cmd,
-                    stages,
-                    stages,
-                    vk::DependencyFlags::empty(),
-                    &[barrier],
-                    &[],
-                    &[],
-                );
-            }
-            let _ = rec.note_barrier_command(&self.device);
-        }
+        self.device.recorder().request_texture_barrier(false);
     }
 
     fn texture_barrier_tiled(&self) {
-        let dev = self.device.device();
-        let mut rec = self.device.recorder();
-        if let Some(cmd) = rec.active_cmd_in_render_pass() {
-            if !rec.consume_tex_barrier_needed(true) {
-                return;
-            }
-            if ryujinx_common::performance_counter::perf_prof::enabled() {
-                ryujinx_common::performance_counter::perf_prof::record_vk_barrier_tex();
-            }
-            // Tiled (per-pixel / framebuffer-local) barrier: `BY_REGION` keeps tile
-            // memory coherent inside the open render pass without flushing DRAM.
-            let barrier = vk::MemoryBarrier::default()
-                .src_access_mask(
-                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE
-                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
-                        | vk::AccessFlags::SHADER_WRITE,
-                )
-                .dst_access_mask(
-                    vk::AccessFlags::SHADER_READ
-                        | vk::AccessFlags::SHADER_WRITE
-                        | vk::AccessFlags::COLOR_ATTACHMENT_READ
-                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
-                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
-                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                );
-            // SAFETY: `cmd` is inside a render pass; `dep_self` covers these framebuffer-space stages.
-            unsafe {
-                dev.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS
-                        | vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER
-                        | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
-                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS
-                        | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                    vk::DependencyFlags::BY_REGION,
-                    &[barrier],
-                    &[],
-                    &[],
-                );
-            }
+        if self.device.is_shutting_down() {
             return;
         }
-        drop(rec);
-        self.texture_barrier();
+        self.device.recorder().request_texture_barrier(true);
     }
 
     fn clear_buffer(&self, dest: BufferHandle, offset: i32, size: i32, value: u32) {
@@ -7205,7 +7638,7 @@ impl Pipeline for VulkanPipeline {
                     c.base_level,
                     c.base_layer,
                     c.is_3d_image,
-                    Arc::clone(&c.layout),
+                    c.layout.clone(),
                 )
             })
         };
@@ -7231,7 +7664,7 @@ impl Pipeline for VulkanPipeline {
         {
             return;
         }
-        let rt_current = *rt_layout.lock().expect("render-target layout");
+        let rt_current = rt_layout.get();
         let to_i = |v: f32| num_traits::ToPrimitive::to_i32(&v).unwrap_or(0);
         let sw = i32::try_from(texture.width()).unwrap_or(i32::MAX);
         let sh = i32::try_from(texture.height()).unwrap_or(i32::MAX);
@@ -7280,7 +7713,7 @@ impl Pipeline for VulkanPipeline {
             .is_ok()
         {
             texture.set_layout(vk::ImageLayout::GENERAL);
-            *rt_layout.lock().expect("render-target layout") = vk::ImageLayout::GENERAL;
+            rt_layout.set(vk::ImageLayout::GENERAL);
         }
     }
 
@@ -7394,6 +7827,33 @@ impl Pipeline for VulkanPipeline {
         false
     }
 
+    fn begin_host_conditional_rendering_value(
+        &self,
+        value: &Self::CounterEvent,
+        compare: u64,
+        is_equal: bool,
+    ) {
+        if !self.try_host_conditional_rendering_value(value, compare, is_equal) {
+            value.flush();
+            let equal = value.poll_result().unwrap_or(0) == compare;
+            self.arm_known_condition(equal == is_equal);
+        }
+    }
+
+    fn begin_host_conditional_rendering_event(
+        &self,
+        value: &Self::CounterEvent,
+        compare: &Self::CounterEvent,
+        is_equal: bool,
+    ) {
+        if !self.try_host_conditional_rendering_event(value, compare, is_equal) {
+            value.flush();
+            compare.flush();
+            let equal = value.poll_result().unwrap_or(0) == compare.poll_result().unwrap_or(0);
+            self.arm_known_condition(equal == is_equal);
+        }
+    }
+
     fn end_host_conditional_rendering(&self) {
         self.device.recorder().set_pending_conditional_render(None);
     }
@@ -7434,6 +7894,45 @@ impl Pipeline for VulkanPipeline {
 }
 
 impl VulkanPipeline {
+    /// Predicate the commands recorded next on the armed host condition, if there is
+    /// one. Every draw and clear has to go through this, since the frontend no longer
+    /// skips them once it has handed the condition over.
+    ///
+    /// `cmd` must be inside a render pass. Pass the result to [`Self::end_predicate`]
+    /// before the subpass ends.
+    fn begin_predicate(
+        &self,
+        rec: &crate::cb_pool::CommandRecorder,
+        cmd: vk::CommandBuffer,
+    ) -> Option<&ash::ext::conditional_rendering::Device> {
+        let (buffer, offset, inverted) = rec.pending_conditional_render()?;
+        let loader = self.device.conditional_rendering_loader()?;
+        let flags = if inverted {
+            vk::ConditionalRenderingFlagsEXT::INVERTED
+        } else {
+            vk::ConditionalRenderingFlagsEXT::empty()
+        };
+        let begin_info = vk::ConditionalRenderingBeginInfoEXT::default()
+            .buffer(buffer)
+            .offset(offset)
+            .flags(flags);
+        // SAFETY: `cmd` is recording inside a render pass; `buffer` is live and `offset`
+        // is 4-byte aligned; matched by `end_predicate` in the same subpass.
+        unsafe { (loader.fp().cmd_begin_conditional_rendering_ext)(cmd, &raw const begin_info) };
+        Some(loader)
+    }
+
+    /// End the predicate started by [`Self::begin_predicate`], if any.
+    fn end_predicate(
+        predicate: Option<&ash::ext::conditional_rendering::Device>,
+        cmd: vk::CommandBuffer,
+    ) {
+        if let Some(loader) = predicate {
+            // SAFETY: matches the begin recorded into `cmd` in the same subpass.
+            unsafe { (loader.fp().cmd_end_conditional_rendering_ext)(cmd) };
+        }
+    }
+
     /// Arms `VK_EXT_conditional_rendering` for a single hardware occlusion query
     /// using the 1:1 shadow predicate buffer. When the occlusion query was ended
     /// in an earlier render pass (the common prepass -> main-pass case), its slot
@@ -7629,6 +8128,21 @@ impl VulkanPipeline {
         rec.set_pending_conditional_render(Some((pred_buf, dst_offset, inverted)));
         drop(rec);
         Some(dst_slot)
+    }
+
+    /// Render or skip the following draws according to a condition decided on the
+    /// CPU: the caller of `begin_host_conditional_rendering_*` can no longer drop
+    /// them itself when the GPU has nothing to predicate on, such as a counter that
+    /// resolved in the meantime.
+    fn arm_known_condition(&self, met: bool) {
+        let skips = !met
+            && self
+                .cond_pred_buf
+                .as_ref()
+                .is_some_and(|&(buf, _)| self.arm_const_zero_conditional_render(buf, false));
+        if !skips {
+            self.device.recorder().set_pending_conditional_render(None);
+        }
     }
 
     /// Arms a constant `0u32` predicate for provably-equal counter spans with
@@ -10100,6 +10614,102 @@ mod tests {
     }
 
     #[test]
+    fn buffer_updates_between_passes_reach_later_draws_and_readback() {
+        use ryujinx_graphics_gal::BufferAssignment;
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let buffers = Arc::new(BufferRegistry::default());
+        let color =
+            |rgba: [f32; 4]| -> Vec<u8> { rgba.iter().flat_map(|f| f.to_le_bytes()).collect() };
+        let ubo = buffers.create(&device, 16).expect("ubo");
+
+        let shaders = [
+            spirv_source(crate::shaders::TEXTURED_VERT_SPV, ShaderStage::Vertex),
+            spirv_source(crate::shaders::UBO_FRAG_SPV, ShaderStage::Fragment),
+        ];
+        let program = VulkanProgram::new(Arc::clone(&device), &shaders).expect("program");
+        let pipeline = VulkanPipeline::new(Arc::clone(&device), Arc::clone(&buffers));
+        pipeline.set_program(&program);
+        pipeline.set_uniform_buffers(&[BufferAssignment {
+            binding: 0,
+            range: BufferRange {
+                handle: ubo,
+                offset: 0,
+                size: 16,
+                write: false,
+            },
+        }]);
+
+        // Each target gets its own colour from the same UBO, updated right after the
+        // clear that opens the pass, with everything in one command buffer.
+        let passes = [
+            ([1.0f32, 0.0, 0.0, 1.0], [255u8, 0, 0, 255]),
+            ([0.0, 1.0, 0.0, 1.0], [0, 255, 0, 255]),
+            ([0.0, 0.0, 1.0, 1.0], [0, 0, 255, 255]),
+        ];
+        let targets: Vec<VulkanTexture> = passes
+            .iter()
+            .map(|_| VulkanTexture::new(Arc::clone(&device), 4, 4).expect("rt"))
+            .collect();
+        for (target, (rgba, _)) in targets.iter().zip(&passes) {
+            pipeline.set_render_targets(&[Some(target)], None);
+            pipeline.clear_render_target_color(0, 0, 1, 0xF, BLACK);
+            buffers.set_data(ubo, 0, &color(*rgba));
+            pipeline.texture_barrier();
+            pipeline.draw(3, 1, 0, 0);
+        }
+
+        // The last update must also have reached the buffer itself.
+        assert_eq!(buffers.get_data(ubo, 0, 16), color(passes[2].0));
+        for (i, (target, (_, expected))) in targets.iter().zip(&passes).enumerate() {
+            let (pixels, _) = device
+                .download_pixels(target.image(), ash::vk::ImageLayout::GENERAL, 4, 4)
+                .expect("readback");
+            assert!(
+                pixels.chunks_exact(4).all(|t| t == expected),
+                "target {i}: expected {expected:?}, got {:?}",
+                &pixels[..4]
+            );
+        }
+        buffers.clear(&device);
+    }
+
+    #[test]
+    fn strict_sync_inside_a_render_pass_completes_when_waited_on() {
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let shaders = [
+            spirv_source(crate::shaders::TRIANGLE_VERT_SPV, ShaderStage::Vertex),
+            spirv_source(crate::shaders::TRIANGLE_FRAG_SPV, ShaderStage::Fragment),
+        ];
+        let program = VulkanProgram::new(Arc::clone(&device), &shaders).expect("program");
+        let rt = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("rt");
+        let pipeline =
+            VulkanPipeline::new(Arc::clone(&device), Arc::new(BufferRegistry::default()));
+        pipeline.set_program(&program);
+        pipeline.set_render_targets(&[Some(&rt)], None);
+
+        // Whether each sync is submitted at once or deferred depends on how busy the
+        // GPU is; waiting must complete it either way.
+        for id in 1..=20u64 {
+            pipeline.draw(3, 1, 0, 0);
+            device.recorder().create_sync(&device, id, true);
+            pipeline.draw(3, 1, 0, 0);
+        }
+        device.wait_sync(20);
+        assert!(!device.strict_flush_pending_fast());
+        device.flush_and_wait().expect("drain");
+        assert!(device.highest_retired_sync_fast() >= 20);
+    }
+
+    #[test]
     fn mrt_binds_two_color_targets_and_clears_each() {
         let Ok(device) = VulkanDevice::new() else {
             eprintln!("skipping: Vulkan unavailable");
@@ -10524,8 +11134,8 @@ mod tests {
                 .gfx
                 .texel_buffers
                 .get(&2)
-                .map(|&(bv, _)| bv),
-            Some(bv1)
+                .map(|t| (t.view, t.offset, t.len)),
+            Some((bv1, 0, 64))
         );
         pipeline.unbind_texture(ShaderStage::Vertex, 2);
         assert!(!pipeline.state.lock().gfx.texel_buffers.contains_key(&2));
@@ -10680,5 +11290,69 @@ mod tests {
 
         reducer.destroy(&device);
         device.destroy_buffer_alloc(buf, alloc);
+    }
+
+    #[test]
+    fn clamp_scissor_to_extent_enforces_framebuffer_bounds() {
+        use super::clamp_scissor_to_extent;
+        use ash::vk;
+
+        let fb = vk::Extent2D {
+            width: 8192,
+            height: 4096,
+        };
+        // Maxwell disabled-scissor default (0xffff x 0xffff) must clamp cleanly.
+        let unclamped = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D {
+                width: 0xffff,
+                height: 0xffff,
+            },
+        };
+        assert_eq!(
+            clamp_scissor_to_extent(unclamped, fb),
+            vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: fb,
+            }
+        );
+
+        // Partial overlap past right edge clamps width to remaining pixels.
+        let partial = vk::Rect2D {
+            offset: vk::Offset2D { x: 8000, y: 100 },
+            extent: vk::Extent2D {
+                width: 1000,
+                height: 500,
+            },
+        };
+        assert_eq!(
+            clamp_scissor_to_extent(partial, fb),
+            vk::Rect2D {
+                offset: vk::Offset2D { x: 8000, y: 100 },
+                extent: vk::Extent2D {
+                    width: 192,
+                    height: 500,
+                },
+            }
+        );
+
+        // Completely out-of-bounds scissor collapses to empty extent at edge.
+        let oob = vk::Rect2D {
+            offset: vk::Offset2D { x: 8200, y: 0 },
+            extent: vk::Extent2D {
+                width: 512,
+                height: 512,
+            },
+        };
+        assert_eq!(
+            clamp_scissor_to_extent(oob, fb),
+            vk::Rect2D {
+                offset: vk::Offset2D { x: 8192, y: 0 },
+                extent: vk::Extent2D {
+                    width: 0,
+                    height: 512,
+                },
+            }
+        );
     }
 }

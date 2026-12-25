@@ -933,6 +933,23 @@ impl GPFifoClass {
         }
     }
 
+    /// Pushes consecutive command buffer words, the first one located at
+    /// `gpu_va`, to a macro's execution engine FIFO.
+    pub fn mme_push_arguments(&mut self, index: usize, gpu_va: u64, arguments: &[i32]) {
+        if let Some(m) = self.macros.get_mut(index) {
+            m.push_arguments(gpu_va, arguments);
+            if self.is_ampere && diag_mme2_enabled() && index < MACROS_COUNT {
+                self.diag_mme2_args[index] += arguments.len() as u64;
+            }
+        }
+    }
+
+    /// Drains the arguments queued for a macro.
+    #[cfg(test)]
+    pub fn take_macro_arguments(&mut self, index: usize) -> Vec<crate::engine::mme::FifoWord> {
+        self.macros[index].take_arguments()
+    }
+
     /// Peeks a macro's `SkipFlush` hint before the next GPFIFO entry carrying
     /// its arguments is read (needed for Ampere `SetComputeIndirectGrid` where
     /// `arg0` itself lives inside a 12-byte GPU-written indirect buffer).
@@ -1090,6 +1107,26 @@ impl GPFifoClass {
         self.macros
             .get_mut(index)
             .is_some_and(|m| m.execute_pending_hle_with_va(f))
+    }
+
+    /// Like [`Self::execute_pending_hle_with_va`], also borrowing the channel's
+    /// persistent [`Mme2SharedState`] in place for native Ampere `MMEv2` HLEs.
+    pub fn execute_pending_hle_with_mme2<F>(&mut self, index: usize, f: F) -> bool
+    where
+        F: FnOnce(
+            crate::engine::mme::MacroHleFunctionName,
+            i32,
+            u64,
+            &mut std::collections::VecDeque<crate::engine::mme::FifoWord>,
+            &mut Mme2SharedState,
+        ),
+    {
+        let shared = &mut self.mme2_shared;
+        self.macros.get_mut(index).is_some_and(|m| {
+            m.execute_pending_hle_with_va(|func, arg0, va, fifo| {
+                f(func, arg0, va, fifo, shared);
+            })
+        })
     }
 
     /// A macro slot's start position and the first `words` code words at it

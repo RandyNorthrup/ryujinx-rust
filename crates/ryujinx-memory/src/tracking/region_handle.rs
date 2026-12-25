@@ -14,8 +14,8 @@
 //! reach the handle's dirty flag and actions. Dropping the wrapper mirrors
 //! C# `RegionHandle.Dispose`, unlinking the state from all regions.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::{Condvar, Mutex, RwLock};
 
@@ -36,6 +36,13 @@ const CHECK_COUNT_FOR_INFREQUENT: i32 = 3;
 /// Mirrors C# `RegionHandle.VolatileThreshold`.
 const VOLATILE_THRESHOLD: i32 = 5;
 
+/// Highest volatile count at which a neighboring query may still consume a
+/// page's dirty state early.
+///
+/// The first consumption of a new handle always counts as consecutive, so `1`
+/// says nothing yet about how often the page is written.
+const MAX_CONSUME_AHEAD_VOLATILE_COUNT: i32 = 1;
+
 /// Shared (clonable) form of a region signal callback.
 ///
 /// C# delegates are reference types that can be handed to several handles at
@@ -46,6 +53,14 @@ pub type SharedRegionSignal = Arc<dyn Fn(u64, u64) + Send + Sync>;
 
 /// Shared (clonable) form of a precise region signal callback.
 type SharedPreciseRegionSignal = Arc<dyn Fn(u64, u64, bool) -> bool + Send + Sync>;
+
+/// Shared predicate deciding whether a host access to exactly `(address, size)`
+/// has to run the armed `pre_action` first.
+///
+/// Host accesses are signalled in software with their exact extent and go
+/// through the unprotected backing alias, so one that misses every byte the
+/// `pre_action` guards may leave it armed instead of flushing the whole page.
+pub type SharedHostFlushFilter = Arc<dyn Fn(u64, u64) -> bool + Send + Sync>;
 
 /// A `pre_action` work item prepared under `tracking_lock` and executed (or
 /// awaited, when another thread already popped the action) outside
@@ -139,6 +154,9 @@ pub struct RegionHandleState {
     pre_action_in_flight: AtomicU32,
     pre_action_done: (Mutex<u32>, Condvar),
     precise_action: Mutex<Option<SharedPreciseRegionSignal>>,
+    /// Optional exact-extent predicate for host accesses (see
+    /// [`SharedHostFlushFilter`]).
+    host_flush_filter: OnceLock<SharedHostFlushFilter>,
 
     /// Actions fired when the dirty flag transitions to set.
     /// Mirrors the C# `OnDirty` event (`RegisterDirtyEvent`).
@@ -245,32 +263,37 @@ impl RegionHandleState {
         }
     }
 
+    /// Clear this handle's pending `pre_action` if idle and `should_clear()`
+    /// holds without applying OS page protection updates yet. Returns `true`
+    /// if a `pre_action` was cleared.
+    pub(crate) fn clear_pre_action_flag_if_idle(&self, should_clear: &dyn Fn() -> bool) -> bool {
+        if !self.has_pre_action.load(Ordering::Acquire)
+            || self.pre_action_in_flight.load(Ordering::Acquire) != 0
+        {
+            return false;
+        }
+        let mut guard = self.pre_action.lock();
+        if guard.is_some()
+            && self.pre_action_in_flight.load(Ordering::Acquire) == 0
+            && should_clear()
+        {
+            *guard = None;
+            drop(guard);
+            self.has_pre_action.store(false, Ordering::Release);
+            true
+        } else {
+            drop(guard);
+            false
+        }
+    }
+
     /// Clear this handle's pending `pre_action` if no `pre_action` is currently
     /// in flight and `should_clear()` returns `true` (checked while holding
     /// `self.pre_action` so a concurrent `register_action_shared` after a newer
     /// GPU modification can never be lost), then restore page protection on all
     /// covered regions.
     pub fn clear_pre_action_if_idle(&self, should_clear: &dyn Fn() -> bool) -> bool {
-        if !self.has_pre_action.load(Ordering::Acquire)
-            || self.pre_action_in_flight.load(Ordering::Acquire) != 0
-        {
-            return false;
-        }
-        let cleared = {
-            let mut guard = self.pre_action.lock();
-            if guard.is_some()
-                && self.pre_action_in_flight.load(Ordering::Acquire) == 0
-                && should_clear()
-            {
-                *guard = None;
-                drop(guard);
-                self.has_pre_action.store(false, Ordering::Release);
-                true
-            } else {
-                drop(guard);
-                false
-            }
-        };
+        let cleared = self.clear_pre_action_flag_if_idle(should_clear);
         if cleared {
             let _lock = self.tracking.tracking_lock.lock();
             for region in self.regions.lock().iter() {
@@ -309,7 +332,9 @@ impl RegionHandleState {
     ///
     /// When `full_region` is `false` (software host tracking event), a
     /// non-overlapping access on the same page leaves `pre_action` armed so
-    /// subsequent reads of this handle still trigger the flush.
+    /// subsequent reads of this handle still trigger the flush. The same holds
+    /// for an overlapping access that the handle's [`SharedHostFlushFilter`]
+    /// clears.
     pub fn prepare_unlocked_pre_action(
         self: &Arc<Self>,
         address: u64,
@@ -327,6 +352,9 @@ impl RegionHandleState {
             let max_address = address.max(self.real_address);
             let min_end_address = address.saturating_add(size).min(self.real_end_address());
             if min_end_address <= max_address {
+                return None;
+            }
+            if self.host_access_skips_flush(max_address, min_end_address - max_address) {
                 return None;
             }
             (max_address, min_end_address - max_address)
@@ -353,6 +381,20 @@ impl RegionHandleState {
         }
 
         None
+    }
+
+    /// Whether a host access to exactly `[address, address + size)` can leave
+    /// the armed `pre_action` in place.
+    ///
+    /// Never true while a `pre_action` is running: its bytes may not have
+    /// reached guest memory yet, so the access has to wait for it.
+    fn host_access_skips_flush(&self, address: u64, size: u64) -> bool {
+        self.has_pre_action.load(Ordering::Acquire)
+            && self.pre_action_in_flight.load(Ordering::Acquire) == 0
+            && self
+                .host_flush_filter
+                .get()
+                .is_some_and(|needs_flush| !needs_flush(address, size))
     }
 
     /// Applies the write-dirtying half of [`Self::signal`] after any unlocked
@@ -477,6 +519,74 @@ impl RegionHandleState {
         self.is_volatile.store(false, Ordering::Relaxed);
     }
 
+    /// Install a shared `pre_action` without applying OS page protection
+    /// updates yet. Returns `true` if no action was previously installed.
+    pub(crate) fn set_pre_action_shared_flag(&self, action: SharedRegionSignal) -> bool {
+        self.clear_volatile();
+
+        let mut guard = self.pre_action.lock();
+        let last_was_none = guard.replace(action).is_none();
+        self.has_pre_action.store(true, Ordering::Release);
+        drop(guard);
+        last_was_none
+    }
+
+    /// Install a shared `pre_action` only when none is armed, without applying
+    /// OS page protection updates yet. Returns `true` if it was installed.
+    ///
+    /// The armed check runs under the `pre_action` lock so it serializes with
+    /// both `take_pre_action` and `clear_pre_action_flag_if_idle`: a thread
+    /// that consumes or clears the armed action afterwards observes every GPU
+    /// modification recorded before this call.
+    pub(crate) fn arm_pre_action_shared_flag(&self, action: &SharedRegionSignal) -> bool {
+        let mut guard = self.pre_action.lock();
+        if guard.is_some() {
+            return false;
+        }
+        self.clear_volatile();
+        *guard = Some(Arc::clone(action));
+        self.has_pre_action.store(true, Ordering::Release);
+        drop(guard);
+        true
+    }
+
+    /// Whether a query on a neighboring page may consume this handle's dirty
+    /// state early.
+    ///
+    /// Pages showing volatile behavior are left alone so they keep building up
+    /// their volatile state through their own queries.
+    pub(crate) fn can_consume_ahead(&self) -> bool {
+        self.dirty()
+            && !self.unmapped.load(Ordering::Acquire)
+            && !self.has_pending_or_inflight_pre_action()
+            && !self.is_volatile.load(Ordering::Relaxed)
+            && self.volatile_count.load(Ordering::Relaxed) <= MAX_CONSUME_AHEAD_VOLATILE_COUNT
+    }
+
+    /// Consume the dirty flag ahead of this page's own query and record the
+    /// deferred protection updates, leaving the volatile heuristics untouched.
+    /// Caller MUST hold `self.tracking.tracking_lock`.
+    pub(crate) fn consume_ahead_deferred(
+        &self,
+        pending: &mut Vec<(u64, u64, MemoryPermission, bool)>,
+    ) {
+        self.set_dirty(false);
+        self.update_regions_protection_deferred(pending);
+    }
+
+    /// Collect deferred protection updates for all virtual regions covered by
+    /// this handle. Caller MUST hold `self.tracking.tracking_lock`.
+    pub(crate) fn update_regions_protection_deferred(
+        &self,
+        pending: &mut Vec<(u64, u64, MemoryPermission, bool)>,
+    ) {
+        for region in self.regions.lock().iter() {
+            if let Some(update) = region.update_protection_deferred() {
+                pending.push(update);
+            }
+        }
+    }
+
     /// Register an action (already in shared form) to perform when the
     /// tracked region is read or written.
     ///
@@ -484,17 +594,7 @@ impl RegionHandleState {
     /// where none was present, all regions are reprotected (to
     /// `MemoryPermission::NONE`) so any access signals.
     pub fn register_action_shared(&self, action: SharedRegionSignal) {
-        self.clear_volatile();
-
-        let last_was_none = {
-            let mut guard = self.pre_action.lock();
-            let last_was_none = guard.replace(action).is_none();
-            self.has_pre_action.store(true, Ordering::Release);
-            drop(guard);
-            last_was_none
-        };
-
-        if last_was_none {
+        if self.set_pre_action_shared_flag(action) {
             let _lock = self.tracking.tracking_lock.lock();
             for region in self.regions.lock().iter() {
                 region.update_protection(&self.tracking);
@@ -502,22 +602,29 @@ impl RegionHandleState {
         }
     }
 
-    /// Consume the dirty flag and reprotect all covered regions.
-    ///
-    /// Mirrors C# `RegionHandle.Reprotect(bool asDirty, bool consecutiveCheck)`.
-    pub fn reprotect(&self, as_dirty: bool, consecutive_check: bool) {
+    /// Consume the dirty flag and record deferred region protection updates.
+    /// Caller MUST hold `self.tracking.tracking_lock`.
+    pub(crate) fn reprotect_deferred(
+        &self,
+        as_dirty: bool,
+        consecutive_check: bool,
+        pending: &mut Vec<(u64, u64, MemoryPermission, bool)>,
+    ) {
         if self.is_volatile.load(Ordering::Relaxed) {
             return;
         }
 
         self.set_dirty(as_dirty);
 
+        let pending_start = pending.len();
         let mut protection_changed = false;
-
         {
-            let _lock = self.tracking.tracking_lock.lock();
-            for region in self.regions.lock().iter() {
-                protection_changed |= region.update_protection(&self.tracking);
+            let regions = self.regions.lock();
+            for region in regions.iter() {
+                if let Some(update) = region.update_protection_deferred() {
+                    protection_changed = true;
+                    pending.push(update);
+                }
             }
         }
 
@@ -534,6 +641,17 @@ impl RegionHandleState {
                     && !self.has_pre_action.load(Ordering::Acquire)
                 {
                     self.is_volatile.store(true, Ordering::Relaxed);
+                    // Latch dirty=true and restore READ_WRITE immediately so
+                    // volatile pages stay writable (avoiding one extra hardware
+                    // write fault) and remain visible in shared `dirty_bitmap`
+                    // scans for multi-page `query_modified_seq` fast-exits.
+                    self.set_dirty(true);
+                    pending.truncate(pending_start);
+                    for region in self.regions.lock().iter() {
+                        if let Some(update) = region.update_protection_deferred() {
+                            pending.push(update);
+                        }
+                    }
                     return;
                 }
             } else {
@@ -541,6 +659,25 @@ impl RegionHandleState {
             }
 
             self.check_count.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Consume the dirty flag and reprotect all covered regions.
+    ///
+    /// Mirrors C# `RegionHandle.Reprotect(bool asDirty, bool consecutiveCheck)`.
+    pub fn reprotect(&self, as_dirty: bool, consecutive_check: bool) {
+        if self.is_volatile.load(Ordering::Relaxed) {
+            return;
+        }
+
+        let mut pending = Vec::new();
+        {
+            let _lock = self.tracking.tracking_lock.lock();
+            self.reprotect_deferred(as_dirty, consecutive_check, &mut pending);
+            for (addr, size, perm, guest) in pending {
+                self.tracking
+                    .protect_virtual_region(addr, size, perm, guest);
+            }
         }
     }
 }
@@ -659,6 +796,7 @@ impl RegionHandle {
             pre_action_in_flight: AtomicU32::new(0),
             pre_action_done: (Mutex::new(0), Condvar::new()),
             precise_action: Mutex::new(None),
+            host_flush_filter: OnceLock::new(),
             on_dirty: Mutex::new(Vec::new()),
             parent_signal: Mutex::new(None),
             regions: Mutex::new(Vec::new()),
@@ -861,6 +999,63 @@ impl RegionHandle {
         self.state.reprotect(as_dirty, consecutive_check);
     }
 
+    /// Access the owning [`MemoryTrackingInner`] for batched multi-region
+    /// protection updates.
+    #[inline]
+    pub(crate) fn tracking(&self) -> &MemoryTrackingInner {
+        &self.state.tracking
+    }
+
+    /// Deferred reprotect (caller MUST hold `tracking().tracking_lock`).
+    pub(crate) fn reprotect_deferred(
+        &self,
+        as_dirty: bool,
+        consecutive_check: bool,
+        pending: &mut Vec<(u64, u64, MemoryPermission, bool)>,
+    ) {
+        self.state
+            .reprotect_deferred(as_dirty, consecutive_check, pending);
+    }
+
+    /// Install a shared `pre_action` without updating page protection yet.
+    pub(crate) fn set_pre_action_shared_flag(&self, action: SharedRegionSignal) -> bool {
+        self.state.set_pre_action_shared_flag(action)
+    }
+
+    /// Install a shared `pre_action` only if none is armed, without updating
+    /// page protection yet.
+    pub(crate) fn arm_pre_action_shared_flag(&self, action: &SharedRegionSignal) -> bool {
+        self.state.arm_pre_action_shared_flag(action)
+    }
+
+    /// Whether a neighboring query may consume this handle's dirty state early.
+    pub(crate) fn can_consume_ahead(&self) -> bool {
+        self.state.can_consume_ahead()
+    }
+
+    /// Consume the dirty flag ahead of this handle's own query (caller MUST
+    /// hold `tracking().tracking_lock`).
+    pub(crate) fn consume_ahead_deferred(
+        &self,
+        pending: &mut Vec<(u64, u64, MemoryPermission, bool)>,
+    ) {
+        self.state.consume_ahead_deferred(pending);
+    }
+
+    /// Clear an idle `pre_action` without updating page protection yet.
+    pub(crate) fn clear_pre_action_flag_if_idle(&self, should_clear: &dyn Fn() -> bool) -> bool {
+        self.state.clear_pre_action_flag_if_idle(should_clear)
+    }
+
+    /// Collect deferred protection updates for this handle's regions
+    /// (caller MUST hold `tracking().tracking_lock`).
+    pub(crate) fn update_regions_protection_deferred(
+        &self,
+        pending: &mut Vec<(u64, u64, MemoryPermission, bool)>,
+    ) {
+        self.state.update_regions_protection_deferred(pending);
+    }
+
     /// Register an action to perform when the tracked region is read or
     /// written. The action is automatically removed after it runs.
     ///
@@ -885,6 +1080,13 @@ impl RegionHandle {
     /// Mirrors C# `RegisterPreciseAction`.
     pub fn register_precise_action(&self, action: PreciseRegionSignal) {
         *self.state.precise_action.lock() = Some(Arc::from(action));
+    }
+
+    /// Register the predicate deciding whether a host access with an exact
+    /// extent has to run an armed `pre_action` first. Set once per handle;
+    /// later registrations are ignored.
+    pub fn register_host_flush_filter(&self, filter: SharedHostFlushFilter) {
+        let _ = self.state.host_flush_filter.set(filter);
     }
 
     /// Register an action to perform when the region is written to. This
@@ -1066,5 +1268,66 @@ mod tests {
         handle.reprotect(false);
         handle.signal(0x1000, 4, true);
         assert_eq!(count.load(Ordering::Relaxed), 2, "fires again after clean");
+    }
+
+    /// Register a counting `pre_action` on `handle`.
+    fn count_pre_action(handle: &RegionHandle) -> Arc<AtomicU32> {
+        let calls = Arc::new(AtomicU32::new(0));
+        let c = Arc::clone(&calls);
+        handle.register_action(Box::new(move |_, _| {
+            c.fetch_add(1, Ordering::Relaxed);
+        }));
+        calls
+    }
+
+    #[test]
+    fn host_flush_filter_keeps_action_armed_for_unrelated_bytes() {
+        let tracking = make_tracking();
+        let handle = tracking.begin_tracking(0x1000, 0x1000, 1, RegionFlags::NONE);
+        handle.reprotect(false);
+        // Only `[0x1800, 0x1900)` needs flushing.
+        handle.register_host_flush_filter(Arc::new(|addr: u64, size: u64| {
+            addr < 0x1900 && 0x1800 < addr + size
+        }));
+        let calls = count_pre_action(&handle);
+
+        // Host accesses that miss the guarded bytes skip the flush, but a
+        // write still dirties the page.
+        assert!(tracking.virtual_memory_event(0x1000, 0x10, false, false, None, false));
+        assert!(!handle.dirty());
+        assert!(tracking.virtual_memory_event(0x1000, 0x10, true, false, None, false));
+        assert!(handle.dirty());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(handle.has_pre_action());
+
+        // A host access touching them still flushes.
+        assert!(tracking.virtual_memory_event(0x1880, 4, false, false, None, false));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(!handle.has_pre_action());
+    }
+
+    #[test]
+    fn guest_fault_ignores_host_flush_filter() {
+        let tracking = make_tracking();
+        let handle = tracking.begin_tracking(0x1000, 0x1000, 1, RegionFlags::NONE);
+        handle.reprotect(false);
+        handle.register_host_flush_filter(Arc::new(|_, _| false));
+        let calls = count_pre_action(&handle);
+
+        // Lifting the OS protection exposes the whole page, so the flush must
+        // run no matter which byte faulted.
+        assert!(tracking.virtual_memory_event(0x1000, 1, false, false, None, true));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn arming_keeps_an_already_armed_action() {
+        let tracking = make_tracking();
+        let handle = tracking.begin_tracking(0x1000, 0x1000, 1, RegionFlags::NONE);
+        let action: SharedRegionSignal = Arc::new(|_, _| {});
+        assert!(handle.arm_pre_action_shared_flag(&action));
+        assert!(!handle.arm_pre_action_shared_flag(&action));
+        assert!(handle.clear_pre_action_if_idle(&|| true));
+        assert!(handle.arm_pre_action_shared_flag(&action));
     }
 }

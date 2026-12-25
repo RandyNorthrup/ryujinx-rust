@@ -32,7 +32,6 @@ const DEVICE_LOCAL_FORCE_EXPIRY: i32 = 100;
 /// needs to be read back, host memory may be preferable.
 #[derive(Debug, Clone)]
 pub struct BufferBackingState {
-    #[allow(dead_code)]
     system_memory_type: SystemMemoryType,
     active_type: BufferBackingType,
     desired_type: BufferBackingType,
@@ -96,6 +95,12 @@ impl BufferBackingState {
             device_local_force_count,
             size,
         }
+    }
+
+    /// Returns `true` if the backend picks the memory of buffers without a hint.
+    #[must_use]
+    pub const fn is_backend_managed(&self) -> bool {
+        matches!(self.system_memory_type, SystemMemoryType::BackendManaged)
     }
 
     /// Returns `true` if the active type is device-local.
@@ -191,17 +196,21 @@ impl BufferBackingState {
 
     /// Switches the active type to the desired type and returns the
     /// corresponding `BufferAccess` flags.
-    pub fn switch_access(&mut self, sparse_compatible: bool) -> BufferAccess {
+    ///
+    /// A backend that manages memory itself cannot know that the guest reads the
+    /// buffer back, so it is told to keep it in host memory if `read_back`.
+    pub fn switch_access(&mut self, sparse_compatible: bool, read_back: bool) -> BufferAccess {
         let mut access = if sparse_compatible {
             BufferAccess::SPARSE_COMPATIBLE
         } else {
             BufferAccess::DEFAULT
         };
 
-        let is_backend_managed =
-            matches!(self.system_memory_type, SystemMemoryType::BackendManaged);
-
-        if !is_backend_managed {
+        if self.is_backend_managed() {
+            if read_back {
+                access |= BufferAccess::HOST_MEMORY;
+            }
+        } else {
             match self.desired_type {
                 BufferBackingType::HostMemory => access |= BufferAccess::HOST_MEMORY,
                 BufferBackingType::DeviceMemory => access |= BufferAccess::DEVICE_MEMORY,

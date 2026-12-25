@@ -28,6 +28,8 @@ use core::mem::offset_of;
 
 use crate::engine::device_state_with_shadow::DeviceStateWithShadow;
 use crate::engine::gpfifo::gpfifo_class::GPFifoClass;
+use crate::engine::gpfifo::{CompressedMethod, SecOp};
+use crate::engine::guest_write_journal::GuestWriteJournal;
 use crate::engine::inline_to_memory::inline_to_memory_class::InlineToMemoryClass;
 use crate::engine::inline_to_memory::inline_to_memory_class_state::InlineToMemoryClassState;
 use crate::engine::threed::blender::advanced_blend_manager::AdvancedBlendManager;
@@ -161,6 +163,94 @@ const UNIFORM_BUFFER_BIND_GEOMETRY: usize =
 const UNIFORM_BUFFER_BIND_FRAGMENT: usize =
     offset_of!(ThreedClassState, uniform_buffer_bind_fragment);
 
+// ---------------------------------------------------------------------------
+// Register write classification
+// ---------------------------------------------------------------------------
+
+/// Number of 32-bit registers in the 3D register file.
+const REGISTER_COUNT: usize = core::mem::size_of::<ThreedClassState>() / 4;
+
+/// First method of the engine register range (lower methods belong to the
+/// GPFIFO class).
+const ENGINE_METHOD_START: usize = 0x60;
+/// End of the engine register range (higher methods launch macros).
+const ENGINE_METHOD_END: usize = 0xe00;
+const _: () = assert!(ENGINE_METHOD_END <= REGISTER_COUNT);
+
+/// The write only stores the value and marks its state group dirty.
+const CLASS_PLAIN: u8 = 0;
+/// The write also has a side effect the engine can run on its own.
+const CLASS_SIDE_EFFECT: u8 = 1 << 0;
+/// The write's side effect needs [`StateUpdaterDeps`].
+const CLASS_NEEDS_DEPS: u8 = 1 << 1;
+
+/// Classifies a write to byte offset `offset`. The classes are bit flags, so a
+/// burst can be classified by OR-ing its registers together.
+const fn classify_register(offset: usize) -> u8 {
+    match offset {
+        AMPERE_REPORT_SEMAPHORE_EXECUTE
+        | AMPERE_SET_ROOT_TABLE_SELECTOR
+        | AMPERE_LOAD_ROOT_TABLE
+        | LOAD_INLINE_DATA
+        | SYNCPOINT_ACTION
+        | DRAW_TEXTURE_SRC_Y
+        | DRAW_VERTEX_ARRAY_FIRST
+        | DRAW_VERTEX_ARRAY_SUBSEQUENT
+        | VB_ELEMENT_U8
+        | VB_ELEMENT_U16
+        | VB_ELEMENT_U32
+        | DRAW_END
+        | DRAW_BEGIN
+        | DRAW_INDEX_BUFFER_32_FIRST
+        | DRAW_INDEX_BUFFER_16_FIRST
+        | DRAW_INDEX_BUFFER_8_FIRST
+        | DRAW_INDEX_BUFFER_32_SUBSEQUENT
+        | DRAW_INDEX_BUFFER_16_SUBSEQUENT
+        | DRAW_INDEX_BUFFER_8_SUBSEQUENT
+        | CLEAR
+        | SEMAPHORE_CONTROL
+        | UNIFORM_BUFFER_UPDATE_DATA..UNIFORM_BUFFER_UPDATE_DATA_END
+        | UNIFORM_BUFFER_BIND_VERTEX
+        | UNIFORM_BUFFER_BIND_TESS_CONTROL
+        | UNIFORM_BUFFER_BIND_TESS_EVALUATION
+        | UNIFORM_BUFFER_BIND_GEOMETRY
+        | UNIFORM_BUFFER_BIND_FRAGMENT => CLASS_NEEDS_DEPS,
+        LAUNCH_DMA
+        | BLEND_ENABLE_COMMON
+        | INVALIDATE_SAMPLER_CACHE
+        | INVALIDATE_TEXTURE_HEADER_CACHE
+        | TEXTURE_BARRIER
+        | LOAD_BLEND_UCODE_START
+        | LOAD_BLEND_UCODE_INSTRUCTION
+        | TEXTURE_BARRIER_TILED
+        | RESET_COUNTER
+        | INDEX_BUFFER_COUNT
+        | SET_FALCON_04 => CLASS_SIDE_EFFECT,
+        _ => CLASS_PLAIN,
+    }
+}
+
+/// [`classify_register`] for every register, indexed by method.
+static REGISTER_CLASS: [u8; REGISTER_COUNT] = {
+    let mut table = [CLASS_PLAIN; REGISTER_COUNT];
+    let mut method = 0;
+    while method < REGISTER_COUNT {
+        table[method] = classify_register(method * 4);
+        method += 1;
+    }
+    table
+};
+
+/// Table-driven [`classify_register`].
+#[inline]
+const fn register_class(offset: usize) -> u8 {
+    if offset & 3 == 0 && offset / 4 < REGISTER_COUNT {
+        REGISTER_CLASS[offset / 4]
+    } else {
+        classify_register(offset)
+    }
+}
+
 impl<R: Renderer + 'static> ThreeDClass<R>
 where
     R::Program: 'static,
@@ -200,6 +290,13 @@ where
         }
     }
 
+    /// Records the guest memory writes of this engine in `guest_writes` from now
+    /// on.
+    pub fn share_guest_writes(&mut self, guest_writes: &Arc<GuestWriteJournal>) {
+        self.i2m.share_guest_writes(Arc::clone(guest_writes));
+        self.cb_updater.share_guest_writes(Arc::clone(guest_writes));
+    }
+
     /// Reads data from the class registers. Mirrors C# `ThreedClass.Read`,
     /// including the `RenderEnableCondition` read callback that always
     /// returns 0 (C# `new RwCallback(null, Zero)`).
@@ -228,38 +325,7 @@ where
     #[inline]
     #[must_use]
     pub const fn offset_needs_deps(offset: usize) -> bool {
-        matches!(
-            offset,
-            AMPERE_REPORT_SEMAPHORE_EXECUTE
-                | AMPERE_SET_ROOT_TABLE_SELECTOR
-                | AMPERE_LOAD_ROOT_TABLE
-                | LOAD_INLINE_DATA
-                | SYNCPOINT_ACTION
-                | DRAW_TEXTURE_SRC_Y
-                | DRAW_VERTEX_ARRAY_FIRST
-                | DRAW_VERTEX_ARRAY_SUBSEQUENT
-                | VB_ELEMENT_U8
-                | VB_ELEMENT_U16
-                | VB_ELEMENT_U32
-                | DRAW_END
-                | DRAW_BEGIN
-                | DRAW_INDEX_BUFFER_32_FIRST
-                | DRAW_INDEX_BUFFER_16_FIRST
-                | DRAW_INDEX_BUFFER_8_FIRST
-                | DRAW_INDEX_BUFFER_32_SUBSEQUENT
-                | DRAW_INDEX_BUFFER_16_SUBSEQUENT
-                | DRAW_INDEX_BUFFER_8_SUBSEQUENT
-                | INDEX_BUFFER_COUNT
-                | CLEAR
-                | SEMAPHORE_CONTROL
-                | UNIFORM_BUFFER_UPDATE_DATA
-                ..UNIFORM_BUFFER_UPDATE_DATA_END
-                    | UNIFORM_BUFFER_BIND_VERTEX
-                    | UNIFORM_BUFFER_BIND_TESS_CONTROL
-                    | UNIFORM_BUFFER_BIND_TESS_EVALUATION
-                    | UNIFORM_BUFFER_BIND_GEOMETRY
-                    | UNIFORM_BUFFER_BIND_FRAGMENT
-        )
+        classify_register(offset) & CLASS_NEEDS_DEPS != 0
     }
 
     /// Fast path for `UNIFORM_BUFFER_BIND_*` register writes, avoiding locking
@@ -345,12 +411,23 @@ where
         let Ok(off) = usize::try_from(offset) else {
             return true;
         };
-        if Self::offset_needs_deps(off) {
+        let class = register_class(off);
+        if class & CLASS_NEEDS_DEPS != 0 {
             return false;
         }
         if self.state.write_with_redundancy_check(offset, data) {
             self.state_updater.set_dirty(offset);
         }
+        if class & CLASS_SIDE_EFFECT != 0 {
+            self.run_side_effect(off);
+        }
+        true
+    }
+
+    /// Runs the side effect of a [`CLASS_SIDE_EFFECT`] register whose value
+    /// was just stored.
+    fn run_side_effect(&mut self, off: usize) {
+        let offset = off as i32;
         match off {
             LAUNCH_DMA => {
                 let argument = self.state.read(offset);
@@ -381,10 +458,80 @@ where
                 let argument = self.state.read(offset);
                 semaphore_updater::reset_counter(&self.context, argument);
             }
+            // C# `DrawManager.SetIndexBufferCount`: the next draw is indexed.
+            INDEX_BUFFER_COUNT => self.draw_state.draw_indexed = true,
             SET_FALCON_04 => self.set_falcon04(),
             _ => {}
         }
-        true
+    }
+
+    /// Applies the leading subchannel-0 packets of `words` that only write
+    /// registers [`try_write_fast`](Self::try_write_fast) can handle, and
+    /// returns the number of words consumed.
+    ///
+    /// `words` must start at a packet header. Stops in front of the first
+    /// packet that is incomplete, targets another subchannel, leaves the engine
+    /// register range, or writes a register needing [`StateUpdaterDeps`]; such
+    /// a packet is left entirely unapplied. Register writes happen in stream
+    /// order, exactly as if each word had been dispatched individually.
+    pub fn write_packets(&mut self, words: &[i32]) -> usize {
+        let mut index = 0;
+        while let Some(&header) = words.get(index) {
+            let header = CompressedMethod {
+                method: header as u32,
+            };
+            let method = header.method_address() as usize;
+            if header.method_subchannel() != 0
+                || !(ENGINE_METHOD_START..ENGINE_METHOD_END).contains(&method)
+            {
+                break;
+            }
+
+            if header.sec_op() == SecOp::ImmdDataMethod {
+                if !self.try_write_fast(method as i32 * 4, header.immd_data()) {
+                    break;
+                }
+                index += 1;
+                continue;
+            }
+
+            let count = header.method_count() as usize;
+            // Number of distinct registers the packet touches.
+            let span = match header.sec_op() {
+                SecOp::IncMethod => count,
+                SecOp::NonIncMethod => count.min(1),
+                SecOp::OneInc => count.min(2),
+                _ => break,
+            };
+            if method + span > ENGINE_METHOD_END {
+                break;
+            }
+            let Some(data) = words.get(index + 1..index + 1 + count) else {
+                break;
+            };
+            let class = REGISTER_CLASS[method..method + span]
+                .iter()
+                .fold(CLASS_PLAIN, |all, &class| all | class);
+            if class & CLASS_NEEDS_DEPS != 0 {
+                break;
+            }
+
+            if class == CLASS_PLAIN && span == count {
+                let state_updater = &mut self.state_updater;
+                self.state
+                    .write_increasing(method as i32 * 4, data, |offset| {
+                        state_updater.set_dirty(offset);
+                    });
+            } else {
+                for (i, &value) in data.iter().enumerate() {
+                    let register = method + i.min(span - 1);
+                    let handled = self.try_write_fast(register as i32 * 4, value);
+                    debug_assert!(handled, "burst was classified as not needing deps");
+                }
+            }
+            index += 1 + count;
+        }
+        index
     }
 
     /// Writes data to the class registers and runs the register's side
@@ -417,6 +564,10 @@ where
         fifo_class: Option<&mut GPFifoClass>,
         deps: &mut StateUpdaterDeps<'_, R>,
     ) {
+        if self.try_write_fast(offset, data) {
+            return;
+        }
+
         if self.state.write_with_redundancy_check(offset, data) {
             self.state_updater.set_dirty(offset);
         }
@@ -469,15 +620,6 @@ where
                 deps.support_buffer_updater
                     .load_root_table_word(data as u32);
             }
-            LAUNCH_DMA => self.launch_dma(argument),
-            BLEND_ENABLE_COMMON => {
-                for rt in 0..8usize {
-                    let dst = (BLEND_ENABLE_BASE + rt * 4) as i32;
-                    if self.state.write_with_redundancy_check(dst, argument) {
-                        self.state_updater.set_dirty(dst);
-                    }
-                }
-            }
             // The single-register inline-data path pushes exactly one word
             // (mirrors C# `LoadInlineData(int)` -> `_i2mClass.LoadInlineData`).
             LOAD_INLINE_DATA => self.i2m.load_inline_data_with_caches(
@@ -486,14 +628,6 @@ where
                 deps.texture_cache,
             ),
             SYNCPOINT_ACTION => self.increment_syncpoint(argument, deps.memory_manager),
-            INVALIDATE_SAMPLER_CACHE => self.invalidate_sampler_cache_no_wfi(),
-            INVALIDATE_TEXTURE_HEADER_CACHE => self.invalidate_texture_header_cache_no_wfi(),
-            TEXTURE_BARRIER => self.texture_barrier(),
-            LOAD_BLEND_UCODE_START => self.blend_manager.load_blend_ucode_start(argument),
-            LOAD_BLEND_UCODE_INSTRUCTION => {
-                self.blend_manager.load_blend_ucode_instruction(argument);
-            }
-            TEXTURE_BARRIER_TILED => self.texture_barrier_tiled(),
             DRAW_TEXTURE_SRC_Y => draw_call!(draw_texture),
             DRAW_VERTEX_ARRAY_FIRST => draw_call!(draw_vertex_array_begin_end_instance_first),
             DRAW_VERTEX_ARRAY_SUBSEQUENT => {
@@ -502,7 +636,6 @@ where
             VB_ELEMENT_U8 => draw_call!(vb_element_u8),
             VB_ELEMENT_U16 => draw_call!(vb_element_u16),
             VB_ELEMENT_U32 => draw_call!(vb_element_u32),
-            RESET_COUNTER => semaphore_updater::reset_counter(&self.context, argument),
             DRAW_END => draw_call!(draw_end),
             DRAW_BEGIN => draw_call!(draw_begin),
             DRAW_INDEX_BUFFER_32_FIRST => {
@@ -521,10 +654,8 @@ where
             DRAW_INDEX_BUFFER_8_SUBSEQUENT => {
                 draw_call!(draw_index_buffer_8_begin_end_instance_subsequent);
             }
-            INDEX_BUFFER_COUNT => draw_call!(set_index_buffer_count),
             CLEAR => draw_call!(clear, 1),
             SEMAPHORE_CONTROL => self.report_semaphore(argument, deps),
-            SET_FALCON_04 => self.set_falcon04(),
             UNIFORM_BUFFER_UPDATE_DATA..UNIFORM_BUFFER_UPDATE_DATA_END => {
                 let StateUpdaterDeps {
                     memory_manager,
@@ -714,6 +845,12 @@ where
     /// `ThreedClass.ForceShaderUpdate`.
     pub fn force_shader_update(&mut self) {
         self.state_updater.force_shader_update();
+    }
+
+    /// Notes that a compute dispatch bound its own program, so that the next
+    /// draw binds the graphics program again.
+    pub const fn notify_compute_dispatch(&mut self) {
+        self.state_updater.notify_compute_dispatch();
     }
 
     /// Whether any deferred instanced draw is pending.
@@ -1322,6 +1459,7 @@ mod tests {
         sbu: SupportBufferUpdater,
         fifo: GPFifoClass,
         td: ThreeDClass<R>,
+        guest_writes: GuestWriteJournal,
     }
 
     impl<R: Renderer + 'static> Fx<R>
@@ -1352,6 +1490,7 @@ mod tests {
                 sc: ShaderCache::new(Arc::clone(&ctx), cache_renderer),
                 sbu: SupportBufferUpdater::new(),
                 bm: BufferManager::new(),
+                guest_writes: GuestWriteJournal::default(),
                 fifo: GPFifoClass::new(),
                 td,
                 ctx,
@@ -1376,6 +1515,7 @@ mod tests {
                 sampler_pool_cache: &mut self.spc,
                 shader_cache: &mut self.sc,
                 support_buffer_updater: &mut self.sbu,
+                guest_writes: &self.guest_writes,
             };
             self.td.write(
                 i32::try_from(offset).expect("register offset fits i32"),
@@ -1410,6 +1550,135 @@ mod tests {
             fx.td.state.field::<u32>(RENDER_ENABLE_CONDITION),
             Condition::Always as u32,
         );
+    }
+
+    fn packet(sec_op: SecOp, method: usize, count_or_data: i32) -> i32 {
+        (((sec_op as u32) << 29) | ((count_or_data as u32) << 16) | method as u32) as i32
+    }
+
+    /// `write_packets` must leave the engine exactly as word-by-word dispatch
+    /// does: same registers, same dirty groups, same side effects.
+    #[test]
+    fn write_packets_matches_per_word_writes() {
+        let blend_enable = BLEND_ENABLE_BASE / 4;
+        let ib = offset_of!(ThreedClassState, index_buffer_state) / 4;
+        let vb = offset_of!(ThreedClassState, vertex_buffer_state) / 4;
+        // `(packet header, data words, registers the data words land in)`.
+        let packets: &[(i32, &[i32], &[usize])] = &[
+            // Plain increasing burst.
+            (
+                packet(SecOp::IncMethod, vb, 4),
+                &[0x1010, 1, 0x2000, 5],
+                &[vb, vb + 1, vb + 2, vb + 3],
+            ),
+            // Increasing burst ending in `IndexBufferCount` (side effect).
+            (
+                packet(SecOp::IncMethod, ib + 5, 2),
+                &[3, 36],
+                &[ib + 5, ib + 6],
+            ),
+            // Non-increasing: every word hits the same register.
+            (
+                packet(SecOp::NonIncMethod, 0x700, 3),
+                &[1, 2, 3],
+                &[0x700; 3],
+            ),
+            // One-increment: the first word, then the next register repeatedly.
+            (
+                packet(SecOp::OneInc, 0x710, 4),
+                &[9, 8, 7, 6],
+                &[0x710, 0x711, 0x711, 0x711],
+            ),
+            // Empty packet.
+            (packet(SecOp::IncMethod, 0x720, 0), &[], &[]),
+        ];
+
+        for mode in 0..4 {
+            let mut bulk = make_fx();
+            let mut single = make_fx();
+            for fx in [&mut bulk, &mut single] {
+                fx.td.set_shadow_ram_control(mode);
+                // Only the writes under test may leave groups dirty.
+                fx.td.state_updater = StateUpdater::new();
+            }
+
+            // Immediate write fanning out to all eight blend enables.
+            let mut words = vec![packet(SecOp::ImmdDataMethod, BLEND_ENABLE_COMMON / 4, 1)];
+            single.write(BLEND_ENABLE_COMMON, 1);
+            for &(header, data, registers) in packets {
+                words.push(header);
+                words.extend_from_slice(data);
+                for (&value, &register) in data.iter().zip(registers) {
+                    single.write(register * 4, value);
+                }
+            }
+
+            assert_eq!(bulk.td.write_packets(&words), words.len());
+
+            for register in 0..REGISTER_COUNT {
+                assert_eq!(
+                    bulk.read(register * 4),
+                    single.read(register * 4),
+                    "mode={mode} register {register:#x}",
+                );
+            }
+            for group in 0..28 {
+                assert_eq!(
+                    bulk.td.state_updater.is_group_dirty(group),
+                    single.td.state_updater.is_group_dirty(group),
+                    "mode={mode} group {group}",
+                );
+            }
+            assert!(bulk.td.draw_state.draw_indexed);
+            assert!(single.td.draw_state.draw_indexed);
+            if mode != 3 {
+                assert_eq!(bulk.read((blend_enable + 7) * 4), 1);
+            }
+        }
+    }
+
+    /// A packet `write_packets` cannot fully apply is left untouched for the
+    /// regular dispatch path, and everything in front of it is consumed.
+    #[test]
+    fn write_packets_stops_in_front_of_packets_it_cannot_apply() {
+        let plain = packet(SecOp::ImmdDataMethod, 0x700, 5);
+        let blocked: &[(&str, &[i32])] = &[
+            (
+                "needs deps",
+                &[packet(SecOp::ImmdDataMethod, DRAW_END / 4, 0)],
+            ),
+            (
+                "burst running into a register that needs deps",
+                &[packet(SecOp::IncMethod, DRAW_END / 4 - 1, 2), 1, 0],
+            ),
+            (
+                "inline constant buffer data",
+                &[
+                    packet(SecOp::NonIncMethod, UNIFORM_BUFFER_UPDATE_DATA / 4, 1),
+                    1,
+                ],
+            ),
+            ("incomplete", &[packet(SecOp::IncMethod, 0x701, 3), 1, 2]),
+            ("other subchannel", &[plain | (1 << 13)]),
+            ("GPFIFO class", &[packet(SecOp::ImmdDataMethod, 0x44, 0)]),
+            ("macro launch", &[packet(SecOp::ImmdDataMethod, 0xe00, 0)]),
+            (
+                "burst leaving the register range",
+                &[packet(SecOp::IncMethod, 0xdff, 2), 1, 2],
+            ),
+        ];
+
+        for &(what, tail) in blocked {
+            let mut fx = make_fx();
+            let mut words = vec![plain];
+            words.extend_from_slice(tail);
+
+            assert_eq!(fx.td.write_packets(&words), 1, "{what}");
+            assert_eq!(fx.read(0x700 * 4), 5, "{what}");
+            assert_eq!(fx.read(0x701 * 4), 0, "{what}");
+            assert_eq!(fx.read(DRAW_END - 4), 0, "{what}");
+            assert_eq!(fx.read(0xdff * 4), 0, "{what}");
+        }
     }
 
     /// The full register-driven draw path: program the vertex counts as a
@@ -1732,6 +2001,7 @@ mod tests {
                 sampler_pool_cache: &mut fx.spc,
                 shader_cache: &mut fx.sc,
                 support_buffer_updater: &mut fx.sbu,
+                guest_writes: &fx.guest_writes,
             };
             fx.td.perform_deferred_draws(&mut deps);
         }

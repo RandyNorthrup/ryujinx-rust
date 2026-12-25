@@ -6,6 +6,8 @@
 pub mod auto_delete_cache;
 mod format_info;
 pub mod format_table;
+/// Bounded host-RAM cache of CPU-decoded ASTC payloads.
+pub(crate) mod host_data_cache;
 pub(crate) mod lru_list;
 pub mod pool;
 pub mod pool_cache;

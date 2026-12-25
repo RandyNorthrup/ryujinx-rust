@@ -4,8 +4,10 @@
 //! ASTC (Adaptive Scalable Texture Compression) LDR software decoder.
 //!
 //! Faithful port of `Ryujinx.Graphics.Texture.Astc.AstcDecoder` and its support
-//! types (`BitStream128`, `Bits`, `AstcPixel`, `EndPointSet`, `IntegerEncoded`,
-//! `IntegerSequence`). Decodes ASTC-compressed blocks to tightly-packed `RGBA8`.
+//! types (`BitStream128`, `Bits`, `AstcPixel`, `EndPointSet`, `IntegerEncoded`).
+//! Decodes ASTC-compressed blocks to tightly-packed `RGBA8` (or fused BC7) with
+//! bit-exact output matching the reference decoder across all 2D block sizes,
+//! 1-4 partitions, dual-plane, void-extent, and error blocks.
 //!
 //! The C# decoder wraps each block decode in a try/catch and records a global
 //! `Success` flag, leaving failed blocks zeroed. Here the per-block decode
@@ -20,10 +22,16 @@ mod bits;
 mod bitstream;
 mod integer_encoded;
 mod pixel;
+#[cfg(target_arch = "x86_64")]
+mod simd;
 
-use bits::{REPLICATE_8_16, bit_transfer_signed, replicate, replicate_1_7};
+use std::sync::OnceLock;
+
+use bits::bit_transfer_signed;
 use bitstream::BitStream128;
-use integer_encoded::{Encoding, IntegerEncoded, IntegerSequence};
+use integer_encoded::{
+    IntegerEncoded, decode_color_values_fast, decode_weights_fast, lookup_color_range,
+};
 use pixel::AstcPixel;
 
 /// Reasons an individual block decode can fail. Each variant corresponds to a
@@ -195,125 +203,116 @@ pub fn decode_to_rgba8(
     let mut output = vec![0u8; query_decompressed_size(width, height, depth, levels, layers)];
     let mut success = true;
 
-    // Parallelize large ASTC textures across disjoint block-row bands using
-    // scoped std threads (zero unsafe, zero extra crates), cutting heavy
-    // Switch 2 ASTC upload latency by ~6-10x on multi-core CPUs.
-    const PARALLEL_BLOCK_THRESHOLD: usize = 512;
+    // Parallelize large ASTC textures across disjoint block-row bands over the
+    // shared persistent worker pool (zero per-mip/per-layer thread spawns).
+    const PARALLEL_BLOCK_THRESHOLD: usize = 256;
     let workers = if total_block_count >= PARALLEL_BLOCK_THRESHOLD {
-        std::thread::available_parallelism()
-            .map(std::num::NonZeroUsize::get)
-            .unwrap_or(1)
-            .clamp(1, 8)
+        crate::worker_pool::worker_threads()
     } else {
         1
     };
 
     if workers <= 1 {
-        for index in 0..total_block_count {
-            if !process_block(
-                data,
-                &mut output,
-                index,
-                block_width,
-                block_height,
-                &level_infos,
-            ) {
-                success = false;
-            }
-        }
-    } else {
-        let mut cursor = output.as_mut_slice();
         for level in &level_infos {
             let level_bytes = level.pixel_count() * 4;
-            let (level_out, rest) = cursor.split_at_mut(level_bytes);
-            cursor = rest;
-            let level_blocks = level.total_block_count();
-            if level_blocks < PARALLEL_BLOCK_THRESHOLD
-                || level.image_size_z > 1
-                || level.block_count_y < 4
-            {
-                for local_idx in 0..level_blocks {
-                    if !process_level_block(
-                        data,
-                        level_out,
-                        level.start_block + local_idx,
-                        local_idx,
-                        level,
-                        block_width,
-                        block_height,
-                    ) {
-                        success = false;
-                    }
-                }
-            } else {
-                let stride = level.image_size_x * 4;
-                let rows_per_worker = level.block_count_y.div_ceil(workers).max(1);
-                let ok_flag = std::sync::atomic::AtomicBool::new(true);
-                std::thread::scope(|scope| {
-                    let mut rem = level_out;
-                    let mut start_by = 0usize;
-                    while start_by < level.block_count_y && !rem.is_empty() {
-                        let end_by = (start_by + rows_per_worker).min(level.block_count_y);
-                        let end_px_y = (end_by * block_height).min(level.image_size_y);
-                        let start_px_y = start_by * block_height;
-                        let chunk_bytes = end_px_y.saturating_sub(start_px_y) * stride;
-                        let (band, tail) = rem.split_at_mut(chunk_bytes.min(rem.len()));
-                        rem = tail;
-                        let ok_ref = &ok_flag;
-                        scope.spawn(move || {
-                            let mut local_ok = true;
-                            for by in start_by..end_by {
-                                let y_in_band = (by - start_by) * block_height;
-                                let out_px_y = ((by * block_height) + block_height)
-                                    .min(level.image_size_y)
-                                    .saturating_sub(by * block_height);
-                                for bx in 0..level.block_count_x {
-                                    let local_idx = by * level.block_count_x + bx;
-                                    let global_idx = level.start_block + local_idx;
-                                    let input_block = read_block_16(data, global_idx * 16);
-                                    let mut decompressed = [0u32; 144];
-                                    if decompress_block(
-                                        input_block,
-                                        &mut decompressed,
-                                        block_width,
-                                        block_height,
-                                    )
-                                    .is_err()
-                                    {
-                                        local_ok = false;
-                                    }
-                                    let mut bytes = [0u8; 144 * 4];
-                                    for (word, chunk) in
-                                        decompressed.iter().zip(bytes.chunks_exact_mut(4))
-                                    {
-                                        chunk.copy_from_slice(&word.to_le_bytes());
-                                    }
-                                    let pixel_x = bx * block_width;
-                                    let out_px_x = (pixel_x + block_width)
-                                        .min(level.image_size_x)
-                                        .saturating_sub(pixel_x);
-                                    let row_bytes = out_px_x * 4;
-                                    let mut out_off = y_in_band * stride + pixel_x * 4;
-                                    let mut in_off = 0usize;
-                                    for _ in 0..out_px_y {
-                                        band[out_off..out_off + row_bytes]
-                                            .copy_from_slice(&bytes[in_off..in_off + row_bytes]);
-                                        in_off += block_width * 4;
-                                        out_off += stride;
-                                    }
-                                }
-                            }
-                            if !local_ok {
-                                ok_ref.store(false, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        });
-                        start_by = end_by;
-                    }
-                });
-                if !ok_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            let level_out =
+                &mut output[level.output_byte_offset..level.output_byte_offset + level_bytes];
+            let slice_bytes = level.image_size_x * level.image_size_y * 4;
+            let slice_blocks = level.block_count_x * level.block_count_y;
+            for z in 0..level.image_size_z {
+                let slice_out = &mut level_out[z * slice_bytes..(z + 1) * slice_bytes];
+                if !decode_slice_rows(
+                    data,
+                    slice_out,
+                    level.start_block + z * slice_blocks,
+                    level.image_size_x,
+                    level.image_size_y,
+                    level.block_count_x,
+                    0,
+                    level.block_count_y,
+                    block_width,
+                    block_height,
+                ) {
                     success = false;
                 }
             }
+        }
+    } else {
+        struct RgbaBandTask {
+            start_block_base: usize,
+            out_off: usize,
+            out_len: usize,
+            image_size_x: usize,
+            image_size_y: usize,
+            block_count_x: usize,
+            start_by: usize,
+            end_by: usize,
+        }
+
+        let mut tasks: Vec<RgbaBandTask> = Vec::with_capacity(level_infos.len() * 2);
+        for level in &level_infos {
+            let stride = level.image_size_x * 4;
+            let slice_bytes = level.image_size_y * stride;
+            let slice_blocks = level.block_count_x * level.block_count_y;
+            let rows_per_task = (128usize / level.block_count_x.max(1))
+                .max(1)
+                .min(level.block_count_y.max(1));
+            for z in 0..level.image_size_z {
+                let slice_off = level.output_byte_offset + z * slice_bytes;
+                let slice_start_block = level.start_block + z * slice_blocks;
+                let mut start_by = 0usize;
+                while start_by < level.block_count_y {
+                    let end_by = (start_by + rows_per_task).min(level.block_count_y);
+                    let start_px_y = start_by * block_height;
+                    let end_px_y = (end_by * block_height).min(level.image_size_y);
+                    let band_off = slice_off + start_px_y * stride;
+                    let band_len = end_px_y.saturating_sub(start_px_y) * stride;
+                    tasks.push(RgbaBandTask {
+                        start_block_base: slice_start_block,
+                        out_off: band_off,
+                        out_len: band_len,
+                        image_size_x: level.image_size_x,
+                        image_size_y: level.image_size_y,
+                        block_count_x: level.block_count_x,
+                        start_by,
+                        end_by,
+                    });
+                    start_by = end_by;
+                }
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        struct SendMutPtr(*mut u8);
+        // SAFETY: Each `RgbaBandTask` owns a strictly disjoint `[out_off..out_off + out_len)`
+        // byte range within `output`.
+        unsafe impl Send for SendMutPtr {}
+        unsafe impl Sync for SendMutPtr {}
+
+        let out_ptr = SendMutPtr(output.as_mut_ptr());
+        let ok_flag = std::sync::atomic::AtomicBool::new(true);
+        crate::worker_pool::parallel_for(tasks.len(), |idx| {
+            let t = &tasks[idx];
+            let ptr = out_ptr;
+            // SAFETY: Task ranges are strictly disjoint within `0..output.len()`.
+            let band = unsafe { std::slice::from_raw_parts_mut(ptr.0.add(t.out_off), t.out_len) };
+            if !decode_slice_rows(
+                data,
+                band,
+                t.start_block_base,
+                t.image_size_x,
+                t.image_size_y,
+                t.block_count_x,
+                t.start_by,
+                t.end_by,
+                block_width,
+                block_height,
+            ) {
+                ok_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        if !ok_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            success = false;
         }
     }
 
@@ -323,172 +322,583 @@ pub fn decode_to_rgba8(
     }
 }
 
-fn process_level_block(
-    input: &[u8],
-    level_output: &mut [u8],
-    global_index: usize,
-    local_index: usize,
-    level: &AstcLevel,
+/// Fused ASTC-to-BC7 Mode 6 transcoder.
+///
+/// Decodes each ASTC block-row strip into a small thread-local L1/L2-resident
+/// RGBA8 scratch band (height = `lcm(block.height, 4) <= 20` pixels) and
+/// immediately encodes 4x4 BC7 Mode 6 blocks into the final compressed buffer
+/// across the shared persistent worker pool.
+///
+/// Avoids allocating multi-GiB intermediate RGBA8 buffers for large Switch 2
+/// ASTC texture arrays (e.g. `2048x2048x121m12` drops from 2.58 GiB temporary
+/// RAM to ~64 KiB per worker) while producing bit-for-bit identical output to
+/// `encode_bc7(&decode_to_rgba8(...).data, ...)`.
+#[must_use]
+pub fn decode_to_bc7(
+    data: &[u8],
+    block: BlockSize,
+    width: usize,
+    height: usize,
+    depth: usize,
+    levels: usize,
+    layers: usize,
+) -> Vec<u8> {
+    let BlockSize {
+        width: block_width,
+        height: block_height,
+    } = block;
+
+    assert!(block_width <= 12, "ASTC block width must be <= 12");
+    assert!(block_height <= 12, "ASTC block height must be <= 12");
+
+    let out_size = crate::encoders::bc7::query_encoded_size(width, height, depth, levels, layers);
+    let mut output = vec![0u8; out_size];
+    if out_size == 0 {
+        return output;
+    }
+
+    let (level_infos, total_block_count) = build_levels(
+        block_width,
+        block_height,
+        width,
+        height,
+        depth,
+        levels,
+        layers,
+    );
+
+    const fn gcd(mut a: usize, mut b: usize) -> usize {
+        while b != 0 {
+            let t = b;
+            b = a % b;
+            a = t;
+        }
+        a
+    }
+    const fn lcm(a: usize, b: usize) -> usize {
+        (a / gcd(a, b)) * b
+    }
+
+    let band_px_h = lcm(block_height, 4);
+    let astc_rows_per_band = band_px_h / block_height;
+
+    struct Bc7StripTask {
+        slice_start_block: usize,
+        out_off: usize,
+        out_len: usize,
+        image_size_x: usize,
+        image_size_y: usize,
+        block_count_x: usize,
+        start_by: usize,
+        end_by: usize,
+        band_vis_px_h: usize,
+        bc7_bw: usize,
+        bc7_rows: usize,
+    }
+
+    let mut tasks: Vec<Bc7StripTask> = Vec::with_capacity(level_infos.len() * 4);
+    let mut out_cursor = 0usize;
+    for level in &level_infos {
+        let bc7_bw = level.image_size_x.div_ceil(4);
+        let bc7_row_bytes = bc7_bw * 16;
+        let slice_blocks = level.block_count_x * level.block_count_y;
+
+        for z in 0..level.image_size_z {
+            let slice_start_block = level.start_block + z * slice_blocks;
+            let mut start_by = 0usize;
+            while start_by < level.block_count_y {
+                let end_by = (start_by + astc_rows_per_band).min(level.block_count_y);
+                let band_y0 = start_by * block_height;
+                let band_vis_px_h = level.image_size_y.saturating_sub(band_y0).min(band_px_h);
+                let bc7_rows = band_vis_px_h.div_ceil(4);
+                let strip_out_len = bc7_rows * bc7_row_bytes;
+                tasks.push(Bc7StripTask {
+                    slice_start_block,
+                    out_off: out_cursor,
+                    out_len: strip_out_len,
+                    image_size_x: level.image_size_x,
+                    image_size_y: level.image_size_y,
+                    block_count_x: level.block_count_x,
+                    start_by,
+                    end_by,
+                    band_vis_px_h,
+                    bc7_bw,
+                    bc7_rows,
+                });
+                out_cursor += strip_out_len;
+                start_by = end_by;
+            }
+        }
+    }
+    debug_assert_eq!(out_cursor, out_size);
+
+    std::thread_local! {
+        static SCRATCH_BAND: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    let run_task = |t: &Bc7StripTask, dst: &mut [u8]| {
+        SCRATCH_BAND.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let needed = t.image_size_x * t.band_vis_px_h * 4;
+            if scratch.len() < needed {
+                scratch.resize(needed, 0);
+            }
+            let band_rgba = &mut scratch[..needed];
+            let _ = decode_slice_rows(
+                data,
+                band_rgba,
+                t.slice_start_block,
+                t.image_size_x,
+                t.image_size_y,
+                t.block_count_x,
+                t.start_by,
+                t.end_by,
+                block_width,
+                block_height,
+            );
+            crate::encoders::bc7::encode_block_rows_band(
+                band_rgba,
+                dst,
+                t.image_size_x,
+                t.band_vis_px_h,
+                t.bc7_bw,
+                t.bc7_rows,
+            );
+        });
+    };
+
+    const PARALLEL_BLOCK_THRESHOLD: usize = 128;
+    if total_block_count < PARALLEL_BLOCK_THRESHOLD
+        || tasks.len() <= 1
+        || crate::worker_pool::worker_threads() <= 1
+    {
+        for t in &tasks {
+            run_task(t, &mut output[t.out_off..t.out_off + t.out_len]);
+        }
+        return output;
+    }
+
+    #[derive(Clone, Copy)]
+    struct SendMutPtr(*mut u8);
+    // SAFETY: Every `Bc7StripTask` targets a strictly disjoint `[out_off..out_off + out_len)`
+    // byte range within `output`.
+    unsafe impl Send for SendMutPtr {}
+    unsafe impl Sync for SendMutPtr {}
+
+    let out_ptr = SendMutPtr(output.as_mut_ptr());
+    crate::worker_pool::parallel_for(tasks.len(), |idx| {
+        let t = &tasks[idx];
+        let ptr = out_ptr;
+        // SAFETY: Strip intervals are strictly non-overlapping within `0..out_size`.
+        let dst = unsafe { std::slice::from_raw_parts_mut(ptr.0.add(t.out_off), t.out_len) };
+        run_task(t, dst);
+    });
+
+    output
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_slice_rows(
+    data: &[u8],
+    band: &mut [u8],
+    slice_start_block: usize,
+    image_size_x: usize,
+    image_size_y: usize,
+    block_count_x: usize,
+    start_by: usize,
+    end_by: usize,
     block_width: usize,
     block_height: usize,
 ) -> bool {
-    let input_block = read_block_16(input, global_index * 16);
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+
+    let stride = image_size_x * 4;
+    let texel_count = block_width * block_height;
+    let mut local_ok = true;
     let mut decompressed = [0u32; 144];
-    let ok = decompress_block(input_block, &mut decompressed, block_width, block_height).is_ok();
-    let mut bytes = [0u8; 144 * 4];
-    for (word, chunk) in decompressed.iter().zip(bytes.chunks_exact_mut(4)) {
-        chunk.copy_from_slice(&word.to_le_bytes());
+
+    for by in start_by..end_by {
+        let y_in_band = (by - start_by) * block_height;
+        let out_px_y = ((by * block_height) + block_height)
+            .min(image_size_y)
+            .saturating_sub(by * block_height);
+        for bx in 0..block_count_x {
+            let local_idx = by * block_count_x + bx;
+            let global_idx = slice_start_block + local_idx;
+            let input_block = read_block_16(data, global_idx * 16);
+            if decompress_block_with_simd(
+                input_block,
+                &mut decompressed,
+                block_width,
+                block_height,
+                use_avx2,
+            )
+            .is_err()
+            {
+                decompressed[..texel_count].fill(0);
+                local_ok = false;
+            }
+            let pixel_x = bx * block_width;
+            let out_px_x = (pixel_x + block_width)
+                .min(image_size_x)
+                .saturating_sub(pixel_x);
+            let mut out_off = y_in_band * stride + pixel_x * 4;
+            let mut in_row = 0usize;
+            for _ in 0..out_px_y {
+                let src_row = &decompressed[in_row..in_row + out_px_x];
+                let dst_row = &mut band[out_off..out_off + out_px_x * 4];
+                for (&word, dst_px) in src_row.iter().zip(dst_row.chunks_exact_mut(4)) {
+                    dst_px.copy_from_slice(&word.to_le_bytes());
+                }
+                in_row += block_width;
+                out_off += stride;
+            }
+        }
     }
-    write_decompressed_block(
-        &bytes,
-        level_output,
-        local_index,
-        level,
-        block_width,
-        block_height,
-    );
-    ok
+    local_ok
 }
 
+#[inline(always)]
 fn read_block_16(input: &[u8], offset: usize) -> [u8; 16] {
     let mut block = [0u8; 16];
-
-    if let Some(src) = input.get(offset..) {
-        let n = src.len().min(16);
-        block[..n].copy_from_slice(&src[..n]);
+    match input.get(offset..) {
+        Some(src) if src.len() >= 16 => block.copy_from_slice(&src[..16]),
+        Some(src) => block[..src.len()].copy_from_slice(src),
+        None => {}
     }
-
     block
 }
 
-fn process_block(
-    input: &[u8],
-    output: &mut [u8],
-    index: usize,
-    block_width: usize,
-    block_height: usize,
-    levels: &[AstcLevel],
-) -> bool {
-    let input_block = read_block_16(input, index * 16);
+// =========================================================================
+// Precomputed standard 2D footprint tables (partitions + bilinear infill)
+// =========================================================================
 
-    let mut decompressed = [0u32; 144];
+const STANDARD_FOOTPRINTS: [(usize, usize); 14] = [
+    (4, 4),
+    (5, 4),
+    (5, 5),
+    (6, 5),
+    (6, 6),
+    (8, 5),
+    (8, 6),
+    (8, 8),
+    (10, 5),
+    (10, 6),
+    (10, 8),
+    (10, 10),
+    (12, 10),
+    (12, 12),
+];
 
-    let ok = decompress_block(input_block, &mut decompressed, block_width, block_height).is_ok();
-
-    let level = get_level_info(levels, index);
-
-    let mut bytes = [0u8; 144 * 4];
-    for (word, chunk) in decompressed.iter().zip(bytes.chunks_exact_mut(4)) {
-        chunk.copy_from_slice(&word.to_le_bytes());
+#[inline(always)]
+const fn footprint_index(block_width: usize, block_height: usize) -> Option<usize> {
+    match (block_width, block_height) {
+        (4, 4) => Some(0),
+        (5, 4) => Some(1),
+        (5, 5) => Some(2),
+        (6, 5) => Some(3),
+        (6, 6) => Some(4),
+        (8, 5) => Some(5),
+        (8, 6) => Some(6),
+        (8, 8) => Some(7),
+        (10, 5) => Some(8),
+        (10, 6) => Some(9),
+        (10, 8) => Some(10),
+        (10, 10) => Some(11),
+        (12, 10) => Some(12),
+        (12, 12) => Some(13),
+        _ => None,
     }
-
-    write_decompressed_block(
-        &bytes,
-        &mut output[level.output_byte_offset..],
-        index - level.start_block,
-        &level,
-        block_width,
-        block_height,
-    );
-
-    ok
 }
 
-fn get_level_info(levels: &[AstcLevel], block_index: usize) -> AstcLevel {
-    for level in levels {
-        if block_index < level.start_block + level.total_block_count() {
-            return *level;
+/// Lazily initialized 2D partition tables for each of the 14 standard ASTC
+/// footprints (`3 * 1024 * (bw * bh)` bytes per footprint; ~2.56 MiB max if all
+/// 14 footprints are used, ~192 KiB for 8x8 alone).
+static PARTITION_TABLES: [OnceLock<Box<[u8]>>; 14] = [const { OnceLock::new() }; 14];
+
+fn build_partition_table(block_width: usize, block_height: usize) -> Box<[u8]> {
+    let texel_count = block_width * block_height;
+    let mut table = vec![0u8; 3 * 1024 * texel_count].into_boxed_slice();
+    for part_count in 2..=4i32 {
+        let part_base = ((part_count as usize) - 2) * 1024 * texel_count;
+        for seed in 0..1024i32 {
+            let off = part_base + (seed as usize) * texel_count;
+            fill_2d_partitions(
+                &mut table[off..off + texel_count],
+                block_width,
+                block_height,
+                seed,
+                part_count,
+            );
+        }
+    }
+    table
+}
+
+#[inline]
+fn get_partition_slice(
+    block_width: usize,
+    block_height: usize,
+    number_partitions: i32,
+    partition_index: i32,
+    fallback_buf: &mut [u8; 144],
+) -> &[u8] {
+    let texel_count = block_width * block_height;
+    if let Some(fp) = footprint_index(block_width, block_height) {
+        let table =
+            PARTITION_TABLES[fp].get_or_init(|| build_partition_table(block_width, block_height));
+        let base =
+            (((number_partitions as usize) - 2) * 1024 + (partition_index as usize)) * texel_count;
+        return &table[base..base + texel_count];
+    }
+    fill_2d_partitions(
+        &mut fallback_buf[..texel_count],
+        block_width,
+        block_height,
+        partition_index,
+        number_partitions,
+    );
+    &fallback_buf[..texel_count]
+}
+
+const fn build_infill_offsets() -> ([usize; 14], usize) {
+    let mut offsets = [0usize; 14];
+    let mut acc = 0usize;
+    let mut i = 0;
+    while i < 14 {
+        offsets[i] = acc;
+        let (bw, bh) = STANDARD_FOOTPRINTS[i];
+        acc += (bw - 1) * (bh - 1);
+        i += 1;
+    }
+    (offsets, acc)
+}
+
+const INFILL_LAYOUT: ([usize; 14], usize) = build_infill_offsets();
+const INFILL_FP_BASE: [usize; 14] = INFILL_LAYOUT.0;
+const INFILL_TOTAL_SLOTS: usize = INFILL_LAYOUT.1;
+
+/// Structure-of-Arrays bilinear weight infill table for one
+/// `(block_width, block_height, grid_width, grid_height)` tuple.
+///
+/// `data` stores 8 contiguous arrays of length `stride` (`texel_count` padded
+/// up to a multiple of 16, always `<= 144`): `[idx0, idx1, idx2, idx3, w0, w1,
+/// w2, w3]`. Padding lanes hold `idx = 0, w = 0`.
+struct InfillTable {
+    data: Box<[u8]>,
+    stride: usize,
+}
+
+static INFILL_TABLES: [OnceLock<InfillTable>; INFILL_TOTAL_SLOTS] =
+    [const { OnceLock::new() }; INFILL_TOTAL_SLOTS];
+
+fn build_infill_table(
+    block_width: usize,
+    block_height: usize,
+    grid_width: usize,
+    grid_height: usize,
+) -> InfillTable {
+    let texel_count = block_width * block_height;
+    let stride = texel_count.div_ceil(16) * 16;
+    let mut data = vec![0u8; 8 * stride].into_boxed_slice();
+
+    let ds = (1024 + block_width as i32 / 2) / (block_width as i32 - 1);
+    let dt = (1024 + block_height as i32 / 2) / (block_height as i32 - 1);
+    let gw_i32 = grid_width as i32;
+    let gh_i32 = grid_height as i32;
+    let wxh = grid_width * grid_height;
+
+    for t in 0..block_height {
+        let ct = dt * t as i32;
+        let gt = (ct * (gh_i32 - 1) + 32) >> 6;
+        let jt = gt >> 4;
+        let ft = gt & 0x0F;
+
+        for s in 0..block_width {
+            let cs = ds * s as i32;
+            let gs = (cs * (gw_i32 - 1) + 32) >> 6;
+            let js = gs >> 4;
+            let fs = gs & 0x0F;
+
+            let w11 = (fs * ft + 8) >> 4;
+            let v0 = (js + jt * gw_i32) as usize;
+            let k = t * block_width + s;
+
+            if v0 < wxh {
+                data[k] = v0 as u8;
+                data[4 * stride + k] = (16 - fs - ft + w11) as u8;
+
+                if v0 + 1 < wxh {
+                    data[stride + k] = (v0 + 1) as u8;
+                    data[5 * stride + k] = (fs - w11) as u8;
+                }
+            }
+
+            if v0 + grid_width < wxh {
+                data[2 * stride + k] = (v0 + grid_width) as u8;
+                data[6 * stride + k] = (ft - w11) as u8;
+
+                if v0 + grid_width + 1 < wxh {
+                    data[3 * stride + k] = (v0 + grid_width + 1) as u8;
+                    data[7 * stride + k] = w11 as u8;
+                }
+            }
         }
     }
 
-    // Unreachable for a `block_index` produced by the driver loop (the levels
-    // cover exactly `total_block_count` blocks). Matches the C# invariant.
-    unreachable!("block index outside all ASTC levels")
+    InfillTable { data, stride }
 }
 
-fn write_decompressed_block(
-    block: &[u8],
-    output: &mut [u8],
-    block_index: usize,
-    level: &AstcLevel,
-    block_width: usize,
-    block_height: usize,
-) {
-    let stride = level.image_size_x * 4;
+// =========================================================================
+// Precomputed 11-bit block-mode lookup table (ASTC spec Table C.2.8)
+// =========================================================================
 
-    let block_cord_x = block_index % level.block_count_x;
-    let block_row = block_index / level.block_count_x;
-    let block_cord_z = block_row / level.block_count_y.max(1);
-    let block_cord_y = block_row % level.block_count_y.max(1);
-    if block_cord_z >= level.image_size_z {
-        return;
+#[derive(Clone, Copy, Default)]
+struct BlockModeInfo {
+    width: u8,
+    height: u8,
+    max_weight: u8,
+    packed_bit_size: u16,
+    dual_plane: bool,
+    error: bool,
+}
+
+const fn decode_block_mode_const(mode_bits: i32) -> BlockModeInfo {
+    let err = BlockModeInfo {
+        width: 0,
+        height: 0,
+        max_weight: 0,
+        packed_bit_size: 0,
+        dual_plane: false,
+        error: true,
+    };
+
+    if (mode_bits & 0xF) == 0 {
+        return err;
     }
 
-    let pixel_cord_x = block_cord_x * block_width;
-    let pixel_cord_y = block_cord_y * block_height;
+    if (mode_bits & 0x3) == 0 && (mode_bits & 0x1C0) == 0x1C0 {
+        return err;
+    }
 
-    let output_pixels_x = (pixel_cord_x + block_width)
-        .min(level.image_size_x)
-        .saturating_sub(pixel_cord_x);
-    let output_pixels_y = (pixel_cord_y + block_height)
-        .min(level.image_size_y)
-        .saturating_sub(pixel_cord_y);
+    let layout = if (mode_bits & 0x1) != 0 || (mode_bits & 0x2) != 0 {
+        if (mode_bits & 0x8) != 0 {
+            if (mode_bits & 0x4) != 0 {
+                if (mode_bits & 0x100) != 0 { 4 } else { 3 }
+            } else {
+                2
+            }
+        } else if (mode_bits & 0x4) != 0 {
+            1
+        } else {
+            0
+        }
+    } else if (mode_bits & 0x100) != 0 {
+        if (mode_bits & 0x80) != 0 {
+            if (mode_bits & 0x20) != 0 { 8 } else { 7 }
+        } else {
+            9
+        }
+    } else if (mode_bits & 0x80) != 0 {
+        6
+    } else {
+        5
+    };
 
-    let slice_stride = level.image_size_y * stride;
-    let output_start = block_cord_z * slice_stride + pixel_cord_y * stride + pixel_cord_x * 4;
-    let mut output_offset = output_start;
+    let mut r = (mode_bits >> 4) & 1;
+    if layout < 5 {
+        r |= (mode_bits & 0x3) << 1;
+    } else {
+        r |= (mode_bits & 0xC) >> 1;
+    }
 
-    let mut input_offset = 0;
+    let (width, height) = match layout {
+        0 => (((mode_bits >> 7) & 0x3) + 4, ((mode_bits >> 5) & 0x3) + 2),
+        1 => (((mode_bits >> 7) & 0x3) + 8, ((mode_bits >> 5) & 0x3) + 2),
+        2 => (((mode_bits >> 5) & 0x3) + 2, ((mode_bits >> 7) & 0x3) + 8),
+        3 => (((mode_bits >> 5) & 0x3) + 2, ((mode_bits >> 7) & 0x1) + 6),
+        4 => (((mode_bits >> 7) & 0x1) + 2, ((mode_bits >> 5) & 0x3) + 2),
+        5 => (12, ((mode_bits >> 5) & 0x3) + 2),
+        6 => (((mode_bits >> 5) & 0x3) + 2, 12),
+        7 => (6, 10),
+        8 => (10, 6),
+        9 => (((mode_bits >> 5) & 0x3) + 6, ((mode_bits >> 9) & 0x3) + 6),
+        _ => return err,
+    };
 
-    for _ in 0..output_pixels_y {
-        let row_bytes = output_pixels_x * 4;
-        output[output_offset..output_offset + row_bytes]
-            .copy_from_slice(&block[input_offset..input_offset + row_bytes]);
+    let d = (layout != 9) && ((mode_bits & 0x400) != 0);
+    let h = (layout != 9) && ((mode_bits & 0x200) != 0);
 
-        input_offset += block_width * 4;
-        output_offset += stride;
+    const HIGH_MAX_WEIGHTS: [u8; 6] = [9, 11, 15, 19, 23, 31];
+    const LOW_MAX_WEIGHTS: [u8; 6] = [1, 2, 3, 4, 5, 7];
+    let max_weight = if h {
+        HIGH_MAX_WEIGHTS[(r - 2) as usize]
+    } else {
+        LOW_MAX_WEIGHTS[(r - 2) as usize]
+    };
+
+    let mut num_weight_values = width * height;
+    if d {
+        num_weight_values *= 2;
+    }
+    let packed_bit_size =
+        IntegerEncoded::create_encoding(max_weight as i32).get_bit_length(num_weight_values);
+
+    BlockModeInfo {
+        width: width as u8,
+        height: height as u8,
+        max_weight,
+        packed_bit_size: packed_bit_size as u16,
+        dual_plane: d,
+        error: false,
     }
 }
+
+const fn build_block_mode_table() -> [BlockModeInfo; 2048] {
+    let mut table = [BlockModeInfo {
+        width: 0,
+        height: 0,
+        max_weight: 0,
+        packed_bit_size: 0,
+        dual_plane: false,
+        error: true,
+    }; 2048];
+    let mut i = 0;
+    while i < 2048 {
+        table[i] = decode_block_mode_const(i as i32);
+        i += 1;
+    }
+    table
+}
+
+const BLOCK_MODE_TABLE: [BlockModeInfo; 2048] = build_block_mode_table();
 
 #[derive(Clone, Copy, Default)]
 struct TexelWeightParams {
     width: i32,
     height: i32,
     max_weight: i32,
+    packed_bit_size: i32,
     dual_plane: bool,
     error: bool,
     void_extent_ldr: bool,
     void_extent_hdr: bool,
 }
 
-impl TexelWeightParams {
-    fn get_packed_bit_size(&self) -> i32 {
-        let mut indices = self.height * self.width;
-
-        if self.dual_plane {
-            indices *= 2;
-        }
-
-        IntegerEncoded::create_encoding(self.max_weight).get_bit_length(indices)
-    }
-
-    fn get_num_weight_values(&self) -> i32 {
-        let mut ret = self.width * self.height;
-
-        if self.dual_plane {
-            ret *= 2;
-        }
-
-        ret
-    }
-}
-
-fn decompress_block(
+#[inline]
+fn decompress_block_with_simd(
     input_block: [u8; 16],
     output_buffer: &mut [u32; 144],
     block_width: usize,
     block_height: usize,
+    use_avx2: bool,
 ) -> Result<(), DecodeError> {
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_avx2;
+
     let mut bit_stream = BitStream128::reader(input_block);
 
     let texel_params = decode_block_info(&mut bit_stream);
@@ -499,7 +909,6 @@ fn decompress_block(
 
     if texel_params.void_extent_ldr {
         fill_void_extent_ldr(&mut bit_stream, output_buffer, block_width, block_height);
-
         return Ok(());
     }
 
@@ -525,11 +934,7 @@ fn decompress_block(
 
     // Determine partitions, partition index, and colour endpoint modes.
     let mut color_endpoint_mode = [0u32; 4];
-
-    let mut color_endpoint_stream = BitStream128::writer();
-
     let mut base_color_endpoint_mode: u32 = 0;
-
     let partition_index;
 
     if number_partitions == 1 {
@@ -543,14 +948,12 @@ fn decompress_block(
     let base_mode = base_color_endpoint_mode & 3;
 
     // Remaining bits are colour endpoint data.
-    let number_weight_bits = texel_params.get_packed_bit_size();
-    let mut remaining_bits = bit_stream.bits_left() - number_weight_bits;
+    let packed_bit_size = texel_params.packed_bit_size;
+    let mut remaining_bits = bit_stream.bits_left() - packed_bit_size;
 
     // Consider extra bits prior to texel data.
-    let mut extra_color_endpoint_mode_bits = 0;
-
-    if base_mode != 0 {
-        extra_color_endpoint_mode_bits += match number_partitions {
+    let extra_color_endpoint_mode_bits = if base_mode != 0 {
+        match number_partitions {
             2 => 2,
             3 => 5,
             4 => 8,
@@ -558,25 +961,20 @@ fn decompress_block(
                 debug_assert!(false, "unexpected partition count");
                 0
             }
-        };
-    }
+        }
+    } else {
+        0
+    };
 
     remaining_bits -= extra_color_endpoint_mode_bits;
 
     // Do we have a dual plane situation?
     let plane_selector_bits = if texel_params.dual_plane { 2 } else { 0 };
-
     remaining_bits -= plane_selector_bits;
 
-    // Read colour data.
+    // Extract colour data in O(1) directly from the 128-bit stream.
     let color_data_bits = remaining_bits;
-
-    while remaining_bits > 0 {
-        let number_bits = remaining_bits.min(8);
-        let bits = bit_stream.read_bits(number_bits);
-        color_endpoint_stream.write_bits(bits, number_bits);
-        remaining_bits -= 8;
-    }
+    let mut color_endpoint_stream = bit_stream.split_bits(color_data_bits);
 
     // Read the plane selection bits.
     let plane_indices = bit_stream.read_bits(plane_selector_bits);
@@ -589,14 +987,12 @@ fn decompress_block(
         temp_color_endpoint_mode >>= 2;
 
         let mut c = [false; 4];
-
         for c in c.iter_mut().take(number_partitions as usize) {
             *c = (temp_color_endpoint_mode & 1) != 0;
             temp_color_endpoint_mode >>= 1;
         }
 
         let mut m = [0u8; 4];
-
         for m in m.iter_mut().take(number_partitions as usize) {
             *m = (temp_color_endpoint_mode & 3) as u8;
             temp_color_endpoint_mode >>= 2;
@@ -605,17 +1001,14 @@ fn decompress_block(
 
         for i in 0..number_partitions as usize {
             color_endpoint_mode[i] = base_mode;
-
             if !c[i] {
                 color_endpoint_mode[i] -= 1;
             }
-
             color_endpoint_mode[i] <<= 2;
             color_endpoint_mode[i] |= u32::from(m[i]);
         }
     } else if number_partitions > 1 {
         let temp_color_endpoint_mode = base_color_endpoint_mode >> 2;
-
         for mode in color_endpoint_mode
             .iter_mut()
             .take(number_partitions as usize)
@@ -628,15 +1021,7 @@ fn decompress_block(
         debug_assert!(*mode < 16);
     }
 
-    // Note: C# has `Debug.Assert(bitStream.BitsLeft == texelParams.GetPackedBitSize())`
-    // here (elided in Release builds). On malformed blocks where the header +
-    // weight + extra CEM/plane bits exceed 128 bits (`color_data_bits < 0`),
-    // `bits_left()` is strictly less than `get_packed_bit_size()`, so we must
-    // not panic in debug builds -- let the decode proceed/error identically to
-    // C# Release.
-
-    // Decode both colour data and texel weight data.
-    // Four values * two endpoints * four maximum partitions.
+    // Decode colour endpoint values using O(1) range lookup + LUT dequantization.
     let mut color_values = [0i32; 32];
     decode_color_values(
         &mut color_values,
@@ -647,7 +1032,6 @@ fn decompress_block(
     )?;
 
     let mut end_points = [[AstcPixel::default(); 2]; 4];
-
     let mut color_values_position = 0;
 
     for i in 0..number_partitions as usize {
@@ -659,137 +1043,254 @@ fn decompress_block(
         )?;
     }
 
-    // Read the texel weight data, reversing every byte.
-    let mut texel_weight_data = input_block;
-
-    for i in 0..8 {
-        let a = reverse_byte(texel_weight_data[i]);
-        let b = reverse_byte(texel_weight_data[15 - i]);
-
-        texel_weight_data[i] = b;
-        texel_weight_data[15 - i] = a;
-    }
-
-    // Make sure that higher non-texel bits are set to zero.
-    let packed_bit_size = texel_params.get_packed_bit_size();
-    let clear_byte_start = ((packed_bit_size >> 3) + 1) as usize;
-
-    if clear_byte_start == 0 || clear_byte_start > 16 {
+    // Reverse the 128-bit block bit-for-bit and mask off non-weight high bits.
+    // Equivalent to reversing all 16 bytes + every bit in each byte and
+    // checking `clear_byte_start = (packed_bit_size >> 3) + 1 in 1..=16`.
+    if !(0..128).contains(&packed_bit_size) {
         return Err(DecodeError::MalformedWeightData);
     }
-
-    texel_weight_data[clear_byte_start - 1] &= ((1i32 << (packed_bit_size % 8)) - 1) as u8;
-
-    for byte in texel_weight_data.iter_mut().skip(clear_byte_start) {
-        *byte = 0;
-    }
-
-    let mut texel_weight_values = IntegerSequence::new();
-    texel_weight_values.reset();
-
-    let mut weight_bit_stream = BitStream128::reader(texel_weight_data);
-
-    IntegerEncoded::decode_integer_sequence(
-        &mut texel_weight_values,
-        &mut weight_bit_stream,
-        texel_params.max_weight,
-        texel_params.get_num_weight_values(),
-    )?;
+    let weight_mask = (1u128 << (packed_bit_size as u32)) - 1;
+    let weight_bits = u128::from_le_bytes(input_block).reverse_bits() & weight_mask;
+    let mut weight_bit_stream = BitStream128::from_u128(weight_bits, 128);
 
     // Blocks can be at most 12x12, so we can have as many as 144 weights.
-    let mut weights = [[0i32; 144]; 2];
-
+    let mut weights = [[0i16; 144]; 2];
     unquantize_texel_weights(
         &mut weights,
-        &texel_weight_values,
+        &mut weight_bit_stream,
         &texel_params,
         block_width,
         block_height,
+        use_avx2,
     )?;
 
-    // Interpolate and generate the final decoded texels.
-    for j in 0..block_height {
-        for i in 0..block_width {
-            let partition = select_2d_partition(
-                partition_index,
-                i as i32,
-                j as i32,
-                number_partitions,
-                (block_height * block_width) < 32,
-            ) as usize;
-            debug_assert!(partition < number_partitions as usize);
+    // Interpolate and generate the final decoded RGBA8 texels.
+    let texel_count = block_width * block_height;
+    let dual_plane_channel = if texel_params.dual_plane {
+        ((plane_indices + 1) & 3) as usize
+    } else {
+        usize::MAX
+    };
 
-            let mut pixel = AstcPixel::default();
+    if number_partitions == 1 {
+        let ep0 = end_points[0][0].components();
+        let ep1 = end_points[0][1].components();
 
-            for component in 0..4 {
-                // Endpoint components are always in `0..=255` after
-                // `ComputeEndpoints` (the dequant math and `ClampByte` guarantee
-                // it), so both indices are valid for the 512-entry table.
-                let component0 = i32::from(end_points[partition][0].get_component(component));
-                let component0 = i32::from(REPLICATE_8_16[component0 as usize]);
-
-                let component1 = i32::from(end_points[partition][1].get_component(component));
-                let component1 = i32::from(REPLICATE_8_16[component1 as usize]);
-
-                let mut plane = 0;
-
-                if texel_params.dual_plane && ((plane_indices + 1) & 3) == component as i32 {
-                    plane = 1;
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 && texel_count >= 16 {
+            if dual_plane_channel >= 4 {
+                // SAFETY: `use_avx2` verified AVX2 support, `texel_count` is in
+                // `16..=144`, endpoint components are in `0..=255`, and all
+                // interpolated weights are in `0..=64`.
+                unsafe {
+                    simd::interpolate_1part_single_avx2(
+                        output_buffer,
+                        &weights[0],
+                        ep0,
+                        ep1,
+                        texel_count,
+                    );
                 }
-
-                let weight = weights[plane][j * block_width + i];
-                let final_component = (component0 * (64 - weight) + component1 * weight + 32) / 64;
-
-                if final_component == 65535 {
-                    pixel.set_component(component, 255);
-                } else {
-                    let final_component_float = f64::from(final_component);
-                    pixel.set_component(
-                        component,
-                        (255.0 * (final_component_float / 65536.0) + 0.5) as i32,
+            } else {
+                // SAFETY: Same invariants as above, with `dual_plane_channel < 4`.
+                unsafe {
+                    simd::interpolate_1part_dual_avx2(
+                        output_buffer,
+                        &weights[0],
+                        &weights[1],
+                        ep0,
+                        ep1,
+                        dual_plane_channel,
+                        texel_count,
                     );
                 }
             }
-
-            output_buffer[j * block_width + i] = pixel.pack();
+            return Ok(());
         }
+
+        interpolate_1part_scalar(
+            output_buffer,
+            &weights[0],
+            &weights[1],
+            ep0,
+            ep1,
+            dual_plane_channel,
+            texel_count,
+        );
+    } else {
+        let mut part_fallback = [0u8; 144];
+        let partitions = get_partition_slice(
+            block_width,
+            block_height,
+            number_partitions,
+            partition_index,
+            &mut part_fallback,
+        );
+        let ep_arr = [
+            [end_points[0][0].components(), end_points[0][1].components()],
+            [end_points[1][0].components(), end_points[1][1].components()],
+            [end_points[2][0].components(), end_points[2][1].components()],
+            [end_points[3][0].components(), end_points[3][1].components()],
+        ];
+
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 && texel_count >= 16 {
+            // SAFETY: `use_avx2` verified AVX2 support, `texel_count` is in
+            // `16..=144`, `partitions.len() == texel_count` with values in
+            // `0..=3`, endpoint components are in `0..=255`, and weights are in
+            // `0..=64`.
+            unsafe {
+                simd::interpolate_multipart_avx2(
+                    output_buffer,
+                    &weights[0],
+                    &weights[1],
+                    partitions,
+                    &ep_arr,
+                    dual_plane_channel,
+                    texel_count,
+                );
+            }
+            return Ok(());
+        }
+
+        interpolate_multipart_scalar(
+            output_buffer,
+            &weights[0],
+            &weights[1],
+            partitions,
+            &ep_arr,
+            dual_plane_channel,
+            texel_count,
+        );
     }
 
     Ok(())
 }
 
-fn select_2d_partition(
-    seed: i32,
-    x: i32,
-    y: i32,
-    partition_count: i32,
-    is_small_block: bool,
-) -> i32 {
-    select_partition(seed, x, y, 0, partition_count, is_small_block)
+/// Exact integer channel interpolation:
+/// `s = c0 * 64 + (c1 - c0) * w = c0 * (64 - w) + c1 * w` (in `0..=16320`)
+/// `out = (s + 32 - (s >> 13)) >> 6` (in `0..=255`).
+///
+/// Mathematically bit-identical across all 4,259,840 `(c0, c1, w)` triples to
+/// `final_component = (REPLICATE_8_16[c0] * (64 - w) + REPLICATE_8_16[c1] * w + 32) / 64`
+/// followed by `if final_component == 65535 { 255 } else { (255.0 * (f64::from(final_component) / 65536.0) + 0.5) as i32 }`.
+#[inline(always)]
+fn interp_from_base(c0_x64: i32, dc: i32, w: i32) -> u32 {
+    let s = c0_x64 + dc * w;
+    ((s + 32 - (s >> 13)) >> 6) as u32
 }
 
-fn select_partition(
+fn interpolate_1part_scalar(
+    output_buffer: &mut [u32; 144],
+    weights0: &[i16; 144],
+    weights1: &[i16; 144],
+    ep0: [i16; 4],
+    ep1: [i16; 4],
+    dual_plane_channel: usize,
+    texel_count: usize,
+) {
+    let a0 = i32::from(ep0[0]);
+    let r0 = i32::from(ep0[1]);
+    let g0 = i32::from(ep0[2]);
+    let b0 = i32::from(ep0[3]);
+    let da = i32::from(ep1[0]) - a0;
+    let dr = i32::from(ep1[1]) - r0;
+    let dg = i32::from(ep1[2]) - g0;
+    let db = i32::from(ep1[3]) - b0;
+    let a0_64 = a0 << 6;
+    let r0_64 = r0 << 6;
+    let g0_64 = g0 << 6;
+    let b0_64 = b0 << 6;
+
+    if dual_plane_channel >= 4 {
+        for (out, &w) in output_buffer[..texel_count]
+            .iter_mut()
+            .zip(&weights0[..texel_count])
+        {
+            let wi = i32::from(w);
+            let r = interp_from_base(r0_64, dr, wi);
+            let g = interp_from_base(g0_64, dg, wi);
+            let b = interp_from_base(b0_64, db, wi);
+            let a = interp_from_base(a0_64, da, wi);
+            *out = r | (g << 8) | (b << 16) | (a << 24);
+        }
+    } else {
+        for i in 0..texel_count {
+            let w0 = i32::from(weights0[i]);
+            let w1 = i32::from(weights1[i]);
+            let wa = if dual_plane_channel == 0 { w1 } else { w0 };
+            let wr = if dual_plane_channel == 1 { w1 } else { w0 };
+            let wg = if dual_plane_channel == 2 { w1 } else { w0 };
+            let wb = if dual_plane_channel == 3 { w1 } else { w0 };
+            let r = interp_from_base(r0_64, dr, wr);
+            let g = interp_from_base(g0_64, dg, wg);
+            let b = interp_from_base(b0_64, db, wb);
+            let a = interp_from_base(a0_64, da, wa);
+            output_buffer[i] = r | (g << 8) | (b << 16) | (a << 24);
+        }
+    }
+}
+
+fn interpolate_multipart_scalar(
+    output_buffer: &mut [u32; 144],
+    weights0: &[i16; 144],
+    weights1: &[i16; 144],
+    partitions: &[u8],
+    end_points: &[[[i16; 4]; 2]; 4],
+    dual_plane_channel: usize,
+    texel_count: usize,
+) {
+    let mut base = [[0i32; 4]; 4];
+    let mut delta = [[0i32; 4]; 4];
+    for p in 0..4 {
+        for ch in 0..4 {
+            let c0 = i32::from(end_points[p][0][ch]);
+            let c1 = i32::from(end_points[p][1][ch]);
+            base[p][ch] = c0 << 6;
+            delta[p][ch] = c1 - c0;
+        }
+    }
+
+    if dual_plane_channel >= 4 {
+        for i in 0..texel_count {
+            let p = usize::from(partitions[i]);
+            let w = i32::from(weights0[i]);
+            let r = interp_from_base(base[p][1], delta[p][1], w);
+            let g = interp_from_base(base[p][2], delta[p][2], w);
+            let b = interp_from_base(base[p][3], delta[p][3], w);
+            let a = interp_from_base(base[p][0], delta[p][0], w);
+            output_buffer[i] = r | (g << 8) | (b << 16) | (a << 24);
+        }
+    } else {
+        for i in 0..texel_count {
+            let p = usize::from(partitions[i]);
+            let w0 = i32::from(weights0[i]);
+            let w1 = i32::from(weights1[i]);
+            let wa = if dual_plane_channel == 0 { w1 } else { w0 };
+            let wr = if dual_plane_channel == 1 { w1 } else { w0 };
+            let wg = if dual_plane_channel == 2 { w1 } else { w0 };
+            let wb = if dual_plane_channel == 3 { w1 } else { w0 };
+            let r = interp_from_base(base[p][1], delta[p][1], wr);
+            let g = interp_from_base(base[p][2], delta[p][2], wg);
+            let b = interp_from_base(base[p][3], delta[p][3], wb);
+            let a = interp_from_base(base[p][0], delta[p][0], wa);
+            output_buffer[i] = r | (g << 8) | (b << 16) | (a << 24);
+        }
+    }
+}
+
+fn fill_2d_partitions(
+    out: &mut [u8],
+    block_width: usize,
+    block_height: usize,
     seed_in: i32,
-    x_in: i32,
-    y_in: i32,
-    z_in: i32,
     partition_count: i32,
-    is_small_block: bool,
-) -> i32 {
-    if partition_count == 1 {
-        return 0;
-    }
+) {
+    debug_assert!((2..=4).contains(&partition_count));
+    debug_assert_eq!(out.len(), block_width * block_height);
 
-    let (mut x, mut y, mut z) = (x_in, y_in, z_in);
-
-    if is_small_block {
-        x <<= 1;
-        y <<= 1;
-        z <<= 1;
-    }
-
+    let is_small_block = (block_width * block_height) < 32;
     let seed = seed_in + (partition_count - 1) * 1024;
-
     let right_num = hash52(seed as u32);
 
     let mut seed01 = right_num & 0xF;
@@ -800,16 +1301,6 @@ fn select_partition(
     let mut seed06 = (right_num >> 20) & 0xF;
     let mut seed07 = (right_num >> 24) & 0xF;
     let mut seed08 = (right_num >> 28) & 0xF;
-    let mut seed09 = (right_num >> 18) & 0xF;
-    let mut seed10 = (right_num >> 22) & 0xF;
-    let mut seed11 = (right_num >> 26) & 0xF;
-    // NB: `right_num >> 30` is an arithmetic (sign-extending) shift, matching the
-    // C# `int` semantics — this is deliberately NOT a bit rotation, so it must
-    // not be rewritten as `rotate_left(2)` (that would differ for negative
-    // `right_num`). Split across two bindings to keep intent explicit.
-    let seed12_hi = right_num >> 30;
-    let seed12_lo = right_num << 2;
-    let mut seed12 = (seed12_hi | seed12_lo) & 0xF;
 
     seed01 *= seed01;
     seed02 *= seed02;
@@ -819,10 +1310,6 @@ fn select_partition(
     seed06 *= seed06;
     seed07 *= seed07;
     seed08 *= seed08;
-    seed09 *= seed09;
-    seed10 *= seed10;
-    seed11 *= seed11;
-    seed12 *= seed12;
 
     let (seed_hash_1, seed_hash_2) = if (seed & 1) != 0 {
         (
@@ -836,12 +1323,6 @@ fn select_partition(
         )
     };
 
-    let seed_hash_3 = if (seed & 0x10) != 0 {
-        seed_hash_1
-    } else {
-        seed_hash_2
-    };
-
     seed01 >>= seed_hash_1;
     seed02 >>= seed_hash_2;
     seed03 >>= seed_hash_1;
@@ -850,37 +1331,47 @@ fn select_partition(
     seed06 >>= seed_hash_2;
     seed07 >>= seed_hash_1;
     seed08 >>= seed_hash_2;
-    seed09 >>= seed_hash_3;
-    seed10 >>= seed_hash_3;
-    seed11 >>= seed_hash_3;
-    seed12 >>= seed_hash_3;
 
-    let a = seed01 * x + seed02 * y + seed11 * z + (right_num >> 14);
-    let b = seed03 * x + seed04 * y + seed12 * z + (right_num >> 10);
-    let c = seed05 * x + seed06 * y + seed09 * z + (right_num >> 6);
-    let d = seed07 * x + seed08 * y + seed10 * z + (right_num >> 2);
+    let r14 = right_num >> 14;
+    let r10 = right_num >> 10;
+    let r06 = right_num >> 6;
+    let r02 = right_num >> 2;
 
-    let a = a & 0x3F;
-    let b = b & 0x3F;
-    let mut c = c & 0x3F;
-    let mut d = d & 0x3F;
+    let shift = i32::from(is_small_block);
+    let mut idx = 0;
+    for j in 0..block_height {
+        let y = (j as i32) << shift;
+        let ay = seed02 * y + r14;
+        let by = seed04 * y + r10;
+        let cy = seed06 * y + r06;
+        let dy = seed08 * y + r02;
 
-    if partition_count < 4 {
-        d = 0;
-    }
+        for i in 0..block_width {
+            let x = (i as i32) << shift;
+            let a = (seed01 * x + ay) & 0x3F;
+            let b = (seed03 * x + by) & 0x3F;
+            let c = if partition_count < 3 {
+                0
+            } else {
+                (seed05 * x + cy) & 0x3F
+            };
+            let d = if partition_count < 4 {
+                0
+            } else {
+                (seed07 * x + dy) & 0x3F
+            };
 
-    if partition_count < 3 {
-        c = 0;
-    }
-
-    if a >= b && a >= c && a >= d {
-        0
-    } else if b >= c && b >= d {
-        1
-    } else if c >= d {
-        2
-    } else {
-        3
+            out[idx] = if a >= b && a >= c && a >= d {
+                0
+            } else if b >= c && b >= d {
+                1
+            } else if c >= d {
+                2
+            } else {
+                3
+            };
+            idx += 1;
+        }
     }
 }
 
@@ -900,180 +1391,179 @@ fn hash52(mut val: u32) -> i32 {
 }
 
 fn unquantize_texel_weights(
-    output_buffer: &mut [[i32; 144]; 2],
-    weights: &IntegerSequence,
+    output_buffer: &mut [[i16; 144]; 2],
+    weight_bit_stream: &mut BitStream128,
     texel_params: &TexelWeightParams,
     block_width: usize,
     block_height: usize,
+    use_avx2: bool,
 ) -> Result<(), DecodeError> {
-    let mut weight_indices = 0usize;
-    let mut unquantized = [[0i32; 144]; 2];
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_avx2;
 
-    let weights_list = weights.list();
+    let grid_w = texel_params.width as usize;
+    let grid_h = texel_params.height as usize;
+    let grid_count = grid_w * grid_h;
 
-    let mut i = 0;
-    while i < weights_list.len() {
-        unquantized[0][weight_indices] = unquantize_texel_weight(&weights_list[i])?;
-
-        if texel_params.dual_plane {
-            i += 1;
-
-            if i >= weights_list.len() {
-                return Err(DecodeError::MalformedWeightData);
-            }
-
-            unquantized[1][weight_indices] = unquantize_texel_weight(&weights_list[i])?;
-        }
-
-        weight_indices += 1;
-        if weight_indices >= (texel_params.width * texel_params.height) as usize {
-            break;
-        }
-
-        i += 1;
-    }
-
-    // Do infill if necessary (Section C.2.18).
-    let ds = (1024 + block_width as i32 / 2) / (block_width as i32 - 1);
-    let dt = (1024 + block_height as i32 / 2) / (block_height as i32 - 1);
+    let mut unquantized = [[0u8; 144]; 2];
+    decode_weights_fast(
+        &mut unquantized,
+        weight_bit_stream,
+        texel_params.max_weight,
+        grid_count,
+        texel_params.dual_plane,
+    )?;
 
     let plane_scale = if texel_params.dual_plane { 2 } else { 1 };
 
-    for plane in 0..plane_scale {
-        for t in 0..block_height {
-            for s in 0..block_width {
-                let cs = ds * s as i32;
-                let ct = dt * t as i32;
-
-                let gs = (cs * (texel_params.width - 1) + 32) >> 6;
-                let gt = (ct * (texel_params.height - 1) + 32) >> 6;
-
-                let js = gs >> 4;
-                let fs = gs & 0xF;
-
-                let jt = gt >> 4;
-                let ft = gt & 0x0F;
-
-                let w11 = (fs * ft + 8) >> 4;
-
-                let v0 = (js + jt * texel_params.width) as usize;
-
-                let mut weight = 8;
-
-                let wxh = (texel_params.width * texel_params.height) as usize;
-                let width = texel_params.width as usize;
-
-                if v0 < wxh {
-                    weight += unquantized[plane][v0] * (16 - fs - ft + w11);
-
-                    if v0 + 1 < wxh {
-                        weight += unquantized[plane][v0 + 1] * (fs - w11);
-                    }
-                }
-
-                if v0 + width < wxh {
-                    weight += unquantized[plane][v0 + width] * (ft - w11);
-
-                    if v0 + width + 1 < wxh {
-                        weight += unquantized[plane][v0 + width + 1] * w11;
-                    }
-                }
-
-                output_buffer[plane][t * block_width + s] = weight >> 4;
+    // Fast path: 1:1 grid-to-block mapping (exact identity for all ASTC
+    // dimensions 2..=12 except non-standard dimension 11).
+    if grid_w == block_width && grid_h == block_height && block_width != 11 && block_height != 11 {
+        for plane in 0..plane_scale {
+            for (dst, &src) in output_buffer[plane][..grid_count]
+                .iter_mut()
+                .zip(&unquantized[plane][..grid_count])
+            {
+                *dst = i16::from(src);
             }
         }
+        return Ok(());
+    }
+
+    // Standard footprint: use lazily precomputed bilinear weight infill table.
+    if let Some(fp) = footprint_index(block_width, block_height) {
+        let slot = INFILL_FP_BASE[fp] + (grid_w - 2) * (block_height - 1) + (grid_h - 2);
+        let table = INFILL_TABLES[slot]
+            .get_or_init(|| build_infill_table(block_width, block_height, grid_w, grid_h));
+
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 && grid_count <= 64 {
+            for plane in 0..plane_scale {
+                // SAFETY: `use_avx2` verified AVX2 support, `table.stride` is a
+                // non-zero multiple of 16 `<= 144`, `table.data.len() == 8 *
+                // table.stride`, and `grid_count <= 64` with all table indices
+                // strictly `< grid_count`.
+                unsafe {
+                    simd::infill_weights_avx2(
+                        &mut output_buffer[plane],
+                        &unquantized[plane],
+                        &table.data,
+                        table.stride,
+                        grid_count,
+                    );
+                }
+            }
+            return Ok(());
+        }
+
+        let texel_count = block_width * block_height;
+        for plane in 0..plane_scale {
+            apply_infill_table_scalar(
+                &mut output_buffer[plane],
+                &unquantized[plane],
+                table,
+                texel_count,
+            );
+        }
+        return Ok(());
+    }
+
+    // Fallback for non-standard block footprints (still bit-exact).
+    for plane in 0..plane_scale {
+        apply_infill_fallback(
+            &mut output_buffer[plane],
+            &unquantized[plane],
+            block_width,
+            block_height,
+            grid_w,
+            grid_h,
+        );
     }
 
     Ok(())
 }
 
-fn unquantize_texel_weight(int_encoded: &IntegerEncoded) -> Result<i32, DecodeError> {
-    let bit_value = int_encoded.bit_value;
-    let bit_length = i32::from(int_encoded.number_bits);
+fn apply_infill_table_scalar(
+    dst: &mut [i16; 144],
+    src: &[u8; 144],
+    table: &InfillTable,
+    texel_count: usize,
+) {
+    let s = table.stride;
+    let d = &table.data;
+    let idx0 = &d[..s];
+    let idx1 = &d[s..2 * s];
+    let idx2 = &d[2 * s..3 * s];
+    let idx3 = &d[3 * s..4 * s];
+    let w0 = &d[4 * s..5 * s];
+    let w1 = &d[5 * s..6 * s];
+    let w2 = &d[6 * s..7 * s];
+    let w3 = &d[7 * s..8 * s];
 
-    let a = replicate_1_7(bit_value & 1);
-
-    // Shared decode step for trit/quint weights with a non-zero bit length.
-    let finish = |d: i32, c: i32, b: i32| -> i32 {
-        let mut result = d * c + b;
-        result ^= a;
-        (a & 0x20) | (result >> 2)
-    };
-
-    let mut result = match int_encoded.get_encoding() {
-        Encoding::JustBits => replicate(bit_value, bit_length, 6),
-
-        Encoding::Trit => {
-            let d = i32::from(int_encoded.trit_value);
-            debug_assert!(d < 3);
-
-            if bit_length == 0 {
-                match d {
-                    1 => 32,
-                    2 => 63,
-                    _ => 0,
-                }
-            } else {
-                let (c, b) = match bit_length {
-                    1 => (50, 0),
-                    2 => {
-                        let b2 = (bit_value >> 1) & 1;
-                        (23, (b2 << 6) | (b2 << 2) | b2)
-                    }
-                    3 => {
-                        let cb = (bit_value >> 1) & 3;
-                        (11, (cb << 5) | cb)
-                    }
-                    _ => return Err(DecodeError::InvalidTritWeightEncoding),
-                };
-
-                finish(d, c, b)
-            }
-        }
-
-        Encoding::Quint => {
-            let d = i32::from(int_encoded.quint_value);
-            debug_assert!(d < 5);
-
-            if bit_length == 0 {
-                match d {
-                    1 => 16,
-                    2 => 32,
-                    3 => 47,
-                    4 => 63,
-                    _ => 0,
-                }
-            } else {
-                let (c, b) = match bit_length {
-                    1 => (28, 0),
-                    2 => {
-                        let b2 = (bit_value >> 1) & 1;
-                        (13, (b2 << 6) | (b2 << 1))
-                    }
-                    _ => return Err(DecodeError::InvalidQuintWeightEncoding),
-                };
-
-                finish(d, c, b)
-            }
-        }
-    };
-
-    debug_assert!(result < 64);
-
-    // Change from [0,63] to [0,64].
-    if result > 32 {
-        result += 1;
+    for k in 0..texel_count {
+        let weight = 8
+            + i32::from(src[usize::from(idx0[k])]) * i32::from(w0[k])
+            + i32::from(src[usize::from(idx1[k])]) * i32::from(w1[k])
+            + i32::from(src[usize::from(idx2[k])]) * i32::from(w2[k])
+            + i32::from(src[usize::from(idx3[k])]) * i32::from(w3[k]);
+        dst[k] = (weight >> 4) as i16;
     }
-
-    Ok(result)
 }
 
-fn reverse_byte(b: u8) -> u8 {
-    // Taken from http://graphics.stanford.edu/~seander/bithacks.html#ReverseByteWith64Bits
-    ((u64::from(b).wrapping_mul(0x8020_0802) & 0x0008_8442_2110).wrapping_mul(0x0001_0101_0101)
-        >> 32) as u8
+fn apply_infill_fallback(
+    dst: &mut [i16; 144],
+    src: &[u8; 144],
+    block_width: usize,
+    block_height: usize,
+    grid_width: usize,
+    grid_height: usize,
+) {
+    let ds = (1024 + block_width as i32 / 2) / (block_width as i32 - 1);
+    let dt = (1024 + block_height as i32 / 2) / (block_height as i32 - 1);
+    let gw = grid_width as i32;
+    let gh = grid_height as i32;
+    let wxh = grid_width * grid_height;
+
+    for t in 0..block_height {
+        for s in 0..block_width {
+            let cs = ds * s as i32;
+            let ct = dt * t as i32;
+
+            let gs = (cs * (gw - 1) + 32) >> 6;
+            let gt = (ct * (gh - 1) + 32) >> 6;
+
+            let js = gs >> 4;
+            let fs = gs & 0xF;
+
+            let jt = gt >> 4;
+            let ft = gt & 0x0F;
+
+            let w11 = (fs * ft + 8) >> 4;
+            let v0 = (js + jt * gw) as usize;
+            let mut weight = 8;
+
+            if v0 < wxh {
+                weight += i32::from(src[v0]) * (16 - fs - ft + w11);
+
+                if v0 + 1 < wxh {
+                    weight += i32::from(src[v0 + 1]) * (fs - w11);
+                }
+            }
+
+            if v0 + grid_width < wxh {
+                weight += i32::from(src[v0 + grid_width]) * (ft - w11);
+
+                if v0 + grid_width + 1 < wxh {
+                    weight += i32::from(src[v0 + grid_width + 1]) * w11;
+                }
+            }
+
+            dst[t * block_width + s] = (weight >> 4) as i16;
+        }
+    }
 }
 
+#[inline(always)]
 fn take<const N: usize>(color_values: &[i32], position: &mut usize) -> [i32; N] {
     let mut out = [0i32; N];
     out.copy_from_slice(&color_values[*position..*position + N]);
@@ -1239,7 +1729,7 @@ fn compute_endpoints(
 }
 
 fn decode_color_values(
-    output_values: &mut [i32],
+    output_values: &mut [i32; 32],
     color_bit_stream: &mut BitStream128,
     modes: &[u32; 4],
     number_partitions: i32,
@@ -1252,158 +1742,11 @@ fn decode_color_values(
         number_values += (((*mode >> 2) + 1) << 1) as i32;
     }
 
-    // Find the smallest range that fits within the available colour bits.
-    let mut range = 256;
+    // O(1) lookup of the smallest canonical range that fits within the colour bit budget.
+    let range = lookup_color_range(number_values, number_bits_for_color_data);
 
-    loop {
-        range -= 1;
-        if range <= 0 {
-            break;
-        }
+    decode_color_values_fast(output_values, color_bit_stream, range, number_values)?;
 
-        let int_encoded = IntegerEncoded::create_encoding(range);
-        let bit_length = int_encoded.get_bit_length(number_values);
-
-        if bit_length <= number_bits_for_color_data {
-            // Find the smallest possible range that matches the given encoding.
-            loop {
-                range -= 1;
-                if range <= 0 {
-                    break;
-                }
-
-                let new_int_encoded = IntegerEncoded::create_encoding(range);
-                if !new_int_encoded.matches_encoding(int_encoded) {
-                    break;
-                }
-            }
-
-            // Return to last matching range.
-            range += 1;
-            break;
-        }
-    }
-
-    let mut integer_encoded_sequence = IntegerSequence::new();
-    integer_encoded_sequence.reset();
-
-    IntegerEncoded::decode_integer_sequence(
-        &mut integer_encoded_sequence,
-        color_bit_stream,
-        range,
-        number_values,
-    )?;
-
-    // Dequantize the decoded values to the 0-255 range (ASTC spec C.2.13).
-    let mut output_indices = 0usize;
-
-    for int_encoded in integer_encoded_sequence.list() {
-        let bit_length = i32::from(int_encoded.number_bits);
-        let bit_value = int_encoded.bit_value;
-
-        // Note: C# has `Debug.Assert(bitLength >= 1)` here, which is elided in
-        // Release builds. Malformed ASTC blocks whose colour bit budget drops
-        // `range` into a 0-bit encoding must not panic in debug builds:
-        // `JustBits` feeds `replicate(..., 0, 8) == 0`, while `Trit`/`Quint`
-        // return `Unsupported{Trit,Quint}ColorEncoding` below, matching C#
-        // Release byte-for-byte.
-
-        // The trit/quint block granularity can decode a few more elements than
-        // `number_values`; the C# decoder writes each into a fixed 32-int buffer
-        // and throws (caught as a block failure) if that overruns. Match it.
-        if output_indices >= output_values.len() {
-            return Err(DecodeError::ColorSequenceOverflow);
-        }
-
-        // A is just the lsb replicated 9 times.
-        let a = replicate(bit_value & 1, 1, 9);
-
-        match int_encoded.get_encoding() {
-            Encoding::JustBits => {
-                output_values[output_indices] = replicate(bit_value, bit_length, 8);
-                output_indices += 1;
-            }
-
-            Encoding::Trit => {
-                let d = i32::from(int_encoded.trit_value);
-
-                let (c, b) = match bit_length {
-                    1 => (204, 0),
-                    2 => {
-                        // B = b000b0bb0
-                        let b2 = (bit_value >> 1) & 1;
-                        (93, (b2 << 8) | (b2 << 4) | (b2 << 2) | (b2 << 1))
-                    }
-                    3 => {
-                        // B = cb000cbcb
-                        let cb = (bit_value >> 1) & 3;
-                        (44, (cb << 7) | (cb << 2) | cb)
-                    }
-                    4 => {
-                        // B = dcb000dcb
-                        let dcb = (bit_value >> 1) & 7;
-                        (22, (dcb << 6) | dcb)
-                    }
-                    5 => {
-                        // B = edcb000ed
-                        let edcb = (bit_value >> 1) & 0xF;
-                        (11, (edcb << 5) | (edcb >> 2))
-                    }
-                    6 => {
-                        // B = fedcb000f
-                        let fedcb = (bit_value >> 1) & 0x1F;
-                        (5, (fedcb << 4) | (fedcb >> 4))
-                    }
-                    _ => return Err(DecodeError::UnsupportedTritColorEncoding),
-                };
-
-                let mut t = d * c + b;
-                t ^= a;
-                t = (a & 0x80) | (t >> 2);
-
-                output_values[output_indices] = t;
-                output_indices += 1;
-            }
-
-            Encoding::Quint => {
-                let d = i32::from(int_encoded.quint_value);
-
-                let (c, b) = match bit_length {
-                    1 => (113, 0),
-                    2 => {
-                        // B = b0000bb00
-                        let b2 = (bit_value >> 1) & 1;
-                        (54, (b2 << 8) | (b2 << 3) | (b2 << 2))
-                    }
-                    3 => {
-                        // B = cb0000cbc
-                        let cb = (bit_value >> 1) & 3;
-                        (26, (cb << 7) | (cb << 1) | (cb >> 1))
-                    }
-                    4 => {
-                        // B = dcb0000dc
-                        let dcb = (bit_value >> 1) & 7;
-                        (13, (dcb << 6) | (dcb >> 1))
-                    }
-                    5 => {
-                        // B = edcb0000e
-                        let edcb = (bit_value >> 1) & 0xF;
-                        (6, (edcb << 5) | (edcb >> 3))
-                    }
-                    _ => return Err(DecodeError::UnsupportedQuintColorEncoding),
-                };
-
-                let mut t = d * c + b;
-                t ^= a;
-                t = (a & 0x80) | (t >> 2);
-
-                output_values[output_indices] = t;
-                output_indices += 1;
-            }
-        }
-    }
-
-    // Make sure that each of our values is in the proper range.
     for value in output_values.iter().take(number_values as usize) {
         debug_assert!(*value <= 255);
     }
@@ -1418,33 +1761,26 @@ fn fill_void_extent_ldr(
     block_height: usize,
 ) {
     // Don't actually care about the void extent, just read the bits.
-    for _ in 0..4 {
-        bit_stream.read_bits(13);
-    }
+    let _ = bit_stream.read_bits_u64(52);
 
     // Decode the RGBA components and renormalize them to the range [0, 255].
-    let r = bit_stream.read_bits(16) as u32;
-    let g = bit_stream.read_bits(16) as u32;
-    let b = bit_stream.read_bits(16) as u32;
-    let a = bit_stream.read_bits(16) as u32;
+    let r = bit_stream.read_bits_u32(16);
+    let g = bit_stream.read_bits_u32(16);
+    let b = bit_stream.read_bits_u32(16);
+    let a = bit_stream.read_bits_u32(16);
 
     let rgba = (r >> 8) | (g & 0xFF00) | ((b & 0xFF00) << 8) | ((a & 0xFF00) << 16);
 
-    for j in 0..block_height {
-        for i in 0..block_width {
-            output_buffer[j * block_width + i] = rgba;
-        }
-    }
+    output_buffer[..block_width * block_height].fill(rgba);
 }
 
+#[inline(always)]
 fn decode_block_info(bit_stream: &mut BitStream128) -> TexelWeightParams {
-    let mut texel_params = TexelWeightParams::default();
-
-    // Read the entire block mode all at once.
     let mode_bits = bit_stream.read_bits(11);
 
     // Does this match the void extent block mode?
     if (mode_bits & 0x01FF) == 0x1FC {
+        let mut texel_params = TexelWeightParams::default();
         if (mode_bits & 0x200) != 0 {
             texel_params.void_extent_hdr = true;
         } else {
@@ -1459,178 +1795,809 @@ fn decode_block_info(bit_stream: &mut BitStream128) -> TexelWeightParams {
         return texel_params;
     }
 
-    // First check if the last four bits are zero.
-    if (mode_bits & 0xF) == 0 {
-        texel_params.error = true;
-
-        return texel_params;
+    let info = BLOCK_MODE_TABLE[mode_bits as usize];
+    TexelWeightParams {
+        width: i32::from(info.width),
+        height: i32::from(info.height),
+        max_weight: i32::from(info.max_weight),
+        packed_bit_size: i32::from(info.packed_bit_size),
+        dual_plane: info.dual_plane,
+        error: info.error,
+        void_extent_ldr: false,
+        void_extent_hdr: false,
     }
-
-    // If the last two bits are zero, then if bits [6-8] are all ones, reserved.
-    if (mode_bits & 0x3) == 0 && (mode_bits & 0x1C0) == 0x1C0 {
-        texel_params.error = true;
-
-        return texel_params;
-    }
-
-    // Figure out the layout of the block mode (table C.2.8 of the ASTC spec).
-    let layout;
-
-    if (mode_bits & 0x1) != 0 || (mode_bits & 0x2) != 0 {
-        // layout is in [0-4]
-        if (mode_bits & 0x8) != 0 {
-            // layout is in [2-4]
-            if (mode_bits & 0x4) != 0 {
-                // layout is in [3-4]
-                if (mode_bits & 0x100) != 0 {
-                    layout = 4;
-                } else {
-                    layout = 3;
-                }
-            } else {
-                layout = 2;
-            }
-        } else {
-            // layout is in [0-1]
-            if (mode_bits & 0x4) != 0 {
-                layout = 1;
-            } else {
-                layout = 0;
-            }
-        }
-    } else {
-        // layout is in [5-9]
-        if (mode_bits & 0x100) != 0 {
-            // layout is in [7-9]
-            if (mode_bits & 0x80) != 0 {
-                // layout is in [7-8]
-                debug_assert!((mode_bits & 0x40) == 0);
-
-                if (mode_bits & 0x20) != 0 {
-                    layout = 8;
-                } else {
-                    layout = 7;
-                }
-            } else {
-                layout = 9;
-            }
-        } else {
-            // layout is in [5-6]
-            if (mode_bits & 0x80) != 0 {
-                layout = 6;
-            } else {
-                layout = 5;
-            }
-        }
-    }
-
-    debug_assert!(layout < 10);
-
-    // Determine R.
-    let mut r = (mode_bits >> 4) & 1;
-    if layout < 5 {
-        r |= (mode_bits & 0x3) << 1;
-    } else {
-        r |= (mode_bits & 0xC) >> 1;
-    }
-
-    debug_assert!((2..=7).contains(&r));
-
-    // Determine width & height.
-    match layout {
-        0 => {
-            let a = (mode_bits >> 5) & 0x3;
-            let b = (mode_bits >> 7) & 0x3;
-
-            texel_params.width = b + 4;
-            texel_params.height = a + 2;
-        }
-        1 => {
-            let a = (mode_bits >> 5) & 0x3;
-            let b = (mode_bits >> 7) & 0x3;
-
-            texel_params.width = b + 8;
-            texel_params.height = a + 2;
-        }
-        2 => {
-            let a = (mode_bits >> 5) & 0x3;
-            let b = (mode_bits >> 7) & 0x3;
-
-            texel_params.width = a + 2;
-            texel_params.height = b + 8;
-        }
-        3 => {
-            let a = (mode_bits >> 5) & 0x3;
-            let b = (mode_bits >> 7) & 0x1;
-
-            texel_params.width = a + 2;
-            texel_params.height = b + 6;
-        }
-        4 => {
-            let a = (mode_bits >> 5) & 0x3;
-            let b = (mode_bits >> 7) & 0x1;
-
-            texel_params.width = b + 2;
-            texel_params.height = a + 2;
-        }
-        5 => {
-            let a = (mode_bits >> 5) & 0x3;
-
-            texel_params.width = 12;
-            texel_params.height = a + 2;
-        }
-        6 => {
-            let a = (mode_bits >> 5) & 0x3;
-
-            texel_params.width = a + 2;
-            texel_params.height = 12;
-        }
-        7 => {
-            texel_params.width = 6;
-            texel_params.height = 10;
-        }
-        8 => {
-            texel_params.width = 10;
-            texel_params.height = 6;
-        }
-        9 => {
-            let a = (mode_bits >> 5) & 0x3;
-            let b = (mode_bits >> 9) & 0x3;
-
-            texel_params.width = a + 6;
-            texel_params.height = b + 6;
-        }
-        _ => {
-            texel_params.error = true;
-        }
-    }
-
-    // Determine whether or not we're using dual planes and/or high precision.
-    let d = (layout != 9) && ((mode_bits & 0x400) != 0);
-    let h = (layout != 9) && ((mode_bits & 0x200) != 0);
-
-    if h {
-        const MAX_WEIGHTS: [u8; 6] = [9, 11, 15, 19, 23, 31];
-        texel_params.max_weight = i32::from(MAX_WEIGHTS[(r - 2) as usize]);
-    } else {
-        const MAX_WEIGHTS: [u8; 6] = [1, 2, 3, 4, 5, 7];
-        texel_params.max_weight = i32::from(MAX_WEIGHTS[(r - 2) as usize]);
-    }
-
-    texel_params.dual_plane = d;
-
-    texel_params
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bits::{REPLICATE_8_16, replicate_1_7};
+    use integer_encoded::Encoding;
+
+    fn reverse_byte(b: u8) -> u8 {
+        b.reverse_bits()
+    }
 
     fn hex_to_bytes(hex: &str) -> Vec<u8> {
         (0..hex.len())
             .step_by(2)
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
             .collect()
+    }
+
+    /// Reference `select_partition` from the original C# port for exhaustive
+    /// validation of `PARTITION_TABLES`.
+    fn reference_select_2d_partition(
+        seed_in: i32,
+        x_in: i32,
+        y_in: i32,
+        partition_count: i32,
+        is_small_block: bool,
+    ) -> i32 {
+        if partition_count == 1 {
+            return 0;
+        }
+        let (mut x, mut y) = (x_in, y_in);
+        if is_small_block {
+            x <<= 1;
+            y <<= 1;
+        }
+        let seed = seed_in + (partition_count - 1) * 1024;
+        let right_num = hash52(seed as u32);
+
+        let mut seed01 = right_num & 0xF;
+        let mut seed02 = (right_num >> 4) & 0xF;
+        let mut seed03 = (right_num >> 8) & 0xF;
+        let mut seed04 = (right_num >> 12) & 0xF;
+        let mut seed05 = (right_num >> 16) & 0xF;
+        let mut seed06 = (right_num >> 20) & 0xF;
+        let mut seed07 = (right_num >> 24) & 0xF;
+        let mut seed08 = (right_num >> 28) & 0xF;
+
+        seed01 *= seed01;
+        seed02 *= seed02;
+        seed03 *= seed03;
+        seed04 *= seed04;
+        seed05 *= seed05;
+        seed06 *= seed06;
+        seed07 *= seed07;
+        seed08 *= seed08;
+
+        let (seed_hash_1, seed_hash_2) = if (seed & 1) != 0 {
+            (
+                if (seed & 2) != 0 { 4 } else { 5 },
+                if partition_count == 3 { 6 } else { 5 },
+            )
+        } else {
+            (
+                if partition_count == 3 { 6 } else { 5 },
+                if (seed & 2) != 0 { 4 } else { 5 },
+            )
+        };
+
+        seed01 >>= seed_hash_1;
+        seed02 >>= seed_hash_2;
+        seed03 >>= seed_hash_1;
+        seed04 >>= seed_hash_2;
+        seed05 >>= seed_hash_1;
+        seed06 >>= seed_hash_2;
+        seed07 >>= seed_hash_1;
+        seed08 >>= seed_hash_2;
+
+        let a = (seed01 * x + seed02 * y + (right_num >> 14)) & 0x3F;
+        let b = (seed03 * x + seed04 * y + (right_num >> 10)) & 0x3F;
+        let mut c = (seed05 * x + seed06 * y + (right_num >> 6)) & 0x3F;
+        let mut d = (seed07 * x + seed08 * y + (right_num >> 2)) & 0x3F;
+
+        if partition_count < 4 {
+            d = 0;
+        }
+        if partition_count < 3 {
+            c = 0;
+        }
+
+        if a >= b && a >= c && a >= d {
+            0
+        } else if b >= c && b >= d {
+            1
+        } else if c >= d {
+            2
+        } else {
+            3
+        }
+    }
+
+    /// Reference f64 channel conversion for differential verification.
+    fn reference_interp_channel_f64(c0: i16, c1: i16, weight: i16) -> u32 {
+        let comp0 = i32::from(REPLICATE_8_16[c0 as usize]);
+        let comp1 = i32::from(REPLICATE_8_16[c1 as usize]);
+        let w = i32::from(weight);
+        let final_component = (comp0 * (64 - w) + comp1 * w + 32) / 64;
+        if final_component == 65535 {
+            255
+        } else {
+            (255.0 * (f64::from(final_component) / 65536.0) + 0.5) as u32
+        }
+    }
+
+    #[test]
+    fn integer_color_conversion_matches_f64_exhaustively() {
+        // 1. Exhaustive 0..=65535 exactness check for `(c * 255 + 32768) >> 16`
+        //    vs the original f64 rounding expression.
+        for fc in 0..=65535u32 {
+            let ref_f64 = if fc == 65535 {
+                255
+            } else {
+                (255.0 * (f64::from(fc) / 65536.0) + 0.5) as u32
+            };
+            let fast_int = (fc * 255 + 32768) >> 16;
+            assert_eq!(
+                fast_int, ref_f64,
+                "integer u16->u8 diverged from f64 at final_component={fc}"
+            );
+        }
+
+        // 2. Verify REPLICATE_8_16[c] == c * 257 for all 0..=255.
+        for (c, &rep) in REPLICATE_8_16[..=255].iter().enumerate() {
+            assert_eq!(usize::from(rep), c * 257);
+        }
+
+        // 3. Exhaustive check of fused 16-bit interpolation formula across all
+        //    16,321 possible sums `S = c0 * (64 - w) + c1 * w` in `0..=16320`,
+        //    which mathematically covers every one of the 4,259,840 `(c0, c1, w)`
+        //    triples.
+        for s in 0..=16320i32 {
+            let fc = (257 * s + 32) / 64;
+            let ref_f64 = if fc == 65535 {
+                255
+            } else {
+                (255.0 * (f64::from(fc) / 65536.0) + 0.5) as u32
+            };
+            let fast = ((s + 32 - (s >> 13)) >> 6) as u32;
+            assert_eq!(
+                fast, ref_f64,
+                "fused 16-bit interp diverged from f64 at S={s} (fc={fc})"
+            );
+        }
+
+        // 4. Direct endpoint/weight spot check hitting boundary & halfway ties
+        //    (S = k*64 + 32 for k = 127, 128, 254, 0, 255).
+        let sample_c = [0i16, 1, 63, 64, 127, 128, 129, 191, 254, 255];
+        for &c0 in &sample_c {
+            for &c1 in &sample_c {
+                for w in 0..=64i16 {
+                    let ref_val = reference_interp_channel_f64(c0, c1, w);
+                    let fast_val = interp_from_base(
+                        i32::from(c0) << 6,
+                        i32::from(c1) - i32::from(c0),
+                        i32::from(w),
+                    );
+                    assert_eq!(
+                        fast_val, ref_val,
+                        "endpoint mismatch for c0={c0}, c1={c1}, w={w}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn color_range_lut_matches_reference_exhaustively() {
+        fn reference_color_range(number_values: i32, number_bits_for_color_data: i32) -> i32 {
+            let mut range = 256;
+            loop {
+                range -= 1;
+                if range <= 0 {
+                    break;
+                }
+                let int_encoded = IntegerEncoded::create_encoding(range);
+                let bit_length = int_encoded.get_bit_length(number_values);
+                if bit_length <= number_bits_for_color_data {
+                    loop {
+                        range -= 1;
+                        if range <= 0 {
+                            break;
+                        }
+                        let new_int_encoded = IntegerEncoded::create_encoding(range);
+                        if !new_int_encoded.matches_encoding(int_encoded) {
+                            break;
+                        }
+                    }
+                    range += 1;
+                    break;
+                }
+            }
+            range
+        }
+
+        for num_values in (2..=32).step_by(2) {
+            for bits in -32..=128 {
+                let expected = reference_color_range(num_values, bits);
+                let actual = lookup_color_range(num_values, bits);
+                assert_eq!(
+                    actual, expected,
+                    "color range LUT mismatch for num_values={num_values}, bits={bits}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn block_mode_table_matches_reference_exhaustively() {
+        for mode_bits in 0..2048i32 {
+            for bit11 in 0..=1i32 {
+                let raw = ((mode_bits as u16) | ((bit11 as u16) << 11)).to_le_bytes();
+                let mut block = [0u8; 16];
+                block[0] = raw[0];
+                block[1] = raw[1];
+                let mut stream = BitStream128::reader(block);
+                let got = decode_block_info(&mut stream);
+
+                // Independent reference check for void-extent & reserved bits.
+                let is_void = (mode_bits & 0x01FF) == 0x1FC;
+                if is_void {
+                    assert_eq!(got.void_extent_hdr, (mode_bits & 0x200) != 0);
+                    assert_eq!(got.void_extent_ldr, (mode_bits & 0x200) == 0);
+                    let expected_err = (mode_bits & 0x400) == 0 || bit11 == 0;
+                    assert_eq!(got.error, expected_err);
+                    let expected_left = if (mode_bits & 0x400) == 0 {
+                        128 - 11
+                    } else {
+                        128 - 12
+                    };
+                    assert_eq!(stream.bits_left(), expected_left);
+                } else {
+                    assert!(!got.void_extent_ldr && !got.void_extent_hdr);
+                    assert_eq!(stream.bits_left(), 128 - 11);
+                    let reserved = (mode_bits & 0xF) == 0
+                        || ((mode_bits & 0x3) == 0 && (mode_bits & 0x1C0) == 0x1C0);
+                    assert_eq!(got.error, reserved, "mode_bits={mode_bits:#x}");
+                    if !got.error {
+                        let expected_n =
+                            got.width * got.height * if got.dual_plane { 2 } else { 1 };
+                        let expected_bits = IntegerEncoded::create_encoding(got.max_weight)
+                            .get_bit_length(expected_n);
+                        assert_eq!(got.packed_bit_size, expected_bits);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partition_tables_match_select_2d_partition_exhaustively() {
+        let mut fallback = [0u8; 144];
+        for &(bw, bh) in &STANDARD_FOOTPRINTS {
+            let is_small = (bw * bh) < 32;
+            for part_count in 2..=4i32 {
+                for seed in 0..1024i32 {
+                    let slice = get_partition_slice(bw, bh, part_count, seed, &mut fallback);
+                    assert_eq!(slice.len(), bw * bh);
+                    for j in 0..bh {
+                        for i in 0..bw {
+                            let expected = reference_select_2d_partition(
+                                seed, i as i32, j as i32, part_count, is_small,
+                            ) as u8;
+                            assert_eq!(
+                                slice[j * bw + i],
+                                expected,
+                                "partition mismatch for {bw}x{bh} p={part_count} seed={seed} ({i},{j})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn infill_tables_and_avx2_match_reference_all_footprints() {
+        let mut unq = [0u8; 144];
+        for (i, slot) in unq.iter_mut().enumerate() {
+            *slot = ((i * 29 + 7) % 65) as u8;
+        }
+
+        for &(bw, bh) in &STANDARD_FOOTPRINTS {
+            let texel_count = bw * bh;
+            let fp = footprint_index(bw, bh).unwrap();
+            for gw in 2..=bw {
+                for gh in 2..=bh {
+                    let mut ref_out = [0i16; 144];
+                    apply_infill_fallback(&mut ref_out, &unq, bw, bh, gw, gh);
+
+                    let slot = INFILL_FP_BASE[fp] + (gw - 2) * (bh - 1) + (gh - 2);
+                    let table =
+                        INFILL_TABLES[slot].get_or_init(|| build_infill_table(bw, bh, gw, gh));
+
+                    let mut scalar_out = [0i16; 144];
+                    apply_infill_table_scalar(&mut scalar_out, &unq, table, texel_count);
+                    assert_eq!(
+                        &scalar_out[..texel_count],
+                        &ref_out[..texel_count],
+                        "table scalar infill mismatch for {bw}x{bh} grid {gw}x{gh}"
+                    );
+
+                    // Verify 1:1 fast path exactness for every standard footprint.
+                    if gw == bw && gh == bh {
+                        for k in 0..texel_count {
+                            assert_eq!(
+                                i16::from(unq[k]),
+                                ref_out[k],
+                                "1:1 fast path mismatch for {bw}x{bh} texel {k}"
+                            );
+                        }
+                    }
+
+                    // Verify AVX2 infill parity whenever grid_count <= 64.
+                    #[cfg(target_arch = "x86_64")]
+                    if std::is_x86_feature_detected!("avx2") && gw * gh <= 64 {
+                        let mut avx2_out = [0i16; 144];
+                        // SAFETY: AVX2 checked above; `table` obeys all invariants.
+                        unsafe {
+                            simd::infill_weights_avx2(
+                                &mut avx2_out,
+                                &unq,
+                                &table.data,
+                                table.stride,
+                                gw * gh,
+                            );
+                        }
+                        assert_eq!(
+                            &avx2_out[..texel_count],
+                            &ref_out[..texel_count],
+                            "AVX2 infill mismatch for {bw}x{bh} grid {gw}x{gh}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Non-standard dimension 11 must NOT collapse to 1:1 (verified on 11x8
+        // where grid_count = 88 <= 100 succeeds and must match fallback infill).
+        let bits_11x8 = 0x55AA_55AA_55AA_55AA_55AA_55AAu128;
+        let mut bs_11x8 = BitStream128::from_u128(bits_11x8, 128);
+        let params_11x8 = TexelWeightParams {
+            width: 11,
+            height: 8,
+            max_weight: 1,
+            packed_bit_size: 88,
+            dual_plane: false,
+            error: false,
+            void_extent_ldr: false,
+            void_extent_hdr: false,
+        };
+        let mut got_11x8 = [[0i16; 144]; 2];
+        assert_eq!(
+            unquantize_texel_weights(&mut got_11x8, &mut bs_11x8, &params_11x8, 11, 8, false),
+            Ok(())
+        );
+        let mut unq_11x8 = [0u8; 144];
+        for (k, slot) in unq_11x8[..88].iter_mut().enumerate() {
+            *slot = if ((bits_11x8 >> k) & 1) != 0 { 64 } else { 0 };
+        }
+        let mut ref_11x8 = [0i16; 144];
+        apply_infill_fallback(&mut ref_11x8, &unq_11x8, 11, 8, 11, 8);
+        assert_eq!(&got_11x8[0][..88], &ref_11x8[..88]);
+        assert!((0..88).any(|k| ref_11x8[k] != i16::from(unq_11x8[k])));
+
+        // Non-standard 11x11 (121 > 100) triggers WeightSequenceOverflow as in reference.
+        let mut block_11_weights = [[0i16; 144]; 2];
+        let mut bs = BitStream128::from_u128(0, 128);
+        let params_11 = TexelWeightParams {
+            width: 11,
+            height: 11,
+            max_weight: 1,
+            packed_bit_size: 121,
+            dual_plane: false,
+            error: false,
+            void_extent_ldr: false,
+            void_extent_hdr: false,
+        };
+        assert_eq!(
+            unquantize_texel_weights(&mut block_11_weights, &mut bs, &params_11, 11, 11, false),
+            Err(DecodeError::WeightSequenceOverflow)
+        );
+    }
+
+    #[test]
+    fn avx2_vs_scalar_parity_all_footprints_and_modes() {
+        // 1. Direct kernel parity across all 14 standard footprint texel counts
+        //    (including non-multiples of 16: 20, 25, 30, 36, 40, 50, 60, 100, 120),
+        //    single-plane + all 4 dual-plane channels, 1-partition + multi-partition,
+        //    and halfway-tie endpoints (127/128/129 at weight 32).
+        let mut w0 = [0i16; 144];
+        let mut w1 = [0i16; 144];
+        for i in 0..144 {
+            w0[i] = match i {
+                0 => 0,
+                1 => 32,
+                2 => 64,
+                3 => 31,
+                4 => 33,
+                _ => ((i * 19 + 5) % 65) as i16,
+            };
+            w1[i] = match i {
+                0 => 64,
+                1 => 32,
+                2 => 0,
+                _ => ((i * 37 + 11) % 65) as i16,
+            };
+        }
+
+        let end_points: [[[i16; 4]; 2]; 4] = [
+            [[128, 127, 0, 255], [129, 128, 255, 0]],
+            [[0, 255, 128, 64], [255, 0, 129, 192]],
+            [[17, 200, 33, 99], [240, 15, 222, 100]],
+            [[255, 254, 1, 128], [0, 255, 0, 129]],
+        ];
+
+        let mut fallback = [0u8; 144];
+        for &(bw, bh) in &STANDARD_FOOTPRINTS {
+            let texel_count = bw * bh;
+
+            // Check 1-partition single-plane & all 4 dual-plane channels against
+            // both scalar and f64 reference.
+            for dp_ch in [usize::MAX, 0, 1, 2, 3] {
+                let mut scalar_out = [0xDEAD_BEEFu32; 144];
+                interpolate_1part_scalar(
+                    &mut scalar_out,
+                    &w0,
+                    &w1,
+                    end_points[0][0],
+                    end_points[0][1],
+                    dp_ch,
+                    texel_count,
+                );
+
+                // Verify against f64 reference and untouched tail sentinel.
+                for i in 0..texel_count {
+                    let wa = if dp_ch == 0 { w1[i] } else { w0[i] };
+                    let wr = if dp_ch == 1 { w1[i] } else { w0[i] };
+                    let wg = if dp_ch == 2 { w1[i] } else { w0[i] };
+                    let wb = if dp_ch == 3 { w1[i] } else { w0[i] };
+                    let a =
+                        reference_interp_channel_f64(end_points[0][0][0], end_points[0][1][0], wa);
+                    let r =
+                        reference_interp_channel_f64(end_points[0][0][1], end_points[0][1][1], wr);
+                    let g =
+                        reference_interp_channel_f64(end_points[0][0][2], end_points[0][1][2], wg);
+                    let b =
+                        reference_interp_channel_f64(end_points[0][0][3], end_points[0][1][3], wb);
+                    assert_eq!(scalar_out[i], r | (g << 8) | (b << 16) | (a << 24));
+                }
+                for &tail in &scalar_out[texel_count..] {
+                    assert_eq!(tail, 0xDEAD_BEEF);
+                }
+
+                #[cfg(target_arch = "x86_64")]
+                if std::is_x86_feature_detected!("avx2") {
+                    let mut avx2_out = [0xDEAD_BEEFu32; 144];
+                    // SAFETY: AVX2 checked above; all bounds & ranges valid.
+                    unsafe {
+                        if dp_ch >= 4 {
+                            simd::interpolate_1part_single_avx2(
+                                &mut avx2_out,
+                                &w0,
+                                end_points[0][0],
+                                end_points[0][1],
+                                texel_count,
+                            );
+                        } else {
+                            simd::interpolate_1part_dual_avx2(
+                                &mut avx2_out,
+                                &w0,
+                                &w1,
+                                end_points[0][0],
+                                end_points[0][1],
+                                dp_ch,
+                                texel_count,
+                            );
+                        }
+                    }
+                    assert_eq!(
+                        avx2_out, scalar_out,
+                        "1-part AVX2 vs scalar mismatch for {bw}x{bh} dp_ch={dp_ch}"
+                    );
+                }
+            }
+
+            // Check 2, 3, and 4 partitions (single-plane & dual-plane for 2..=3).
+            for part_count in 2..=4i32 {
+                let parts = get_partition_slice(bw, bh, part_count, 317, &mut fallback);
+                let dp_modes: &[usize] = if part_count == 4 {
+                    &[usize::MAX]
+                } else {
+                    &[usize::MAX, 0, 1, 2, 3]
+                };
+                for &dp_ch in dp_modes {
+                    let mut scalar_out = [0xCAFE_BABEu32; 144];
+                    interpolate_multipart_scalar(
+                        &mut scalar_out,
+                        &w0,
+                        &w1,
+                        parts,
+                        &end_points,
+                        dp_ch,
+                        texel_count,
+                    );
+
+                    for i in 0..texel_count {
+                        let p = usize::from(parts[i]);
+                        let wa = if dp_ch == 0 { w1[i] } else { w0[i] };
+                        let wr = if dp_ch == 1 { w1[i] } else { w0[i] };
+                        let wg = if dp_ch == 2 { w1[i] } else { w0[i] };
+                        let wb = if dp_ch == 3 { w1[i] } else { w0[i] };
+                        let a = reference_interp_channel_f64(
+                            end_points[p][0][0],
+                            end_points[p][1][0],
+                            wa,
+                        );
+                        let r = reference_interp_channel_f64(
+                            end_points[p][0][1],
+                            end_points[p][1][1],
+                            wr,
+                        );
+                        let g = reference_interp_channel_f64(
+                            end_points[p][0][2],
+                            end_points[p][1][2],
+                            wg,
+                        );
+                        let b = reference_interp_channel_f64(
+                            end_points[p][0][3],
+                            end_points[p][1][3],
+                            wb,
+                        );
+                        assert_eq!(scalar_out[i], r | (g << 8) | (b << 16) | (a << 24));
+                    }
+                    for &tail in &scalar_out[texel_count..] {
+                        assert_eq!(tail, 0xCAFE_BABE);
+                    }
+
+                    #[cfg(target_arch = "x86_64")]
+                    if std::is_x86_feature_detected!("avx2") {
+                        let mut avx2_out = [0xCAFE_BABEu32; 144];
+                        // SAFETY: AVX2 checked above; all bounds & ranges valid.
+                        unsafe {
+                            simd::interpolate_multipart_avx2(
+                                &mut avx2_out,
+                                &w0,
+                                &w1,
+                                parts,
+                                &end_points,
+                                dp_ch,
+                                texel_count,
+                            );
+                        }
+                        assert_eq!(
+                            avx2_out, scalar_out,
+                            "multi-part AVX2 vs scalar mismatch for {bw}x{bh} p={part_count} dp_ch={dp_ch}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Full block-level parity across all 14 footprints for synthesized
+        //    valid blocks (1..=4 partitions, single/dual-plane, all 10 LDR CEMs,
+        //    void-extent LDR) and error blocks (invalid mode, HDR void-extent,
+        //    dual-plane + 4 partitions, unsupported HDR endpoint mode).
+        let build_block =
+            |mode_bits: u16, parts: u8, cem: u8, part_seed: u16, payload: u128| -> [u8; 16] {
+                let mut bits = u128::from(mode_bits & 0x7FF);
+                bits |= u128::from((parts - 1) & 3) << 11;
+                if parts == 1 {
+                    bits |= u128::from(cem & 0xF) << 13;
+                    bits |= payload << 17;
+                } else {
+                    bits |= u128::from(part_seed & 0x3FF) << 13;
+                    // base_mode = 0 -> all partitions share `cem` (stored in bits 2..6 of base_cem)
+                    bits |= u128::from((cem & 0xF) << 2) << 23;
+                    bits |= payload << 29;
+                }
+                bits.to_le_bytes()
+            };
+
+        let ldr_cems = [0u8, 1, 4, 5, 6, 8, 9, 10, 12, 13];
+        // Verified ASTC block modes exercising all weight-grid buckets:
+        //   0x10D: 2x2 single-plane (max_weight=1, wxh=4  <= 16)
+        //   0x50D: 2x2 dual-plane   (max_weight=1, wxh=4  <= 16)
+        //   0x041: 4x4 single-plane (max_weight=1, wxh=16 -> 1:1 on 4x4, <=16 infill on larger)
+        //   0x241: 4x4 single-plane (max_weight=9, Quint weight encoding)
+        //   0x441: 4x4 dual-plane   (max_weight=1)
+        //   0x0E1: 5x5 single-plane (max_weight=1, wxh=25 -> 16<wxh<=32 infill, error on 4x4/5x4)
+        //   0x104: 6x6 single-plane (max_weight=1, wxh=36 -> 32<wxh<=64 infill, error on <=6x5)
+        let mode_2x2_sp = 0x10Du16;
+        let mode_2x2_dp = 0x50Du16;
+        let mode_4x4_sp = 0x041u16;
+        let mode_4x4_q = 0x241u16;
+        let mode_4x4_dp = 0x441u16;
+        let mode_5x5_sp = 0x0E1u16;
+        let mode_6x6_sp = 0x104u16;
+
+        let mut test_blocks: Vec<[u8; 16]> = Vec::new();
+        // Void-extent LDR
+        let mut void_ldr = [0xFFu8; 16];
+        void_ldr[0] = 0xFC;
+        void_ldr[1] = 0xFD;
+        void_ldr[8..16].copy_from_slice(&[0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0]);
+        test_blocks.push(void_ldr);
+        // Void-extent HDR (must error)
+        let mut void_hdr = void_ldr;
+        void_hdr[1] = 0xFF;
+        test_blocks.push(void_hdr);
+        // Invalid block mode (must error)
+        test_blocks.push([0u8; 16]);
+        // Dual-plane with 4 partitions (must error)
+        test_blocks.push(build_block(mode_2x2_dp, 4, 8, 123, 0xA5A5_5A5A_1234_5678));
+        // Unsupported HDR CEM 14 (must error)
+        test_blocks.push(build_block(mode_2x2_sp, 1, 14, 0, 0xDEAD_BEEF_CAFE_BABE));
+
+        let mut seed_rng = 0x9E37_79B9_7F4A_7C15u128;
+        for &cem in &ldr_cems {
+            for parts in 1..=4u8 {
+                seed_rng = seed_rng
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                test_blocks.push(build_block(
+                    mode_2x2_sp,
+                    parts,
+                    cem,
+                    (seed_rng & 0x3FF) as u16,
+                    seed_rng,
+                ));
+                if parts <= 3 {
+                    seed_rng = seed_rng
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1);
+                    test_blocks.push(build_block(
+                        mode_2x2_dp,
+                        parts,
+                        cem,
+                        (seed_rng & 0x3FF) as u16,
+                        seed_rng,
+                    ));
+                }
+            }
+        }
+        for &mode in &[
+            mode_4x4_sp,
+            mode_4x4_q,
+            mode_4x4_dp,
+            mode_5x5_sp,
+            mode_6x6_sp,
+        ] {
+            for parts in [1u8, 2, 3] {
+                seed_rng = seed_rng
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                test_blocks.push(build_block(
+                    mode,
+                    parts,
+                    8,
+                    (seed_rng & 0x3FF) as u16,
+                    seed_rng,
+                ));
+            }
+        }
+
+        // Verify exact error variants on dedicated error blocks first.
+        let mut scratch_out = [0u32; 144];
+        assert_eq!(
+            decompress_block_with_simd(void_ldr, &mut scratch_out, 4, 4, false),
+            Ok(())
+        );
+        assert_eq!(
+            decompress_block_with_simd(void_hdr, &mut scratch_out, 4, 4, false),
+            Err(DecodeError::HdrVoidExtent)
+        );
+        assert_eq!(
+            decompress_block_with_simd([0u8; 16], &mut scratch_out, 4, 4, false),
+            Err(DecodeError::InvalidBlockMode)
+        );
+        assert_eq!(
+            decompress_block_with_simd(test_blocks[3], &mut scratch_out, 4, 4, false),
+            Err(DecodeError::DualPlaneWithFourPartitions)
+        );
+        assert_eq!(
+            decompress_block_with_simd(test_blocks[4], &mut scratch_out, 4, 4, false),
+            Err(DecodeError::UnsupportedEndpointMode)
+        );
+        assert_eq!(
+            decompress_block_with_simd(
+                build_block(mode_5x5_sp, 1, 8, 0, 0x1234_5678),
+                &mut scratch_out,
+                4,
+                4,
+                false
+            ),
+            Err(DecodeError::WeightGridTooWide)
+        );
+        assert_eq!(
+            decompress_block_with_simd(
+                build_block(mode_5x5_sp, 1, 8, 0, 0x1234_5678),
+                &mut scratch_out,
+                5,
+                4,
+                false
+            ),
+            Err(DecodeError::WeightGridTooTall)
+        );
+
+        let mut ok_blocks = 0usize;
+        for &(bw, bh) in &STANDARD_FOOTPRINTS {
+            for &blk in &test_blocks {
+                let mut out_scalar = [0u32; 144];
+                let res_scalar = decompress_block_with_simd(blk, &mut out_scalar, bw, bh, false);
+                if res_scalar.is_ok() {
+                    ok_blocks += 1;
+                }
+
+                #[cfg(target_arch = "x86_64")]
+                if std::is_x86_feature_detected!("avx2") {
+                    let mut out_avx2 = [0u32; 144];
+                    let res_avx2 = decompress_block_with_simd(blk, &mut out_avx2, bw, bh, true);
+                    assert_eq!(res_avx2, res_scalar, "Result mismatch on {bw}x{bh}");
+                    if res_scalar.is_ok() {
+                        assert_eq!(
+                            &out_avx2[..bw * bh],
+                            &out_scalar[..bw * bh],
+                            "Pixel mismatch AVX2 vs scalar on {bw}x{bh}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            ok_blocks >= 500,
+            "expected >= 500 valid decoded test blocks, got {ok_blocks}"
+        );
+
+        // 3. Verify AVX2 vs scalar parity across every single block of the
+        //    1,629 golden test vectors in `test_vectors.txt`.
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            let vectors = include_str!("test_vectors.txt");
+            for (line_no, line) in vectors.lines().enumerate() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let mut fields = line.split_whitespace();
+                let bw: usize = fields.next().unwrap().parse().unwrap();
+                let bh: usize = fields.next().unwrap().parse().unwrap();
+                let _w: usize = fields.next().unwrap().parse().unwrap();
+                let _h: usize = fields.next().unwrap().parse().unwrap();
+                let _d: usize = fields.next().unwrap().parse().unwrap();
+                let _levels: usize = fields.next().unwrap().parse().unwrap();
+                let _layers: usize = fields.next().unwrap().parse().unwrap();
+                let input = hex_to_bytes(fields.next().unwrap());
+
+                for (blk_idx, chunk) in input.chunks(16).enumerate() {
+                    let mut blk = [0u8; 16];
+                    blk[..chunk.len()].copy_from_slice(chunk);
+                    let mut out_scalar = [0u32; 144];
+                    let mut out_avx2 = [0u32; 144];
+                    let res_s = decompress_block_with_simd(blk, &mut out_scalar, bw, bh, false);
+                    let res_a = decompress_block_with_simd(blk, &mut out_avx2, bw, bh, true);
+                    assert_eq!(
+                        res_a,
+                        res_s,
+                        "AVX2 vs scalar Result diverged on vector line {} block {}",
+                        line_no + 1,
+                        blk_idx
+                    );
+                    if res_s.is_ok() {
+                        assert_eq!(
+                            &out_avx2[..bw * bh],
+                            &out_scalar[..bw * bh],
+                            "AVX2 vs scalar pixels diverged on vector line {} block {}",
+                            line_no + 1,
+                            blk_idx
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -2026,6 +2993,69 @@ mod tests {
                     &decoded.data[off..off + 4],
                     &expected,
                     "mismatch at ({x},{y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fused_astc_decode_to_bc7_matches_two_step_bit_for_bit() {
+        let block_sizes = [
+            (4, 4),
+            (5, 4),
+            (5, 5),
+            (6, 5),
+            (6, 6),
+            (8, 5),
+            (8, 6),
+            (8, 8),
+            (10, 5),
+            (10, 6),
+            (10, 8),
+            (10, 10),
+            (12, 10),
+            (12, 12),
+        ];
+        // Exercise non-Po2 dimensions, multi-mip, multi-layer, and 3D depth across
+        // both single-threaded and parallel worker-pool paths.
+        let configs = [
+            (13usize, 17usize, 1usize, 3usize, 2usize),
+            (129, 73, 1, 4, 3),
+            (33, 29, 3, 2, 1),
+        ];
+        for &(bw, bh) in &block_sizes {
+            let block = BlockSize {
+                width: bw,
+                height: bh,
+            };
+            for &(w, h, d, levels, layers) in &configs {
+                let (_, total_blocks) = build_levels(bw, bh, w, h, d, levels, layers);
+                let mut input = Vec::with_capacity(total_blocks * 16);
+                for i in 0..total_blocks {
+                    // Valid void-extent ASTC blocks with varying RGBA16 colors.
+                    let mut blk = [0u8; 16];
+                    blk[0] = 0xFC;
+                    blk[1] = 0xFD;
+                    blk[2..8].fill(0xFF);
+                    let r = (((i * 37 + bw * 13) & 0xFF) as u16) << 8;
+                    let g = (((i * 53 + bh * 17) & 0xFF) as u16) << 8;
+                    let b = (((i * 97 + 11) & 0xFF) as u16) << 8;
+                    let a = (((i * 29 + 200) & 0xFF) as u16) << 8;
+                    blk[8..10].copy_from_slice(&r.to_le_bytes());
+                    blk[10..12].copy_from_slice(&g.to_le_bytes());
+                    blk[12..14].copy_from_slice(&b.to_le_bytes());
+                    blk[14..16].copy_from_slice(&a.to_le_bytes());
+                    input.extend_from_slice(&blk);
+                }
+
+                let decoded = decode_to_rgba8(&input, block, w, h, d, levels, layers);
+                assert!(decoded.success);
+                let reference =
+                    crate::encoders::bc7::encode_bc7(&decoded.data, w, h, d, levels, layers);
+                let fused = decode_to_bc7(&input, block, w, h, d, levels, layers);
+                assert_eq!(
+                    fused, reference,
+                    "fused ASTC->BC7 diverged for block {bw}x{bh} dims {w}x{h}x{d} m={levels} l={layers}"
                 );
             }
         }

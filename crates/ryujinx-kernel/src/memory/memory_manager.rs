@@ -4,6 +4,8 @@
 //! Routes physical allocations and reference counting across the per-pool
 //! [`KMemoryRegionManager`]s. Mirrors C# `KMemoryManager`.
 
+use std::sync::Arc;
+
 use super::PAGE_SIZE;
 use super::region_manager::KMemoryRegionManager;
 
@@ -33,6 +35,14 @@ impl KMemoryManager {
     /// Mutable access to the region at `index`.
     pub fn region_mut(&mut self, index: usize) -> Option<&mut KMemoryRegionManager> {
         self.regions.get_mut(index)
+    }
+
+    /// Registers a hook invoked whenever physical pages in any region are freed
+    /// back to the page heap (reference count reached zero).
+    pub fn set_on_free_pages(&mut self, hook: &Arc<dyn Fn(u64, u64) + Send + Sync>) {
+        for region in &mut self.regions {
+            region.set_on_free_pages(Arc::clone(hook));
+        }
     }
 
     fn region_index(&self, address: u64) -> Option<usize> {

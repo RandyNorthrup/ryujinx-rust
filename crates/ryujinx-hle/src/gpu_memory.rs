@@ -407,6 +407,10 @@ impl CpuMemoryBackend for GuestCpuMemory {
         self.inner.view.read_backing(va, data);
     }
 
+    fn is_range_zero(&self, va: u64, len: usize) -> Option<bool> {
+        Some(self.inner.view.is_range_zero_backing(va, len))
+    }
+
     fn write(&self, va: u64, data: &[u8]) {
         signal(&self.inner, va, data.len() as u64, true, false, None);
         self.inner.view.write_backing(va, data);

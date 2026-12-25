@@ -52,6 +52,13 @@ impl BufferUpdater {
         self.handle
     }
 
+    /// Whether the next [`commit`](Self::commit) has anything to upload.
+    #[inline]
+    #[must_use]
+    pub const fn is_dirty(&self) -> bool {
+        self.start_offset != -1
+    }
+
     /// Marks a byte range as dirty so it will be uploaded on the next commit.
     pub const fn mark_dirty(&mut self, start_offset: i32, byte_size: i32) {
         let end_offset = start_offset + byte_size;
@@ -159,12 +166,14 @@ mod tests {
     fn new_updater_has_null_handle() {
         let u = BufferUpdater::new();
         assert_eq!(u.handle(), BufferHandle::NULL);
+        assert!(!u.is_dirty());
     }
 
     #[test]
     fn mark_dirty_tracks_range() {
         let mut u = BufferUpdater::new();
         u.mark_dirty(10, 20);
+        assert!(u.is_dirty());
         assert_eq!(u.start_offset, 10);
         assert_eq!(u.end_offset, 30);
     }

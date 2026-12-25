@@ -396,6 +396,21 @@ fn accumulate(accumulated: u64, count: u64, divisor: f64) -> u64 {
     accumulated.saturating_add(add)
 }
 
+/// Iteratively drops a chain of [`AsyncCounterSpan`] predecessors in `O(1)`
+/// stack space so un-reset counter histories spanning hundreds of thousands of
+/// reports can never overflow the render thread's stack.
+fn drop_span_chain(mut next: Option<Arc<AsyncCounterSpan>>) {
+    while let Some(arc) = next {
+        match Arc::try_unwrap(arc) {
+            Ok(mut span) => {
+                next = span.prev.get_mut().take();
+                // `span` drops here with `prev == None` (`O(1)` stack).
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 /// Asynchronous GPU counter query span resolved lock-free once its owning
 /// submission fence retires.
 pub(crate) struct AsyncCounterSpan {
@@ -404,7 +419,10 @@ pub(crate) struct AsyncCounterSpan {
     base_raw: u64,
     segments: Vec<(u32, u32)>,
     submission_id: u64,
-    prev: Option<Arc<Self>>,
+    /// Predecessor in an un-reset accumulation chain; detached as soon as this
+    /// span resolves so resolved histories are reclaimed immediately instead of
+    /// retaining an unbounded `Arc` linked list for the entire session.
+    prev: parking_lot::Mutex<Option<Arc<Self>>>,
     divisor: f64,
     resolved: AtomicBool,
     value: AtomicU64,
@@ -413,6 +431,13 @@ pub(crate) struct AsyncCounterSpan {
     /// conditional rendering binds with zero render-pass breaks.
     reduced_pred_slot: AtomicU32,
     resolve_lock: Mutex<()>,
+}
+
+impl Drop for AsyncCounterSpan {
+    fn drop(&mut self) {
+        let prev = self.prev.get_mut().take();
+        drop_span_chain(prev);
+    }
 }
 
 impl AsyncCounterSpan {
@@ -425,13 +450,26 @@ impl AsyncCounterSpan {
             base_raw: 0,
             segments: Vec::new(),
             submission_id: 0,
-            prev: None,
+            prev: parking_lot::Mutex::new(None),
             divisor: 1.0,
             resolved: AtomicBool::new(true),
             value: AtomicU64::new(value),
             reduced_pred_slot: AtomicU32::new(0),
             resolve_lock: Mutex::new(()),
         })
+    }
+
+    #[inline]
+    fn prev_arc(&self) -> Option<Arc<Self>> {
+        self.prev.lock().clone()
+    }
+
+    #[inline]
+    fn prev_is_ptr_eq(&self, other: &Arc<Self>) -> bool {
+        self.prev
+            .lock()
+            .as_ref()
+            .is_some_and(|p| Arc::ptr_eq(p, other))
     }
 
     /// Pre-reduced predicate slot inside `cond_pred_buf` (`0` if none yet).
@@ -482,9 +520,9 @@ impl AsyncCounterSpan {
     /// on GPU at prepass close (zero render-pass breaks).
     #[must_use]
     pub(crate) fn diff_pre_reduced_slot(a: &Arc<Self>, b: &Arc<Self>) -> Option<u32> {
-        let delta = if b.prev.as_ref().is_some_and(|p| Arc::ptr_eq(p, a)) {
+        let delta = if b.prev_is_ptr_eq(a) {
             b
-        } else if a.prev.as_ref().is_some_and(|p| Arc::ptr_eq(p, b)) {
+        } else if a.prev_is_ptr_eq(b) {
             a
         } else {
             return None;
@@ -503,9 +541,9 @@ impl AsyncCounterSpan {
         a: &'a Arc<Self>,
         b: &'a Arc<Self>,
     ) -> Option<&'a Arc<Self>> {
-        let delta = if b.prev.as_ref().is_some_and(|p| Arc::ptr_eq(p, a)) {
+        let delta = if b.prev_is_ptr_eq(a) {
             b
-        } else if a.prev.as_ref().is_some_and(|p| Arc::ptr_eq(p, b)) {
+        } else if a.prev_is_ptr_eq(b) {
             a
         } else {
             return None;
@@ -530,25 +568,26 @@ impl AsyncCounterSpan {
         })
     }
 
-    /// Non-blockingly resolves this span if its submission fence has retired.
-    /// Returns `Some(total)` once ready, or `None` while still in flight on GPU.
-    #[must_use]
-    pub(crate) fn try_resolve(&self) -> Option<u64> {
+    /// Non-blockingly resolves this single span given its already-resolved
+    /// predecessor total `prev_val`.
+    fn try_resolve_with_prev(&self, prev_val: u64) -> Option<u64> {
         if self.resolved.load(Ordering::Acquire) {
             return Some(self.value.load(Ordering::Relaxed));
         }
-        let prev_val = match &self.prev {
-            Some(prev) => prev.try_resolve()?,
-            None => 0,
-        };
         if self.segments.is_empty() {
-            let _guard = self.resolve_lock.lock().expect("span resolve lock");
-            if !self.resolved.load(Ordering::Acquire) {
-                let total = accumulate(prev_val, self.base_raw, self.divisor);
-                self.value.store(total, Ordering::Relaxed);
-                self.resolved.store(true, Ordering::Release);
-            }
-            return Some(self.value.load(Ordering::Relaxed));
+            let (val, old_prev) = {
+                let _guard = self.resolve_lock.lock().expect("span resolve lock");
+                if self.resolved.load(Ordering::Acquire) {
+                    (self.value.load(Ordering::Relaxed), None)
+                } else {
+                    let total = accumulate(prev_val, self.base_raw, self.divisor);
+                    self.value.store(total, Ordering::Relaxed);
+                    self.resolved.store(true, Ordering::Release);
+                    (total, self.prev.lock().take())
+                }
+            };
+            drop_span_chain(old_prev);
+            return Some(val);
         }
         let device = self.device.as_ref()?;
         let mut retired = device.retired_submission_id_fast();
@@ -561,14 +600,12 @@ impl AsyncCounterSpan {
         Some(self.finish_readback(prev_val))
     }
 
-    /// Flushes/waits ONLY up to this span's submission ID if still in flight,
-    /// then reads and caches the final counter value.
-    #[must_use]
-    pub(crate) fn flush_and_resolve(&self) -> u64 {
+    /// Flushes/waits for this single span's GPU submission and finishes
+    /// readback given its already-resolved predecessor total `prev_val`.
+    fn flush_and_resolve_with_prev(&self, prev_val: u64) -> u64 {
         if self.resolved.load(Ordering::Acquire) {
             return self.value.load(Ordering::Relaxed);
         }
-        let prev_val = self.prev.as_ref().map_or(0, |p| p.flush_and_resolve());
         if !self.segments.is_empty() {
             if let Some(device) = &self.device {
                 if device.retired_submission_id_fast() < self.submission_id {
@@ -587,22 +624,110 @@ impl AsyncCounterSpan {
         self.finish_readback(prev_val)
     }
 
-    fn finish_readback(&self, prev_val: u64) -> u64 {
-        let _guard = self.resolve_lock.lock().expect("span resolve lock");
+    /// Non-blockingly resolves this span if its submission fence has retired.
+    /// Returns `Some(total)` once ready, or `None` while still in flight on GPU.
+    #[must_use]
+    pub(crate) fn try_resolve(&self) -> Option<u64> {
+        if self.resolved.load(Ordering::Acquire) {
+            return Some(self.value.load(Ordering::Relaxed));
+        }
+        let Some(first_prev) = self.prev_arc() else {
+            // Re-check `resolved` after reading `prev`: a concurrent resolver
+            // sets `resolved = true` before detaching `prev`.
+            if self.resolved.load(Ordering::Acquire) {
+                return Some(self.value.load(Ordering::Relaxed));
+            }
+            return self.try_resolve_with_prev(0);
+        };
+        if first_prev.resolved.load(Ordering::Acquire) {
+            return self.try_resolve_with_prev(first_prev.value.load(Ordering::Relaxed));
+        }
+        let mut chain: Vec<Arc<Self>> = Vec::new();
+        let mut cur = first_prev;
+        let mut base_val = 0u64;
+        loop {
+            if cur.resolved.load(Ordering::Acquire) {
+                base_val = cur.value.load(Ordering::Relaxed);
+                break;
+            }
+            let next = cur.prev_arc();
+            if cur.resolved.load(Ordering::Acquire) {
+                base_val = cur.value.load(Ordering::Relaxed);
+                break;
+            }
+            chain.push(cur);
+            match next {
+                Some(n) => cur = n,
+                None => break,
+            }
+        }
+        for span in chain.into_iter().rev() {
+            base_val = span.try_resolve_with_prev(base_val)?;
+        }
+        self.try_resolve_with_prev(base_val)
+    }
+
+    /// Flushes/waits ONLY up to this span's submission ID if still in flight,
+    /// then reads and caches the final counter value.
+    #[must_use]
+    pub(crate) fn flush_and_resolve(&self) -> u64 {
         if self.resolved.load(Ordering::Acquire) {
             return self.value.load(Ordering::Relaxed);
         }
-        let mut raw_sum = self.base_raw;
-        if let Some(pool) = &self.pool {
-            for &(first, count) in &self.segments {
-                if let Ok(sum) = pool.sum_range(first, count) {
-                    raw_sum = raw_sum.saturating_add(sum);
-                }
+        let Some(first_prev) = self.prev_arc() else {
+            if self.resolved.load(Ordering::Acquire) {
+                return self.value.load(Ordering::Relaxed);
+            }
+            return self.flush_and_resolve_with_prev(0);
+        };
+        if first_prev.resolved.load(Ordering::Acquire) {
+            return self.flush_and_resolve_with_prev(first_prev.value.load(Ordering::Relaxed));
+        }
+        let mut chain: Vec<Arc<Self>> = Vec::new();
+        let mut cur = first_prev;
+        let mut base_val = 0u64;
+        loop {
+            if cur.resolved.load(Ordering::Acquire) {
+                base_val = cur.value.load(Ordering::Relaxed);
+                break;
+            }
+            let next = cur.prev_arc();
+            if cur.resolved.load(Ordering::Acquire) {
+                base_val = cur.value.load(Ordering::Relaxed);
+                break;
+            }
+            chain.push(cur);
+            match next {
+                Some(n) => cur = n,
+                None => break,
             }
         }
-        let total = accumulate(prev_val, raw_sum, self.divisor);
-        self.value.store(total, Ordering::Relaxed);
-        self.resolved.store(true, Ordering::Release);
+        for span in chain.into_iter().rev() {
+            base_val = span.flush_and_resolve_with_prev(base_val);
+        }
+        self.flush_and_resolve_with_prev(base_val)
+    }
+
+    fn finish_readback(&self, prev_val: u64) -> u64 {
+        let (total, old_prev) = {
+            let _guard = self.resolve_lock.lock().expect("span resolve lock");
+            if self.resolved.load(Ordering::Acquire) {
+                return self.value.load(Ordering::Relaxed);
+            }
+            let mut raw_sum = self.base_raw;
+            if let Some(pool) = &self.pool {
+                for &(first, count) in &self.segments {
+                    if let Ok(sum) = pool.sum_range(first, count) {
+                        raw_sum = raw_sum.saturating_add(sum);
+                    }
+                }
+            }
+            let total = accumulate(prev_val, raw_sum, self.divisor);
+            self.value.store(total, Ordering::Relaxed);
+            self.resolved.store(true, Ordering::Release);
+            (total, self.prev.lock().take())
+        };
+        drop_span_chain(old_prev);
         total
     }
 
@@ -611,13 +736,11 @@ impl AsyncCounterSpan {
     /// for direct GPU-side `vkCmdCopyQueryPoolResults` -> `VK_EXT_conditional_rendering`.
     #[must_use]
     pub(crate) fn single_occlusion_slot(&self) -> Option<(vk::QueryPool, u32)> {
+        let prev = self.prev_arc();
         if self.resolved.load(Ordering::Acquire) || self.base_raw != 0 {
             return None;
         }
-        let prev_zero = self
-            .prev
-            .as_ref()
-            .is_none_or(|p| p.try_resolve() == Some(0));
+        let prev_zero = prev.as_ref().is_none_or(|p| p.try_resolve() == Some(0));
         if !prev_zero || self.segments.len() != 1 || self.segments[0].1 != 1 {
             return None;
         }
@@ -636,9 +759,9 @@ impl AsyncCounterSpan {
         a: &Arc<Self>,
         b: &Arc<Self>,
     ) -> Option<(vk::QueryPool, u32)> {
-        let delta = if b.prev.as_ref().is_some_and(|p| Arc::ptr_eq(p, a)) {
+        let delta = if b.prev_is_ptr_eq(a) {
             b
-        } else if a.prev.as_ref().is_some_and(|p| Arc::ptr_eq(p, b)) {
+        } else if a.prev_is_ptr_eq(b) {
             a
         } else {
             return None;
@@ -663,13 +786,11 @@ impl AsyncCounterSpan {
     /// into `VK_EXT_conditional_rendering`.
     #[must_use]
     pub(crate) fn occlusion_segments(&self) -> Option<(vk::QueryPool, Vec<(u32, u32)>)> {
+        let prev = self.prev_arc();
         if self.resolved.load(Ordering::Acquire) || self.base_raw != 0 || self.segments.is_empty() {
             return None;
         }
-        let prev_zero = self
-            .prev
-            .as_ref()
-            .is_none_or(|p| p.try_resolve() == Some(0));
+        let prev_zero = prev.as_ref().is_none_or(|p| p.try_resolve() == Some(0));
         if !prev_zero || self.segments.len() > 4 {
             return None;
         }
@@ -705,13 +826,14 @@ impl AsyncCounterSpan {
         ) -> Option<(vk::QueryPool, Vec<(u32, u32)>)> {
             let mut pool_handle = vk::QueryPool::null();
             let mut segs: Vec<(u32, u32)> = Vec::new();
-            let mut cur = hi;
+            let mut cur = Arc::clone(hi);
             let mut found = false;
             for _ in 0..16 {
-                if Arc::ptr_eq(cur, lo) {
+                if Arc::ptr_eq(&cur, lo) {
                     found = true;
                     break;
                 }
+                let next = cur.prev_arc();
                 if cur.resolved.load(Ordering::Acquire) || cur.base_raw != 0 {
                     return None;
                 }
@@ -727,7 +849,7 @@ impl AsyncCounterSpan {
                     }
                     segs.extend_from_slice(&cur.segments);
                 }
-                cur = cur.prev.as_ref()?;
+                cur = next?;
             }
             if !found || segs.is_empty() || pool_handle == vk::QueryPool::null() {
                 return None;
@@ -763,12 +885,8 @@ impl AsyncCounterSpan {
     #[must_use]
     pub(crate) fn is_same_value(a: &Arc<Self>, b: &Arc<Self>) -> bool {
         Arc::ptr_eq(a, b)
-            || (b.segments.is_empty()
-                && b.base_raw == 0
-                && b.prev.as_ref().is_some_and(|p| Arc::ptr_eq(p, a)))
-            || (a.segments.is_empty()
-                && a.base_raw == 0
-                && a.prev.as_ref().is_some_and(|p| Arc::ptr_eq(p, b)))
+            || (b.segments.is_empty() && b.base_raw == 0 && b.prev_is_ptr_eq(a))
+            || (a.segments.is_empty() && a.base_raw == 0 && a.prev_is_ptr_eq(b))
     }
 
     /// Compact debug string describing this span's query shape (diagnostics only).
@@ -777,7 +895,7 @@ impl AsyncCounterSpan {
         let qtype = self.pool.as_ref().map(|p| p.query_type);
         format!(
             "qt={qtype:?} prev={} segs={:?} sub={}",
-            self.prev.is_some(),
+            self.prev.lock().is_some(),
             self.segments,
             self.submission_id
         )
@@ -1009,7 +1127,7 @@ impl RegularCounter {
             base_raw,
             segments,
             submission_id: self.last_draw_sub_id,
-            prev,
+            prev: parking_lot::Mutex::new(prev),
             divisor,
             resolved: AtomicBool::new(false),
             value: AtomicU64::new(0),
@@ -1566,5 +1684,63 @@ mod tests {
         );
         // Confirm the Vulkan device is still 100% healthy.
         device.flush_and_wait().expect("device must stay healthy");
+    }
+
+    #[test]
+    fn deep_counter_span_chain_resolves_and_drops_without_stack_overflow() {
+        use super::AsyncCounterSpan;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+
+        // Run on a tiny 256 KiB stack so any recursive Drop / resolve over
+        // 50,000 chained spans immediately triggers a stack overflow.
+        let handle = std::thread::Builder::new()
+            .name("counter-chain-test".to_owned())
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let make_chain = |n: usize| -> Arc<AsyncCounterSpan> {
+                    let mut cur: Option<Arc<AsyncCounterSpan>> = None;
+                    for _ in 0..n {
+                        cur = Some(Arc::new(AsyncCounterSpan {
+                            device: None,
+                            pool: None,
+                            base_raw: 1,
+                            segments: Vec::new(),
+                            submission_id: 0,
+                            prev: parking_lot::Mutex::new(cur),
+                            divisor: 1.0,
+                            resolved: AtomicBool::new(false),
+                            value: AtomicU64::new(0),
+                            reduced_pred_slot: AtomicU32::new(0),
+                            resolve_lock: Mutex::new(()),
+                        }));
+                    }
+                    cur.expect("non-empty chain")
+                };
+
+                // 1. Unresolved 50,000-node chain drops iteratively in O(1) stack.
+                let unresolved = make_chain(50_000);
+                drop(unresolved);
+
+                // 2. Iterative `try_resolve` sums all 50,000 spans and detaches `prev`.
+                let via_try = make_chain(50_000);
+                assert_eq!(via_try.try_resolve(), Some(50_000));
+                assert!(
+                    via_try.prev.lock().is_none(),
+                    "resolved span must detach prev chain to prevent memory leaks"
+                );
+
+                // 3. Iterative `flush_and_resolve` sums all 50,000 spans and detaches `prev`.
+                let via_flush = make_chain(50_000);
+                assert_eq!(via_flush.flush_and_resolve(), 50_000);
+                assert!(
+                    via_flush.prev.lock().is_none(),
+                    "flush-resolved span must detach prev chain"
+                );
+            })
+            .expect("spawn counter-chain-test thread");
+        handle
+            .join()
+            .expect("counter-chain-test must not overflow stack");
     }
 }

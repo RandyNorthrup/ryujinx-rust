@@ -4,7 +4,8 @@
 //! Ampere (`SM86`/`SM87`, Switch 2 / T239) instruction dispatch table,
 //! operand decoding helpers, and control-flow emitters.
 //!
-//! Clean-room port following Mesa NAK SM70+ and NVIDIA Ampere SASS encodings.
+//! Clean-room Rust implementation of NVIDIA Ampere (`SM86`/`SM87`) SASS
+//! instruction decoding and IR lowering from public ISA documentation.
 
 #![allow(
     dead_code,

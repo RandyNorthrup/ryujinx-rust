@@ -34,8 +34,9 @@ pub struct SupportBufferUpdater {
     /// Streaming ring uploader for the Ampere (`NVC797`) hardware root table
     /// (`c[24..31]`, 8 x 256-byte push-constant blocks).
     root_table_updater: BufferUpdater,
-    /// CPU mirror of the 8 Ampere hardware root tables (`2048` bytes).
-    root_table_data: [u8; crate::constants::AMPERE_ROOT_TABLE_BYTES],
+    /// CPU mirror of the 8 Ampere hardware root tables (`2048` bytes), shared
+    /// with its snapshots until the next write.
+    root_table_data: Arc<[u8; crate::constants::AMPERE_ROOT_TABLE_BYTES]>,
     /// Selected Ampere root table index (`0..8`) from `NVC797_SET_ROOT_TABLE_SELECTOR`.
     root_table_index: usize,
     /// Current byte offset (`0..256`) within `root_table_index`, auto-incremented by
@@ -43,6 +44,9 @@ pub struct SupportBufferUpdater {
     root_table_offset: usize,
     /// Whether this channel has activated the Ampere root table (`is_ampere` or root-table writes).
     root_table_active: bool,
+    /// Uniform buffer binding of the root table, resolved from the (immutable)
+    /// host capabilities by the first upload.
+    root_table_binding: Option<i32>,
     /// Reusable device-local scratch buffer backing compute shared memory when a
     /// shader requests more than the host's `maxComputeSharedMemorySize` (e.g. 48 KiB
     /// Switch 2 DLSS / MKW kernels on 32 KiB Intel Iris Xe).
@@ -78,10 +82,11 @@ impl SupportBufferUpdater {
             },
             bda_page_table: BdaPageTable::new(),
             root_table_updater: BufferUpdater::new(),
-            root_table_data: [0u8; crate::constants::AMPERE_ROOT_TABLE_BYTES],
+            root_table_data: Arc::new([0u8; crate::constants::AMPERE_ROOT_TABLE_BYTES]),
             root_table_index: 0,
             root_table_offset: 0,
             root_table_active: false,
+            root_table_binding: None,
             shared_mem_scratch_handle: BufferHandle::NULL,
             shared_mem_scratch_bda: 0,
             shared_mem_scratch_size: 0,
@@ -293,7 +298,7 @@ impl SupportBufferUpdater {
                 + self.root_table_offset;
             let bytes = word.to_le_bytes();
             if self.root_table_data[base..base + 4] != bytes {
-                self.root_table_data[base..base + 4].copy_from_slice(&bytes);
+                Arc::make_mut(&mut self.root_table_data)[base..base + 4].copy_from_slice(&bytes);
                 self.root_table_updater.mark_dirty(base as i32, 4);
             }
             self.root_table_offset += 4;
@@ -301,25 +306,25 @@ impl SupportBufferUpdater {
     }
 
     /// Returns a snapshot of the 2048-byte Ampere hardware root table (`c[24..31]`)
-    /// when active, or `None` when unused (zero allocation on Switch 1 titles).
+    /// when active, or `None` when unused.
+    ///
+    /// Only takes another reference to the table. It is copied by the next write
+    /// that finds the snapshot still alive.
+    #[inline]
     #[must_use]
     pub fn root_table_snapshot(
         &self,
     ) -> Option<Arc<[u8; crate::constants::AMPERE_ROOT_TABLE_BYTES]>> {
         self.root_table_active
-            .then(|| Arc::new(self.root_table_data))
+            .then(|| Arc::clone(&self.root_table_data))
     }
 
     /// Returns a zero-heap-allocation copy of the 2048-byte Ampere hardware root
     /// table (`c[24..31]`) when active, or `None` when unused.
     #[inline]
     #[must_use]
-    pub const fn root_table_copy(&self) -> Option<[u8; crate::constants::AMPERE_ROOT_TABLE_BYTES]> {
-        if self.root_table_active {
-            Some(self.root_table_data)
-        } else {
-            None
-        }
+    pub fn root_table_copy(&self) -> Option<[u8; crate::constants::AMPERE_ROOT_TABLE_BYTES]> {
+        self.root_table_active.then(|| *self.root_table_data)
     }
 
     /// Reads one 32-bit word from the CPU mirror of the Ampere hardware root table
@@ -363,14 +368,17 @@ impl SupportBufferUpdater {
         };
         self.updater
             .commit(renderer, bytes, SupportBuffer::BINDING as i32);
-        if self.root_table_active {
-            let root_binding = crate::constants::ampere_root_table_binding(
-                renderer
-                    .get_capabilities()
-                    .maximum_uniform_buffers_per_stage,
-            );
+        if self.root_table_active && self.root_table_updater.is_dirty() {
+            // Querying the capabilities clones them, strings included.
+            let root_binding = *self.root_table_binding.get_or_insert_with(|| {
+                crate::constants::ampere_root_table_binding(
+                    renderer
+                        .get_capabilities()
+                        .maximum_uniform_buffers_per_stage,
+                )
+            });
             self.root_table_updater
-                .commit(renderer, &self.root_table_data, root_binding);
+                .commit(renderer, &self.root_table_data[..], root_binding);
         }
     }
 
@@ -581,6 +589,33 @@ mod tests {
         let mut u = SupportBufferUpdater::new();
         u.set_blend_zero_mask(0x0000_0005);
         assert_eq!(u.data.bda_page_table_addr.z, 0x0000_0005);
+    }
+
+    #[test]
+    fn root_table_snapshots_are_shared_until_written() {
+        let mut u = SupportBufferUpdater::new();
+        assert!(u.root_table_snapshot().is_none());
+        assert!(u.root_table_copy().is_none());
+
+        u.set_root_table_selector(1);
+        u.load_root_table_word(0x1122_3344);
+        let snapshot = u.root_table_snapshot().unwrap();
+        assert!(Arc::ptr_eq(&snapshot, &u.root_table_snapshot().unwrap()));
+        let base = crate::constants::AMPERE_ROOT_TABLE_STRIDE;
+        assert_eq!(snapshot[base..base + 4], 0x1122_3344u32.to_le_bytes());
+
+        // Writing leaves the snapshot alone, repeating a value does not copy.
+        u.set_root_table_selector(1);
+        u.load_root_table_word(0x1122_3344);
+        assert!(Arc::ptr_eq(&snapshot, &u.root_table_snapshot().unwrap()));
+        u.set_root_table_selector(1);
+        u.load_root_table_word(0x5566_7788);
+        assert_eq!(snapshot[base..base + 4], 0x1122_3344u32.to_le_bytes());
+        assert_eq!(u.read_root_table_word(base as i32 / 4), 0x5566_7788);
+        assert_eq!(
+            u.root_table_copy().unwrap()[base..base + 4],
+            0x5566_7788u32.to_le_bytes()
+        );
     }
 
     #[test]

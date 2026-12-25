@@ -373,6 +373,13 @@ impl GpuAccessorTrait for DiskCacheGpuAccessor {
     }
 
     fn query_sampler_type(&self, handle: i32, cbuf_slot: i32) -> SamplerType {
+        if !self
+            .old_spec_state
+            .texture_registered(self.stage_index, handle, cbuf_slot)
+        {
+            self.set_error(DiskCacheLoadResult::MissingTextureDescriptor);
+            return SamplerType::TEXTURE_2D;
+        }
         self.new_spec_state
             .lock()
             .record_texture_sampler_type(self.stage_index, handle, cbuf_slot);
@@ -406,6 +413,13 @@ impl GpuAccessorTrait for DiskCacheGpuAccessor {
     }
 
     fn query_texture_format(&self, handle: i32, cbuf_slot: i32) -> TextureFormat {
+        if !self
+            .old_spec_state
+            .texture_registered(self.stage_index, handle, cbuf_slot)
+        {
+            self.set_error(DiskCacheLoadResult::MissingTextureDescriptor);
+            return TextureFormat::Unknown;
+        }
         self.new_spec_state
             .lock()
             .record_texture_format(self.stage_index, handle, cbuf_slot);
@@ -416,6 +430,13 @@ impl GpuAccessorTrait for DiskCacheGpuAccessor {
     }
 
     fn query_texture_coord_normalized(&self, handle: i32, cbuf_slot: i32) -> bool {
+        if !self
+            .old_spec_state
+            .texture_registered(self.stage_index, handle, cbuf_slot)
+        {
+            self.set_error(DiskCacheLoadResult::MissingTextureDescriptor);
+            return true;
+        }
         self.new_spec_state.lock().record_texture_coord_normalized(
             self.stage_index,
             handle,

@@ -3,7 +3,7 @@
 
 use ryujinx_common::configuration::AspectRatio;
 
-/// GPU texture-cache VRAM eviction strategy (mirrors Eden / Citron VRAM modes).
+/// GPU texture-cache VRAM eviction strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VramUsageMode {
     /// Tight eviction budget (25% VRAM, max 1.5 GiB) for 4–8 GiB GPUs / iGPUs
@@ -57,9 +57,14 @@ pub struct GraphicsConfig {
     pub enable_shader_cache: bool,
     /// Enables background/async shader & `VK_EXT_graphics_pipeline_library` pipeline compilation.
     pub enable_async_shader_compile: bool,
-    /// Optional Eden/Yuzu-style async skip-draw mode: skips drawing for 1 frame
+    /// Optional async skip-draw mode: skips drawing for 1 frame
     /// while a brand-new GPL shader library compiles off the GPU thread.
     pub skip_draw_while_compiling: bool,
+    /// Automatically profile host GPU/VRAM/CPU at startup and adapt runtime
+    /// resolution scale with hysteresis to hit `auto_target_fps`.
+    pub auto_performance_tune: bool,
+    /// Target frame rate in Hz for `auto_performance_tune` (`30`, `60`, `120`, `144`).
+    pub auto_target_fps: u32,
     /// Enables shader SPIR-V compilation on Vulkan.
     pub enable_spirv_compilation_on_vulkan: bool,
     /// Enables recompression of compressed textures not natively supported by
@@ -89,6 +94,8 @@ impl Default for GraphicsConfig {
             enable_shader_cache: false,
             enable_async_shader_compile: true,
             skip_draw_while_compiling: false,
+            auto_performance_tune: false,
+            auto_target_fps: 60,
             enable_spirv_compilation_on_vulkan: true,
             enable_texture_recompression: true,
             enable_color_space_passthrough: false,

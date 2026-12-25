@@ -4,9 +4,11 @@
 //! A Vulkan GPU buffer + the renderer-side registry mapping opaque
 //! [`BufferHandle`]s to live buffers.
 //!
-//! Buffers are host-visible and persistently mapped. When a buffer is idle on
+//! Buffers are host-visible and persistently mapped, except that discrete GPUs
+//! keep the ones the GPU reads most in unmapped VRAM. When a buffer is idle on
 //! the GPU (`last_used_submission <= retired_submission_id`), CPU `set_data`
-//! writes directly to mapped memory. When a buffer has already been referenced
+//! writes directly to mapped memory, or for VRAM queues a copy that runs ahead of
+//! the active command buffer. When a buffer has already been referenced
 //! by commands in the active or in-flight command buffer, `set_data` records an
 //! ordered GPU-side update (`vkCmdUpdateBuffer` or staging `vkCmdCopyBuffer`)
 //! onto the active command buffer so earlier draws in the same batch observe the
@@ -48,11 +50,12 @@ static SET_DATA_CPU_DIRECT: AtomicU64 = AtomicU64::new(0);
 static SET_DATA_GPU_RANGE: AtomicU64 = AtomicU64::new(0);
 static SET_DATA_GPU_BDA_ONLY: AtomicU64 = AtomicU64::new(0);
 static SET_DATA_GPU_SPARSE: AtomicU64 = AtomicU64::new(0);
+static SET_DATA_VRAM_IDLE: AtomicU64 = AtomicU64::new(0);
 
+use crate::memory::Allocation;
 use ash::vk;
 use gpu_allocator::MemoryLocation;
-use gpu_allocator::vulkan::Allocation;
-use ryujinx_graphics_gal::{BufferHandle, BufferRange};
+use ryujinx_graphics_gal::{BufferAccess, BufferHandle, BufferRange};
 
 use crate::VulkanError;
 use crate::cb_pool::DeferredResource;
@@ -68,7 +71,7 @@ const PRUNE_RANGES_THRESHOLD: usize = 128;
 
 /// Pipeline stages that read or write GPU buffers (narrower than `ALL_COMMANDS`
 /// so buffer hazards do not stall color/depth attachment output).
-fn buffer_pipeline_stages(device: &VulkanDevice) -> vk::PipelineStageFlags {
+pub(crate) fn buffer_pipeline_stages(device: &VulkanDevice) -> vk::PipelineStageFlags {
     let mut stages = vk::PipelineStageFlags::DRAW_INDIRECT
         | vk::PipelineStageFlags::VERTEX_INPUT
         | vk::PipelineStageFlags::VERTEX_SHADER
@@ -84,14 +87,62 @@ fn buffer_pipeline_stages(device: &VulkanDevice) -> vk::PipelineStageFlags {
     stages
 }
 
-/// One mid-render-pass staging mirror slice pointing into a persistently-mapped
-/// [`CommandRecorder`] staging chunk valid for the current submission.
+/// One staging mirror slice `[offset, offset + len)` pointing into a
+/// persistently-mapped [`CommandRecorder`](crate::cb_pool::CommandRecorder)
+/// staging chunk valid for the current submission.
 #[derive(Clone, Copy)]
-struct MirrorSlice {
-    offset: usize,
-    len: usize,
-    stg_buf: vk::Buffer,
-    stg_off: u64,
+pub(crate) struct MirrorSlice {
+    /// Byte offset in the mirrored (canonical) buffer.
+    pub(crate) offset: usize,
+    /// Byte length.
+    pub(crate) len: usize,
+    /// Staging buffer holding the bytes.
+    pub(crate) stg_buf: vk::Buffer,
+    /// Byte offset of the slice in `stg_buf`.
+    pub(crate) stg_off: u64,
+}
+
+/// Insert `new` into `segments` (sorted by offset, non-overlapping), cutting the
+/// bytes it supersedes out of older segments.
+///
+/// Keeping only the newest bytes per range makes overlap and coverage queries a
+/// binary search, and a range is served by one mirror exactly when it lies
+/// inside a single segment.
+pub(crate) fn insert_mirror_segment(segments: &mut Vec<MirrorSlice>, new: MirrorSlice) {
+    let new_end = new.offset + new.len;
+    let first = segments.partition_point(|m| m.offset + m.len <= new.offset);
+    let mut last = first;
+    let mut head = None;
+    let mut tail = None;
+    while let Some(old) = segments.get(last).copied() {
+        if old.offset >= new_end {
+            break;
+        }
+        let old_end = old.offset + old.len;
+        if old.offset < new.offset {
+            head = Some(MirrorSlice {
+                len: new.offset - old.offset,
+                ..old
+            });
+        }
+        if old_end > new_end {
+            tail = Some(MirrorSlice {
+                offset: new_end,
+                len: old_end - new_end,
+                stg_buf: old.stg_buf,
+                stg_off: old.stg_off + (new_end - old.offset) as u64,
+            });
+        }
+        last += 1;
+    }
+    if first == last {
+        segments.insert(first, new);
+    } else {
+        drop(segments.splice(
+            first..last,
+            head.into_iter().chain(std::iter::once(new)).chain(tail),
+        ));
+    }
 }
 
 /// Page granularity for lazy sparse CPU shadows enabling zero-split mid-pass
@@ -100,11 +151,152 @@ const SHADOW_PAGE_SIZE: usize = 4096;
 /// Maximum sparse shadow pages cached per buffer (16 MiB cap, auto-pruned on retirement).
 const MAX_SHADOW_PAGES: usize = 4096;
 
+/// Granularity at which [`HostShadow`] tracks which bytes the CPU knows.
+const SHADOW_BLOCK_SIZE: usize = 256;
+
+/// Largest copy or fill touching VRAM that is uploaded from the CPU when it knows
+/// the bytes, instead of ending the open render pass for a GPU command.
+const MAX_CPU_RELAYED_BYTES: usize = 256 * 1024;
+
+/// CPU copy of a buffer in VRAM the CPU cannot map, holding everything it wrote.
+///
+/// Reads that would otherwise need a GPU round-trip (partial-update composites,
+/// quad index expansion, guest reads of CPU data) are served from here. Blocks the
+/// GPU may have written are stale until the CPU overwrites them completely.
+struct HostShadow {
+    size: usize,
+    /// Allocated by the first CPU write, so GPU-only buffers cost no host memory.
+    bytes: Vec<u8>,
+    /// One bit per [`SHADOW_BLOCK_SIZE`] block.
+    stale: Vec<u64>,
+    /// [`VulkanDevice::bda_write_gen_fast`] value whose writes `stale` covers.
+    bda_write_gen: u64,
+}
+
+impl HostShadow {
+    fn new(size: usize, bda_write_gen: u64) -> Self {
+        let blocks = size.div_ceil(SHADOW_BLOCK_SIZE);
+        Self {
+            size,
+            bytes: Vec::new(),
+            stale: vec![0; blocks.div_ceil(64)],
+            bda_write_gen,
+        }
+    }
+
+    /// Call `f` with every `stale` word index covering `blocks` and the mask of the
+    /// covered bits in it.
+    fn for_each_word(blocks: std::ops::Range<usize>, mut f: impl FnMut(usize, u64)) {
+        let mut block = blocks.start;
+        while block < blocks.end {
+            let bit = block % 64;
+            let count = (64 - bit).min(blocks.end - block);
+            f(block / 64, (u64::MAX >> (64 - count)) << bit);
+            block += count;
+        }
+    }
+
+    /// Store a CPU write, returning whether it made any stale block valid.
+    fn write(&mut self, offset: usize, data: &[u8]) -> bool {
+        let end = offset.saturating_add(data.len()).min(self.size);
+        if offset >= end {
+            return false;
+        }
+        if self.bytes.is_empty() {
+            self.bytes = vec![0; self.size];
+        }
+        self.bytes[offset..end].copy_from_slice(&data[..end - offset]);
+        let last = if end == self.size {
+            end.div_ceil(SHADOW_BLOCK_SIZE)
+        } else {
+            end / SHADOW_BLOCK_SIZE
+        };
+        let stale = &mut self.stale;
+        let mut refreshed = false;
+        Self::for_each_word(offset.div_ceil(SHADOW_BLOCK_SIZE)..last, |word, mask| {
+            refreshed |= stale[word] & mask != 0;
+            stale[word] &= !mask;
+        });
+        refreshed
+    }
+
+    /// Note that the GPU may have written `[offset, offset + len)`.
+    fn mark_stale(&mut self, offset: usize, len: usize) {
+        let end = offset.saturating_add(len).min(self.size);
+        if offset >= end {
+            return;
+        }
+        let stale = &mut self.stale;
+        Self::for_each_word(
+            offset / SHADOW_BLOCK_SIZE..end.div_ceil(SHADOW_BLOCK_SIZE),
+            |word, mask| stale[word] |= mask,
+        );
+    }
+
+    fn mark_all_stale(&mut self) {
+        self.stale.fill(u64::MAX);
+    }
+
+    /// The bytes `[offset, offset + len)`, if the CPU knows all of them.
+    fn get(&self, offset: usize, len: usize) -> Option<&[u8]> {
+        let end = offset.checked_add(len)?;
+        let bytes = self.bytes.get(offset..end)?;
+        let mut valid = len > 0;
+        Self::for_each_word(
+            offset / SHADOW_BLOCK_SIZE..end.div_ceil(SHADOW_BLOCK_SIZE),
+            |word, mask| valid &= self.stale[word] & mask == 0,
+        );
+        valid.then_some(bytes)
+    }
+
+    /// Replace the bytes in `out`, read from the GPU at `offset`, with newer ones
+    /// the CPU wrote.
+    fn overlay(&self, offset: usize, out: &mut [u8]) {
+        let end = offset.saturating_add(out.len()).min(self.bytes.len());
+        let mut start = offset;
+        while start < end {
+            let block = start / SHADOW_BLOCK_SIZE;
+            let stop = ((block + 1) * SHADOW_BLOCK_SIZE).min(end);
+            if self.stale[block / 64] & (1 << (block % 64)) == 0 {
+                out[start - offset..stop - offset].copy_from_slice(&self.bytes[start..stop]);
+            }
+            start = stop;
+        }
+    }
+}
+
+/// Smallest buffer worth placing in VRAM.
+///
+/// Smaller ones fit the GPU's caches, and they are the ones the guest reads back:
+/// compute results, counters, indirect arguments. Out of the CPU's reach, every
+/// such read queues a GPU copy behind all frames submitted before it.
+const MIN_VRAM_BUFFER_SIZE: usize = 64 * 1024;
+
+/// Free VRAM below which it is left to textures and render targets.
+const MIN_FREE_VRAM_MIB: u64 = 768;
+
+/// Whether textures need the remaining VRAM more than buffers do: some already had
+/// to move to system memory, or little is left.
+const fn is_vram_scarce(spilled_bytes: u64, used_mib: u64, budget_mib: u64) -> bool {
+    spilled_bytes > 0 || budget_mib.saturating_sub(used_mib) < MIN_FREE_VRAM_MIB
+}
+
+/// Whether a buffer of `size` bytes created with `access` is worth placing in VRAM:
+/// explicitly device-local ones and, unless `vram_scarce`, those without a hint, but
+/// not small or streaming buffers or ones meant to be read back.
+fn prefers_vram(access: BufferAccess, size: usize, vram_scarce: impl FnOnce() -> bool) -> bool {
+    let memory = access & BufferAccess::MEMORY_TYPE_MASK;
+    size >= MIN_VRAM_BUFFER_SIZE
+        && !access.contains(BufferAccess::STREAM)
+        && (memory == BufferAccess::DEVICE_MEMORY
+            || (memory == BufferAccess::DEFAULT && !vram_scarce()))
+}
+
 /// Aliased `(virtual_off, backing_handle, backing_off, size)` span in a sparse virtual buffer.
 type SparseBackingSpan = (usize, BufferHandle, usize, usize);
 
-/// A host-visible, persistently-mapped Vulkan buffer with per-range submission
-/// tracking.
+/// A Vulkan buffer with per-range submission tracking, persistently mapped unless
+/// it lives in VRAM (see `HostShadow`).
 #[allow(clippy::struct_excessive_bools)]
 pub struct VulkanBuffer {
     buffer: vk::Buffer,
@@ -165,9 +357,9 @@ pub struct VulkanBuffer {
     /// Mirror epoch corresponding to `active_mirrors` (cleared lazily once
     /// `CommandRecorder::end_render_pass` flushes deferred copies and bumps the epoch).
     mirror_epoch: u64,
-    /// Active mid-render-pass staging mirrors for genuine `set_data` writes,
-    /// allowing read-only UBO/VB/IB draws in the same render pass to bind
-    /// updated bytes directly from staging memory.
+    /// Active staging mirrors for genuine `set_data` writes, sorted by offset and
+    /// non-overlapping (see [`insert_mirror_segment`]), allowing read-only
+    /// UBO/VB/IB bindings to use updated bytes directly from staging memory.
     active_mirrors: Vec<MirrorSlice>,
     /// Small read-only composite cache `(offset, len, write_gen, stg_buf, stg_off)`
     /// for `try_composite_mirror` results during `mirror_epoch` — kept separate
@@ -193,6 +385,11 @@ pub struct VulkanBuffer {
     /// [`BufferRegistry::get_device_address`], so `set_data` respects unretired
     /// BDA shader submissions even without explicit descriptor-set bindings.
     bda_exposed: bool,
+    /// Present when the memory is not mapped, so the CPU only reaches it through
+    /// GPU copies.
+    host_shadow: Option<HostShadow>,
+    /// VRAM reservation to return on deletion (`0` for host memory).
+    vram_bytes: u64,
 }
 
 /// Result of checking whether a read-only buffer binding can be served directly
@@ -286,6 +483,37 @@ impl BufferTable {
         slot.buffer.as_mut()
     }
 
+    #[inline]
+    fn get_two_mut(
+        &mut self,
+        a: BufferHandle,
+        b: BufferHandle,
+    ) -> Option<(&mut VulkanBuffer, &mut VulkanBuffer)> {
+        let raw_a = a.as_raw();
+        let raw_b = b.as_raw();
+        if raw_a == 0 || raw_b == 0 {
+            return None;
+        }
+        let idx_a = (raw_a & 0xFFFF_FFFF) as usize;
+        let idx_b = (raw_b & 0xFFFF_FFFF) as usize;
+        let gen_a = (raw_a >> 32) as u32;
+        let gen_b = (raw_b >> 32) as u32;
+        if idx_a == idx_b || idx_a >= self.slots.len() || idx_b >= self.slots.len() {
+            return None;
+        }
+        let (slot_a, slot_b) = if idx_a < idx_b {
+            let (left, right) = self.slots.split_at_mut(idx_b);
+            (&mut left[idx_a], &mut right[0])
+        } else {
+            let (left, right) = self.slots.split_at_mut(idx_a);
+            (&mut right[0], &mut left[idx_b])
+        };
+        if slot_a.generation != gen_a || slot_b.generation != gen_b {
+            return None;
+        }
+        Some((slot_a.buffer.as_mut()?, slot_b.buffer.as_mut()?))
+    }
+
     fn remove(&mut self, handle: BufferHandle) -> Option<VulkanBuffer> {
         let raw = handle.as_raw();
         if raw == 0 {
@@ -350,13 +578,10 @@ impl BufferTable {
 
 impl VulkanBuffer {
     /// Create a `size`-byte buffer usable for vertex/index/uniform/storage data
-    /// and transfers. When `sparse_compatible` is true, its backing allocation
-    /// offset and size are aligned to 64 KiB so it can back `vkQueueBindSparse`.
-    fn new(
-        device: &VulkanDevice,
-        size: usize,
-        sparse_compatible: bool,
-    ) -> Result<Self, VulkanError> {
+    /// and transfers, placed according to `access`. With
+    /// [`BufferAccess::SPARSE_COMPATIBLE`], its backing allocation offset and size
+    /// are aligned to 64 KiB so it can back `vkQueueBindSparse`.
+    fn new(device: &VulkanDevice, size: usize, access: BufferAccess) -> Result<Self, VulkanError> {
         let mut usage = vk::BufferUsageFlags::VERTEX_BUFFER
             | vk::BufferUsageFlags::INDEX_BUFFER
             | vk::BufferUsageFlags::UNIFORM_BUFFER
@@ -373,14 +598,40 @@ impl VulkanBuffer {
         if device.buffer_device_address_supported() {
             usage |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
         }
-        let is_host_cached = device.host_buffers_are_cached();
-        let min_align = if sparse_compatible { 65_536 } else { 1 };
-        let (buffer, allocation) = device.create_host_buffer_aligned(
-            size.max(1),
-            usage,
-            device.host_buffer_location(),
-            min_align,
-        )?;
+        let min_align = if access.contains(BufferAccess::SPARSE_COMPATIBLE) {
+            65_536
+        } else {
+            1
+        };
+        let vram_scarce = || {
+            let (used_mib, budget_mib) = device.vram_usage_mib();
+            is_vram_scarce(device.vram_spill_bytes(), used_mib, budget_mib)
+        };
+        let vram = if prefers_vram(access, size, vram_scarce) {
+            device.try_create_vram_buffer(size.max(1), usage, min_align)
+        } else {
+            None
+        };
+        let vram_bytes = if vram.is_some() {
+            size.max(1) as u64
+        } else {
+            0
+        };
+        let (buffer, allocation) = if let Some(created) = vram {
+            created
+        } else {
+            device.create_host_buffer_aligned(
+                size.max(1),
+                usage,
+                device.host_buffer_location(),
+                min_align,
+            )?
+        };
+        let is_host_cached = vram_bytes == 0 && device.host_buffers_are_cached();
+        let host_shadow = allocation
+            .mapped_ptr()
+            .is_none()
+            .then(|| HostShadow::new(size, device.bda_write_gen_fast()));
         let device_address = if device.buffer_device_address_supported() {
             let info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
             // SAFETY: `buffer` was created with `SHADER_DEVICE_ADDRESS` and bound to
@@ -420,6 +671,8 @@ impl VulkanBuffer {
             sparse_backings: None,
             is_sparse_aliased: false,
             bda_exposed: false,
+            host_shadow,
+            vram_bytes,
         })
     }
 
@@ -477,6 +730,8 @@ impl VulkanBuffer {
             sparse_backings: None,
             is_sparse_aliased: false,
             bda_exposed: false,
+            host_shadow: None,
+            vram_bytes: 0,
         })
     }
 
@@ -542,6 +797,8 @@ impl VulkanBuffer {
             sparse_backings: Some(backings),
             is_sparse_aliased: false,
             bda_exposed: false,
+            host_shadow: None,
+            vram_bytes: 0,
         })
     }
 
@@ -550,6 +807,58 @@ impl VulkanBuffer {
     #[inline]
     const fn is_sparse(&self) -> bool {
         self.allocation.is_none() && self.imported_memory.is_none()
+    }
+
+    /// True when this buffer lives in VRAM the CPU cannot map.
+    #[inline]
+    const fn is_unmapped_vram(&self) -> bool {
+        self.host_shadow.is_some()
+    }
+
+    /// The host shadow, with writes that leave no trace in the range tracking
+    /// (through raw device addresses or a sparse alias) accounted for.
+    fn current_shadow(&mut self, bda_write_gen: u64) -> Option<&mut HostShadow> {
+        let aliased = self.is_sparse_aliased;
+        let exposed = self.bda_exposed;
+        let shadow = self.host_shadow.as_mut()?;
+        if aliased || (exposed && shadow.bda_write_gen != bda_write_gen) {
+            shadow.mark_all_stale();
+            shadow.bda_write_gen = bda_write_gen;
+        }
+        Some(shadow)
+    }
+
+    /// Bytes `[offset, offset + len)` of a VRAM buffer, if the CPU knows them.
+    fn shadowed(&mut self, bda_write_gen: u64, offset: usize, len: usize) -> Option<&[u8]> {
+        self.current_shadow(bda_write_gen)?.get(offset, len)
+    }
+
+    /// Like [`Self::shadowed`], clamping to the end of the buffer.
+    fn read_shadow(&mut self, bda_write_gen: u64, offset: usize, size: usize) -> Option<Vec<u8>> {
+        let len = offset
+            .saturating_add(size)
+            .min(self.size)
+            .checked_sub(offset)?;
+        self.shadowed(bda_write_gen, offset, len)
+            .map(<[u8]>::to_vec)
+    }
+
+    /// Record a CPU write in the host shadow, returning whether bytes last written
+    /// by the GPU became known again. Bindings resolved earlier must then be
+    /// resolved anew, so that shaders writing them mark them stale again.
+    fn write_shadow(&mut self, bda_write_gen: u64, offset: usize, data: &[u8]) -> bool {
+        if self.is_sparse_aliased {
+            return false;
+        }
+        self.current_shadow(bda_write_gen)
+            .is_some_and(|shadow| shadow.write(offset, data))
+    }
+
+    /// Note that the GPU may have written `[offset, offset + len)`.
+    fn mark_shadow_stale(&mut self, offset: usize, len: usize) {
+        if let Some(shadow) = self.host_shadow.as_mut() {
+            shadow.mark_stale(offset, len);
+        }
     }
 
     /// The underlying Vulkan buffer handle.
@@ -581,19 +890,25 @@ impl VulkanBuffer {
         true
     }
 
+    /// First active mirror segment overlapping `[offset, offset + len)`.
+    fn first_overlapping_mirror(&self, offset: usize, len: usize) -> Option<MirrorSlice> {
+        let end = offset.saturating_add(len);
+        let idx = self
+            .active_mirrors
+            .partition_point(|m| m.offset + m.len <= offset);
+        self.active_mirrors
+            .get(idx)
+            .copied()
+            .filter(|m| m.offset < end)
+    }
+
     /// Whether any active mid-pass staging mirror overlaps `[offset, offset + len)`.
     fn has_overlapping_mirror(&mut self, cur_epoch: u64, offset: usize, len: usize) -> bool {
-        if !self.has_active_mirrors(cur_epoch) {
-            return false;
-        }
-        let end = offset.saturating_add(len);
-        self.active_mirrors
-            .iter()
-            .any(|m| offset < m.offset.saturating_add(m.len) && end > m.offset)
+        self.has_active_mirrors(cur_epoch) && self.first_overlapping_mirror(offset, len).is_some()
     }
 
     /// Record a mid-pass staging mirror `(offset, len) -> (stg_buf, stg_off)`
-    /// for `cur_epoch`, dropping any earlier mirror completely superseded by it.
+    /// for `cur_epoch`, superseding the overlapped bytes of any earlier mirror.
     fn record_mirror(
         &mut self,
         cur_epoch: u64,
@@ -613,17 +928,18 @@ impl VulkanBuffer {
             self.mirror_epoch = cur_epoch;
         }
         let new_end = offset.saturating_add(len);
-        self.active_mirrors
-            .retain(|m| !(offset <= m.offset && new_end >= m.offset.saturating_add(m.len)));
         self.composite_cache.retain(|&(c_off, c_len, _, _, _)| {
             !(offset < c_off.saturating_add(c_len) && new_end > c_off)
         });
-        self.active_mirrors.push(MirrorSlice {
-            offset,
-            len,
-            stg_buf,
-            stg_off,
-        });
+        insert_mirror_segment(
+            &mut self.active_mirrors,
+            MirrorSlice {
+                offset,
+                len,
+                stg_buf,
+                stg_off,
+            },
+        );
     }
 
     /// Look up whether `[offset, offset + len)` is cleanly canonical, fully
@@ -633,19 +949,91 @@ impl VulkanBuffer {
             return MirrorLookup::Canonical;
         }
         let end = offset.saturating_add(len);
-        for m in self.active_mirrors.iter().rev() {
-            let m_end = m.offset.saturating_add(m.len);
-            if offset < m_end && end > m.offset {
-                if m.offset <= offset && m_end >= end {
-                    return MirrorLookup::Mirrored(
-                        m.stg_buf,
-                        m.stg_off + (offset - m.offset) as u64,
-                    );
+        match self.first_overlapping_mirror(offset, len) {
+            None => MirrorLookup::Canonical,
+            Some(m) if m.offset <= offset && m.offset + m.len >= end => {
+                MirrorLookup::Mirrored(m.stg_buf, m.stg_off + (offset - m.offset) as u64)
+            }
+            Some(_) => MirrorLookup::NeedsFlush,
+        }
+    }
+
+    /// Returns `true` when every byte in `[offset, offset + len)` can be read
+    /// accurately on the CPU from either `shadow_pages` or clean canonical
+    /// mapped memory (no unretired real GPU writes, and every page lacking a
+    /// shadow entry has no unretired GPU upload or active mid-pass mirror).
+    fn can_read_host_shadow(
+        &mut self,
+        retired: u64,
+        cur_epoch: u64,
+        offset: usize,
+        len: usize,
+    ) -> bool {
+        if len == 0 || offset.saturating_add(len) > self.size {
+            return false;
+        }
+        if self.real_gpu_written_sub_for_range(retired, offset, len) != 0 {
+            return false;
+        }
+        let end = offset + len;
+        let first_page = offset / SHADOW_PAGE_SIZE;
+        let last_page = (end - 1) / SHADOW_PAGE_SIZE;
+        for page in first_page..=last_page {
+            if !self.shadow_pages.contains_key(&page) {
+                let p_start = (page * SHADOW_PAGE_SIZE).max(offset);
+                let p_end = ((page + 1) * SHADOW_PAGE_SIZE).min(end);
+                let p_len = p_end - p_start;
+                if self.gpu_update_sub_for_range(retired, p_start, p_len) != 0
+                    || self.has_overlapping_mirror(cur_epoch, p_start, p_len)
+                {
+                    return false;
                 }
-                return MirrorLookup::NeedsFlush;
             }
         }
-        MirrorLookup::Canonical
+        true
+    }
+
+    /// Copy `[offset, offset + len)` into `dst_ptr` by reading each 4 KiB page
+    /// from `shadow_pages` (when present) or canonical mapped `base_ptr`.
+    /// Caller must have verified [`Self::can_read_host_shadow`] and ensured
+    /// `dst_ptr` does not alias `self`'s mapped memory or `shadow_pages`.
+    unsafe fn copy_host_shadow_into(
+        &self,
+        base_ptr: *const u8,
+        offset: usize,
+        dst_ptr: *mut u8,
+        len: usize,
+    ) {
+        let end = offset + len;
+        let first_page = offset / SHADOW_PAGE_SIZE;
+        let last_page = (end - 1) / SHADOW_PAGE_SIZE;
+        for page in first_page..=last_page {
+            let page_base = page * SHADOW_PAGE_SIZE;
+            let ov_start = offset.max(page_base);
+            let ov_end = end.min(page_base + SHADOW_PAGE_SIZE);
+            let ov_len = ov_end - ov_start;
+            let dst_off = ov_start - offset;
+            if let Some(shadow) = self.shadow_pages.get(&page) {
+                let src_off = ov_start - page_base;
+                // SAFETY: caller guarantees `dst_ptr` covers `len` non-overlapping bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        shadow.as_ptr().add(src_off),
+                        dst_ptr.add(dst_off),
+                        ov_len,
+                    );
+                }
+            } else {
+                // SAFETY: caller guarantees canonical mapped allocation covers `[ov_start..ov_end]`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        base_ptr.add(ov_start),
+                        dst_ptr.add(dst_off),
+                        ov_len,
+                    );
+                }
+            }
+        }
     }
 
     /// Composite `[offset, offset + len)` into a read-only staging slice without
@@ -662,7 +1050,11 @@ impl VulkanBuffer {
         // Keep mid-pass staging composites bounded to full 64 KiB UBOs/VBs on
         // `HOST_CACHED` unified LLC devices (fast WB CPU reads), and to 8 KiB
         // on discrete WC buffers so uncached PCIe/WC reads never stall draws.
-        let max_composite_len = if self.is_host_cached { 65_536 } else { 8_192 };
+        let max_composite_len = if self.is_host_cached || self.is_unmapped_vram() {
+            65_536
+        } else {
+            8_192
+        };
         if len == 0 || len > max_composite_len || offset.saturating_add(len) > self.size {
             return None;
         }
@@ -674,6 +1066,17 @@ impl VulkanBuffer {
                     return Some((stg_buf, stg_off));
                 }
             }
+        }
+        if self.is_unmapped_vram() {
+            // The shadow already includes every queued CPU write, and bytes the GPU
+            // may have written are stale in it.
+            let bytes = self.shadowed(device.bda_write_gen_fast(), offset, len)?;
+            let (stg_buf, stg_off, dst_ptr) =
+                device.recorder().try_alloc_staging_readonly(device, len)?;
+            // SAFETY: `dst_ptr` covers `len` freshly allocated staging bytes.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst_ptr, len) };
+            self.remember_composite(cur_epoch, offset, len, stg_buf, stg_off);
+            return Some((stg_buf, stg_off));
         }
         if self.real_gpu_written_sub_for_range(retired, offset, len) != 0 {
             return None;
@@ -725,9 +1128,23 @@ impl VulkanBuffer {
                 }
             }
         }
-        // Store in the separate read-only `composite_cache` (NEVER in `active_mirrors`,
-        // which tracks only genuine mid-pass writes so neighboring ring-buffer offsets
-        // never falsely collide with a 64 KiB read-only composite).
+        self.remember_composite(cur_epoch, offset, len, stg_buf, stg_off);
+        Some((stg_buf, stg_off))
+    }
+
+    /// Cache a read-only composite for identical bindings later in `cur_epoch`.
+    ///
+    /// Stored in the separate read-only `composite_cache` (NEVER in `active_mirrors`,
+    /// which tracks only genuine mid-pass writes so neighboring ring-buffer offsets
+    /// never falsely collide with a 64 KiB read-only composite).
+    fn remember_composite(
+        &mut self,
+        cur_epoch: u64,
+        offset: usize,
+        len: usize,
+        stg_buf: vk::Buffer,
+        stg_off: u64,
+    ) {
         if self.mirror_epoch == cur_epoch {
             if self.composite_cache.len() >= 16 {
                 self.composite_cache.remove(0);
@@ -735,7 +1152,6 @@ impl VulkanBuffer {
             self.composite_cache
                 .push((offset, len, self.write_gen, stg_buf, stg_off));
         }
-        Some((stg_buf, stg_off))
     }
 
     /// Update any already-tracked `shadow_pages` overlapping `[offset, offset + data.len())`
@@ -806,7 +1222,7 @@ impl VulkanBuffer {
         let Some(base_ptr) = self
             .allocation
             .as_ref()
-            .and_then(gpu_allocator::vulkan::Allocation::mapped_ptr)
+            .and_then(crate::memory::Allocation::mapped_ptr)
             .map(|p| p.as_ptr().cast::<u8>())
         else {
             return;
@@ -863,6 +1279,7 @@ impl VulkanBuffer {
     /// the GPU (storage texel buffer, image->buffer, or range overflow).
     fn mark_real_gpu_written(&mut self, sub_id: u64) {
         self.shadow_pages.clear();
+        self.mark_shadow_stale(0, usize::MAX);
         if sub_id > self.real_gpu_written_submission {
             self.real_gpu_written_submission = sub_id;
         }
@@ -880,6 +1297,7 @@ impl VulkanBuffer {
         offset: usize,
         len: usize,
     ) {
+        self.mark_shadow_stale(offset, len);
         if !self.shadow_pages.is_empty() && len > 0 {
             let start = offset.min(self.size);
             let end = offset.saturating_add(len).min(self.size);
@@ -1084,7 +1502,7 @@ impl VulkanBuffer {
             }
         }
         self.write_gen = self.write_gen.wrapping_add(1);
-        if self.is_quad_index_source {
+        if self.is_quad_index_source && !self.is_unmapped_vram() {
             self.prune_pending_updates(retired);
             if !self.pending_overflow {
                 if self.pending_bytes.saturating_add(data.len()) <= MAX_PENDING_BYTES {
@@ -1352,6 +1770,9 @@ pub struct BufferRegistry {
     /// `copy` coordinate with batched command-buffer execution without forming
     /// an `Arc` cycle or taking a lock on every buffer write.
     device: OnceLock<Weak<VulkanDevice>>,
+    /// Held shared while a buffer is copied back outside the command recorder, so
+    /// that its deletion on another thread waits for the copy.
+    readback_gate: parking_lot::RwLock<()>,
 }
 
 // Lock poisoning is the only panic path in these methods (a poisoned lock means
@@ -1368,16 +1789,18 @@ impl BufferRegistry {
         self.device.get().and_then(Weak::upgrade)
     }
 
-    /// Create a buffer of `size` bytes and return its handle.
+    /// Create a host-visible buffer of `size` bytes and return its handle.
     ///
     /// # Errors
     ///
     /// Returns [`VulkanError`] if buffer creation fails.
     pub fn create(&self, device: &VulkanDevice, size: usize) -> Result<BufferHandle, VulkanError> {
-        self.create_with_access(device, size, false)
+        self.create_with_access(device, size, BufferAccess::HOST_MEMORY)
     }
 
-    /// Create a host-visible buffer with optional 64 KiB sparse-binding alignment.
+    /// Create a buffer of `size` bytes in the memory that suits `access`: VRAM for
+    /// large default and device-local buffers on discrete GPUs while enough of it is
+    /// free, host-visible memory otherwise.
     ///
     /// # Errors
     ///
@@ -1386,9 +1809,15 @@ impl BufferRegistry {
         &self,
         device: &VulkanDevice,
         size: usize,
-        sparse_compatible: bool,
+        access: BufferAccess,
     ) -> Result<BufferHandle, VulkanError> {
-        let buffer = VulkanBuffer::new(device, size, sparse_compatible)?;
+        // Without an attached device there is no recorder to upload through.
+        let access = if self.device.get().is_some() {
+            access
+        } else {
+            access | BufferAccess::STREAM
+        };
+        let buffer = VulkanBuffer::new(device, size, access)?;
         Ok(self.buffers.lock().expect("buffers").insert(buffer))
     }
 
@@ -1427,17 +1856,20 @@ impl BufferRegistry {
                 } else if let Some(backing) = buffers.get_mut(range.handle) {
                     let range_off = usize::try_from(range.offset).unwrap_or(0);
                     backing.is_sparse_aliased = true;
+                    if let Some(shadow) = backing.host_shadow.as_mut() {
+                        // Never consulted again: see `VulkanBuffer::current_shadow`.
+                        shadow.bytes = Vec::new();
+                    }
                     if backing.has_overlapping_mirror(cur_epoch, range_off, len) {
                         any_mirror = true;
                     }
                     if let Some(alloc) = backing.allocation.as_ref() {
-                        // SAFETY: `alloc` is owned by the live physical backing buffer
-                        // whose lifetime outlives this sparse alias (recreated before disposal).
-                        let memory = unsafe { alloc.memory() };
+                        // `alloc` belongs to the live physical backing buffer, which
+                        // outlives this sparse alias (recreated before disposal).
                         binds.push(vk::SparseMemoryBind {
                             resource_offset,
                             size: len as u64,
-                            memory,
+                            memory: alloc.memory(),
                             memory_offset: alloc.offset().saturating_add(range_off as u64),
                             flags: vk::SparseMemoryBindFlags::empty(),
                         });
@@ -1484,22 +1916,40 @@ impl BufferRegistry {
     /// or `0` if unknown or unsupported.
     #[must_use]
     pub fn get_device_address(&self, handle: BufferHandle) -> u64 {
-        self.buffers
+        let dev = self.attached_device();
+        let mirror_epoch = dev.as_ref().map_or(0, |d| d.mirror_epoch_fast());
+        let bda_write_gen = dev.as_ref().map_or(0, |d| d.bda_write_gen_fast());
+        let (addr, has_active_mirrors) = self
+            .buffers
             .lock()
             .expect("buffers")
             .get_mut(handle)
-            .map_or(0, |b| {
+            .map_or((0, false), |b| {
                 if b.device_address != 0 {
-                    b.bda_exposed = true;
+                    if !b.bda_exposed {
+                        b.bda_exposed = true;
+                        // Shaders could not reach this buffer until now.
+                        if let Some(shadow) = b.host_shadow.as_mut() {
+                            shadow.bda_write_gen = bda_write_gen;
+                        }
+                    }
+                    let active = mirror_epoch != 0 && b.has_active_mirrors(mirror_epoch);
+                    (b.device_address, active)
+                } else {
+                    (0, false)
                 }
-                b.device_address
-            })
+            });
+        if let Some(device) = dev.filter(|_| has_active_mirrors) {
+            device.set_has_bda_deferred_mirrors(true);
+        }
+        addr
     }
 
     /// Write `data` at `offset` into the buffer `handle` refers to.
     ///
     /// If the target byte range `[offset, offset + data.len())` does not overlap
-    /// any unretired GPU submission reference, writes directly to mapped memory
+    /// any unretired GPU submission reference, writes directly to mapped memory (or
+    /// queues a copy ahead of the active command buffer for VRAM)
     /// without breaking an open render pass. Only when a genuine byte-range
     /// hazard exists does this record an ordered GPU-side update onto the active
     /// command buffer.
@@ -1518,7 +1968,9 @@ impl BufferRegistry {
                 d.last_bda_submission_fast(),
             )
         });
-        let in_use_info = {
+        let bda_write_gen = dev.as_ref().map_or(0, |d| d.bda_write_gen_fast());
+        let mut idle_vram = None;
+        let (in_use_info, refreshed) = {
             let mut buffers = self.buffers.lock().expect("buffers");
             let Some(buffer) = buffers.get_mut(handle) else {
                 return;
@@ -1528,7 +1980,9 @@ impl BufferRegistry {
                 return;
             }
             let len = end - offset;
-            let bda_active_sub = if buffer.bda_exposed && last_bda_sub > retired {
+            let refreshed = buffer.write_shadow(bda_write_gen, offset, &data[..len]);
+            let bda_exposed = buffer.bda_exposed;
+            let bda_active_sub = if bda_exposed && last_bda_sub > retired {
                 last_bda_sub
             } else {
                 0
@@ -1538,7 +1992,7 @@ impl BufferRegistry {
                 if diag_sd {
                     SET_DATA_GPU_SPARSE.fetch_add(1, AtomicOrdering::Relaxed);
                 }
-                Some((buffer.handle(), len, current_sub, false, 3u8))
+                Some((buffer.handle(), len, current_sub, false, 3u8, bda_exposed))
             } else if let Some((max_sub, covered_in_current)) =
                 buffer.range_in_use_state(retired, current_sub, offset, len)
             {
@@ -1566,6 +2020,7 @@ impl BufferRegistry {
                     eff_sub,
                     covered_in_current,
                     mirror_code,
+                    bda_exposed,
                 ))
             } else if bda_active_sub > 0 {
                 if diag_sd {
@@ -1578,7 +2033,20 @@ impl BufferRegistry {
                 } else {
                     0u8
                 };
-                Some((buffer.handle(), len, bda_active_sub, false, mirror_code))
+                Some((
+                    buffer.handle(),
+                    len,
+                    bda_active_sub,
+                    false,
+                    mirror_code,
+                    bda_exposed,
+                ))
+            } else if buffer.is_unmapped_vram() {
+                if diag_sd {
+                    SET_DATA_VRAM_IDLE.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+                idle_vram = Some((buffer.handle(), len));
+                None
             } else {
                 if diag_sd {
                     SET_DATA_CPU_DIRECT.fetch_add(1, AtomicOrdering::Relaxed);
@@ -1595,11 +2063,28 @@ impl BufferRegistry {
                 None
             };
             drop(buffers);
-            res
+            (res, refreshed)
         };
+        if let Some(device) = dev.as_ref() {
+            if refreshed {
+                device.bump_mirror_bucket_gen(handle);
+            }
+            if let Some((vk_buf, len)) = idle_vram {
+                self.upload_idle_vram(device, handle, vk_buf, offset, &data[..len], retired);
+                if let Some(t0) = t_prof {
+                    ryujinx_common::performance_counter::perf_prof::record_vk_buf_set(
+                        u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                        false,
+                    );
+                }
+                return;
+            }
+        }
 
-        if let (Some((vk_buf, len, max_sub, covered_in_current, mirror_code)), Some(device)) =
-            (in_use_info, dev)
+        if let (
+            Some((vk_buf, len, max_sub, covered_in_current, mirror_code, bda_exposed)),
+            Some(device),
+        ) = (in_use_info, dev)
         {
             // Only poll fences when every referencing submission is already
             // submitted (`max_sub < current_sub`); a range referenced by the
@@ -1613,14 +2098,22 @@ impl BufferRegistry {
                     if let Some(buffer) = buffers.get_mut(handle) {
                         let bda_still_busy = buffer.bda_exposed && last_bda_sub > polled;
                         if !bda_still_busy && !buffer.is_range_in_use(polled, offset, len) {
-                            if buffer.is_quad_index_source {
-                                buffer.prune_pending_updates(polled);
-                            }
-                            buffer.write(offset, &data[..len]);
-                            buffer.update_existing_shadow_pages(polled, offset, &data[..len]);
-                            buffer.write_gen = buffer.write_gen.wrapping_add(1);
-                            if let Some(alloc) = buffer.allocation.as_ref() {
-                                device.flush_allocation(alloc, offset as u64, len as u64);
+                            if buffer.is_unmapped_vram() {
+                                drop(buffers);
+                                let slice = &data[..len];
+                                self.upload_idle_vram(
+                                    &device, handle, vk_buf, offset, slice, polled,
+                                );
+                            } else {
+                                if buffer.is_quad_index_source {
+                                    buffer.prune_pending_updates(polled);
+                                }
+                                buffer.write(offset, &data[..len]);
+                                buffer.update_existing_shadow_pages(polled, offset, &data[..len]);
+                                buffer.write_gen = buffer.write_gen.wrapping_add(1);
+                                if let Some(alloc) = buffer.allocation.as_ref() {
+                                    device.flush_allocation(alloc, offset as u64, len as u64);
+                                }
                             }
                             if let Some(t0) = t_prof {
                                 ryujinx_common::performance_counter::perf_prof::record_vk_buf_set(
@@ -1638,10 +2131,10 @@ impl BufferRegistry {
             };
 
             let slice = &data[..len];
-            // Mid-render-pass mirror fast path: copy small updates into a
-            // 256-byte-aligned staging slice WITHOUT ending the open render pass;
-            // subsequent read-only draws bind the mirror directly and the copy
-            // back to `vk_buf` is batched automatically when the pass ends.
+            // Mirror fast path: copy small updates into a staging slice WITHOUT
+            // ending the open render pass or recording a barrier. Read-only
+            // bindings use the mirror directly, and the copy back to `vk_buf` is
+            // batched until something needs the canonical buffer.
             let can_mirror = mirror_code == 0;
             if can_mirror {
                 let mirror = device.recorder().try_alloc_mirror_upload(
@@ -1649,6 +2142,7 @@ impl BufferRegistry {
                     vk_buf,
                     offset as u64,
                     slice,
+                    bda_exposed,
                 );
                 if let Some((sub_id, stg_buf, stg_off, _stg_ptr, cur_epoch)) = mirror {
                     if diag_rpe_bcp_enabled() {
@@ -1727,6 +2221,87 @@ impl BufferRegistry {
                 false,
             );
         }
+    }
+
+    /// Upload `data` into a range of a VRAM buffer that no submission after
+    /// `retired` references, ahead of the active command buffer. This is what a
+    /// direct memory write is for mapped buffers: it never ends a render pass, and
+    /// everything recorded from here on sees the new bytes.
+    fn upload_idle_vram(
+        &self,
+        device: &VulkanDevice,
+        handle: BufferHandle,
+        dst: vk::Buffer,
+        offset: usize,
+        data: &[u8],
+        retired: u64,
+    ) {
+        let queued = device
+            .recorder()
+            .queue_prologue_upload(device, dst, offset as u64, data);
+        let sub_id = match queued {
+            Ok(sub_id) => sub_id,
+            Err(err) => {
+                tracing::error!(%err, len = data.len(), "VRAM buffer upload failed");
+                return;
+            }
+        };
+        if let Some(buffer) = self.buffers.lock().expect("buffers").get_mut(handle) {
+            buffer.canonical_gpu_update_sub = buffer.canonical_gpu_update_sub.max(sub_id);
+            buffer.mark_gpu_update(sub_id, retired, offset, data);
+            // A second write before the copy executes has to be ordered after it.
+            buffer.mark_range_used(sub_id, retired, offset, data.len());
+        }
+        device.recorder().flush_heavy_prologue(device);
+    }
+
+    /// Read `size` bytes at `offset` of a buffer without a CPU mapping. GPU writes
+    /// the caller depends on must have retired.
+    fn read_unmapped(
+        &self,
+        device: &VulkanDevice,
+        handle: BufferHandle,
+        offset: usize,
+        size: usize,
+    ) -> Vec<u8> {
+        let _gate = self.readback_gate.read();
+        let (vk_buf, len, is_sparse) = {
+            let Some(res) = self
+                .buffers
+                .lock()
+                .expect("buffers")
+                .get(handle)
+                .map(|buffer| {
+                    let end = offset.saturating_add(size).min(buffer.size);
+                    (
+                        buffer.handle(),
+                        end.saturating_sub(offset),
+                        buffer.is_sparse(),
+                    )
+                })
+            else {
+                return Vec::new();
+            };
+            res
+        };
+        if is_sparse {
+            return Self::read_via_staging(device, vk_buf, offset, len);
+        }
+        let mut bytes = device
+            .read_retired_buffer(vk_buf, offset, len)
+            .unwrap_or_else(|_| Self::read_via_staging(device, vk_buf, offset, len));
+        // CPU writes still queued for the GPU are newer than what it returned.
+        let bda_write_gen = device.bda_write_gen_fast();
+        if let Some(shadow) = self
+            .buffers
+            .lock()
+            .expect("buffers")
+            .get_mut(handle)
+            .and_then(|b| b.current_shadow(bda_write_gen))
+        {
+            shadow.overlay(offset, &mut bytes);
+        }
+        bytes
     }
 
     /// Record an ordered GPU-side buffer update onto `device`'s active command
@@ -1812,7 +2387,7 @@ impl BufferRegistry {
         Some(sub_id)
     }
 
-    /// Reads `len` bytes at `offset` from a sparse (non-host-mapped) `VkBuffer`
+    /// Reads `len` bytes at `offset` from a `VkBuffer` without a host mapping
     /// by copying into a temporary `GpuToCpu` staging buffer and waiting for completion.
     fn read_via_staging(
         device: &VulkanDevice,
@@ -1919,18 +2494,19 @@ impl BufferRegistry {
     ) {
         out.clear();
         let attached = self.attached_device();
-        let sparse_fallback = {
-            let buffers = self.buffers.lock().expect("buffers");
-            buffers.get(handle).and_then(|b| {
-                b.is_sparse().then(|| {
-                    let end = offset.saturating_add(size).min(b.size);
-                    (b.handle(), end.saturating_sub(offset))
-                })
-            })
-        };
-        if let Some((vk_buf, len)) = sparse_fallback {
+        let (is_sparse, is_vram) = self
+            .buffers
+            .lock()
+            .expect("buffers")
+            .get(handle)
+            .map_or((false, false), |b| (b.is_sparse(), b.is_unmapped_vram()));
+        if is_vram {
+            *out = self.get_data(handle, offset, size);
+            return;
+        }
+        if is_sparse {
             if let Some(device) = attached.as_ref() {
-                *out = Self::read_via_staging(device, vk_buf, offset, len);
+                *out = self.read_unmapped(device, handle, offset, size);
             }
             return;
         }
@@ -2041,8 +2617,15 @@ impl BufferRegistry {
         if let Some(device) = attached.as_ref() {
             let retired_fast = device.retired_submission_id_fast();
             let cur_epoch = device.mirror_epoch_fast();
+            let bda_write_gen = device.bda_write_gen_fast();
             let (gpu_written_sub, has_mirrors) = {
                 let mut buffers = self.buffers.lock().expect("buffers");
+                if let Some(bytes) = buffers
+                    .get_mut(handle)
+                    .and_then(|b| b.read_shadow(bda_write_gen, offset, size))
+                {
+                    return bytes;
+                }
                 buffers.get_mut(handle).map_or((0, false), |b| {
                     let has_m = b.has_overlapping_mirror(cur_epoch, offset, size);
                     let real_sub = b.real_gpu_written_sub_for_range(retired_fast, offset, size);
@@ -2066,12 +2649,12 @@ impl BufferRegistry {
                 }
             }
         }
-        let (vk_buf, len) = {
+        {
             let buffers = self.buffers.lock().expect("buffers");
             let Some(buffer) = buffers.get(handle) else {
                 return Vec::new();
             };
-            if !buffer.is_sparse() {
+            if !buffer.is_sparse() && !buffer.is_unmapped_vram() {
                 if let (Some(device), Some(alloc)) = (attached.as_ref(), buffer.allocation.as_ref())
                 {
                     let end = offset.saturating_add(size).min(buffer.size);
@@ -2081,29 +2664,31 @@ impl BufferRegistry {
                 }
                 return buffer.read(offset, size);
             }
-            let end = offset.saturating_add(size).min(buffer.size);
-            (buffer.handle(), end.saturating_sub(offset))
-        };
-        if let Some(device) = attached.as_ref() {
-            return Self::read_via_staging(device, vk_buf, offset, len);
         }
-        Vec::new()
+        attached.as_ref().map_or_else(Vec::new, |device| {
+            self.read_unmapped(device, handle, offset, size)
+        })
     }
 
     /// Read `size` bytes at `offset` directly from the buffer's persistently
     /// mapped memory after the caller has already waited on the corresponding
     /// GPU sync (`wait_sync`), without touching the render thread, breaking an
-    /// active render pass, or forcing a mid-frame queue submission.
+    /// active render pass, or forcing a mid-frame queue submission. VRAM buffers are
+    /// copied back by a small submission of their own.
     #[must_use]
     #[allow(clippy::significant_drop_tightening)]
     pub fn get_data_synced(&self, handle: BufferHandle, offset: usize, size: usize) -> Vec<u8> {
         let attached = self.attached_device();
-        let sparse_read = {
-            let buffers = self.buffers.lock().expect("buffers");
-            let Some(buffer) = buffers.get(handle) else {
+        let bda_write_gen = attached.as_ref().map_or(0, |d| d.bda_write_gen_fast());
+        {
+            let mut buffers = self.buffers.lock().expect("buffers");
+            let Some(buffer) = buffers.get_mut(handle) else {
                 return Vec::new();
             };
-            if !buffer.is_sparse() {
+            if let Some(bytes) = buffer.read_shadow(bda_write_gen, offset, size) {
+                return bytes;
+            }
+            if !buffer.is_sparse() && !buffer.is_unmapped_vram() {
                 if let (Some(device), Some(alloc)) = (attached.as_ref(), buffer.allocation.as_ref())
                 {
                     let end = offset.saturating_add(size).min(buffer.size);
@@ -2113,13 +2698,10 @@ impl BufferRegistry {
                 }
                 return buffer.read(offset, size);
             }
-            let end = offset.saturating_add(size).min(buffer.size);
-            (buffer.handle(), end.saturating_sub(offset))
-        };
-        if let Some(device) = attached.as_ref() {
-            return Self::read_via_staging(device, sparse_read.0, offset, sparse_read.1);
         }
-        Vec::new()
+        attached.as_ref().map_or_else(Vec::new, |device| {
+            self.read_unmapped(device, handle, offset, size)
+        })
     }
 
     /// Fill `size` bytes at `offset` of `handle` with the 32-bit `value`
@@ -2141,6 +2723,13 @@ impl BufferRegistry {
                     let end = offset.saturating_add(size).min(b.size);
                     let total_len = end.saturating_sub(offset);
                     if total_len == 0 {
+                        return;
+                    }
+                    if b.is_unmapped_vram() && total_len <= MAX_CPU_RELAYED_BYTES {
+                        drop(buffers);
+                        let mut data = value.to_le_bytes().repeat(total_len.div_ceil(4));
+                        data.truncate(total_len);
+                        self.set_data(handle, offset, &data);
                         return;
                     }
                     let bda_busy = b.bda_exposed && last_bda_sub > retired;
@@ -2340,6 +2929,44 @@ impl BufferRegistry {
         }
     }
 
+    /// The bytes a copy involving a VRAM buffer would transfer, if the CPU knows
+    /// them already and can upload them without a GPU copy command.
+    #[allow(clippy::significant_drop_tightening)]
+    fn vram_copy_known_bytes(
+        &self,
+        device: &VulkanDevice,
+        src: BufferHandle,
+        dst: BufferHandle,
+        src_offset: usize,
+        dst_offset: usize,
+        size: usize,
+    ) -> Option<Vec<u8>> {
+        let retired = device.retired_submission_id_fast();
+        let mut buffers = self.buffers.lock().expect("buffers");
+        let (dst_vram, dst_avail) = buffers
+            .get(dst)
+            .map(|d| (d.is_unmapped_vram(), d.size.saturating_sub(dst_offset)))?;
+        let s = buffers.get_mut(src)?;
+        let len = size.min(s.size.saturating_sub(src_offset)).min(dst_avail);
+        if len == 0 || len > MAX_CPU_RELAYED_BYTES {
+            return None;
+        }
+        if s.is_unmapped_vram() {
+            return s.read_shadow(device.bda_write_gen_fast(), src_offset, len);
+        }
+        let readable = dst_vram
+            && s.is_host_cached
+            && !s.is_sparse()
+            && !s.is_sparse_aliased
+            && !(s.bda_exposed && device.last_bda_submission_fast() > retired)
+            && s.real_gpu_written_sub_for_range(retired, src_offset, len) == 0
+            && s.gpu_update_sub_for_range(retired, src_offset, len) == 0
+            && !s.has_overlapping_mirror(device.mirror_epoch_fast(), src_offset, len);
+        let alloc = s.allocation.as_ref().filter(|_| readable)?;
+        device.invalidate_allocation(alloc, src_offset as u64, len as u64);
+        Some(s.read(src_offset, len))
+    }
+
     /// Copy `size` bytes from `src` at `src_offset` to `dst` at `dst_offset`.
     /// Records `vkCmdCopyBuffer` on the active command buffer when attached to a
     /// device, or copies mapped memory directly in standalone tests.
@@ -2356,6 +2983,12 @@ impl BufferRegistry {
             return;
         }
         if let Some(device) = self.attached_device() {
+            if let Some(bytes) =
+                self.vram_copy_known_bytes(&device, src, dst, src_offset, dst_offset, size)
+            {
+                self.set_data(dst, dst_offset, &bytes);
+                return;
+            }
             let retired = device.retired_submission_id_fast();
             let cur_epoch = device.mirror_epoch_fast();
             let last_bda_sub = device.last_bda_submission_fast();
@@ -2439,101 +3072,103 @@ impl BufferRegistry {
                                 }
                             }
                         }
-                    } else {
-                        let src_ok: Result<*const u8, u8> = match buffers.get_mut(src) {
-                            Some(s) => {
-                                let bda_busy = s.bda_exposed && last_bda_sub > retired;
-                                if s.is_sparse()
-                                    || s.is_sparse_aliased
-                                    || !s.is_host_cached
-                                    || bda_busy
+                    } else if let Some((s, d)) = buffers.get_two_mut(src, dst) {
+                        let s_bda_busy = s.bda_exposed && last_bda_sub > retired;
+                        let d_bda_busy = d.bda_exposed && last_bda_sub > retired;
+                        if s.is_sparse()
+                            || s.is_sparse_aliased
+                            || !s.is_host_cached
+                            || s_bda_busy
+                            || d.is_sparse()
+                            || d.is_sparse_aliased
+                            || d_bda_busy
+                        {
+                            miss_reason = 4;
+                        } else if d.is_range_in_use(retired, dst_offset, copy_size)
+                            || d.real_gpu_written_sub_for_range(retired, dst_offset, copy_size) != 0
+                            || d.gpu_update_sub_for_range(retired, dst_offset, copy_size) != 0
+                            || d.has_overlapping_mirror(cur_epoch, dst_offset, copy_size)
+                        {
+                            miss_reason = 3;
+                        } else {
+                            let s_clean_canonical = s
+                                .real_gpu_written_sub_for_range(retired, src_offset, copy_size)
+                                == 0
+                                && s.gpu_update_sub_for_range(retired, src_offset, copy_size) == 0
+                                && !s.has_overlapping_mirror(cur_epoch, src_offset, copy_size);
+                            let s_shadow_ok = !s_clean_canonical
+                                && !s.shadow_pages.is_empty()
+                                && s.can_read_host_shadow(
+                                    retired, cur_epoch, src_offset, copy_size,
+                                );
+                            if !s_clean_canonical && !s_shadow_ok {
+                                miss_reason = 2;
+                            } else if let (Some(s_alloc), Some(d_alloc)) =
+                                (s.allocation.as_ref(), d.allocation.as_ref())
+                            {
+                                if let (Some(s_ptr), Some(d_ptr)) =
+                                    (s_alloc.mapped_ptr(), d_alloc.mapped_ptr())
                                 {
-                                    Err(4)
-                                } else if s
-                                    .real_gpu_written_sub_for_range(retired, src_offset, copy_size)
-                                    != 0
-                                    || s.gpu_update_sub_for_range(retired, src_offset, copy_size)
-                                        != 0
-                                    || s.has_overlapping_mirror(cur_epoch, src_offset, copy_size)
-                                {
-                                    Err(2)
-                                } else if let Some(alloc) = s.allocation.as_ref() {
-                                    alloc.mapped_ptr().map_or(Err(4), |ptr| {
-                                        device.invalidate_allocation(
-                                            alloc,
-                                            src_offset as u64,
-                                            copy_size as u64,
-                                        );
-                                        Ok(ptr.as_ptr().cast::<u8>().cast_const())
-                                    })
-                                } else {
-                                    Err(4)
-                                }
-                            }
-                            None => Err(4),
-                        };
-                        match src_ok {
-                            Err(reason) => miss_reason = reason,
-                            Ok(src_base) => {
-                                if let Some(d) = buffers.get_mut(dst) {
-                                    let bda_busy = d.bda_exposed && last_bda_sub > retired;
-                                    if d.is_sparse() || d.is_sparse_aliased || bda_busy {
-                                        miss_reason = 4;
-                                    } else if d.is_range_in_use(retired, dst_offset, copy_size)
-                                        || d.real_gpu_written_sub_for_range(
-                                            retired, dst_offset, copy_size,
-                                        ) != 0
-                                        || d.gpu_update_sub_for_range(
-                                            retired, dst_offset, copy_size,
-                                        ) != 0
-                                        || d.has_overlapping_mirror(
-                                            cur_epoch, dst_offset, copy_size,
-                                        )
-                                    {
-                                        miss_reason = 3;
-                                    } else if let Some(alloc) = d.allocation.as_ref() {
-                                        if let Some(ptr) = alloc.mapped_ptr() {
-                                            let dst_base = ptr.as_ptr().cast::<u8>();
-                                            // SAFETY: distinct buffers held under `buffers` lock,
-                                            // both slices in-bounds, `src` clean, `dst` idle on GPU.
-                                            unsafe {
-                                                std::ptr::copy_nonoverlapping(
-                                                    src_base.add(src_offset),
-                                                    dst_base.add(dst_offset),
-                                                    copy_size,
-                                                );
-                                            }
-                                            device.flush_allocation(
-                                                alloc,
-                                                dst_offset as u64,
-                                                copy_size as u64,
+                                    device.invalidate_allocation(
+                                        s_alloc,
+                                        src_offset as u64,
+                                        copy_size as u64,
+                                    );
+                                    let src_base = s_ptr.as_ptr().cast::<u8>().cast_const();
+                                    let dst_base = d_ptr.as_ptr().cast::<u8>();
+                                    if s_clean_canonical {
+                                        // SAFETY: distinct buffers held under `buffers` lock,
+                                        // both slices in-bounds, `src` clean, `dst` idle on GPU.
+                                        unsafe {
+                                            std::ptr::copy_nonoverlapping(
+                                                src_base.add(src_offset),
+                                                dst_base.add(dst_offset),
+                                                copy_size,
                                             );
-                                            if !d.shadow_pages.is_empty() {
-                                                let copied = unsafe {
-                                                    std::slice::from_raw_parts(
-                                                        dst_base.add(dst_offset),
-                                                        copy_size,
-                                                    )
-                                                };
-                                                d.update_existing_shadow_pages(
-                                                    retired, dst_offset, copied,
-                                                );
-                                            }
-                                            if d.is_quad_index_source {
-                                                d.prune_pending_updates(retired);
-                                            }
-                                            d.write_gen = d.write_gen.wrapping_add(1);
-                                            host_done = true;
-                                        } else {
-                                            miss_reason = 4;
                                         }
                                     } else {
-                                        miss_reason = 4;
+                                        // SAFETY: `s.can_read_host_shadow` verified every page is
+                                        // backed by `shadow_pages` or clean mapped memory; distinct
+                                        // `d` is idle on GPU and in-bounds for `copy_size`.
+                                        unsafe {
+                                            s.copy_host_shadow_into(
+                                                src_base,
+                                                src_offset,
+                                                dst_base.add(dst_offset),
+                                                copy_size,
+                                            );
+                                        }
                                     }
+                                    device.flush_allocation(
+                                        d_alloc,
+                                        dst_offset as u64,
+                                        copy_size as u64,
+                                    );
+                                    if !d.shadow_pages.is_empty() {
+                                        let copied = unsafe {
+                                            std::slice::from_raw_parts(
+                                                dst_base.add(dst_offset),
+                                                copy_size,
+                                            )
+                                        };
+                                        d.update_existing_shadow_pages(retired, dst_offset, copied);
+                                    }
+                                    if d.is_quad_index_source {
+                                        d.prune_pending_updates(retired);
+                                    }
+                                    d.write_gen = d.write_gen.wrapping_add(1);
+                                    host_done = true;
+                                } else {
+                                    miss_reason = 4;
                                 }
+                            } else {
+                                miss_reason = 4;
                             }
                         }
+                    } else {
+                        miss_reason = 4;
                     }
+                    drop(buffers);
                     if host_done {
                         if diag_rpe_bcp_enabled() {
                             RPE_BCP_COPY_FAST.fetch_add(1, AtomicOrdering::Relaxed);
@@ -2738,6 +3373,17 @@ impl BufferRegistry {
             .map(VulkanBuffer::handle)
     }
 
+    /// Look up `(vk::Buffer, size_bytes)` for `handle` without marking any GPU
+    /// use (for creating views; draws mark the ranges they actually read).
+    #[must_use]
+    pub(crate) fn vk_buffer_and_size(&self, handle: BufferHandle) -> Option<(vk::Buffer, usize)> {
+        self.buffers
+            .lock()
+            .expect("buffers")
+            .get(handle)
+            .map(|b| (b.handle(), b.size()))
+    }
+
     /// Acquire a single mutable lock over all registered buffers so draw setup
     /// can resolve and range-mark every bound buffer without repeated locking.
     #[must_use]
@@ -2870,6 +3516,13 @@ impl BufferRegistry {
     pub fn delete(&self, device: &VulkanDevice, handle: BufferHandle) {
         let removed = self.buffers.lock().expect("buffers").remove(handle);
         if let Some(mut buffer) = removed {
+            if buffer.is_unmapped_vram() || buffer.is_sparse() {
+                // Outlast readbacks that looked the handle up before its removal.
+                drop(self.readback_gate.write());
+            }
+            if buffer.vram_bytes > 0 {
+                device.release_vram_buffer(buffer.vram_bytes);
+            }
             device.bump_buf_resolve_gen();
             // Do NOT bump `buf_delete_gen` here: `defer_drop` checks
             // `persistent_ref_buffers.contains(vk_buf)` and only retires
@@ -2936,9 +3589,10 @@ impl BufferRegistry {
         let sd_rng = SET_DATA_GPU_RANGE.swap(0, AtomicOrdering::Relaxed);
         let sd_bda = SET_DATA_GPU_BDA_ONLY.swap(0, AtomicOrdering::Relaxed);
         let sd_sp = SET_DATA_GPU_SPARSE.swap(0, AtomicOrdering::Relaxed);
-        if sd_cpu + sd_rng + sd_bda + sd_sp > 0 {
+        let sd_vram = SET_DATA_VRAM_IDLE.swap(0, AtomicOrdering::Relaxed);
+        if sd_cpu + sd_rng + sd_bda + sd_sp + sd_vram > 0 {
             eprintln!(
-                "[diag-set-data] cpu={sd_cpu} gpu_range={sd_rng} gpu_bda_only={sd_bda} gpu_sparse={sd_sp}"
+                "[diag-set-data] cpu={sd_cpu} vram_idle={sd_vram} gpu_range={sd_rng} gpu_bda_only={sd_bda} gpu_sparse={sd_sp}"
             );
         }
     }
@@ -2949,8 +3603,12 @@ impl BufferRegistry {
         device.bump_buf_resolve_gen();
         device.bump_buf_delete_gen();
         let _ = device.flush_and_wait();
+        let _gate = self.readback_gate.write();
         let mut buffers = self.buffers.lock().expect("buffers");
         for mut buffer in buffers.drain_all() {
+            if buffer.vram_bytes > 0 {
+                device.release_vram_buffer(buffer.vram_bytes);
+            }
             if let Some(mem) = buffer.imported_memory.take() {
                 // SAFETY: GPU idle after `flush_and_wait`.
                 unsafe {
@@ -3156,6 +3814,25 @@ impl BufferRegistryGuard<'_> {
         }
     }
 
+    /// Note that a shader can write anywhere from `offset` to the end of `handle`,
+    /// even beyond the range the guest declared, so CPU copies of those bytes are
+    /// not trusted anymore.
+    pub(crate) fn mark_shader_writable_from(&mut self, handle: BufferHandle, offset: usize) {
+        let Some(buf) = self.guard.get_mut(handle) else {
+            return;
+        };
+        buf.mark_shadow_stale(offset, usize::MAX);
+        let Some(backings) = buf.sparse_backings.clone() else {
+            return;
+        };
+        for &(span_off, backing, backing_off, span_size) in backings.iter() {
+            let skipped = offset.saturating_sub(span_off).min(span_size);
+            if let Some(b) = self.guard.get_mut(backing) {
+                b.mark_shadow_stale(backing_off + skipped, span_size - skipped);
+            }
+        }
+    }
+
     /// Record that submission `sub_id` may write to `[offset, offset + len)` of
     /// `handle` on the GPU.
     pub(crate) fn mark_gpu_written_range(
@@ -3196,8 +3873,215 @@ impl BufferRegistryGuard<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::BufferRegistry;
+    use super::{
+        BufferRegistry, HostShadow, MIN_FREE_VRAM_MIB, MIN_VRAM_BUFFER_SIZE, MirrorSlice,
+        insert_mirror_segment, is_vram_scarce, prefers_vram,
+    };
     use crate::device::VulkanDevice;
+    use ryujinx_graphics_gal::BufferAccess;
+
+    #[test]
+    fn host_shadow_serves_only_bytes_the_cpu_wrote_last() {
+        let mut shadow = HostShadow::new(1000, 0);
+        assert!(shadow.get(0, 16).is_none(), "nothing written yet");
+        assert!(!shadow.write(0, &[1; 1000]));
+        assert_eq!(shadow.get(250, 12), Some(&[1u8; 12][..]));
+        assert!(shadow.get(990, 11).is_none(), "out of bounds");
+
+        // GPU writes to block 1 (`256..512`) hide any range touching it.
+        shadow.mark_stale(300, 4);
+        assert!(shadow.get(255, 2).is_none());
+        assert!(shadow.get(0, 256).is_some() && shadow.get(512, 488).is_some());
+        // Rewriting part of the block is not enough to know the rest of it.
+        assert!(!shadow.write(300, &[2; 64]));
+        assert!(shadow.get(300, 64).is_none());
+        assert!(shadow.write(256, &[3; 256]));
+        assert_eq!(shadow.get(256, 256), Some(&[3u8; 256][..]));
+
+        // The short last block counts as rewritten once its end is reached.
+        shadow.mark_all_stale();
+        assert!(shadow.write(768, &[4; 232]));
+        assert_eq!(shadow.get(768, 232), Some(&[4u8; 232][..]));
+
+        // Bytes read back from the GPU keep only what the CPU has not replaced.
+        let mut read_back = vec![9u8; 300];
+        shadow.overlay(700, &mut read_back);
+        assert_eq!(&read_back[..68], &[9u8; 68]);
+        assert_eq!(&read_back[68..], &[4u8; 232]);
+    }
+
+    #[test]
+    fn host_shadow_tracks_ranges_across_mask_words() {
+        let blocks = 200;
+        let mut shadow = HostShadow::new(blocks * 256, 0);
+        shadow.write(0, &vec![0; blocks * 256]);
+        shadow.mark_stale(60 * 256, 100 * 256);
+        for block in 0..blocks {
+            let stale = (60..160).contains(&block);
+            assert_eq!(
+                shadow.get(block * 256, 256).is_none(),
+                stale,
+                "block {block}"
+            );
+        }
+        shadow.mark_stale(0, usize::MAX);
+        assert!(shadow.get((blocks - 1) * 256, 1).is_none());
+    }
+
+    #[test]
+    fn only_gpu_heavy_buffers_prefer_vram() {
+        let prefers = |access| prefers_vram(access, MIN_VRAM_BUFFER_SIZE, || false);
+        assert!(prefers(BufferAccess::DEFAULT));
+        assert!(prefers(
+            BufferAccess::DEVICE_MEMORY | BufferAccess::SPARSE_COMPATIBLE
+        ));
+        for access in [
+            BufferAccess::HOST_MEMORY,
+            BufferAccess::DEVICE_MEMORY_MAPPED,
+            BufferAccess::STREAM,
+            BufferAccess::DEVICE_MEMORY | BufferAccess::STREAM,
+        ] {
+            assert!(!prefers(access), "{access:?}");
+        }
+    }
+
+    #[test]
+    fn small_buffers_stay_in_host_memory() {
+        for access in [BufferAccess::DEFAULT, BufferAccess::DEVICE_MEMORY] {
+            for size in [0, 4096, 57_344, MIN_VRAM_BUFFER_SIZE - 1] {
+                assert!(
+                    !prefers_vram(access, size, || false),
+                    "{access:?} of {size} bytes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unhinted_buffers_leave_scarce_vram_to_textures() {
+        let size = 16 * MIN_VRAM_BUFFER_SIZE;
+        assert!(!prefers_vram(BufferAccess::DEFAULT, size, || true));
+        assert!(prefers_vram(BufferAccess::DEVICE_MEMORY, size, || true));
+
+        assert!(!is_vram_scarce(0, 1000, 1000 + MIN_FREE_VRAM_MIB));
+        assert!(is_vram_scarce(0, 1001, 1000 + MIN_FREE_VRAM_MIB));
+        assert!(is_vram_scarce(1, 0, 24_576), "textures spilled before");
+        assert!(is_vram_scarce(0, 3300, 3214), "over budget");
+    }
+
+    #[test]
+    fn vram_buffers_round_trip_without_a_mapping() {
+        const SIZE: usize = MIN_VRAM_BUFFER_SIZE;
+        let Ok(mut device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        device.force_vram_buffers();
+        let device = std::sync::Arc::new(device);
+        let registry = BufferRegistry::default();
+        registry.attach_device(&device);
+        let create = || {
+            registry
+                .create_with_access(&device, SIZE, BufferAccess::DEVICE_MEMORY)
+                .expect("create buffer")
+        };
+        let (a, b) = (create(), create());
+
+        let mut expected: Vec<u8> = (0..SIZE).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        registry.set_data(a, 0, &expected);
+        // Overlaps an upload that has not executed yet, so it must land after it.
+        registry.set_data(a, 100, &[0xEE; 50]);
+        expected[100..150].fill(0xEE);
+        assert_eq!(registry.get_data(a, 0, SIZE), expected, "CPU-known bytes");
+
+        // As if a shader had written the buffer: reads must come from the GPU.
+        let distrust = |handle| {
+            registry.mark_gpu_written_ranges(
+                &[(handle, 0, usize::MAX)],
+                device.current_submission_id_fast(),
+                device.retired_submission_id_fast(),
+            );
+        };
+        distrust(a);
+        assert_eq!(registry.get_data(a, 0, SIZE), expected, "bytes on the GPU");
+
+        registry.copy(a, b, 96, 32, 64);
+        registry.fill(b, 200, 16, 0xAABB_CCDD);
+        distrust(b);
+        assert_eq!(registry.get_data(b, 32, 64), &expected[96..160]);
+        assert_eq!(
+            registry.get_data(b, 200, 16),
+            [0xDD, 0xCC, 0xBB, 0xAA].repeat(4)
+        );
+
+        device.flush_and_wait().expect("flush");
+        assert_eq!(registry.get_data_synced(a, 90, 20), &expected[90..110]);
+
+        // The guest reads it back, so its owner moves it to host memory: a new
+        // buffer takes over the bytes, and the old one goes away.
+        let demoted = registry
+            .create_with_access(&device, SIZE, BufferAccess::HOST_MEMORY)
+            .expect("create host buffer");
+        registry.copy(a, demoted, 0, 0, SIZE);
+        registry.delete(&device, a);
+        device.flush_and_wait().expect("flush copy");
+        {
+            let mut buffers = registry.buffers.lock().expect("buffers");
+            let buffer = buffers.get_mut(demoted).expect("demoted");
+            assert!(!buffer.is_unmapped_vram());
+            drop(buffers);
+        }
+        assert_eq!(registry.get_data_synced(demoted, 0, SIZE), expected);
+
+        registry.delete(&device, demoted);
+        registry.delete(&device, b);
+        assert_eq!(device.vram_buffer_bytes(), 0, "reservations returned");
+        registry.clear(&device);
+    }
+
+    #[test]
+    fn mirror_segments_keep_newest_bytes_per_range() {
+        let slice = |offset: usize, len: usize, stg_off: u64| MirrorSlice {
+            offset,
+            len,
+            stg_buf: ash::vk::Buffer::null(),
+            stg_off,
+        };
+        // Replay overlapping writes against a byte-accurate model. Each write gets
+        // its own staging region, so a staging offset identifies the writer.
+        let writes = [
+            (256usize, 256usize),
+            (0, 64),
+            (300, 20),
+            (512, 128),
+            (250, 12),
+            (60, 200),
+            (256, 256),
+            (0, 640),
+            (639, 1),
+            (100, 0x100),
+        ];
+        let mut segments: Vec<MirrorSlice> = Vec::new();
+        let mut model = vec![None::<u64>; 1024];
+        for (i, &(offset, len)) in writes.iter().enumerate() {
+            let base = (i as u64 + 1) * 4096;
+            insert_mirror_segment(&mut segments, slice(offset, len, base));
+            for (k, cell) in model[offset..offset + len].iter_mut().enumerate() {
+                *cell = Some(base + k as u64);
+            }
+
+            let mut seen = vec![None::<u64>; model.len()];
+            let mut prev_end = 0;
+            for seg in &segments {
+                assert!(seg.len > 0 && seg.offset >= prev_end, "sorted and disjoint");
+                prev_end = seg.offset + seg.len;
+                for k in 0..seg.len {
+                    seen[seg.offset + k] = Some(seg.stg_off + k as u64);
+                }
+            }
+            assert_eq!(seen, model, "after write #{i}");
+        }
+    }
 
     #[test]
     fn buffer_set_get_round_trips() {
@@ -3310,6 +4194,126 @@ mod tests {
                 )
             );
         }
+
+        registry.clear(&device);
+    }
+
+    #[test]
+    fn non_bda_mirror_does_not_flag_bda_deferred_mirrors() {
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        if !device.buffer_device_address_supported() {
+            eprintln!("skipping: BDA unavailable");
+            return;
+        }
+        let device = std::sync::Arc::new(device);
+        let registry = BufferRegistry::default();
+        registry.attach_device(&device);
+        let ubo = registry.create(&device, 4096).expect("create ubo");
+        let bda_buf = registry.create(&device, 4096).expect("create bda_buf");
+
+        // Mirror an active mid-pass write on a non-BDA buffer by calling
+        // `try_alloc_mirror_upload` through `set_data`? Even simpler: verify
+        // `get_device_address` promotes an already-mirrored buffer and that
+        // non-BDA mirrors leave `has_bda_deferred_mirrors_fast()` false.
+        device.set_has_deferred_mirrors(false);
+        device.set_has_bda_deferred_mirrors(false);
+        {
+            let cur_epoch = device.mirror_epoch_fast();
+            let mut buffers = registry.buffers.lock().expect("buffers");
+            buffers.get_mut(ubo).expect("ubo").record_mirror(
+                cur_epoch,
+                0,
+                64,
+                ash::vk::Buffer::null(),
+                0,
+            );
+            drop(buffers);
+        }
+        device.set_has_deferred_mirrors(true);
+        assert!(device.has_deferred_mirrors_fast());
+        assert!(
+            !device.has_bda_deferred_mirrors_fast(),
+            "non-BDA mirror must not trip BDA deferred mirror flag"
+        );
+
+        // Exposing `ubo` via `get_device_address` while it already has an active
+        // mid-pass mirror must conservatively arm `has_bda_deferred_mirrors`.
+        let ubo_addr = registry.get_device_address(ubo);
+        assert_ne!(ubo_addr, 0);
+        assert!(
+            device.has_bda_deferred_mirrors_fast(),
+            "promoting an actively mirrored buffer to BDA must arm BDA mirror flush"
+        );
+
+        // Clean state for `bda_buf`: clearing flags leaves both false.
+        device.set_has_deferred_mirrors(false);
+        device.set_has_bda_deferred_mirrors(false);
+        let bda_addr = registry.get_device_address(bda_buf);
+        assert_ne!(bda_addr, 0);
+        assert!(!device.has_bda_deferred_mirrors_fast());
+
+        registry.clear(&device);
+    }
+
+    #[test]
+    fn copy_reads_shadow_pages_without_gpu_copy_on_host_cached() {
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        if !device.host_buffers_are_cached() {
+            eprintln!("skipping: non-HOST_CACHED discrete GPU");
+            return;
+        }
+        let device = std::sync::Arc::new(device);
+        let registry = BufferRegistry::default();
+        registry.attach_device(&device);
+
+        let src = registry.create(&device, 8192).expect("create src");
+        let dst = registry.create(&device, 8192).expect("create dst");
+        let base_bytes = vec![0x11u8; 8192];
+        registry.set_data(src, 0, &base_bytes);
+        registry.fill(dst, 0, 8192, 0);
+
+        // Simulate an in-flight mid-pass mirrored upload to `[256..512)` on `src`:
+        // shadow page 0 has `0x5A` while canonical mapped memory still has `0x11`,
+        // and `src` has an active mirror + unretired `gpu_update` (but NO `real_gpu_written`).
+        let updated = [0x5Au8; 256];
+        let cur_epoch = device.mirror_epoch_fast().max(1);
+        let retired = device.retired_submission_id_fast();
+        let future_sub = retired.saturating_add(10);
+        {
+            if let Some(s) = registry.buffers.lock().expect("buffers").get_mut(src) {
+                s.update_shadow_pages_for_gpu_write(retired, 256, &updated);
+                s.record_mirror(cur_epoch, 256, 256, ash::vk::Buffer::null(), 0);
+                s.mark_gpu_update(future_sub, retired, 256, &updated);
+                s.mark_range_used(future_sub, retired, 256, 256);
+            } else {
+                panic!("src");
+            }
+        }
+
+        // Copy `[0..4096)` (spanning shadowed page 0) into idle `dst`: must succeed
+        // via host shadow copy without marking `dst` as `real_gpu_written`.
+        registry.copy(src, dst, 0, 0, 4096);
+        let dst_real_written = {
+            let mut buffers = registry.buffers.lock().expect("buffers");
+            buffers
+                .get_mut(dst)
+                .expect("dst")
+                .real_gpu_written_sub_for_range(retired, 0, 4096)
+        };
+        assert_eq!(
+            dst_real_written, 0,
+            "host shadow copy must bypass GPU vkCmdCopyBuffer and leave dst clean"
+        );
+        let out = registry.get_data(dst, 0, 1024);
+        assert_eq!(&out[0..256], &[0x11u8; 256]);
+        assert_eq!(&out[256..512], &updated);
+        assert_eq!(&out[512..1024], &[0x11u8; 512]);
 
         registry.clear(&device);
     }

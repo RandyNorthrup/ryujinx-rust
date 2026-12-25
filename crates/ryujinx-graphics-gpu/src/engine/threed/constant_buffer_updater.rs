@@ -12,8 +12,11 @@
 //! as method arguments instead. Callers read `UniformBufferState` from
 //! state before calling, and write back offset changes after.
 
+use std::sync::Arc;
+
 use ryujinx_memory::range::AddressRange;
 
+use crate::engine::guest_write_journal::GuestWriteJournal;
 use crate::engine::threed::ShaderType;
 use crate::engine::threed::state_structs::UniformBufferState;
 use crate::memory::buffer_cache::BufferCache;
@@ -39,19 +42,27 @@ pub struct ConstantBufferUpdater {
     ub_index: usize,
     /// Cached uniform data words.
     ub_data: [i32; UNIFORM_DATA_CACHE_SIZE],
+    /// Where flushed updates are recorded.
+    guest_writes: Arc<GuestWriteJournal>,
 }
 
 impl ConstantBufferUpdater {
     /// Creates a new constant buffer updater.
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             ub_begin_cpu_address: 0,
             ub_follow_up_address: 0,
             ub_byte_count: 0,
             ub_index: 0,
             ub_data: [0i32; UNIFORM_DATA_CACHE_SIZE],
+            guest_writes: Arc::default(),
         }
+    }
+
+    /// Records flushed updates in `guest_writes` from now on.
+    pub fn share_guest_writes(&mut self, guest_writes: Arc<GuestWriteJournal>) {
+        self.guest_writes = guest_writes;
     }
 
     /// Binds a uniform buffer for the vertex shader stage.
@@ -162,7 +173,8 @@ impl ConstantBufferUpdater {
         let enable = (argument & 1) != 0;
         let index = ((argument >> 4) & 0x1f) as usize;
         if index >= crate::constants::TOTAL_GP_UNIFORM_BUFFERS {
-            if std::env::var_os("RYUJINX_CB_TRACE").is_some() {
+            static CB_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *CB_TRACE.get_or_init(|| std::env::var_os("RYUJINX_CB_TRACE").is_some()) {
                 eprintln!(
                     "[cb-hi] stage={shader_type:?} index={index} enable={enable} va={:#x} size={:#x}",
                     uniform_buffer.address.pack(),
@@ -217,6 +229,9 @@ impl ConstantBufferUpdater {
                     self.ub_byte_count as usize,
                 )
             };
+
+            self.guest_writes
+                .record_gpu_va(memory_manager, start_gpu_va, self.ub_byte_count);
 
             let same_page = (start_gpu_va ^ self.ub_follow_up_address.saturating_sub(1)) < 0x1000;
             if same_page {

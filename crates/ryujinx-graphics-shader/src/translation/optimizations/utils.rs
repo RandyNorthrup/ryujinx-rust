@@ -114,11 +114,14 @@ pub fn find_def_in_block(block: &BasicBlock, var_id: i32) -> Option<usize> {
     })
 }
 
-/// Resolves a phi node to the most relevant source for `current_block`.
+/// Resolves a phi node, `COPY`, or `CONDITIONAL_SELECT` chain to the most
+/// relevant source for `current_block`.
 ///
-/// Prefers sources whose predecessor block has matching branch conditions.
-/// If all sources but one are `Undefined`, returns the defined one.
-/// Falls back to the original source operand.
+/// Prefers sources whose predecessor block or dominating branch condition
+/// matches `current_block` (recovering static/indexed handles even when
+/// branchless if-conversion or deferred Ampere commits replaced a predicated
+/// branch + phi with `CONDITIONAL_SELECT`). If all sources but one are
+/// `Undefined`, returns the defined one. Falls back to the original operand.
 #[must_use]
 pub fn find_last_operation(
     source: Operand,
@@ -127,43 +130,292 @@ pub fn find_last_operation(
     phi_nodes: &[PhiNode],
     recurse: bool,
 ) -> Operand {
-    // Find the phi node that defines this source.
-    let Some(phi) = find_phi_for_operand(source, phi_nodes) else {
+    find_last_operation_inner(source, blocks, current_block_index, phi_nodes, recurse, 0)
+}
+
+fn find_last_operation_inner(
+    source: Operand,
+    blocks: &[BasicBlock],
+    current_block_index: usize,
+    phi_nodes: &[PhiNode],
+    recurse: bool,
+    depth: usize,
+) -> Operand {
+    if depth >= 8 {
+        return source;
+    }
+
+    // 1. Resolve `PhiNode` definitions via matching branch conditions or
+    //    single-defined-arm elimination.
+    if let Some(phi) = find_phi_for_operand(source, phi_nodes) {
+        let mut undef_count = 0usize;
+
+        for i in (0..phi.sources_count()).rev() {
+            let phi_block = phi.block(i);
+            let phi_source = *phi.source(i);
+
+            if block_conditions_match(blocks, current_block_index, phi_block) {
+                return if recurse {
+                    find_last_operation_inner(
+                        phi_source,
+                        blocks,
+                        current_block_index,
+                        phi_nodes,
+                        true,
+                        depth + 1,
+                    )
+                } else {
+                    phi_source
+                };
+            }
+
+            if recurse
+                && (find_phi_for_operand(phi_source, phi_nodes).is_some()
+                    || is_copy_or_select(blocks, phi_source))
+            {
+                let matched = find_last_operation_inner(
+                    phi_source,
+                    blocks,
+                    current_block_index,
+                    phi_nodes,
+                    false,
+                    depth + 1,
+                );
+                if matched != phi_source {
+                    return matched;
+                }
+            } else if phi_source.op_type == OperandType::Undefined {
+                undef_count += 1;
+            }
+        }
+
+        // If all sources but one are undefined, use the defined one.
+        if undef_count == phi.sources_count().saturating_sub(1) {
+            for i in (0..phi.sources_count()).rev() {
+                let phi_source = *phi.source(i);
+                if phi_source.op_type != OperandType::Undefined {
+                    return find_last_operation_inner(
+                        phi_source,
+                        blocks,
+                        current_block_index,
+                        phi_nodes,
+                        recurse,
+                        depth + 1,
+                    );
+                }
+            }
+        }
+
+        return source;
+    }
+
+    // 2. Resolve `COPY` and branchless `CONDITIONAL_SELECT` definitions
+    //    (emitted by predicated if-conversion and deferred Ampere commits).
+    let Some(op) = find_def_op_in_blocks(blocks, source) else {
         return source;
     };
 
-    let mut undef_count = 0usize;
-
-    for i in (0..phi.sources_count()).rev() {
-        let phi_block = phi.block(i);
-        let phi_source = *phi.source(i);
-
-        if block_conditions_match(blocks, current_block_index, phi_block) {
-            return phi_source;
-        }
-
-        if recurse && find_phi_for_operand(phi_source, phi_nodes).is_some() {
-            let matched =
-                find_last_operation(phi_source, blocks, current_block_index, phi_nodes, false);
-            if matched != phi_source {
-                return matched;
-            }
-        } else if phi_source.op_type == OperandType::Undefined {
-            undef_count += 1;
-        }
+    if op.inst == Instruction::COPY && op.sources_count() == 1 {
+        return find_last_operation_inner(
+            *op.source(0),
+            blocks,
+            current_block_index,
+            phi_nodes,
+            recurse,
+            depth + 1,
+        );
     }
 
-    // If all sources but one are undefined, use the defined one.
-    if undef_count == phi.sources_count() - 1 {
-        for i in (0..phi.sources_count()).rev() {
-            let phi_source = *phi.source(i);
-            if phi_source.op_type != OperandType::Undefined {
-                return phi_source;
-            }
+    if op.inst.opcode() == Instruction::CONDITIONAL_SELECT.opcode() && op.sources_count() >= 3 {
+        let sel_cond = *op.source(0);
+        let t_val = *op.source(1);
+        let f_val = *op.source(2);
+
+        let chosen =
+            if t_val.op_type == OperandType::Undefined && f_val.op_type != OperandType::Undefined {
+                Some(f_val)
+            } else if (f_val.op_type == OperandType::Undefined
+                && t_val.op_type != OperandType::Undefined)
+                || is_same_operand(t_val, f_val)
+            {
+                Some(t_val)
+            } else {
+                dominating_condition_truth(blocks, current_block_index, sel_cond)
+                    .map(|is_true| if is_true { t_val } else { f_val })
+            };
+
+        if let Some(arm) = chosen {
+            return find_last_operation_inner(
+                arm,
+                blocks,
+                current_block_index,
+                phi_nodes,
+                recurse,
+                depth + 1,
+            );
         }
     }
 
     source
+}
+
+fn is_copy_or_select(blocks: &[BasicBlock], operand: Operand) -> bool {
+    find_def_op_in_blocks(blocks, operand).is_some_and(|op| {
+        (op.inst == Instruction::COPY && op.sources_count() == 1)
+            || (op.inst.opcode() == Instruction::CONDITIONAL_SELECT.opcode()
+                && op.sources_count() >= 3)
+    })
+}
+
+/// Walks single-predecessor (and simple 1-level diamond) dominators of
+/// `current_block_index` to determine whether `sel_cond` is statically known
+/// to be `true` or `false` on entry to `current_block_index`.
+fn dominating_condition_truth(
+    blocks: &[BasicBlock],
+    current_block_index: usize,
+    sel_cond: Operand,
+) -> Option<bool> {
+    let mut cur = current_block_index;
+    for _ in 0..16 {
+        let preds = &blocks[cur].predecessors;
+        if preds.len() == 1 {
+            let pred_idx = preds[0];
+            if pred_idx == cur {
+                break;
+            }
+            let pred = &blocks[pred_idx];
+            if let Some(op) = pred.operations.last().and_then(IrNode::as_operation) {
+                if is_conditional_branch(op.inst) && op.sources_count() >= 1 {
+                    let branch_truth = if pred.next() == Some(cur) && pred.branch() != Some(cur) {
+                        Some(op.inst.bits() == Instruction::BRANCH_IF_FALSE.bits())
+                    } else if pred.branch() == Some(cur) && pred.next() != Some(cur) {
+                        Some(op.inst.bits() == Instruction::BRANCH_IF_TRUE.bits())
+                    } else {
+                        None
+                    };
+                    if let Some(truth) = branch_truth {
+                        if let Some(matched) =
+                            match_condition_truth(*op.source(0), truth, sel_cond, blocks, 0)
+                        {
+                            return Some(matched);
+                        }
+                    }
+                }
+            }
+            cur = pred_idx;
+        } else if preds.len() == 2 {
+            let p0 = &blocks[preds[0]].predecessors;
+            let p1 = &blocks[preds[1]].predecessors;
+            if p0.len() == 1 && p1.len() == 1 && p0[0] == p1[0] && p0[0] != cur {
+                cur = p0[0];
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+/// Unwraps `COPY` chains on a condition operand.
+fn unwrap_copy(mut operand: Operand, blocks: &[BasicBlock]) -> Operand {
+    for _ in 0..8 {
+        if let Some(op) = find_def_op_in_blocks(blocks, operand) {
+            if op.inst == Instruction::COPY && op.sources_count() == 1 {
+                operand = *op.source(0);
+                continue;
+            }
+        }
+        break;
+    }
+    operand
+}
+
+/// Determines if knowing `branch_cond == branch_truth` proves `sel_cond` is
+/// `true` or `false`.
+fn match_condition_truth(
+    branch_cond: Operand,
+    branch_truth: bool,
+    sel_cond: Operand,
+    blocks: &[BasicBlock],
+    depth: usize,
+) -> Option<bool> {
+    if depth >= 6 {
+        return None;
+    }
+    let branch_cond = unwrap_copy(branch_cond, blocks);
+    let sel_cond = unwrap_copy(sel_cond, blocks);
+
+    if is_same_condition(branch_cond, sel_cond, blocks) {
+        return Some(branch_truth);
+    }
+
+    if let Some(sel_op) = find_def_op_in_blocks(blocks, sel_cond) {
+        if sel_op.inst == Instruction::LOGICAL_NOT && sel_op.sources_count() == 1 {
+            if let Some(m) = match_condition_truth(
+                branch_cond,
+                branch_truth,
+                *sel_op.source(0),
+                blocks,
+                depth + 1,
+            ) {
+                return Some(!m);
+            }
+        }
+    }
+
+    if let Some(br_op) = find_def_op_in_blocks(blocks, branch_cond) {
+        if br_op.inst == Instruction::LOGICAL_NOT && br_op.sources_count() == 1 {
+            return match_condition_truth(
+                *br_op.source(0),
+                !branch_truth,
+                sel_cond,
+                blocks,
+                depth + 1,
+            );
+        }
+        if branch_truth && br_op.inst == Instruction::LOGICAL_AND && br_op.sources_count() >= 2 {
+            if let Some(m) =
+                match_condition_truth(*br_op.source(0), true, sel_cond, blocks, depth + 1)
+            {
+                return Some(m);
+            }
+            if let Some(m) =
+                match_condition_truth(*br_op.source(1), true, sel_cond, blocks, depth + 1)
+            {
+                return Some(m);
+            }
+        }
+        if !branch_truth && br_op.inst == Instruction::LOGICAL_OR && br_op.sources_count() >= 2 {
+            if let Some(m) =
+                match_condition_truth(*br_op.source(0), false, sel_cond, blocks, depth + 1)
+            {
+                return Some(m);
+            }
+            if let Some(m) =
+                match_condition_truth(*br_op.source(1), false, sel_cond, blocks, depth + 1)
+            {
+                return Some(m);
+            }
+        }
+        if let Some(sel_op) = find_def_op_in_blocks(blocks, sel_cond) {
+            let is_int_cmp = !br_op.inst.intersects(Instruction::FP32 | Instruction::FP64)
+                && !sel_op
+                    .inst
+                    .intersects(Instruction::FP32 | Instruction::FP64);
+            let is_inverted_eq = is_int_cmp
+                && ((br_op.inst.opcode() == Instruction::COMPARE_EQUAL.opcode()
+                    && sel_op.inst.opcode() == Instruction::COMPARE_NOT_EQUAL.opcode())
+                    || (br_op.inst.opcode() == Instruction::COMPARE_NOT_EQUAL.opcode()
+                        && sel_op.inst.opcode() == Instruction::COMPARE_EQUAL.opcode()));
+            if is_inverted_eq && are_all_sources_equal(br_op, sel_op) {
+                return Some(!branch_truth);
+            }
+        }
+    }
+
+    None
 }
 
 /// Finds a phi node whose destination matches the given operand.
@@ -222,6 +474,8 @@ fn find_def_op_in_blocks(blocks: &[BasicBlock], operand: Operand) -> Option<&Ope
 /// Returns `true` if two condition operands are equivalent (mirrors C#
 /// `Utils.IsSameCondition`).
 fn is_same_condition(current: Operand, query: Operand, blocks: &[BasicBlock]) -> bool {
+    let current = unwrap_copy(current, blocks);
+    let query = unwrap_copy(query, blocks);
     if is_same_operand(current, query) {
         return true;
     }
@@ -294,5 +548,48 @@ mod tests {
         let blocks = vec![b0, b1, b2, b3];
         let resolved = find_last_operation(phi_dest, &blocks, 3, &[phi], true);
         assert_eq!(resolved, handle_a);
+    }
+
+    #[test]
+    fn find_last_operation_resolves_conditional_select_via_dominating_branch() {
+        let pred = Operand::local(10);
+        let sel_dest = Operand::local(11);
+        let handle_true = Operand::from_cbuf(2, 20);
+        let handle_false = Operand::constant(0);
+
+        // Block 0: sel_dest = ConditionalSelect(pred, c[2][20], 0);
+        //          BranchIfFalse(pred) -> next=1 (pred==true), branch=2 (pred==false)
+        let mut b0 = BasicBlock::new();
+        b0.index = 0;
+        b0.operations.push(IrNode::Op(Operation::with_dest(
+            Instruction::CONDITIONAL_SELECT,
+            Some(sel_dest),
+            vec![pred, handle_true, handle_false],
+        )));
+        b0.operations.push(IrNode::Op(Operation::with_dest(
+            Instruction::BRANCH_IF_FALSE,
+            None,
+            vec![pred],
+        )));
+        b0.set_next(Some(1));
+        b0.set_branch(Some(2));
+
+        let mut b1 = BasicBlock::new();
+        b1.index = 1;
+        b1.predecessors.push(0);
+
+        let mut b2 = BasicBlock::new();
+        b2.index = 2;
+        b2.predecessors.push(0);
+
+        let blocks = vec![b0, b1, b2];
+        assert_eq!(
+            find_last_operation(sel_dest, &blocks, 1, &[], true),
+            handle_true
+        );
+        assert_eq!(
+            find_last_operation(sel_dest, &blocks, 2, &[], true),
+            handle_false
+        );
     }
 }

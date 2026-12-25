@@ -14,6 +14,7 @@ pub mod thread;
 pub mod thread_context;
 pub mod thread_sched_state;
 pub mod time_manager;
+pub mod wait_result;
 
 pub use address_arbiter::{ArbitrationType, KAddressArbiter};
 pub use critical_section::KCriticalSection;
@@ -25,3 +26,4 @@ pub use thread::{KThread, LOWEST_PRIORITY};
 pub use thread_context::KThreadContext;
 pub use thread_sched_state::ThreadSchedState;
 pub use time_manager::KTimeManager;
+pub use wait_result::WaitResultSlot;

@@ -30,6 +30,14 @@ pub enum MemoryKind {
     Transfer,
 }
 
+/// What one guest mapping of a region already holds, so its source can rewrite
+/// only the parts that changed. A fresh cursor means "nothing published yet".
+#[derive(Debug, Default)]
+pub struct PublishCursor {
+    /// One revision per section, in an order private to the source.
+    pub(crate) sections: Vec<[u64; 2]>,
+}
+
 /// The live source of a region's bytes (read on demand, since the service may
 /// update the region continuously -- e.g. each input frame).
 pub trait MemorySource: Send + Sync {
@@ -50,6 +58,14 @@ pub trait MemorySource: Send + Sync {
         let bytes = self.read();
         let n = bytes.len().min(dst.len());
         dst[..n].copy_from_slice(&bytes[..n]);
+    }
+
+    /// Bring `dst` up to date, where `dst` is always the same mapping `cursor`
+    /// was last used with. Large regions that change piecemeal override this to
+    /// rewrite only what changed since; the default copies everything.
+    fn publish_into(&self, dst: &mut [u8], cursor: &mut PublishCursor) {
+        let _ = cursor;
+        self.copy_into(dst);
     }
 }
 
@@ -103,6 +119,12 @@ impl ServiceMemory {
     /// Copy current contents directly into `dst`.
     pub fn copy_into(&self, dst: &mut [u8]) {
         self.source.copy_into(dst);
+    }
+
+    /// Bring the mapping `dst` up to date, rewriting only what changed since
+    /// `cursor` last published to it (see [`MemorySource::publish_into`]).
+    pub fn publish_into(&self, dst: &mut [u8], cursor: &mut PublishCursor) {
+        self.source.publish_into(dst, cursor);
     }
 }
 

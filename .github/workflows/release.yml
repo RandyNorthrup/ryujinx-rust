@@ -30,7 +30,7 @@ jobs:
       - name: Install toolchain (from rust-toolchain.toml)
         run: rustup show
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Build deterministic release binaries
+      - name: Build release binaries (remapped paths)
         env:
           RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/build"
           CARGO_PROFILE_RELEASE_LTO: "thin"
@@ -140,7 +140,7 @@ jobs:
         shell: pwsh
         run: rustup show
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Build deterministic Windows release binaries
+      - name: Build Windows release binaries (remapped paths)
         shell: pwsh
         env:
           RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/build"

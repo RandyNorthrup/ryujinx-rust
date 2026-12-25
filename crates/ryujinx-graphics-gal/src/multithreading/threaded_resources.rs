@@ -158,6 +158,24 @@ impl<R: BackendRenderer + 'static> Texture for ThreadedTexture<R> {
         }
     }
 
+    fn supports_clear_zero(&self) -> bool {
+        self.inner().supports_clear_zero()
+    }
+
+    fn clear_zero(&self) -> bool {
+        if !self.inner().supports_clear_zero() {
+            return false;
+        }
+        let inner = Arc::clone(self.inner());
+        match &self.target {
+            DispatchTarget::Stream(s) => s.push(RenderCmd::TextureClearZero(inner)),
+            DispatchTarget::Thread(t) => t.run(move |_| {
+                let _ = inner.clear_zero();
+            }),
+        }
+        true
+    }
+
     fn set_data_slice(&self, data: &[u8]) {
         let inner = Arc::clone(self.inner());
         match &self.target {
@@ -478,6 +496,12 @@ impl<R: BackendRenderer + 'static> Program for ThreadedProgram<R> {
         }
     }
 
+    fn prewarm_compute_pipeline_background(&self) {
+        if self.target.direct_reads_safe() {
+            self.inner().prewarm_compute_pipeline_background();
+        }
+    }
+
     fn as_any(&self) -> &dyn core::any::Any {
         self
     }
@@ -671,12 +695,25 @@ impl<R: BackendRenderer + 'static> ImageArray for ThreadedImageArray<R> {
     type Texture = ThreadedTexture<R>;
 
     fn set_images(&self, index: i32, images: &[&Self::Texture]) {
-        let inner = Arc::clone(self.inner());
-        let textures: Vec<Arc<R::Texture>> = images.iter().map(|t| Arc::clone(t.inner())).collect();
-        self.target.run(move |_| {
-            let refs: Vec<&R::Texture> = textures.iter().map(AsRef::as_ref).collect();
-            inner.set_images(index, &refs);
-        });
+        let array = Arc::clone(self.inner());
+        let textures = images.iter().map(|t| t.inner());
+        match &self.target {
+            DispatchTarget::Stream(s) => s.with_batch(|batch| {
+                let images = batch.push_textures(textures);
+                batch.cmds.push(RenderCmd::ImageArraySetImages {
+                    array,
+                    index,
+                    images,
+                });
+            }),
+            DispatchTarget::Thread(t) => {
+                let owned: Vec<Arc<R::Texture>> = textures.map(Arc::clone).collect();
+                t.run(move |_| {
+                    let refs: Vec<&R::Texture> = owned.iter().map(AsRef::as_ref).collect();
+                    array.set_images(index, &refs);
+                });
+            }
+        }
     }
 }
 
@@ -737,21 +774,47 @@ impl<R: BackendRenderer + 'static> TextureArray for ThreadedTextureArray<R> {
     type Sampler = ThreadedSampler<R>;
 
     fn set_samplers(&self, index: i32, samplers: &[&Self::Sampler]) {
-        let inner = Arc::clone(self.inner());
-        let owned: Vec<Arc<R::Sampler>> = samplers.iter().map(|s| Arc::clone(s.inner())).collect();
-        self.target.run(move |_| {
-            let refs: Vec<&R::Sampler> = owned.iter().map(AsRef::as_ref).collect();
-            inner.set_samplers(index, &refs);
-        });
+        let array = Arc::clone(self.inner());
+        let samplers = samplers.iter().map(|s| s.inner());
+        match &self.target {
+            DispatchTarget::Stream(s) => s.with_batch(|batch| {
+                let samplers = batch.push_samplers(samplers);
+                batch.cmds.push(RenderCmd::TextureArraySetSamplers {
+                    array,
+                    index,
+                    samplers,
+                });
+            }),
+            DispatchTarget::Thread(t) => {
+                let owned: Vec<Arc<R::Sampler>> = samplers.map(Arc::clone).collect();
+                t.run(move |_| {
+                    let refs: Vec<&R::Sampler> = owned.iter().map(AsRef::as_ref).collect();
+                    array.set_samplers(index, &refs);
+                });
+            }
+        }
     }
 
     fn set_textures(&self, index: i32, textures: &[&Self::Texture]) {
-        let inner = Arc::clone(self.inner());
-        let owned: Vec<Arc<R::Texture>> = textures.iter().map(|t| Arc::clone(t.inner())).collect();
-        self.target.run(move |_| {
-            let refs: Vec<&R::Texture> = owned.iter().map(AsRef::as_ref).collect();
-            inner.set_textures(index, &refs);
-        });
+        let array = Arc::clone(self.inner());
+        let textures = textures.iter().map(|t| t.inner());
+        match &self.target {
+            DispatchTarget::Stream(s) => s.with_batch(|batch| {
+                let textures = batch.push_textures(textures);
+                batch.cmds.push(RenderCmd::TextureArraySetTextures {
+                    array,
+                    index,
+                    textures,
+                });
+            }),
+            DispatchTarget::Thread(t) => {
+                let owned: Vec<Arc<R::Texture>> = textures.map(Arc::clone).collect();
+                t.run(move |_| {
+                    let refs: Vec<&R::Texture> = owned.iter().map(AsRef::as_ref).collect();
+                    array.set_textures(index, &refs);
+                });
+            }
+        }
     }
 }
 
@@ -762,6 +825,7 @@ mod tests {
     use crate::traits::{Pipeline, Window};
     use crate::*;
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
     use std::thread::ThreadId;
 
     struct DropTracker {
@@ -823,6 +887,9 @@ mod tests {
     }
 
     impl CounterEvent for DropTracker {
+        fn supports_host_conditional_rendering(&self) -> bool {
+            true
+        }
         fn invalid(&self) -> bool {
             false
         }
@@ -860,7 +927,11 @@ mod tests {
         fn set_color_space_passthrough(&self, _: bool) {}
     }
 
-    struct DummyPipeline;
+    #[derive(Default)]
+    struct DummyPipeline {
+        /// Host conditional rendering predicates begun so far.
+        predicates: Arc<AtomicUsize>,
+    }
     impl Pipeline for DummyPipeline {
         type Texture = DropTracker;
         type Sampler = DropTracker;
@@ -941,6 +1012,17 @@ mod tests {
         fn set_viewports(&self, _: &[Viewport]) {}
         fn texture_barrier(&self) {}
         fn texture_barrier_tiled(&self) {}
+        fn begin_host_conditional_rendering_event(
+            &self,
+            _: &Self::CounterEvent,
+            _: &Self::CounterEvent,
+            _: bool,
+        ) {
+            self.predicates.fetch_add(1, Ordering::AcqRel);
+        }
+        fn begin_host_conditional_rendering_value(&self, _: &Self::CounterEvent, _: u64, _: bool) {
+            self.predicates.fetch_add(1, Ordering::AcqRel);
+        }
         fn try_host_conditional_rendering_event(
             &self,
             _: &Self::CounterEvent,
@@ -1076,12 +1158,71 @@ mod tests {
     }
 
     #[test]
+    fn conditional_rendering_on_a_known_counter_does_not_wait_for_the_render_thread() {
+        let predicates = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&predicates);
+        let renderer = crate::multithreading::ThreadedRenderer::new(move || TrackingRenderer {
+            log: Arc::new(Mutex::new(Vec::new())),
+            pipeline: DummyPipeline { predicates },
+            window: DummyWindow,
+        });
+        let counter = renderer.report_counter(CounterType::SamplesPassed, 1.0, false);
+        // A synchronous call runs everything queued, including the counter report.
+        let _ = renderer.program_count();
+
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        renderer.thread().run(move |_| {
+            let _ = blocked.recv();
+        });
+        // Either call would deadlock here if it waited for the render thread.
+        let pipeline = renderer.pipeline();
+        assert!(pipeline.try_host_conditional_rendering_value(&counter, 0, false));
+        assert!(pipeline.try_host_conditional_rendering_event(&counter, &counter, true));
+        assert_eq!(seen.load(Ordering::Acquire), 0);
+
+        // The same goes for a counter the render thread has not created yet.
+        let pending = renderer.report_counter(CounterType::SamplesPassed, 1.0, false);
+        assert!(pending.slot().get().is_none());
+        assert!(pipeline.try_host_conditional_rendering_value(&pending, 0, false));
+        assert!(pipeline.try_host_conditional_rendering_event(&counter, &pending, true));
+        assert_eq!(seen.load(Ordering::Acquire), 0);
+
+        release.send(()).expect("render thread waiting");
+        let _ = renderer.program_count();
+        assert_eq!(seen.load(Ordering::Acquire), 4, "all predicates executed");
+    }
+
+    #[test]
+    fn conditional_rendering_falls_back_to_the_cpu_until_support_is_known() {
+        let predicates = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&predicates);
+        let renderer = crate::multithreading::ThreadedRenderer::new(move || TrackingRenderer {
+            log: Arc::new(Mutex::new(Vec::new())),
+            pipeline: DummyPipeline { predicates },
+            window: DummyWindow,
+        });
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        renderer.thread().run(move |_| {
+            let _ = blocked.recv();
+        });
+        let first = renderer.report_counter(CounterType::SamplesPassed, 1.0, false);
+        let pipeline = renderer.pipeline();
+        assert!(!pipeline.try_host_conditional_rendering_value(&first, 0, false));
+
+        release.send(()).expect("render thread waiting");
+        let _ = renderer.program_count();
+        assert!(pipeline.try_host_conditional_rendering_value(&first, 0, false));
+        let _ = renderer.program_count();
+        assert_eq!(seen.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
     fn all_threaded_proxies_drop_backend_resources_on_render_thread() {
         let log = Arc::new(Mutex::new(Vec::new()));
         let log_for_rt = Arc::clone(&log);
         let rt = Arc::new(RenderThread::new(move || TrackingRenderer {
             log: log_for_rt,
-            pipeline: DummyPipeline,
+            pipeline: DummyPipeline::default(),
             window: DummyWindow,
         }));
         let render_tid = rt.invoke(|_| std::thread::current().id());

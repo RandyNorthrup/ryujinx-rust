@@ -26,12 +26,13 @@
 use std::sync::OnceLock;
 
 use crate::decoders::{
-    AArch32Inst, Block, Condition, InstName, OpCodeTable, OpCodeTableArm32, decode_a32_function,
-    decode_function, decode_single_block, direct_branch_target,
+    AArch32Inst, Block, Condition, INSTRUCTION_SIZE, InstName, OpCodeTable, OpCodeTableArm32,
+    decode_a32_function, decode_function, decode_function_across_calls, decode_single_block,
+    direct_branch_target,
 };
 use crate::instructions::arm_fp_mode::{emit_enter_arm_fp_mode, opcode_uses_host_fp_mode};
 use crate::instructions::{check_synchronization, emit_cond_branch};
-use crate::intermediate_repr::{BasicBlockFrequency, OperandType};
+use crate::intermediate_repr::{BasicBlockFrequency, OperandId, OperandType};
 use crate::state::{Aarch32Mode, NativeContext};
 use crate::translation::cache::JitCache;
 use crate::translation::compiler::host_architecture;
@@ -90,6 +91,17 @@ pub(crate) fn emit_synchronization(ctx: &mut ArmEmitterContext) {
 /// 1024 instructions keeps complete hot physics/AI/simulation functions in a
 /// single Cranelift CFG with cross-loop guest register promotion.
 const MAX_BLOCK_INSTRUCTIONS: usize = 1024;
+/// Upper bound on the instructions a Tier-1 unit entered at the return address of
+/// a call decodes before it stops following further calls.
+///
+/// Such units serve functions whose native frames unwound to the dispatcher.
+/// Every call in a hot function can end up with one, and following calls without
+/// limit would compile the rest of the function again for each; this keeps the
+/// copies small, yet lets a loop that unwound make its calls natively again.
+const MAX_RESUMED_CALL_INSTRUCTIONS: usize = 256;
+/// Whether Tier-1 `AArch64` code calls other Tier-1 functions natively, with the
+/// code after the call in the same unit.
+const HAS_NATIVE_GUEST_CALLS: bool = cfg!(target_arch = "x86_64");
 /// Upper bound on instructions decoded into one Tier-0 (`high_cq = false`) unit.
 /// Now that distant tail-call `B` branches are bounded in the decoder, 128
 /// instructions covers most complete functions in a single Tier-0 unit without
@@ -233,12 +245,50 @@ impl Translator {
             ctx.emit_function_return(next);
         }
 
-        self.finish(ctx, entry_address, guest_size, high_cq)
+        self.finish(ctx, entry_address, guest_size, high_cq, true)
+    }
+
+    /// Emit the guest FP-mode entry in a prologue block of its own that branches
+    /// to the block at `entry_address`, returning the prologue's label (or `None`
+    /// when the function needs no FP bracket).
+    ///
+    /// The entry block itself may be a loop header. Entering the mode there would
+    /// repeat the FPCR check on every iteration, and would let the code generator
+    /// hoist a loop-invariant FP operation above the mode change; a separate
+    /// prologue is outside every loop, so it dominates and precedes all FP code.
+    fn emit_fp_prologue(ctx: &mut ArmEmitterContext, entry_address: u64) -> Option<OperandId> {
+        if !ctx.needs_fp_sync() {
+            return None;
+        }
+        let prologue = ctx.ctx.label();
+        ctx.ctx.mark_label(prologue, BasicBlockFrequency::Default);
+        emit_enter_arm_fp_mode(ctx);
+        let entry_label = ctx.get_label(entry_address);
+        ctx.ctx.branch(entry_label);
+        Some(prologue)
+    }
+
+    /// How many instructions a Tier-1 unit at `entry_address` may decode before it
+    /// stops following calls.
+    fn call_instruction_budget(
+        &self,
+        entry_address: u64,
+        read: impl Fn(u64) -> Option<u32>,
+    ) -> usize {
+        let previous = entry_address.wrapping_sub(INSTRUCTION_SIZE);
+        let previous_name =
+            read(previous).map(|word| self.table.decode(previous, word).inst_name());
+        if matches!(previous_name, Some(InstName::Bl | InstName::Blr)) {
+            MAX_RESUMED_CALL_INSTRUCTIONS
+        } else {
+            MAX_BLOCK_INSTRUCTIONS
+        }
     }
 
     /// Whether execution can continue past `block`'s last instruction into the
-    /// instruction at its `end_address`: a conditional branch's not-taken path,
-    /// the resume after an `SVC`, or a mid-stream split.
+    /// instruction at its `end_address` without leaving the function: a
+    /// conditional branch's not-taken path, the resume after an `SVC`, or a
+    /// mid-stream split. The return from a call is not covered.
     fn block_falls_through(block: &Block) -> bool {
         block.op_codes.last().is_some_and(|op| {
             !matches!(
@@ -259,9 +309,12 @@ impl Translator {
     ///
     /// Unlike [`translate`](Self::translate), this resolves intra-function
     /// branches (`B`/`B.cond`/`CBZ`/`CBNZ`/`TBZ`/`TBNZ`): every block's label is
-    /// marked, so a branch to a guest address lands on the right block. Calls
-    /// (`BL`/`BLR`) and register-indirect/return terminators still return to the
-    /// dispatcher.
+    /// marked, so a branch to a guest address lands on the right block.
+    ///
+    /// With `high_cq`, calls (`BL`/`BLR`) to other `high_cq` functions in the
+    /// context's fast table run on the host stack, and the code after them is part
+    /// of this function. All other calls, and register-indirect/return
+    /// terminators, leave it for the next function or the dispatcher.
     ///
     /// `read` fetches the 32-bit instruction word at a guest virtual address.
     ///
@@ -275,12 +328,40 @@ impl Translator {
         high_cq: bool,
         read: impl Fn(u64) -> Option<u32>,
     ) -> Result<TranslatedFunction, TranslateError> {
+        if high_cq && HAS_NATIVE_GUEST_CALLS {
+            let blocks = decode_function_across_calls(
+                &self.table,
+                entry_address,
+                MAX_BLOCK_INSTRUCTIONS,
+                self.call_instruction_budget(entry_address, &read),
+                &read,
+            );
+            // What follows a call that never returns need not be code. If it breaks
+            // the compile, do without the code after calls, as in the plain decode
+            // below, instead of losing the whole function to it.
+            let compiled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.translate_blocks(entry_address, high_cq, &blocks)
+            }));
+            if let Ok(Ok(func)) = compiled {
+                return Ok(func);
+            }
+        }
         let max_insns = if high_cq {
             MAX_BLOCK_INSTRUCTIONS
         } else {
             MAX_TIER0_INSTRUCTIONS
         };
         let blocks = decode_function(&self.table, entry_address, max_insns, &read);
+        self.translate_blocks(entry_address, high_cq, &blocks)
+    }
+
+    /// Compile the decoded `blocks` of the function at `entry_address`.
+    fn translate_blocks(
+        &self,
+        entry_address: u64,
+        high_cq: bool,
+        blocks: &[Block],
+    ) -> Result<TranslatedFunction, TranslateError> {
         let (Some(first), Some(last)) = (blocks.first(), blocks.last()) else {
             return Err(TranslateError::EmptyBlock);
         };
@@ -292,14 +373,15 @@ impl Translator {
 
         // If any block does FP arithmetic, bracket the function with the guest FP
         // mode so the SSE intrinsic paths honour the guest FPCR rounding /
-        // flush-to-zero. `EnterArmFpMode` goes at the *entry* block's prologue
-        // (which is not necessarily the first emitted block).
+        // flush-to-zero. `EnterArmFpMode` goes in a prologue ahead of the *entry*
+        // block (which is not necessarily the first decoded block).
         ctx.set_needs_fp_sync(
             blocks
                 .iter()
                 .flat_map(|b| b.op_codes.iter())
                 .any(opcode_uses_host_fp_mode),
         );
+        let fp_prologue = Self::emit_fp_prologue(&mut ctx, entry_address);
 
         // Block start addresses, for the back-edge test below (C# expresses the
         // same condition as `block.Branch is { Exit: false }` -- the branch
@@ -307,7 +389,7 @@ impl Translator {
         let block_addresses: std::collections::HashSet<u64> =
             blocks.iter().map(|b| b.address).collect();
 
-        for block in &blocks {
+        for (block_index, block) in blocks.iter().enumerate() {
             // Entering a new basic block invalidates the comparison-fusion
             // markers (C# `CurrBlock`'s setter calls `ResetBlockState`): a
             // conditional emitter must not fuse against a compare from a
@@ -319,9 +401,15 @@ impl Translator {
             // references are back-patched by `mark_label`).
             let label = ctx.get_label(block.address);
             ctx.ctx.mark_label(label, BasicBlockFrequency::Default);
-            if ctx.needs_fp_sync() && block.address == entry_address {
-                emit_enter_arm_fp_mode(&mut ctx);
-            }
+            // A call can be made natively if the next block emitted is the code it
+            // returns to.
+            ctx.set_call_continues(
+                high_cq
+                    && HAS_NATIVE_GUEST_CALLS
+                    && blocks
+                        .get(block_index + 1)
+                        .is_some_and(|next| next.address == block.end_address()),
+            );
             for (index, op) in block.op_codes.iter().enumerate() {
                 // A loop back-edge (the block's terminator branching backward to
                 // another block of this function) gets a synchronization point
@@ -386,11 +474,12 @@ impl Translator {
         // lowest-address block the first one emitted. When the entry address is
         // reached only by a backward branch (a loop tail jumping back to its
         // body), that lowest-address block is *not* the entry; pin the CFG entry
-        // to the block at the entry address so execution starts there.
-        let entry_label = ctx.get_label(entry_address);
+        // to the block at the entry address (or the FP prologue that branches to
+        // it) so execution starts there.
+        let entry_label = fp_prologue.unwrap_or_else(|| ctx.get_label(entry_address));
         ctx.ctx.set_entry_block_for_label(entry_label);
 
-        self.finish(ctx, guest_start, guest_size, high_cq)
+        self.finish(ctx, guest_start, guest_size, high_cq, true)
     }
 
     /// Translate an `AArch32` (ARM or Thumb) function starting at `entry_address`
@@ -438,6 +527,7 @@ impl Translator {
                 .flat_map(|b| b.op_codes.iter())
                 .any(|(inst, _)| matches!(inst, AArch32Inst::Simd(_))),
         );
+        let fp_prologue = Self::emit_fp_prologue(&mut ctx, entry_address);
 
         let block_addresses: std::collections::HashSet<u64> =
             blocks.iter().map(|b| b.address).collect();
@@ -446,9 +536,6 @@ impl Translator {
             ctx.reset_block_state();
             let label = ctx.get_label(block.address);
             ctx.ctx.mark_label(label, BasicBlockFrequency::Default);
-            if ctx.needs_fp_sync() && block.address == entry_address {
-                emit_enter_arm_fp_mode(&mut ctx);
-            }
 
             for (index, &(inst, emitter)) in block.op_codes.iter().enumerate() {
                 let is_last = index == block.op_codes.len() - 1;
@@ -510,30 +597,29 @@ impl Translator {
             ctx.emit_function_return(pc);
         }
 
-        let entry_label = ctx.get_label(entry_address);
+        let entry_label = fp_prologue.unwrap_or_else(|| ctx.get_label(entry_address));
         ctx.ctx.set_entry_block_for_label(entry_label);
 
-        self.finish(ctx, guest_start, guest_size, high_cq)
+        self.finish(ctx, guest_start, guest_size, high_cq, false)
     }
 
     /// Finalize an emitter context: build the CFG, compile for the host, map the
     /// code into the executable cache, and wrap it as a callable.
     ///
     /// Guest ABI: `fn(*mut NativeContext) -> u64` -- one pointer argument, a u64
-    /// next-PC return.
+    /// next-PC return. `is_a64` tells the code generator the guest is `AArch64`.
     fn finish(
         &self,
         ctx: ArmEmitterContext,
         guest_start: u64,
         guest_size: u64,
         high_cq: bool,
+        is_a64: bool,
     ) -> Result<TranslatedFunction, TranslateError> {
         let cfg = ctx.ctx.into_control_flow_graph();
-        let options = if high_cq {
-            CompilerOptions::OPTIMIZE | CompilerOptions::GUEST_ABI
-        } else {
-            CompilerOptions::GUEST_ABI
-        };
+        let mut options = CompilerOptions::GUEST_ABI;
+        options.set(CompilerOptions::OPTIMIZE, high_cq);
+        options.set(CompilerOptions::A64_GUEST, is_a64);
         let mut cctx = CompilerContext::new(cfg, vec![OperandType::I64], OperandType::I64, options);
         let compiled = compile(&mut cctx, host_architecture())
             .map_err(|e| TranslateError::CodeGen(e.to_string()))?;
@@ -1762,5 +1848,991 @@ mod tests {
             ctx.get_v(6),
             V128::from_u64(lo ^ 0x8000_8000_8000_8000, hi ^ 0x8000_8000_8000_8000)
         );
+    }
+
+    /// `RET` (to X30).
+    const RET: u32 = 0xD65F_03C0;
+
+    /// Compile `code`, based at guest address 0, for the given tier.
+    fn compile_at_zero(
+        translator: &Translator,
+        code: &[u32],
+        high_cq: bool,
+    ) -> crate::translation::TranslatedFunction {
+        translator
+            .translate_function(0, high_cq, |addr| {
+                code.get(usize::try_from(addr / 4).ok()?).copied()
+            })
+            .expect("translation succeeds")
+    }
+
+    #[test]
+    fn synchronization_handler_sees_live_registers_and_the_loop_keeps_them() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        // Guest registers live in host registers across a loop's synchronization
+        // point. The handler (which snapshots them for `svcGetThreadContext3`)
+        // must still see their current values, and the loop must carry on with
+        // them afterwards:
+        //   ADD  X1, X1, #3
+        //   SUBS X0, X0, #1
+        //   B.NE .-8
+        //   RET
+        const CODE: [u32; 4] = [0x9100_0C21, 0xF100_0400, 0x54FF_FFC1, RET];
+
+        for high_cq in [false, true] {
+            let translator = Translator::new();
+            let func = compile_at_zero(&translator, &CODE, high_cq);
+            let ctx = NativeContext::new();
+            ctx.set_x(0, 5);
+            ctx.set_x(30, 0x9000);
+            // Two iterations of budget: the third back-edge calls the handler.
+            ctx.set_counter(2);
+
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let handler_seen = Rc::clone(&seen);
+            let ctx_ptr = std::ptr::from_ref(&ctx);
+            crate::instructions::set_synchronization_handler(Box::new(move || {
+                // SAFETY: `ctx` outlives the execute call this handler runs in.
+                let ctx = unsafe { &*ctx_ptr };
+                handler_seen.borrow_mut().push((ctx.get_x(0), ctx.get_x(1)));
+            }));
+            // SAFETY: matching guest ABI; `ctx` lives for the call.
+            let next_pc = unsafe { func.execute(ctx.base_ptr()) };
+            crate::instructions::clear_synchronization_handler();
+
+            assert_eq!(*seen.borrow(), [(2, 9)], "high_cq={high_cq}: snapshot");
+            assert_eq!(next_pc, 0x9000);
+            assert_eq!(ctx.get_x(0), 0);
+            assert_eq!(ctx.get_x(1), 15);
+        }
+    }
+
+    #[test]
+    fn counter_read_preserves_live_registers() {
+        //   ADD X0, X0, #1
+        //   MRS X1, CNTVCT_EL0
+        //   ADD X0, X0, #1
+        //   RET
+        const CODE: [u32; 4] = [0x9100_0400, 0xD53B_E041, 0x9100_0400, RET];
+        for high_cq in [false, true] {
+            let translator = Translator::new();
+            let func = compile_at_zero(&translator, &CODE, high_cq);
+            let ctx = NativeContext::new();
+            ctx.set_x(0, 40);
+            // SAFETY: matching guest ABI; `ctx` lives for the call.
+            unsafe { func.execute(ctx.base_ptr()) };
+            assert_eq!(ctx.get_x(0), 42, "high_cq={high_cq}");
+        }
+    }
+
+    #[test]
+    fn loop_invariant_fp_in_the_entry_block_honors_guest_rounding() {
+        // The entry block is the loop header and the division is loop-invariant,
+        // so the optimizer hoists it out of the loop. It must still execute after
+        // the guest rounding mode is applied:
+        //   FDIV D0, D1, D2
+        //   SUBS X0, X0, #1
+        //   B.NE .-8
+        //   RET
+        const CODE: [u32; 4] = [0x1E62_1820, 0xF100_0400, 0x54FF_FFC1, RET];
+        const RMODE_MASK: u32 = 0b11 << 22;
+        // 1.0 / 3.0 rounded to nearest, up, down, and toward zero.
+        const EXPECTED: [u64; 4] = [
+            0x3FD5_5555_5555_5555,
+            0x3FD5_5555_5555_5556,
+            0x3FD5_5555_5555_5555,
+            0x3FD5_5555_5555_5555,
+        ];
+
+        for high_cq in [false, true] {
+            let translator = Translator::new();
+            let func = compile_at_zero(&translator, &CODE, high_cq);
+            for (rmode, expected) in (0u32..).zip(EXPECTED) {
+                let ctx = NativeContext::new();
+                ctx.set_fp_state(rmode << 22, RMODE_MASK);
+                ctx.set_x(0, 3);
+                ctx.set_v(1, crate::state::V128::from_f64(1.0, 0.0));
+                ctx.set_v(2, crate::state::V128::from_f64(3.0, 0.0));
+                // SAFETY: matching guest ABI; `ctx` lives for the call.
+                unsafe { func.execute(ctx.base_ptr()) };
+                assert_eq!(
+                    ctx.get_v(0).get_u64_e0(),
+                    expected,
+                    "high_cq={high_cq} rmode={rmode}"
+                );
+                #[cfg(target_arch = "x86_64")]
+                assert_eq!(
+                    crate::instructions::arm_fp_mode::host_get_mxcsr() & 0xE040,
+                    0,
+                    "the host FP mode is restored on exit"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_fp_arithmetic_brackets_a_block_with_the_guest_fp_mode() {
+        use super::{OpCodeTable, decode_single_block, opcode_uses_host_fp_mode};
+
+        let table = OpCodeTable::new_a64();
+        let cases = [
+            (0x4EA2_8420, false, "ADD V0.4S, V1.4S, V2.4S"),
+            (0x6E22_1C20, false, "EOR V0.16B, V1.16B, V2.16B"),
+            (0x4F24_5420, false, "SHL V0.4S, V1.4S, #4"),
+            (0x0E20_5820, false, "CNT V0.8B, V1.8B"),
+            (0x9E67_0000, false, "FMOV D0, X0"),
+            (0x4E22_D420, true, "FADD V0.4S, V1.4S, V2.4S"),
+            (0x1E22_1820, true, "FDIV S0, S1, S2"),
+            (0x4E21_D820, true, "SCVTF V0.4S, V1.4S"),
+            (0x1E22_2020, true, "FCMP S1, S2"),
+        ];
+        for (word, expected, name) in cases {
+            let block = decode_single_block(&table, 0, 1, |_| Some(word));
+            assert_eq!(
+                opcode_uses_host_fp_mode(&block.op_codes[0]),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    /// Guest FPCR values that change half-precision conversions, plus the default.
+    fn half_precision_fpcr_modes() -> [u32; 8] {
+        use crate::state::Fpcr;
+        [
+            0,
+            Fpcr::RMODE0.bits(),
+            Fpcr::RMODE1.bits(),
+            Fpcr::RMODE0.bits() | Fpcr::RMODE1.bits(),
+            Fpcr::FZ.bits(),
+            Fpcr::DN.bits(),
+            Fpcr::AHP.bits(),
+            Fpcr::AHP.bits() | Fpcr::DN.bits() | Fpcr::FZ.bits(),
+        ]
+    }
+
+    /// A `SoftFloat` evaluation context in the given FPCR mode.
+    fn soft_float_context(fpcr: u32) -> crate::state::ExecutionContext {
+        let mut soft = crate::state::ExecutionContext::new();
+        soft.fpcr = crate::state::Fpcr::from_bits_retain(fpcr);
+        soft
+    }
+
+    #[test]
+    fn fcvtl_matches_soft_float_for_every_half() {
+        use crate::instructions::soft_float::fp16_to_fp32;
+        use crate::state::{Fpsr, V128};
+
+        //   FCVTL  V0.4S, V1.4H
+        //   FCVTL2 V2.4S, V1.8H
+        //   RET
+        const CODE: [u32; 3] = [0x0E21_7820, 0x4E21_7822, RET];
+        let translator = Translator::new();
+        let func = compile_at_zero(&translator, &CODE, true);
+        let ctx = NativeContext::new();
+
+        for fpcr in half_precision_fpcr_modes() {
+            for first in (0u16..=u16::MAX).step_by(8) {
+                let halves: [u16; 8] = std::array::from_fn(|i| first + i as u16);
+                let mut source = V128::ZERO;
+                for (i, &half) in halves.iter().enumerate() {
+                    source.insert_u16(i, half);
+                }
+                ctx.set_fp_state(fpcr, u32::MAX);
+                ctx.set_v(1, source);
+                // SAFETY: matching guest ABI; `ctx` lives for the call.
+                unsafe { func.execute(ctx.base_ptr()) };
+
+                let mut soft = soft_float_context(fpcr);
+                for (i, &half) in halves.iter().enumerate() {
+                    let expected = fp16_to_fp32(half, &mut soft).to_bits();
+                    let actual = ctx.get_v(if i < 4 { 0 } else { 2 }).extract_u32(i % 4);
+                    assert_eq!(actual, expected, "half={half:#06x} fpcr={fpcr:#x}");
+                }
+                assert_eq!(
+                    ctx.get_fp_state(Fpsr::MASK.bits()),
+                    soft.fpsr.bits(),
+                    "FPSR for halves {first:#06x}.. fpcr={fpcr:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fcvtn_and_scalar_fcvt_match_soft_float() {
+        use crate::instructions::soft_float::fp32_to_fp16;
+        use crate::state::{Fpsr, V128};
+
+        //   FCVTN  V0.4H, V1.4S
+        //   FCVTN2 V2.8H, V1.4S
+        //   FCVT   H3, S1
+        //   RET
+        const CODE: [u32; 4] = [0x0E21_6820, 0x4E21_6822, 0x1E23_C023, RET];
+        // Signed zeros, exact values, both overflow boundaries, infinities, quiet
+        // and signaling NaNs, the normal/subnormal boundary, ties, and singles
+        // too small for a half.
+        const SINGLES: [u32; 28] = [
+            0x0000_0000,
+            0x8000_0000,
+            0x3F80_0000,
+            0xC2F6_E979,
+            0x477F_E000,
+            0x477F_EFFF,
+            0x477F_F000,
+            0xC780_0000,
+            0x7F7F_FFFF,
+            0x7F80_0000,
+            0xFF80_0000,
+            0x7FC0_1234,
+            0x7F80_0001,
+            0xFFBF_FFFF,
+            0x3880_0000,
+            0x387F_FFFF,
+            0x387F_C000,
+            0xB87F_E000,
+            0x3300_0000,
+            0x3300_0001,
+            0x3380_0000,
+            0x33C0_0000,
+            0x3280_0000,
+            0x0000_0001,
+            0x8040_0000,
+            0x3F80_1000,
+            0x3F80_3000,
+            0x3F80_1001,
+        ];
+
+        let translator = Translator::new();
+        let func = compile_at_zero(&translator, &CODE, true);
+        let ctx = NativeContext::new();
+        let kept = 0x0123_4567_89AB_CDEF;
+
+        for fpcr in half_precision_fpcr_modes() {
+            for singles in SINGLES.chunks_exact(4) {
+                ctx.set_fp_state(fpcr, u32::MAX);
+                ctx.set_v(
+                    1,
+                    V128::from_u32(singles[0], singles[1], singles[2], singles[3]),
+                );
+                ctx.set_v(2, V128::from_u64(kept, u64::MAX));
+                // SAFETY: matching guest ABI; `ctx` lives for the call.
+                unsafe { func.execute(ctx.base_ptr()) };
+
+                let mut soft = soft_float_context(fpcr);
+                let mut halves = 0u64;
+                for (i, &single) in singles.iter().enumerate() {
+                    let half = fp32_to_fp16(f32::from_bits(single), &mut soft);
+                    halves |= u64::from(half) << (16 * i);
+                }
+                let context = format!("singles={singles:08x?} fpcr={fpcr:#x}");
+                assert_eq!(ctx.get_v(0), V128::from_u64(halves, 0), "{context}");
+                assert_eq!(ctx.get_v(2), V128::from_u64(kept, halves), "{context}");
+                assert_eq!(
+                    ctx.get_v(3),
+                    V128::from_u64(halves & 0xFFFF, 0),
+                    "{context}"
+                );
+                assert_eq!(
+                    ctx.get_fp_state(Fpsr::MASK.bits()),
+                    soft.fpsr.bits(),
+                    "FPSR for {context}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn whole_register_structure_transfers_place_every_element() {
+        use crate::state::V128;
+
+        // `(opcode, registers, structure elements)` of LD1 x1..x4 and LD2.
+        const FORMS: [(u32, usize, usize); 5] = [
+            (0b0111, 1, 1),
+            (0b1010, 2, 1),
+            (0b0110, 3, 1),
+            (0b0010, 4, 1),
+            (0b1000, 2, 2),
+        ];
+        const COPY_AT: usize = 64;
+        const UNTOUCHED: u8 = 0xEE;
+
+        for (opcode, registers, structure) in FORMS {
+            for (q, register_bytes) in [(0u32, 8usize), (1, 16)] {
+                for size in 0u32..4 {
+                    if q == 0 && size == 3 && structure == 2 {
+                        continue; // reserved encoding
+                    }
+                    // LDn {V30..}, [X0], #imm ; STn {V30..}, [X1], #imm ; RET
+                    // The register list wraps from V31 to V0.
+                    let common = (q << 30) | (opcode << 12) | (size << 10) | 0x1E;
+                    let code = [0x0CDF_0000 | common, 0x0C9F_0020 | common, RET];
+
+                    let mut memory = vec![UNTOUCHED; 2 * COPY_AT];
+                    for (i, byte) in (0u8..).zip(&mut memory[..COPY_AT]) {
+                        *byte = i.wrapping_mul(7).wrapping_add(0x10);
+                    }
+                    let translator = Translator::new();
+                    let func = compile_at_zero(&translator, &code, true);
+                    let ctx = NativeContext::new();
+                    ctx.set_memory_base(memory.as_mut_ptr() as u64);
+                    ctx.set_x(1, COPY_AT as u64);
+                    for r in 0..32 {
+                        ctx.set_v(r, V128::from_u64(u64::MAX, u64::MAX));
+                    }
+                    // SAFETY: matching guest ABI; `ctx` and `memory` live for the
+                    // call, and every access stays inside `memory`.
+                    unsafe { func.execute(ctx.base_ptr()) };
+
+                    let name = format!("opcode={opcode:#06b} q={q} size={size}");
+                    let element_bytes = 1usize << size;
+                    let total = registers * register_bytes;
+                    for r in 0..registers {
+                        let mut expected = [0u8; 16];
+                        for (i, byte) in expected[..register_bytes].iter_mut().enumerate() {
+                            let (element, offset) = (i / element_bytes, i % element_bytes);
+                            let index = if structure == 1 {
+                                r * register_bytes + i
+                            } else {
+                                (element * structure + r) * element_bytes + offset
+                            };
+                            *byte = memory[index];
+                        }
+                        assert_eq!(ctx.get_v((30 + r) % 32).to_bytes(), expected, "{name} r{r}");
+                    }
+                    assert_eq!(
+                        memory[COPY_AT..COPY_AT + total],
+                        memory[..total],
+                        "{name}: storing the registers back reproduces the bytes"
+                    );
+                    assert!(
+                        memory[COPY_AT + total..].iter().all(|&b| b == UNTOUCHED),
+                        "{name}: nothing past the transfer is written"
+                    );
+                    assert_eq!(ctx.get_x(0), total as u64, "{name}: load writeback");
+                    assert_eq!(
+                        ctx.get_x(1),
+                        (COPY_AT + total) as u64,
+                        "{name}: store writeback"
+                    );
+                }
+            }
+        }
+    }
+
+    // The unfused reference is deliberate: hosts without FMA round twice.
+    #[allow(clippy::suboptimal_flops)]
+    #[test]
+    fn fused_multiply_add_family_rounds_once() {
+        use crate::state::V128;
+
+        const CODE: [u32; 7] = [
+            0x1F02_0C20, // FMADD  S0, S1, S2, S3
+            0x1F02_8C25, // FMSUB  S5, S1, S2, S3
+            0x1F22_0C26, // FNMADD S6, S1, S2, S3
+            0x1F22_8C27, // FNMSUB S7, S1, S2, S3
+            0x4E22_CC24, // FMLA   V4.4S, V1.4S, V2.4S
+            0x4EA2_CC30, // FMLS   V16.4S, V1.4S, V2.4S
+            RET,
+        ];
+        #[cfg(target_arch = "x86_64")]
+        let fused = std::arch::is_x86_feature_detected!("avx")
+            && std::arch::is_x86_feature_detected!("fma");
+        #[cfg(not(target_arch = "x86_64"))]
+        let fused = true;
+        let mul_add = |n: f32, m: f32, a: f32| if fused { n.mul_add(m, a) } else { a + n * m };
+
+        // n * m = 1 + 2^-11 + 2^-24 needs one bit more than a single holds, so
+        // canceling its leading bits exposes whether the product was rounded.
+        let n = f32::from_bits(0x3F80_0800);
+        let m = n;
+        let translator = Translator::new();
+        for high_cq in [false, true] {
+            let func = compile_at_zero(&translator, &CODE, high_cq);
+            for a in [f32::from_bits(0x3F80_1000), f32::from_bits(0xBF80_1000)] {
+                let ctx = NativeContext::new();
+                ctx.set_v(1, V128::from_f32(n, n, n, n));
+                ctx.set_v(2, V128::from_f32(m, m, m, m));
+                ctx.set_v(3, V128::from_f32(a, 9.0, 9.0, 9.0));
+                ctx.set_v(4, V128::from_f32(a, a, a, a));
+                ctx.set_v(16, V128::from_f32(a, a, a, a));
+                // SAFETY: matching guest ABI; `ctx` lives for the call.
+                unsafe { func.execute(ctx.base_ptr()) };
+
+                let scalar = |value: f32| V128::from_f32(value, 0.0, 0.0, 0.0);
+                let vector = |value: f32| V128::from_f32(value, value, value, value);
+                let name = format!("high_cq={high_cq} a={a}");
+                assert_eq!(ctx.get_v(0), scalar(mul_add(n, m, a)), "FMADD {name}");
+                assert_eq!(ctx.get_v(5), scalar(mul_add(-n, m, a)), "FMSUB {name}");
+                assert_eq!(ctx.get_v(6), scalar(mul_add(-n, m, -a)), "FNMADD {name}");
+                assert_eq!(ctx.get_v(7), scalar(mul_add(n, m, -a)), "FNMSUB {name}");
+                assert_eq!(ctx.get_v(4), vector(mul_add(n, m, a)), "FMLA {name}");
+                assert_eq!(ctx.get_v(16), vector(mul_add(-n, m, a)), "FMLS {name}");
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn tail_chain_enters_only_aligned_in_range_tier1_targets() {
+        // Caller at 0x1000: ADD X0, X0, #1 ; RET
+        const CALLER: [u32; 2] = [0x9100_0400, RET];
+        // Callee at 0x2000: ADD X0, X0, #16 ; MOVZ X30, #0x3000 ; RET
+        const CALLEE: [u32; 3] = [0x9100_4000, 0xD286_001E, RET];
+        const TABLE_BASE: u64 = 0x1000;
+        const CALLEE_SLOT: usize = (0x2000 - 0x1000) / 4;
+
+        let translator = Translator::new();
+        let caller = translator
+            .translate_function(0x1000, true, reader(0x1000, &CALLER))
+            .expect("translate caller");
+        let callee = translator
+            .translate_function(0x2000, true, reader(0x2000, &CALLEE))
+            .expect("translate callee");
+        // Bit 0 tags a Tier-1 entry. 0x3000 lies past the end of the table.
+        let mut table = vec![0u64; CALLEE_SLOT + 1];
+        table[CALLEE_SLOT] = callee.func_pointer() as u64 | 1;
+
+        for (target, expected_pc, expected_x0) in [
+            (0x2000, 0x3000, 17), // chains, then the callee's return falls back
+            (0x2001, 0x2001, 1),
+            (0x2002, 0x2002, 1),
+            (0x1FFC, 0x1FFC, 1), // empty slot
+            (0x0FFC, 0x0FFC, 1), // below the table
+        ] {
+            let ctx = NativeContext::new();
+            ctx.set_fast_table(table.as_ptr() as u64, TABLE_BASE, table.len() as u64);
+            ctx.set_x(30, target);
+            // SAFETY: matching guest ABI; `ctx`, the table, and both functions
+            // live for the call.
+            let next_pc = unsafe { caller.execute(ctx.base_ptr()) };
+            assert_eq!(next_pc, expected_pc, "target {target:#x}");
+            assert_eq!(ctx.get_x(0), expected_x0, "target {target:#x}");
+        }
+    }
+
+    #[test]
+    fn byte_vector_operations_match_a_scalar_model() {
+        use crate::state::V128;
+
+        const CODE: [u32; 13] = [
+            0x4E20_5802, // CNT   V2.16B, V0.16B
+            0x6E60_5803, // RBIT  V3.16B, V0.16B
+            0x4F0B_5404, // SHL   V4.16B, V0.16B, #3
+            0x4E21_8C05, // CMTST V5.16B, V0.16B, V1.16B
+            0x0E20_5806, // CNT   V6.8B, V0.8B
+            0x2E60_5807, // RBIT  V7.8B, V0.8B
+            0x0F0F_5408, // SHL   V8.8B, V0.8B, #7
+            0x0E21_8C09, // CMTST V9.8B, V0.8B, V1.8B
+            0x4E61_8C0A, // CMTST V10.8H, V0.8H, V1.8H
+            0x4EA1_8C0B, // CMTST V11.4S, V0.4S, V1.4S
+            0x4EE1_8C0C, // CMTST V12.2D, V0.2D, V1.2D
+            0x5EE1_8C0D, // CMTST D13, D0, D1
+            RET,
+        ];
+        let translator = Translator::new();
+        let func = compile_at_zero(&translator, &CODE, true);
+
+        let low_half = |full: [u8; 16]| {
+            let mut half = [0u8; 16];
+            half[..8].copy_from_slice(&full[..8]);
+            half
+        };
+        // The rows cover every byte value.
+        for row in 0..16u8 {
+            let n: [u8; 16] = std::array::from_fn(|i| row * 16 + i as u8);
+            // Only one byte has bits in common with `n` (none do in row 0).
+            let m: [u8; 16] =
+                std::array::from_fn(|i| if i == usize::from(row) { n[i] } else { !n[i] });
+            let test_bits = |element_size: usize| {
+                let mut result = [0u8; 16];
+                for start in (0..16).step_by(element_size) {
+                    let element = start..start + element_size;
+                    if element.clone().any(|i| n[i] & m[i] != 0) {
+                        result[element].fill(0xFF);
+                    }
+                }
+                result
+            };
+            let popcount = n.map(|byte| byte.count_ones() as u8);
+            let reversed = n.map(u8::reverse_bits);
+
+            let ctx = NativeContext::new();
+            ctx.set_v(0, V128::from_bytes(&n));
+            ctx.set_v(1, V128::from_bytes(&m));
+            for i in 2..14 {
+                ctx.set_v(i, V128::from_u64(u64::MAX, u64::MAX));
+            }
+            // SAFETY: matching guest ABI; `ctx` lives for the call.
+            unsafe { func.execute(ctx.base_ptr()) };
+
+            for (register, expected, name) in [
+                (2, popcount, "CNT.16B"),
+                (3, reversed, "RBIT.16B"),
+                (4, n.map(|byte| byte << 3), "SHL.16B"),
+                (5, test_bits(1), "CMTST.16B"),
+                (6, low_half(popcount), "CNT.8B"),
+                (7, low_half(reversed), "RBIT.8B"),
+                (8, low_half(n.map(|byte| byte << 7)), "SHL.8B"),
+                (9, low_half(test_bits(1)), "CMTST.8B"),
+                (10, test_bits(2), "CMTST.8H"),
+                (11, test_bits(4), "CMTST.4S"),
+                (12, test_bits(8), "CMTST.2D"),
+                (13, low_half(test_bits(8)), "CMTST D"),
+            ] {
+                assert_eq!(ctx.get_v(register).to_bytes(), expected, "{name} row {row}");
+            }
+        }
+    }
+
+    /// Guest calls made on the host stack.
+    #[cfg(target_arch = "x86_64")]
+    mod native_calls {
+        use std::collections::BTreeMap;
+
+        use super::{RET, Translator};
+        use crate::state::{NativeContext, V128};
+        use crate::translation::TranslatedFunction;
+
+        /// Guest address of a program's first instruction.
+        const BASE: u64 = 0x1000;
+        /// Guest address a program's outermost function returns to.
+        const END: u64 = 0xF000_0000;
+
+        const SAVE_LR_X19: u32 = 0xAA1E_03F3; // MOV X19, X30
+        const LOAD_LR_X19: u32 = 0xAA13_03FE; // MOV X30, X19
+        const SAVE_LR_X20: u32 = 0xAA1E_03F4; // MOV X20, X30
+        const LOAD_LR_X20: u32 = 0xAA14_03FE; // MOV X30, X20
+
+        /// `ADD X0, X0, #imm`.
+        const fn add_x0(imm: u32) -> u32 {
+            0x9100_0000 | (imm << 10)
+        }
+
+        /// `BL` at `from` to `to`.
+        const fn bl(from: u64, to: u64) -> u32 {
+            0x9400_0000 | ((to.wrapping_sub(from) >> 2) as u32 & 0x03FF_FFFF)
+        }
+
+        /// A guest program with a stand-in for the executor's dispatch loop.
+        struct Program {
+            translator: Translator,
+            code: Vec<u32>,
+            functions: BTreeMap<u64, TranslatedFunction>,
+            table: Vec<u64>,
+        }
+
+        impl Program {
+            /// Compile `code`, placed at [`BASE`]. Only the functions at `entries`
+            /// go into the fast table, where compiled code can find them.
+            fn new(code: &[u32], entries: &[u64]) -> Self {
+                let mut program = Self {
+                    translator: Translator::new(),
+                    code: code.to_vec(),
+                    functions: BTreeMap::new(),
+                    table: vec![0; code.len()],
+                };
+                for &entry in entries {
+                    let func = program.function(entry).func_pointer() as u64;
+                    program.table[((entry - BASE) / 4) as usize] = func | 1;
+                }
+                program
+            }
+
+            /// The compiled function at `pc`.
+            fn function(&mut self, pc: u64) -> &TranslatedFunction {
+                let (translator, code) = (&self.translator, &self.code);
+                self.functions.entry(pc).or_insert_with(|| {
+                    translator
+                        .translate_function(pc, true, |addr| {
+                            let index = usize::try_from(addr.checked_sub(BASE)? / 4).ok()?;
+                            code.get(index).copied()
+                        })
+                        .expect("translation succeeds")
+                })
+            }
+
+            /// Run the function at [`BASE`] until it returns or the context stops.
+            /// Returns the guest addresses the dispatch loop had to enter.
+            fn run(&mut self, ctx: &NativeContext) -> Vec<u64> {
+                ctx.set_fast_table(self.table.as_ptr() as u64, BASE, self.table.len() as u64);
+                ctx.set_x(30, END);
+                let mut dispatched = Vec::new();
+                let mut pc = BASE;
+                while pc != END && pc != 0 {
+                    assert!(dispatched.len() < 10_000, "runaway guest program");
+                    dispatched.push(pc);
+                    let func = self.function(pc).func();
+                    // SAFETY: matching guest ABI; `ctx`, the table, and every
+                    // function in it live for the call.
+                    pc = unsafe { func(ctx.base_ptr()) };
+                    assert_eq!(ctx.call_depth(), 0, "every native frame is gone");
+                    assert!(ctx.get_counter() >= 0, "the budget never turns negative");
+                    if ctx.get_counter() == 0 {
+                        ctx.set_counter(NativeContext::MIN_COUNT_FOR_CHECK);
+                    }
+                }
+                dispatched
+            }
+        }
+
+        /// Returns `(X0 + 1) * 2 + 3 + 1`, making three calls to two helpers.
+        fn arithmetic_program() -> Program {
+            Program::new(
+                &[
+                    SAVE_LR_X19,
+                    bl(0x1004, 0x101C),
+                    bl(0x1008, 0x1024),
+                    add_x0(3),
+                    bl(0x1010, 0x101C),
+                    LOAD_LR_X19,
+                    RET,
+                    // 0x101C
+                    add_x0(1),
+                    RET,
+                    // 0x1024
+                    0x8B00_0000, // ADD X0, X0, X0
+                    RET,
+                ],
+                &[BASE, 0x101C, 0x1024],
+            )
+        }
+
+        #[test]
+        fn a_function_with_calls_is_one_unit_entered_once() {
+            let mut program = arithmetic_program();
+            assert_eq!(
+                program.function(BASE).guest_size(),
+                0x1C,
+                "the calls do not split the function"
+            );
+            let ctx = NativeContext::new();
+            ctx.set_x(0, 5);
+            assert_eq!(program.run(&ctx), [BASE]);
+            assert_eq!(ctx.get_x(0), 16);
+        }
+
+        #[test]
+        fn an_exhausted_budget_unwinds_to_the_dispatcher() {
+            let mut program = arithmetic_program();
+            let ctx = NativeContext::new();
+            ctx.set_x(0, 5);
+            // Used up by the first call. Its callee then runs without a native
+            // caller, so its return is dispatched too; the rest runs natively.
+            ctx.set_counter(4);
+            assert_eq!(program.run(&ctx), [BASE, 0x101C, 0x1008]);
+            assert_eq!(ctx.get_x(0), 16);
+        }
+
+        #[test]
+        fn a_call_to_a_function_not_in_the_table_is_dispatched() {
+            let mut program = arithmetic_program();
+            program.table[(0x1024 - BASE as usize) / 4] = 0;
+            let ctx = NativeContext::new();
+            ctx.set_x(0, 5);
+            assert_eq!(program.run(&ctx), [BASE, 0x1024, 0x100C]);
+            assert_eq!(ctx.get_x(0), 16);
+        }
+
+        #[test]
+        fn a_shared_helper_returns_to_each_of_its_callers() {
+            let mut program = Program::new(
+                &[
+                    SAVE_LR_X19,
+                    bl(0x1004, 0x1014),
+                    bl(0x1008, 0x1028),
+                    LOAD_LR_X19,
+                    RET,
+                    // 0x1014
+                    SAVE_LR_X20,
+                    bl(0x1018, 0x103C),
+                    add_x0(0x10),
+                    LOAD_LR_X20,
+                    RET,
+                    // 0x1028
+                    SAVE_LR_X20,
+                    bl(0x102C, 0x103C),
+                    add_x0(0x100),
+                    LOAD_LR_X20,
+                    RET,
+                    // 0x103C
+                    add_x0(1),
+                    RET,
+                ],
+                &[BASE, 0x1014, 0x1028, 0x103C],
+            );
+            let ctx = NativeContext::new();
+            assert_eq!(program.run(&ctx), [BASE]);
+            assert_eq!(ctx.get_x(0), 0x112);
+        }
+
+        #[test]
+        fn a_tail_called_function_returns_to_the_original_caller() {
+            const FAR: u64 = 0x2400;
+            let main_and_callee = |tail_call: u32| {
+                let mut code = vec![
+                    SAVE_LR_X19,
+                    bl(0x1004, 0x1014),
+                    add_x0(3),
+                    LOAD_LR_X19,
+                    RET,
+                    // 0x1014
+                    add_x0(0x10),
+                    tail_call,
+                ];
+                code.resize(((FAR - BASE) / 4) as usize, 0);
+                code.extend([add_x0(0x100), RET]);
+                code
+            };
+            // Both are too far away, or not known, to be decoded as one function.
+            let direct = 0x1400_0000 | ((FAR - 0x1018) / 4) as u32; // B FAR
+            let indirect = 0xD61F_0020; // BR X1
+            for tail_call in [direct, indirect] {
+                let mut program = Program::new(&main_and_callee(tail_call), &[BASE, 0x1014, FAR]);
+                let ctx = NativeContext::new();
+                ctx.set_x(1, FAR);
+                assert_eq!(program.run(&ctx), [BASE], "{tail_call:#010x}");
+                assert_eq!(ctx.get_x(0), 0x113, "{tail_call:#010x}");
+            }
+        }
+
+        #[test]
+        fn a_nonlocal_return_unwinds_to_wherever_it_leads() {
+            let code = |movz_lr: u32| {
+                [
+                    SAVE_LR_X19,
+                    bl(0x1004, 0x1020),
+                    add_x0(1),
+                    LOAD_LR_X19,
+                    RET,
+                    // 0x1014
+                    add_x0(0x100),
+                    LOAD_LR_X19,
+                    RET,
+                    // 0x1020
+                    bl(0x1020, 0x102C),
+                    add_x0(0x10),
+                    RET,
+                    // 0x102C
+                    movz_lr,
+                    RET,
+                ]
+            };
+            let entries = [BASE, 0x1020, 0x102C];
+
+            // To code no frame is waiting to continue at: MOVZ X30, #0x1014.
+            let mut program = Program::new(&code(0xD282_029E), &entries);
+            let ctx = NativeContext::new();
+            assert_eq!(program.run(&ctx), [BASE, 0x1014]);
+            assert_eq!(ctx.get_x(0), 0x100);
+
+            // Past one frame, to the call its caller made: MOVZ X30, #0x1008.
+            let mut program = Program::new(&code(0xD282_011E), &entries);
+            let ctx = NativeContext::new();
+            assert_eq!(program.run(&ctx), [BASE]);
+            assert_eq!(ctx.get_x(0), 1);
+        }
+
+        /// A context whose `SP` is at the top of `stack`.
+        fn context_with_stack(stack: &mut [u64]) -> NativeContext {
+            let ctx = NativeContext::new();
+            ctx.set_memory_base(stack.as_mut_ptr() as u64);
+            ctx.set_x(31, std::mem::size_of_val(stack) as u64);
+            ctx
+        }
+
+        #[test]
+        fn recursion_deeper_than_the_native_limit_is_exact() {
+            // sum(n) = n == 0 ? 0 : n + sum(n - 1)
+            let mut program = Program::new(
+                &[
+                    0xB400_00C0, // CBZ X0, 0x1018
+                    0xA9BF_7BE0, // STP X0, X30, [SP, #-16]!
+                    0xD100_0400, // SUB X0, X0, #1
+                    bl(0x100C, BASE),
+                    0xA8C1_7BE1, // LDP X1, X30, [SP], #16
+                    0x8B01_0000, // ADD X0, X0, X1
+                    RET,
+                ],
+                &[BASE],
+            );
+            const {
+                assert!(NativeContext::MAX_CALL_DEPTH < 300);
+            }
+            for (n, unwinds) in [(20, false), (300, true)] {
+                let mut stack = vec![0u64; 1024];
+                let ctx = context_with_stack(&mut stack);
+                let stack_top = ctx.get_x(31);
+                ctx.set_x(0, n);
+                let dispatched = program.run(&ctx);
+                assert_eq!(dispatched.len() > 1, unwinds, "n={n}");
+                assert_eq!(ctx.get_x(0), n * (n + 1) / 2, "n={n}");
+                assert_eq!(ctx.get_x(31), stack_top, "n={n}");
+            }
+        }
+
+        #[test]
+        fn doubly_recursive_calls_are_exact_across_budget_refills() {
+            // fib(n) = n < 2 ? n : fib(n - 1) + fib(n - 2)
+            let mut program = Program::new(
+                &[
+                    0xF100_081F, // CMP X0, #2
+                    0x5400_0143, // B.LO 0x102C
+                    0xA9BF_7BE0, // STP X0, X30, [SP, #-16]!
+                    0xD100_0400, // SUB X0, X0, #1
+                    bl(0x1010, BASE),
+                    0xF940_03E1, // LDR X1, [SP]
+                    0xF900_03E0, // STR X0, [SP]
+                    0xD100_0820, // SUB X0, X1, #2
+                    bl(0x1020, BASE),
+                    0xA8C1_7BE1, // LDP X1, X30, [SP], #16
+                    0x8B01_0000, // ADD X0, X0, X1
+                    RET,
+                ],
+                &[BASE],
+            );
+            let mut stack = vec![0u64; 1024];
+            let ctx = context_with_stack(&mut stack);
+            ctx.set_x(0, 16);
+            let dispatched = program.run(&ctx);
+            assert!(dispatched.len() > 1, "3192 calls exceed one budget");
+            assert_eq!(ctx.get_x(0), 987);
+        }
+
+        #[test]
+        fn a_loop_calls_natively_again_after_unwinding() {
+            let mut program = Program::new(
+                &[
+                    SAVE_LR_X19,
+                    bl(0x1004, 0x1018),
+                    0xF100_0421, // SUBS X1, X1, #1
+                    0x54FF_FFC1, // B.NE 0x1004
+                    LOAD_LR_X19,
+                    RET,
+                    // 0x1018
+                    0x8B01_0000, // ADD X0, X0, X1
+                    RET,
+                ],
+                &[BASE, 0x1018],
+            );
+            let ctx = NativeContext::new();
+            ctx.set_x(1, 2000);
+            let dispatched = program.run(&ctx);
+            assert_eq!(ctx.get_x(0), 2000 * 2001 / 2);
+            // Two entries per exhausted budget, not two per iteration.
+            assert!(dispatched.len() < 10, "{dispatched:#x?}");
+        }
+
+        /// Calls a function that makes a supervisor call, with work after both.
+        fn supervisor_call_program() -> Program {
+            Program::new(
+                &[
+                    SAVE_LR_X19,
+                    bl(0x1004, 0x1014),
+                    add_x0(1),
+                    LOAD_LR_X19,
+                    RET,
+                    // 0x1014
+                    0xD400_0001, // SVC #0
+                    add_x0(0x10),
+                    RET,
+                ],
+                &[BASE, 0x1014],
+            )
+        }
+
+        #[test]
+        fn a_nested_supervisor_call_continues_with_its_results() {
+            let mut program = supervisor_call_program();
+            let ctx = NativeContext::new();
+            let ctx_ptr = std::ptr::from_ref(&ctx);
+            crate::instructions::set_supervisor_call_handler(Box::new(move |_addr, _imm| {
+                // SAFETY: `ctx` outlives the run this handler is called in.
+                unsafe { (*ctx_ptr).set_x(0, 0x4000) };
+            }));
+            let dispatched = program.run(&ctx);
+            crate::instructions::clear_supervisor_call_handler();
+            assert_eq!(dispatched, [BASE]);
+            assert_eq!(ctx.get_x(0), 0x4011);
+        }
+
+        #[test]
+        fn stopping_the_context_unwinds_every_frame() {
+            let mut program = supervisor_call_program();
+            let ctx = NativeContext::new();
+            let ctx_ptr = std::ptr::from_ref(&ctx);
+            crate::instructions::set_supervisor_call_handler(Box::new(move |_addr, _imm| {
+                // SAFETY: `ctx` outlives the run this handler is called in.
+                unsafe { (*ctx_ptr).stop_running() };
+            }));
+            let dispatched = program.run(&ctx);
+            crate::instructions::clear_supervisor_call_handler();
+            assert_eq!(dispatched, [BASE]);
+            assert_eq!(ctx.get_x(0), 0, "no guest code runs after the stop");
+        }
+
+        #[test]
+        fn invalidating_instructions_leaves_every_frame() {
+            let mut program = Program::new(
+                &[
+                    SAVE_LR_X19,
+                    bl(0x1004, 0x1010),
+                    LOAD_LR_X19,
+                    RET,
+                    // 0x1010
+                    0xD50B_7520, // IC IVAU, X0
+                    add_x0(1),
+                    RET,
+                ],
+                &[BASE, 0x1010],
+            );
+            let ctx = NativeContext::new();
+            assert_eq!(program.run(&ctx), [BASE, 0x1014, 0x1008]);
+            assert_eq!(ctx.get_x(0), 1);
+        }
+
+        #[test]
+        fn a_rounding_mode_set_by_a_callee_applies_after_the_call() {
+            const RMODE_MASK: u32 = 0b11 << 22;
+            const ROUND_UP: u32 = 0b01 << 22;
+            // 1.0 / 3.0 rounded to nearest and up.
+            const NEAREST: u64 = 0x3FD5_5555_5555_5555;
+            const UP: u64 = 0x3FD5_5555_5555_5556;
+
+            let mut program = Program::new(
+                &[
+                    SAVE_LR_X19,
+                    0x1E62_1820, // FDIV D0, D1, D2
+                    bl(0x1008, 0x1018),
+                    0x1E62_1823, // FDIV D3, D1, D2
+                    LOAD_LR_X19,
+                    RET,
+                    // 0x1018
+                    0xD51B_4401, // MSR FPCR, X1
+                    RET,
+                ],
+                &[BASE, 0x1018],
+            );
+            for (before, after, expected) in [
+                (0, ROUND_UP, [NEAREST, UP]),
+                (ROUND_UP, 0, [UP, NEAREST]),
+                (ROUND_UP, ROUND_UP, [UP, UP]),
+            ] {
+                let ctx = NativeContext::new();
+                ctx.set_fp_state(before, RMODE_MASK);
+                ctx.set_x(1, u64::from(after));
+                ctx.set_v(1, V128::from_f64(1.0, 0.0));
+                ctx.set_v(2, V128::from_f64(3.0, 0.0));
+                assert_eq!(program.run(&ctx), [BASE]);
+                let quotients = [ctx.get_v(0).get_u64_e0(), ctx.get_v(3).get_u64_e0()];
+                assert_eq!(quotients, expected, "{before:#x} -> {after:#x}");
+                assert_eq!(
+                    crate::instructions::arm_fp_mode::host_get_mxcsr() & 0xE040,
+                    0,
+                    "the host FP mode is restored on exit"
+                );
+            }
+        }
     }
 }

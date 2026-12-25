@@ -87,7 +87,7 @@ pub fn reconstruct(picture_info: &H264PictureInfo) -> Vec<u8> {
 
     writer.write_bit(flags.contains(H264Flags::DIRECT_8X8_INFERENCE));
     writer.write_bit(false); // frame_cropping_flag
-    // Match C# `SpsAndPpsReconstruction` and Yuzu `H264::ComposeFrame`:
+    // Match C# `SpsAndPpsReconstruction` and ITU-T H.264 Annex E:
     // do not synthesize a fake VUI with `max_num_reorder_frames = 0`, which
     // breaks libavcodec's DPB reference management on B-frame streams
     // ("illegal short term buffer state detected" / "co located POCs unavailable").

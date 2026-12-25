@@ -157,6 +157,14 @@ pub enum Instruction {
     SpillArg,
     /// Store a value into the guest CPU context struct.
     StoreToContext,
+
+    // -- Guest control flow --
+    /// Call the guest function at source 0 natively. Execution continues after
+    /// this operation only once the callee returns to the guest address in
+    /// source 1 (a constant); any other outcome leaves the function.
+    GuestCall,
+    /// Guest function return to the address in source 0.
+    GuestReturn,
 }
 
 #[cfg(test)]
@@ -165,15 +173,16 @@ mod tests {
 
     #[test]
     fn variant_count() {
-        // The C# enum has 65 variants; this Cranelift backend adds 4 native ops
-        // (`ConvertToSIntSat`, `ConvertToUIntSat`, `FpRound`, `LoadMemoryBase`) -> 69.
-        assert_eq!(Instruction::StoreToContext as u16 + 1, 69);
+        // The C# enum has 65 variants; this Cranelift backend adds 6 native ops
+        // (`ConvertToSIntSat`, `ConvertToUIntSat`, `FpRound`, `LoadMemoryBase`,
+        // `GuestCall`, `GuestReturn`) -> 71.
+        assert_eq!(Instruction::GuestReturn as u16 + 1, 71);
     }
 
     #[test]
     fn first_and_last() {
         assert_eq!(Instruction::Add as u16, 0);
-        assert_eq!(Instruction::StoreToContext as u16, 68);
+        assert_eq!(Instruction::GuestReturn as u16, 70);
     }
 
     #[test]

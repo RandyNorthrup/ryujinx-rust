@@ -6,29 +6,32 @@
 //! Accumulates hot-path GAL pipeline, buffer, texture, sync, and presentation
 //! commands into a recycled [`CommandBatch`] with contiguous typed arenas so
 //! steady-state draws perform zero per-command heap allocations and ship whole
-//! batches (up to 64 commands or 256 KiB of inline buffer/texture bytes) across
+//! batches (up to 512 commands or 256 KiB of inline buffer/texture bytes) across
 //! the render-thread channel in one lock-free send.
 
 #![allow(clippy::wildcard_imports)]
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crossbeam::queue::ArrayQueue;
 use parking_lot::{Condvar, Mutex};
 
-use super::render_thread::RenderThread;
+use super::render_thread::{RenderBatch, RenderThread};
 use crate::enums::*;
 use crate::traits::*;
 use crate::types::*;
 
-/// Auto-flush threshold in commands per batch (~10-15 draws).
-const BATCH_CMD_FLUSH_THRESHOLD: usize = 64;
+/// Auto-flush threshold in commands per batch (~50-80 draws). Syncs, presents,
+/// and synchronous calls flush earlier, so this only bounds uninterrupted runs.
+const BATCH_CMD_FLUSH_THRESHOLD: usize = 512;
 /// Auto-flush threshold in inline upload bytes per batch.
 const BATCH_BYTE_FLUSH_THRESHOLD: usize = 256 * 1024;
 /// Maximum byte-arena capacity retained when recycling a batch (prevents one-off
-/// multi-MiB texture uploads from pinning excessive slab memory).
-const MAX_RECYCLED_BYTE_CAP: usize = 2 * 1024 * 1024;
+/// multi-MiB texture uploads from pinning excessive slab memory, while keeping
+/// steady-state 1080p NV12 video planes up to ~2.1 MiB + UBO slack resident
+/// without per-frame OS zero-page fault churn).
+const MAX_RECYCLED_BYTE_CAP: usize = 4 * 1024 * 1024;
 /// Maximum number of frames queued ahead of the render thread before `present`
 /// applies backpressure.
 const MAX_QUEUED_PRESENTS: u64 = 2;
@@ -183,6 +186,21 @@ pub enum RenderCmd<R: BackendRenderer + 'static> {
         set_index: i32,
         array: Arc<R::TextureArray>,
     },
+    ImageArraySetImages {
+        array: Arc<R::ImageArray>,
+        index: i32,
+        images: ArenaSlice,
+    },
+    TextureArraySetSamplers {
+        array: Arc<R::TextureArray>,
+        index: i32,
+        samplers: ArenaSlice,
+    },
+    TextureArraySetTextures {
+        array: Arc<R::TextureArray>,
+        index: i32,
+        textures: ArenaSlice,
+    },
     SetStorageBuffers(ArenaSlice),
     SetUniformBuffers(ArenaSlice),
     SetTransformFeedbackBuffers(ArenaSlice),
@@ -264,6 +282,16 @@ pub enum RenderCmd<R: BackendRenderer + 'static> {
     TextureBarrierTiled,
     BeginTransformFeedback(PrimitiveTopology),
     EndTransformFeedback,
+    BeginHostConditionalRenderingValue {
+        value: AsyncCounterSlot<R>,
+        compare: u64,
+        is_equal: bool,
+    },
+    BeginHostConditionalRenderingEvent {
+        value: AsyncCounterSlot<R>,
+        compare: AsyncCounterSlot<R>,
+        is_equal: bool,
+    },
     EndHostConditionalRendering,
 
     // -- Sync, counters, presentation --
@@ -300,6 +328,7 @@ pub enum RenderCmd<R: BackendRenderer + 'static> {
         texture: Arc<R::Texture>,
         bytes: ArenaSlice,
     },
+    TextureClearZero(Arc<R::Texture>),
     TextureCopyTo {
         src: Arc<R::Texture>,
         dst: Arc<R::Texture>,
@@ -363,7 +392,29 @@ pub struct CommandBatch<R: BackendRenderer + 'static> {
     pub color_masks: Vec<u32>,
     pub buf_ranges: Vec<BufferRange>,
     pub rt_colors: Vec<Option<Arc<R::Texture>>>,
+    pub textures: Vec<Arc<R::Texture>>,
+    pub samplers: Vec<Arc<R::Sampler>>,
     pub f32s: Vec<f32>,
+    /// Stream to signal and recycle into. Set only while the batch is in flight:
+    /// a pooled batch holding it would form a reference cycle with the pool.
+    shared: Option<Arc<StreamShared<R>>>,
+}
+
+/// Invoke `f` with borrowed references to every `Arc` in `items`, without
+/// allocating for the short runs array updates are made of.
+fn with_refs<T>(items: &[Arc<T>], f: impl FnOnce(&[&T])) {
+    const INLINE: usize = 16;
+    let Some(last) = items.last() else {
+        return;
+    };
+    if items.len() <= INLINE {
+        let refs: [&T; INLINE] =
+            std::array::from_fn(|i| items.get(i).map_or(&**last, |item| &**item));
+        f(&refs[..items.len()]);
+    } else {
+        let refs: Vec<&T> = items.iter().map(AsRef::as_ref).collect();
+        f(&refs);
+    }
 }
 
 impl<R: BackendRenderer + 'static> CommandBatch<R> {
@@ -379,7 +430,10 @@ impl<R: BackendRenderer + 'static> CommandBatch<R> {
             color_masks: Vec::new(),
             buf_ranges: Vec::new(),
             rt_colors: Vec::new(),
+            textures: Vec::new(),
+            samplers: Vec::new(),
             f32s: Vec::new(),
+            shared: None,
         }
     }
 
@@ -465,11 +519,31 @@ impl<R: BackendRenderer + 'static> CommandBatch<R> {
         ArenaSlice::new(start, colors.len())
     }
 
+    #[inline]
+    pub(crate) fn push_textures<'a>(
+        &mut self,
+        textures: impl ExactSizeIterator<Item = &'a Arc<R::Texture>>,
+    ) -> ArenaSlice {
+        let slice = ArenaSlice::new(self.textures.len(), textures.len());
+        self.textures.extend(textures.map(Arc::clone));
+        slice
+    }
+
+    #[inline]
+    pub(crate) fn push_samplers<'a>(
+        &mut self,
+        samplers: impl ExactSizeIterator<Item = &'a Arc<R::Sampler>>,
+    ) -> ArenaSlice {
+        let slice = ArenaSlice::new(self.samplers.len(), samplers.len());
+        self.samplers.extend(samplers.map(Arc::clone));
+        slice
+    }
+
     fn clear(&mut self) {
         self.cmds.clear();
         self.bytes.clear();
         if self.bytes.capacity() > MAX_RECYCLED_BYTE_CAP {
-            self.bytes.shrink_to(BATCH_BYTE_FLUSH_THRESHOLD);
+            self.bytes.shrink_to(MAX_RECYCLED_BYTE_CAP);
         }
         self.buf_assigns.clear();
         self.vb_descs.clear();
@@ -479,12 +553,13 @@ impl<R: BackendRenderer + 'static> CommandBatch<R> {
         self.color_masks.clear();
         self.buf_ranges.clear();
         self.rt_colors.clear();
+        self.textures.clear();
+        self.samplers.clear();
         self.f32s.clear();
     }
 
     #[allow(clippy::too_many_lines)]
-    fn execute(&mut self, r: &mut R, sync_sig: &SyncSignal, present_sig: &PresentSignal) {
-        let mut rt_ref_scratch: Vec<Option<&R::Texture>> = Vec::with_capacity(8);
+    fn execute(&mut self, r: &mut R, shared: &StreamShared<R>) {
         for cmd in self.cmds.drain(..) {
             match cmd {
                 RenderCmd::Draw {
@@ -602,12 +677,20 @@ impl<R: BackendRenderer + 'static> CommandBatch<R> {
                     colors,
                     depth_stencil,
                 } => {
-                    rt_ref_scratch.clear();
-                    for slot in &self.rt_colors[colors.range()] {
-                        rt_ref_scratch.push(slot.as_deref());
+                    let slots = &self.rt_colors[colors.range()];
+                    let mut inline: [Option<&R::Texture>; 8] = [None; 8];
+                    if let Some(refs) = inline.get_mut(..slots.len()) {
+                        for (dst, slot) in refs.iter_mut().zip(slots) {
+                            *dst = slot.as_deref();
+                        }
+                        r.pipeline()
+                            .set_render_targets(refs, depth_stencil.as_deref());
+                    } else {
+                        let refs: Vec<Option<&R::Texture>> =
+                            slots.iter().map(Option::as_deref).collect();
+                        r.pipeline()
+                            .set_render_targets(&refs, depth_stencil.as_deref());
                     }
-                    r.pipeline()
-                        .set_render_targets(&rt_ref_scratch, depth_stencil.as_deref());
                 }
                 RenderCmd::SetImage {
                     stage,
@@ -652,6 +735,27 @@ impl<R: BackendRenderer + 'static> CommandBatch<R> {
                 } => r
                     .pipeline()
                     .set_texture_array_separate(stage, set_index, &array),
+                RenderCmd::ImageArraySetImages {
+                    array,
+                    index,
+                    images,
+                } => with_refs(&self.textures[images.range()], |refs| {
+                    array.set_images(index, refs);
+                }),
+                RenderCmd::TextureArraySetSamplers {
+                    array,
+                    index,
+                    samplers,
+                } => with_refs(&self.samplers[samplers.range()], |refs| {
+                    array.set_samplers(index, refs);
+                }),
+                RenderCmd::TextureArraySetTextures {
+                    array,
+                    index,
+                    textures,
+                } => with_refs(&self.textures[textures.range()], |refs| {
+                    array.set_textures(index, refs);
+                }),
                 RenderCmd::SetStorageBuffers(s) => {
                     r.pipeline()
                         .set_storage_buffers(&self.buf_assigns[s.range()]);
@@ -748,12 +852,34 @@ impl<R: BackendRenderer + 'static> CommandBatch<R> {
                 RenderCmd::TextureBarrierTiled => r.pipeline().texture_barrier_tiled(),
                 RenderCmd::BeginTransformFeedback(t) => r.pipeline().begin_transform_feedback(t),
                 RenderCmd::EndTransformFeedback => r.pipeline().end_transform_feedback(),
+                // The slots are filled: `ReportCounter` was queued ahead of any use of
+                // the counter it returned.
+                RenderCmd::BeginHostConditionalRenderingValue {
+                    value,
+                    compare,
+                    is_equal,
+                } => {
+                    if let Some(value) = value.get() {
+                        r.pipeline()
+                            .begin_host_conditional_rendering_value(value, compare, is_equal);
+                    }
+                }
+                RenderCmd::BeginHostConditionalRenderingEvent {
+                    value,
+                    compare,
+                    is_equal,
+                } => {
+                    if let (Some(value), Some(compare)) = (value.get(), compare.get()) {
+                        r.pipeline()
+                            .begin_host_conditional_rendering_event(value, compare, is_equal);
+                    }
+                }
                 RenderCmd::EndHostConditionalRendering => {
                     r.pipeline().end_host_conditional_rendering();
                 }
                 RenderCmd::CreateSync { id, strict } => {
                     r.create_sync(id, strict);
-                    sync_sig.notify_created(id);
+                    shared.sync_sig.notify_created(id);
                 }
                 RenderCmd::UpdateCounters => r.update_counters(),
                 RenderCmd::PreFrame => r.pre_frame(),
@@ -765,6 +891,9 @@ impl<R: BackendRenderer + 'static> CommandBatch<R> {
                     host_reserved,
                 } => {
                     let ev = r.report_counter(counter_type, divisor, host_reserved);
+                    shared
+                        .host_predicates
+                        .note(ev.supports_host_conditional_rendering());
                     let _ = slot.set(Arc::new(ev));
                 }
                 RenderCmd::CounterSetInvalid { slot, value } => {
@@ -779,11 +908,14 @@ impl<R: BackendRenderer + 'static> CommandBatch<R> {
                     seq,
                 } => {
                     r.window().present(&texture, crop, swap_buffers);
-                    present_sig.notify_done(seq);
+                    shared.present_sig.notify_done(seq);
                 }
                 RenderCmd::TextureSetData { texture, data } => texture.set_data(data),
                 RenderCmd::TextureSetDataSlice { texture, bytes } => {
                     texture.set_data_slice(&self.bytes[bytes.range()]);
+                }
+                RenderCmd::TextureClearZero(texture) => {
+                    let _ = texture.clear_zero();
                 }
                 RenderCmd::TextureCopyTo {
                     src,
@@ -831,6 +963,17 @@ impl<R: BackendRenderer + 'static> CommandBatch<R> {
                 RenderCmd::Custom(f) => f(r),
             }
         }
+    }
+}
+
+impl<R: BackendRenderer + 'static> RenderBatch<R> for CommandBatch<R> {
+    fn run(mut self: Box<Self>, renderer: &mut R) {
+        let Some(shared) = self.shared.take() else {
+            return;
+        };
+        self.execute(renderer, &shared);
+        self.clear();
+        let _ = shared.recycle.push(self);
     }
 }
 
@@ -950,15 +1093,57 @@ impl PresentSignal {
     }
 }
 
+/// Whether the backend can predicate draws on its counters, learned from the ones
+/// reported so far. Lets a predicate be queued for a counter that is itself still
+/// waiting in the stream.
+struct HostPredicateSupport(AtomicU8);
+
+impl HostPredicateSupport {
+    const UNKNOWN: u8 = 0;
+    const SUPPORTED: u8 = 1;
+    /// Final: one counter without support means the others cannot vouch for it.
+    const UNSUPPORTED: u8 = 2;
+
+    const fn new() -> Self {
+        Self(AtomicU8::new(Self::UNKNOWN))
+    }
+
+    /// Note whether a newly reported counter supports predication.
+    #[inline]
+    fn note(&self, supported: bool) {
+        self.0.fetch_max(
+            if supported {
+                Self::SUPPORTED
+            } else {
+                Self::UNSUPPORTED
+            },
+            Ordering::AcqRel,
+        );
+    }
+
+    /// Whether every counter so far (and at least one) supports predication.
+    #[inline]
+    fn get(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::SUPPORTED
+    }
+}
+
+/// State shared between the producer side of a [`BatchStream`] and its batches
+/// executing on the render thread.
+struct StreamShared<R: BackendRenderer + 'static> {
+    recycle: ArrayQueue<Box<CommandBatch<R>>>,
+    sync_sig: SyncSignal,
+    present_sig: PresentSignal,
+    host_predicates: HostPredicateSupport,
+}
+
 /// Batched command stream shared by [`super::ThreadedRenderer`],
 /// [`super::ThreadedPipeline`], [`super::ThreadedWindow`], and all `Threaded*`
 /// resource proxies.
 pub struct BatchStream<R: BackendRenderer + 'static> {
     thread: Arc<RenderThread<R>>,
-    current: Mutex<CommandBatch<R>>,
-    recycle: Arc<ArrayQueue<CommandBatch<R>>>,
-    sync_sig: Arc<SyncSignal>,
-    present_sig: Arc<PresentSignal>,
+    current: Mutex<Box<CommandBatch<R>>>,
+    shared: Arc<StreamShared<R>>,
     direct_reads_safe: bool,
 }
 
@@ -966,10 +1151,13 @@ impl<R: BackendRenderer + 'static> BatchStream<R> {
     pub(crate) fn new(thread: Arc<RenderThread<R>>, direct_reads_safe: bool) -> Self {
         Self {
             thread,
-            current: Mutex::new(CommandBatch::new()),
-            recycle: Arc::new(ArrayQueue::new(RECYCLE_POOL_CAPACITY)),
-            sync_sig: Arc::new(SyncSignal::new()),
-            present_sig: Arc::new(PresentSignal::new()),
+            current: Mutex::new(Box::new(CommandBatch::new())),
+            shared: Arc::new(StreamShared {
+                recycle: ArrayQueue::new(RECYCLE_POOL_CAPACITY),
+                sync_sig: SyncSignal::new(),
+                present_sig: PresentSignal::new(),
+                host_predicates: HostPredicateSupport::new(),
+            }),
             direct_reads_safe,
         }
     }
@@ -984,23 +1172,30 @@ impl<R: BackendRenderer + 'static> BatchStream<R> {
         self.direct_reads_safe
     }
 
-    fn take_recycled(&self) -> CommandBatch<R> {
-        self.recycle.pop().unwrap_or_else(CommandBatch::new)
+    /// Whether draws can be predicated on the counter in `slot`, without waiting for
+    /// the render thread to create it. `false` if that is not known yet.
+    #[inline]
+    pub(crate) fn supports_host_predicate(&self, slot: &AsyncCounterSlot<R>) -> bool {
+        slot.get().map_or_else(
+            || self.shared.host_predicates.get(),
+            |counter| counter.supports_host_conditional_rendering(),
+        )
     }
 
-    fn ship_batch(&self, mut batch: CommandBatch<R>) {
+    fn take_recycled(&self) -> Box<CommandBatch<R>> {
+        self.shared
+            .recycle
+            .pop()
+            .unwrap_or_else(|| Box::new(CommandBatch::new()))
+    }
+
+    fn ship_batch(&self, mut batch: Box<CommandBatch<R>>) {
         if batch.is_empty() {
-            let _ = self.recycle.push(batch);
+            let _ = self.shared.recycle.push(batch);
             return;
         }
-        let recycle = Arc::clone(&self.recycle);
-        let sync_sig = Arc::clone(&self.sync_sig);
-        let present_sig = Arc::clone(&self.present_sig);
-        self.thread.run(move |r| {
-            batch.execute(r, &sync_sig, &present_sig);
-            batch.clear();
-            let _ = recycle.push(batch);
-        });
+        batch.shared = Some(Arc::clone(&self.shared));
+        self.thread.run_batch(batch);
     }
 
     /// Push a single command into the active batch, auto-flushing if the batch
@@ -1044,7 +1239,7 @@ impl<R: BackendRenderer + 'static> BatchStream<R> {
         if self.thread.is_closed() {
             return;
         }
-        self.sync_sig.note_queued(id);
+        self.shared.sync_sig.note_queued(id);
         let mut cur = self.current.lock();
         cur.cmds.push(RenderCmd::CreateSync { id, strict });
         let batch = std::mem::replace(&mut *cur, self.take_recycled());
@@ -1055,7 +1250,7 @@ impl<R: BackendRenderer + 'static> BatchStream<R> {
     /// the render thread (without blocking the render thread on the GPU wait).
     pub(crate) fn wait_sync_created(&self, id: u64) {
         self.flush();
-        self.sync_sig.wait_created(id);
+        self.shared.sync_sig.wait_created(id);
     }
 
     /// Queue a `Present` command, flush immediately, and apply bounded
@@ -1070,7 +1265,7 @@ impl<R: BackendRenderer + 'static> BatchStream<R> {
         if self.thread.is_closed() {
             return;
         }
-        let seq = self.present_sig.next_seq();
+        let seq = self.shared.present_sig.next_seq();
         {
             let mut cur = self.current.lock();
             cur.cmds.push(RenderCmd::Present {
@@ -1082,7 +1277,7 @@ impl<R: BackendRenderer + 'static> BatchStream<R> {
             let batch = std::mem::replace(&mut *cur, self.take_recycled());
             self.ship_batch(batch);
         }
-        self.present_sig.wait_backpressure(seq);
+        self.shared.present_sig.wait_backpressure(seq);
     }
 
     /// Flush all buffered commands to the render thread without blocking.
@@ -1134,8 +1329,8 @@ impl<R: BackendRenderer + 'static> BatchStream<R> {
     /// render thread.
     pub(crate) fn shutdown(&self) {
         self.flush();
-        self.sync_sig.close();
-        self.present_sig.close();
+        self.shared.sync_sig.close();
+        self.shared.present_sig.close();
         self.thread.shutdown();
     }
 }
@@ -1143,7 +1338,35 @@ impl<R: BackendRenderer + 'static> BatchStream<R> {
 impl<R: BackendRenderer + 'static> Drop for BatchStream<R> {
     fn drop(&mut self) {
         self.flush();
-        self.sync_sig.close();
-        self.present_sig.close();
+        self.shared.sync_sig.close();
+        self.shared.present_sig.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HostPredicateSupport, with_refs};
+    use std::sync::Arc;
+
+    #[test]
+    fn host_predicates_need_every_counter_to_support_them() {
+        let support = HostPredicateSupport::new();
+        assert!(!support.get(), "no counter seen yet");
+        support.note(true);
+        assert!(support.get());
+        support.note(false);
+        support.note(true);
+        assert!(!support.get(), "one counter cannot be predicated on");
+    }
+
+    #[test]
+    fn with_refs_passes_every_item_once_and_in_order() {
+        for len in [1usize, 2, 16, 17, 40] {
+            let items: Vec<Arc<usize>> = (0..len).map(Arc::new).collect();
+            let mut seen = Vec::new();
+            with_refs(&items, |refs| seen.extend(refs.iter().map(|&&n| n)));
+            assert_eq!(seen, (0..len).collect::<Vec<_>>());
+        }
+        with_refs::<usize>(&[], |_| panic!("nothing to bind"));
     }
 }

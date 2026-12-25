@@ -22,6 +22,7 @@ use crate::structured_ir::structured_program_info::StructuredProgramInfo;
 use crate::translation::aggregate_type::AggregateType;
 use crate::translation::target::TargetApi;
 
+use super::bda::{self, BdaGlobalKind};
 use super::context::CodeGenContext;
 use super::declarations;
 use super::enum_conversion;
@@ -31,6 +32,31 @@ use spv_generator::spirv;
 use crate::codegen::parameters::CodeGenParameters;
 
 const NEEDS_INVOCATION_ID_MASK: HelperFunctionsMask = HelperFunctionsMask::SWIZZLE_ADD;
+
+/// Global memory call sites above which the access helpers stay out of line, so
+/// pathological shaders do not explode driver compile times.
+const MAX_INLINE_BDA_CALLS: u32 = 256;
+
+/// Facts gathered from the AST before any SPIR-V is emitted.
+#[derive(Default)]
+struct SpirvHints {
+    /// Static `CALL` count per function index.
+    call_counts: Vec<u32>,
+    /// `GroupNonUniform*` capabilities required by the emitted instructions and
+    /// built-ins. Declaring any other makes drivers treat the shader as subgroup
+    /// size dependent (forced SIMD32 compute on Intel Xe).
+    subgroup_caps: Vec<spirv::Capability>,
+    /// Whether the shader writes memory that a storage-buffer load may alias.
+    writes_buffers: bool,
+}
+
+impl SpirvHints {
+    fn require_subgroup_cap(&mut self, cap: spirv::Capability) {
+        if !self.subgroup_caps.contains(&cap) {
+            self.subgroup_caps.push(cap);
+        }
+    }
+}
 
 /// Generate a SPIR-V binary from a structured program.
 ///
@@ -55,13 +81,17 @@ pub fn generate(
         ));
     }
 
-    let mut call_counts = vec![0u32; info.functions.len()];
-    let mut uses_quad_broadcast = false;
+    let mut hints = SpirvHints {
+        call_counts: vec![0; info.functions.len()],
+        ..SpirvHints::default()
+    };
     let mut uses_native_f16_hmma = false;
     let mut uses_global_bda = false;
     for func in &info.functions {
         if func.name.starts_with("BdaGlobal") {
             uses_global_bda = true;
+            hints.writes_buffers |=
+                func.name.starts_with("BdaGlobalStore") || func.name.starts_with("BdaGlobalAtomic");
         }
         if parameters.host_capabilities.supports_shader_float16
             && matches!(
@@ -70,15 +100,30 @@ pub fn generate(
             )
         {
             uses_native_f16_hmma = true;
-            uses_quad_broadcast = true;
+            // `generate_native_hmma_spirv` picks broadcasts or shuffles per loop mode.
+            hints.require_subgroup_cap(spirv::Capability::GroupNonUniformBallot);
+            hints.require_subgroup_cap(spirv::Capability::GroupNonUniformShuffle);
+            hints.require_subgroup_cap(spirv::Capability::GroupNonUniformQuad);
         }
-        scan_ast_for_spirv_hints(
-            arena,
-            func.main_block,
-            &mut call_counts,
-            &mut uses_quad_broadcast,
-        );
+        scan_ast_for_spirv_hints(arena, func.main_block, &mut hints);
     }
+    for io_def in &info.io_definitions {
+        match io_def.io_variable {
+            IoVariable::SubgroupLaneId => {
+                hints.require_subgroup_cap(spirv::Capability::GroupNonUniform);
+            }
+            IoVariable::SubgroupEqMask
+            | IoVariable::SubgroupGeMask
+            | IoVariable::SubgroupGtMask
+            | IoVariable::SubgroupLeMask
+            | IoVariable::SubgroupLtMask => {
+                hints.require_subgroup_cap(spirv::Capability::GroupNonUniformBallot);
+            }
+            _ => {}
+        }
+    }
+    // `io_definitions` is a hash set; keep the emitted order stable.
+    hints.subgroup_caps.sort_unstable_by_key(|&cap| cap as u32);
 
     let mut shared_mem_bda_layout: std::collections::HashMap<i32, (u64, u32)> =
         std::collections::HashMap::new();
@@ -120,6 +165,17 @@ pub fn generate(
     let mut context = CodeGenContext::new(info, arena, parameters);
     context.shared_mem_bda_layout = shared_mem_bda_layout;
     context.shared_mem_bda_stride_bytes = shared_mem_bda_stride_bytes;
+    context.uses_global_bda = uses_global_bda;
+    context.writes_buffers = hints.writes_buffers;
+    context.tracks_uniform_locals = context
+        .host_capabilities
+        .supports_shader_non_uniform_indexing
+        && context
+            .properties
+            .textures()
+            .values()
+            .chain(context.properties.images().values())
+            .any(|t| t.array_length != 1);
 
     // -- Capabilities -----------------------------------------------------
 
@@ -142,19 +198,8 @@ pub fn generate(
             .set_memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
     }
 
-    context
-        .module
-        .add_capability(spirv::Capability::GroupNonUniformBallot);
-    context
-        .module
-        .add_capability(spirv::Capability::GroupNonUniformShuffle);
-    context
-        .module
-        .add_capability(spirv::Capability::GroupNonUniformVote);
-    if uses_quad_broadcast {
-        context
-            .module
-            .add_capability(spirv::Capability::GroupNonUniformQuad);
+    for &cap in &hints.subgroup_caps {
+        context.module.add_capability(cap);
     }
     context
         .module
@@ -447,7 +492,7 @@ pub fn generate(
         .iter()
         .enumerate()
         .filter(|(_, f)| f.name.starts_with("BdaGlobal"))
-        .map(|(i, _)| call_counts[i])
+        .map(|(i, _)| hints.call_counts[i])
         .sum();
     let total_hmma_calls: u32 = context
         .info
@@ -457,10 +502,15 @@ pub fn generate(
         .filter(|(_, f)| {
             f.name.starts_with("Hmma") || f.name.starts_with("Imma") || f.name == "Movm"
         })
-        .map(|(i, _)| call_counts[i])
+        .map(|(i, _)| hints.call_counts[i])
         .sum();
 
-    for (func_index, &call_count) in call_counts.iter().enumerate().take(num_functions) {
+    for (func_index, &call_count) in hints.call_counts.iter().enumerate().take(num_functions) {
+        // `BdaGlobal*` bodies are placeholders: `bda::gen_call` lowers every call
+        // to shared page-walk and access helpers instead.
+        if BdaGlobalKind::from_name(&context.info.functions[func_index].name).is_some() {
+            continue;
+        }
         generate_function(
             &mut context,
             func_index,
@@ -470,67 +520,119 @@ pub fn generate(
         );
     }
 
+    // Inlining page walks alongside unrolled HMMA blocks explodes IGC compile
+    // times and EU register pressure; everything else is left to the driver.
+    let bda_control = if total_hmma_calls > 0 || total_bda_calls > MAX_INLINE_BDA_CALLS {
+        spirv::FunctionControl::DONT_INLINE
+    } else {
+        spirv::FunctionControl::NONE
+    };
+    bda::emit_helpers(&mut context, bda_control);
+
     // -- Output -----------------------------------------------------------
 
     context.module.generate()
 }
 
-fn scan_ast_for_spirv_hints(
-    arena: &AstArena,
-    node: NodeId,
-    call_counts: &mut [u32],
-    uses_quad_broadcast: &mut bool,
-) {
+fn scan_ast_for_spirv_hints(arena: &AstArena, node: NodeId, hints: &mut SpirvHints) {
     if node == NodeId::INVALID {
         return;
     }
     match arena.get(node) {
         AstNodeData::Block { condition, .. } => {
             if let Some(c) = *condition {
-                scan_ast_for_spirv_hints(arena, c, call_counts, uses_quad_broadcast);
+                scan_ast_for_spirv_hints(arena, c, hints);
             }
             for child in arena.iter_block_children(node) {
-                scan_ast_for_spirv_hints(arena, child, call_counts, uses_quad_broadcast);
+                scan_ast_for_spirv_hints(arena, child, hints);
             }
         }
         AstNodeData::Assignment { source, .. } => {
-            scan_ast_for_spirv_hints(arena, *source, call_counts, uses_quad_broadcast);
+            scan_ast_for_spirv_hints(arena, *source, hints);
         }
         AstNodeData::Operation {
             inst,
+            storage_kind,
             sources,
             sources_count,
             ..
         } => {
             let opc = inst.opcode();
-            if opc == Instruction::SHUFFLE_QUAD_BROADCAST.opcode() {
-                *uses_quad_broadcast = true;
+            if let Some(cap) = subgroup_capability(arena, opc, sources) {
+                hints.require_subgroup_cap(cap);
             } else if opc == Instruction::CALL.opcode() {
                 if let Some(&first) = sources.first() {
                     if let AstNodeData::Operand(o) = arena.get(first) {
                         if o.op_type == OperandType::Constant && o.value >= 0 {
-                            if let Some(slot) = call_counts.get_mut(o.value as usize) {
+                            if let Some(slot) = hints.call_counts.get_mut(o.value as usize) {
                                 *slot = slot.saturating_add(1);
                             }
                         }
                     }
                 }
+            } else if *storage_kind == StorageKind::StorageBuffer
+                && (opc == Instruction::STORE.opcode() || inst.is_atomic())
+            {
+                hints.writes_buffers = true;
             }
             for &src in &sources[..(*sources_count).min(sources.len())] {
-                scan_ast_for_spirv_hints(arena, src, call_counts, uses_quad_broadcast);
+                scan_ast_for_spirv_hints(arena, src, hints);
             }
         }
         AstNodeData::TextureOperation {
+            inst,
             sources,
             sources_count,
             ..
         } => {
+            hints.writes_buffers |= inst.is_image_store();
             for &src in &sources[..(*sources_count).min(sources.len())] {
-                scan_ast_for_spirv_hints(arena, src, call_counts, uses_quad_broadcast);
+                scan_ast_for_spirv_hints(arena, src, hints);
             }
         }
         _ => {}
     }
+}
+
+/// Returns the capability required by the instruction `instructions.rs` emits
+/// for subgroup opcode `opc`, or `None` when it is not a subgroup operation.
+fn subgroup_capability(
+    arena: &AstArena,
+    opc: u32,
+    sources: &[NodeId],
+) -> Option<spirv::Capability> {
+    let cap = if opc == Instruction::BALLOT.opcode() {
+        spirv::Capability::GroupNonUniformBallot
+    } else if opc == Instruction::SHUFFLE.opcode() {
+        // A constant lane is emitted as `OpGroupNonUniformBroadcast`.
+        let is_const_lane = sources.get(1).is_some_and(|&lane| {
+            matches!(
+                arena.get(lane),
+                AstNodeData::Operand(o) if o.op_type == OperandType::Constant
+            )
+        });
+        if is_const_lane {
+            spirv::Capability::GroupNonUniformBallot
+        } else {
+            spirv::Capability::GroupNonUniformShuffle
+        }
+    } else if opc == Instruction::SHUFFLE_XOR.opcode() {
+        spirv::Capability::GroupNonUniformShuffle
+    } else if opc == Instruction::SHUFFLE_DOWN.opcode() || opc == Instruction::SHUFFLE_UP.opcode() {
+        spirv::Capability::GroupNonUniformShuffleRelative
+    } else if opc == Instruction::SHUFFLE_QUAD_BROADCAST.opcode() {
+        spirv::Capability::GroupNonUniformQuad
+    } else if opc == Instruction::VOTE_ALL.opcode()
+        || opc == Instruction::VOTE_ALL_EQUAL.opcode()
+        || opc == Instruction::VOTE_ANY.opcode()
+    {
+        spirv::Capability::GroupNonUniformVote
+    } else if opc == Instruction::SUBGROUP_BARRIER.opcode() {
+        spirv::Capability::GroupNonUniform
+    } else {
+        return None;
+    };
+    Some(cap)
 }
 
 fn generate_function(
@@ -599,12 +701,6 @@ fn generate_function(
         } else {
             spirv::FunctionControl::INLINE
         }
-    } else if function.name.starts_with("BdaGlobal") {
-        if total_bda_calls > 4 || total_hmma_calls > 0 {
-            spirv::FunctionControl::DONT_INLINE
-        } else {
-            spirv::FunctionControl::NONE
-        }
     } else {
         spirv::FunctionControl::NONE
     };
@@ -631,12 +727,6 @@ fn generate_function(
     declarations::declare_parameters(context, &function);
 
     context.enter_block(function.main_block);
-
-    if let Some(bda_kind) = BdaGlobalKind::from_name(&function.name) {
-        generate_bda_global_spirv(context, &function, bda_kind);
-        context.module.end_function().expect("end function");
-        return;
-    }
 
     if let Some((chunks, f32_acc)) = native_hmma_spec {
         let force_chunk_loop = std::env::var_os("RYUJINX_HMMA_CHUNK_LOOP").is_some();
@@ -1521,555 +1611,6 @@ fn generate_native_hmma_spirv(
     context.module.ret_value(ret_val).expect("ret_value");
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BdaGlobalKind {
-    Load32,
-    LoadU8,
-    LoadS8,
-    LoadU16,
-    LoadS16,
-    Store32,
-    Store8,
-    Store16,
-    AtomicAdd,
-    AtomicAnd,
-    AtomicOr,
-    AtomicXor,
-    AtomicMinU32,
-    AtomicMaxU32,
-    AtomicMinS32,
-    AtomicMaxS32,
-    AtomicSwap,
-    AtomicCas,
-}
-
-impl BdaGlobalKind {
-    fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "BdaGlobalLoad32" | "BdaGlobalConstLoad32" => Some(Self::Load32),
-            "BdaGlobalLoadU8" => Some(Self::LoadU8),
-            "BdaGlobalLoadS8" => Some(Self::LoadS8),
-            "BdaGlobalLoadU16" => Some(Self::LoadU16),
-            "BdaGlobalLoadS16" => Some(Self::LoadS16),
-            "BdaGlobalStore32" => Some(Self::Store32),
-            "BdaGlobalStore8" => Some(Self::Store8),
-            "BdaGlobalStore16" => Some(Self::Store16),
-            "BdaGlobalAtomicAdd" => Some(Self::AtomicAdd),
-            "BdaGlobalAtomicAnd" => Some(Self::AtomicAnd),
-            "BdaGlobalAtomicOr" => Some(Self::AtomicOr),
-            "BdaGlobalAtomicXor" => Some(Self::AtomicXor),
-            "BdaGlobalAtomicMinU32" => Some(Self::AtomicMinU32),
-            "BdaGlobalAtomicMaxU32" => Some(Self::AtomicMaxU32),
-            "BdaGlobalAtomicMinS32" => Some(Self::AtomicMinS32),
-            "BdaGlobalAtomicMaxS32" => Some(Self::AtomicMaxS32),
-            "BdaGlobalAtomicSwap" => Some(Self::AtomicSwap),
-            "BdaGlobalAtomicCas" => Some(Self::AtomicCas),
-            _ => None,
-        }
-    }
-
-    const fn returns_value(self) -> bool {
-        !matches!(self, Self::Store32 | Self::Store8 | Self::Store16)
-    }
-}
-
-/// Emits a 2-level 40-bit guest-VA -> host-`VkDeviceAddress` page-table walk
-/// and `PhysicalStorageBuffer64` memory access using `support_buffer.bda_page_table_addr`.
-#[allow(clippy::too_many_lines, clippy::similar_names)]
-fn generate_bda_global_spirv(
-    context: &mut CodeGenContext<'_>,
-    function: &crate::structured_ir::structured_function::StructuredFunction,
-    kind: BdaGlobalKind,
-) {
-    let (u64_block_ptr, u64_field_ptr, u32_block_ptr, u32_field_ptr) =
-        context.ensure_bda_pointer_types();
-
-    let u32_ty = context.type_u32();
-    let s32_ty = context.type_s32();
-    let u64_ty = context.module.type_int(64, 0);
-    let bool_ty = context.module.type_bool();
-    let u32v4_ty = context.module.type_vector(u32_ty, 4);
-
-    let c0_u32 = context.module.constant_bit32(u32_ty, 0);
-    let c0_s32 = context.module.constant_bit32(s32_ty, 0);
-    let c3_u32 = context.module.constant_bit32(u32_ty, 3);
-    let c8_u32 = context.module.constant_bit32(u32_ty, 8);
-    let c16_u32 = context.module.constant_bit32(u32_ty, 16);
-    let c0_u64 = context.module.constant_bit64(u64_ty, 0);
-    let c3_u64 = context.module.constant_bit64(u64_ty, 3);
-    let c12_u64 = context.module.constant_bit64(u64_ty, 12);
-    let c26_u64 = context.module.constant_bit64(u64_ty, 26);
-    let c32_u64 = context.module.constant_bit64(u64_ty, 32);
-    let c_l1_max = context.module.constant_bit64(u64_ty, 16384);
-    let c_l2_mask = context.module.constant_bit64(u64_ty, 0x3FFF);
-    let c_page_word_mask = context.module.constant_bit64(u64_ty, 0xFFC);
-
-    let arg_u32 = |ctx: &mut CodeGenContext<'_>, idx: usize| -> spv_generator::Word {
-        let arg_ty = function.in_arguments[idx];
-        ctx.get_argument(AggregateType::U32, idx, arg_ty)
-    };
-
-    let addr_lo = arg_u32(context, 0);
-    let addr_hi = arg_u32(context, 1);
-
-    // Load 64-bit L1 page-table directory host BDA from `support_buffer[8].xy`.
-    let sup_var = context.constant_buffers[&(crate::constants::SUPPORT_BUFFER_BINDING as i32)];
-    let ptr_u32v4 = context
-        .module
-        .type_pointer(None, spirv::StorageClass::Uniform, u32v4_ty);
-    let field_idx = context.module.constant_bit32(
-        s32_ty,
-        crate::constants::support_buffer_field::BDA_PAGE_TABLE_ADDR as u32,
-    );
-    let sup_ptr = context
-        .module
-        .access_chain(ptr_u32v4, sup_var, [field_idx])
-        .expect("ac bda pt");
-    let sup_vec = context
-        .module
-        .load(u32v4_ty, sup_ptr, None)
-        .expect("load bda pt");
-    let pt_lo = context
-        .module
-        .composite_extract(u32_ty, sup_vec, [0])
-        .expect("bda pt lo");
-    let pt_hi = context
-        .module
-        .composite_extract(u32_ty, sup_vec, [1])
-        .expect("bda pt hi");
-
-    let pt_lo64 = context.module.u_convert(u64_ty, pt_lo).expect("u64 pt lo");
-    let pt_hi64 = context.module.u_convert(u64_ty, pt_hi).expect("u64 pt hi");
-    let pt_hi_sh = context
-        .module
-        .shift_left_logical(u64_ty, pt_hi64, c32_u64)
-        .expect("shl pt hi");
-    let l1_bda = context
-        .module
-        .bitwise_or(u64_ty, pt_lo64, pt_hi_sh)
-        .expect("or l1 bda");
-
-    let lo64 = context.module.u_convert(u64_ty, addr_lo).expect("u64 lo");
-    let hi64 = context.module.u_convert(u64_ty, addr_hi).expect("u64 hi");
-    let hi_sh = context
-        .module
-        .shift_left_logical(u64_ty, hi64, c32_u64)
-        .expect("shl hi");
-    let guest_va = context
-        .module
-        .bitwise_or(u64_ty, lo64, hi_sh)
-        .expect("or guest va");
-
-    let l1_idx = context
-        .module
-        .shift_right_logical(u64_ty, guest_va, c26_u64)
-        .expect("l1 idx");
-    let l1_valid = context
-        .module
-        .i_not_equal(bool_ty, l1_bda, c0_u64)
-        .expect("l1 != 0");
-    let l1_in_bounds = context
-        .module
-        .u_less_than(bool_ty, l1_idx, c_l1_max)
-        .expect("l1 < 16384");
-    let ok1 = context
-        .module
-        .logical_and(bool_ty, l1_valid, l1_in_bounds)
-        .expect("ok1");
-
-    let lbl_entry = context.get_first_label(function.main_block);
-    let lbl_l1 = context.module.id();
-    let lbl_l2 = context.module.id();
-    let lbl_hit = context.module.id();
-    let lbl_l2_end = context.module.id();
-    let lbl_l1_end = context.module.id();
-    let lbl_end = context.module.id();
-
-    context
-        .module
-        .selection_merge(lbl_end, spirv::SelectionControl::NONE)
-        .expect("sel merge 1");
-    context
-        .module
-        .branch_conditional(ok1, lbl_l1, lbl_end, [])
-        .expect("br cond 1");
-
-    // Level 1 lookup: `l2_bda = *(u64*)(l1_bda + (l1_idx << 3))`
-    context.module.begin_block(Some(lbl_l1)).expect("blk l1");
-    let l1_off = context
-        .module
-        .shift_left_logical(u64_ty, l1_idx, c3_u64)
-        .expect("l1 off");
-    let l1_entry_addr = context
-        .module
-        .i_add(u64_ty, l1_bda, l1_off)
-        .expect("l1 addr");
-    let l1_blk_ptr = context
-        .module
-        .convert_u_to_ptr(u64_block_ptr, l1_entry_addr)
-        .expect("u2p l1");
-    let l1_ptr = context
-        .module
-        .access_chain(u64_field_ptr, l1_blk_ptr, [c0_s32])
-        .expect("ac l1");
-    let l2_bda = context
-        .module
-        .load_aligned(u64_ty, l1_ptr, 8)
-        .expect("load l2 bda");
-    let ok2 = context
-        .module
-        .i_not_equal(bool_ty, l2_bda, c0_u64)
-        .expect("ok2");
-    context
-        .module
-        .selection_merge(lbl_l1_end, spirv::SelectionControl::NONE)
-        .expect("sel merge 2");
-    context
-        .module
-        .branch_conditional(ok2, lbl_l2, lbl_l1_end, [])
-        .expect("br cond 2");
-
-    // Level 2 lookup: `page_bda = *(u64*)(l2_bda + (((guest_va >> 12) & 0x3FFF) << 3))`
-    context.module.begin_block(Some(lbl_l2)).expect("blk l2");
-    let page_num = context
-        .module
-        .shift_right_logical(u64_ty, guest_va, c12_u64)
-        .expect("page num");
-    let l2_idx = context
-        .module
-        .bitwise_and(u64_ty, page_num, c_l2_mask)
-        .expect("l2 idx");
-    let l2_off = context
-        .module
-        .shift_left_logical(u64_ty, l2_idx, c3_u64)
-        .expect("l2 off");
-    let l2_entry_addr = context
-        .module
-        .i_add(u64_ty, l2_bda, l2_off)
-        .expect("l2 addr");
-    let l2_blk_ptr = context
-        .module
-        .convert_u_to_ptr(u64_block_ptr, l2_entry_addr)
-        .expect("u2p l2");
-    let l2_ptr = context
-        .module
-        .access_chain(u64_field_ptr, l2_blk_ptr, [c0_s32])
-        .expect("ac l2");
-    let page_bda = context
-        .module
-        .load_aligned(u64_ty, l2_ptr, 8)
-        .expect("load page bda");
-    let ok3 = context
-        .module
-        .i_not_equal(bool_ty, page_bda, c0_u64)
-        .expect("ok3");
-    context
-        .module
-        .selection_merge(lbl_l2_end, spirv::SelectionControl::NONE)
-        .expect("sel merge 3");
-    context
-        .module
-        .branch_conditional(ok3, lbl_hit, lbl_l2_end, [])
-        .expect("br cond 3");
-
-    // Hit block: execute aligned 32-bit PhysicalStorageBuffer access.
-    context.module.begin_block(Some(lbl_hit)).expect("blk hit");
-    let page_word_off = context
-        .module
-        .bitwise_and(u64_ty, guest_va, c_page_word_mask)
-        .expect("page word off");
-    let host_word_addr = context
-        .module
-        .i_add(u64_ty, page_bda, page_word_off)
-        .expect("host word addr");
-    let word_blk_ptr = context
-        .module
-        .convert_u_to_ptr(u32_block_ptr, host_word_addr)
-        .expect("u2p word");
-    let word_ptr = context
-        .module
-        .access_chain(u32_field_ptr, word_blk_ptr, [c0_s32])
-        .expect("ac word");
-
-    let scope_dev = context
-        .module
-        .constant_bit32(u32_ty, spirv::Scope::Device as u32);
-    let sem_none = context.module.constant_bit32(u32_ty, 0);
-
-    let hit_val = match kind {
-        BdaGlobalKind::Load32 => Some(
-            context
-                .module
-                .load_aligned(u32_ty, word_ptr, 4)
-                .expect("bda load32"),
-        ),
-        BdaGlobalKind::LoadU8
-        | BdaGlobalKind::LoadS8
-        | BdaGlobalKind::LoadU16
-        | BdaGlobalKind::LoadS16 => {
-            let word = context
-                .module
-                .load_aligned(u32_ty, word_ptr, 4)
-                .expect("bda load sub");
-            let byte_off = context
-                .module
-                .bitwise_and(u32_ty, addr_lo, c3_u32)
-                .expect("byte off");
-            let bit_off = context
-                .module
-                .shift_left_logical(u32_ty, byte_off, c3_u32)
-                .expect("bit off");
-            let bits = match kind {
-                BdaGlobalKind::LoadU8 | BdaGlobalKind::LoadS8 => c8_u32,
-                _ => c16_u32,
-            };
-            let val = match kind {
-                BdaGlobalKind::LoadU8 | BdaGlobalKind::LoadU16 => context
-                    .module
-                    .bit_field_u_extract(u32_ty, word, bit_off, bits)
-                    .expect("bfu"),
-                _ => {
-                    let sw = context.module.bitcast(s32_ty, word).expect("bc s32");
-                    let ext = context
-                        .module
-                        .bit_field_s_extract(s32_ty, sw, bit_off, bits)
-                        .expect("bfs");
-                    context.module.bitcast(u32_ty, ext).expect("bc u32")
-                }
-            };
-            Some(val)
-        }
-        BdaGlobalKind::Store32 => {
-            let val = arg_u32(context, 2);
-            context
-                .module
-                .store_aligned(word_ptr, val, 4)
-                .expect("bda store32");
-            None
-        }
-        BdaGlobalKind::Store8 | BdaGlobalKind::Store16 => {
-            let val = arg_u32(context, 2);
-            let elem_mask = context.module.constant_bit32(
-                u32_ty,
-                if kind == BdaGlobalKind::Store8 {
-                    0xFF
-                } else {
-                    0xFFFF
-                },
-            );
-            let byte_off = context
-                .module
-                .bitwise_and(u32_ty, addr_lo, c3_u32)
-                .expect("byte off");
-            let bit_off = context
-                .module
-                .shift_left_logical(u32_ty, byte_off, c3_u32)
-                .expect("bit off");
-            let mask = context
-                .module
-                .shift_left_logical(u32_ty, elem_mask, bit_off)
-                .expect("shl mask");
-            let inv_mask = context.module.not(u32_ty, mask).expect("not mask");
-            let masked_val = context
-                .module
-                .bitwise_and(u32_ty, val, elem_mask)
-                .expect("mask val");
-            let shifted_val = context
-                .module
-                .shift_left_logical(u32_ty, masked_val, bit_off)
-                .expect("shl val");
-
-            let lbl_cas_hdr = context.module.id();
-            let lbl_cas_body = context.module.id();
-            let lbl_cas_cont = context.module.id();
-            let lbl_cas_end = context.module.id();
-            context.module.branch(lbl_cas_hdr).expect("br cas hdr");
-
-            context
-                .module
-                .begin_block(Some(lbl_cas_hdr))
-                .expect("blk cas hdr");
-            context
-                .module
-                .loop_merge(lbl_cas_end, lbl_cas_cont, spirv::LoopControl::NONE)
-                .expect("cas loop merge");
-            context.module.branch(lbl_cas_body).expect("br cas body");
-
-            context
-                .module
-                .begin_block(Some(lbl_cas_body))
-                .expect("blk cas body");
-            let old = context
-                .module
-                .load_aligned(u32_ty, word_ptr, 4)
-                .expect("cas load");
-            let cleared = context
-                .module
-                .bitwise_and(u32_ty, old, inv_mask)
-                .expect("cas clr");
-            let new_v = context
-                .module
-                .bitwise_or(u32_ty, cleared, shifted_val)
-                .expect("cas or");
-            let prev = context
-                .module
-                .atomic_compare_exchange(
-                    u32_ty, word_ptr, scope_dev, sem_none, sem_none, new_v, old,
-                )
-                .expect("cas xchg");
-            let done = context.module.i_equal(bool_ty, prev, old).expect("cas eq");
-            context
-                .module
-                .branch_conditional(done, lbl_cas_end, lbl_cas_cont, [])
-                .expect("cas br");
-
-            context
-                .module
-                .begin_block(Some(lbl_cas_cont))
-                .expect("blk cas cont");
-            context.module.branch(lbl_cas_hdr).expect("br cas back");
-
-            context
-                .module
-                .begin_block(Some(lbl_cas_end))
-                .expect("blk cas end");
-            None
-        }
-        BdaGlobalKind::AtomicAdd => {
-            let val = arg_u32(context, 2);
-            Some(
-                context
-                    .module
-                    .atomic_i_add(u32_ty, word_ptr, scope_dev, sem_none, val)
-                    .expect("bda atomic add"),
-            )
-        }
-        BdaGlobalKind::AtomicAnd => {
-            let val = arg_u32(context, 2);
-            Some(
-                context
-                    .module
-                    .atomic_and(u32_ty, word_ptr, scope_dev, sem_none, val)
-                    .expect("bda atomic and"),
-            )
-        }
-        BdaGlobalKind::AtomicOr => {
-            let val = arg_u32(context, 2);
-            Some(
-                context
-                    .module
-                    .atomic_or(u32_ty, word_ptr, scope_dev, sem_none, val)
-                    .expect("bda atomic or"),
-            )
-        }
-        BdaGlobalKind::AtomicXor => {
-            let val = arg_u32(context, 2);
-            Some(
-                context
-                    .module
-                    .atomic_xor(u32_ty, word_ptr, scope_dev, sem_none, val)
-                    .expect("bda atomic xor"),
-            )
-        }
-        BdaGlobalKind::AtomicMinU32 => {
-            let val = arg_u32(context, 2);
-            Some(
-                context
-                    .module
-                    .atomic_u_min(u32_ty, word_ptr, scope_dev, sem_none, val)
-                    .expect("bda atomic umin"),
-            )
-        }
-        BdaGlobalKind::AtomicMaxU32 => {
-            let val = arg_u32(context, 2);
-            Some(
-                context
-                    .module
-                    .atomic_u_max(u32_ty, word_ptr, scope_dev, sem_none, val)
-                    .expect("bda atomic umax"),
-            )
-        }
-        BdaGlobalKind::AtomicMinS32 => {
-            let val = arg_u32(context, 2);
-            Some(
-                context
-                    .module
-                    .atomic_s_min(u32_ty, word_ptr, scope_dev, sem_none, val)
-                    .expect("bda atomic smin"),
-            )
-        }
-        BdaGlobalKind::AtomicMaxS32 => {
-            let val = arg_u32(context, 2);
-            Some(
-                context
-                    .module
-                    .atomic_s_max(u32_ty, word_ptr, scope_dev, sem_none, val)
-                    .expect("bda atomic smax"),
-            )
-        }
-        BdaGlobalKind::AtomicSwap => {
-            let val = arg_u32(context, 2);
-            Some(
-                context
-                    .module
-                    .atomic_exchange(u32_ty, word_ptr, scope_dev, sem_none, val)
-                    .expect("bda atomic xchg"),
-            )
-        }
-        BdaGlobalKind::AtomicCas => {
-            let cmp = arg_u32(context, 2);
-            let val = arg_u32(context, 3);
-            Some(
-                context
-                    .module
-                    .atomic_compare_exchange(
-                        u32_ty, word_ptr, scope_dev, sem_none, sem_none, val, cmp,
-                    )
-                    .expect("bda atomic cas"),
-            )
-        }
-    };
-
-    context.module.branch(lbl_l2_end).expect("br l2 end");
-
-    context
-        .module
-        .begin_block(Some(lbl_l2_end))
-        .expect("blk l2 end");
-    let res_l2 = hit_val.map(|hv| {
-        context
-            .module
-            .phi(u32_ty, [(hv, lbl_hit), (c0_u32, lbl_l2)])
-            .expect("phi l2")
-    });
-    context.module.branch(lbl_l1_end).expect("br l1 end");
-
-    context
-        .module
-        .begin_block(Some(lbl_l1_end))
-        .expect("blk l1 end");
-    let res_l1 = res_l2.map(|v2| {
-        context
-            .module
-            .phi(u32_ty, [(v2, lbl_l2_end), (c0_u32, lbl_l1)])
-            .expect("phi l1")
-    });
-    context.module.branch(lbl_end).expect("br end");
-
-    context.module.begin_block(Some(lbl_end)).expect("blk end");
-    if kind.returns_value() {
-        let v1 = res_l1.expect("returns value");
-        let res_u32 = context
-            .module
-            .phi(u32_ty, [(v1, lbl_l1_end), (c0_u32, lbl_entry)])
-            .expect("phi end");
-        let ret_val = context.bitcast_if_needed(function.return_type, AggregateType::U32, res_u32);
-        context.module.ret_value(ret_val).expect("bda ret val");
-    } else {
-        context.module.ret().expect("bda ret void");
-    }
-}
-
 fn add_execution_modes(context: &mut CodeGenContext<'_>, spv_func: spv_generator::Word) {
     match context.definitions.stage {
         ShaderStage::TessellationControl => {
@@ -2248,9 +1789,10 @@ fn store_local_assignment(
     context: &mut CodeGenContext<'_>,
     dest_id: NodeId,
     value: spv_generator::Word,
+    val_type: AggregateType,
 ) {
     if context.is_ssa_local(dest_id) {
-        context.set_ssa_local_value(dest_id, value);
+        context.set_ssa_local_value(dest_id, value, val_type);
     } else {
         let ptr = context.get_local_pointer(dest_id);
         context.module.store(ptr, value, None).expect("store");
@@ -2381,7 +1923,7 @@ fn flush_hmma_batch(
             .function_call(rt, spv_func, &call.arg_words)
             .expect("function_call");
         let val = context.bitcast_if_needed(call.dest_var_type, ret_type, raw);
-        store_local_assignment(context, call.dest_id, val);
+        store_local_assignment(context, call.dest_id, val, call.dest_var_type);
         return;
     }
 
@@ -2442,6 +1984,7 @@ fn flush_hmma_batch(
         .module
         .begin_block(Some(body_lbl))
         .expect("blk batch body");
+    context.push_value_scope();
     let mut loop_args = Vec::with_capacity(in_count);
     for a in 0..in_count {
         let ptr = context
@@ -2475,6 +2018,7 @@ fn flush_hmma_batch(
             .store(ptr, as_u32, None)
             .expect("store batch res");
     }
+    context.pop_value_scope();
     context.module.branch(continue_lbl).expect("br batch cont");
 
     context
@@ -2521,7 +2065,7 @@ fn flush_hmma_batch(
             .composite_construct(rt, elems)
             .expect("construct batch res");
         let val = context.bitcast_if_needed(call.dest_var_type, ret_type, vec_val);
-        store_local_assignment(context, call.dest_id, val);
+        store_local_assignment(context, call.dest_id, val, call.dest_var_type);
     }
 }
 
@@ -2533,6 +2077,7 @@ fn generate_block(context: &mut CodeGenContext<'_>, block: NodeId) {
         Block(AstBlockType),
     }
 
+    context.push_value_scope();
     let children = context.arena.block_children(block);
     let mut pending_func: Option<usize> = None;
     let mut pending_calls: Vec<PendingHmmaCall> = Vec::new();
@@ -2609,8 +2154,47 @@ fn generate_block(context: &mut CodeGenContext<'_>, block: NodeId) {
                 let dest_value = dest_data.value;
                 match op_type {
                     OperandType::LocalVariable => {
-                        let src = context.get(var_type, src_id);
-                        store_local_assignment(context, dest_id, src);
+                        if context.tracks_uniform_locals
+                            && context.is_ssa_local(dest_id)
+                            && super::instructions::is_trivially_uniform_index(context, src_id)
+                        {
+                            context.mark_uniform_ssa_local(dest_id);
+                        }
+                        if context.is_ssa_local(dest_id) && var_type != AggregateType::BOOL {
+                            // Keep the producer's native 32/64-bit scalar type on
+                            // SSA locals so we don't emit pointless producer -> local
+                            // -> consumer bitcast round-trips.
+                            let native = match context.arena.get(src_id) {
+                                AstNodeData::Operation { .. }
+                                | AstNodeData::TextureOperation { .. } => {
+                                    let res = super::instructions::generate(context, src_id);
+                                    Some((res.value.unwrap_or(0), res.result_type))
+                                }
+                                AstNodeData::Operand(o)
+                                    if o.op_type == OperandType::LocalVariable =>
+                                {
+                                    context.get_ssa_local_raw(src_id)
+                                }
+                                _ => None,
+                            };
+                            if let Some((val, actual_ty)) = native {
+                                if actual_ty != AggregateType::BOOL
+                                    && actual_ty.size_in_bytes() == var_type.size_in_bytes()
+                                {
+                                    context.set_ssa_local_value(dest_id, val, actual_ty);
+                                } else {
+                                    let casted =
+                                        context.bitcast_if_needed(var_type, actual_ty, val);
+                                    context.set_ssa_local_value(dest_id, casted, var_type);
+                                }
+                            } else {
+                                let src = context.get(var_type, src_id);
+                                context.set_ssa_local_value(dest_id, src, var_type);
+                            }
+                        } else {
+                            let src = context.get(var_type, src_id);
+                            store_local_assignment(context, dest_id, src, var_type);
+                        }
                     }
                     OperandType::Argument => {
                         let src = context.get(var_type, src_id);
@@ -2659,6 +2243,7 @@ fn generate_block(context: &mut CodeGenContext<'_>, block: NodeId) {
         &mut pending_calls,
         &mut pending_dests,
     );
+    context.pop_value_scope();
 }
 
 fn generate_if_block(context: &mut CodeGenContext<'_>, if_block: NodeId, merge_block: NodeId) {
@@ -2738,6 +2323,10 @@ fn generate_do_while_block(
         .begin_block(Some(continue_target))
         .expect("begin block");
 
+    // `continue_target` does not dominate code after the loop when the body
+    // can exit via `break`; isolate its value-reuse scope so CB loads/bitcasts
+    // emitted here never leak into the parent merge block.
+    context.push_value_scope();
     if let Some(cond_node) = context.arena.block_condition(loop_block) {
         let condition = context.get(AggregateType::BOOL, cond_node);
         let merge_label_2 = context.get_next_label(merge_block);
@@ -2749,6 +2338,7 @@ fn generate_do_while_block(
         let merge_label_2 = context.get_next_label(merge_block);
         context.module.branch(merge_label_2).expect("branch");
     }
+    context.pop_value_scope();
 
     // Re-enter the parent merge block (mirrors C# `BlockLeft` after DoWhile).
     finish_child_block(context, loop_block, merge_block);
@@ -3034,6 +2624,405 @@ mod tests {
             !ops_z.iter().any(|(op, _)| *op == 79),
             "single-component ImageLoad must not emit OpVectorShuffle"
         );
+    }
+
+    /// Splits a module into `(opcode, operands)` pairs.
+    fn spirv_ops(bytes: &[u8]) -> Vec<(u32, Vec<u32>)> {
+        validate_spirv(bytes);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let mut ops = Vec::new();
+        let mut i = 5;
+        while i < words.len() {
+            let len = (words[i] >> 16) as usize;
+            ops.push((words[i] & 0xFFFF, words[i + 1..i + len].to_vec()));
+            i += len;
+        }
+        ops
+    }
+
+    fn capabilities(ops: &[(u32, Vec<u32>)]) -> Vec<u32> {
+        ops.iter()
+            .filter(|(op, _)| *op == spirv::Op::Capability as u32)
+            .map(|(_, args)| args[0])
+            .collect()
+    }
+
+    fn subgroup_capabilities(ops: &[(u32, Vec<u32>)]) -> Vec<u32> {
+        let mut caps = capabilities(ops);
+        caps.retain(|cap| (61..=69).contains(cap));
+        caps
+    }
+
+    fn alloc_const(arena: &mut AstArena, value: i32) -> NodeId {
+        arena.alloc_operand(OperandType::Constant, value)
+    }
+
+    fn alloc_op(
+        arena: &mut AstArena,
+        inst: Instruction,
+        storage_kind: StorageKind,
+        sources: Vec<NodeId>,
+    ) -> NodeId {
+        let count = sources.len();
+        arena.alloc_operation(inst, storage_kind, false, 0, sources, count)
+    }
+
+    /// Appends `local = source` to `block` and returns the new local.
+    fn assign_local(
+        arena: &mut AstArena,
+        func: &mut crate::structured_ir::structured_function::StructuredFunction,
+        var_type: AggregateType,
+        source: NodeId,
+    ) -> NodeId {
+        let dst = arena.alloc_local(var_type);
+        let asg = arena.alloc_assignment(dst, source);
+        arena.block_add(func.main_block, asg);
+        func.locals.insert(dst);
+        dst
+    }
+
+    fn new_main(
+        arena: &mut AstArena,
+    ) -> crate::structured_ir::structured_function::StructuredFunction {
+        crate::structured_ir::structured_function::StructuredFunction::new(
+            arena.alloc_block(AstBlockType::Main, None),
+            "main".to_string(),
+            AggregateType::VOID,
+            vec![],
+            vec![],
+        )
+    }
+
+    fn gen_compute(
+        info: &mut StructuredProgramInfo,
+        arena: &AstArena,
+        props: &ShaderProperties,
+        host: &HostCapabilities,
+    ) -> Vec<(u32, Vec<u32>)> {
+        let defs = ShaderDefinitions::compute(ShaderStage::Compute, 1, 1, 1);
+        let usage = AttributeUsage::new();
+        let params = CodeGenParameters {
+            attribute_usage: &usage,
+            definitions: &defs,
+            properties: props,
+            host_capabilities: host,
+            target_api: TargetApi::Vulkan,
+        };
+        spirv_ops(&generate(info, arena, &params))
+    }
+
+    /// Declares constant buffer `binding` as `fields` consecutive `uvec4`s.
+    fn add_vec4_constant_buffer(props: &mut ShaderProperties, binding: i32, fields: usize) {
+        use crate::structured_ir::definitions::{
+            BufferDefinition, BufferLayout, StructureField, StructureType,
+        };
+        let fields = (0..fields)
+            .map(|i| {
+                StructureField::new(
+                    AggregateType::VECTOR4 | AggregateType::U32,
+                    format!("f{i}"),
+                    1,
+                )
+            })
+            .collect();
+        props.add_or_update_constant_buffer(BufferDefinition::new(
+            BufferLayout::Std140,
+            0,
+            binding,
+            format!("cb{binding}"),
+            StructureType::new(fields),
+        ));
+    }
+
+    #[test]
+    fn subgroup_capabilities_match_emitted_instructions() {
+        let ballot = spirv::Capability::GroupNonUniformBallot as u32;
+        let shuffle = spirv::Capability::GroupNonUniformShuffle as u32;
+        let relative = spirv::Capability::GroupNonUniformShuffleRelative as u32;
+        let vote = spirv::Capability::GroupNonUniformVote as u32;
+        let basic = spirv::Capability::GroupNonUniform as u32;
+        // (instruction, constant second operand, expected capability)
+        let cases = [
+            (None, false, None),
+            (Some(Instruction::BALLOT), true, Some(ballot)),
+            (Some(Instruction::VOTE_ALL), true, Some(vote)),
+            (Some(Instruction::VOTE_ANY), true, Some(vote)),
+            (Some(Instruction::VOTE_ALL_EQUAL), true, Some(vote)),
+            (Some(Instruction::SHUFFLE), true, Some(ballot)),
+            (Some(Instruction::SHUFFLE), false, Some(shuffle)),
+            (Some(Instruction::SHUFFLE_XOR), true, Some(shuffle)),
+            (Some(Instruction::SHUFFLE_UP), true, Some(relative)),
+            (Some(Instruction::SHUFFLE_DOWN), true, Some(relative)),
+            (Some(Instruction::SUBGROUP_BARRIER), true, Some(basic)),
+        ];
+        for (inst, const_operand, expected) in cases {
+            let mut arena = AstArena::new();
+            let mut func = new_main(&mut arena);
+            if let Some(inst) = inst {
+                if inst == Instruction::SUBGROUP_BARRIER {
+                    let barrier = alloc_op(&mut arena, inst, StorageKind::None, vec![]);
+                    arena.block_add(func.main_block, barrier);
+                } else {
+                    let value = alloc_const(&mut arena, 1);
+                    let mut operand = alloc_const(&mut arena, 3);
+                    if !const_operand {
+                        operand = assign_local(&mut arena, &mut func, AggregateType::U32, operand);
+                    }
+                    let is_shuffle = matches!(
+                        inst,
+                        Instruction::SHUFFLE
+                            | Instruction::SHUFFLE_XOR
+                            | Instruction::SHUFFLE_UP
+                            | Instruction::SHUFFLE_DOWN
+                    );
+                    let (sources, var_type) = if is_shuffle {
+                        (vec![value, operand], AggregateType::FP32)
+                    } else if inst == Instruction::BALLOT {
+                        (vec![value], AggregateType::U32)
+                    } else {
+                        (vec![value], AggregateType::BOOL)
+                    };
+                    let op = alloc_op(&mut arena, inst, StorageKind::None, sources);
+                    assign_local(&mut arena, &mut func, var_type, op);
+                }
+            }
+            let mut info = StructuredProgramInfo::new();
+            info.functions.push(func);
+            let ops = gen_compute(
+                &mut info,
+                &arena,
+                &ShaderProperties::new(),
+                &HostCapabilities::default(),
+            );
+            assert_eq!(
+                subgroup_capabilities(&ops),
+                expected.into_iter().collect::<Vec<_>>(),
+                "{inst:?} (constant operand: {const_operand})"
+            );
+        }
+    }
+
+    #[test]
+    fn subgroup_built_ins_keep_their_capability() {
+        for (io_variable, expected) in [
+            (
+                IoVariable::SubgroupLaneId,
+                spirv::Capability::GroupNonUniform,
+            ),
+            (
+                IoVariable::SubgroupEqMask,
+                spirv::Capability::GroupNonUniformBallot,
+            ),
+        ] {
+            let mut arena = AstArena::new();
+            let func = new_main(&mut arena);
+            let mut info = StructuredProgramInfo::new();
+            info.functions.push(func);
+            info.io_definitions
+                .insert(IoDefinition::simple(StorageKind::Input, io_variable));
+            let ops = gen_compute(
+                &mut info,
+                &arena,
+                &ShaderProperties::new(),
+                &HostCapabilities::default(),
+            );
+            assert_eq!(subgroup_capabilities(&ops), [expected as u32]);
+        }
+    }
+
+    #[test]
+    fn descriptor_index_is_non_uniform_unless_provably_uniform() {
+        use crate::enums::{SamplerType, TextureFormat, TextureUsageFlags};
+        use crate::ir::TextureFlags;
+        use crate::structured_ir::TextureDefinition;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Index {
+            Constant,
+            ConstantBuffer,
+            Input,
+        }
+
+        for index in [Index::Constant, Index::ConstantBuffer, Index::Input] {
+            let mut arena = AstArena::new();
+            let mut func = new_main(&mut arena);
+            let mut info = StructuredProgramInfo::new();
+            let mut props = ShaderProperties::new();
+            add_vec4_constant_buffer(&mut props, 1, 1);
+            props.add_or_update_image(TextureDefinition::new(
+                3,
+                0,
+                16,
+                false,
+                "img0".to_string(),
+                SamplerType::TEXTURE_2D,
+                TextureFormat::R8G8B8A8Uint,
+                TextureUsageFlags::empty(),
+            ));
+
+            let index_node = match index {
+                Index::Constant => alloc_const(&mut arena, 2),
+                Index::ConstantBuffer => {
+                    // local = cb1.f0.y & 0xF
+                    let sources = [1, 0, 1].map(|v| alloc_const(&mut arena, v)).to_vec();
+                    let load = alloc_op(
+                        &mut arena,
+                        Instruction::LOAD,
+                        StorageKind::ConstantBuffer,
+                        sources,
+                    );
+                    let mask = alloc_const(&mut arena, 0xF);
+                    let and = alloc_op(
+                        &mut arena,
+                        Instruction::BITWISE_AND,
+                        StorageKind::None,
+                        vec![load, mask],
+                    );
+                    assign_local(&mut arena, &mut func, AggregateType::S32, and)
+                }
+                Index::Input => {
+                    info.io_definitions.insert(IoDefinition::simple(
+                        StorageKind::Input,
+                        IoVariable::GlobalId,
+                    ));
+                    let var = alloc_const(&mut arena, IoVariable::GlobalId as i32);
+                    let component = alloc_const(&mut arena, 0);
+                    let load = alloc_op(
+                        &mut arena,
+                        Instruction::LOAD,
+                        StorageKind::Input,
+                        vec![var, component],
+                    );
+                    assign_local(&mut arena, &mut func, AggregateType::U32, load)
+                }
+            };
+            let x = alloc_const(&mut arena, 0);
+            let y = alloc_const(&mut arena, 0);
+            let image_load = arena.alloc_texture_operation(
+                Instruction::IMAGE_LOAD,
+                SamplerType::TEXTURE_2D,
+                TextureFormat::R8G8B8A8Uint,
+                TextureFlags::empty(),
+                3,
+                0,
+                0,
+                0,
+                1,
+                vec![index_node, x, y],
+                3,
+            );
+            assign_local(&mut arena, &mut func, AggregateType::U32, image_load);
+            info.functions.push(func);
+
+            let host = HostCapabilities {
+                supports_shader_non_uniform_indexing: true,
+                ..HostCapabilities::default()
+            };
+            let ops = gen_compute(&mut info, &arena, &props, &host);
+            let is_decorated = ops.iter().any(|(op, args)| {
+                *op == spirv::Op::Decorate as u32 && args[1] == spirv::Decoration::NonUniform as u32
+            });
+            assert_eq!(is_decorated, index == Index::Input, "{index:?}");
+            let has_dynamic_cap = capabilities(&ops)
+                .contains(&(spirv::Capability::StorageImageArrayDynamicIndexing as u32));
+            assert_eq!(has_dynamic_cap, index == Index::ConstantBuffer, "{index:?}");
+        }
+    }
+
+    #[test]
+    fn bda_loads_near_one_base_share_a_page_walk() {
+        const FUNCTION: u32 = spirv::Op::Function as u32;
+        const FUNCTION_CALL: u32 = spirv::Op::FunctionCall as u32;
+
+        // Offsets from a common base, and the number of page walks expected.
+        for (offsets, expected_walks) in [
+            (&[0, 4, 8, 12][..], 1),
+            (&[0, 0x2000][..], 2),
+            (&[16, 0x2000, 0x2004, 20][..], 2),
+        ] {
+            let mut arena = AstArena::new();
+            let mut func = new_main(&mut arena);
+            let mut props = ShaderProperties::new();
+            add_vec4_constant_buffer(&mut props, 1, 1);
+            add_vec4_constant_buffer(
+                &mut props,
+                crate::constants::SUPPORT_BUFFER_BINDING as i32,
+                crate::constants::support_buffer_field::BDA_PAGE_TABLE_ADDR as usize + 1,
+            );
+
+            let sources = [1, 0, 0].map(|v| alloc_const(&mut arena, v)).to_vec();
+            let load = alloc_op(
+                &mut arena,
+                Instruction::LOAD,
+                StorageKind::ConstantBuffer,
+                sources,
+            );
+            let base = assign_local(&mut arena, &mut func, AggregateType::U32, load);
+            for &offset in offsets {
+                let offset = alloc_const(&mut arena, offset);
+                let add = alloc_op(
+                    &mut arena,
+                    Instruction::ADD,
+                    StorageKind::None,
+                    vec![base, offset],
+                );
+                let lo = assign_local(&mut arena, &mut func, AggregateType::S32, add);
+                let callee = alloc_const(&mut arena, 1);
+                let hi = alloc_const(&mut arena, 0);
+                let call = alloc_op(
+                    &mut arena,
+                    Instruction::CALL,
+                    StorageKind::None,
+                    vec![callee, lo, hi],
+                );
+                assign_local(&mut arena, &mut func, AggregateType::S32, call);
+            }
+
+            let mut info = StructuredProgramInfo::new();
+            info.functions.push(func);
+            let placeholder = arena.alloc_block(AstBlockType::Main, None);
+            info.functions.push(
+                crate::structured_ir::structured_function::StructuredFunction::new(
+                    placeholder,
+                    "BdaGlobalLoad32".to_string(),
+                    AggregateType::S32,
+                    vec![AggregateType::S32, AggregateType::S32],
+                    vec![],
+                ),
+            );
+            let host = HostCapabilities {
+                supports_buffer_device_address: true,
+                ..HostCapabilities::default()
+            };
+            let ops = gen_compute(&mut info, &arena, &props, &host);
+
+            // `main` is the first function; helpers are told apart by result type.
+            let functions: Vec<usize> = (0..ops.len()).filter(|&i| ops[i].0 == FUNCTION).collect();
+            assert_eq!(functions.len(), 4, "main, walk, access and cold walk");
+            let u64_ty = ops
+                .iter()
+                .find(|(op, args)| *op == spirv::Op::TypeInt as u32 && args[1] == 64)
+                .expect("u64 type")
+                .1[0];
+            let main_calls: Vec<u32> = ops[functions[0]..functions[1]]
+                .iter()
+                .filter(|(op, _)| *op == FUNCTION_CALL)
+                .map(|(_, args)| args[0])
+                .collect();
+            let walks = main_calls.iter().filter(|&&ty| ty == u64_ty).count();
+            assert_eq!(walks, expected_walks, "{offsets:?}");
+            assert_eq!(main_calls.len() - walks, offsets.len(), "{offsets:?}");
+
+            // Only the page-crossing walk is kept out of line.
+            let out_of_line = functions
+                .iter()
+                .filter(|&&i| ops[i].1[2] == spirv::FunctionControl::DONT_INLINE.bits())
+                .count();
+            assert_eq!(out_of_line, 1);
+        }
     }
 
     #[test]

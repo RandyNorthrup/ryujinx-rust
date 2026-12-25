@@ -175,3 +175,131 @@ test("logo-colored buttons and selected filters keep readable labels", () => {
         assert.ok(contrast("#ffffff", token(fill)) >= 4.5, `white label on --${fill}`);
     }
 });
+
+test("multi-tier refresh-rate benchmarks recommend highest passing quality preset per GPU", async () => {
+    const { meetsRefreshTarget, recommendPresetsByGpu } = await import("../src/data.ts");
+    const { renderGameHtml, renderGameMarkdown } = await import("../src/pages.ts");
+    const { buildOpenApi } = await import("../src/feeds.ts");
+
+    assert.equal(meetsRefreshTarget(28.75, 30), true);
+    assert.equal(meetsRefreshTarget(59.5, 60), true);
+    assert.equal(meetsRefreshTarget(118.9, 120), true);
+    assert.equal(meetsRefreshTarget(140.0, 144), true);
+    assert.equal(meetsRefreshTarget(45.0, 60), false);
+
+    const sampleBench = [
+        {
+            id: "b1",
+            title_id: "0100000000010000",
+            gpu_tier: "Intel Iris Xe (96 EU)",
+            gpu_vendor: "Intel",
+            os: "Windows 11",
+            quality_preset: "900p",
+            resolution: "1600x900",
+            docked: 1,
+            resolution_scale: 1.0,
+            texture_recompression: 0,
+            auto_tune: 0,
+            avg_fps: 77.23,
+            p50_ms: 12.01,
+            p95_ms: 19.84,
+            low1_fps: 40.12,
+            peak_ram_mb: 7027,
+            peak_vram_mb: null,
+            target_30hz_pass: 1,
+            target_60hz_pass: 1,
+            target_120hz_pass: 0,
+            target_144hz_pass: 0,
+            recommended_for_hz: "60 Hz, 30 Hz",
+            emulator_version: "0.4.0",
+            scene: "Mushroom Kingdom live 3D",
+            measured_at: "2026-12-25 16:00:00",
+        },
+        {
+            id: "b2",
+            title_id: "0100000000010000",
+            gpu_tier: "Intel Iris Xe (96 EU)",
+            gpu_vendor: "Intel",
+            os: "Windows 11",
+            quality_preset: "4K",
+            resolution: "3840x2160",
+            docked: 1,
+            resolution_scale: 2.0,
+            texture_recompression: 0,
+            auto_tune: 0,
+            avg_fps: 18.12,
+            p50_ms: 48.04,
+            p95_ms: 105.9,
+            low1_fps: 7.06,
+            peak_ram_mb: 9138,
+            peak_vram_mb: null,
+            target_30hz_pass: 0,
+            target_60hz_pass: 0,
+            target_120hz_pass: 0,
+            target_144hz_pass: 0,
+            recommended_for_hz: "",
+            emulator_version: "0.4.0",
+            scene: "Mushroom Kingdom 4K live 3D",
+            measured_at: "2026-12-25 16:00:00",
+        },
+    ];
+
+    const recs = recommendPresetsByGpu(sampleBench);
+    assert.equal(recs.length, 1);
+    assert.equal(recs[0].byHz[30].preset, "900p");
+    assert.equal(recs[0].byHz[30].met, true);
+    assert.equal(recs[0].byHz[60].preset, "900p");
+    assert.equal(recs[0].byHz[60].met, true);
+    assert.equal(recs[0].byHz[120].met, false);
+
+    const game = {
+        title_id: "0100000000010000",
+        nsuid: "70010000001130",
+        name: "Super Mario Odyssey",
+        publisher: "Nintendo",
+        console: "switch1",
+        format: "NSP",
+        status: "playable",
+        display_version: "1.0.0",
+        switch_hw_target_hz: 60,
+        verified_fps_switch: 58.0,
+        verified_fps_unbounded: 77.23,
+        verified_p50_ms: 12.01,
+        verified_p99_ms: 24.0,
+        verified_low1_fps: 40.12,
+        verified_jitter_ms: 4.24,
+        verified_peak_ram_mb: 7027,
+        verified_resolution: "1600x900",
+        verified_scene: "Mushroom Kingdom live 3D",
+        screenshot_url: "/screenshots/game-odyssey.jpg",
+        box_art_url: null,
+        banner_url: null,
+        release_date: "2017-10-27",
+        genres: "Platformer",
+        notes: "",
+        known_issues: "",
+        verified_version: "0.4.0",
+        tested: 1,
+        updated_at: "2026-12-25 16:00:00",
+    };
+
+    const html = renderGameHtml({ game, benchmarks: sampleBench, reports: [], sameName: [], related: [] }, "0.4.0", "0.4.0");
+    assert.ok(html.includes("Quality &amp; refresh-rate benchmarks (30 / 60 / 120 / 144 Hz)"));
+    assert.ok(html.includes("--auto-tune --auto-target-fps"));
+    assert.ok(html.includes("77.23"));
+
+    const md = renderGameMarkdown({ game, benchmarks: sampleBench, reports: [], sameName: [], related: [] });
+    assert.ok(md.includes("## Quality & refresh-rate benchmarks (30 / 60 / 120 / 144 Hz)"));
+    assert.ok(md.includes("Intel Iris Xe (96 EU)"));
+
+    const openapi = buildOpenApi("0.4.0");
+    assert.ok(openapi.components.schemas.Benchmark);
+    assert.ok(openapi.components.schemas.GameDetail.properties.benchmarks);
+
+    const m8 = fs.readFileSync(
+        path.join(rootDir, "migrations", "0008_multitier_refresh_benchmarks.sql"),
+        "utf8"
+    );
+    assert.ok(m8.includes("CREATE TABLE IF NOT EXISTS game_benchmarks"));
+    assert.ok(!m8.includes("status = 'perfect'"), "No unproven 'perfect' claims in v0.4.1 benchmark migration");
+});

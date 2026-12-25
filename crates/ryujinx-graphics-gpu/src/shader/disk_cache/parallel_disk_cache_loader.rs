@@ -172,7 +172,15 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
     ///
     /// This is the main entry point. It spawns worker threads for guest code
     /// translation and processes host binary validation on the calling thread.
-    pub fn load_shaders(&mut self) {
+    /// Returns any remaining un-prewarmed compute programs `(programs, next_idx)`
+    /// if the 4-second synchronous startup prewarm budget elapsed before all
+    /// cached compute shaders were compiled.
+    pub fn load_shaders(
+        &mut self,
+    ) -> Option<(
+        Arc<Vec<Arc<dyn Program>>>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    )> {
         let (tx, rx) = mpsc::sync_channel::<AsyncProgramTranslation>(THREAD_COUNT);
         self.async_translation_sender = Some(tx);
         let rx = Arc::new(Mutex::new(rx));
@@ -180,7 +188,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
         let program_count = self.host_storage.get_program_count() as i32;
         if program_count == 0 {
             (self.state_change_callback)(ShaderCacheState::Loaded, 0, 0);
-            return;
+            return None;
         }
         self.compiled_count.store(0, Ordering::Relaxed);
         self.total_count = program_count;
@@ -233,7 +241,12 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
         // Pre-warm cached non-HMMA compute `VkPipeline`s in parallel across
         // worker threads (sorted smallest SPIR-V first) before gameplay begins.
         // Already-cached binaries in `vulkan_pso.bin` hit in <0.5ms each even
-        // for >64 KiB shaders, while the 4s deadline keeps cold startup snappy.
+        // for >64 KiB shaders, while the 4s deadline keeps cold startup snappy
+        // and hands any remaining heavy compute shaders to background threads.
+        let mut remaining_prewarm: Option<(
+            Arc<Vec<Arc<dyn Program>>>,
+            Arc<std::sync::atomic::AtomicUsize>,
+        )> = None;
         if self.active() && self.capabilities.api == TargetApi::Vulkan {
             let mut compute_entries: Vec<(usize, Arc<dyn Program>)> = self
                 .program_list
@@ -291,11 +304,15 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
                     num_threads,
                     prewarm_t0.elapsed().as_secs_f64() * 1000.0
                 );
+                if self.active() && next_idx.load(Ordering::Relaxed) < total_comp {
+                    remaining_prewarm = Some((progs, next_idx));
+                }
             }
         }
 
         info!("Shader cache loaded.");
         (self.state_change_callback)(ShaderCacheState::Loaded, program_count, program_count);
+        remaining_prewarm
     }
 
     // -------------------------------------------------------------------

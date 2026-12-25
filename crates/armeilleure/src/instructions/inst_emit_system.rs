@@ -12,6 +12,7 @@ use crate::intermediate_repr::{OperandId, OperandType};
 use crate::state::{FpState, Fpcr, Fpsr, NativeContext, PState, RegisterConsts};
 use crate::translation::ArmEmitterContext;
 
+use super::inst_emit_flow_helper::emit_leave_stale_code;
 use super::inst_emit_helper::{
     get_flag, get_fp_flag, get_int_or_zr, set_flag, set_fp_flag, set_int_or_zr,
 };
@@ -138,6 +139,7 @@ pub fn emit_sys(ctx: &mut ArmEmitterContext) {
                 .ctx
                 .const_i64(invalidate_cache_line as *const () as usize as i64);
             ctx.ctx.call(fn_addr, OperandType::None, &[target]);
+            emit_leave_stale_code(ctx);
         }
         _ => {
             // Other system ops treated as no-op.

@@ -9,7 +9,7 @@
 //! FIFO device. The channel acts as the bridge between the processor and
 //! the device for GPU command submission.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use crate::engine::gpfifo::gpfifo_device::GPFifoDevice;
 use crate::engine::gpfifo::gpfifo_processor::{GPFifoProcessor, ProcessorContext};
@@ -44,6 +44,12 @@ impl GpuChannel {
     /// Returns a reference to the FIFO device.
     pub fn device(&self) -> &GPFifoDevice {
         &self.device
+    }
+
+    /// Returns a weak handle to the FIFO device, for callbacks that may outlive it.
+    #[must_use]
+    pub fn weak_device(&self) -> Weak<GPFifoDevice> {
+        Arc::downgrade(&self.device)
     }
 
     /// Returns a reference to the bound memory manager, if any.

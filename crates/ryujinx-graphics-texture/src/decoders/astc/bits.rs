@@ -3,10 +3,8 @@
 
 //! Bit-replication helpers used by the ASTC decoder.
 //!
-//! Faithful port of `Ryujinx.Graphics.Texture.Astc.Bits`. The C# implementation
-//! precomputes `Replicate8_16Table`/`Replicate1_7Table` at static-init time; here
-//! the same tables are evaluated at compile time via `const fn`, and the scalar
-//! `Replicate` routine is reused directly for the odd bit-widths.
+//! Faithful port of `Ryujinx.Graphics.Texture.Astc.Bits`. Tables are evaluated
+//! at compile time via `const fn`.
 
 /// Replicate the low `number_bits` of `value` up to `to_bit` bits, matching the
 /// bit-replication defined in the ASTC specification (section C.2.x).
@@ -44,6 +42,7 @@ pub const fn replicate(value: i32, number_bits_in: i32, to_bit: i32) -> i32 {
     ret_value
 }
 
+#[cfg(test)]
 const fn build_replicate_8_16() -> [u16; 0x200] {
     let mut table = [0u16; 0x200];
     let mut i = 0;
@@ -55,21 +54,22 @@ const fn build_replicate_8_16() -> [u16; 0x200] {
 }
 
 /// Precomputed `Replicate(i, 8, 16)` for all 9-bit indices, matching the C#
-/// `Replicate8_16Table`.
+/// `Replicate8_16Table` (retained for exhaustive bit-exactness verification in
+/// unit tests; the hot decoder path folds 8->16 replication into exact 16-bit
+/// interpolation math).
+#[cfg(test)]
 pub const REPLICATE_8_16: [u16; 0x200] = build_replicate_8_16();
 
 /// `Replicate(value, 1, 7)` — used for the low-bit expansion when unquantizing
-/// texel weights. Matches the C# `Replicate1_7` table lookup (the input is only
-/// ever 0 or 1, so a direct call is equivalent to the cached table).
+/// texel weights.
 pub const fn replicate_1_7(value: i32) -> i32 {
     replicate(value, 1, 7)
 }
 
 /// Transfers a bit as described in ASTC spec section C.2.14.
 ///
-/// Direct port of `Bits.BitTransferSigned`. The C# version mutates two `ref int`
-/// operands; here it takes the two values and returns the updated `(a, b)` pair
-/// to keep the borrow checker happy while preserving the exact semantics.
+/// Direct port of `Bits.BitTransferSigned`.
+#[inline(always)]
 pub fn bit_transfer_signed(a_in: i32, b_in: i32) -> (i32, i32) {
     let mut b = b_in >> 1;
     b |= a_in & 0x80;

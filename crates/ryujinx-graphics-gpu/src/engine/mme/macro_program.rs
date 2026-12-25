@@ -244,6 +244,27 @@ impl Macro {
             engine.fifo_mut().push_back(FifoWord::new(gpu_va, argument));
         }
     }
+
+    /// Pushes consecutive command buffer words, the first one located at
+    /// `gpu_va`, to the execution engine's FIFO.
+    pub fn push_arguments(&mut self, gpu_va: u64, arguments: &[i32]) {
+        if let Some(engine) = &mut self.execution_engine {
+            engine
+                .fifo_mut()
+                .extend(arguments.iter().enumerate().map(|(i, &argument)| {
+                    // Wrapping: host command buffers have a `u64::MAX` base.
+                    FifoWord::new(gpu_va.wrapping_add(i as u64 * 4), argument)
+                }));
+        }
+    }
+
+    /// Drains the queued arguments.
+    #[cfg(test)]
+    pub fn take_arguments(&mut self) -> Vec<FifoWord> {
+        self.execution_engine
+            .as_mut()
+            .map_or_else(Vec::new, |engine| engine.fifo_mut().drain(..).collect())
+    }
 }
 
 /// Result of [`Macro::start_execution`] indicating flush skip requests.

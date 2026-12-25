@@ -62,7 +62,7 @@ fn spv_words(bytes: &[u8]) -> Vec<u32> {
 }
 
 /// Write a slice of `f32` values into a `CpuToGpu` mapped allocation as little-endian bytes.
-fn write_f32_ubo(alloc: &gpu_allocator::vulkan::Allocation, values: &[f32]) {
+fn write_f32_ubo(alloc: &crate::memory::Allocation, values: &[f32]) {
     if let Some(ptr) = alloc.mapped_ptr() {
         let byte_len = values.len() * 4;
         // SAFETY: the staging UBO buffer was allocated with at least `byte_len` bytes
@@ -421,7 +421,7 @@ pub struct FxaaEffect {
     pass: ComputePass,
     sampler: vk::Sampler,
     ubo_buf: vk::Buffer,
-    ubo_alloc: Option<gpu_allocator::vulkan::Allocation>,
+    ubo_alloc: Option<crate::memory::Allocation>,
     output: Option<VulkanTexture>,
 }
 
@@ -538,7 +538,7 @@ pub struct SmaaEffect {
     neighbour_pass: Option<ComputePass>,
     sampler: vk::Sampler,
     ubo_buf: vk::Buffer,
-    ubo_alloc: Option<gpu_allocator::vulkan::Allocation>,
+    ubo_alloc: Option<crate::memory::Allocation>,
     area_tex: VulkanTexture,
     search_tex: VulkanTexture,
     edge_tex: Option<VulkanTexture>,
@@ -890,7 +890,7 @@ pub struct AreaScalingEffect {
     pass: ComputePass,
     sampler: vk::Sampler,
     ubo_buf: vk::Buffer,
-    ubo_alloc: Option<gpu_allocator::vulkan::Allocation>,
+    ubo_alloc: Option<crate::memory::Allocation>,
     output: Option<VulkanTexture>,
 }
 
@@ -1050,9 +1050,9 @@ pub struct FsrScalingEffect {
     sharpening_pass: ComputePass,
     sampler: vk::Sampler,
     dims_buf: vk::Buffer,
-    dims_alloc: Option<gpu_allocator::vulkan::Allocation>,
+    dims_alloc: Option<crate::memory::Allocation>,
     sharp_buf: vk::Buffer,
-    sharp_alloc: Option<gpu_allocator::vulkan::Allocation>,
+    sharp_alloc: Option<crate::memory::Allocation>,
     intermediary: Option<VulkanTexture>,
     output: Option<VulkanTexture>,
     level: f32,

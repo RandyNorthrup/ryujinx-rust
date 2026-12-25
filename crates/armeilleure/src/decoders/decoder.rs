@@ -131,6 +131,40 @@ pub const fn direct_branch_target(op: &OpCode) -> Option<u64> {
     }
 }
 
+/// Whether `word` opens a new stack frame: `STP`/`STR` with pre-index writeback
+/// below `SP`, or `SUB SP, SP, #imm`. Compiled functions start with one of these
+/// and do not use one right after a call.
+const fn is_frame_push(word: u32) -> bool {
+    // STP Xt, Xt2, [SP, #-imm]! (negative imm7).
+    (word & 0xFFE0_03E0) == 0xA9A0_03E0
+        // STP Dt, Dt2, [SP, #-imm]!
+        || (word & 0xFFE0_03E0) == 0x6DA0_03E0
+        // STR Xt, [SP, #-imm]! (negative imm9).
+        || (word & 0xFFF0_0FE0) == 0xF810_0FE0
+        // SUB SP, SP, #imm{, LSL #12}
+        || (word & 0xFF80_03FF) == 0xD100_03FF
+}
+
+/// Whether the call that returns to `return_address` plausibly does return.
+///
+/// Nothing in the code marks a call as `noreturn`, but what compilers place after
+/// one gives it away: a trap, data, or the next function. Guessing wrong either
+/// way is harmless: code decoded for nothing never runs, and a return address
+/// left out is reached through the dispatcher.
+fn call_can_return(
+    table: &OpCodeTable,
+    return_address: u64,
+    read: impl Fn(u64) -> Option<u32>,
+) -> bool {
+    read(return_address).is_some_and(|word| {
+        !is_frame_push(word)
+            && !matches!(
+                table.decode(return_address, word).inst_name(),
+                InstName::Brk | InstName::Und
+            )
+    })
+}
+
 /// Static intra-function successor addresses of a decoded block: the next
 /// block-start addresses reachable from its terminator.
 ///
@@ -140,7 +174,8 @@ pub const fn direct_branch_target(op: &OpCode) -> Option<u64> {
 /// - `B.cond`/`CBZ`/`CBNZ`/`TBZ`/`TBNZ`: the branch target (within
 ///   [`MAX_COND_BRANCH_DIST`] of `entry`) *and* the fall-through.
 /// - `BL`/`BLR`/`RET`/`BR`/`BRK`/`UND`: none -- these leave the current
-///   translated unit via the dispatcher/fast-table.
+///   translated unit via the dispatcher/fast-table. The return address of a call
+///   is up to [`decode_function_across_calls`].
 /// - `SVC` and any non-terminator that hit the cap: the fall-through.
 fn block_successors(block: &Block, entry: u64) -> Vec<u64> {
     let Some(last) = block.op_codes.last() else {
@@ -174,7 +209,7 @@ fn block_successors(block: &Block, entry: u64) -> Vec<u64> {
 
 /// Decodes a whole function in a single pass: every basic block reachable from
 /// `entry` by following direct branches and fall-through edges (stopping at
-/// `BL`/`BLR` calls).
+/// `BL`/`BLR` calls, unlike [`decode_function_across_calls`]).
 ///
 /// Mirrors C# `Decoder.Decode`: discovers block leaders with a worklist, caps
 /// each decode at the next known leader, splits an already-decoded block in
@@ -190,6 +225,23 @@ pub fn decode_function(
     table: &OpCodeTable,
     entry: u64,
     max_instructions: usize,
+    read: impl Fn(u64) -> Option<u32>,
+) -> Vec<Block> {
+    decode_function_across_calls(table, entry, max_instructions, 0, read)
+}
+
+/// Like [`decode_function`], but also decodes the code that `BL`/`BLR` calls
+/// return to, so a function is not cut up at its calls.
+///
+/// Calls are followed until `max_call_instructions` instructions are decoded;
+/// `max_instructions` still bounds the total. A call was followed only if a
+/// returned block starts at its return address.
+#[must_use]
+pub fn decode_function_across_calls(
+    table: &OpCodeTable,
+    entry: u64,
+    max_instructions: usize,
+    max_call_instructions: usize,
     read: impl Fn(u64) -> Option<u32>,
 ) -> Vec<Block> {
     let mut leaders: BTreeSet<u64> = BTreeSet::new();
@@ -246,11 +298,23 @@ pub fn decode_function(
             continue;
         }
         decoded += block.len();
-        let succs = if decoded < max_instructions {
+        let mut succs = if decoded < max_instructions {
             block_successors(&block, entry)
         } else {
             Vec::new()
         };
+        let ends_in_call = block
+            .op_codes
+            .last()
+            .is_some_and(|op| matches!(op.inst_name(), InstName::Bl | InstName::Blr));
+        if ends_in_call && decoded < max_instructions.min(max_call_instructions) {
+            let return_address = block.end_address();
+            if return_address.abs_diff(entry) <= MAX_COND_BRANCH_DIST
+                && call_can_return(table, return_address, &read)
+            {
+                succs.push(return_address);
+            }
+        }
         blocks.insert(addr, block);
         for succ in succs {
             if read(succ).is_some() && leaders.insert(succ) && !split_if_interior(&mut blocks, succ)
@@ -523,7 +587,8 @@ pub fn decode_a32_function(
 mod tests {
     use super::{
         InstName, OpCodeTable, OpCodeTableArm32, decode_a32_single_block, decode_function,
-        decode_single_block, direct_branch_target, is_block_terminator,
+        decode_function_across_calls, decode_single_block, direct_branch_target,
+        is_block_terminator, is_frame_push,
     };
 
     /// Reads from a slice of instruction words based at `base`.
@@ -805,6 +870,57 @@ mod tests {
         assert_eq!(blocks[0].len(), 3);
         assert_eq!(blocks[0].op_codes[2].inst_name(), InstName::Cbnz);
         assert_eq!(blocks[1].address, 0x300C);
+    }
+
+    #[test]
+    fn calls_are_followed_only_on_request_and_within_the_budget() {
+        let table = OpCodeTable::new_a64();
+        // 0x5000: BL  #0x1000
+        // 0x5004: NOP
+        // 0x5008: BLR X1
+        // 0x500C: RET
+        const CODE: [u32; 4] = [0x9400_0400, 0xD503_201F, 0xD63F_0020, 0xD65F_03C0];
+        let read = reader(0x5000, &CODE);
+        let starts = |max_call_instructions: usize| -> Vec<u64> {
+            decode_function_across_calls(&table, 0x5000, 256, max_call_instructions, &read)
+                .iter()
+                .map(|b| b.address)
+                .collect()
+        };
+
+        assert_eq!(starts(256), [0x5000, 0x5004, 0x500C]);
+        // Three instructions are already decoded once the BLR is reached.
+        assert_eq!(starts(3), [0x5000, 0x5004]);
+        assert_eq!(starts(0), [0x5000]);
+        assert_eq!(decode_function(&table, 0x5000, 256, &read).len(), 1);
+    }
+
+    #[test]
+    fn code_after_a_noreturn_call_is_not_followed() {
+        let table = OpCodeTable::new_a64();
+        for (after, name) in [
+            (0xD420_0020u32, "BRK #1"),
+            (0x0000_0000, "UDF #0"),
+            (0xA9BF_7BFD, "STP X29, X30, [SP, #-16]!"),
+            (0x6DBD_23E9, "STP D9, D8, [SP, #-48]!"),
+            (0xF81E_0FFE, "STR X30, [SP, #-32]!"),
+            (0xD101_83FF, "SUB SP, SP, #0x60"),
+        ] {
+            // BL #0x1000; <after>; RET
+            let code = [0x9400_0400, after, 0xD65F_03C0];
+            let read = |addr: u64| code.get(usize::try_from(addr / 4).ok()?).copied();
+            let blocks = decode_function_across_calls(&table, 0, 256, 256, read);
+            assert_eq!(blocks.len(), 1, "{name}");
+        }
+        for (word, name) in [
+            (0xA8C1_7BFDu32, "LDP X29, X30, [SP], #16"),
+            (0xA901_53F3, "STP X19, X20, [SP, #16]"),
+            (0x9100_43FF, "ADD SP, SP, #16"),
+            (0xF900_07E0, "STR X0, [SP, #8]"),
+            (0xD100_43A0, "SUB X0, X29, #16"),
+        ] {
+            assert!(!is_frame_push(word), "{name}");
+        }
     }
 
     #[test]

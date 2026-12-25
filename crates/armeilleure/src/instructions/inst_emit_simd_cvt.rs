@@ -26,16 +26,18 @@
 )]
 
 use crate::decoders::{OpCode, RegisterSize};
-use crate::intermediate_repr::{Intrinsic, OperandId, OperandType};
+use crate::intermediate_repr::{BasicBlockFrequency, Intrinsic, OperandId, OperandType};
+use crate::state::FpState;
 use crate::translation::ArmEmitterContext;
 
-use super::inst_emit_helper::{get_int_or_zr, get_vec, set_int_or_zr};
+use super::inst_emit_helper::{get_fp_flag, get_int_or_zr, get_vec, set_fp_flag, set_int_or_zr};
 use super::inst_emit_simd_helper::{
-    cmp_condition, emit_soft_float_call, emit_sse41_round_to_nearest_with_ties_to_away_op_f,
-    emit_vector_extract_zx, emit_vector_insert, fp_rounding_mode, get_imm_shr, read_simd_op,
-    x86_get_all_elements_i32, x86_get_all_elements_i64, x86_get_round_control, x86_get_scalar_i32,
-    x86_get_scalar_i64,
+    cmp_condition, emit_native_call, emit_soft_float_call,
+    emit_sse41_round_to_nearest_with_ties_to_away_op_f, emit_vector_extract_zx, emit_vector_insert,
+    fp_rounding_mode, get_imm_shr, read_simd_op, x86_get_all_elements_i32,
+    x86_get_all_elements_i64, x86_get_round_control, x86_get_scalar_i32, x86_get_scalar_i64,
 };
+use super::soft_float;
 
 // =========================================================================
 // Helper opcode readers
@@ -120,6 +122,133 @@ fn get_rn(ctx: &ArmEmitterContext) -> u32 {
 }
 
 // =========================================================================
+// Half-precision conversion helpers
+// =========================================================================
+
+/// Accumulate a raised (0 or 1) exception into a cumulative FPSR flag.
+fn emit_raise_fpsr_flag(ctx: &mut ArmEmitterContext, flag: FpState, raised: OperandId) {
+    let current = get_fp_flag(ctx, flag);
+    let merged = ctx.ctx.bitwise_or(current, raised);
+    set_fp_flag(ctx, flag, merged);
+}
+
+/// Pack only the named FPCR flags into a control word, so a conversion does not
+/// keep every other FPCR flag live.
+fn emit_pack_fpcr_flags(ctx: &mut ArmEmitterContext, flags: &[FpState]) -> OperandId {
+    let mut fpcr = ctx.ctx.const_i32(0);
+    for &flag in flags {
+        let value = get_fp_flag(ctx, flag);
+        let shift = ctx.ctx.const_i32(flag as i32);
+        let shifted = ctx.ctx.shift_left(value, shift);
+        fpcr = ctx.ctx.bitwise_or(fpcr, shifted);
+    }
+    fpcr
+}
+
+/// Convert 4 packed halves to 4 singles with `FCVT`/`FCVTL` semantics, including
+/// the cumulative `FPSR.IOC` a signaling NaN raises.
+///
+/// `vector` holds the halves in its low 64 bits and `halves` is the same 64 bits
+/// as an I64. The conversion is exact, so only `FPCR.AHP` and `FPCR.DN` can
+/// change the result; with both clear it runs inline.
+fn emit_half_to_single(
+    ctx: &mut ArmEmitterContext,
+    vector: OperandId,
+    halves: OperandId,
+) -> OperandId {
+    let res = ctx.ctx.allocate_local(OperandType::V128);
+    let lbl_soft = ctx.ctx.label();
+    let lbl_done = ctx.ctx.label();
+
+    let ahp = get_fp_flag(ctx, FpState::AhpFlag);
+    let dn = get_fp_flag(ctx, FpState::DnFlag);
+    let non_default = ctx.ctx.bitwise_or(ahp, dn);
+    ctx.ctx
+        .branch_if_true(lbl_soft, non_default, BasicBlockFrequency::Default);
+
+    let converted = ctx.ctx.add_intrinsic(Intrinsic::X86_VCVTPH2PS, &[vector]);
+    ctx.ctx.copy_to(res, converted);
+    ctx.ctx.branch(lbl_done);
+
+    ctx.ctx.mark_label(lbl_soft, BasicBlockFrequency::Cold);
+    let fpcr = emit_pack_fpcr_flags(ctx, &[FpState::DnFlag, FpState::AhpFlag]);
+    let converted = emit_native_call(
+        ctx,
+        soft_float::jit::fcvtl_f16x4_to_f32x4 as *const (),
+        OperandType::V128,
+        &[halves, fpcr],
+    );
+    ctx.ctx.copy_to(res, converted);
+
+    ctx.ctx.mark_label(lbl_done, BasicBlockFrequency::Default);
+
+    // Find signaling NaNs in all four halves at once. Adding 0x3FF to a 15-bit
+    // magnitude sets bit 15 exactly when it exceeds infinity (0x7C00), without
+    // carrying into the next half; a NaN with bit 9 clear is signaling.
+    let magnitude_mask = ctx.ctx.const_i64(0x7FFF_7FFF_7FFF_7FFF);
+    let magnitude = ctx.ctx.bitwise_and(halves, magnitude_mask);
+    let to_bit15 = ctx.ctx.const_i64(0x03FF_03FF_03FF_03FF);
+    let nan = ctx.ctx.add(magnitude, to_bit15);
+    let bit15_to_bit9 = ctx.ctx.const_i32(6);
+    let nan = ctx.ctx.shift_right_ui(nan, bit15_to_bit9);
+    let not_quiet = ctx.ctx.bitwise_not(halves);
+    let signaling = ctx.ctx.bitwise_and(nan, not_quiet);
+    let quiet_bits = ctx.ctx.const_i64(0x0200_0200_0200_0200);
+    let signaling = ctx.ctx.bitwise_and(signaling, quiet_bits);
+    let zero = ctx.ctx.const_i64(0);
+    let invalid = ctx.ctx.i_compare_not_equal(signaling, zero);
+    // The alternative half-precision format has no NaNs.
+    let ahp = get_fp_flag(ctx, FpState::AhpFlag);
+    let one = ctx.ctx.const_i32(1);
+    let ieee = ctx.ctx.bitwise_exclusive_or(ahp, one);
+    let invalid = ctx.ctx.bitwise_and(invalid, ieee);
+    emit_raise_fpsr_flag(ctx, FpState::IocFlag, invalid);
+
+    res
+}
+
+/// Convert the 4 singles of `vector` to 4 halves with `FCVT`/`FCVTN` semantics,
+/// accumulating the FPSR exceptions raised. The halves are returned in the low 64
+/// bits; the high 64 bits are not part of the result.
+fn emit_single_to_half(ctx: &mut ArmEmitterContext, vector: OperandId) -> OperandId {
+    // Every FPCR flag that affects the conversion.
+    let fpcr = emit_pack_fpcr_flags(
+        ctx,
+        &[
+            FpState::UfeFlag,
+            FpState::RMode0Flag,
+            FpState::RMode1Flag,
+            FpState::FzFlag,
+            FpState::DnFlag,
+            FpState::AhpFlag,
+        ],
+    );
+    let res = emit_native_call(
+        ctx,
+        soft_float::jit::fcvtn_f32x4_to_f16x4 as *const (),
+        OperandType::V128,
+        &[vector, fpcr],
+    );
+
+    let raised = ctx.ctx.vector_extract(OperandType::I32, res, 2);
+    let one = ctx.ctx.const_i32(1);
+    for flag in [
+        FpState::IocFlag,
+        FpState::OfcFlag,
+        FpState::UfcFlag,
+        FpState::IxcFlag,
+        FpState::IdcFlag,
+    ] {
+        let shift = ctx.ctx.const_i32(flag as i32);
+        let bit = ctx.ctx.shift_right_ui(raised, shift);
+        let bit = ctx.ctx.bitwise_and(bit, one);
+        emit_raise_fpsr_flag(ctx, flag, bit);
+    }
+
+    res
+}
+
+// =========================================================================
 // Fcvt_S -- Floating-point precision conversion (scalar)
 // =========================================================================
 
@@ -142,23 +271,20 @@ pub fn emit_fcvt_s(ctx: &mut ArmEmitterContext) {
         let d = get_vec(ctx, op.rd as i32);
         ctx.ctx.copy_to(d, res);
     } else if op.size == 0 && opc == 3 {
-        // Single -> Half (soft fallback -- F16C not yet ported)
+        // Single -> Half. The three zeroed lanes convert to zero and raise nothing.
         let rn = get_vec(ctx, op.rn as i32);
-        let ne = ctx.ctx.vector_extract(OperandType::FP32, rn, 0);
-        let res = emit_soft_float_call(ctx, "SoftFloat32_16.FPConvert", &[ne], 0);
-        let res = ctx.ctx.zero_extend16(OperandType::I64, res);
-        let zero = ctx.ctx.vector_zero();
-        let d_val = emit_vector_insert(ctx, zero, res, 0, 1);
+        let ne = ctx.ctx.vector_zero_upper96(rn);
+        let res = emit_single_to_half(ctx, ne);
+        let res = ctx.ctx.vector_zero_upper64(res);
         let d = get_vec(ctx, op.rd as i32);
-        ctx.ctx.copy_to(d, d_val);
+        ctx.ctx.copy_to(d, res);
     } else if op.size == 3 && opc == 0 {
-        // Half -> Single (soft fallback -- F16C not yet ported)
+        // Half -> Single. The three zeroed lanes convert to zero and raise nothing.
         let ne = emit_vector_extract_zx(ctx, op.rn, 0, 1);
-        let res = emit_soft_float_call(ctx, "SoftFloat16_32.FPConvert", &[ne], 0);
-        let zero = ctx.ctx.vector_zero();
-        let d_val = ctx.ctx.vector_insert(zero, res, 0);
+        let vector = ctx.ctx.vector_create_scalar(ne);
+        let res = emit_half_to_single(ctx, vector, ne);
         let d = get_vec(ctx, op.rd as i32);
-        ctx.ctx.copy_to(d, d_val);
+        ctx.ctx.copy_to(d, res);
     } else if op.size == 1 && opc == 3 {
         // Double -> Half (soft fallback)
         let rn = get_vec(ctx, op.rn as i32);
@@ -233,17 +359,15 @@ pub fn emit_fcvtl_v(ctx: &mut ArmEmitterContext) {
         let d = get_vec(ctx, op.rd as i32);
         ctx.ctx.copy_to(d, res);
     } else {
-        // f16 -> f32 (soft fallback -- F16C not yet ported)
-        let mut res = ctx.ctx.vector_zero();
-        let elems = 4;
-        let part = if op.is_simd128 { elems } else { 0 };
-
-        for index in 0..elems {
-            let ne = emit_vector_extract_zx(ctx, op.rn, part + index, 1);
-            let e = emit_soft_float_call(ctx, "SoftFloat16_32.FPConvert", &[ne], 0);
-            res = ctx.ctx.vector_insert(res, e, index as i32);
-        }
-
+        // f16 -> f32 (`FCVTL2` converts the high half of the source)
+        let n = get_vec(ctx, op.rn as i32);
+        let (vector, part) = if op.is_simd128 {
+            (ctx.ctx.add_intrinsic(Intrinsic::X86_MOVHLPS, &[n, n]), 1)
+        } else {
+            (n, 0)
+        };
+        let halves = ctx.ctx.vector_extract(OperandType::I64, n, part);
+        let res = emit_half_to_single(ctx, vector, halves);
         let d = get_vec(ctx, op.rd as i32);
         ctx.ctx.copy_to(d, res);
     }
@@ -308,25 +432,15 @@ pub fn emit_fcvtn_v(ctx: &mut ArmEmitterContext) {
         let res = ctx.ctx.add_intrinsic(mov_inst, &[res, n_int]);
         ctx.ctx.copy_to(d, res);
     } else {
-        // f32 -> f16 (soft fallback -- F16C not yet ported)
-        let ty = OperandType::FP32;
-        let elems = 4;
-        let part = if op.is_simd128 { elems } else { 0 };
-
+        // f32 -> f16 (`FCVTN2` writes the high half and keeps the low half)
+        let rn = get_vec(ctx, op.rn as i32);
+        let halves = emit_single_to_half(ctx, rn);
         let d = get_vec(ctx, op.rd as i32);
-        let mut res = if part == 0 {
-            ctx.ctx.vector_zero()
+        let res = if op.is_simd128 {
+            ctx.ctx.add_intrinsic(Intrinsic::X86_MOVLHPS, &[d, halves])
         } else {
-            ctx.ctx.copy(d)
+            ctx.ctx.vector_zero_upper64(halves)
         };
-
-        for index in 0..elems {
-            let rn = get_vec(ctx, op.rn as i32);
-            let ne = ctx.ctx.vector_extract(ty, rn, index as i32);
-            let e = emit_soft_float_call(ctx, "SoftFloat32_16.FPConvert", &[ne], 0);
-            res = emit_vector_insert(ctx, res, e, part + index, 1);
-        }
-
         ctx.ctx.copy_to(d, res);
     }
 }

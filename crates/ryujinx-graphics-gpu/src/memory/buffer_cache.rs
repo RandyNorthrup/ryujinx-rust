@@ -8,7 +8,7 @@
 //!
 //! Corresponds to C# `Ryujinx.Graphics.Gpu.Memory.BufferCache`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
@@ -18,7 +18,7 @@ use ryujinx_memory::range::{
     NonOverlappingRangeList,
 };
 
-use super::buffer::{Buffer, BufferContextOps, BufferRendererOps};
+use super::buffer::{BdaDirtyQueue, Buffer, BufferContextOps, BufferRendererOps};
 use super::memory_manager::MemoryManager;
 use super::multi_range_buffer::MultiRangeBuffer;
 use super::physical_memory::PhysicalMemory;
@@ -38,6 +38,21 @@ pub const SPARSE_BUFFER_ALIGNMENT_SIZE: u64 = 0x10000;
 const MAX_DYNAMIC_GROWTH_SIZE: u64 = 4 * 1024 * 1024;
 /// Soft VRAM budget for cached non-sparse stitched [`MultiRangeBuffer`]s (768 MiB).
 const MAX_MULTI_RANGE_BUFFER_BYTES: u64 = 768 * 1024 * 1024;
+/// Tighter stitched [`MultiRangeBuffer`] budget on <= 6 GiB VRAM GPUs (256 MiB).
+const MAX_MULTI_RANGE_BUFFER_BYTES_LOW_VRAM: u64 = 256 * 1024 * 1024;
+/// Soft budget for idle physical host buffers on > 6 GiB GPUs (1024 MiB).
+const MAX_PHYSICAL_BUFFER_BYTES: u64 = 1024 * 1024 * 1024;
+/// Tighter soft budget for idle physical host buffers on <= 6 GiB GPUs (512 MiB).
+const MAX_PHYSICAL_BUFFER_BYTES_LOW_VRAM: u64 = 512 * 1024 * 1024;
+/// Minimum physical buffer size eligible for idle pressure eviction (1 MiB).
+const MIN_EVICTABLE_PHYSICAL_BUFFER_BYTES: u64 = 1024 * 1024;
+/// Minimum untouched presented frames before an idle physical buffer is evicted.
+const MIN_PHYSICAL_BUFFER_IDLE_FRAMES: u64 = 180;
+/// Physical buffer changes remembered for [`BufferCache::physical_deltas_since`].
+const MAX_PHYSICAL_DELTAS: usize = 256;
+
+/// Source of [`BufferCache::id`]s (`0` is never handed out).
+static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
 // ---------------------------------------------------------------------------
 // BufferRef -- newtype wrapper for orphan-rule compliance
@@ -172,6 +187,10 @@ impl BufferCacheEntry {
 pub struct BufferCache {
     /// Non-overlapping list of physical buffers.
     buffers: NonOverlappingRangeList<BufferRef>,
+    /// Total bytes held across all live physical buffers in `self.buffers`.
+    physical_total_bytes: u64,
+    /// Last presented frame at which idle physical buffer eviction ran.
+    last_phys_evict_frame: u64,
     /// Virtual / sparse buffers spanning multiple non-contiguous physical ranges.
     multi_range_buffers: MultiRangeList<MultiRangeBufferRef>,
     /// Live stitched virtual buffers tracked for LRU eviction under VRAM budget.
@@ -208,6 +227,20 @@ pub struct BufferCache {
     /// hot UBO/VB ring buffers without binary searching `NonOverlappingRangeList`.
     mru_buffers: [Option<(u64, u64, Arc<Buffer>)>; 16],
     mru_cursor: usize,
+
+    /// Process-unique identity of this cache.
+    id: u64,
+    /// Members of `buffers` that shaders can reach through the BDA page table.
+    bda_buffers: Vec<Arc<Buffer>>,
+    /// Inline dirties of `bda_buffers` awaiting upload.
+    bda_dirty_queue: Arc<BdaDirtyQueue>,
+    /// Sequence number at which all of `bda_buffers` was last checked for CPU writes.
+    bda_synced_sequence: Option<i32>,
+    /// Most recent `(start, end)` ranges whose physical buffers were added,
+    /// replaced or removed, oldest first.
+    physical_deltas: VecDeque<(u64, u64)>,
+    /// Total number of ranges ever pushed to `physical_deltas`.
+    physical_delta_cursor: u64,
 }
 
 impl BufferCache {
@@ -219,6 +252,8 @@ impl BufferCache {
     ) -> Self {
         Self {
             buffers: NonOverlappingRangeList::new(),
+            physical_total_bytes: 0,
+            last_phys_evict_frame: u64::MAX,
             multi_range_buffers: MultiRangeList::new(),
             multi_range_entries: Vec::new(),
             multi_range_total_bytes: 0,
@@ -234,7 +269,64 @@ impl BufferCache {
             generation: 0,
             mru_buffers: std::array::from_fn(|_| None),
             mru_cursor: 0,
+            id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+            bda_buffers: Vec::new(),
+            bda_dirty_queue: Arc::new(BdaDirtyQueue::default()),
+            bda_synced_sequence: None,
+            physical_deltas: VecDeque::new(),
+            physical_delta_cursor: 0,
         }
+    }
+
+    /// Process-unique identity of this cache, telling apart the cursors and
+    /// generations of different caches.
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Generation of in-place backing replacements, which are not part of
+    /// [`Self::physical_deltas_since`].
+    #[must_use]
+    pub fn backing_generation(&self) -> u64 {
+        self.context.buffer_generation()
+    }
+
+    /// Cursor to pass to [`Self::physical_deltas_since`] later on.
+    #[must_use]
+    pub const fn physical_delta_cursor(&self) -> u64 {
+        self.physical_delta_cursor
+    }
+
+    /// Replace the contents of `out` with the sorted, disjoint `(start, end)`
+    /// ranges whose physical buffers changed since `cursor` was taken.
+    ///
+    /// Returns `false` if some of those changes are no longer remembered.
+    #[must_use]
+    pub fn physical_deltas_since(&self, cursor: u64, out: &mut Vec<(u64, u64)>) -> bool {
+        out.clear();
+        let missed = self.physical_delta_cursor.wrapping_sub(cursor);
+        if missed > self.physical_deltas.len() as u64 {
+            return false;
+        }
+        out.extend(self.physical_deltas.iter().rev().take(missed as usize));
+        out.sort_unstable();
+        out.dedup_by(|next, merged| {
+            let joins = next.0 <= merged.1;
+            if joins {
+                merged.1 = merged.1.max(next.1);
+            }
+            joins
+        });
+        true
+    }
+
+    fn record_physical_delta(&mut self, start: u64, end: u64) {
+        if self.physical_deltas.len() == MAX_PHYSICAL_DELTAS {
+            self.physical_deltas.pop_front();
+        }
+        self.physical_deltas.push_back((start, end));
+        self.physical_delta_cursor = self.physical_delta_cursor.wrapping_add(1);
     }
 
     #[inline]
@@ -647,12 +739,16 @@ impl BufferCache {
     }
 
     /// Evicts least-recently-used stitched [`MultiRangeBuffer`]s so adding
-    /// `incoming_bytes` stays within `MAX_MULTI_RANGE_BUFFER_BYTES`.
+    /// `incoming_bytes` stays within the active VRAM-tier budget.
     fn evict_multi_range_buffers_for(&mut self, incoming_bytes: u64) {
+        let budget = if self.context.is_low_vram_host() {
+            MAX_MULTI_RANGE_BUFFER_BYTES_LOW_VRAM
+        } else {
+            MAX_MULTI_RANGE_BUFFER_BYTES
+        };
         let mut evicted_any = false;
         while !self.multi_range_entries.is_empty()
-            && self.multi_range_total_bytes.saturating_add(incoming_bytes)
-                > MAX_MULTI_RANGE_BUFFER_BYTES
+            && self.multi_range_total_bytes.saturating_add(incoming_bytes) > budget
         {
             let Some((oldest_idx, _)) = self
                 .multi_range_entries
@@ -672,6 +768,89 @@ impl BufferCache {
                 cb();
             }
         }
+    }
+
+    /// Evicts large (`>= 1 MiB`), genuinely idle, clean physical buffers when
+    /// total cached physical buffer memory exceeds the host VRAM-tier budget
+    /// (preventing multi-GiB one-shot staging/texture-pool host buffers from
+    /// pinning system RAM indefinitely).
+    fn evict_idle_physical_buffers(&mut self) {
+        let budget = if self.context.is_low_vram_host() {
+            MAX_PHYSICAL_BUFFER_BYTES_LOW_VRAM
+        } else {
+            MAX_PHYSICAL_BUFFER_BYTES
+        };
+        if self.physical_total_bytes <= budget {
+            return;
+        }
+        let cur_frame = self.context.frame_number();
+        let severe = self.physical_total_bytes > (budget * 3) / 2;
+        if !severe
+            && self.last_phys_evict_frame != u64::MAX
+            && cur_frame.saturating_sub(self.last_phys_evict_frame) < 30
+        {
+            return;
+        }
+        self.last_phys_evict_frame = cur_frame;
+        self.evict_idle_physical_buffers_with_limits(
+            budget,
+            MIN_PHYSICAL_BUFFER_IDLE_FRAMES,
+            MIN_EVICTABLE_PHYSICAL_BUFFER_BYTES,
+        );
+    }
+
+    fn evict_idle_physical_buffers_with_limits(
+        &mut self,
+        budget_bytes: u64,
+        min_idle_frames: u64,
+        min_buf_bytes: u64,
+    ) -> usize {
+        if self.physical_total_bytes <= budget_bytes {
+            return 0;
+        }
+        let cur_frame = self.context.frame_number();
+        let target_bytes = (budget_bytes * 3) / 4;
+        let mut candidates: Vec<(u64, u64, Arc<Buffer>)> = Vec::new();
+        self.buffers.for_each(|br| {
+            let b = br.inner();
+            let sz = b.size();
+            if sz >= min_buf_bytes
+                && b.is_safe_to_evict()
+                && cur_frame.saturating_sub(b.last_used_frame()) >= min_idle_frames
+            {
+                candidates.push((b.last_used_frame(), sz, Arc::clone(b)));
+            }
+        });
+        if candidates.is_empty() {
+            return 0;
+        }
+        // Evict oldest first; tie-break largest first to reclaim the most RAM
+        // with minimal churn.
+        candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+
+        let mut evicted = 0usize;
+        for (_, sz, buf) in candidates {
+            if self.physical_total_bytes <= target_bytes {
+                break;
+            }
+            self.buffers.remove_range(buf.address(), sz);
+            self.physical_total_bytes = self.physical_total_bytes.saturating_sub(sz);
+            self.record_physical_delta(buf.address(), buf.end_address());
+            self.withdraw_buffer_from_bda(&buf);
+            buf.decrement_reference_count();
+            evicted += 1;
+        }
+        if evicted > 0 {
+            self.clear_mru_buffers();
+            self.dirty_cache.clear();
+            self.modified_cache.clear();
+            self.prune_caches = false;
+            self.generation = self.generation.wrapping_add(1);
+            if let Some(ref cb) = self.buffers_modified_callback {
+                cb();
+            }
+        }
+        evicted
     }
 
     /// Wire two-way dependencies between a virtual [`MultiRangeBuffer`] and all
@@ -845,7 +1024,8 @@ impl BufferCache {
     /// Create aligned buffer, merging with overlaps.
     fn create_buffer_aligned(&mut self, address: u64, size: u64, stage: BufferStage) {
         let end = address.saturating_add(size);
-        if self.lookup_mru_buffer(address, end).is_some() {
+        if let Some(buf) = self.lookup_mru_buffer(address, end) {
+            buf.touch_used_frame(self.context.frame_number());
             return;
         }
         // Fast path (99.9%+ of draws): existing buffer already covers [address, address + size).
@@ -858,6 +1038,7 @@ impl BufferCache {
             })
             .flatten()
         {
+            buf.touch_used_frame(self.context.frame_number());
             self.record_mru_buffer(&buf);
             return;
         }
@@ -877,6 +1058,9 @@ impl BufferCache {
             );
             self.record_mru_buffer(&buf);
             self.buffers.add(BufferRef(buf));
+            self.record_physical_delta(address, end);
+            self.physical_total_bytes = self.physical_total_bytes.saturating_add(size);
+            self.evict_idle_physical_buffers();
         } else {
             let end_address = address + size;
 
@@ -940,7 +1124,9 @@ impl BufferCache {
                 // Remove overlaps from list.
                 let first_addr = overlaps[0].address();
                 let last_end = overlaps.last().unwrap().end_address();
+                let removed_bytes: u64 = overlaps.iter().map(AddressRange::size).sum();
                 self.buffers.remove_range(first_addr, last_end - first_addr);
+                self.physical_total_bytes = self.physical_total_bytes.saturating_sub(removed_bytes);
                 self.clear_mru_buffers();
 
                 let new_size = end_address - address;
@@ -953,6 +1139,9 @@ impl BufferCache {
                 );
                 self.record_mru_buffer(&new_buffer);
                 self.buffers.add(BufferRef(new_buffer));
+                self.physical_total_bytes = self.physical_total_bytes.saturating_add(new_size);
+                self.recreate_multi_range_buffers(address, new_size);
+                self.evict_idle_physical_buffers();
             }
             // else: existing buffer fully contains the range, nothing to do.
         }
@@ -981,6 +1170,9 @@ impl BufferCache {
                 &[],
             );
             self.buffers.add(BufferRef(buf));
+            self.record_physical_delta(address, address + size);
+            self.physical_total_bytes = self.physical_total_bytes.saturating_add(size);
+            self.evict_idle_physical_buffers();
         } else {
             let end_address = address + size;
 
@@ -1013,7 +1205,9 @@ impl BufferCache {
 
                 let first_addr = overlaps[0].address();
                 let last_end = overlaps.last().unwrap().end_address();
+                let removed_bytes: u64 = overlaps.iter().map(AddressRange::size).sum();
                 self.buffers.remove_range(first_addr, last_end - first_addr);
+                self.physical_total_bytes = self.physical_total_bytes.saturating_sub(removed_bytes);
                 self.clear_mru_buffers();
 
                 let new_size = end_address - address;
@@ -1021,6 +1215,9 @@ impl BufferCache {
                     self.create_buffer_merged(address, new_size, stage, sparse_aligned, &overlaps);
                 self.record_mru_buffer(&new_buffer);
                 self.buffers.add(BufferRef(new_buffer));
+                self.physical_total_bytes = self.physical_total_bytes.saturating_add(new_size);
+                self.recreate_multi_range_buffers(address, new_size);
+                self.evict_idle_physical_buffers();
             }
         }
     }
@@ -1053,8 +1250,11 @@ impl BufferCache {
             let dst_offset = (old_buf.address() - new_buffer.address()) as i32;
             old_buf.copy_to(&new_buffer, dst_offset);
             new_buffer.inherit_modified_ranges(&old_buf.0);
+            self.withdraw_buffer_from_bda(&old_buf.0);
             old_buf.decrement_reference_count();
         }
+        // Covers every buffer that was merged as well.
+        self.record_physical_delta(address, address + size);
 
         new_buffer.synchronize_memory(address, size);
 
@@ -1065,7 +1265,6 @@ impl BufferCache {
         }
 
         self.prune_caches = true;
-        self.recreate_multi_range_buffers(address, size);
 
         new_buffer
     }
@@ -1081,14 +1280,23 @@ impl BufferCache {
         self.context.sequence_number()
     }
 
+    /// Current presented frame number, for [`Buffer::touch_used_frame`].
+    #[inline]
+    #[must_use]
+    pub fn frame_number(&self) -> u64 {
+        self.context.frame_number()
+    }
+
     /// Look up the owning [`Arc<Buffer>`] covering `[address, address + size)`
     /// without synchronizing (used by [`super::buffer_manager::BufferManager`] per-slot caching).
     #[inline]
     #[must_use]
     pub fn find_buffer_arc(&self, address: u64, size: u64) -> Option<Arc<Buffer>> {
-        self.buffers
-            .find_overlap(address, size.max(1))
-            .map(BufferRef::into_inner)
+        self.buffers.find_overlap(address, size.max(1)).map(|br| {
+            let buf = br.into_inner();
+            buf.touch_used_frame(self.context.frame_number());
+            buf
+        })
     }
 
     /// Get the buffer containing a given physical address range.
@@ -1595,6 +1803,53 @@ impl BufferCache {
 
     /// GPU-side copy between two physical buffer ranges.
     pub fn copy_buffer(&self, src_address: u64, dst_address: u64, size: u64) {
+        if size == 0 {
+            return;
+        }
+        // When the source range is purely CPU-sourced (fully covered by a
+        // single unmodified, non-BDA, non-virtual-dep buffer and non-overlapping
+        // with `dst`), upload the CPU bytes straight to `dst` via
+        // `set_buffer_data` instead of uploading `src` and immediately issuing
+        // a GPU `copy_buffer` that hits `RPE_BCP_COPY_SRC_GPU` and breaks the
+        // active render pass.
+        let src_end = src_address.saturating_add(size);
+        let dst_end = dst_address.saturating_add(size);
+        let non_overlapping = src_end <= dst_address || dst_end <= src_address;
+        let src_cpu_only = non_overlapping
+            && self
+                .buffers
+                .with_overlap(src_address, size, |br| {
+                    br.address() <= src_address
+                        && br.end_address() >= src_end
+                        && br.cached_host_bda_raw() == 0
+                        && !br.has_virtual_deps()
+                        && !br.is_modified(src_address, size)
+                })
+                .unwrap_or(false);
+        if src_cpu_only {
+            let dst_buffer = self.get_buffer(dst_address, size, BufferStage::Copy, false);
+            let dst_offset = (dst_address - dst_buffer.address()) as i32;
+            dst_buffer.clear_modified(dst_address, size);
+            let len = size as usize;
+            if len <= 16_384 {
+                let mut stack_buf = [0u8; 16_384];
+                self.physical_memory
+                    .read_bytes(src_address, &mut stack_buf[..len]);
+                let data = &stack_buf[..len];
+                self.physical_memory.write_untracked(dst_address, data);
+                self.renderer
+                    .set_buffer_data(dst_buffer.handle(), dst_offset, data);
+                dst_buffer.copy_bytes_to_dependant_virtual_buffers(dst_address, data);
+            } else {
+                let src_data = self.physical_memory.get_span(src_address, len, false);
+                self.physical_memory.write_untracked(dst_address, &src_data);
+                self.renderer
+                    .set_buffer_data(dst_buffer.handle(), dst_offset, &src_data);
+                dst_buffer.copy_bytes_to_dependant_virtual_buffers(dst_address, &src_data);
+            }
+            return;
+        }
+
         let src_buffer = self.get_buffer(src_address, size, BufferStage::Copy, false);
         let dst_buffer = self.get_buffer(dst_address, size, BufferStage::Copy, false);
 
@@ -1611,6 +1866,7 @@ impl BufferCache {
 
         if src_buffer.is_modified(src_address, size) {
             dst_buffer.signal_modified(dst_address, size, BufferStage::Copy);
+            dst_buffer.copy_to_dependant_virtual_buffers(dst_address, size);
         } else {
             dst_buffer.clear_modified(dst_address, size);
             // Write source data directly to guest memory for the destination.
@@ -1619,15 +1875,15 @@ impl BufferCache {
                 let mut stack_buf = [0u8; 16_384];
                 self.physical_memory
                     .read_bytes(src_address, &mut stack_buf[..len]);
-                self.physical_memory
-                    .write_untracked(dst_address, &stack_buf[..len]);
+                let data = &stack_buf[..len];
+                self.physical_memory.write_untracked(dst_address, data);
+                dst_buffer.copy_bytes_to_dependant_virtual_buffers(dst_address, data);
             } else {
                 let src_data = self.physical_memory.get_span(src_address, len, false);
                 self.physical_memory.write_untracked(dst_address, &src_data);
+                dst_buffer.copy_bytes_to_dependant_virtual_buffers(dst_address, &src_data);
             }
         }
-
-        dst_buffer.copy_to_dependant_virtual_buffers(dst_address, size);
     }
 
     /// GPU-side clear of a GPU virtual address range with a 32-bit pattern.
@@ -1691,6 +1947,7 @@ impl BufferCache {
     /// Notify that a buffer's backing handle changed (rebind required) and
     /// recreate any overlapping multi-range virtual buffers.
     pub fn buffer_backing_changed(&mut self, buffer: &Buffer) {
+        self.record_physical_delta(buffer.address(), buffer.end_address());
         self.generation = self.generation.wrapping_add(1);
         if let Some(ref cb) = self.buffers_modified_callback {
             cb();
@@ -1739,6 +1996,67 @@ impl BufferCache {
             .into_iter()
             .map(BufferRef::into_inner)
             .collect()
+    }
+
+    /// Whether any cached physical buffer overlaps `[pa, pa + size)`.
+    #[must_use]
+    pub fn has_physical_buffer_overlap(&self, pa: u64, size: u64) -> bool {
+        self.buffers.with_overlap(pa, size, |_| ()).is_some()
+    }
+
+    /// Replace the contents of `out` with all cached physical buffers
+    /// overlapping `[pa, pa + size)`, in address order.
+    pub fn find_physical_buffer_overlaps_into(
+        &self,
+        pa: u64,
+        size: u64,
+        out: &mut Vec<Arc<Buffer>>,
+    ) {
+        out.clear();
+        let end = pa.saturating_add(size);
+        let mut start = pa;
+        while start < end {
+            let Some(buf) = self
+                .buffers
+                .with_overlap(start, end - start, |br| Arc::clone(br.inner()))
+            else {
+                break;
+            };
+            start = buf.end_address();
+            out.push(buf);
+        }
+    }
+
+    /// Note that shaders can reach `buf` (a member of this cache) through the
+    /// BDA page table, so [`Self::synchronize_bda_buffers`] has to cover it.
+    pub fn expose_buffer_to_bda(&mut self, buf: &Arc<Buffer>) {
+        if buf.expose_to_bda(&self.bda_dirty_queue) {
+            self.bda_buffers.push(Arc::clone(buf));
+        }
+    }
+
+    /// Undo [`Self::expose_buffer_to_bda`] for a buffer leaving the cache.
+    fn withdraw_buffer_from_bda(&mut self, buf: &Arc<Buffer>) {
+        if buf.withdraw_from_bda() {
+            self.bda_buffers.retain(|b| !Arc::ptr_eq(b, buf));
+        }
+    }
+
+    /// Upload guest writes to all BDA-exposed buffers, so that
+    /// `PhysicalStorageBuffer64` reads observe up-to-date data.
+    ///
+    /// Tracked CPU writes are looked for once per `sequence_number`; within one
+    /// sequence only the spans dirtied since the last call are uploaded.
+    pub fn synchronize_bda_buffers(&mut self, sequence_number: i32) {
+        if self.bda_synced_sequence != Some(sequence_number) {
+            self.bda_synced_sequence = Some(sequence_number);
+            for buf in &self.bda_buffers {
+                if buf.has_pending_cpu_sync_for_seq(sequence_number) {
+                    buf.synchronize_memory(buf.address(), buf.size());
+                }
+            }
+        }
+        self.bda_dirty_queue.drain();
     }
 
     /// Synchronizes CPU-dirty pages across all cached physical buffers (zero
@@ -1803,6 +2121,39 @@ mod tests {
         assert_eq!(
             renderer.get_buffer_data(stitched.handle, 0x1000, 4),
             vec![0x11, 0x22, 0x33, 0x44]
+        );
+    }
+
+    #[test]
+    fn merge_overlapping_buffer_with_multi_range_does_not_panic() {
+        let (renderer, phys, ctx) = make_test_deps(0x20000);
+        phys.write_untracked(0x1000, &[0x11, 0x22, 0x33, 0x44]);
+        phys.write_untracked(0x5000, &[0xAA, 0xBB, 0xCC, 0xDD]);
+
+        let mut cache = BufferCache::new(renderer.clone(), phys, ctx);
+        let multi = MultiRange::new(vec![
+            MemoryRange::new(0x1000, 0x1000),
+            MemoryRange::new(0x5000, 0x1000),
+        ]);
+        cache.create_buffer_from_range(&multi, BufferStage::VertexBuffer);
+        assert_eq!(cache.multi_range_buffer_count(), 1);
+
+        // Merging `[0x1000..0x2000)` into a larger `[0x0000..0x3000)` buffer
+        // triggers `recreate_multi_range_buffers`; the merged buffer must be
+        // inserted into `self.buffers` BEFORE recreating multi-range views so
+        // physical sub-range recreation never collides with `self.buffers.add`.
+        cache.create_buffer(0x0000, 0x3000, BufferStage::Compute);
+        assert_eq!(cache.multi_range_buffer_count(), 1);
+
+        let stitched = cache.get_buffer_range_from_multi(&multi, BufferStage::VertexBuffer, false);
+        assert_ne!(stitched.handle, BufferHandle::NULL);
+        assert_eq!(
+            renderer.get_buffer_data(stitched.handle, 0, 4),
+            vec![0x11, 0x22, 0x33, 0x44]
+        );
+        assert_eq!(
+            renderer.get_buffer_data(stitched.handle, 0x1000, 4),
+            vec![0xAA, 0xBB, 0xCC, 0xDD]
         );
     }
 
@@ -1960,6 +2311,99 @@ mod tests {
     }
 
     #[test]
+    fn physical_deltas_cover_every_buffer_change() {
+        let (renderer, phys, ctx) = make_test_deps(0x20000);
+        let mut cache = BufferCache::new(renderer, phys, ctx);
+        let mut deltas = Vec::new();
+
+        let start = cache.physical_delta_cursor();
+        cache.create_buffer(0x8000, 0x1000, BufferStage::None);
+        cache.create_buffer(0x1000, 0x1000, BufferStage::None);
+        assert!(cache.physical_deltas_since(start, &mut deltas));
+        assert_eq!(deltas, vec![(0x1000, 0x2000), (0x8000, 0x9000)]);
+
+        // Already covered ranges change nothing.
+        let cursor = cache.physical_delta_cursor();
+        cache.create_buffer(0x1000, 0x100, BufferStage::None);
+        assert!(cache.physical_deltas_since(cursor, &mut deltas));
+        assert_eq!(deltas, []);
+
+        // A merge reports the merged range, including the replaced buffers.
+        cache.create_buffer(0x0000, 0x9000, BufferStage::None);
+        assert_eq!(cache.buffer_count(), 1);
+        assert!(cache.physical_deltas_since(cursor, &mut deltas));
+        assert_eq!(deltas, vec![(0x0000, 0x9000)]);
+
+        // A cursor older than the remembered changes is rejected.
+        for _ in 0..=MAX_PHYSICAL_DELTAS {
+            cache.record_physical_delta(0x1000, 0x2000);
+        }
+        assert!(!cache.physical_deltas_since(start, &mut deltas));
+        assert_eq!(deltas, []);
+    }
+
+    #[test]
+    fn find_physical_buffer_overlaps_into_matches_allocating_lookup() {
+        let (renderer, phys, ctx) = make_test_deps(0x20000);
+        let mut cache = BufferCache::new(renderer, phys, ctx);
+        cache.create_buffer(0x1000, 0x1000, BufferStage::None);
+        cache.create_buffer(0x2000, 0x1000, BufferStage::None);
+        cache.create_buffer(0x6000, 0x2000, BufferStage::None);
+
+        let mut found = Vec::new();
+        for (pa, size) in [
+            (0x0, 0x1000),
+            (0x1800, 0x1000),
+            (0x3000, 0x3000),
+            (0x0, 0x10000),
+        ] {
+            cache.find_physical_buffer_overlaps_into(pa, size, &mut found);
+            let expected = cache.find_physical_buffer_overlaps(pa, size);
+            assert_eq!(found.len(), expected.len());
+            assert!(found.iter().zip(&expected).all(|(a, b)| Arc::ptr_eq(a, b)));
+            assert_eq!(
+                cache.has_physical_buffer_overlap(pa, size),
+                !expected.is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn bda_sync_covers_only_exposed_live_buffers() {
+        let (renderer, phys, ctx) = make_test_deps(0x20000);
+        let mut cache = BufferCache::new(Arc::clone(&renderer), Arc::clone(&phys), ctx);
+        cache.create_buffer(0x1000, 0x1000, BufferStage::None);
+        cache.create_buffer(0x4000, 0x1000, BufferStage::None);
+        let exposed = cache.find_buffer_arc(0x1000, 0x1000).unwrap();
+        let hidden = cache.find_buffer_arc(0x4000, 0x1000).unwrap();
+        phys.write_untracked(0x1000, &[0x11; 4]);
+        phys.write_untracked(0x4000, &[0x22; 4]);
+
+        cache.expose_buffer_to_bda(&exposed);
+        cache.synchronize_bda_buffers(0);
+        assert_eq!(
+            renderer.get_buffer_data(exposed.handle(), 0, 4),
+            vec![0x11; 4]
+        );
+        assert_eq!(renderer.get_buffer_data(hidden.handle(), 0, 4), vec![0; 4]);
+
+        // Inline updates are picked up within the same sequence.
+        phys.write_untracked(0x1000, &[0x33; 4]);
+        cache.force_dirty(0x1000, 4);
+        cache.synchronize_bda_buffers(0);
+        assert_eq!(
+            renderer.get_buffer_data(exposed.handle(), 0, 4),
+            vec![0x33; 4]
+        );
+
+        // Merging withdraws the replaced buffer.
+        cache.create_buffer(0x0000, 0x3000, BufferStage::None);
+        assert!(!exposed.is_bda_exposed());
+        assert!(cache.bda_buffers.is_empty());
+        cache.synchronize_bda_buffers(1);
+    }
+
+    #[test]
     fn synchronize_buffer_range_no_crash() {
         let (renderer, phys, ctx) = make_test_deps(0x10000);
         let mut cache = BufferCache::new(renderer, phys, ctx);
@@ -1981,5 +2425,113 @@ mod tests {
         cache.force_dirty_gpu_va(&mm, 0x8000_0400, 0x100);
         cache.synchronize_buffer_range(0x1000, 0x2000);
         assert_eq!(cache.buffer_count(), 1);
+    }
+
+    #[test]
+    fn idle_large_physical_buffer_evicted_when_over_budget_and_recreated_on_use() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct FrameCtx(Arc<AtomicU64>);
+        impl BufferContextOps for FrameCtx {
+            fn sync_number(&self) -> u64 {
+                1
+            }
+            fn sequence_number(&self) -> i32 {
+                1
+            }
+            fn register_sync_action(
+                &self,
+                _action: Box<dyn crate::synchronization::SyncActionHandler + Send>,
+            ) {
+            }
+            fn register_buffer_migration(
+                &self,
+                _migration: Arc<crate::memory::buffer_migration::BufferMigration>,
+            ) {
+            }
+            fn frame_number(&self) -> u64 {
+                self.0.load(Ordering::Relaxed)
+            }
+            fn is_low_vram_host(&self) -> bool {
+                true
+            }
+        }
+
+        let (renderer, phys, _) = make_test_deps(0x10_0000);
+        let frame = Arc::new(AtomicU64::new(1));
+        let ctx: Arc<dyn BufferContextOps> = Arc::new(FrameCtx(Arc::clone(&frame)));
+        let mut cache = BufferCache::new(renderer, phys, ctx);
+
+        // Two 64 KiB physical buffers created at frame 1.
+        cache.create_buffer(0x10000, 0x10000, BufferStage::None);
+        cache.create_buffer(0x30000, 0x10000, BufferStage::None);
+        assert_eq!(cache.buffer_count(), 2);
+
+        // Advance to frame 200 and touch only the second buffer so the first is idle.
+        frame.store(200, Ordering::Relaxed);
+        let _ = cache.find_buffer_arc(0x30000, 0x10000).unwrap();
+
+        let gen_before = cache.generation();
+        let evicted = cache.evict_idle_physical_buffers_with_limits(0x10000, 100, 0x10000);
+        assert_eq!(evicted, 1, "only the idle physical buffer must be evicted");
+        assert_eq!(cache.buffer_count(), 1);
+        assert!(cache.find_buffer_arc(0x10000, 0x10000).is_none());
+        assert!(cache.find_buffer_arc(0x30000, 0x10000).is_some());
+        assert!(
+            cache.generation() > gen_before,
+            "physical buffer eviction must bump generation so channels rebind"
+        );
+
+        // Re-creating the evicted range succeeds cleanly.
+        cache.create_buffer(0x10000, 0x10000, BufferStage::None);
+        assert_eq!(cache.buffer_count(), 2);
+    }
+
+    #[test]
+    fn copy_buffer_skips_cpu_shortcut_on_partial_src_coverage_or_overlap() {
+        let (renderer, phys, ctx) = make_test_deps(0x10_0000);
+        let mm = MemoryManager::new(Box::new(Arc::clone(&phys)));
+        mm.map(0x10000, 0x8000_0000, 0x2000, crate::memory::PteKind::Pitch);
+        mm.map(0x20000, 0x8001_0000, 0x2000, crate::memory::PteKind::Pitch);
+
+        let mut cache = BufferCache::new(Arc::clone(&renderer), Arc::clone(&phys), ctx);
+
+        // Buffer A [0x10000..0x11000) is clean (CPU-only), while adjacent
+        // Buffer B [0x11000..0x12000) has GPU-only modified bytes (`DE AD BE EF`)
+        // that are NOT mirrored back to guest RAM yet.
+        cache.create_buffer(0x10000, 0x1000, BufferStage::None);
+        cache.create_buffer(0x11000, 0x1000, BufferStage::None);
+        let buf_b = cache.find_buffer_arc(0x11000, 0x1000).unwrap();
+        renderer.set_buffer_data(buf_b.handle(), 0, &[0xDE, 0xAD, 0xBE, 0xEF]);
+        buf_b.signal_modified(0x11000, 0x1000, BufferStage::Compute);
+
+        // Copying [0x10000..0x12000) spans both A and B: must NOT take the
+        // CPU-only shortcut (must merge & GPU-copy so `DE AD BE EF` lands in dst
+        // and dst is marked GPU-modified).
+        cache.copy_buffer_gpu_va(&mm, 0x8000_0000, 0x8001_0000, 0x2000);
+        let dst = cache.find_buffer_arc(0x20000, 0x2000).unwrap();
+        assert!(
+            dst.is_modified(0x20000, 0x2000),
+            "dst must be marked GPU-modified when src spans a GPU-modified buffer"
+        );
+        let dst_offset = (0x21000 - dst.address()) as i32;
+        assert_eq!(
+            renderer.get_buffer_data(dst.handle(), dst_offset, 4),
+            vec![0xDE, 0xAD, 0xBE, 0xEF],
+            "GPU-modified tail of partial-coverage copy must survive intact"
+        );
+
+        // Overlapping src/dst within a clean buffer: seed [0x30000..0x30004)
+        // on CPU, copy [0x30000..0x31000) -> [0x30800..0x31800) and verify
+        // bytes copy cleanly via the GPU path without panicking or corrupting.
+        phys.write_untracked(0x30000, &[0x11, 0x22, 0x33, 0x44]);
+        cache.create_buffer(0x30000, 0x2000, BufferStage::None);
+        cache.synchronize_buffer_range(0x30000, 0x2000);
+        cache.copy_buffer(0x30000, 0x30800, 0x1000);
+        let ov = cache.find_buffer_arc(0x30000, 0x2000).unwrap();
+        assert_eq!(
+            renderer.get_buffer_data(ov.handle(), 0x800, 4),
+            vec![0x11, 0x22, 0x33, 0x44]
+        );
     }
 }

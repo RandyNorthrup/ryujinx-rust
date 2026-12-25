@@ -33,6 +33,7 @@ pub use signals::{PreciseRegionSignal, RegionSignal};
 pub use smart_multi_region_handle::SmartMultiRegionHandle;
 
 use parking_lot::{ReentrantMutex, RwLock};
+use std::cell::Cell;
 use std::sync::Arc;
 
 use crate::enums::MemoryPermission;
@@ -40,6 +41,33 @@ use virtual_region::VirtualRegion;
 
 /// Action invoked for each modified sub-region.
 pub type ModifiedAction = dyn Fn(u64, u64) + Send + Sync;
+
+/// The memory access a `pre_action` is running for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackedAccess {
+    /// First accessed address.
+    pub address: u64,
+    /// Access size in bytes (always `1` for guest page faults).
+    pub size: u64,
+    /// Whether the access is a write.
+    pub write: bool,
+    /// `true` for a guest page fault, `false` for a software host access.
+    pub guest: bool,
+}
+
+thread_local! {
+    /// Access whose `pre_action`s this thread is currently running.
+    static CURRENT_ACCESS: Cell<Option<TrackedAccess>> = const { Cell::new(None) };
+}
+
+/// The access that triggered the `pre_action` running on this thread, if any.
+///
+/// Lets a flush callback tell a genuine readback from an access that merely
+/// shares a page with the flushed bytes (diagnostics).
+#[must_use]
+pub fn current_tracked_access() -> Option<TrackedAccess> {
+    CURRENT_ACCESS.with(Cell::get)
+}
 
 /// Trait for the memory manager that tracking delegates reprotection to.
 ///
@@ -279,6 +307,36 @@ impl MemoryTrackingInner {
     ) {
         self.memory_manager
             .tracking_reprotect(address, size, permission, guest);
+    }
+
+    /// Whether every byte of guest range `[address, address + size)` is tracked
+    /// and already carries `permission`, so reapplying it there is a no-op.
+    ///
+    /// Caller MUST hold `tracking_lock`.
+    pub(crate) fn guest_range_has_permission(
+        &self,
+        address: u64,
+        size: u64,
+        permission: MemoryPermission,
+    ) -> bool {
+        let end = address.saturating_add(size);
+        let mut covered = address;
+        let mut ok = false;
+        {
+            let list = self.guest_virtual_regions.read();
+            let first = list.regions.partition_point(|r| r.end_address() <= address);
+            for region in &list.regions[first..] {
+                if region.address() > covered || !region.has_permission(permission) {
+                    break;
+                }
+                covered = region.end_address();
+                if covered >= end {
+                    ok = true;
+                    break;
+                }
+            }
+        }
+        ok
     }
 
     /// Alter a tracked memory region to properly capture unaligned accesses.
@@ -630,9 +688,18 @@ impl MemoryTracking {
         }
 
         let mut completed_handles = Vec::with_capacity(pending_actions.len());
+        let outer_access = CURRENT_ACCESS.with(|access| {
+            access.replace(Some(TrackedAccess {
+                address,
+                size,
+                write,
+                guest,
+            }))
+        });
         for work in pending_actions {
             completed_handles.push(work.run());
         }
+        CURRENT_ACCESS.with(|access| access.set(outer_access));
 
         let _relock = self.inner.tracking_lock.lock();
         for handle in handles_to_dirty {

@@ -216,6 +216,7 @@ fn has_side_effects(cfg: &ControlFlowGraph, op_id: OperationId) -> bool {
     matches!(
         cfg.operation(op_id).instruction,
         Instruction::Call
+            | Instruction::GuestCall
             | Instruction::Tailcall
             | Instruction::CompareAndSwap
             | Instruction::CompareAndSwap16

@@ -41,12 +41,14 @@ impl MemoryOwner {
 
     /// Number of bytes in this buffer.
     #[must_use]
+    #[allow(clippy::missing_const_for_fn)] // `Vec::len` is not `const` on Rust 1.85 MSRV.
     pub fn len(&self) -> usize {
         self.data.len()
     }
 
     /// Whether the buffer is empty.
     #[must_use]
+    #[allow(clippy::missing_const_for_fn)] // `Vec::is_empty` is not `const` on Rust 1.85 MSRV.
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
     }

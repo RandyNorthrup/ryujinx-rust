@@ -12,6 +12,12 @@
 //! `Ryujinx.HLE.HOS.Services.Nv.NvDrvServices.NvHostCtrl` /
 //! `Ryujinx.Graphics.Gpu.Synchronization`.
 
+use std::sync::Arc;
+
+/// Called with a syncpoint id right after that syncpoint's counter advanced,
+/// before the waiters it releases are woken.
+pub type IncrementObserver = Arc<dyn Fn(usize) + Send + Sync>;
+
 /// The number of hardware syncpoints exposed by the GPU.
 pub const MAX_SYNCPOINTS: usize = 192;
 
@@ -87,6 +93,14 @@ pub trait GpuSyncpoints: Send + Sync + std::fmt::Debug {
     /// item; an increment that already claimed the waiter wins the race, as in
     /// C#.
     fn unregister_callback(&self, id: usize, handle: WaiterHandle);
+
+    /// Install the observer of counter increments, letting a guest-visible copy
+    /// of the counters (the Switch 2 `GSV` shared memory) follow them live
+    /// instead of at its next periodic refresh. It is first called for every
+    /// counter, then runs on whichever thread increments one, so it must be
+    /// brief and may read syncpoints but not increment them. A later observer
+    /// replaces it. The default keeps none.
+    fn set_increment_observer(&self, _observer: IncrementObserver) {}
 }
 
 /// The in-crate [`GpuSyncpoints`]: an interior-mutable [`Syncpoints`] set plus

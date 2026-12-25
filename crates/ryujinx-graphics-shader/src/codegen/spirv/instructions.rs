@@ -22,11 +22,13 @@
 use spv_generator::{Module, Operand, Word, spirv};
 
 use crate::descriptors::SetBindingPair;
+use crate::enums::SamplerType;
 use crate::ir::{Instruction, IoVariable, OperandType, StorageKind, TextureFlags};
 use crate::structured_ir::ast_node::{AstBlockType, AstNodeData, AstTextureOperationData, NodeId};
 use crate::structured_ir::definitions::IoDefinition;
 use crate::translation::aggregate_type::AggregateType;
 
+use super::bda::{self, BdaGlobalKind};
 use super::context::CodeGenContext;
 use super::io_map;
 use super::operation_result::OperationResult;
@@ -479,7 +481,8 @@ fn dispatch(
     } else if op == Instruction::LOGICAL_EXCLUSIVE_OR.opcode() {
         gen_binary_bool(ctx, sources, Module::logical_not_equal)
     } else if op == Instruction::LOGICAL_NOT.opcode() {
-        gen_unary_bool(ctx, sources, Module::logical_not)
+        let a = ctx.get(AggregateType::BOOL, sources[0]);
+        OperationResult::new(AggregateType::BOOL, ctx.emit_logical_not(a))
     } else if op == Instruction::LOGICAL_OR.opcode() {
         gen_binary_bool(ctx, sources, Module::logical_or)
     } else if op == Instruction::LOOP_BREAK.opcode() {
@@ -693,19 +696,6 @@ fn gen_unary_s32(
     )
 }
 
-fn gen_unary_bool(
-    ctx: &mut CodeGenContext<'_>,
-    sources: &[NodeId],
-    emit: UnaryFn,
-) -> OperationResult {
-    let s = ctx.get(AggregateType::BOOL, sources[0]);
-    let rt = ctx.module.type_bool();
-    OperationResult::new(
-        AggregateType::BOOL,
-        emit(&mut ctx.module, rt, s).expect("unary_bool"),
-    )
-}
-
 fn gen_binary(
     ctx: &mut CodeGenContext<'_>,
     inst: Instruction,
@@ -732,10 +722,21 @@ fn gen_binary(
         let a = ctx.get_s32(sources[0]);
         let b = ctx.get_s32(sources[1]);
         let rt = ctx.type_s32();
-        OperationResult::new(
-            AggregateType::S32,
-            emit_i(&mut ctx.module, rt, a, b).expect("binary"),
-        )
+        let r = emit_i(&mut ctx.module, rt, a, b).expect("binary");
+        if ctx.uses_global_bda && inst.opcode() == Instruction::ADD.opcode() {
+            let const_a = constant_value(ctx, sources[0]);
+            let const_b = constant_value(ctx, sources[1]);
+            ctx.record_int_add(r, (a, const_a), (b, const_b));
+        }
+        OperationResult::new(AggregateType::S32, r)
+    }
+}
+
+/// Returns the value of `node` when it is a constant operand.
+fn constant_value(ctx: &CodeGenContext<'_>, node: NodeId) -> Option<i32> {
+    match ctx.arena.get(node) {
+        AstNodeData::Operand(o) if o.op_type == OperandType::Constant => Some(o.value),
+        _ => None,
     }
 }
 
@@ -1027,6 +1028,16 @@ fn gen_compare_u32(
     )
 }
 
+/// Decorates FP arithmetic with `NoContraction` unless the host asked for reduced
+/// precision.
+///
+/// This is guest semantics, not a missed optimization. The guest compiler already
+/// emitted `FFMA` wherever it was allowed to fuse, so a separate multiply and add
+/// is usually one it had to keep apart. In retail vertex shaders most such pairs
+/// feed `gl_Position`, where fusing (or reassociating) in one pipeline but not in
+/// another breaks depth-equal passes. `force_precise` does not cover that case:
+/// `force_precise_enable` only runs for reduced-precision fragment shaders and only
+/// marks the add in `1.0 / (x + c)`.
 fn maybe_no_contraction(ctx: &mut CodeGenContext<'_>, result: Word, force_precise: bool) {
     if !ctx.host_capabilities.reduced_precision || force_precise {
         ctx.module
@@ -1188,6 +1199,13 @@ fn gen_call(
     let (function, spv_func) = ctx.get_function(func_index).clone();
 
     let in_count = function.in_arguments.len();
+    if let Some(kind) = BdaGlobalKind::from_name(&function.name) {
+        let args: Vec<Word> = sources[1..=in_count]
+            .iter()
+            .map(|&source| ctx.get_u32(source))
+            .collect();
+        return bda::gen_call(ctx, kind, &args);
+    }
     let total_args = (in_count + function.out_arguments.len()).min(sources.len().saturating_sub(1));
     let mut args: Vec<Word> = Vec::with_capacity(total_args);
     for (idx, source) in sources[1..=total_args].iter().enumerate() {
@@ -1618,6 +1636,38 @@ fn gen_load_or_store(
         return OperationResult::new(var_type, typed);
     }
 
+    let cb_cache_key = if !is_store
+        && storage_kind == StorageKind::ConstantBuffer
+        && (1..=4).contains(&sources_count)
+    {
+        let mut vals = [0i32; 4];
+        let mut all_const = true;
+        for (i, &src) in sources[..sources_count].iter().enumerate() {
+            match ctx.arena.get(src) {
+                AstNodeData::Operand(o) if o.op_type == OperandType::Constant => {
+                    vals[i] = o.value;
+                }
+                _ => {
+                    all_const = false;
+                    break;
+                }
+            }
+        }
+        if all_const {
+            Some((sources_count as u8, vals[0], vals[1], vals[2], vals[3]))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(key) = cb_cache_key {
+        if let Some((cached, cached_ty)) = ctx.get_cached_cb_load(key) {
+            return OperationResult::new(cached_ty, cached);
+        }
+    }
+
     let (pointer, var_type) = get_storage_pointer(ctx, inst, sources, sources_count, storage_kind);
     if is_store {
         let val = ctx.get(var_type, sources[sources_count - 1]);
@@ -1626,6 +1676,9 @@ fn gen_load_or_store(
     } else {
         let rt = ctx.get_type(var_type, 1);
         let r = ctx.module.load(rt, pointer, None).expect("load");
+        if let Some(key) = cb_cache_key {
+            ctx.cache_cb_load(key, r, var_type);
+        }
         OperationResult::new(var_type, r)
     }
 }
@@ -2009,6 +2062,112 @@ fn make_non_uniform_index(ctx: &mut CodeGenContext<'_>, idx: Word) -> Word {
     }
 }
 
+/// Instructions whose result depends only on their operands.
+const UNIFORM_INDEX_OPS: [Instruction; 31] = [
+    Instruction::ADD,
+    Instruction::BITFIELD_EXTRACT_S32,
+    Instruction::BITFIELD_EXTRACT_U32,
+    Instruction::BITFIELD_INSERT,
+    Instruction::BITWISE_AND,
+    Instruction::BITWISE_EXCLUSIVE_OR,
+    Instruction::BITWISE_NOT,
+    Instruction::BITWISE_OR,
+    Instruction::COMPARE_EQUAL,
+    Instruction::COMPARE_GREATER,
+    Instruction::COMPARE_GREATER_OR_EQUAL,
+    Instruction::COMPARE_GREATER_OR_EQUAL_U32,
+    Instruction::COMPARE_GREATER_U32,
+    Instruction::COMPARE_LESS,
+    Instruction::COMPARE_LESS_OR_EQUAL,
+    Instruction::COMPARE_LESS_OR_EQUAL_U32,
+    Instruction::COMPARE_LESS_U32,
+    Instruction::COMPARE_NOT_EQUAL,
+    Instruction::CONDITIONAL_SELECT,
+    Instruction::LOGICAL_AND,
+    Instruction::LOGICAL_NOT,
+    Instruction::LOGICAL_OR,
+    Instruction::MAXIMUM,
+    Instruction::MAXIMUM_U32,
+    Instruction::MINIMUM,
+    Instruction::MINIMUM_U32,
+    Instruction::MULTIPLY,
+    Instruction::SHIFT_LEFT,
+    Instruction::SHIFT_RIGHT_S32,
+    Instruction::SHIFT_RIGHT_U32,
+    Instruction::SUBTRACT,
+];
+
+/// Returns `true` only when `node` provably has the same value in every
+/// invocation of the draw or dispatch: an expression over constants, constant
+/// buffers, and storage buffers the shader never writes. Loop-carried and
+/// multiply-assigned locals, stage inputs and helper calls are all rejected.
+pub fn is_trivially_uniform_index(ctx: &CodeGenContext<'_>, node: NodeId) -> bool {
+    match ctx.arena.get(node) {
+        AstNodeData::Operand(o) => match o.op_type {
+            OperandType::Constant => true,
+            OperandType::LocalVariable => ctx.is_uniform_ssa_local(node),
+            _ => false,
+        },
+        AstNodeData::Operation {
+            inst,
+            storage_kind,
+            sources,
+            sources_count,
+            ..
+        } => {
+            let opc = inst.opcode();
+            let is_pure = if opc == Instruction::LOAD.opcode() {
+                match storage_kind {
+                    StorageKind::ConstantBuffer => true,
+                    StorageKind::StorageBuffer => !ctx.writes_buffers,
+                    _ => false,
+                }
+            } else {
+                UNIFORM_INDEX_OPS.iter().any(|op| op.opcode() == opc)
+            };
+            is_pure
+                && *sources_count == sources.len()
+                && sources.iter().all(|&s| is_trivially_uniform_index(ctx, s))
+        }
+        _ => false,
+    }
+}
+
+/// Evaluates descriptor-array index `node`, returning it together with whether
+/// everything derived from it must be decorated `NonUniform`.
+///
+/// `NonUniform` makes drivers wrap the access in a per-lane waterfall loop, so it
+/// is skipped for indices proven dynamically uniform.
+fn gen_descriptor_index(
+    ctx: &mut CodeGenContext<'_>,
+    node: NodeId,
+    sampler_type: SamplerType,
+    is_storage: bool,
+) -> (Word, bool) {
+    let index = ctx.get(AggregateType::S32, node);
+    if !ctx.host_capabilities.supports_shader_non_uniform_indexing
+        || constant_value(ctx, node).is_some()
+    {
+        return (index, false);
+    }
+    // Uniform dynamic indexing of texel buffer arrays needs a separate Vulkan 1.2
+    // feature the backend does not enable, so those stay `NonUniform`.
+    let is_texel_buffer = sampler_type.base_type() == SamplerType::TEXTURE_BUFFER.bits();
+    if !is_texel_buffer && is_trivially_uniform_index(ctx, node) {
+        let cap = if is_storage {
+            spirv::Capability::StorageImageArrayDynamicIndexing
+        } else {
+            spirv::Capability::SampledImageArrayDynamicIndexing
+        };
+        if !ctx.dynamic_indexing_caps.contains(&cap) {
+            ctx.dynamic_indexing_caps.push(cap);
+            ctx.module.add_capability(cap);
+        }
+        return (index, false);
+    }
+    (make_non_uniform_index(ctx, index), true)
+}
+
 fn gen_image_atomic(
     ctx: &mut CodeGenContext<'_>,
     sources: &[NodeId],
@@ -2028,14 +2187,16 @@ fn gen_image_atomic(
             .type_pointer(None, spirv::StorageClass::Image, result_type_word);
 
     if declaration.is_indexed {
-        let raw_tex_index = ctx.get(AggregateType::S32, sources[si]);
+        let (tex_index, non_uniform) =
+            gen_descriptor_index(ctx, sources[si], tex_data.sampler_type, true);
         si += 1;
-        let tex_index = make_non_uniform_index(ctx, raw_tex_index);
         image = ctx
             .module
             .access_chain(declaration.image_pointer_type, image, [tex_index])
             .expect("ac");
-        mark_non_uniform(ctx, image);
+        if non_uniform {
+            mark_non_uniform(ctx, image);
+        }
     }
 
     let coords_count = tex_data.sampler_type.dimensions() as usize;
@@ -2141,23 +2302,26 @@ fn gen_image_load(
     let declaration = ctx.images[&pair];
     let mut image = declaration.image;
 
-    let is_indexed = declaration.is_indexed;
-    if is_indexed {
-        let raw_tex_index = ctx.get(AggregateType::S32, sources[si]);
+    let mut non_uniform = false;
+    if declaration.is_indexed {
+        let (tex_index, needs_decoration) =
+            gen_descriptor_index(ctx, sources[si], tex_data.sampler_type, true);
+        non_uniform = needs_decoration;
         si += 1;
-        let tex_index = make_non_uniform_index(ctx, raw_tex_index);
         image = ctx
             .module
             .access_chain(declaration.image_pointer_type, image, [tex_index])
             .expect("ac");
-        mark_non_uniform(ctx, image);
+        if non_uniform {
+            mark_non_uniform(ctx, image);
+        }
     }
 
     image = ctx
         .module
         .load(declaration.image_type, image, None)
         .expect("load");
-    if is_indexed {
+    if non_uniform {
         mark_non_uniform(ctx, image);
     }
 
@@ -2197,23 +2361,26 @@ fn gen_image_store(
     let declaration = ctx.images[&pair];
     let mut image = declaration.image;
 
-    let is_indexed = declaration.is_indexed;
-    if is_indexed {
-        let raw_tex_index = ctx.get(AggregateType::S32, sources[si]);
+    let mut non_uniform = false;
+    if declaration.is_indexed {
+        let (tex_index, needs_decoration) =
+            gen_descriptor_index(ctx, sources[si], tex_data.sampler_type, true);
+        non_uniform = needs_decoration;
         si += 1;
-        let tex_index = make_non_uniform_index(ctx, raw_tex_index);
         image = ctx
             .module
             .access_chain(declaration.image_pointer_type, image, [tex_index])
             .expect("ac");
-        mark_non_uniform(ctx, image);
+        if non_uniform {
+            mark_non_uniform(ctx, image);
+        }
     }
 
     image = ctx
         .module
         .load(declaration.image_type, image, None)
         .expect("load");
-    if is_indexed {
+    if non_uniform {
         mark_non_uniform(ctx, image);
     }
 
@@ -2272,7 +2439,7 @@ fn gen_lod(
     let mut si: usize = 0;
     let pair = SetBindingPair::new(tex_data.set, tex_data.binding);
     let declaration = ctx.samplers[&pair];
-    let image = load_sampled_image(ctx, tex_data, declaration, sources, &mut si);
+    let (image, _) = load_sampled_image(ctx, tex_data, declaration, sources, &mut si);
 
     let p_count = tex_data.sampler_type.dimensions() as usize;
     let fp32_ty = ctx.type_fp32();
@@ -2313,7 +2480,8 @@ fn gen_texture_sample(
     let mut si: usize = 0;
     let pair = SetBindingPair::new(tex_data.set, tex_data.binding);
     let declaration = ctx.samplers[&pair];
-    let mut image = load_sampled_image(ctx, tex_data, declaration, sources, &mut si);
+    let (mut image, non_uniform_image) =
+        load_sampled_image(ctx, tex_data, declaration, sources, &mut si);
 
     let coords_count = tex_data.sampler_type.dimensions() as usize;
     let mut p_count = coords_count;
@@ -2539,7 +2707,7 @@ fn gen_texture_sample(
             .module
             .image(declaration.image_type, image)
             .expect("image");
-        if declaration.is_indexed {
+        if non_uniform_image {
             mark_non_uniform(ctx, image);
         }
     }
@@ -2638,13 +2806,14 @@ fn gen_texture_query_samples(
     let mut si: usize = 0;
     let pair = SetBindingPair::new(tex_data.set, tex_data.binding);
     let declaration = ctx.samplers[&pair];
-    let mut image = load_sampled_image(ctx, tex_data, declaration, sources, &mut si);
+    let (mut image, non_uniform_image) =
+        load_sampled_image(ctx, tex_data, declaration, sources, &mut si);
     if tex_data.sampler_binding >= 0 || !declaration.is_plain_image {
         image = ctx
             .module
             .image(declaration.image_type, image)
             .expect("image");
-        if declaration.is_indexed {
+        if non_uniform_image {
             mark_non_uniform(ctx, image);
         }
     }
@@ -2667,13 +2836,14 @@ fn gen_texture_query_size(
     let mut si: usize = 0;
     let pair = SetBindingPair::new(tex_data.set, tex_data.binding);
     let declaration = ctx.samplers[&pair];
-    let mut image = load_sampled_image(ctx, tex_data, declaration, sources, &mut si);
+    let (mut image, non_uniform_image) =
+        load_sampled_image(ctx, tex_data, declaration, sources, &mut si);
     if tex_data.sampler_binding >= 0 || !declaration.is_plain_image {
         image = ctx
             .module
             .image(declaration.image_type, image)
             .expect("image");
-        if declaration.is_indexed {
+        if non_uniform_image {
             mark_non_uniform(ctx, image);
         }
     }
@@ -2734,25 +2904,30 @@ fn gen_texture_query_size(
 // Texture helpers
 // ---------------------------------------------------------------------------
 
+/// Loads the image or sampled image referenced by a texture operation, returning
+/// it together with whether the image descriptor was selected non-uniformly.
 fn load_sampled_image(
     ctx: &mut CodeGenContext<'_>,
     tex_data: &AstTextureOperationData,
     declaration: SamplerDeclaration,
     sources: &[NodeId],
     si: &mut usize,
-) -> Word {
+) -> (Word, bool) {
     let mut image = declaration.image;
-    let image_indexed = declaration.is_indexed;
+    let mut non_uniform_image = false;
 
-    if image_indexed {
-        let raw_tex_index = ctx.get(AggregateType::S32, sources[*si]);
+    if declaration.is_indexed {
+        let (tex_index, needs_decoration) =
+            gen_descriptor_index(ctx, sources[*si], tex_data.sampler_type, false);
+        non_uniform_image = needs_decoration;
         *si += 1;
-        let tex_index = make_non_uniform_index(ctx, raw_tex_index);
         image = ctx
             .module
             .access_chain(declaration.sampled_image_pointer_type, image, [tex_index])
             .expect("ac");
-        mark_non_uniform(ctx, image);
+        if non_uniform_image {
+            mark_non_uniform(ctx, image);
+        }
     }
 
     let is_separate = tex_data.sampler_binding >= 0;
@@ -2762,19 +2937,20 @@ fn load_sampled_image(
             .module
             .load(declaration.image_type, image, None)
             .expect("load");
-        if image_indexed {
+        if non_uniform_image {
             mark_non_uniform(ctx, image);
         }
 
         let sampler_pair = SetBindingPair::new(tex_data.sampler_set, tex_data.sampler_binding);
         let sampler_decl = ctx.samplers[&sampler_pair];
         let mut sampler = sampler_decl.image;
-        let sampler_indexed = sampler_decl.is_indexed;
+        let mut non_uniform_sampler = false;
 
-        if sampler_indexed {
-            let raw_sampler_index = ctx.get(AggregateType::S32, sources[*si]);
+        if sampler_decl.is_indexed {
+            let (sampler_index, needs_decoration) =
+                gen_descriptor_index(ctx, sources[*si], SamplerType::NONE, false);
+            non_uniform_sampler = needs_decoration;
             *si += 1;
-            let sampler_index = make_non_uniform_index(ctx, raw_sampler_index);
             sampler = ctx
                 .module
                 .access_chain(
@@ -2783,21 +2959,23 @@ fn load_sampled_image(
                     [sampler_index],
                 )
                 .expect("ac");
-            mark_non_uniform(ctx, sampler);
+            if non_uniform_sampler {
+                mark_non_uniform(ctx, sampler);
+            }
         }
 
         sampler = ctx
             .module
             .load(sampler_decl.image_type, sampler, None)
             .expect("load");
-        if sampler_indexed {
+        if non_uniform_sampler {
             mark_non_uniform(ctx, sampler);
         }
         image = ctx
             .module
             .sampled_image(declaration.sampled_image_type, image, sampler)
             .expect("sampled_image");
-        if image_indexed || sampler_indexed {
+        if non_uniform_image || non_uniform_sampler {
             mark_non_uniform(ctx, image);
         }
     } else {
@@ -2807,12 +2985,12 @@ fn load_sampled_image(
             declaration.sampled_image_type
         };
         image = ctx.module.load(load_ty, image, None).expect("load");
-        if image_indexed {
+        if non_uniform_image {
             mark_non_uniform(ctx, image);
         }
     }
 
-    image
+    (image, non_uniform_image)
 }
 
 fn assemble_int_coords(

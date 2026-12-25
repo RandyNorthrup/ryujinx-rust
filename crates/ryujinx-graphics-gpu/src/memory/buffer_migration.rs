@@ -11,7 +11,7 @@
 //! Corresponds to C# `Ryujinx.Graphics.Gpu.Memory.BufferMigration`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use parking_lot::RwLock;
 
@@ -33,6 +33,9 @@ pub struct BufferMigration {
     pub sync_number: u64,
     /// Number of active users traversing this migration's spans.
     ref_count: AtomicI32,
+    /// Whether the copy has completed. The source buffers are gone from then on,
+    /// so ranges last written before the migration are read from its target too.
+    disposed: AtomicBool,
 }
 
 impl BufferMigration {
@@ -43,6 +46,7 @@ impl BufferMigration {
             spans: RwLock::new(spans),
             sync_number,
             ref_count: AtomicI32::new(0),
+            disposed: AtomicBool::new(false),
         }
     }
 
@@ -74,12 +78,14 @@ impl BufferMigration {
     ) {
         let sync_diff = sync_number as i64 - self.sync_number as i64;
 
-        if sync_diff >= 0 {
+        // Announce the traversal before checking for disposal, which does the
+        // opposite: whichever comes second sees the other.
+        self.ref_count.fetch_add(1, Ordering::SeqCst);
+        if sync_diff >= 0 || self.disposed.load(Ordering::SeqCst) {
+            self.ref_count.fetch_sub(1, Ordering::AcqRel);
             // Migration completed -- use parent action.
             range_action(offset, size, sync_number);
         } else {
-            self.ref_count.fetch_add(1, Ordering::AcqRel);
-
             let mut prev_address = offset;
             let end_address = offset + size;
 
@@ -109,16 +115,19 @@ impl BufferMigration {
         }
     }
 
-    /// Dispose the migration. Spins until all concurrent traversals finish,
-    /// then disposes all spans.
+    /// Dispose the migration once its copy has completed. Spins until all
+    /// concurrent traversals finish, then disposes and drops all spans.
     pub fn dispose(&self) {
+        self.disposed.store(true, Ordering::SeqCst);
         // Spin until no concurrent traversals.
-        while self.ref_count.load(Ordering::Acquire) > 0 {
+        while self.ref_count.load(Ordering::SeqCst) > 0 {
             std::hint::spin_loop();
         }
 
-        let spans = self.spans.read();
-        for span in spans.iter() {
+        // The target's range list may hold on to this migration for as long as it
+        // lives, which must not keep the source buffers alive.
+        let spans = std::mem::take(&mut *self.spans.write());
+        for span in &spans {
             span.dispose();
         }
     }
@@ -320,6 +329,33 @@ mod tests {
         // Source was called, not parent.
         assert_eq!(source_log.lock().unwrap().len(), 1);
         assert_eq!(parent_log.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn disposed_migration_reads_older_ranges_from_its_target() {
+        let source_alive = Arc::new(());
+        let held = Arc::clone(&source_alive);
+        let migration = BufferMigration::new(
+            vec![BufferMigrationSpan::new(
+                0x1000,
+                0x1000,
+                Box::new(move || {
+                    let _ = &held;
+                }),
+                Box::new(|_, _, _| panic!("the source buffer is deleted")),
+                None,
+            )],
+            20,
+        );
+        migration.dispose();
+        assert_eq!(Arc::strong_count(&source_alive), 1);
+
+        // Written before the migration (sync 5 < 20), but never flushed since.
+        let log = Mutex::new(Vec::new());
+        migration.range_action_with_migration(0x1000, 0x100, 5, &|addr, size, sync| {
+            log.lock().unwrap().push((addr, size, sync));
+        });
+        assert_eq!(*log.lock().unwrap(), [(0x1000, 0x100, 5)]);
     }
 
     #[test]

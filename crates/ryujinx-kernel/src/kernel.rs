@@ -29,9 +29,10 @@ use crate::process::{
     KObjectId, KProcess, KProcessCapabilities, ProcessState, SELF_PROCESS_HANDLE,
     SELF_THREAD_HANDLE,
 };
+use crate::threading::wait_result::WaitKind;
 use crate::threading::{
     ArbitrationType, KAddressArbiter, KEvent, KScheduler, KThread, PRIORITIES_COUNT, ThreadId,
-    ThreadSchedState,
+    ThreadSchedState, WaitResultSlot,
 };
 
 /// `svcCreateThread` cpuid sentinel meaning "use the process's default core"
@@ -290,6 +291,16 @@ pub trait GuestContext {
     /// Writes `data` to guest memory at `address`.
     fn write_memory(&mut self, address: u64, data: &[u8]);
 
+    /// Reads `buf.len()` bytes of guest memory at `address` into `buf` (bytes a
+    /// short read does not cover become `0`). Contexts with direct access to
+    /// guest memory override this to avoid allocating.
+    fn read_memory_into(&self, address: u64, buf: &mut [u8]) {
+        let bytes = self.read_memory(address, buf.len());
+        let len = bytes.len().min(buf.len());
+        buf[..len].copy_from_slice(&bytes[..len]);
+        buf[len..].fill(0);
+    }
+
     /// Atomically reads a 4-byte-aligned 32-bit little-endian guest word with
     /// `Acquire` ordering. Default fallback reads 4 bytes (for single-threaded
     /// test mocks).
@@ -381,6 +392,11 @@ pub struct KernelContext {
     /// asynchronous signals (`vsync`, `nvdrv` syncpoints, `binder`, `audren`)
     /// wake the coordinator immediately instead of waiting for a poll tick.
     event_signal_hook: Option<SignalHook>,
+    /// Whether `svcSignalEvent` queues guest-signal listeners in
+    /// `pending_guest_signals` instead of calling them inline.
+    defer_guest_signals: bool,
+    /// Listeners awaiting [`take_guest_signals`](Self::take_guest_signals).
+    pending_guest_signals: Vec<SignalHook>,
     sessions: HashMap<u64, crate::ipc::KSession>,
     /// Shared-memory objects created via `svcCreateSharedMemory`.
     shared_memories: HashMap<u64, KSharedMemory>,
@@ -447,6 +463,13 @@ pub struct KernelContext {
     /// Monotonic context-switch tick incremented whenever a core's selected
     /// thread changes (used for `KThread.last_scheduled_time` in load-balancing).
     sched_clock: u64,
+    /// Set whenever any thread's runnable/priority/core/pin state changes and
+    /// cleared by [`Self::select_scheduled_threads`], so non-scheduling SVCs
+    /// skip redundant multi-core rescheduling scans in O(1).
+    sched_dirty: bool,
+    /// Number of runnable threads, i.e. those currently enqueued in the
+    /// scheduler (scheduled or only suggested).
+    runnable_threads: usize,
     /// Configured application physical memory pool size in bytes (`4/6/8/12 GiB`
     /// DRAM arrangement).
     application_pool_size: u64,
@@ -461,7 +484,7 @@ pub struct KernelContext {
 
 /// Bit 30 of a userspace mutex lock word: set when threads are still queued
 /// behind the owner (the nnSDK reads the owner tag as `word & 0xBFFF_FFFF`).
-const MUTEX_HAS_LISTENERS_MASK: u32 = 0x4000_0000;
+pub const MUTEX_HAS_LISTENERS_MASK: u32 = 0x4000_0000;
 
 /// What one `svcWaitSynchronization` handle resolved to. In C# every
 /// `KSynchronizationObject` is waitable; the kinds a game's handles actually
@@ -502,11 +525,58 @@ const fn cancelled_code() -> u32 {
     )
 }
 
+/// C# `KThread.MaxWaitSyncObjects`: the most handles one
+/// `svcWaitSynchronization` accepts.
+const MAX_WAIT_SYNC_OBJECTS: usize = 64;
+
+/// Wait targets kept inline before a [`WaitTargets`] spills to the heap; guests
+/// rarely wait on more than a few handles.
+const INLINE_WAIT_TARGETS: usize = 8;
+
+/// An ordered wait-target list that does not allocate for typical waits.
+struct WaitTargets {
+    inline: [WaitTarget; INLINE_WAIT_TARGETS],
+    inline_len: usize,
+    /// The whole list instead, when it exceeds [`INLINE_WAIT_TARGETS`].
+    spilled: Vec<WaitTarget>,
+}
+
+impl WaitTargets {
+    fn new(targets: &[WaitTarget]) -> Self {
+        let mut list = Self {
+            inline: [WaitTarget::Event(0); INLINE_WAIT_TARGETS],
+            inline_len: 0,
+            spilled: Vec::new(),
+        };
+        if targets.len() <= INLINE_WAIT_TARGETS {
+            list.inline[..targets.len()].copy_from_slice(targets);
+            list.inline_len = targets.len();
+        } else {
+            list.spilled.extend_from_slice(targets);
+        }
+        list
+    }
+
+    fn as_slice(&self) -> &[WaitTarget] {
+        if self.spilled.is_empty() {
+            &self.inline[..self.inline_len]
+        } else {
+            &self.spilled
+        }
+    }
+}
+
+impl std::fmt::Debug for WaitTargets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_slice(), f)
+    }
+}
+
 /// One thread's in-flight blocking `svcWaitSynchronization`.
 #[derive(Debug)]
 struct SyncWait {
     /// The wait targets, in the guest handle array's order.
-    targets: Vec<WaitTarget>,
+    targets: WaitTargets,
     /// `None` while parked (a timeout wake leaves it -- the result defaults to
     /// `TimedOut`); the signalled target's handle index once a signal completed
     /// the wait (the result becomes `Success`).
@@ -606,6 +676,8 @@ impl KernelContext {
             events: HashMap::new(),
             service_events: HashMap::new(),
             event_signal_hook: None,
+            defer_guest_signals: false,
+            pending_guest_signals: Vec::new(),
             sessions: HashMap::new(),
             shared_memories: HashMap::new(),
             transfer_memories: HashMap::new(),
@@ -627,6 +699,8 @@ impl KernelContext {
             next_object_id: 1,
             system_tick: 0,
             sched_clock: 0,
+            sched_dirty: true,
+            runnable_threads: 0,
             application_pool_size,
             shared_memory_free: vec![(SHARED_MEMORY_POOL_BASE, SHARED_MEMORY_POOL_SIZE)],
             shared_memory_mappings: HashMap::new(),
@@ -680,10 +754,118 @@ impl KernelContext {
         }
     }
 
+    /// Shared atomic arbiter waiter-count buckets (`ARBITER_BUCKETS`) for
+    /// lock-free Dekker-safe `svcSignalToAddress(Signal)` fast paths.
+    #[must_use]
+    pub fn arbiter_bucket_counts(
+        &self,
+    ) -> Arc<[std::sync::atomic::AtomicU32; crate::threading::address_arbiter::ARBITER_BUCKETS]>
+    {
+        self.arbiter.arbiter_bucket_counts()
+    }
+
+    /// Shared condition-variable buckets for the lock-free
+    /// `svcSignalProcessWideKey` path
+    /// ([`try_signal_idle_condvar`](crate::threading::address_arbiter::try_signal_idle_condvar)).
+    #[must_use]
+    pub fn condvar_bucket_counts(
+        &self,
+    ) -> Arc<[std::sync::atomic::AtomicU32; crate::threading::address_arbiter::ARBITER_BUCKETS]>
+    {
+        self.arbiter.condvar_bucket_counts()
+    }
+
+    /// Attaches the mailbox `tid`'s wakers publish its wait results to, so the
+    /// woken host thread need not re-enter the kernel for them. Without one,
+    /// results stay queued for [`take_condvar_result`](Self::take_condvar_result)
+    /// and its siblings.
+    pub fn attach_wait_result_slot(&mut self, tid: ThreadId, slot: Arc<WaitResultSlot>) {
+        if let Some(thread) = self.threads.get_mut(&tid) {
+            slot.begin(thread.wait_generation);
+            thread.wait_result_slot = Some(slot);
+        }
+    }
+
+    /// Packs `pid`'s immutable SVC capability bits `0..128` into a `u128` mask
+    /// for zero-lock capability checks on lock-free SVC fast paths.
+    #[must_use]
+    pub fn process_permitted_svcs_mask(&self, pid: u64) -> u128 {
+        let Some(process) = self.processes.get(&pid) else {
+            return 0;
+        };
+        let mut mask = 0u128;
+        for svc_id in 0..128usize {
+            if process.capabilities.is_svc_permitted(svc_id) {
+                mask |= 1u128 << svc_id;
+            }
+        }
+        mask
+    }
+
+    /// Whether scheduler queues or pinning state changed since the last
+    /// [`Self::select_scheduled_threads`] call.
+    #[inline]
+    #[must_use]
+    pub const fn is_sched_dirty(&self) -> bool {
+        self.sched_dirty
+    }
+
+    /// Computes lock-free cooperative-yield hints after [`Self::select_scheduled_threads`]:
+    /// - `core_has_same_prio_sibling[c]`: `true` iff core `c` has `>= 2` runnable
+    ///   threads at its selected thread's priority (`svcSleepThread(0)` must rotate).
+    /// - `has_unselected_runnable`: `true` iff any runnable thread is not currently
+    ///   selected on a virtual core (`svcSleepThread(-1/-2)` may migrate/yield).
+    /// - `core_can_yield_to_any_noop[c]`: `true` iff `!has_unselected_runnable` and
+    ///   `selected[c]` would immediately return to core `c` under `svcSleepThread(-2)`.
+    #[must_use]
+    pub fn scheduler_yield_hints(
+        &self,
+        selected: &[Option<ThreadId>; crate::constants::MAX_CPU_CORES_COUNT],
+    ) -> (
+        [bool; crate::constants::MAX_CPU_CORES_COUNT],
+        bool,
+        [bool; crate::constants::MAX_CPU_CORES_COUNT],
+    ) {
+        let cores = self
+            .scheduler
+            .cores()
+            .min(crate::constants::MAX_CPU_CORES_COUNT);
+        let mut same_prio = [false; crate::constants::MAX_CPU_CORES_COUNT];
+        let mut any_core_multiple = false;
+        for (c, slot) in same_prio.iter_mut().enumerate().take(cores) {
+            *slot = self.scheduler.queue().highest_scheduled_bucket_len(c) > 1;
+            if self.scheduler.queue().scheduled_count(c) > 1 {
+                any_core_multiple = true;
+            }
+        }
+        // Every selected thread is runnable and selected on one core only, so
+        // any runnable thread beyond that number is waiting for a core.
+        let selected_count = selected[..cores].iter().flatten().count();
+        let has_unselected = any_core_multiple || self.runnable_threads > selected_count;
+        let mut yield_to_any_noop = [false; crate::constants::MAX_CPU_CORES_COUNT];
+        if !has_unselected {
+            for c in 0..cores {
+                yield_to_any_noop[c] = selected[c].is_some_and(|tid| {
+                    self.threads
+                        .get(&tid)
+                        .is_some_and(|t| t.is_pinned || t.priority >= 2)
+                });
+            }
+        }
+        (same_prio, has_unselected, yield_to_any_noop)
+    }
+
     /// Configured application physical memory pool size in bytes.
     #[must_use]
     pub const fn application_pool_size(&self) -> u64 {
         self.application_pool_size
+    }
+
+    /// Registers a callback invoked with `(physical_address, pages_count)`
+    /// whenever physical pages reach zero kernel references and are returned to
+    /// the free pool.
+    pub fn set_physical_page_free_hook(&mut self, hook: &Arc<dyn Fn(u64, u64) + Send + Sync>) {
+        self.memory_manager.set_on_free_pages(hook);
     }
 
     /// Current monotonic 19.2 MHz Switch system tick (`CNTFREQ_EL0`).
@@ -1405,6 +1587,8 @@ impl KernelContext {
         }) else {
             return;
         };
+        self.sched_dirty = true;
+        self.runnable_threads += 1;
         let cores = self.scheduler.cores();
         if valid && core < cores {
             if prepend {
@@ -1430,6 +1614,8 @@ impl KernelContext {
         valid: bool,
         mask: u64,
     ) {
+        self.sched_dirty = true;
+        self.runnable_threads = self.runnable_threads.saturating_sub(1);
         let cores = self.scheduler.cores();
         if valid && core < cores {
             self.scheduler.make_unrunnable(tid, prio, core);
@@ -1459,6 +1645,7 @@ impl KernelContext {
         if src == dst_core {
             return;
         }
+        self.sched_dirty = true;
         if let Some(thread) = self.threads.get_mut(&tid) {
             if let Some(d) = dst_core {
                 thread.active_core = d;
@@ -1505,12 +1692,14 @@ impl KernelContext {
                 break;
             };
             let mut highest = base_prio;
-            for lock in self.mutex_locks.values() {
-                if lock.pi_owner == Some(tid) {
-                    for &waiter in &lock.waiters {
-                        if let Some(wp) = self.threads.get(&waiter).map(|w| w.priority) {
-                            if wp < highest {
-                                highest = wp;
+            if !self.mutex_locks.is_empty() {
+                for lock in self.mutex_locks.values() {
+                    if lock.pi_owner == Some(tid) {
+                        for &waiter in &lock.waiters {
+                            if let Some(wp) = self.threads.get(&waiter).map(|w| w.priority) {
+                                if wp < highest {
+                                    highest = wp;
+                                }
                             }
                         }
                     }
@@ -1527,6 +1716,11 @@ impl KernelContext {
             }
             if runnable {
                 self.enqueue_thread_in_scheduler(tid, prepend_tid == Some(tid));
+            }
+            // A runnable thread cannot be blocked in any mutex waiter queue,
+            // and an empty mutex map has no upstream PI owner to propagate to.
+            if runnable || self.mutex_locks.is_empty() {
+                break;
             }
             // Propagate transitively if `tid` is itself waiting on a mutex owned by another thread.
             current = self
@@ -1593,6 +1787,7 @@ impl KernelContext {
         if let Some(process) = self.processes.get_mut(&pid) {
             process.pinned_threads[core] = Some(tid);
         }
+        self.sched_dirty = true;
         if let Some(thread) = self.threads.get_mut(&tid) {
             thread.is_pinned = true;
             thread.pinned_core = Some(core);
@@ -1658,6 +1853,7 @@ impl KernelContext {
                 }
             }
         }
+        self.sched_dirty = true;
         if was_runnable {
             self.dequeue_thread_from_scheduler(tid, old_prio, old_core, old_valid, old_mask);
         }
@@ -1721,6 +1917,7 @@ impl KernelContext {
     pub fn select_scheduled_threads(
         &mut self,
     ) -> [Option<ThreadId>; crate::constants::MAX_CPU_CORES_COUNT] {
+        self.sched_dirty = false;
         let cores = self
             .scheduler
             .cores()
@@ -1759,16 +1956,15 @@ impl KernelContext {
         }
         // Pass 2: idle-core affinity load balancing (mirrors `KScheduler.cs:93-157`).
         for core in 0..cores {
-            if self.scheduler.queue().has_scheduled(core) {
+            if self.scheduler.queue().has_scheduled(core)
+                || !self.scheduler.queue().has_suggested(core)
+            {
                 continue;
             }
-            let suggested = self.scheduler.queue().suggested_threads(core);
-            if suggested.is_empty() {
-                continue;
-            }
-            let mut src_cores_highest_prio: Vec<usize> = Vec::with_capacity(cores);
+            let mut src_cores_highest_prio = [0usize; crate::constants::MAX_CPU_CORES_COUNT];
+            let mut src_cores_len = 0usize;
             let mut dst: Option<ThreadId> = None;
-            for &s in &suggested {
+            self.scheduler.queue().for_each_suggested(core, |s| {
                 let Some((s_core, s_valid, s_pinned, s_pid)) = self.threads.get(&s).map(|t| {
                     (
                         t.active_core,
@@ -1777,19 +1973,23 @@ impl KernelContext {
                         t.owner_process_id,
                     )
                 }) else {
-                    continue;
+                    return true;
                 };
                 if s_pinned || self.core_has_pinned_for_process(s_pid, core) {
-                    continue;
+                    return true;
                 }
                 if !s_valid || self.scheduler.current(s_core) != Some(s) {
                     dst = Some(s);
-                    break;
+                    return false;
                 }
-                if !src_cores_highest_prio.contains(&s_core) {
-                    src_cores_highest_prio.push(s_core);
+                if !src_cores_highest_prio[..src_cores_len].contains(&s_core)
+                    && src_cores_len < src_cores_highest_prio.len()
+                {
+                    src_cores_highest_prio[src_cores_len] = s_core;
+                    src_cores_len += 1;
                 }
-            }
+                true
+            });
             if let Some(dst_tid) = dst {
                 // Skip load balancing for kernel-dispatcher priorities < 2.
                 if self
@@ -1804,7 +2004,7 @@ impl KernelContext {
             }
             // All candidates are currently selected on their source cores:
             // migrate one whose source core has a second runnable thread waiting.
-            for src_core in src_cores_highest_prio {
+            for &src_core in &src_cores_highest_prio[..src_cores_len] {
                 if let Some(second) = self.scheduler.queue().scheduled_element_at(src_core, 1) {
                     if let Some(orig) = self.scheduler.current(src_core) {
                         let can_migrate = self.threads.get(&orig).is_some_and(|t| {
@@ -1830,6 +2030,7 @@ impl KernelContext {
     /// system core `cores - 1`), mirroring C# `KScheduler.PreemptionThreadLoop`
     /// and `RotateScheduledQueue`.
     pub fn rotate_preemption_queues(&mut self) {
+        self.sched_dirty = true;
         let cores = self.scheduler.cores();
         for core in 0..cores {
             let prio = if core + 1 == cores { 63 } else { 59 };
@@ -1917,6 +2118,7 @@ impl KernelContext {
                 if let Some(ref hook) = self.event_signal_hook {
                     ev.set_on_signal(Arc::clone(&hook.0));
                 }
+                ev.add_waiter(current_tid);
                 false
             }
         };
@@ -1946,6 +2148,7 @@ impl KernelContext {
         if !runnable || !valid {
             return;
         }
+        self.sched_dirty = true;
         match timeout {
             0 => {
                 // YieldWithoutLoadBalancing: rotate `current_tid` to back of its priority queue.
@@ -1965,12 +2168,12 @@ impl KernelContext {
                     .get(&next)
                     .map_or((prio, 0), |t| (t.priority, t.last_scheduled_time));
                 let mut dst: Option<ThreadId> = None;
-                for s in self.scheduler.queue().suggested_threads(core) {
+                self.scheduler.queue().for_each_suggested(core, |s| {
                     let Some(st) = self.threads.get(&s) else {
-                        continue;
+                        return true;
                     };
                     if st.is_pinned || self.core_has_pinned_for_process(st.owner_process_id, core) {
-                        continue;
+                        return true;
                     }
                     if st.active_core_valid {
                         let sel = self.scheduler.current(st.active_core);
@@ -1978,16 +2181,17 @@ impl KernelContext {
                             .and_then(|f| self.threads.get(&f))
                             .map_or(PRIORITIES_COUNT, |f| f.priority);
                         if sel == Some(s) || sel_prio < 2 {
-                            continue;
+                            return true;
                         }
                     }
                     if (st.last_scheduled_time <= next_time || st.priority < next_prio)
                         && st.priority <= prio
                     {
                         dst = Some(s);
-                        break;
+                        return false;
                     }
-                }
+                    true
+                });
                 if let Some(dst_tid) = dst {
                     self.transfer_thread_to_core(dst_tid, Some(core));
                 }
@@ -1998,21 +2202,23 @@ impl KernelContext {
                     return;
                 }
                 self.transfer_thread_to_core(current_tid, None);
-                if !self.scheduler.queue().has_scheduled(core) {
+                if !self.scheduler.queue().has_scheduled(core)
+                    && self.scheduler.queue().has_suggested(core)
+                {
                     let mut candidate: Option<ThreadId> = None;
-                    for s in self.scheduler.queue().suggested_threads(core) {
+                    self.scheduler.queue().for_each_suggested(core, |s| {
                         let Some(st) = self.threads.get(&s) else {
-                            continue;
+                            return true;
                         };
                         if !st.active_core_valid
                             || st.is_pinned
                             || self.core_has_pinned_for_process(st.owner_process_id, core)
                         {
-                            continue;
+                            return true;
                         }
                         let first = self.scheduler.queue().highest_scheduled(st.active_core);
                         if first == Some(s) {
-                            continue;
+                            return true;
                         }
                         let first_prio = first
                             .and_then(|f| self.threads.get(&f))
@@ -2020,8 +2226,8 @@ impl KernelContext {
                         if first.is_none() || first_prio >= 2 {
                             candidate = Some(s);
                         }
-                        break;
-                    }
+                        false
+                    });
                     if let Some(dst_tid) = candidate {
                         self.transfer_thread_to_core(dst_tid, Some(core));
                     }
@@ -2215,17 +2421,22 @@ impl KernelContext {
                     );
                     return Ok(());
                 }
+                let mut base_changed = false;
                 if let Some(thread) = self.threads.get_mut(&target) {
                     if thread.is_pinned {
                         thread.pinned_saved_base_priority = prio;
                         if prio < thread.base_priority {
                             thread.base_priority = prio;
+                            base_changed = true;
                         }
-                    } else {
+                    } else if thread.base_priority != prio {
                         thread.base_priority = prio;
+                        base_changed = true;
                     }
                 }
-                self.update_priority_inheritance(target, Some(current_tid));
+                if base_changed {
+                    self.update_priority_inheritance(target, Some(current_tid));
+                }
                 guest.write_register(0, 0);
                 Ok(())
             }
@@ -2803,6 +3014,9 @@ impl KernelContext {
             }
             fn write_memory(&mut self, address: u64, data: &[u8]) {
                 self.inner.write_memory(address, data);
+            }
+            fn read_memory_into(&self, address: u64, buf: &mut [u8]) {
+                self.inner.read_memory_into(address, buf);
             }
             fn atomic_load_u32(&self, address: u64) -> Option<u32> {
                 self.inner.atomic_load_u32(address)
@@ -3639,6 +3853,24 @@ impl KernelContext {
         self.event_signal_hook = Some(SignalHook(hook));
     }
 
+    /// Selects whether `svcSignalEvent` queues guest-signal listeners (GSV
+    /// doorbells) for [`take_guest_signals`](Self::take_guest_signals) instead of
+    /// calling them inline. A caller that guards this context with a lock should
+    /// defer them: a listener may do lengthy shared-memory work.
+    pub const fn set_defer_guest_signals(&mut self, defer: bool) {
+        self.defer_guest_signals = defer;
+    }
+
+    /// Takes the guest-signal listeners queued by `svcSignalEvent`, for the
+    /// caller to invoke once it no longer holds this context.
+    #[must_use]
+    pub fn take_guest_signals(&mut self) -> Vec<crate::threading::event::EventSignalHook> {
+        self.pending_guest_signals
+            .drain(..)
+            .map(|hook| hook.0)
+            .collect()
+    }
+
     /// Registers an HLE service event in `pid`'s handle table and returns its
     /// handle: the guest waits on it through `svcWaitSynchronization` exactly like
     /// a kernel-created event, and a host-side signal on the shared event is
@@ -3991,26 +4223,32 @@ impl KernelContext {
         let id = self
             .resolve_event(pid, handle)
             .ok_or(SvcError::InvalidArgument)?;
-        let (woken, wake_hook, guest_hook) = if let Some(ev) = self.events.get_mut(&id) {
-            (ev.signal(), None, None)
+        // The coordinator wake hook is not needed: this call holds the scheduler
+        // and wakes the event's waiters itself.
+        let (mut woken, guest_hook) = if let Some(ev) = self.events.get_mut(&id) {
+            (ev.signal(), None)
         } else if let Some(ev) = self.service_events.get(&id) {
-            ev.lock()
+            let (woken, _, guest_hook) = ev
+                .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .signal_from_guest()
+                .signal_from_guest();
+            (woken, guest_hook)
         } else {
-            (Vec::new(), None, None)
+            (Vec::new(), None)
         };
-        if let Some(wake) = wake_hook {
-            wake();
-        }
         if let Some(doorbell) = guest_hook {
-            doorbell();
+            if self.defer_guest_signals {
+                self.pending_guest_signals.push(SignalHook(doorbell));
+            } else {
+                doorbell();
+            }
         }
         // Threads parked in `svcWaitSynchronization` learn which handle
         // signalled (and leave the wait's other targets) before waking.
-        for tid in &woken {
-            self.complete_sync_wait(*tid, WaitTarget::Event(id));
-        }
+        woken.retain(|&tid| {
+            self.complete_sync_wait(tid, WaitTarget::Event(id))
+                || self.ipc_event_waits.remove(&tid).is_some()
+        });
         self.wake_threads(&woken);
         Ok(())
     }
@@ -4025,30 +4263,34 @@ impl KernelContext {
         let handles_ptr = guest.read_register(1);
         let count = guest.read_register(2) as usize;
 
-        // C# `KThread.MaxWaitSyncObjects`: more than 64 handles is rejected
-        // before anything is read.
-        if count > 64 {
+        // More handles than a wait accepts are rejected before anything is read.
+        if count > MAX_WAIT_SYNC_OBJECTS {
             let code = ryujinx_horizon_common::kernel_result::MAXIMUM_EXCEEDED.error_code();
             guest.write_register(0, u64::from(u32::from_ne_bytes(code.to_ne_bytes())));
             return;
         }
-        let bytes = guest.read_memory(handles_ptr, count * 4);
+        let mut handle_buf = [0u8; MAX_WAIT_SYNC_OBJECTS * 4];
+        let bytes = &mut handle_buf[..count * 4];
+        if count > 0 {
+            guest.read_memory_into(handles_ptr, bytes);
+        }
 
         // Resolve each handle to a waitable: an event, or a thread (signalled by
         // its exit -- the `svcWaitSynchronization` form of a thread join).
-        let mut targets = Vec::with_capacity(count);
-        for chunk in bytes.chunks_exact(4) {
+        let mut target_buf = [WaitTarget::Event(0); MAX_WAIT_SYNC_OBJECTS];
+        let targets = &mut target_buf[..count];
+        for (chunk, slot) in bytes.chunks_exact(4).zip(targets.iter_mut()) {
             let handle = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let Some(target) = self.resolve_waitable(pid, handle) else {
                 guest.write_register(0, u64::from(invalid_handle_code()));
                 guest.write_register(1, 0);
                 return;
             };
-            targets.push(target);
+            *slot = target;
         }
 
         if *SVC_TRACE.get_or_init(|| std::env::var_os("RYUJINX_SVC_TRACE").is_some()) {
-            for (chunk, target) in bytes.chunks_exact(4).zip(&targets) {
+            for (chunk, target) in bytes.chunks_exact(4).zip(targets.iter()) {
                 let handle = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 let kind = match target {
                     WaitTarget::Event(id) if self.events.contains_key(id) => "kernel event",
@@ -4096,20 +4338,39 @@ impl KernelContext {
         // the wait, and deschedule. The completing signal (or thread exit, or
         // the CPU runtime's timeout) finalises `X0`/`X1` on wake through
         // [`take_sync_result`](Self::take_sync_result).
-        for target in &targets {
-            if let WaitTarget::Event(id) = target {
-                self.event_add_waiter(*id, current_tid);
+        let targets = &*targets;
+        for (index, target) in targets.iter().enumerate() {
+            let WaitTarget::Event(id) = *target else {
+                continue;
+            };
+            if self.event_add_waiter(id, current_tid) {
+                continue;
             }
+            // A host thread signaled this event after the check above, when no
+            // waiter was registered for it to wake: complete the wait here.
+            self.remove_wait_registrations(&targets[..index], current_tid);
+            guest.write_register(0, 0);
+            guest.write_register(1, index as u64);
+            return;
         }
         self.sync_waits.insert(
             current_tid,
             SyncWait {
-                targets,
+                targets: WaitTargets::new(targets),
                 signaled_index: None,
                 cancelled: false,
             },
         );
-        self.block_thread_timed(current_tid, timeout > 0);
+        self.block_thread_for(current_tid, timeout > 0, WaitKind::Sync);
+    }
+
+    /// Deregisters `tid` from every event among `targets`.
+    fn remove_wait_registrations(&mut self, targets: &[WaitTarget], tid: ThreadId) {
+        for target in targets {
+            if let WaitTarget::Event(id) = target {
+                self.event_remove_waiter(*id, tid);
+            }
+        }
     }
 
     /// C# `KThread.CancelSynchronization` (KThread.cs:744): a thread parked in
@@ -4117,24 +4378,17 @@ impl KernelContext {
     /// not currently waiting has the flag armed so its next wait cancels
     /// immediately.
     fn cancel_synchronization(&mut self, tid: ThreadId) {
-        if self
+        let waiting = self
             .sync_waits
             .get(&tid)
-            .is_some_and(|wait| wait.signaled_index.is_none())
-        {
-            let targets = self
-                .sync_waits
-                .get_mut(&tid)
-                .map(|wait| {
-                    wait.cancelled = true;
-                    wait.targets.clone()
-                })
-                .unwrap_or_default();
-            for target in targets {
-                if let WaitTarget::Event(id) = target {
-                    self.event_remove_waiter(id, tid);
-                }
-            }
+            .is_some_and(|wait| wait.signaled_index.is_none());
+        // Taken out while its registrations are dropped, then put back for
+        // `take_sync_result`.
+        let wait = waiting.then(|| self.sync_waits.remove(&tid)).flatten();
+        if let Some(mut wait) = wait {
+            wait.cancelled = true;
+            self.remove_wait_registrations(wait.targets.as_slice(), tid);
+            self.sync_waits.insert(tid, wait);
             self.wake_threads(&[tid]);
         } else if let Some(thread) = self.threads.get_mut(&tid) {
             thread.sync_cancelled = true;
@@ -4162,27 +4416,26 @@ impl KernelContext {
 
     /// Marks `tid`'s parked `svcWaitSynchronization` as completed by `target`:
     /// records the handle index to report and deregisters the thread from the
-    /// wait's other event targets (their waiter lists must not keep waking a
-    /// thread whose wait already completed).
-    fn complete_sync_wait(&mut self, tid: ThreadId, target: WaitTarget) {
-        let Some(wait) = self.sync_waits.get_mut(&tid) else {
-            return;
+    /// wait's event targets (their waiter lists must not keep waking a thread
+    /// whose wait already completed). Returns whether `tid` was waiting on
+    /// `target`.
+    fn complete_sync_wait(&mut self, tid: ThreadId, target: WaitTarget) -> bool {
+        let Some(index) = self
+            .sync_waits
+            .get(&tid)
+            .and_then(|wait| wait.targets.as_slice().iter().position(|t| *t == target))
+        else {
+            return false;
         };
-        let Some(index) = wait.targets.iter().position(|t| *t == target) else {
-            return;
+        // Taken out while its registrations are dropped, then put back for
+        // `take_sync_result`.
+        let Some(mut wait) = self.sync_waits.remove(&tid) else {
+            return false;
         };
         wait.signaled_index = Some(index as u64);
-        let others: Vec<WaitTarget> = wait
-            .targets
-            .iter()
-            .copied()
-            .filter(|t| *t != target)
-            .collect();
-        for other in others {
-            if let WaitTarget::Event(id) = other {
-                self.event_remove_waiter(id, tid);
-            }
-        }
+        self.remove_wait_registrations(wait.targets.as_slice(), tid);
+        self.sync_waits.insert(tid, wait);
+        true
     }
 
     /// Completes and wakes any parked `svcWaitSynchronization` whose target
@@ -4202,6 +4455,7 @@ impl KernelContext {
                 .filter(|(_, wait)| wait.signaled_index.is_none())
                 .filter_map(|(tid, wait)| {
                     wait.targets
+                        .as_slice()
                         .iter()
                         .find(|t| self.target_is_signaled(**t))
                         .map(|t| (*tid, *t))
@@ -4227,8 +4481,8 @@ impl KernelContext {
                 .map(|(tid, _)| *tid)
                 .collect();
             if !ready_ipc.is_empty() {
-                for tid in &ready_ipc {
-                    self.ipc_event_waits.remove(tid);
+                for &tid in &ready_ipc {
+                    self.end_ipc_event_wait(tid);
                 }
                 self.wake_threads(&ready_ipc);
                 woke_any = true;
@@ -4254,12 +4508,20 @@ impl KernelContext {
         if let Some(index) = wait.signaled_index {
             return (0, index);
         }
-        for target in &wait.targets {
-            if let WaitTarget::Event(id) = target {
-                self.event_remove_waiter(*id, tid);
-            }
-        }
+        self.remove_wait_registrations(wait.targets.as_slice(), tid);
         (timed_out_code(), 0)
+    }
+
+    /// Ends `tid`'s off-core IPC wait, if any, deregistering it from the event.
+    fn end_ipc_event_wait(&mut self, tid: ThreadId) -> bool {
+        let Some(event) = self.ipc_event_waits.remove(&tid) else {
+            return false;
+        };
+        event
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove_waiter(tid);
+        true
     }
 
     #[allow(clippy::too_many_lines)]
@@ -4465,20 +4727,23 @@ impl KernelContext {
     }
 
     /// Register `tid` as waiting on the event `id` (a kernel-created or an HLE
-    /// service event). A host-side signal on a service event drains its waiter
-    /// list but cannot itself reschedule the thread (the service has no
-    /// scheduler); the boot path avoids this by only ever waiting on a service
-    /// event that is *already* signalled (handled above) or one that stays
-    /// unsignalled by design (e.g. the GPU-error event).
-    fn event_add_waiter(&mut self, id: u64, tid: ThreadId) {
+    /// service event), or return `false` if a service event turns out to be
+    /// signaled already.
+    ///
+    /// A host-side signal has no scheduler access: it only fires the wake hook,
+    /// and only when it finds a waiter. Checking the latch and registering under
+    /// one hold of the event lock leaves no gap for such a signal to slip into.
+    fn event_add_waiter(&mut self, id: u64, tid: ThreadId) -> bool {
         if let Some(event) = self.events.get_mut(&id) {
             event.readable.add_waiter(tid);
         } else if let Some(event) = self.service_events.get(&id) {
-            event
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .add_waiter(tid);
+            let mut event = event.lock().unwrap_or_else(PoisonError::into_inner);
+            if event.is_signaled() {
+                return false;
+            }
+            event.add_waiter(tid);
         }
+        true
     }
 
     /// Deregisters `tid` from the event `id`'s waiter list (a completed or
@@ -4520,7 +4785,29 @@ impl KernelContext {
             if should_enqueue {
                 self.enqueue_thread_in_scheduler(tid, false);
             }
+            self.publish_wait_result(tid);
         }
+    }
+
+    /// Stores the just-woken `tid`'s wait result in its attached
+    /// [`WaitResultSlot`]. The caller has already recorded how the wait ended,
+    /// and the thread cannot run before this context's lock is released.
+    fn publish_wait_result(&mut self, tid: ThreadId) {
+        let Some((slot, kind, generation)) = self.threads.get_mut(&tid).and_then(|t| {
+            let kind = std::mem::take(&mut t.wait_kind);
+            t.wait_result_slot
+                .clone()
+                .map(|slot| (slot, kind, t.wait_generation))
+        }) else {
+            return;
+        };
+        let completion = match kind {
+            WaitKind::Plain => None,
+            WaitKind::CondVar => Some((self.take_condvar_result(tid), 0)),
+            WaitKind::Arbiter => Some((self.take_arbiter_result(tid), 0)),
+            WaitKind::Sync => Some(self.take_sync_result(tid)),
+        };
+        slot.finish(generation, completion);
     }
 
     /// Kernel-owned mutex acquire used by the **preemptive** engine
@@ -4590,7 +4877,14 @@ impl KernelContext {
         lock.waiters.push_back(tid);
         self.block_thread(tid);
         if let Some(owner) = owner_tid {
-            self.update_priority_inheritance(owner, None);
+            // Fast O(1) guard: priority inheritance can only lower `owner`'s
+            // priority value if the newly blocked waiter has strictly higher
+            // priority (`waiter.priority < owner.priority`).
+            let waiter_prio = self.threads.get(&tid).map_or(usize::MAX, |t| t.priority);
+            let owner_prio = self.threads.get(&owner).map_or(0, |t| t.priority);
+            if waiter_prio < owner_prio {
+                self.update_priority_inheritance(owner, None);
+            }
         }
     }
 
@@ -4600,41 +4894,46 @@ impl KernelContext {
     /// new owner's mutex tag, with the has-listeners bit when further waiters
     /// remain, or `0` when the queue is now empty.
     fn mutex_unlock(&mut self, address: u64, current_tid: Option<ThreadId>) -> u32 {
-        let old_pi_owner = self.mutex_locks.get(&address).and_then(|l| l.pi_owner);
-        let (next, more_waiters) = self.take_highest_priority_waiter(address);
+        let (old_pi_owner, next, more_waiters, min_remaining_prio) =
+            self.take_highest_priority_waiter(address);
         let Some(next) = next else {
-            self.mutex_locks.remove(&address);
             if let Some(old) = old_pi_owner {
-                self.update_priority_inheritance(old, current_tid);
+                if self
+                    .threads
+                    .get(&old)
+                    .is_some_and(|t| t.priority != t.base_priority)
+                {
+                    self.update_priority_inheritance(old, current_tid);
+                }
             }
             return 0;
         };
-        if let Some(lock) = self.mutex_locks.get_mut(&address) {
-            // Only keep `pi_owner` while further waiters remain (so the guest
-            // word carries `MUTEX_HAS_LISTENERS_MASK` and future unlocks must
-            // enter the kernel).
-            lock.pi_owner = more_waiters.then_some(next);
-        }
-        if !more_waiters {
-            if let Some(lock) = self.mutex_locks.get(&address) {
-                if lock.owner.is_none() && lock.waiters.is_empty() {
-                    self.mutex_locks.remove(&address);
-                }
-            }
-        }
         // C# `KAddressArbiter.MutexUnlock` sets `newOwnerThread.ObjSyncResult = Success`:
         // if `next` was queued by `try_acquire_mutex` after `SignalProcessWideKey`,
         // handing over the mutex completes its condvar wait with `Success`.
-        self.condvar_timed_out.remove(&next);
+        if !self.condvar_timed_out.is_empty() {
+            self.condvar_timed_out.remove(&next);
+        }
         self.wake_threads(&[next]);
         if let Some(old) = old_pi_owner {
             // C# `KThread.AdjustSchedulingForNewPriority`: when the currently
             // running thread de-boosts its dynamic priority on mutex unlock, it
             // MUST be prepended (`SchedulePrepend`) to its base-priority queue
             // so same-priority siblings on the same core cannot preempt it.
-            self.update_priority_inheritance(old, current_tid);
+            if self
+                .threads
+                .get(&old)
+                .is_some_and(|t| t.priority != t.base_priority)
+            {
+                self.update_priority_inheritance(old, current_tid);
+            }
         }
-        if more_waiters {
+        if more_waiters
+            && self
+                .threads
+                .get(&next)
+                .is_some_and(|t| min_remaining_prio < t.priority)
+        {
             self.update_priority_inheritance(next, current_tid);
         }
         let tag = self.user_mutex_tags.get(&next).copied().unwrap_or(0);
@@ -4670,25 +4969,58 @@ impl KernelContext {
         removed
     }
 
-    /// Remove and return the highest-priority thread (lowest priority value;
-    /// ties resolved by enqueue order) waiting on the address-keyed mutex, plus
-    /// whether any waiters remain afterwards. Mirrors `KThread.RelinquishMutex`
-    /// selecting the next owner by dynamic priority.
-    fn take_highest_priority_waiter(&mut self, address: u64) -> (Option<ThreadId>, bool) {
-        let candidates: Vec<ThreadId> = match self.mutex_locks.get(&address) {
-            Some(lock) if !lock.waiters.is_empty() => lock.waiters.iter().copied().collect(),
-            _ => return (None, false),
+    /// Remove and return `(old_pi_owner, highest_prio_waiter, more_waiters,
+    /// min_remaining_prio)` for `address` in a single map lookup with zero heap
+    /// allocations, updating `pi_owner` and pruning empty entries in place.
+    fn take_highest_priority_waiter(
+        &mut self,
+        address: u64,
+    ) -> (Option<ThreadId>, Option<ThreadId>, bool, usize) {
+        let Some(lock) = self.mutex_locks.get_mut(&address) else {
+            return (None, None, false, usize::MAX);
         };
-        let best = candidates
-            .iter()
-            .copied()
-            .min_by_key(|tid| self.threads.get(tid).map_or(usize::MAX, |t| t.priority))
-            .expect("candidates is non-empty");
-        let lock = self.mutex_locks.entry(address).or_default();
-        if let Some(pos) = lock.waiters.iter().position(|&t| t == best) {
-            lock.waiters.remove(pos);
+        let old_pi_owner = lock.pi_owner;
+        if lock.waiters.is_empty() {
+            if lock.owner.is_none() {
+                self.mutex_locks.remove(&address);
+            } else {
+                lock.pi_owner = None;
+            }
+            return (old_pi_owner, None, false, usize::MAX);
         }
-        (Some(best), !lock.waiters.is_empty())
+        let best = if lock.waiters.len() == 1 {
+            lock.waiters.pop_front().expect("len == 1")
+        } else {
+            let mut best_idx = 0usize;
+            let mut best_prio = self
+                .threads
+                .get(&lock.waiters[0])
+                .map_or(usize::MAX, |t| t.priority);
+            for (i, &wtid) in lock.waiters.iter().enumerate().skip(1) {
+                let p = self.threads.get(&wtid).map_or(usize::MAX, |t| t.priority);
+                if p < best_prio {
+                    best_prio = p;
+                    best_idx = i;
+                }
+            }
+            lock.waiters.remove(best_idx).expect("valid best_idx")
+        };
+        let more_waiters = !lock.waiters.is_empty();
+        let min_remaining_prio = if more_waiters {
+            lock.pi_owner = Some(best);
+            lock.waiters
+                .iter()
+                .map(|wtid| self.threads.get(wtid).map_or(usize::MAX, |t| t.priority))
+                .min()
+                .unwrap_or(usize::MAX)
+        } else {
+            lock.pi_owner = None;
+            if lock.owner.is_none() {
+                self.mutex_locks.remove(&address);
+            }
+            usize::MAX
+        };
+        (old_pi_owner, Some(best), more_waiters, min_remaining_prio)
     }
 
     /// Kernel-side of `svcWaitProcessWideKeyAtomic`: record this thread's mutex
@@ -4723,7 +5055,7 @@ impl KernelContext {
             self.condvar_mutex_address.insert(tid, mutex);
             let prio = self.threads.get(&tid).map_or(0, |t| t.priority);
             self.arbiter.wait_condvar(cond_var, tid, prio);
-            self.block_thread_timed(tid, timeout > 0);
+            self.block_thread_for(tid, timeout > 0, WaitKind::CondVar);
         }
         mutex_value
     }
@@ -4771,17 +5103,29 @@ impl KernelContext {
         count: i32,
         current_tid: Option<ThreadId>,
     ) {
-        // `signal_condvar` removes the waiters in priority order but leaves them
-        // descheduled; `try_acquire_mutex` makes each runnable only once it owns
-        // (or is queued to own) its mutex -- never a bare wake.
-        let woken = self.arbiter.signal_condvar(address, count);
-        for &tid in &woken {
-            // C# `KAddressArbiter.TryAcquireMutex` only clears `TimedOut` -> `Success`
-            // once `tid` actually owns the mutex (immediately or on `mutex_unlock`).
+        // `signal_condvar_each` removes the waiters in priority order without
+        // heap allocation for the common `<= 8` case; `try_acquire_mutex` makes
+        // each runnable only once it owns (or is queued to own) its mutex.
+        let mut stack_buf = [0 as ThreadId; 8];
+        let mut stack_len = 0usize;
+        let mut overflow: Vec<ThreadId> = Vec::new();
+        self.arbiter.signal_condvar_each(address, count, |tid| {
+            if stack_len < stack_buf.len() {
+                stack_buf[stack_len] = tid;
+                stack_len += 1;
+            } else {
+                overflow.push(tid);
+            }
+        });
+        if stack_len == 0 {
+            guest.atomic_store_u32(address, 0);
+            return;
+        }
+        for &tid in &stack_buf[..stack_len] {
             self.try_acquire_mutex(guest, tid, current_tid);
         }
-        if woken.is_empty() {
-            guest.atomic_store_u32(address, 0);
+        for &tid in &overflow {
+            self.try_acquire_mutex(guest, tid, current_tid);
         }
     }
 
@@ -4941,7 +5285,7 @@ impl KernelContext {
             self.wake_threads(&[tid]);
             return true;
         }
-        if self.ipc_event_waits.remove(&tid).is_some() {
+        if self.end_ipc_event_wait(tid) {
             self.wake_threads(&[tid]);
             return true;
         }
@@ -5010,18 +5354,23 @@ impl KernelContext {
                 return;
             }
         };
-        let condition = if kind == ArbitrationType::WaitIfEqual64 {
+        if kind == ArbitrationType::WaitIfEqual64 {
             if address & 0x7 != 0 {
                 guest.write_register(0, result_code_x0(kernel_result::INVALID_ADDRESS));
                 return;
             }
+        } else if address & 0x3 != 0 {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_ADDRESS));
+            return;
+        }
+        // Dekker SeqCst entry: announce this waiter BEFORE reading guest memory
+        // so a concurrent lock-free `svcSignalToAddress(Signal)` cannot observe
+        // bucket == 0 after modifying `*address`.
+        let bucket = self.arbiter.begin_arbiter_wait_check(address);
+        let condition = if kind == ArbitrationType::WaitIfEqual64 {
             let current = guest.atomic_load_u64(address).unwrap_or(0);
             current == raw_value
         } else {
-            if address & 0x3 != 0 {
-                guest.write_register(0, result_code_x0(kernel_result::INVALID_ADDRESS));
-                return;
-            }
             let value = raw_value as i32;
             let current = if kind == ArbitrationType::DecrementAndWaitIfLessThan {
                 // Horizon OS / Mesosphere `DecrementIfLessThan`: atomically
@@ -5053,18 +5402,24 @@ impl KernelContext {
             }
         };
         if !condition {
+            self.arbiter.cancel_arbiter_wait_check(bucket);
             guest.write_register(0, result_code_x0(kernel_result::INVALID_STATE));
             return;
         }
         if timeout == 0 {
+            self.arbiter.cancel_arbiter_wait_check(bucket);
             guest.write_register(0, result_code_x0(kernel_result::TIMED_OUT));
             return;
         }
         let prio = self.threads.get(&tid).map_or(0, |t| t.priority);
-        self.arbiter.register_arbiter_waiter(address, tid, prio);
-        self.arbiter_timed_out.insert(tid);
-        self.block_thread_timed(tid, timeout > 0);
-        // `X0` is finalised by the CPU runtime via `take_arbiter_result` on wake.
+        self.arbiter
+            .register_arbiter_waiter_precounted(address, tid, prio);
+        if timeout > 0 {
+            self.arbiter_timed_out.insert(tid);
+        }
+        self.block_thread_for(tid, timeout > 0, WaitKind::Arbiter);
+        // `X0` is finalised by the CPU runtime via `take_arbiter_result` on wake
+        // (or set to `0` lock-free when `timeout < 0`, since timeout is impossible).
     }
 
     /// Kernel-side of `svcSignalToAddress` (C# `KAddressArbiter.Signal*`): wake up
@@ -5142,11 +5497,32 @@ impl KernelContext {
     /// clearing each woken thread's `TimedOut` default (its result becomes
     /// `Success`) and making it runnable.
     fn wake_arbiter_threads(&mut self, address: u64, count: i32) {
-        let woken = self.arbiter.signal(address, count);
-        for &tid in &woken {
-            self.arbiter_timed_out.remove(&tid);
+        let mut stack_buf = [0 as ThreadId; 8];
+        let mut stack_len = 0usize;
+        let mut overflow: Vec<ThreadId> = Vec::new();
+        self.arbiter.signal_each(address, count, |tid| {
+            if stack_len < stack_buf.len() {
+                stack_buf[stack_len] = tid;
+                stack_len += 1;
+            } else {
+                overflow.push(tid);
+            }
+        });
+        if stack_len == 0 {
+            return;
         }
-        self.wake_threads(&woken);
+        if !self.arbiter_timed_out.is_empty() {
+            for &tid in &stack_buf[..stack_len] {
+                self.arbiter_timed_out.remove(&tid);
+            }
+            for &tid in &overflow {
+                self.arbiter_timed_out.remove(&tid);
+            }
+        }
+        self.wake_threads(&stack_buf[..stack_len]);
+        if !overflow.is_empty() {
+            self.wake_threads(&overflow);
+        }
     }
 
     /// Take and clear `tid`'s `svcWaitForAddress` result for the CPU runtime to
@@ -5180,6 +5556,11 @@ impl KernelContext {
     }
 
     fn block_thread_timed(&mut self, tid: ThreadId, has_timeout: bool) {
+        self.block_thread_for(tid, has_timeout, WaitKind::Plain);
+    }
+
+    /// Deschedules `tid` until its wait of the given `kind` ends.
+    fn block_thread_for(&mut self, tid: ThreadId, has_timeout: bool, kind: WaitKind) {
         let info = {
             let Some(thread) = self.threads.get_mut(&tid) else {
                 return;
@@ -5189,6 +5570,10 @@ impl KernelContext {
             thread.sched_state = ThreadSchedState::from_bits(high | ThreadSchedState::PAUSED.low());
             thread.wait_generation = thread.wait_generation.wrapping_add(1);
             thread.wait_has_timeout = has_timeout;
+            thread.wait_kind = kind;
+            if let Some(slot) = &thread.wait_result_slot {
+                slot.begin(thread.wait_generation);
+            }
             was_runnable.then_some((
                 thread.priority,
                 thread.active_core,
@@ -5223,14 +5608,18 @@ impl KernelContext {
         if let Some((prio, core, valid, mask)) = info {
             self.dequeue_thread_from_scheduler(tid, prio, core, valid, mask);
         }
-        self.ipc_event_waits.remove(&tid);
+        self.end_ipc_event_wait(tid);
+        self.arbiter.remove_arbiter_waiter(tid);
+        self.arbiter.remove_condvar_waiter(tid);
+        // A dead waiter left on an event would keep waking the coordinator.
+        let _ = self.take_sync_result(tid);
         // A thread is a waitable object signalled by its termination (C#
         // `KThread.ExitImpl` sets `_hasExited` and calls `Signal()`): complete
         // any `svcWaitSynchronization` joins parked on it and wake the joiners.
         let joiners: Vec<ThreadId> = self
             .sync_waits
             .iter()
-            .filter(|(_, wait)| wait.targets.contains(&WaitTarget::Thread(tid)))
+            .filter(|(_, wait)| wait.targets.as_slice().contains(&WaitTarget::Thread(tid)))
             .map(|(joiner, _)| *joiner)
             .collect();
         for joiner in &joiners {
@@ -8013,6 +8402,127 @@ mod tests {
         assert!(kernel.thread(waiter).unwrap().is_runnable());
     }
 
+    /// Issues a blocking `svcWaitSynchronization` on `handles` from `tid`.
+    fn wait_on_handles(kernel: &mut KernelContext, tid: u32, handles: &[i32], timeout: u64) {
+        let mut guest = MockGuest::new();
+        for (i, handle) in handles.iter().enumerate() {
+            guest.write_memory(0x1000 + i as u64 * 4, &handle.to_le_bytes());
+        }
+        guest.write_register(1, 0x1000);
+        guest.write_register(2, handles.len() as u64);
+        guest.write_register(3, timeout);
+        kernel
+            .handle_svc(svc::WAIT_SYNCHRONIZATION, &mut guest, tid)
+            .unwrap();
+    }
+
+    /// With a result slot attached, every wake publishes the wait's outcome under
+    /// the kernel lock, matching what `take_*_result` reports without one.
+    #[test]
+    fn wakes_publish_wait_results_to_the_attached_slot() {
+        let (mut kernel, pid, waiter) = kernel_with_thread();
+        let slot = std::sync::Arc::new(crate::threading::WaitResultSlot::new());
+        kernel.attach_wait_result_slot(waiter, std::sync::Arc::clone(&slot));
+        let events: Vec<_> = (0..10)
+            .map(|_| {
+                std::sync::Arc::new(std::sync::Mutex::new(
+                    crate::threading::KReadableEvent::new(),
+                ))
+            })
+            .collect();
+        let handles: Vec<i32> = events
+            .iter()
+            .map(|e| {
+                kernel
+                    .register_service_event(pid, std::sync::Arc::clone(e))
+                    .unwrap()
+            })
+            .collect();
+
+        // Signaled: the index is reported and every registration is dropped,
+        // including for a list long enough to spill to the heap.
+        wait_on_handles(&mut kernel, waiter, &handles, u64::MAX);
+        assert_eq!(slot.generation(), kernel.current_wait_generation(waiter));
+        assert_eq!(slot.take(), None, "still parked");
+        assert!(events[9].lock().unwrap().signal_from_host().is_none());
+        assert!(kernel.reconcile_sync_waits());
+        assert_eq!(slot.generation(), kernel.current_wait_generation(waiter));
+        assert_eq!(slot.take(), Some((0, 9)));
+        assert!(events.iter().all(|e| e.lock().unwrap().waiter_count() == 0));
+
+        // Timed out: the stale timer's generation no longer matches the slot.
+        wait_on_handles(&mut kernel, waiter, &handles[..1], 5_000_000);
+        let timer_generation = kernel.current_wait_generation(waiter);
+        assert_eq!(slot.generation(), timer_generation);
+        assert!(kernel.condvar_timeout_for_generation(waiter, timer_generation));
+        assert_eq!(slot.take(), Some((timed_out_code(), 0)));
+        assert_ne!(slot.generation(), timer_generation);
+        assert_eq!(events[0].lock().unwrap().waiter_count(), 0);
+
+        // Condition variable and arbiter waits.
+        let mut guest = MockGuest::new();
+        kernel.condvar_wait(0x1100, 0x1200, 1, waiter, -1);
+        kernel.signal_process_wide_key(&mut guest, 0x1200, 1);
+        assert_eq!(slot.take(), Some((0, 0)));
+        guest.write_register(0, 0x1300);
+        guest.write_register(1, 2); // WaitIfEqual
+        guest.write_register(2, 0);
+        guest.write_register(3, 5_000_000);
+        kernel
+            .handle_svc(svc::WAIT_FOR_ADDRESS, &mut guest, waiter)
+            .unwrap();
+        assert!(kernel.condvar_timeout(waiter));
+        assert_eq!(slot.take(), Some((timed_out_code(), 0)));
+
+        // A sleep reports nothing.
+        kernel.sleep_thread_timed(waiter);
+        assert!(kernel.condvar_timeout(waiter));
+        assert_eq!(slot.take(), None);
+    }
+
+    /// A guest signal wakes both kinds of waiter on a service event directly, and
+    /// a deferred doorbell listener only runs once the caller takes it.
+    #[test]
+    fn guest_signal_wakes_ipc_waiters_and_defers_the_doorbell() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (mut kernel, pid, waiter) = kernel_with_thread();
+        let signaler = kernel.create_thread(pid, "signaler", 0x1000, 0, 0x8000, 44, 1);
+        kernel.start_thread(signaler);
+        let rings = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&rings);
+        let event = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::threading::KReadableEvent::new(),
+        ));
+        event
+            .lock()
+            .unwrap()
+            .set_on_guest_signal(std::sync::Arc::new(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }));
+        let handle = kernel
+            .register_service_event(pid, std::sync::Arc::clone(&event))
+            .unwrap();
+        kernel.set_defer_guest_signals(true);
+
+        assert!(kernel.wait_on_readable_event(waiter, std::sync::Arc::clone(&event), false));
+        let mut guest = MockGuest::new();
+        guest.write_register(0, handle as u64);
+        kernel
+            .handle_svc(svc::SIGNAL_EVENT, &mut guest, signaler)
+            .unwrap();
+        assert!(kernel.thread(waiter).unwrap().is_runnable());
+        assert!(!kernel.reconcile_sync_waits(), "nothing left to deliver");
+        assert_eq!(rings.load(Ordering::Relaxed), 0, "deferred");
+        let listeners = kernel.take_guest_signals();
+        assert_eq!(listeners.len(), 1);
+        for listener in listeners {
+            listener();
+        }
+        assert_eq!(rings.load(Ordering::Relaxed), 1);
+        assert!(kernel.take_guest_signals().is_empty());
+    }
+
     #[test]
     fn preemption_pinning_prevents_priority_inversion_until_svc_0x36() {
         let mut kernel = KernelContext::new(4);
@@ -8207,5 +8717,91 @@ mod tests {
         kernel.handle_svc(svc::GET_INFO, &mut guest, tid).unwrap();
         assert_eq!(guest.read_register(0), 0);
         assert!(guest.read_register(1) > 0);
+    }
+
+    #[test]
+    fn scheduler_yield_hints_and_arbiter_buckets_stay_consistent() {
+        use crate::threading::address_arbiter::arbiter_bucket_index;
+        use std::sync::atomic::Ordering;
+
+        let mut kernel = KernelContext::new(4);
+        let mut caps = KProcessCapabilities::default();
+        caps.svc_access_mask.fill(0xFF);
+        let pid = kernel.create_process(1, "hints", caps).unwrap();
+        let t0 = kernel.create_thread(pid, "t0", 0x1000, 0, 0x8000, 30, 0);
+        let t1 = kernel.create_thread(pid, "t1", 0x1000, 0, 0x9000, 40, 0);
+        kernel.start_thread(t0);
+        assert!(kernel.is_sched_dirty());
+        let sel = kernel.select_scheduled_threads();
+        assert!(!kernel.is_sched_dirty());
+        let (same_prio, has_unselected, yield_any) = kernel.scheduler_yield_hints(&sel);
+        assert!(!same_prio[0]);
+        assert!(!has_unselected);
+        assert!(yield_any[0]);
+
+        // Starting a lower-priority sibling on core 0 marks `has_unselected`,
+        // while `same_prio[0]` remains false (only 1 thread at prio 30).
+        kernel.start_thread(t1);
+        assert!(kernel.is_sched_dirty());
+        let sel2 = kernel.select_scheduled_threads();
+        let (same_prio2, has_unselected2, yield_any2) = kernel.scheduler_yield_hints(&sel2);
+        assert!(!same_prio2[0]);
+        assert!(has_unselected2);
+        assert!(!yield_any2[0]);
+
+        // A runnable thread detached from every core (`YieldToAnyThread`) still
+        // counts as unselected, and blocking or exiting removes it again.
+        kernel.sleep_thread_timed(t1);
+        let sel3 = kernel.select_scheduled_threads();
+        assert!(!kernel.scheduler_yield_hints(&sel3).1);
+        kernel.condvar_timeout(t1);
+        kernel.transfer_thread_to_core(t1, None);
+        let sel4 = kernel.select_scheduled_threads();
+        assert_eq!(sel4[0], Some(t0));
+        assert!(kernel.scheduler_yield_hints(&sel4).1);
+        kernel.terminate_thread_by_id(t1);
+        let sel5 = kernel.select_scheduled_threads();
+        assert!(!kernel.scheduler_yield_hints(&sel5).1);
+        let t1 = kernel.create_thread(pid, "t1b", 0x1000, 0, 0x9000, 40, 0);
+        kernel.start_thread(t1);
+
+        // Verify Dekker waiter-bucket tracking through `svc_wait_for_address` + `svc_signal_to_address`.
+        let buckets = kernel.arbiter_bucket_counts();
+        let addr = 0x1020u64;
+        let b = arbiter_bucket_index(addr);
+        let mut guest = MockGuest::new();
+        guest.write_memory(addr, &42u32.to_le_bytes());
+
+        // Predicate fails (`42 != 7`) -> bucket returns to 0 immediately.
+        guest.write_register(0, addr);
+        guest.write_register(1, 2); // WaitIfEqual
+        guest.write_register(2, 7);
+        guest.write_register(3, u64::MAX);
+        kernel
+            .handle_svc(svc::WAIT_FOR_ADDRESS, &mut guest, t0)
+            .unwrap();
+        assert_ne!(guest.read_register(0), 0);
+        assert_eq!(buckets[b].load(Ordering::SeqCst), 0);
+
+        // Predicate holds (`42 == 42`) with infinite timeout -> blocks and bucket becomes 1.
+        guest.write_register(0, addr);
+        guest.write_register(1, 2);
+        guest.write_register(2, 42);
+        guest.write_register(3, u64::MAX);
+        kernel
+            .handle_svc(svc::WAIT_FOR_ADDRESS, &mut guest, t0)
+            .unwrap();
+        assert_eq!(buckets[b].load(Ordering::SeqCst), 1);
+
+        // Signal wakes t0 -> bucket drops back to 0.
+        guest.write_register(0, addr);
+        guest.write_register(1, 0); // Signal
+        guest.write_register(2, 0);
+        guest.write_register(3, 1);
+        kernel
+            .handle_svc(svc::SIGNAL_TO_ADDRESS, &mut guest, t1)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
+        assert_eq!(buckets[b].load(Ordering::SeqCst), 0);
     }
 }

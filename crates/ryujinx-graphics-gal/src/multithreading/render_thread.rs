@@ -25,10 +25,22 @@ use parking_lot::Mutex;
 /// A command shipped to the render thread: a closure run against the renderer.
 type Command<R> = Box<dyn FnOnce(&mut R) + Send>;
 
+/// A recycled unit of work that runs on the render thread and hands its own
+/// storage back to its producer, so shipping one performs no heap allocation.
+///
+/// Type-erased because [`RenderThread`] accepts any `R`, while the batches
+/// layered on top require a full backend renderer.
+pub(super) trait RenderBatch<R>: Send {
+    /// Execute against `renderer`, then recycle the batch.
+    fn run(self: Box<Self>, renderer: &mut R);
+}
+
 /// Channel message sent to the render thread.
 enum RenderMsg<R> {
-    /// Execute a command closure (single command or an entire recycled batch).
-    Run(Command<R>),
+    /// Execute an entire recycled command batch.
+    Batch(Box<dyn RenderBatch<R>>),
+    /// Execute a single command closure.
+    Custom(Command<R>),
     /// Drain all prior messages and exit the render loop cleanly.
     Shutdown,
 }
@@ -61,11 +73,13 @@ impl<R: 'static> RenderThread<R> {
         let (tx, rx) = unbounded::<RenderMsg<R>>();
         let handle = std::thread::Builder::new()
             .name("gal-render".to_owned())
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let mut renderer = factory();
                 while let Ok(msg) = rx.recv() {
                     match msg {
-                        RenderMsg::Run(command) => command(&mut renderer),
+                        RenderMsg::Batch(batch) => batch.run(&mut renderer),
+                        RenderMsg::Custom(command) => command(&mut renderer),
                         RenderMsg::Shutdown => break,
                     }
                 }
@@ -111,12 +125,14 @@ impl<R: 'static> RenderThread<R> {
         let (init_tx, init_rx) = bounded::<Result<(), E>>(1);
         let handle = std::thread::Builder::new()
             .name("gal-render".to_owned())
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || match factory() {
                 Ok(mut renderer) => {
                     let _ = init_tx.send(Ok(()));
                     while let Ok(msg) = rx.recv() {
                         match msg {
-                            RenderMsg::Run(command) => command(&mut renderer),
+                            RenderMsg::Batch(batch) => batch.run(&mut renderer),
+                            RenderMsg::Custom(command) => command(&mut renderer),
                             RenderMsg::Shutdown => break,
                         }
                     }
@@ -159,7 +175,17 @@ impl<R: 'static> RenderThread<R> {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
-        let _ = self.sender.send(RenderMsg::Run(Box::new(command)));
+        let _ = self.sender.send(RenderMsg::Custom(Box::new(command)));
+    }
+
+    /// Queue a recycled `batch`, in submission order with [`run`](Self::run). A
+    /// no-op after [`shutdown`](Self::shutdown).
+    #[inline]
+    pub(super) fn run_batch(&self, batch: Box<dyn RenderBatch<R>>) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = self.sender.send(RenderMsg::Batch(batch));
     }
 
     /// Queue `command` and block until the render thread produces its result.

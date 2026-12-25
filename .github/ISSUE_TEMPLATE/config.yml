@@ -5,7 +5,7 @@ contact_links:
     about: Join the official SwitchEmu Discord server for setup help, compatibility chat, and #crash-dumps triage.
   - name: Live Compatibility Database (compat.switchemu.dev)
     url: https://compat.switchemu.dev
-    about: Browse 119/119 verified Switch 1 & Switch 2 titles, inspect live benchmarks, and submit game test results.
+    about: Browse 25,394 Switch 1 & Switch 2 catalog titles (119 tested), inspect live benchmarks, and submit game test results.
   - name: Security Vulnerability (Private Report)
     url: https://github.com/RandyNorthrup/ryujinx-rust/security/advisories/new
     about: Privately report a security vulnerability directly to the maintainers.

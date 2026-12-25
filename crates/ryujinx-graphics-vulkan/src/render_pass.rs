@@ -11,10 +11,11 @@
 //! when a texture is destroyed.
 
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 
 use ash::vk;
 
-use crate::cb_pool::DeferredResource;
+use crate::cb_pool::{DeferredResource, FastDescKeyHasher};
 use crate::device::{VulkanDevice, VulkanError};
 
 /// Maximum simultaneous color attachments (Switch / Maxwell supports 8 MRTs).
@@ -103,14 +104,16 @@ pub struct FramebufferKey {
     pub layers: u32,
 }
 
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastDescKeyHasher>>;
+
 /// Cache of `VkRenderPass` and `VkFramebuffer` objects owned by [`VulkanDevice`].
 #[derive(Default)]
 pub struct RenderPassCache {
-    render_passes: HashMap<RenderPassKey, vk::RenderPass>,
-    framebuffers: HashMap<FramebufferKey, vk::Framebuffer>,
+    render_passes: FastMap<RenderPassKey, vk::RenderPass>,
+    framebuffers: FastMap<FramebufferKey, vk::Framebuffer>,
     /// Reverse lookup from `VkImageView` -> all framebuffer keys referencing it,
     /// enabling immediate invalidation when a texture is destroyed.
-    view_to_fbs: HashMap<vk::ImageView, Vec<FramebufferKey>>,
+    view_to_fbs: FastMap<vk::ImageView, Vec<FramebufferKey>>,
 }
 
 impl RenderPassCache {
@@ -222,6 +225,12 @@ impl RenderPassCache {
         }
         let subpasses = [subpass];
 
+        // Pre-rasterization stages besides VERTEX that can sample a prior pass's
+        // output or write storage. Guest texture barriers between passes are
+        // satisfied by these dependencies alone, so every shader stage is listed.
+        let geometry_stages = vk::PipelineStageFlags::TESSELLATION_CONTROL_SHADER
+            | vk::PipelineStageFlags::TESSELLATION_EVALUATION_SHADER
+            | vk::PipelineStageFlags::GEOMETRY_SHADER;
         // External -> subpass 0: order prior attachment, shader, compute, and
         // transfer writes before the automatic `GENERAL -> OPTIMAL` layout
         // transition and subpass loads/clears.
@@ -233,11 +242,13 @@ impl RenderPassCache {
                     | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS
                     | vk::PipelineStageFlags::FRAGMENT_SHADER
                     | vk::PipelineStageFlags::VERTEX_SHADER
+                    | geometry_stages
                     | vk::PipelineStageFlags::COMPUTE_SHADER
                     | vk::PipelineStageFlags::TRANSFER,
             )
             .dst_stage_mask(
                 vk::PipelineStageFlags::VERTEX_SHADER
+                    | geometry_stages
                     | vk::PipelineStageFlags::FRAGMENT_SHADER
                     | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
                     | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS
@@ -267,10 +278,12 @@ impl RenderPassCache {
                 vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
                     | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS
                     | vk::PipelineStageFlags::FRAGMENT_SHADER
-                    | vk::PipelineStageFlags::VERTEX_SHADER,
+                    | vk::PipelineStageFlags::VERTEX_SHADER
+                    | geometry_stages,
             )
             .dst_stage_mask(
                 vk::PipelineStageFlags::VERTEX_SHADER
+                    | geometry_stages
                     | vk::PipelineStageFlags::FRAGMENT_SHADER
                     | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
                     | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS

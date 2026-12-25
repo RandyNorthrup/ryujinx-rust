@@ -266,11 +266,18 @@ fn add_node_to_ast(
         let is_copy = inst == Instruction::COPY;
 
         if is_cond_sel || is_copy {
-            // For ConditionalSelect/Copy: infer the type from uses.
-            // Without a use-def graph we default to S32 (same as C# fallback).
-            let var_type = AggregateType::S32;
+            // For ConditionalSelect, infer FP32/FP64 when its value operands
+            // already carry that type (avoiding S32<->FP32 bitcast churn);
+            // otherwise fall back to S32 (matching C# fallback).
+            let var_type = if is_cond_sel && sources.len() >= 3 {
+                infer_select_var_type(&ctx.arena, sources[1], sources[2])
+            } else {
+                AggregateType::S32
+            };
             if is_cond_sel && var_type == AggregateType::FP32 {
                 inst |= Instruction::FP32;
+            } else if is_cond_sel && var_type == AggregateType::FP64 {
+                inst |= Instruction::FP64;
             }
             ctx.arena.operand_mut(dest).var_type = var_type;
         } else {
@@ -444,6 +451,35 @@ fn bitwise_to_logical(inst: Instruction) -> Instruction {
         Instruction::LOGICAL_NOT
     } else {
         Instruction::LOGICAL_OR
+    }
+}
+
+fn infer_select_var_type(arena: &AstArena, t_node: NodeId, f_node: NodeId) -> AggregateType {
+    let node_ty = |id: NodeId| -> Option<AggregateType> {
+        match arena.get(id) {
+            crate::structured_ir::AstNodeData::Operand(o) => match o.op_type {
+                OperandType::LocalVariable => Some(o.var_type),
+                _ => None,
+            },
+            crate::structured_ir::AstNodeData::Operation { inst, .. } => {
+                Some(InstructionInfo::get_dest_var_type(*inst))
+            }
+            _ => None,
+        }
+    };
+    let is_const_or_undef = |id: NodeId| -> bool {
+        matches!(
+            arena.get(id),
+            crate::structured_ir::AstNodeData::Operand(o)
+                if matches!(o.op_type, OperandType::Constant | OperandType::Undefined)
+        )
+    };
+    match (node_ty(t_node), node_ty(f_node)) {
+        (Some(AggregateType::FP32), Some(AggregateType::FP32)) => AggregateType::FP32,
+        (Some(AggregateType::FP32), None) if is_const_or_undef(f_node) => AggregateType::FP32,
+        (None, Some(AggregateType::FP32)) if is_const_or_undef(t_node) => AggregateType::FP32,
+        (Some(AggregateType::FP64), Some(AggregateType::FP64)) => AggregateType::FP64,
+        _ => AggregateType::S32,
     }
 }
 

@@ -12,6 +12,104 @@ use crate::size_info::SizeInfo;
 /// Host stride alignment for linear texture data.
 pub const HOST_STRIDE_ALIGNMENT: i32 = 4;
 
+/// Minimum byte count before running [`is_all_zero`] ahead of CPU deswizzling.
+/// Keeps tiny textures branch-free while turning freshly zero-initialized
+/// multi-MiB render targets, depth buffers, and sparse tiles into ~30 GB/s
+/// SIMD scans instead of 500+ ms single-threaded GOB gathers.
+const ZERO_FAST_PATH_MIN_BYTES: usize = 16_384;
+
+/// Minimum single-level output size before fanning block-linear deswizzling
+/// across worker threads via `std::thread::scope`.
+const PARALLEL_DESWIZZLE_MIN_BYTES: usize = 2 * 1024 * 1024;
+
+/// Deswizzles rows `y_start..y_end` of slice `z` from `data[in_base..]` into
+/// `dst` (starting at `out_offs`). Shared by both serial and parallel paths so
+/// their output is guaranteed bit-identical.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn deswizzle_slice_rows(
+    layout: &mut BlockLinearLayout,
+    dst: &mut [u8],
+    out_offs: &mut usize,
+    data: &[u8],
+    in_base: usize,
+    z: i32,
+    y_start: i32,
+    y_end: i32,
+    w: i32,
+    stride_trunc64: i32,
+    stride_trunc: i32,
+    x_start: i32,
+    bpp: usize,
+    x4_stride: usize,
+    out_stride_gap: usize,
+) {
+    layout.set_z(z);
+    for y in y_start..y_end {
+        layout.set_y(y);
+
+        let mut x = 0i32;
+        while x < stride_trunc64 {
+            let offset = in_base + layout.get_offset_with_line_offset64(x) as usize;
+            copy_16(dst, out_offs, data, offset);
+            copy_16(dst, out_offs, data, offset + x4_stride);
+            copy_16(dst, out_offs, data, offset + 0x100);
+            copy_16(dst, out_offs, data, offset + 0x100 + x4_stride);
+            x += 64;
+        }
+
+        while x < stride_trunc {
+            let offset = in_base + layout.get_offset_with_line_offset16(x) as usize;
+            copy_16(dst, out_offs, data, offset);
+            x += 16;
+        }
+
+        for px in x_start..w {
+            let offset = in_base + layout.get_offset(px) as usize;
+            dst[*out_offs..*out_offs + bpp].copy_from_slice(&data[offset..offset + bpp]);
+            *out_offs += bpp;
+        }
+
+        *out_offs += out_stride_gap;
+    }
+}
+
+/// Fast 64-byte-unrolled all-zero check (auto-vectorizes to AVX2/NEON `or`).
+#[inline]
+fn is_all_zero(data: &[u8]) -> bool {
+    let mut chunks64 = data.chunks_exact(64);
+    for chunk in chunks64.by_ref() {
+        let a = u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let b = u64::from_ne_bytes([
+            chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
+        ]);
+        let c = u64::from_ne_bytes([
+            chunk[16], chunk[17], chunk[18], chunk[19], chunk[20], chunk[21], chunk[22], chunk[23],
+        ]);
+        let d = u64::from_ne_bytes([
+            chunk[24], chunk[25], chunk[26], chunk[27], chunk[28], chunk[29], chunk[30], chunk[31],
+        ]);
+        let e = u64::from_ne_bytes([
+            chunk[32], chunk[33], chunk[34], chunk[35], chunk[36], chunk[37], chunk[38], chunk[39],
+        ]);
+        let f = u64::from_ne_bytes([
+            chunk[40], chunk[41], chunk[42], chunk[43], chunk[44], chunk[45], chunk[46], chunk[47],
+        ]);
+        let g = u64::from_ne_bytes([
+            chunk[48], chunk[49], chunk[50], chunk[51], chunk[52], chunk[53], chunk[54], chunk[55],
+        ]);
+        let h = u64::from_ne_bytes([
+            chunk[56], chunk[57], chunk[58], chunk[59], chunk[60], chunk[61], chunk[62], chunk[63],
+        ]);
+        if (a | b | c | d | e | f | g | h) != 0 {
+            return false;
+        }
+    }
+    chunks64.remainder().iter().all(|&b| b == 0)
+}
+
 /// Convert a single 2D block-linear tile or mip slice into tightly-packed
 /// linear layout (`width_blocks * bytes_per_pixel` bytes per row × `height_blocks`
 /// rows).
@@ -43,6 +141,9 @@ pub fn deswizzle_block_linear_tile(
     }
     let row_bytes = (width_blocks * bytes_per_pixel) as usize;
     let mut dst = vec![0u8; row_bytes * (height_blocks as usize)];
+    if data.len() >= ZERO_FAST_PATH_MIN_BYTES && is_all_zero(data) {
+        return dst;
+    }
     let stride_trunc64 = align_down_i32(width_blocks * bytes_per_pixel, 64);
     let stride_trunc = align_down_i32(width_blocks * bytes_per_pixel, 16);
     let x_start = stride_trunc / bytes_per_pixel;
@@ -125,6 +226,9 @@ pub fn deswizzle_block_linear_rect(
     let bpp = bytes_per_pixel as usize;
     let row_bytes = (rect_w as usize) * bpp;
     let mut dst = vec![0u8; row_bytes * (rect_h as usize)];
+    if data.len() >= ZERO_FAST_PATH_MIN_BYTES && is_all_zero(data) {
+        return dst;
+    }
 
     let alignment = GOB_STRIDE / bytes_per_pixel;
     let w_aligned = align_up_i32(full_width, alignment);
@@ -196,6 +300,19 @@ pub fn convert_block_linear_to_linear(
     let stride_trunc = align_down_i32(width * bytes_per_pixel, 16);
     let x_start = stride_trunc / bytes_per_pixel;
     let out_stride_gap = stride - width * bytes_per_pixel;
+    if data.len() >= ZERO_FAST_PATH_MIN_BYTES && is_all_zero(data) {
+        let row_bytes = (width * bytes_per_pixel) as usize;
+        if out_stride_gap == 0 {
+            dst[..row_bytes * (height as usize)].fill(0);
+        } else {
+            let mut out_pos = 0usize;
+            for _ in 0..height {
+                dst[out_pos..out_pos + row_bytes].fill(0);
+                out_pos += stride as usize;
+            }
+        }
+        return;
+    }
     let alignment = GOB_STRIDE / bytes_per_pixel;
     let w_aligned = align_up_i32(width, alignment);
 
@@ -309,6 +426,9 @@ pub fn convert_block_linear_to_linear_multilevel_with_order(
     );
 
     let mut output = vec![0u8; out_size as usize];
+    if data.len() >= ZERO_FAST_PATH_MIN_BYTES && is_all_zero(data) {
+        return output;
+    }
     let mut out_offs: usize = 0;
 
     let mut mip_gob_blocks_in_y = gob_blocks_in_y;
@@ -366,39 +486,171 @@ pub fn convert_block_linear_to_linear_multilevel_with_order(
         // `outOffs += stride * h * d * layers` so the advance stays correct
         // across all mip levels (and when `sliceDepth != depth`).
         let level_start = out_offs;
+        let level_written = (stride as usize)
+            .saturating_mul(h as usize)
+            .saturating_mul(sd as usize)
+            .saturating_mul(layers as usize);
+        let mip_offset = size_info.get_mip_offset(level);
+        let layer_stride = size_info.layer_size;
 
-        for layer in 0..layers {
-            let in_base = (layer * size_info.layer_size + size_info.get_mip_offset(level)) as usize;
+        let max_workers = if level_written >= PARALLEL_DESWIZZLE_MIN_BYTES {
+            std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .clamp(1, 8)
+        } else {
+            1
+        };
 
-            for z in 0..sd {
-                layout.set_z(z);
-                for y in 0..h {
-                    layout.set_y(y);
-
-                    let mut x = 0i32;
-                    while x < stride_trunc64 {
-                        let offset = in_base + layout.get_offset_with_line_offset64(x) as usize;
-                        copy_16(&mut output, &mut out_offs, data, offset);
-                        copy_16(&mut output, &mut out_offs, data, offset + x4_stride);
-                        copy_16(&mut output, &mut out_offs, data, offset + 0x100);
-                        copy_16(&mut output, &mut out_offs, data, offset + 0x100 + x4_stride);
-                        x += 64;
-                    }
-
-                    while x < stride_trunc {
-                        let offset = in_base + layout.get_offset_with_line_offset16(x) as usize;
-                        copy_16(&mut output, &mut out_offs, data, offset);
-                        x += 16;
-                    }
-
-                    for px in x_start..w {
-                        let offset = in_base + layout.get_offset(px) as usize;
-                        output[out_offs..out_offs + bpp]
-                            .copy_from_slice(&data[offset..offset + bpp]);
-                        out_offs += bpp;
-                    }
-
-                    out_offs += out_stride_gap;
+        if max_workers >= 2 && layers >= 2 {
+            let workers = max_workers.min(layers as usize);
+            let layers_per_chunk = (layers as usize).div_ceil(workers);
+            let layer_out_bytes = (stride as usize) * (h as usize) * (sd as usize);
+            let chunk_bytes = layers_per_chunk * layer_out_bytes;
+            let level_slice = &mut output[level_start..level_start + level_written];
+            std::thread::scope(|scope| {
+                for (chunk_idx, dst_chunk) in level_slice.chunks_mut(chunk_bytes).enumerate() {
+                    let layer_start = (chunk_idx * layers_per_chunk) as i32;
+                    let layer_end =
+                        ((chunk_idx + 1) * layers_per_chunk).min(layers as usize) as i32;
+                    scope.spawn(move || {
+                        let mut worker_layout = BlockLinearLayout::new_with_order(
+                            w_aligned,
+                            h,
+                            mip_gob_blocks_in_y,
+                            mip_gob_blocks_in_z,
+                            bytes_per_pixel,
+                            ampere_gob,
+                        );
+                        let mut local_offs = 0usize;
+                        for layer in layer_start..layer_end {
+                            let in_base = (layer * layer_stride + mip_offset) as usize;
+                            for z in 0..sd {
+                                deswizzle_slice_rows(
+                                    &mut worker_layout,
+                                    dst_chunk,
+                                    &mut local_offs,
+                                    data,
+                                    in_base,
+                                    z,
+                                    0,
+                                    h,
+                                    w,
+                                    stride_trunc64,
+                                    stride_trunc,
+                                    x_start,
+                                    bpp,
+                                    x4_stride,
+                                    out_stride_gap,
+                                );
+                            }
+                        }
+                    });
+                }
+            });
+        } else if max_workers >= 2 && layers == 1 && sd == 1 && h >= 64 {
+            let workers = max_workers.min((h as usize) / 8);
+            let rows_per_chunk = (h as usize).div_ceil(workers);
+            let chunk_bytes = rows_per_chunk * (stride as usize);
+            let in_base = mip_offset as usize;
+            let level_slice = &mut output[level_start..level_start + level_written];
+            std::thread::scope(|scope| {
+                for (chunk_idx, dst_chunk) in level_slice.chunks_mut(chunk_bytes).enumerate() {
+                    let y_start = (chunk_idx * rows_per_chunk) as i32;
+                    let y_end = ((chunk_idx + 1) * rows_per_chunk).min(h as usize) as i32;
+                    scope.spawn(move || {
+                        let mut worker_layout = BlockLinearLayout::new_with_order(
+                            w_aligned,
+                            h,
+                            mip_gob_blocks_in_y,
+                            mip_gob_blocks_in_z,
+                            bytes_per_pixel,
+                            ampere_gob,
+                        );
+                        let mut local_offs = 0usize;
+                        deswizzle_slice_rows(
+                            &mut worker_layout,
+                            dst_chunk,
+                            &mut local_offs,
+                            data,
+                            in_base,
+                            0,
+                            y_start,
+                            y_end,
+                            w,
+                            stride_trunc64,
+                            stride_trunc,
+                            x_start,
+                            bpp,
+                            x4_stride,
+                            out_stride_gap,
+                        );
+                    });
+                }
+            });
+        } else if max_workers >= 2 && layers == 1 && sd >= 2 {
+            let workers = max_workers.min(sd as usize);
+            let slices_per_chunk = (sd as usize).div_ceil(workers);
+            let slice_out_bytes = (stride as usize) * (h as usize);
+            let chunk_bytes = slices_per_chunk * slice_out_bytes;
+            let in_base = mip_offset as usize;
+            let level_slice = &mut output[level_start..level_start + level_written];
+            std::thread::scope(|scope| {
+                for (chunk_idx, dst_chunk) in level_slice.chunks_mut(chunk_bytes).enumerate() {
+                    let z_start = (chunk_idx * slices_per_chunk) as i32;
+                    let z_end = ((chunk_idx + 1) * slices_per_chunk).min(sd as usize) as i32;
+                    scope.spawn(move || {
+                        let mut worker_layout = BlockLinearLayout::new_with_order(
+                            w_aligned,
+                            h,
+                            mip_gob_blocks_in_y,
+                            mip_gob_blocks_in_z,
+                            bytes_per_pixel,
+                            ampere_gob,
+                        );
+                        let mut local_offs = 0usize;
+                        for z in z_start..z_end {
+                            deswizzle_slice_rows(
+                                &mut worker_layout,
+                                dst_chunk,
+                                &mut local_offs,
+                                data,
+                                in_base,
+                                z,
+                                0,
+                                h,
+                                w,
+                                stride_trunc64,
+                                stride_trunc,
+                                x_start,
+                                bpp,
+                                x4_stride,
+                                out_stride_gap,
+                            );
+                        }
+                    });
+                }
+            });
+        } else {
+            for layer in 0..layers {
+                let in_base = (layer * layer_stride + mip_offset) as usize;
+                for z in 0..sd {
+                    deswizzle_slice_rows(
+                        &mut layout,
+                        &mut output,
+                        &mut out_offs,
+                        data,
+                        in_base,
+                        z,
+                        0,
+                        h,
+                        w,
+                        stride_trunc64,
+                        stride_trunc,
+                        x_start,
+                        bpp,
+                        x4_stride,
+                        out_stride_gap,
+                    );
                 }
             }
         }
@@ -429,6 +681,9 @@ pub fn convert_linear_strided_to_linear(
     let line_size = cmp::min(line_size, out_stride);
 
     let mut output = vec![0u8; (h * out_stride) as usize];
+    if data.len() >= ZERO_FAST_PATH_MIN_BYTES && is_all_zero(data) {
+        return output;
+    }
 
     let mut in_offs: usize = 0;
     let mut out_offs: usize = 0;
@@ -558,6 +813,9 @@ pub fn convert_linear_to_block_linear_multilevel_with_order(
 ) {
     if output.is_empty() {
         output.resize(size_info.total_size as usize, 0);
+        if data.len() >= ZERO_FAST_PATH_MIN_BYTES && is_all_zero(data) {
+            return;
+        }
     }
 
     let mut in_offs: usize = 0;
@@ -1032,6 +1290,133 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn is_all_zero_and_zero_fast_paths_are_bit_exact() {
+        let mut buf = vec![0u8; 32_768 + 13];
+        assert!(is_all_zero(&buf));
+        for &pos in &[0usize, 7, 63, 64, 16_384, 32_767, 32_768 + 12] {
+            buf[pos] = 1;
+            assert!(!is_all_zero(&buf), "must detect non-zero byte at {pos}");
+            buf[pos] = 0;
+        }
+
+        // Odd-width multi-level block-linear texture (mirrors 8177-wide D32F
+        // shadow atlas) over >= 16 KiB zero guest data for both Maxwell & Ampere.
+        let (width, height, bpp, gob_y) = (257, 64, 4, 8);
+        let size_info =
+            get_block_linear_texture_size(width, height, 1, 2, 1, 1, 1, bpp, gob_y, 1, 1, 0);
+        let zero_bl = vec![0u8; size_info.total_size as usize];
+        assert!(zero_bl.len() >= ZERO_FAST_PATH_MIN_BYTES);
+
+        for ampere_gob in [false, true] {
+            let linear = convert_block_linear_to_linear_multilevel_with_order(
+                width, height, 1, 1, 2, 1, 1, 1, bpp, gob_y, 1, 1, &size_info, &zero_bl, ampere_gob,
+            );
+            let expected_len = get_texture_size(width, height, 1, 2, 1, 1, 1, bpp) as usize;
+            assert_eq!(linear.len(), expected_len);
+            assert!(linear.iter().all(|&b| b == 0));
+        }
+
+        // In-place convert_block_linear_to_linear must zero active row bytes
+        // while preserving out_stride_gap sentinel bytes.
+        let (w, h, bpp2, stride) = (128, 64, 4, 128 * 4 + 16);
+        let single_size = get_block_linear_texture_size(w, h, 1, 1, 1, 1, 1, bpp2, 8, 1, 1, 0);
+        let zero_single = vec![0u8; single_size.total_size as usize];
+        let mut dst = vec![0xAAu8; (stride * h) as usize];
+        convert_block_linear_to_linear(&mut dst, w, h, stride, bpp2, 8, &zero_single);
+        for row in 0..h as usize {
+            let row_start = row * (stride as usize);
+            let active_end = row_start + (w * bpp2) as usize;
+            assert!(dst[row_start..active_end].iter().all(|&b| b == 0));
+            assert!(
+                dst[active_end..row_start + stride as usize]
+                    .iter()
+                    .all(|&b| b == 0xAA)
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_multilevel_deswizzle_matches_round_trip_for_large_2d_and_arrays() {
+        // Case 1: Large odd-width single-layer 2D texture (> 2 MiB -> parallel row split)
+        let (width, height, bpp, gob_y) = (1025, 640, 4, 16);
+        let size_info =
+            get_block_linear_texture_size(width, height, 1, 2, 1, 1, 1, bpp, gob_y, 1, 1, 0);
+        let linear_size = get_texture_size(width, height, 1, 2, 1, 1, 1, bpp) as usize;
+        assert!(linear_size >= PARALLEL_DESWIZZLE_MIN_BYTES);
+        let linear_src: Vec<u8> = (0..linear_size)
+            .map(|i| ((i.wrapping_mul(131) ^ (i >> 9) ^ 0x5A) & 0xFF) as u8)
+            .collect();
+
+        for ampere_gob in [false, true] {
+            let mut swizzled = Vec::new();
+            convert_linear_to_block_linear_multilevel_with_order(
+                &mut swizzled,
+                width,
+                height,
+                1,
+                1,
+                2,
+                1,
+                1,
+                1,
+                bpp,
+                gob_y,
+                1,
+                1,
+                &size_info,
+                &linear_src,
+                ampere_gob,
+            );
+            let roundtrip = convert_block_linear_to_linear_multilevel_with_order(
+                width, height, 1, 1, 2, 1, 1, 1, bpp, gob_y, 1, 1, &size_info, &swizzled,
+                ampere_gob,
+            );
+            assert_eq!(
+                roundtrip, linear_src,
+                "parallel 2D row-split mismatch (ampere_gob={ampere_gob})"
+            );
+        }
+
+        // Case 2: Large multi-layer texture array (> 2 MiB -> parallel layer split)
+        let (aw, ah, layers) = (256, 256, 12);
+        let arr_info = get_block_linear_texture_size(aw, ah, 1, 2, layers, 1, 1, 4, 8, 1, 1, 0);
+        let arr_linear_size = get_texture_size(aw, ah, 1, 2, layers, 1, 1, 4) as usize;
+        assert!(arr_linear_size >= PARALLEL_DESWIZZLE_MIN_BYTES);
+        let arr_src: Vec<u8> = (0..arr_linear_size)
+            .map(|i| ((i.wrapping_mul(73) ^ (i >> 7) ^ 0xA5) & 0xFF) as u8)
+            .collect();
+
+        for ampere_gob in [false, true] {
+            let mut swizzled = Vec::new();
+            convert_linear_to_block_linear_multilevel_with_order(
+                &mut swizzled,
+                aw,
+                ah,
+                1,
+                1,
+                2,
+                layers,
+                1,
+                1,
+                4,
+                8,
+                1,
+                1,
+                &arr_info,
+                &arr_src,
+                ampere_gob,
+            );
+            let roundtrip = convert_block_linear_to_linear_multilevel_with_order(
+                aw, ah, 1, 1, 2, layers, 1, 1, 4, 8, 1, 1, &arr_info, &swizzled, ampere_gob,
+            );
+            assert_eq!(
+                roundtrip, arr_src,
+                "parallel multi-layer split mismatch (ampere_gob={ampere_gob})"
+            );
         }
     }
 }

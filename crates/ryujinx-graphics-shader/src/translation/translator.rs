@@ -659,10 +659,33 @@ struct DeferredAmpereWrite {
     /// Issue-time guard predicate `(shadow_guard_reg, pred_inv)` when the
     /// deferred instruction was predicated; `None` when unpredicated.
     guard: Option<(Operand, bool)>,
+    /// Whether the deferred instruction was pure ALU (`pure_if_conv`) and safe
+    /// to commit via branchless `CONDITIONAL_SELECT` without breaking CFG
+    /// handle-provenance tracking for predicated `LDC`/`LDG` bindless loads.
+    branchless_commit: bool,
 }
 
 fn commit_deferred_ampere_write(context: &mut EmitterContext, dw: &DeferredAmpereWrite) {
     if let Some((guard_reg, pred_inv)) = dw.guard {
+        if dw.branchless_commit
+            && dw.real_reg.op_type == OperandType::Register
+            && matches!(
+                dw.real_reg.register().reg_type,
+                RegisterType::Gpr | RegisterType::Uniform
+            )
+        {
+            let (t_val, f_val) = if pred_inv {
+                (dw.real_reg, dw.shadow_val)
+            } else {
+                (dw.shadow_val, dw.real_reg)
+            };
+            context.add(
+                Instruction::CONDITIONAL_SELECT,
+                Some(dw.real_reg),
+                &[guard_reg, t_val, f_val],
+            );
+            return;
+        }
         let skip = label();
         if pred_inv {
             context.branch_if_true(skip, guard_reg);
@@ -673,6 +696,178 @@ fn commit_deferred_ampere_write(context: &mut EmitterContext, dw: &DeferredAmper
         context.mark_label(skip);
     } else {
         context.copy_to(dw.real_reg, dw.shadow_val);
+    }
+}
+
+/// Returns `true` if `op` is a pure, trap-free, side-effect-free,
+/// non-control-flow, non-subgroup-divergent scalar IR operation safe to
+/// execute speculatively under branchless if-conversion (`CONDITIONAL_SELECT`).
+const fn is_pure_if_convertible_op(op: &Operation) -> bool {
+    if !matches!(op.storage_kind, StorageKind::None) {
+        return false;
+    }
+    let opc = op.inst.opcode();
+    opc == Instruction::COPY.opcode()
+        || opc == Instruction::ADD.opcode()
+        || opc == Instruction::SUBTRACT.opcode()
+        || opc == Instruction::MULTIPLY.opcode()
+        || opc == Instruction::FUSED_MULTIPLY_ADD.opcode()
+        || opc == Instruction::MULTIPLY_HIGH_S32.opcode()
+        || opc == Instruction::MULTIPLY_HIGH_U32.opcode()
+        || opc == Instruction::NEGATE.opcode()
+        || opc == Instruction::ABSOLUTE.opcode()
+        || opc == Instruction::MINIMUM.opcode()
+        || opc == Instruction::MINIMUM_U32.opcode()
+        || opc == Instruction::MAXIMUM.opcode()
+        || opc == Instruction::MAXIMUM_U32.opcode()
+        || opc == Instruction::CLAMP.opcode()
+        || opc == Instruction::CLAMP_U32.opcode()
+        || opc == Instruction::BITWISE_AND.opcode()
+        || opc == Instruction::BITWISE_OR.opcode()
+        || opc == Instruction::BITWISE_EXCLUSIVE_OR.opcode()
+        || opc == Instruction::BITWISE_NOT.opcode()
+        || opc == Instruction::SHIFT_LEFT.opcode()
+        || opc == Instruction::SHIFT_RIGHT_S32.opcode()
+        || opc == Instruction::SHIFT_RIGHT_U32.opcode()
+        || opc == Instruction::BITFIELD_EXTRACT_S32.opcode()
+        || opc == Instruction::BITFIELD_EXTRACT_U32.opcode()
+        || opc == Instruction::BITFIELD_INSERT.opcode()
+        || opc == Instruction::BIT_COUNT.opcode()
+        || opc == Instruction::BITFIELD_REVERSE.opcode()
+        || opc == Instruction::FIND_LSB.opcode()
+        || opc == Instruction::FIND_MSB_S32.opcode()
+        || opc == Instruction::FIND_MSB_U32.opcode()
+        || opc == Instruction::COMPARE_EQUAL.opcode()
+        || opc == Instruction::COMPARE_NOT_EQUAL.opcode()
+        || opc == Instruction::COMPARE_LESS.opcode()
+        || opc == Instruction::COMPARE_LESS_U32.opcode()
+        || opc == Instruction::COMPARE_LESS_OR_EQUAL.opcode()
+        || opc == Instruction::COMPARE_LESS_OR_EQUAL_U32.opcode()
+        || opc == Instruction::COMPARE_GREATER.opcode()
+        || opc == Instruction::COMPARE_GREATER_U32.opcode()
+        || opc == Instruction::COMPARE_GREATER_OR_EQUAL.opcode()
+        || opc == Instruction::COMPARE_GREATER_OR_EQUAL_U32.opcode()
+        || opc == Instruction::LOGICAL_AND.opcode()
+        || opc == Instruction::LOGICAL_OR.opcode()
+        || opc == Instruction::LOGICAL_EXCLUSIVE_OR.opcode()
+        || opc == Instruction::LOGICAL_NOT.opcode()
+        || opc == Instruction::CONDITIONAL_SELECT.opcode()
+        || opc == Instruction::CONVERT_FP32_TO_FP64.opcode()
+        || opc == Instruction::CONVERT_FP64_TO_FP32.opcode()
+        || opc == Instruction::CONVERT_FP32_TO_S32.opcode()
+        || opc == Instruction::CONVERT_FP32_TO_U32.opcode()
+        || opc == Instruction::CONVERT_FP64_TO_S32.opcode()
+        || opc == Instruction::CONVERT_FP64_TO_U32.opcode()
+        || opc == Instruction::CONVERT_S32_TO_FP32.opcode()
+        || opc == Instruction::CONVERT_S32_TO_FP64.opcode()
+        || opc == Instruction::CONVERT_U32_TO_FP32.opcode()
+        || opc == Instruction::CONVERT_U32_TO_FP64.opcode()
+        || opc == Instruction::PACK_DOUBLE_2X32.opcode()
+        || opc == Instruction::PACK_HALF_2X16.opcode()
+        || opc == Instruction::UNPACK_DOUBLE_2X32.opcode()
+        || opc == Instruction::UNPACK_HALF_2X16.opcode()
+        || opc == Instruction::FLOOR.opcode()
+        || opc == Instruction::CEILING.opcode()
+        || opc == Instruction::TRUNCATE.opcode()
+        || opc == Instruction::ROUND.opcode()
+        || opc == Instruction::SQUARE_ROOT.opcode()
+        || opc == Instruction::RECIPROCAL_SQUARE_ROOT.opcode()
+        || opc == Instruction::SINE.opcode()
+        || opc == Instruction::COSINE.opcode()
+        || opc == Instruction::EXPONENT_B2.opcode()
+        || opc == Instruction::LOGARITHM_B2.opcode()
+        || opc == Instruction::IS_NAN.opcode()
+}
+
+/// Checks whether an emitted predicated instruction body (`body_start..body_end`)
+/// can be lowered branchlessly with `CONDITIONAL_SELECT` instead of creating a
+/// guarded CFG branch, phi node, and `OpVariable Function`.
+fn can_if_convert_predicated_body(body: &[IrNode]) -> bool {
+    if body.is_empty() || body.len() > 16 {
+        return false;
+    }
+    let mut reg_dest_count = 0usize;
+    for node in body {
+        let IrNode::Op(op) = node else {
+            return false;
+        };
+        if !is_pure_if_convertible_op(op) {
+            return false;
+        }
+        // Keep CFG branches around predicated ConstantBuffer reads (e.g.
+        // `@P0 MOV R4, c[2][off]` or `@P0 IOR R4, c[2][off], ...`): turning
+        // them into `CONDITIONAL_SELECT` severs predicate correlation used by
+        // `bindless_elimination` / `bindless_to_array` (`block_conditions_match`)
+        // and speculatively loads guarded constant-buffer slots.
+        if op
+            .sources
+            .iter()
+            .any(|s| s.op_type == OperandType::ConstantBuffer)
+        {
+            return false;
+        }
+        for dest in &op.dests {
+            match dest.op_type {
+                OperandType::LocalVariable | OperandType::Undefined => {}
+                OperandType::Register
+                    if matches!(
+                        dest.register().reg_type,
+                        RegisterType::Gpr | RegisterType::Uniform
+                    ) =>
+                {
+                    reg_dest_count += 1;
+                }
+                _ => return false,
+            }
+        }
+    }
+    reg_dest_count > 0
+}
+
+/// Rewrites register writes in `body_start..body_end` to fresh SSA temps and
+/// appends branchless `CONDITIONAL_SELECT` commits guarded by `(pred, pred_inv)`.
+fn apply_predicated_if_conversion(
+    context: &mut EmitterContext,
+    body_start: usize,
+    body_end: usize,
+    pred: Operand,
+    pred_inv: bool,
+) {
+    let mut remapped: Vec<(Operand, Operand)> = Vec::new();
+    for node in context.operations_slice_mut(body_start..body_end) {
+        if let Some(ir_op) = node.as_operation_mut() {
+            for src in &mut ir_op.sources {
+                if src.op_type == OperandType::Register {
+                    if let Some(&(_, tmp)) = remapped.iter().find(|&&(r, _)| r == *src) {
+                        *src = tmp;
+                    }
+                }
+            }
+            for dest in &mut ir_op.dests {
+                if dest.op_type == OperandType::Register {
+                    let real_reg = *dest;
+                    let tmp = local();
+                    if let Some(entry) = remapped.iter_mut().find(|(r, _)| *r == real_reg) {
+                        entry.1 = tmp;
+                    } else {
+                        remapped.push((real_reg, tmp));
+                    }
+                    *dest = tmp;
+                }
+            }
+        }
+    }
+    for (real_reg, tmp) in remapped {
+        let (t_val, f_val) = if pred_inv {
+            (real_reg, tmp)
+        } else {
+            (tmp, real_reg)
+        };
+        context.add(
+            Instruction::CONDITIONAL_SELECT,
+            Some(real_reg),
+            &[pred, t_val, f_val],
+        );
     }
 }
 
@@ -750,9 +945,9 @@ fn emit_ops(context: &mut EmitterContext, block: &Block, _options: TranslationOp
             let defer = wr_bar < 6 && !is_cf_or_bar;
             let has_guard = pred_idx != register_consts::PREDICATE_TRUE_INDEX && !no_pred;
 
-            let mut pred_skip_lbl: Option<Operand> = None;
             let mut saved_guard: Option<(Operand, bool)> = None;
             let mut guard_init_pos: usize = 0;
+            let mut guard_src: Option<Operand> = None;
 
             if has_guard {
                 let reg_type = if ampere::has_uniform_guard(opcode) {
@@ -762,38 +957,15 @@ fn emit_ops(context: &mut EmitterContext, block: &Block, _options: TranslationOp
                 };
                 let pred = register(pred_idx as i32, reg_type);
 
-                let guard_src = if defer {
+                if defer {
                     let sg = register(next_shadow, RegisterType::Shadow);
                     next_shadow += 1;
                     context.copy_to(sg, pred);
                     saved_guard = Some((sg, pred_inv));
                     guard_init_pos = context.operations_count();
-                    sg
+                    guard_src = Some(sg);
                 } else {
-                    pred
-                };
-
-                // Never jump straight to `succ_addr` while deferred writes remain
-                // pending (or this op itself creates one), or their commits at
-                // block end would be skipped.
-                let lbl = if op_index == op_count - 1
-                    && block.has_next()
-                    && !block.successors.is_empty()
-                    && pending_ampere.is_empty()
-                    && !defer
-                {
-                    let succ_addr = context.get_block_address(block.successors[0]);
-                    context.get_label(succ_addr)
-                } else {
-                    let l = label();
-                    pred_skip_lbl = Some(l);
-                    l
-                };
-
-                if pred_inv {
-                    context.branch_if_true(lbl, guard_src);
-                } else {
-                    context.branch_if_false(lbl, guard_src);
+                    guard_src = Some(pred);
                 }
             }
 
@@ -801,6 +973,9 @@ fn emit_ops(context: &mut EmitterContext, block: &Block, _options: TranslationOp
             context.curr_op = *op;
             ampere::dispatch(context, op);
             let body_end = context.operations_count();
+
+            let pure_if_conv = has_guard
+                && can_if_convert_predicated_body(context.operations_slice(body_start..body_end));
 
             if defer && body_end > body_start {
                 let mut per_inst_map: Vec<(Operand, Operand)> = Vec::new();
@@ -827,9 +1002,23 @@ fn emit_ops(context: &mut EmitterContext, block: &Block, _options: TranslationOp
                     }
                 }
 
-                // Initialize guarded shadow value registers before the guard
-                // branch so SSA phis never carry `OpUndef` into SPIR-V.
-                if has_guard && !per_inst_map.is_empty() {
+                // Pure deferred instructions execute speculatively into their
+                // fresh shadow register and commit via branchless
+                // `CONDITIONAL_SELECT` at `wait_mask` time (zero branches!).
+                if has_guard && !pure_if_conv {
+                    let g = guard_src.expect("guard_src");
+                    let skip_lbl = label();
+                    let br_inst = if pred_inv {
+                        Instruction::BRANCH_IF_TRUE
+                    } else {
+                        Instruction::BRANCH_IF_FALSE
+                    };
+                    context.insert_operation(
+                        body_start,
+                        Operation::with_dest(br_inst, Some(skip_lbl), vec![g]),
+                    );
+                    // Initialize guarded shadow value registers before the guard
+                    // branch so SSA phis never carry `OpUndef` into SPIR-V.
                     for (offset, &(_, shadow_val)) in per_inst_map.iter().enumerate() {
                         context.insert_operation(
                             guard_init_pos + offset,
@@ -840,6 +1029,7 @@ fn emit_ops(context: &mut EmitterContext, block: &Block, _options: TranslationOp
                             ),
                         );
                     }
+                    context.mark_label(skip_lbl);
                 }
 
                 for (real_reg, shadow_val) in per_inst_map {
@@ -848,12 +1038,41 @@ fn emit_ops(context: &mut EmitterContext, block: &Block, _options: TranslationOp
                         real_reg,
                         shadow_val,
                         guard: saved_guard,
+                        branchless_commit: pure_if_conv,
                     });
                 }
-            }
-
-            if let Some(skip_lbl) = pred_skip_lbl {
-                context.mark_label(skip_lbl);
+            } else if has_guard {
+                let g = guard_src.expect("guard_src");
+                if pure_if_conv {
+                    apply_predicated_if_conversion(context, body_start, body_end, g, pred_inv);
+                } else {
+                    let mut pred_skip_lbl: Option<Operand> = None;
+                    let lbl = if op_index == op_count - 1
+                        && block.has_next()
+                        && !block.successors.is_empty()
+                        && pending_ampere.is_empty()
+                        && !defer
+                    {
+                        let succ_addr = context.get_block_address(block.successors[0]);
+                        context.get_label(succ_addr)
+                    } else {
+                        let l = label();
+                        pred_skip_lbl = Some(l);
+                        l
+                    };
+                    let br_inst = if pred_inv {
+                        Instruction::BRANCH_IF_TRUE
+                    } else {
+                        Instruction::BRANCH_IF_FALSE
+                    };
+                    context.insert_operation(
+                        body_start,
+                        Operation::with_dest(br_inst, Some(lbl), vec![g]),
+                    );
+                    if let Some(skip_lbl) = pred_skip_lbl {
+                        context.mark_label(skip_lbl);
+                    }
+                }
             }
             continue;
         }
@@ -866,7 +1085,6 @@ fn emit_ops(context: &mut EmitterContext, block: &Block, _options: TranslationOp
             continue;
         }
 
-        let mut pred_skip_lbl: Option<Operand> = None;
         let mut effective_no_pred = no_pred;
 
         if decoder::is_pop_branch(op.name) {
@@ -875,34 +1093,47 @@ fn emit_ops(context: &mut EmitterContext, block: &Block, _options: TranslationOp
             effective_no_pred = true;
         }
 
-        if op_cond.pred() != register_consts::PREDICATE_TRUE_INDEX && !effective_no_pred {
-            let lbl = if op_index == op_count - 1 && block.has_next() {
-                // C#: `context.GetLabel(block.Successors[0].Address)` -- the
-                // label is keyed by the successor block's start address.
-                let succ_addr = context.get_block_address(block.successors[0]);
-                context.get_label(succ_addr)
-            } else {
-                let l = label();
-                pred_skip_lbl = Some(l);
-                l
-            };
-
-            let pred = register(op_cond.pred() as i32, RegisterType::Predicate);
-
-            // Branch ops carry the label as destination and the condition as
-            // the only source (C# `context.BranchIfTrue(label, pred)`).
-            if op_cond.pred_inv() {
-                context.branch_if_true(lbl, pred);
-            } else {
-                context.branch_if_false(lbl, pred);
-            }
-        }
-
+        let has_guard =
+            op_cond.pred() != register_consts::PREDICATE_TRUE_INDEX && !effective_no_pred;
+        let body_start = context.operations_count();
         context.curr_op = *op;
         inst_emit::dispatch(context, op);
+        let body_end = context.operations_count();
 
-        if let Some(skip_lbl) = pred_skip_lbl {
-            context.mark_label(skip_lbl);
+        if has_guard {
+            let pred = register(op_cond.pred() as i32, RegisterType::Predicate);
+            let pred_inv = op_cond.pred_inv();
+            if can_if_convert_predicated_body(context.operations_slice(body_start..body_end)) {
+                apply_predicated_if_conversion(context, body_start, body_end, pred, pred_inv);
+            } else {
+                let mut pred_skip_lbl: Option<Operand> = None;
+                let lbl = if op_index == op_count - 1 && block.has_next() {
+                    // C#: `context.GetLabel(block.Successors[0].Address)` -- the
+                    // label is keyed by the successor block's start address.
+                    let succ_addr = context.get_block_address(block.successors[0]);
+                    context.get_label(succ_addr)
+                } else {
+                    let l = label();
+                    pred_skip_lbl = Some(l);
+                    l
+                };
+
+                // Branch ops carry the label as destination and the condition as
+                // the only source (C# `context.BranchIfTrue(label, pred)`).
+                let br_inst = if pred_inv {
+                    Instruction::BRANCH_IF_TRUE
+                } else {
+                    Instruction::BRANCH_IF_FALSE
+                };
+                context.insert_operation(
+                    body_start,
+                    Operation::with_dest(br_inst, Some(lbl), vec![pred]),
+                );
+
+                if let Some(skip_lbl) = pred_skip_lbl {
+                    context.mark_label(skip_lbl);
+                }
+            }
         }
     }
 
@@ -1054,5 +1285,103 @@ mod tests {
             .count();
 
         assert_eq!(clip_count, 0);
+    }
+
+    #[test]
+    fn predicated_if_conversion_handles_raw_hazard_and_emits_no_branches() {
+        let mut ctx = EmitterContext::new();
+        let p0 = register(0, RegisterType::Predicate);
+        let r1 = register(1, RegisterType::Gpr);
+        let r2 = register(2, RegisterType::Gpr);
+        let r3 = register(3, RegisterType::Gpr);
+
+        let body_start = ctx.operations_count();
+        // Simulate `@P0` body: `R1 = R1 + R2; R3 = R1 * 4` (RAW on R1).
+        ctx.add(Instruction::ADD, Some(r1), &[r1, r2]);
+        ctx.add(Instruction::MULTIPLY, Some(r3), &[r1, const_val(4)]);
+        let body_end = ctx.operations_count();
+
+        assert!(can_if_convert_predicated_body(
+            ctx.operations_slice(body_start..body_end)
+        ));
+        apply_predicated_if_conversion(&mut ctx, body_start, body_end, p0, false);
+
+        let ops = ctx.get_operations();
+        assert_eq!(ops.len(), 4);
+        // No branches or labels emitted.
+        assert!(ops.iter().all(|n| {
+            let op = n.as_operation().unwrap();
+            op.inst != Instruction::BRANCH_IF_FALSE
+                && op.inst != Instruction::BRANCH_IF_TRUE
+                && op.inst != Instruction::MARK_LABEL
+        }));
+        // ADD writes fresh temp; MUL reads that temp, NOT the original R1.
+        let add_dest = ops[0].as_operation().unwrap().dest().copied().unwrap();
+        assert_eq!(add_dest.op_type, OperandType::LocalVariable);
+        assert_eq!(ops[0].as_operation().unwrap().sources[0], r1);
+        assert_eq!(ops[1].as_operation().unwrap().sources[0], add_dest);
+        // Both R1 and R3 commit via CONDITIONAL_SELECT.
+        let sel1 = ops[2].as_operation().unwrap();
+        let sel3 = ops[3].as_operation().unwrap();
+        assert_eq!(sel1.inst, Instruction::CONDITIONAL_SELECT);
+        assert_eq!(sel1.dest().copied(), Some(r1));
+        assert_eq!(sel1.sources, vec![p0, add_dest, r1]);
+        assert_eq!(sel3.inst, Instruction::CONDITIONAL_SELECT);
+        assert_eq!(sel3.dest().copied(), Some(r3));
+    }
+
+    #[test]
+    fn predicated_if_conversion_rejects_memory_and_predicate_writes() {
+        let mut ctx_mem = EmitterContext::new();
+        let r1 = register(1, RegisterType::Gpr);
+        ctx_mem.add_with_storage(
+            Instruction::LOAD,
+            StorageKind::GlobalMemory,
+            Some(r1),
+            &[const_val(0)],
+        );
+        assert!(!can_if_convert_predicated_body(
+            ctx_mem.operations_slice(0..ctx_mem.operations_count())
+        ));
+
+        let mut ctx_pred = EmitterContext::new();
+        let p1 = register(1, RegisterType::Predicate);
+        ctx_pred.add(Instruction::COMPARE_EQUAL, Some(p1), &[r1, const_val(0)]);
+        assert!(!can_if_convert_predicated_body(
+            ctx_pred.operations_slice(0..ctx_pred.operations_count())
+        ));
+        let mut ctx_cbuf = EmitterContext::new();
+        ctx_cbuf.add(Instruction::COPY, Some(r1), &[Operand::from_cbuf(2, 16)]);
+        assert!(
+            !can_if_convert_predicated_body(
+                ctx_cbuf.operations_slice(0..ctx_cbuf.operations_count())
+            ),
+            "predicated ConstantBuffer reads must keep CFG guard for bindless handle tracking"
+        );
+    }
+
+    #[test]
+    fn deferred_ampere_commit_uses_branchless_select_for_gpr() {
+        let mut ctx = EmitterContext::new();
+        let r4 = register(4, RegisterType::Gpr);
+        let sh = register(0, RegisterType::Shadow);
+        let guard = register(1, RegisterType::Shadow);
+        commit_deferred_ampere_write(
+            &mut ctx,
+            &DeferredAmpereWrite {
+                wr_bar: 0,
+                real_reg: r4,
+                shadow_val: sh,
+                guard: Some((guard, true)),
+                branchless_commit: true,
+            },
+        );
+        let ops = ctx.get_operations();
+        assert_eq!(ops.len(), 1);
+        let op = ops[0].as_operation().unwrap();
+        assert_eq!(op.inst, Instruction::CONDITIONAL_SELECT);
+        assert_eq!(op.dest().copied(), Some(r4));
+        // pred_inv = true -> keep r4 when guard is true, else sh.
+        assert_eq!(op.sources, vec![guard, r4, sh]);
     }
 }

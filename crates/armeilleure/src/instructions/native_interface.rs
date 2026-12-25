@@ -93,6 +93,13 @@ pub type SupervisorCallHandler = Box<dyn FnMut(u64, i32)>;
 /// Called from [`check_synchronization`] when the synchronization counter
 /// reaches zero (e.g., on loop back-edges), allowing the runtime to preempt or
 /// pause tight self-looping JIT blocks in place.
+///
+/// The handler may *read* every guest register from the
+/// [`crate::state::NativeContext`]: JIT code writes them back first, so a paused
+/// thread can be snapshotted. It must not *write* guest registers, because JIT
+/// code keeps them in host registers across the call and never reloads them.
+/// Control fields (the synchronization counter, the running flag, the exclusive
+/// monitor) may be written.
 pub type SynchronizationHandler = Box<dyn FnMut()>;
 
 /// Handler invoked when guest code executes `IC IVAU`.
@@ -351,10 +358,14 @@ pub extern "C" fn on_undefined(address: u64, op_code: i32) {
 /// the same observable contract (counter refilled, `Running` reported) without
 /// a thread-local.
 ///
+/// The code generator compares call targets against this function's address, so
+/// `#[inline(never)]` pins it to a single instance.
+///
 /// # Safety
 ///
 /// `ctx_base` must be the base pointer of a live [`NativeContext`] (the
 /// translated function's sole argument), whose storage outlives the call.
+#[inline(never)]
 pub unsafe extern "C" fn check_synchronization(ctx_base: *mut u8) -> u32 {
     // The context storage is `repr(C)` with naturally-aligned `i32` fields, so
     // the offset pointers are correctly aligned for the casts below.
@@ -433,6 +444,10 @@ pub const CNTFRQ_HZ: u64 = ryujinx_common::performance_counter::SWITCH_CNTFRQ_HZ
 
 /// Read `CNTFRQ_EL0` (counter frequency) — `19.2 MHz` for Switch 1 titles or
 /// `31.25 MHz` for Switch 2 titles, matching `nn::os::GetSystemTickFrequency()`.
+///
+/// Never touches the native context. `#[inline(never)]` on the three counter
+/// reads pins the addresses the code generator recognizes them by.
+#[inline(never)]
 pub extern "C" fn get_cntfrq_el0() -> u64 {
     ryujinx_common::performance_counter::PerformanceCounter::system_tick_frequency()
 }
@@ -442,12 +457,14 @@ pub extern "C" fn get_cntfrq_el0() -> u64 {
 /// `svcGetSystemTick` so guest code comparing the two sees a single epoch and
 /// does not experience multi-hundred-millisecond wall-clock jumps during cold
 /// Tier-0 JIT translation.
+#[inline(never)]
 pub extern "C" fn get_cntpct_el0() -> u64 {
     ryujinx_common::performance_counter::PerformanceCounter::guest_system_tick()
 }
 
 /// Read `CNTVCT_EL0` (virtual counter). Same as CNTPCT since EL2 is not
 /// implemented (`CNTVOFF_EL2` = 0).
+#[inline(never)]
 pub extern "C" fn get_cntvct_el0() -> u64 {
     get_cntpct_el0()
 }

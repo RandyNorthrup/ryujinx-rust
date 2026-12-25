@@ -9,7 +9,7 @@
 //! that tracks incrementing/non-incrementing method writes and dispatches
 //! to engine subchannels via the `ProcessorContext` trait.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ryujinx_graphics_gal::Capabilities;
 
@@ -26,12 +26,22 @@ const MACROS_COUNT: usize = 0x80;
 /// Mask for macro index extraction.
 const MACRO_INDEX_MASK: i32 = (MACROS_COUNT as i32) - 1;
 
+/// First method of the engine register range.
+const ENGINE_METHOD_START: i32 = 0x60;
+/// First method of the macro range.
+const MACRO_METHOD_START: i32 = 0xe00;
+
 /// Method offset for inline-to-memory data loading.
 const LOAD_INLINE_DATA_METHOD_OFFSET: i32 = 0x6d;
 /// Method offset for uniform buffer update data (3D class, 16 alias words `0x8e4..0x8f4`).
 const UNIFORM_BUFFER_UPDATE_DATA_METHOD_OFFSET: i32 = 0x8e4;
 /// Exclusive end method offset for uniform buffer update data aliases.
 const UNIFORM_BUFFER_UPDATE_DATA_METHOD_END: i32 = 0x8f4;
+
+/// Longest time to wait for a syncpoint. It never being reached would otherwise
+/// block the channel forever (same limit as
+/// [`SynchronizationManager::wait_on_syncpoint`]).
+const SYNCPOINT_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// External operations needed by the FIFO command processor.
 ///
@@ -65,6 +75,17 @@ pub trait ProcessorContext {
     fn refresh_modified_textures(&self);
     /// Set flush skip count on the FIFO device.
     fn set_flush_skips(&self, count: i32);
+    /// Notes that the channel accessed a semaphore or waited on a syncpoint, so
+    /// that it has to see everything the guest CPU wrote up to now.
+    fn note_cpu_sync(&self) {}
+    /// Have the FIFO device woken up once a syncpoint reaches `threshold`.
+    ///
+    /// Returns the token to unregister that from the synchronization manager, or
+    /// `None` if the threshold was reached already. The default does nothing, in
+    /// which case the device only notices by polling.
+    fn wake_on_syncpoint(&self, _id: u32, _threshold: u32) -> Option<u64> {
+        None
+    }
 
     // ---- Engine dispatch ----
 
@@ -102,6 +123,15 @@ pub trait ProcessorContext {
             }
         }
     }
+    /// Applies as many leading packets of `words` as possible that only write
+    /// self-contained subchannel-0 registers, returning the number of words
+    /// consumed. `words` starts at a packet header.
+    ///
+    /// Purely an optimization: returning 0 (the default) sends every packet
+    /// through [`Self::write_subchannel`] / [`Self::write_subchannel0_batch`].
+    fn write_subchannel0_packets(&self, _words: &[i32]) -> usize {
+        0
+    }
     /// Bulk load inline data to a subchannel engine.
     fn load_inline_data(&self, subchannel: i32, data: &[i32]);
     /// Fast constant buffer update on subchannel 0 (3D class).
@@ -135,6 +165,17 @@ struct DmaState {
     increment_once: bool,
 }
 
+/// A syncpoint wait that the channel yielded on.
+#[derive(Debug)]
+struct SyncpointWait {
+    id: u32,
+    threshold: u32,
+    /// When the channel first reached the wait.
+    since: Instant,
+    /// Token of the registered wake-up, if any.
+    waker: Option<u64>,
+}
+
 /// GPU FIFO command processor.
 ///
 /// Parses push buffer command streams and dispatches register writes
@@ -144,6 +185,8 @@ pub struct GPFifoProcessor {
     fifo_class: GPFifoClass,
     /// DMA state machine.
     dma_state: DmaState,
+    /// Syncpoint wait that the next command is blocked on.
+    syncpoint_wait: Option<SyncpointWait>,
 }
 
 impl GPFifoProcessor {
@@ -153,7 +196,65 @@ impl GPFifoProcessor {
         Self {
             fifo_class: GPFifoClass::new(),
             dma_state: DmaState::default(),
+            syncpoint_wait: None,
         }
+    }
+
+    /// Whether processing the rest of a yielded command buffer would only yield
+    /// again, because the syncpoint it waits for was not reached yet.
+    #[must_use]
+    pub fn is_waiting_on_syncpoint(&self, synchronization: &SynchronizationManager) -> bool {
+        self.syncpoint_wait.as_ref().is_some_and(|wait| {
+            !synchronization.is_syncpoint_reached(wait.id, wait.threshold)
+                && wait.since.elapsed() < SYNCPOINT_WAIT_TIMEOUT
+        })
+    }
+
+    /// Checks a syncpoint wait command without blocking the calling thread.
+    ///
+    /// Returns `true` if the channel has to yield and run the command again later.
+    fn yield_on_syncpoint<C: ProcessorContext + ?Sized>(
+        &mut self,
+        id: u32,
+        threshold: u32,
+        ctx: &C,
+    ) -> bool {
+        let synchronization = ctx.synchronization();
+        let previous = self
+            .syncpoint_wait
+            .take()
+            .filter(|wait| wait.id == id && wait.threshold == threshold);
+        if synchronization.is_syncpoint_reached(id, threshold) {
+            return false;
+        }
+
+        let wait = if let Some(wait) = previous {
+            if wait.since.elapsed() >= SYNCPOINT_WAIT_TIMEOUT {
+                tracing::error!(
+                    "Wait on syncpoint {id} for threshold {threshold} took more than {}ms, resuming",
+                    SYNCPOINT_WAIT_TIMEOUT.as_millis()
+                );
+                if let Some(waker) = wait.waker {
+                    synchronization.unregister_callback(id, waker);
+                }
+                return false;
+            }
+            wait
+        } else {
+            let wait = SyncpointWait {
+                id,
+                threshold,
+                since: Instant::now(),
+                waker: ctx.wake_on_syncpoint(id, threshold),
+            };
+            // It may have been reached before the wake-up was registered.
+            if synchronization.is_syncpoint_reached(id, threshold) {
+                return false;
+            }
+            wait
+        };
+        self.syncpoint_wait = Some(wait);
+        true
     }
 
     /// Returns a shared reference to the FIFO class.
@@ -208,11 +309,13 @@ impl GPFifoProcessor {
 
     /// Processes a command buffer cooperatively, returning `Some(resume_index)`
     /// if the channel blocked on an unsatisfied cross-channel GPU semaphore
-    /// acquire and should yield to other channels before retrying at `resume_index`.
+    /// acquire or syncpoint wait and should yield to other channels before
+    /// retrying at `resume_index`.
     ///
     /// When `force_first_sem` is `true`, the first unsatisfied semaphore acquire
     /// is stepped past (deadlock timeout fallback) while subsequent ones remain
-    /// yieldable.
+    /// yieldable. Syncpoint waits are not affected by it: whatever they wait for
+    /// may well take longer, so they have a timeout of their own.
     pub fn process_yieldable<C: ProcessorContext + ?Sized>(
         &mut self,
         base_gpu_va: u64,
@@ -257,13 +360,13 @@ impl GPFifoProcessor {
                 // instead of per 32-bit register word.
                 if self.dma_state.sub_channel == 0
                     && self.dma_state.method_count > 1
-                    && self.dma_state.method >= 0x60
-                    && self.dma_state.method < 0xe00
+                    && self.dma_state.method >= ENGINE_METHOD_START
+                    && self.dma_state.method < MACRO_METHOD_START
                 {
                     let available = (command_buffer.len() - index) as i32;
                     let mut count = self.dma_state.method_count.min(available);
                     if !self.dma_state.non_incrementing && !self.dma_state.increment_once {
-                        count = count.min(0xe00 - self.dma_state.method);
+                        count = count.min(MACRO_METHOD_START - self.dma_state.method);
                     }
                     if count > 1 {
                         let slice = &command_buffer[index..index + count as usize];
@@ -286,6 +389,25 @@ impl GPFifoProcessor {
                         index += count as usize;
                         continue;
                     }
+                }
+
+                // Queue a macro's argument words in one go. The final word is
+                // left to `send`, which runs the macro.
+                if self.dma_state.non_incrementing
+                    && self.dma_state.method_count > 1
+                    && self.dma_state.method >= MACRO_METHOD_START
+                    && (self.dma_state.method & 1) != 0
+                {
+                    let available = command_buffer.len() - index;
+                    let count = (self.dma_state.method_count as usize - 1).min(available);
+                    self.fifo_class.mme_push_arguments(
+                        ((self.dma_state.method >> 1) & MACRO_INDEX_MASK) as usize,
+                        gpu_va,
+                        &command_buffer[index..index + count],
+                    );
+                    self.dma_state.method_count -= count as i32;
+                    index += count;
+                    continue;
                 }
 
                 let is_last = self.dma_state.method_count <= 1;
@@ -322,6 +444,16 @@ impl GPFifoProcessor {
                     method: command as u32,
                 };
 
+                if meth.method_subchannel() == 0
+                    && (ENGINE_METHOD_START..MACRO_METHOD_START).contains(&meth.method_address())
+                {
+                    let consumed = ctx.write_subchannel0_packets(&command_buffer[index..]);
+                    if consumed != 0 {
+                        index += consumed;
+                        continue;
+                    }
+                }
+
                 if self.try_fast_uniform_buffer_update(&meth, command_buffer, index, ctx) {
                     index += meth.method_count() as usize;
                     index += 1;
@@ -342,7 +474,7 @@ impl GPFifoProcessor {
                         // `SetComputeIndirectGrid` reading a 12-byte GPU-written
                         // dispatch grid), arm `SkipFlush` before the next entry
                         // is read so we never stall on `wait_sync`.
-                        if self.dma_state.method >= 0xe00
+                        if self.dma_state.method >= MACRO_METHOD_START
                             && (self.dma_state.method & 1) == 0
                             && self.dma_state.method_count > 0
                             && index + 1 == command_buffer.len()
@@ -462,8 +594,8 @@ impl GPFifoProcessor {
 
     /// Dispatches a single method write to the appropriate handler.
     ///
-    /// Returns `true` if a FIFO semaphore acquire blocked and the caller
-    /// should yield without advancing past this command word.
+    /// Returns `true` if a FIFO semaphore acquire or syncpoint wait blocked and
+    /// the caller should yield without advancing past this command word.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn send<C: ProcessorContext + ?Sized>(
@@ -479,7 +611,7 @@ impl GPFifoProcessor {
     ) -> bool {
         static PB_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *PB_TRACE.get_or_init(|| std::env::var_os("RYUJINX_GPU_PB_TRACE").is_some())
-            && !(0x60..0xe00).contains(&offset)
+            && !(ENGINE_METHOD_START..MACRO_METHOD_START).contains(&offset)
         {
             eprintln!(
                 "[gpu-meth] sub={sub_channel} off={offset:#x} (byte={:#x}) arg={:#010x} last={is_last_call}",
@@ -492,7 +624,7 @@ impl GPFifoProcessor {
             // (`0x0158..=0x0168`) belongs to the bound engine subchannel rather than
             // the GPFIFO class (`GpFifoClassState` ends at `0x0124`).
             ctx.write_subchannel(sub_channel, offset * 4, argument, &mut self.fifo_class);
-        } else if offset < 0x60 {
+        } else if offset < ENGINE_METHOD_START {
             // FIFO class registers.
             let byte_offset = offset * 4;
             if self
@@ -511,11 +643,24 @@ impl GPFifoProcessor {
             if action == FifoRegisterAction::SemaphoreBlocked {
                 return true;
             }
-            if matches!(action, FifoRegisterAction::Semaphored) && *force_first_sem {
+            if matches!(action, FifoRegisterAction::Semaphored) {
+                ctx.note_cpu_sync();
+                *force_first_sem = false;
+            }
+            if let FifoRegisterAction::Syncpointb(SyncpointbAction::Wait { id, threshold }) = action
+            {
+                if sem_mode == SemaphoreAcquireMode::BlockingWait {
+                    ctx.synchronization()
+                        .wait_on_syncpoint(id, threshold, Duration::MAX);
+                } else if self.yield_on_syncpoint(id, threshold, ctx) {
+                    return true;
+                }
+                ctx.note_cpu_sync();
+                // This is what the channel was blocked on, not a semaphore.
                 *force_first_sem = false;
             }
             self.handle_fifo_action(action, ctx);
-        } else if offset < 0xe00 {
+        } else if offset < MACRO_METHOD_START {
             // Engine subchannel register write.
             ctx.write_subchannel(sub_channel, offset * 4, argument, &mut self.fifo_class);
         } else {
@@ -556,16 +701,13 @@ impl GPFifoProcessor {
         match action {
             FifoRegisterAction::Syncpointb(sp) => {
                 match sp {
-                    SyncpointbAction::Wait { id, threshold } => {
-                        ctx.synchronization()
-                            .wait_on_syncpoint(id, threshold, Duration::MAX);
-                    }
                     SyncpointbAction::Increment { id } => {
                         ctx.refresh_modified_textures();
                         ctx.create_host_sync_if_needed(HostSyncFlags::STRICT_SYNCPOINT);
                         ctx.synchronization().increment_syncpoint(id);
                     }
-                    SyncpointbAction::None => {}
+                    // The wait is over by the time this is called.
+                    SyncpointbAction::Wait { .. } | SyncpointbAction::None => {}
                 }
                 ctx.advance_sequence();
             }
@@ -690,6 +832,7 @@ mod tests {
         cmd_barrier_count: AtomicU32,
         host_sync_count: AtomicU32,
         refresh_tex_count: AtomicU32,
+        cpu_sync_count: AtomicU32,
     }
 
     impl MockContext {
@@ -714,6 +857,7 @@ mod tests {
                 cmd_barrier_count: AtomicU32::new(0),
                 host_sync_count: AtomicU32::new(0),
                 refresh_tex_count: AtomicU32::new(0),
+                cpu_sync_count: AtomicU32::new(0),
             }
         }
     }
@@ -748,6 +892,9 @@ mod tests {
         }
         fn refresh_modified_textures(&self) {
             self.refresh_tex_count.fetch_add(1, Ordering::SeqCst);
+        }
+        fn note_cpu_sync(&self) {
+            self.cpu_sync_count.fetch_add(1, Ordering::SeqCst);
         }
         fn set_flush_skips(&self, count: i32) {
             self.flush_skips.store(count, Ordering::SeqCst);
@@ -841,6 +988,82 @@ mod tests {
     // ------------------------------------------------------------------
     // Tests
     // ------------------------------------------------------------------
+
+    /// Waits for syncpoint 5 to reach 1, then writes to an engine.
+    fn syncpoint_wait_commands() -> Vec<i32> {
+        vec![
+            inc_method(0, 0x70 / 4, 2),
+            1,      // SyncpointA: threshold
+            5 << 8, // SyncpointB: wait on syncpoint 5
+            inc_method(0, 0x100, 1),
+            0xAABB,
+        ]
+    }
+
+    #[test]
+    fn syncpoint_wait_yields_until_reached() {
+        let mut proc = GPFifoProcessor::new();
+        let ctx = MockContext::new();
+        let commands = syncpoint_wait_commands();
+
+        // Forcing steps past semaphores only.
+        let resume = proc.process_yieldable(0, &commands, &ctx, true);
+        assert_eq!(resume, Some(2), "resumes at the SyncpointB argument");
+        assert!(proc.is_waiting_on_syncpoint(&ctx.sync));
+        assert_eq!(
+            proc.process_yieldable(0, &commands[2..], &ctx, true),
+            Some(0)
+        );
+        assert!(ctx.engine_writes.lock().is_empty());
+        assert_eq!(ctx.advance_count.load(Ordering::SeqCst), 0);
+        assert_eq!(ctx.cpu_sync_count.load(Ordering::SeqCst), 0);
+
+        ctx.sync.increment_syncpoint(5);
+        assert!(!proc.is_waiting_on_syncpoint(&ctx.sync));
+        assert_eq!(proc.process_yieldable(0, &commands[2..], &ctx, false), None);
+        assert_eq!(ctx.engine_writes.lock().len(), 1);
+        assert_eq!(ctx.advance_count.load(Ordering::SeqCst), 1);
+        assert_eq!(ctx.cpu_sync_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn semaphore_acquire_notes_cpu_sync_once_it_succeeds() {
+        let mut proc = GPFifoProcessor::new();
+        let ctx = MockContext::new();
+        let commands = [
+            inc_method(0, 0x10 / 4, 4),
+            0,      // SemaphoreA: address high
+            0x2000, // SemaphoreB: address low
+            7,      // SemaphoreC: payload
+            1,      // SemaphoreD: acquire
+        ];
+
+        let resume = proc.process_yieldable(0, &commands, &ctx, false);
+        assert_eq!(resume, Some(4), "resumes at the SemaphoreD argument");
+        assert_eq!(ctx.cpu_sync_count.load(Ordering::SeqCst), 0);
+
+        // SAFETY: The address is mapped by `MockContext`.
+        unsafe { ctx.mm.write_val(0x2000, 7i32) };
+        assert_eq!(proc.process_yieldable(0, &commands[4..], &ctx, false), None);
+        assert_eq!(ctx.cpu_sync_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn syncpoint_wait_resumes_after_timeout() {
+        let mut proc = GPFifoProcessor::new();
+        let ctx = MockContext::new();
+        let commands = syncpoint_wait_commands();
+        assert_eq!(proc.process_yieldable(0, &commands, &ctx, false), Some(2));
+
+        let wait = proc.syncpoint_wait.as_mut().unwrap();
+        wait.since = Instant::now()
+            .checked_sub(SYNCPOINT_WAIT_TIMEOUT)
+            .expect("host uptime exceeds the timeout");
+        assert!(!proc.is_waiting_on_syncpoint(&ctx.sync));
+        assert_eq!(proc.process_yieldable(0, &commands[2..], &ctx, false), None);
+        assert!(proc.syncpoint_wait.is_none());
+        assert_eq!(ctx.engine_writes.lock().len(), 1);
+    }
 
     #[test]
     fn empty_command_buffer_flushes_ubo() {
@@ -1168,6 +1391,41 @@ mod tests {
         let macros = ctx.macro_calls.lock();
         // Macro should be called on last word (0xE01)
         assert_eq!(macros.len(), 1);
+    }
+
+    /// Macro arguments are queued in order, whether the whole call is in one
+    /// command buffer or split across several.
+    #[test]
+    fn macro_arguments_are_queued_in_order_across_buffer_splits() {
+        // OneInc: `MmeStart` argument, then four `MmePushArgument` words.
+        let words = [one_inc_method(0, 0xE04, 5), 10, 11, 12, 13, 14];
+        for split in 1..=words.len() {
+            let mut proc = GPFifoProcessor::new();
+            let ctx = MockContext::new();
+            // Load a macro whose hash matches no HLE entry into slot 2.
+            proc.process(0, &[inc_method(0, 0x120 / 4 - 1, 2), 2, 0], &ctx);
+
+            proc.process(0x1000, &words[..split], &ctx);
+            assert_eq!(
+                ctx.macro_calls.lock().len(),
+                usize::from(split == words.len()),
+                "the macro only runs once its last argument arrived (split={split})",
+            );
+            proc.process(0x1000 + split as u64 * 4, &words[split..], &ctx);
+
+            assert_eq!(*ctx.macro_calls.lock(), vec![(0, 2)], "split={split}");
+            let queued: Vec<(u64, i32)> = proc
+                .fifo_class_mut()
+                .take_macro_arguments(2)
+                .iter()
+                .map(|w| (w.gpu_va, w.word))
+                .collect();
+            assert_eq!(
+                queued,
+                vec![(0x1008, 11), (0x100c, 12), (0x1010, 13), (0x1014, 14)],
+                "split={split}",
+            );
+        }
     }
 
     #[test]

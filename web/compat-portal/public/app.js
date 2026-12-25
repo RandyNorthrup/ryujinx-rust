@@ -447,7 +447,7 @@
             window.location.assign(`/game/${encodeURIComponent(titleId)}`);
             return;
         }
-        const { game, reports } = payload;
+        const { game, benchmarks = [], reports } = payload;
         openGameId = game.title_id;
         if (push) history.pushState({ game: game.title_id }, "", `/game/${game.title_id}`);
         document.title = `${game.name} | SwitchEmu Compatibility`;
@@ -529,9 +529,90 @@
                       )
                       .join("");
 
+        const HZ_TARGETS = [30, 60, 120, 144];
+        const PRESET_RANK = { "720p": 1, "900p": 2, "1080p": 3, "1440p": 4, "1620p": 5, "4K": 6, "Auto-Tune": 3.5 };
+        const defaultHz = game.switch_hw_target_hz >= 120 ? 120 : game.switch_hw_target_hz >= 60 ? 60 : 30;
+
+        function renderBenchMatrix(targetHz) {
+            if (!benchmarks.length) return "";
+            const byGpu = new Map();
+            for (const b of benchmarks) {
+                const arr = byGpu.get(b.gpu_tier) || [];
+                arr.push(b);
+                byGpu.set(b.gpu_tier, arr);
+            }
+            const recCards = [...byGpu.entries()]
+                .map(([gpu, rows]) => {
+                    const passing = rows.filter((r) => r.avg_fps >= targetHz * 0.95);
+                    let chosen;
+                    let met = false;
+                    if (passing.length > 0) {
+                        chosen = passing.sort(
+                            (a, b) =>
+                                ((PRESET_RANK[b.quality_preset] ?? b.resolution_scale * 2) * 1000 + b.avg_fps) -
+                                ((PRESET_RANK[a.quality_preset] ?? a.resolution_scale * 2) * 1000 + a.avg_fps)
+                        )[0];
+                        met = true;
+                    } else {
+                        chosen = [...rows].sort((a, b) => b.avg_fps - a.avg_fps)[0];
+                    }
+                    return `<div class="hz-rec-card ${met ? "hz-rec-pass" : "hz-rec-warn"}">
+                        <div class="hz-rec-gpu">${esc(gpu)} <span class="muted">(${esc(chosen.os)})</span></div>
+                        <div class="hz-rec-pick">
+                            <span class="hz-pill ${met ? "hz-pass" : "hz-warn"}">${met ? `Best for ${targetHz} Hz: ${esc(chosen.quality_preset)}` : `Fastest tested: ${esc(chosen.quality_preset)}`}</span>
+                            <strong>${Number(chosen.avg_fps).toFixed(2)} FPS</strong>
+                            <span class="muted">(${esc(chosen.resolution)})</span>
+                        </div>
+                        <div class="hz-rec-tip muted">CLI / Auto-Adjust: <code>--auto-tune --auto-target-fps ${targetHz}</code></div>
+                    </div>`;
+                })
+                .join("");
+
+            const rowsHtml = benchmarks
+                .map((b) => {
+                    const ratio = b.avg_fps / targetHz;
+                    const badge =
+                        ratio >= 0.95
+                            ? `<span class="hz-pill hz-pass">✓ ${targetHz} Hz</span>`
+                            : ratio >= 0.65
+                              ? `<span class="hz-pill hz-warn">~ ${Math.round(ratio * 100)}%</span>`
+                              : `<span class="hz-pill hz-miss">${Math.round(ratio * 100)}%</span>`;
+                    return `<tr>
+                        <td><strong>${esc(b.gpu_tier)}</strong><div class="muted" style="font-size:0.75rem;">${esc(b.os)}</div></td>
+                        <td>${esc(b.quality_preset)}${b.texture_recompression ? ' <span class="muted">(BC7)</span>' : ""}</td>
+                        <td>${esc(b.resolution)}</td>
+                        <td><strong>${Number(b.avg_fps).toFixed(2)}</strong></td>
+                        <td>${b.p50_ms != null ? `${Number(b.p50_ms).toFixed(1)} ms` : "—"}</td>
+                        <td>${b.low1_fps != null ? Number(b.low1_fps).toFixed(1) : "—"}</td>
+                        <td>${badge}</td>
+                    </tr>`;
+                })
+                .join("");
+
+            return `<div class="bench-section">
+                <div class="bench-head">
+                    <div>
+                        <h3 style="margin:0;">Quality &amp; Refresh-Rate Benchmarks</h3>
+                        <div class="muted" style="font-size:0.82rem;">Pick your display refresh target to see the best verified quality preset per GPU, or turn on Auto-Adjust Performance in Settings.</div>
+                    </div>
+                    <div class="seg-group hz-selector" role="group" aria-label="Target refresh rate">
+                        ${HZ_TARGETS.map((hz) => `<button type="button" class="seg-btn${hz === targetHz ? " active" : ""}" data-hz="${hz}">${hz} Hz</button>`).join("")}
+                    </div>
+                </div>
+                <div class="hz-rec-grid">${recCards}</div>
+                <div class="games-table-wrap"><table class="games-table">
+                    <thead><tr><th>GPU Tier</th><th>Preset</th><th>Resolution</th><th>Steady FPS</th><th>P50</th><th>1% Low</th><th>${targetHz} Hz Target</th></tr></thead>
+                    <tbody>${rowsHtml}</tbody>
+                </table></div>
+            </div>`;
+        }
+
+        const benchWrapHtml = benchmarks.length ? `<div id="detailBenchWrap">${renderBenchMatrix(defaultHz)}</div>` : "";
+
         $("detailBody").innerHTML = `
             ${heroHtml}
             ${shotHtml}
+            ${benchWrapHtml}
             ${teleHtml}
             <div style="display:flex;justify-content:space-between;align-items:center;margin:18px 0 12px;gap:10px;flex-wrap:wrap;">
                 <h3 style="margin:0;">Test Reports (${reports.length})</h3>
@@ -543,6 +624,19 @@
             </div>
             <div>${reportsHtml}</div>
         `;
+
+        if (benchmarks.length) {
+            const benchWrap = $("detailBenchWrap");
+            const bindHzButtons = () => {
+                benchWrap.querySelectorAll("[data-hz]").forEach((btn) => {
+                    btn.addEventListener("click", () => {
+                        benchWrap.innerHTML = renderBenchMatrix(Number(btn.dataset.hz));
+                        bindHzButtons();
+                    });
+                });
+            };
+            bindHzButtons();
+        }
 
         $("copyTidBtn").addEventListener("click", async () => {
             try {

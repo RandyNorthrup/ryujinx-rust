@@ -34,6 +34,8 @@ use crate::memory::{BufferCache, PTE_UNMAPPED};
 /// Register byte offset of `launch_dma` in `DmaClassState`.
 pub const LAUNCH_DMA_OFFSET: i32 = 0x300;
 
+/// Smallest per-thread DMA scratch buffer (256 KiB).
+const MIN_DMA_SCRATCH_BYTES: usize = 256 * 1024;
 /// Maximum per-thread DMA scratch buffer size retained for reuse (16 MiB).
 const MAX_DMA_SCRATCH_BYTES: usize = 16 * 1024 * 1024;
 
@@ -64,7 +66,14 @@ impl DmaScratch {
             Vec::new()
         };
         if buf.len() < len {
-            buf.resize(len, 0);
+            // Power-of-two sizes settle after a few copies and never exceed what
+            // is retained. Allocating anew spares moving the old contents over.
+            let size = if len <= MAX_DMA_SCRATCH_BYTES {
+                len.next_power_of_two().max(MIN_DMA_SCRATCH_BYTES)
+            } else {
+                len
+            };
+            buf = vec![0; size];
         }
         Self { buf, slot }
     }
@@ -431,7 +440,7 @@ impl<R: Renderer + 'static> DmaClass<R> {
             }
         }
 
-        if std::env::var_os("RYUJINX_VDEC_TRACE").is_some()
+        if crate::engine::vdec_trace_enabled()
             && (src_gpu_va >= 0xc0_0000_0000 || dst_gpu_va >= 0xc0_0000_0000)
         {
             static GSV_DMA_CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -739,9 +748,17 @@ impl<R: Renderer + 'static> DmaClass<R> {
         // Read guest source bytes into a reusable pre-faulted thread-local
         // scratch buffer (up to 16 MiB) to avoid per-copy multi-MB heap
         // alloc/free + OS page-fault overhead on streaming textures & assets.
+        // When `caches` is present, `flush_gpu_va_caches_timed` above already
+        // flushed all overlapping GPU buffers and textures (the only read-action
+        // owners in the emulator), so passing `tracked = caches.is_none()` avoids
+        // a redundant multi-MiB `MemoryTracking::signal_memory_tracking` walk.
         let src_len = src_size as usize;
         let mut src_scratch = DmaScratch::take(&DMA_SRC_SCRATCH, src_len);
-        mm.read_bytes_into(src_start_va, src_scratch.as_mut_slice(src_len), true);
+        mm.read_bytes_into(
+            src_start_va,
+            src_scratch.as_mut_slice(src_len),
+            caches.is_none(),
+        );
         let src_span = src_scratch.as_slice(src_len);
 
         // Direct texture SetData fast path (C# DmaClass.cs:340-399).
@@ -1483,74 +1500,8 @@ fn copy_typed<T: Copy>(
                     .copy_from_slice(&src_span[src_offset..src_offset + len]);
             }
         }
-    } else if src.bpp == dst.bpp && matches!(t_size, 1 | 2 | 4 | 8 | 16) && src.linear != dst.linear
-    {
-        // Fast 16-byte GOB-aligned copy: within any 16-byte GOB span on the
-        // block-linear side (`(bl_px * bpp) & 0xf == 0`), both layouts are
-        // contiguous regardless of the linear side's X alignment, and the linear
-        // offset advances linearly along each row without repeated `get_offset`
-        // calls.
-        let mut src_calc = src.calculator.clone();
-        let mut dst_calc = dst.calculator.clone();
-        let elems_per_chunk = (16 / t_size) as i32;
-        let src_len = src_span.len();
-        let dst_len = dst_span.len();
-
-        if src.linear {
-            for y in 0..y_count {
-                src_calc.set_y(src.region_y + y);
-                dst_calc.set_y(dst.region_y + y);
-                let mut src_offset = (src_calc.get_offset(src.region_x) - src.base_offset) as usize;
-                let mut x = 0i32;
-                while x < x_count {
-                    let dst_px = dst.region_x + x;
-                    if ((dst_px * dst.bpp) & 0xf) == 0 && x + elems_per_chunk <= x_count {
-                        let dst_offset = (dst_calc.get_offset(dst_px) - dst.base_offset) as usize;
-                        if src_offset + 16 <= src_len && dst_offset + 16 <= dst_len {
-                            dst_span[dst_offset..dst_offset + 16]
-                                .copy_from_slice(&src_span[src_offset..src_offset + 16]);
-                        }
-                        src_offset += 16;
-                        x += elems_per_chunk;
-                    } else {
-                        let dst_offset = (dst_calc.get_offset(dst_px) - dst.base_offset) as usize;
-                        if src_offset + t_size <= src_len && dst_offset + t_size <= dst_len {
-                            dst_span[dst_offset..dst_offset + t_size]
-                                .copy_from_slice(&src_span[src_offset..src_offset + t_size]);
-                        }
-                        src_offset += t_size;
-                        x += 1;
-                    }
-                }
-            }
-        } else {
-            for y in 0..y_count {
-                src_calc.set_y(src.region_y + y);
-                dst_calc.set_y(dst.region_y + y);
-                let mut dst_offset = (dst_calc.get_offset(dst.region_x) - dst.base_offset) as usize;
-                let mut x = 0i32;
-                while x < x_count {
-                    let src_px = src.region_x + x;
-                    if ((src_px * src.bpp) & 0xf) == 0 && x + elems_per_chunk <= x_count {
-                        let src_offset = (src_calc.get_offset(src_px) - src.base_offset) as usize;
-                        if src_offset + 16 <= src_len && dst_offset + 16 <= dst_len {
-                            dst_span[dst_offset..dst_offset + 16]
-                                .copy_from_slice(&src_span[src_offset..src_offset + 16]);
-                        }
-                        dst_offset += 16;
-                        x += elems_per_chunk;
-                    } else {
-                        let src_offset = (src_calc.get_offset(src_px) - src.base_offset) as usize;
-                        if src_offset + t_size <= src_len && dst_offset + t_size <= dst_len {
-                            dst_span[dst_offset..dst_offset + t_size]
-                                .copy_from_slice(&src_span[src_offset..src_offset + t_size]);
-                        }
-                        dst_offset += t_size;
-                        x += 1;
-                    }
-                }
-            }
-        }
+    } else if src.bpp == dst.bpp && matches!(t_size, 1 | 2 | 4 | 8 | 16) {
+        copy_rows(dst_span, src_span, dst, src, x_count, y_count);
     } else {
         // Per-pixel copy with layout conversion.
         let mut src_calc = src.calculator.clone();
@@ -1568,6 +1519,114 @@ fn copy_typed<T: Copy>(
                         .copy_from_slice(&src_span[src_offset..src_offset + t_size]);
                 }
             }
+        }
+    }
+}
+
+/// Distances between the 16-byte runs that make up 64 bytes of a texture row, and
+/// from there to the next 64 bytes.
+///
+/// The X and Y coordinates contribute to an offset independently of each other, so
+/// these hold wherever the X coordinate is a multiple of 64 bytes.
+struct RowRuns {
+    /// Distance of each run from the first one, in ascending order.
+    runs: [usize; 4],
+    /// Distance to the first run of the next 64 bytes.
+    next: usize,
+}
+
+impl RowRuns {
+    /// Bytes of a row covered by the runs.
+    const ROW_BYTES: i32 = 64;
+    /// Bytes per run.
+    const RUN_BYTES: usize = 16;
+
+    fn new(params: &TextureParams) -> Self {
+        let origin = params.calculator.get_offset(0);
+        let distance =
+            |byte_x: i32| (params.calculator.get_offset(byte_x / params.bpp) - origin) as usize;
+        Self {
+            runs: [0, distance(16), distance(32), distance(48)],
+            next: distance(Self::ROW_BYTES),
+        }
+    }
+
+    /// Bytes between the start of the first run and the end of the last one.
+    const fn span(&self) -> usize {
+        self.runs[3] + Self::RUN_BYTES
+    }
+}
+
+/// Copies between textures of the same power-of-two bytes per pixel (up to 16), at
+/// least one of them block-linear, in runs that are contiguous in both of them.
+fn copy_rows(
+    dst_span: &mut [u8],
+    src_span: &[u8],
+    dst: &TextureParams,
+    src: &TextureParams,
+    x_count: i32,
+    y_count: i32,
+) {
+    let bpp = src.bpp;
+    let row_bytes = x_count * bpp;
+    let (src_runs, dst_runs) = (RowRuns::new(src), RowRuns::new(dst));
+    let mut src_calc = src.calculator.clone();
+    let mut dst_calc = dst.calculator.clone();
+    // Position within 64 bytes of a row. Linear rows are contiguous throughout, so
+    // any position will do.
+    let phase = |params: &TextureParams, x: i32| {
+        if params.linear {
+            0
+        } else {
+            (params.region_x * bpp + x) & (RowRuns::ROW_BYTES - 1)
+        }
+    };
+
+    for y in 0..y_count {
+        src_calc.set_y(src.region_y + y);
+        dst_calc.set_y(dst.region_y + y);
+
+        let mut x = 0;
+        while x < row_bytes {
+            let mut src_offset =
+                (src_calc.get_offset(src.region_x + x / bpp) - src.base_offset) as usize;
+            let mut dst_offset =
+                (dst_calc.get_offset(dst.region_x + x / bpp) - dst.base_offset) as usize;
+            let (src_phase, dst_phase) = (phase(src, x), phase(dst, x));
+
+            if src_phase == 0 && dst_phase == 0 {
+                let start = x;
+                while row_bytes - x >= RowRuns::ROW_BYTES {
+                    let (Some(from), Some(to)) = (
+                        src_span.get(src_offset..src_offset.saturating_add(src_runs.span())),
+                        dst_span.get_mut(dst_offset..dst_offset.saturating_add(dst_runs.span())),
+                    ) else {
+                        break;
+                    };
+                    for (&s, &d) in src_runs.runs.iter().zip(&dst_runs.runs) {
+                        to[d..d + RowRuns::RUN_BYTES]
+                            .copy_from_slice(&from[s..s + RowRuns::RUN_BYTES]);
+                    }
+                    src_offset += src_runs.next;
+                    dst_offset += dst_runs.next;
+                    x += RowRuns::ROW_BYTES;
+                }
+                if x != start {
+                    continue;
+                }
+            }
+
+            let run_bytes = RowRuns::RUN_BYTES as i32;
+            let len = (row_bytes - x)
+                .min(run_bytes - src_phase % run_bytes)
+                .min(run_bytes - dst_phase % run_bytes);
+            if let (Some(from), Some(to)) = (
+                src_span.get(src_offset..src_offset.saturating_add(len as usize)),
+                dst_span.get_mut(dst_offset..dst_offset.saturating_add(len as usize)),
+            ) {
+                to.copy_from_slice(from);
+            }
+            x += len;
         }
     }
 }
@@ -1733,8 +1792,13 @@ fn copy_gob_block_linear_to_linear(
     }
     let src_gob_start = src_gpu_va & !0x1ff;
     let src_gob_end = (src_gpu_va.saturating_add(size).saturating_add(0x1ff)) & !0x1ff;
-    let src_span = mm.get_span(src_gob_start, (src_gob_end - src_gob_start) as usize, true);
-    let mut dst_buf = vec![0u8; size as usize];
+    let src_len = (src_gob_end - src_gob_start) as usize;
+    let mut src_scratch = DmaScratch::take(&DMA_SRC_SCRATCH, src_len);
+    mm.read_bytes_into(src_gob_start, src_scratch.as_mut_slice(src_len), true);
+    let src_span = src_scratch.as_slice(src_len);
+    // Every byte is overwritten below, as the source covers whole GOBs.
+    let mut dst_scratch = DmaScratch::take(&DMA_DST_SCRATCH, size as usize);
+    let dst_buf = dst_scratch.as_mut_slice(size as usize);
 
     if (src_gpu_va | dst_gpu_va | size) & 0xf == 0 {
         let mut offset = 0u64;
@@ -1761,7 +1825,7 @@ fn copy_gob_block_linear_to_linear(
             offset += 1;
         }
     }
-    mm.write(dst_gpu_va, &dst_buf);
+    mm.write(dst_gpu_va, dst_buf);
 }
 
 /// Copies linear GOB data to block-linear destination.
@@ -1781,13 +1845,15 @@ fn copy_gob_linear_to_block_linear(
     let dst_gob_start = dst_gpu_va & !0x1ff;
     let dst_gob_end = (dst_gpu_va.saturating_add(size).saturating_add(0x1ff)) & !0x1ff;
     let dst_gob_len = (dst_gob_end - dst_gob_start) as usize;
-    let src_span = mm.get_span(src_gpu_va, size as usize, true);
-    // Only pre-read destination when the copy does not cover whole 512B GOBs.
-    let mut dst_buf = if dst_gob_start == dst_gpu_va && dst_gob_len == size as usize {
-        vec![0u8; dst_gob_len]
-    } else {
-        mm.get_span(dst_gob_start, dst_gob_len, false)
-    };
+    let mut src_scratch = DmaScratch::take(&DMA_SRC_SCRATCH, size as usize);
+    mm.read_bytes_into(src_gpu_va, src_scratch.as_mut_slice(size as usize), true);
+    let src_span = src_scratch.as_slice(size as usize);
+    let mut dst_scratch = DmaScratch::take(&DMA_DST_SCRATCH, dst_gob_len);
+    let dst_buf = dst_scratch.as_mut_slice(dst_gob_len);
+    // Whole 512B GOBs are overwritten entirely; partial ones keep the other bytes.
+    if dst_gob_start != dst_gpu_va || dst_gob_len != size as usize {
+        mm.read_bytes_into(dst_gob_start, dst_buf, false);
+    }
 
     if (src_gpu_va | dst_gpu_va | size) & 0xf == 0 {
         let mut offset = 0u64;
@@ -1814,7 +1880,7 @@ fn copy_gob_linear_to_block_linear(
             offset += 1;
         }
     }
-    mm.write(dst_gob_start, &dst_buf);
+    mm.write(dst_gob_start, dst_buf);
 }
 
 /// Calculates the GOB block-linear address from a linear address.
@@ -1980,6 +2046,105 @@ mod tests {
 
         assert_eq!(&dst_data[0..4], &[1, 2, 3, 4]);
         assert_eq!(&dst_data[8..12], &[5, 6, 7, 8]);
+    }
+
+    /// Pixel-by-pixel reference for [`copy_typed`].
+    fn copy_pixels(
+        dst_span: &mut [u8],
+        src_span: &[u8],
+        dst: &TextureParams,
+        src: &TextureParams,
+        x_count: i32,
+        y_count: i32,
+    ) {
+        let bpp = src.bpp as usize;
+        for y in 0..y_count {
+            for x in 0..x_count {
+                let offset = |t: &TextureParams| {
+                    t.calculator.get_offset_xy(t.region_x + x, t.region_y + y) as usize
+                };
+                let (s, d) = (offset(src), offset(dst));
+                dst_span[d..d + bpp].copy_from_slice(&src_span[s..s + bpp]);
+            }
+        }
+    }
+
+    #[test]
+    fn copy_typed_matches_pixel_copies_across_layouts() {
+        const WIDTH_BYTES: i32 = 256;
+        const HEIGHT: i32 = 32;
+
+        fn check<T: Copy>(ampere_gob: bool) {
+            let bpp = size_of::<T>() as i32;
+            let width = WIDTH_BYTES / bpp;
+            let params = |linear: bool, gob_y: i32, region_x: i32, region_y: i32| TextureParams {
+                region_x,
+                region_y,
+                base_offset: 0,
+                bpp,
+                linear,
+                calculator: OffsetCalculator::new_with_order(
+                    width,
+                    HEIGHT,
+                    WIDTH_BYTES,
+                    linear,
+                    gob_y,
+                    1,
+                    bpp,
+                    ampere_gob,
+                ),
+            };
+            let src_data: Vec<u8> = (0..(WIDTH_BYTES * HEIGHT) as usize)
+                .map(|i| (i * 7 + i / 251) as u8)
+                .collect();
+
+            for (src_linear, dst_linear) in [(true, false), (false, true), (false, false)] {
+                // Whole rows, the same and different positions within a GOB, and
+                // positions that are not even aligned to 16 bytes.
+                for (src_x, dst_x, x_count) in [
+                    (0, 0, width),
+                    (64 / bpp, 0, width / 2),
+                    (0, 16 / bpp, width - 16 / bpp),
+                    (1, 1, width - 1),
+                    (1, 3, width - 5),
+                ] {
+                    let src = params(src_linear, 2, src_x, 1);
+                    let dst = params(dst_linear, 4, dst_x, 3);
+                    let mut expected = vec![0u8; src_data.len()];
+                    copy_pixels(&mut expected, &src_data, &dst, &src, x_count, 27);
+                    let mut actual = vec![0u8; src_data.len()];
+                    copy_typed::<T>(&mut actual, &src_data, &dst, &src, x_count, 27);
+                    assert!(
+                        actual == expected,
+                        "bpp={bpp} ampere={ampere_gob} linear=({src_linear},{dst_linear}) \
+                         x=({src_x},{dst_x}) count={x_count}"
+                    );
+                }
+            }
+        }
+
+        for ampere_gob in [false, true] {
+            check::<u8>(ampere_gob);
+            check::<u32>(ampere_gob);
+            check::<u128>(ampere_gob);
+        }
+    }
+
+    #[test]
+    fn scratch_buffers_are_reused_across_growing_sizes() {
+        let capacity = |len: usize| {
+            let scratch = DmaScratch::take(&DMA_SRC_SCRATCH, len);
+            assert_eq!(scratch.as_slice(len).len(), len);
+            scratch.buf.capacity()
+        };
+        assert_eq!(capacity(1), MIN_DMA_SCRATCH_BYTES);
+        assert_eq!(capacity(MIN_DMA_SCRATCH_BYTES), MIN_DMA_SCRATCH_BYTES);
+        // Growing past half of the limit must not outgrow what is retained.
+        assert_eq!(capacity(9 << 20), MAX_DMA_SCRATCH_BYTES);
+        assert_eq!(capacity(1), MAX_DMA_SCRATCH_BYTES);
+        // Larger ones are not kept, and do not displace the retained one.
+        assert!(capacity(MAX_DMA_SCRATCH_BYTES + 1) > MAX_DMA_SCRATCH_BYTES);
+        assert_eq!(capacity(1), MAX_DMA_SCRATCH_BYTES);
     }
 
     #[test]

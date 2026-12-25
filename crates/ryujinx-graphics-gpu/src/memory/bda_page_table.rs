@@ -17,10 +17,12 @@
 //! cached per-L0 base slab tables without rescanning GPU page tables.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use ryujinx_graphics_gal::enums::BufferAccess;
 use ryujinx_graphics_gal::{BufferHandle, Renderer};
 
+use super::buffer::Buffer;
 use super::buffer_cache::BufferCache;
 use super::memory_manager::{MemoryManager, PAGE_SIZE, PhysicalMemoryOps};
 use super::{BufferStage, PteKind};
@@ -83,16 +85,24 @@ pub struct BdaPageTable {
     host_import_supported: bool,
     last_remap_gen: u64,
     last_buf_gen: u64,
+    /// [`BufferCache::id`] that `last_buf_gen` and the two fields below refer to.
+    last_cache_id: u64,
+    /// In-place backing replacement generation at the last overlay refresh.
+    last_backing_gen: u64,
+    /// [`BufferCache::physical_delta_cursor`] at the last overlay refresh.
+    last_delta_cursor: u64,
     last_tex_gen: u64,
     tex_evict_interval: u64,
-    last_sync_seq: i32,
-    last_fdg: u64,
     auto_backed_bytes: u64,
     initialized: bool,
     /// Scratch buffer reused across rebuilds to avoid per-sync heap churn.
     scratch_l2: Box<[u64; L1_ENTRIES]>,
     /// Scratch boolean mask for O(1) per-L0 `BufferCache` coverage checks.
     scratch_buf_mask: Box<[u8; L1_ENTRIES]>,
+    /// Scratch list for `BufferCache` overlap lookups.
+    scratch_buffers: Vec<Arc<Buffer>>,
+    /// Scratch list of physical ranges whose buffers changed.
+    scratch_deltas: Vec<(u64, u64)>,
 }
 
 impl BdaPageTable {
@@ -117,10 +127,11 @@ impl BdaPageTable {
             host_import_supported: false,
             last_remap_gen: u64::MAX,
             last_buf_gen: u64::MAX,
+            last_cache_id: 0,
+            last_backing_gen: 0,
+            last_delta_cursor: 0,
             last_tex_gen: 0,
             tex_evict_interval: TEX_EVICT_GEN_INTERVAL,
-            last_sync_seq: i32::MIN,
-            last_fdg: u64::MAX,
             auto_backed_bytes: 0,
             initialized: false,
             scratch_l2: vec![0u64; L1_ENTRIES]
@@ -131,6 +142,8 @@ impl BdaPageTable {
                 .into_boxed_slice()
                 .try_into()
                 .expect("L1_ENTRIES"),
+            scratch_buffers: Vec::new(),
+            scratch_deltas: Vec::new(),
         }
     }
 
@@ -164,7 +177,9 @@ impl BdaPageTable {
         let remap_gen = memory_manager.remap_generation();
         let buf_gen = buffer_cache.generation();
         let remap_changed = !self.initialized || self.last_remap_gen != remap_gen;
-        let buf_changed = !self.initialized || self.last_buf_gen != buf_gen;
+        let buf_changed = !self.initialized
+            || self.last_buf_gen != buf_gen
+            || self.last_cache_id != buffer_cache.id();
         let tex_evict = self.initialized
             && self.host_import_supported
             && self.host_slabs.len() >= TEX_EVICT_SLAB_THRESHOLD
@@ -330,9 +345,8 @@ impl BdaPageTable {
                 self.scratch_buf_mask.fill(0);
                 let mut has_overlay = false;
                 if table.min_pa < table.max_pa
-                    && !buffer_cache
-                        .find_physical_buffer_overlaps(table.min_pa, table.max_pa - table.min_pa)
-                        .is_empty()
+                    && buffer_cache
+                        .has_physical_buffer_overlap(table.min_pa, table.max_pa - table.min_pa)
                 {
                     has_overlay = stamp_buffer_overlays(
                         renderer,
@@ -340,6 +354,7 @@ impl BdaPageTable {
                         &table.runs,
                         &mut self.scratch_l2,
                         Some(&mut self.scratch_buf_mask),
+                        &mut self.scratch_buffers,
                     );
                 }
 
@@ -423,21 +438,38 @@ impl BdaPageTable {
             }
 
             // 2. If `BufferCache` changed, refresh overlays ONLY on existing L0 tables
-            //    not already rebuilt above whose PA bounds overlap a cached buffer
-            //    (or that previously carried an overlay). Zero PTE / DRAM-PA walks!
+            //    not already rebuilt above: just the pages of the physical ranges whose
+            //    buffers changed, or every overlaid table once those are unknown (first
+            //    use, in-place backing replacement, too many changes at once).
+            //    Zero PTE / DRAM-PA walks!
             let mut buf_l0_touched = 0usize;
+            // Backing gaps above may have merged buffers other tables refer to.
+            let buf_changed = buf_changed || buffer_cache.generation() != buf_gen;
             if buf_changed {
+                let deltas_known = self.last_cache_id == buffer_cache.id()
+                    && self.last_backing_gen == buffer_cache.backing_generation()
+                    && buffer_cache
+                        .physical_deltas_since(self.last_delta_cursor, &mut self.scratch_deltas);
                 for (&l0, table) in &mut self.l2_tables {
                     if dirty_set.contains(&l0) {
                         continue;
                     }
+                    if deltas_known {
+                        if refresh_overlay_deltas(
+                            renderer,
+                            buffer_cache,
+                            table,
+                            &self.scratch_deltas,
+                            &mut self.scratch_l2,
+                            &mut self.scratch_buffers,
+                        ) {
+                            buf_l0_touched += 1;
+                        }
+                        continue;
+                    }
                     let might_overlap = table.min_pa < table.max_pa
-                        && !buffer_cache
-                            .find_physical_buffer_overlaps(
-                                table.min_pa,
-                                table.max_pa - table.min_pa,
-                            )
-                            .is_empty();
+                        && buffer_cache
+                            .has_physical_buffer_overlap(table.min_pa, table.max_pa - table.min_pa);
                     if !might_overlap && !table.has_buf_overlay {
                         continue;
                     }
@@ -449,6 +481,7 @@ impl BdaPageTable {
                             &table.runs,
                             &mut self.scratch_l2,
                             None,
+                            &mut self.scratch_buffers,
                         )
                     } else {
                         false
@@ -457,6 +490,9 @@ impl BdaPageTable {
                     upload_l2_diff(renderer, table, &self.scratch_l2, false);
                     buf_l0_touched += 1;
                 }
+                self.last_cache_id = buffer_cache.id();
+                self.last_backing_gen = buffer_cache.backing_generation();
+                self.last_delta_cursor = buffer_cache.physical_delta_cursor();
             }
 
             if l1_min_dirty <= l1_max_dirty {
@@ -535,12 +571,8 @@ impl BdaPageTable {
             self.initialized = true;
         }
 
-        let cur_fdg = super::buffer::global_force_dirty_gen();
-        if self.last_sync_seq != cur_seq || self.last_fdg != cur_fdg {
-            buffer_cache.synchronize_dirty_buffers();
-            self.last_sync_seq = cur_seq;
-            self.last_fdg = cur_fdg;
-        }
+        // Buffers not stamped into any table are out of reach for the shader.
+        buffer_cache.synchronize_bda_buffers(cur_seq);
 
         self.l1_bda
     }
@@ -594,26 +626,24 @@ const fn is_bda_eligible_kind(kind_raw: u8) -> bool {
 }
 
 /// Stamps `BufferCache` physical buffer BDAs for `runs` into `dst_l2` (and
-/// optionally sets `dst_mask[idx] = 1` for covered pages). Returns `true` if
-/// any page was overlaid.
+/// optionally sets `dst_mask[idx] = 1` for covered pages), marking those buffers
+/// as BDA-exposed. Returns `true` if any page was overlaid.
 fn stamp_buffer_overlays<R: Renderer>(
     renderer: &R,
-    buffer_cache: &BufferCache,
+    buffer_cache: &mut BufferCache,
     runs: &[(u64, u64, u64, u8)],
     dst_l2: &mut [u64; L1_ENTRIES],
     mut dst_mask: Option<&mut [u8; L1_ENTRIES]>,
+    overlaps: &mut Vec<Arc<Buffer>>,
 ) -> bool {
     let mut overlaid = false;
     for &(gpu_va, cpu_va, size, _) in runs {
         if size == 0 || cpu_va == 0 {
             continue;
         }
-        let overlaps = buffer_cache.find_physical_buffer_overlaps(cpu_va, size);
-        if overlaps.is_empty() {
-            continue;
-        }
+        buffer_cache.find_physical_buffer_overlaps_into(cpu_va, size, overlaps);
         let run_end_pa = cpu_va.saturating_add(size);
-        for buf in overlaps {
+        for buf in overlaps.drain(..) {
             let ov_pa_start = buf.address().max(cpu_va);
             let ov_pa_end = buf.end_address().min(run_end_pa);
             if ov_pa_start >= ov_pa_end {
@@ -623,6 +653,7 @@ fn stamp_buffer_overlays<R: Renderer>(
             if host_bda == 0 {
                 continue;
             }
+            buffer_cache.expose_buffer_to_bda(&buf);
             let va_start = gpu_va + (ov_pa_start - cpu_va);
             let base_host = host_bda.wrapping_add(ov_pa_start.wrapping_sub(buf.address()));
             let start_l1 = ((va_start >> 12) & 0x3FFF) as usize;
@@ -638,6 +669,71 @@ fn stamp_buffer_overlays<R: Renderer>(
         }
     }
     overlaid
+}
+
+/// Refreshes only the pages of `table` that map one of the sorted, disjoint
+/// physical ranges in `deltas`, using their slots of `scratch_l2`. Returns
+/// `true` if there were any.
+fn refresh_overlay_deltas<R: Renderer>(
+    renderer: &R,
+    buffer_cache: &mut BufferCache,
+    table: &mut L2Table,
+    deltas: &[(u64, u64)],
+    scratch_l2: &mut [u64; L1_ENTRIES],
+    overlaps: &mut Vec<Arc<Buffer>>,
+) -> bool {
+    // Only the deltas inside the table's bounding box are worth looking at.
+    let first = deltas.partition_point(|&(_, end)| end <= table.min_pa);
+    let last = deltas.partition_point(|&(start, _)| start < table.max_pa);
+    if first >= last {
+        return false;
+    }
+    let deltas = &deltas[first..last];
+
+    let mut touched = false;
+    let mut min_d = usize::MAX;
+    let mut max_d = 0usize;
+    for &(gpu_va, cpu_va, size, kind) in &table.runs {
+        if size == 0 || cpu_va == 0 {
+            continue;
+        }
+        let run_end_pa = cpu_va.saturating_add(size);
+        let from = deltas.partition_point(|&(_, end)| end <= cpu_va);
+        for &(delta_start, delta_end) in &deltas[from..] {
+            if delta_start >= run_end_pa {
+                break;
+            }
+            // Runs and physical buffers are both page-aligned.
+            let pa_start = delta_start.max(cpu_va);
+            let len = delta_end.min(run_end_pa) - pa_start;
+            let va_start = gpu_va + (pa_start - cpu_va);
+            let start_l1 = ((va_start >> 12) & 0x3FFF) as usize;
+            let end_l1 = start_l1 + (len >> 12) as usize;
+
+            scratch_l2[start_l1..end_l1].copy_from_slice(&table.host_entries[start_l1..end_l1]);
+            table.has_buf_overlay |= stamp_buffer_overlays(
+                renderer,
+                buffer_cache,
+                &[(va_start, pa_start, len, kind)],
+                scratch_l2,
+                None,
+                overlaps,
+            );
+            touched = true;
+            for i in start_l1..end_l1 {
+                if table.entries[i] != scratch_l2[i] {
+                    table.entries[i] = scratch_l2[i];
+                    min_d = min_d.min(i);
+                    max_d = max_d.max(i);
+                }
+            }
+        }
+    }
+    if min_d <= max_d {
+        let slice = &table.entries[min_d..=max_d];
+        renderer.set_buffer_data(table.handle, (min_d * 8) as i32, as_u8_slice(slice));
+    }
+    touched
 }
 
 /// Uploads the changed contiguous range (or entire table if newly created) of

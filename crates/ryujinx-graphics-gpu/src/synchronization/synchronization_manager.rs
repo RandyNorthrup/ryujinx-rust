@@ -3,11 +3,15 @@
 
 use super::SyncpointWaiterHandle;
 use super::syncpoint::Syncpoint;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 /// Maximum number of syncpoints supported by the GM20B.
 pub const MAX_HARDWARE_SYNCPOINTS: usize = 192;
+
+/// Receives `(id, value)` whenever a syncpoint advanced.
+pub type SyncpointObserver = Arc<dyn Fn(u32, u32) + Send + Sync>;
 
 /// GPU synchronization manager.
 ///
@@ -15,6 +19,10 @@ pub const MAX_HARDWARE_SYNCPOINTS: usize = 192;
 /// callback registration, and blocking wait operations.
 pub struct SynchronizationManager {
     syncpoints: Vec<Syncpoint>,
+    /// Observer mirroring the values into guest-visible shared memory.
+    shm_observer: RwLock<Option<SyncpointObserver>>,
+    /// Lock-free mirror of `shm_observer.is_some()`.
+    has_shm_observer: AtomicBool,
 }
 
 impl SynchronizationManager {
@@ -24,7 +32,45 @@ impl SynchronizationManager {
         let syncpoints = (0..MAX_HARDWARE_SYNCPOINTS as u32)
             .map(Syncpoint::new)
             .collect();
-        Self { syncpoints }
+        Self {
+            syncpoints,
+            shm_observer: RwLock::new(None),
+            has_shm_observer: AtomicBool::new(false),
+        }
+    }
+
+    /// Sets (or removes) the observer that gets to see every syncpoint value, no
+    /// matter who increments it. It is called with all current values first.
+    ///
+    /// For an increment, it runs on the incrementing thread before any waiter is
+    /// woken up, so that they find the new value wherever it was published. The
+    /// values it receives for one syncpoint never go back, but it may see the same
+    /// one again. It must not increment syncpoints itself.
+    pub fn set_shm_observer(&self, observer: Option<SyncpointObserver>) {
+        let is_some = observer.is_some();
+        *self
+            .shm_observer
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = observer;
+        self.has_shm_observer.store(is_some, Ordering::Release);
+        for syncpoint in &self.syncpoints {
+            self.publish(syncpoint);
+        }
+    }
+
+    /// Reports the value of `syncpoint` to the observer, if there is one.
+    #[inline]
+    fn publish(&self, syncpoint: &Syncpoint) {
+        if !self.has_shm_observer.load(Ordering::Acquire) {
+            return;
+        }
+        let observer = self
+            .shm_observer
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(observer) = observer.as_ref() {
+            syncpoint.publish_value(|value| observer(syncpoint.id, value));
+        }
     }
 
     /// Increments the syncpoint with the given `id`.
@@ -38,7 +84,21 @@ impl SynchronizationManager {
             (id as usize) < MAX_HARDWARE_SYNCPOINTS,
             "syncpoint id {id} out of range"
         );
-        self.syncpoints[id as usize].increment()
+        self.syncpoints[id as usize].increment_and_publish(|syncpoint| self.publish(syncpoint))
+    }
+
+    /// Whether the syncpoint with the given `id` reached `threshold`, taking
+    /// wrap-around of its value into account.
+    ///
+    /// # Panics
+    /// Panics if `id >= MAX_HARDWARE_SYNCPOINTS`.
+    #[must_use]
+    pub fn is_syncpoint_reached(&self, id: u32, threshold: u32) -> bool {
+        assert!(
+            (id as usize) < MAX_HARDWARE_SYNCPOINTS,
+            "syncpoint id {id} out of range"
+        );
+        self.syncpoints[id as usize].is_reached(threshold)
     }
 
     /// Returns the current value of the syncpoint with the given `id`.
@@ -56,7 +116,8 @@ impl SynchronizationManager {
 
     /// Registers a callback on a syncpoint at a target threshold.
     ///
-    /// Returns the waiter index, or `None` if already past threshold.
+    /// Returns a token for [`Self::unregister_callback`], or `None` if already
+    /// past threshold.
     ///
     /// # Panics
     /// Panics if `id >= MAX_HARDWARE_SYNCPOINTS`.
@@ -65,7 +126,7 @@ impl SynchronizationManager {
         id: u32,
         threshold: u32,
         callback: Arc<dyn Fn(Option<&SyncpointWaiterHandle>) + Send + Sync>,
-    ) -> Option<usize> {
+    ) -> Option<u64> {
         assert!(
             (id as usize) < MAX_HARDWARE_SYNCPOINTS,
             "syncpoint id {id} out of range"
@@ -73,16 +134,16 @@ impl SynchronizationManager {
         self.syncpoints[id as usize].register_callback(threshold, callback)
     }
 
-    /// Unregisters a callback on a syncpoint.
+    /// Unregisters the callback on a syncpoint that `token` was returned for.
     ///
     /// # Panics
     /// Panics if `id >= MAX_HARDWARE_SYNCPOINTS`.
-    pub fn unregister_callback(&self, id: u32, waiter_index: usize) {
+    pub fn unregister_callback(&self, id: u32, token: u64) {
         assert!(
             (id as usize) < MAX_HARDWARE_SYNCPOINTS,
             "syncpoint id {id} out of range"
         );
-        self.syncpoints[id as usize].unregister_callback(waiter_index);
+        self.syncpoints[id as usize].unregister_callback(token);
     }
 
     /// Blocks until the syncpoint reaches `threshold` or `timeout` elapses.
@@ -108,7 +169,7 @@ impl SynchronizationManager {
         let pair = Arc::new((Mutex::new(false), Condvar::new()));
         let pair_clone = Arc::clone(&pair);
 
-        let waiter_index = self.syncpoints[id as usize].register_callback(
+        let waiter = self.syncpoints[id as usize].register_callback(
             threshold,
             Arc::new(move |_| {
                 let (lock, cvar) = &*pair_clone;
@@ -120,10 +181,10 @@ impl SynchronizationManager {
             }),
         );
 
-        if waiter_index.is_none() {
+        let Some(token) = waiter else {
             // Already past threshold.
             return false;
-        }
+        };
 
         let (lock, cvar) = &*pair;
         let signaled = lock
@@ -138,9 +199,7 @@ impl SynchronizationManager {
                 "Wait on syncpoint {id} for threshold {threshold} took more than {}ms, resuming",
                 effective_timeout.as_millis()
             );
-            if let Some(idx) = waiter_index {
-                self.syncpoints[id as usize].unregister_callback(idx);
-            }
+            self.syncpoints[id as usize].unregister_callback(token);
             true
         } else {
             false
@@ -200,6 +259,64 @@ mod tests {
         // Already past threshold -> callback fired immediately, returns None.
         assert!(result.is_none());
         assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn shm_observer_sees_new_value_before_waiters_do() {
+        let mgr = Arc::new(SynchronizationManager::new());
+        mgr.increment_syncpoint(3);
+
+        let mirror: Arc<Mutex<Vec<u32>>> =
+            Arc::new(Mutex::new(vec![u32::MAX; MAX_HARDWARE_SYNCPOINTS]));
+        let published = Arc::clone(&mirror);
+        mgr.set_shm_observer(Some(Arc::new(move |id, value| {
+            published.lock().unwrap()[id as usize] = value;
+        })));
+        assert_eq!(mirror.lock().unwrap()[3], 1, "starts with current values");
+        assert_eq!(mirror.lock().unwrap()[4], 0);
+
+        let seen = Arc::new(Mutex::new(None));
+        let (waiter_mirror, waiter_seen) = (Arc::clone(&mirror), Arc::clone(&seen));
+        mgr.register_callback_on_syncpoint(
+            3,
+            2,
+            Arc::new(move |_| {
+                *waiter_seen.lock().unwrap() = Some(waiter_mirror.lock().unwrap()[3]);
+            }),
+        );
+        mgr.increment_syncpoint(3);
+        assert_eq!(*seen.lock().unwrap(), Some(2));
+
+        mgr.set_shm_observer(None);
+        mgr.increment_syncpoint(3);
+        assert_eq!(
+            mirror.lock().unwrap()[3],
+            2,
+            "removed observer is not called"
+        );
+    }
+
+    #[test]
+    fn concurrent_increments_leave_the_final_value_published() {
+        let mgr = Arc::new(SynchronizationManager::new());
+        let mirror = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let published = Arc::clone(&mirror);
+        mgr.set_shm_observer(Some(Arc::new(move |id, value| {
+            if id == 7 {
+                let previous = published.swap(value, Ordering::SeqCst);
+                assert!(previous <= value, "published values never go back");
+            }
+        })));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..500 {
+                        mgr.increment_syncpoint(7);
+                    }
+                });
+            }
+        });
+        assert_eq!(mirror.load(Ordering::SeqCst), 2000);
     }
 
     #[test]

@@ -30,6 +30,9 @@ bitflags! {
         const RELOCATABLE = 1 << 3;
         /// Emit using the guest JIT calling convention (`CallConv::SystemV` on `x86_64`).
         const GUEST_ABI   = 1 << 4;
+        /// The guest code is `AArch64`, which has no Thumb state: `PSTATE.T` is
+        /// always clear, so exits need not test it before chaining.
+        const A64_GUEST   = 1 << 5;
     }
 }
 

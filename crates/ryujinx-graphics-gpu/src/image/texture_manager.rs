@@ -81,6 +81,9 @@ pub struct TextureManager<R: Renderer + 'static> {
     /// Whether the bound depth-stencil target has been signalled as a
     /// modifying binding (C# `_rtDsBound`).
     rt_ds_bound: bool,
+    /// Global texture invalidation generation up to which the host attachments
+    /// are known to match all of the state above, if they do.
+    rt_settled_gen: Option<u64>,
 
     /// Width of the host clip region (C# `ClipRegionWidth`).
     clip_region_width: i32,
@@ -124,6 +127,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
             rt_depth_stencil: None,
             rt_host_ds: None,
             rt_ds_bound: false,
+            rt_settled_gen: None,
             clip_region_width: 0,
             clip_region_height: 0,
             render_target_scale: 1.0,
@@ -323,6 +327,22 @@ impl<R: Renderer + 'static> TextureManager<R> {
         )
     }
 
+    /// Returns `true` when two texture handles refer to the same guest 2D
+    /// surface (either the exact same `Arc` or a view/alias at the same
+    /// non-zero guest GPU virtual address and dimensions).
+    #[inline]
+    fn same_texture_surface(a: &Arc<Texture<R>>, b: &Arc<Texture<R>>) -> bool {
+        if Arc::ptr_eq(a, b) {
+            return true;
+        }
+        let ai = a.info();
+        let bi = b.info();
+        ai.gpu_address != 0
+            && ai.gpu_address == bi.gpu_address
+            && ai.width == bi.width
+            && ai.height == bi.height
+    }
+
     /// Returns the best 2D display-sized (`>= 480x270`) color texture bound as a
     /// read-only input on the last compute commit (excluding any `IMAGE_STORE`
     /// output images), preferring the most recently drawn 3D color render target.
@@ -334,7 +354,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
         let cs_texs = self.compute.bound_single_textures(0);
         let mut best: Option<(bool, i64, &Arc<Texture<R>>)> = None;
         for cand in cs_texs.iter().chain(ro_imgs.iter()) {
-            if dst_imgs.iter().any(|d| Arc::ptr_eq(cand, d)) {
+            if dst_imgs.iter().any(|d| Self::same_texture_surface(cand, d)) {
                 continue;
             }
             let ci = cand.info();
@@ -349,7 +369,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
             let is_last_rt = self
                 .last_gfx_color_rt
                 .as_ref()
-                .is_some_and(|rt| Arc::ptr_eq(cand, rt));
+                .is_some_and(|rt| Self::same_texture_surface(cand, rt));
             let area = i64::from(ci.width) * i64::from(ci.height);
             if best.is_none_or(|(b_rt, b_area, _)| (is_last_rt, area) > (b_rt, b_area)) {
                 best = Some((is_last_rt, area, cand));
@@ -440,9 +460,9 @@ impl<R: Renderer + 'static> TextureManager<R> {
             let dst_aspect = f64::from(di.width) / f64::from(di.height.max(1));
             let min_scale = if in_hmma_chain { 1.0 } else { 1.15 };
             let pick_best = |cands: &[&Arc<Texture<R>>]| -> Option<Arc<Texture<R>>> {
-                let mut best: Option<(bool, bool, bool, i64, &Arc<Texture<R>>)> = None;
+                let mut best: Option<(bool, bool, bool, bool, i64, &Arc<Texture<R>>)> = None;
                 for &cand in cands {
-                    if dst_imgs.iter().any(|d| Arc::ptr_eq(cand, d)) {
+                    if dst_imgs.iter().any(|d| Self::same_texture_surface(cand, d)) {
                         continue;
                     }
                     let ci = cand.info();
@@ -474,22 +494,32 @@ impl<R: Renderer + 'static> TextureManager<R> {
                     let is_last_rt = self
                         .last_gfx_color_rt
                         .as_ref()
-                        .is_some_and(|rt| Arc::ptr_eq(cand, rt));
+                        .is_some_and(|rt| Self::same_texture_surface(cand, rt));
+                    // Prefer strictly smaller low-res color render targets over
+                    // full-res 1:1 temporal history / pre-exposure buffers
+                    // (avoiding infinite exposure-amplification feedback loops
+                    // in multi-pass DLSS chains like Fire Emblem: Fortune's
+                    // Weave where a 2560x1440 history buffer is bound alongside
+                    // the real 1280x720 scene color), while keeping `is_last_rt`
+                    // highest priority so 1:1 DLAA still selects its full-res RT.
+                    let is_upscale = ci.width < di.width && ci.height < di.height;
                     // Prefer candidates matching the output aspect ratio exactly
                     // (avoiding padded DLSS latent feature textures like 960x544
                     // over the real 960x540 16:9 color render target) and matching
-                    // the destination color format.
+                    // any destination color format.
                     let exact_aspect = aspect_err < 0.005;
-                    let same_fmt = ci.format_info.format == di.format_info.format;
+                    let same_fmt = upscale_dsts
+                        .iter()
+                        .any(|d| d.info().format_info.format == ci.format_info.format);
                     let area = i64::from(ci.width) * i64::from(ci.height);
-                    let key = (is_last_rt, exact_aspect, same_fmt, area);
-                    if best.is_none_or(|(b_rt, b_asp, b_fmt, b_area, _)| {
-                        key > (b_rt, b_asp, b_fmt, b_area)
+                    let key = (is_last_rt, is_upscale, exact_aspect, same_fmt, area);
+                    if best.is_none_or(|(b_rt, b_up, b_asp, b_fmt, b_area, _)| {
+                        key > (b_rt, b_up, b_asp, b_fmt, b_area)
                     }) {
-                        best = Some((is_last_rt, exact_aspect, same_fmt, area, cand));
+                        best = Some((is_last_rt, is_upscale, exact_aspect, same_fmt, area, cand));
                     }
                 }
-                best.map(|(_, _, _, _, t)| Arc::clone(t))
+                best.map(|(_, _, _, _, _, t)| Arc::clone(t))
             };
 
             let direct: Vec<&Arc<Texture<R>>> = cs_texs.iter().chain(ro_imgs.iter()).collect();
@@ -816,6 +846,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
         };
 
         if !same_texture {
+            self.rt_settled_gen = None;
             if self.dump_gfx_draws > 0 {
                 self.frame_dump_flush_gfx();
             }
@@ -875,6 +906,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
         };
 
         if !same_texture {
+            self.rt_settled_gen = None;
             if self.dump_gfx_draws > 0 {
                 self.frame_dump_flush_gfx();
             }
@@ -1174,12 +1206,9 @@ impl<R: Renderer + 'static> TextureManager<R> {
     /// The host texture identity currently backing `texture`, or `None` if no
     /// host texture is allocated (the equivalent of a null C# `HostTexture`).
     fn host_texture_id(texture: &Arc<Texture<R>>) -> Option<HostTextureId> {
-        texture.host_texture_present().then(|| {
-            (
-                Arc::as_ptr(texture) as usize,
-                texture.invalidated_sequence(),
-            )
-        })
+        texture
+            .host_texture_sequence()
+            .map(|sequence| (Arc::as_ptr(texture) as usize, sequence))
     }
 
     /// Update host framebuffer attachments based on currently bound render
@@ -1187,17 +1216,29 @@ impl<R: Renderer + 'static> TextureManager<R> {
     /// reaches the pipeline through `_context.Renderer.Pipeline`; the pipeline
     /// is threaded in here).
     ///
-    /// Returns `true` if there is a scale mismatch in the render targets,
-    /// indicating they must be re-evaluated.
+    /// Returns `true` if there is a scale mismatch in the render targets, or one of
+    /// them was evicted while it was not in use, indicating they must be
+    /// re-evaluated.
     pub fn update_render_targets(&mut self, pipeline: &R::Pipeline) -> bool {
+        // Sampled first: a texture invalidated from here on is noticed next time.
+        let invalidate_gen = super::texture::global_texture_invalidate_gen();
+        if self.rt_settled_gen == Some(invalidate_gen) {
+            return false;
+        }
+
         let mut any_changed = false;
         let expected_scale = self.render_target_scale;
         let mut scale_mismatch = false;
+        // Host textures may still get created for targets that have none yet,
+        // which does not count as an invalidation.
+        let mut all_present = true;
 
-        let ds_texture = self.rt_depth_stencil.clone();
-        let host_ds_id = ds_texture.as_ref().and_then(Self::host_texture_id);
+        let mut host_ds_id = None;
+        if let Some(ds_texture) = &self.rt_depth_stencil {
+            host_ds_id = Self::host_texture_id(ds_texture);
+            all_present &= host_ds_id.is_some();
+            scale_mismatch |= ds_texture.is_disposed();
 
-        if let Some(ds_texture) = &ds_texture {
             if !self.rt_ds_bound {
                 ds_texture.signal_modifying(true);
                 self.rt_ds_bound = true;
@@ -1208,7 +1249,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
             self.rt_host_ds = host_ds_id;
             any_changed = true;
 
-            if let Some(ds_texture) = &ds_texture {
+            if let Some(ds_texture) = &self.rt_depth_stencil {
                 if ds_texture.scale_factor() != expected_scale {
                     scale_mismatch = true;
                 }
@@ -1216,10 +1257,12 @@ impl<R: Renderer + 'static> TextureManager<R> {
         }
 
         for index in 0..TOTAL_RENDER_TARGETS {
-            let texture = self.rt_colors[index].clone();
-            let host_id = texture.as_ref().and_then(Self::host_texture_id);
+            let texture = self.rt_colors[index].as_ref();
+            let host_id = texture.and_then(Self::host_texture_id);
+            all_present &= texture.is_none() || host_id.is_some();
 
-            if let Some(texture) = &texture {
+            if let Some(texture) = texture {
+                scale_mismatch |= texture.is_disposed();
                 if !self.rt_colors_bound[index] {
                     texture.signal_modifying(true);
                     self.rt_colors_bound[index] = true;
@@ -1230,7 +1273,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
                 self.rt_host_colors[index] = host_id;
                 any_changed = true;
 
-                if let Some(texture) = &texture {
+                if let Some(texture) = texture {
                     if texture.scale_factor() != expected_scale {
                         scale_mismatch = true;
                     }
@@ -1241,6 +1284,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
         if any_changed {
             self.bind_host_render_targets(pipeline);
         }
+        self.rt_settled_gen = all_present.then_some(invalidate_gen);
 
         scale_mismatch
     }
@@ -1251,6 +1295,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
     ///
     /// All color attachments will be unbound.
     pub fn update_render_target_depth_stencil(&mut self, pipeline: &R::Pipeline) {
+        self.rt_settled_gen = None;
         self.rt_host_colors = [None; TOTAL_RENDER_TARGETS];
         self.rt_host_ds = self
             .rt_depth_stencil
@@ -1295,6 +1340,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
     /// makes them be set as modified again on next use. Mirrors C#
     /// `TextureManager.RefreshModifiedTextures`.
     pub fn refresh_modified_textures(&mut self) {
+        self.rt_settled_gen = None;
         if let Some(ds_texture) = &self.rt_depth_stencil {
             if self.rt_ds_bound {
                 ds_texture.signal_modifying(false);
@@ -1340,6 +1386,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
         self.graphics.clear();
         self.compute.clear();
 
+        self.rt_settled_gen = None;
         self.rt_host_colors = [None; TOTAL_RENDER_TARGETS];
         self.rt_host_ds = None;
     }
@@ -1351,6 +1398,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
     /// this port; textures are owned by the texture cache, so none are
     /// host-disposed here.)
     pub fn dispose(&mut self) {
+        self.rt_settled_gen = None;
         for index in 0..TOTAL_RENDER_TARGETS {
             if self.rt_colors_bound[index] {
                 if let Some(texture) = &self.rt_colors[index] {
@@ -1664,6 +1712,29 @@ mod tests {
         assert!(mgr.update_render_targets(&pipeline));
     }
 
+    /// A target that was evicted while unbound has to be looked up again, or draws
+    /// would go nowhere.
+    #[test]
+    fn update_render_targets_reports_evicted_targets() {
+        let (ctx, pm) = make_env();
+        ctx.set_gpu_thread();
+        let mut mgr = TextureManager::<GpuMockRenderer>::new();
+        let pipeline = GpuMockPipeline;
+        let color = make_texture(&ctx, &pm, TextureScaleMode::Undesired);
+        color.create_default_host_texture();
+        color.increment_reference_count();
+        mgr.set_render_target_color(0, Some(Arc::clone(&color)), 1.0);
+        assert!(!mgr.update_render_targets(&pipeline));
+
+        mgr.refresh_modified_textures();
+        assert!(color.decrement_reference_count(), "evicted");
+        assert!(mgr.update_render_targets(&pipeline));
+        assert!(mgr.update_render_targets(&pipeline), "until it is replaced");
+
+        mgr.set_render_target_color(0, None, 1.0);
+        assert!(!mgr.update_render_targets(&pipeline));
+    }
+
     /// `refresh_modified_textures` clears the bound-state so `dispose` (which
     /// only releases still-bound targets) leaves the reference counts alone.
     #[test]
@@ -1816,5 +1887,42 @@ mod tests {
         assert!(texture.is_none());
         assert!(sampler.is_none());
         assert_eq!(texture_pool_cache.pool_count(), 1, "cached pools reused");
+    }
+
+    #[test]
+    fn same_texture_surface_matches_view_aliases_at_same_va() {
+        let ctx = Arc::new(make_test_gpu_context());
+        let pm = Arc::new(make_test_physical_memory(0x10000));
+        let mut info_a = make_info(1280, 720);
+        info_a.gpu_address = 0x81_1b8d_8000;
+        let info_b = info_a;
+        let mut info_other = make_info(2560, 1440);
+        info_other.gpu_address = 0x81_42c2_0000;
+
+        let make = |info: TextureInfo| {
+            Texture::new(
+                Arc::clone(&ctx),
+                Arc::clone(&pm),
+                info,
+                SizeInfo::new_linear(4096),
+                MultiRange::single(0x1000, 4096),
+                TextureScaleMode::Eligible,
+            )
+        };
+        let rt = make(info_a);
+        let tic_view = make(info_b);
+        let history = make(info_other);
+
+        assert!(TextureManager::<GpuMockRenderer>::same_texture_surface(
+            &rt, &rt
+        ));
+        assert!(
+            TextureManager::<GpuMockRenderer>::same_texture_surface(&rt, &tic_view),
+            "TIC view alias at identical guest VA and dimensions must match last_gfx_color_rt"
+        );
+        assert!(
+            !TextureManager::<GpuMockRenderer>::same_texture_surface(&rt, &history),
+            "distinct full-res history buffer must not match low-res render target"
+        );
     }
 }

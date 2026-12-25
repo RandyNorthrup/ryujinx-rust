@@ -202,9 +202,8 @@ impl MacroInterpreter {
     fn get_alu_reg_result(&mut self, alu_op: u32, a: i32, b: i32) -> i32 {
         // Zero-extend 32-bit operands before 64-bit arithmetic so values with
         // bit 31 set (e.g. GPU VA low words >= 0x8000_0000) do not sign-extend
-        // and corrupt the 32-bit carry/borrow flag (matches hardware MME, Yuzu
-        // `MacroInterpreterImpl::GetALUResult`, and C# `MacroJitCompiler`
-        // `OpCodes.Conv_U8`).
+        // and corrupt the 32-bit carry/borrow flag (matches hardware MME and
+        // C# `MacroJitCompiler` `OpCodes.Conv_U8`).
         let a_u64 = u64::from(a as u32);
         let b_u64 = u64::from(b as u32);
 
@@ -312,6 +311,16 @@ impl MacroInterpreter {
         let mut exiting = false;
         let mut steps = 0u32;
 
+        // Read the arguments through a slice cursor; the consumed ones are
+        // dropped from the FIFO once the program finished.
+        let args: &[FifoWord] = self.fifo.make_contiguous();
+        let mut next_arg = 0usize;
+        let mut fetch = || {
+            let word = args.get(next_arg).map_or(0, |w| w.word);
+            next_arg += 1;
+            word
+        };
+
         #[inline]
         const fn gpr(gprs: &[i32; 8], idx: usize) -> i32 {
             if idx != 0 { gprs[idx] } else { 0 }
@@ -403,7 +412,7 @@ impl MacroInterpreter {
                 match asg_op {
                     // IgnoreAndFetch
                     0 => {
-                        gprs[dst] = self.fifo.pop_front().map_or(0, |w| w.word);
+                        gprs[dst] = fetch();
                     }
                     // Move
                     1 => {
@@ -417,7 +426,7 @@ impl MacroInterpreter {
                     }
                     // FetchAndSend
                     3 => {
-                        gprs[dst] = self.fifo.pop_front().map_or(0, |w| w.word);
+                        gprs[dst] = fetch();
                         state.write(meth_addr.wrapping_mul(4), result);
                         meth_addr = meth_addr.wrapping_add(meth_incr);
                     }
@@ -429,7 +438,7 @@ impl MacroInterpreter {
                     }
                     // FetchAndSetMaddr
                     5 => {
-                        gprs[dst] = self.fifo.pop_front().map_or(0, |w| w.word);
+                        gprs[dst] = fetch();
                         meth_addr = result & 0xfff;
                         meth_incr = (result >> 12) & 0x3f;
                     }
@@ -438,7 +447,7 @@ impl MacroInterpreter {
                         gprs[dst] = result;
                         meth_addr = result & 0xfff;
                         meth_incr = (result >> 12) & 0x3f;
-                        let param = self.fifo.pop_front().map_or(0, |w| w.word);
+                        let param = fetch();
                         state.write(meth_addr.wrapping_mul(4), param);
                         meth_addr = meth_addr.wrapping_add(meth_incr);
                     }
@@ -486,6 +495,9 @@ impl MacroInterpreter {
                 exiting = true;
             }
         }
+
+        let consumed = next_arg.min(self.fifo.len());
+        self.fifo.drain(..consumed);
 
         self.gprs = gprs;
         self.meth_addr = meth_addr;
@@ -703,6 +715,32 @@ mod tests {
         interp.execute(&code, &mut state, 0);
 
         assert_eq!(interp.gprs[2], 42);
+    }
+
+    #[test]
+    fn unconsumed_arguments_stay_queued_and_missing_ones_read_zero() {
+        // R2 = fifo.pop(), R3 = fifo.pop() in the exit delay slot.
+        let code = [
+            encode(1, 0, true, 2, 0, 0),
+            encode(1, 0, false, 3, 0, 0),
+            0,
+            0,
+        ];
+
+        let mut interp = MacroInterpreter::new();
+        let mut state = MockState::new();
+        for word in [7, 8, 9] {
+            interp.fifo_mut().push_back(FifoWord::new(0, word));
+        }
+
+        interp.execute(&code, &mut state, 0);
+        assert_eq!((interp.gprs[2], interp.gprs[3]), (7, 8));
+        assert_eq!(interp.fifo_mut().len(), 1);
+
+        // The leftover argument comes first, then the FIFO runs dry.
+        interp.execute(&code, &mut state, 0);
+        assert_eq!((interp.gprs[2], interp.gprs[3]), (9, 0));
+        assert!(interp.fifo_mut().is_empty());
     }
 
     #[test]

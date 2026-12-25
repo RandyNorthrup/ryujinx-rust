@@ -846,3 +846,71 @@ figure.detail-shot-wrap { margin: 24px 0; max-width: 960px; }
 @media (max-width: 420px) {
     .faq-grid, .link-list { grid-template-columns: 1fr; }
 }
+
+/* Refresh-rate & quality-tier benchmark matrix */
+.bench-section {
+    margin: 18px 0 20px;
+    padding: 16px;
+    border-radius: 14px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+}
+.bench-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+}
+.hz-rec-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 10px;
+    margin-bottom: 14px;
+}
+.hz-rec-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 11px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.hz-rec-pass { border-left: 3px solid var(--playable); }
+.hz-rec-warn { border-left: 3px solid var(--ingame); }
+.hz-rec-gpu { font-weight: 700; font-size: 0.88rem; }
+.hz-rec-pick { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 0.86rem; }
+.hz-rec-tip { font-size: 0.78rem; }
+.hz-rec-tip code {
+    background: var(--surface-2);
+    padding: 2px 6px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    color: var(--cyan);
+}
+.hz-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 0.72rem;
+    font-weight: 800;
+    white-space: nowrap;
+}
+.hz-pass {
+    background: color-mix(in srgb, var(--playable) 18%, transparent);
+    color: var(--playable);
+    border: 1px solid var(--playable);
+}
+.hz-warn {
+    background: color-mix(in srgb, var(--ingame) 18%, transparent);
+    color: var(--ingame);
+    border: 1px solid var(--ingame);
+}
+.hz-miss {
+    background: color-mix(in srgb, var(--untested) 16%, transparent);
+    color: var(--muted);
+    border: 1px solid var(--border);
+}

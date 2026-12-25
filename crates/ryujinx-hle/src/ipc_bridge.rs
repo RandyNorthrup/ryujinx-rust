@@ -16,7 +16,7 @@ use std::sync::{Arc, RwLock};
 
 use armeilleure::memory::MemoryManager;
 use ryujinx_horizon::sf::hipc::HipcMessage;
-use ryujinx_horizon::sf::server::ServerManager;
+use ryujinx_horizon::sf::server::{ServerManager, TimeoutReply};
 use ryujinx_horizon::sf::service::RequestMemory;
 use ryujinx_kernel::kernel::KernelContext;
 use ryujinx_kernel::memory::KMemoryPermission;
@@ -329,6 +329,42 @@ pub struct SendSyncRequestOutcome {
     /// Optional event the calling guest thread should park on off-core after
     /// writing the reply (`ProcessReply::defer_wait_event`).
     pub defer_wait_event: Option<ryujinx_horizon::sf::event::ServiceEvent>,
+    /// `(address, bytes)` guest writes replacing the reply if that wait times
+    /// out (`ProcessReply::defer_timeout`). Empty when the reply stands either
+    /// way.
+    pub defer_timeout_writes: Vec<(u64, Vec<u8>)>,
+}
+
+impl SendSyncRequestOutcome {
+    /// A request no session could serve.
+    const fn unrouted() -> Self {
+        Self {
+            result: 0xF601,
+            defer_sleep_ns: 0,
+            defer_wait_event: None,
+            defer_timeout_writes: Vec::new(),
+        }
+    }
+}
+
+/// Lays a [`TimeoutReply`] out as guest writes: the packet over the IPC buffer
+/// and its receive data over the request's first output buffer.
+fn timeout_writes(
+    timeout: Option<TimeoutReply>,
+    ipc_buffer_addr: u64,
+    out_buffer: Option<(u64, u64)>,
+) -> Vec<(u64, Vec<u8>)> {
+    let Some(mut timeout) = timeout else {
+        return Vec::new();
+    };
+    let mut writes = vec![(ipc_buffer_addr, timeout.reply)];
+    if let Some((address, size)) = out_buffer {
+        timeout
+            .recv_data
+            .truncate(usize::try_from(size).unwrap_or(usize::MAX));
+        writes.push((address, timeout.recv_data));
+    }
+    writes
 }
 
 /// Variant of [`dispatch_send_sync_request`] that also updates
@@ -422,11 +458,7 @@ pub fn dispatch_send_sync_request_ex<'a, M: MemoryManager>(
                 "[ipc] h={handle:#x} kind={kind} obj={obj:?} cmd={cmd:#x} -> UNROUTED (0xF601)"
             );
         }
-        return SendSyncRequestOutcome {
-            result: 0xF601,
-            defer_sleep_ns: 0,
-            defer_wait_event: None,
-        };
+        return SendSyncRequestOutcome::unrouted();
     };
     if ipc_trace_enabled() {
         if let Ok(m) = HipcMessage::parse(&out.reply) {
@@ -485,10 +517,347 @@ pub fn dispatch_send_sync_request_ex<'a, M: MemoryManager>(
     for (address, bytes) in &out.guest_writes {
         memory.write_bytes(*address, bytes);
     }
+    let out_buffer = out
+        .defer_timeout
+        .as_ref()
+        .and_then(|_| HipcMessage::parse(&request).ok()?.out_buffer(0));
     SendSyncRequestOutcome {
         result: 0,
         defer_sleep_ns: out.defer_sleep_ns,
         defer_wait_event: out.defer_wait_event,
+        defer_timeout_writes: timeout_writes(out.defer_timeout, ipc_buffer_addr, out_buffer),
+    }
+}
+
+/// Lock-on-demand [`RequestMemory`] backed by lock-free [`ryujinx_cpu::GuestMemoryView`]
+/// so `svcSendSyncRequest` runs `ServerManager` dispatch (audio DSP, `RomFS` I/O,
+/// `nvdrv` pushbuffer prefetch, `vi` binder) without holding `KernelContext` or
+/// `HostMappedAddressSpace` locks except during rare `ldr:ro` / `jit:u` / `am`
+/// page-table calls (`server -> kernel` lock order).
+struct ThreadedBridgeMemory<'a> {
+    memory: &'a ryujinx_cpu::GuestMemoryView,
+    kernel: &'a parking_lot::Mutex<KernelContext>,
+    pid: u64,
+    dynamic_code_ranges: Option<&'a DynamicCodeRanges>,
+    invalidate_jit: Option<&'a JitRangeInvalidator<'a>>,
+}
+
+impl RequestMemory for ThreadedBridgeMemory<'_> {
+    fn read(&self, address: u64, size: usize) -> Vec<u8> {
+        self.memory.read_vec(address, size)
+    }
+
+    fn map_nro(
+        &self,
+        nro_addr: u64,
+        nro_size: u64,
+        bss_addr: u64,
+        bss_size: u64,
+    ) -> Result<u64, u32> {
+        if nro_size == 0 || (nro_size & 0xFFF) != 0 || (bss_size & 0xFFF) != 0 {
+            return Err(RO_INVALID_SIZE);
+        }
+        if (nro_addr & 0xFFF) != 0 || (bss_size != 0 && (bss_addr & 0xFFF) != 0) {
+            return Err(RO_INVALID_ADDRESS);
+        }
+        let total_size = nro_size.checked_add(bss_size).ok_or(RO_INVALID_SIZE)?;
+
+        let mut hdr = [0u8; 0x38];
+        self.memory.read(nro_addr, &mut hdr);
+        let read_u32 = |off: usize| -> u32 {
+            u32::from_le_bytes([hdr[off], hdr[off + 1], hdr[off + 2], hdr[off + 3]])
+        };
+        let (text_off, text_sz, ro_off, ro_sz, data_off, data_sz) = if read_u32(0x10) == NRO0_MAGIC
+        {
+            (
+                u64::from(read_u32(0x20)),
+                u64::from(read_u32(0x24)),
+                u64::from(read_u32(0x28)),
+                u64::from(read_u32(0x2C)),
+                u64::from(read_u32(0x30)),
+                u64::from(read_u32(0x34)),
+            )
+        } else {
+            (0, nro_size, nro_size, 0, nro_size, 0)
+        };
+
+        let mut kernel = self.kernel.lock();
+        let Some(proc) = kernel.process_mut(self.pid) else {
+            return Ok(nro_addr);
+        };
+        let mapped_addr = proc
+            .page_table
+            .find_free_code_region(total_size, NRO_GUARD_SIZE)
+            .ok_or(RO_INSUFFICIENT_ADDRESS_SPACE)?;
+
+        proc.page_table
+            .map_process_code_memory(mapped_addr, nro_addr, nro_size)
+            .map_err(|e| u32::from_ne_bytes(e.error_code().to_ne_bytes()))?;
+
+        if bss_size > 0 {
+            if let Err(err) =
+                proc.page_table
+                    .map_process_code_memory(mapped_addr + nro_size, bss_addr, bss_size)
+            {
+                let _ = proc
+                    .page_table
+                    .unmap_process_code_memory(mapped_addr, nro_addr, nro_size);
+                return Err(u32::from_ne_bytes(err.error_code().to_ne_bytes()));
+            }
+            let zeros = vec![0u8; usize::try_from(bss_size).unwrap_or(0)];
+            self.memory.write(mapped_addr + nro_size, &zeros);
+        }
+
+        if text_sz > 0 {
+            let _ = proc.page_table.set_process_memory_permission(
+                mapped_addr + text_off,
+                text_sz,
+                KMemoryPermission::READ_AND_EXECUTE,
+            );
+        }
+        if ro_sz > 0 {
+            let _ = proc.page_table.set_process_memory_permission(
+                mapped_addr + ro_off,
+                ro_sz,
+                KMemoryPermission::READ,
+            );
+        }
+        let rw_size = data_sz.saturating_add(bss_size);
+        if rw_size > 0 {
+            let _ = proc.page_table.set_process_memory_permission(
+                mapped_addr + data_off,
+                rw_size,
+                KMemoryPermission::READ_AND_WRITE,
+            );
+        }
+        drop(kernel);
+
+        if let Some(ranges) = self.dynamic_code_ranges {
+            let exec_start = mapped_addr + text_off;
+            let exec_end = exec_start.saturating_add(if text_sz > 0 { text_sz } else { nro_size });
+            if let Ok(mut guard) = ranges.write() {
+                guard.push((exec_start, exec_end));
+            }
+        }
+        if let Some(invalidate) = self.invalidate_jit {
+            invalidate(mapped_addr, mapped_addr.saturating_add(total_size));
+        }
+
+        Ok(mapped_addr)
+    }
+
+    fn unmap_nro(
+        &self,
+        mapped_addr: u64,
+        nro_addr: u64,
+        nro_size: u64,
+        bss_addr: u64,
+        bss_size: u64,
+    ) -> Result<(), u32> {
+        let end = mapped_addr.saturating_add(nro_size.saturating_add(bss_size));
+        if let Some(ranges) = self.dynamic_code_ranges {
+            if let Ok(mut guard) = ranges.write() {
+                guard.retain(|&(s, _)| s < mapped_addr || s >= end);
+            }
+        }
+        if let Some(invalidate) = self.invalidate_jit {
+            invalidate(mapped_addr, end);
+        }
+        if let Some(proc) = self.kernel.lock().process_mut(self.pid) {
+            if bss_size > 0 {
+                let _ = proc.page_table.unmap_process_code_memory(
+                    mapped_addr + nro_size,
+                    bss_addr,
+                    bss_size,
+                );
+            }
+            if nro_size > 0 {
+                let _ = proc
+                    .page_table
+                    .unmap_process_code_memory(mapped_addr, nro_addr, nro_size);
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_transfer_memory(&self, handle: i32) -> Option<(u64, u64)> {
+        self.kernel.lock().transfer_memory_region(self.pid, handle)
+    }
+
+    fn map_jit_code_memory(
+        &self,
+        handle: i32,
+        size: u64,
+        executable: bool,
+    ) -> Result<(u64, u64), u32> {
+        let (user_va, sys_va) = self
+            .kernel
+            .lock()
+            .map_jit_code_memory(self.pid, handle, size, executable)
+            .map_err(|e| u32::from_ne_bytes(e.error_code().to_ne_bytes()))?;
+        if executable {
+            let end = user_va.saturating_add(size);
+            if let Some(ranges) = self.dynamic_code_ranges {
+                if let Ok(mut guard) = ranges.write() {
+                    guard.push((user_va, end));
+                }
+            }
+            if let Some(invalidate) = self.invalidate_jit {
+                invalidate(user_va, end);
+            }
+        }
+        Ok((user_va, sys_va))
+    }
+
+    fn map_jit_transfer_memory(&self, handle: i32, size: u64) -> Result<u64, u32> {
+        self.kernel
+            .lock()
+            .map_jit_transfer_memory(self.pid, handle, size)
+            .map_err(|e| u32::from_ne_bytes(e.error_code().to_ne_bytes()))
+    }
+
+    fn alloc_jit_sandbox(&self, size: u64) -> Result<u64, u32> {
+        self.kernel
+            .lock()
+            .alloc_jit_sandbox(self.pid, size)
+            .map_err(|e| u32::from_ne_bytes(e.error_code().to_ne_bytes()))
+    }
+
+    fn invalidate_jit_range(&self, start: u64, end: u64) {
+        if let Some(invalidate) = self.invalidate_jit {
+            invalidate(start, end);
+        }
+    }
+}
+
+/// Multi-core lock-decoupled `svcSendSyncRequest` dispatcher.
+///
+/// Executes service commands (`audren`, `fs`, `nvdrv`, `vi`, `hid`) over
+/// lock-free [`ryujinx_cpu::GuestMemoryView`] without holding `kernel` or
+/// `space` locks (locking `kernel` briefly on demand only when an IPC reply
+/// hands back event handles or invokes `ldr:ro` / `jit:u` / `am` memory
+/// mapping).
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_send_sync_request_threaded<'a>(
+    server: &mut ServerManager,
+    kernel: &parking_lot::Mutex<KernelContext>,
+    pid: u64,
+    memory: &ryujinx_cpu::GuestMemoryView,
+    ipc_buffer_addr: u64,
+    handle: u32,
+    dynamic_code_ranges: Option<&DynamicCodeRanges>,
+    invalidate_jit: Option<&'a JitRangeInvalidator<'a>>,
+) -> SendSyncRequestOutcome {
+    let mut request = [0u8; IPC_BUFFER_SIZE];
+    memory.read(ipc_buffer_addr, &mut request);
+
+    let Ok(mut message) = HipcMessage::parse(&request) else {
+        if ipc_trace_enabled() {
+            eprintln!("[ipc] h={handle:#x} -> MALFORMED (0xF601)");
+        }
+        return SendSyncRequestOutcome::unrouted();
+    };
+    message.send_data = (0..message.in_buffer_count())
+        .map(|i| {
+            let (address, size) = message.in_buffer(i).unwrap_or((0, 0));
+            memory.read_vec(address, usize::try_from(size).unwrap_or(0))
+        })
+        .collect();
+    // Dispatching a domain request strips its domain header, so decode the
+    // command for the trace beforehand.
+    let traced_command = ipc_trace_enabled().then(|| cmif_in_command(&message.raw_data));
+
+    let dispatched = {
+        let bridge_memory = ThreadedBridgeMemory {
+            memory,
+            kernel,
+            pid,
+            dynamic_code_ranges,
+            invalidate_jit,
+        };
+        server.process_message(handle, &mut message, Some(&bridge_memory))
+    };
+    let Ok(out) = dispatched else {
+        if let Some((obj, cmd)) = traced_command {
+            let kind = message.kind;
+            eprintln!(
+                "[ipc] h={handle:#x} kind={kind} obj={obj:?} cmd={cmd:#x} -> UNROUTED (0xF601)"
+            );
+        }
+        return SendSyncRequestOutcome::unrouted();
+    };
+
+    // Only replies carrying handles need decoding: any that names a service
+    // event is rewritten to a kernel handle.
+    let mut rewritten_reply: Option<Vec<u8>> = None;
+    if HipcMessage::packet_has_handles(&out.reply) {
+        if let Ok(m) = HipcMessage::parse(&out.reply) {
+            if let Some((obj, cmd)) = traced_command {
+                eprintln!(
+                    "[ipc-handles] from h={handle:#x} obj={obj:?} cmd={cmd:#x}: move={:x?} copy={:x?}",
+                    m.move_handles, m.copy_handles
+                );
+            }
+            let has_service_event = m
+                .copy_handles
+                .iter()
+                .chain(m.move_handles.iter())
+                .any(|&h| server.event_readable(h).is_some());
+            if has_service_event {
+                let mut kernel_guard = kernel.lock();
+                rewritten_reply = Some(bridge_event_handles(
+                    server,
+                    &mut kernel_guard,
+                    pid,
+                    &request,
+                    &out.reply,
+                ));
+            }
+        }
+    }
+    let reply_slice: &[u8] = rewritten_reply.as_deref().unwrap_or(&out.reply);
+    memory.write(ipc_buffer_addr, reply_slice);
+    ipc_trace(handle, &request, reply_slice);
+
+    if !out.recv_data.is_empty() || !out.inline_recv_data.is_empty() {
+        for (index, data) in [out.recv_data, out.inline_recv_data]
+            .into_iter()
+            .enumerate()
+        {
+            if data.is_empty() {
+                continue;
+            }
+            let Some((address, size)) = message.out_buffer(index) else {
+                continue;
+            };
+            let limit = usize::try_from(size).unwrap_or(data.len());
+            if ipc_trace_enabled() {
+                use std::fmt::Write as _;
+                let head = data.iter().take(16).fold(String::new(), |mut acc, b| {
+                    let _ = write!(acc, "{b:02x}");
+                    acc
+                });
+                eprintln!(
+                    "[bridge-recv] out[{index}] -> {address:#x} limit={limit:#x} len={:#x} head={head}",
+                    data.len()
+                );
+            }
+            let write_len = data.len().min(limit);
+            memory.write(address, &data[..write_len]);
+        }
+    }
+    for (address, bytes) in &out.guest_writes {
+        memory.write(*address, bytes);
+    }
+    SendSyncRequestOutcome {
+        result: 0,
+        defer_sleep_ns: out.defer_sleep_ns,
+        defer_wait_event: out.defer_wait_event,
+        defer_timeout_writes: timeout_writes(
+            out.defer_timeout,
+            ipc_buffer_addr,
+            message.out_buffer(0),
+        ),
     }
 }
 

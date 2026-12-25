@@ -85,6 +85,24 @@ impl KReadableEvent {
         (std::mem::take(&mut self.waiters), self.on_signal.clone())
     }
 
+    /// Signals the event from a host thread, which cannot reschedule guest
+    /// threads itself, returning the wake hook only when a thread is parked on
+    /// the event.
+    ///
+    /// Waiters stay registered until the kernel delivers the wake, so an event
+    /// cleared before that delivery still fires the hook on its next signal.
+    pub fn signal_from_host(&mut self) -> Option<EventSignalHook> {
+        if self.signaled {
+            return None;
+        }
+        self.signaled = true;
+        if self.waiters.is_empty() {
+            None
+        } else {
+            self.on_signal.clone()
+        }
+    }
+
     /// Signals the event from a guest `svcSignalEvent`, returning threads to
     /// wake, the coordinator wake hook (if newly transitioned), and the
     /// guest-signal doorbell listener (always returned if installed so back-to-back
@@ -200,6 +218,40 @@ mod tests {
         assert_eq!(event.signal(), Vec::<u32>::new());
         assert_eq!(event.signal(), Vec::<u32>::new());
         assert!(event.is_signaled());
+    }
+
+    #[test]
+    fn host_signal_wakes_only_when_a_thread_waits() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&wakes);
+        let mut event = KReadableEvent::new();
+        event.set_on_signal(Arc::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }));
+        let signal = |event: &mut KReadableEvent| {
+            if let Some(wake) = event.signal_from_host() {
+                wake();
+            }
+        };
+
+        signal(&mut event);
+        assert!(event.is_signaled());
+        assert_eq!(wakes.load(Ordering::Relaxed), 0, "nobody to wake");
+
+        // The waiter survives a signal that is cleared before the kernel
+        // delivers it, so the next signal still wakes.
+        event.clear();
+        event.add_waiter(3);
+        signal(&mut event);
+        signal(&mut event);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1, "latched: one transition");
+        event.clear();
+        signal(&mut event);
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+        assert!(event.has_waiter(3));
     }
 
     #[test]

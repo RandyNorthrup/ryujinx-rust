@@ -74,6 +74,15 @@ const VERTEX_BUFFER_FIRST_METHOD_OFFSET: i32 = 0x35d;
 /// `DrawManager.IndexBufferCountMethodOffset`).
 const INDEX_BUFFER_COUNT_METHOD_OFFSET: i32 = 0x5f8;
 
+/// Whether tessellation draw tracing is enabled (`RYUJINX_GTS_TRACE`).
+///
+/// Cached: this is checked on every draw, and an environment lookup costs
+/// hundreds of nanoseconds on Windows.
+fn gts_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RYUJINX_GTS_TRACE").is_some())
+}
+
 // ---------------------------------------------------------------------------
 // EngineContext
 // ---------------------------------------------------------------------------
@@ -719,7 +728,7 @@ where
             primitive_type_topology(primitive_type_raw)
         };
 
-        if std::env::var_os("RYUJINX_GTS_TRACE").is_some()
+        if gts_trace_enabled()
             && (engine.state.field::<u32>(
                 offset_of!(ThreedClassState, shader_state)
                     + 3 * core::mem::size_of::<super::state_structs::ShaderState>(),
@@ -1087,7 +1096,7 @@ where
         first_instance: i32,
         indexed: bool,
     ) {
-        if std::env::var_os("RYUJINX_GTS_TRACE").is_some()
+        if gts_trace_enabled()
             && (engine.state.field::<u32>(
                 offset_of!(ThreedClassState, shader_state)
                     + 3 * core::mem::size_of::<super::state_structs::ShaderState>(),
@@ -1300,6 +1309,8 @@ where
                 first_instance,
                 indexed,
             );
+            // The emulation assigns its own uniform and storage buffers.
+            deps.buffer_manager.rebind_compute();
 
             if engine.draw_state.geometry_as_compute.is_some() {
                 // Geometry draws need to change the topology, so we need to
@@ -1864,7 +1875,7 @@ where
         index_count: i32,
         draw_type: IndirectDrawType,
     ) {
-        if std::env::var_os("RYUJINX_GTS_TRACE").is_some()
+        if gts_trace_enabled()
             && (engine.state.field::<u32>(
                 offset_of!(ThreedClassState, shader_state)
                     + 3 * core::mem::size_of::<super::state_structs::ShaderState>(),
@@ -2438,6 +2449,7 @@ mod tests {
     use ryujinx_graphics_gal::enums::IndexType;
 
     use super::*;
+    use crate::engine::guest_write_journal::GuestWriteJournal;
     use crate::engine::test_utils::MockRenderer;
     use crate::gpu_context::GpuContext;
     use crate::graphics_config::GraphicsConfig;
@@ -2454,6 +2466,7 @@ mod tests {
     /// Everything a draw needs, owned by the test (the same shape as the
     /// state updater's test fixture, plus the draw manager itself).
     struct Fx {
+        guest_writes: GuestWriteJournal,
         ctx: Arc<GpuContext<MockRenderer>>,
         phys: Arc<PhysicalMemory>,
         mm: Arc<MemoryManager>,
@@ -2501,6 +2514,7 @@ mod tests {
             draw: DrawState::new(),
             dm: DrawManager::new(),
             bm: BufferManager::new(),
+            guest_writes: GuestWriteJournal::default(),
             ctx,
             phys,
             mm,
@@ -2523,6 +2537,7 @@ mod tests {
                 sampler_pool_cache: &mut $fx.spc,
                 shader_cache: &mut $fx.sc,
                 support_buffer_updater: &mut $fx.sbu,
+                guest_writes: &$fx.guest_writes,
             }
         };
     }

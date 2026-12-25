@@ -94,6 +94,54 @@ pub enum AssignmentOperation {
 pub enum MacroHleFunctionName {
     /// No HLE function.
     None,
+    /// Ampere NVN2 `slot=0x01`: bind uniform buffer to stage slot + DRAM mirror.
+    AmpereBindUniformBuffer,
+    /// Ampere NVN2 `slot=0x04`: bind shader program with fast-path ID check + DRAM cache.
+    AmpereBindShaderProgram,
+    /// Ampere NVN2 `slot=0x06`: clear color/depth surface across `layer_count` consecutive layers.
+    AmpereClearSurfaceLayered,
+    /// Ampere NVN2 `slot=0x08`: TSC cache invalidation (`dram[0x548..=0x54a]` diff -> `0x12c8=0x19`).
+    AmpereUpdateTscCache,
+    /// Ampere NVN2 `slot=0x0e`: update uniform buffer selector from `dram[0x543]` & `dram[0x53c+arg0]`.
+    AmpereUpdateUniformBufferState,
+    /// Ampere NVN2 `slot=0x14`: update clip-distance / viewport-clip DRAM cache + registers.
+    AmpereSetClipDistances,
+    /// Ampere NVN2 `slot=0x15`: write render-enable condition (`0x1558 = arg0`).
+    AmpereSetRenderEnableCondition,
+    /// Ampere NVN2 `slot=0x17`: unpack 8 4-bit fields into `0x1380..0x1390` + `0x1598..0x15a4`.
+    AmpereSetBlendSwizzle,
+    /// Ampere NVN2 `slot=0x1a`: fixed clear/blit state register burst (`0xff4..0x1a00`).
+    AmpereSetClearBlitState,
+    /// Ampere NVN2 `slot=0x1b`: update uniform buffer selector (`size=0x900`, `dram[0x537]`, `off=arg0<<2`).
+    AmpereUpdateUniformBufferStateCbu,
+    /// Ampere NVN2 `slot=0x1d`: unbind shader program (`dram[0x500+4*idx]=0`, disable stage).
+    AmpereUnbindShaderProgram,
+    /// Ampere NVN2 `slot=0x25`: non-indexed single-instance draw (`topology, first_vertex, count`).
+    AmpereDrawArrays,
+    /// Ampere NVN2 `slot=0x51`: direct mesh draw (`count, first`).
+    AmpereDrawMeshTasks,
+    /// Ampere NVN2 `slot=0x2e`: update RT control (`0x360/0x364`) clamped against `dram[0x53a]`.
+    AmpereSetRtControl,
+    /// Ampere NVN2 `slot=0x34`: write single word `dram[arg0] = arg1` (3D & Compute).
+    AmpereWriteDram1,
+    /// Ampere NVN2 `slot=0x35`: write two words `dram[arg0..=arg0+1] = [arg1, arg2]` (3D & Compute).
+    AmpereWriteDram2,
+    /// Ampere NVN2 `slot=0x3b`: compute dispatch from an inline QMD splicing `dram[0x20..=0x26]`.
+    AmpereDispatchInlineQmd,
+    /// Ampere NVN2 `slot=0x3d`: bulk compute Inline-to-Memory UBO upload splicing `dram[0x20..=0x22]`.
+    AmpereComputeUploadInlineUbo,
+    /// Ampere NVN2 `slot=0x49`: update `dram[0x54b]` and conditionally flush `0x11f4=0`.
+    AmpereSetRasterStateFlag,
+    /// Ampere NVN2 `slot=0x4b`: upload vertex attribute formats (`0x1160+`) and zero unused tail.
+    AmpereSetVertexAttribs,
+    /// Ampere NVN2 `slot=0x4d`: upload vertex buffer streams (`0x1c00`/`0x1c0c`/`0x1880`) and zero tail.
+    AmpereSetVertexBuffers,
+    /// Ampere NVN2 `slot=0x53`: bulk write `count` words into `dram[start..]` (3D & Compute).
+    AmpereWriteDramBulk,
+    /// Ampere NVN2 `slot=0x67`: update `dram[0x54f]` high 16 bits and emit `0x1534`.
+    AmpereSetRenderEnableFlag,
+    /// Ampere NVN2 `slot=0x6b`: masked bitfield update of `dram[0x545]` and emit `0x11f0`.
+    AmpereUpdateMaskedStateFlag,
     /// Bind shader program.
     BindShaderProgram,
     /// Clear color target.

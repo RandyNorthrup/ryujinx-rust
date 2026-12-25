@@ -21,7 +21,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ryujinx_graphics_gpu::synchronization::{
     MAX_HARDWARE_SYNCPOINTS, SynchronizationManager, SyncpointWaiterHandle,
 };
-use ryujinx_horizon::services::syncpoints::{GpuSyncpoints, WaitResult, WaiterHandle};
+use ryujinx_horizon::services::syncpoints::{
+    GpuSyncpoints, IncrementObserver, WaitResult, WaiterHandle,
+};
 
 /// A registered callback awaiting its threshold: taken (at most once) by
 /// whichever of "the syncpoint fired" and "the caller unregistered" wins.
@@ -86,6 +88,13 @@ impl GpuSyncpoints for GpuBackedSyncpoints {
 
     fn increment(&self, id: usize) -> Option<u32> {
         (id < MAX_HARDWARE_SYNCPOINTS).then(|| self.manager.increment_syncpoint(syncpoint_id(id)))
+    }
+
+    fn set_increment_observer(&self, observer: IncrementObserver) {
+        // On the manager, so it also sees the increments the GPU makes there
+        // without going through this adapter.
+        self.manager
+            .set_shm_observer(Some(Arc::new(move |id, _value| observer(id as usize))));
     }
 
     fn wait(&self, id: usize, threshold: u32) -> WaitResult {
@@ -385,6 +394,37 @@ mod tests {
         );
         sp.increment(6);
         assert_eq!(second_fired.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn increment_observer_sees_gpu_side_increments_before_waiters_do() {
+        let manager = Arc::new(SynchronizationManager::new());
+        let sp = Arc::new(GpuBackedSyncpoints::new(Arc::clone(&manager)));
+        let last = Arc::new(AtomicU32::new(0));
+        let (observed, source) = (Arc::clone(&last), Arc::downgrade(&sp));
+        sp.set_increment_observer(Arc::new(move |id| {
+            if id == 5 {
+                let value = source.upgrade().and_then(|sp| sp.read(id));
+                observed.store(value.unwrap_or(0), Ordering::SeqCst);
+            }
+        }));
+
+        assert_eq!(sp.increment(5), Some(1));
+        assert_eq!(last.load(Ordering::SeqCst), 1);
+        assert_eq!(sp.increment(MAX_HARDWARE_SYNCPOINTS), None);
+
+        let seen_by_waiter = Arc::new(AtomicU32::new(0));
+        let (seen, published) = (Arc::clone(&seen_by_waiter), Arc::clone(&last));
+        sp.register_callback(
+            5,
+            2,
+            Box::new(move || seen.store(published.load(Ordering::SeqCst), Ordering::SeqCst)),
+        )
+        .expect("queued");
+        // The way the GPU advances it: on the manager, not through the adapter.
+        manager.increment_syncpoint(5);
+        assert_eq!(last.load(Ordering::SeqCst), 2);
+        assert_eq!(seen_by_waiter.load(Ordering::SeqCst), 2);
     }
 
     #[test]

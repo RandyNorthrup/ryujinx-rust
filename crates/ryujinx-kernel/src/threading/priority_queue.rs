@@ -27,6 +27,7 @@ pub struct KPriorityQueue {
     suggested: Vec<[VecDeque<ThreadId>; PRIORITIES_COUNT]>,
     scheduled_prio_mask: Vec<u64>,
     suggested_prio_mask: Vec<u64>,
+    scheduled_count: Vec<usize>,
 }
 
 fn empty_priorities() -> [VecDeque<ThreadId>; PRIORITIES_COUNT] {
@@ -50,6 +51,7 @@ impl KPriorityQueue {
             suggested: (0..cores).map(|_| empty_priorities()).collect(),
             scheduled_prio_mask: vec![0; cores],
             suggested_prio_mask: vec![0; cores],
+            scheduled_count: vec![0; cores],
         }
     }
 
@@ -61,6 +63,7 @@ impl KPriorityQueue {
         let queue = &mut self.scheduled[core][prio];
         if !queue.contains(&thread) {
             queue.push_back(thread);
+            self.scheduled_count[core] += 1;
         }
         self.scheduled_prio_mask[core] |= 1u64 << prio;
     }
@@ -71,7 +74,9 @@ impl KPriorityQueue {
             return;
         }
         let queue = &mut self.scheduled[core][prio];
-        remove_thread(queue, thread);
+        if !remove_thread(queue, thread) {
+            self.scheduled_count[core] += 1;
+        }
         queue.push_front(thread);
         self.scheduled_prio_mask[core] |= 1u64 << prio;
     }
@@ -81,7 +86,9 @@ impl KPriorityQueue {
         if prio >= PRIORITIES_COUNT || core >= self.scheduled.len() {
             return;
         }
-        remove_thread(&mut self.scheduled[core][prio], thread);
+        if remove_thread(&mut self.scheduled[core][prio], thread) {
+            self.scheduled_count[core] = self.scheduled_count[core].saturating_sub(1);
+        }
         if self.scheduled[core][prio].is_empty() {
             self.scheduled_prio_mask[core] &= !(1u64 << prio);
         }
@@ -173,6 +180,52 @@ impl KPriorityQueue {
         core < self.scheduled_prio_mask.len() && self.scheduled_prio_mask[core] != 0
     }
 
+    /// Total number of scheduled runnable threads on `core` across all priorities.
+    #[must_use]
+    pub fn scheduled_count(&self, core: usize) -> usize {
+        self.scheduled_count.get(core).copied().unwrap_or(0)
+    }
+
+    /// Number of runnable threads in `core`'s highest-priority non-empty bucket
+    /// (`0` if `core` is idle). Used to detect lock-free no-op `svcSleepThread(0)`
+    /// yields when no same-priority sibling exists on `core`.
+    #[must_use]
+    pub fn highest_scheduled_bucket_len(&self, core: usize) -> usize {
+        if core >= self.scheduled.len() {
+            return 0;
+        }
+        let mask = self.scheduled_prio_mask[core];
+        if mask == 0 {
+            return 0;
+        }
+        let prio = mask.trailing_zeros() as usize;
+        self.scheduled[core][prio].len()
+    }
+
+    /// `true` if `core` has any suggested threads eligible to migrate to it.
+    #[must_use]
+    pub fn has_suggested(&self, core: usize) -> bool {
+        core < self.suggested_prio_mask.len() && self.suggested_prio_mask[core] != 0
+    }
+
+    /// Visit suggested threads that may migrate to `core` in descending priority
+    /// order without heap allocation, stopping early when `visitor` returns `false`.
+    pub fn for_each_suggested(&self, core: usize, mut visitor: impl FnMut(ThreadId) -> bool) {
+        if core >= self.suggested.len() {
+            return;
+        }
+        let mut mask = self.suggested_prio_mask[core];
+        while mask != 0 {
+            let prio = mask.trailing_zeros() as usize;
+            mask &= !(1u64 << prio);
+            for &tid in &self.suggested[core][prio] {
+                if !visitor(tid) {
+                    return;
+                }
+            }
+        }
+    }
+
     /// Scheduled threads on `core` in descending priority order.
     #[must_use]
     pub fn scheduled_threads(&self, core: usize) -> Vec<ThreadId> {
@@ -247,7 +300,15 @@ mod tests {
         q.suggest(8, 2, 7);
         // Suggestions don't make a core's scheduled set non-empty.
         assert!(!q.has_scheduled(2));
+        assert!(q.has_suggested(2));
+        let mut visited = Vec::new();
+        q.for_each_suggested(2, |tid| {
+            visited.push(tid);
+            true
+        });
+        assert_eq!(visited, q.suggested_threads(2));
         q.unsuggest(8, 2, 7);
+        assert!(!q.has_suggested(2));
     }
 
     #[test]
@@ -258,5 +319,34 @@ mod tests {
         assert_eq!(q.highest_scheduled(0), Some(1));
         assert_eq!(q.highest_scheduled(3), Some(2));
         assert_eq!(q.highest_scheduled(1), None);
+    }
+
+    #[test]
+    fn scheduled_counts_and_highest_bucket_len_stay_exact() {
+        let mut q = KPriorityQueue::new(4);
+        assert_eq!(q.scheduled_count(0), 0);
+        assert_eq!(q.highest_scheduled_bucket_len(0), 0);
+        q.schedule(20, 0, 1);
+        q.schedule(30, 0, 2);
+        assert_eq!(q.scheduled_count(0), 2);
+        // Only one thread at the highest priority (20), even though prio 30 has a thread.
+        assert_eq!(q.highest_scheduled_bucket_len(0), 1);
+        q.schedule(20, 0, 3);
+        assert_eq!(q.scheduled_count(0), 3);
+        assert_eq!(q.highest_scheduled_bucket_len(0), 2);
+        // Duplicate schedule / prepend does not double-count.
+        q.schedule(20, 0, 3);
+        q.schedule_prepend(20, 0, 3);
+        assert_eq!(q.scheduled_count(0), 3);
+        assert_eq!(q.highest_scheduled_bucket_len(0), 2);
+        q.unschedule(20, 0, 1);
+        assert_eq!(q.scheduled_count(0), 2);
+        assert_eq!(q.highest_scheduled_bucket_len(0), 1);
+        q.unschedule(20, 0, 3);
+        assert_eq!(q.scheduled_count(0), 1);
+        assert_eq!(q.highest_scheduled_bucket_len(0), 1);
+        q.unschedule(30, 0, 2);
+        assert_eq!(q.scheduled_count(0), 0);
+        assert_eq!(q.highest_scheduled_bucket_len(0), 0);
     }
 }

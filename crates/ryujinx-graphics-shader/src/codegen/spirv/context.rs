@@ -28,6 +28,7 @@ use crate::translation::host_capabilities::HostCapabilities;
 use crate::translation::shader_definitions::ShaderDefinitions;
 use crate::translation::target::TargetApi;
 
+use super::bda::{self, BdaHelper, BdaPage};
 use super::types::{ImageDeclaration, SamplerDeclaration};
 
 // -----------------------------------------------------------------------
@@ -87,9 +88,16 @@ pub struct HmmaBatchScratch {
     pub ptr_u32: Word,
 }
 
+/// Cache key `(sources_count, c0, c1, c2, c3)` for constant-index UBO loads.
+pub type CbLoadKey = (u8, i32, i32, i32, i32);
+
+/// Single block-scoped map of constant-index UBO loads.
+type CbLoadScope = HashMap<CbLoadKey, (Word, AggregateType)>;
+
 /// Central context for SPIR-V code generation.
 ///
 /// Owns the SPIR-V module and all declaration lookup tables.
+#[allow(clippy::struct_excessive_bools)]
 pub struct CodeGenContext<'a> {
     /// The SPIR-V module being built.
     pub module: Module,
@@ -145,8 +153,30 @@ pub struct CodeGenContext<'a> {
     locals: HashMap<NodeId, Word>,
     /// Single-def strictly-dominating locals emitted directly as SPIR-V SSA values (no `OpVariable`).
     ssa_locals: HashSet<NodeId>,
-    /// Recorded SPIR-V SSA value `Word` for each SSA-promoted local once its assignment executes.
-    ssa_local_values: HashMap<NodeId, Word>,
+    /// Recorded SPIR-V SSA `(value, native_type)` for each SSA-promoted local
+    /// once its single assignment executes (avoids premature `OpBitcast` churn).
+    ssa_local_values: HashMap<NodeId, (Word, AggregateType)>,
+    /// Tracks the pre-bitcast `(origin_type, origin_word)` for emitted `OpBitcast`
+    /// results so round-trip (`S32 -> U32 -> S32`) and chained bitcasts collapse.
+    bitcast_origins: HashMap<Word, (AggregateType, Word)>,
+    /// Tracks `OpLogicalNot` input -> result origins so double negation `!!x -> x` collapses.
+    logical_not_origins: HashMap<Word, Word>,
+    /// Block-scoped cache of constant-index `ConstantBuffer` loads `(len, c0, c1, c2, c3) -> (word, type)`.
+    /// Every entry is guaranteed to strictly dominate all uses in the active and nested scopes.
+    cb_load_scopes: Vec<CbLoadScope>,
+    /// Block-scoped cache of `(origin_word, target_type) -> bitcast_word`.
+    bitcast_scopes: Vec<HashMap<(Word, AggregateType), Word>>,
+    /// SSA locals that hold the same value in every invocation of the draw or
+    /// dispatch (only tracked when `tracks_uniform_locals` is set).
+    uniform_ssa_locals: HashSet<NodeId>,
+    /// `OpIAdd` result -> `(base, constant offset)`, used to spot global memory
+    /// addresses that are likely to share a guest page.
+    address_offsets: HashMap<Word, (Word, i32)>,
+    /// Bases of a non-constant sum -> `(result, constant offset)` of its first
+    /// occurrence, so repeated `reg + ureg` address math maps to one base.
+    address_sums: HashMap<(Word, Word), (Word, i32)>,
+    /// Block-scoped guest pages already walked, keyed by address base.
+    bda_page_scopes: Vec<Vec<(Word, BdaPage)>>,
     /// Argument index -> SPIR-V parameter variable `Word`.
     func_args: HashMap<usize, Word>,
     /// Function index -> (`StructuredFunction`, SPIR-V function ID).
@@ -170,6 +200,20 @@ pub struct CodeGenContext<'a> {
     /// Whether `SPV_EXT_descriptor_indexing` and its non-uniform capabilities
     /// have already been added to this SPIR-V module.
     pub was_non_uniform_access_declared: bool,
+    /// `*ArrayDynamicIndexing` capabilities already added to this module.
+    pub dynamic_indexing_caps: Vec<spv_generator::spirv::Capability>,
+    /// Whether the shader indexes descriptor arrays, making it worthwhile to
+    /// track which SSA locals are dynamically uniform.
+    pub tracks_uniform_locals: bool,
+    /// Whether the shader writes memory that a storage-buffer load may alias.
+    pub writes_buffers: bool,
+    /// Whether the shader accesses global memory through the BDA page table.
+    pub uses_global_bda: bool,
+    /// Global memory helper functions requested so far and their SPIR-V ids.
+    pub bda_helpers: Vec<(BdaHelper, Word)>,
+    /// Lazily-declared `Block` struct holding a single `u32`, shared by the BDA
+    /// and spilled shared-memory pointer types.
+    word_block_struct: Option<Word>,
     /// Lazily-declared `(u64_block_ptr, u64_field_ptr, u32_block_ptr, u32_field_ptr)`
     /// `PhysicalStorageBuffer` pointer types for BDA page-table global memory helpers.
     pub bda_pointer_types: Option<(Word, Word, Word, Word)>,
@@ -221,6 +265,14 @@ impl<'a> CodeGenContext<'a> {
             locals: HashMap::new(),
             ssa_locals: HashSet::new(),
             ssa_local_values: HashMap::new(),
+            bitcast_origins: HashMap::new(),
+            logical_not_origins: HashMap::new(),
+            cb_load_scopes: Vec::new(),
+            bitcast_scopes: Vec::new(),
+            uniform_ssa_locals: HashSet::new(),
+            address_offsets: HashMap::new(),
+            address_sums: HashMap::new(),
+            bda_page_scopes: Vec::new(),
             func_args: HashMap::new(),
             functions: HashMap::new(),
             block_labels: HashMap::new(),
@@ -230,6 +282,12 @@ impl<'a> CodeGenContext<'a> {
             may_have_returned: false,
             uniform_barriers: std::collections::HashSet::new(),
             was_non_uniform_access_declared: false,
+            dynamic_indexing_caps: Vec::new(),
+            tracks_uniform_locals: false,
+            writes_buffers: false,
+            uses_global_bda: false,
+            bda_helpers: Vec::new(),
+            word_block_struct: None,
             bda_pointer_types: None,
             smem_bda_pointer_types: None,
             hmma_batch_scratch: None,
@@ -237,6 +295,28 @@ impl<'a> CodeGenContext<'a> {
             shared_mem_bda_stride_bytes: 0,
             current_shared_mem_bda_base: None,
         }
+    }
+
+    /// Lazily creates the `Block`-decorated `struct { u32 }`.
+    ///
+    /// `rspirv` deduplicates identical structs, so decorating it once per user
+    /// would repeat `Offset` on the same member, which is invalid SPIR-V.
+    fn ensure_word_block_struct(&mut self) -> Word {
+        if let Some(ty) = self.word_block_struct {
+            return ty;
+        }
+        let u32_ty = self.type_u32();
+        let ty = self.module.type_struct([u32_ty]);
+        self.module
+            .decorate(ty, spv_generator::spirv::Decoration::Block, []);
+        self.module.member_decorate(
+            ty,
+            0,
+            spv_generator::spirv::Decoration::Offset,
+            [spv_generator::Operand::LiteralBit32(0)],
+        );
+        self.word_block_struct = Some(ty);
+        ty
     }
 
     /// Lazily creates and caches the `Block`-decorated `PhysicalStorageBuffer`
@@ -267,15 +347,7 @@ impl<'a> CodeGenContext<'a> {
         );
 
         let u32_ty = self.type_u32();
-        let u32_struct = self.module.type_struct([u32_ty]);
-        self.module
-            .decorate(u32_struct, spv_generator::spirv::Decoration::Block, []);
-        self.module.member_decorate(
-            u32_struct,
-            0,
-            spv_generator::spirv::Decoration::Offset,
-            [spv_generator::Operand::LiteralBit32(0)],
-        );
+        let u32_struct = self.ensure_word_block_struct();
         let u32_block_ptr = self.module.type_pointer(
             None,
             spv_generator::spirv::StorageClass::PhysicalStorageBuffer,
@@ -299,15 +371,7 @@ impl<'a> CodeGenContext<'a> {
             return types;
         }
         let u32_ty = self.type_u32();
-        let u32_struct = self.module.type_struct([u32_ty]);
-        self.module
-            .decorate(u32_struct, spv_generator::spirv::Decoration::Block, []);
-        self.module.member_decorate(
-            u32_struct,
-            0,
-            spv_generator::spirv::Decoration::Offset,
-            [spv_generator::Operand::LiteralBit32(0)],
-        );
+        let u32_struct = self.ensure_word_block_struct();
         self.module.member_decorate(
             u32_struct,
             0,
@@ -338,7 +402,132 @@ impl<'a> CodeGenContext<'a> {
         self.locals.clear();
         self.ssa_locals.clear();
         self.ssa_local_values.clear();
+        self.bitcast_origins.clear();
+        self.logical_not_origins.clear();
+        self.cb_load_scopes.clear();
+        self.bitcast_scopes.clear();
+        self.uniform_ssa_locals.clear();
+        self.address_offsets.clear();
+        self.address_sums.clear();
+        self.bda_page_scopes.clear();
         self.func_args.clear();
+    }
+
+    /// Push a new dominating value-reuse scope for an AST block.
+    pub fn push_value_scope(&mut self) {
+        self.cb_load_scopes.push(HashMap::new());
+        self.bitcast_scopes.push(HashMap::new());
+        self.bda_page_scopes.push(Vec::new());
+    }
+
+    /// Pop the current dominating value-reuse scope upon leaving an AST block.
+    pub fn pop_value_scope(&mut self) {
+        self.cb_load_scopes.pop();
+        self.bitcast_scopes.pop();
+        self.bda_page_scopes.pop();
+    }
+
+    /// Look up a cached constant-index constant-buffer load in the dominating scope chain.
+    #[must_use]
+    pub fn get_cached_cb_load(&self, key: CbLoadKey) -> Option<(Word, AggregateType)> {
+        for scope in self.cb_load_scopes.iter().rev() {
+            if let Some(&val) = scope.get(&key) {
+                return Some(val);
+            }
+        }
+        None
+    }
+
+    /// Cache a constant-index constant-buffer load in the current dominating scope.
+    pub fn cache_cb_load(&mut self, key: CbLoadKey, value: Word, var_type: AggregateType) {
+        if let Some(scope) = self.cb_load_scopes.last_mut() {
+            scope.insert(key, (value, var_type));
+        }
+    }
+
+    /// Record `result = lhs + rhs`; each operand carries its value when constant.
+    pub fn record_int_add(
+        &mut self,
+        result: Word,
+        lhs: (Word, Option<i32>),
+        rhs: (Word, Option<i32>),
+    ) {
+        let origin = match (lhs, rhs) {
+            ((value, None), (_, Some(imm))) | ((_, Some(imm)), (value, None)) => {
+                let (base, offset) = self.resolve_address_offset(value);
+                (base, offset.wrapping_add(imm))
+            }
+            ((a, None), (b, None)) => {
+                let (base_a, offset_a) = self.resolve_address_offset(a);
+                let (base_b, offset_b) = self.resolve_address_offset(b);
+                let offset = offset_a.wrapping_add(offset_b);
+                let key = (base_a.min(base_b), base_a.max(base_b));
+                let (base, base_offset) = *self.address_sums.entry(key).or_insert((result, offset));
+                (base, offset.wrapping_sub(base_offset))
+            }
+            ((_, Some(_)), (_, Some(_))) => return,
+        };
+        self.address_offsets.insert(result, origin);
+    }
+
+    /// Split `value` into the `(base, constant offset)` it was computed from,
+    /// looking through bitcasts.
+    #[must_use]
+    pub fn resolve_address_offset(&self, value: Word) -> (Word, i32) {
+        let value = self
+            .bitcast_origins
+            .get(&value)
+            .map_or(value, |&(_, origin)| origin);
+        self.address_offsets
+            .get(&value)
+            .copied()
+            .unwrap_or((value, 0))
+    }
+
+    /// Look up a dominating page walk whose address is less than one page away
+    /// from `base + offset`.
+    #[must_use]
+    pub fn get_cached_bda_page(&self, base: Word, offset: i32) -> Option<BdaPage> {
+        self.bda_page_scopes
+            .iter()
+            .rev()
+            .flat_map(|scope| scope.iter().rev())
+            .find(|(page_base, page)| {
+                *page_base == base
+                    && page.offset.wrapping_sub(offset).unsigned_abs() < bda::PAGE_SIZE
+            })
+            .map(|&(_, page)| page)
+    }
+
+    /// Cache a page walk in the current dominating scope.
+    pub fn cache_bda_page(&mut self, base: Word, page: BdaPage) {
+        if let Some(scope) = self.bda_page_scopes.last_mut() {
+            scope.push((base, page));
+        }
+    }
+
+    /// Get the SPIR-V id of a global memory helper, requesting its body on first use.
+    pub fn bda_helper(&mut self, helper: BdaHelper) -> Word {
+        if let Some(&(_, id)) = self.bda_helpers.iter().find(|(h, _)| *h == helper) {
+            return id;
+        }
+        let id = self.module.id();
+        self.bda_helpers.push((helper, id));
+        id
+    }
+
+    /// Emit `OpLogicalNot`, collapsing double negation `!!x -> x`.
+    pub fn emit_logical_not(&mut self, value: Word) -> Word {
+        if let Some(&orig) = self.logical_not_origins.get(&value) {
+            return orig;
+        }
+        let bool_ty = self.module.type_bool();
+        let res = self
+            .module
+            .logical_not(bool_ty, value)
+            .expect("logical_not");
+        self.logical_not_origins.insert(res, value);
+        res
     }
 
     /// Register the set of single-def strictly-dominating locals that are
@@ -353,9 +542,32 @@ impl<'a> CodeGenContext<'a> {
         self.ssa_locals.contains(&local_id)
     }
 
-    /// Record the SPIR-V SSA value `Word` produced by `local_id`'s single assignment.
-    pub fn set_ssa_local_value(&mut self, local_id: NodeId, spv_val: Word) {
-        self.ssa_local_values.insert(local_id, spv_val);
+    /// Record the SPIR-V SSA `(value, native_type)` produced by `local_id`'s single assignment.
+    pub fn set_ssa_local_value(
+        &mut self,
+        local_id: NodeId,
+        spv_val: Word,
+        native_type: AggregateType,
+    ) {
+        self.ssa_local_values
+            .insert(local_id, (spv_val, native_type));
+    }
+
+    /// Retrieve the raw `(value, native_type)` of an already-emitted SSA local.
+    #[must_use]
+    pub fn get_ssa_local_raw(&self, local_id: NodeId) -> Option<(Word, AggregateType)> {
+        self.ssa_local_values.get(&local_id).copied()
+    }
+
+    /// Record that SSA local `local_id` is dynamically uniform.
+    pub fn mark_uniform_ssa_local(&mut self, local_id: NodeId) {
+        self.uniform_ssa_locals.insert(local_id);
+    }
+
+    /// Returns whether `local_id` was recorded as dynamically uniform.
+    #[must_use]
+    pub fn is_uniform_ssa_local(&self, local_id: NodeId) -> bool {
+        self.uniform_ssa_locals.contains(&local_id)
     }
 
     /// Register a local variable.
@@ -491,8 +703,12 @@ impl<'a> CodeGenContext<'a> {
                 (result.value.unwrap_or(0), result.result_type)
             }
             Kind::Local(var_type) => {
-                let val = self.get_local(var_type, node, var_type);
-                (val, var_type)
+                if let Some((val, actual_ty)) = self.ssa_local_values.get(&node).copied() {
+                    (val, actual_ty)
+                } else {
+                    let val = self.get_local(var_type, node, var_type);
+                    (val, var_type)
+                }
             }
         }
     }
@@ -591,8 +807,8 @@ impl<'a> CodeGenContext<'a> {
         local_id: NodeId,
         src_type: AggregateType,
     ) -> Word {
-        if let Some(val) = self.ssa_local_values.get(&local_id).copied() {
-            return self.bitcast_if_needed(dst_type, src_type, val);
+        if let Some((val, actual_ty)) = self.ssa_local_values.get(&local_id).copied() {
+            return self.bitcast_if_needed(dst_type, actual_ty, val);
         }
         let ptr = self.get_local_pointer(local_id);
         let load_type = self.get_type(src_type, 1);
@@ -719,13 +935,33 @@ impl<'a> CodeGenContext<'a> {
                 .expect("select");
             self.bitcast_if_needed(dst_type, AggregateType::S32, selected)
         } else {
+            // Strip chained / round-trip `OpBitcast` (e.g., S32 -> U32 -> S32
+            // or U32 -> FP32 -> S32) back to the original dominating value.
+            let (orig_type, orig_val) = self
+                .bitcast_origins
+                .get(&value)
+                .copied()
+                .unwrap_or((src_type, value));
+            if orig_type == dst_type {
+                return orig_val;
+            }
+            for scope in self.bitcast_scopes.iter().rev() {
+                if let Some(&cached) = scope.get(&(orig_val, dst_type)) {
+                    return cached;
+                }
+            }
             debug_assert_eq!(
                 dst_type.size_in_bytes(),
-                src_type.size_in_bytes(),
-                "SPIR-V OpBitcast requires matching bit widths (dst={dst_type:?}, src={src_type:?})",
+                orig_type.size_in_bytes(),
+                "SPIR-V OpBitcast requires matching bit widths (dst={dst_type:?}, src={orig_type:?})",
             );
             let dst_spv_ty = self.get_type(dst_type, 1);
-            self.module.bitcast(dst_spv_ty, value).expect("bitcast")
+            let res = self.module.bitcast(dst_spv_ty, orig_val).expect("bitcast");
+            self.bitcast_origins.insert(res, (orig_type, orig_val));
+            if let Some(scope) = self.bitcast_scopes.last_mut() {
+                scope.insert((orig_val, dst_type), res);
+            }
+            res
         }
     }
 
@@ -857,5 +1093,54 @@ mod tests {
         // Same type returns the same value ID
         let result = ctx.bitcast_if_needed(AggregateType::S32, AggregateType::S32, 42);
         assert_eq!(result, 42);
+    }
+
+    #[test]
+    fn bitcast_roundtrip_and_scoped_dedup_eliminate_redundant_casts() {
+        let info = StructuredProgramInfo::new();
+        let arena = AstArena::new();
+        let usage = AttributeUsage::new();
+        let defs = ShaderDefinitions::compute(ShaderStage::Compute, 1, 1, 1);
+        let host = HostCapabilities::default();
+        let props = crate::structured_ir::shader_properties::ShaderProperties::new();
+        let params = CodeGenParameters {
+            attribute_usage: &usage,
+            definitions: &defs,
+            properties: &props,
+            host_capabilities: &host,
+            target_api: TargetApi::Vulkan,
+        };
+        let mut ctx = CodeGenContext::new(&info, &arena, &params);
+        let void_ty = ctx.module.type_void();
+        let fn_ty = ctx.module.type_function(void_ty, []);
+        let _f = ctx
+            .module
+            .begin_function(
+                void_ty,
+                None,
+                spv_generator::spirv::FunctionControl::NONE,
+                fn_ty,
+            )
+            .unwrap();
+        let _lbl = ctx.module.begin_block(None).unwrap();
+        ctx.push_value_scope();
+
+        let s32_ty = ctx.type_s32();
+        let orig = ctx.module.constant_bit32(s32_ty, 7);
+        let as_u32 = ctx.bitcast_if_needed(AggregateType::U32, AggregateType::S32, orig);
+        let as_u32_again = ctx.bitcast_if_needed(AggregateType::U32, AggregateType::S32, orig);
+        assert_eq!(as_u32, as_u32_again);
+        let roundtrip = ctx.bitcast_if_needed(AggregateType::S32, AggregateType::U32, as_u32);
+        assert_eq!(roundtrip, orig);
+
+        let b_ty = ctx.module.type_bool();
+        let b = ctx.module.constant_true(b_ty);
+        let nb = ctx.emit_logical_not(b);
+        let nnb = ctx.emit_logical_not(nb);
+        assert_eq!(nnb, b);
+
+        ctx.pop_value_scope();
+        ctx.module.ret().unwrap();
+        ctx.module.end_function().unwrap();
     }
 }

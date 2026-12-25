@@ -66,9 +66,9 @@ struct FFCodecV60 {
 }
 
 /// Resolves `FFCodec::cb.decode` for codecs that need immediate decode-order
-/// output (H.264 with B-frames), matching C# `FFmpegContext` and Yuzu
-/// `FFmpeg::DecoderContext`. Returns `None` if the loaded libavcodec version
-/// or callback type is unrecognized so callers fall back to the public API.
+/// output (H.264 with B-frames), matching C# `FFmpegContext` and libavcodec's
+/// internal decode callback interface. Returns `None` if the loaded libavcodec
+/// version or callback type is unrecognized so callers fall back to the public API.
 ///
 /// # Safety
 ///
@@ -165,9 +165,9 @@ impl FfmpegDecoder {
             )));
         }
 
-        // Only H.264 uses direct decode-order callback dispatch (matching Yuzu
-        // `FFmpeg::DecoderContext`); VP8/VP9 have no B-frame POC reordering and
-        // VP9 relies on `send_packet_only` for invisible alt-ref frames.
+        // Only H.264 uses direct decode-order callback dispatch; VP8/VP9 have
+        // no B-frame POC reordering and VP9 relies on `send_packet_only` for
+        // invisible alt-ref frames.
         // SAFETY: `codec` is non-null and points to libavcodec's static `FFCodec`.
         let direct_decode = if codec_id == ffmpeg::codec::Id::H264 {
             unsafe { resolve_direct_decode_cb(codec) }
@@ -272,7 +272,7 @@ impl FfmpegDecoder {
 
     /// Decodes one frame in decode order using `FFCodec::cb.decode`.
     ///
-    /// Matches C# `FFmpegContext.DecodeFrame` and Yuzu `FFmpeg::DecoderContext`:
+    /// Matches C# `FFmpegContext.DecodeFrame`:
     /// if libavcodec holds the newly decoded picture in `delayed_pic` (B-frame
     /// reorder delay, `got_frame == 0`), a 0-length packet immediately pops that
     /// delayed picture without flushing the DPB or entering permanent EOF, and

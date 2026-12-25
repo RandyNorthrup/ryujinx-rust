@@ -292,6 +292,12 @@ impl EmitterContext {
         self.operations.len()
     }
 
+    /// Returns a read-only slice of emitted operations in `range`.
+    #[must_use]
+    pub fn operations_slice(&self, range: std::ops::Range<usize>) -> &[IrNode] {
+        &self.operations[range]
+    }
+
     /// Returns a mutable slice of emitted operations in `range`.
     pub fn operations_slice_mut(&mut self, range: std::ops::Range<usize>) -> &mut [IrNode] {
         &mut self.operations[range]

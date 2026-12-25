@@ -184,7 +184,6 @@ pub fn emit_shl_v(ctx: &mut ArmEmitterContext) {
     let rn = op.simd_rn();
     let size = op.simd_size();
     let reg_size = op.register_size();
-    let bytes_count = op.get_bytes_count();
     let shift = get_imm_shl(op);
     let e_size = 8_u32 << size;
 
@@ -210,15 +209,18 @@ pub fn emit_shl_v(ctx: &mut ArmEmitterContext) {
         let d = get_vec(ctx, rd as i32);
         ctx.ctx.copy_to(d, res);
     } else {
-        // Byte-level fallback: element-by-element
-        let elems = bytes_count >> size;
-        let mut res = ctx.ctx.vector_zero();
-        for index in 0..elems {
-            let ne = emit_vector_extract_zx(ctx, rn, index, size);
-            let shift_c = ctx.ctx.const_i32(shift as i32);
-            let val = ctx.ctx.shift_left(ne, shift_c);
-            res = emit_vector_insert(ctx, res, val, index, size);
+        // SSE2 has no byte shift: shift 16-bit elements, then clear the bits that
+        // crossed over from the lower byte of each.
+        let n = get_vec(ctx, rn as i32);
+        let shift_c = ctx.ctx.const_i32(shift as i32);
+        let shifted = ctx.ctx.add_intrinsic(Intrinsic::X86_PSLLW, &[n, shift_c]);
+        let mask = x86_get_all_elements_i32(ctx, i32::from_ne_bytes([0xFF_u8 << shift; 4]));
+        let mut res = ctx.ctx.add_intrinsic(Intrinsic::X86_PAND, &[shifted, mask]);
+
+        if reg_size == RegisterSize::Simd64 {
+            res = ctx.ctx.vector_zero_upper64(res);
         }
+
         let d = get_vec(ctx, rd as i32);
         ctx.ctx.copy_to(d, res);
     }

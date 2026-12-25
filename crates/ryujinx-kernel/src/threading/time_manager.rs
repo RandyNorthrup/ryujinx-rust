@@ -15,12 +15,20 @@
 //! construction (so the CPU runtime can mark the thread runnable and unpark its
 //! host thread). The original's host-tick math is replaced by [`std::time::Instant`] /
 //! [`Duration`]; the guest passes nanosecond timeouts.
+//!
+//! Deadlines live in a min-heap and are canceled lazily: replacing or
+//! unscheduling a thread's timer only drops its liveness record, and the worker
+//! discards the stale heap entry when it surfaces. A caller that can recognize a
+//! stale firing by its wait generation need not unschedule at all.
 
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use ryujinx_common::performance_counter::PerformanceCounter;
+use ryujinx_common::system_interop::HighResSleepTimer;
 
 use super::ThreadId;
 
@@ -28,18 +36,93 @@ use super::ThreadId;
 /// wait primitives while still waking promptly when new timers are scheduled.
 const MAX_WAIT_SLICE_NS: u64 = 1_000_000_000;
 
+/// Windows condvar timeouts quantize to the 1 ms system tick, so the last
+/// stretch of a wait is slept on a high-resolution timer instead.
+const FINE_WAIT_NS: u64 = if cfg!(windows) { 2_000_000 } else { 0 };
+/// How much earlier than the deadline the preceding condvar wait ends.
+const COARSE_WAIT_MARGIN_NS: u64 = FINE_WAIT_NS / 2;
+/// Bounds of one high-resolution sleep. That sleep cannot be interrupted, so
+/// this also bounds how late the worker notices an earlier deadline or a stop.
+const FINE_SLICE_NS: std::ops::RangeInclusive<u64> = 50_000..=500_000;
+
+/// Heap length below which stale entries are never compacted.
+const COMPACT_MIN_LEN: usize = 64;
+
 /// A scheduled wake: fire for `thread` (at `generation`) once
 /// [`PerformanceCounter::guest_elapsed_nanoseconds`] reaches `deadline_guest_ns`.
 /// Mirrors the original's private `WaitingObject`.
+///
+/// Ordered by deadline, then by scheduling order (`sequence` is unique).
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct WaitingObject {
     deadline_guest_ns: u64,
+    sequence: u64,
     thread: ThreadId,
     generation: u64,
 }
 
 struct TimerState {
-    waiters: Vec<WaitingObject>,
+    /// Every scheduled wake, nearest deadline first, stale ones included.
+    waiters: BinaryHeap<Reverse<WaitingObject>>,
+    /// Each thread's live wake, by `sequence`; an entry not named here is stale.
+    live: HashMap<ThreadId, u64>,
+    next_sequence: u64,
+    /// Earliest guest-virtual deadline the worker is currently sleeping until
+    /// (`u64::MAX` when idle, `0` when actively running/recomputing).
+    worker_sleeping_until_ns: u64,
     keep_running: bool,
+}
+
+impl TimerState {
+    fn new() -> Self {
+        Self {
+            waiters: BinaryHeap::new(),
+            live: HashMap::new(),
+            next_sequence: 0,
+            worker_sleeping_until_ns: u64::MAX,
+            keep_running: true,
+        }
+    }
+
+    /// Adds a wake, superseding any the thread already had.
+    fn schedule(&mut self, thread: ThreadId, generation: u64, deadline_guest_ns: u64) {
+        let sequence = self.next_sequence;
+        self.next_sequence += 1;
+        self.live.insert(thread, sequence);
+        self.waiters.push(Reverse(WaitingObject {
+            deadline_guest_ns,
+            sequence,
+            thread,
+            generation,
+        }));
+        // Long timeouts that are repeatedly superseded would otherwise pile up
+        // until their deadlines; dropping them once they outnumber the live
+        // entries keeps the cost amortized O(1).
+        if self.waiters.len() > COMPACT_MIN_LEN.max(self.live.len() * 4) {
+            let live = &self.live;
+            self.waiters
+                .retain(|Reverse(w)| live.get(&w.thread) == Some(&w.sequence));
+        }
+    }
+
+    /// Discards stale entries off the top and returns the nearest live deadline
+    /// (mirrors `GetNextWaitingObject`).
+    fn next_deadline(&mut self) -> Option<u64> {
+        while let Some(Reverse(next)) = self.waiters.peek() {
+            if self.live.get(&next.thread) == Some(&next.sequence) {
+                return Some(next.deadline_guest_ns);
+            }
+            self.waiters.pop();
+        }
+        None
+    }
+
+    /// Removes the wake [`Self::next_deadline`] just reported.
+    fn pop_next(&mut self) -> Option<WaitingObject> {
+        let Reverse(next) = self.waiters.pop()?;
+        self.live.remove(&next.thread);
+        Some(next)
+    }
 }
 
 struct Shared {
@@ -80,10 +163,7 @@ impl KTimeManager {
     #[must_use]
     pub fn new_with_generation(on_time_up: impl Fn(ThreadId, u64) + Send + 'static) -> Self {
         let shared = Arc::new(Shared {
-            state: Mutex::new(TimerState {
-                waiters: Vec::new(),
-                keep_running: true,
-            }),
+            state: Mutex::new(TimerState::new()),
             cvar: Condvar::new(),
         });
         let worker_shared = Arc::clone(&shared);
@@ -123,17 +203,16 @@ impl KTimeManager {
         let guest_now = PerformanceCounter::guest_elapsed_nanoseconds();
         let timeout_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
         let deadline_guest_ns = guest_now.saturating_add(timeout_ns);
-        {
+        let should_notify = {
             let mut state = self.shared.state.lock().expect("timer state");
-            state.waiters.retain(|w| w.thread != tid);
-            state.waiters.push(WaitingObject {
-                deadline_guest_ns,
-                thread: tid,
-                generation,
-            });
+            state.schedule(tid, generation, deadline_guest_ns);
+            deadline_guest_ns < state.worker_sleeping_until_ns
+        };
+        // Only wake the worker when the new timer beats the deadline it is
+        // currently sleeping until (eliminating redundant OS futex/cvar wakes).
+        if should_notify {
+            self.shared.cvar.notify_one();
         }
-        // Wake the worker so it re-computes the nearest deadline.
-        self.shared.cvar.notify_one();
     }
 
     /// Cancel any pending wake for `tid` (mirrors `UnscheduleFutureInvocation`).
@@ -143,22 +222,15 @@ impl KTimeManager {
     ///
     /// Panics if the timer state lock is poisoned (a worker-thread panic).
     pub fn unschedule_future_invocation(&self, tid: ThreadId) {
-        let mut state = self.shared.state.lock().expect("timer state");
-        state.waiters.retain(|w| w.thread != tid);
         // No notify needed: removing a waiter only ever lengthens the next sleep,
         // which the worker re-evaluates when it next wakes.
+        self.shared
+            .state
+            .lock()
+            .expect("timer state")
+            .live
+            .remove(&tid);
     }
-}
-
-/// Index and guest-virtual deadline of the nearest-deadline waiter (mirrors
-/// `GetNextWaitingObject`).
-fn next_deadline(state: &TimerState) -> Option<(usize, u64)> {
-    state
-        .waiters
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, w)| w.deadline_guest_ns)
-        .map(|(i, w)| (i, w.deadline_guest_ns))
 }
 
 /// The worker loop: sleep until the nearest guest-virtual deadline, then fire
@@ -169,27 +241,40 @@ fn next_deadline(state: &TimerState) -> Option<(usize, u64)> {
 /// compilation), sleeping for `deadline_guest_ns - guest_now` never wakes early
 /// and automatically defers timers across cold-boot JIT bursts without polling.
 fn run(shared: &Arc<Shared>, on_time_up: impl Fn(ThreadId, u64)) {
+    let fine_timer = HighResSleepTimer::new();
     let mut state = shared.state.lock().expect("timer state");
     loop {
         if !state.keep_running {
             return;
         }
-        match next_deadline(&state) {
+        match state.next_deadline() {
             None => {
                 // Nothing scheduled: sleep until a schedule (or stop) notifies us.
+                state.worker_sleeping_until_ns = u64::MAX;
                 state = shared.cvar.wait(state).expect("timer wait");
+                state.worker_sleeping_until_ns = 0;
             }
-            Some((idx, deadline_guest_ns)) => {
-                let guest_now = PerformanceCounter::guest_elapsed_nanoseconds();
-                if deadline_guest_ns > guest_now {
-                    let wait_ns = (deadline_guest_ns - guest_now).min(MAX_WAIT_SLICE_NS);
+            Some(deadline_guest_ns) => {
+                let remaining_ns = deadline_guest_ns
+                    .saturating_sub(PerformanceCounter::guest_elapsed_nanoseconds());
+                if remaining_ns > FINE_WAIT_NS {
+                    let wait_ns = (remaining_ns - COARSE_WAIT_MARGIN_NS).min(MAX_WAIT_SLICE_NS);
+                    state.worker_sleeping_until_ns = deadline_guest_ns;
                     let (next_state, _) = shared
                         .cvar
                         .wait_timeout(state, Duration::from_nanos(wait_ns))
                         .expect("timer wait_timeout");
                     state = next_state;
-                } else {
-                    let waiter = state.waiters.swap_remove(idx);
+                    state.worker_sleeping_until_ns = 0;
+                } else if remaining_ns > 0 {
+                    // The lock is dropped and the heap re-read afterward, so a
+                    // timer scheduled meanwhile is picked up without a notify.
+                    drop(state);
+                    fine_timer.sleep(Duration::from_nanos(
+                        remaining_ns.clamp(*FINE_SLICE_NS.start(), *FINE_SLICE_NS.end()),
+                    ));
+                    state = shared.state.lock().expect("timer state");
+                } else if let Some(waiter) = state.pop_next() {
                     // Fire with the lock released: the callback may take the kernel
                     // lock / unpark, and must not contend the timer's own state.
                     drop(state);
@@ -216,7 +301,7 @@ impl Drop for KTimeManager {
 
 #[cfg(test)]
 mod tests {
-    use super::KTimeManager;
+    use super::{COMPACT_MIN_LEN, KTimeManager, TimerState};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -273,6 +358,45 @@ mod tests {
             vec![2, 1],
             "nearer deadline (2) fires before 1"
         );
+    }
+
+    #[test]
+    fn rescheduling_supersedes_and_stale_entries_stay_bounded() {
+        let mut state = TimerState::new();
+        state.schedule(1, 10, 500);
+        state.schedule(2, 20, 300);
+        // Thread 2 moves behind thread 1; its first entry must not resurface.
+        state.schedule(2, 21, 900);
+        assert_eq!(state.next_deadline(), Some(500));
+        let first = state.pop_next().expect("thread 1");
+        assert_eq!((first.thread, first.generation), (1, 10));
+        assert_eq!(state.next_deadline(), Some(900));
+        let second = state.pop_next().expect("thread 2");
+        assert_eq!((second.thread, second.generation), (2, 21));
+        assert_eq!(state.next_deadline(), None);
+
+        for i in 0..10_000u64 {
+            state.schedule(3, i, 1_000_000 + i);
+            assert!(state.waiters.len() <= COMPACT_MIN_LEN + 1);
+        }
+        assert_eq!(state.next_deadline(), Some(1_009_999));
+        state.live.remove(&3);
+        assert_eq!(state.next_deadline(), None);
+        assert!(state.waiters.is_empty());
+    }
+
+    /// An earlier timer scheduled while the worker sleeps toward a later one
+    /// must fire on its own deadline, not the later one's.
+    #[test]
+    fn earlier_timer_preempts_a_sleeping_worker() {
+        let (fired, on_time_up) = collector();
+        let tm = KTimeManager::new(on_time_up);
+        tm.schedule_future_invocation(1, Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(20));
+        tm.schedule_future_invocation(2, Duration::from_millis(5));
+
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(*fired.lock().unwrap(), vec![2]);
     }
 
     #[test]

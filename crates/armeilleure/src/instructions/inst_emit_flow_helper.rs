@@ -16,14 +16,6 @@ use crate::translation::{ArmEmitterContext, CurrOp};
 use super::inst_emit_helper::{get_flag, set_flag};
 
 // ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
-/// Maximum call depth before returning to the dispatcher.
-/// This prevents stack overflows from deep recursive guest calls.
-const MAX_CALL_DEPTH: i32 = 200;
-
-// ---------------------------------------------------------------------------
 // Conditional branching
 // ---------------------------------------------------------------------------
 
@@ -132,15 +124,24 @@ fn inverse(ctx: &mut ArmEmitterContext, val: OperandId) -> OperandId {
 
 /// Emit a direct call to `immediate` (guest address).
 ///
-/// In single-step mode, returns directly with the target address. If the call is
-/// recursive (same as the entry address), emits a local branch. Otherwise returns
-/// the target to the dispatch loop via `emit_table_branch` (the link register was
-/// set by the calling instruction emitter).
+/// In single-step mode, returns directly with the target address. If the block
+/// after the call is part of the function, calls the target natively and continues
+/// there. Otherwise the call leaves the function: if it is recursive (same as the
+/// entry address), emits a local branch, else returns the target to the dispatch
+/// loop via `emit_table_branch` (the link register was set by the calling
+/// instruction emitter).
 pub fn emit_call(ctx: &mut ArmEmitterContext, immediate: u64) {
     if ctx.is_single_step {
         #[allow(clippy::cast_possible_wrap)]
         let addr = ctx.ctx.const_i64(immediate as i64);
         ctx.emit_function_return(addr);
+        return;
+    }
+
+    if ctx.call_continues() {
+        #[allow(clippy::cast_possible_wrap)]
+        let addr = ctx.ctx.const_i64(immediate as i64);
+        emit_guest_call(ctx, addr);
         return;
     }
 
@@ -158,16 +159,28 @@ pub fn emit_call(ctx: &mut ArmEmitterContext, immediate: u64) {
 
 /// Emit an indirect call (computed target address).
 ///
-/// In single-step mode, zero-extends I32 targets and returns.
-/// Otherwise, dispatches via `emit_table_branch`.
+/// In single-step mode, zero-extends I32 targets and returns. Otherwise calls the
+/// target natively if the block after the call is part of the function, and
+/// dispatches via `emit_table_branch` if not.
 pub fn emit_virtual_call(ctx: &mut ArmEmitterContext, target: OperandId) {
+    let target = widen_i32_to_i64(ctx, target);
     if ctx.is_single_step {
-        let ret_target = widen_i32_to_i64(ctx, target);
-        ctx.emit_function_return(ret_target);
+        ctx.emit_function_return(target);
+    } else if ctx.call_continues() {
+        emit_guest_call(ctx, target);
     } else {
-        let target = widen_i32_to_i64(ctx, target);
         emit_table_branch(ctx, target);
     }
+}
+
+/// Emit a native call from the current instruction to the guest function at
+/// `target`, continuing with the next block once it returns there.
+fn emit_guest_call(ctx: &mut ArmEmitterContext, target: OperandId) {
+    let return_pc = next_instruction_address(ctx);
+    let return_address = ctx
+        .ctx
+        .const_i64(i64::from_ne_bytes(return_pc.to_ne_bytes()));
+    ctx.emit_guest_call(target, return_address);
 }
 
 /// Emit an indirect jump (computed target address).
@@ -183,10 +196,35 @@ pub fn emit_virtual_jump(ctx: &mut ArmEmitterContext, target: OperandId, is_retu
     }
 }
 
-/// Emit a return to the dispatcher with the given target address.
+/// Emit a guest function return to the given target address.
+///
+/// A64 code may have been entered by a native call, which its return pairs with.
+/// A32 code never is.
 pub fn emit_return(ctx: &mut ArmEmitterContext, target: OperandId) {
     let ret_target = widen_i32_to_i64(ctx, target);
-    ctx.emit_function_return(ret_target);
+    if matches!(ctx.curr_op, Some(CurrOp::A64(_))) {
+        ctx.emit_guest_return(ret_target);
+    } else {
+        ctx.emit_function_return(ret_target);
+    }
+}
+
+/// Leave the function and every native call it is nested in, resuming after the
+/// current instruction. Used once the guest has invalidated instructions: any of
+/// those functions may have been compiled from the old ones.
+///
+/// Callers unwind because the resume address is never the return address of a
+/// call, the current instruction not being one.
+pub(super) fn emit_leave_stale_code(ctx: &mut ArmEmitterContext) {
+    let next_pc = next_instruction_address(ctx);
+    let next_pc = ctx.ctx.const_i64(i64::from_ne_bytes(next_pc.to_ne_bytes()));
+    emit_return(ctx, next_pc);
+}
+
+/// The guest address right after the current instruction.
+const fn next_instruction_address(ctx: &ArmEmitterContext) -> u64 {
+    let op = ctx.curr_op.as_ref().expect("no current opcode");
+    op.address() + op.op_code_size_in_bytes()
 }
 
 /// Emit the `Bx`-style write to PC for `AArch32`.
@@ -212,8 +250,8 @@ pub fn emit_bx_write_pc(ctx: &mut ArmEmitterContext, pc: OperandId, source_regis
 
 /// Emit a call depth check and increment at function entry.
 ///
-/// If the call depth exceeds `MAX_CALL_DEPTH`, returns early with the
-/// `guest_address` to unwind deep recursion. Otherwise increments the
+/// If the call depth exceeds [`NativeContext::MAX_CALL_DEPTH`], returns early with
+/// the `guest_address` to unwind deep recursion. Otherwise increments the
 /// counter and proceeds.
 ///
 /// NOTE: this is gated on `enable_deep_call_recursion_protection`.
@@ -234,7 +272,7 @@ pub fn emit_call_depth_check_and_increment(
     let current_depth = ctx.ctx.load(OperandType::I32, call_depth_addr);
     let lbl_do_call = ctx.ctx.label();
 
-    let max_depth = ctx.ctx.const_i32(MAX_CALL_DEPTH);
+    let max_depth = ctx.ctx.const_i32(NativeContext::MAX_CALL_DEPTH);
     ctx.ctx.branch_if(
         lbl_do_call,
         current_depth,

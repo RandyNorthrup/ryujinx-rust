@@ -12,9 +12,11 @@
 //! It also provides multi-range read/write helpers, memory tracking
 //! delegation, and reference counting for the underlying CPU memory.
 
+use std::cell::Cell;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
+use parking_lot::RwLock;
 use ryujinx_memory::range::{AddressRange, HostMemoryRange, MultiRange};
 use ryujinx_memory::tracking::{
     MultiRegionHandle, RegionFlags, RegionHandle, SmartMultiRegionHandle,
@@ -92,6 +94,11 @@ pub trait CpuMemoryBackend: Send + Sync {
     /// Ensures a linear DRAM backing slice is OS-committed for external GPU import.
     fn commit_backing_range(&self, _backing_offset: usize, _len: usize) -> bool {
         false
+    }
+    /// Optional lock-free, zero-copy check of whether every mapped byte in
+    /// `[va, va + len)` is zero (bypassing intermediate copy buffers).
+    fn is_range_zero(&self, _va: u64, _len: usize) -> Option<bool> {
+        None
     }
 }
 
@@ -180,6 +187,99 @@ where
 }
 
 // ---------------------------------------------------------------------------
+// Overwrite extent
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    /// `[start, end)` this thread is replacing through
+    /// [`PhysicalMemory::write_with_redundancy_check`]; empty when it is not.
+    static OVERWRITE_EXTENT: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+/// Announces an overwrite on this thread until dropped.
+struct OverwriteScope {
+    outer: (u64, u64),
+}
+
+impl OverwriteScope {
+    fn enter(address: u64, size: u64) -> Self {
+        let extent = (address, address.saturating_add(size));
+        Self {
+            outer: OVERWRITE_EXTENT.with(|cell| cell.replace(extent)),
+        }
+    }
+}
+
+impl Drop for OverwriteScope {
+    fn drop(&mut self) {
+        OVERWRITE_EXTENT.with(|cell| cell.set(self.outer));
+    }
+}
+
+/// Whether this thread is replacing all of `[address, address + size)`, making
+/// its previous content irrelevant even though the write signals a read.
+pub(super) fn is_overwriting(address: u64, size: u64) -> bool {
+    let (start, end) = OVERWRITE_EXTENT.with(Cell::get);
+    size != 0 && start <= address && address.saturating_add(size) <= end
+}
+
+// ---------------------------------------------------------------------------
+// Untracked write watch
+// ---------------------------------------------------------------------------
+
+/// Notices writes to a few watched ranges that do not go through memory tracking.
+struct UntrackedWriteWatch {
+    /// Bounding box of `ranges`, which rejects most writes without a lock.
+    start: AtomicU64,
+    end: AtomicU64,
+    /// Sorted, disjoint `[start, end)` ranges.
+    ranges: RwLock<Vec<(u64, u64)>>,
+    /// Number of writes that touched `ranges`.
+    generation: AtomicU64,
+}
+
+impl UntrackedWriteWatch {
+    const fn new() -> Self {
+        Self {
+            start: AtomicU64::new(u64::MAX),
+            end: AtomicU64::new(0),
+            ranges: RwLock::new(Vec::new()),
+            generation: AtomicU64::new(0),
+        }
+    }
+
+    /// Watch `[address, address + size)` from now on.
+    fn add(&self, address: u64, size: u64) {
+        let (mut start, mut end) = (address, address.saturating_add(size));
+        let mut ranges = self.ranges.write();
+        let first = ranges.partition_point(|&(_, e)| e < start);
+        let last = ranges.partition_point(|&(s, _)| s <= end);
+        if first < last {
+            start = start.min(ranges[first].0);
+            end = end.max(ranges[last - 1].1);
+        }
+        ranges.splice(first..last, [(start, end)]);
+        self.start.fetch_min(start, Ordering::AcqRel);
+        self.end.fetch_max(end, Ordering::AcqRel);
+    }
+
+    /// Record a write that just completed.
+    #[inline]
+    fn note_write(&self, address: u64, size: usize) {
+        let end = address.saturating_add(size as u64);
+        if address >= self.end.load(Ordering::Acquire) || end <= self.start.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let ranges = self.ranges.read();
+        let first = ranges.partition_point(|&(_, e)| e <= address);
+        if ranges.get(first).is_some_and(|&(s, _)| s < end) {
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // PhysicalMemory (non-generic)
 // ---------------------------------------------------------------------------
 
@@ -194,6 +294,8 @@ pub struct PhysicalMemory {
     cpu_memory: Box<dyn CpuMemoryBackend>,
     /// Reference count for this physical memory instance.
     reference_count: AtomicI32,
+    /// Untracked writes to guest code that is being tracked.
+    code_writes: UntrackedWriteWatch,
 }
 
 impl PhysicalMemory {
@@ -203,6 +305,7 @@ impl PhysicalMemory {
         Self {
             cpu_memory,
             reference_count: AtomicI32::new(1),
+            code_writes: UntrackedWriteWatch::new(),
         }
     }
 
@@ -317,6 +420,84 @@ impl PhysicalMemory {
         data
     }
 
+    /// Returns `true` iff every mapped byte covered by `range` is `0`, using a
+    /// stack-resident 64 KiB scratch buffer (zero heap allocation, `< 1 us`
+    /// early-exit on non-zero memory). Unmapped sub-ranges (`PTE_UNMAPPED`) are
+    /// treated as zero, matching [`Self::get_span_multi`].
+    #[must_use]
+    pub fn is_range_all_zero_multi(&self, range: &MultiRange) -> bool {
+        #[inline]
+        fn slice_is_zero(bytes: &[u8]) -> bool {
+            let mut chunks = bytes.chunks_exact(64);
+            for chunk in chunks.by_ref() {
+                let w0 = u64::from_ne_bytes([
+                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+                ]);
+                let w1 = u64::from_ne_bytes([
+                    chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
+                    chunk[15],
+                ]);
+                let w2 = u64::from_ne_bytes([
+                    chunk[16], chunk[17], chunk[18], chunk[19], chunk[20], chunk[21], chunk[22],
+                    chunk[23],
+                ]);
+                let w3 = u64::from_ne_bytes([
+                    chunk[24], chunk[25], chunk[26], chunk[27], chunk[28], chunk[29], chunk[30],
+                    chunk[31],
+                ]);
+                let w4 = u64::from_ne_bytes([
+                    chunk[32], chunk[33], chunk[34], chunk[35], chunk[36], chunk[37], chunk[38],
+                    chunk[39],
+                ]);
+                let w5 = u64::from_ne_bytes([
+                    chunk[40], chunk[41], chunk[42], chunk[43], chunk[44], chunk[45], chunk[46],
+                    chunk[47],
+                ]);
+                let w6 = u64::from_ne_bytes([
+                    chunk[48], chunk[49], chunk[50], chunk[51], chunk[52], chunk[53], chunk[54],
+                    chunk[55],
+                ]);
+                let w7 = u64::from_ne_bytes([
+                    chunk[56], chunk[57], chunk[58], chunk[59], chunk[60], chunk[61], chunk[62],
+                    chunk[63],
+                ]);
+                if (w0 | w1 | w2 | w3 | w4 | w5 | w6 | w7) != 0 {
+                    return false;
+                }
+            }
+            chunks.remainder().iter().all(|&b| b == 0)
+        }
+
+        const CHUNK: usize = 16 * 1024;
+        let mut buf = [0u8; CHUNK];
+        for i in 0..range.count() {
+            let sub = range.get_sub_range(i);
+            if sub.address() == PTE_UNMAPPED {
+                continue;
+            }
+            let base = sub.address();
+            let size = sub.size() as usize;
+            if let Some(zero) = self.cpu_memory.is_range_zero(base, size) {
+                if !zero {
+                    return false;
+                }
+                continue;
+            }
+            let mut rem = size;
+            let mut off = 0usize;
+            while rem > 0 {
+                let n = rem.min(CHUNK);
+                self.cpu_memory.read(base + off as u64, &mut buf[..n]);
+                if !slice_is_zero(&buf[..n]) {
+                    return false;
+                }
+                off += n;
+                rem -= n;
+            }
+        }
+        true
+    }
+
     /// Reads a value of type `T` from physical memory.
     ///
     /// # Safety
@@ -382,17 +563,24 @@ impl PhysicalMemory {
     /// Writes data to physical memory without write tracking.
     pub fn write_untracked(&self, address: u64, data: &[u8]) {
         self.cpu_memory.write_untracked(address, data);
+        self.code_writes.note_write(address, data.len());
     }
 
     /// Writes data to a multi-range region without write tracking.
     pub fn write_untracked_multi(&self, range: &MultiRange, data: &[u8]) {
         Self::write_impl(&*self.cpu_memory, range, data, |m, a, d| {
             m.write_untracked(a, d);
+            self.code_writes.note_write(a, d.len());
         });
     }
 
     /// Writes data, returning false if unchanged (redundancy check).
+    ///
+    /// Buffers holding newer GPU data for these bytes do not flush it for the
+    /// comparison; they mark the bytes for upload themselves, so `data` replaces
+    /// the GPU's version even when guest memory already matches.
     pub fn write_with_redundancy_check(&self, address: u64, data: &[u8]) -> bool {
+        let _overwrite = OverwriteScope::enter(address, data.len() as u64);
         self.cpu_memory.write_with_redundancy_check(address, data)
     }
 
@@ -541,8 +729,13 @@ impl super::memory_manager::PhysicalMemoryOps for PhysicalMemory {
         self.cpu_memory.get_span(pa, size, tracked)
     }
 
+    /// GPU engine writes (semaphore releases, counter reports, DMA copies) know
+    /// their exact extent, so they are signalled precisely: buffers replace just
+    /// those bytes. A plain tracked write would instead flush the whole page
+    /// first, stalling the GPU thread on its own queued work whenever the page
+    /// also holds GPU-modified data.
     fn write(&self, pa: u64, data: &[u8]) {
-        self.cpu_memory.write(pa, data);
+        self.write_tracked_resource(pa, data);
     }
 
     fn write_tracked_resource(&self, pa: u64, data: &[u8]) {
@@ -550,11 +743,20 @@ impl super::memory_manager::PhysicalMemoryOps for PhysicalMemory {
     }
 
     fn write_untracked(&self, pa: u64, data: &[u8]) {
-        self.cpu_memory.write_untracked(pa, data);
+        self.write_untracked(pa, data);
     }
 
     fn write_with_redundancy_check(&self, pa: u64, data: &[u8]) -> bool {
-        self.cpu_memory.write_with_redundancy_check(pa, data)
+        self.write_with_redundancy_check(pa, data)
+    }
+
+    fn begin_code_tracking(&self, pa: u64, size: u64) -> Option<RegionHandle> {
+        self.code_writes.add(pa, size);
+        Some(self.begin_tracking(pa, size, ResourceKind::None, RegionFlags::NONE))
+    }
+
+    fn untracked_write_generation(&self) -> u64 {
+        self.code_writes.generation.load(Ordering::Acquire)
     }
 
     fn is_mapped(&self, pa: u64) -> bool {
@@ -734,12 +936,17 @@ pub(crate) mod tests {
             size: u64,
             write: bool,
             precise: bool,
-            _exempt_id: Option<i32>,
+            exempt_id: Option<i32>,
         ) {
             self.tracking_signals
                 .lock()
                 .unwrap()
                 .push((va, size, write, precise));
+            if write {
+                let _ = self
+                    .tracking
+                    .virtual_memory_event(va, size, true, precise, exempt_id, false);
+            }
         }
         fn get_writable_region(&self, _va: u64, _size: usize, _tracked: bool) -> WritableRegion {
             unimplemented!("mock")
@@ -865,6 +1072,19 @@ pub(crate) mod tests {
         assert!(!pm.write_with_redundancy_check(0x400, &[1, 2, 3, 4]));
     }
 
+    #[test]
+    fn overwrite_extent_spans_only_the_running_write() {
+        assert!(!is_overwriting(0x100, 4));
+        let scope = OverwriteScope::enter(0x100, 0x10);
+        assert!(is_overwriting(0x100, 0x10));
+        assert!(is_overwriting(0x108, 4));
+        // Bytes the write does not provide still matter.
+        assert!(!is_overwriting(0xFC, 8));
+        assert!(!is_overwriting(0x10C, 8));
+        drop(scope);
+        assert!(!is_overwriting(0x100, 4));
+    }
+
     // -- Multi-range operations --
 
     #[test]
@@ -960,5 +1180,57 @@ pub(crate) mod tests {
 
         let result = PhysicalMemoryOps::get_span(&pm, 0x20, 2, false);
         assert_eq!(result, [0x11, 0x22]);
+    }
+
+    #[test]
+    fn untracked_write_watch_notices_only_watched_ranges() {
+        let watch = UntrackedWriteWatch::new();
+        let generation = || watch.generation.load(Ordering::Relaxed);
+        watch.note_write(0, 0x1_0000);
+        assert_eq!(generation(), 0, "nothing is watched yet");
+
+        watch.add(0x3000, 0x100);
+        watch.add(0x1000, 0x100);
+        watch.add(0x1080, 0x100);
+        watch.add(0x1180, 0x80);
+        assert_eq!(
+            *watch.ranges.read(),
+            [(0x1000, 0x1200), (0x3000, 0x3100)],
+            "sorted, with overlapping and adjacent ranges merged"
+        );
+
+        // Next to and between the ranges.
+        watch.note_write(0xFFF, 1);
+        watch.note_write(0x1200, 0x1E00);
+        watch.note_write(0x3100, 4);
+        assert_eq!(generation(), 0);
+
+        watch.note_write(0xFFF, 2);
+        watch.note_write(0x11FF, 1);
+        watch.note_write(0x2FFF, 0x200);
+        watch.note_write(0, 0x1_0000);
+        assert_eq!(generation(), 4);
+    }
+
+    #[test]
+    fn is_range_all_zero_multi_handles_zero_nonzero_and_unmapped() {
+        let pm = make_pm(0x30000);
+        let range = MultiRange::new(vec![
+            MemoryRange::new(0x1000, 0x15000),
+            MemoryRange::new(PTE_UNMAPPED, 0x2000),
+            MemoryRange::new(0x18000, 0x10013),
+        ]);
+        assert!(pm.is_range_all_zero_multi(&range));
+
+        // Non-zero byte in tail remainder past 64 KiB boundary must be caught.
+        pm.write(0x18000 + 0x10012, &[0x01]);
+        assert!(!pm.is_range_all_zero_multi(&range));
+
+        pm.write(0x18000 + 0x10012, &[0x00]);
+        assert!(pm.is_range_all_zero_multi(&range));
+
+        // Non-zero byte at very first byte must short-circuit.
+        pm.write(0x1000, &[0x80]);
+        assert!(!pm.is_range_all_zero_multi(&range));
     }
 }

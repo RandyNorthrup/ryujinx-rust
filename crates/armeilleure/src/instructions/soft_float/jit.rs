@@ -35,7 +35,7 @@ use super::{
     fp16_to_fp32, fp16_to_fp64, fp32_mul_x, fp32_recip_estimate, fp32_recpx, fp32_rsqrt_estimate,
     fp32_to_fp16, fp64_mul_x, fp64_recip_estimate, fp64_recpx, fp64_rsqrt_estimate, fp64_to_fp16,
 };
-use crate::state::{ExecutionContext, Fpcr, NativeContext};
+use crate::state::{ExecutionContext, Fpcr, Fpsr, NativeContext, V128};
 
 /// The A32 NEON "standard" FPSCR value: Default-NaN (`DN`, bit 25) +
 /// Flush-to-zero (`FZ`, bit 24), round-to-nearest. The A32 `*Fpscr` `SoftFloat`
@@ -217,6 +217,114 @@ pub unsafe extern "C" fn fcvt_f32_to_f16(a: f32, fpcr_bits: u32, ctx_ptr: *mut u
     res
 }
 
+/// Convert one binary32 value to binary16 under the default FPCR (round to
+/// nearest even, no flush-to-zero, no default NaN, IEEE half precision),
+/// returning the half bits and the cumulative FPSR exception bits raised.
+///
+/// Integer-only equivalent of [`fp32_to_fp16`] for that one mode.
+const fn f32_to_f16_default_fpcr(bits: u32) -> (u16, u32) {
+    /// Smallest magnitude that rounds to infinity: halfway past the largest half.
+    const OVERFLOW: u32 = 0x477F_F000;
+    /// Smallest normal half, `2^-14`.
+    const MIN_NORMAL: u32 = 0x3880_0000;
+    const INFINITY: u32 = 0x7F80_0000;
+    const QUIET_BIT: u32 = 0x0040_0000;
+
+    let sign = (bits >> 16) & 0x8000;
+    let magnitude = bits & 0x7FFF_FFFF;
+
+    if magnitude > INFINITY {
+        // Quiet the NaN, keeping the payload bits that fit.
+        let raised = if magnitude & QUIET_BIT == 0 {
+            Fpsr::IOC.bits()
+        } else {
+            0
+        };
+        let half = sign | 0x7E00 | ((magnitude >> 13) & 0x01FF);
+        return (half as u16, raised);
+    }
+    if magnitude == INFINITY {
+        return ((sign | 0x7C00) as u16, 0);
+    }
+    if magnitude == 0 {
+        return (sign as u16, 0);
+    }
+    if magnitude >= OVERFLOW {
+        let raised = Fpsr::OFC.bits() | Fpsr::IXC.bits();
+        return ((sign | 0x7C00) as u16, raised);
+    }
+
+    // Express the value as `significand * 2^-shift` in units of the half's last
+    // place, with any half exponent already in position above the fraction.
+    let (significand, shift, inexact) = if magnitude >= MIN_NORMAL {
+        (magnitude - ((127 - 15) << 23), 13, Fpsr::IXC.bits())
+    } else {
+        let exponent = magnitude >> 23;
+        let shift = 126 - exponent;
+        let inexact = Fpsr::UFC.bits() | Fpsr::IXC.bits();
+        if shift > 24 {
+            // Below half of the smallest subnormal (2^-24): rounds to zero.
+            return (sign as u16, inexact);
+        }
+        ((magnitude & 0x007F_FFFF) | 0x0080_0000, shift, inexact)
+    };
+
+    let truncated = significand >> shift;
+    let remainder = significand & ((1 << shift) - 1);
+    let halfway = 1 << (shift - 1);
+    let round_up = remainder > halfway || (remainder == halfway && truncated & 1 == 1);
+    let half = sign | if round_up { truncated + 1 } else { truncated };
+    (half as u16, if remainder == 0 { 0 } else { inexact })
+}
+
+/// `FCVTN` 4 x single → 4 x half in one call.
+///
+/// Returns the packed halves in the low 64 bits and the cumulative FPSR
+/// exception bits the conversion raised in the high 64 bits, leaving the caller
+/// to accumulate them. Unlike the single-value thunks it never touches the
+/// native context, so JIT code keeps its guest registers live across the call.
+///
+/// `fpcr_bits` needs only the bits that affect the conversion: `AHP`, `DN`, `FZ`,
+/// `RMode`, and `UFE`. `#[inline(never)]` pins the address the code generator
+/// recognizes the call by.
+#[must_use]
+#[inline(never)]
+pub extern "C" fn fcvtn_f32x4_to_f16x4(value: V128, fpcr_bits: u32) -> V128 {
+    let mut halves = 0u64;
+    let mut raised = 0u32;
+    if fpcr_bits == 0 {
+        for lane in 0..4 {
+            let (half, lane_raised) = f32_to_f16_default_fpcr(value.extract_u32(lane));
+            halves |= u64::from(half) << (16 * lane);
+            raised |= lane_raised;
+        }
+    } else {
+        let (mut ctx, _) = context_with(fpcr_bits);
+        for lane in 0..4 {
+            let half = fp32_to_fp16(f32::from_bits(value.extract_u32(lane)), &mut ctx);
+            halves |= u64::from(half) << (16 * lane);
+        }
+        raised = ctx.fpsr.bits();
+    }
+    V128::from_u64(halves, u64::from(raised))
+}
+
+/// `FCVTL` 4 x half → 4 x single in one call, for the FPCR modes the inline
+/// conversion does not cover (`AHP` or `DN` set).
+///
+/// `fpcr_bits` needs only those two bits: a half is always exactly
+/// representable as a single, so no other mode matters. The only exception it can
+/// raise is `IOC`, for a signaling NaN, which the caller accumulates; this never
+/// touches the native context. `#[inline(never)]` pins the address the code
+/// generator recognizes the call by.
+#[must_use]
+#[inline(never)]
+pub extern "C" fn fcvtl_f16x4_to_f32x4(halves: u64, fpcr_bits: u32) -> V128 {
+    let (mut ctx, _) = context_with(fpcr_bits);
+    let mut single = |lane: u32| fp16_to_fp32((halves >> (16 * lane)) as u16, &mut ctx);
+    V128::from_f32(single(0), single(1), single(2), single(3))
+}
+
 /// `FCVT` double → half; the `u16` half bits are returned zero-extended.
 ///
 /// # Safety
@@ -254,4 +362,29 @@ pub unsafe extern "C" fn fcvt_f16_to_f64(a: u32, fpcr_bits: u32, ctx_ptr: *mut u
     let res = fp16_to_fp64(a as u16, &mut ctx);
     unsafe { writeback_fpsr(ctx_ptr, &ctx) };
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_fpcr_narrowing_matches_soft_float() {
+        // Every sign, exponent, and leading fraction, with low fraction bits that
+        // land below, on, and above each rounding boundary.
+        for high in 0u32..=0xFFFF {
+            for low in [
+                0x0000, 0x0001, 0x0FFF, 0x1000, 0x1001, 0x3000, 0x8000, 0xFFFF,
+            ] {
+                let bits = (high << 16) | low;
+                let (mut ctx, _) = context_with(0);
+                let expected = fp32_to_fp16(f32::from_bits(bits), &mut ctx);
+                assert_eq!(
+                    f32_to_f16_default_fpcr(bits),
+                    (expected, ctx.fpsr.bits()),
+                    "single {bits:#010x}"
+                );
+            }
+        }
+    }
 }

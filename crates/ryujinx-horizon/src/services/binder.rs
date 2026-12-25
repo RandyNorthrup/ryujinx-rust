@@ -780,13 +780,15 @@ pub(crate) fn compose_layer_once(
     let buffer_info = queue.graphic_buffer_info(slot);
     drop(guard);
 
+    // For an enqueued frame this runs on the GPU thread, inside `present()`. That
+    // thread is not dispatching then, so interrupting it here would only abort
+    // its next `dispatch_calls()` before the first command.
     let release: Arc<dyn Fn() + Send + Sync> = {
         // Weak refs break the Arc cycle:
         // GpuExecutor -> SynchronizationManager / Window ->
-        // release closure -> DisplayManager / GpuChannelBackend -> GpuExecutor.
+        // release closure -> DisplayManager -> GpuExecutor.
         let displays_weak = Arc::downgrade(displays);
         let buffer_event = buffer_event.clone();
-        let backend_weak = backend.as_ref().map(Arc::downgrade);
         Arc::new(move || {
             if let Some(displays) = displays_weak.upgrade() {
                 let mut displays = displays.lock();
@@ -795,9 +797,6 @@ pub(crate) fn compose_layer_once(
                 }
             }
             buffer_event.signal();
-            if let Some(backend) = backend_weak.as_ref().and_then(std::sync::Weak::upgrade) {
-                backend.interrupt();
-            }
         })
     };
 
@@ -815,15 +814,22 @@ pub(crate) fn compose_layer_once(
     if !enqueued {
         // Headless / no-GPU / unbacked buffer fallback: gate slot
         // release directly on the attached GPU fence.
+        let backend_weak = backend.as_ref().map(Arc::downgrade);
+        let release_and_interrupt = move || {
+            release();
+            if let Some(backend) = backend_weak.as_ref().and_then(std::sync::Weak::upgrade) {
+                backend.interrupt();
+            }
+        };
         match (syncpoints, meta.fence.last()) {
             (Some(syncpoints), Some(last)) if last.is_valid() => {
                 let _ = syncpoints.register_callback(
                     last.id as usize,
                     last.value,
-                    Box::new(move || release()),
+                    Box::new(release_and_interrupt),
                 );
             }
-            _ => release(),
+            _ => release_and_interrupt(),
         }
     }
 

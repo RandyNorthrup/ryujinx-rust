@@ -15,6 +15,7 @@
 //! `SPARSE_BINDING | SPARSE_RESIDENCY` image on demand.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -28,7 +29,9 @@ use ryujinx_memory::range::{AddressRange, MultiRange};
 use ryujinx_memory::tracking::{RegionFlags, RegionHandle};
 
 use crate::image::TextureInfo;
+use crate::image::host_data_cache::{self, HostDataKey};
 use crate::image::texture::{convert_host_tile_if_needed, needs_host_tile_conversion};
+use crate::image::texture_compatibility::can_recompress_astc_to_bc7;
 use crate::memory::{MemoryManager, PTE_UNMAPPED, PhysicalMemory, ResourceKind};
 
 /// Guest GPU big-page / sparse tile granularity (64 KiB).
@@ -36,6 +39,33 @@ const SPARSE_PAGE_SIZE: u64 = 65_536;
 const SPARSE_PAGE_SHIFT: u32 = 16;
 /// GPU L0 page-table slot span shift (64 MiB = `1 << 26` bytes).
 const L0_SHIFT: u32 = 26;
+
+/// Multiplicative hasher for 64 KiB page numbers. Every GPU write to a dense
+/// texture probes the page registry once per 64 KiB it covers, where the default
+/// `SipHash` dominates the cost of the lookup.
+#[derive(Default)]
+struct PageHasher(u64);
+
+impl Hasher for PageHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        let h = (self.0 ^ value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        // The table index comes from the low bits, which a multiply mixes least.
+        self.0 = h ^ (h >> 32);
+    }
+}
+
+/// Hash map keyed by 64 KiB page number or page index.
+type PageMap<V> = HashMap<u64, V, BuildHasherDefault<PageHasher>>;
 
 /// Global monotonic counter bumped whenever any sparse virtual texture receives
 /// a DMA write or tracked CPU write into one of its resident tiles.
@@ -74,14 +104,14 @@ static SPARSE_PA_PAGE_MAX: AtomicU64 = AtomicU64::new(0);
 /// physical page (`pa >> 16`), plus pending GPU-modified physical intervals
 /// awaiting flush-and-sync into overlapping sparse textures.
 struct SparsePaRegistry {
-    page_refcounts: RwLock<HashMap<u64, u32>>,
+    page_refcounts: RwLock<PageMap<u32>>,
     pending_gpu_mod_pas: Mutex<Vec<(u64, u64)>>,
 }
 
 fn sparse_pa_registry() -> &'static SparsePaRegistry {
     static REGISTRY: OnceLock<SparsePaRegistry> = OnceLock::new();
     REGISTRY.get_or_init(|| SparsePaRegistry {
-        page_refcounts: RwLock::new(HashMap::new()),
+        page_refcounts: RwLock::new(PageMap::default()),
         pending_gpu_mod_pas: Mutex::new(Vec::new()),
     })
 }
@@ -156,7 +186,7 @@ pub fn notify_gpu_modified_range(range: &MultiRange) {
 
     let mut matched: Vec<(u64, u64)> = Vec::new();
     let reg = sparse_pa_registry();
-    let mut guard: Option<parking_lot::RwLockReadGuard<'_, HashMap<u64, u32>>> = None;
+    let mut guard: Option<parking_lot::RwLockReadGuard<'_, PageMap<u32>>> = None;
 
     for i in 0..range.count() {
         let sub = range.get_sub_range(i);
@@ -257,9 +287,9 @@ pub struct SparseVirtualTextureState {
     mips: Vec<MipTileLayout>,
     /// Mapped `64 KiB` page index (`(va - base_va) >> 16`) -> last synced PA
     /// fingerprint + optional CPU write-tracking handle.
-    mapped_pages: HashMap<u64, PageEntry>,
+    mapped_pages: PageMap<PageEntry>,
     /// Reverse index: 64 KiB physical page (`pa >> 16`) -> mapped virtual `page_idx`s.
-    pa_to_pages: HashMap<u64, Vec<u64>>,
+    pa_to_pages: PageMap<Vec<u64>>,
     /// Set by any `RegionHandle` dirty callback when the CPU writes into a
     /// resident sparse tile.
     cpu_dirty: Arc<AtomicBool>,
@@ -302,8 +332,8 @@ impl SparseVirtualTextureState {
             l0_end,
             l0_gens: vec![u64::MAX; l0_count],
             mips,
-            mapped_pages: HashMap::new(),
-            pa_to_pages: HashMap::new(),
+            mapped_pages: PageMap::default(),
+            pa_to_pages: PageMap::default(),
             cpu_dirty: Arc::new(AtomicBool::new(false)),
             dma_dirty_va: Mutex::new(Vec::new()),
             has_dma_dirty: AtomicBool::new(false),
@@ -393,7 +423,7 @@ impl SparseVirtualTextureState {
 
             // Collect all currently mapped 64 KiB page buckets inside this L0 slot.
             // Maps page_idx -> (pa_fingerprint, contiguous_64k_pa_if_full, touched_pa_64k_pages).
-            let mut slot_pages: HashMap<u64, (u64, Option<u64>, Vec<u64>)> = HashMap::new();
+            let mut slot_pages: PageMap<(u64, Option<u64>, Vec<u64>)> = PageMap::default();
             mm.for_each_mapped_run_in_l0(l0, |run_va, run_pa, run_size, _kind| {
                 let ov_start = run_va.max(slot_va_start);
                 let ov_end = run_va.saturating_add(run_size).min(slot_va_end);
@@ -552,32 +582,64 @@ impl SparseVirtualTextureState {
         dirty_pages.sort_unstable();
         dirty_pages.dedup();
 
-        // 3b. Flush any GPU-modified dense textures or buffers overlapping the
-        // dirty physical pages before reading guest memory below.
+        // 3b. Coalesce contiguous physical spans before flushing overlapping
+        // GPU-modified dense textures or buffers (collapses 1,000+ per-page
+        // interval-tree queries into a handful of contiguous span flushes).
+        let mut pa_spans: Vec<(u64, u64)> = Vec::with_capacity(dirty_pages.len());
         for &page_idx in &dirty_pages {
             if let Some(entry) = self.mapped_pages.get(&page_idx) {
                 if let Some(pa) = entry.pa {
-                    flush_pa_range(pa, SPARSE_PAGE_SIZE);
+                    pa_spans.push((pa, pa.saturating_add(SPARSE_PAGE_SIZE)));
                 } else {
                     for &p in &entry.pa_pages {
-                        flush_pa_range(p << SPARSE_PAGE_SHIFT, SPARSE_PAGE_SIZE);
+                        let start = p << SPARSE_PAGE_SHIFT;
+                        pa_spans.push((start, start.saturating_add(SPARSE_PAGE_SIZE)));
                     }
                 }
             }
         }
+        if !pa_spans.is_empty() {
+            pa_spans.sort_unstable();
+            let mut cur_start = pa_spans[0].0;
+            let mut cur_end = pa_spans[0].1;
+            for &(s, e) in &pa_spans[1..] {
+                if s <= cur_end {
+                    cur_end = cur_end.max(e);
+                } else {
+                    flush_pa_range(cur_start, cur_end - cur_start);
+                    cur_start = s;
+                    cur_end = e;
+                }
+            }
+            flush_pa_range(cur_start, cur_end - cur_start);
+        }
 
-        // 4. Deswizzle dirty tiles / mip-tails and assemble host upload batch.
+        // 4. Plan deduplicated tile deswizzle/convert jobs, then execute them
+        // in parallel across scoped workers when the batch is large and inner
+        // decoding will not spawn nested threads (cuts MKW 8192x8192 sparse
+        // tile streaming and mip-tail bursts by 5-8x on multi-core CPUs).
         let bw = i32::from(self.info.format_info.block_width).max(1);
         let bh = i32::from(self.info.format_info.block_height).max(1);
         let bpp = i32::from(self.info.format_info.bytes_per_pixel).max(1);
         let needs_conv =
             needs_host_tile_conversion(self.info.format_info.format, self.info.target, caps);
-        let mut raw_tile = vec![0u8; SPARSE_PAGE_SIZE as usize];
-        let mut raw_scratch: Vec<u8> = Vec::new();
+
+        struct TileJob {
+            layer: i32,
+            level: i32,
+            rect: Rectangle<i32>,
+            src_va: u64,
+            src_len: usize,
+            vis_w_blks: i32,
+            vis_h_blks: i32,
+            aligned_w_blks: i32,
+            mip_gob_y: i32,
+        }
+
         let mut emitted_full_mips: HashSet<(i32, i32)> = HashSet::new();
         let mut emitted_rob_rows: HashSet<(i32, i32, i32)> = HashSet::new();
-        let mut uploads: Vec<(i32, i32, Rectangle<i32>, Vec<u8>)> =
-            Vec::with_capacity(dirty_pages.len());
+        let mut jobs: Vec<TileJob> = Vec::with_capacity(dirty_pages.len());
+        let mut max_job_blocks: usize = 0;
 
         for page_idx in dirty_pages {
             let byte_off = page_idx << SPARSE_PAGE_SHIFT;
@@ -618,33 +680,19 @@ impl SparseVirtualTextureState {
                         if px_w <= 0 || px_h <= 0 {
                             continue;
                         }
-
-                        mm.read_bytes_into(self.base_va + byte_off, &mut raw_tile, false);
-                        let mut linear = deswizzle_block_linear_tile(
+                        max_job_blocks =
+                            max_job_blocks.max((vis_w_blks as usize) * (vis_h_blks as usize));
+                        jobs.push(TileJob {
+                            layer,
+                            level: mip.level,
+                            rect: Rectangle::new(px_x, px_y, px_w, px_h),
+                            src_va: self.base_va + byte_off,
+                            src_len: SPARSE_PAGE_SIZE as usize,
                             vis_w_blks,
                             vis_h_blks,
-                            tile_w_blocks,
-                            bpp,
-                            mip.mip_gob_y,
-                            &raw_tile,
-                            self.info.ampere_gob,
-                        );
-                        if needs_conv {
-                            linear = convert_host_tile_if_needed(
-                                linear,
-                                &self.info,
-                                px_w,
-                                px_h,
-                                caps,
-                                enable_texture_recompression,
-                            );
-                        }
-                        uploads.push((
-                            layer,
-                            mip.level,
-                            Rectangle::new(px_x, px_y, px_w, px_h),
-                            linear,
-                        ));
+                            aligned_w_blks: tile_w_blocks,
+                            mip_gob_y: mip.mip_gob_y,
+                        });
                     }
                     MipTileKind::FullMip => {
                         if !emitted_full_mips.insert((layer, mip.level)) {
@@ -654,39 +702,23 @@ impl SparseVirtualTextureState {
                         if len == 0 {
                             continue;
                         }
-                        if raw_scratch.len() < len {
-                            raw_scratch.resize(len, 0);
-                        }
                         let mip_va = self
                             .base_va
                             .saturating_add((layer as u64) * self.layer_size)
                             .saturating_add(mip.mip_offset);
-                        mm.read_bytes_into(mip_va, &mut raw_scratch[..len], false);
-                        let mut linear = deswizzle_block_linear_tile(
-                            mip.w_blocks,
-                            mip.h_blocks,
-                            mip.aligned_w_blocks,
-                            bpp,
-                            mip.mip_gob_y,
-                            &raw_scratch[..len],
-                            self.info.ampere_gob,
-                        );
-                        if needs_conv {
-                            linear = convert_host_tile_if_needed(
-                                linear,
-                                &self.info,
-                                mip.mip_w,
-                                mip.mip_h,
-                                caps,
-                                enable_texture_recompression,
-                            );
-                        }
-                        uploads.push((
+                        max_job_blocks =
+                            max_job_blocks.max((mip.w_blocks as usize) * (mip.h_blocks as usize));
+                        jobs.push(TileJob {
                             layer,
-                            mip.level,
-                            Rectangle::new(0, 0, mip.mip_w, mip.mip_h),
-                            linear,
-                        ));
+                            level: mip.level,
+                            rect: Rectangle::new(0, 0, mip.mip_w, mip.mip_h),
+                            src_va: mip_va,
+                            src_len: len,
+                            vis_w_blks: mip.w_blocks,
+                            vis_h_blks: mip.h_blocks,
+                            aligned_w_blks: mip.aligned_w_blocks,
+                            mip_gob_y: mip.mip_gob_y,
+                        });
                     }
                     MipTileKind::RobRows { tile_h_blocks } => {
                         let ov_start = layer_rel.max(mip.mip_offset) - mip.mip_offset;
@@ -708,45 +740,117 @@ impl SparseVirtualTextureState {
                                 continue;
                             }
                             let len = mip.rob_size as usize;
-                            if raw_scratch.len() < len {
-                                raw_scratch.resize(len, 0);
-                            }
                             let row_va = self
                                 .base_va
                                 .saturating_add((layer as u64) * self.layer_size)
                                 .saturating_add(mip.mip_offset)
                                 .saturating_add((tile_y as u64) * mip.rob_size);
-                            mm.read_bytes_into(row_va, &mut raw_scratch[..len], false);
-                            let mut linear = deswizzle_block_linear_tile(
-                                mip.w_blocks,
-                                vis_h_blks,
-                                mip.aligned_w_blocks,
-                                bpp,
-                                mip.mip_gob_y,
-                                &raw_scratch[..len],
-                                self.info.ampere_gob,
-                            );
-                            if needs_conv {
-                                linear = convert_host_tile_if_needed(
-                                    linear,
-                                    &self.info,
-                                    mip.mip_w,
-                                    px_h,
-                                    caps,
-                                    enable_texture_recompression,
-                                );
-                            }
-                            uploads.push((
+                            max_job_blocks =
+                                max_job_blocks.max((mip.w_blocks as usize) * (vis_h_blks as usize));
+                            jobs.push(TileJob {
                                 layer,
-                                mip.level,
-                                Rectangle::new(0, px_y, mip.mip_w, px_h),
-                                linear,
-                            ));
+                                level: mip.level,
+                                rect: Rectangle::new(0, px_y, mip.mip_w, px_h),
+                                src_va: row_va,
+                                src_len: len,
+                                vis_w_blks: mip.w_blocks,
+                                vis_h_blks,
+                                aligned_w_blks: mip.aligned_w_blocks,
+                                mip_gob_y: mip.mip_gob_y,
+                            });
                         }
                     }
                 }
             }
         }
+
+        let inner_astc_parallel =
+            needs_conv && !caps.supports_astc_compression && self.info.format_info.format.is_astc();
+        let workers = if jobs.len() >= 8 && (!inner_astc_parallel || max_job_blocks < 512) {
+            std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .clamp(1, 8)
+                .min(jobs.len() / 2)
+        } else {
+            1
+        };
+
+        let info = &self.info;
+        // Tiles are commonly mapped before their contents are streamed in (all
+        // zero) and unmapped/remapped as the player moves, so identical ASTC
+        // tile bytes come back often: reuse their decode.
+        let recompress =
+            can_recompress_astc_to_bc7(info.target, caps, enable_texture_recompression);
+        let run_chunk = |chunk: &[TileJob]| -> Vec<(i32, i32, Rectangle<i32>, Vec<u8>)> {
+            let mut raw_buf: Vec<u8> = Vec::with_capacity(SPARSE_PAGE_SIZE as usize);
+            let mut out = Vec::with_capacity(chunk.len());
+            for job in chunk {
+                if raw_buf.len() < job.src_len {
+                    raw_buf.resize(job.src_len, 0);
+                }
+                mm.read_bytes_into(job.src_va, &mut raw_buf[..job.src_len], false);
+                let raw = &raw_buf[..job.src_len];
+                let convert = || {
+                    let linear = deswizzle_block_linear_tile(
+                        job.vis_w_blks,
+                        job.vis_h_blks,
+                        job.aligned_w_blks,
+                        bpp,
+                        job.mip_gob_y,
+                        raw,
+                        info.ampere_gob,
+                    );
+                    if needs_conv {
+                        convert_host_tile_if_needed(
+                            linear,
+                            info,
+                            job.rect.width,
+                            job.rect.height,
+                            caps,
+                            enable_texture_recompression,
+                        )
+                    } else {
+                        linear
+                    }
+                };
+                let host_data =
+                    if inner_astc_parallel && raw.len() >= host_data_cache::MIN_GUEST_BYTES {
+                        let tile = [
+                            job.rect.width,
+                            job.rect.height,
+                            job.vis_w_blks,
+                            job.vis_h_blks,
+                            job.aligned_w_blks,
+                            job.mip_gob_y,
+                        ];
+                        let key = HostDataKey::for_tile(info, tile, raw, recompress);
+                        host_data_cache::get_or_convert(key, convert)
+                    } else {
+                        convert()
+                    };
+                out.push((job.layer, job.level, job.rect, host_data));
+            }
+            out
+        };
+
+        let uploads: Vec<(i32, i32, Rectangle<i32>, Vec<u8>)> = if workers <= 1 {
+            run_chunk(&jobs)
+        } else {
+            let chunk_len = jobs.len().div_ceil(workers).max(1);
+            let mut merged = Vec::with_capacity(jobs.len());
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(workers);
+                for chunk in jobs.chunks(chunk_len) {
+                    handles.push(s.spawn(move || run_chunk(chunk)));
+                }
+                for h in handles {
+                    if let Ok(part) = h.join() {
+                        merged.extend(part);
+                    }
+                }
+            });
+            merged
+        };
 
         static SPARSE_DIAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *SPARSE_DIAG.get_or_init(|| std::env::var_os("RYUJINX_SPARSE_DIAG").is_some())

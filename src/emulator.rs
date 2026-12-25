@@ -391,6 +391,10 @@ pub struct CliOverrides {
     pub resolution_scale: Option<f32>,
     /// Explicit `--native-4k` override (auto-targets `3840x2160` without overscaling native 4K).
     pub target_4k: Option<bool>,
+    /// Explicit `--auto-tune` override (hardware profile + dynamic resolution scaling).
+    pub auto_performance_tune: Option<bool>,
+    /// Explicit `--auto-target-fps` override (`30`..=`240` Hz).
+    pub auto_target_fps: Option<u32>,
     /// Explicit `--show-hud` override.
     pub show_hud: Option<bool>,
     /// Explicit `--no-async-shaders` override (`Some(false)`).
@@ -468,6 +472,12 @@ impl LaunchOptions {
         }
         if let Some(t4k) = self.cli_overrides.target_4k {
             effective.target_4k = t4k;
+        }
+        if let Some(auto_tune) = self.cli_overrides.auto_performance_tune {
+            effective.auto_performance_tune = auto_tune;
+        }
+        if let Some(fps) = self.cli_overrides.auto_target_fps {
+            effective.auto_target_fps = crate::config::sanitize_auto_target_fps(fps);
         }
         if let Some(hud) = self.cli_overrides.show_hud {
             effective.show_hud = hud;
@@ -814,9 +824,19 @@ impl PreparedSession {
         } else {
             sanitize_res_scale(config.res_scale)
         };
+        let effective_auto_fps = if config.vsync_mode
+            == ryujinx_common::configuration::VSyncMode::Custom
+            && opts.cli_overrides.auto_target_fps.is_none()
+        {
+            crate::config::sanitize_auto_target_fps(config.custom_vsync_interval)
+        } else {
+            crate::config::sanitize_auto_target_fps(config.auto_target_fps)
+        };
         let gfx_config = GraphicsConfig {
             res_scale,
             target_4k: config.target_4k && opts.cli_overrides.resolution_scale.is_none(),
+            auto_performance_tune: config.auto_performance_tune,
+            auto_target_fps: effective_auto_fps,
             max_anisotropy: config.max_anisotropy,
             enable_texture_recompression: config.enable_texture_recompression,
             enable_macro_hle: config.enable_macro_hle,
@@ -1379,16 +1399,46 @@ pub fn run_headless(
                 } else {
                     let presented = gpu.presented_frames();
                     gpu.stop();
-                    let frame_timestamps_us = gpu.frame_timestamps_us();
-                    RunReport {
-                        title_id: last_title_id,
-                        title_name: last_title_name.clone(),
-                        exit_reason: ExitReason::BudgetExhausted,
-                        presented_frames: presented,
-                        elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
-                        audio: audio_metrics.snapshot(),
-                        harness: HarnessOutcome::default(),
-                        frame_timestamps_us,
+                    // If `Ryujinx.Emulation` was only blocked inside `gpu.stop()`
+                    // waiting for `gal-render` shader compilation, give it a brief
+                    // moment to return its complete `RunReport` (with screenshots).
+                    let post_grace = std::time::Instant::now() + Duration::from_secs(2);
+                    while !handle.is_finished() && std::time::Instant::now() < post_grace {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    if handle.is_finished() {
+                        if let Ok(mut rep) = handle.join() {
+                            if matches!(rep.exit_reason, ExitReason::Returned) {
+                                rep.exit_reason = ExitReason::BudgetExhausted;
+                            }
+                            rep
+                        } else {
+                            let frame_timestamps_us = gpu.frame_timestamps_us();
+                            RunReport {
+                                title_id: last_title_id,
+                                title_name: last_title_name.clone(),
+                                exit_reason: ExitReason::BudgetExhausted,
+                                presented_frames: presented,
+                                elapsed_ms: u64::try_from(start.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX),
+                                audio: audio_metrics.snapshot(),
+                                harness: HarnessOutcome::default(),
+                                frame_timestamps_us,
+                            }
+                        }
+                    } else {
+                        let frame_timestamps_us = gpu.frame_timestamps_us();
+                        RunReport {
+                            title_id: last_title_id,
+                            title_name: last_title_name.clone(),
+                            exit_reason: ExitReason::BudgetExhausted,
+                            presented_frames: presented,
+                            elapsed_ms: u64::try_from(start.elapsed().as_millis())
+                                .unwrap_or(u64::MAX),
+                            audio: audio_metrics.snapshot(),
+                            harness: HarnessOutcome::default(),
+                            frame_timestamps_us,
+                        }
                     }
                 }
             }

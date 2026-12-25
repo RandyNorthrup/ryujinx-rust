@@ -110,6 +110,8 @@ pub enum DockItem {
     BugReport,
     /// Open the official `SwitchEmu` Discord community in the browser.
     Discord,
+    /// Open the `SwitchEmu` GitHub repository in the browser to star it.
+    StarGitHub,
     /// Open Quick Settings overlay.
     Settings,
     /// Open Controllers overlay.
@@ -131,6 +133,7 @@ impl DockItem {
         Self::Report,
         Self::BugReport,
         Self::Discord,
+        Self::StarGitHub,
         Self::Settings,
         Self::Controllers,
         Self::Refresh,
@@ -149,6 +152,7 @@ impl DockItem {
             Self::Report => "RPT",
             Self::BugReport => "BUG",
             Self::Discord => "DSC",
+            Self::StarGitHub => "STR",
             Self::Settings => "SET",
             Self::Controllers => "PAD",
             Self::Refresh => "UPD",
@@ -168,6 +172,7 @@ impl DockItem {
             Self::Report => "Submit Compat Report",
             Self::BugReport => "Bug Report & Crash Dump",
             Self::Discord => "Discord Community",
+            Self::StarGitHub => "Star on GitHub",
             Self::Settings => "Quick Settings",
             Self::Controllers => "Controllers",
             Self::Refresh => "Rescan Library",
@@ -187,6 +192,7 @@ impl DockItem {
             Self::Report => Color::from_rgb(0.42, 0.56, 0.98),
             Self::BugReport => Color::from_rgb(0.98, 0.45, 0.24),
             Self::Discord => Color::from_rgb(0.35, 0.40, 0.95),
+            Self::StarGitHub => Color::from_rgb(0.95, 0.76, 0.19),
             Self::Settings => Color::from_rgb(0.62, 0.68, 0.78),
             Self::Controllers => Color::from_rgb(0.68, 0.44, 0.98),
             Self::DesktopMode => Color::from_rgb(0.32, 0.82, 0.92),
@@ -265,6 +271,8 @@ pub enum BigPictureCommand {
     OpenBugReport(Option<usize>),
     /// Open the official `SwitchEmu` Discord community invite URL in the browser.
     OpenDiscordCommunity,
+    /// Open the `SwitchEmu` GitHub repository URL in the browser.
+    OpenGitHubStar,
     /// Switch to Desktop Properties tab for library index `usize`.
     ManageTitleDesktop(usize),
     /// Toggle a named Atmosphère cheat for `(tid_hex, cheat_name)`.
@@ -283,6 +291,8 @@ pub enum BigPictureCommand {
     CycleResScale,
     /// Toggle automatic Native 4K (`3840x2160`) resolution scaling.
     ToggleTarget4k,
+    /// Toggle automatic hardware profile & dynamic performance scaling.
+    ToggleAutoPerfTune,
     /// Toggle Switch 2 Joy-Con 2 Optical Mouse Mode (`F12`).
     ToggleJoycon2Mouse,
     /// Toggle Dark / Light Switch 2 theme.
@@ -298,7 +308,7 @@ pub enum BigPictureCommand {
 /// Number of selectable rows inside the Game Options overlay.
 const GAME_OPTIONS_COUNT: usize = 9;
 /// Number of selectable rows inside the Quick Settings overlay.
-const QUICK_SETTINGS_COUNT: usize = 9;
+const QUICK_SETTINGS_COUNT: usize = 10;
 
 /// Interactive state machine for Switch 2 Big Picture Mode.
 #[derive(Debug, Clone)]
@@ -544,6 +554,7 @@ impl BigPictureState {
                 filtered.get(self.selected_card).copied(),
             )),
             DockItem::Discord => Some(BigPictureCommand::OpenDiscordCommunity),
+            DockItem::StarGitHub => Some(BigPictureCommand::OpenGitHubStar),
             DockItem::Settings => {
                 self.overlay = BigPictureOverlay::QuickSettings;
                 self.overlay_index = 0;
@@ -728,9 +739,10 @@ impl BigPictureState {
                 2 => Some(BigPictureCommand::CycleVsync),
                 3 => Some(BigPictureCommand::CycleResScale),
                 4 => Some(BigPictureCommand::ToggleTarget4k),
-                5 => Some(BigPictureCommand::ToggleJoycon2Mouse),
-                6 => Some(BigPictureCommand::ToggleTheme),
-                7 => Some(BigPictureCommand::RefreshLibrary),
+                5 => Some(BigPictureCommand::ToggleAutoPerfTune),
+                6 => Some(BigPictureCommand::ToggleJoycon2Mouse),
+                7 => Some(BigPictureCommand::ToggleTheme),
+                8 => Some(BigPictureCommand::RefreshLibrary),
                 _ => {
                     self.overlay = BigPictureOverlay::None;
                     None
@@ -1567,6 +1579,15 @@ fn render_quick_settings_overlay<'a, M: Clone + 'a>(
             if props.config.target_4k { "ON" } else { "OFF" }
         ),
         format!(
+            "Auto-Adjust Performance ({} Hz): {}",
+            props.config.auto_target_fps,
+            if props.config.auto_performance_tune {
+                "ON"
+            } else {
+                "OFF"
+            }
+        ),
+        format!(
             "Switch 2 Joy-Con 2 Optical Mouse (F12): {}",
             if props.config.joycon2_mouse_mode {
                 "ON"
@@ -1895,5 +1916,19 @@ mod tests {
             st.handle_nav(NavAction::Confirm, &games, &favs),
             Some(BigPictureCommand::ToggleDocked)
         );
+
+        // Star on GitHub dock item opens the repository directly with no popup/overlay.
+        st.handle_nav(NavAction::Back, &games, &favs);
+        st.zone = FocusZone::Dock;
+        st.selected_dock = DockItem::ALL
+            .iter()
+            .position(|&d| d == DockItem::StarGitHub)
+            .expect("StarGitHub dock item present");
+        assert_eq!(DockItem::StarGitHub.caption(), "Star on GitHub");
+        assert_eq!(
+            st.handle_nav(NavAction::Confirm, &games, &favs),
+            Some(BigPictureCommand::OpenGitHubStar)
+        );
+        assert_eq!(st.overlay, BigPictureOverlay::None);
     }
 }

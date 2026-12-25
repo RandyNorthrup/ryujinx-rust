@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use ryujinx_memory::range::{AddressRange, MemoryRange, MultiRange};
+use ryujinx_memory::tracking::RegionHandle;
 
 use super::pte_kind::PteKind;
 use super::unmap_event_args::UnmapEventArgs;
@@ -104,6 +105,19 @@ pub trait PhysicalMemoryOps: Send + Sync {
     fn commit_backing_range(&self, _backing_offset: usize, _len: usize) -> bool {
         false
     }
+
+    /// Optionally starts tracking writes to guest code in `[pa, pa + size)`.
+    ///
+    /// Every write then either dirties the returned handle or advances
+    /// [`Self::untracked_write_generation`].
+    fn begin_code_tracking(&self, _pa: u64, _size: u64) -> Option<RegionHandle> {
+        None
+    }
+
+    /// Generation of writes to tracked guest code that bypassed its handles.
+    fn untracked_write_generation(&self) -> u64 {
+        0
+    }
 }
 
 /// Shared physical memory (e.g. the per-process `Arc<PhysicalMemory>` held by
@@ -141,6 +155,12 @@ impl<T: PhysicalMemoryOps + ?Sized> PhysicalMemoryOps for Arc<T> {
     }
     fn commit_backing_range(&self, backing_offset: usize, len: usize) -> bool {
         (**self).commit_backing_range(backing_offset, len)
+    }
+    fn begin_code_tracking(&self, pa: u64, size: u64) -> Option<RegionHandle> {
+        (**self).begin_code_tracking(pa, size)
+    }
+    fn untracked_write_generation(&self) -> u64 {
+        (**self).untracked_write_generation()
     }
 }
 

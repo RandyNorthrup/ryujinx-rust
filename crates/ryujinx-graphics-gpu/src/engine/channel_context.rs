@@ -75,8 +75,9 @@ use ryujinx_memory::range::AddressRange;
 use crate::engine::compute::{ComputeClass, ComputeClassAction};
 use crate::engine::dma::dma_class::DmaClass;
 use crate::engine::gpfifo::gpfifo_class::GPFifoClass;
-use crate::engine::gpfifo::gpfifo_device::FifoProcessor;
+use crate::engine::gpfifo::gpfifo_device::{FifoProcessor, FifoSession};
 use crate::engine::gpfifo::gpfifo_processor::ProcessorContext;
+use crate::engine::guest_write_journal::GuestWriteJournal;
 use crate::engine::inline_to_memory::inline_to_memory_class::InlineToMemoryClass;
 use crate::engine::threed::ThreeDClass;
 use crate::engine::threed::state_updater::StateUpdaterDeps;
@@ -186,6 +187,16 @@ impl<R: Renderer + 'static> BufferContextOps for ContextBufferOps<R> {
     fn buffer_generation(&self) -> u64 {
         self.0.buffer_generation()
     }
+    fn bda_write_epoch(&self) -> u64 {
+        self.0.bda_write_epoch()
+    }
+    fn frame_number(&self) -> u64 {
+        self.0.frame_number()
+    }
+    fn is_low_vram_host(&self) -> bool {
+        let max_vram = self.0.capabilities().maximum_gpu_memory;
+        max_vram > 0 && max_vram <= 6 * 1024 * 1024 * 1024
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -266,6 +277,7 @@ fn sync_mme_dma_read<R: Renderer + 'static>(
                 wrote_this = true;
             }
         });
+        deps.guest_writes.invalidate();
         if wrote_this {
             return;
         }
@@ -473,6 +485,9 @@ where
             self.deps.memory_manager.mark_report_page(gpu_va);
         }
         self.deps
+            .guest_writes
+            .record_gpu_va(self.deps.memory_manager, gpu_va, byte_len);
+        self.deps
             .buffer_cache
             .force_dirty_gpu_va(self.deps.memory_manager, gpu_va, byte_len);
     }
@@ -502,7 +517,7 @@ impl<R: Renderer + 'static> crate::engine::mme::Mme2Target for TwodMacroTarget<'
 /// [`IDeviceState`] view of the Compute engine (`subchannel 1`) for Ampere
 /// `MMEv2` macro execution (`AMPERE_COMPUTE_B` / `0xC7C0`).
 struct ComputeMacroTarget<'a, R: Renderer + 'static> {
-    compute: &'a Mutex<ComputeClass<R>>,
+    compute: &'a mut ComputeClass<R>,
     deps: StateUpdaterDeps<'a, R>,
     dispatched: bool,
     indirect_grid_gpu_va: Option<u64>,
@@ -513,48 +528,40 @@ where
     R::Program: 'static,
 {
     fn read(&self, offset: i32) -> i32 {
-        self.compute.lock().read(offset)
+        self.compute.read(offset)
     }
     fn write(&mut self, offset: i32, data: i32) {
-        let action = {
-            let mut compute = self.compute.lock();
-            if offset
-                == crate::engine::inline_to_memory::inline_to_memory_class::offsets::LOAD_INLINE_DATA
-            {
-                compute.write_with_caches(
-                    offset,
-                    data,
-                    self.deps.buffer_cache,
-                    self.deps.texture_cache,
-                )
-            } else {
-                compute.write(offset, data)
-            }
+        let action = if offset
+            == crate::engine::inline_to_memory::inline_to_memory_class::offsets::LOAD_INLINE_DATA
+        {
+            self.compute.write_with_caches(
+                offset,
+                data,
+                self.deps.buffer_cache,
+                self.deps.texture_cache,
+            )
+        } else {
+            self.compute.write(offset, data)
         };
         match action {
             ComputeClassAction::SendSignalingPcasB => {
-                self.compute.lock().dispatch_compute(&mut self.deps);
+                self.compute.dispatch_compute(&mut self.deps);
                 self.dispatched = true;
             }
             ComputeClassAction::SendSignalingPcas2B(act) => {
-                self.compute.lock().dispatch_pcas2(act, &mut self.deps);
+                self.compute.dispatch_pcas2(act, &mut self.deps);
                 self.dispatched = true;
             }
             ComputeClassAction::DispatchInlineQmd => {
                 self.compute
-                    .lock()
                     .dispatch_inline_qmd_indirect(self.indirect_grid_gpu_va.take(), &mut self.deps);
                 self.dispatched = true;
             }
             ComputeClassAction::ReportAmpereSemaphore(arg) => {
-                self.compute
-                    .lock()
-                    .report_ampere_semaphore(arg, &mut self.deps);
+                self.compute.report_ampere_semaphore(arg, &mut self.deps);
             }
             ComputeClassAction::ReportLegacySemaphore(arg) => {
-                self.compute
-                    .lock()
-                    .report_legacy_semaphore(arg, &mut self.deps);
+                self.compute.report_legacy_semaphore(arg, &mut self.deps);
             }
             ComputeClassAction::None => {}
         }
@@ -578,6 +585,9 @@ where
         if byte_len <= 64 {
             self.deps.memory_manager.mark_report_page(gpu_va);
         }
+        self.deps
+            .guest_writes
+            .record_gpu_va(self.deps.memory_manager, gpu_va, byte_len);
         self.deps
             .buffer_cache
             .force_dirty_gpu_va(self.deps.memory_manager, gpu_va, byte_len);
@@ -630,6 +640,8 @@ pub struct ChannelProcessorContext<R: Renderer + 'static> {
     sampler_pool_cache: Mutex<SamplerPoolCache<R>>,
     /// Shared per-process shader cache (C# `PhysicalMemory.ShaderCache`).
     shader_cache: Arc<Mutex<ShaderCache<R>>>,
+    /// Journal of guest memory writes, shared by all users of `buffer_cache`.
+    guest_writes: Arc<GuestWriteJournal>,
 }
 
 /// Every channel resource of [`StateUpdaterDeps`], locked in the documented
@@ -647,6 +659,7 @@ struct ChannelDepsGuards<'a, R: Renderer + 'static> {
     sampler_pool_cache: MutexGuard<'a, SamplerPoolCache<R>>,
     shader_cache: MutexGuard<'a, ShaderCache<R>>,
     support_buffer_updater: MutexGuard<'a, SupportBufferUpdater>,
+    guest_writes: &'a GuestWriteJournal,
 }
 
 impl<R: Renderer + 'static> ChannelDepsGuards<'_, R> {
@@ -664,6 +677,7 @@ impl<R: Renderer + 'static> ChannelDepsGuards<'_, R> {
             sampler_pool_cache: &mut self.sampler_pool_cache,
             shader_cache: &mut self.shader_cache,
             support_buffer_updater: &mut self.support_buffer_updater,
+            guest_writes: self.guest_writes,
         }
     }
 }
@@ -694,9 +708,10 @@ where
     ) -> Arc<Self> {
         channel.bind_memory(Arc::clone(&memory_manager));
 
-        let threed = ThreeDClass::new(Arc::clone(&context), Arc::clone(&channel));
-        let compute = ComputeClass::new(Arc::clone(&context), Arc::clone(&channel));
-        let i2m = InlineToMemoryClass::new_standalone(Arc::clone(&context), Arc::clone(&channel));
+        let mut threed = ThreeDClass::new(Arc::clone(&context), Arc::clone(&channel));
+        let mut compute = ComputeClass::new(Arc::clone(&context), Arc::clone(&channel));
+        let mut i2m =
+            InlineToMemoryClass::new_standalone(Arc::clone(&context), Arc::clone(&channel));
         let twod = TwodClass::new(Arc::clone(&context));
         let dma = DmaClass::new(Arc::clone(&context), Arc::clone(&channel));
 
@@ -715,6 +730,11 @@ where
                 shader_cache: Arc::new(Mutex::new(shader_cache)),
             }
         });
+        let guest_writes = GuestWriteJournal::for_buffer_cache(&caches.buffer_cache);
+        threed.share_guest_writes(&guest_writes);
+        compute.share_guest_writes(&guest_writes);
+        i2m.share_guest_writes(Arc::clone(&guest_writes));
+
         // The channel pool caches: binding commits resolve the guest
         // pool-state registers into pools through these (C# `TextureManager`
         // constructs its `TexturePoolCache`/`SamplerPoolCache` the same way).
@@ -778,6 +798,7 @@ where
             texture_pool_cache: Mutex::new(texture_pool_cache),
             sampler_pool_cache: Mutex::new(sampler_pool_cache),
             shader_cache: Arc::clone(&caches.shader_cache),
+            guest_writes,
         })
     }
 
@@ -821,6 +842,7 @@ where
             sampler_pool_cache: self.sampler_pool_cache.lock(),
             shader_cache: self.shader_cache.lock(),
             support_buffer_updater: self.context.support_buffer_updater().lock(),
+            guest_writes: &self.guest_writes,
         }
     }
 }
@@ -879,6 +901,25 @@ where
 
     fn set_flush_skips(&self, count: i32) {
         self.channel.device().set_flush_skips(count);
+    }
+
+    fn note_cpu_sync(&self) {
+        self.guest_writes.invalidate();
+    }
+
+    fn wake_on_syncpoint(&self, id: u32, threshold: u32) -> Option<u64> {
+        let device = self.channel.weak_device();
+        self.context
+            .synchronization()
+            .register_callback_on_syncpoint(
+                id,
+                threshold,
+                Arc::new(move |_| {
+                    if let Some(device) = device.upgrade() {
+                        device.signal_new_entries();
+                    }
+                }),
+            )
     }
 
     fn write_subchannel0_batch(
@@ -981,7 +1022,7 @@ where
                             let mut deps = guards.deps();
                             compute.dispatch_compute(&mut deps);
                         }
-                        self.threed.lock().force_shader_update();
+                        self.threed.lock().notify_compute_dispatch();
                     }
                     ComputeClassAction::SendSignalingPcas2B(act) => {
                         self.perform_deferred_draws();
@@ -992,7 +1033,7 @@ where
                             let mut deps = guards.deps();
                             compute.dispatch_pcas2(act, &mut deps);
                         }
-                        self.threed.lock().force_shader_update();
+                        self.threed.lock().notify_compute_dispatch();
                     }
                     ComputeClassAction::DispatchInlineQmd => {
                         self.perform_deferred_draws();
@@ -1003,7 +1044,7 @@ where
                             let mut deps = guards.deps();
                             compute.dispatch_inline_qmd(&mut deps);
                         }
-                        self.threed.lock().force_shader_update();
+                        self.threed.lock().notify_compute_dispatch();
                     }
                     ComputeClassAction::ReportAmpereSemaphore(arg) => {
                         let compute = self.compute.lock();
@@ -1043,6 +1084,7 @@ where
             }
             3 => {
                 let t0 = prof.then(std::time::Instant::now);
+                self.guest_writes.invalidate();
                 self.twod.lock().write(
                     byte_offset,
                     argument,
@@ -1063,6 +1105,7 @@ where
                     self.perform_deferred_draws();
                     self.refresh_modified_textures();
                     self.flush_ubo_dirty();
+                    self.guest_writes.invalidate();
                     let mut dma = self.dma.lock();
                     let mut bc = self.buffer_cache.lock();
                     let mut tc = self.texture_cache.lock();
@@ -1183,12 +1226,17 @@ where
             ryujinx_common::performance_counter::perf_prof::enabled().then(std::time::Instant::now);
         match subchannel {
             0 => {
-                let mut hle_indirect: Option<(Option<u64>, [u32; 3])> = None;
-                if !fifo_class.execute_pending_hle_with_va(
+                if !fifo_class.execute_pending_hle_with_mme2(
                     macro_index,
-                    |hle_fn, arg0, arg0_va, fifo| match hle_fn {
-                        crate::engine::mme::MacroHleFunctionName::NoOp => {}
-                        crate::engine::mme::MacroHleFunctionName::SetComputeIndirectGrid => {
+                    |hle_fn, arg0, arg0_va, fifo, shared| {
+                        if crate::engine::mme::macro_hle::try_execute_dram_only(
+                            hle_fn, arg0, fifo, shared,
+                        ) {
+                            return;
+                        }
+                        if hle_fn
+                            == crate::engine::mme::MacroHleFunctionName::SetComputeIndirectGrid
+                        {
                             let gy = fifo.pop_front().unwrap_or_default();
                             let gz = fifo.pop_front().unwrap_or_default();
                             let contiguous = arg0_va != u64::MAX
@@ -1200,23 +1248,23 @@ where
                                     .lock()
                                     .check_modified_gpu_va(&self.memory_manager, arg0_va, 12)
                                     .0;
-                            hle_indirect = Some((
+                            shared.set_indirect_grid(
                                 use_buf.then_some(arg0_va),
                                 [arg0 as u32, gy.word as u32, gz.word as u32],
-                            ));
-                        }
-                        _ => {
-                            let mut threed = self.threed.lock();
-                            let mut guards = self.lock_deps();
-                            let mut deps = guards.deps();
-                            crate::engine::mme::macro_hle::execute(
-                                hle_fn,
-                                arg0,
-                                fifo,
-                                &mut threed,
-                                &mut deps,
                             );
+                            return;
                         }
+                        let mut threed = self.threed.lock();
+                        let mut guards = self.lock_deps();
+                        let mut deps = guards.deps();
+                        crate::engine::mme::macro_hle::execute_with_mme2(
+                            hle_fn,
+                            arg0,
+                            fifo,
+                            &mut threed,
+                            &mut deps,
+                            shared,
+                        );
                     },
                 ) {
                     let mut threed = self.threed.lock();
@@ -1231,17 +1279,34 @@ where
                         Some(&self.memory_manager),
                         Some(self.context.synchronization()),
                     );
-                } else if let Some((ind_va, grid)) = hle_indirect {
-                    fifo_class.mme2_shared_mut().set_indirect_grid(ind_va, grid);
                 }
             }
             1 => {
-                let mut hle_indirect: Option<(Option<u64>, [u32; 3])> = None;
-                let handled = fifo_class.execute_pending_hle_with_va(
+                let handled = fifo_class.execute_pending_hle_with_mme2(
                     macro_index,
-                    |hle_fn, arg0, arg0_va, fifo| match hle_fn {
-                        crate::engine::mme::MacroHleFunctionName::NoOp => {}
-                        crate::engine::mme::MacroHleFunctionName::SetComputeIndirectGrid => {
+                    |hle_fn, arg0, arg0_va, fifo, shared| {
+                        if crate::engine::mme::macro_hle::try_execute_dram_only(
+                            hle_fn, arg0, fifo, shared,
+                        ) {
+                            return;
+                        }
+                        if hle_fn
+                            == crate::engine::mme::MacroHleFunctionName::AmpereDispatchInlineQmd
+                        {
+                            self.perform_deferred_draws();
+                            self.flush_ubo_dirty();
+                            {
+                                let mut compute = self.compute.lock();
+                                let mut guards = self.lock_deps();
+                                let mut deps = guards.deps();
+                                compute.load_and_dispatch_inline_qmd(arg0, fifo, shared, &mut deps);
+                            }
+                            shared.clear_indirect_grid();
+                            self.threed.lock().notify_compute_dispatch();
+                            return;
+                        }
+                        if hle_fn == crate::engine::mme::MacroHleFunctionName::SetComputeIndirectGrid
+                        {
                             let gy = fifo.pop_front().unwrap_or_default();
                             let gz = fifo.pop_front().unwrap_or_default();
                             let contiguous = arg0_va != u64::MAX
@@ -1253,28 +1318,45 @@ where
                                     .lock()
                                     .check_modified_gpu_va(&self.memory_manager, arg0_va, 12)
                                     .0;
-                            hle_indirect = Some((
+                            shared.set_indirect_grid(
                                 use_buf.then_some(arg0_va),
                                 [arg0 as u32, gy.word as u32, gz.word as u32],
-                            ));
+                            );
+                            return;
                         }
-                        _ => {}
+                        if hle_fn
+                            == crate::engine::mme::MacroHleFunctionName::AmpereComputeUploadInlineUbo
+                        {
+                            self.flush_ubo_dirty();
+                            let mut compute = self.compute.lock();
+                            let mut bc = self.buffer_cache.lock();
+                            let mut tc = self.texture_cache.lock();
+                            let dst_va =
+                                compute.upload_inline_ubo(arg0, fifo, shared, &mut bc, &mut tc);
+                            if let Some(grid_va) = shared.indirect_grid_gpu_va() {
+                                if dst_va != 0 {
+                                    bc.copy_buffer_gpu_va(
+                                        &self.memory_manager,
+                                        grid_va,
+                                        dst_va.wrapping_add(4),
+                                        12,
+                                    );
+                                }
+                            }
+                        }
                     },
                 );
-                if handled {
-                    if let Some((ind_va, grid)) = hle_indirect {
-                        fifo_class.mme2_shared_mut().set_indirect_grid(ind_va, grid);
-                    }
-                } else {
+                if !handled {
                     self.perform_deferred_draws();
                     self.flush_ubo_dirty();
                     let indirect_grid_gpu_va = fifo_class.mme2_shared().indirect_grid_gpu_va();
                     let is_indirect_ubo_macro = indirect_grid_gpu_va.is_some()
                         && fifo_class.is_ampere_compute_indirect_ubo_macro(macro_index);
                     let dispatched = {
+                        let mut compute = self.compute.lock();
                         let mut guards = self.lock_deps();
                         let mut target = ComputeMacroTarget {
-                            compute: &self.compute,
+                            compute: &mut compute,
                             deps: guards.deps(),
                             dispatched: false,
                             indirect_grid_gpu_va,
@@ -1287,10 +1369,10 @@ where
                         );
                         if is_indirect_ubo_macro {
                             if let Some(grid_va) = indirect_grid_gpu_va {
-                                let (hi, lo) = {
-                                    let c = self.compute.lock();
-                                    (c.read(0x0188) as u32, c.read(0x018C) as u32)
-                                };
+                                let (hi, lo) = (
+                                    target.compute.read(0x0188) as u32,
+                                    target.compute.read(0x018C) as u32,
+                                );
                                 let dst_va = ((u64::from(hi & 0x1_FFFF)) << 32) | u64::from(lo);
                                 if dst_va != 0 {
                                     target.deps.buffer_cache.copy_buffer_gpu_va(
@@ -1306,11 +1388,12 @@ where
                     };
                     if dispatched {
                         fifo_class.mme2_shared_mut().clear_indirect_grid();
-                        self.threed.lock().force_shader_update();
+                        self.threed.lock().notify_compute_dispatch();
                     }
                 }
             }
             3 => {
+                self.guest_writes.invalidate();
                 let mut target = TwodMacroTarget {
                     twod: &self.twod,
                     texture_cache: &self.texture_cache,
@@ -1415,6 +1498,7 @@ impl<'a, R: Renderer + 'static> LockedChannelContext<'a, R> {
             sampler_pool_cache: &mut spc,
             shader_cache: &mut sc.shader_cache,
             support_buffer_updater: &mut sc.support_buffer_updater,
+            guest_writes: &self.channel.guest_writes,
         };
         f(&mut threed, &mut deps)
     }
@@ -1446,6 +1530,7 @@ impl<'a, R: Renderer + 'static> LockedChannelContext<'a, R> {
             sampler_pool_cache: &mut spc,
             shader_cache: &mut sc.shader_cache,
             support_buffer_updater: &mut sc.support_buffer_updater,
+            guest_writes: &self.channel.guest_writes,
         };
         f(&mut deps)
     }
@@ -1506,6 +1591,32 @@ where
 
     fn set_flush_skips(&self, count: i32) {
         self.channel.channel.device().set_flush_skips(count);
+    }
+
+    fn note_cpu_sync(&self) {
+        self.channel.guest_writes.invalidate();
+    }
+
+    fn wake_on_syncpoint(&self, id: u32, threshold: u32) -> Option<u64> {
+        self.channel.wake_on_syncpoint(id, threshold)
+    }
+
+    #[inline]
+    fn write_subchannel0_packets(&self, words: &[i32]) -> usize {
+        if self.trace {
+            // Keep every method visible to `RYUJINX_GPU_METHOD_TRACE`.
+            return 0;
+        }
+        let t0 = self.prof.then(std::time::Instant::now);
+        let consumed = self.threed.borrow_mut().write_packets(words);
+        if consumed != 0 {
+            if let Some(t) = t0 {
+                ryujinx_common::performance_counter::perf_prof::record_gpu_sub0(
+                    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
+            }
+        }
+        consumed
     }
 
     #[inline]
@@ -1645,7 +1756,7 @@ where
                             compute.dispatch_compute(deps);
                         });
                         drop(compute);
-                        self.threed.borrow_mut().force_shader_update();
+                        self.threed.borrow_mut().notify_compute_dispatch();
                     }
                     ComputeClassAction::SendSignalingPcas2B(act) => {
                         self.perform_deferred_draws();
@@ -1656,7 +1767,7 @@ where
                             compute.dispatch_pcas2(act, deps);
                         });
                         drop(compute);
-                        self.threed.borrow_mut().force_shader_update();
+                        self.threed.borrow_mut().notify_compute_dispatch();
                     }
                     ComputeClassAction::DispatchInlineQmd => {
                         self.perform_deferred_draws();
@@ -1667,7 +1778,7 @@ where
                             compute.dispatch_inline_qmd(deps);
                         });
                         drop(compute);
-                        self.threed.borrow_mut().force_shader_update();
+                        self.threed.borrow_mut().notify_compute_dispatch();
                     }
                     ComputeClassAction::ReportAmpereSemaphore(arg) => {
                         self.release_shared_caches();
@@ -1713,6 +1824,7 @@ where
             3 => {
                 let t0 = self.prof.then(std::time::Instant::now);
                 self.release_shared_caches();
+                self.channel.guest_writes.invalidate();
                 self.channel.twod.lock().write(
                     byte_offset,
                     argument,
@@ -1732,6 +1844,7 @@ where
                     self.refresh_modified_textures();
                     self.flush_ubo_dirty();
                     self.release_shared_caches();
+                    self.channel.guest_writes.invalidate();
                     let mut dma = self.channel.dma.lock();
                     let mut bc = self.channel.buffer_cache.lock();
                     let mut tc = self.channel.texture_cache.lock();
@@ -1848,12 +1961,17 @@ where
         let t0 = self.prof.then(std::time::Instant::now);
         match subchannel {
             0 => {
-                let mut hle_indirect: Option<(Option<u64>, [u32; 3])> = None;
-                if !fifo_class.execute_pending_hle_with_va(
+                if !fifo_class.execute_pending_hle_with_mme2(
                     macro_index,
-                    |hle_fn, arg0, arg0_va, fifo| match hle_fn {
-                        crate::engine::mme::MacroHleFunctionName::NoOp => {}
-                        crate::engine::mme::MacroHleFunctionName::SetComputeIndirectGrid => {
+                    |hle_fn, arg0, arg0_va, fifo, shared| {
+                        if crate::engine::mme::macro_hle::try_execute_dram_only(
+                            hle_fn, arg0, fifo, shared,
+                        ) {
+                            return;
+                        }
+                        if hle_fn
+                            == crate::engine::mme::MacroHleFunctionName::SetComputeIndirectGrid
+                        {
                             let gy = fifo.pop_front().unwrap_or_default();
                             let gz = fifo.pop_front().unwrap_or_default();
                             let contiguous = arg0_va != u64::MAX
@@ -1883,18 +2001,17 @@ where
                             } else {
                                 false
                             };
-                            hle_indirect = Some((
+                            shared.set_indirect_grid(
                                 use_buf.then_some(arg0_va),
                                 [arg0 as u32, gy.word as u32, gz.word as u32],
-                            ));
+                            );
+                            return;
                         }
-                        _ => {
-                            self.with_threed_and_deps(|td, deps| {
-                                crate::engine::mme::macro_hle::execute(
-                                    hle_fn, arg0, fifo, td, deps,
-                                );
-                            });
-                        }
+                        self.with_threed_and_deps(|td, deps| {
+                            crate::engine::mme::macro_hle::execute_with_mme2(
+                                hle_fn, arg0, fifo, td, deps, shared,
+                            );
+                        });
                     },
                 ) {
                     let mut threed = self.threed.borrow_mut();
@@ -1927,6 +2044,7 @@ where
                             sampler_pool_cache: &mut spc,
                             shader_cache: &mut sc.shader_cache,
                             support_buffer_updater: &mut sc.support_buffer_updater,
+                            guest_writes: &self.channel.guest_writes,
                         },
                     };
                     fifo_class.call_mme_with_context(
@@ -1935,17 +2053,34 @@ where
                         Some(&self.channel.memory_manager),
                         Some(self.channel.context.synchronization()),
                     );
-                } else if let Some((ind_va, grid)) = hle_indirect {
-                    fifo_class.mme2_shared_mut().set_indirect_grid(ind_va, grid);
                 }
             }
             1 => {
-                let mut hle_indirect: Option<(Option<u64>, [u32; 3])> = None;
-                let handled = fifo_class.execute_pending_hle_with_va(
+                let handled = fifo_class.execute_pending_hle_with_mme2(
                     macro_index,
-                    |hle_fn, arg0, arg0_va, fifo| match hle_fn {
-                        crate::engine::mme::MacroHleFunctionName::NoOp => {}
-                        crate::engine::mme::MacroHleFunctionName::SetComputeIndirectGrid => {
+                    |hle_fn, arg0, arg0_va, fifo, shared| {
+                        if crate::engine::mme::macro_hle::try_execute_dram_only(
+                            hle_fn, arg0, fifo, shared,
+                        ) {
+                            return;
+                        }
+                        if hle_fn
+                            == crate::engine::mme::MacroHleFunctionName::AmpereDispatchInlineQmd
+                        {
+                            self.perform_deferred_draws();
+                            self.flush_ubo_dirty();
+                            self.release_shared_caches();
+                            let mut compute = self.channel.compute.lock();
+                            self.with_deps(|deps| {
+                                compute.load_and_dispatch_inline_qmd(arg0, fifo, shared, deps);
+                            });
+                            drop(compute);
+                            shared.clear_indirect_grid();
+                            self.threed.borrow_mut().notify_compute_dispatch();
+                            return;
+                        }
+                        if hle_fn == crate::engine::mme::MacroHleFunctionName::SetComputeIndirectGrid
+                        {
                             let gy = fifo.pop_front().unwrap_or_default();
                             let gz = fifo.pop_front().unwrap_or_default();
                             let contiguous = arg0_va != u64::MAX
@@ -1975,19 +2110,56 @@ where
                             } else {
                                 false
                             };
-                            hle_indirect = Some((
+                            shared.set_indirect_grid(
                                 use_buf.then_some(arg0_va),
                                 [arg0 as u32, gy.word as u32, gz.word as u32],
-                            ));
+                            );
+                            return;
                         }
-                        _ => {}
+                        if hle_fn
+                            == crate::engine::mme::MacroHleFunctionName::AmpereComputeUploadInlineUbo
+                        {
+                            self.flush_ubo_dirty();
+                            let mut compute = self.channel.compute.lock();
+                            let mut sc_opt = self.shared_caches.borrow_mut();
+                            if let Some(sc) = sc_opt.as_mut() {
+                                let dst_va = compute.upload_inline_ubo(
+                                    arg0,
+                                    fifo,
+                                    shared,
+                                    &mut sc.buffer_cache,
+                                    &mut sc.texture_cache,
+                                );
+                                if let Some(grid_va) = shared.indirect_grid_gpu_va() {
+                                    if dst_va != 0 {
+                                        sc.buffer_cache.copy_buffer_gpu_va(
+                                            &self.channel.memory_manager,
+                                            grid_va,
+                                            dst_va.wrapping_add(4),
+                                            12,
+                                        );
+                                    }
+                                }
+                            } else {
+                                let mut bc = self.channel.buffer_cache.lock();
+                                let mut tc = self.channel.texture_cache.lock();
+                                let dst_va =
+                                    compute.upload_inline_ubo(arg0, fifo, shared, &mut bc, &mut tc);
+                                if let Some(grid_va) = shared.indirect_grid_gpu_va() {
+                                    if dst_va != 0 {
+                                        bc.copy_buffer_gpu_va(
+                                            &self.channel.memory_manager,
+                                            grid_va,
+                                            dst_va.wrapping_add(4),
+                                            12,
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     },
                 );
-                if handled {
-                    if let Some((ind_va, grid)) = hle_indirect {
-                        fifo_class.mme2_shared_mut().set_indirect_grid(ind_va, grid);
-                    }
-                } else {
+                if !handled {
                     self.perform_deferred_draws();
                     self.flush_ubo_dirty();
                     self.release_shared_caches();
@@ -1995,6 +2167,7 @@ where
                     let is_indirect_ubo_macro = indirect_grid_gpu_va.is_some()
                         && fifo_class.is_ampere_compute_indirect_ubo_macro(macro_index);
                     let dispatched = {
+                        let mut compute = self.channel.compute.lock();
                         let mut bm = self.buffer_manager.borrow_mut();
                         let mut tm = self.texture_manager.borrow_mut();
                         let mut tpc = self.texture_pool_cache.borrow_mut();
@@ -2011,7 +2184,7 @@ where
                                 .lock(),
                         });
                         let mut target = ComputeMacroTarget {
-                            compute: &self.channel.compute,
+                            compute: &mut compute,
                             deps: StateUpdaterDeps {
                                 context: &self.channel.context,
                                 memory_manager: &self.channel.memory_manager,
@@ -2024,6 +2197,7 @@ where
                                 sampler_pool_cache: &mut spc,
                                 shader_cache: &mut sc.shader_cache,
                                 support_buffer_updater: &mut sc.support_buffer_updater,
+                                guest_writes: &self.channel.guest_writes,
                             },
                             dispatched: false,
                             indirect_grid_gpu_va,
@@ -2036,10 +2210,10 @@ where
                         );
                         if is_indirect_ubo_macro {
                             if let Some(grid_va) = indirect_grid_gpu_va {
-                                let (hi, lo) = {
-                                    let c = self.channel.compute.lock();
-                                    (c.read(0x0188) as u32, c.read(0x018C) as u32)
-                                };
+                                let (hi, lo) = (
+                                    target.compute.read(0x0188) as u32,
+                                    target.compute.read(0x018C) as u32,
+                                );
                                 let dst_va = ((u64::from(hi & 0x1_FFFF)) << 32) | u64::from(lo);
                                 if dst_va != 0 {
                                     target.deps.buffer_cache.copy_buffer_gpu_va(
@@ -2055,12 +2229,13 @@ where
                     };
                     if dispatched {
                         fifo_class.mme2_shared_mut().clear_indirect_grid();
-                        self.threed.borrow_mut().force_shader_update();
+                        self.threed.borrow_mut().notify_compute_dispatch();
                     }
                 }
             }
             3 => {
                 self.release_shared_caches();
+                self.channel.guest_writes.invalidate();
                 let mut target = TwodMacroTarget {
                     twod: &self.channel.twod,
                     texture_cache: &self.channel.texture_cache,
@@ -2087,6 +2262,33 @@ where
 // FifoProcessor
 // ---------------------------------------------------------------------------
 
+impl<R: Renderer + 'static> FifoSession for LockedChannelContext<'_, R>
+where
+    R::Program: 'static,
+{
+    fn process_yieldable(
+        &self,
+        base_gpu_va: u64,
+        command_buffer: &[i32],
+        force_first_sem: bool,
+    ) -> Option<usize> {
+        self.channel.channel.process_command_buffer_yieldable(
+            base_gpu_va,
+            command_buffer,
+            self,
+            force_first_sem,
+        )
+    }
+
+    fn begin_submission(&self) {
+        self.channel.guest_writes.invalidate();
+    }
+
+    fn release_shared(&self) {
+        self.release_shared_caches();
+    }
+}
+
 impl<R: Renderer + 'static> FifoProcessor for ChannelProcessorContext<R>
 where
     R::Program: 'static,
@@ -2104,6 +2306,7 @@ where
     fn process(&self, base_gpu_va: u64, command_buffer: &[i32]) {
         // C# `GPFifoDevice.DispatchCalls`:
         // `entry.Processor.Process(entry.EntryAddress, words)`.
+        self.guest_writes.invalidate();
         let locked = LockedChannelContext::new(self);
         self.channel
             .process_command_buffer_typed(base_gpu_va, command_buffer, &locked);
@@ -2115,13 +2318,22 @@ where
         command_buffer: &[i32],
         force_first_sem: bool,
     ) -> Option<usize> {
-        let locked = LockedChannelContext::new(self);
-        self.channel.process_command_buffer_yieldable(
+        FifoSession::process_yieldable(
+            &LockedChannelContext::new(self),
             base_gpu_va,
             command_buffer,
-            &locked,
             force_first_sem,
         )
+    }
+
+    fn with_session(&self, run: &mut dyn FnMut(&dyn FifoSession)) {
+        run(&LockedChannelContext::new(self));
+    }
+
+    fn is_waiting_on_syncpoint(&self) -> bool {
+        self.channel
+            .processor()
+            .is_waiting_on_syncpoint(self.context.synchronization())
     }
 }
 
@@ -2298,6 +2510,39 @@ mod tests {
             2 | (1 << 24),                 // SemaphoreD: Release, 4-byte size
         ]);
 
+        assert_eq!(h.read_u32(sem_va), payload as u32);
+    }
+
+    /// GPFIFO `SyncpointA/B` wait: the channel yields instead of blocking the GPU
+    /// thread, and picks up right after the wait once the syncpoint got there.
+    #[test]
+    fn gpfifo_syncpoint_wait_yields_until_incremented() {
+        let h = Harness::new();
+        let id = 9_u32;
+        let sem_va = VA_BASE + 0x180;
+        let payload = 0x0BAD_CAFE_i32;
+
+        let start = std::time::Instant::now();
+        h.run_pushbuffer(&[
+            inc_method(0, 0x1C, 2),
+            1,                // SyncpointA: threshold
+            (id << 8) as i32, // SyncpointB: wait
+            inc_method(0, 0x4, 4),
+            (sem_va >> 32) as i32,
+            (sem_va & 0xFFFF_FFFF) as i32,
+            payload,
+            2 | (1 << 24), // SemaphoreD: Release, 4-byte size
+        ]);
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(900),
+            "must not sit out the wait timeout"
+        );
+        assert_eq!(h.read_u32(sem_va), 0, "still waiting");
+
+        h.context.synchronization().increment_syncpoint(id);
+        assert!(h.device.wait_for_commands());
+        h.device
+            .dispatch_calls(&|| h.context.run_deferred_actions());
         assert_eq!(h.read_u32(sem_va), payload as u32);
     }
 

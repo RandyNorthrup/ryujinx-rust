@@ -8,6 +8,10 @@ use ryujinx_graphics_device::{DeviceState, RegisterField};
 use super::SetMmeShadowRamControlMode;
 use super::shadow_state::{IShadowState, shadow_ram_control_mode};
 
+/// First register byte offset covered by shadow RAM; lower registers are
+/// always written straight through.
+const SHADOW_TRACKED_START: i32 = 0x200;
+
 /// Device state with additional shadow state for MME method tracking/replay.
 ///
 /// Mirrors C# `DeviceStateWithShadow<TState>`.
@@ -68,24 +72,59 @@ impl<T: Send + Sync + IShadowState> DeviceStateWithShadow<T> {
     /// - `MethodReplay`: read from shadow, write to state.
     #[inline]
     pub fn write_with_redundancy_check(&mut self, offset: i32, value: i32) -> bool {
-        let changed = if self.shadow_ram_control == SetMmeShadowRamControlMode::MethodPassthrough
-            || offset < 0x200
+        let value = if self.shadow_ram_control == SetMmeShadowRamControlMode::MethodPassthrough
+            || offset < SHADOW_TRACKED_START
         {
-            self.state.write_with_redundancy_check(offset, value)
-        } else if self.shadow_ram_control == SetMmeShadowRamControlMode::MethodTrack
-            || self.shadow_ram_control == SetMmeShadowRamControlMode::MethodTrackWithFilter
-        {
-            self.shadow_state.write(offset, value);
-            self.state.write_with_redundancy_check(offset, value)
+            value
+        } else if self.shadow_ram_control == SetMmeShadowRamControlMode::MethodReplay {
+            self.shadow_state.read(offset)
         } else {
-            // MethodReplay
-            let shadow_value = self.shadow_state.read(offset);
-            self.state.write_with_redundancy_check(offset, shadow_value)
+            // MethodTrack / MethodTrackWithFilter
+            self.shadow_state.write(offset, value);
+            value
         };
+        let changed = self.state.write_with_redundancy_check(offset, value);
         if offset as usize == T::SHADOW_RAM_CONTROL_OFFSET {
             self.shadow_ram_control = shadow_ram_control_mode(self.state.read(offset));
         }
         changed
+    }
+
+    /// Writes `data` to consecutive registers starting at byte `offset`,
+    /// calling `on_changed` with the byte offset of every register whose value
+    /// changed.
+    ///
+    /// Equivalent to one [`write_with_redundancy_check`](Self::write_with_redundancy_check)
+    /// per word, but resolves the shadow RAM mode once for the whole burst.
+    #[inline]
+    pub fn write_increasing(&mut self, offset: i32, data: &[i32], mut on_changed: impl FnMut(i32)) {
+        let end = offset as usize + data.len() * 4;
+        let sets_mode = (offset as usize..end).contains(&T::SHADOW_RAM_CONTROL_OFFSET);
+        let offsets = (offset..).step_by(4);
+
+        if !sets_mode && self.shadow_ram_control == SetMmeShadowRamControlMode::MethodPassthrough {
+            for (reg, &value) in offsets.zip(data) {
+                if self.state.write_with_redundancy_check(reg, value) {
+                    on_changed(reg);
+                }
+            }
+        } else if !sets_mode && offset >= SHADOW_TRACKED_START && self.shadow_ram_control.is_track()
+        {
+            for (reg, &value) in offsets.zip(data) {
+                self.shadow_state.write(reg, value);
+                if self.state.write_with_redundancy_check(reg, value) {
+                    on_changed(reg);
+                }
+            }
+        } else {
+            // Replay, a burst that changes the mode part-way, or one that
+            // straddles the untracked range: decide per register.
+            for (reg, &value) in offsets.zip(data) {
+                if self.write_with_redundancy_check(reg, value) {
+                    on_changed(reg);
+                }
+            }
+        }
     }
 }
 
@@ -135,5 +174,61 @@ mod tests {
             dsws.field::<u32>(std::mem::offset_of!(TestState, value_a)),
             99
         );
+    }
+
+    /// Register file large enough to reach the shadow-tracked range.
+    #[repr(C)]
+    struct WideState {
+        control_mode: u32,
+        regs: [u32; 0x100],
+    }
+
+    impl IShadowState for WideState {
+        const SHADOW_RAM_CONTROL_OFFSET: usize = std::mem::offset_of!(Self, control_mode);
+    }
+
+    /// `write_increasing` must be indistinguishable from per-word writes in
+    /// every shadow mode, including bursts that cross `0x200` or rewrite the
+    /// mode register itself.
+    #[test]
+    fn write_increasing_matches_per_word_writes_in_every_shadow_mode() {
+        for mode in 0..4 {
+            for start in [0, 4, 0x1f8, 0x200, 0x240] {
+                let mut bulk = DeviceStateWithShadow::<WideState>::new();
+                let mut single = DeviceStateWithShadow::<WideState>::new();
+                // Seed distinct shadow and live contents, then select `mode`.
+                for dsws in [&mut bulk, &mut single] {
+                    dsws.write(0, SetMmeShadowRamControlMode::MethodTrack as i32);
+                    for reg in (0x200..0x280).step_by(4) {
+                        dsws.write(reg, reg ^ 0x5a);
+                    }
+                    dsws.write(0, SetMmeShadowRamControlMode::MethodPassthrough as i32);
+                    dsws.write(0x204, 7);
+                    dsws.write(0, mode);
+                }
+
+                let data = [3, 7, 0, 0x200 ^ 0x5a, 7, 9];
+                let mut bulk_changed = Vec::new();
+                bulk.write_increasing(start, &data, |reg| bulk_changed.push(reg));
+                let mut single_changed = Vec::new();
+                for (i, &value) in data.iter().enumerate() {
+                    let reg = start + i as i32 * 4;
+                    if single.write_with_redundancy_check(reg, value) {
+                        single_changed.push(reg);
+                    }
+                }
+
+                assert_eq!(bulk_changed, single_changed, "mode={mode} start={start:#x}");
+                assert_eq!(bulk.shadow_ram_control, single.shadow_ram_control);
+                for reg in (0..0x400).step_by(4) {
+                    assert_eq!(bulk.read(reg), single.read(reg), "live {reg:#x}");
+                    assert_eq!(
+                        bulk.shadow_state.read(reg),
+                        single.shadow_state.read(reg),
+                        "shadow {reg:#x}"
+                    );
+                }
+            }
+        }
     }
 }

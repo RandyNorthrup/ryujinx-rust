@@ -74,7 +74,8 @@ impl CorpusAccessor {
             .collect();
         Self {
             code,
-            next_binding: Cell::new(0),
+            // Binding 0 is reserved for `SupportBuffer` (`SUPPORT_BUFFER_BINDING`).
+            next_binding: Cell::new(1),
         }
     }
 
@@ -116,10 +117,13 @@ impl GpuAccessor for CorpusAccessor {
     }
 }
 
-fn translate(bytes: &[u8], compute: bool) -> Option<Vec<u8>> {
+fn translate(bytes: &[u8], compute: bool, ampere: bool) -> Option<Vec<u8>> {
     let mut options = TranslationOptions::default(); // SPIR-V / Vulkan, flags NONE
     if compute {
-        options.flags = TranslationFlags::COMPUTE;
+        options.flags = options.flags | TranslationFlags::COMPUTE;
+    }
+    if ampere {
+        options.flags = options.flags | TranslationFlags::AMPERE;
     }
     let mut tc = create_context(0, Box::new(CorpusAccessor::new(bytes)), options);
     tc.translate(false).binary_code
@@ -133,12 +137,28 @@ enum TranslateOutcome {
     Panicked(String),
 }
 
-/// Translate trying graphics then compute, catching *unwinding* panics and
+/// Translate trying graphics and compute, catching *unwinding* panics and
 /// keeping the first panic message for the report.
-fn translate_any(bytes: &[u8]) -> TranslateOutcome {
+fn translate_any(bytes: &[u8], ampere: bool) -> TranslateOutcome {
     let mut panic_msg: Option<String> = None;
-    for compute in [false, true] {
-        match panic::catch_unwind(AssertUnwindSafe(|| translate(bytes, compute))) {
+    // For Ampere shaders, inspect SPH version bits (`word0[5..8] >= 4`) to try
+    // graphics vs compute in the matching order first.
+    let order = if ampere {
+        let sph_ver = if bytes.len() >= 0x80 {
+            (u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) >> 5) & 7
+        } else {
+            0
+        };
+        if sph_ver >= 4 {
+            [false, true]
+        } else {
+            [true, false]
+        }
+    } else {
+        [false, true]
+    };
+    for compute in order {
+        match panic::catch_unwind(AssertUnwindSafe(|| translate(bytes, compute, ampere))) {
             Ok(Some(spirv)) => return TranslateOutcome::Spirv(spirv),
             Ok(None) => {}
             Err(payload) => {
@@ -174,19 +194,26 @@ fn collect_bins(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn corpus_dir() -> PathBuf {
+fn corpus_dir(ampere: bool) -> PathBuf {
     // `RJX_CORPUS_DIR` narrows the run to a specific corpus subset (e.g. one
     // title's dumped shaders) when debugging a translator regression.
     std::env::var("RJX_CORPUS_DIR").map_or_else(
-        |_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../temp/shader_corpus"),
+        |_| {
+            let sub = if ampere {
+                "../../temp/shader_corpus_s2"
+            } else {
+                "../../temp/shader_corpus"
+            };
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(sub)
+        },
         PathBuf::from,
     )
 }
 
-/// Worker: process corpus indices `[start, end)`, appending one `<idx> <code>`
+/// Worker: process corpus indices `[start, end)`, appending one `<idx> <code> <spv_bytes>`
 /// line per shader to the results file and panic details to `<results>.panics`.
-fn worker(results_path: &str, start: usize, end: usize) -> ! {
-    let bins = collect_bins(&corpus_dir());
+fn worker(results_path: &str, start: usize, end: usize, ampere: bool) -> ! {
+    let bins = collect_bins(&corpus_dir(ampere));
     let end = end.min(bins.len());
     let device = VulkanDevice::new().ok().map(Arc::new);
     let spv_dir = std::env::var("RJX_CORPUS_SPV_DIR").ok().map(PathBuf::from);
@@ -204,11 +231,12 @@ fn worker(results_path: &str, start: usize, end: usize) -> ! {
         // Progress marker so a crash or hang leaves the culprit index recoverable.
         std::fs::write(format!("{results_path}.cur"), i.to_string()).ok();
         let Ok(bytes) = std::fs::read(bin) else {
-            writeln!(out, "{i} N").ok();
+            writeln!(out, "{i} N 0").ok();
             continue;
         };
-        let code = match translate_any(&bytes) {
+        let (code, spv_len) = match translate_any(&bytes, ampere) {
             TranslateOutcome::Spirv(spirv) => {
+                let len = spirv.len();
                 if let Some(dir) = &spv_dir {
                     std::fs::write(dir.join(format!("{i:05}.spv")), &spirv).ok();
                 }
@@ -226,17 +254,17 @@ fn worker(results_path: &str, start: usize, end: usize) -> ! {
                     }))
                     .unwrap_or(false)
                 });
-                if accepted { 'A' } else { 'R' }
+                (if accepted { 'A' } else { 'R' }, len)
             }
-            TranslateOutcome::NoSpirv => 'N',
+            TranslateOutcome::NoSpirv => ('N', 0),
             TranslateOutcome::Panicked(msg) => {
                 let first_line = msg.lines().next().unwrap_or("");
                 writeln!(panics, "{i}\t{}\t{first_line}", bin.display()).ok();
                 panics.flush().ok();
-                'P'
+                ('P', 0)
             }
         };
-        writeln!(out, "{i} {code}").ok();
+        writeln!(out, "{i} {code} {spv_len}").ok();
         out.flush().ok();
     }
     std::process::exit(0);
@@ -254,25 +282,29 @@ struct ShardOutcome {
 /// the progress marker stalls for `hang_secs`.
 fn run_shard(
     exe: &Path,
+    test_name: &str,
     results_path: &Path,
     lo: usize,
     hi: usize,
     hang_secs: u64,
+    ampere: bool,
 ) -> ShardOutcome {
     let mut outcome = ShardOutcome::default();
     let cur_path = format!("{}.cur", results_path.display());
     let mut start = lo;
     while start < hi {
-        let mut child = std::process::Command::new(exe)
-            .args(["--exact", "translator_handles_real_game_shaders_on_the_gpu"])
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["--exact", test_name])
             .env("RJX_CORPUS_WORKER", "1")
             .env("RJX_CORPUS_RESULTS", results_path)
             .env("RJX_CORPUS_START", start.to_string())
             .env("RJX_CORPUS_END", hi.to_string())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn worker");
+            .stderr(std::process::Stdio::null());
+        if ampere {
+            cmd.env("RJX_CORPUS_AMPERE", "1");
+        }
+        let mut child = cmd.spawn().expect("spawn worker");
 
         // Poll for exit while watching the progress marker for stalls.
         let mut last_cur = String::new();
@@ -313,8 +345,7 @@ fn run_shard(
     outcome
 }
 
-#[test]
-fn translator_handles_real_game_shaders_on_the_gpu() {
+fn run_corpus_test(test_name: &str, ampere: bool) {
     // Worker mode (re-executed by the driver below): process an index range,
     // then exit. A crash here is contained by the driver.
     if std::env::var("RJX_CORPUS_WORKER").is_ok() {
@@ -333,15 +364,12 @@ fn translator_handles_real_game_shaders_on_the_gpu() {
         if std::env::var("RJX_CORPUS_VERBOSE").is_err() {
             panic::set_hook(Box::new(|_| {}));
         }
-        worker(&results, start, end);
+        worker(&results, start, end, ampere);
     }
 
-    let corpus = corpus_dir();
+    let corpus = corpus_dir(ampere);
     if !corpus.is_dir() {
-        eprintln!(
-            "skipping: no shader corpus at {} (run temp/dump_all_shaders.sh)",
-            corpus.display()
-        );
+        eprintln!("skipping: no shader corpus at {}", corpus.display());
         return;
     }
     let bins = collect_bins(&corpus);
@@ -367,7 +395,8 @@ fn translator_handles_real_game_shaders_on_the_gpu() {
     // Drive re-executed workers over contiguous corpus ranges, resuming past
     // any abort or hang.
     let exe = std::env::current_exe().expect("current exe");
-    let run_tag = format!("rjx_corpus_{}", std::process::id());
+    let mode_tag = if ampere { "s2" } else { "s1" };
+    let run_tag = format!("rjx_corpus_{mode_tag}_{}", std::process::id());
     let results_paths: Vec<PathBuf> = (0..shards)
         .map(|s| std::env::temp_dir().join(format!("{run_tag}_shard{s}.txt")))
         .collect();
@@ -386,7 +415,9 @@ fn translator_handles_real_game_shaders_on_the_gpu() {
                 let exe = &exe;
                 let lo = s * per_shard;
                 let hi = ((s + 1) * per_shard).min(bins.len());
-                scope.spawn(move || run_shard(exe, results_path, lo, hi, hang_secs))
+                scope.spawn(move || {
+                    run_shard(exe, test_name, results_path, lo, hi, hang_secs, ampere)
+                })
             })
             .collect();
         handles
@@ -397,12 +428,26 @@ fn translator_handles_real_game_shaders_on_the_gpu() {
 
     // Tally the workers' result lines and collect panic details.
     let (mut accepted, mut rejected, mut none, mut panicked) = (0usize, 0usize, 0usize, 0usize);
+    let mut total_spv_bytes: u64 = 0;
+    let mut max_spv_bytes: usize = 0;
+    let mut over_256kb: usize = 0;
     let mut panic_lines: Vec<String> = Vec::new();
     for p in &results_paths {
         let results = std::fs::read_to_string(p).unwrap_or_default();
         for line in results.lines() {
-            match line.rsplit(' ').next() {
-                Some("A") => accepted += 1,
+            let mut parts = line.split_whitespace();
+            let _idx = parts.next();
+            let code = parts.next();
+            let spv_len: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            match code {
+                Some("A") => {
+                    accepted += 1;
+                    total_spv_bytes += spv_len as u64;
+                    max_spv_bytes = max_spv_bytes.max(spv_len);
+                    if spv_len > 256 * 1024 {
+                        over_256kb += 1;
+                    }
+                }
                 Some("R") => rejected += 1,
                 Some("N") => none += 1,
                 Some("P") => panicked += 1,
@@ -425,15 +470,28 @@ fn translator_handles_real_game_shaders_on_the_gpu() {
         .collect();
 
     let total = bins.len();
-    eprintln!("\n=== Maxwell -> SPIR-V translator corpus ===");
+    let arch = if ampere {
+        "Ampere (Switch 2)"
+    } else {
+        "Maxwell (Switch 1)"
+    };
+    eprintln!("\n=== {arch} -> SPIR-V translator corpus ===");
     eprintln!(
         "shaders: {total} | GPU-accepted: {accepted} | translated-but-rejected: {rejected} | \
          no-SPIRV: {none} | caught-panics: {panicked} | crashes: {} | hangs: {}",
         crashes.len(),
         hangs.len()
     );
-    for line in &panic_lines {
+    eprintln!(
+        "SPIR-V total: {:.2} MB | max: {} KB | >256KB: {over_256kb}",
+        total_spv_bytes as f64 / 1_000_000.0,
+        max_spv_bytes / 1024
+    );
+    for line in panic_lines.iter().take(20) {
         eprintln!("  PANIC: {line}");
+    }
+    if panic_lines.len() > 20 {
+        eprintln!("  ... and {} more panics", panic_lines.len() - 20);
     }
     for &c in &crashes {
         if let Some(p) = bins.get(c) {
@@ -446,7 +504,7 @@ fn translator_handles_real_game_shaders_on_the_gpu() {
         }
     }
 
-    // End-to-end proof: real game Maxwell bytecode -> our translator -> SPIR-V
+    // End-to-end proof: real game shader bytecode -> our translator -> SPIR-V
     // the GPU driver accepts.
     assert!(
         accepted > 0,
@@ -456,5 +514,18 @@ fn translator_handles_real_game_shaders_on_the_gpu() {
     assert_eq!(
         rejected, 0,
         "translator emitted {rejected} SPIR-V module(s) the GPU rejected"
+    );
+}
+
+#[test]
+fn translator_handles_real_game_shaders_on_the_gpu() {
+    run_corpus_test("translator_handles_real_game_shaders_on_the_gpu", false);
+}
+
+#[test]
+fn translator_handles_real_switch2_ampere_shaders_on_the_gpu() {
+    run_corpus_test(
+        "translator_handles_real_switch2_ampere_shaders_on_the_gpu",
+        true,
     );
 }

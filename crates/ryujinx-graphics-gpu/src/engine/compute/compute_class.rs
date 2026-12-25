@@ -29,14 +29,109 @@ use super::compute_qmd::ComputeQmd;
 use crate::constants::{
     DRIVER_RESERVED_UNIFORM_BUFFER, MAX_UNKNOWN_STORAGE_SIZE, TOTAL_CP_UNIFORM_BUFFERS,
 };
+use crate::engine::guest_write_journal::GuestWriteJournal;
 use crate::engine::inline_to_memory::inline_to_memory_class::InlineToMemoryClass;
 use crate::engine::inline_to_memory::inline_to_memory_class_state::InlineToMemoryClassState;
+use crate::engine::mapped_size_cache::MappedSizeCache;
+use crate::engine::mme::{FifoWord, Mme2SharedState, macro_hle};
 use crate::engine::threed::state_updater::StateUpdaterDeps;
 use crate::engine::types::SbDescriptor;
 use crate::gpu_channel::GpuChannel;
 use crate::gpu_context::GpuContext;
 use crate::memory::memory_manager::PTE_UNMAPPED;
 use crate::shader::{GpuChannelComputeState, GpuChannelPoolState, ShaderCodeAccessor};
+
+/// Stages of an Ampere compute dispatch timed by [`DispatchDiag`].
+#[derive(Clone, Copy)]
+enum DispatchStage {
+    /// Writing the inline QMD back to guest memory.
+    QmdWrite,
+    /// Assigning the QMD's constant buffers.
+    ConstantBuffers,
+    /// Finding (or compiling) the shader.
+    Shader,
+    /// Reading storage buffer descriptors and assigning them.
+    StorageBuffers,
+    /// Committing texture, sampler and image bindings.
+    Textures,
+    /// DLSS upscaler detection.
+    Upscaler,
+    /// Synchronizing the BDA page table.
+    BdaTable,
+    /// Committing buffer bindings.
+    Buffers,
+    /// Sending the dispatch to the renderer.
+    Dispatch,
+    /// Releasing the QMD's semaphores.
+    Release,
+}
+
+/// Number of [`DispatchStage`]s.
+const DISPATCH_STAGE_COUNT: usize = 10;
+
+/// Where the time of Ampere compute dispatches goes (`RYUJINX_DIAG_STATS=1`).
+#[derive(Default)]
+struct DispatchDiag {
+    /// Number of dispatches.
+    dispatches: u64,
+    /// Number of dispatches that use the BDA page table.
+    bda_dispatches: u64,
+    /// Number of those that had to search all buffers for guest writes.
+    bda_searches: u64,
+    /// Accumulated time of each [`DispatchStage`] in nanoseconds.
+    stage_ns: [u64; DISPATCH_STAGE_COUNT],
+    /// End of the previous stage, `None` while diagnostics are off.
+    last: Option<std::time::Instant>,
+}
+
+impl DispatchDiag {
+    /// Restarts the clock ahead of the first stage.
+    #[inline]
+    fn start(&mut self) {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ENABLED.get_or_init(|| std::env::var_os("RYUJINX_DIAG_STATS").is_some()) {
+            self.last = Some(std::time::Instant::now());
+        }
+    }
+
+    /// Attributes the time since the previous stage to `stage`.
+    #[inline]
+    fn end_stage(&mut self, stage: DispatchStage) {
+        if let Some(last) = &mut self.last {
+            let now = std::time::Instant::now();
+            self.stage_ns[stage as usize] +=
+                u64::try_from((now - *last).as_nanos()).unwrap_or(u64::MAX);
+            *last = now;
+        }
+    }
+}
+
+impl Drop for DispatchDiag {
+    #[allow(clippy::cast_precision_loss)]
+    fn drop(&mut self) {
+        if self.dispatches == 0 || self.last.is_none() {
+            return;
+        }
+        let ms = |stage: DispatchStage| self.stage_ns[stage as usize] as f64 / 1e6;
+        eprintln!(
+            "[diag-compute] dispatches={} bda={} (searches={}) total={:.1}ms | qmd={:.1} cb={:.1} shader={:.1} sb={:.1} tex={:.1} upscaler={:.1} bda={:.1} buf={:.1} dispatch={:.1} release={:.1}",
+            self.dispatches,
+            self.bda_dispatches,
+            self.bda_searches,
+            self.stage_ns.iter().sum::<u64>() as f64 / 1e6,
+            ms(DispatchStage::QmdWrite),
+            ms(DispatchStage::ConstantBuffers),
+            ms(DispatchStage::Shader),
+            ms(DispatchStage::StorageBuffers),
+            ms(DispatchStage::Textures),
+            ms(DispatchStage::Upscaler),
+            ms(DispatchStage::BdaTable),
+            ms(DispatchStage::Buffers),
+            ms(DispatchStage::Dispatch),
+            ms(DispatchStage::Release),
+        );
+    }
+}
 
 /// Side effect of a compute-class register write that the caller must
 /// perform (the Rust analogue of the C# class calling back into the 3D
@@ -88,6 +183,12 @@ pub struct ComputeClass<R: Renderer> {
     /// Input 2D color texture bound by the immediately preceding non-`HMMA`
     /// compute dispatch (e.g. NVIDIA DLSS preprocess before `UNet` layers).
     last_non_hmma_color_input: Option<Arc<crate::image::texture::Texture<R>>>,
+    /// Memoized mapped sizes behind storage buffer addresses.
+    mapped_sizes: MappedSizeCache,
+    /// Words of the inline upload in progress, kept to reuse the allocation.
+    upload_words: Vec<i32>,
+    /// Per-stage dispatch timing.
+    diag: DispatchDiag,
 }
 
 impl<R: Renderer + 'static> ComputeClass<R> {
@@ -105,7 +206,16 @@ impl<R: Renderer + 'static> ComputeClass<R> {
             confirmed_hmma_tensor_shaders: HashSet::new(),
             pending_hmma_chain_src_color: None,
             last_non_hmma_color_input: None,
+            mapped_sizes: MappedSizeCache::new(),
+            upload_words: Vec::new(),
+            diag: DispatchDiag::default(),
         }
+    }
+
+    /// Records the inline uploads of this engine in `guest_writes` from now on.
+    /// Has to be the journal of the [`StateUpdaterDeps`] used for dispatches.
+    pub fn share_guest_writes(&mut self, guest_writes: &Arc<GuestWriteJournal>) {
+        self.i2m.share_guest_writes(Arc::clone(guest_writes));
     }
 
     /// Reads a compute-class register at byte `offset`
@@ -325,6 +435,55 @@ impl<R: Renderer + 'static> ComputeClass<R> {
             .load_inline_data_with_caches(data, buffer_cache, texture_cache);
     }
 
+    /// Executes Ampere NVN2 `slot=0x3d`, which uploads constants ahead of a
+    /// dispatch, and returns the GPU virtual address they were uploaded to.
+    pub fn upload_inline_ubo(
+        &mut self,
+        arg0: i32,
+        fifo: &mut VecDeque<FifoWord>,
+        shared: &Mme2SharedState,
+        buffer_cache: &mut crate::memory::BufferCache,
+        texture_cache: &mut crate::image::texture_cache::TextureCache<R>,
+    ) -> u64 {
+        let mut words = std::mem::take(&mut self.upload_words);
+        let address = macro_hle::ampere_compute_upload_inline_ubo_core(
+            arg0,
+            fifo,
+            shared,
+            |offset, value| {
+                let _ = self.write(offset, value);
+            },
+            &mut words,
+        );
+        self.load_inline_data_with_caches(&words, buffer_cache, texture_cache);
+        self.upload_words = words;
+        address
+    }
+
+    /// Executes Ampere NVN2 `slot=0x3b`: loads an inline QMD and dispatches it like
+    /// [`Self::dispatch_inline_qmd_indirect`].
+    ///
+    /// Same caller obligations as for [`Self::dispatch_compute`].
+    pub fn load_and_dispatch_inline_qmd(
+        &mut self,
+        arg0: i32,
+        fifo: &mut VecDeque<FifoWord>,
+        shared: &Mme2SharedState,
+        deps: &mut StateUpdaterDeps<'_, R>,
+    ) where
+        R: 'static,
+        R::Program: 'static,
+    {
+        let registers = macro_hle::ampere_dispatch_inline_qmd_core(arg0, fifo, shared);
+        for (offset, value) in (macro_hle::INLINE_QMD_REGISTERS_START..)
+            .step_by(4)
+            .zip(registers)
+        {
+            self.state.write(offset, value);
+        }
+        self.dispatch_inline_qmd_indirect(shared.indirect_grid_gpu_va(), deps);
+    }
+
     /// Launches the inline-to-memory DMA copy, the side effect of a
     /// `LaunchDma` register write (C# `ComputeClass.LaunchDma`).
     ///
@@ -346,7 +505,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
     /// mirroring C# `ComputeClass.SendSignalingPcasB` (`ComputeClass.cs:102-206`).
     ///
     /// Caller must run `perform_deferred_draws()` and `flush_ubo_dirty()` before
-    /// calling this, and `force_shader_update()` on the 3D engine after.
+    /// calling this, and `notify_compute_dispatch()` on the 3D engine after.
     pub fn dispatch_compute(&mut self, deps: &mut StateUpdaterDeps<'_, R>)
     where
         R: 'static,
@@ -406,10 +565,14 @@ impl<R: Renderer + 'static> ComputeClass<R> {
             *w = self.state.read((0x0320 + i * 4) as i32);
         }
         let qmd = ComputeQmd::from_words(words);
+        self.diag.start();
         if qmd_va != 0 && deps.memory_manager.is_mapped(qmd_va) {
-            deps.memory_manager
-                .write_tracked_resource(qmd_va, &qmd.to_le_bytes());
+            let bytes = qmd.to_le_bytes();
+            deps.memory_manager.write_tracked_resource(qmd_va, &bytes);
+            deps.guest_writes
+                .record_gpu_va(deps.memory_manager, qmd_va, bytes.len() as u64);
         }
+        self.diag.end_stage(DispatchStage::QmdWrite);
         self.run_pcas2_queue(qmd_va, Some(qmd), 2, indirect_grid_gpu_va, deps);
     }
 
@@ -590,6 +753,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
             );
         }
 
+        self.diag.start();
         let has_valid_indirect = indirect_grid_gpu_va.is_some()
             && shader_gpu_va != 0
             && deps.memory_manager.get_mapped_size(shader_gpu_va, 16) >= 16
@@ -603,6 +767,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
             && (has_valid_indirect || (grid_w > 0 && grid_h > 0 && grid_d > 0))
             && deps.memory_manager.get_mapped_size(shader_gpu_va, 8) > 0
         {
+            self.diag.dispatches += 1;
             let capabilities = deps.context.capabilities();
             let local_memory_size = qmd
                 .v3_shader_local_memory_low_size()
@@ -640,6 +805,8 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                     size,
                 );
             }
+
+            self.diag.end_stage(DispatchStage::ConstantBuffers);
 
             let sampler_pool_gpu_va = (u64::from(
                 read_u32(offset_of!(ComputeClassState, set_tex_sampler_pool_a)) & 0x1_FFFF,
@@ -695,6 +862,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                     true,
                 )
             };
+            self.diag.end_stage(DispatchStage::Shader);
 
             let pipeline = deps.context.renderer().pipeline();
             deps.texture_manager.set_compute_sampler_pool(
@@ -752,7 +920,11 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                             && sb_desc.padding == 0
                             && (4..=AMPERE_MAX_UNKNOWN_STORAGE_SIZE).contains(&raw_sz);
                         let is_nvn_16b_ssbo = candidate_nvn_16b
-                            && deps.memory_manager.get_mapped_size(sb_va, raw_sz) >= raw_sz;
+                            && self.mapped_sizes.get_mapped_size(
+                                deps.memory_manager,
+                                sb_va,
+                                raw_sz,
+                            ) >= raw_sz;
                         // For unknown-size raw 8-byte pointers (`!is_nvn_16b_ssbo`),
                         // stop at the end of the physically contiguous backing
                         // pool so we never sweep an unrelated adjacent
@@ -761,8 +933,11 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                         let size = if is_nvn_16b_ssbo {
                             raw_sz
                         } else {
-                            deps.memory_manager
-                                .get_contiguous_mapped_size(sb_va, AMPERE_MAX_UNKNOWN_STORAGE_SIZE)
+                            self.mapped_sizes.get_contiguous_mapped_size(
+                                deps.memory_manager,
+                                sb_va,
+                                AMPERE_MAX_UNKNOWN_STORAGE_SIZE,
+                            )
                         };
                         if crate::frame_dump::is_active() {
                             eprintln!(
@@ -814,6 +989,8 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                 );
             }
 
+            self.diag.end_stage(DispatchStage::StorageBuffers);
+
             deps.buffer_manager
                 .set_compute_buffer_bindings(&cs.bindings);
             deps.texture_manager.set_compute_bindings(&cs.bindings);
@@ -837,6 +1014,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                     Some(deps.support_buffer_updater),
                 );
             }
+            self.diag.end_stage(DispatchStage::Textures);
             let has_writable_ssbo = cs
                 .shaders
                 .first()
@@ -955,6 +1133,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                 self.pending_hmma_chain_src_color = None;
                 self.last_non_hmma_color_input = deps.texture_manager.best_compute_color_input();
             }
+            self.diag.end_stage(DispatchStage::Upscaler);
             let mut indirect_range: Option<ryujinx_graphics_gal::BufferRange> = None;
             if !hmma_accelerated {
                 if let Some(ind_va) = indirect_grid_gpu_va {
@@ -984,16 +1163,24 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                 if let Some(host_program) = cs.host_program.as_any().downcast_ref::<R::Program>() {
                     pipeline.set_program(host_program);
                 }
+                self.diag.end_stage(DispatchStage::Dispatch);
                 if cs.uses_global_bda && deps.context.capabilities().supports_buffer_device_address
                 {
+                    let current = deps.context.sequence_number();
+                    let sequence = deps
+                        .guest_writes
+                        .prepare_bda_sync(current, deps.buffer_cache);
+                    self.diag.bda_dispatches += 1;
+                    self.diag.bda_searches += u64::from(sequence == current);
                     deps.support_buffer_updater.sync_bda_page_table(
                         deps.context.renderer(),
                         deps.buffer_cache,
                         deps.texture_cache,
                         deps.memory_manager,
-                        deps.context.sequence_number(),
+                        sequence,
                     );
                 }
+                self.diag.end_stage(DispatchStage::BdaTable);
                 if shared_memory_size > capabilities.maximum_compute_shared_memory_size
                     && capabilities.supports_buffer_device_address
                 {
@@ -1020,6 +1207,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                     deps.buffer_cache,
                     deps.support_buffer_updater,
                 );
+                self.diag.end_stage(DispatchStage::Buffers);
             }
             if crate::frame_dump::is_active() {
                 deps.texture_manager.frame_dump_flush_gfx();
@@ -1121,12 +1309,14 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                     .frame_dump_flush_compute(shader_gpu_va, (grid_w, grid_h, grid_d));
             }
         }
+        self.diag.end_stage(DispatchStage::Dispatch);
 
         for idx in 0..3 {
             if let Some(rel) = qmd.v3_release(idx) {
-                release_qmd_v3_semaphore(deps.context, deps.memory_manager, rel);
+                release_qmd_v3_semaphore(deps.context, deps.memory_manager, deps.guest_writes, rel);
             }
         }
+        self.diag.end_stage(DispatchStage::Release);
     }
 
     fn dispatch_single_qmd(&mut self, qmd: &ComputeQmd, deps: &mut StateUpdaterDeps<'_, R>)
@@ -1294,8 +1484,11 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                     let size = if usize::from(sb.sb_cb_slot) == DRIVER_RESERVED_UNIFORM_BUFFER {
                         u64::from(sb_desc.size as u32)
                     } else {
-                        deps.memory_manager
-                            .get_mapped_size(sb_va, MAX_UNKNOWN_STORAGE_SIZE)
+                        self.mapped_sizes.get_mapped_size(
+                            deps.memory_manager,
+                            sb_va,
+                            MAX_UNKNOWN_STORAGE_SIZE,
+                        )
                     };
                     deps.buffer_manager.set_compute_storage_buffer(
                         deps.buffer_cache,
@@ -1367,12 +1560,15 @@ impl<R: Renderer + 'static> ComputeClass<R> {
         }
 
         if cs.uses_global_bda && deps.context.capabilities().supports_buffer_device_address {
+            let sequence = deps
+                .guest_writes
+                .prepare_bda_sync(deps.context.sequence_number(), deps.buffer_cache);
             deps.support_buffer_updater.sync_bda_page_table(
                 deps.context.renderer(),
                 deps.buffer_cache,
                 deps.texture_cache,
                 deps.memory_manager,
-                deps.context.sequence_number(),
+                sequence,
             );
         }
         if shared_memory_size > capabilities.maximum_compute_shared_memory_size
@@ -1702,6 +1898,7 @@ fn release_qmd_semaphore<R: Renderer>(
 fn release_qmd_v3_semaphore<R: Renderer>(
     context: &crate::gpu_context::GpuContext<R>,
     memory_manager: &crate::memory::MemoryManager,
+    guest_writes: &GuestWriteJournal,
     rel: super::compute_qmd::QmdV3Release,
 ) {
     if let Some(sp_id) = crate::synchronization::try_decode_syncpt_shim(rel.address) {
@@ -1824,7 +2021,9 @@ fn release_qmd_v3_semaphore<R: Renderer>(
             }
         }
     }
-    context.advance_sequence();
+    // No structure is larger than 16 bytes.
+    guest_writes.record_gpu_va(memory_manager, rel.address, 16);
+    guest_writes.advance_sequence(context);
 }
 
 /// Reads a storage-buffer descriptor from physical memory.

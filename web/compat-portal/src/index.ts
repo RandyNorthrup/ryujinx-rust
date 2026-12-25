@@ -123,6 +123,34 @@ export interface GameRow {
     report_count?: number;
 }
 
+export interface BenchmarkRow {
+    id: string;
+    title_id: string;
+    gpu_tier: string;
+    gpu_vendor: string;
+    os: string;
+    quality_preset: string;
+    resolution: string;
+    docked: number;
+    resolution_scale: number;
+    texture_recompression: number;
+    auto_tune: number;
+    avg_fps: number;
+    p50_ms: number | null;
+    p95_ms: number | null;
+    low1_fps: number | null;
+    peak_ram_mb: number | null;
+    peak_vram_mb: number | null;
+    target_30hz_pass: number;
+    target_60hz_pass: number;
+    target_120hz_pass: number;
+    target_144hz_pass: number;
+    recommended_for_hz: string;
+    emulator_version: string;
+    scene: string;
+    measured_at: string;
+}
+
 export interface ReportRow {
     id: string;
     title_id: string;
@@ -474,24 +502,40 @@ async function handleGameDetail(request: Request, env: AppEnv, titleIdRaw: strin
         return jsonResponse({ error: "Title not found" }, 404);
     }
 
-    const reports = await env.DB.prepare(
-        `SELECT id, title_id, title_name, console, status, emulator_version, game_version,
-                os, gpu_vendor, gpu_model, graphics_backend, docked, resolution_scale,
-                vsync_mode, avg_fps, notes,
-                CASE WHEN log_expires_at IS NOT NULL AND log_expires_at < datetime('now') THEN NULL ELSE sanitized_log END AS sanitized_log,
-                log_expires_at, created_at
-         FROM reports
-         WHERE title_id = ?1
-         ORDER BY created_at DESC
-         LIMIT 50`
-    )
-        .bind(titleId)
-        .all<ReportRow>();
+    const [reports, benchmarks] = await Promise.all([
+        env.DB.prepare(
+            `SELECT id, title_id, title_name, console, status, emulator_version, game_version,
+                    os, gpu_vendor, gpu_model, graphics_backend, docked, resolution_scale,
+                    vsync_mode, avg_fps, notes,
+                    CASE WHEN log_expires_at IS NOT NULL AND log_expires_at < datetime('now') THEN NULL ELSE sanitized_log END AS sanitized_log,
+                    log_expires_at, created_at
+             FROM reports
+             WHERE title_id = ?1
+             ORDER BY created_at DESC
+             LIMIT 50`
+        )
+            .bind(titleId)
+            .all<ReportRow>(),
+        env.DB.prepare(
+            `SELECT id, title_id, gpu_tier, gpu_vendor, os, quality_preset, resolution,
+                    docked, resolution_scale, texture_recompression, auto_tune,
+                    avg_fps, p50_ms, p95_ms, low1_fps, peak_ram_mb, peak_vram_mb,
+                    target_30hz_pass, target_60hz_pass, target_120hz_pass, target_144hz_pass,
+                    recommended_for_hz, emulator_version, scene, measured_at
+             FROM game_benchmarks
+             WHERE title_id = ?1
+             ORDER BY gpu_vendor ASC, resolution_scale ASC, quality_preset ASC`
+        )
+            .bind(titleId)
+            .all<BenchmarkRow>()
+            .then((r) => r.results)
+            .catch(() => [] as BenchmarkRow[]),
+    ]);
 
     return respond(
         request,
         jsonPayload(
-            { game, reports: reports.results },
+            { game, benchmarks, reports: reports.results },
             {
                 Link: [
                     DISCOVERY_LINK,

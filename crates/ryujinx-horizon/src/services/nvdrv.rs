@@ -26,7 +26,9 @@ use super::nvmap::NvMap;
 use super::syncpoints::{GpuSyncpoints, LocalSyncpoints, WaitResult};
 use crate::services::UNKNOWN_COMMAND;
 use crate::sf::event::ServiceEvent;
-use crate::sf::service::{IpcService, RequestMemory, ServiceContext, ServiceReply};
+use crate::sf::service::{
+    DeferredTimeoutReply, IpcService, RequestMemory, ServiceContext, ServiceReply,
+};
 
 /// `INvDrvServices` inner result codes (`NvInnerResult` in Horizon / C#
 /// `Ryujinx.Horizon.Sdk.Nvdrv.Types.NvInnerResult`).
@@ -152,7 +154,32 @@ pub struct NvDrv {
     /// so `/dev/nvhost-as-gpu` `InitializeEx(as_fd)` adopts the exact GPU page table
     /// populated by `GsvKUserWorkerSession`.
     gsv_as_registry: Option<super::gsv::GsvAsRegistry>,
+    /// Whether the caller can park the guest thread after the ioctl returns, so a
+    /// blocking fence wait is handed back in `deferred_wait`. Otherwise the wait
+    /// blocks the calling host thread.
+    can_defer_waits: bool,
+    /// The wait the most recent ioctl asks its caller to finish.
+    deferred_wait: Option<DeferredFenceWait>,
 }
+
+/// A fence wait to finish off-core, once the ioctl's reply is written and no
+/// service lock is held.
+#[derive(Debug)]
+struct DeferredFenceWait {
+    /// Signals when the fence is reached.
+    reached: ServiceEvent,
+    /// How long to wait at most.
+    timeout_ns: u64,
+    /// The syncpoint value to report, with [`nv_result::TIMEOUT`], if the wait
+    /// times out. `None` when the ioctl succeeds regardless.
+    timeout_value: Option<u32>,
+}
+
+/// Longest a guest thread stays parked on one fence.
+///
+/// Covers cold shader-compile bursts while keeping a fence the GPU never reaches
+/// from parking the thread for good.
+const DEFERRED_WAIT_CAP: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// `NvHostCtrlDeviceFile.EventsCount`: the syncpoint-event slot table size.
 const CTRL_EVENTS_COUNT: usize = 64;
@@ -254,6 +281,8 @@ impl NvDrv {
             pending_guest_writes: Vec::new(),
             is_switch2: false,
             gsv_as_registry: None,
+            can_defer_waits: false,
+            deferred_wait: None,
         }
     }
 
@@ -1093,12 +1122,12 @@ impl NvDrv {
                             size,
                         };
                         let _ = as_file.space.map_fixed(gpu_va, mapping);
-                        if backing.allocated
-                            && let (Some(gpu), Some(as_id)) = (&self.gpu, as_file.backend_id)
-                        {
-                            let eff_kind = if kind == 0xFF { backing.kind } else { kind };
-                            let cpu_va = backing.address.wrapping_add(map_offset);
-                            gpu.as_map(as_id, cpu_va, gpu_va, size, eff_kind);
+                        if backing.allocated {
+                            if let (Some(gpu), Some(as_id)) = (&self.gpu, as_file.backend_id) {
+                                let eff_kind = if kind == 0xFF { backing.kind } else { kind };
+                                let cpu_va = backing.address.wrapping_add(map_offset);
+                                gpu.as_map(as_id, cpu_va, gpu_va, size, eff_kind);
+                            }
                         }
                     }
                 }
@@ -1255,9 +1284,10 @@ impl NvDrv {
         }
     }
 
-    /// `/dev/nvhost-ctrl` `SyncptWait` (ioctl 0x16): blocks up to `timeout` ms
-    /// for `syncpoints[id]` to reach `thresh`, writing back the refreshed value.
-    fn ctrl_syncpt_wait(&self, data: &mut [u8]) -> u32 {
+    /// `/dev/nvhost-ctrl` `SyncptWait` (ioctl 0x16): waits up to `timeout` ms
+    /// (off-core when the caller supports it) for `syncpoints[id]` to reach
+    /// `thresh`, writing back the refreshed value.
+    fn ctrl_syncpt_wait(&mut self, data: &mut [u8]) -> u32 {
         let id = read_u32(data, 0) as usize;
         let thresh = read_u32(data, 4);
         let timeout_ms = i32::from_ne_bytes(read_u32(data, 8).to_ne_bytes());
@@ -1265,7 +1295,29 @@ impl NvDrv {
             return nv_result::INVALID_INPUT;
         }
         let mut result = self.syncpoints.wait(id, thresh);
-        if result == WaitResult::Pending && timeout_ms != 0 {
+        if result == WaitResult::Pending && timeout_ms != 0 && self.can_defer_waits {
+            let reached = ServiceEvent::new();
+            let signal = reached.clone();
+            if self
+                .syncpoints
+                .register_callback(id, thresh, Box::new(move || signal.signal()))
+                .is_some()
+            {
+                let timeout = u64::try_from(timeout_ms).map_or(DEFERRED_WAIT_CAP, |ms| {
+                    std::time::Duration::from_millis(ms).min(DEFERRED_WAIT_CAP)
+                });
+                self.deferred_wait = Some(DeferredFenceWait {
+                    reached,
+                    timeout_ns: u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX),
+                    timeout_value: Some(self.syncpoints.read(id).unwrap_or(0)),
+                });
+                // The reply is written before the wait: answer for the fence
+                // being reached, `timeout_value` covers the other outcome.
+                write_u32(data, 12, thresh);
+                return nv_result::SUCCESS;
+            }
+            result = WaitResult::Signalled;
+        } else if result == WaitResult::Pending && timeout_ms != 0 {
             let duration = if timeout_ms < 0 {
                 std::time::Duration::from_millis(250)
             } else {
@@ -1409,6 +1461,11 @@ impl NvDrv {
         // CPU-side fallback (a fence that timed out/cancelled twice while the
         // GPU compiles shaders) or a GPU callback that signals the guest event
         // when the threshold is crossed.
+        if failing_fallback && self.can_defer_waits {
+            self.defer_failing_fence_wait(fd, slot, id, thresh);
+            write_u32(data, 12, thresh);
+            return nv_result::SUCCESS;
+        }
         if failing_fallback {
             self.blocking_syncpoint_wait(id as usize, thresh);
             if let Some(slot_ref) = self
@@ -1586,6 +1643,52 @@ impl NvDrv {
         }
     }
 
+    /// The off-core form of the failing-fence fallback: leaves `slot` signaled
+    /// and hands the wait back to the caller. The slot is free again right away --
+    /// only the parked thread could use it -- and its guest event signals once the
+    /// fence is really reached, unless the slot has been re-armed by then.
+    fn defer_failing_fence_wait(&mut self, fd: u32, slot: usize, id: u32, thresh: u32) {
+        let Some(slot_ref) = self
+            .ctrl_events
+            .get_mut(&fd)
+            .and_then(|ev| ev.get_mut(slot))
+        else {
+            return;
+        };
+        slot_ref.failing_count = 0;
+        slot_ref.previous_failing_fence = (u32::MAX, 0);
+        slot_ref.fence_id = id;
+        slot_ref.fence_value = thresh;
+        slot_ref.waiter = None;
+        slot_ref.event.clear();
+        let generation = slot_ref.waiter_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        slot_ref
+            .state
+            .store(ctrl_event_state::SIGNALED, Ordering::Release);
+        let event = slot_ref.event.clone();
+        let waiter_gen = Arc::clone(&slot_ref.waiter_gen);
+
+        let reached = ServiceEvent::new();
+        let signal = reached.clone();
+        let callback = Box::new(move || {
+            if waiter_gen.load(Ordering::Acquire) == generation {
+                event.signal();
+            }
+            signal.signal();
+        });
+        if self
+            .syncpoints
+            .register_callback(id as usize, thresh, callback)
+            .is_some()
+        {
+            self.deferred_wait = Some(DeferredFenceWait {
+                reached,
+                timeout_ns: u64::try_from(DEFERRED_WAIT_CAP.as_nanos()).unwrap_or(u64::MAX),
+                timeout_value: None,
+            });
+        }
+    }
+
     /// Wait CPU-side for a syncpoint to reach `thresh`, clamped to 10 seconds --
     /// the C# `NvHostEvent.Wait` `_failingCount == 2` fallback
     /// (`Fence.Wait(gpuContext, Timeout.InfiniteTimeSpan)`). Built on the
@@ -1689,14 +1792,16 @@ impl NvDrv {
                 const FENCE_INCREMENT: u32 = 1 << 1;
                 const INCREMENT_WITH_VALUE: u32 = 1 << 8;
                 const SUBMIT_GPFIFO_EX: u32 = 0x1b;
+                // Only the header is written back, so the entries behind it can
+                // be read in place.
+                let (data, trailing) = data.split_at_mut(data.len().min(24));
                 let entries_bytes: &[u8] = if nr == SUBMIT_GPFIFO_EX {
                     inline_in
                 } else {
-                    data.get(24..).unwrap_or(&[])
+                    trailing
                 };
                 if self.gpu.is_some() {
-                    let entries_bytes = entries_bytes.to_vec();
-                    return self.submit_gpfifo_deferred(fd, data, &entries_bytes);
+                    return self.submit_gpfifo_deferred(fd, data, entries_bytes);
                 }
                 // Legacy synchronous path: decode the pushbuffers' host1x sync
                 // methods inline and advance the fence immediately.
@@ -1713,8 +1818,7 @@ impl NvDrv {
                 if !self.channels.contains_key(&fd) {
                     return nv_result::INVALID_INPUT;
                 }
-                let entries = entries_bytes.to_vec();
-                self.execute_gpfifo(fd, &entries, num_entries, memory, &*syncpoints);
+                self.execute_gpfifo(fd, entries_bytes, num_entries, memory, &*syncpoints);
                 let channel = self.channels.get_mut(&fd).expect("channel present");
                 let fence = channel.increment_fence(&*syncpoints, count);
                 write_u32(data, 16, fence.syncpoint_id);
@@ -2698,10 +2802,26 @@ impl NvDrvService {
                 reply = ServiceReply::ok(errno.to_le_bytes().to_vec());
                 reply.inline_recv_data = inline;
             } else {
+                // Request memory means the executor bridge is calling, which
+                // parks the guest thread on the reply's behalf.
+                self.nvdrv.can_defer_waits = memory.is_some();
                 let errno = self
                     .nvdrv
                     .ioctl_with_memory(fd, code, &mut buffer, memory, inline_in);
+                self.nvdrv.can_defer_waits = false;
                 reply = ServiceReply::ok(errno.to_le_bytes().to_vec());
+            }
+            if let Some(wait) = self.nvdrv.deferred_wait.take() {
+                reply.defer_timeout = wait.timeout_value.map(|value| {
+                    let mut recv_data = buffer.clone();
+                    write_u32(&mut recv_data, 12, value);
+                    DeferredTimeoutReply {
+                        output: nv_result::TIMEOUT.to_le_bytes().to_vec(),
+                        recv_data,
+                    }
+                });
+                reply.defer_wait_event = Some(wait.reached);
+                reply.defer_sleep_ns = wait.timeout_ns;
             }
             reply.recv_data = buffer;
             reply.guest_writes = self.nvdrv.take_pending_guest_writes();
@@ -3811,6 +3931,114 @@ mod tests {
         let mut bad = [0u8; 16];
         write_u32(&mut bad, 0, 9999);
         assert_eq!(nv.ioctl(ctrl, 0x16, &mut bad), nv_result::INVALID_INPUT);
+    }
+
+    /// Issues ioctl `code` on `fd` the way the executor bridge does.
+    fn bridge_ioctl(
+        svc: &mut NvDrvService,
+        fd: u32,
+        code: u32,
+        buffer: &[u8],
+    ) -> crate::sf::service::ServiceReply {
+        let guest = SparseGuestMemory::new();
+        let mut input = fd.to_le_bytes().to_vec();
+        input.extend_from_slice(&code.to_le_bytes());
+        let request = HipcMessage {
+            send_data: vec![buffer.to_vec()],
+            ..HipcMessage::default()
+        };
+        svc.dispatch_with_memory(
+            &ServiceContext {
+                command_id: 1,
+                input: &input,
+                request: &request,
+            },
+            &[],
+            Some(&GuestMemReader(&guest)),
+        )
+    }
+
+    /// Through the bridge a pending `SyncptWait` returns at once, handing the wait
+    /// back with both possible answers instead of blocking the service host.
+    #[test]
+    fn syncpt_wait_defers_off_core_through_the_bridge() {
+        use crate::services::syncpoints::{GpuSyncpoints, LocalSyncpoints};
+
+        let syncpoints = Arc::new(LocalSyncpoints::new());
+        syncpoints.increment(1);
+        let mut svc = NvDrvService::new();
+        svc.nvdrv = NvDrv::new().with_syncpoints(Arc::clone(&syncpoints) as Arc<dyn GpuSyncpoints>);
+        let ctrl = svc.nvdrv.open("/dev/nvhost-ctrl").unwrap();
+
+        let mut wait = [0u8; 16];
+        write_u32(&mut wait, 0, 1); // syncpoint 1
+        write_u32(&mut wait, 4, 3); // threshold 3
+        write_u32(&mut wait, 8, 100); // 100 ms
+        let reply = bridge_ioctl(&mut svc, ctrl, 0x16, &wait);
+        assert_eq!(read_u32(&reply.output, 0), nv_result::SUCCESS);
+        assert_eq!(read_u32(&reply.recv_data, 12), 3);
+        assert_eq!(reply.defer_sleep_ns, 100_000_000);
+        let timed_out = reply.defer_timeout.expect("timeout answer");
+        assert_eq!(read_u32(&timed_out.output, 0), nv_result::TIMEOUT);
+        assert_eq!(read_u32(&timed_out.recv_data, 12), 1);
+
+        let reached = reply.defer_wait_event.expect("wait event");
+        syncpoints.increment(1);
+        assert!(!reached.is_signaled());
+        syncpoints.increment(1);
+        assert!(reached.is_signaled());
+
+        // A fence already reached, and a zero-timeout poll, need no wait.
+        let reply = bridge_ioctl(&mut svc, ctrl, 0x16, &wait);
+        assert_eq!(read_u32(&reply.output, 0), nv_result::SUCCESS);
+        assert!(reply.defer_wait_event.is_none());
+        write_u32(&mut wait, 4, 9);
+        write_u32(&mut wait, 8, 0);
+        let reply = bridge_ioctl(&mut svc, ctrl, 0x16, &wait);
+        assert_eq!(read_u32(&reply.output, 0), nv_result::TIMEOUT);
+        assert!(reply.defer_wait_event.is_none());
+    }
+
+    /// The third `EventWait` on a fence canceled twice parks the caller off-core
+    /// until the fence is reached, and leaves the slot reusable.
+    #[test]
+    fn failing_fence_wait_defers_off_core_through_the_bridge() {
+        use crate::services::syncpoints::{GpuSyncpoints, LocalSyncpoints};
+
+        let syncpoints = Arc::new(LocalSyncpoints::new());
+        let mut svc = NvDrvService::new();
+        svc.nvdrv = NvDrv::new().with_syncpoints(Arc::clone(&syncpoints) as Arc<dyn GpuSyncpoints>);
+        let ctrl = svc.nvdrv.open("/dev/nvhost-ctrl").unwrap();
+        let mut wait = [0u8; 16];
+        write_u32(&mut wait, 0, 2); // syncpoint 2
+        write_u32(&mut wait, 4, 1); // threshold 1
+        write_u32(&mut wait, 8, 1000);
+
+        for _ in 0..2 {
+            let reply = bridge_ioctl(&mut svc, ctrl, 0x1d, &wait);
+            assert_eq!(read_u32(&reply.output, 0), nv_result::TRY_AGAIN);
+            assert!(reply.defer_wait_event.is_none());
+            let slot = read_u32(&reply.recv_data, 12) & 0xFFFF;
+            let reply = bridge_ioctl(&mut svc, ctrl, 0x1c, &slot.to_le_bytes());
+            assert_eq!(read_u32(&reply.output, 0), nv_result::SUCCESS);
+        }
+
+        let reply = bridge_ioctl(&mut svc, ctrl, 0x1d, &wait);
+        assert_eq!(read_u32(&reply.output, 0), nv_result::SUCCESS);
+        assert_eq!(read_u32(&reply.recv_data, 12), 1);
+        assert!(reply.defer_timeout.is_none(), "succeeds either way");
+        let reached = reply.defer_wait_event.expect("wait event");
+        let slot_event = svc
+            .nvdrv
+            .ctrl_query_event(ctrl, (2 << 16) | 0x1000_0000)
+            .expect("slot 0");
+        assert!(!reached.is_signaled() && !slot_event.is_signaled());
+        syncpoints.increment(2);
+        assert!(reached.is_signaled() && slot_event.is_signaled());
+
+        // EventUnregister succeeds: the slot is not stuck waiting.
+        let reply = bridge_ioctl(&mut svc, ctrl, 0x20, &0u32.to_le_bytes());
+        assert_eq!(read_u32(&reply.output, 0), nv_result::SUCCESS);
     }
 
     #[test]

@@ -52,6 +52,310 @@ const NS_TO_TICKS_NUMERATOR: u64 = 384;
 /// Denominator of the nanosecond-to-Maxwell-tick fraction.
 const NS_TO_TICKS_DENOMINATOR: u64 = 625;
 
+/// Discrete dynamic resolution ladder used by [`AutoPerfController`].
+///
+/// Sub-native steps stay on clean quarter multiples (`0.75x`, `0.50x`) so
+/// deferred render targets and mip chains never create odd-eighth dimensions
+/// or trigger multi-step RT reallocation churn on 4 GiB GPUs.
+const AUTO_SCALE_STEPS: &[f32] = &[0.5, 0.75, 1.0, 1.25, 1.333_333_4, 1.5, 2.0, 2.4, 3.0];
+
+/// Hysteresis-guarded runtime adaptive resolution scaler.
+///
+/// Tracks rolling presentation frame times and live Vulkan VRAM pressure
+/// against the user's target refresh rate (`auto_target_fps`), stepping
+/// internal resolution down cleanly under sustained GPU/VRAM load and
+/// recovering smoothly when sustained headroom returns.
+///
+/// Includes frame-cap / CPU-bound detection: after stepping down due to frame
+/// time, if the post-step EMA improves by `< 5%` (indicating a 30/60 Hz
+/// internal game cap or CPU bottleneck rather than GPU fillrate), the previous
+/// resolution scale is restored and frame-time step-downs back off for
+/// `CAP_BACKOFF_FRAMES`.
+#[derive(Debug)]
+pub struct AutoPerfController {
+    last_present: Option<std::time::Instant>,
+    ema_frame_ms: f64,
+    has_sample: bool,
+    over_budget_streak: u32,
+    under_budget_streak: u32,
+    vram_pressure_streak: u32,
+    extreme_slow_streak: u32,
+    cooldown_frames: u32,
+    cap_backoff_frames: u32,
+    step_up_required_frames: u32,
+    last_step_was_up: bool,
+    /// `(prev_scale, pre_step_ema_ms, eval_frames_remaining)` to detect
+    /// frame-capped / CPU-bound games where lowering scale did not improve FPS.
+    pending_down_eval: Option<(f32, f64, u32)>,
+    last_spill_bytes: u64,
+    seeded_4k: bool,
+    is_integrated_gpu: bool,
+}
+
+impl Default for AutoPerfController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AutoPerfController {
+    /// Minimum consecutive frames above `1.12 * target_ms` before stepping down.
+    const STEP_DOWN_FRAMES: u32 = 24;
+    /// Minimum consecutive frames under VRAM pressure (`>= 88%` discrete or active spill) before stepping down.
+    const VRAM_STEP_DOWN_FRAMES: u32 = 12;
+    /// Base consecutive frames at/under target before stepping up (doubles on oscillation, capped at 720).
+    const STEP_UP_BASE_FRAMES: u32 = 90;
+    /// Maximum step-up hysteresis window after repeated oscillation.
+    const STEP_UP_MAX_FRAMES: u32 = 720;
+    /// Cooldown frames after a frame-time adjustment.
+    const COOLDOWN_FRAMES: u32 = 45;
+    /// Longer cooldown after a VRAM-triggered adjustment so old/new RTs finish retiring.
+    const VRAM_COOLDOWN_FRAMES: u32 = 300;
+    /// Evaluation window after a frame-time step-down to verify FPS actually improved.
+    const CAP_EVAL_FRAMES: u32 = 36;
+    /// Backoff duration after detecting a frame-capped or CPU-bound title (~30s at 60 Hz).
+    const CAP_BACKOFF_FRAMES: u32 = 1_800;
+
+    /// Creates a fresh controller state.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            last_present: None,
+            ema_frame_ms: 16.67,
+            has_sample: false,
+            over_budget_streak: 0,
+            under_budget_streak: 0,
+            vram_pressure_streak: 0,
+            extreme_slow_streak: 0,
+            cooldown_frames: 0,
+            cap_backoff_frames: 0,
+            step_up_required_frames: Self::STEP_UP_BASE_FRAMES,
+            last_step_was_up: false,
+            pending_down_eval: None,
+            last_spill_bytes: 0,
+            seeded_4k: false,
+            is_integrated_gpu: false,
+        }
+    }
+
+    /// Marks whether the host renderer is an integrated GPU (shared system memory
+    /// where OS-reported VRAM budget fluctuates with other applications).
+    pub const fn set_integrated_gpu(&mut self, integrated: bool) {
+        self.is_integrated_gpu = integrated;
+    }
+
+    /// Returns `true` once on the first valid 4K viewport so `target_4k` seeds
+    /// the initial runtime scale before adaptive scaling takes over.
+    pub const fn take_4k_seed(&mut self) -> bool {
+        if self.seeded_4k {
+            false
+        } else {
+            self.seeded_4k = true;
+            true
+        }
+    }
+
+    /// Returns the next lower ladder step strictly below `cur_scale` (clamped at `0.5`).
+    #[must_use]
+    fn step_down(cur_scale: f32) -> Option<f32> {
+        AUTO_SCALE_STEPS
+            .iter()
+            .copied()
+            .rev()
+            .find(|&s| s < cur_scale - 0.01)
+    }
+
+    /// Returns the next higher ladder step strictly above `cur_scale` and `<= ceiling`,
+    /// or `ceiling` itself if it sits between two ladder steps.
+    #[must_use]
+    fn step_up(cur_scale: f32, ceiling: f32) -> Option<f32> {
+        AUTO_SCALE_STEPS
+            .iter()
+            .copied()
+            .find(|&s| s > cur_scale + 0.01 && s <= ceiling + 0.01)
+            .or_else(|| (ceiling > cur_scale + 0.01).then_some(ceiling))
+    }
+
+    /// Records a presented frame timestamp and evaluates whether `res_scale` should adjust.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_present(
+        &mut self,
+        now: std::time::Instant,
+        target_fps: u32,
+        ceiling_scale: f32,
+        cur_scale: f32,
+        vram_used_mib: u64,
+        vram_budget_mib: u64,
+        vram_spill_bytes: u64,
+        pso_compiling: bool,
+    ) -> Option<f32> {
+        let Some(prev) = self.last_present.replace(now) else {
+            self.last_spill_bytes = vram_spill_bytes;
+            return None;
+        };
+        let frame_ms = now.saturating_duration_since(prev).as_secs_f64() * 1000.0;
+        self.on_frame_sample(
+            frame_ms,
+            target_fps,
+            ceiling_scale,
+            cur_scale,
+            vram_used_mib,
+            vram_budget_mib,
+            vram_spill_bytes,
+            pso_compiling,
+        )
+    }
+
+    /// Deterministic frame-interval update (exposed for unit testing).
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_frame_sample(
+        &mut self,
+        frame_ms: f64,
+        target_fps: u32,
+        ceiling_scale: f32,
+        cur_scale: f32,
+        vram_used_mib: u64,
+        vram_budget_mib: u64,
+        vram_spill_bytes: u64,
+        pso_compiling: bool,
+    ) -> Option<f32> {
+        let spill_grew = vram_spill_bytes > self.last_spill_bytes;
+        self.last_spill_bytes = vram_spill_bytes;
+
+        if self.cap_backoff_frames > 0 {
+            self.cap_backoff_frames -= 1;
+        }
+        if self.cooldown_frames > 0 {
+            self.cooldown_frames -= 1;
+            return None;
+        }
+
+        // Ignore one-time shader/PSO compile freezes or isolated scene-load gaps,
+        // but accept sustained >250ms frames after 3 consecutive slow frames.
+        if pso_compiling || !frame_ms.is_finite() || frame_ms <= 0.1 {
+            self.extreme_slow_streak = 0;
+            return None;
+        }
+        if frame_ms > 250.0 {
+            self.extreme_slow_streak = self.extreme_slow_streak.saturating_add(1);
+            if self.extreme_slow_streak < 3 {
+                return None;
+            }
+        } else {
+            self.extreme_slow_streak = 0;
+        }
+
+        let ceiling = if ceiling_scale.is_finite() && ceiling_scale >= 0.5 {
+            ceiling_scale.min(4.0)
+        } else {
+            1.0
+        };
+        let target_ms = 1000.0 / f64::from(target_fps.clamp(15, 240));
+
+        if self.has_sample {
+            self.ema_frame_ms = frame_ms.mul_add(0.15, self.ema_frame_ms * 0.85);
+        } else {
+            self.ema_frame_ms = frame_ms;
+            self.has_sample = true;
+        }
+
+        // Verify whether a recent frame-time step-down actually improved frame times.
+        if let Some((prev_scale, pre_ema, rem)) = self.pending_down_eval {
+            if rem <= 1 {
+                self.pending_down_eval = None;
+                if self.ema_frame_ms >= pre_ema * 0.95 && prev_scale <= ceiling + 0.01 {
+                    // Frame-capped or CPU-bound: lowering scale didn't help -> restore and back off.
+                    self.cap_backoff_frames = Self::CAP_BACKOFF_FRAMES;
+                    self.cooldown_frames = Self::COOLDOWN_FRAMES;
+                    self.has_sample = false;
+                    self.over_budget_streak = 0;
+                    self.under_budget_streak = 0;
+                    return Some(prev_scale);
+                }
+            } else {
+                self.pending_down_eval = Some((prev_scale, pre_ema, rem - 1));
+            }
+        }
+
+        // On integrated GPUs (shared host RAM), OS-reported budget fluctuates with
+        // background apps, so only react to actual VRAM spill growth.
+        let vram_tight = !self.is_integrated_gpu
+            && vram_budget_mib > 0
+            && vram_used_mib.saturating_mul(100) >= vram_budget_mib * 80;
+        let vram_ratio_high = !self.is_integrated_gpu
+            && vram_budget_mib > 0
+            && vram_used_mib.saturating_mul(100) >= vram_budget_mib * 88;
+        let vram_high = spill_grew || vram_ratio_high;
+        let vram_safe_for_up = !spill_grew
+            && (self.is_integrated_gpu
+                || vram_budget_mib == 0
+                || vram_used_mib.saturating_mul(100) <= vram_budget_mib * 75);
+
+        if vram_high {
+            self.vram_pressure_streak = self.vram_pressure_streak.saturating_add(1);
+            self.under_budget_streak = 0;
+        } else {
+            self.vram_pressure_streak = 0;
+        }
+
+        if self.cap_backoff_frames == 0
+            && self.pending_down_eval.is_none()
+            && self.ema_frame_ms > target_ms * 1.12
+        {
+            self.over_budget_streak = self.over_budget_streak.saturating_add(1);
+            self.under_budget_streak = 0;
+        } else if self.ema_frame_ms <= target_ms * 1.04 && vram_safe_for_up {
+            self.under_budget_streak = self.under_budget_streak.saturating_add(1);
+            self.over_budget_streak = 0;
+        } else {
+            self.over_budget_streak = 0;
+            self.under_budget_streak = 0;
+        }
+
+        let vram_trigger = self.vram_pressure_streak >= Self::VRAM_STEP_DOWN_FRAMES;
+        let frame_trigger = self.over_budget_streak >= Self::STEP_DOWN_FRAMES;
+        if vram_trigger || frame_trigger {
+            let pre_ema = self.ema_frame_ms;
+            self.over_budget_streak = 0;
+            self.under_budget_streak = 0;
+            self.vram_pressure_streak = 0;
+            if let Some(next) = Self::step_down(cur_scale) {
+                if self.last_step_was_up {
+                    self.step_up_required_frames = self
+                        .step_up_required_frames
+                        .saturating_mul(2)
+                        .min(Self::STEP_UP_MAX_FRAMES);
+                }
+                self.last_step_was_up = false;
+                self.has_sample = false;
+                self.cooldown_frames = if vram_trigger || vram_tight {
+                    Self::VRAM_COOLDOWN_FRAMES
+                } else {
+                    Self::COOLDOWN_FRAMES
+                };
+                self.pending_down_eval = if frame_trigger && !vram_trigger {
+                    Some((cur_scale, pre_ema, Self::CAP_EVAL_FRAMES))
+                } else {
+                    None
+                };
+                return Some(next);
+            }
+        } else if self.under_budget_streak >= self.step_up_required_frames {
+            self.over_budget_streak = 0;
+            self.under_budget_streak = 0;
+            if let Some(next) = Self::step_up(cur_scale, ceiling) {
+                self.last_step_was_up = true;
+                self.pending_down_eval = None;
+                self.has_sample = false;
+                self.cooldown_frames = Self::COOLDOWN_FRAMES;
+                return Some(next);
+            }
+        }
+
+        None
+    }
+}
+
 // ---------------------------------------------------------------------------
 // GpuContext
 // ---------------------------------------------------------------------------
@@ -155,6 +459,9 @@ pub struct GpuContext<R: Renderer> {
     /// `BufferCache` (e.g. NVN conditional-render report semaphores) never stall
     /// the GPU queue after ordinary SSBO-only compute dispatches.
     bda_write_epoch: AtomicU64,
+    /// Runtime hysteresis-guarded adaptive resolution controller (active when
+    /// `config.auto_performance_tune` is enabled).
+    auto_perf: Mutex<AutoPerfController>,
 }
 
 impl<R: Renderer> GpuContext<R> {
@@ -163,6 +470,19 @@ impl<R: Renderer> GpuContext<R> {
         let first_timestamp =
             convert_nanoseconds_to_ticks(PerformanceCounter::elapsed_nanoseconds());
 
+        let mut auto_perf = AutoPerfController::new();
+        let hw_model = renderer.get_hardware_info().gpu_model.to_ascii_lowercase();
+        let is_igpu = hw_model.contains("iris")
+            || hw_model.contains("uhd")
+            || hw_model.contains("hd graphics")
+            || hw_model.contains("radeon(tm) graphics")
+            || hw_model.contains("radeon graphics")
+            || hw_model.contains("780m")
+            || hw_model.contains("680m")
+            || hw_model.contains("arc(tm) graphics")
+            || hw_model.contains("llvmpipe")
+            || hw_model.contains("swiftshader");
+        auto_perf.set_integrated_gpu(is_igpu);
         Self {
             renderer: Arc::new(renderer),
             synchronization: Arc::new(SynchronizationManager::new()),
@@ -190,6 +510,7 @@ impl<R: Renderer> GpuContext<R> {
             is_ampere: AtomicBool::new(false),
             gpu_write_epoch: AtomicU64::new(0),
             bda_write_epoch: AtomicU64::new(0),
+            auto_perf: Mutex::new(auto_perf),
         }
     }
 
@@ -454,7 +775,10 @@ impl<R: Renderer> GpuContext<R> {
     /// and shuts down the backend render thread so `VulkanDevice` tears down
     /// deterministically before process exit (preventing Linux NVIDIA driver
     /// `SIGSEGV` crashes during `libc::exit`).
-    pub fn dispose(&self) {
+    pub fn dispose(&self)
+    where
+        R: 'static,
+    {
         self.support_buffer_updater.lock().dispose(&*self.renderer);
         let tex_caches: Vec<_> = self
             .texture_caches
@@ -465,7 +789,17 @@ impl<R: Renderer> GpuContext<R> {
         for tc in tex_caches {
             tc.lock().dispose();
         }
-        self.process_caches.lock().clear();
+        let proc_caches: Vec<_> = self
+            .process_caches
+            .lock()
+            .drain()
+            .map(|(_, pc)| pc)
+            .collect();
+        for pc in proc_caches {
+            if let Ok(typed) = pc.downcast::<ProcessGpuCaches<R>>() {
+                typed.shader_cache.lock().stop_background_prewarm();
+            }
+        }
         self.sync_actions.lock().clear();
         self.syncpoint_actions.lock().clear();
         self.deferred_actions.lock().clear();
@@ -528,6 +862,7 @@ impl<R: Renderer> GpuContext<R> {
         let cur_frame = self.advance_frame();
         pt.info.ampere_gob = self.is_ampere();
 
+        let mut auto_ceiling = self.config.res_scale;
         if self.config.target_4k {
             let crop_w = (pt.crop.right - pt.crop.left).abs();
             let crop_h = (pt.crop.bottom - pt.crop.top).abs();
@@ -536,9 +871,37 @@ impl<R: Renderer> GpuContext<R> {
             if vis_w >= 640 && vis_h >= 360 {
                 let desired =
                     Self::compute_4k_target_scale(vis_w, vis_h, pt.info.width, pt.info.height);
-                if (desired - self.effective_res_scale()).abs() > 0.01 {
+                auto_ceiling = desired;
+                if self.config.auto_performance_tune {
+                    let seed = self.auto_perf.lock().take_4k_seed();
+                    if seed || self.effective_res_scale() > desired + 0.01 {
+                        self.set_effective_res_scale(desired);
+                    }
+                } else if (desired - self.effective_res_scale()).abs() > 0.01 {
                     self.set_effective_res_scale(desired);
                 }
+            }
+        }
+        if self.config.auto_performance_tune {
+            let cur_scale = self.effective_res_scale();
+            let (vram_used, vram_budget) = self.renderer.vram_usage_mib();
+            let vram_spill = self.renderer.vram_spill_bytes();
+            let pso_busy = self.renderer.is_foreground_pso_compiling();
+            if let Some(next_scale) = self.auto_perf.lock().on_present(
+                std::time::Instant::now(),
+                self.config.auto_target_fps,
+                auto_ceiling,
+                cur_scale,
+                vram_used,
+                vram_budget,
+                vram_spill,
+                pso_busy,
+            ) {
+                self.set_effective_res_scale(next_scale);
+                eprintln!(
+                    "[auto-tune] dynamic res_scale {cur_scale:.2}x -> {next_scale:.2}x (target={}Hz, vram={vram_used}/{vram_budget} MiB)",
+                    self.config.auto_target_fps,
+                );
             }
         }
 
@@ -792,7 +1155,9 @@ impl<R: Renderer> GpuContext<R> {
             }
         }
 
-        let pending = self.pending_sync.load(Ordering::Acquire);
+        // Consumed up front: a guest thread may register an action while the ones
+        // below run, and clearing the flag afterwards would strand it.
+        let pending = self.pending_sync.swap(false, Ordering::AcqRel);
         let has_syncpoint_actions = syncpoint && !self.syncpoint_actions.lock().is_empty();
 
         if force || pending || has_syncpoint_actions {
@@ -831,8 +1196,6 @@ impl<R: Renderer> GpuContext<R> {
                 actions.retain_mut(|action| !action.sync_action(syncpoint));
             }
         }
-
-        self.pending_sync.store(false, Ordering::Release);
     }
 
     // -----------------------------------------------------------------------
@@ -844,14 +1207,16 @@ impl<R: Renderer> GpuContext<R> {
         self.deferred_actions.lock().push_back(action);
     }
 
-    /// Runs all pending deferred actions.
+    /// Runs all pending deferred actions, returning whether there were any.
     ///
     /// This must be called from the render thread.
-    pub fn run_deferred_actions(&self) {
+    pub fn run_deferred_actions(&self) -> bool {
         let mut queue = self.deferred_actions.lock();
+        let any = !queue.is_empty();
         while let Some(action) = queue.pop_front() {
             action();
         }
+        any
     }
 
     // -----------------------------------------------------------------------
@@ -1515,14 +1880,14 @@ pub(crate) mod tests {
             log2.lock().push(2);
         }));
 
-        ctx.run_deferred_actions();
+        assert!(ctx.run_deferred_actions());
         assert_eq!(*log.lock(), [1, 2]);
     }
 
     #[test]
     fn deferred_actions_empty_is_noop() {
         let ctx = make_ctx();
-        ctx.run_deferred_actions(); // no panic
+        assert!(!ctx.run_deferred_actions());
     }
 
     // -- Sync actions --
@@ -1569,6 +1934,48 @@ pub(crate) mod tests {
         let syncs = ctx.renderer.syncs_created.lock();
         assert_eq!(syncs.len(), 1);
         assert_eq!(syncs[0], (0, false));
+    }
+
+    #[test]
+    fn action_registered_during_host_sync_runs_on_the_next_one() {
+        /// Registers `next` when it runs.
+        struct RegisteringAction {
+            ctx: std::sync::Weak<GpuContext<MockRenderer>>,
+            next: Option<TestSyncAction>,
+        }
+
+        impl SyncActionHandler for RegisteringAction {
+            fn sync_pre_action(&mut self, _syncpoint: bool) -> bool {
+                false
+            }
+            fn sync_action(&mut self, _syncpoint: bool) -> bool {
+                let ctx = self.ctx.upgrade().unwrap();
+                ctx.register_sync_action(Box::new(self.next.take().unwrap()), false);
+                true
+            }
+        }
+
+        let ctx = std::sync::Arc::new(make_ctx());
+        let pre = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let post = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        ctx.register_sync_action(
+            Box::new(RegisteringAction {
+                ctx: std::sync::Arc::downgrade(&ctx),
+                next: Some(TestSyncAction {
+                    pre_called: pre,
+                    post_called: post.clone(),
+                }),
+            }),
+            true,
+        );
+
+        ctx.create_host_sync_if_needed(HostSyncFlags::SYNCPOINT);
+        assert!(!post.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Nothing but the registration itself asks for this sync.
+        ctx.create_host_sync_if_needed(HostSyncFlags::empty());
+        assert!(post.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(ctx.sync_number(), 2);
     }
 
     #[test]
@@ -1652,5 +2059,92 @@ pub(crate) mod tests {
         let clamped = GpuContext::<MockRenderer>::compute_4k_target_scale(1280, 720, 3840, 2160);
         assert!(clamped <= (8192.0 / 3840.0) + 1e-4);
         assert!(clamped >= 2.0);
+    }
+
+    #[test]
+    fn auto_perf_controller_steps_down_and_recovers_with_hysteresis() {
+        let mut ctrl = AutoPerfController::new();
+        let mut scale = 1.0f32;
+
+        // 24 consecutive slow frames at 60 Hz target (16.67ms) step scale down from 1.0 -> 0.75.
+        let mut stepped = None;
+        for _ in 0..30 {
+            if let Some(next) = ctrl.on_frame_sample(28.0, 60, 1.0, scale, 1500, 4000, 0, false) {
+                stepped = Some(next);
+                scale = next;
+                break;
+            }
+        }
+        assert_eq!(stepped, Some(0.75));
+
+        // Cooldown prevents immediate thrashing even if still slow.
+        for _ in 0..40 {
+            assert_eq!(
+                ctrl.on_frame_sample(16.0, 60, 1.0, scale, 1500, 4000, 0, false),
+                None
+            );
+        }
+
+        // Sustained locked-60 Hz frames (~16.7ms) with low VRAM pressure step cleanly back up to ceiling 1.0.
+        let mut recovered = None;
+        for _ in 0..140 {
+            if let Some(next) = ctrl.on_frame_sample(16.7, 60, 1.0, scale, 1500, 4000, 0, false) {
+                recovered = Some(next);
+                break;
+            }
+        }
+        assert_eq!(recovered, Some(1.0));
+    }
+
+    #[test]
+    fn auto_perf_controller_restores_scale_on_frame_capped_title() {
+        let mut ctrl = AutoPerfController::new();
+        let mut scale = 1.0f32;
+        // 30 FPS-capped game (33.3ms) with 60 Hz target steps down once...
+        for _ in 0..30 {
+            if let Some(next) = ctrl.on_frame_sample(33.3, 60, 1.0, scale, 1200, 4000, 0, false) {
+                scale = next;
+                break;
+            }
+        }
+        assert_eq!(scale, 0.75);
+        // ...still locked at 33.3ms (<5% EMA gain) -> detects frame cap, restores 1.0, and backs off!
+        let mut restored = None;
+        for _ in 0..100 {
+            if let Some(next) = ctrl.on_frame_sample(33.3, 60, 1.0, scale, 1200, 4000, 0, false) {
+                restored = Some(next);
+                scale = next;
+                break;
+            }
+        }
+        assert_eq!(restored, Some(1.0));
+        // During backoff, stays at 1.0 instead of cascading to 0.5x.
+        for _ in 0..100 {
+            assert_eq!(
+                ctrl.on_frame_sample(33.3, 60, 1.0, scale, 1200, 4000, 0, false),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn auto_perf_controller_ignores_pso_spikes_and_reacts_to_vram_pressure() {
+        let mut ctrl = AutoPerfController::new();
+        // Foreground PSO compile spikes must never trigger a false downscale.
+        for _ in 0..40 {
+            assert_eq!(
+                ctrl.on_frame_sample(95.0, 60, 1.0, 1.0, 1000, 4000, 0, true),
+                None
+            );
+        }
+        // Sustained >=88% VRAM pressure steps down cleanly even if frame time is okay.
+        let mut stepped = None;
+        for _ in 0..20 {
+            if let Some(next) = ctrl.on_frame_sample(14.0, 60, 1.0, 1.0, 3600, 4000, 0, false) {
+                stepped = Some(next);
+                break;
+            }
+        }
+        assert_eq!(stepped, Some(0.75));
     }
 }

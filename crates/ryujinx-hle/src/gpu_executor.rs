@@ -36,7 +36,7 @@ use parking_lot::Mutex;
 use ryujinx_common::configuration::DirtyHacks;
 use ryujinx_cpu::GuestMemoryView;
 use ryujinx_graphics_gal::multithreading::ThreadedRenderer;
-use ryujinx_graphics_gal::{Format, ImageCrop, Renderer};
+use ryujinx_graphics_gal::{BackendRenderer, Format, ImageCrop, Renderer};
 use ryujinx_graphics_gpu::engine::channel_context::ChannelProcessorContext;
 use ryujinx_graphics_gpu::engine::gpfifo::gpfifo_device::{FifoProcessor, GPFifoDevice};
 use ryujinx_graphics_gpu::gpu_channel::GpuChannel;
@@ -102,14 +102,209 @@ pub trait GpuExecutorHandle: GpuChannelBackend + Send + Sync + std::fmt::Debug {
 ///
 /// Allows frontends to overlap expensive Vulkan loader / driver initialization
 /// with ROM and firmware loading, reducing cold and warm boot latency.
+/// Hardware-derived optimal graphics settings produced by [`recommend_hardware_auto_tune`]
+/// or [`probe_hardware_auto_tune`].
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone)]
+pub struct HardwareAutoTuneRecommendation {
+    /// Detected GPU renderer name (or `"Unknown GPU"` when Vulkan is unavailable).
+    pub gpu_name: String,
+    /// Detected primary `DEVICE_LOCAL` VRAM budget in MiB (`0` when unknown).
+    pub vram_budget_mib: u64,
+    /// Whether `VK_EXT_graphics_pipeline_library` is supported.
+    pub gpl_supported: bool,
+    /// Detected host CPU logical threads.
+    pub cpu_threads: usize,
+    /// Recommended VRAM texture-cache eviction policy.
+    pub vram_usage_mode: VramUsageMode,
+    /// Recommended base internal resolution scale (`0.75`, `1.0`, `1.5`, or `2.0`).
+    pub res_scale: f32,
+    /// Whether automatic Native 4K scaling is recommended for this GPU.
+    pub target_4k: bool,
+    /// Recommended ASTC texture recompression setting.
+    pub enable_texture_recompression: bool,
+    /// Recommended async/GPL pipeline compilation setting.
+    pub enable_async_shader_compile: bool,
+    /// Short human-readable tier summary (e.g. `"Low-VRAM / iGPU"`, `"Mid-Range"`, `"High-VRAM 4K"`).
+    pub tier_label: &'static str,
+}
+
+/// Computes optimal graphics settings from detected GPU name, VRAM budget,
+/// GPL support, CPU core count, and desired target FPS (`30`..=`240`).
+#[must_use]
+pub fn recommend_hardware_auto_tune(
+    gpu_name: &str,
+    vram_budget_mib: u64,
+    gpl_supported: bool,
+    cpu_threads: usize,
+    target_fps: u32,
+) -> HardwareAutoTuneRecommendation {
+    let lower = gpu_name.to_ascii_lowercase();
+    let is_integrated = lower.contains("iris")
+        || lower.contains("uhd")
+        || lower.contains("hd graphics")
+        || lower.contains("radeon(tm) graphics")
+        || lower.contains("radeon graphics")
+        || lower.contains("780m")
+        || lower.contains("680m")
+        || lower.contains("arc(tm) graphics")
+        || lower.contains("llvmpipe")
+        || lower.contains("swiftshader");
+
+    let (tier_label, vram_usage_mode, res_scale, target_4k, recomp) =
+        if is_integrated || vram_budget_mib == 0 || vram_budget_mib <= 4_608 {
+            let base_scale = if target_fps >= 120 { 0.75 } else { 1.0 };
+            (
+                if is_integrated {
+                    "Integrated GPU"
+                } else {
+                    "4 GiB Low-VRAM GPU"
+                },
+                VramUsageMode::Conservative,
+                base_scale,
+                false,
+                true,
+            )
+        } else if vram_budget_mib <= 9_216 {
+            let base_scale = if target_fps >= 120 { 1.0 } else { 1.5 };
+            (
+                "Mid-Range 6-8 GiB GPU",
+                VramUsageMode::Balanced,
+                base_scale,
+                false,
+                true,
+            )
+        } else if vram_budget_mib < 15_360 {
+            (
+                "High-VRAM 10-12 GiB 4K GPU",
+                VramUsageMode::Aggressive,
+                2.0,
+                true,
+                false,
+            )
+        } else {
+            (
+                "Enthusiast 16+ GiB 4K GPU",
+                VramUsageMode::HighEnd,
+                2.0,
+                true,
+                false,
+            )
+        };
+
+    HardwareAutoTuneRecommendation {
+        gpu_name: if gpu_name.is_empty() {
+            "Unknown GPU".to_owned()
+        } else {
+            gpu_name.to_owned()
+        },
+        vram_budget_mib,
+        gpl_supported,
+        cpu_threads: cpu_threads.max(1),
+        vram_usage_mode,
+        res_scale,
+        target_4k,
+        enable_texture_recompression: recomp,
+        enable_async_shader_compile: gpl_supported,
+        tier_label,
+    }
+}
+
+/// Applies hardware auto-tuned defaults onto `config` when enabled.
+///
+/// Respects explicit `target_4k` while adapting VRAM eviction, ASTC
+/// recompression, async GPL compilation, and safe initial resolution scale.
+pub fn apply_hardware_auto_tune(
+    config: &mut GraphicsConfig,
+    gpu_name: &str,
+    vram_budget_mib: u64,
+    gpl_supported: bool,
+) -> HardwareAutoTuneRecommendation {
+    let cpu_threads = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    let rec = recommend_hardware_auto_tune(
+        gpu_name,
+        vram_budget_mib,
+        gpl_supported,
+        cpu_threads,
+        config.auto_target_fps,
+    );
+    config.vram_usage_mode = rec.vram_usage_mode;
+    config.enable_texture_recompression = rec.enable_texture_recompression;
+    config.enable_async_shader_compile &= rec.enable_async_shader_compile;
+    if !config.target_4k && !rec.target_4k {
+        config.res_scale = config.res_scale.min(rec.res_scale);
+    }
+    rec
+}
+
+/// Probes the host Vulkan GPU & CPU to produce an immediate [`HardwareAutoTuneRecommendation`]
+/// for the Settings UI one-click "Auto-Tune Now" action.
+#[must_use]
+pub fn probe_hardware_auto_tune(target_fps: u32) -> HardwareAutoTuneRecommendation {
+    let cpu_threads = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    VulkanRenderer::new().map_or_else(
+        |_| recommend_hardware_auto_tune("Unknown GPU", 4_096, false, cpu_threads, target_fps),
+        |renderer| {
+            let hw = renderer.get_hardware_info();
+            let (_, budget_mib) = renderer.vram_usage_mib();
+            let gpl = renderer.graphics_pipeline_library_supported();
+            recommend_hardware_auto_tune(&hw.gpu_model, budget_mib, gpl, cpu_threads, target_fps)
+        },
+    )
+}
+
+/// Size from which `vulkan_pso.bin` is rebuilt when the shader codegen changes.
+const MAX_CARRIED_PIPELINE_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Drop the title's `vulkan_pso.bin` if the shader codegen changed since it was
+/// written and it has grown too large to keep carrying entries that are no
+/// longer used.
+///
+/// Its contents never have to be dropped for correctness: a `VkPipelineCache`
+/// only returns pipelines created from the same SPIR-V and state, so all shaders
+/// the new codegen translates to the same SPIR-V still hit. Drivers never evict
+/// the others, though.
+fn prune_pipeline_cache(shader_dir: &std::path::Path) {
+    let pso_path = shader_dir.join("vulkan_pso.bin");
+    let ver_path = shader_dir.join("vulkan_pso.ver");
+    let codegen_version = ryujinx_graphics_gpu::shader::disk_cache::CODEGEN_VERSION.to_le_bytes();
+    if std::fs::read(&ver_path).is_ok_and(|b| b.as_slice() == codegen_version) {
+        return;
+    }
+    if std::fs::metadata(&pso_path).is_ok_and(|m| m.len() > MAX_CARRIED_PIPELINE_CACHE_BYTES) {
+        let _ = std::fs::remove_file(&pso_path);
+    }
+    let _ = std::fs::create_dir_all(shader_dir);
+    let _ = std::fs::write(&ver_path, codegen_version);
+}
+
+/// Build the GPU stack over `view` using a pre-initialized [`VulkanRenderer`]
+/// (falling back to [`NullRenderer`] if Vulkan creation failed).
 #[must_use]
 pub fn start_with_prepared_vulkan(
     renderer: Result<VulkanRenderer, ryujinx_graphics_vulkan::VulkanError>,
     view: GuestMemoryView,
-    config: GraphicsConfig,
+    mut config: GraphicsConfig,
 ) -> (Arc<dyn GpuExecutorHandle>, Option<Arc<VulkanWindow>>) {
     match renderer {
         Ok(renderer) => {
+            let gpl = renderer.graphics_pipeline_library_supported();
+            if config.auto_performance_tune {
+                let hw = renderer.get_hardware_info();
+                let (_, budget_mib) = renderer.vram_usage_mib();
+                let rec = apply_hardware_auto_tune(&mut config, &hw.gpu_model, budget_mib, gpl);
+                eprintln!(
+                    "[auto-tune] hardware profile: {} ({} MiB VRAM, GPL={}, {} CPU threads) -> tier={}, vram_mode={:?}, res_scale={:.2}x, target_fps={}Hz",
+                    rec.gpu_name,
+                    rec.vram_budget_mib,
+                    rec.gpl_supported,
+                    rec.cpu_threads,
+                    rec.tier_label,
+                    config.vram_usage_mode,
+                    config.res_scale,
+                    config.auto_target_fps,
+                );
+            }
             renderer.set_async_pipeline_compile(config.enable_async_shader_compile);
             renderer.set_skip_draw_while_compiling(config.skip_draw_while_compiling);
             if config.enable_shader_cache {
@@ -119,21 +314,10 @@ pub fn start_with_prepared_vulkan(
                         .join(title_id)
                         .join("cache")
                         .join("shader");
-                    let pso_path = shader_dir.join("vulkan_pso.bin");
-                    let ver_path = shader_dir.join("vulkan_pso.ver");
-                    let expected_ver =
-                        ryujinx_graphics_gpu::shader::disk_cache::CODEGEN_VERSION.to_le_bytes();
-                    let ver_matches =
-                        std::fs::read(&ver_path).is_ok_and(|b| b.as_slice() == expected_ver);
-                    if !ver_matches {
-                        let _ = std::fs::remove_file(&pso_path);
-                        let _ = std::fs::create_dir_all(&shader_dir);
-                        let _ = std::fs::write(&ver_path, expected_ver);
-                    }
-                    renderer.set_pipeline_cache_path(pso_path);
+                    prune_pipeline_cache(&shader_dir);
+                    renderer.set_pipeline_cache_path(shader_dir.join("vulkan_pso.bin"));
                 }
             }
-            let gpl = renderer.graphics_pipeline_library_supported();
             let eds1 = renderer.extended_dynamic_state_supported();
             let eds2 = renderer.extended_dynamic_state2_supported();
             let vram_budget = renderer.memory_budget_supported();
@@ -247,6 +431,7 @@ pub struct GpuExecutor<R: Renderer + 'static> {
     presented_frames: Arc<AtomicU64>,
     frame_timestamps_us: Arc<Mutex<Vec<u64>>>,
     running: Arc<AtomicBool>,
+    stop_lock: Mutex<()>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -392,11 +577,15 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
                                 gpu_stage.store(2, Ordering::Relaxed);
                             }
                             let t_disp = prof.then(std::time::Instant::now);
-                            device.dispatch_calls(&|| context.run_deferred_actions());
+                            let progressed =
+                                device.dispatch_calls(&|| context.run_deferred_actions());
                             if prof {
                                 gpu_stage.store(3, Ordering::Relaxed);
                             }
-                            context.renderer().flush_commands();
+                            // Polling a blocked channel issues no commands.
+                            if progressed {
+                                context.renderer().flush_commands();
+                            }
                             if let Some(t0) = t_disp {
                                 ryujinx_common::performance_counter::perf_prof::record_gpu_dispatch(
                                     u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -415,7 +604,9 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
                             // Clear any interrupt raised to wake for display present
                             // when no FIFO command buffers were queued.
                             device.clear_interrupt();
-                            context.run_deferred_actions();
+                            if context.run_deferred_actions() {
+                                context.renderer().flush_commands();
+                            }
                         }
 
                         if prof {
@@ -517,6 +708,7 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
             presented_frames,
             frame_timestamps_us,
             running,
+            stop_lock: Mutex::new(()),
             thread: Mutex::new(Some(thread)),
         })
     }
@@ -542,18 +734,23 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
     }
 
     /// Stop the GPU thread and wait for it to exit, flushing any pending
-    /// shader cache writes and disposing GPU process caches. Idempotent.
+    /// shader cache writes and disposing GPU process caches. Idempotent and
+    /// serialized: a concurrent caller waits until the in-progress GPU thread
+    /// join and disposal finish rather than returning early into process exit.
     pub fn stop(&self) {
-        if !self.running.swap(false, Ordering::AcqRel) {
-            return;
-        }
+        self.running.store(false, Ordering::Release);
+        // Signal the host renderer to stop compiling PSOs and skip queued
+        // draws/dispatches immediately so `GPU.MainThread` and `gal-render`
+        // never stall exit on unpresented frames (e.g. Kirby compute bursts).
+        self.context.renderer().begin_shutdown();
         // Interrupt aborts any remaining entries in `dispatch_calls` and wakes
         // `wait_for_commands` so `GPU.MainThread` exits promptly.
         self.device.interrupt();
-        let thread = self.thread.lock().take();
-        if let Some(thread) = thread {
-            let _ = thread.join();
-        }
+        let _stop_guard = self.stop_lock.lock();
+        let Some(thread) = self.thread.lock().take() else {
+            return;
+        };
+        let _ = thread.join();
         self.host1x.stop();
         // Release channel processors held in GPFifoDevice queues + channel map so
         // every channel drops cleanly and flushes diagnostics / shader caches.
@@ -1070,6 +1267,25 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    #[test]
+    fn pipeline_cache_survives_a_codegen_change() {
+        let dir = std::env::temp_dir().join(format!("switchemu_pso_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        std::fs::write(dir.join("vulkan_pso.bin"), [1u8, 2, 3]).expect("write cache");
+        std::fs::write(dir.join("vulkan_pso.ver"), 0u32.to_le_bytes()).expect("write version");
+
+        super::prune_pipeline_cache(&dir);
+
+        let cache = std::fs::read(dir.join("vulkan_pso.bin"));
+        let version = std::fs::read(dir.join("vulkan_pso.ver"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(cache.expect("cache was kept"), [1, 2, 3]);
+        assert_eq!(
+            version.expect("version was updated"),
+            ryujinx_graphics_gpu::shader::disk_cache::CODEGEN_VERSION.to_le_bytes()
+        );
+    }
+
     /// End-to-end fence loop: an ioctl-shaped submit (map guest memory into
     /// the GPU address space, push a host syncpoint-increment buffer, signal)
     /// must increment the shared syncpoint ON THE GPU THREAD -- the contract
@@ -1273,5 +1489,53 @@ mod tests {
             "presented swapchain pixel matches guest FB"
         );
         gpu.stop();
+    }
+
+    #[test]
+    fn concurrent_stop_waits_for_gpu_teardown() {
+        let space = HostMappedAddressSpace::new(4);
+        let gpu = GpuExecutor::start_with(super::NullRenderer, space.memory_view());
+        let g1 = Arc::clone(&gpu);
+        let g2 = Arc::clone(&gpu);
+        let t1 = std::thread::spawn(move || g1.stop());
+        let t2 = std::thread::spawn(move || g2.stop());
+        t1.join().expect("first stop thread");
+        t2.join().expect("second stop thread");
+        assert!(gpu.thread.lock().is_none());
+    }
+
+    #[test]
+    fn recommend_hardware_auto_tune_classifies_igpu_4gb_8gb_11gb_and_24gb_tiers() {
+        let igpu =
+            super::recommend_hardware_auto_tune("Intel(R) Iris(R) Xe Graphics", 3900, true, 16, 60);
+        assert_eq!(igpu.vram_usage_mode, super::VramUsageMode::Conservative);
+        assert!(igpu.enable_texture_recompression);
+        assert!(!igpu.target_4k);
+        assert!((igpu.res_scale - 1.0).abs() < 1e-4);
+
+        let gtx1650_120 =
+            super::recommend_hardware_auto_tune("NVIDIA GeForce GTX 1650", 3457, true, 6, 120);
+        assert_eq!(
+            gtx1650_120.vram_usage_mode,
+            super::VramUsageMode::Conservative
+        );
+        assert!(gtx1650_120.enable_texture_recompression);
+        assert!((gtx1650_120.res_scale - 0.75).abs() < 1e-4);
+
+        let mid =
+            super::recommend_hardware_auto_tune("NVIDIA GeForce RTX 4060", 7800, true, 12, 60);
+        assert_eq!(mid.vram_usage_mode, super::VramUsageMode::Balanced);
+        assert!((mid.res_scale - 1.5).abs() < 1e-4);
+
+        let gtx1080ti =
+            super::recommend_hardware_auto_tune("NVIDIA GeForce GTX 1080 Ti", 11000, true, 6, 120);
+        assert_eq!(gtx1080ti.vram_usage_mode, super::VramUsageMode::Aggressive);
+        assert!(gtx1080ti.target_4k);
+        assert!(!gtx1080ti.enable_texture_recompression);
+
+        let high =
+            super::recommend_hardware_auto_tune("NVIDIA GeForce RTX 4090", 24000, true, 24, 120);
+        assert_eq!(high.vram_usage_mode, super::VramUsageMode::HighEnd);
+        assert!(high.target_4k);
     }
 }

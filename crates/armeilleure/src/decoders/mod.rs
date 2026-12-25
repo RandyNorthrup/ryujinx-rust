@@ -34,7 +34,8 @@ pub use condition::Condition;
 pub use data_op::DataOp;
 pub use decoder::{
     Arm32Block, Block, INSTRUCTION_SIZE, decode_a32_function, decode_a32_single_block,
-    decode_function, decode_single_block, direct_branch_target, is_block_terminator,
+    decode_function, decode_function_across_calls, decode_single_block, direct_branch_target,
+    is_block_terminator,
 };
 pub use decoder_helper::{
     BitMask, DecoderHelper, decode_bit_mask, decode_imm_s14_2, decode_imm_s19_2, decode_imm24_2,

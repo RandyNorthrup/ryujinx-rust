@@ -12,7 +12,9 @@ pub mod conditional_render_enabled;
 pub mod device_state_with_shadow;
 pub mod dma;
 pub mod gpfifo;
+pub mod guest_write_journal;
 pub mod inline_to_memory;
+mod mapped_size_cache;
 pub mod mme;
 pub mod set_mme_shadow_ram_control_mode;
 pub mod shader_texture;
@@ -28,3 +30,12 @@ pub use conditional_render_enabled::ConditionalRenderEnabled;
 pub use device_state_with_shadow::DeviceStateWithShadow;
 pub use set_mme_shadow_ram_control_mode::SetMmeShadowRamControlMode;
 pub use shadow_state::IShadowState;
+
+/// Whether video decode surface tracing is enabled (`RYUJINX_VDEC_TRACE`).
+///
+/// Cached: an environment lookup costs hundreds of nanoseconds on Windows, too
+/// much for the per-command-buffer and per-copy paths that check this.
+fn vdec_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RYUJINX_VDEC_TRACE").is_some())
+}

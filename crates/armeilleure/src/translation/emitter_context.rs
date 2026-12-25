@@ -163,8 +163,8 @@ impl EmitterContext {
         self.blocks_first
     }
 
-    /// `true` if the current block ends with a `Return`/`Tailcall` -- i.e. the
-    /// translated function already hands control back to its caller. The
+    /// `true` if the current block ends with a `Return`/`Tailcall`/`GuestReturn`
+    /// -- i.e. the translated function already hands control back to its caller. The
     /// translator uses this to decide whether to append a dispatcher-return for
     /// a block that merely falls through (e.g. after an `SVC`).
     #[must_use]
@@ -873,6 +873,24 @@ impl EmitterContext {
         self.needs_new_block = true;
     }
 
+    /// Call the guest function at `target` natively. Whatever is emitted next
+    /// runs once the callee returns to the guest address `return_address`, which
+    /// must be a constant.
+    pub fn guest_call(&mut self, target: OperandId, return_address: OperandId) {
+        self.emit2(
+            Instruction::GuestCall,
+            OperandId::NONE,
+            target,
+            return_address,
+        );
+    }
+
+    /// Return from the guest function to the guest address `target`.
+    pub fn guest_return(&mut self, target: OperandId) {
+        self.emit1(Instruction::GuestReturn, OperandId::NONE, target);
+        self.needs_new_block = true;
+    }
+
     // -----------------------------------------------------------------------
     // Branch / Label
     // -----------------------------------------------------------------------
@@ -1114,7 +1132,10 @@ impl EmitterContext {
             return false;
         }
         let inst = self.operations[last.index() as usize].instruction;
-        matches!(inst, Instruction::Return | Instruction::Tailcall)
+        matches!(
+            inst,
+            Instruction::Return | Instruction::Tailcall | Instruction::GuestReturn
+        )
     }
 
     /// Branch to the block associated with a label.

@@ -20,7 +20,12 @@ use crate::codegen::compiled_function::CompiledFunction;
 const CACHE_SIZE: usize = 128 * 1024 * 1024;
 
 /// Code alignment in bytes.
-const CODE_ALIGNMENT: usize = 4;
+///
+/// Cranelift aligns 128-bit constants relative to the start of the function and,
+/// on hosts without AVX, reads them through legacy-SSE memory operands that fault
+/// when misaligned. Regions are page-aligned and every allocation size is rounded
+/// up to this value, so every function starts on a multiple of it.
+const CODE_ALIGNMENT: usize = 16;
 
 /// A single allocated executable cache region backed by OS RWX memory.
 struct CacheRegion {

@@ -1,6 +1,6 @@
 # Contributing to ryujinx-rust
 
-Thank you for your interest in contributing to **ryujinx-rust**, an open-source Nintendo Switch emulator written in Rust. This document outlines how to report issues, propose enhancements, submit pull requests, and meet the project's quality, testing, licensing, and security standards.
+Thank you for your interest in contributing to **SwitchEmu (`ryujinx-rust`)**, an open-source Nintendo Switch & Switch 2 emulator written in Rust. This document outlines how to report issues, propose enhancements, submit pull requests, and meet the project's quality, testing, licensing, and security standards.
 
 ## Ways to Contribute
 
@@ -27,7 +27,7 @@ Thank you for your interest in contributing to **ryujinx-rust**, an open-source 
 
 ## Quick Development Setup
 
-1. Install the Rust toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml) (`rustup show` installs it automatically; MSRV is Rust `1.85`).
+1. Install the Rust toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml) (`rustup show` installs it automatically; MSRV is Rust `1.91`).
 2. Install system libraries (Ubuntu/Debian example):
    ```bash
    sudo apt-get update && sudo apt-get install -y \
@@ -48,10 +48,10 @@ Thank you for your interest in contributing to **ryujinx-rust**, an open-source 
 All workspace crates enforce strict static standards verified automatically on every push and pull request in [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
 
 - **Formatting**: Configured in [`rustfmt.toml`](rustfmt.toml); enforced via `cargo fmt --all --check`.
-- **Linting**: Configured in [`clippy.toml`](clippy.toml) with `#![deny(warnings)]`, `#![deny(clippy::all)]`, `#![deny(clippy::pedantic)]`, `#![deny(clippy::nursery)]`, and `#![deny(missing_docs)]`; enforced via `cargo clippy --workspace --all-targets`.
-- **Documentation**: Every public item must carry clear rustdoc comments; enforced via `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`.
-- **MSRV Compatibility**: Keep code compatible with Rust `1.85` (avoid newer stabilized APIs without bumping `rust-version`).
-- **Dependency Hygiene**: Enforced via [`deny.toml`](deny.toml) (`cargo deny check bans licenses sources`). Only OSI-approved, MIT-compatible crates from `crates.io` are permitted.
+- **Linting**: Configured in [`clippy.toml`](clippy.toml) with `#![deny(warnings)]`, `#![deny(clippy::all)]`, `#![deny(clippy::pedantic)]`, `#![deny(clippy::nursery)]`, and `#![deny(missing_docs)]` (except low-level swizzle tables in `ryujinx-graphics-texture`); enforced via `cargo clippy --workspace --all-targets --locked`.
+- **Documentation**: Every public item must carry clear rustdoc comments; enforced via `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`.
+- **MSRV Compatibility**: Keep code compatible with Rust `1.91` (avoid newer stabilized APIs without bumping `rust-version`).
+- **Dependency Hygiene**: Enforced via [`deny.toml`](deny.toml) (`cargo deny check bans licenses sources advisories`). Only OSI-approved, MIT-compatible crates from `crates.io` are permitted.
 - **Unsafe Code Discipline**: Frontend and parser crates enforce `#![deny(unsafe_code)]`. Where `unsafe` is strictly required (JIT memory, FFI, Vulkan/OpenGL calls), scope it tightly and include a `// SAFETY:` invariant comment immediately above every `unsafe` block.
 
 ## Mandatory Test & Regression Policy
@@ -64,7 +64,7 @@ All workspace crates enforce strict static standards verified automatically on e
 
 Every pull request is reviewed against the following criteria before merge:
 
-1. **Correctness & Hardware Fidelity**: Behavior matches Horizon OS / Tegra X1 hardware semantics without hacks or game-specific workarounds that break other titles.
+1. **Correctness & Hardware Fidelity**: Behavior matches Horizon OS / Tegra X1 / Tegra T239 (Switch 2) hardware semantics without hacks or game-specific workarounds that break other titles.
 2. **Test Coverage**: Adequate unit, integration, and regression tests are added and pass in CI.
 3. **Security & Input Validation**: Untrusted inputs (guest memory, ROM containers, shaders, IPC messages, network packets) are bounds-checked and cannot trigger host panics, arbitrary file access, or memory corruption.
 4. **Lint, Doc, & License Compliance**: Zero warnings across `rustfmt`, `clippy`, `rustdoc`, `CodeQL`, and `cargo-deny`; valid SPDX headers and DCO `Signed-off-by:` trailers.
@@ -73,7 +73,7 @@ Every pull request is reviewed against the following criteria before merge:
 ## Accessibility & Internationalization Guidelines
 
 - **Localization**: All user-facing launcher strings must use the `ryujinx-locale-macros` key table so all 20 supported languages remain synchronized.
-- **Accessibility**: UI additions in `src/ui/` must support full keyboard navigation, avoid conveying status solely through color, respect scalable font sizes, and maintain clear contrast across light and dark themes.
+- **Accessibility**: UI additions in `src/gui.rs` and `src/big_picture.rs` must support full keyboard and gamepad navigation, avoid conveying status solely through color, respect scalable font sizes, and maintain clear contrast across light and dark themes.
 
 ## Community Conduct
 

@@ -313,6 +313,50 @@ pub fn boost_current_thread_priority() {
     }
 }
 
+/// Nice value of background compile and cache workers on Linux: a tenth of a
+/// default thread's CPU share when they compete, all of an otherwise idle core.
+#[cfg(target_os = "linux")]
+const BACKGROUND_THREAD_NICE: i32 = 10;
+
+/// Lower the calling thread's OS scheduling priority below normal.
+///
+/// Used by non-critical background workers (shader/pipeline compilation, Tier-1
+/// JIT, cache checkpoints) so they never steal CPU time from guest execution
+/// cores or `gal-render`. Never raises the priority of a thread that already
+/// runs lower, and cannot be undone without privileges, so call it only from a
+/// dedicated thread.
+///
+/// On Linux only the calling thread is affected: the kernel keeps one nice value
+/// per thread and reads `setpriority(PRIO_PROCESS, 0, ..)` as "the caller",
+/// despite the constant's name and unlike POSIX. Threads it spawns inherit the
+/// value.
+#[allow(clippy::missing_const_for_fn)]
+pub fn lower_current_thread_priority() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        // SAFETY: `GetCurrentThread()` returns the pseudo-handle for the calling
+        // thread, which is always valid for `SetThreadPriority`.
+        #[allow(unsafe_code)]
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: both calls take plain integers and only read or change the
+        // calling thread's own nice value. `getpriority` cannot fail for it.
+        #[allow(unsafe_code)]
+        unsafe {
+            if libc::getpriority(libc::PRIO_PROCESS, 0) < BACKGROUND_THREAD_NICE {
+                let _ = libc::setpriority(libc::PRIO_PROCESS, 0, BACKGROUND_THREAD_NICE);
+            }
+        }
+    }
+}
+
 /// Returns the current process's resident set size (working set) in MiB,
 /// or `0` if unavailable on this platform.
 #[must_use]
@@ -629,6 +673,44 @@ mod tests {
                 && elapsed < std::time::Duration::from_millis(50),
             "unexpected sleep duration: {elapsed:?}"
         );
+    }
+
+    /// Lowering is per thread on Linux, never raises a priority, and is
+    /// inherited by threads spawned afterwards.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lowering_priority_affects_only_the_calling_thread() {
+        use super::{BACKGROUND_THREAD_NICE, lower_current_thread_priority};
+
+        #[allow(unsafe_code)]
+        fn nice() -> i32 {
+            // SAFETY: plain integers; reads the calling thread's own nice value.
+            unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) }
+        }
+
+        let before = nice();
+        std::thread::spawn(move || {
+            assert_eq!(nice(), before, "inherited from the spawning thread");
+            lower_current_thread_priority();
+            assert_eq!(nice(), before.max(BACKGROUND_THREAD_NICE));
+            let child = std::thread::spawn(nice).join().expect("child thread");
+            assert_eq!(child, nice(), "threads it spawns inherit the value");
+        })
+        .join()
+        .expect("lowered thread");
+        assert_eq!(nice(), before, "the rest of the process keeps its priority");
+
+        std::thread::spawn(|| {
+            // SAFETY: plain integers; lowers this thread below the helper's value.
+            #[allow(unsafe_code)]
+            let lowered = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 15) };
+            assert_eq!(lowered, 0);
+            let lowest = nice();
+            lower_current_thread_priority();
+            assert_eq!(nice(), lowest, "an already lower priority is kept");
+        })
+        .join()
+        .expect("lowest thread");
     }
 
     #[test]

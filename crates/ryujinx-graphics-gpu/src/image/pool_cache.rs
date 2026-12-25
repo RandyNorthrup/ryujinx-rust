@@ -28,6 +28,8 @@ pub trait IPool {
     fn set_cache_timestamp(&mut self, ts: u64);
     /// Dispose the pool and its resources.
     fn dispose(&mut self);
+    /// Release entries that were invalidated from outside the pool.
+    fn release_invalidated(&mut self) {}
 }
 
 /// Pool cache. Keeps up to `MAX_CAPACITY` pools keyed by guest address.
@@ -87,6 +89,14 @@ impl<R: Renderer + 'static, T: IPool> PoolCache<R, T> {
             oldest.dispose();
         }
 
+        // A pool drops invalidated entries when it is used, which may never happen
+        // again for the ones that are only cached.
+        for pool in &mut self.pools {
+            if pool.address() != address {
+                pool.release_invalidated();
+            }
+        }
+
         // Search existing pools for matching address.
         if let Some(idx) = self.pools.iter().position(|p| p.address() == address) {
             self.pools[idx].set_cache_timestamp(self.current_timestamp);
@@ -126,6 +136,23 @@ mod tests {
         addr: u64,
         ts: u64,
         disposed: bool,
+    }
+
+    /// Counts how often it was asked to release invalidated entries.
+    struct CountingPool(u64, usize);
+
+    impl IPool for CountingPool {
+        fn address(&self) -> u64 {
+            self.0
+        }
+        fn cache_timestamp(&self) -> u64 {
+            0
+        }
+        fn set_cache_timestamp(&mut self, _ts: u64) {}
+        fn dispose(&mut self) {}
+        fn release_invalidated(&mut self) {
+            self.1 += 1;
+        }
     }
 
     impl IPool for FakePool {
@@ -259,6 +286,16 @@ mod tests {
             |_| panic!("0x1000 must survive eviction"),
             &mut |_| {},
         );
+    }
+
+    #[test]
+    fn unused_pools_release_invalidated_entries() {
+        let mut cache: PoolCache<MockRenderer, CountingPool> = PoolCache::new(make_ctx());
+        cache.find_or_create(0x1000, |_| CountingPool(0x1000, 0), &mut |_| {});
+        let current = cache.find_or_create(0x2000, |_| CountingPool(0x2000, 0), &mut |_| {});
+        assert_eq!(current.1, 0, "the pool in use does so by itself");
+        let old = cache.find_or_create(0x1000, |_| panic!("0x1000 is cached"), &mut |_| {});
+        assert_eq!(old.1, 1);
     }
 
     #[test]

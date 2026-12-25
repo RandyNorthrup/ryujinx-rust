@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ash::vk;
+use ash::vk::{self, Handle as _};
 use ryujinx_graphics_gal::{
     AntiAliasing, CounterEvent, ImageArray, ImageCrop, ScalingFilter, ScreenCaptureImageInfo,
     TextureArray, VSyncMode, Window,
@@ -38,6 +38,8 @@ pub struct VulkanCounterEvent {
     /// Asynchronous GPU query span polled non-blockingly via `poll_result()`
     /// and waited on only when `flush()` is explicitly requested.
     async_span: Option<Arc<AsyncCounterSpan>>,
+    /// Whether the pipeline that produced this event can predicate draws on it.
+    host_conditional: bool,
 }
 
 impl VulkanCounterEvent {
@@ -47,7 +49,15 @@ impl VulkanCounterEvent {
         Self {
             invalid: AtomicBool::new(false),
             async_span: Some(span),
+            host_conditional: false,
         }
+    }
+
+    /// Declare whether the pipeline can predicate draws on this event.
+    #[must_use]
+    pub(crate) const fn with_host_conditional_rendering(mut self, supported: bool) -> Self {
+        self.host_conditional = supported;
+        self
     }
 
     /// Returns the underlying [`AsyncCounterSpan`], if any.
@@ -80,6 +90,10 @@ impl CounterEvent for VulkanCounterEvent {
         self.async_span.as_ref()?.try_resolve()
     }
 
+    fn supports_host_conditional_rendering(&self) -> bool {
+        self.host_conditional
+    }
+
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
@@ -89,9 +103,34 @@ impl CounterEvent for VulkanCounterEvent {
 // Image & Texture Arrays
 // ---------------------------------------------------------------------------
 
-/// Monotonic id generator for [`VulkanTextureArray`] and [`VulkanImageArray`]
-/// (used to key per-command-buffer Set 4+ descriptor-set caches).
-static NEXT_ARRAY_ID: AtomicU64 = AtomicU64::new(1);
+/// Order-independent 128-bit fingerprint of an array's populated slots.
+///
+/// Keys the persistent bindless descriptor-set cache, so arrays with equal
+/// contents share one set and an array that returns to earlier contents finds
+/// its earlier set again. Slots are combined with XOR, which lets a single-slot
+/// update adjust the fingerprint without rescanning the array.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct ArrayFingerprint(u64, u64);
+
+impl ArrayFingerprint {
+    /// Add (or, applied a second time, remove) slot `idx` holding `words`.
+    fn toggle(&mut self, idx: usize, words: [u64; 5]) {
+        /// `SplitMix64` finalizer: every input bit affects every output bit.
+        const fn avalanche(mut x: u64) -> u64 {
+            x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^ (x >> 31)
+        }
+        let mut lo = avalanche(idx as u64 ^ 0x9E37_79B9_7F4A_7C15);
+        let mut hi = avalanche(idx as u64 ^ 0xC2B2_AE3D_27D4_EB4F);
+        for word in words {
+            lo = avalanche(lo.wrapping_add(word).wrapping_add(0x9E37_79B9_7F4A_7C15));
+            hi = avalanche(hi.rotate_left(23) ^ word).wrapping_add(0xD6E8_FEB8_6659_FD93);
+        }
+        self.0 ^= lo;
+        self.1 ^= hi;
+    }
+}
 
 /// One bound entry in a [`VulkanImageArray`].
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -103,15 +142,29 @@ pub(crate) struct ImageArraySlot {
     pub(crate) is_buffer: bool,
 }
 
+impl ImageArraySlot {
+    /// Everything that identifies the slot's contents. The image and buffer are
+    /// included so a view handle reused by the driver never looks unchanged.
+    fn fingerprint_words(&self) -> [u64; 5] {
+        [
+            self.image_view.as_raw(),
+            self.image.as_raw(),
+            self.buffer_view.as_raw(),
+            self.buffer_handle.as_raw(),
+            0,
+        ]
+    }
+}
+
 type ImageArrayState = (
-    u64,
+    ArrayFingerprint,
     usize,
     bool,
     Arc<BTreeMap<usize, ImageArraySlot>>,
     Arc<HashMap<vk::Image, u32>>,
 );
 type TextureArrayState = (
-    u64,
+    ArrayFingerprint,
     usize,
     bool,
     Arc<BTreeMap<usize, TextureArraySlot>>,
@@ -145,7 +198,6 @@ fn image_ref_inc(live: &mut HashMap<vk::Image, u32>, img: vk::Image) {
 /// (e.g. 524,288 entries) allocate O(populated) memory and never `memcpy`
 /// megabytes on single-slot updates.
 pub struct VulkanImageArray {
-    id: u64,
     is_buffer: bool,
     slots: Mutex<ImageArrayState>,
 }
@@ -162,10 +214,9 @@ impl VulkanImageArray {
     pub fn new(size: i32, is_buffer: bool) -> Self {
         let len = usize::try_from(size).unwrap_or(0);
         Self {
-            id: NEXT_ARRAY_ID.fetch_add(1, Ordering::Relaxed),
             is_buffer,
             slots: Mutex::new((
-                1,
+                ArrayFingerprint::default(),
                 len,
                 is_buffer,
                 Arc::new(BTreeMap::new()),
@@ -196,8 +247,9 @@ impl VulkanImageArray {
         self.len() == 0
     }
 
-    /// O(1) shared snapshot including refcounted live `vk::Image` handles for
-    /// exact render-target feedback-loop detection (`general_subpass_mask`).
+    /// O(1) shared snapshot `(fingerprint_lo, fingerprint_hi, has_buffers, slots,
+    /// live_images)` including refcounted live `vk::Image` handles for exact
+    /// render-target feedback-loop detection (`general_subpass_mask`).
     #[allow(clippy::type_complexity)]
     pub(crate) fn snapshot_arc_with_images(
         &self,
@@ -210,8 +262,8 @@ impl VulkanImageArray {
     ) {
         let guard = self.slots.lock().expect("image array lock");
         (
-            self.id,
-            guard.0,
+            guard.0.0,
+            guard.0.1,
             guard.2,
             Arc::clone(&guard.3),
             Arc::clone(&guard.4),
@@ -294,6 +346,7 @@ impl ImageArray for VulkanImageArray {
         }
         let mut any_buf = guard.2;
         let state = &mut *guard;
+        let fingerprint = &mut state.0;
         let slots = Arc::make_mut(&mut state.3);
         let live_imgs = Arc::make_mut(&mut state.4);
         for (offset, &slot) in updates.iter().enumerate() {
@@ -302,6 +355,7 @@ impl ImageArray for VulkanImageArray {
                 && slot.buffer_view == vk::BufferView::null()
             {
                 if let Some(prev) = slots.remove(&idx) {
+                    fingerprint.toggle(idx, prev.fingerprint_words());
                     image_ref_dec(live_imgs, prev.image);
                 }
             } else {
@@ -309,9 +363,12 @@ impl ImageArray for VulkanImageArray {
                 {
                     any_buf = true;
                 }
-                let prev_img = slots
-                    .insert(idx, slot)
-                    .map_or(vk::Image::null(), |p| p.image);
+                fingerprint.toggle(idx, slot.fingerprint_words());
+                let prev = slots.insert(idx, slot);
+                if let Some(prev) = &prev {
+                    fingerprint.toggle(idx, prev.fingerprint_words());
+                }
+                let prev_img = prev.map_or(vk::Image::null(), |p| p.image);
                 if prev_img != slot.image {
                     image_ref_dec(live_imgs, prev_img);
                     image_ref_inc(live_imgs, slot.image);
@@ -319,7 +376,6 @@ impl ImageArray for VulkanImageArray {
             }
         }
         state.2 = any_buf;
-        state.0 = state.0.wrapping_add(1);
         drop(guard);
     }
 }
@@ -335,13 +391,26 @@ pub(crate) struct TextureArraySlot {
     pub(crate) is_buffer: bool,
 }
 
+impl TextureArraySlot {
+    /// Everything that identifies the slot's contents. The image and buffer are
+    /// included so a view handle reused by the driver never looks unchanged.
+    fn fingerprint_words(&self) -> [u64; 5] {
+        [
+            self.image_view.as_raw(),
+            self.image.as_raw(),
+            self.buffer_view.as_raw(),
+            self.buffer_handle.as_raw(),
+            self.sampler.as_raw(),
+        ]
+    }
+}
+
 /// Bindable array of sampled textures + samplers (`ITextureArray`).
 ///
 /// Backed by a sparse `BTreeMap` of populated slots so huge bindless pools
 /// (e.g. 524,288 entries) allocate O(populated) memory and never `memcpy`
 /// megabytes on single-slot updates.
 pub struct VulkanTextureArray {
-    id: u64,
     is_buffer: bool,
     slots: Mutex<TextureArrayState>,
 }
@@ -358,10 +427,9 @@ impl VulkanTextureArray {
     pub fn new(size: i32, is_buffer: bool) -> Self {
         let len = usize::try_from(size).unwrap_or(0);
         Self {
-            id: NEXT_ARRAY_ID.fetch_add(1, Ordering::Relaxed),
             is_buffer,
             slots: Mutex::new((
-                1,
+                ArrayFingerprint::default(),
                 len,
                 is_buffer,
                 Arc::new(BTreeMap::new()),
@@ -392,8 +460,9 @@ impl VulkanTextureArray {
         self.len() == 0
     }
 
-    /// O(1) shared snapshot including refcounted live `vk::Image` handles for
-    /// exact render-target feedback-loop detection (`general_subpass_mask`).
+    /// O(1) shared snapshot `(fingerprint_lo, fingerprint_hi, has_buffers, slots,
+    /// live_images)` including refcounted live `vk::Image` handles for exact
+    /// render-target feedback-loop detection (`general_subpass_mask`).
     #[allow(clippy::type_complexity)]
     pub(crate) fn snapshot_arc_with_images(
         &self,
@@ -406,8 +475,8 @@ impl VulkanTextureArray {
     ) {
         let guard = self.slots.lock().expect("texture array lock");
         (
-            self.id,
-            guard.0,
+            guard.0.0,
+            guard.0.1,
             guard.2,
             Arc::clone(&guard.3),
             Arc::clone(&guard.4),
@@ -461,20 +530,28 @@ impl TextureArray for VulkanTextureArray {
         if grows {
             guard.1 = start + samplers.len();
         }
-        let slots = Arc::make_mut(&mut guard.3);
+        let state = &mut *guard;
+        let fingerprint = &mut state.0;
+        let slots = Arc::make_mut(&mut state.3);
         for (offset, sampler) in samplers.iter().enumerate() {
             let idx = start + offset;
-            let handle = sampler.handle();
-            let entry = slots.entry(idx).or_default();
-            entry.sampler = handle;
-            if entry.image_view == vk::ImageView::null()
-                && entry.buffer_view == vk::BufferView::null()
-                && entry.sampler == vk::Sampler::null()
+            let prev = slots.remove(&idx);
+            if let Some(prev) = &prev {
+                fingerprint.toggle(idx, prev.fingerprint_words());
+            }
+            let slot = TextureArraySlot {
+                sampler: sampler.handle(),
+                ..prev.unwrap_or_default()
+            };
+            if slot.image_view != vk::ImageView::null()
+                || slot.buffer_view != vk::BufferView::null()
+                || slot.sampler != vk::Sampler::null()
             {
-                slots.remove(&idx);
+                fingerprint.toggle(idx, slot.fingerprint_words());
+                slots.insert(idx, slot);
             }
         }
-        guard.0 = guard.0.wrapping_add(1);
+        drop(guard);
     }
 
     fn set_textures(&self, index: i32, textures: &[&Self::Texture]) {
@@ -551,6 +628,7 @@ impl TextureArray for VulkanTextureArray {
         }
         let mut any_buf = guard.2;
         let state = &mut *guard;
+        let fingerprint = &mut state.0;
         let slots = Arc::make_mut(&mut state.3);
         let live_imgs = Arc::make_mut(&mut state.4);
         for (offset, &(iv, img, bv, bh, is_buf)) in updates.iter().enumerate() {
@@ -561,25 +639,27 @@ impl TextureArray for VulkanTextureArray {
                 && sampler == vk::Sampler::null()
             {
                 if let Some(prev) = slots.remove(&idx) {
+                    fingerprint.toggle(idx, prev.fingerprint_words());
                     image_ref_dec(live_imgs, prev.image);
                 }
             } else {
                 if is_buf && bh != ryujinx_graphics_gal::BufferHandle::NULL {
                     any_buf = true;
                 }
-                let prev_img = slots
-                    .insert(
-                        idx,
-                        TextureArraySlot {
-                            image_view: iv,
-                            image: img,
-                            buffer_view: bv,
-                            buffer_handle: bh,
-                            sampler,
-                            is_buffer: is_buf,
-                        },
-                    )
-                    .map_or(vk::Image::null(), |p| p.image);
+                let slot = TextureArraySlot {
+                    image_view: iv,
+                    image: img,
+                    buffer_view: bv,
+                    buffer_handle: bh,
+                    sampler,
+                    is_buffer: is_buf,
+                };
+                fingerprint.toggle(idx, slot.fingerprint_words());
+                let prev = slots.insert(idx, slot);
+                if let Some(prev) = &prev {
+                    fingerprint.toggle(idx, prev.fingerprint_words());
+                }
+                let prev_img = prev.map_or(vk::Image::null(), |p| p.image);
                 if prev_img != img {
                     image_ref_dec(live_imgs, prev_img);
                     image_ref_inc(live_imgs, img);
@@ -587,7 +667,6 @@ impl TextureArray for VulkanTextureArray {
             }
         }
         state.2 = any_buf;
-        state.0 = state.0.wrapping_add(1);
         drop(guard);
     }
 }
@@ -1459,7 +1538,9 @@ impl Window for VulkanWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{VulkanCounterEvent, VulkanImageArray, VulkanTextureArray, VulkanWindow};
+    use super::{
+        ArrayFingerprint, VulkanCounterEvent, VulkanImageArray, VulkanTextureArray, VulkanWindow,
+    };
     use crate::device::VulkanDevice;
     use crate::{VulkanSampler, VulkanTexture};
     use ryujinx_graphics_gal::{
@@ -1531,15 +1612,49 @@ mod tests {
         let big = VulkanTextureArray::new(524_288, false);
         assert_eq!(big.len(), 524_288);
         big.set_textures(500_000, &[&tex]);
-        let (_id, ver1, _, sparse, live_imgs) = big.snapshot_arc_with_images();
+        let (lo1, hi1, _, sparse, live_imgs) = big.snapshot_arc_with_images();
         assert_eq!(sparse.len(), 1);
         assert_eq!(sparse[&500_000].image_view, tex.sampled_view());
         assert_eq!(live_imgs.get(&tex.image()).copied(), Some(1));
 
         // Re-binding identical handles must be a no-op so descriptor set caches stay hot.
         big.set_textures(500_000, &[&tex]);
-        let (_id, ver2, _, _, _) = big.snapshot_arc_with_images();
-        assert_eq!(ver1, ver2, "identical set_textures must not bump version");
+        let (lo2, hi2, _, _, _) = big.snapshot_arc_with_images();
+        assert_eq!(
+            (lo1, hi1),
+            (lo2, hi2),
+            "identical set_textures must not change the fingerprint"
+        );
+
+        // Returning to earlier contents must restore the earlier fingerprint, and
+        // another array with equal contents must share it.
+        let other = VulkanTexture::new(Arc::clone(&device), 16, 16).expect("other texture");
+        big.set_textures(500_000, &[&other]);
+        let (lo3, hi3, _, _, _) = big.snapshot_arc_with_images();
+        assert_ne!((lo1, hi1), (lo3, hi3));
+        big.set_textures(500_000, &[&tex]);
+        let twin = VulkanTextureArray::new(524_288, false);
+        twin.set_textures(500_000, &[&tex]);
+        for arr in [&big, &twin] {
+            let (lo, hi, _, _, _) = arr.snapshot_arc_with_images();
+            assert_eq!((lo1, hi1), (lo, hi));
+        }
+    }
+
+    #[test]
+    fn array_fingerprint_depends_on_slot_index_and_word_position() {
+        let of = |entries: &[(usize, [u64; 5])]| {
+            let mut fp = ArrayFingerprint::default();
+            for &(idx, words) in entries {
+                fp.toggle(idx, words);
+            }
+            fp
+        };
+        let (a, b) = ([1, 2, 0, 0, 3], [4, 5, 0, 0, 6]);
+        assert!(of(&[(0, a), (1, b)]) == of(&[(1, b), (0, a)]));
+        assert!(of(&[(0, a), (1, b)]) != of(&[(0, b), (1, a)]));
+        assert!(of(&[(0, a)]) != of(&[(0, [2, 1, 0, 0, 3])]));
+        assert!(of(&[(0, a), (0, a)]) == ArrayFingerprint::default());
     }
 
     #[test]

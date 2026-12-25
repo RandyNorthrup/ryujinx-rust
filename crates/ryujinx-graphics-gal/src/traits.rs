@@ -274,8 +274,9 @@ pub trait BackendRenderer {
     /// Capture a screenshot.
     fn screenshot(&self) -> Option<ScreenCaptureImageInfo>;
 
-    /// Persist any backend-level caches (e.g. Vulkan `VkPipelineCache`) to disk
-    /// before shutdown. Default implementation is a no-op.
+    /// Persist any backend-level caches (e.g. Vulkan `VkPipelineCache`) to disk.
+    /// May return before the data is written; [`Self::shutdown`] waits for it.
+    /// Default implementation is a no-op.
     fn flush_caches(&self) {}
 
     /// Flush any buffered commands in a threaded command stream to the backend
@@ -291,6 +292,29 @@ pub trait BackendRenderer {
     fn vram_usage_mib(&self) -> (u64, u64) {
         (0, 0)
     }
+
+    /// Cumulative bytes spilled from `DEVICE_LOCAL` VRAM into system RAM on
+    /// low-VRAM discrete GPUs, or `0` when no overflow spilling occurred.
+    fn vram_spill_bytes(&self) -> u64 {
+        0
+    }
+
+    /// Returns `true` while the foreground render thread is actively compiling
+    /// a graphics/compute pipeline (or within a short post-compile cooldown),
+    /// allowing background pre-warm workers to yield CPU and driver compiler
+    /// memory cleanly.
+    fn is_foreground_pso_compiling(&self) -> bool {
+        false
+    }
+
+    /// Announce that the session is over, so nothing rendered from now on is ever
+    /// shown. The backend may skip rendering commands (draws, dispatches, clears,
+    /// uploads, presents, pipeline compiles), including those already queued, but
+    /// still has to release resources.
+    ///
+    /// Must not block. Can be called early, from any thread, and more than once;
+    /// [`Self::shutdown`] implies it. Default is a no-op.
+    fn begin_shutdown(&self) {}
 
     /// Deterministically drains and joins any backend render thread before
     /// process exit so Vulkan/driver resources tear down cleanly. Default is a
@@ -528,6 +552,32 @@ pub trait Pipeline: Send + Sync {
         compare: &Self::CounterEvent,
         is_equal: bool,
     ) -> bool;
+    /// Begin host conditional rendering against a constant value without
+    /// reporting back whether the host could predicate it.
+    ///
+    /// Only called for counters whose
+    /// [`CounterEvent::supports_host_conditional_rendering`] returned `true`, and
+    /// by then the caller has already committed to host predication. A backend
+    /// that opts in must therefore honor the condition even when
+    /// [`Self::try_host_conditional_rendering_value`] would decline.
+    fn begin_host_conditional_rendering_value(
+        &self,
+        value: &Self::CounterEvent,
+        compare: u64,
+        is_equal: bool,
+    ) {
+        let _ = self.try_host_conditional_rendering_value(value, compare, is_equal);
+    }
+    /// Two-counter variant of [`Self::begin_host_conditional_rendering_value`],
+    /// with the same contract.
+    fn begin_host_conditional_rendering_event(
+        &self,
+        value: &Self::CounterEvent,
+        compare: &Self::CounterEvent,
+        is_equal: bool,
+    ) {
+        let _ = self.try_host_conditional_rendering_event(value, compare, is_equal);
+    }
     /// End host conditional rendering.
     fn end_host_conditional_rendering(&self);
     /// Dynamic-dispatch entry point for host-accelerated conditional rendering
@@ -608,6 +658,18 @@ pub trait Texture: Send + Sync {
     fn get_data_layer_level(&self, layer: i32, level: i32) -> Vec<u8>;
     /// Set texture data (taking ownership).
     fn set_data(&self, data: Vec<u8>);
+    /// Whether this texture supports zero-copy GPU zero-clearing via
+    /// [`Self::clear_zero`] (uncompressed, non-sparse, non-buffer images with
+    /// `TRANSFER_DST` usage). Must be cheap and safe to call from any thread.
+    fn supports_clear_zero(&self) -> bool {
+        false
+    }
+    /// Clear all mip levels and layers of this texture to zero directly on the
+    /// GPU without allocating a CPU buffer or staging upload. Returns `true` if
+    /// cleared, or `false` if the caller must fall back to [`Self::set_data`].
+    fn clear_zero(&self) -> bool {
+        false
+    }
     /// Set texture data from a borrowed slice (backends with a staging ring
     /// override this to upload directly without allocating a temporary `Vec`).
     fn set_data_slice(&self, data: &[u8]) {
@@ -648,6 +710,13 @@ pub trait Program: Send + Sync {
     /// Default implementation is a no-op for graphics programs and backends
     /// that do not lazily compile compute pipelines.
     fn prewarm_compute_pipeline(&self) {}
+    /// Background variant of [`Self::prewarm_compute_pipeline`] that uses a
+    /// dedicated secondary `VkPipelineCache` so post-startup async pre-warming
+    /// never contends on the driver's foreground pipeline-cache mutex with
+    /// active rendering.
+    fn prewarm_compute_pipeline_background(&self) {
+        self.prewarm_compute_pipeline();
+    }
     /// Access the concrete type for downcasting. The shader cache stores host
     /// programs type-erased as `dyn Program`; the draw path downcasts back to the
     /// renderer's concrete `Program` to bind it on the pipeline. Implementors
@@ -681,6 +750,14 @@ pub trait CounterEvent: Send + Sync {
     /// the value back to guest memory. Backends without real query support
     /// return `None`.
     fn poll_result(&self) -> Option<u64>;
+    /// Whether the backend guarantees host conditional rendering on this counter
+    /// through [`Pipeline::begin_host_conditional_rendering_value`] and
+    /// [`Pipeline::begin_host_conditional_rendering_event`], so a threaded
+    /// command stream can queue the predicate without waiting for the render
+    /// thread. Must be cheap and safe to call from any thread.
+    fn supports_host_conditional_rendering(&self) -> bool {
+        false
+    }
     /// Optional downcast hook for backends that implement hardware conditional
     /// rendering (`VK_EXT_conditional_rendering`) from a type-erased `dyn CounterEvent`.
     fn as_any(&self) -> Option<&dyn std::any::Any> {

@@ -25,8 +25,8 @@ use super::inst_emit_flow_helper::emit_cond_branch;
 use super::inst_emit_helper::{get_vec, set_flag};
 use super::inst_emit_simd_helper::{
     X86_PCMPEQ_INSTRUCTION, X86_PCMPGT_INSTRUCTION, X86_PMAXU_INSTRUCTION, cmp_condition,
-    emit_vector_extract_sx, emit_vector_extract_zx, emit_vector_insert, x86_get_all_elements_i32,
-    x86_get_all_elements_i64, x86_get_scalar_i32, x86_get_scalar_i64,
+    emit_vector_extract_sx, emit_vector_insert, x86_get_all_elements_i32, x86_get_all_elements_i64,
+    x86_get_scalar_i32, x86_get_scalar_i64,
 };
 
 // =========================================================================
@@ -389,23 +389,22 @@ fn emit_cmp_op(ctx: &mut ArmEmitterContext, kind: CmpKind, scalar: bool) {
 fn emit_cmtst_op(ctx: &mut ArmEmitterContext, scalar: bool) {
     let op = read_simd_cmp_op(ctx);
 
-    let mut res = ctx.ctx.vector_zero();
-    let elems = if scalar { 1 } else { op.bytes_count >> op.size };
-    let sz_mask = u64::MAX >> (64 - (8 << op.size));
+    let n = get_vec(ctx, op.rn as i32);
+    let m = get_vec(ctx, op.rm.expect("cmtst requires rm") as i32);
 
-    for index in 0..elems {
-        let ne = emit_vector_extract_zx(ctx, op.rn, index, op.size);
-        let me = emit_vector_extract_zx(ctx, op.rm.expect("cmtst requires rm"), index, op.size);
+    // CMTST(n,m) = NOT(CMPEQ(n AND m, 0))
+    let common = ctx.ctx.add_intrinsic(Intrinsic::X86_PAND, &[n, m]);
+    let zero = ctx.ctx.vector_zero();
+    let cmp_inst = X86_PCMPEQ_INSTRUCTION[op.size as usize];
+    let none_set = ctx.ctx.add_intrinsic(cmp_inst, &[common, zero]);
+    let mask = x86_get_all_elements_i64(ctx, -1);
+    let mut res = ctx
+        .ctx
+        .add_intrinsic(Intrinsic::X86_PANDN, &[none_set, mask]);
 
-        let test = ctx.ctx.bitwise_and(ne, me);
-        let c_zero = ctx.ctx.const_i64(0);
-        let is_true = ctx.ctx.i_compare_not_equal(test, c_zero);
-
-        let c_mask = ctx.ctx.const_i64(sz_mask as i64);
-        let c_zero2 = ctx.ctx.const_i64(0);
-        let mask = ctx.ctx.conditional_select(is_true, c_mask, c_zero2);
-
-        res = emit_vector_insert(ctx, res, mask, index, op.size);
+    // The scalar form has a single 64-bit element.
+    if scalar || op.register_size == RegisterSize::Simd64 {
+        res = ctx.ctx.vector_zero_upper64(res);
     }
 
     let d = get_vec(ctx, op.rd as i32);

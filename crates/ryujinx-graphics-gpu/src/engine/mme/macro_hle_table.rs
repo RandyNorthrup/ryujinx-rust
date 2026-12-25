@@ -159,6 +159,196 @@ static AMPERE_TABLE: &[TableEntry] = &[
         Hash128::new(0x4e6c8d748975c594, 0x8e8763441c360b20),
         24,
     ),
+    // UpdateBlendState (5 insts = 60 bytes):
+    // NVN2 slot 0x0f — clears `LOGIC_OP_OFFSET` (0x19c4) and sets 8 blend enables (0x1360..0x137c).
+    TableEntry::new(
+        MacroHleFunctionName::UpdateBlendState,
+        Hash128::new(0x10e953dffa6a8bd5, 0x45dedddfc8571c1b),
+        60,
+    ),
+    // UpdateColorMasks (6 insts = 72 bytes):
+    // NVN2 slot 0x10 — unpacks 4 words into 8 color write masks (0x1a00..0x1a1c).
+    TableEntry::new(
+        MacroHleFunctionName::UpdateColorMasks,
+        Hash128::new(0x01904da49d6c905f, 0xfa6d8b3672acf1c3),
+        72,
+    ),
+    // AmpereBindUniformBuffer (17 insts = 204 bytes):
+    // NVN2 slot 0x01 — #1 hottest NVN2 macro across Switch 2 titles (stage CB bind + DRAM mirror).
+    TableEntry::new(
+        MacroHleFunctionName::AmpereBindUniformBuffer,
+        Hash128::new(0x056183ce4f845900, 0x8b136e78e936cd98),
+        204,
+    ),
+    // AmpereUpdateUniformBufferState (4 insts = 48 bytes):
+    // NVN2 slot 0x0e — #2 hottest NVN2 macro (selector update from `dram[0x543]` & `dram[0x53c+arg0]`).
+    TableEntry::new(
+        MacroHleFunctionName::AmpereUpdateUniformBufferState,
+        Hash128::new(0x7c4c6ca650fdfcf7, 0xa29952a7c49bc807),
+        48,
+    ),
+    // AmpereBindShaderProgram (25 insts = 300 bytes):
+    // NVN2 slot 0x04 — #1 hottest Tennis / #3 MKW macro (shader ID fast-skip + DRAM + stage bind).
+    TableEntry::new(
+        MacroHleFunctionName::AmpereBindShaderProgram,
+        Hash128::new(0x7f22dbb3372466ac, 0x906c0015dcc57d1b),
+        300,
+    ),
+    // AmpereUnbindShaderProgram (7 insts = 84 bytes):
+    // NVN2 slot 0x1d — clears shader slot in `dram[0x500+4*idx]` and disables active stage.
+    TableEntry::new(
+        MacroHleFunctionName::AmpereUnbindShaderProgram,
+        Hash128::new(0x689c3e08b57ad84a, 0x03e924dbd48cce7c),
+        84,
+    ),
+    // AmpereUpdateUniformBufferStateCbu (3 insts = 36 bytes):
+    // NVN2 slot 0x1b — updates CB selector (`size=0x900`, `dram[0x537]`, `offset=arg0<<2`).
+    TableEntry::new(
+        MacroHleFunctionName::AmpereUpdateUniformBufferStateCbu,
+        Hash128::new(0x6b1468b40dc125d6, 0x3040a560ffb22c00),
+        36,
+    ),
+    // AmpereUpdateMaskedStateFlag (14 insts = 168 bytes):
+    // NVN2 slot 0x6b — masked update of `dram[0x545]` and bit select into `0x11f0`.
+    TableEntry::new(
+        MacroHleFunctionName::AmpereUpdateMaskedStateFlag,
+        Hash128::new(0x363c899f4e89fbee, 0x237b368f202796f6),
+        168,
+    ),
+    // AmpereSetVertexAttribs (9 insts = 108 bytes):
+    // NVN2 slot 0x4b — uploads vertex attribute formats (`0x1160+`) and clears disabled tail.
+    TableEntry::new(
+        MacroHleFunctionName::AmpereSetVertexAttribs,
+        Hash128::new(0xe4eba7dd9357e5e6, 0x9700aead144ab4be),
+        108,
+    ),
+    // AmpereSetVertexBuffers (18 insts = 216 bytes):
+    // NVN2 slot 0x4d — uploads vertex stream descriptors (`0x1c00`/`0x1c0c`/`0x1880`) and clears tail.
+    TableEntry::new(
+        MacroHleFunctionName::AmpereSetVertexBuffers,
+        Hash128::new(0x656628d694e95a66, 0x263414ac79e1fb01),
+        216,
+    ),
+    // AmpereSetRasterStateFlag (3 insts = 36 bytes):
+    // NVN2 slot 0x49 — updates `dram[0x54b]` and conditionally emits `0x11f4 = 0`.
+    TableEntry::new(
+        MacroHleFunctionName::AmpereSetRasterStateFlag,
+        Hash128::new(0x92328ada96e9b23a, 0xc29050cc9d2ada16),
+        36,
+    ),
+    // AmpereSetRtControl (10 insts = 120 bytes):
+    // NVN2 slot 0x2e — clamps `r4[31:24]` against `dram[0x53a]` and emits `0x360`/`0x364`.
+    TableEntry::new(
+        MacroHleFunctionName::AmpereSetRtControl,
+        Hash128::new(0x037813bd5f21e643, 0xd866241094c945f6),
+        120,
+    ),
+    // AmpereSetRenderEnableFlag (5 insts = 60 bytes):
+    // NVN2 slot 0x67 — updates `dram[0x54f]` high 16 bits and emits `0x1534`.
+    TableEntry::new(
+        MacroHleFunctionName::AmpereSetRenderEnableFlag,
+        Hash128::new(0xa11c966250196211, 0x4e9f9e2619d6925d),
+        60,
+    ),
+    // AmpereSetClipDistances (18 insts = 216 bytes):
+    // NVN2 slot 0x14 — updates `dram[0x52e..=0x536]` and emits `0x1240..` + `0x208`.
+    TableEntry::new(
+        MacroHleFunctionName::AmpereSetClipDistances,
+        Hash128::new(0xba1b40dd7c2412dd, 0x5e57651d10949f91),
+        216,
+    ),
+    // AmpereWriteDram1 (2 insts = 24 bytes):
+    // NVN2 slot 0x34 — `dram[arg0] = arg1` (shared across 3D & Compute channels).
+    TableEntry::new(
+        MacroHleFunctionName::AmpereWriteDram1,
+        Hash128::new(0xc0d1cb58298597eb, 0x87fa30706a0552c7),
+        24,
+    ),
+    // AmpereWriteDram2 (2 insts = 24 bytes):
+    // NVN2 slot 0x35 — `dram[arg0] = arg1; dram[arg0+1] = arg2` (shared across 3D & Compute channels).
+    TableEntry::new(
+        MacroHleFunctionName::AmpereWriteDram2,
+        Hash128::new(0x0353678be5a6c8de, 0x91d15edc9e2e81c3),
+        24,
+    ),
+    // AmpereWriteDramBulk (7 insts = 84 bytes):
+    // NVN2 slot 0x53 — bulk writes `count` words into `dram[start..]` (shared across 3D & Compute).
+    TableEntry::new(
+        MacroHleFunctionName::AmpereWriteDramBulk,
+        Hash128::new(0x2be23dcb3dc139f0, 0x10c4bb8857840e47),
+        84,
+    ),
+    // AmpereUpdateTscCache (8 insts = 96 bytes):
+    // NVN2 slot 0x08 — compares `dram[0x548..=0x54a]` and emits `0x12c8 = 0x19` on change.
+    TableEntry::new(
+        MacroHleFunctionName::AmpereUpdateTscCache,
+        Hash128::new(0x52b1e1a4c0f2aa53, 0x4cc5a78824b2b5b1),
+        96,
+    ),
+    // AmpereSetRenderEnableCondition (2 insts = 24 bytes):
+    // NVN2 slot 0x15 — emits `0x1558 = arg0`.
+    TableEntry::new(
+        MacroHleFunctionName::AmpereSetRenderEnableCondition,
+        Hash128::new(0x53d44f1847872dfa, 0xa9ab4bfdadeef62c),
+        24,
+    ),
+    // DrawArraysInstanced (9 insts = 108 bytes):
+    // NVN2 slot 0x26 — instanced non-indexed draw with `base_instance` (eliminates
+    // per-instance MME2 draw loops & per-instance `c[0][0x644]` UBO updates).
+    TableEntry::new(
+        MacroHleFunctionName::DrawArraysInstanced,
+        Hash128::new(0x7276e0d59860acb9, 0x72786d03129dad97),
+        108,
+    ),
+    // AmpereDrawArrays (2 insts = 24 bytes):
+    // NVN2 slot 0x25 — single non-indexed draw (`topology, first_vertex, vertex_count`).
+    TableEntry::new(
+        MacroHleFunctionName::AmpereDrawArrays,
+        Hash128::new(0x7aae76b880230611, 0x3923ef80d904f8f7),
+        24,
+    ),
+    // AmpereDrawMeshTasks (2 insts = 24 bytes):
+    // NVN2 slot 0x51 — `Begin(Points); first = arg1; count = arg0; End`.
+    TableEntry::new(
+        MacroHleFunctionName::AmpereDrawMeshTasks,
+        Hash128::new(0x227568f270730fb5, 0x6f4efb5304f37632),
+        24,
+    ),
+    // AmpereClearSurfaceLayered (7 insts = 84 bytes):
+    // NVN2 slot 0x06 — clears `layer_count` consecutive layers starting at `arg0` in one call.
+    TableEntry::new(
+        MacroHleFunctionName::AmpereClearSurfaceLayered,
+        Hash128::new(0xbbcbd5ab691f371a, 0x12b60e01a0e0a158),
+        84,
+    ),
+    // AmpereSetBlendSwizzle (6 insts = 72 bytes):
+    // NVN2 slot 0x17 — unpacks 8 nibbles into `0x1380..0x1390` + `0x1598..0x15a4`.
+    TableEntry::new(
+        MacroHleFunctionName::AmpereSetBlendSwizzle,
+        Hash128::new(0x26b1b97a28535fce, 0x061c15aac8fc6c92),
+        72,
+    ),
+    // AmpereSetClearBlitState (5 insts = 60 bytes):
+    // NVN2 slot 0x1a — fixed 7-register clear/blit setup (`0xff4..0x1a00`).
+    TableEntry::new(
+        MacroHleFunctionName::AmpereSetClearBlitState,
+        Hash128::new(0xa54b864eb28d1b5f, 0xaf20db77321fc597),
+        60,
+    ),
+    // AmpereDispatchInlineQmd (35 insts = 420 bytes):
+    // NVN2 slot 0x3b — every direct compute dispatch: 64 QMD words with the grid spliced in.
+    TableEntry::new(
+        MacroHleFunctionName::AmpereDispatchInlineQmd,
+        Hash128::new(0x3ab2074cd5eee836, 0xf363cf788dc1dcd4),
+        420,
+    ),
+    // AmpereComputeUploadInlineUbo (11 insts = 132 bytes):
+    // NVN2 slot 0x3d — bulk compute Inline-to-Memory UBO upload splicing `dram[0x20..=0x22]`.
+    TableEntry::new(
+        MacroHleFunctionName::AmpereComputeUploadInlineUbo,
+        Hash128::new(0x73c7d0803d3deb89, 0x8f61eaca9025bc73),
+        132,
+    ),
 ];
 
 /// Returns whether the host supports the given HLE macro.

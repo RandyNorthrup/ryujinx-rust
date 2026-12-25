@@ -23,8 +23,8 @@ use ryujinx_graphics_video::surface::FrameBuffer;
 /// compressed headers (`DIFF_UPDATE_PROB`).
 const DIFF_UPDATE_PROB: u8 = 252;
 
-/// VP9 probability remapping lookup table (VP9 Spec Section 6.3.5, matching
-/// libvpx `vp9_prob_diff_update_savings_search` / Yuzu `vp9.cpp`).
+/// VP9 probability remapping lookup table (VP9 Bitstream Specification
+/// Section 6.3.5 / BSD-3-Clause `libvpx` `vp9_prob_diff_update_savings_search`).
 const MAP_LUT: [u8; 254] = [
     20, 21, 22, 23, 24, 25, 0, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 1, 38, 39, 40, 41,
     42, 43, 44, 45, 46, 47, 48, 49, 2, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 3, 62, 63,

@@ -11,11 +11,25 @@
 //! `usize`/`u64` conversions cannot truncate in practice.
 #![allow(clippy::cast_possible_truncation)]
 
+use std::fmt;
+use std::sync::Arc;
+
 use ryujinx_horizon_common::{Result as ResultCode, kernel_result};
 
 use super::PAGE_SIZE;
 use super::page_heap::KPageHeap;
 use super::page_list::KPageList;
+
+/// Callback invoked with `(physical_address, pages_count)` when physical pages
+/// reach zero kernel references and return to the free page heap.
+#[derive(Clone)]
+struct FreePagesHook(Arc<dyn Fn(u64, u64) + Send + Sync>);
+
+impl fmt::Debug for FreePagesHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FreePagesHook(..)")
+    }
+}
 
 /// Allocates physical pages for a single memory pool, tracking per-page
 /// reference counts.
@@ -25,6 +39,7 @@ pub struct KMemoryRegionManager {
     page_reference_counts: Vec<u16>,
     address: u64,
     size: u64,
+    on_free_pages: Option<FreePagesHook>,
 }
 
 impl KMemoryRegionManager {
@@ -40,7 +55,15 @@ impl KMemoryRegionManager {
             page_reference_counts: vec![0u16; pages as usize],
             address,
             size,
+            on_free_pages: None,
         }
+    }
+
+    /// Registers a hook invoked whenever physical pages are returned to the
+    /// free heap after their last kernel reference drops (used on Linux to
+    /// punch holes in the guest DRAM `memfd` and release `shmem-rss`).
+    pub fn set_on_free_pages(&mut self, hook: Arc<dyn Fn(u64, u64) + Send + Sync>) {
+        self.on_free_pages = Some(FreePagesHook(hook));
     }
 
     /// Region start address.
@@ -136,13 +159,18 @@ impl KMemoryRegionManager {
     /// counts).
     pub fn free_page_list(&mut self, list: &KPageList) {
         for node in list.nodes() {
-            self.page_heap.free(node.address, node.pages_count);
+            self.free_pages(node.address, node.pages_count);
         }
     }
 
     /// Returns `pages_count` pages at `address` to the heap.
     pub fn free_pages(&mut self, address: u64, pages_count: u64) {
         self.page_heap.free(address, pages_count);
+        if pages_count > 0 {
+            if let Some(ref hook) = self.on_free_pages {
+                (hook.0)(address, pages_count);
+            }
+        }
     }
 
     /// Increments the reference count of each page in the range.

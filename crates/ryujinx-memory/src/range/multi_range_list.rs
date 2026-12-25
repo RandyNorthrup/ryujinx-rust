@@ -92,48 +92,95 @@ impl<T: MultiRangeItem> MultiRangeList<T> {
         let range = stored.range();
         let sub_ranges = range.ranges();
         let is_multi = sub_ranges.len() > 1;
-        let mut first_inserted = self.entries.len();
 
+        if !is_multi {
+            if let Some(sub) = sub_ranges.first() {
+                if !sub.is_unmapped() && sub.size() > 0 {
+                    let start = sub.address();
+                    let end = sub.end_address();
+                    let pos = self.entries.partition_point(|e| e.start < start);
+                    self.entries.insert(
+                        pos,
+                        SpanEntry {
+                            start,
+                            end,
+                            prefix_max_end: end,
+                            item_idx: slot,
+                            is_multi: false,
+                        },
+                    );
+                    // Propagate updated prefix max forward; stop early once dominated.
+                    let mut cur_max = if pos == 0 {
+                        0
+                    } else {
+                        self.entries[pos - 1].prefix_max_end
+                    };
+                    for (offset, entry) in self.entries[pos..].iter_mut().enumerate() {
+                        let prev = entry.prefix_max_end;
+                        if entry.end > cur_max {
+                            cur_max = entry.end;
+                        }
+                        entry.prefix_max_end = cur_max;
+                        if offset > 0 && cur_max == prev {
+                            break;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // Batch-merge multi-range entries in O(K log K + N) with a single reverse
+        // merge pass instead of K individual Vec::insert memmoves (eliminates
+        // gigabytes of memmove when inserting sparse-backed 1,024-subrange textures).
+        let mut new_entries: Vec<SpanEntry> = Vec::with_capacity(sub_ranges.len());
         for sub in sub_ranges {
             if sub.is_unmapped() || sub.size() == 0 {
                 continue;
             }
             let start = sub.address();
             let end = sub.end_address();
-            let pos = self.entries.partition_point(|e| e.start < start);
-            self.entries.insert(
-                pos,
-                SpanEntry {
-                    start,
-                    end,
-                    prefix_max_end: end,
-                    item_idx: slot,
-                    is_multi,
-                },
-            );
-            if pos < first_inserted {
-                first_inserted = pos;
-            }
+            new_entries.push(SpanEntry {
+                start,
+                end,
+                prefix_max_end: end,
+                item_idx: slot,
+                is_multi: true,
+            });
+        }
+        if new_entries.is_empty() {
+            return;
+        }
+        new_entries.sort_unstable_by_key(|e| e.start);
+
+        let old_len = self.entries.len();
+        if old_len == 0 {
+            self.entries = new_entries;
+            self.recompute_prefix_max(0);
+            return;
         }
 
-        if first_inserted < self.entries.len() {
-            // Propagate updated prefix max forward; stop early once dominated.
-            let mut cur_max = if first_inserted == 0 {
-                0
+        let first_inserted = self
+            .entries
+            .partition_point(|e| e.start < new_entries[0].start);
+        let k = new_entries.len();
+        let total = old_len + k;
+        self.entries.resize(total, new_entries[0]);
+
+        let mut i = old_len;
+        let mut j = k;
+        let mut w = total;
+        while j > 0 {
+            w -= 1;
+            if i > first_inserted && self.entries[i - 1].start > new_entries[j - 1].start {
+                i -= 1;
+                self.entries[w] = self.entries[i];
             } else {
-                self.entries[first_inserted - 1].prefix_max_end
-            };
-            for (offset, entry) in self.entries[first_inserted..].iter_mut().enumerate() {
-                let prev = entry.prefix_max_end;
-                if entry.end > cur_max {
-                    cur_max = entry.end;
-                }
-                entry.prefix_max_end = cur_max;
-                if offset > 0 && cur_max == prev && !is_multi {
-                    break;
-                }
+                j -= 1;
+                self.entries[w] = new_entries[j];
             }
         }
+        self.recompute_prefix_max(first_inserted);
     }
 
     /// Remove an item by equality.
@@ -251,7 +298,8 @@ impl<T: MultiRangeItem> MultiRangeList<T> {
             return;
         }
 
-        let mut seen: Vec<usize> = Vec::new();
+        let mut seen_vec: Vec<usize> = Vec::new();
+        let mut seen_set: Option<std::collections::HashSet<usize>> = None;
         for sub in subs {
             if sub.is_unmapped() || sub.size() == 0 {
                 continue;
@@ -266,10 +314,24 @@ impl<T: MultiRangeItem> MultiRangeList<T> {
                 if e.prefix_max_end <= address {
                     break;
                 }
-                if e.end > address && !seen.contains(&e.item_idx) {
-                    seen.push(e.item_idx);
-                    if let Some(ref item) = self.items[e.item_idx] {
-                        f(item);
+                if e.end > address {
+                    let is_new = if let Some(ref mut set) = seen_set {
+                        set.insert(e.item_idx)
+                    } else if seen_vec.contains(&e.item_idx) {
+                        false
+                    } else {
+                        seen_vec.push(e.item_idx);
+                        if seen_vec.len() >= 16 {
+                            let set: std::collections::HashSet<usize> =
+                                seen_vec.iter().copied().collect();
+                            seen_set = Some(set);
+                        }
+                        true
+                    };
+                    if is_new {
+                        if let Some(ref item) = self.items[e.item_idx] {
+                            f(item);
+                        }
                     }
                 }
             }
@@ -389,5 +451,37 @@ mod tests {
     fn default_is_empty() {
         let list = MultiRangeList::<TestItem>::default();
         assert_eq!(list.count(), 0);
+    }
+
+    #[test]
+    fn batch_multi_range_add_preserves_order_and_dedups_overlaps() {
+        let mut list = MultiRangeList::new();
+        // Seed with interleaved single-range items.
+        for i in 0u32..32 {
+            list.add(TestItem {
+                range: MultiRange::single(u64::from(i) * 0x4000, 0x1000),
+                value: i,
+            });
+        }
+        // Insert a fragmented multi-range item spanning unsorted physical pages.
+        let mut subs = Vec::new();
+        for i in (0u64..64).rev() {
+            subs.push(MemoryRange::new(i * 0x2000 + 0x800, 0x800));
+        }
+        let multi = TestItem {
+            range: MultiRange::new(subs),
+            value: 999,
+        };
+        list.add(multi.clone());
+
+        let hits = list.find_overlaps_multi(&multi.range);
+        assert!(hits.iter().any(|h| h.value == 999));
+        // Each item must be returned at most once despite 64 overlapping sub-ranges.
+        let mut vals: Vec<u32> = hits.iter().map(|h| h.value).collect();
+        vals.sort_unstable();
+        let before = vals.len();
+        vals.dedup();
+        assert_eq!(vals.len(), before);
+        assert!(before >= 33);
     }
 }

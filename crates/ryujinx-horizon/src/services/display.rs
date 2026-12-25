@@ -260,10 +260,11 @@ impl VsyncCompositor {
     ) {
         let interval = Duration::from_nanos(wall_interval_ns.max(1_000_000));
         // Sleep via a high-resolution waitable timer for the bulk of the
-        // interval and briefly spin for the final fraction (up to 2.5 ms at
-        // 60 Hz, capped to 1/4 of the frame interval at 120/240 Hz) so host
-        // wake jitter never overshoots 30/60/120 Hz display deadlines.
-        let spin_margin = Duration::from_micros(2500).min(interval / 4);
+        // interval and briefly spin only for the final ~250 us (capped to 1/8
+        // of the frame interval) so host wake jitter never overshoots display
+        // deadlines AND 120/144 Hz pacing never burns a full CPU core spinning
+        // on 4-6 core hosts.
+        let spin_margin = Duration::from_micros(250).min(interval / 8);
         while !stop.load(Ordering::Acquire) {
             let now = std::time::Instant::now();
             let Some(remaining) = next_vsync_wall.checked_duration_since(now) else {
@@ -529,8 +530,11 @@ impl VsyncCompositor {
                     }
                     displays_thread.lock().set_unpark_on_queue(false);
 
+                    let is_custom_vsync = control_thread.vsync_mode() == VSyncMode::Custom;
+                    let mut composed_this_tick = false;
                     if swap_interval_delay <= 0 {
                         if let Some(next_si) = super::binder::compose_one_frame(&displays_thread) {
+                            composed_this_tick = true;
                             boot_frames = boot_frames.saturating_add(1);
                             swap_interval = next_si.max(0);
                             swap_interval_delay = if turbo_active {
@@ -555,12 +559,48 @@ impl VsyncCompositor {
                     }
 
                     displays_thread.lock().signal_all_vsync();
-                    Self::wait_next_vsync(
-                        &stop_thread,
-                        &mut next_vsync_wall,
-                        wall_interval_ns,
-                        &sleep_timer,
-                    );
+
+                    // Adaptive Custom VSync: when the game is currently running
+                    // slower than the target Custom refresh rate (e.g. heavy 4K
+                    // frames at 20-45 FPS under 120/144 Hz Custom VSync), arm
+                    // `unpark_on_queue` and park instead of spinning to the next
+                    // fixed tick so late frames present immediately upon
+                    // `QueueBuffer` without VSync quantization stalls, while
+                    // fast frames still cap cleanly at exact `custom_vsync_hz`.
+                    if is_custom_vsync && !composed_this_tick && swap_interval_delay <= 0 {
+                        displays_thread.lock().set_unpark_on_queue(true);
+                        let now = std::time::Instant::now();
+                        let wait = next_vsync_wall
+                            .saturating_duration_since(now)
+                            .min(Duration::from_nanos(wall_interval_ns.max(1_000_000)));
+                        if !wait.is_zero() {
+                            thread::park_timeout(wait);
+                        }
+                        displays_thread.lock().set_unpark_on_queue(false);
+                        let now_after = std::time::Instant::now();
+                        if now_after >= next_vsync_wall {
+                            next_vsync_wall = now_after + Duration::from_nanos(wall_interval_ns);
+                        } else if let Some(next_si) =
+                            super::binder::compose_one_frame(&displays_thread)
+                        {
+                            boot_frames = boot_frames.saturating_add(1);
+                            swap_interval = next_si.max(0);
+                            swap_interval_delay = if turbo_active {
+                                0
+                            } else {
+                                (swap_interval - 1).max(0)
+                            };
+                            displays_thread.lock().signal_all_vsync();
+                            next_vsync_wall = now_after + Duration::from_nanos(wall_interval_ns);
+                        }
+                    } else {
+                        Self::wait_next_vsync(
+                            &stop_thread,
+                            &mut next_vsync_wall,
+                            wall_interval_ns,
+                            &sleep_timer,
+                        );
+                    }
                 }
 
                 PerformanceCounter::set_speed_multiplier(1.0);

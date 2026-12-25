@@ -7,7 +7,7 @@
 //! [`PipelineLayoutEntry`] derived from [`ShaderInfo::resource_layout`].
 //! Mirrors C# `Ryujinx.Graphics.Vulkan.ShaderCollection`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -16,8 +16,9 @@ use ryujinx_graphics_gal::{Program, ProgramLinkStatus, ShaderInfo, ShaderSource,
 
 use crate::VulkanError;
 use crate::cb_pool::DeferredResource;
+use crate::compute_prewarm::ComputeJob;
 use crate::device::VulkanDevice;
-use crate::pipeline_cache::{PipelineLayoutEntry, PipelineLayoutKey};
+use crate::pipeline_cache::{ComputePipelineKey, PipelineLayoutEntry, PipelineLayoutKey};
 
 /// Global monotonic id generator for [`VulkanProgram`] (prevents pipeline-cache
 /// collisions if the driver reuses `VkShaderModule` handles after drop).
@@ -31,6 +32,7 @@ pub(crate) const MAX_TRACKED_UBO_BINDINGS: usize = 128;
 /// Modules are materialized lazily on first bind so large warm disk shader
 /// caches do not commit multi-GiB driver IR heaps for shaders unused in the
 /// current scene.
+#[allow(clippy::struct_excessive_bools)]
 pub struct VulkanProgram {
     id: u64,
     device: Arc<VulkanDevice>,
@@ -46,10 +48,20 @@ pub struct VulkanProgram {
     /// (`5347`), meaning draws/dispatches with this program can dereference raw
     /// `VkDeviceAddress` pointers without explicit descriptor-set bindings.
     uses_bda: bool,
+    /// True if any stage may write through such a pointer, which no descriptor or
+    /// buffer binding reveals.
+    writes_bda: bool,
     /// True if any stage declares SPIR-V subgroup capabilities (`GroupNonUniform*`)
     /// or `Subgroup*` built-ins, requiring compute `required_subgroup_size = 32`
     /// on variable-width subgroup architectures (e.g. Intel Xe-LP).
     uses_subgroups: bool,
+    /// True if any stage uses the `ViewportIndex` / `ViewportMaskNV` built-ins.
+    /// Otherwise every primitive uses viewport 0 and the rest need no state.
+    uses_viewport_index: bool,
+    /// Bit `n` set when the vertex stage reads input location `n` (all bits set
+    /// when unknown). The guest always programs all 16 attributes, most of them
+    /// stale leftovers that must not multiply pipelines or vertex bindings.
+    vertex_input_mask: u64,
     /// The SPIR-V each stage was built from, retained for lazy module creation
     /// and disk shader caching.
     spirv: Arc<Vec<(ShaderStage, Vec<u8>)>>,
@@ -161,6 +173,47 @@ const fn spirv_uses_bda(words: &[u32]) -> bool {
     false
 }
 
+/// Whether SPIR-V code may store, copy, or run atomics through a
+/// `PhysicalStorageBuffer` pointer. Malformed modules count as writing.
+fn spirv_writes_bda(words: &[u32]) -> bool {
+    const PHYSICAL_STORAGE_BUFFER: u32 = 5349;
+    let mut pointer_types: HashSet<u32> = HashSet::new();
+    let mut pointers: HashSet<u32> = HashSet::new();
+    let mut in_functions = false;
+    let mut pos = 5usize;
+    while pos < words.len() {
+        let header = words[pos];
+        let wc = (header >> 16) as usize;
+        let op = header & 0xFFFF;
+        if wc == 0 || pos + wc > words.len() {
+            return true;
+        }
+        let inst = &words[pos..pos + wc];
+        match op {
+            // OpTypePointer: [hdr, result_id, storage_class, pointee]
+            32 if wc >= 4 && inst[2] == PHYSICAL_STORAGE_BUFFER => {
+                pointer_types.insert(inst[1]);
+            }
+            54 => in_functions = true,
+            // OpStore / OpCopyMemory / OpCopyMemorySized / OpAtomicStore:
+            // [hdr, pointer, ...]
+            62..=64 | 228 if wc >= 2 && pointers.contains(&inst[1]) => return true,
+            // Read-modify-write atomics on integers and floats:
+            // [hdr, result_type, result_id, pointer, ...]
+            229..=242 | 5614 | 5615 | 6035 if wc >= 4 && pointers.contains(&inst[3]) => {
+                return true;
+            }
+            // Anything else producing such a pointer: [hdr, result_type, result_id, ...]
+            _ if in_functions && wc >= 3 && pointer_types.contains(&inst[1]) => {
+                pointers.insert(inst[2]);
+            }
+            _ => {}
+        }
+        pos += wc;
+    }
+    false
+}
+
 /// Scan SPIR-V capability and decoration headers for subgroup capabilities
 /// (`GroupNonUniform*`, `SubgroupBallotKHR`, `SubgroupVoteKHR`) or `BuiltIn`
 /// subgroup decorations (`SubgroupSize`, `SubgroupLocalInvocationId`, masks).
@@ -208,6 +261,109 @@ const fn spirv_uses_subgroups(words: &[u32]) -> bool {
         pos += wc;
     }
     false
+}
+
+/// Scan SPIR-V decorations for the `ViewportIndex` or `ViewportMask*NV` built-ins.
+const fn spirv_uses_viewport_index(words: &[u32]) -> bool {
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return false;
+    }
+    let mut pos = 5usize;
+    while pos < words.len() {
+        let header = words[pos];
+        let wc = (header >> 16) as usize;
+        let op = header & 0xFFFF;
+        if wc == 0 || pos + wc > words.len() {
+            break;
+        }
+        // OpDecorate (71) / OpMemberDecorate (72) with BuiltIn (11).
+        let built_in = if op == 71 && wc >= 4 && words[pos + 2] == 11 {
+            Some(words[pos + 3])
+        } else if op == 72 && wc >= 5 && words[pos + 3] == 11 {
+            Some(words[pos + 4])
+        } else {
+            None
+        };
+        if matches!(built_in, Some(10 | 5253 | 5262)) {
+            return true;
+        }
+        // OpFunction (54) marks the end of all headers/decorations.
+        if op == 54 {
+            break;
+        }
+        pos += wc;
+    }
+    false
+}
+
+/// Scan a vertex shader's SPIR-V for the input locations it declares, returning
+/// a bitmask (all bits set when any input is not a plain scalar/vector of at
+/// most 32-bit components, so its location footprint is not obvious).
+fn spirv_vertex_input_mask(words: &[u32]) -> u64 {
+    const UNKNOWN: u64 = u64::MAX;
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return UNKNOWN;
+    }
+    let mut single_location_types: HashSet<u32> = HashSet::new();
+    let mut input_pointers: HashMap<u32, u32> = HashMap::new();
+    let mut inputs: Vec<(u32, u32)> = Vec::new();
+    let mut locations: HashMap<u32, u32> = HashMap::new();
+    let mut built_ins: HashSet<u32> = HashSet::new();
+
+    let mut pos = 5usize;
+    while pos < words.len() {
+        let header = words[pos];
+        let wc = (header >> 16) as usize;
+        let op = header & 0xFFFF;
+        if wc == 0 || pos + wc > words.len() {
+            return UNKNOWN;
+        }
+        let inst = &words[pos..pos + wc];
+        match op {
+            // OpTypeInt / OpTypeFloat: [hdr, result_id, width, ...]
+            21 | 22 if wc >= 3 && inst[2] <= 32 => {
+                single_location_types.insert(inst[1]);
+            }
+            // OpTypeVector: [hdr, result_id, component_type, count]
+            23 if wc >= 4 && single_location_types.contains(&inst[2]) => {
+                single_location_types.insert(inst[1]);
+            }
+            // OpTypePointer: [hdr, result_id, storage_class (1 = Input), pointee]
+            32 if wc >= 4 && inst[2] == 1 => {
+                input_pointers.insert(inst[1], inst[3]);
+            }
+            // OpVariable: [hdr, type_id, var_id, storage_class, ...]
+            59 if wc >= 4 && inst[3] == 1 => inputs.push((inst[2], inst[1])),
+            // OpDecorate: [hdr, target_id, decoration, literal...]
+            71 if wc >= 4 && inst[2] == 30 => {
+                locations.insert(inst[1], inst[3]);
+            }
+            71 if wc >= 4 && inst[2] == 11 => {
+                built_ins.insert(inst[1]);
+            }
+            // Decoration groups may carry locations indirectly.
+            73..=75 => return UNKNOWN,
+            // OpFunction marks the end of type/global declarations in SPIR-V.
+            54 => break,
+            _ => {}
+        }
+        pos += wc;
+    }
+
+    let mut mask = 0u64;
+    for (var, pointer) in inputs {
+        if built_ins.contains(&var) {
+            continue;
+        }
+        let is_single = input_pointers
+            .get(&pointer)
+            .is_some_and(|pointee| single_location_types.contains(pointee));
+        match locations.get(&var) {
+            Some(&location) if location < 64 && is_single => mask |= 1u64 << location,
+            _ => return UNKNOWN,
+        }
+    }
+    mask
 }
 
 /// Scan SPIR-V words to extract the declared `VkImageViewType` for every
@@ -333,19 +489,14 @@ fn extract_spirv_ubo_used_sizes(words: &[u32], out: &mut [u32; MAX_TRACKED_UBO_B
                 // [hdr, res_ty, res_id, base, idx0, idx1, ...]
                 65 | 66 if wc >= 4 => {
                     if let Some(&(binding, stride)) = uniform_vars.get(&inst[3]) {
-                        let bounded = if wc >= 6
-                            && int_consts.get(&inst[4]).copied() == Some(0)
-                            && let Some(&elem_idx) = int_consts.get(&inst[5])
-                        {
-                            let end = elem_idx.saturating_add(1).saturating_mul(stride);
-                            if end > 0 && end <= 65_536 {
-                                Some(end)
-                            } else {
-                                None
-                            }
+                        let elem_idx = if wc >= 6 && int_consts.get(&inst[4]).copied() == Some(0) {
+                            int_consts.get(&inst[5]).copied()
                         } else {
                             None
                         };
+                        let bounded = elem_idx
+                            .map(|idx| idx.saturating_add(1).saturating_mul(stride))
+                            .filter(|&end| end > 0 && end <= 65_536);
                         let entry = stage_max.entry(binding).or_insert(0);
                         if let Some(end) = bounded {
                             if *entry != u32::MAX {
@@ -516,7 +667,10 @@ impl VulkanProgram {
         let mut image_view_types: HashMap<(u32, u32), vk::ImageViewType> = HashMap::new();
         let mut ubo_used_sizes = [0u32; MAX_TRACKED_UBO_BINDINGS];
         let mut uses_bda = false;
+        let mut writes_bda = false;
         let mut uses_subgroups = false;
+        let mut uses_viewport_index = false;
+        let mut vertex_input_mask = u64::MAX;
         for shader in shaders {
             let Some(bytes) = shader.binary_code.as_ref() else {
                 continue;
@@ -531,8 +685,15 @@ impl VulkanProgram {
             if words[0] != 0x0723_0203 {
                 return Err(VulkanError::Vk(vk::Result::ERROR_INITIALIZATION_FAILED));
             }
-            uses_bda |= spirv_uses_bda(&words);
+            if spirv_uses_bda(&words) {
+                uses_bda = true;
+                writes_bda |= spirv_writes_bda(&words);
+            }
             uses_subgroups |= spirv_uses_subgroups(&words);
+            uses_viewport_index |= spirv_uses_viewport_index(&words);
+            if shader.stage == ShaderStage::Vertex {
+                vertex_input_mask = spirv_vertex_input_mask(&words);
+            }
             extract_spirv_image_view_types(&words, &mut image_view_types);
             extract_spirv_ubo_used_sizes(&words, &mut ubo_used_sizes);
             spirv.push((shader.stage, bytes.clone()));
@@ -577,7 +738,10 @@ impl VulkanProgram {
             layout_entry,
             ubo_used_sizes: Arc::new(ubo_used_sizes),
             uses_bda,
+            writes_bda,
             uses_subgroups,
+            uses_viewport_index,
+            vertex_input_mask,
             spirv: Arc::new(spirv),
         })
     }
@@ -594,10 +758,28 @@ impl VulkanProgram {
         self.uses_bda
     }
 
+    /// True if any stage in this program may write through a raw device address.
+    #[must_use]
+    pub(crate) const fn writes_bda(&self) -> bool {
+        self.writes_bda
+    }
+
     /// True if any stage in this program uses subgroup capabilities or built-ins.
     #[must_use]
     pub const fn uses_subgroups(&self) -> bool {
         self.uses_subgroups
+    }
+
+    /// True if any stage uses the `ViewportIndex` / `ViewportMaskNV` built-ins.
+    #[must_use]
+    pub(crate) const fn uses_viewport_index(&self) -> bool {
+        self.uses_viewport_index
+    }
+
+    /// Bitmask of vertex input locations the vertex stage reads.
+    #[must_use]
+    pub(crate) const fn vertex_input_mask(&self) -> u64 {
+        self.vertex_input_mask
     }
 
     /// The compiled shader modules, keyed by stage (created lazily on first use).
@@ -666,32 +848,46 @@ impl Program for VulkanProgram {
     }
 
     fn prewarm_compute_pipeline(&self) {
-        let Some(ref layout_entry) = self.layout_entry else {
-            return;
-        };
-        let Some((_, bytes)) = self.spirv.iter().find(|(s, _)| *s == ShaderStage::Compute) else {
-            return;
-        };
-        let words: Vec<u32> = bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
-        // Per Vulkan spec §10.1, `vkDestroyShaderModule` is valid immediately
-        // after `vkCreateComputePipelines` completes; destroying the temporary
-        // module right away avoids retaining driver SPIR-V IR heaps in RAM.
-        if let Ok(comp_mod) = self.device.create_shader_module(&words) {
-            self.device.prewarm_compute_pipeline(
-                self.id,
-                comp_mod,
-                layout_entry.pipeline_layout,
-                self.uses_subgroups,
-            );
-            self.device.destroy_shader_module(comp_mod);
-        }
+        self.prewarm_compute_pipeline_impl(false);
+    }
+
+    fn prewarm_compute_pipeline_background(&self) {
+        self.prewarm_compute_pipeline_impl(true);
     }
 
     fn as_any(&self) -> &dyn core::any::Any {
         self
+    }
+}
+
+impl VulkanProgram {
+    fn prewarm_compute_pipeline_impl(&self, background: bool) {
+        let Some(ref layout_entry) = self.layout_entry else {
+            return;
+        };
+        if !self.spirv.iter().any(|(s, _)| *s == ShaderStage::Compute) {
+            return;
+        }
+        let key = ComputePipelineKey {
+            program_id: self.id,
+            pipeline_layout: layout_entry.pipeline_layout,
+        };
+        if self.device.pso_cache().contains_compute(key) {
+            return;
+        }
+        let job = ComputeJob {
+            key,
+            spirv: Arc::clone(&self.spirv),
+            subgroup_size: self
+                .device
+                .compute_required_subgroup_size()
+                .filter(|_| self.uses_subgroups),
+        };
+        if background {
+            self.device.compute_prewarm().enqueue(job);
+        } else {
+            self.device.compute_prewarm().compile_now(&job);
+        }
     }
 }
 
@@ -927,6 +1123,116 @@ mod tests {
         assert_eq!(sizes[1], 192);
         assert_eq!(sizes[2], u32::MAX);
         assert_eq!(sizes[3], 0);
+    }
+
+    #[test]
+    fn detects_viewport_index_builtin_in_spirv() {
+        use super::spirv_uses_viewport_index;
+
+        const fn op(opcode: u32, wc: u32) -> u32 {
+            (wc << 16) | opcode
+        }
+        let decorated = |built_in: u32| {
+            [
+                0x0723_0203,
+                0x0001_0300,
+                0,
+                10,
+                0,
+                op(71, 4),
+                5,
+                11,
+                built_in,
+                op(54, 1),
+            ]
+        };
+        // Position (0) and Layer (9) leave primitives on viewport 0.
+        assert!(!spirv_uses_viewport_index(&decorated(0)));
+        assert!(!spirv_uses_viewport_index(&decorated(9)));
+        assert!(spirv_uses_viewport_index(&decorated(10)));
+        assert!(spirv_uses_viewport_index(&decorated(5253)));
+    }
+
+    #[test]
+    fn detects_writes_through_physical_storage_buffer_pointers() {
+        use super::spirv_writes_bda;
+
+        const fn op(opcode: u32, wc: u32) -> u32 {
+            (wc << 16) | opcode
+        }
+        // %1 uint, %2 PhysicalStorageBuffer ptr, %3 Function ptr, %10 = OpConvertUToPtr.
+        let module = |body: &[u32]| {
+            [
+                &[0x0723_0203, 0x0001_0500, 0, 32, 0][..],
+                &[op(21, 4), 1, 32, 0],
+                &[op(32, 4), 2, 5349, 1],
+                &[op(32, 4), 3, 7, 1],
+                &[op(54, 5), 1, 20, 0, 21],
+                &[op(120, 4), 2, 10, 30],
+                &[op(59, 4), 3, 11, 7],
+                body,
+                &[op(56, 1)],
+            ]
+            .concat()
+        };
+        // Loads and stores to local variables do not write through the pointer.
+        let load = [op(61, 4), 1, 12, 10, op(62, 3), 11, 12];
+        assert!(!spirv_writes_bda(&module(&load)));
+        assert!(spirv_writes_bda(&module(&[op(62, 3), 10, 31])));
+        // A pointer derived through an access chain still counts.
+        let chained = [op(65, 5), 2, 13, 10, 31, op(62, 3), 13, 31];
+        assert!(spirv_writes_bda(&module(&chained)));
+        let atomic_add = [op(234, 7), 1, 14, 10, 31, 31, 31];
+        assert!(spirv_writes_bda(&module(&atomic_add)));
+        assert!(spirv_writes_bda(&module(&[op(62, 9), 11, 12])));
+    }
+
+    #[test]
+    fn vertex_input_mask_tracks_declared_locations() {
+        use super::spirv_vertex_input_mask;
+
+        const fn op(opcode: u32, wc: u32) -> u32 {
+            (wc << 16) | opcode
+        }
+        // %1 float, %2 vec4, %3 Input ptr; %4 Location 2, %5 Location 5, %6 BuiltIn
+        // VertexIndex.
+        let base = [
+            vec![0x0723_0203, 0x0001_0300, 0, 32, 0],
+            vec![op(71, 4), 4, 30, 2],
+            vec![op(71, 4), 5, 30, 5],
+            vec![op(71, 4), 6, 11, 42],
+            vec![op(22, 3), 1, 32],
+            vec![op(23, 4), 2, 1, 4],
+            vec![op(32, 4), 3, 1, 2],
+            vec![op(59, 4), 3, 4, 1],
+            vec![op(59, 4), 3, 5, 1],
+            vec![op(59, 4), 3, 6, 1],
+        ]
+        .concat();
+        let end = [op(54, 1)];
+        assert_eq!(
+            spirv_vertex_input_mask(&[base.as_slice(), &end].concat()),
+            (1 << 2) | (1 << 5)
+        );
+
+        // An array input (%11 = [%2; %10]) spans several locations: give up.
+        let array_input = [
+            vec![op(28, 4), 11, 2, 10],
+            vec![op(32, 4), 12, 1, 11],
+            vec![op(59, 4), 12, 13, 1],
+        ]
+        .concat();
+        let mut words = base;
+        words.splice(5..5, [op(71, 4), 13, 30, 7]);
+        words.extend(array_input);
+        words.extend(end);
+        assert_eq!(spirv_vertex_input_mask(&words), u64::MAX);
+
+        // The embedded test shaders parse to a definite answer.
+        assert_ne!(
+            spirv_vertex_input_mask(crate::shaders::TRIANGLE_VERT_SPV),
+            u64::MAX
+        );
     }
 
     #[test]

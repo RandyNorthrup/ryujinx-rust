@@ -1,10 +1,10 @@
 # Project Governance
 
-This document defines how **ryujinx-rust** is governed, how technical decisions are made, the roles and responsibilities of participants, and how long-term repository continuity is protected.
+This document defines how **SwitchEmu (`ryujinx-rust`)** is governed, how technical decisions are made, the roles and responsibilities of participants, and how long-term repository continuity is protected.
 
 ## Governance Model
 
-**ryujinx-rust** follows a transparent, maintainer-led open-source governance model hosted publicly on GitHub (`https://github.com/RandyNorthrup/ryujinx-rust`). All roadmap planning, architecture discussions, bug triage, code changes, and release notes are conducted in public via GitHub Issues, Discussions, and Pull Requests (except private security vulnerability disclosures handled under [SECURITY.md](SECURITY.md)).
+**SwitchEmu (`ryujinx-rust`)** follows a transparent, maintainer-led open-source governance model hosted publicly on GitHub (`https://github.com/RandyNorthrup/ryujinx-rust`). All roadmap planning, architecture discussions, bug triage, code changes, and release notes are conducted in public via GitHub Issues, Discussions, and Pull Requests (except private security vulnerability disclosures handled under [SECURITY.md](SECURITY.md)).
 
 ## Roles and Responsibilities
 
@@ -37,7 +37,8 @@ To prevent single-point-of-failure lockout or hosting loss if the Lead Maintaine
 - **Multi-provider repository redundancy**:
   - **Primary**: GitHub (`https://github.com/RandyNorthrup/ryujinx-rust`) — runs CI, CodeQL, OpenSSF Scorecard, and release provenance.
   - **Self-hosted public mirror**: Forgejo at `https://git.switchemu.dev/RandyNorthrup/ryujinx-rust` (linked from the project site at `https://switchemu.dev`, hosted on Railway with persistent volume + PostgreSQL) — push-mirrored automatically (all branches, tags, and full Wiki + images) on every push, tag, release, wiki edit, and 6-hour schedule via [`.github/workflows/mirror.yml`](.github/workflows/mirror.yml), ready to accept commits immediately if GitHub is ever unavailable.
-  - **Independent 3rd Git backup**: Cloudflare Artifacts (`switchemu/ryujinx-rust`) — push-mirrored automatically on every push and every 6 hours via GitHub Actions, completely independent of both GitHub and Railway.
+  - **Independent 3rd Git backup**: Cloudflare Artifacts (`switchemu/ryujinx-rust` & `switchemu/ryujinx-rust-wiki`) — push-mirrored automatically on every push and every 6 hours via GitHub Actions, completely independent of both GitHub and Railway.
+  - **Live Compatibility Portal & Community**: Edge-hosted Cloudflare Workers + D1 portal (`https://compat.switchemu.dev`, source in `web/compat-portal/`), landing site (`https://switchemu.dev`, source in `web/main-site/`), and official Discord community (`https://discord.gg/UJwzDaa5aY`).
 - In the event of prolonged unavailability, the designated successor can restore repository administration, respond to critical security advisories, promote the `git.switchemu.dev` mirror to primary if GitHub is unavailable, transfer stewardship to an active community co-maintainer, or formally archive the repository with a clear notice.
 - All active maintainer accounts enforce GitHub Two-Factor Authentication (2FA).
 

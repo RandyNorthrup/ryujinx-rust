@@ -31,13 +31,11 @@ impl ServiceEvent {
         Self::default()
     }
 
-    /// Signals the event (latches it; observers see it as ready).
+    /// Signals the event (latches it; observers see it as ready). The host wake
+    /// hook only runs when a guest thread is parked on the event, so periodic
+    /// signals nobody waits for (vsync, `audren` ticks) cost one lock.
     pub fn signal(&self) {
-        let hook = {
-            let mut guard = self.locked();
-            let (_, hook) = guard.signal_with_hook();
-            hook
-        };
+        let hook = self.locked().signal_from_host();
         if let Some(wake) = hook {
             wake();
         }

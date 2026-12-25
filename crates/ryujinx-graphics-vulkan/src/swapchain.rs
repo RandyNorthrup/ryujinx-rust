@@ -28,10 +28,10 @@ type SwapchainImageTargets = (Vec<vk::ImageView>, Vec<vk::Framebuffer>, Vec<vk::
 /// Lazy GPU texture + host-visible staging buffer for the in-window performance HUD.
 struct HudGpuResources {
     image: vk::Image,
-    image_alloc: gpu_allocator::vulkan::Allocation,
+    image_alloc: crate::memory::Allocation,
     view: vk::ImageView,
     staging_buf: vk::Buffer,
-    staging_alloc: gpu_allocator::vulkan::Allocation,
+    staging_alloc: crate::memory::Allocation,
 }
 
 impl HudGpuResources {

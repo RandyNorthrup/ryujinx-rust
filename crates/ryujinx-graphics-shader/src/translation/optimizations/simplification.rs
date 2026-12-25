@@ -117,9 +117,14 @@ fn try_eliminate_compare_not_equal<S: BuildHasher>(
     operation.turn_into_copy(lhs);
 }
 
-/// Folds constant conditional selects: `cond ? x : y` where `cond` is
-/// a known constant.
+/// Folds constant or identical conditional selects: `cond ? x : y` where
+/// `x == y` or `cond` is a known constant.
 fn try_eliminate_conditional_select(operation: &mut Operation) {
+    if operation.sources[1] == operation.sources[2] {
+        operation.turn_into_copy(operation.sources[1]);
+        return;
+    }
+
     let cond = operation.sources[0];
 
     if cond.op_type != OperandType::Constant {
@@ -187,5 +192,18 @@ mod tests {
         );
         run_pass(&mut op_nonzero, &defs);
         assert_eq!(op_nonzero.inst, Instruction::COMPARE_NOT_EQUAL);
+    }
+
+    #[test]
+    fn conditional_select_with_identical_arms_folds_to_copy() {
+        let defs: HashSet<i32> = HashSet::new();
+        let mut op = Operation::with_dest(
+            Instruction::CONDITIONAL_SELECT,
+            Some(Operand::local(5)),
+            vec![Operand::local(1), Operand::local(2), Operand::local(2)],
+        );
+        run_pass(&mut op, &defs);
+        assert_eq!(op.inst, Instruction::COPY);
+        assert_eq!(op.sources, vec![Operand::local(2)]);
     }
 }

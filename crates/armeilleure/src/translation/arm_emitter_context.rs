@@ -283,6 +283,10 @@ pub struct ArmEmitterContext {
     /// `EnterArmFpMode`/`ExitArmFpMode` brackets and the `MSR FPCR` re-sync.
     needs_fp_sync: bool,
 
+    /// Whether the code a call in the current block returns to is the next block
+    /// emitted, so the call can be made natively and continue there.
+    call_continues: bool,
+
     // -- Labels cache (address -> label operand) --
     address_labels: Vec<(u64, OperandId)>,
 }
@@ -313,6 +317,7 @@ impl ArmEmitterContext {
             if_then_block_state_index: 0,
             pending_qc_flag_sync: false,
             needs_fp_sync: false,
+            call_continues: false,
             address_labels: Vec::new(),
         }
     }
@@ -329,14 +334,54 @@ impl ArmEmitterContext {
         self.needs_fp_sync
     }
 
-    /// Emit a return to the host dispatcher, first restoring the host default FP
-    /// mode if this block synced it (the `ExitArmFpMode` bracket). All guest
-    /// return paths (`RET`/`BR`, fall-through, exceptions) funnel through here.
+    /// Set whether a call ending the current block may continue into the next one:
+    /// that block must be emitted right after this one and start at the call's
+    /// return address.
+    pub const fn set_call_continues(&mut self, continues: bool) {
+        self.call_continues = continues;
+    }
+
+    /// Whether a call ending the current block may continue into the next one.
+    #[must_use]
+    pub const fn call_continues(&self) -> bool {
+        self.call_continues
+    }
+
+    /// Emit an exit to the guest address `value`, first restoring the host default
+    /// FP mode if this block synced it (the `ExitArmFpMode` bracket). A64 function
+    /// returns use [`emit_guest_return`](Self::emit_guest_return); every other exit
+    /// (`BR`, fall-through, a stopped context, A32 returns) funnels through here.
     pub fn emit_function_return(&mut self, value: OperandId) {
+        self.emit_exit_fp_bracket();
+        self.ctx.return_value(value);
+    }
+
+    /// Emit a guest function return (`RET`) to the guest address `value`, with the
+    /// same FP-mode handling as [`emit_function_return`](Self::emit_function_return).
+    pub fn emit_guest_return(&mut self, value: OperandId) {
+        self.emit_exit_fp_bracket();
+        self.ctx.guest_return(value);
+    }
+
+    /// Emit a native call to the guest function at `target`; what is emitted next
+    /// runs once it returns to the guest address `return_address`.
+    ///
+    /// Every guest function is entered and left in the host default FP mode, so
+    /// the call sits outside this block's FP bracket. Entering the mode again
+    /// afterwards also picks up an FPCR change made by the callee.
+    pub fn emit_guest_call(&mut self, target: OperandId, return_address: OperandId) {
+        self.emit_exit_fp_bracket();
+        self.ctx.guest_call(target, return_address);
+        if self.needs_fp_sync {
+            crate::instructions::arm_fp_mode::emit_enter_arm_fp_mode(self);
+        }
+    }
+
+    /// Restore the host default FP mode if this block synced it.
+    fn emit_exit_fp_bracket(&mut self) {
         if self.needs_fp_sync {
             crate::instructions::arm_fp_mode::emit_exit_arm_fp_mode(self);
         }
-        self.ctx.return_value(value);
     }
 
     // -----------------------------------------------------------------------

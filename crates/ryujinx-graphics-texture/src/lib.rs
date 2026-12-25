@@ -25,6 +25,7 @@ pub mod size;
 pub mod size_calculator;
 pub mod size_info;
 pub mod utils;
+pub(crate) mod worker_pool;
 
 pub use block_linear_constants::{GOB_HEIGHT, GOB_SIZE, GOB_STRIDE};
 pub use block_linear_layout::BlockLinearLayout;

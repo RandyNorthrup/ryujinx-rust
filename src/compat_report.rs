@@ -112,7 +112,7 @@ pub struct CompatibilityReport {
     pub schema_version: u32,
     /// ISO-8601 UTC creation timestamp.
     pub created_at: String,
-    /// `SwitchEmu` release version (e.g. `0.3.0`).
+    /// `SwitchEmu` release version (e.g. `0.4.0`).
     pub emulator_version: String,
     /// Console generation (`switch1` or `switch2`).
     pub console: ConsoleFamily,

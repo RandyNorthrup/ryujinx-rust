@@ -282,10 +282,16 @@ fn steady_time_point(time_point: i64) -> [u8; 24] {
 }
 
 /// Encode a `SystemClockContext` (32 bytes: `i64 offset` + `SteadyClockTimePoint`).
+fn system_clock_context_bytes(offset: i64, steady_point: i64) -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    bytes[0..8].copy_from_slice(&offset.to_le_bytes());
+    bytes[8..32].copy_from_slice(&steady_time_point(steady_point));
+    bytes
+}
+
+/// [`system_clock_context_bytes`] as an IPC reply payload.
 fn system_clock_context(offset: i64, steady_point: i64) -> Vec<u8> {
-    let mut out = offset.to_le_bytes().to_vec();
-    out.extend_from_slice(&steady_time_point(steady_point));
-    out
+    system_clock_context_bytes(offset, steady_point).to_vec()
 }
 
 /// Assemble the 0xD0-byte `nn::time::sf::ClockSnapshot` (C# `ClockSnapshot` /
@@ -436,6 +442,8 @@ mod shm {
     pub const AUTOMATIC_CORRECTION_ENABLED: usize = 0xC8;
     /// `ContinuousAdjustmentTimePoint` (padding 4).
     pub const CONTINUOUS_ADJUSTMENT_TIME_POINT: usize = 0xD0;
+    /// End of the last slot we publish; the rest of the region stays zero.
+    pub const PUBLISHED_END: usize = CONTINUOUS_ADJUSTMENT_TIME_POINT + 8 + 56;
 }
 
 /// Write `value` into the slot-0 position (`base + 4 + padding`) of a
@@ -453,22 +461,23 @@ struct TimeSharedMemory {
     shared: Arc<TimeShared>,
 }
 
-impl MemorySource for TimeSharedMemory {
-    fn read(&self) -> Vec<u8> {
-        let mut mem = vec![0u8; TIME_SHARED_MEMORY_SIZE];
+impl TimeSharedMemory {
+    /// The region's leading bytes, up to the last slot we publish.
+    fn snapshot(&self) -> [u8; shm::PUBLISHED_END] {
+        let mut mem = [0u8; shm::PUBLISHED_END];
         let steady = self.shared.steady_seconds();
         let offset = self.shared.posix() - steady;
 
         // SteadyClockContext { u64 InternalOffset = 0, u128 ClockSourceId }: the
         // steady clock is host-monotonic with no internal offset, so the guest's
         // steady time tracks its own tick counter.
-        let mut steady_ctx = 0u64.to_le_bytes().to_vec();
-        steady_ctx.extend_from_slice(&CLOCK_SOURCE_ID.to_le_bytes());
+        let mut steady_ctx = [0u8; 24];
+        steady_ctx[8..24].copy_from_slice(&CLOCK_SOURCE_ID.to_le_bytes());
         write_slot0(&mut mem, shm::STEADY_CLOCK_CONTEXT, 4, &steady_ctx);
 
         // Local / network SystemClockContext { i64 Offset, SteadyClockTimePoint }:
         // current POSIX time = Offset + steady_now.
-        let sys_ctx = system_clock_context(offset, steady);
+        let sys_ctx = system_clock_context_bytes(offset, steady);
         write_slot0(&mut mem, shm::LOCAL_SYSTEM_CLOCK_CONTEXT, 4, &sys_ctx);
         write_slot0(&mut mem, shm::NETWORK_SYSTEM_CLOCK_CONTEXT, 4, &sys_ctx);
 
@@ -487,11 +496,9 @@ impl MemorySource for TimeSharedMemory {
         // ContinuousAdjustmentTimePoint { u64 ClockOffset = 0, i64 Multiplier = 1,
         // i64 DivisorLog2 = 0, SystemClockContext }: an identity (1:1) adjustment
         // anchored at zero with the shared clock-source id.
-        let mut adjustment = Vec::with_capacity(56);
-        adjustment.extend_from_slice(&0u64.to_le_bytes());
-        adjustment.extend_from_slice(&1i64.to_le_bytes());
-        adjustment.extend_from_slice(&0i64.to_le_bytes());
-        adjustment.extend_from_slice(&system_clock_context(0, 0));
+        let mut adjustment = [0u8; 56];
+        adjustment[8..16].copy_from_slice(&1i64.to_le_bytes());
+        adjustment[24..56].copy_from_slice(&system_clock_context_bytes(0, 0));
         write_slot0(
             &mut mem,
             shm::CONTINUOUS_ADJUSTMENT_TIME_POINT,
@@ -500,6 +507,29 @@ impl MemorySource for TimeSharedMemory {
         );
 
         mem
+    }
+}
+
+impl MemorySource for TimeSharedMemory {
+    fn read(&self) -> Vec<u8> {
+        let mut mem = vec![0u8; TIME_SHARED_MEMORY_SIZE];
+        mem[..shm::PUBLISHED_END].copy_from_slice(&self.snapshot());
+        mem
+    }
+
+    fn copy_into(&self, dst: &mut [u8]) {
+        let snapshot = self.snapshot();
+        let len = dst.len().min(TIME_SHARED_MEMORY_SIZE);
+        let (published, rest) = dst[..len].split_at_mut(len.min(shm::PUBLISHED_END));
+        // `dst` is live guest memory and the clock state changes once a second
+        // at most, so leave bytes that are already right alone.
+        let current = &snapshot[..published.len()];
+        if *published != *current {
+            published.copy_from_slice(current);
+        }
+        if rest.iter().any(|&byte| byte != 0) {
+            rest.fill(0);
+        }
     }
 }
 

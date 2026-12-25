@@ -208,7 +208,7 @@ impl IpcService for NifmScanRequest {
 /// `nifm` Horizon error module (110).
 const NIFM_MODULE: u32 = 110;
 /// `ResultPendingConnection` (module 110, desc 111): returned by `IRequest::GetResult`
-/// while transitioning `OnHold` -> `Accepted` (matching Yuzu `nifm.cpp`).
+/// while transitioning `OnHold` -> `Accepted` (Horizon OS `nifm` IPC contract).
 const RESULT_PENDING_CONNECTION: u32 = (111 << 9) | NIFM_MODULE;
 /// `NifmResult::Unknown180` (module 110, desc 180): returned by `IRequest::GetAppletInfo`
 /// when `GetResult()` is `Success` (matching Ryubing `Request.cs:113`).

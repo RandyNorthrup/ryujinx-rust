@@ -320,6 +320,8 @@ pub fn run() -> Result<()> {
             custom_refresh_rate: args.custom_refresh_rate,
             resolution_scale: args.resolution_scale,
             target_4k: args.native_4k.then_some(true),
+            auto_performance_tune: args.auto_tune.then_some(true),
+            auto_target_fps: args.auto_target_fps,
             show_hud: args.show_hud.then_some(true),
             async_shaders: args.no_async_shaders.then_some(false),
             skip_draw_while_compiling: args.async_skip_draw.then_some(true),

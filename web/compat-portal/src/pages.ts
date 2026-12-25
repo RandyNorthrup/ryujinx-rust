@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Randy Northrup
 // Server-rendered HTML and Markdown: game pages, browse lists, homepage injection, 404.
 
-import type { GameRow } from "./index.ts";
+import type { BenchmarkRow, GameRow } from "./index.ts";
 import {
     COMMUNITY_QUORUM,
     evidenceSentence,
@@ -13,6 +13,9 @@ import {
     isCommunityReport,
     isCommunityTier,
     isInitialCheck,
+    meetsRefreshTarget,
+    recommendPresetsByGpu,
+    REFRESH_TARGETS,
     resolutionLabel,
     reportTierNote,
     speedCaveat,
@@ -299,7 +302,7 @@ function gameFacts(game: GameRow): [string, string][] {
 }
 
 export function renderGameHtml(data: GamePageData, version: string, assetVersion: string): string {
-    const { game, reports, sameName, related } = data;
+    const { game, benchmarks, reports, sameName, related } = data;
     const indexable = isCatalogTitle(game);
     const url = gameUrl(game.title_id);
     const title = gameTitle(game, sameName.filter((s) => s.console === game.console).length);
@@ -370,6 +373,61 @@ export function renderGameHtml(data: GamePageData, version: string, assetVersion
                 ${game.verified_scene ? `<p><strong>What was tested:</strong> ${h(game.verified_scene)}</p>` : ""}
                 ${game.notes && game.notes !== game.verified_scene ? `<p class="muted">${h(game.notes)}</p>` : ""}`;
 
+    const hzBadge = (fps: number, hz: (typeof REFRESH_TARGETS)[number]): string => {
+        if (meetsRefreshTarget(fps, hz)) {
+            return `<span class="hz-pill hz-pass">✓ ${hz} Hz</span>`;
+        }
+        if (fps >= hz * 0.65) {
+            return `<span class="hz-pill hz-warn">~ ${Math.round((fps / hz) * 100)}%</span>`;
+        }
+        return `<span class="hz-pill hz-miss">—</span>`;
+    };
+
+    const recommendations = recommendPresetsByGpu(benchmarks);
+    const benchmarksHtml = benchmarks.length
+        ? `<section aria-labelledby="refresh-benchmarks">
+            <h2 id="refresh-benchmarks">Quality &amp; refresh-rate benchmarks (30 / 60 / 120 / 144 Hz)</h2>
+            <p class="muted">Verified gameplay measurements across resolutions and GPU tiers so you can pick the best quality setting for your display, or enable <strong>Auto-Adjust Performance</strong> (<code>--auto-tune --auto-target-fps &lt;HZ&gt;</code>) in SwitchEmu Settings to tune automatically.</p>
+            <div class="games-table-wrap" style="margin-bottom:14px;"><table class="games-table">
+                <thead><tr><th>GPU Tier</th><th>30 Hz Target</th><th>60 Hz Target</th><th>120 Hz Target</th><th>144 Hz Target</th></tr></thead>
+                <tbody>${recommendations
+                    .map(
+                        (rec) => `<tr>
+                    <td><strong>${h(rec.gpu_tier)}</strong><div class="muted" style="font-size:0.78rem;">${h(rec.os)}</div></td>
+                    ${REFRESH_TARGETS.map((hz) => {
+                        const pick = rec.byHz[hz];
+                        return `<td>${
+                            pick.met
+                                ? `<span class="hz-pill hz-pass">${h(pick.preset)}</span> <span class="muted">${pick.fps.toFixed(1)} FPS</span>`
+                                : `<span class="hz-pill hz-warn">Auto / ${h(pick.preset)}</span> <span class="muted">${pick.fps.toFixed(1)} FPS</span>`
+                        }</td>`;
+                    }).join("")}
+                </tr>`
+                    )
+                    .join("")}</tbody>
+            </table></div>
+            <div class="games-table-wrap"><table class="games-table">
+                <thead><tr><th>GPU Tier</th><th>Preset</th><th>Resolution</th><th>Steady FPS</th><th>P50</th><th>1% Low</th><th>30 Hz</th><th>60 Hz</th><th>120 Hz</th><th>144 Hz</th></tr></thead>
+                <tbody>${benchmarks
+                    .map(
+                        (b: BenchmarkRow) => `<tr>
+                    <td><strong>${h(b.gpu_tier)}</strong><div class="muted" style="font-size:0.76rem;">${h(b.os)}</div></td>
+                    <td>${h(b.quality_preset)}${b.texture_recompression ? ' <span class="muted">(BC7)</span>' : ""}${b.auto_tune ? ' <span class="muted">(Auto)</span>' : ""}</td>
+                    <td>${h(resolutionLabel(b.resolution))}</td>
+                    <td><strong>${b.avg_fps.toFixed(2)}</strong></td>
+                    <td>${b.p50_ms != null ? `${b.p50_ms.toFixed(1)} ms` : "—"}</td>
+                    <td>${b.low1_fps != null ? `${b.low1_fps.toFixed(1)}` : "—"}</td>
+                    <td>${hzBadge(b.avg_fps, 30)}</td>
+                    <td>${hzBadge(b.avg_fps, 60)}</td>
+                    <td>${hzBadge(b.avg_fps, 120)}</td>
+                    <td>${hzBadge(b.avg_fps, 144)}</td>
+                </tr>`
+                    )
+                    .join("")}</tbody>
+            </table></div>
+        </section>`
+        : "";
+
     const telemetry = measured
         ? `<section aria-labelledby="telemetry">
             <h2 id="telemetry">Measured performance</h2>
@@ -432,6 +490,7 @@ export function renderGameHtml(data: GamePageData, version: string, assetVersion
         </figure>`
                 : ""
         }
+        ${benchmarksHtml}
         ${telemetry}
         <section aria-labelledby="facts">
             <h2 id="facts">Game details</h2>
@@ -476,7 +535,7 @@ export function renderGameHtml(data: GamePageData, version: string, assetVersion
 }
 
 export function renderGameMarkdown(data: GamePageData): string {
-    const { game, reports, sameName } = data;
+    const { game, benchmarks, reports, sameName } = data;
     const out: string[] = [
         `# ${m(nameWithConsole(game.name, game.console))} on SwitchEmu`,
         "",
@@ -499,6 +558,23 @@ export function renderGameMarkdown(data: GamePageData): string {
     }
     if (game.known_issues) {
         out.push("", "## Known issues", "", m(game.known_issues));
+    }
+    if (benchmarks.length) {
+        out.push(
+            "",
+            "## Quality & refresh-rate benchmarks (30 / 60 / 120 / 144 Hz)",
+            "",
+            "Enable SwitchEmu's built-in Auto-Adjust Performance (`--auto-tune --auto-target-fps <HZ>`) or choose a preset below:",
+            "",
+            "| GPU Tier | Preset | Resolution | Steady FPS | P50 | 1% Low | 30 Hz | 60 Hz | 120 Hz | 144 Hz |",
+            "|---|---|---|---:|---:|---:|---|---|---|---|"
+        );
+        for (const b of benchmarks) {
+            const mark = (hz: (typeof REFRESH_TARGETS)[number]): string => (meetsRefreshTarget(b.avg_fps, hz) ? "Pass" : "-");
+            out.push(
+                `| ${m(b.gpu_tier)} (${m(b.os)}) | ${m(b.quality_preset)} | ${m(b.resolution)} | ${b.avg_fps.toFixed(2)} | ${b.p50_ms != null ? `${b.p50_ms.toFixed(1)} ms` : "-"} | ${b.low1_fps != null ? b.low1_fps.toFixed(1) : "-"} | ${mark(30)} | ${mark(60)} | ${mark(120)} | ${mark(144)} |`
+            );
+        }
     }
     if (hasMeasurements(game)) {
         out.push("", "## Measured performance", "", "| Metric | Value |", "|---|---|");
