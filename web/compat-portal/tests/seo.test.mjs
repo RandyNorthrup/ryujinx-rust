@@ -7,7 +7,7 @@ import path from "node:path";
 import test, { after, before } from "node:test";
 
 import { buildBatches, collectUrls, readKey } from "../scripts/indexnow.mjs";
-import { COMMUNITY_ID, FILLER_COUNT, rootDir, startWorker, XSS_ID } from "./helpers.mjs";
+import { COMMUNITY_ID, FILLER_COUNT, FOLD_ID, FOLD_NAME, rootDir, startWorker, XSS_ID } from "./helpers.mjs";
 
 const ORIGIN = "https://compat.switchemu.dev";
 let worker;
@@ -446,6 +446,21 @@ test("search accepts a full game name of any length and treats symbols as text",
     assert.equal((await get(`/api/games?q=${"x".repeat(5000)}`)).status, 200);
     assert.ok((await (await get("/api/games?q=mario%20kart")).json()).total > 0);
     assert.equal((await (await get("/api/games?q=mario%25kart")).json()).total, 0);
+});
+
+test("search ignores accents and curly apostrophes", async () => {
+    const list = async (q) => (await get(`/api/games?q=${encodeURIComponent(q)}`)).json();
+    const plain = await list("pokemon");
+    assert.ok(plain.games.some((g) => g.name.includes("Pokémon")));
+    for (const q of ["pokémon", "POKÉMON", "poke\u0301mon"]) assert.deepEqual(await list(q), plain, q);
+    assert.deepEqual((await list("shin'en")).games, (await list("shin’en")).games);
+    assert.ok((await list("shin'en")).total > 0);
+    for (const q of [FOLD_NAME, "schrodinger's sno lodz strasse", "SCHRÖDINGER’S SNØ ŁÓDŹ"]) {
+        assert.deepEqual((await list(q)).games.map((g) => g.title_id), [FOLD_ID], q);
+    }
+    // Marks that change the letter in other scripts still count.
+    assert.equal((await list("ガイア")).total, 1);
+    assert.equal((await list("カイア")).total, 0);
 });
 
 test("read endpoints send cache, CORS and ETag headers and support 304 and HEAD", async () => {

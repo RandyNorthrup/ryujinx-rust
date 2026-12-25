@@ -67,7 +67,7 @@ test("home page has unique metadata, one h1 and valid structured data", () => {
 
 test("numbers on the page come from the portal", async () => {
     // The fixtures add 5,102 rows, so these totals can only come from the database.
-    assert.match(html, /<strong>120 of 5,221<\/strong> cataloged games have been tested/);
+    assert.match(html, /<strong>120 of 5,222<\/strong> cataloged games have been tested/);
     assert.match(html, /119 are rated Playable and 1 Perfect/);
     assert.equal(html.match(/<th scope="row"><a href="https:\/\/compat\.switchemu\.dev\/game\//g).length, 17);
     assert.match(html, /Mario Kart World<\/a><\/th><td class="tier">Playable<\/td><td class="num">6\.08 FPS/);
@@ -122,7 +122,7 @@ test("robots, sitemap, llms.txt and the IndexNow key are served", async () => {
     assert.match(llms.headers.get("content-type"), /^text\/markdown/);
     const body = await llms.text();
     assert.match(body, /^# SwitchEmu\n\n> /);
-    assert.match(body, /Tested titles: 120 of 5,221/);
+    assert.match(body, /Tested titles: 120 of 5,222/);
     assert.equal(await text("/", { headers: { Accept: "text/markdown" } }), body);
 
     const portalConfig = fs.readFileSync(path.join(dir, "../compat-portal/wrangler.jsonc"), "utf8");

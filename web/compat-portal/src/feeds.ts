@@ -376,7 +376,7 @@ export function buildOpenApi(version: string): Record<string, unknown> {
                         {
                             name: "q",
                             in: "query",
-                            description: "Substring match on name, publisher, Title ID, or NSUID. Not case-sensitive.",
+                            description: "Substring match on name, publisher, Title ID, or NSUID. Ignores case and accents.",
                             schema: { type: "string" },
                         },
                         {

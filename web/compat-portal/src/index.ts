@@ -55,6 +55,10 @@ export interface AppEnv extends Omit<Env, "INDEXNOW_KEY"> {
 const VALID_CONSOLES = new Set(["switch1", "switch2"]);
 const LIST_SORTS = new Set(["name", "fps", "release", "updated", "console"]);
 const LIST_PARAM_MAX_LENGTH = 200;
+/** SQLite GLOB for text that foldText may change beyond lowercasing: accented Latin letters, combining marks, curly apostrophes. */
+const FOLDABLE_GLOB = "*[\u00c0-\u024f\u0300-\u036f\u1e00-\u1eff\u2018\u2019]*";
+/** Latin letters that Unicode does not split into a base letter and an accent. */
+const LETTER_FOLDS: Record<string, string> = { ø: "o", ł: "l", đ: "d", ı: "i", æ: "ae", œ: "oe", ß: "ss" };
 const VALID_STATUSES = new Set([
     "perfect",
     "playable",
@@ -324,6 +328,15 @@ interface ListQuery {
     limit: number;
 }
 
+/** Folds text to what people type on a plain keyboard, so "pokemon" finds "Pokémon". Other scripts keep their marks. */
+function foldText(value: string): string {
+    return value
+        .toLowerCase()
+        .replace(/[\u00c0-\u024f\u1e00-\u1eff]/g, (letter) => LETTER_FOLDS[letter] ?? letter.normalize("NFD"))
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/[\u2018\u2019]/g, "'");
+}
+
 /** Reads the list parameters once. The query and its cache key both use the result, so they always agree. */
 function parseListQuery(url: URL): ListQuery {
     const text = (name: string): string =>
@@ -338,7 +351,7 @@ function parseListQuery(url: URL): ListQuery {
         return Number.isFinite(parsed) ? Math.min(max, Math.max(min, Math.trunc(parsed))) : fallback;
     };
     return {
-        q: text("q"),
+        q: foldText(text("q")),
         console: oneOf("console", (v) => VALID_CONSOLES.has(v), "all"),
         status: oneOf("status", (v) => v === "tested" || VALID_STATUSES.has(v), "all"),
         tested: oneOf("tested", (v) => v === "only", "all"),
@@ -375,11 +388,21 @@ async function listGames(env: AppEnv, query: ListQuery): Promise<Payload> {
         clauses.push("g.status != 'untested'");
     }
     if (q.length > 0) {
-        params.push(q);
+        // SQLite cannot remove accents, so the few names that need it are matched here and passed in by ID.
+        const foldable = await env.DB.prepare(
+            "SELECT title_id, name, publisher FROM games WHERE name GLOB ?1 OR publisher GLOB ?1"
+        )
+            .bind(FOLDABLE_GLOB)
+            .all<Pick<GameRow, "title_id" | "name" | "publisher">>();
+        const foldedIds = foldable.results
+            .filter((g) => foldText(g.name).includes(q) || foldText(g.publisher).includes(q))
+            .map((g) => g.title_id);
+        params.push(q, JSON.stringify(foldedIds));
         // INSTR rather than LIKE: D1 rejects LIKE patterns over 50 bytes, and full game names can be longer.
         const match = ["name", "publisher", "title_id", "nsuid"].map(
-            (column) => `INSTR(LOWER(g.${column}), ?${params.length}) > 0`
+            (column) => `INSTR(LOWER(g.${column}), ?${params.length - 1}) > 0`
         );
+        match.push(`g.title_id IN (SELECT value FROM json_each(?${params.length}))`);
         clauses.push(`(${match.join(" OR ")})`);
     }
     if (query.gpu !== "all") {
