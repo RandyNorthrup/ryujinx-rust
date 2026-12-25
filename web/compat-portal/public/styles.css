@@ -476,6 +476,16 @@ input:focus, select:focus, textarea:focus {
     gap: 6px;
     pointer-events: none;
 }
+/* Badges on box art sit on a dark backing in both themes, so they always use the bright tier colors. */
+.thumb-badges {
+    --perfect: var(--dot-perfect);
+    --playable: var(--dot-playable);
+    --ingame: var(--dot-ingame);
+    --menus: var(--dot-menus);
+    --boots: var(--dot-boots);
+}
+html[data-theme="light"] .thumb-badges .badge-untested { color: #cbd5e1; }
+html[data-theme="light"] .thumb-badges .badge-nothing { color: #f87171; }
 .thumb-badges .badge,
 .thumb-badges-bottom .badge {
     backdrop-filter: blur(8px);
