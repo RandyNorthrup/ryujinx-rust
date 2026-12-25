@@ -8,8 +8,10 @@
     --muted: #a3afc2;
     --red: #ff5a67;
     --cyan: #22cbe8;
-    --red-fill: #d3202f;
-    --cyan-fill: #007a94;
+    /* The logo's red, blue and navy outline. White on these fails 4.5:1, so labels use the navy. */
+    --logo-red: #f63c5a;
+    --logo-cyan: #06bae4;
+    --logo-ink: #0b1220;
     --green: #4ade80;
 }
 * { box-sizing: border-box; }
@@ -25,7 +27,7 @@ body::before {
     content: "";
     display: block;
     height: 4px;
-    background: linear-gradient(90deg, #ff3b5c 50%, #00c8ee 50%);
+    background: linear-gradient(90deg, var(--logo-red) 50%, var(--logo-cyan) 50%);
 }
 a { color: var(--cyan); text-underline-offset: 0.18em; }
 a:hover { color: #7be3f5; }
@@ -57,8 +59,8 @@ p { margin: 0; max-width: 68ch; }
 .shot figcaption { margin-top: 0.6rem; }
 .actions { display: flex; flex-wrap: wrap; gap: 0.8rem; }
 .btn { display: inline-block; padding: 0.72rem 1.25rem; border-radius: 8px; border: 1px solid transparent; font: inherit; font-weight: 650; text-decoration: none; cursor: pointer; }
-.btn-red { background: var(--red-fill); color: #fff; }
-.btn-red:hover { background: #b51a28; color: #fff; }
+.btn-red { background: var(--logo-red); color: var(--logo-ink); }
+.btn-red:hover { background: #fc5a72; color: var(--logo-ink); }
 .btn-line { border-color: #46546d; color: var(--text); }
 .btn-line:hover { border-color: var(--cyan); color: var(--text); }
 
@@ -69,8 +71,8 @@ p { margin: 0; max-width: 68ch; }
 .field { display: flex; gap: 0.6rem; }
 .field input { flex: 1; min-width: 0; padding: 0.7rem 0.9rem; border-radius: 8px; border: 1px solid #56657f; background: var(--bg); color: var(--text); font: inherit; }
 .field input::placeholder { color: #8895ab; }
-.btn-cyan { background: var(--cyan-fill); color: #fff; }
-.btn-cyan:hover { background: #00667c; }
+.btn-cyan { background: var(--logo-cyan); color: var(--logo-ink); }
+.btn-cyan:hover { background: #2ad2f0; }
 
 section { padding-block: clamp(2.5rem, 5vw, 4.5rem); }
 section > .wrap > h2 + p { margin-top: 0.8rem; }

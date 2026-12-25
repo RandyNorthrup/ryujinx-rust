@@ -24,9 +24,10 @@
     --dot-boots: #ef4444;
     --dot-nothing: #b91c1c;
     --dot-untested: #64748b;
-    /* Darker fills for controls with white text, so labels keep at least 4.5:1 contrast. */
-    --cyan-fill: #007a94;
-    --coral-fill: #d3202f;
+    /* The logo's blue, red and navy outline. White on these fails 4.5:1, so labels use the navy. */
+    --logo-cyan: #06bae4;
+    --logo-red: #f63c5a;
+    --logo-ink: #0b1220;
     --playable-fill: #15803d;
     --shadow: 0 18px 42px rgba(0, 0, 0, 0.42);
     --radius: 16px;
@@ -160,8 +161,8 @@ a:hover { text-decoration: underline; }
 .btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .btn-lg { padding: 11px 20px; font-size: 0.95rem; border-radius: 14px; }
 .btn-sm { padding: 5px 11px; font-size: 0.82rem; border-radius: 9px; }
-.btn-primary { background: linear-gradient(135deg, var(--cyan-fill), #0369a1); color: #fff; border-color: transparent; }
-.btn-coral { background: linear-gradient(135deg, var(--coral-fill), #b91c1c); color: #fff; border-color: transparent; }
+.btn-primary { background: var(--logo-cyan); color: var(--logo-ink); border-color: transparent; }
+.btn-coral { background: var(--logo-red); color: var(--logo-ink); border-color: transparent; }
 .btn-emerald { background: linear-gradient(135deg, var(--playable-fill), #166534); color: #fff; border-color: transparent; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; }
 .btn-emerald:hover { text-decoration: none; filter: brightness(1.06); }
 .btn-ghost { background: var(--surface-2); color: var(--text); }
@@ -344,11 +345,10 @@ input:focus, select:focus, textarea:focus {
     white-space: nowrap;
 }
 .seg-btn.active {
-    background: var(--cyan-fill);
-    color: #fff;
+    background: var(--logo-cyan);
+    color: var(--logo-ink);
 }
-.seg-btn[data-console="switch2"].active { background: var(--coral-fill); }
-.seg-btn[data-scope="only"].active { background: var(--playable-fill); }
+.seg-btn[data-console="switch2"].active { background: var(--logo-red); }
 
 .status-pills { display: flex; gap: 8px; flex-wrap: wrap; }
 .pill {
@@ -361,14 +361,15 @@ input:focus, select:focus, textarea:focus {
     font-weight: 700;
     cursor: pointer;
 }
-.pill.active { color: #fff; border-color: transparent; background: var(--cyan-fill); }
-.pill-perfect.active { background: var(--cyan-fill); }
-.pill-playable.active { background: var(--playable-fill); }
-.pill-ingame.active { background: #92400e; }
-.pill-menus.active { background: #c2410c; }
-.pill-boots.active { background: #dc2626; }
-.pill-nothing.active { background: var(--nothing); }
-.pill-untested.active { background: var(--untested); }
+.pill.active { color: var(--logo-ink); border-color: transparent; background: var(--logo-cyan); }
+/* A selected tier filter uses the same color as that tier in the key and the breakdown bar. */
+.pill-perfect.active { background: var(--dot-perfect); }
+.pill-playable.active { background: var(--dot-playable); }
+.pill-ingame.active { background: var(--dot-ingame); }
+.pill-menus.active { background: var(--dot-menus); }
+.pill-boots.active { background: var(--dot-boots); }
+.pill-nothing.active { background: var(--dot-nothing); color: #fff; }
+.pill-untested.active { background: var(--dot-untested); color: #fff; }
 
 .results-bar {
     display: flex;
@@ -545,7 +546,7 @@ input:focus, select:focus, textarea:focus {
 .badge-untested { background: color-mix(in srgb, var(--untested) 20%, transparent); color: #cbd5e1; border: 1px solid var(--untested); }
 html[data-theme="light"] .badge-untested { color: #334155; }
 html[data-theme="light"] .badge-nothing { color: #991b1b; }
-.badge-switch2 { background: var(--coral-fill); color: #fff; }
+.badge-switch2 { background: var(--logo-red); color: var(--logo-ink); }
 .badge-switch1 { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; }
 .badge-metric { background: var(--surface-2); color: var(--text); border: 1px solid var(--border); text-transform: none; }
 
