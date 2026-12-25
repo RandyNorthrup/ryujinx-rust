@@ -1,0 +1,4 @@
+{
+  "extends": "../compat-portal/tsconfig.json",
+  "include": ["src/**/*.ts", "worker-configuration.d.ts", "../compat-portal/worker-configuration.d.ts"]
+}

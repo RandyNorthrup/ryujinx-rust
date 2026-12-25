@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT
+# Static files are served without running the Worker, so their headers are set here.
+/*
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: DENY
+  Referrer-Policy: no-referrer
+  Permissions-Policy: camera=(), microphone=(), geolocation=()
+
+/img/*
+  Cache-Control: public, max-age=604800
