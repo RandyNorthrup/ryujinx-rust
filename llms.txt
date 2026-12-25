@@ -1,0 +1,41 @@
+# SwitchEmu (ryujinx-rust)
+
+> SwitchEmu is a free, MIT-licensed emulator for Nintendo Switch and Nintendo Switch 2 software. It is a Rust port of the C# emulator Ryujinx with Switch 2 support added, and runs on 64-bit Windows and Linux PCs with Vulkan or OpenGL.
+
+- The product name is SwitchEmu. The repository, crate, and binary are named `ryujinx-rust`.
+- It contains no Nintendo code, firmware, keys, or games. Users dump those from their own console.
+- Compatibility counts, tiers, and frame rates change with testing. Read them from the live sources below instead of quoting numbers from this repository.
+- "Playable" means live gameplay works. It does not mean full speed.
+
+## Live compatibility data
+
+- [Compatibility summary](https://compat.switchemu.dev/llms.txt): current tier counts and measured titles
+- [Every tested title](https://compat.switchemu.dev/llms-full.txt): full table, tier definitions, and CLI flags
+- [OpenAPI description](https://compat.switchemu.dev/openapi.json): search titles and read test reports as JSON
+- [Counts as JSON](https://compat.switchemu.dev/api/stats): totals by console and tier
+
+## Using SwitchEmu
+
+- [Releases](https://github.com/RandyNorthrup/ryujinx-rust/releases): Windows and Linux x86_64 builds with checksums and build attestations
+- [Getting started](https://github.com/RandyNorthrup/ryujinx-rust/wiki/Getting-Started): requirements, keys, firmware, first launch, and building from source
+- [User guide and controls](https://github.com/RandyNorthrup/ryujinx-rust/wiki/User-Guide-and-Controls): interfaces, updates, DLC, mods, saves, and hotkeys
+- [Graphics and performance tuning](https://github.com/RandyNorthrup/ryujinx-rust/wiki/Graphics-and-Performance-Tuning): settings explained
+- [Troubleshooting and FAQ](https://github.com/RandyNorthrup/ryujinx-rust/wiki/Troubleshooting-and-FAQ): common problems
+
+## Working on the code
+
+- [README.md](README.md): overview, build commands, and local quality gates
+- [CONTRIBUTING.md](CONTRIBUTING.md): sign-off, tests, review, and copyright rules
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): crate layout and system design
+- [docs/ASSURANCE_CASE.md](docs/ASSURANCE_CASE.md): threat model and trust boundaries
+- [SECURITY.md](SECURITY.md): private vulnerability reporting
+- [CHANGELOG.md](CHANGELOG.md): release history
+- [web/compat-portal](web/compat-portal/README.md): compatibility site (Cloudflare Worker and D1)
+- [web/main-site](web/main-site/README.md): switchemu.dev landing page (Cloudflare Worker)
+
+## Optional
+
+- [Website](https://switchemu.dev/): project overview
+- [Forgejo mirror](https://git.switchemu.dev/RandyNorthrup/ryujinx-rust): self-hosted copy of the repository and wiki
+- [Discord](https://discord.gg/UJwzDaa5aY): support and testing community
+- [OpenSSF Best Practices](https://www.bestpractices.dev/projects/18269): project badge entry

@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: MIT
+cff-version: 1.2.0
+message: "If you use SwitchEmu in your work, please cite it with this metadata."
+type: software
+title: "SwitchEmu (ryujinx-rust)"
+abstract: >-
+  An open-source Nintendo Switch and Nintendo Switch 2 emulator written in Rust,
+  with an AArch64/AArch32 JIT and Vulkan and OpenGL renderers. It is a Rust port
+  of the C# emulator Ryujinx with Switch 2 support added.
+authors:
+  - family-names: Northrup
+    given-names: Randy
+version: 0.4.0
+date-released: "2026-12-24"
+license: MIT
+url: "https://switchemu.dev/"
+repository-code: "https://github.com/RandyNorthrup/ryujinx-rust"
+repository: "https://git.switchemu.dev/RandyNorthrup/ryujinx-rust"
+repository-artifact: "https://github.com/RandyNorthrup/ryujinx-rust/releases"
+keywords:
+  - emulator
+  - nintendo-switch
+  - nintendo-switch-2
+  - rust
+  - vulkan
+  - jit-compiler
+references:
+  - type: software
+    title: Ryujinx
+    authors:
+      - name: "Ryujinx Team and Contributors"
+    license: MIT
+    notes: "Original C# emulator that SwitchEmu is ported from."
