@@ -4,7 +4,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
+    "dev": "wrangler dev --infer-origin-from-routes=false --var INDEXNOW_KEY:",
+    "test": "node --test \"tests/*.test.mjs\"",
+    "indexnow": "node scripts/indexnow.mjs",
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
     "cf-typegen": "wrangler types",

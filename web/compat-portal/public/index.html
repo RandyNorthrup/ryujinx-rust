@@ -1,24 +1,47 @@
 <!doctype html>
+<!-- SPDX-License-Identifier: MIT -->
+<!-- The Worker replaces each "ssr:" comment with live data from D1 (see src/pages.ts, renderHome). -->
 <html lang="en" data-theme="dark">
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>SwitchEmu Compatibility Database &amp; Community Reports — compat.switchemu.dev</title>
-    <meta name="description" content="Complete Nintendo Switch 1 &amp; Switch 2 Compatibility Database with official box art, honest Lichii-style compatibility tiers, live gameplay captures, and privacy-sanitized community reports for SwitchEmu (ryujinx-rust)." />
+    <title>SwitchEmu Compatibility List: Switch &amp; Switch 2 Games | compat.switchemu.dev</title>
+    <meta name="description" content="Check which Nintendo Switch and Switch 2 games run on SwitchEmu, the open-source Rust emulator. Tested tiers, measured FPS, known issues, and test reports for every title." />
+    <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1" />
+    <link rel="canonical" href="https://compat.switchemu.dev/" />
+    <meta name="theme-color" content="#0b0e14" />
+    <meta property="og:site_name" content="SwitchEmu Compatibility Database" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="SwitchEmu Compatibility List: Switch &amp; Switch 2 Games" />
+    <meta property="og:description" content="Which Nintendo Switch and Switch 2 games run on SwitchEmu? Tested tiers, measured FPS, known issues, and test reports." />
+    <meta property="og:url" content="https://compat.switchemu.dev/" />
+    <meta property="og:image" content="https://compat.switchemu.dev/branding/social-preview.jpg" />
+    <meta property="og:image:width" content="1280" />
+    <meta property="og:image:height" content="640" />
+    <meta property="og:image:alt" content="SwitchEmu logo: Rust Nintendo Switch emulator with Vulkan and an AArch64 JIT" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="SwitchEmu Compatibility List: Switch &amp; Switch 2 Games" />
+    <meta name="twitter:description" content="Which Nintendo Switch and Switch 2 games run on SwitchEmu? Tested tiers, measured FPS, known issues, and test reports." />
+    <meta name="twitter:image" content="https://compat.switchemu.dev/branding/social-preview.jpg" />
     <link rel="icon" type="image/png" href="/branding/logo-icon.png" />
+    <link rel="alternate" type="text/markdown" href="https://compat.switchemu.dev/llms.txt" title="llms.txt" />
+    <link rel="preload" as="image" type="image/webp" href="/branding/hero-banner.webp" fetchpriority="high" />
     <link rel="stylesheet" href="/styles.css" />
+    <script src="/page.js"></script>
+    <!--ssr:jsonld-->
 </head>
 <body>
+    <a class="skip-link" href="#main">Skip to content</a>
     <header class="topbar">
         <div class="container topbar-inner">
             <a href="/" class="brand">
-                <img src="/branding/logo-icon.png" alt="SwitchEmu SE emblem" class="brand-logo" width="42" height="42" />
+                <img src="/branding/logo-icon-128.webp" alt="" class="brand-logo" width="42" height="42" />
                 <div>
                     <div class="brand-title">SWITCHEMU <span class="brand-accent">COMPAT DB</span></div>
                     <div class="brand-sub">Full Switch 1 &amp; Switch 2 Library • Honest Compatibility Tiers</div>
                 </div>
             </a>
-            <nav class="topbar-actions">
+            <nav class="topbar-actions" aria-label="Main">
                 <a class="nav-link" href="/downloads/switchemu-cheats-archive.zip" download>Cheat Archive</a>
                 <a class="nav-link" href="https://discord.gg/UJwzDaa5aY" target="_blank" rel="noopener">Discord</a>
                 <a class="nav-link" href="https://switchemu.dev" target="_blank" rel="noopener">switchemu.dev</a>
@@ -39,7 +62,7 @@
                 <p>
                     Browse the entire Nintendo Switch 1 &amp; Switch 2 catalog with official box art, honest
                     compatibility tiers (zero unproven &ldquo;Perfect&rdquo; claims), measured live gameplay telemetry,
-                    known issues, and privacy-sanitized community test reports for <strong>SwitchEmu (ryujinx-rust)</strong>.
+                    known issues, and privacy-sanitized test reports for <strong>SwitchEmu (ryujinx-rust)</strong>.
                 </p>
                 <div class="hero-cta">
                     <button id="heroSubmitBtn" class="btn btn-primary btn-lg" type="button">Submit Your Test Result</button>
@@ -49,20 +72,20 @@
             </div>
             <div class="hero-metrics" id="heroMetrics">
                 <div class="metric-card">
-                    <div class="metric-value" id="statTotal">—</div>
+                    <div class="metric-value" id="statTotal"><!--ssr:total--></div>
                     <div class="metric-label">Total Catalog Games</div>
                 </div>
                 <div class="metric-card metric-playable">
-                    <div class="metric-value" id="statTested">—</div>
+                    <div class="metric-value" id="statTested"><!--ssr:tested--></div>
                     <div class="metric-label">Tested on SwitchEmu</div>
                 </div>
                 <div class="metric-card metric-coral">
-                    <div class="metric-value" id="statSwitch2">—</div>
+                    <div class="metric-value" id="statSwitch2"><!--ssr:switch2--></div>
                     <div class="metric-label">Switch 2 Catalog</div>
                 </div>
                 <div class="metric-card metric-cyan">
-                    <div class="metric-value" id="statReports">—</div>
-                    <div class="metric-label">Community Reports</div>
+                    <div class="metric-value" id="statReports"><!--ssr:reports--></div>
+                    <div class="metric-label">Test Reports</div>
                 </div>
             </div>
         </div>
@@ -87,17 +110,17 @@
         </div>
     </section>
 
-    <main class="container main-content">
+    <main id="main" class="container main-content">
         <section class="controls-card" aria-label="Filter and search titles">
             <div class="controls-row">
                 <div class="search-wrap">
-                    <input id="searchInput" type="search" placeholder="Search all 25,000+ games by title, publisher, Title ID (e.g. 0400c3f00006e000), or NSUID..." autocomplete="off" />
+                    <input id="searchInput" type="search" aria-label="Search games" placeholder="Search all 25,000+ games by title, publisher, Title ID (e.g. 0400c3f00006e000), or NSUID..." autocomplete="off" />
                 </div>
-                <div class="segmented" id="scopeTabs" role="tablist" aria-label="Catalog scope">
+                <div class="segmented" id="scopeTabs" role="group" aria-label="Catalog scope">
                     <button type="button" class="seg-btn active" data-scope="all">All Catalog</button>
                     <button type="button" class="seg-btn" data-scope="only">Tested Only</button>
                 </div>
-                <div class="segmented" id="consoleTabs" role="tablist" aria-label="Console family">
+                <div class="segmented" id="consoleTabs" role="group" aria-label="Console family">
                     <button type="button" class="seg-btn active" data-console="all">All</button>
                     <button type="button" class="seg-btn" data-console="switch2">Switch 2</button>
                     <button type="button" class="seg-btn" data-console="switch1">Switch 1</button>
@@ -136,12 +159,20 @@
             <div class="pager" id="pagerTop"></div>
         </div>
 
-        <section id="gamesContainer" class="games-grid" aria-live="polite"></section>
+        <h2 class="visually-hidden">Games</h2>
+        <section id="gamesContainer" class="games-grid" aria-label="Games"><!--ssr:cards--></section>
 
         <div class="results-bar results-bar-bottom">
             <span id="resultsSummaryBottom" class="muted"></span>
             <div class="pager" id="pagerBottom"></div>
         </div>
+
+        <nav class="browse-links" aria-label="Browse lists">
+            <strong>Browse as plain lists:</strong>
+            <a href="/games/tested">All tested games</a>
+            <a href="/games/switch2">Switch 2 games</a>
+            <a href="/games/switch1">Switch 1 games</a>
+        </nav>
 
         <section class="archive-banner" aria-label="SwitchEmu Switch 2 and Switch 1 Cheat Archive">
             <div class="archive-copy">
@@ -165,10 +196,17 @@
 
         <section class="recent-section">
             <div class="section-head">
-                <h2>Recent Community Reports</h2>
-                <span class="muted">Zero-account privacy-sanitized submissions • Logs auto-expire in 90 days</span>
+                <h2>Recent Test Reports</h2>
+                <span class="muted">Project lab runs and community submissions • No account needed • Logs auto-expire in 90 days</span>
             </div>
             <div id="recentReports" class="recent-list"></div>
+        </section>
+
+        <section id="faq" class="faq-section" aria-labelledby="faqTitle">
+            <h2 id="faqTitle">Frequently Asked Questions</h2>
+            <div class="faq-grid">
+                <!--ssr:faq-->
+            </div>
         </section>
     </main>
 
@@ -177,7 +215,11 @@
             <div>
                 <strong>SwitchEmu (ryujinx-rust)</strong> — MIT Licensed • Clean-Room Switch 1 &amp; Switch 2 Emulator •
                 <a class="nav-link" href="https://discord.gg/UJwzDaa5aY" target="_blank" rel="noopener">Discord Community</a> •
-                <a class="nav-link" href="https://github.com/RandyNorthrup/ryujinx-rust/issues" target="_blank" rel="noopener">Issues &amp; Crash Dumps</a>
+                <a class="nav-link" href="https://github.com/RandyNorthrup/ryujinx-rust/issues" target="_blank" rel="noopener">Issues &amp; Crash Dumps</a> •
+                <a class="nav-link" href="https://github.com/RandyNorthrup/ryujinx-rust/releases" target="_blank" rel="noopener">Downloads</a> •
+                <a class="nav-link" href="https://github.com/RandyNorthrup/ryujinx-rust/wiki" target="_blank" rel="noopener">Wiki</a> •
+                <a class="nav-link" href="/llms.txt">llms.txt</a> •
+                <a class="nav-link" href="/openapi.json">API</a>
             </div>
             <div class="muted">
                 No accounts required • Usernames, paths &amp; keys stripped locally before upload • Diagnostic dumps auto-expire in 30 days
@@ -298,8 +340,8 @@
                     <label>
                         <span>Console Mode</span>
                         <select id="fDocked" name="docked">
-                            <option value="1" selected>Docked (1080p)</option>
-                            <option value="0">Handheld (720p)</option>
+                            <option value="1" selected>Docked (1080p / Native 4K)</option>
+                            <option value="0">Handheld (720p / 1080p S2)</option>
                         </select>
                     </label>
                     <label>
@@ -309,7 +351,7 @@
                     <label>
                         <span>VSync Mode</span>
                         <select id="fVsync" name="vsync_mode">
-                            <option value="Switch" selected>Switch (60 Hz)</option>
+                            <option value="Switch" selected>Switch (30/60 Hz S1 • up to 120 Hz S2)</option>
                             <option value="Unbounded">Unbounded</option>
                             <option value="Custom">Custom</option>
                         </select>

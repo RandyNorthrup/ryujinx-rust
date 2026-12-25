@@ -42,6 +42,10 @@
         },
     };
 
+    /** Community submissions have a random UUID; project lab runs have readable ids. */
+    const isCommunityReport = (r) => /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(r.id ?? "");
+    const reportSource = (r) => (isCommunityReport(r) ? "Community report" : "SwitchEmu lab run");
+
     const TESTED_ORDER = ["perfect", "playable", "ingame", "menus", "boots", "nothing"];
 
     const state = {
@@ -58,6 +62,10 @@
         tableView: false,
         games: [],
     };
+
+    // Public API responses are cached for a few minutes. After a submission, skip the cache so the
+    // person who just reported sees the new numbers.
+    let fetchCache = "default";
 
     const $ = (id) => document.getElementById(id);
 
@@ -98,14 +106,8 @@
             .slice(0, 32768);
     }
 
-    function applyTheme(theme) {
-        document.documentElement.setAttribute("data-theme", theme);
-        localStorage.setItem("switchemu_compat_theme", theme);
-        $("themeToggle").textContent = theme === "dark" ? "Light Theme" : "Dark Theme";
-    }
-
     async function fetchStats() {
-        const res = await fetch("/api/stats");
+        const res = await fetch("/api/stats", { cache: fetchCache });
         if (!res.ok) return;
         const data = await res.json();
         $("statTotal").textContent = fmtNum(data.total_games);
@@ -152,18 +154,72 @@
         }
     }
 
-    async function fetchGames() {
+    /** Filters that differ from the defaults. Used for both the API call and the page URL. */
+    function filterParams() {
         const params = new URLSearchParams();
         if (state.q) params.set("q", state.q);
         if (state.console !== "all") params.set("console", state.console);
         if (state.status !== "all") params.set("status", state.status);
         if (state.testedOnly && state.status === "all") params.set("tested", "only");
         if (state.gpu !== "all") params.set("gpu", state.gpu);
-        params.set("sort", state.sort);
-        params.set("page", String(state.page));
-        params.set("limit", String(state.limit));
+        if (state.sort !== "featured") params.set("sort", state.sort);
+        if (state.page > 1) params.set("page", String(state.page));
+        return params;
+    }
 
-        const res = await fetch(`/api/games?${params.toString()}`);
+    function listUrl() {
+        const qs = filterParams().toString();
+        return qs ? `/?${qs}` : "/";
+    }
+
+    /** Keep the address bar shareable without adding a history entry for every keystroke. */
+    function syncUrl() {
+        if (!openGameId) history.replaceState({}, "", listUrl());
+    }
+
+    /** Apply filters from a link such as /?q=zelda&console=switch2 (also used by SearchAction). */
+    function readFiltersFromUrl() {
+        const qs = new URLSearchParams(window.location.search);
+        const pick = (name, allowed, fallback) => {
+            const value = (qs.get(name) ?? "").toLowerCase();
+            return allowed.includes(value) ? value : fallback;
+        };
+        // These two links open a dialog, and reuse "console"/"status" for its form fields.
+        if (qs.has("submit") || qs.has("dump")) return;
+        state.q = (qs.get("q") ?? "").trim().slice(0, 200);
+        state.console = pick("console", ["switch1", "switch2"], "all");
+        state.status = pick("status", Object.keys(STATUS_META), "all");
+        state.testedOnly = qs.get("tested") === "only" || qs.get("status") === "tested";
+        state.gpu = [...$("gpuFilter").options].find((o) => o.value.toLowerCase() === pick("gpu", ["intel", "nvidia", "amd", "apple"], "all"))?.value ?? "all";
+        state.sort = pick("sort", [...$("sortSelect").options].map((o) => o.value), "featured");
+        const page = Number(qs.get("page"));
+        state.page = Number.isInteger(page) && page > 0 ? page : 1;
+
+        $("searchInput").value = state.q;
+        $("gpuFilter").value = state.gpu;
+        $("sortSelect").value = state.sort;
+        markActive("#scopeTabs .seg-btn", "scope", state.testedOnly ? "only" : "all");
+        markActive("#consoleTabs .seg-btn", "console", state.console);
+        markActive("#statusPills .pill", "status", state.status);
+    }
+
+    function markActive(selector, key, value) {
+        document.querySelectorAll(selector).forEach((el) => {
+            const active = el.dataset[key] === value;
+            el.classList.toggle("active", active);
+            el.setAttribute("aria-pressed", String(active));
+        });
+    }
+
+    let gamesRequest = 0;
+
+    async function fetchGames() {
+        const params = filterParams();
+        params.set("limit", String(state.limit));
+        const ticket = ++gamesRequest;
+
+        const res = await fetch(`/api/games?${params.toString()}`, { cache: fetchCache });
+        if (ticket !== gamesRequest) return; // A newer search has started; drop this answer.
         if (!res.ok) {
             $("resultsCount").textContent = "Failed to load games.";
             return;
@@ -182,7 +238,19 @@
 
         renderPager($("pagerTop"));
         renderPager($("pagerBottom"));
+        // The first default view is already in the HTML. Leave it alone to avoid a repaint.
+        const container = $("gamesContainer");
+        if (container.dataset.ssr === "1" && listUrl() === "/") {
+            delete container.dataset.ssr;
+            return;
+        }
+        delete container.dataset.ssr;
         renderGames();
+    }
+
+    function refreshGames() {
+        syncUrl();
+        return fetchGames();
     }
 
     function renderPager(el) {
@@ -203,7 +271,7 @@
                 const next = Number(btn.dataset.page);
                 if (next >= 1 && next <= state.totalPages && next !== state.page) {
                     state.page = next;
-                    fetchGames();
+                    refreshGames();
                     $("gamesContainer").scrollIntoView({ behavior: "smooth", block: "start" });
                 }
             });
@@ -219,22 +287,6 @@
     function statusBadgeHtml(status) {
         const meta = STATUS_META[status] ?? { label: status };
         return `<span class="badge badge-${esc(status)}">${esc(meta.label)}</span>`;
-    }
-
-    function attachBoxArtFallbacks(root) {
-        root.querySelectorAll("img[data-fallback]").forEach((img) => {
-            img.addEventListener("error", () => {
-                const fb = img.dataset.fallback;
-                if (fb && img.src !== fb) {
-                    img.dataset.fallback = "/branding/logo-icon.png";
-                    img.src = fb;
-                } else if (!img.src.endsWith("/branding/logo-icon.png")) {
-                    img.src = "/branding/logo-icon.png";
-                    img.style.objectFit = "contain";
-                    img.style.padding = "24px";
-                }
-            });
-        });
     }
 
     function renderGames() {
@@ -265,9 +317,9 @@
                     return `<tr data-tid="${esc(g.title_id)}">
                         <td>
                             <div class="table-title-cell">
-                                <img class="table-thumb" src="${esc(artUrl)}" data-fallback="${esc(fallback)}" alt="" loading="lazy" referrerpolicy="no-referrer" />
+                                <img class="table-thumb" src="${esc(artUrl)}" data-fallback="${esc(fallback)}" alt="" width="44" height="44" loading="lazy" referrerpolicy="no-referrer" />
                                 <div>
-                                    <strong>${esc(g.name)}</strong>
+                                    <a href="/game/${esc(g.title_id)}" data-tid="${esc(g.title_id)}"><strong>${esc(g.name)}</strong></a>
                                     <div class="card-meta">${esc(g.title_id)}${g.publisher ? ` • ${esc(g.publisher)}` : ""}</div>
                                 </div>
                             </div>
@@ -286,10 +338,6 @@
                 </thead>
                 <tbody>${rows}</tbody>
             </table>`;
-            attachBoxArtFallbacks(container);
-            container.querySelectorAll("tbody tr").forEach((tr) => {
-                tr.addEventListener("click", () => openGameDetail(tr.dataset.tid));
-            });
             return;
         }
 
@@ -299,8 +347,8 @@
                 const artUrl = g.box_art_url || g.banner_url || g.screenshot_url || "";
                 const fallback = g.banner_url || g.screenshot_url || "/branding/logo-icon.png";
                 const thumb = artUrl
-                    ? `<img class="boxart-img" src="${esc(artUrl)}" data-fallback="${esc(fallback)}" alt="${esc(g.name)} official box art" loading="lazy" referrerpolicy="no-referrer" />`
-                    : `<div class="card-placeholder"><img src="/branding/logo-icon.png" alt="" /><span>${esc(g.name)}</span></div>`;
+                    ? `<img class="boxart-img" src="${esc(artUrl)}" data-fallback="${esc(fallback)}" alt="" width="300" height="300" loading="lazy" referrerpolicy="no-referrer" />`
+                    : `<div class="card-placeholder"><img src="/branding/logo-icon.png" alt="" width="52" height="52" /><span>${esc(g.name)}</span></div>`;
 
                 const metrics = [];
                 if (g.verified_fps_unbounded != null) {
@@ -324,7 +372,8 @@
                         ? g.genres || "Awaiting community test report"
                         : g.verified_scene || g.notes || STATUS_META[g.status]?.desc || "";
 
-                return `<article class="game-card console-${esc(g.console)}" data-tid="${esc(g.title_id)}">
+                // Keep in sync with renderCard() in src/pages.ts, which renders the first view.
+                return `<a class="game-card console-${esc(g.console)}" href="/game/${esc(g.title_id)}" data-tid="${esc(g.title_id)}">
                     <div class="card-boxart">
                         ${thumb}
                         <div class="thumb-badges">
@@ -334,20 +383,15 @@
                         ${bottomBadges}
                     </div>
                     <div class="card-body">
-                        <div class="card-title" title="${esc(g.name)}">${esc(g.name)}</div>
+                        <h3 class="card-title">${esc(g.name)}</h3>
                         <div class="card-pub">${esc(g.publisher || (g.console === "switch2" ? "Nintendo Switch 2 Software" : "Nintendo Switch Software"))}</div>
                         <div class="card-meta">${esc(g.title_id)}</div>
                         ${subtitle ? `<div class="card-note-clip">${esc(subtitle)}</div>` : ""}
                         <div class="card-fps-row">${metrics.join("")}</div>
                     </div>
-                </article>`;
+                </a>`;
             })
             .join("");
-
-        attachBoxArtFallbacks(container);
-        container.querySelectorAll(".game-card").forEach((card) => {
-            card.addEventListener("click", () => openGameDetail(card.dataset.tid));
-        });
     }
 
     async function fetchRecentReports() {
@@ -357,30 +401,48 @@
         const list = $("recentReports");
         const reports = data.reports ?? [];
         if (reports.length === 0) {
-            list.innerHTML = `<div class="muted">No community reports yet — click "Submit Report" to add the first one!</div>`;
+            list.innerHTML = `<div class="muted">No test reports yet — click "Submit Report" to add the first one!</div>`;
             return;
         }
         list.innerHTML = reports
             .map(
                 (r) => `<div class="report-item">
                     <div class="report-item-top">
-                        <span class="report-item-title">${esc(r.title_name)}</span>
+                        <a class="report-item-title" href="/game/${esc(r.title_id)}" data-tid="${esc(r.title_id)}">${esc(r.title_name)}</a>
                         ${statusBadgeHtml(r.status)}
                     </div>
                     <div class="report-item-hw">
                         ${consoleBadgeHtml(r.console)}
-                        &nbsp;${esc(r.gpu_model)} • ${esc(r.os)} • v${esc(r.emulator_version)}${r.avg_fps != null ? ` • ${r.avg_fps} FPS` : ""}
+                        &nbsp;${esc(reportSource(r))} • ${esc(r.gpu_model)} • ${esc(r.os)} • v${esc(r.emulator_version)}${r.avg_fps != null ? ` • ${r.avg_fps} FPS` : ""}
                     </div>
-                    <div class="report-item-notes">${esc(r.notes || "Community gameplay report.")}</div>
+                    <div class="report-item-notes">${esc(r.notes || "No notes.")}</div>
                 </div>`
             )
             .join("");
     }
 
-    async function openGameDetail(titleId) {
-        const res = await fetch(`/api/games/${encodeURIComponent(titleId)}`);
-        if (!res.ok) return;
-        const { game, reports } = await res.json();
+    const baseTitle = document.title;
+    let openGameId = null;
+
+    /**
+     * Show a title in the dialog. The address becomes /game/<id>, the title's own server-rendered
+     * page, so copying the link or reloading always works.
+     */
+    async function openGameDetail(titleId, { push = true } = {}) {
+        let payload;
+        try {
+            const res = await fetch(`/api/games/${encodeURIComponent(titleId)}`, { cache: fetchCache });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            payload = await res.json();
+        } catch {
+            // Fall back to the full page rather than leaving the click with no effect.
+            window.location.assign(`/game/${encodeURIComponent(titleId)}`);
+            return;
+        }
+        const { game, reports } = payload;
+        openGameId = game.title_id;
+        if (push) history.pushState({ game: game.title_id }, "", `/game/${game.title_id}`);
+        document.title = `${game.name} | SwitchEmu Compatibility`;
 
         const tierInfo = STATUS_META[game.status] ?? { label: game.status, desc: "" };
         const verBadge = game.verified_version
@@ -402,7 +464,7 @@
 
         const heroHtml = `
             <div class="detail-hero">
-                <img class="detail-boxart" src="${esc(artUrl)}" data-fallback="${esc(artFallback)}" alt="${esc(game.name)} official box art" referrerpolicy="no-referrer" />
+                <img class="detail-boxart" src="${esc(artUrl)}" data-fallback="${esc(artFallback)}" alt="${esc(game.name)} box art" width="180" height="180" referrerpolicy="no-referrer" />
                 <div class="detail-meta-list">
                     <div><strong>Compatibility Tier (${esc(tierInfo.label)}):</strong> <span class="muted">${esc(tierInfo.desc)}</span></div>
                     ${game.verified_scene ? `<div><strong>Tested Gameplay Scene:</strong> ${esc(game.verified_scene)}</div>` : ""}
@@ -416,7 +478,7 @@
         const shotHtml = game.screenshot_url
             ? `<div class="detail-shot-wrap">
                 <div class="detail-shot-label">SwitchEmu Live 3D Gameplay Capture</div>
-                <img class="detail-shot" src="${esc(game.screenshot_url)}" alt="${esc(game.name)} SwitchEmu live 3D capture" />
+                <img class="detail-shot" src="${esc(game.screenshot_url)}" alt="${esc(game.name)} gameplay captured in SwitchEmu" width="1280" height="720" />
                </div>`
             : "";
 
@@ -441,7 +503,7 @@
 
         const reportsHtml =
             reports.length === 0
-                ? `<p class="muted">No community reports yet for this title. Be the first to share your GPU/OS test result!</p>`
+                ? `<p class="muted">No test reports yet for this title. Be the first to share your GPU/OS test result!</p>`
                 : reports
                       .map(
                           (r) => `<div class="report-item" style="margin-bottom:10px;">
@@ -450,7 +512,7 @@
                                   ${statusBadgeHtml(r.status)}
                               </div>
                               <div class="report-item-hw">
-                                  SwitchEmu v${esc(r.emulator_version)} • ${esc(r.graphics_backend)} • ${r.docked ? "Docked" : "Handheld"} ${r.resolution_scale}x • ${esc(r.vsync_mode)}${r.avg_fps != null ? ` • ${r.avg_fps} FPS` : ""} • ${esc(r.created_at)}
+                                  ${esc(reportSource(r))} • SwitchEmu v${esc(r.emulator_version)} • ${esc(r.graphics_backend)} • ${r.docked ? "Docked" : "Handheld"} ${r.resolution_scale}x • ${esc(r.vsync_mode)}${r.avg_fps != null ? ` • ${r.avg_fps} FPS` : ""} • ${esc(r.created_at)}
                               </div>
                               <div class="report-item-notes">${esc(r.notes || "")}</div>
                               ${r.sanitized_log ? `<details style="margin-top:8px;"><summary class="muted">Sanitized Log Excerpt (expires ${esc(r.log_expires_at || "90d")})</summary><pre class="log-preview">${esc(r.sanitized_log)}</pre></details>` : ""}
@@ -463,15 +525,15 @@
             ${shotHtml}
             ${teleHtml}
             <div style="display:flex;justify-content:space-between;align-items:center;margin:18px 0 12px;gap:10px;flex-wrap:wrap;">
-                <h3 style="margin:0;">Community Reports (${reports.length})</h3>
+                <h3 style="margin:0;">Test Reports (${reports.length})</h3>
                 <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                    <a class="btn btn-ghost" href="/game/${esc(game.title_id)}">Full Page</a>
                     <button id="copyTidBtn" type="button" class="btn btn-ghost">Copy ID</button>
                     <button id="detailReportBtn" type="button" class="btn btn-primary">+ Submit Report for This Game</button>
                 </div>
             </div>
             <div>${reportsHtml}</div>
         `;
-        attachBoxArtFallbacks($("detailBody"));
 
         $("copyTidBtn").addEventListener("click", async () => {
             try {
@@ -501,8 +563,16 @@
         $(id).classList.remove("hidden");
     }
 
-    function closeModal(id) {
+    function closeModal(id, { fromHistory = false } = {}) {
+        const wasOpen = !$(id).classList.contains("hidden");
         $(id).classList.add("hidden");
+        if (id !== "detailModal" || !wasOpen || !openGameId) return;
+        openGameId = null;
+        document.title = baseTitle;
+        if (fromHistory) return;
+        // Undo the entry this dialog added, or clean up a /?game=<id> link that opened it directly.
+        if (history.state?.game) history.back();
+        else history.replaceState({}, "", listUrl());
     }
 
     function openSubmitModal(prefill = {}) {
@@ -526,37 +596,38 @@
     function selectStatus(status) {
         state.status = state.status === status ? "all" : status;
         state.page = 1;
-        document.querySelectorAll("#statusPills .pill").forEach((p) => {
-            p.classList.toggle("active", p.dataset.status === state.status);
-        });
-        fetchGames();
+        markActive("#statusPills .pill", "status", state.status);
+        refreshGames();
     }
 
     function selectConsole(consoleKey) {
         state.console = consoleKey;
         state.page = 1;
-        document.querySelectorAll("#consoleTabs .seg-btn").forEach((b) => {
-            b.classList.toggle("active", b.dataset.console === consoleKey);
-        });
-        fetchGames();
+        markActive("#consoleTabs .seg-btn", "console", consoleKey);
+        refreshGames();
     }
 
     function selectScope(scopeKey) {
         state.testedOnly = scopeKey === "only";
         state.page = 1;
-        document.querySelectorAll("#scopeTabs .seg-btn").forEach((b) => {
-            b.classList.toggle("active", b.dataset.scope === scopeKey);
-        });
-        fetchGames();
+        markActive("#scopeTabs .seg-btn", "scope", scopeKey);
+        refreshGames();
     }
 
     function wireEvents() {
-        const savedTheme = localStorage.getItem("switchemu_compat_theme") || "dark";
-        applyTheme(savedTheme);
+        // One listener covers server-rendered cards, client-rendered cards, table rows and report
+        // links. Modified clicks (new tab, copy link) keep their normal browser behavior.
+        document.addEventListener("click", (ev) => {
+            if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+            const target = ev.target instanceof Element ? ev.target.closest("[data-tid]") : null;
+            if (!target) return;
+            ev.preventDefault();
+            openGameDetail(target.dataset.tid);
+        });
 
-        $("themeToggle").addEventListener("click", () => {
-            const cur = document.documentElement.getAttribute("data-theme") || "dark";
-            applyTheme(cur === "dark" ? "light" : "dark");
+        window.addEventListener("popstate", (ev) => {
+            if (ev.state?.game) openGameDetail(ev.state.game, { push: false });
+            else closeModal("detailModal", { fromHistory: true });
         });
 
         $("openSubmitBtn").addEventListener("click", () => openSubmitModal());
@@ -571,7 +642,7 @@
             state.q = ev.target.value.trim();
             state.page = 1;
             clearTimeout(searchTimer);
-            searchTimer = setTimeout(fetchGames, 180);
+            searchTimer = setTimeout(refreshGames, 180);
         });
 
         document.querySelectorAll("#scopeTabs .seg-btn").forEach((btn) => {
@@ -586,23 +657,21 @@
             pill.addEventListener("click", () => {
                 state.status = pill.dataset.status;
                 state.page = 1;
-                document.querySelectorAll("#statusPills .pill").forEach((p) => {
-                    p.classList.toggle("active", p.dataset.status === state.status);
-                });
-                fetchGames();
+                markActive("#statusPills .pill", "status", state.status);
+                refreshGames();
             });
         });
 
         $("gpuFilter").addEventListener("change", (ev) => {
             state.gpu = ev.target.value;
             state.page = 1;
-            fetchGames();
+            refreshGames();
         });
 
         $("sortSelect").addEventListener("change", (ev) => {
             state.sort = ev.target.value;
             state.page = 1;
-            fetchGames();
+            refreshGames();
         });
 
         $("viewToggle").addEventListener("click", () => {
@@ -682,6 +751,7 @@
                     fb.className = "feedback ok";
                     $("fNotes").value = "";
                     $("fLog").value = "";
+                    fetchCache = "reload";
                     await Promise.all([fetchStats(), fetchGames(), fetchRecentReports()]);
                 }
             } catch (err) {
@@ -700,7 +770,7 @@
                 title_name: qs.get("title_name") || "",
                 console: qs.get("console") || "switch2",
                 status: qs.get("status") || "playable",
-                emu_version: qs.get("emu_version") || "0.3.0",
+                emu_version: qs.get("emu_version") || "0.4.0",
                 game_version: qs.get("game_version") || "1.0.0",
                 os: qs.get("os") || "Windows",
                 gpu: qs.get("gpu") || "",
@@ -716,6 +786,12 @@
         const dumpParam = qs.get("dump");
         if (dumpParam) {
             openDumpViewer(dumpParam);
+        }
+
+        // Support /?game=<Title ID>, the "interactive portal" link on every game page.
+        const gameParam = (qs.get("game") ?? "").toLowerCase();
+        if (/^([0-9a-f]{16}|nsuid-[0-9]{10,16})$/.test(gameParam)) {
+            openGameDetail(gameParam, { push: false });
         }
     }
 
@@ -762,6 +838,7 @@
     }
 
     document.addEventListener("DOMContentLoaded", () => {
+        readFiltersFromUrl();
         wireEvents();
         fetchStats();
         fetchGames();

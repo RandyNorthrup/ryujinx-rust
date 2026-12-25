@@ -113,8 +113,9 @@ test("SQL schema defines games, reports, rate_limits, dumps, honest tiers, and b
     assert.ok(m7.includes("0100f43008c44000"));
 
     const workerSrc = fs.readFileSync(path.join(rootDir, "src", "index.ts"), "utf8");
-    assert.ok(workerSrc.includes("https://img-eshop.cdn.nintendo.net"));
-    assert.ok(workerSrc.includes("https://assets.nintendo.com"));
+    const httpSrc = fs.readFileSync(path.join(rootDir, "src", "lib", "http.ts"), "utf8");
+    assert.ok(httpSrc.includes("https://img-eshop.cdn.nintendo.net"));
+    assert.ok(httpSrc.includes("https://assets.nintendo.com"));
     assert.ok(workerSrc.includes("total_pages"));
 
     const html = fs.readFileSync(path.join(rootDir, "public", "index.html"), "utf8");
