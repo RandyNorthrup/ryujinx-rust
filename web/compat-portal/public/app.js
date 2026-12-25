@@ -757,6 +757,12 @@
                     fb.className = "feedback err";
                 } else {
                     fb.textContent = `Report published! ID: ${body.id.slice(0, 8)}… Thank you for contributing to SwitchEmu. Untested games get a community rating once 3 separate reporters have tried them.`;
+                    const star = document.createElement("a");
+                    star.href = "https://github.com/RandyNorthrup/ryujinx-rust";
+                    star.target = "_blank";
+                    star.rel = "noopener";
+                    star.textContent = "Star it on GitHub";
+                    fb.append(" Like the project? ", star, ".");
                     fb.className = "feedback ok";
                     $("fNotes").value = "";
                     $("fLog").value = "";

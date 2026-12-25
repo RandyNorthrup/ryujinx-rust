@@ -37,6 +37,10 @@
   <a href="CONTRIBUTING.md"><strong>Contributing</strong></a>
 </p>
 
+<p align="center">
+  ⭐ Like SwitchEmu? <a href="https://github.com/RandyNorthrup/ryujinx-rust"><strong>Star it on GitHub</strong></a>. Stars help other people find it.
+</p>
+
 ---
 
 ## Screenshots (`v0.4.0` — Native 4K `3840×2160` & `120 Hz` Switch 2)

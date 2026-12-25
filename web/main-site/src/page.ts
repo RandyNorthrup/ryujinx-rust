@@ -20,6 +20,7 @@ import {
     LEGAL_NOTE,
     LINEAGE,
     ORIGIN as COMPAT,
+    STAR_ICON,
     TIERS,
 } from "../../compat-portal/src/site.ts";
 import {
@@ -110,8 +111,8 @@ const HEADER = `<a class="skip" href="#main">Skip to content</a>
         <a href="${COMPAT}/">Compatibility</a>
         <a href="${LINKS.releases}">Download</a>
         <a href="${LINKS.wiki}">Wiki</a>
-        <a href="${LINKS.github}">GitHub</a>
         <a href="${LINKS.discord}">Discord</a>
+        <a class="star" href="${LINKS.github}">${STAR_ICON}Star on GitHub</a>
     </nav>
 </header>`;
 

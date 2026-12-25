@@ -31,6 +31,7 @@ import {
     LEGAL_NOTE,
     LINEAGE,
     LINKS,
+    STAR_ICON,
     ORIGIN,
     SOCIAL_IMAGE,
     tierOf,
@@ -180,7 +181,7 @@ function shell(s: Shell): string {
                 <a class="nav-link" href="/games/switch2">Switch 2</a>
                 <a class="nav-link" href="/games/switch1">Switch 1</a>
                 <a class="nav-link" href="${LINKS.site}">switchemu.dev</a>
-                <a class="nav-link" href="${LINKS.github}">GitHub</a>
+                <a class="btn btn-ghost btn-star" href="${LINKS.github}">${STAR_ICON}Star on GitHub</a>
                 <button id="themeToggle" class="btn btn-ghost" type="button">Light Theme</button>
             </nav>
         </div>

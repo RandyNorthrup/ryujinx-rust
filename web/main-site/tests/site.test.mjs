@@ -60,6 +60,7 @@ test("home page has unique metadata, one h1 and valid structured data", () => {
     for (const f of nodes.find((n) => n["@type"] === "FAQPage").mainEntity) {
         assert.ok(visible.includes(f.acceptedAnswer.text), f.name);
     }
+    assert.match(html, /<a class="star" href="https:\/\/github\.com\/RandyNorthrup\/ryujinx-rust"><svg .*?<\/svg>Star on GitHub<\/a>/);
     const app = nodes.find((n) => n["@type"] === "SoftwareApplication");
     assert.ok(!("aggregateRating" in app), "no invented ratings");
 });

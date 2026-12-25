@@ -139,6 +139,16 @@ test("the breakdown bar, its legend and the tier key share one set of colors", (
     assert.equal(read("app.js").match(/var\(--dot-\$\{key\}\)/g).length, 2);
 });
 
+test("every page and the report form link to the GitHub repository for stars", async () => {
+    const { LINKS, STAR_ICON } = await import("../src/site.ts");
+    const star = new RegExp(`<a class="btn btn-ghost btn-star" href="${LINKS.github}"[^>]*><svg [^>]*>.*?</svg>Star on GitHub</a>`);
+    const home = fs.readFileSync(path.join(rootDir, "public", "index.html"), "utf8");
+    assert.match(home, star);
+    assert.ok(home.includes(STAR_ICON), "the static page and the rendered pages use one icon");
+    assert.match(fs.readFileSync(path.join(rootDir, "src", "pages.ts"), "utf8"), /btn-star" href="\$\{LINKS\.github\}">\$\{STAR_ICON\}Star on GitHub/);
+    assert.ok(fs.readFileSync(path.join(rootDir, "public", "app.js"), "utf8").includes(`star.href = "${LINKS.github}"`));
+});
+
 test("logo-colored buttons and selected filters keep readable labels", () => {
     const css = fs.readFileSync(path.join(rootDir, "public", "styles.css"), "utf8");
     const token = (name) => {
