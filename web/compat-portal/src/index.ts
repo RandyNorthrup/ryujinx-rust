@@ -53,6 +53,8 @@ export interface AppEnv extends Omit<Env, "INDEXNOW_KEY"> {
 }
 
 const VALID_CONSOLES = new Set(["switch1", "switch2"]);
+const LIST_SORTS = new Set(["name", "fps", "release", "updated", "console"]);
+const LIST_PARAM_MAX_LENGTH = 200;
 const VALID_STATUSES = new Set([
     "perfect",
     "playable",
@@ -311,56 +313,77 @@ function jsonPayload(body: unknown, headers: Record<string, string> = {}): Paylo
     return { body: JSON.stringify(body), type: JSON_TYPE, headers: { Link: DISCOVERY_LINK, ...headers } };
 }
 
-/** Normalized cache key: only parameters the query reads, so junk parameters share one entry. */
-function listCacheKey(url: URL): string {
-    const key = new URLSearchParams();
-    for (const name of ["q", "console", "status", "tested", "gpu", "sort", "page", "limit"]) {
-        const value = (url.searchParams.get(name) ?? "").trim().toLowerCase();
-        if (value) {
-            key.set(name, value.slice(0, 200));
-        }
-    }
+interface ListQuery {
+    q: string;
+    console: string;
+    status: string;
+    tested: string;
+    gpu: string;
+    sort: string;
+    page: number;
+    limit: number;
+}
+
+/** Reads the list parameters once. The query and its cache key both use the result, so they always agree. */
+function parseListQuery(url: URL): ListQuery {
+    const text = (name: string): string =>
+        (url.searchParams.get(name) ?? "").trim().toLowerCase().slice(0, LIST_PARAM_MAX_LENGTH);
+    const oneOf = (name: string, valid: (value: string) => boolean, fallback: string): string => {
+        const value = text(name);
+        return valid(value) ? value : fallback;
+    };
+    const integer = (name: string, fallback: number, min: number, max: number): number => {
+        const value = text(name);
+        const parsed = value === "" ? NaN : Number(value);
+        return Number.isFinite(parsed) ? Math.min(max, Math.max(min, Math.trunc(parsed))) : fallback;
+    };
+    return {
+        q: text("q"),
+        console: oneOf("console", (v) => VALID_CONSOLES.has(v), "all"),
+        status: oneOf("status", (v) => v === "tested" || VALID_STATUSES.has(v), "all"),
+        tested: oneOf("tested", (v) => v === "only", "all"),
+        gpu: text("gpu") || "all",
+        sort: oneOf("sort", (v) => LIST_SORTS.has(v), "featured"),
+        page: integer("page", 1, 1, 1_000_000),
+        limit: integer("limit", 48, 12, 100),
+    };
+}
+
+function listCacheKey(query: ListQuery): string {
+    const key = new URLSearchParams(Object.entries(query).map(([name, value]) => [name, String(value)]));
     return `api/games?${key.toString()}`;
 }
 
-async function listGames(env: AppEnv, url: URL): Promise<Payload> {
-    const q = (url.searchParams.get("q") ?? "").trim().toLowerCase();
-    const consoleFilter = (url.searchParams.get("console") ?? "all").toLowerCase();
-    const statusFilter = (url.searchParams.get("status") ?? "all").toLowerCase();
-    const testedFilter = (url.searchParams.get("tested") ?? "all").toLowerCase();
-    const gpuFilter = (url.searchParams.get("gpu") ?? "all").trim();
-    const sort = (url.searchParams.get("sort") ?? "featured").toLowerCase();
-    const limitRaw = Number(url.searchParams.get("limit") ?? "48");
-    const limit = Number.isFinite(limitRaw) ? Math.min(100, Math.max(12, Math.trunc(limitRaw))) : 48;
-    const pageRaw = Number(url.searchParams.get("page") ?? "1");
-    const page = Number.isFinite(pageRaw) ? Math.max(1, Math.trunc(pageRaw)) : 1;
+async function listGames(env: AppEnv, query: ListQuery): Promise<Payload> {
+    const { q, sort, page, limit } = query;
     const offset = (page - 1) * limit;
 
     const clauses: string[] = [];
     const params: unknown[] = [];
 
-    if (VALID_CONSOLES.has(consoleFilter)) {
-        params.push(consoleFilter);
+    if (query.console !== "all") {
+        params.push(query.console);
         clauses.push(`g.console = ?${params.length}`);
     }
-    if (statusFilter === "tested") {
+    if (query.status === "tested") {
         clauses.push("g.status != 'untested'");
-    } else if (VALID_STATUSES.has(statusFilter)) {
-        params.push(statusFilter);
+    } else if (query.status !== "all") {
+        params.push(query.status);
         clauses.push(`g.status = ?${params.length}`);
     }
-    if (testedFilter === "only") {
+    if (query.tested === "only") {
         clauses.push("g.status != 'untested'");
     }
     if (q.length > 0) {
-        params.push(`%${q}%`);
-        const idx = params.length;
-        clauses.push(
-            `(LOWER(g.name) LIKE ?${idx} OR LOWER(g.publisher) LIKE ?${idx} OR LOWER(g.title_id) LIKE ?${idx} OR LOWER(g.nsuid) LIKE ?${idx})`
+        params.push(q);
+        // INSTR rather than LIKE: D1 rejects LIKE patterns over 50 bytes, and full game names can be longer.
+        const match = ["name", "publisher", "title_id", "nsuid"].map(
+            (column) => `INSTR(LOWER(g.${column}), ?${params.length}) > 0`
         );
+        clauses.push(`(${match.join(" OR ")})`);
     }
-    if (gpuFilter && gpuFilter.toLowerCase() !== "all") {
-        params.push(gpuFilter.toLowerCase());
+    if (query.gpu !== "all") {
+        params.push(query.gpu);
         const idx = params.length;
         clauses.push(
             `(EXISTS (SELECT 1 FROM reports r2 WHERE r2.title_id = g.title_id AND LOWER(r2.gpu_vendor) = ?${idx}) OR (?${idx} = 'intel' AND g.tested = 1))`
@@ -1067,8 +1090,10 @@ async function routeDiscovery(
             });
         case "/api/stats":
             return respondCached(request, ctx, id, "api/stats", async () => jsonPayload(await loadStats(env)));
-        case "/api/games":
-            return respondCached(request, ctx, id, listCacheKey(url), () => listGames(env, url));
+        case "/api/games": {
+            const query = parseListQuery(url);
+            return respondCached(request, ctx, id, listCacheKey(query), () => listGames(env, query));
+        }
         case "/games":
             return redirect(`${ORIGIN}/games/tested`);
     }

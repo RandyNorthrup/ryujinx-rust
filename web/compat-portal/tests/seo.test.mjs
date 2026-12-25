@@ -423,6 +423,31 @@ test("openapi.json is OpenAPI 3.1, resolves its references and matches live resp
     assert.equal((await (await get("/api/games?limit=999")).json()).limit, 100);
 });
 
+test("list requests that mean different things never share a cache entry", async () => {
+    const list = async (qs) => (await get(`/api/games?${qs}`)).json();
+    // An empty or invalid number means the default, whichever request fills the cache first.
+    for (const [first, second] of [["sort=name&limit=", "sort=name"], ["sort=fps", "sort=fps&limit=&page="], ["sort=console&limit=x&page=0", "sort=console"]]) {
+        const [a, b] = [await list(first), await list(second)];
+        assert.equal(a.limit, 48, first);
+        assert.equal(a.page, 1, first);
+        assert.deepEqual(a, b, `${first} and ${second}`);
+    }
+    // Spaces and case do not change a filter.
+    const plain = await list("console=switch2&tested=only&sort=release");
+    assert.deepEqual(await list("sort=release&tested=%20ONLY&console=Switch2%20"), plain);
+    assert.ok(plain.games.length > 0 && plain.games.every((g) => g.console === "switch2"));
+    assert.equal((await get("/api/games?page=1e300")).status, 200);
+});
+
+test("search accepts a full game name of any length and treats symbols as text", async () => {
+    const name = "The Legend of Zelda: Tears of the Kingdom - Nintendo Switch 2 Edition";
+    const res = await get(`/api/games?q=${encodeURIComponent(name)}`);
+    assert.equal(res.status, 200);
+    assert.equal((await get(`/api/games?q=${"x".repeat(5000)}`)).status, 200);
+    assert.ok((await (await get("/api/games?q=mario%20kart")).json()).total > 0);
+    assert.equal((await (await get("/api/games?q=mario%25kart")).json()).total, 0);
+});
+
 test("read endpoints send cache, CORS and ETag headers and support 304 and HEAD", async () => {
     for (const p of ["/api/stats", "/api/games", `/api/games/${XSS_ID}`, "/llms.txt", "/llms-full.txt", "/openapi.json"]) {
         const res = await get(p);
