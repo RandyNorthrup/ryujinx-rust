@@ -16,6 +16,9 @@ const env = { ...process.env, WRANGLER_HIDE_BANNER: "true", WRANGLER_SEND_METRIC
 export const XSS_ID = "0100000000000bad";
 export const COMMUNITY_ID = "0100000000000abc";
 export const FILLER_COUNT = 5100;
+export const FOLD_ID = "0100000000000fad";
+/** A combining mark, letters with no Unicode decomposition, a curly apostrophe, and a Japanese voiced mark. */
+export const FOLD_NAME = "Schro\u0308dinger’s SNØ ŁÓDŹ Straße ガイア";
 
 const XSS_NAME = `</script><script>alert(1)</script> & "Quotes" $& <img src=x onerror=alert(2)>`;
 const HOSTILE_NOTES =
@@ -27,6 +30,8 @@ INSERT OR REPLACE INTO games (title_id, nsuid, name, publisher, console, format,
 VALUES (${sql(XSS_ID)}, '70010000099999', ${sql(XSS_NAME)}, 'A & B <Studio>', 'switch1', 'NSP', 'untested', 0, '2026-12-20 10:00:00');
 INSERT OR REPLACE INTO games (title_id, name, console, format, status, tested, verified_version, updated_at)
 VALUES (${sql(COMMUNITY_ID)}, 'Buy Cheap Pills', 'switch1', 'NSP', 'perfect', 1, '0.4.0', '2026-12-20 10:00:00');
+INSERT OR REPLACE INTO games (title_id, nsuid, name, console, format, status, tested, updated_at)
+VALUES (${sql(FOLD_ID)}, '70010000099998', ${sql(FOLD_NAME)}, 'switch1', 'NSP', 'untested', 0, '2026-12-20 10:00:00');
 INSERT OR REPLACE INTO reports (id, title_id, title_name, console, status, emulator_version, os, gpu_vendor, gpu_model, notes, reporter_hash)
 VALUES ('123e4567-e89b-42d3-a456-426614174000', ${sql(XSS_ID)}, 'x', 'switch1', 'ingame', '0.4.0', 'Linux', 'AMD', 'RX <b>7800</b>', ${sql(HOSTILE_NOTES)}, 'test');
 INSERT OR REPLACE INTO games (title_id, nsuid, name, publisher, console, format, status, tested, updated_at)

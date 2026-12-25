@@ -6,6 +6,10 @@
 export const HOST = "compat.switchemu.dev";
 export const ORIGIN = `https://${HOST}`;
 
+/** Star icon for the "Star on GitHub" links. Same shape as in public/index.html. */
+export const STAR_ICON =
+    '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M8 1l2.2 4.5 4.9.7-3.6 3.5.9 4.9L8 12.3l-4.4 2.3.9-4.9L.9 6.2l4.9-.7z"/></svg>';
+
 export const LINKS = {
     site: "https://switchemu.dev/",
     github: "https://github.com/RandyNorthrup/ryujinx-rust",

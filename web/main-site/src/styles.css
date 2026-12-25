@@ -46,9 +46,12 @@ p { margin: 0; max-width: 68ch; }
 
 .top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.6rem 2rem; padding-block: 1.1rem; }
 .brand { display: flex; align-items: center; gap: 0.7rem; color: var(--text); text-decoration: none; font-weight: 750; font-size: 1.15rem; }
-.top nav { display: flex; flex-wrap: wrap; gap: 0.2rem 1.5rem; }
+.top nav { display: flex; flex-wrap: wrap; align-items: center; gap: 0.2rem 1.5rem; }
 .top nav a { color: var(--muted); text-decoration: none; padding-block: 0.35rem; }
 .top nav a:hover { color: var(--text); text-decoration: underline; }
+.top nav .star { display: inline-flex; align-items: center; gap: 0.45rem; padding: 0.35rem 0.8rem; border: 1px solid #46546d; border-radius: 8px; color: var(--text); font-weight: 600; }
+.top nav .star:hover { border-color: var(--logo-cyan); text-decoration: none; }
+.star svg { flex: none; color: #f5b301; }
 
 .hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.12fr); gap: clamp(1.5rem, 4vw, 4rem); align-items: center; padding-block: clamp(1.5rem, 5vw, 4.5rem) clamp(2.5rem, 5vw, 4.5rem); }
 .hero-copy { display: grid; gap: 1.4rem; }
