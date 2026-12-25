@@ -1,11 +1,12 @@
 # SwitchEmu (ryujinx-rust)
 
-> SwitchEmu is a free, MIT-licensed emulator for Nintendo Switch and Nintendo Switch 2 software. It is a Rust port of the C# emulator Ryujinx with Switch 2 support added, and runs on 64-bit Windows and Linux PCs with Vulkan or OpenGL.
+> SwitchEmu is a free, MIT-licensed emulator for Nintendo Switch and Nintendo Switch 2 software. It is written in Rust and runs on 64-bit Windows and Linux PCs with Vulkan or OpenGL.
 
 - The product name is SwitchEmu. The repository, crate, and binary are named `ryujinx-rust`.
+- The Switch 1 core is a Rust port of Ryujinx, the MIT-licensed emulator written in C#, which was also the reference for testing and debugging. Switch 2 support, native 4K mode, Big Picture mode, and the cheat engine are clean-room work added on top: they were not ported from Ryujinx. The Switch 2 GPU code follows public NVIDIA documentation and the MIT-licensed Mesa drivers.
 - It contains no Nintendo code, firmware, keys, or games. Users dump those from their own console.
 - Compatibility counts, tiers, and frame rates change with testing. Read them from the live sources below instead of quoting numbers from this repository.
-- "Playable" means live gameplay works. It does not mean full speed.
+- "Playable" means live gameplay works. It does not mean full speed. "Initial check only" means one short check with no frame rate recorded.
 
 ## Live compatibility data
 

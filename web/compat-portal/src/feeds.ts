@@ -3,7 +3,14 @@
 // Crawler and agent endpoints: robots.txt, sitemaps, llms.txt, llms-full.txt, OpenAPI, API catalog.
 
 import type { GameRow } from "./index.ts";
-import { fpsPhrase, isCommunityTier, SITEMAP_SHARD_SIZE, tierLabel } from "./data.ts";
+import {
+    COMMUNITY_QUORUM,
+    evidenceSentence,
+    fpsPhrase,
+    isCommunityTier,
+    SITEMAP_SHARD_SIZE,
+    tierLabel,
+} from "./data.ts";
 import type { PortalStats, SitemapRow } from "./data.ts";
 import { clip, escapeMd as m, escapeXml as x, fmtInt, toIso } from "./lib/text.ts";
 import {
@@ -12,6 +19,7 @@ import {
     gameMdUrl,
     gameUrl,
     LEGAL_NOTE,
+    LINEAGE,
     LINKS,
     ORIGIN,
     TIER_ORDER,
@@ -140,7 +148,7 @@ function statusSection(stats: PortalStats): string[] {
     return [
         "## Compatibility status",
         "",
-        `${fmtInt(stats.tested_games)} of ${fmtInt(stats.total_games)} catalog titles have been tested (Switch 2: ${fmtInt(stats.tested_consoles.switch2 ?? 0)} of ${fmtInt(stats.consoles.switch2 ?? 0)}; Switch 1: ${fmtInt(stats.tested_consoles.switch1 ?? 0)} of ${fmtInt(stats.consoles.switch1 ?? 0)}). Untested titles have unknown compatibility.`,
+        `${fmtInt(stats.tested_games)} of ${fmtInt(stats.total_games)} catalog titles have been tested (Switch 2: ${fmtInt(stats.tested_consoles.switch2 ?? 0)} of ${fmtInt(stats.consoles.switch2 ?? 0)}; Switch 1: ${fmtInt(stats.tested_consoles.switch1 ?? 0)} of ${fmtInt(stats.consoles.switch1 ?? 0)}). Untested titles have unknown compatibility. ${evidenceSentence(stats)}`,
         "",
         ...statsTable(stats),
         "",
@@ -191,6 +199,7 @@ export function renderLlms(stats: PortalStats, tested: GameRow[]): string {
         "",
         "- Rust workspace with an AArch64/AArch32 JIT, a Vulkan renderer (with graphics pipeline library support), an OpenGL renderer, a desktop GUI, and a controller-first Big Picture mode",
         "- Reads NSP, XCI, NSZ, and NRO files for Switch 1 and NUP packages for Switch 2",
+        `- ${LINEAGE}`,
         `- ${LEGAL_NOTE}`,
         "",
         ...statusSection(stats),
@@ -267,13 +276,15 @@ export function renderLlmsFull(stats: PortalStats, tested: GameRow[]): string {
         "",
         `Short version: ${ORIGIN}/llms.txt`,
         "",
+        LINEAGE,
+        "",
         ...statusSection(stats),
         "",
         "## Tier definitions",
         "",
         ...TIER_ORDER.map((k) => `- **${TIERS[k].label}**: ${TIERS[k].desc}`),
         "",
-        "Tiers marked (community-reported) come from an anonymous report and have not been confirmed by the project.",
+        `Tiers marked (community-reported) are the middle rating from at least ${COMMUNITY_QUORUM} separate anonymous reporters and have not been confirmed by the project. Tiers marked (initial check only) rest on one short gameplay check with no frame rate or screenshot recorded.`,
         "",
         ...REQUIREMENTS,
         "",
@@ -287,7 +298,7 @@ export function renderLlmsFull(stats: PortalStats, tested: GameRow[]): string {
         "",
         `## Tested games (${fmtInt(tested.length)})`,
         "",
-        "FPS is the average over a gameplay window on the project's test PCs. Rows without a figure passed a gameplay check but have not been benchmarked. Each title's Markdown page has frame times, the scene and hardware tested, and reports.",
+        "FPS is the average over a gameplay window on the project's test PCs. Rows without a figure have not been benchmarked. Each title's Markdown page has frame times, the scene and hardware tested, and reports.",
         "",
         "| Title | Console | Tier | Measured | Version | Known issues | Title ID |",
         "|---|---|---|---|---|---|---|",
@@ -481,6 +492,11 @@ export function buildOpenApi(version: string): Record<string, unknown> {
                     properties: {
                         total_games: { type: "integer" },
                         tested_games: { type: "integer" },
+                        measured_games: { type: "integer", description: "Tested titles with a measured frame rate" },
+                        initial_check_games: {
+                            type: "integer",
+                            description: "Tested titles with only a first gameplay check on record",
+                        },
                         consoles: { $ref: "#/components/schemas/ConsoleCounts" },
                         tested_consoles: { $ref: "#/components/schemas/ConsoleCounts" },
                         statuses: { $ref: "#/components/schemas/TierCounts" },

@@ -5,8 +5,9 @@ type: software
 title: "SwitchEmu (ryujinx-rust)"
 abstract: >-
   An open-source Nintendo Switch and Nintendo Switch 2 emulator written in Rust,
-  with an AArch64/AArch32 JIT and Vulkan and OpenGL renderers. It is a Rust port
-  of the C# emulator Ryujinx with Switch 2 support added.
+  with an AArch64/AArch32 JIT and Vulkan and OpenGL renderers. The Switch 1 core
+  is a Rust port of the C# emulator Ryujinx. Switch 2 support, native 4K mode,
+  Big Picture mode, and the cheat engine are clean-room additions.
 authors:
   - family-names: Northrup
     given-names: Randy
@@ -30,4 +31,4 @@ references:
     authors:
       - name: "Ryujinx Team and Contributors"
     license: MIT
-    notes: "Original C# emulator that SwitchEmu is ported from."
+    notes: "C# emulator that the Switch 1 core of SwitchEmu is ported from."

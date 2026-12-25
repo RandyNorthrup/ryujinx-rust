@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>High-performance Nintendo Switch &amp; Switch 2 (Ounce) emulator written from the ground up in Rust.</strong><br/>
+  <strong>High-performance Nintendo Switch &amp; Switch 2 (Ounce) emulator written in Rust.</strong><br/>
   ARMeilleure AArch64/AArch32 JIT • Maxwell &amp; Ampere (T239) GPU • SPIR-V/GLSL Translator • Vulkan GPL &amp; OpenGL • Switch 2 Big Picture UI • 31 Workspace Crates
 </p>
 
@@ -114,7 +114,7 @@
   </tr>
 </table>
 
-### Switch 1 Real Hardware Vulkan Live 3D Gameplay Renders (`102 / 102` Verified • Native 4K & 1080p)
+### Switch 1 Real Hardware Vulkan Live 3D Gameplay Renders (Native 4K & 1080p)
 
 All screenshots below are captured directly inside active live 3D in-game gameplay on real Vulkan hardware (**zero title-screen or menu captures**):
 
@@ -326,7 +326,7 @@ Every commit, branch, release tag, and wiki edit is mirrored automatically acros
 
 | Service / Provider | URL / Repository | Role |
 |---|---|---|
-| **Compatibility Portal** | https://compat.switchemu.dev (`web/compat-portal/`) | Cloudflare Workers + D1 live database of 119/119 verified Switch 1 & 2 titles & community reports |
+| **Compatibility Portal** | https://compat.switchemu.dev (`web/compat-portal/`) | Cloudflare Workers + D1 live database of Switch 1 & 2 titles, project test results & community reports |
 | **GitHub** | https://github.com/RandyNorthrup/ryujinx-rust ([Wiki](https://github.com/RandyNorthrup/ryujinx-rust/wiki)) | Primary development, CI/CD, Issues, Discussions, Releases |
 | **Self-Hosted Forgejo (`git.switchemu.dev`)** | https://git.switchemu.dev/RandyNorthrup/ryujinx-rust ([Wiki](https://git.switchemu.dev/RandyNorthrup/ryujinx-rust/wiki)) | Independent Railway-hosted Forgejo mirror, linked from the project site at https://switchemu.dev |
 | **Cloudflare Artifacts** | `switchemu/ryujinx-rust` & `switchemu/ryujinx-rust-wiki` | 3rd independent edge Git backup synced on every push + every 6 hours |
@@ -336,7 +336,7 @@ Every commit, branch, release tag, and wiki edit is mirrored automatically acros
 ## Documentation & Community
 
 - **[Discord Community](https://discord.gg/UJwzDaa5aY)** — Live setup help (`#support`), Switch 2 discussion (`#switch-2-discussion`), compatibility chat, `#bug-reports`, `#crash-dumps`, and `#development`
-- **[Compatibility Portal](https://compat.switchemu.dev)** — Search all 119 Switch 1 & Switch 2 titles, inspect live screenshots, view uploaded diagnostic dumps, and submit community test results
+- **[Compatibility Portal](https://compat.switchemu.dev)** — Search the Switch 1 & Switch 2 catalog, inspect live screenshots, view uploaded diagnostic dumps, and submit community test results
 - **[Report a Bug or Crash Dump](https://github.com/RandyNorthrup/ryujinx-rust/issues/new/choose)** — Or click **Support** inside SwitchEmu (or `BUG` in Big Picture Mode) to upload a privacy-sanitized diagnostic bundle and open a pre-filled GitHub Issue
 - **[Wiki Home](https://github.com/RandyNorthrup/ryujinx-rust/wiki)** ([Self-Hosted Mirror](https://git.switchemu.dev/RandyNorthrup/ryujinx-rust/wiki)) — Setup, Controls, Tuning, Compatibility & Troubleshooting
 - **[Architecture](docs/ARCHITECTURE.md)** & **[Assurance Case](docs/ASSURANCE_CASE.md)** — Crate topology, trust boundaries, threat model & security review log
@@ -350,4 +350,9 @@ Every commit, branch, release tag, and wiki edit is mirrored automatically acros
 
 This repository contains **zero** copyrighted Nintendo code, firmware, cryptographic keys, or game files. Users must provide legally dumped system keys, firmware, and software from their own Nintendo Switch / Switch 2 hardware.
 
-Licensed under the **[MIT License](LICENSE)** (`SPDX-License-Identifier: MIT`).
+### Where the Code Comes From
+
+- **Ported**: The Switch 1 core is a Rust port of Ryujinx, the MIT-licensed emulator written in C#. Ryujinx was also the reference for testing and debugging. [FAITHFULNESS_AUDIT.md](FAITHFULNESS_AUDIT.md) records how the port compares with the original.
+- **Clean-room**: Switch 2 support, native 4K mode, Big Picture mode, and the cheat engine were added on top of that core and were not ported from Ryujinx. The Switch 2 GPU code follows public NVIDIA documentation and the MIT-licensed Mesa drivers.
+
+Licensed under the **[MIT License](LICENSE)** (`SPDX-License-Identifier: MIT`), which carries the Ryujinx copyright notice.

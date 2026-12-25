@@ -29,7 +29,7 @@ Every number on these pages comes from D1 at request time. Never hardcode counts
 | `/llms.txt`, `/llms-full.txt` | Project and compatibility summary for AI agents | `src/feeds.ts` |
 | `/openapi.json`, `/.well-known/api-catalog` | OpenAPI 3.1 description of the public API | `src/feeds.ts` |
 
-- **Honesty rules** live in `src/data.ts`: tiers set only by anonymous reports are labeled "community-reported", results under half of the console's refresh target carry a caveat, and titles without official catalog metadata are `noindex` and left out of sitemaps.
+- **Honesty rules** live in `src/data.ts`: one report never rates a title (`communityTier()` needs three separate reporters, takes the middle rating, and never awards `Perfect`), community tiers are labeled "community-reported", project ratings with no frame rate or screenshot are labeled "initial check only", results under half of the console's refresh target carry a caveat, and titles without official catalog metadata are `noindex` and left out of sitemaps.
 - **Caching**: pages and read endpoints send `max-age=300, s-maxage=900` and use the Workers Cache API, keyed per deployment. A request with `Cache-Control: no-cache` skips that cache.
 - **IndexNow**: the Worker pings participating search engines when a catalog title gets a report and once a day for changed tested titles. After a content change, run `npm run indexnow` (add `-- --dry-run` to preview or `-- --all` for the whole catalog).
 
@@ -61,3 +61,5 @@ npm test
 npm run db:migrate:remote
 npm run deploy
 ```
+
+Corrections to rows that a migration already inserted live in `scripts/data-fixes/`. Each file explains what was wrong and how to apply it. A database built from the migrations alone needs them too.

@@ -173,10 +173,33 @@ test("slow titles are flagged so Playable is not read as full speed", async () =
 });
 
 test("untested pages say so and never invent results", async () => {
-    const html = await text(`/game/${XSS_ID}`);
+    const html = await text("/game/nsuid-70020000000001");
     assert.match(html, /Not tested yet\./);
     assert.match(html, /Compatibility on SwitchEmu — Untested \|/);
     assert.ok(!html.includes('id="telemetry"'));
+    // One community report is shown, but it does not rate the title.
+    const reported = await text(`/game/${XSS_ID}`);
+    assert.match(reported, /No rating yet\./);
+    assert.match(reported, /Compatibility on SwitchEmu — Untested \|/);
+    assert.match(reported, /1 community report so far/);
+});
+
+test("ratings with no frame rate or screenshot behind them are marked provisional", async () => {
+    const { games } = await (await get("/api/games?tested=only&sort=name&limit=100")).json();
+    const thin = games.find(
+        (g) => g.verified_scene && !g.screenshot_url && g.verified_fps_unbounded == null && g.verified_fps_switch == null
+    );
+    assert.ok(thin, "seed data should contain an initial check");
+    const html = await text(`/game/${thin.title_id}`);
+    assert.match(html, /Playable \(initial check only\)/);
+    assert.match(html, /treat this rating as provisional/);
+    assert.ok(!(await text("/game/0100535012974000")).includes("initial check only)"), "Hades is measured");
+    assert.ok(stats.initial_check_games > 0 && stats.measured_games > 0);
+    assert.ok(stats.initial_check_games + stats.measured_games <= stats.tested_games);
+    const sentence = `${stats.measured_games} have a measured frame rate and ${stats.initial_check_games} have had only`;
+    for (const p of ["/", "/llms.txt", "/llms-full.txt"]) {
+        assert.ok((await text(p)).includes(sentence), p);
+    }
 });
 
 test("a run rated above the title's tier never reads as the current tier", async () => {
@@ -307,7 +330,7 @@ test("homepage is server-rendered with live numbers, links and structured data",
     assert.ok(node(html, "Dataset").description.includes(stats.tested_games.toLocaleString("en-US")));
     assert.equal(node(html, "SoftwareApplication").offers.price, "0");
     const faq = node(html, "FAQPage").mainEntity;
-    assert.equal(faq.length, 5);
+    assert.equal(faq.length, 6);
     const visible = html.replace(/<script[\s\S]*?<\/script>/g, "");
     for (const q of faq) assert.ok(visible.includes(`<h3>${q.name}</h3>`), "FAQ markup must match visible text");
 });
@@ -458,7 +481,37 @@ test("a new report shows up at once when the client bypasses the cache", async (
     assert.equal(res.status, 201);
     const fresh = await (await get("/api/stats", { headers: { "Cache-Control": "no-cache" } })).json();
     assert.equal(fresh.total_reports, stats.total_reports + 1);
-    assert.match(await text(`/game/${XSS_ID}`), /Menus \(community-reported\)/);
+    // The same person reporting again never adds up to a rating.
+    assert.match(await text(`/game/${XSS_ID}`), /No rating yet\./);
+    assert.equal(fresh.tested_games, stats.tested_games);
+});
+
+test("three separate reporters give an untested title a community rating, never Perfect", async () => {
+    const id = "nsuid-70020000000002";
+    const report = (ip, status, title_id = id) =>
+        get("/api/reports", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "CF-Connecting-IP": ip, "X-Forwarded-For": ip },
+            body: JSON.stringify({
+                title_id, title_name: "Fixture", console: "switch1", status,
+                emulator_version: "0.4.0", os: "Linux", gpu_model: "RX 7800 XT",
+            }),
+        });
+    const current = async (title) => (await (await get(`/api/games/${title}`)).json()).game;
+    for (const ip of ["198.51.100.1", "198.51.100.1", "198.51.100.2"]) {
+        assert.equal((await report(ip, "perfect")).status, 201);
+        assert.equal((await current(id)).status, "untested");
+    }
+    assert.equal((await report("198.51.100.3", "perfect")).status, 201);
+    assert.equal((await current(id)).status, "playable");
+    assert.match(await text(`/game/${id}`), /Playable \(community-reported\)/);
+
+    // A tier set by project testing is never moved by reports.
+    const hades = "0100535012974000";
+    for (const ip of ["198.51.100.1", "198.51.100.2", "198.51.100.3"]) {
+        assert.equal((await report(ip, "nothing", hades)).status, 201);
+    }
+    assert.equal((await current(hades)).status, "playable");
 });
 
 test("static files carry security headers, and the IndexNow key file matches the configured key", async () => {

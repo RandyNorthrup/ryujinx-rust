@@ -4,12 +4,15 @@
 
 import type { GameRow } from "./index.ts";
 import {
+    COMMUNITY_QUORUM,
+    evidenceSentence,
     fpsPhrase,
     gameSummary,
     HUB_PAGE_SIZE,
     isCatalogTitle,
     isCommunityReport,
     isCommunityTier,
+    isInitialCheck,
     resolutionLabel,
     reportTierNote,
     speedCaveat,
@@ -26,6 +29,7 @@ import {
     gameMdUrl,
     gameUrl,
     LEGAL_NOTE,
+    LINEAGE,
     LINKS,
     ORIGIN,
     SOCIAL_IMAGE,
@@ -354,10 +358,13 @@ export function renderGameHtml(data: GamePageData, version: string, assetVersion
     };
 
     const verdict =
-        game.status === "untested"
-            ? `<p><strong>Not tested yet.</strong> ${h(game.name)} is in the ${h(consoleLong(game.console))} catalog, but nobody has reported how it runs on SwitchEmu. Its compatibility is unknown.</p>`
-            : `<p><strong>${h(tierLabel(game))}.</strong> ${h(tierOf(game.status).desc)}</p>
-                ${isCommunityTier(game) ? `<p class="muted">This tier comes from a community report. The project has not confirmed it.</p>` : ""}
+        game.status === "untested" && reports.length
+            ? `<p><strong>No rating yet.</strong> The project has not tested ${h(game.name)}. Community reports are listed below. A community rating needs ${COMMUNITY_QUORUM} separate reporters.</p>`
+            : game.status === "untested"
+              ? `<p><strong>Not tested yet.</strong> ${h(game.name)} is in the ${h(consoleLong(game.console))} catalog, but nobody has reported how it runs on SwitchEmu. Its compatibility is unknown.</p>`
+              : `<p><strong>${h(tierLabel(game))}.</strong> ${h(tierOf(game.status).desc)}</p>
+                ${isCommunityTier(game) ? `<p class="muted">This tier comes from community reports. The project has not confirmed it.</p>` : ""}
+                ${isInitialCheck(game) ? `<p>The project ran one short gameplay check${game.verified_version ? ` on v${h(game.verified_version)}` : ""}. No frame rate, screenshot, or longer session has been recorded, so treat this rating as provisional.</p>` : ""}
                 ${fps ? `<p>Measured <strong>${h(fps)}</strong>. ${h(caveat ?? "")}</p>` : `<p class="muted">No frame rate has been measured for this title yet.</p>`}
                 ${game.verified_scene ? `<p><strong>What was tested:</strong> ${h(game.verified_scene)}</p>` : ""}
                 ${game.notes && game.notes !== game.verified_scene ? `<p class="muted">${h(game.notes)}</p>` : ""}`;
@@ -686,6 +693,10 @@ export function buildFaq(stats: PortalStats, range: FpsRange): { q: string; a: s
             a: `SwitchEmu (ryujinx-rust) is a free, MIT-licensed emulator for Nintendo Switch and Nintendo Switch 2 software. It is written in Rust and runs on Windows and Linux PCs. ${LEGAL_NOTE}`,
         },
         {
+            q: "Is SwitchEmu a port of Ryujinx?",
+            a: `Partly. ${LINEAGE}`,
+        },
+        {
             q: "Does SwitchEmu support Nintendo Switch 2 games?",
             a: `Yes. ${fmtInt(s2Tested)} of the ${fmtInt(stats.consoles.switch2 ?? 0)} Switch 2 titles in this catalog have been tested, and ${fmtInt(s2.playable ?? 0)} of those are rated Playable. The rest are untested.${spread}`,
         },
@@ -695,11 +706,11 @@ export function buildFaq(stats: PortalStats, range: FpsRange): { q: string; a: s
         },
         {
             q: "How are the compatibility tiers defined?",
-            a: "Playable means live gameplay works, possibly with minor glitches, slowdowns, or untested late-game areas. In-Game means gameplay starts but has notable bugs. Menus means it reaches the title screen or menus only. Boots means it shows logos and then hangs or crashes. Nothing means it does not start. Perfect is reserved for games finished start to end with no issues. Untested means nobody has tried it yet. Playable does not mean full speed, so check the measured FPS on each game's page.",
+            a: `Playable means live gameplay works, possibly with minor glitches, slowdowns, or untested late-game areas. In-Game means gameplay starts but has notable bugs. Menus means it reaches the title screen or menus only. Boots means it shows logos and then hangs or crashes. Nothing means it does not start. Perfect is reserved for games finished start to end with no issues. Untested means nobody has tried it yet. Playable does not mean full speed, so check the measured FPS on each game's page. ${evidenceSentence(stats)}`,
         },
         {
             q: "How do I submit a compatibility report?",
-            a: "Use the Submit Report button on this site, or the report option inside SwitchEmu, which fills in your hardware for you. No account is needed, and user names, file paths, and keys are stripped from logs before upload.",
+            a: `Use the Submit Report button on this site, or the report option inside SwitchEmu, which fills in your hardware for you. No account is needed, and user names, file paths, and keys are stripped from logs before upload. Your report appears on the game's page. A title the project has not tested gets a community rating once ${COMMUNITY_QUORUM} separate reporters have tried it.`,
         },
     ];
 }
@@ -715,6 +726,7 @@ function renderCard(g: GameRow): string {
     const reports = g.report_count ?? 0;
     const metrics = [
         fps != null ? `<span class="badge badge-metric">${fps.toFixed(1)} FPS</span>` : "",
+        isInitialCheck(g) ? `<span class="badge badge-metric">Initial check only</span>` : "",
         g.release_date ? `<span class="badge badge-metric">${h(g.release_date.slice(0, 4))}</span>` : "",
         reports > 0 ? `<span class="badge badge-metric">${plural(reports, "report")}</span>` : "",
     ].join("");
@@ -752,7 +764,7 @@ function homeJsonLd(stats: PortalStats, faq: { q: string; a: string }[]): unknow
                 "@type": "Dataset",
                 "@id": `${ORIGIN}/#dataset`,
                 name: "SwitchEmu Nintendo Switch and Switch 2 compatibility database",
-                description: `Compatibility status of ${fmtInt(stats.total_games)} Nintendo Switch and Nintendo Switch 2 titles on the SwitchEmu emulator. ${fmtInt(stats.tested_games)} titles have been tested; the rest are listed as untested. Tested entries include a tier, known issues and, where measured, frame rate, frame times and memory use.`,
+                description: `Compatibility status of ${fmtInt(stats.total_games)} Nintendo Switch and Nintendo Switch 2 titles on the SwitchEmu emulator. ${fmtInt(stats.tested_games)} titles have been tested; the rest are listed as untested. ${evidenceSentence(stats)} Tested entries include a tier, known issues and, where measured, frame rate, frame times and memory use.`,
                 url: `${ORIGIN}/`,
                 isAccessibleForFree: true,
                 creator: { "@id": ORG_ID },

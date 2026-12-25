@@ -3,6 +3,7 @@
 // SwitchEmu Compatibility Database & Community Report Portal (Cloudflare Worker)
 
 import {
+    communityTier,
     countCatalog,
     isCatalogTitle,
     loadFeatured,
@@ -570,26 +571,13 @@ async function handleSubmitReport(request: Request, env: AppEnv, ctx: ExecutionC
         ? new Date(Date.now() + 90 * 86_400_000).toISOString().replace("T", " ").slice(0, 19)
         : null;
 
-    // Promote an 'untested' catalog title on first community report, or insert brand-new titles.
+    // A single report never rates a title. New titles start as untested; see communityTier().
     await env.DB.prepare(
-        `INSERT INTO games (title_id, name, console, format, status, display_version, notes, verified_version, tested)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)
-         ON CONFLICT(title_id) DO UPDATE SET
-             status = CASE WHEN games.status = 'untested' THEN excluded.status ELSE games.status END,
-             tested = 1,
-             verified_version = CASE WHEN games.verified_version = '' THEN excluded.verified_version ELSE games.verified_version END,
-             updated_at = datetime('now')`
+        `INSERT INTO games (title_id, name, console, format, status, display_version, tested)
+         VALUES (?1, ?2, ?3, ?4, 'untested', ?5, 0)
+         ON CONFLICT(title_id) DO UPDATE SET updated_at = datetime('now')`
     )
-        .bind(
-            titleId,
-            titleName,
-            consoleFamily,
-            consoleFamily === "switch2" ? "NUP (S2)" : "NSP",
-            status,
-            gameVersion,
-            notes || "Community submitted report.",
-            emuVersion
-        )
+        .bind(titleId, titleName, consoleFamily, consoleFamily === "switch2" ? "NUP (S2)" : "NSP", gameVersion)
         .run();
 
     await env.DB.prepare(
@@ -621,6 +609,21 @@ async function handleSubmitReport(request: Request, env: AppEnv, ctx: ExecutionC
             ipHash
         )
         .run();
+
+    const all = await env.DB.prepare(
+        "SELECT id, status, reporter_hash FROM reports WHERE title_id = ?1 ORDER BY created_at, rowid"
+    )
+        .bind(titleId)
+        .all<{ id: string; status: string; reporter_hash: string }>();
+    const tier = communityTier(all.results);
+    if (tier) {
+        // Rows with a verified_scene were rated by the project, so reports never change them.
+        await env.DB.prepare(
+            "UPDATE games SET status = ?2, tested = 1, verified_version = ?3 WHERE title_id = ?1 AND verified_scene = ''"
+        )
+            .bind(titleId, tier, emuVersion)
+            .run();
+    }
 
     console.log(
         JSON.stringify({

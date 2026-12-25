@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Randy Northrup
 // Renders the landing page, 404 page, robots.txt, sitemap.xml and llms.txt.
 
-import { fpsPhrase, measuredFps, resolutionLabel, tierLabel } from "../../compat-portal/src/data.ts";
+import { evidenceSentence, fpsPhrase, measuredFps, resolutionLabel, tierLabel } from "../../compat-portal/src/data.ts";
 import type { GameRow } from "../../compat-portal/src/index.ts";
 import {
     escapeHtml as h,
@@ -13,7 +13,15 @@ import {
     toIso,
 } from "../../compat-portal/src/lib/text.ts";
 import { organizationNode, softwareNode } from "../../compat-portal/src/pages.ts";
-import { consoleShort, gameMdUrl, gameUrl, LEGAL_NOTE, ORIGIN as COMPAT, TIERS } from "../../compat-portal/src/site.ts";
+import {
+    consoleShort,
+    gameMdUrl,
+    gameUrl,
+    LEGAL_NOTE,
+    LINEAGE,
+    ORIGIN as COMPAT,
+    TIERS,
+} from "../../compat-portal/src/site.ts";
 import {
     CAPTURES,
     DESCRIPTION,
@@ -54,7 +62,7 @@ function buildFaq(live: LiveData | null): Faq[] {
         },
         {
             q: "Is SwitchEmu the same as Ryujinx?",
-            a: "No. SwitchEmu (repository name ryujinx-rust) is a separate project. It is a Rust port of Ryujinx, the MIT-licensed emulator written in C#, with Switch 2 support added. The Ryujinx team does not run or support it.",
+            a: `No. SwitchEmu (repository name ryujinx-rust) is a separate project, and the Ryujinx team does not run or support it. ${LINEAGE}`,
         },
         {
             q: "Is it free?",
@@ -118,7 +126,7 @@ function statusLine(live: LiveData | null): string {
         return `<p>Every result is public, including the slow ones. Look a game up before you set anything up.</p>`;
     }
     const s = live.stats;
-    return `<p><strong>${fmtInt(s.tested_games)} of ${fmtInt(s.total_games)}</strong> cataloged games have been tested: ${fmtInt(s.tested_consoles.switch1 ?? 0)} for Switch and ${fmtInt(s.tested_consoles.switch2 ?? 0)} for Switch 2. ${fmtInt(s.statuses.playable ?? 0)} are rated Playable and ${fmtInt(s.statuses.perfect ?? 0)} Perfect. Everything else is listed as untested, because nobody has tried it yet.</p>`;
+    return `<p><strong>${fmtInt(s.tested_games)} of ${fmtInt(s.total_games)}</strong> cataloged games have been tested: ${fmtInt(s.tested_consoles.switch1 ?? 0)} for Switch and ${fmtInt(s.tested_consoles.switch2 ?? 0)} for Switch 2. ${fmtInt(s.statuses.playable ?? 0)} are rated Playable and ${fmtInt(s.statuses.perfect ?? 0)} Perfect. ${h(evidenceSentence(s))} Everything else is listed as untested.</p>`;
 }
 
 function switch2Section(live: LiveData | null): string {
@@ -387,8 +395,9 @@ Live counts are unavailable right now. Read them from ${COMPAT}/api/stats.
 `;
     return `# SwitchEmu
 
-> SwitchEmu (repository name: ryujinx-rust) is a free, MIT-licensed emulator for Nintendo Switch and Nintendo Switch 2 software. It is a Rust port of the C# emulator Ryujinx with Switch 2 support added, and runs on 64-bit Windows and Linux PCs.
+> SwitchEmu (repository name: ryujinx-rust) is a free, MIT-licensed emulator for Nintendo Switch and Nintendo Switch 2 software. It is written in Rust and runs on 64-bit Windows and Linux PCs.
 
+- ${m(LINEAGE)}
 - Not affiliated with Nintendo or the Ryujinx team
 - ${m(LEGAL_NOTE)}
 - There are no macOS or Android builds

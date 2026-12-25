@@ -3,12 +3,16 @@
 // D1 reads behind the SEO and agent-facing pages, plus the honest wording derived from them.
 
 import type { AppEnv, GameRow, ReportRow } from "./index.ts";
-import { clip, plural } from "./lib/text.ts";
+import { clip, fmtInt, plural } from "./lib/text.ts";
 import { nameWithConsole, tierOf } from "./site.ts";
 
 export interface PortalStats {
     total_games: number;
     tested_games: number;
+    /** Tested titles with a measured frame rate. */
+    measured_games: number;
+    /** Tested titles with nothing recorded beyond a first gameplay check. */
+    initial_check_games: number;
     consoles: Record<string, number>;
     tested_consoles: Record<string, number>;
     statuses: Record<string, number>;
@@ -45,10 +49,22 @@ export async function loadStats(env: AppEnv): Promise<PortalStats> {
         env.DB.prepare(
             `SELECT console, status, COUNT(*) AS n,
                     SUM(verified_fps_unbounded IS NOT NULL OR screenshot_url IS NOT NULL) AS media,
+                    SUM(COALESCE(verified_fps_unbounded, verified_fps_switch) IS NOT NULL) AS measured,
+                    SUM(COALESCE(verified_fps_unbounded, verified_fps_switch) IS NULL
+                        AND COALESCE(screenshot_url, '') = '' AND verified_scene != '') AS initial,
                     SUM(COALESCE(box_art_url, '') != '') AS art,
                     MAX(updated_at) AS updated
              FROM games GROUP BY console, status`
-        ).all<{ console: string; status: string; n: number; media: number; art: number; updated: string }>(),
+        ).all<{
+            console: string;
+            status: string;
+            n: number;
+            media: number;
+            measured: number;
+            initial: number;
+            art: number;
+            updated: string;
+        }>(),
         env.DB.prepare("SELECT id FROM reports").all<{ id: string }>(),
     ]);
 
@@ -64,6 +80,8 @@ export async function loadStats(env: AppEnv): Promise<PortalStats> {
     const stats: PortalStats = {
         total_games: 0,
         tested_games: 0,
+        measured_games: 0,
+        initial_check_games: 0,
         consoles: { switch1: 0, switch2: 0 },
         tested_consoles: { switch1: 0, switch2: 0 },
         statuses: emptyTiers(),
@@ -86,6 +104,8 @@ export async function loadStats(env: AppEnv): Promise<PortalStats> {
         tiers[row.status] = (tiers[row.status] ?? 0) + row.n;
         if (row.status !== "untested") {
             stats.tested_games += row.n;
+            stats.measured_games += row.measured;
+            stats.initial_check_games += row.initial;
             stats.tested_consoles[row.console] = (stats.tested_consoles[row.console] ?? 0) + row.n;
         }
         stats.verified_media_count += row.media;
@@ -202,6 +222,7 @@ export type HubRow = Pick<
     | "verified_resolution"
     | "verified_scene"
     | "verified_version"
+    | "screenshot_url"
 >;
 
 export async function loadHub(env: AppEnv, hub: HubKey, page: number): Promise<{ total: number; rows: HubRow[] }> {
@@ -209,7 +230,7 @@ export async function loadHub(env: AppEnv, hub: HubKey, page: number): Promise<{
         env.DB.prepare(`SELECT COUNT(*) AS n FROM games WHERE ${HUB_WHERE[hub]}`).first<{ n: number }>(),
         env.DB.prepare(
             `SELECT title_id, name, publisher, console, status, release_date, verified_fps_unbounded,
-                    verified_fps_switch, verified_resolution, verified_scene, verified_version
+                    verified_fps_switch, verified_resolution, verified_scene, verified_version, screenshot_url
              FROM games WHERE ${HUB_WHERE[hub]}
              ORDER BY tested DESC, name COLLATE NOCASE, title_id LIMIT ?1 OFFSET ?2`
         )
@@ -261,16 +282,53 @@ export async function loadRecentlyUpdated(env: AppEnv, hours: number): Promise<s
 // Honest wording
 // ---------------------------------------------------------------------------------------------
 
-type TierFields = Pick<GameRow, "status" | "verified_scene">;
+type TierFields = Pick<
+    GameRow,
+    "status" | "verified_scene" | "verified_fps_unbounded" | "verified_fps_switch" | "screenshot_url"
+>;
 
-/** A tier set only by an anonymous report must never read as if the project had verified it. */
-export function isCommunityTier(g: TierFields): boolean {
+/** A tier that comes from community reports must never read as if the project had verified it. */
+export function isCommunityTier(g: Pick<TierFields, "status" | "verified_scene">): boolean {
     return g.status !== "untested" && g.verified_scene === "";
+}
+
+/** Rated by the project after one short check, with no frame rate or screenshot to back it up. */
+export function isInitialCheck(g: TierFields): boolean {
+    return g.status !== "untested" && !isCommunityTier(g) && measuredFps(g) === null && !g.screenshot_url;
 }
 
 export function tierLabel(g: TierFields): string {
     const label = tierOf(g.status).label;
-    return isCommunityTier(g) ? `${label} (community-reported)` : label;
+    if (isCommunityTier(g)) {
+        return `${label} (community-reported)`;
+    }
+    return isInitialCheck(g) ? `${label} (initial check only)` : label;
+}
+
+/** Separate reporters needed before community reports can rate a title the project has not tested. */
+export const COMMUNITY_QUORUM = 3;
+const COMMUNITY_RANK = ["nothing", "boots", "menus", "ingame", "playable"];
+
+/**
+ * The middle rating across reporters, counting only each reporter's latest report, so one person
+ * cannot set or swing a tier. Null below the quorum. "Perfect" counts as Playable, because only
+ * project testing can award Perfect. Expects reports oldest first.
+ */
+export function communityTier(reports: { id: string; status: string; reporter_hash: string }[]): string | null {
+    const latest = new Map<string, number>();
+    for (const r of reports.filter(isCommunityReport)) {
+        latest.set(r.reporter_hash, COMMUNITY_RANK.indexOf(r.status === "perfect" ? "playable" : r.status));
+    }
+    if (latest.size < COMMUNITY_QUORUM) {
+        return null;
+    }
+    const ranks = [...latest.values()].sort((a, b) => a - b);
+    return COMMUNITY_RANK[ranks[(ranks.length - 1) >> 1] ?? 0] ?? null;
+}
+
+/** "32 have a measured frame rate; 81 have had only an initial gameplay check." */
+export function evidenceSentence(s: PortalStats): string {
+    return `Of the tested titles, ${fmtInt(s.measured_games)} have a measured frame rate and ${fmtInt(s.initial_check_games)} have had only an initial gameplay check.`;
 }
 
 /** Single runs can be rated higher or lower than the title. Say which rating is the current one. */
@@ -282,7 +340,7 @@ export function reportTierNote(game: TierFields, reports: Pick<ReportRow, "statu
 
 type FpsFields = Pick<GameRow, "verified_fps_unbounded" | "verified_fps_switch" | "verified_resolution">;
 
-export function measuredFps(g: FpsFields): { fps: number; mode: string } | null {
+export function measuredFps(g: Omit<FpsFields, "verified_resolution">): { fps: number; mode: string } | null {
     if (g.verified_fps_unbounded != null) {
         return { fps: g.verified_fps_unbounded, mode: "uncapped" };
     }
@@ -322,6 +380,9 @@ export function speedCaveat(g: FpsFields & Pick<GameRow, "switch_hw_target_hz">)
 /** One or two factual sentences about a title. Used for meta descriptions, Markdown and llms files. */
 export function gameSummary(game: GameRow, reportCount: number): string {
     const who = nameWithConsole(game.name, game.console);
+    if (game.status === "untested" && reportCount > 0) {
+        return `${who} has no SwitchEmu rating yet. The project has not tested it; ${plural(reportCount, "community report")} so far. Title ID ${game.title_id}.`;
+    }
     if (game.status === "untested") {
         return `${who} is in the SwitchEmu catalog but has not been tested yet, so its compatibility is unknown. Title ID ${game.title_id}. Tested it? Submit a report.`;
     }
@@ -333,7 +394,7 @@ export function gameSummary(game: GameRow, reportCount: number): string {
     } else if (fps) {
         parts.push(`${who} is rated ${tierOf(game.status).label} on SwitchEmu${version}. Measured ${fps}.`);
     } else {
-        parts.push(`${who} is rated ${tierOf(game.status).label} on SwitchEmu${version} after a gameplay check; no frame rate has been measured yet.`);
+        parts.push(`${who} is rated ${tierOf(game.status).label} on SwitchEmu${version} after ${isInitialCheck(game) ? "an initial check only" : "a gameplay check"}; no frame rate has been measured yet.`);
     }
     if (game.known_issues) {
         parts.push(`Known issues: ${clip(game.known_issues, 110)}`);

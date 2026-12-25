@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { COMMUNITY_QUORUM, communityTier } from "../src/data.ts";
 import { etagMatches, prefersMarkdown, restoreCached } from "../src/lib/http.ts";
 import { clip, escapeMd, escapeXml, jsonLdScript, toIso } from "../src/lib/text.ts";
 
@@ -65,4 +66,20 @@ test("restoreCached undoes the zone's browser TTL override and hides the helper 
     const res = restoreCached(hit);
     assert.equal(res.headers.get("cache-control"), "public, max-age=300, s-maxage=900");
     assert.equal(res.headers.get("x-stored-cache-control"), null);
+});
+
+test("communityTier needs a quorum, takes the middle rating and ignores repeats and lab runs", () => {
+    const uuid = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+    const reports = (...rows) => rows.map(([who, status], i) => ({ id: uuid(i), status, reporter_hash: who }));
+    assert.equal(COMMUNITY_QUORUM, 3);
+    assert.equal(communityTier(reports(["a", "playable"], ["b", "playable"])), null);
+    assert.equal(communityTier(reports(["a", "playable"], ["a", "playable"], ["a", "playable"])), null);
+    assert.equal(communityTier(reports(["a", "perfect"], ["b", "menus"], ["c", "ingame"])), "ingame");
+    assert.equal(communityTier(reports(["a", "perfect"], ["b", "perfect"], ["c", "nothing"])), "playable");
+    // Only the latest report from each person counts.
+    assert.equal(communityTier(reports(["a", "nothing"], ["b", "playable"], ["c", "boots"], ["a", "playable"])), "playable");
+    // An even number of reporters rounds down.
+    assert.equal(communityTier(reports(["a", "boots"], ["b", "menus"], ["c", "ingame"], ["d", "playable"])), "menus");
+    const lab = [{ id: "v040-lab", status: "playable", reporter_hash: "lab" }];
+    assert.equal(communityTier([...lab, ...reports(["a", "playable"], ["b", "playable"])]), null);
 });

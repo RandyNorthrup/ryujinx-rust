@@ -117,10 +117,14 @@
 
         const testedTotal = Math.max(1, data.tested_games ?? 0);
         const playableOrBetter = (data.statuses?.perfect ?? 0) + (data.statuses?.playable ?? 0);
-        const pct = ((playableOrBetter / testedTotal) * 100).toFixed(1);
         const untestedCount = data.statuses?.untested ?? 0;
+        // A browser may still hold a cached response from before these two counts existed. Leave them out then.
+        const evidence =
+            data.measured_games == null
+                ? ""
+                : `${fmtNum(data.measured_games)} with measured FPS • ${fmtNum(data.initial_check_games)} initial check only • `;
         $("distSummary").textContent =
-            `${fmtNum(playableOrBetter)} / ${fmtNum(data.tested_games)} tested (${pct}%) Playable • ${fmtNum(untestedCount)} catalog games untested`;
+            `${fmtNum(playableOrBetter)} of ${fmtNum(data.tested_games)} tested rated Playable • ${evidence}${fmtNum(untestedCount)} untested`;
 
         const bar = $("distBar");
         const legend = $("distLegend");
@@ -289,6 +293,14 @@
         return `<span class="badge badge-${esc(status)}">${esc(meta.label)}</span>`;
     }
 
+    // Keep in sync with isInitialCheck() in src/data.ts.
+    const isInitialCheck = (g) =>
+        g.status !== "untested" &&
+        Boolean(g.verified_scene) &&
+        g.verified_fps_unbounded == null &&
+        g.verified_fps_switch == null &&
+        !g.screenshot_url;
+
     function renderGames() {
         const container = $("gamesContainer");
         if (state.games.length === 0) {
@@ -313,7 +325,7 @@
                               ? `${g.verified_fps_switch.toFixed(1)} FPS`
                               : g.status === "untested"
                                 ? "—"
-                                : "Tested";
+                                : "Not measured";
                     return `<tr data-tid="${esc(g.title_id)}">
                         <td>
                             <div class="table-title-cell">
@@ -355,6 +367,9 @@
                     metrics.push(`<span class="badge badge-metric">${g.verified_fps_unbounded.toFixed(1)} FPS</span>`);
                 } else if (g.verified_fps_switch != null) {
                     metrics.push(`<span class="badge badge-metric">${g.verified_fps_switch.toFixed(1)} FPS</span>`);
+                }
+                if (isInitialCheck(g)) {
+                    metrics.push(`<span class="badge badge-metric">Initial check only</span>`);
                 }
                 if (g.release_date) {
                     metrics.push(`<span class="badge badge-metric">${esc(g.release_date.slice(0, 4))}</span>`);
@@ -467,6 +482,7 @@
                 <img class="detail-boxart" src="${esc(artUrl)}" data-fallback="${esc(artFallback)}" alt="${esc(game.name)} box art" width="180" height="180" referrerpolicy="no-referrer" />
                 <div class="detail-meta-list">
                     <div><strong>Compatibility Tier (${esc(tierInfo.label)}):</strong> <span class="muted">${esc(tierInfo.desc)}</span></div>
+                    ${isInitialCheck(game) ? `<div>One short gameplay check only. No frame rate, screenshot, or longer session has been recorded, so treat this rating as provisional.</div>` : ""}
                     ${game.verified_scene ? `<div><strong>Tested Gameplay Scene:</strong> ${esc(game.verified_scene)}</div>` : ""}
                     ${game.notes && game.notes !== game.verified_scene ? `<div class="muted">${esc(game.notes)}</div>` : ""}
                     ${game.known_issues ? `<div class="known-issues-box"><strong>Known Issues / Caveats:</strong> ${esc(game.known_issues)}</div>` : ""}
@@ -747,7 +763,7 @@
                     fb.textContent = body.error || "Submission failed.";
                     fb.className = "feedback err";
                 } else {
-                    fb.textContent = `Report published! ID: ${body.id.slice(0, 8)}… Thank you for contributing to SwitchEmu.`;
+                    fb.textContent = `Report published! ID: ${body.id.slice(0, 8)}… Thank you for contributing to SwitchEmu. Untested games get a community rating once 3 separate reporters have tried them.`;
                     fb.className = "feedback ok";
                     $("fNotes").value = "";
                     $("fLog").value = "";

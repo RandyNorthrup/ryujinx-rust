@@ -82,6 +82,10 @@ export function nameWithConsole(name: string, key: string): string {
     return name.toLowerCase().endsWith(suffix.toLowerCase()) ? name : `${name} ${suffix}`;
 }
 
+/** Where the code comes from. Matches LICENSE, FAITHFULNESS_AUDIT.md, and the notes in the source files. */
+export const LINEAGE =
+    "The Switch 1 core is a Rust port of Ryujinx, the MIT-licensed emulator written in C#, which was also the reference for testing and debugging. Switch 2 support, native 4K mode, Big Picture mode, and the cheat engine are clean-room work added on top: they were not ported from Ryujinx. The Switch 2 GPU code follows public NVIDIA documentation and the MIT-licensed Mesa drivers.";
+
 export const LEGAL_NOTE =
     "SwitchEmu ships no Nintendo code, firmware, keys, or games. You need keys, firmware, and titles dumped from your own console.";
 
