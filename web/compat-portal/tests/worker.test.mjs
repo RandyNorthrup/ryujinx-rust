@@ -124,3 +124,17 @@ test("SQL schema defines games, reports, rate_limits, dumps, honest tiers, and b
     assert.ok(html.includes('data-status="untested"'));
     assert.ok(html.includes('class="tier-guide"'));
 });
+
+test("the breakdown bar, its legend and the tier key share one set of colors", () => {
+    const read = (f) => fs.readFileSync(path.join(rootDir, "public", f), "utf8");
+    const css = read("styles.css");
+    const colors = new Set();
+    for (const tier of ["perfect", "playable", "ingame", "menus", "boots", "nothing", "untested"]) {
+        const defs = [...css.matchAll(new RegExp(`--dot-${tier}: (#[0-9a-f]{6});`, "g"))];
+        assert.equal(defs.length, 1, `--dot-${tier} must be defined once, for both themes`);
+        colors.add(defs[0][1]);
+        assert.ok(read("index.html").includes(`class="dot" style="background:var(--dot-${tier})"`), tier);
+    }
+    assert.equal(colors.size, 7, "every tier needs its own color");
+    assert.equal(read("app.js").match(/var\(--dot-\$\{key\}\)/g).length, 2);
+});

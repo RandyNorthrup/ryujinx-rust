@@ -7,37 +7,30 @@
     const STATUS_META = {
         playable: {
             label: "Playable",
-            color: "#22c55e",
             desc: "Playable in live gameplay; may have minor glitches, performance dips, or untested late-game sections.",
         },
         ingame: {
             label: "In-Game",
-            color: "#f59e0b",
             desc: "Enters live gameplay, but exhibits notable visual, audio, performance, or progression bugs.",
         },
         menus: {
             label: "Menus",
-            color: "#f97316",
             desc: "Boots to title screen, menus, or loading screens without reaching playable gameplay yet.",
         },
         boots: {
             label: "Boots",
-            color: "#ef4444",
             desc: "Displays boot logos or crashes/hangs shortly after launch.",
         },
         nothing: {
             label: "Nothing",
-            color: "#b91c1c",
             desc: "Black screen, immediate crash, or fails to boot.",
         },
         perfect: {
             label: "Perfect",
-            color: "#06b6d4",
             desc: "Strictly reserved for titles proven 100% start-to-finish with zero visual, audio, save, or stability issues.",
         },
         untested: {
             label: "Untested",
-            color: "#64748b",
             desc: "Listed in the official Switch 1 & Switch 2 library — not yet tested on SwitchEmu.",
         },
     };
@@ -131,7 +124,7 @@
         bar.innerHTML = "";
         legend.innerHTML = "";
 
-        // Show honest breakdown bar across TESTED games so Untested doesn't hide real progress
+        // Break down tested games only, because untested ones would fill the whole bar
         for (const key of TESTED_ORDER) {
             const meta = STATUS_META[key];
             const count = data.statuses?.[key] ?? 0;
@@ -140,7 +133,7 @@
                 seg.type = "button";
                 seg.className = "dist-seg";
                 seg.style.width = `${(count / testedTotal) * 100}%`;
-                seg.style.background = meta.color;
+                seg.style.background = `var(--dot-${key})`;
                 seg.title = `${meta.label}: ${fmtNum(count)} tested titles`;
                 seg.addEventListener("click", () => selectStatus(key));
                 bar.appendChild(seg);
@@ -152,7 +145,7 @@
             const count = data.statuses?.[key] ?? 0;
             const item = document.createElement("span");
             item.className = "dist-legend-item";
-            item.innerHTML = `<span class="dot" style="background:${meta.color}"></span><strong>${meta.label}</strong> ${fmtNum(count)}`;
+            item.innerHTML = `<span class="dot" style="background:var(--dot-${key})"></span><strong>${meta.label}</strong> ${fmtNum(count)}`;
             item.addEventListener("click", () => selectStatus(key));
             legend.appendChild(item);
         }

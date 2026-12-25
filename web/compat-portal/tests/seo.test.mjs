@@ -134,7 +134,7 @@ test("every tested page in the sitemap returns 200 with its own canonical and a 
     assert.equal(titles.size, urls.length);
 });
 
-test("game page serves complete, honest HTML without JavaScript", async () => {
+test("game page serves complete HTML without JavaScript", async () => {
     const { games } = await (await get("/api/games?console=switch2&tested=only&limit=100")).json();
     const g = games.find((x) => x.verified_fps_unbounded != null && x.screenshot_url && x.known_issues);
     const res = await get(`/game/${g.title_id}`);

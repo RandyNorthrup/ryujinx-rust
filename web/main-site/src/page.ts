@@ -123,7 +123,7 @@ const FOOTER = `<footer><div class="wrap">
 
 function statusLine(live: LiveData | null): string {
     if (!live) {
-        return `<p>Every result is public, including the slow ones. Look a game up before you set anything up.</p>`;
+        return `<p>Look a game up before you set anything up.</p>`;
     }
     const s = live.stats;
     return `<p><strong>${fmtInt(s.tested_games)} of ${fmtInt(s.total_games)}</strong> cataloged games have been tested: ${fmtInt(s.tested_consoles.switch1 ?? 0)} for Switch and ${fmtInt(s.tested_consoles.switch2 ?? 0)} for Switch 2. ${fmtInt(s.statuses.playable ?? 0)} are rated Playable and ${fmtInt(s.statuses.perfect ?? 0)} Perfect. ${h(evidenceSentence(s))} Everything else is listed as untested.</p>`;

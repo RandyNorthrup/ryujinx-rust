@@ -14,7 +14,7 @@ Full-stack Switch 1 & Switch 2 compatibility database and zero-account community
   - Strict CSP, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, and `Permissions-Policy` headers on every response.
   - 64 KiB JSON body cap for `/api/reports`, 256 KiB cap for `/api/dumps`, and 12 submissions/hour/IP sliding-window rate limit.
 - **Catalog & Downloads**:
-  - Hosts the full Switch 1 & Switch 2 catalog (live counts: [`/api/stats`](https://compat.switchemu.dev/api/stats)) with official box art, honest Lichii-style status tiers (`Playable`, `In-Game`, `Menus`, `Boots`, `Nothing`, `Untested`, `Perfect`), and the official MIT clean-room Switch 1 & Switch 2 Cheat Archive (`/downloads/switchemu-cheats-archive.zip`).
+  - Hosts the full Switch 1 & Switch 2 catalog (live counts: [`/api/stats`](https://compat.switchemu.dev/api/stats)) with official box art, Lichii-style status tiers (`Playable`, `In-Game`, `Menus`, `Boots`, `Nothing`, `Untested`, `Perfect`), and the official MIT clean-room Switch 1 & Switch 2 Cheat Archive (`/downloads/switchemu-cheats-archive.zip`).
 
 ## Search Engine and AI Agent Surface
 
@@ -29,7 +29,7 @@ Every number on these pages comes from D1 at request time. Never hardcode counts
 | `/llms.txt`, `/llms-full.txt` | Project and compatibility summary for AI agents | `src/feeds.ts` |
 | `/openapi.json`, `/.well-known/api-catalog` | OpenAPI 3.1 description of the public API | `src/feeds.ts` |
 
-- **Honesty rules** live in `src/data.ts`: one report never rates a title (`communityTier()` needs three separate reporters, takes the middle rating, and never awards `Perfect`), community tiers are labeled "community-reported", project ratings with no frame rate or screenshot are labeled "initial check only", results under half of the console's refresh target carry a caveat, and titles without official catalog metadata are `noindex` and left out of sitemaps.
+- **Rating rules** live in `src/data.ts`: one report never rates a title (`communityTier()` needs three separate reporters, takes the middle rating, and never awards `Perfect`), community tiers are labeled "community-reported", project ratings with no frame rate or screenshot are labeled "initial check only", results under half of the console's refresh target carry a caveat, and titles without official catalog metadata are `noindex` and left out of sitemaps.
 - **Caching**: pages and read endpoints send `max-age=300, s-maxage=900` and use the Workers Cache API, keyed per deployment. A request with `Cache-Control: no-cache` skips that cache.
 - **IndexNow**: the Worker pings participating search engines when a catalog title gets a report and once a day for changed tested titles. After a content change, run `npm run indexnow` (add `-- --dry-run` to preview or `-- --all` for the whole catalog).
 

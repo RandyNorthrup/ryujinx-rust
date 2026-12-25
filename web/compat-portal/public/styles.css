@@ -16,6 +16,14 @@
     --boots: #ef4444;
     --nothing: #b91c1c;
     --untested: #64748b;
+    /* Tier colors for the breakdown bar, its legend and the tier key. Same in both themes. */
+    --dot-perfect: #06b6d4;
+    --dot-playable: #22c55e;
+    --dot-ingame: #f59e0b;
+    --dot-menus: #f97316;
+    --dot-boots: #ef4444;
+    --dot-nothing: #b91c1c;
+    --dot-untested: #64748b;
     /* Darker fills for controls with white text, so labels keep at least 4.5:1 contrast. */
     --cyan-fill: #007a94;
     --coral-fill: #d3202f;
@@ -280,7 +288,7 @@ a:hover { text-decoration: underline; }
     gap: 6px;
     line-height: 1.35;
 }
-.tier-def strong { color: var(--text); }
+.tier-def strong { color: var(--text); white-space: nowrap; }
 
 /* Controls */
 .main-content { padding: 22px 0 48px; }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Randy Northrup
-// D1 reads behind the SEO and agent-facing pages, plus the honest wording derived from them.
+// D1 reads behind the SEO and agent-facing pages, plus the wording derived from them.
 
 import type { AppEnv, GameRow, ReportRow } from "./index.ts";
 import { clip, fmtInt, plural } from "./lib/text.ts";
@@ -190,7 +190,7 @@ export interface FpsRange {
     n: number;
 }
 
-/** Spread of measured native 4K averages on Switch 2 titles, used to answer "does it run well?" honestly. */
+/** Spread of measured native 4K averages on Switch 2 titles, used to answer "does it run well?". */
 export async function loadSwitch2FpsRange(env: AppEnv): Promise<FpsRange> {
     const row = await env.DB.prepare(
         `SELECT MIN(verified_fps_unbounded) AS lo, MAX(verified_fps_unbounded) AS hi, COUNT(*) AS n FROM games
@@ -279,7 +279,7 @@ export async function loadRecentlyUpdated(env: AppEnv, hours: number): Promise<s
 }
 
 // ---------------------------------------------------------------------------------------------
-// Honest wording
+// Wording
 // ---------------------------------------------------------------------------------------------
 
 type TierFields = Pick<

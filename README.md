@@ -51,7 +51,7 @@
     </td>
     <td width="50%" align="center">
       <img src="assets/screenshots/compat-portal.jpg" alt="SwitchEmu Live Compatibility Database Portal" width="100%" /><br/>
-      <sub><strong>Live Compatibility Portal (<a href="https://compat.switchemu.dev">compat.switchemu.dev</a>)</strong> — 25,394-game catalog with official box art, honest Lichii tiers, 119 tested titles (<strong>17/17 Switch 2 Playable</strong>), dual-GPU 4K reports &amp; cheat archive</sub>
+      <sub><strong>Live Compatibility Portal (<a href="https://compat.switchemu.dev">compat.switchemu.dev</a>)</strong> — 25,394-game catalog with official box art, compatibility tiers, 119 tested titles (<strong>17/17 Switch 2 Playable</strong>), dual-GPU 4K reports &amp; cheat archive</sub>
     </td>
   </tr>
 </table>
@@ -172,7 +172,7 @@ All screenshots below are captured directly inside active live 3D in-game gamepl
 
 ## Certified Benchmarks (`v0.4.0` — Dual-GPU Native 4K & 1080p Live 3D Under Stress)
 
-> **Zero Title-Screen & Honest Metrics Policy**: Every benchmark figure below is measured **strictly inside live 3D in-game gameplay under active scripted movement, combat, racing, and 360° camera stress** (`--bench-start-ms` / `--frametime-csv` / `tools/stress_scripts/`), excluding all boot, title screens, menus, loading screens, and intros. Every measurement window is backed by **visually inspected in-window screenshots** confirming live 3D rendering with zero fabricated claims.
+> **How These Were Measured**: Every benchmark figure below is measured **strictly inside live 3D in-game gameplay under active scripted movement, combat, racing, and 360° camera stress** (`--bench-start-ms` / `--frametime-csv` / `tools/stress_scripts/`), excluding all boot, title screens, menus, loading screens, and intros. Every measurement window is backed by **visually inspected in-window screenshots** confirming live 3D rendering.
 
 ### Dual-GPU Native 4K (`3840×2160`) Switch 2 Certification (`17 / 17` Playable • `0` OOMs • `0` Audio Clips/NaNs)
 
@@ -234,7 +234,7 @@ Measured sequentially on the identical i9-12900HK + Intel Iris Xe system (`1× D
 - **Retail Shader Corpus (20,732 shaders across 67 titles)**: **20,732 / 20,732 (100.00%, 0 failed)** for both **SPIR-V (Vulkan)** and **GLSL (OpenGL)**.
 - **Workspace Unit Tests**: **3,032 / 3,032 (100.0%, 0 failed)** passing locally (+ full `armeilleure` suite on Linux CI).
 - **Dependency Security**: `cargo deny check bans licenses sources advisories` passes with **0 advisories, 0 unmaintained crates, and 0 license violations**.
-- **Full Compatibility Catalog**: **25,394 Switch 1 & Switch 2 titles** with official box art (`99.06%` overall, `100%` on tested titles), honest Lichii-style status tiers (`Playable`, `In-Game`, `Menus`, `Boots`, `Nothing`, `Untested` — **zero unproven `Perfect` claims**), **119 tested titles** (**102 Switch 1 + 17 / 17 Switch 2 Playable**), dual-GPU native 4K reports, plus the downloadable **SwitchEmu Switch 1 & Switch 2 Cheat Archive** at **[compat.switchemu.dev](https://compat.switchemu.dev)** and in our **[Compatibility & Benchmarks Wiki](https://github.com/RandyNorthrup/ryujinx-rust/wiki/Compatibility-and-Benchmarks)**.
+- **Full Compatibility Catalog**: **25,394 Switch 1 & Switch 2 titles** with official box art (`99.06%` overall, `100%` on tested titles), Lichii-style status tiers (`Playable`, `In-Game`, `Menus`, `Boots`, `Nothing`, `Untested`), **119 tested titles** (**102 Switch 1 + 17 / 17 Switch 2 Playable**), dual-GPU native 4K reports, plus the downloadable **SwitchEmu Switch 1 & Switch 2 Cheat Archive** at **[compat.switchemu.dev](https://compat.switchemu.dev)** and in our **[Compatibility & Benchmarks Wiki](https://github.com/RandyNorthrup/ryujinx-rust/wiki/Compatibility-and-Benchmarks)**.
 
 ---
 
