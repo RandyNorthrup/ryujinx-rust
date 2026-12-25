@@ -6,8 +6,20 @@
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",
-    "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*"]
+    "not_found_handling": "none",
+    "run_worker_first": [
+      "/",
+      "/api/*",
+      "/game/*",
+      "/games/*",
+      "/robots.txt",
+      "/sitemap.xml",
+      "/sitemaps/*",
+      "/llms.txt",
+      "/llms-full.txt",
+      "/openapi.json",
+      "/.well-known/*"
+    ]
   },
   "observability": {
     "enabled": true,
@@ -20,6 +32,9 @@
       "enabled": true,
       "head_sampling_rate": 1
     }
+  },
+  "version_metadata": {
+    "binding": "CF_VERSION_METADATA"
   },
   "d1_databases": [
     {
@@ -42,6 +57,7 @@
     "crons": ["0 4 * * *"]
   },
   "vars": {
-    "PORTAL_VERSION": "0.4.0"
+    "PORTAL_VERSION": "0.4.0",
+    "INDEXNOW_KEY": "7894ae52f990d83aea377fa2a5c5bfe8"
   }
 }

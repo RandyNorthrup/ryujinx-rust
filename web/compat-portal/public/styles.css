@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* SwitchEmu Compatibility Portal — Switch 2 Dark & Light Themes + Official Box Art Cards */
 :root {
     --bg: #0b0e14;
@@ -15,6 +16,19 @@
     --boots: #ef4444;
     --nothing: #b91c1c;
     --untested: #64748b;
+    /* Tier colors for the breakdown bar, its legend and the tier key. Same in both themes. */
+    --dot-perfect: #06b6d4;
+    --dot-playable: #22c55e;
+    --dot-ingame: #f59e0b;
+    --dot-menus: #f97316;
+    --dot-boots: #ef4444;
+    --dot-nothing: #b91c1c;
+    --dot-untested: #64748b;
+    /* The logo's blue, red and navy outline. White on these fails 4.5:1, so labels use the navy. */
+    --logo-cyan: #06bae4;
+    --logo-red: #f63c5a;
+    --logo-ink: #0b1220;
+    --playable-fill: #15803d;
     --shadow: 0 18px 42px rgba(0, 0, 0, 0.42);
     --radius: 16px;
 }
@@ -26,9 +40,13 @@ html[data-theme="light"] {
     --border: #d5dde9;
     --text: #151b26;
     --muted: #556277;
-    --cyan: #0092b3;
-    --coral: #e63946;
-    --playable: #16a34a;
+    --cyan: #00738c;
+    --coral: #c81e2d;
+    --perfect: #0e7490;
+    --playable: #166534;
+    --ingame: #92400e;
+    --menus: #9a3412;
+    --boots: #b91c1c;
     --untested: #64748b;
     --shadow: 0 14px 30px rgba(21, 27, 38, 0.08);
 }
@@ -53,6 +71,29 @@ a:hover { text-decoration: underline; }
 }
 
 .muted { color: var(--muted); font-size: 0.88rem; }
+
+.visually-hidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+}
+.skip-link {
+    position: absolute;
+    left: 12px;
+    top: -60px;
+    z-index: 100;
+    padding: 10px 14px;
+    border-radius: 0 0 10px 10px;
+    background: var(--surface);
+    color: var(--text);
+    border: 1px solid var(--cyan);
+}
+.skip-link:focus { top: 0; }
+:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
 
 /* Topbar */
 .topbar {
@@ -120,9 +161,9 @@ a:hover { text-decoration: underline; }
 .btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .btn-lg { padding: 11px 20px; font-size: 0.95rem; border-radius: 14px; }
 .btn-sm { padding: 5px 11px; font-size: 0.82rem; border-radius: 9px; }
-.btn-primary { background: linear-gradient(135deg, var(--cyan), #0284c7); color: #fff; border-color: transparent; }
-.btn-coral { background: linear-gradient(135deg, var(--coral), #dc2626); color: #fff; border-color: transparent; }
-.btn-emerald { background: linear-gradient(135deg, var(--playable), #15803d); color: #fff; border-color: transparent; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; }
+.btn-primary { background: var(--logo-cyan); color: var(--logo-ink); border-color: transparent; }
+.btn-coral { background: var(--logo-red); color: var(--logo-ink); border-color: transparent; }
+.btn-emerald { background: linear-gradient(135deg, var(--playable-fill), #166534); color: #fff; border-color: transparent; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; }
 .btn-emerald:hover { text-decoration: none; filter: brightness(1.06); }
 .btn-ghost { background: var(--surface-2); color: var(--text); }
 
@@ -140,7 +181,7 @@ a:hover { text-decoration: underline; }
         radial-gradient(circle at 14% 20%, color-mix(in srgb, var(--cyan) 18%, transparent), transparent 46%),
         radial-gradient(circle at 86% 15%, color-mix(in srgb, var(--coral) 18%, transparent), transparent 44%),
         linear-gradient(180deg, transparent, var(--bg)),
-        url("/branding/hero-banner.jpg") center / cover no-repeat;
+        url("/branding/hero-banner.webp") center / cover no-repeat;
     opacity: 0.22;
     pointer-events: none;
 }
@@ -248,7 +289,7 @@ a:hover { text-decoration: underline; }
     gap: 6px;
     line-height: 1.35;
 }
-.tier-def strong { color: var(--text); }
+.tier-def strong { color: var(--text); white-space: nowrap; }
 
 /* Controls */
 .main-content { padding: 22px 0 48px; }
@@ -304,11 +345,10 @@ input:focus, select:focus, textarea:focus {
     white-space: nowrap;
 }
 .seg-btn.active {
-    background: var(--cyan);
-    color: #fff;
+    background: var(--logo-cyan);
+    color: var(--logo-ink);
 }
-.seg-btn[data-console="switch2"].active { background: var(--coral); }
-.seg-btn[data-scope="only"].active { background: var(--playable); }
+.seg-btn[data-console="switch2"].active { background: var(--logo-red); }
 
 .status-pills { display: flex; gap: 8px; flex-wrap: wrap; }
 .pill {
@@ -321,14 +361,15 @@ input:focus, select:focus, textarea:focus {
     font-weight: 700;
     cursor: pointer;
 }
-.pill.active { color: #fff; border-color: transparent; background: var(--cyan); }
-.pill-perfect.active { background: var(--perfect); }
-.pill-playable.active { background: var(--playable); }
-.pill-ingame.active { background: var(--ingame); color: #111827; }
-.pill-menus.active { background: var(--menus); }
-.pill-boots.active { background: var(--boots); }
-.pill-nothing.active { background: var(--nothing); }
-.pill-untested.active { background: var(--untested); }
+.pill.active { color: var(--logo-ink); border-color: transparent; background: var(--logo-cyan); }
+/* A selected tier filter uses the same color as that tier in the key and the breakdown bar. */
+.pill-perfect.active { background: var(--dot-perfect); }
+.pill-playable.active { background: var(--dot-playable); }
+.pill-ingame.active { background: var(--dot-ingame); }
+.pill-menus.active { background: var(--dot-menus); }
+.pill-boots.active { background: var(--dot-boots); }
+.pill-nothing.active { background: var(--dot-nothing); color: #fff; }
+.pill-untested.active { background: var(--dot-untested); color: #fff; }
 
 .results-bar {
     display: flex;
@@ -360,6 +401,7 @@ input:focus, select:focus, textarea:focus {
 }
 
 .game-card {
+    color: inherit;
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: var(--radius);
@@ -370,6 +412,7 @@ input:focus, select:focus, textarea:focus {
     transition: transform 0.14s ease, border-color 0.15s ease, box-shadow 0.15s ease;
 }
 .game-card:hover {
+    text-decoration: none;
     transform: translateY(-3px);
     border-color: var(--cyan);
     box-shadow: var(--shadow);
@@ -433,6 +476,16 @@ input:focus, select:focus, textarea:focus {
     gap: 6px;
     pointer-events: none;
 }
+/* Badges on box art sit on a dark backing in both themes, so they always use the bright tier colors. */
+.thumb-badges {
+    --perfect: var(--dot-perfect);
+    --playable: var(--dot-playable);
+    --ingame: var(--dot-ingame);
+    --menus: var(--dot-menus);
+    --boots: var(--dot-boots);
+}
+html[data-theme="light"] .thumb-badges .badge-untested { color: #cbd5e1; }
+html[data-theme="light"] .thumb-badges .badge-nothing { color: #f87171; }
 .thumb-badges .badge,
 .thumb-badges-bottom .badge {
     backdrop-filter: blur(8px);
@@ -455,6 +508,7 @@ input:focus, select:focus, textarea:focus {
 
 .card-body { padding: 12px 13px 14px; display: flex; flex-direction: column; gap: 6px; flex: 1; }
 .card-title {
+    margin: 0;
     font-weight: 800;
     font-size: 0.94rem;
     line-height: 1.25;
@@ -501,7 +555,8 @@ input:focus, select:focus, textarea:focus {
 .badge-nothing { background: color-mix(in srgb, var(--nothing) 22%, transparent); color: #f87171; border: 1px solid var(--nothing); }
 .badge-untested { background: color-mix(in srgb, var(--untested) 20%, transparent); color: #cbd5e1; border: 1px solid var(--untested); }
 html[data-theme="light"] .badge-untested { color: #334155; }
-.badge-switch2 { background: var(--coral); color: #fff; }
+html[data-theme="light"] .badge-nothing { color: #991b1b; }
+.badge-switch2 { background: var(--logo-red); color: var(--logo-ink); }
 .badge-switch1 { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; }
 .badge-metric { background: var(--surface-2); color: var(--text); border: 1px solid var(--border); text-transform: none; }
 
@@ -653,6 +708,8 @@ table.games-table { width: 100%; border-collapse: collapse; font-size: 0.88rem; 
     margin-bottom: 18px;
 }
 @media (max-width: 640px) {
+    /* The wrapped navigation would cover a quarter of a phone screen. */
+    .topbar { position: static; }
     .detail-hero { grid-template-columns: 1fr; }
 }
 .detail-boxart {
@@ -749,4 +806,37 @@ pre.log-preview {
     gap: 12px;
     flex-wrap: wrap;
     font-size: 0.86rem;
+}
+
+/* Server-rendered pages: game details, browse lists, 404 */
+.page-main { padding: 20px 0 48px; }
+.page-main > section { margin-top: 30px; }
+.page-main h2 { font-size: 1.25rem; margin: 0 0 12px; }
+.page-title { font-size: clamp(1.6rem, 3vw, 2.2rem); line-height: 1.2; margin: 6px 0 18px; overflow-wrap: anywhere; }
+.page-main .inline-heading { display: inline; font-size: inherit; margin: 0; color: var(--ingame); }
+.page-main .inline-heading::after { content: ":"; }
+.footer a, .page-main p a, .page-main .muted a, .link-list a, .browse-links a { text-decoration: underline; }
+.detail-meta-list p { margin: 0; }
+.detail-shot { height: auto; }
+figure.detail-shot-wrap { margin: 24px 0; max-width: 960px; }
+.breadcrumbs ol { list-style: none; display: flex; flex-wrap: wrap; gap: 4px 8px; margin: 0 0 14px; padding: 0; font-size: 0.86rem; color: var(--muted); }
+.breadcrumbs li + li::before { content: "/"; margin-right: 8px; color: var(--muted); }
+.page-main .games-table-wrap:has(.facts-table) { max-width: 760px; }
+.facts-table tr { cursor: default; }
+.facts-table th { width: 42%; text-transform: none; letter-spacing: 0; font-size: 0.86rem; }
+.report-stack { display: grid; gap: 12px; }
+.page-main section > .muted { margin: 0 0 12px; }
+.report-item h3 { margin: 0; }
+.report-item p { margin: 0 0 6px; }
+.link-list { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 8px 20px; }
+.page-pager { margin: 14px 0; }
+.page-pager [aria-current="page"] { border-color: var(--cyan); }
+.browse-links { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-top: 24px; }
+.faq-section { margin-top: 40px; }
+.faq-section h2 { font-size: 1.3rem; margin: 0 0 14px; }
+.faq-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 18px 28px; }
+.faq-item h3 { font-size: 1rem; margin: 0 0 6px; }
+.faq-item p { margin: 0; color: var(--muted); font-size: 0.92rem; }
+@media (max-width: 420px) {
+    .faq-grid, .link-list { grid-template-columns: 1fr; }
 }

@@ -1,0 +1,120 @@
+/* SPDX-License-Identifier: MIT */
+:root {
+    color-scheme: dark;
+    --bg: #0b0e14;
+    --panel: #121722;
+    --line: #263042;
+    --text: #f1f4f9;
+    --muted: #a3afc2;
+    --red: #ff5a67;
+    --cyan: #22cbe8;
+    /* The logo's red, blue and navy outline. White on these fails 4.5:1, so labels use the navy. */
+    --logo-red: #f63c5a;
+    --logo-cyan: #06bae4;
+    --logo-ink: #0b1220;
+    --green: #4ade80;
+}
+* { box-sizing: border-box; }
+html { scroll-padding-top: 1rem; }
+body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 1.0625rem/1.6 "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+}
+/* The two halves of the logo, used as the page's one repeated mark. */
+body::before {
+    content: "";
+    display: block;
+    height: 4px;
+    background: linear-gradient(90deg, var(--logo-red) 50%, var(--logo-cyan) 50%);
+}
+a { color: var(--cyan); text-underline-offset: 0.18em; }
+a:hover { color: #7be3f5; }
+:focus-visible { outline: 3px solid var(--cyan); outline-offset: 3px; border-radius: 4px; }
+img { display: block; max-width: 100%; height: auto; }
+h1, h2, h3 { line-height: 1.2; text-wrap: balance; margin: 0; }
+h1 { font-size: clamp(2rem, 1.3rem + 2.9vw, 3.4rem); font-weight: 750; letter-spacing: -0.02em; }
+h2 { font-size: clamp(1.45rem, 1.2rem + 1vw, 2rem); font-weight: 700; letter-spacing: -0.01em; }
+h3 { font-size: 1.08rem; font-weight: 650; }
+p { margin: 0; max-width: 68ch; }
+.wrap { width: min(1180px, 100% - 2.5rem); margin-inline: auto; }
+.muted { color: var(--muted); }
+.small { font-size: 0.92rem; }
+.skip { position: absolute; left: -999px; }
+.skip:focus { left: 1rem; top: 1rem; z-index: 2; background: var(--panel); padding: 0.6rem 1rem; }
+
+.top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.6rem 2rem; padding-block: 1.1rem; }
+.brand { display: flex; align-items: center; gap: 0.7rem; color: var(--text); text-decoration: none; font-weight: 750; font-size: 1.15rem; }
+.top nav { display: flex; flex-wrap: wrap; gap: 0.2rem 1.5rem; }
+.top nav a { color: var(--muted); text-decoration: none; padding-block: 0.35rem; }
+.top nav a:hover { color: var(--text); text-decoration: underline; }
+
+.hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.12fr); gap: clamp(1.5rem, 4vw, 4rem); align-items: center; padding-block: clamp(1.5rem, 5vw, 4.5rem) clamp(2.5rem, 5vw, 4.5rem); }
+.hero-copy { display: grid; gap: 1.4rem; }
+.hero-copy > p { font-size: 1.15rem; color: var(--muted); }
+.hero-copy > .small { font-size: 0.95rem; }
+.shot { margin: 0; }
+.shot img { width: 100%; border: 1px solid var(--line); border-radius: 10px; }
+.shot figcaption { margin-top: 0.6rem; }
+.actions { display: flex; flex-wrap: wrap; gap: 0.8rem; }
+.btn { display: inline-block; padding: 0.72rem 1.25rem; border-radius: 8px; border: 1px solid transparent; font: inherit; font-weight: 650; text-decoration: none; cursor: pointer; }
+.btn-red { background: var(--logo-red); color: var(--logo-ink); }
+.btn-red:hover { background: #fc5a72; color: var(--logo-ink); }
+.btn-line { border-color: #46546d; color: var(--text); }
+.btn-line:hover { border-color: var(--cyan); color: var(--text); }
+
+.lookup { border-block: 1px solid var(--line); background: var(--panel); }
+.lookup .wrap { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 1.5rem clamp(1.5rem, 4vw, 4rem); align-items: center; padding-block: 2rem; }
+.lookup form { display: grid; gap: 0.6rem; }
+.lookup label { font-weight: 650; }
+.field { display: flex; gap: 0.6rem; }
+.field input { flex: 1; min-width: 0; padding: 0.7rem 0.9rem; border-radius: 8px; border: 1px solid #56657f; background: var(--bg); color: var(--text); font: inherit; }
+.field input::placeholder { color: #8895ab; }
+.btn-cyan { background: var(--logo-cyan); color: var(--logo-ink); }
+.btn-cyan:hover { background: #2ad2f0; }
+
+section { padding-block: clamp(2.5rem, 5vw, 4.5rem); }
+section > .wrap > h2 + p { margin-top: 0.8rem; }
+section + section { border-top: 1px solid var(--line); }
+.features { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 2rem 3rem; margin: 2rem 0 0; }
+.features dt { font-weight: 650; font-size: 1.08rem; }
+.features dd { margin: 0.35rem 0 0; color: var(--muted); }
+.gallery { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 1.4rem; margin-top: 2rem; }
+.gallery figure { margin: 0; }
+.gallery img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 8px; }
+.gallery figcaption { margin-top: 0.6rem; font-size: 0.95rem; }
+.gallery figcaption span { display: block; color: var(--muted); }
+
+.table { overflow-x: auto; margin-top: 1.6rem; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; vertical-align: top; padding: 0.6rem 1.2rem 0.6rem 0; border-bottom: 1px solid var(--line); }
+thead th { color: var(--muted); font-weight: 600; font-size: 0.92rem; }
+tbody th { font-weight: 500; }
+.num { text-align: right; white-space: nowrap; }
+td.num:last-child, th.num:last-child { padding-right: 0; }
+.tier { color: var(--green); font-weight: 600; white-space: nowrap; }
+.note { margin-top: 1.2rem; }
+
+.start { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); gap: 2.5rem clamp(1.5rem, 4vw, 4rem); }
+.steps { margin: 1.4rem 0 0; padding-left: 1.4rem; display: grid; gap: 1rem; }
+.steps li::marker { color: var(--red); font-weight: 700; }
+.steps li p { color: var(--muted); }
+pre { margin: 0.7rem 0 0; padding: 0.9rem 1rem; overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; font: 0.88rem/1.6 "Cascadia Code", Consolas, "SF Mono", Menlo, monospace; }
+.faq { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 1.8rem 3.5rem; margin-top: 2rem; }
+.faq p { margin-top: 0.4rem; color: var(--muted); }
+.links { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 1.3rem 3rem; list-style: none; padding: 0; margin: 2rem 0 0; }
+.links a { font-weight: 650; }
+.links span { display: block; color: var(--muted); }
+footer { border-top: 1px solid var(--line); padding-block: 2rem 3rem; color: var(--muted); font-size: 0.95rem; }
+footer p + p { margin-top: 0.6rem; }
+
+@media (max-width: 860px) {
+    .hero, .lookup .wrap, .start { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 600px) {
+    table { font-size: 0.94rem; }
+    th, td { padding: 0.5rem 0.7rem 0.5rem 0; }
+    .num { white-space: normal; }
+    tbody th { overflow-wrap: anywhere; }
+}

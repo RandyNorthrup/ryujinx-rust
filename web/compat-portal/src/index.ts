@@ -2,11 +2,59 @@
 // Copyright (c) 2026 Randy Northrup
 // SwitchEmu Compatibility Database & Community Report Portal (Cloudflare Worker)
 
-export interface AppEnv extends Env {
+import {
+    communityTier,
+    countCatalog,
+    isCatalogTitle,
+    loadFeatured,
+    loadGamePage,
+    loadHub,
+    loadRecentlyUpdated,
+    loadSitemapRows,
+    loadStats,
+    loadSwitch2FpsRange,
+    loadTested,
+    HUB_PAGE_SIZE,
+} from "./data.ts";
+import type { HubKey } from "./data.ts";
+import {
+    buildApiCatalog,
+    buildOpenApi,
+    catalogShardCount,
+    renderCoreSitemap,
+    renderGameSitemap,
+    renderLlms,
+    renderLlmsFull,
+    renderRobots,
+    renderSitemapIndex,
+} from "./feeds.ts";
+import { pingIndexNow } from "./indexnow.ts";
+import {
+    corsPreflight,
+    HTML_CSP,
+    HTML_TYPE,
+    JSON_TYPE,
+    MD_TYPE,
+    prefersMarkdown,
+    redirect,
+    respond,
+    respondCached,
+    SITEMAP_CACHE,
+    TEXT_TYPE,
+    XML_TYPE,
+} from "./lib/http.ts";
+import type { Payload } from "./lib/http.ts";
+import { hubUrl, renderGameHtml, renderGameMarkdown, renderHome, renderHub, renderNotFound } from "./pages.ts";
+import { DISCOVERY_LINK, gameApiUrl, gameMdUrl, gameUrl, HOST, ORIGIN } from "./site.ts";
+
+export interface AppEnv extends Omit<Env, "INDEXNOW_KEY"> {
     REPORT_SALT?: string;
+    INDEXNOW_KEY?: string;
 }
 
 const VALID_CONSOLES = new Set(["switch1", "switch2"]);
+const LIST_SORTS = new Set(["name", "fps", "release", "updated", "console"]);
+const LIST_PARAM_MAX_LENGTH = 200;
 const VALID_STATUSES = new Set([
     "perfect",
     "playable",
@@ -39,7 +87,7 @@ const MAX_DUMP_LOG_CHARS = 64 * 1024;
 const RATE_LIMIT_MAX_PER_HOUR = 12;
 const CATALOG_ID_RE = /^([0-9a-f]{16}|nsuid-[0-9]{10,16})$/;
 
-interface GameRow {
+export interface GameRow {
     title_id: string;
     nsuid: string;
     name: string;
@@ -71,7 +119,7 @@ interface GameRow {
     report_count?: number;
 }
 
-interface ReportRow {
+export interface ReportRow {
     id: string;
     title_id: string;
     title_name: string;
@@ -163,7 +211,7 @@ function securityHeaders(isApi: boolean): Headers {
     } else {
         h.set(
             "Content-Security-Policy",
-            "default-src 'self'; img-src 'self' data: https://img-eshop.cdn.nintendo.net https://assets.nintendo.com https://atum-img-lp1.cdn.nintendo.net https://www.nintendo.com; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+            HTML_CSP
         );
     }
     return h;
@@ -260,107 +308,82 @@ async function checkRateLimit(db: D1Database, ipHash: string): Promise<boolean> 
     return true;
 }
 
-async function handleStats(env: AppEnv): Promise<Response> {
-    const [totals, testedTotals, byConsole, byTestedConsole, byStatus, reportTotal, benchTotal, boxArtTotal] =
-        await Promise.all([
-            env.DB.prepare("SELECT COUNT(*) AS count FROM games").first<{ count: number }>(),
-            env.DB.prepare("SELECT COUNT(*) AS count FROM games WHERE status != 'untested'").first<{
-                count: number;
-            }>(),
-            env.DB.prepare("SELECT console, COUNT(*) AS count FROM games GROUP BY console").all<{
-                console: string;
-                count: number;
-            }>(),
-            env.DB.prepare(
-                "SELECT console, COUNT(*) AS count FROM games WHERE status != 'untested' GROUP BY console"
-            ).all<{ console: string; count: number }>(),
-            env.DB.prepare("SELECT status, COUNT(*) AS count FROM games GROUP BY status").all<{
-                status: string;
-                count: number;
-            }>(),
-            env.DB.prepare("SELECT COUNT(*) AS count FROM reports").first<{ count: number }>(),
-            env.DB.prepare(
-                "SELECT COUNT(*) AS count FROM games WHERE verified_fps_unbounded IS NOT NULL OR screenshot_url IS NOT NULL"
-            ).first<{ count: number }>(),
-            env.DB.prepare(
-                "SELECT COUNT(*) AS count FROM games WHERE box_art_url IS NOT NULL AND box_art_url != ''"
-            ).first<{ count: number }>(),
-        ]);
-
-    const consoles: Record<string, number> = { switch1: 0, switch2: 0 };
-    for (const row of byConsole.results) {
-        consoles[row.console] = row.count;
-    }
-
-    const testedConsoles: Record<string, number> = { switch1: 0, switch2: 0 };
-    for (const row of byTestedConsole.results) {
-        testedConsoles[row.console] = row.count;
-    }
-
-    const statuses: Record<string, number> = {
-        perfect: 0,
-        playable: 0,
-        ingame: 0,
-        menus: 0,
-        boots: 0,
-        nothing: 0,
-        untested: 0,
-    };
-    for (const row of byStatus.results) {
-        statuses[row.status] = row.count;
-    }
-
-    return jsonResponse({
-        total_games: totals?.count ?? 0,
-        tested_games: testedTotals?.count ?? 0,
-        consoles,
-        tested_consoles: testedConsoles,
-        statuses,
-        total_reports: reportTotal?.count ?? 0,
-        verified_media_count: benchTotal?.count ?? 0,
-        box_art_count: boxArtTotal?.count ?? 0,
-        portal_version: env.PORTAL_VERSION ?? "0.3.0",
-    });
+/** Public JSON payload; `respondCached` adds caching, ETag and CORS headers. */
+function jsonPayload(body: unknown, headers: Record<string, string> = {}): Payload {
+    return { body: JSON.stringify(body), type: JSON_TYPE, headers: { Link: DISCOVERY_LINK, ...headers } };
 }
 
-async function handleListGames(env: AppEnv, url: URL): Promise<Response> {
-    const q = (url.searchParams.get("q") ?? "").trim().toLowerCase();
-    const consoleFilter = (url.searchParams.get("console") ?? "all").toLowerCase();
-    const statusFilter = (url.searchParams.get("status") ?? "all").toLowerCase();
-    const testedFilter = (url.searchParams.get("tested") ?? "all").toLowerCase();
-    const gpuFilter = (url.searchParams.get("gpu") ?? "all").trim();
-    const sort = (url.searchParams.get("sort") ?? "featured").toLowerCase();
-    const limitRaw = Number(url.searchParams.get("limit") ?? "48");
-    const limit = Number.isFinite(limitRaw) ? Math.min(100, Math.max(12, Math.trunc(limitRaw))) : 48;
-    const pageRaw = Number(url.searchParams.get("page") ?? "1");
-    const page = Number.isFinite(pageRaw) ? Math.max(1, Math.trunc(pageRaw)) : 1;
+interface ListQuery {
+    q: string;
+    console: string;
+    status: string;
+    tested: string;
+    gpu: string;
+    sort: string;
+    page: number;
+    limit: number;
+}
+
+/** Reads the list parameters once. The query and its cache key both use the result, so they always agree. */
+function parseListQuery(url: URL): ListQuery {
+    const text = (name: string): string =>
+        (url.searchParams.get(name) ?? "").trim().toLowerCase().slice(0, LIST_PARAM_MAX_LENGTH);
+    const oneOf = (name: string, valid: (value: string) => boolean, fallback: string): string => {
+        const value = text(name);
+        return valid(value) ? value : fallback;
+    };
+    const integer = (name: string, fallback: number, min: number, max: number): number => {
+        const value = text(name);
+        const parsed = value === "" ? NaN : Number(value);
+        return Number.isFinite(parsed) ? Math.min(max, Math.max(min, Math.trunc(parsed))) : fallback;
+    };
+    return {
+        q: text("q"),
+        console: oneOf("console", (v) => VALID_CONSOLES.has(v), "all"),
+        status: oneOf("status", (v) => v === "tested" || VALID_STATUSES.has(v), "all"),
+        tested: oneOf("tested", (v) => v === "only", "all"),
+        gpu: text("gpu") || "all",
+        sort: oneOf("sort", (v) => LIST_SORTS.has(v), "featured"),
+        page: integer("page", 1, 1, 1_000_000),
+        limit: integer("limit", 48, 12, 100),
+    };
+}
+
+function listCacheKey(query: ListQuery): string {
+    const key = new URLSearchParams(Object.entries(query).map(([name, value]) => [name, String(value)]));
+    return `api/games?${key.toString()}`;
+}
+
+async function listGames(env: AppEnv, query: ListQuery): Promise<Payload> {
+    const { q, sort, page, limit } = query;
     const offset = (page - 1) * limit;
 
     const clauses: string[] = [];
     const params: unknown[] = [];
 
-    if (VALID_CONSOLES.has(consoleFilter)) {
-        params.push(consoleFilter);
+    if (query.console !== "all") {
+        params.push(query.console);
         clauses.push(`g.console = ?${params.length}`);
     }
-    if (statusFilter === "tested") {
+    if (query.status === "tested") {
         clauses.push("g.status != 'untested'");
-    } else if (VALID_STATUSES.has(statusFilter)) {
-        params.push(statusFilter);
+    } else if (query.status !== "all") {
+        params.push(query.status);
         clauses.push(`g.status = ?${params.length}`);
     }
-    if (testedFilter === "only") {
+    if (query.tested === "only") {
         clauses.push("g.status != 'untested'");
     }
     if (q.length > 0) {
-        params.push(`%${q}%`);
-        const idx = params.length;
-        clauses.push(
-            `(LOWER(g.name) LIKE ?${idx} OR LOWER(g.publisher) LIKE ?${idx} OR LOWER(g.title_id) LIKE ?${idx} OR LOWER(g.nsuid) LIKE ?${idx})`
+        params.push(q);
+        // INSTR rather than LIKE: D1 rejects LIKE patterns over 50 bytes, and full game names can be longer.
+        const match = ["name", "publisher", "title_id", "nsuid"].map(
+            (column) => `INSTR(LOWER(g.${column}), ?${params.length}) > 0`
         );
+        clauses.push(`(${match.join(" OR ")})`);
     }
-    if (gpuFilter && gpuFilter.toLowerCase() !== "all") {
-        params.push(gpuFilter.toLowerCase());
+    if (query.gpu !== "all") {
+        params.push(query.gpu);
         const idx = params.length;
         clauses.push(
             `(EXISTS (SELECT 1 FROM reports r2 WHERE r2.title_id = g.title_id AND LOWER(r2.gpu_vendor) = ?${idx}) OR (?${idx} = 'intel' AND g.tested = 1))`
@@ -405,7 +428,7 @@ async function handleListGames(env: AppEnv, url: URL): Promise<Response> {
 
     const res = await env.DB.prepare(sql).bind(...dataParams).all<GameRow>();
 
-    return jsonResponse({
+    return jsonPayload({
         total,
         page,
         limit,
@@ -415,7 +438,7 @@ async function handleListGames(env: AppEnv, url: URL): Promise<Response> {
     });
 }
 
-async function handleGameDetail(env: AppEnv, titleIdRaw: string): Promise<Response> {
+async function handleGameDetail(request: Request, env: AppEnv, titleIdRaw: string): Promise<Response> {
     const titleId = titleIdRaw.trim().toLowerCase();
     if (!CATALOG_ID_RE.test(titleId)) {
         return jsonResponse({ error: "Invalid Title ID or Catalog ID" }, 400);
@@ -442,10 +465,19 @@ async function handleGameDetail(env: AppEnv, titleIdRaw: string): Promise<Respon
         .bind(titleId)
         .all<ReportRow>();
 
-    return jsonResponse({
-        game,
-        reports: reports.results,
-    });
+    return respond(
+        request,
+        jsonPayload(
+            { game, reports: reports.results },
+            {
+                Link: [
+                    DISCOVERY_LINK,
+                    `<${gameUrl(titleId)}>; rel="alternate"; type="text/html"`,
+                    `<${gameMdUrl(titleId)}>; rel="alternate"; type="text/markdown"`,
+                ].join(", "),
+            }
+        )
+    );
 }
 
 async function handleRecentReports(env: AppEnv): Promise<Response> {
@@ -485,7 +517,7 @@ async function readTextBounded(request: Request, maxBytes: number): Promise<stri
     return out;
 }
 
-async function handleSubmitReport(request: Request, env: AppEnv): Promise<Response> {
+async function handleSubmitReport(request: Request, env: AppEnv, ctx: ExecutionContext): Promise<Response> {
     const contentLength = Number(request.headers.get("content-length") ?? "0");
     if (Number.isFinite(contentLength) && contentLength > MAX_REPORT_BODY_BYTES) {
         return jsonResponse({ error: "Payload exceeds 64 KiB limit" }, 413);
@@ -507,7 +539,7 @@ async function handleSubmitReport(request: Request, env: AppEnv): Promise<Respon
     const titleName = sanitizeUserText(String(payload.title_name ?? ""), 120);
     const consoleFamily = String(payload.console ?? "").trim().toLowerCase();
     const status = String(payload.status ?? "").trim().toLowerCase();
-    const emuVersion = sanitizeUserText(String(payload.emulator_version ?? "0.3.0"), 32);
+    const emuVersion = sanitizeUserText(String(payload.emulator_version ?? "0.4.0"), 32);
     const gameVersion = sanitizeUserText(String(payload.game_version ?? "1.0.0"), 32);
     const os = sanitizeUserText(String(payload.os ?? "Unknown"), 48);
     const gpuModel = sanitizeUserText(String(payload.gpu_model ?? "Unknown GPU"), 96);
@@ -562,26 +594,13 @@ async function handleSubmitReport(request: Request, env: AppEnv): Promise<Respon
         ? new Date(Date.now() + 90 * 86_400_000).toISOString().replace("T", " ").slice(0, 19)
         : null;
 
-    // Promote an 'untested' catalog title on first community report, or insert brand-new titles.
+    // A single report never rates a title. New titles start as untested; see communityTier().
     await env.DB.prepare(
-        `INSERT INTO games (title_id, name, console, format, status, display_version, notes, verified_version, tested)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)
-         ON CONFLICT(title_id) DO UPDATE SET
-             status = CASE WHEN games.status = 'untested' THEN excluded.status ELSE games.status END,
-             tested = 1,
-             verified_version = CASE WHEN games.verified_version = '' THEN excluded.verified_version ELSE games.verified_version END,
-             updated_at = datetime('now')`
+        `INSERT INTO games (title_id, name, console, format, status, display_version, tested)
+         VALUES (?1, ?2, ?3, ?4, 'untested', ?5, 0)
+         ON CONFLICT(title_id) DO UPDATE SET updated_at = datetime('now')`
     )
-        .bind(
-            titleId,
-            titleName,
-            consoleFamily,
-            consoleFamily === "switch2" ? "NUP (S2)" : "NSP",
-            status,
-            gameVersion,
-            notes || "Community submitted report.",
-            emuVersion
-        )
+        .bind(titleId, titleName, consoleFamily, consoleFamily === "switch2" ? "NUP (S2)" : "NSP", gameVersion)
         .run();
 
     await env.DB.prepare(
@@ -614,6 +633,21 @@ async function handleSubmitReport(request: Request, env: AppEnv): Promise<Respon
         )
         .run();
 
+    const all = await env.DB.prepare(
+        "SELECT id, status, reporter_hash FROM reports WHERE title_id = ?1 ORDER BY created_at, rowid"
+    )
+        .bind(titleId)
+        .all<{ id: string; status: string; reporter_hash: string }>();
+    const tier = communityTier(all.results);
+    if (tier) {
+        // Rows with a verified_scene were rated by the project, so reports never change them.
+        await env.DB.prepare(
+            "UPDATE games SET status = ?2, tested = 1, verified_version = ?3 WHERE title_id = ?1 AND verified_scene = ''"
+        )
+            .bind(titleId, tier, emuVersion)
+            .run();
+    }
+
     console.log(
         JSON.stringify({
             event: "compat_report_created",
@@ -624,6 +658,14 @@ async function handleSubmitReport(request: Request, env: AppEnv): Promise<Respon
             gpu_vendor: gpuVendor,
             has_log: sanitizedLog !== null,
         })
+    );
+
+    // Tell search engines the page changed, but only for real catalog titles (others are noindex).
+    ctx.waitUntil(
+        env.DB.prepare("SELECT nsuid, publisher, box_art_url FROM games WHERE title_id = ?1")
+            .bind(titleId)
+            .first<Pick<GameRow, "nsuid" | "publisher" | "box_art_url">>()
+            .then((g) => (g && isCatalogTitle(g) ? pingIndexNow(env, [gameUrl(titleId)]) : undefined))
     );
 
     return jsonResponse(
@@ -670,7 +712,7 @@ async function handleSubmitDump(request: Request, env: AppEnv): Promise<Response
 
     const kindRaw = String(payload.kind ?? "bug_report").trim().toLowerCase();
     const kind = VALID_DUMP_KINDS.has(kindRaw) ? kindRaw : "bug_report";
-    const emuVersion = sanitizeUserText(String(payload.emulator_version ?? "0.3.0"), 32);
+    const emuVersion = sanitizeUserText(String(payload.emulator_version ?? "0.4.0"), 32);
     const consoleRaw = String(payload.console ?? "unknown").trim().toLowerCase();
     const consoleFamily = VALID_CONSOLES.has(consoleRaw) ? consoleRaw : "unknown";
     const titleIdRaw = String(payload.title_id ?? "").trim().toLowerCase();
@@ -806,12 +848,289 @@ async function handleRecentDumps(env: AppEnv): Promise<Response> {
     return jsonResponse({ dumps: res.results });
 }
 
+/** Malformed percent-encoding is a client error, not a reason to throw. */
+function safeDecode(value: string): string {
+    try {
+        return decodeURIComponent(value);
+    } catch {
+        return "";
+    }
+}
+
+const deployId = (env: AppEnv): string => env.CF_VERSION_METADATA?.id || env.PORTAL_VERSION;
+
+async function handleGamePage(request: Request, env: AppEnv, rawPath: string): Promise<Response> {
+    const id = safeDecode(rawPath);
+    const wantsMdFile = /\.md$/i.test(id);
+    const bare = id.replace(/\.md$/i, "").replace(/\/+$/, "");
+    const titleId = bare.toLowerCase();
+    const known = CATALOG_ID_RE.test(titleId);
+
+    // One URL per page: lowercase id, no trailing slash.
+    const canonicalPath = `/game/${titleId}${wantsMdFile ? ".md" : ""}`;
+    if (known && `/game/${rawPath}` !== canonicalPath) {
+        return redirect(`${ORIGIN}${canonicalPath}`);
+    }
+
+    const markdown = wantsMdFile || prefersMarkdown(request.headers.get("Accept"));
+    const data = known ? await loadGamePage(env, titleId) : null;
+    if (!data) {
+        return respond(request, {
+            status: 404,
+            cache: "public, max-age=60",
+            type: markdown ? MD_TYPE : HTML_TYPE,
+            body: markdown
+                ? `# Title not found\n\nNo title with that ID exists in the SwitchEmu compatibility database. Search: ${ORIGIN}/api/games?q=NAME\n`
+                : renderNotFound(bare, deployId(env)),
+            headers: { Vary: "Accept", "X-Robots-Tag": "noindex", Link: DISCOVERY_LINK },
+        });
+    }
+
+    const headers: Record<string, string> = {
+        Vary: "Accept",
+        Link: [
+            DISCOVERY_LINK,
+            `<${gameApiUrl(titleId)}>; rel="alternate"; type="application/json"`,
+            markdown
+                ? `<${gameUrl(titleId)}>; rel="canonical"`
+                : `<${gameMdUrl(titleId)}>; rel="alternate"; type="text/markdown"`,
+        ].join(", "),
+    };
+    if (!isCatalogTitle(data.game)) {
+        headers["X-Robots-Tag"] = "noindex";
+    }
+    return respond(request, {
+        type: markdown ? MD_TYPE : HTML_TYPE,
+        body: markdown ? renderGameMarkdown(data) : renderGameHtml(data, env.PORTAL_VERSION, deployId(env)),
+        headers,
+    });
+}
+
+const HUBS = new Set<string>(["tested", "switch2", "switch1"]);
+
+async function handleHub(request: Request, env: AppEnv, ctx: ExecutionContext, url: URL): Promise<Response> {
+    const slug = url.pathname.slice("/games/".length).replace(/\/+$/, "").toLowerCase();
+    if (slug === "") {
+        return redirect(`${ORIGIN}/games/tested`);
+    }
+    if (CATALOG_ID_RE.test(slug)) {
+        return redirect(gameUrl(slug));
+    }
+    if (!HUBS.has(slug)) {
+        return notFound(request, env);
+    }
+    const hub = slug as HubKey;
+    const pageParam = url.searchParams.get("page");
+    const page = pageParam === null ? 1 : Number(pageParam);
+    if (!Number.isInteger(page) || page < 1 || page > 10_000) {
+        return notFound(request, env);
+    }
+    if (url.pathname !== `/games/${hub}` || (pageParam !== null && page === 1)) {
+        return redirect(hubUrl(hub, page));
+    }
+    return respondCached(request, ctx, deployId(env), `games/${hub}?page=${page}`, async () => {
+        const [stats, list] = await Promise.all([loadStats(env), loadHub(env, hub, page)]);
+        if (page > Math.max(1, Math.ceil(list.total / HUB_PAGE_SIZE))) {
+            return notFoundPayload(env);
+        }
+        return {
+            type: HTML_TYPE,
+            body: renderHub(hub, page, list.total, list.rows, stats, deployId(env)),
+            headers: { Link: DISCOVERY_LINK },
+        };
+    });
+}
+
+function notFoundPayload(env: AppEnv): Payload {
+    return {
+        status: 404,
+        cache: "public, max-age=60",
+        type: HTML_TYPE,
+        body: renderNotFound(null, deployId(env)),
+        headers: { "X-Robots-Tag": "noindex", Link: DISCOVERY_LINK },
+    };
+}
+
+const notFound = (request: Request, env: AppEnv): Promise<Response> => respond(request, notFoundPayload(env));
+
+async function handleHome(request: Request, env: AppEnv, ctx: ExecutionContext, url: URL): Promise<Response> {
+    const params = url.searchParams;
+    // Filtered links render their own results in the browser, so skip the default cards for them.
+    const filtered = ["q", "console", "status", "tested", "gpu", "sort", "page"].some((k) => params.has(k));
+    if (params.size === 0 && prefersMarkdown(request.headers.get("Accept"))) {
+        return handleLlms(request, env, ctx, { Vary: "Accept" });
+    }
+    const res = await respondCached(request, ctx, deployId(env), `home?cards=${filtered ? 0 : 1}`, async () => {
+        const template = await (await env.ASSETS.fetch(new Request(`${url.origin}/`))).text();
+        const headers = { Link: DISCOVERY_LINK, Vary: "Accept" };
+        try {
+            const [stats, featured, range] = await Promise.all([
+                loadStats(env),
+                filtered ? Promise.resolve([]) : loadFeatured(env, 48),
+                loadSwitch2FpsRange(env),
+            ]);
+            return {
+                type: HTML_TYPE,
+                body: renderHome(template, { stats, featured, range }, deployId(env), !filtered),
+                headers,
+            };
+        } catch (err) {
+            // The SPA still works without server-rendered content; do not cache the degraded page.
+            console.error(
+                JSON.stringify({
+                    event: "home_ssr_error",
+                    message: err instanceof Error ? err.message : String(err),
+                })
+            );
+            return { type: HTML_TYPE, body: template, cache: "no-store", headers };
+        }
+    });
+    // Private or one-off views of the homepage should not be indexed separately.
+    if (params.has("dump") || params.has("submit")) {
+        const h = new Headers(res.headers);
+        h.set("X-Robots-Tag", "noindex");
+        return new Response(res.body, { status: res.status, headers: h });
+    }
+    return res;
+}
+
+function handleLlms(
+    request: Request,
+    env: AppEnv,
+    ctx: ExecutionContext,
+    extra: Record<string, string> = {}
+): Promise<Response> {
+    const key = extra.Vary ? "llms.txt?home=1" : "llms.txt";
+    return respondCached(request, ctx, deployId(env), key, async () => {
+        const [stats, tested] = await Promise.all([loadStats(env), loadTested(env)]);
+        return { type: MD_TYPE, body: renderLlms(stats, tested), headers: { Link: DISCOVERY_LINK, ...extra } };
+    });
+}
+
+async function handleSitemap(request: Request, env: AppEnv, ctx: ExecutionContext, path: string): Promise<Response> {
+    const xml = (key: string, produce: () => Promise<string>): Promise<Response> =>
+        respondCached(request, ctx, deployId(env), key, async () => ({
+            type: XML_TYPE,
+            cache: SITEMAP_CACHE,
+            body: await produce(),
+        }));
+
+    if (path === "/sitemap.xml") {
+        return xml("sitemap.xml", async () => {
+            const { n, updated } = await countCatalog(env);
+            return renderSitemapIndex(n, updated);
+        });
+    }
+    if (path === "/sitemaps/core.xml") {
+        return xml("sitemaps/core.xml", async () => renderCoreSitemap((await countCatalog(env)).updated));
+    }
+    const m = /^\/sitemaps\/(tested|switch2|catalog-([1-9]\d{0,3}))\.xml$/.exec(path);
+    if (!m) {
+        return notFound(request, env);
+    }
+    if (m[2] === undefined) {
+        const kind = m[1] as "tested" | "switch2";
+        return xml(`sitemaps/${kind}.xml`, async () => renderGameSitemap(await loadSitemapRows(env, kind)));
+    }
+    const shard = Number(m[2]);
+    if (shard > catalogShardCount((await countCatalog(env)).n)) {
+        return notFound(request, env);
+    }
+    return xml(`sitemaps/catalog-${shard}.xml`, async () =>
+        renderGameSitemap(await loadSitemapRows(env, "catalog", shard))
+    );
+}
+
+/** The cron runs daily; the extra two hours cover a late run. Re-submitting a URL is harmless. */
+async function recentlyChangedUrls(env: AppEnv): Promise<string[]> {
+    const ids = await loadRecentlyUpdated(env, 26);
+    return ids.length > 0 ? [`${ORIGIN}/`, `${ORIGIN}/games/tested`, ...ids.map(gameUrl)] : [];
+}
+
+const PUBLIC_API_RE = /^\/(api\/(stats|games(\/[^/]+)?)|llms(-full)?\.txt|openapi\.json|game\/.+|sitemap\.xml|sitemaps\/.+)$/;
+
+/** Everything readable without a key. Returns null when the path belongs to another handler. */
+async function routeDiscovery(
+    request: Request,
+    env: AppEnv,
+    ctx: ExecutionContext,
+    url: URL
+): Promise<Response | null> {
+    const path = url.pathname;
+    const id = deployId(env);
+
+    switch (path) {
+        case "/":
+            return handleHome(request, env, ctx, url);
+        case "/robots.txt":
+            return respond(request, { type: TEXT_TYPE, body: renderRobots() });
+        case "/llms.txt":
+            return handleLlms(request, env, ctx);
+        case "/llms-full.txt":
+            return respondCached(request, ctx, id, "llms-full.txt", async () => {
+                const [stats, tested] = await Promise.all([loadStats(env), loadTested(env)]);
+                return { type: MD_TYPE, body: renderLlmsFull(stats, tested), headers: { Link: DISCOVERY_LINK } };
+            });
+        case "/openapi.json":
+            return respond(request, {
+                type: JSON_TYPE,
+                body: JSON.stringify(buildOpenApi(env.PORTAL_VERSION), null, 2),
+                headers: { Link: DISCOVERY_LINK },
+            });
+        case "/.well-known/llms.txt":
+            return redirect(`${ORIGIN}/llms.txt`);
+        case "/.well-known/llms-full.txt":
+            return redirect(`${ORIGIN}/llms-full.txt`);
+        case "/.well-known/openapi.json":
+            return redirect(`${ORIGIN}/openapi.json`);
+        case "/.well-known/api-catalog":
+            return respond(request, {
+                type: "application/linkset+json; charset=utf-8",
+                body: JSON.stringify(buildApiCatalog(), null, 2),
+            });
+        case "/api/stats":
+            return respondCached(request, ctx, id, "api/stats", async () => jsonPayload(await loadStats(env)));
+        case "/api/games": {
+            const query = parseListQuery(url);
+            return respondCached(request, ctx, id, listCacheKey(query), () => listGames(env, query));
+        }
+        case "/games":
+            return redirect(`${ORIGIN}/games/tested`);
+    }
+    if (path.startsWith("/api/games/")) {
+        return handleGameDetail(request, env, safeDecode(path.slice("/api/games/".length)));
+    }
+    if (path.startsWith("/game/")) {
+        return handleGamePage(request, env, path.slice("/game/".length));
+    }
+    if (path.startsWith("/games/")) {
+        return handleHub(request, env, ctx, url);
+    }
+    if (path === "/sitemap.xml" || path.startsWith("/sitemaps/")) {
+        return handleSitemap(request, env, ctx, path);
+    }
+    return null;
+}
+
 export default {
-    async fetch(request: Request, env: AppEnv): Promise<Response> {
+    async fetch(request: Request, env: AppEnv, ctx: ExecutionContext): Promise<Response> {
         const url = new URL(request.url);
         const path = url.pathname;
 
         try {
+            // Plain http:// would otherwise be crawled as a duplicate of the whole site.
+            if (url.protocol === "http:" && url.hostname === HOST) {
+                return redirect(`${ORIGIN}${path}${url.search}`, request.method === "POST" ? 308 : 301);
+            }
+            if (request.method === "OPTIONS" && PUBLIC_API_RE.test(path)) {
+                return corsPreflight();
+            }
+            if (request.method === "GET" || request.method === "HEAD") {
+                const res = await routeDiscovery(request, env, ctx, url);
+                if (res) {
+                    return res;
+                }
+            }
             if (path === "/api/health" && request.method === "GET") {
                 return jsonResponse({
                     ok: true,
@@ -819,21 +1138,11 @@ export default {
                     version: env.PORTAL_VERSION ?? "0.4.0",
                 });
             }
-            if (path === "/api/stats" && request.method === "GET") {
-                return await handleStats(env);
-            }
-            if (path === "/api/games" && request.method === "GET") {
-                return await handleListGames(env, url);
-            }
-            if (path.startsWith("/api/games/") && request.method === "GET") {
-                const tid = decodeURIComponent(path.slice("/api/games/".length));
-                return await handleGameDetail(env, tid);
-            }
             if (path === "/api/reports/recent" && request.method === "GET") {
                 return await handleRecentReports(env);
             }
             if (path === "/api/reports" && request.method === "POST") {
-                return await handleSubmitReport(request, env);
+                return await handleSubmitReport(request, env, ctx);
             }
             if (path === "/api/dumps/recent" && request.method === "GET") {
                 return await handleRecentDumps(env);
@@ -842,7 +1151,7 @@ export default {
                 return await handleSubmitDump(request, env);
             }
             if (path.startsWith("/api/dumps/") && request.method === "GET") {
-                const dumpId = decodeURIComponent(path.slice("/api/dumps/".length));
+                const dumpId = safeDecode(path.slice("/api/dumps/".length));
                 return await handleGetDump(env, dumpId);
             }
             if (path.startsWith("/api/")) {
@@ -851,6 +1160,9 @@ export default {
 
             // Serve static SPA assets with security headers.
             const assetRes = await env.ASSETS.fetch(request);
+            if (assetRes.status === 404 && (request.method === "GET" || request.method === "HEAD")) {
+                return await notFound(request, env);
+            }
             const headers = new Headers(assetRes.headers);
             for (const [k, v] of securityHeaders(false).entries()) {
                 if (!headers.has(k)) {
@@ -886,6 +1198,8 @@ export default {
         await env.DB.prepare("DELETE FROM rate_limits WHERE window_bucket < ?1")
             .bind(staleBucket)
             .run();
+        // Covers changes that bypass the report form, such as benchmark migrations for a new release.
+        await pingIndexNow(env, await recentlyChangedUrls(env));
         console.log(
             JSON.stringify({
                 event: "scheduled_cleanup",

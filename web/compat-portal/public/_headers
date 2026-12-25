@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT
+# Static files are served without running the Worker, so their headers are set here.
+/*
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: DENY
+  Referrer-Policy: no-referrer
+  Permissions-Policy: camera=(), microphone=(), geolocation=()
+
+/branding/*
+  Cache-Control: public, max-age=604800
+
+/screenshots/*
+  Cache-Control: public, max-age=86400
+
+# HTML links these with ?v=<deployment id>, so a new deploy is picked up at once.
+/styles.css
+  Cache-Control: public, max-age=86400
+/app.js
+  Cache-Control: public, max-age=86400
+/page.js
+  Cache-Control: public, max-age=86400

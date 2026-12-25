@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>High-performance Nintendo Switch &amp; Switch 2 (Ounce) emulator written from the ground up in Rust.</strong><br/>
+  <strong>High-performance Nintendo Switch &amp; Switch 2 (Ounce) emulator written in Rust.</strong><br/>
   ARMeilleure AArch64/AArch32 JIT • Maxwell &amp; Ampere (T239) GPU • SPIR-V/GLSL Translator • Vulkan GPL &amp; OpenGL • Switch 2 Big Picture UI • 31 Workspace Crates
 </p>
 
@@ -51,7 +51,7 @@
     </td>
     <td width="50%" align="center">
       <img src="assets/screenshots/compat-portal.jpg" alt="SwitchEmu Live Compatibility Database Portal" width="100%" /><br/>
-      <sub><strong>Live Compatibility Portal (<a href="https://compat.switchemu.dev">compat.switchemu.dev</a>)</strong> — 25,394-game catalog with official box art, honest Lichii tiers, 119 tested titles (<strong>17/17 Switch 2 Playable</strong>), dual-GPU 4K reports &amp; cheat archive</sub>
+      <sub><strong>Live Compatibility Portal (<a href="https://compat.switchemu.dev">compat.switchemu.dev</a>)</strong> — 25,394-game catalog with official box art, compatibility tiers, 119 tested titles (<strong>17/17 Switch 2 Playable</strong>), dual-GPU 4K reports &amp; cheat archive</sub>
     </td>
   </tr>
 </table>
@@ -114,7 +114,7 @@
   </tr>
 </table>
 
-### Switch 1 Real Hardware Vulkan Live 3D Gameplay Renders (`102 / 102` Verified • Native 4K & 1080p)
+### Switch 1 Real Hardware Vulkan Live 3D Gameplay Renders (Native 4K & 1080p)
 
 All screenshots below are captured directly inside active live 3D in-game gameplay on real Vulkan hardware (**zero title-screen or menu captures**):
 
@@ -172,7 +172,7 @@ All screenshots below are captured directly inside active live 3D in-game gamepl
 
 ## Certified Benchmarks (`v0.4.0` — Dual-GPU Native 4K & 1080p Live 3D Under Stress)
 
-> **Zero Title-Screen & Honest Metrics Policy**: Every benchmark figure below is measured **strictly inside live 3D in-game gameplay under active scripted movement, combat, racing, and 360° camera stress** (`--bench-start-ms` / `--frametime-csv` / `tools/stress_scripts/`), excluding all boot, title screens, menus, loading screens, and intros. Every measurement window is backed by **visually inspected in-window screenshots** confirming live 3D rendering with zero fabricated claims.
+> **How These Were Measured**: Every benchmark figure below is measured **strictly inside live 3D in-game gameplay under active scripted movement, combat, racing, and 360° camera stress** (`--bench-start-ms` / `--frametime-csv` / `tools/stress_scripts/`), excluding all boot, title screens, menus, loading screens, and intros. Every measurement window is backed by **visually inspected in-window screenshots** confirming live 3D rendering.
 
 ### Dual-GPU Native 4K (`3840×2160`) Switch 2 Certification (`17 / 17` Playable • `0` OOMs • `0` Audio Clips/NaNs)
 
@@ -234,7 +234,7 @@ Measured sequentially on the identical i9-12900HK + Intel Iris Xe system (`1× D
 - **Retail Shader Corpus (20,732 shaders across 67 titles)**: **20,732 / 20,732 (100.00%, 0 failed)** for both **SPIR-V (Vulkan)** and **GLSL (OpenGL)**.
 - **Workspace Unit Tests**: **3,032 / 3,032 (100.0%, 0 failed)** passing locally (+ full `armeilleure` suite on Linux CI).
 - **Dependency Security**: `cargo deny check bans licenses sources advisories` passes with **0 advisories, 0 unmaintained crates, and 0 license violations**.
-- **Full Compatibility Catalog**: **25,394 Switch 1 & Switch 2 titles** with official box art (`99.06%` overall, `100%` on tested titles), honest Lichii-style status tiers (`Playable`, `In-Game`, `Menus`, `Boots`, `Nothing`, `Untested` — **zero unproven `Perfect` claims**), **119 tested titles** (**102 Switch 1 + 17 / 17 Switch 2 Playable**), dual-GPU native 4K reports, plus the downloadable **SwitchEmu Switch 1 & Switch 2 Cheat Archive** at **[compat.switchemu.dev](https://compat.switchemu.dev)** and in our **[Compatibility & Benchmarks Wiki](https://github.com/RandyNorthrup/ryujinx-rust/wiki/Compatibility-and-Benchmarks)**.
+- **Full Compatibility Catalog**: **25,394 Switch 1 & Switch 2 titles** with official box art (`99.06%` overall, `100%` on tested titles), Lichii-style status tiers (`Playable`, `In-Game`, `Menus`, `Boots`, `Nothing`, `Untested`), **119 tested titles** (**102 Switch 1 + 17 / 17 Switch 2 Playable**), dual-GPU native 4K reports, plus the downloadable **SwitchEmu Switch 1 & Switch 2 Cheat Archive** at **[compat.switchemu.dev](https://compat.switchemu.dev)** and in our **[Compatibility & Benchmarks Wiki](https://github.com/RandyNorthrup/ryujinx-rust/wiki/Compatibility-and-Benchmarks)**.
 
 ---
 
@@ -326,9 +326,9 @@ Every commit, branch, release tag, and wiki edit is mirrored automatically acros
 
 | Service / Provider | URL / Repository | Role |
 |---|---|---|
-| **Compatibility Portal** | https://compat.switchemu.dev (`web/compat-portal/`) | Cloudflare Workers + D1 live database of 119/119 verified Switch 1 & 2 titles & community reports |
+| **Compatibility Portal** | https://compat.switchemu.dev (`web/compat-portal/`) | Cloudflare Workers + D1 live database of Switch 1 & 2 titles, project test results & community reports |
 | **GitHub** | https://github.com/RandyNorthrup/ryujinx-rust ([Wiki](https://github.com/RandyNorthrup/ryujinx-rust/wiki)) | Primary development, CI/CD, Issues, Discussions, Releases |
-| **Self-Hosted Forgejo (`switchemu.dev`)** | https://git.switchemu.dev/RandyNorthrup/ryujinx-rust ([Wiki](https://git.switchemu.dev/RandyNorthrup/ryujinx-rust/wiki)) | Independent Railway-hosted Forgejo mirror (`https://switchemu.dev` redirects here) |
+| **Self-Hosted Forgejo (`git.switchemu.dev`)** | https://git.switchemu.dev/RandyNorthrup/ryujinx-rust ([Wiki](https://git.switchemu.dev/RandyNorthrup/ryujinx-rust/wiki)) | Independent Railway-hosted Forgejo mirror, linked from the project site at https://switchemu.dev |
 | **Cloudflare Artifacts** | `switchemu/ryujinx-rust` & `switchemu/ryujinx-rust-wiki` | 3rd independent edge Git backup synced on every push + every 6 hours |
 
 ---
@@ -336,7 +336,7 @@ Every commit, branch, release tag, and wiki edit is mirrored automatically acros
 ## Documentation & Community
 
 - **[Discord Community](https://discord.gg/UJwzDaa5aY)** — Live setup help (`#support`), Switch 2 discussion (`#switch-2-discussion`), compatibility chat, `#bug-reports`, `#crash-dumps`, and `#development`
-- **[Compatibility Portal](https://compat.switchemu.dev)** — Search all 119 Switch 1 & Switch 2 titles, inspect live screenshots, view uploaded diagnostic dumps, and submit community test results
+- **[Compatibility Portal](https://compat.switchemu.dev)** — Search the Switch 1 & Switch 2 catalog, inspect live screenshots, view uploaded diagnostic dumps, and submit community test results
 - **[Report a Bug or Crash Dump](https://github.com/RandyNorthrup/ryujinx-rust/issues/new/choose)** — Or click **Support** inside SwitchEmu (or `BUG` in Big Picture Mode) to upload a privacy-sanitized diagnostic bundle and open a pre-filled GitHub Issue
 - **[Wiki Home](https://github.com/RandyNorthrup/ryujinx-rust/wiki)** ([Self-Hosted Mirror](https://git.switchemu.dev/RandyNorthrup/ryujinx-rust/wiki)) — Setup, Controls, Tuning, Compatibility & Troubleshooting
 - **[Architecture](docs/ARCHITECTURE.md)** & **[Assurance Case](docs/ASSURANCE_CASE.md)** — Crate topology, trust boundaries, threat model & security review log
@@ -350,4 +350,9 @@ Every commit, branch, release tag, and wiki edit is mirrored automatically acros
 
 This repository contains **zero** copyrighted Nintendo code, firmware, cryptographic keys, or game files. Users must provide legally dumped system keys, firmware, and software from their own Nintendo Switch / Switch 2 hardware.
 
-Licensed under the **[MIT License](LICENSE)** (`SPDX-License-Identifier: MIT`).
+### Where the Code Comes From
+
+- **Ported**: The Switch 1 core is a Rust port of Ryujinx, the MIT-licensed emulator written in C#. Ryujinx was also the reference for testing and debugging. [FAITHFULNESS_AUDIT.md](FAITHFULNESS_AUDIT.md) records how the port compares with the original.
+- **Clean-room**: Switch 2 support, native 4K mode, Big Picture mode, and the cheat engine were added on top of that core and were not ported from Ryujinx. The Switch 2 GPU code follows public NVIDIA documentation and the MIT-licensed Mesa drivers.
+
+Licensed under the **[MIT License](LICENSE)** (`SPDX-License-Identifier: MIT`), which carries the Ryujinx copyright notice.

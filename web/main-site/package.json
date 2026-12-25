@@ -1,0 +1,17 @@
+{
+  "name": "switchemu-main-site",
+  "version": "0.4.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --upstream-protocol https --local-upstream switchemu.dev -c wrangler.jsonc -c ../compat-portal/wrangler.jsonc",
+    "test": "node --test \"tests/*.test.mjs\"",
+    "typecheck": "tsc --noEmit",
+    "deploy": "wrangler deploy",
+    "cf-typegen": "wrangler types --include-runtime=false --env-interface MainEnv"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3",
+    "wrangler": "latest"
+  }
+}
