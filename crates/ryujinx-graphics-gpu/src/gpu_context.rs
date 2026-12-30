@@ -82,6 +82,18 @@ const NS_TO_TICKS_NUMERATOR: u64 = 384;
 /// Denominator of the nanosecond-to-Maxwell-tick fraction.
 const NS_TO_TICKS_DENOMINATOR: u64 = 625;
 
+/// Fixed-point Q64 multiplier `ceil(384 * 2^64 / 625)` for bit-exact
+/// nanosecond-to-Maxwell-tick conversion without division.
+///
+/// Exact error term is `625 * MULT - 384 * 2^64 == 81`, which guarantees
+/// `((ns as u128 * MULT as u128) >> 64) == (ns * 384) / 625` for every
+/// `ns <= floor((2^64 - 1) / 81) == NS_TO_TICKS_FAST_MAX` (~7.22 years).
+const NS_TO_TICKS_MULT_64: u64 = 0x9d49_5182_a993_0be1;
+
+/// Largest nanosecond value for which `((ns as u128 * NS_TO_TICKS_MULT_64 as u128) >> 64)`
+/// is mathematically proven bit-exact (`((1u128 << 64) - 1) / 81`, ~7.22 years).
+const NS_TO_TICKS_FAST_MAX: u64 = 0x0329_161f_9add_3c0c;
+
 /// Number of sealed sync points [`GpuContext::bda_write_epoch_at_sync`] remembers. The
 /// host is never this far behind.
 const BDA_EPOCH_RING_LEN: usize = 256;
@@ -951,6 +963,15 @@ impl<R: Renderer> GpuContext<R> {
         self.guest_pool_barrier_gen.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// Advance ONLY the texture-header-pool visibility generation (for
+    /// `InvalidateTextureHeaderCacheNoWfi`), avoiding unnecessary volatile
+    /// sampler-pool sweeps.
+    #[inline]
+    pub fn bump_guest_tex_pool_barrier_gen(&self) {
+        self.guest_tex_pool_barrier_gen
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
     /// Differs from an earlier value if there was a [`GuestBarrier`] since.
     #[inline]
     #[must_use]
@@ -1784,7 +1805,12 @@ impl<R: Renderer> GpuContext<R> {
 // ---------------------------------------------------------------------------
 
 /// Converts nanoseconds to Maxwell GPU ticks (614400000 Hz).
+#[inline]
+#[allow(clippy::cast_lossless)] // `u128::from` is not const on MSRV 1.85.
 const fn convert_nanoseconds_to_ticks(nanoseconds: u64) -> u64 {
+    if nanoseconds <= NS_TO_TICKS_FAST_MAX {
+        return ((nanoseconds as u128 * NS_TO_TICKS_MULT_64 as u128) >> 64) as u64;
+    }
     let divided = nanoseconds / NS_TO_TICKS_DENOMINATOR;
     let rounded = divided * NS_TO_TICKS_DENOMINATOR;
     let error_bias = (nanoseconds - rounded) * NS_TO_TICKS_NUMERATOR / NS_TO_TICKS_DENOMINATOR;
@@ -2449,6 +2475,71 @@ pub(crate) mod tests {
     fn ns_to_ticks_small_value() {
         // 625 ns should give exactly 384 ticks.
         assert_eq!(convert_nanoseconds_to_ticks(625), 384);
+    }
+
+    #[test]
+    fn ns_to_ticks_bit_exact_across_boundaries_and_u64_max() {
+        let exact = |ns: u64| {
+            ((u128::from(ns) * u128::from(NS_TO_TICKS_NUMERATOR))
+                / u128::from(NS_TO_TICKS_DENOMINATOR)) as u64
+        };
+        // All small values covering multiple 625-ns periods.
+        for ns in 0..=4096u64 {
+            assert_eq!(convert_nanoseconds_to_ticks(ns), exact(ns), "ns={ns}");
+        }
+        // 1-year uptime and powers of two up to 2^63.
+        let one_year_ns: u64 = 365 * 86_400 * 1_000_000_000;
+        assert_eq!(
+            convert_nanoseconds_to_ticks(one_year_ns),
+            exact(one_year_ns)
+        );
+        for shift in 0..64u32 {
+            let ns = 1u64 << shift;
+            assert_eq!(convert_nanoseconds_to_ticks(ns), exact(ns), "2^{shift}");
+            assert_eq!(
+                convert_nanoseconds_to_ticks(ns - 1),
+                exact(ns - 1),
+                "2^{shift}-1"
+            );
+        }
+        // Dense sweep straddling the Q64 fast-path boundary (`NS_TO_TICKS_FAST_MAX`).
+        for ns in (NS_TO_TICKS_FAST_MAX - 1024)..=(NS_TO_TICKS_FAST_MAX + 1024) {
+            assert_eq!(
+                convert_nanoseconds_to_ticks(ns),
+                exact(ns),
+                "boundary ns={ns:#x}"
+            );
+        }
+        // Dense sweep up to and including `u64::MAX`.
+        for ns in (u64::MAX - 1024)..=u64::MAX {
+            assert_eq!(
+                convert_nanoseconds_to_ticks(ns),
+                exact(ns),
+                "max ns={ns:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn pool_barrier_gen_bumps_isolate_sampler_and_texture_header_caches() {
+        let ctx = make_ctx();
+        let s0 = ctx.guest_pool_barrier_gen();
+        let t0 = ctx.guest_tex_pool_barrier_gen();
+
+        // Sampler-only bump leaves texture-header generation untouched.
+        ctx.bump_guest_sampler_pool_barrier_gen();
+        assert_eq!(ctx.guest_pool_barrier_gen(), s0 + 1);
+        assert_eq!(ctx.guest_tex_pool_barrier_gen(), t0);
+
+        // Texture-header-only bump leaves sampler generation untouched.
+        ctx.bump_guest_tex_pool_barrier_gen();
+        assert_eq!(ctx.guest_pool_barrier_gen(), s0 + 1);
+        assert_eq!(ctx.guest_tex_pool_barrier_gen(), t0 + 1);
+
+        // Combined bump advances both generations.
+        ctx.bump_guest_pool_barrier_gen();
+        assert_eq!(ctx.guest_pool_barrier_gen(), s0 + 2);
+        assert_eq!(ctx.guest_tex_pool_barrier_gen(), t0 + 2);
     }
 
     // -- Sequence / timing --

@@ -78,6 +78,17 @@ static GLOBAL_BINDLESS_STORE_GEN: AtomicU64 = AtomicU64::new(1);
 /// Number of buckets in `TEXTURE_BUCKET_INV_GENS`.
 pub(crate) const INV_BUCKETS: usize = 64;
 
+/// Capacity of the lock-free texture dirty/invalidation bucket rings mirroring
+/// `UBO_DIRTY_RING` so `L15TexCache` / `L15ImgCache` isolate per-bucket bumps
+/// without wiping all 16,384 clean bits.
+pub(crate) const TEX_BUCKET_RING_LEN: usize = 64;
+
+const _: () = assert!(TEX_BUCKET_RING_LEN.is_power_of_two());
+
+/// Sentinel bucket recorded in the lock-free rings when a global (non-bucketed)
+/// bump requires callers to fall back to a full clean-bit clear.
+const TEX_BUCKET_RING_ALL: u32 = u32::MAX;
+
 /// Monotonic generation bumped whenever any texture is disposed, unmapped,
 /// removed from pools, or swaps its host storage handle.
 #[cfg(not(test))]
@@ -89,6 +100,18 @@ static GLOBAL_TEXTURE_INVALIDATE_GEN: AtomicU64 = AtomicU64::new(1);
 #[cfg(not(test))]
 static TEXTURE_BUCKET_INV_GENS: [AtomicU64; INV_BUCKETS] =
     [const { AtomicU64::new(1) }; INV_BUCKETS];
+
+/// Monotonic sequence counter paired 1:1 with `GLOBAL_TEXTURE_INVALIDATE_GEN`.
+#[cfg(not(test))]
+static TEX_INV_RING_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Per-slot seqlock tags (`seq + 1` once published) for `TEX_INV_RING_BUCKET`.
+#[cfg(not(test))]
+static TEX_INV_RING_TAG: [AtomicU64; TEX_BUCKET_RING_LEN] =
+    [const { AtomicU64::new(0) }; TEX_BUCKET_RING_LEN];
+/// Per-slot invalidated `dirty_bucket & 63` (or [`TEX_BUCKET_RING_ALL`]).
+#[cfg(not(test))]
+static TEX_INV_RING_BUCKET: [AtomicU32; TEX_BUCKET_RING_LEN] =
+    [const { AtomicU32::new(0) }; TEX_BUCKET_RING_LEN];
 
 /// Monotonic generation bumped when a texture exposed in a direct-from-pool
 /// bindless array is invalidated or disposed *outside* `TexturePool`'s own
@@ -109,6 +132,13 @@ thread_local! {
     /// `TEXTURE_BUCKET_INV_GENS`.
     static TEST_TEXTURE_BUCKET_INV_GENS: [Cell<u64>; INV_BUCKETS] =
         const { [const { Cell::new(1) }; INV_BUCKETS] };
+    /// Per-test-thread invalidation bucket ring paired 1:1 with
+    /// `TEST_TEXTURE_INVALIDATE_GEN`.
+    static TEST_TEX_INV_RING_WRITE_SEQ: Cell<u64> = const { Cell::new(1) };
+    static TEST_TEX_INV_RING_TAG: [Cell<u64>; TEX_BUCKET_RING_LEN] =
+        const { [const { Cell::new(0) }; TEX_BUCKET_RING_LEN] };
+    static TEST_TEX_INV_RING_BUCKET: [Cell<u32>; TEX_BUCKET_RING_LEN] =
+        const { [const { Cell::new(0) }; TEX_BUCKET_RING_LEN] };
     /// Per-test-thread out-of-band direct-bindless invalidation generation.
     static TEST_DIRECT_BINDLESS_OOB_DISPOSE_GEN: Cell<u64> = const { Cell::new(1) };
 }
@@ -117,6 +147,164 @@ thread_local! {
 /// memory writes, DMA/I2M invalidations, or first-time alias copy-link
 /// registration (NOT bumped by GPU RT/UAV `signal_modified()` deferred copies).
 static GLOBAL_TEXTURE_CPU_DIRTY_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic sequence counter paired 1:1 with `GLOBAL_TEXTURE_CPU_DIRTY_GEN`.
+static TEX_CPU_DIRTY_RING_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Per-slot seqlock tags (`seq + 1` once published) for `TEX_CPU_DIRTY_RING_BUCKET`.
+static TEX_CPU_DIRTY_RING_TAG: [AtomicU64; TEX_BUCKET_RING_LEN] =
+    [const { AtomicU64::new(0) }; TEX_BUCKET_RING_LEN];
+/// Per-slot CPU-dirtied bucket index (or [`TEX_BUCKET_RING_ALL`]).
+static TEX_CPU_DIRTY_RING_BUCKET: [AtomicU32; TEX_BUCKET_RING_LEN] =
+    [const { AtomicU32::new(0) }; TEX_BUCKET_RING_LEN];
+
+/// Records `bucket` in the lock-free CPU-dirty ring immediately before
+/// advancing `GLOBAL_TEXTURE_CPU_DIRTY_GEN`.
+#[inline]
+fn record_tex_cpu_dirty_bucket(bucket: u32) {
+    let seq = TEX_CPU_DIRTY_RING_WRITE_SEQ.fetch_add(1, Ordering::AcqRel);
+    let slot = (seq as usize) & (TEX_BUCKET_RING_LEN - 1);
+    TEX_CPU_DIRTY_RING_TAG[slot].store(0, Ordering::Release);
+    TEX_CPU_DIRTY_RING_BUCKET[slot].store(bucket, Ordering::Relaxed);
+    TEX_CPU_DIRTY_RING_TAG[slot].store(seq.wrapping_add(1), Ordering::Release);
+}
+
+/// Computes the 64-bit bloom mask (`1u64 << (bucket & 63)`) of all texture
+/// `dirty_bucket`s that bumped `GLOBAL_TEXTURE_CPU_DIRTY_GEN` in
+/// `[since_gen, cur_gen)`.
+///
+/// Returns `Some(0)` when `cur_gen == since_gen`, `Some(mask)` when `<= 64`
+/// bucketed entries exist in the ring with matching seqlock tags and no
+/// in-flight concurrent writer, or `None` on overflow, wildcard global bump,
+/// or concurrent write (callers fall back to a full clean-bit clear).
+#[inline]
+#[must_use]
+pub(crate) fn tex_cpu_dirty_bucket_bloom_since(since_gen: u64, cur_gen: u64) -> Option<u64> {
+    if cur_gen == since_gen {
+        return Some(0);
+    }
+    let delta = cur_gen.checked_sub(since_gen)?;
+    if delta > TEX_BUCKET_RING_LEN as u64 {
+        return None;
+    }
+    if TEX_CPU_DIRTY_RING_WRITE_SEQ.load(Ordering::Acquire) != cur_gen {
+        return None;
+    }
+    let mut bloom = 0u64;
+    let mut seq = since_gen;
+    while seq < cur_gen {
+        let slot = (seq as usize) & (TEX_BUCKET_RING_LEN - 1);
+        let expected_tag = seq.wrapping_add(1);
+        if TEX_CPU_DIRTY_RING_TAG[slot].load(Ordering::Acquire) != expected_tag {
+            return None;
+        }
+        let bucket = TEX_CPU_DIRTY_RING_BUCKET[slot].load(Ordering::Relaxed);
+        fence(Ordering::Acquire);
+        if TEX_CPU_DIRTY_RING_TAG[slot].load(Ordering::Acquire) != expected_tag {
+            return None;
+        }
+        if bucket == TEX_BUCKET_RING_ALL {
+            return None;
+        }
+        bloom |= 1u64 << (bucket & 63);
+        seq += 1;
+    }
+    Some(bloom)
+}
+
+/// Records `bucket` in the invalidation bucket ring immediately before
+/// advancing `GLOBAL_TEXTURE_INVALIDATE_GEN`.
+#[inline]
+fn record_tex_inv_bucket(bucket: u32) {
+    #[cfg(not(test))]
+    {
+        let seq = TEX_INV_RING_WRITE_SEQ.fetch_add(1, Ordering::AcqRel);
+        let slot = (seq as usize) & (TEX_BUCKET_RING_LEN - 1);
+        TEX_INV_RING_TAG[slot].store(0, Ordering::Release);
+        TEX_INV_RING_BUCKET[slot].store(bucket, Ordering::Relaxed);
+        TEX_INV_RING_TAG[slot].store(seq.wrapping_add(1), Ordering::Release);
+    }
+    #[cfg(test)]
+    {
+        TEST_TEX_INV_RING_WRITE_SEQ.with(|wseq| {
+            let seq = wseq.get();
+            wseq.set(seq.wrapping_add(1));
+            let slot = (seq as usize) & (TEX_BUCKET_RING_LEN - 1);
+            TEST_TEX_INV_RING_BUCKET.with(|b| b[slot].set(bucket));
+            TEST_TEX_INV_RING_TAG.with(|t| t[slot].set(seq.wrapping_add(1)));
+        });
+    }
+}
+
+/// Computes the 64-bit bloom mask (`1u64 << (bucket & 63)`) of all texture
+/// `dirty_bucket`s that bumped `GLOBAL_TEXTURE_INVALIDATE_GEN` in
+/// `[since_gen, cur_gen)`.
+///
+/// Returns `Some(0)` when `cur_gen == since_gen`, `Some(mask)` when `<= 64`
+/// bucketed entries exist in the ring with matching seqlock tags and no
+/// in-flight concurrent writer, or `None` on overflow, global invalidation, or
+/// concurrent write.
+#[inline]
+#[must_use]
+pub(crate) fn tex_inv_bucket_bloom_since(since_gen: u64, cur_gen: u64) -> Option<u64> {
+    if cur_gen == since_gen {
+        return Some(0);
+    }
+    let delta = cur_gen.checked_sub(since_gen)?;
+    if delta > TEX_BUCKET_RING_LEN as u64 {
+        return None;
+    }
+    #[cfg(not(test))]
+    {
+        if TEX_INV_RING_WRITE_SEQ.load(Ordering::Acquire) != cur_gen {
+            return None;
+        }
+        let mut bloom = 0u64;
+        let mut seq = since_gen;
+        while seq < cur_gen {
+            let slot = (seq as usize) & (TEX_BUCKET_RING_LEN - 1);
+            let expected_tag = seq.wrapping_add(1);
+            if TEX_INV_RING_TAG[slot].load(Ordering::Acquire) != expected_tag {
+                return None;
+            }
+            let bucket = TEX_INV_RING_BUCKET[slot].load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            if TEX_INV_RING_TAG[slot].load(Ordering::Acquire) != expected_tag {
+                return None;
+            }
+            if bucket == TEX_BUCKET_RING_ALL {
+                return None;
+            }
+            bloom |= 1u64 << (bucket & 63);
+            seq += 1;
+        }
+        Some(bloom)
+    }
+    #[cfg(test)]
+    {
+        if TEST_TEX_INV_RING_WRITE_SEQ.get() != cur_gen {
+            return None;
+        }
+        TEST_TEX_INV_RING_TAG.with(|tags| {
+            TEST_TEX_INV_RING_BUCKET.with(|buckets| {
+                let mut bloom = 0u64;
+                let mut seq = since_gen;
+                while seq < cur_gen {
+                    let slot = (seq as usize) & (TEX_BUCKET_RING_LEN - 1);
+                    if tags[slot].get() != seq.wrapping_add(1) {
+                        return None;
+                    }
+                    let bucket = buckets[slot].get();
+                    if bucket == TEX_BUCKET_RING_ALL {
+                        return None;
+                    }
+                    bloom |= 1u64 << (bucket & 63);
+                    seq += 1;
+                }
+                Some(bloom)
+            })
+        })
+    }
+}
 
 /// Read the current global texture dirty generation (CPU writes + GPU deferred copies).
 #[inline]
@@ -141,6 +329,7 @@ pub(crate) fn global_texture_cpu_dirty_gen() -> u64 {
 #[inline]
 #[allow(dead_code)]
 pub(crate) fn bump_global_texture_cpu_dirty_gen() {
+    record_tex_cpu_dirty_bucket(TEX_BUCKET_RING_ALL);
     GLOBAL_TEXTURE_CPU_DIRTY_GEN.fetch_add(1, Ordering::Release);
     GLOBAL_TEXTURE_DIRTY_GEN.fetch_add(1, Ordering::Release);
 }
@@ -197,8 +386,9 @@ pub(crate) fn bump_global_texture_dirty_gen() {
 /// those change has to find it.
 #[inline]
 pub(crate) fn bump_texture_dirty_gens(bucket: u16, in_direct_bindless: bool) {
-    TEXTURE_BUCKET_DIRTY_GENS[usize::from(bucket) & (DIRTY_BUCKETS - 1)]
-        .fetch_add(1, Ordering::Release);
+    let idx = usize::from(bucket) & (DIRTY_BUCKETS - 1);
+    TEXTURE_BUCKET_DIRTY_GENS[idx].fetch_add(1, Ordering::Release);
+    record_tex_cpu_dirty_bucket(idx as u32);
     GLOBAL_TEXTURE_CPU_DIRTY_GEN.fetch_add(1, Ordering::Release);
     GLOBAL_TEXTURE_DIRTY_GEN.fetch_add(1, Ordering::Release);
     if in_direct_bindless {
@@ -360,11 +550,13 @@ pub(crate) fn bump_texture_invalidate_gen_for_bucket(dirty_bucket: u16) {
     #[cfg(not(test))]
     {
         TEXTURE_BUCKET_INV_GENS[idx].fetch_add(1, Ordering::Release);
+        record_tex_inv_bucket(idx as u32);
         GLOBAL_TEXTURE_INVALIDATE_GEN.fetch_add(1, Ordering::Release);
     }
     #[cfg(test)]
     {
         TEST_TEXTURE_BUCKET_INV_GENS.with(|b| b[idx].set(b[idx].get().wrapping_add(1)));
+        record_tex_inv_bucket(idx as u32);
         TEST_TEXTURE_INVALIDATE_GEN.set(TEST_TEXTURE_INVALIDATE_GEN.get().wrapping_add(1));
     }
 }
@@ -379,6 +571,7 @@ pub(crate) fn bump_global_texture_invalidate_gen() {
         for bucket in &TEXTURE_BUCKET_INV_GENS {
             bucket.fetch_add(1, Ordering::Release);
         }
+        record_tex_inv_bucket(TEX_BUCKET_RING_ALL);
         GLOBAL_TEXTURE_INVALIDATE_GEN.fetch_add(1, Ordering::Release);
     }
     #[cfg(test)]
@@ -388,6 +581,7 @@ pub(crate) fn bump_global_texture_invalidate_gen() {
                 b.set(b.get().wrapping_add(1));
             }
         });
+        record_tex_inv_bucket(TEX_BUCKET_RING_ALL);
         TEST_TEXTURE_INVALIDATE_GEN.set(TEST_TEXTURE_INVALIDATE_GEN.get().wrapping_add(1));
     }
 }
@@ -13161,5 +13355,82 @@ mod tests {
 
         bump_texture_dirty_gens((DIRTY_BUCKETS - 1) as u16, false);
         assert!(bucket_dirty_gen(DIRTY_BUCKETS - 1) > b511_before);
+    }
+
+    #[test]
+    fn tex_bucket_rings_isolate_buckets_and_fall_back_on_overflow_or_global_bump() {
+        use super::{
+            TEX_BUCKET_RING_LEN, bump_global_texture_cpu_dirty_gen,
+            bump_global_texture_invalidate_gen, bump_texture_dirty_gens,
+            bump_texture_invalidate_gen_for_bucket, global_texture_cpu_dirty_gen,
+            global_texture_invalidate_gen, tex_cpu_dirty_bucket_bloom_since,
+            tex_inv_bucket_bloom_since,
+        };
+
+        // 1) Invalidation ring (thread-local in `#[cfg(test)]`): exact bucket
+        //    bloom within 64 entries, `None` on global bump and >64 overflow.
+        let inv0 = global_texture_invalidate_gen();
+        assert_eq!(tex_inv_bucket_bloom_since(inv0, inv0), Some(0));
+        bump_texture_invalidate_gen_for_bucket(5);
+        bump_texture_invalidate_gen_for_bucket(64 + 19);
+        let inv2 = global_texture_invalidate_gen();
+        assert_eq!(inv2, inv0 + 2);
+        assert_eq!(
+            tex_inv_bucket_bloom_since(inv0, inv2),
+            Some((1u64 << 5) | (1u64 << 19))
+        );
+
+        // Global invalidation forces `None` fallback.
+        bump_global_texture_invalidate_gen();
+        let inv_glob = global_texture_invalidate_gen();
+        assert_eq!(tex_inv_bucket_bloom_since(inv2, inv_glob), None);
+
+        // Ring overflow (> 64 bumps) forces `None` fallback.
+        for i in 0..=TEX_BUCKET_RING_LEN {
+            bump_texture_invalidate_gen_for_bucket((i as u16) & 63);
+        }
+        let inv_ovf = global_texture_invalidate_gen();
+        assert_eq!(tex_inv_bucket_bloom_since(inv_glob, inv_ovf), None);
+
+        // 2) CPU-dirty ring (process-wide static, retry loop tolerates parallel tests).
+        let mut verified_cpu_ring = false;
+        for _ in 0..256 {
+            let d0 = global_texture_cpu_dirty_gen();
+            bump_texture_dirty_gens(7, false);
+            bump_texture_dirty_gens(128 + 31, false);
+            let d2 = global_texture_cpu_dirty_gen();
+            if d2 != d0 + 2 {
+                continue;
+            }
+            if let Some(bloom) = tex_cpu_dirty_bucket_bloom_since(d0, d2) {
+                assert_eq!(bloom, (1u64 << 7) | (1u64 << 31));
+                verified_cpu_ring = true;
+                break;
+            }
+        }
+        assert!(
+            verified_cpu_ring,
+            "CPU dirty ring must return exact bucket bloom"
+        );
+
+        // Global CPU-dirty bump (`bump_global_texture_cpu_dirty_gen`) forces `None`.
+        let d_pre_glob = global_texture_cpu_dirty_gen();
+        bump_global_texture_cpu_dirty_gen();
+        let d_post_glob = global_texture_cpu_dirty_gen();
+        assert_eq!(
+            tex_cpu_dirty_bucket_bloom_since(d_pre_glob, d_post_glob),
+            None
+        );
+
+        // Ring overflow (> 64 bumps) forces `None`.
+        let d_pre_ovf = global_texture_cpu_dirty_gen();
+        for i in 0..=TEX_BUCKET_RING_LEN {
+            bump_texture_dirty_gens((i as u16) & 63, false);
+        }
+        let d_post_ovf = global_texture_cpu_dirty_gen();
+        assert_eq!(
+            tex_cpu_dirty_bucket_bloom_since(d_pre_ovf, d_post_ovf),
+            None
+        );
     }
 }

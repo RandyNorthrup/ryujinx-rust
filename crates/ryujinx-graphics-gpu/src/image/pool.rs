@@ -354,6 +354,32 @@ impl<R: Renderer + 'static, T1, T2: Copy + Default> Pool<R, T1, T2> {
             && ((self.seq.volatile_bitmap[w].load(Ordering::Relaxed) >> (page_idx & 63)) & 1) != 0
     }
 
+    /// Number of 64-page words in this pool's volatile-page bitmap.
+    #[inline]
+    #[must_use]
+    pub fn volatile_bitmap_word_count(&self) -> usize {
+        self.seq.volatile_bitmap.len()
+    }
+
+    /// Snapshot of word `word_idx` in this pool's volatile-page bitmap (`0` if
+    /// out of bounds).
+    #[inline]
+    #[must_use]
+    pub fn volatile_bitmap_word(&self, word_idx: usize) -> u64 {
+        self.seq
+            .volatile_bitmap
+            .get(word_idx)
+            .map_or(0, |w| w.load(Ordering::Acquire))
+    }
+
+    /// Records `volatile_gen` as fully checked after a caller-verified
+    /// read-only volatile sweep found zero descriptor changes across all
+    /// volatile pages.
+    #[inline]
+    pub fn mark_volatile_synced(&mut self, volatile_gen: u64) {
+        self.last_volatile_gen = volatile_gen;
+    }
+
     /// Whether any DMA/I2M/2D/software precise write hit an already-volatile
     /// pool page since the last synchronization.
     #[inline]

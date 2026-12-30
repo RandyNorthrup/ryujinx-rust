@@ -1079,7 +1079,9 @@ fn apply_disjoint_reprotects(tracking: &MemoryTrackingInner, pending: &mut [Pend
         tracking.protect_virtual_region(addr, size, perm, guest);
         return;
     }
-    pending.sort_unstable_by_key(|&(addr, _, perm, guest)| (guest, perm.bits(), addr));
+    if !pending.is_sorted_by_key(|&(addr, _, perm, guest)| (guest, perm.bits(), addr)) {
+        pending.sort_unstable_by_key(|&(addr, _, perm, guest)| (guest, perm.bits(), addr));
+    }
     let later_guest_start = pending
         .iter()
         .position(|&(_, _, perm, guest)| guest && perm != MemoryPermission::NONE)
@@ -1389,6 +1391,174 @@ thread_local! {
         const { Cell::new(Vec::new()) };
 }
 
+/// Applies deferred host-side (`guest == false`) protection updates, coalescing
+/// adjacent or overlapping same-permission spans while taking a zero-sort fast
+/// path for single-entry and already-ordered batches.
+fn flush_host_pending(tracking: &MemoryTrackingInner, host_pending: &mut Vec<HostReprotectUpdate>) {
+    if host_pending.is_empty() {
+        return;
+    }
+    if let &[(addr, size, perm)] = host_pending.as_slice() {
+        host_pending.clear();
+        if size != 0 {
+            tracking.protect_virtual_region(addr, size, perm, false);
+        }
+        return;
+    }
+    let first_perm = host_pending[0].2;
+    let all_same_perm = host_pending[1..].iter().all(|&(_, _, p)| p == first_perm);
+    if all_same_perm {
+        if !host_pending.is_sorted_by_key(|&(addr, _, _)| addr) {
+            host_pending.sort_unstable_by_key(|&(addr, _, _)| addr);
+        }
+        let mut run: Option<(u64, u64)> = None;
+        for &(addr, size, _) in &*host_pending {
+            if size == 0 {
+                continue;
+            }
+            let end = addr.saturating_add(size);
+            match run {
+                Some((r_start, r_end)) if addr <= r_end => {
+                    run = Some((r_start, r_end.max(end)));
+                }
+                Some((r_start, r_end)) => {
+                    tracking.protect_virtual_region(r_start, r_end - r_start, first_perm, false);
+                    run = Some((addr, end));
+                }
+                None => run = Some((addr, end)),
+            }
+        }
+        if let Some((r_start, r_end)) = run {
+            tracking.protect_virtual_region(r_start, r_end - r_start, first_perm, false);
+        }
+    } else {
+        let mut run: Option<HostReprotectUpdate> = None;
+        for &(addr, size, perm) in &*host_pending {
+            if size == 0 {
+                continue;
+            }
+            match run {
+                Some((r_addr, r_size, r_perm))
+                    if r_perm == perm && r_addr.saturating_add(r_size) == addr =>
+                {
+                    run = Some((r_addr, r_size.saturating_add(size), r_perm));
+                }
+                Some((r_addr, r_size, r_perm)) => {
+                    tracking.protect_virtual_region(r_addr, r_size, r_perm, false);
+                    run = Some((addr, size, perm));
+                }
+                None => run = Some((addr, size, perm)),
+            }
+        }
+        if let Some((r_addr, r_size, r_perm)) = run {
+            tracking.protect_virtual_region(r_addr, r_size, r_perm, false);
+        }
+    }
+    host_pending.clear();
+}
+
+/// Bounding boxes of [`MemoryPermission::NONE`] entries in a batch prefix used
+/// to reject non-overlapping `READ` entries in `O(1)`.
+struct NoneReadBounds {
+    guest_min: u64,
+    guest_max: u64,
+    host_min: u64,
+    host_max: u64,
+    host_side_min: u64,
+    host_side_max: u64,
+}
+
+impl NoneReadBounds {
+    fn compute(
+        prefix: &[ReprotectUpdate],
+        host_pending: &[HostReprotectUpdate],
+        has_guest_read: bool,
+        has_host_read: bool,
+    ) -> Option<Self> {
+        let mut guest_min = u64::MAX;
+        let mut guest_max = 0u64;
+        let mut host_min = u64::MAX;
+        let mut host_max = 0u64;
+        for &(p_addr, p_size, p_perm, p_guest) in prefix {
+            if p_perm == MemoryPermission::NONE {
+                let p_end = p_addr.saturating_add(p_size);
+                if p_guest {
+                    guest_min = guest_min.min(p_addr);
+                    guest_max = guest_max.max(p_end);
+                } else {
+                    host_min = host_min.min(p_addr);
+                    host_max = host_max.max(p_end);
+                }
+            }
+        }
+        let mut host_side_min = u64::MAX;
+        let mut host_side_max = 0u64;
+        if has_host_read {
+            for &(p_addr, p_size, p_perm) in host_pending {
+                if p_perm == MemoryPermission::NONE {
+                    host_side_min = host_side_min.min(p_addr);
+                    host_side_max = host_side_max.max(p_addr.saturating_add(p_size));
+                }
+            }
+        }
+        if !has_guest_read {
+            guest_min = u64::MAX;
+            guest_max = 0;
+        }
+        if !has_host_read {
+            host_min = u64::MAX;
+            host_max = 0;
+        }
+        let any_none =
+            guest_min <= guest_max || host_min <= host_max || host_side_min <= host_side_max;
+        any_none.then_some(Self {
+            guest_min,
+            guest_max,
+            host_min,
+            host_max,
+            host_side_min,
+            host_side_max,
+        })
+    }
+
+    #[inline]
+    fn covers_read(
+        &self,
+        prefix: &[ReprotectUpdate],
+        host_pending: &[HostReprotectUpdate],
+        addr: u64,
+        end: u64,
+        guest: bool,
+    ) -> bool {
+        if guest {
+            addr >= self.guest_min
+                && end <= self.guest_max
+                && prefix.iter().any(|&(p_addr, p_size, p_perm, p_guest)| {
+                    p_guest
+                        && p_perm == MemoryPermission::NONE
+                        && p_addr <= addr
+                        && end <= p_addr.saturating_add(p_size)
+                })
+        } else {
+            (addr >= self.host_min
+                && end <= self.host_max
+                && prefix.iter().any(|&(p_addr, p_size, p_perm, p_guest)| {
+                    !p_guest
+                        && p_perm == MemoryPermission::NONE
+                        && p_addr <= addr
+                        && end <= p_addr.saturating_add(p_size)
+                }))
+                || (addr >= self.host_side_min
+                    && end <= self.host_side_max
+                    && host_pending.iter().any(|&(p_addr, p_size, p_perm)| {
+                        p_perm == MemoryPermission::NONE
+                            && p_addr <= addr
+                            && end <= p_addr.saturating_add(p_size)
+                    }))
+        }
+    }
+}
+
 /// Collects the protection updates of any number of handles, so that pages next to
 /// each other only take one OS call even if they belong to different handles.
 ///
@@ -1453,28 +1623,45 @@ impl<'a> ReprotectBatch<'a> {
         if (start_idx == 0 && self.host_pending.is_empty()) || start_idx >= self.pending.len() {
             return;
         }
+        let mut has_guest_read = false;
+        let mut has_host_read = false;
+        for &(_, _, perm, guest) in &self.pending[start_idx..] {
+            if perm == MemoryPermission::READ {
+                if guest {
+                    has_guest_read = true;
+                } else {
+                    has_host_read = true;
+                }
+                if has_guest_read && has_host_read {
+                    break;
+                }
+            }
+        }
+        if !has_guest_read && !has_host_read {
+            return;
+        }
+        let Some(bounds) = NoneReadBounds::compute(
+            &self.pending[..start_idx],
+            &self.host_pending,
+            has_guest_read,
+            has_host_read,
+        ) else {
+            return;
+        };
+
         let mut write_idx = start_idx;
         let len = self.pending.len();
         for read_idx in start_idx..len {
             let entry = self.pending[read_idx];
             let (addr, size, perm, guest) = entry;
-            let covered_by_none = perm == MemoryPermission::READ && {
-                let end = addr.saturating_add(size);
-                self.pending[..start_idx]
-                    .iter()
-                    .any(|&(p_addr, p_size, p_perm, p_guest)| {
-                        p_guest == guest
-                            && p_perm == MemoryPermission::NONE
-                            && p_addr <= addr
-                            && end <= p_addr.saturating_add(p_size)
-                    })
-                    || (!guest
-                        && self.host_pending.iter().any(|&(p_addr, p_size, p_perm)| {
-                            p_perm == MemoryPermission::NONE
-                                && p_addr <= addr
-                                && end <= p_addr.saturating_add(p_size)
-                        }))
-            };
+            let covered_by_none = perm == MemoryPermission::READ
+                && bounds.covers_read(
+                    &self.pending[..start_idx],
+                    &self.host_pending,
+                    addr,
+                    addr.saturating_add(size),
+                    guest,
+                );
             if !covered_by_none {
                 if write_idx != read_idx {
                     self.pending[write_idx] = entry;
@@ -1521,8 +1708,16 @@ impl<'a> ReprotectBatch<'a> {
     /// Applies all updates and releases the tracking lock.
     pub fn flush(&mut self) {
         if let Some((tracking, _lock)) = self.tracking.take() {
-            for (addr, size, perm) in self.host_pending.drain(..) {
-                tracking.protect_virtual_region(addr, size, perm, false);
+            flush_host_pending(tracking, &mut self.host_pending);
+            if self.pending.is_empty() {
+                return;
+            }
+            if let &[(addr, size, perm, guest)] = self.pending.as_slice() {
+                self.pending.clear();
+                if size != 0 {
+                    tracking.protect_virtual_region(addr, size, perm, guest);
+                }
+                return;
             }
             flush_batched_reprotects(tracking, &mut self.pending);
         }
@@ -5412,5 +5607,80 @@ mod tests {
                 .tracked_coarse_bitmap
                 .has_any(slot1_va, 0x2000)
         );
+    }
+
+    #[test]
+    fn reprotect_batch_flush_single_entry_fast_path_and_host_pending_coalescing() {
+        let (tracking, mock) = make_tracking();
+        let handles: Vec<_> = (0u64..4)
+            .map(|p| tracking.begin_tracking(0x1000 + p * 0x1000, 0x1000, 1, RegionFlags::NONE))
+            .collect();
+        for h in &handles {
+            h.reprotect(false);
+        }
+
+        // 1. Single-entry fast path for both `host_pending` and `pending`.
+        mock.reprotects.lock().clear();
+        {
+            let mut batch = ReprotectBatch::new();
+            let (pending, host_pending) = batch.pending_and_host_updates(tracking.inner());
+            host_pending.push((0x1000, 0x1000, MemoryPermission::NONE));
+            pending.push((0x1000, 0x1000, MemoryPermission::NONE, true));
+            batch.flush();
+        }
+        assert_eq!(
+            *mock.reprotects.lock(),
+            vec![
+                (0x1000, 0x1000, MemoryPermission::NONE, false),
+                (0x1000, 0x1000, MemoryPermission::NONE, true),
+            ]
+        );
+
+        // 2. Out-of-order adjacent same-perm `host_pending` entries coalesce
+        //    into one host `protect_virtual_region` call, while a gapped entry
+        //    stays separate.
+        mock.reprotects.lock().clear();
+        {
+            let mut batch = ReprotectBatch::new();
+            let (_, host_pending) = batch.pending_and_host_updates(tracking.inner());
+            host_pending.push((0x2000, 0x1000, MemoryPermission::NONE));
+            host_pending.push((0x1000, 0x1000, MemoryPermission::NONE));
+            host_pending.push((0x4000, 0x1000, MemoryPermission::NONE));
+            batch.flush();
+        }
+        assert_eq!(
+            *mock.reprotects.lock(),
+            vec![
+                (0x1000, 0x2000, MemoryPermission::NONE, false),
+                (0x4000, 0x1000, MemoryPermission::NONE, false),
+            ]
+        );
+
+        // 3. `strip_redundant_reads_from` short-circuits when no `READ` exists,
+        //    drops covered guest and host `READ`s, and keeps out-of-box `READ`s.
+        {
+            let mut batch = ReprotectBatch::new();
+            let (pending, host_pending) = batch.pending_and_host_updates(tracking.inner());
+            host_pending.push((0x1000, 0x2000, MemoryPermission::NONE));
+            pending.push((0x1000, 0x2000, MemoryPermission::NONE, true));
+            let start = pending.len();
+            pending.push((0x1000, 0x1000, MemoryPermission::READ, true));
+            pending.push((0x2000, 0x1000, MemoryPermission::READ, false));
+            pending.push((0x4000, 0x1000, MemoryPermission::READ, true));
+            pending.push((0x3000, 0x1000, MemoryPermission::READ_WRITE, true));
+            batch.strip_redundant_reads_from(start);
+            assert_eq!(
+                batch.pending,
+                vec![
+                    (0x1000, 0x2000, MemoryPermission::NONE, true),
+                    (0x4000, 0x1000, MemoryPermission::READ, true),
+                    (0x3000, 0x1000, MemoryPermission::READ_WRITE, true),
+                ]
+            );
+            // Calling again when `start_idx..` has no `READ` is a fast no-op.
+            batch.strip_redundant_reads_from(batch.pending.len() - 1);
+            assert_eq!(batch.pending.len(), 3);
+        }
+        drop(handles);
     }
 }

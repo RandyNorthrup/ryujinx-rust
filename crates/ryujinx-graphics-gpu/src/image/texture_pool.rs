@@ -449,6 +449,10 @@ pub struct PresyncedEntry<'a, R: Renderer> {
     pub slot_version: u32,
     /// Snapshot of [`TexturePool::has_volatile_pages`] after resolving this slot.
     pub pool_has_volatile: bool,
+    /// Snapshot of [`TexturePool::volatile_promote_gen`] after resolving this slot.
+    pub pool_vol_promote_gen: u64,
+    /// Whether this slot (`id >> 7`) lies on a volatile 4 KiB pool page.
+    pub slot_on_volatile_page: bool,
     clean_dirty_gen: &'a mut u64,
 }
 
@@ -1643,6 +1647,10 @@ pub struct TexturePool<R: Renderer> {
     /// `volatile_page_checked_gen` and `slot_checked_gen` so non-volatile pages
     /// short-circuit in L1 cache without touching larger tracking arrays.
     volatile_page_bits: Vec<u64>,
+    /// Monotonic counter bumped whenever any 4 KiB pool page promotes from
+    /// non-volatile to volatile so L1.5 caches re-tag affected entries before
+    /// skipping non-volatile clean-bit invalidations across pool barriers.
+    volatile_promote_gen: u64,
     /// Per-4 KiB pool page `guest_pool_barrier_gen` at which that volatile page
     /// was last full-swept (`u64::MAX` for non-volatile pages).
     volatile_page_checked_gen: Vec<u64>,
@@ -1738,6 +1746,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
             volatile_shadows: VolatileShadowSlab::new(full_pages),
             backing_pages: BackingPageCache::new(full_pages, address),
             volatile_page_bits: vec![0u64; full_page_words],
+            volatile_promote_gen: 0,
             volatile_page_checked_gen: vec![u64::MAX; full_pages],
             volatile_unchanged_sweeps: vec![0u8; full_pages],
             volatile_last_changed_frame: vec![0u32; full_pages],
@@ -1805,10 +1814,14 @@ impl<R: Renderer + 'static> TexturePool<R> {
     }
 
     #[inline]
-    fn is_volatile_page_bit_set(&self, page_idx: usize) -> bool {
+    fn volatile_page_bit_is_set(bits: &[u64], page_idx: usize) -> bool {
         let word = page_idx >> 6;
-        word < self.volatile_page_bits.len()
-            && ((self.volatile_page_bits[word] >> (page_idx & 63)) & 1) != 0
+        word < bits.len() && ((bits[word] >> (page_idx & 63)) & 1) != 0
+    }
+
+    #[inline]
+    fn is_volatile_page_bit_set(&self, page_idx: usize) -> bool {
+        Self::volatile_page_bit_is_set(&self.volatile_page_bits, page_idx)
     }
 
     #[inline]
@@ -1897,6 +1910,22 @@ impl<R: Renderer + 'static> TexturePool<R> {
     #[must_use]
     pub const fn has_volatile_pages(&self) -> bool {
         self.pool.has_volatile_pages()
+    }
+
+    /// Whether the 4 KiB pool page holding descriptor slot `id` (`id >> 7`) is
+    /// currently volatile.
+    #[inline]
+    #[must_use]
+    pub fn is_slot_on_volatile_page(&self, id: i32) -> bool {
+        self.is_volatile_page_bit_set((id as u32 as usize) >> 7)
+    }
+
+    /// Monotonic generation bumped whenever any 4 KiB page in this pool
+    /// promotes from non-volatile to volatile.
+    #[inline]
+    #[must_use]
+    pub const fn volatile_promote_gen(&self) -> u64 {
+        self.volatile_promote_gen
     }
 
     /// Whether volatile pages in this pool need re-checking for `volatile_gen`.
@@ -2895,6 +2924,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
         let volatile_hasty_demotions =
             std::cell::RefCell::new(std::mem::take(&mut self.volatile_hasty_demotions));
         let precise_hit_pages: std::cell::RefCell<Vec<usize>> = std::cell::RefCell::new(Vec::new());
+        let newly_volatile_promoted = std::cell::Cell::new(false);
         let full_swept = self.pool.synchronize_memory_checked_with_volatile_range(
             volatile_gen,
             include_volatile,
@@ -2904,6 +2934,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
                 page_idx < checked.len() && checked[page_idx] >= volatile_gen
             },
             &|page_idx| {
+                newly_volatile_promoted.set(true);
                 Self::set_volatile_page_bit(&mut volatile_page_bits.borrow_mut(), page_idx);
                 if let Some(slot) = volatile_page_checked_gen.borrow_mut().get_mut(page_idx) {
                     *slot = volatile_gen;
@@ -2973,6 +3004,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
         self.direct_dirty_bitmap = direct_dirty_bitmap.into_inner();
         self.direct_dirty_summary = direct_dirty_summary.into_inner();
         self.direct_dirty_any = direct_dirty_any.get();
+        let mut promoted_any = newly_volatile_promoted.get();
         for page_idx in precise_hit_pages.into_inner() {
             if let Some(cnt) = self.volatile_unchanged_sweeps.get_mut(page_idx) {
                 *cnt = 0;
@@ -2983,12 +3015,15 @@ impl<R: Renderer + 'static> TexturePool<R> {
         }
         let mut swept_all_volatile = false;
         if full_swept {
-            self.volatile_page_bits.fill(0);
             for (p, slot) in self.volatile_page_checked_gen.iter_mut().enumerate() {
                 if self.pool.is_page_volatile(p) {
+                    if !Self::volatile_page_bit_is_set(&self.volatile_page_bits, p) {
+                        promoted_any = true;
+                        Self::set_volatile_page_bit(&mut self.volatile_page_bits, p);
+                    }
                     *slot = volatile_gen;
-                    Self::set_volatile_page_bit(&mut self.volatile_page_bits, p);
                 } else {
+                    Self::clear_volatile_page_bit(&mut self.volatile_page_bits, p);
                     *slot = u64::MAX;
                     self.volatile_unchanged_sweeps[p] = 0;
                 }
@@ -3017,6 +3052,9 @@ impl<R: Renderer + 'static> TexturePool<R> {
             } else if !self.pool.needs_volatile_sync(volatile_gen) {
                 swept_all_volatile = true;
             }
+        }
+        if promoted_any {
+            self.volatile_promote_gen = self.volatile_promote_gen.wrapping_add(1);
         }
 
         // Batch-demote cold volatile pages that survived `>= 8` unchanged
@@ -3946,6 +3984,9 @@ impl<R: Renderer + 'static> TexturePool<R> {
         };
 
         let pool_has_volatile = self.pool.has_volatile_pages();
+        let pool_vol_promote_gen = self.volatile_promote_gen;
+        let slot_on_volatile_page =
+            Self::volatile_page_bit_is_set(&self.volatile_page_bits, idx >> 7);
         let texture = self.pool.items()[idx].as_ref()?;
         texture.mark_cached_in_bindings();
         let descriptor = &self.pool.descriptor_cache()[idx];
@@ -3959,6 +4000,8 @@ impl<R: Renderer + 'static> TexturePool<R> {
             resolved_cold,
             slot_version,
             pool_has_volatile,
+            pool_vol_promote_gen,
+            slot_on_volatile_page,
             clean_dirty_gen: &mut meta.clean_dirty_gen,
         })
     }

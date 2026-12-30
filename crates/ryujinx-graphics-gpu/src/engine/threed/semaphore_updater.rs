@@ -1388,12 +1388,7 @@ fn write_semaphore_at_page(
     let len = data.len() as u64;
     if page_pa != PTE_UNMAPPED && page_off + len <= 0x1000 {
         let pa = page_pa + page_off;
-        let physical = memory_manager.physical();
-        if physical.has_host_tracked_page(pa) {
-            physical.write_tracked_resource(pa, data);
-        } else {
-            physical.write_untracked(pa, data);
-        }
+        memory_manager.physical().write_report_pa(pa, data);
         guest_writes.record_semaphore_release_pa(pa, len, payload);
     } else {
         memory_manager.write_tracked_resource(gpu_va, data);
@@ -1414,12 +1409,7 @@ fn write_report_at_page(
     let len = data.len() as u64;
     if page_pa != PTE_UNMAPPED && page_off + len <= 0x1000 {
         let pa = page_pa + page_off;
-        let physical = memory_manager.physical();
-        if physical.has_host_tracked_page(pa) {
-            physical.write_tracked_resource(pa, data);
-        } else {
-            physical.write_untracked(pa, data);
-        }
+        memory_manager.physical().write_report_pa(pa, data);
         guest_writes.record(pa, len);
     } else {
         memory_manager.write_tracked_resource(gpu_va, data);

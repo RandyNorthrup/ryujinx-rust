@@ -98,6 +98,18 @@ pub trait PhysicalMemoryOps: Send + Sync {
     /// Write data to physical memory without write tracking.
     fn write_untracked(&self, pa: u64, data: &[u8]);
 
+    /// Write single-page report/semaphore data at `pa` in a single virtual
+    /// call, routing through [`Self::write_tracked_resource`] when the page
+    /// carries a host-tracked GPU resource and [`Self::write_untracked`]
+    /// otherwise.
+    fn write_report_pa(&self, pa: u64, data: &[u8]) {
+        if self.has_host_tracked_page(pa) {
+            self.write_tracked_resource(pa, data);
+        } else {
+            self.write_untracked(pa, data);
+        }
+    }
+
     /// Write data, returning `true` if the data actually changed.
     fn write_with_redundancy_check(&self, pa: u64, data: &[u8]) -> bool;
 
@@ -175,8 +187,14 @@ impl<T: PhysicalMemoryOps + ?Sized> PhysicalMemoryOps for Arc<T> {
     fn write_tracked_resource(&self, pa: u64, data: &[u8]) {
         (**self).write_tracked_resource(pa, data);
     }
+    fn signal_tracked_resource_write(&self, pa: u64, size: u64) -> bool {
+        (**self).signal_tracked_resource_write(pa, size)
+    }
     fn write_untracked(&self, pa: u64, data: &[u8]) {
         (**self).write_untracked(pa, data);
+    }
+    fn write_report_pa(&self, pa: u64, data: &[u8]) {
+        (**self).write_report_pa(pa, data);
     }
     fn write_with_redundancy_check(&self, pa: u64, data: &[u8]) -> bool {
         (**self).write_with_redundancy_check(pa, data)
@@ -674,6 +692,8 @@ impl MemoryManager {
                 const { std::cell::RefCell::new(Vec::new()) };
             static SINGLE_PAGE_SCRATCH: std::cell::RefCell<Vec<(u64, [u8; 16])>> =
                 const { std::cell::RefCell::new(Vec::new()) };
+            static UNTRACKED_PAGE_SCRATCH: std::cell::RefCell<Vec<(u64, [u8; 16])>> =
+                const { std::cell::RefCell::new(Vec::new()) };
             static RUN_BYTES_SCRATCH: std::cell::RefCell<Vec<u8>> =
                 const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -702,20 +722,12 @@ impl MemoryManager {
                 let single_page = (item.gpu_va & PAGE_MASK) <= PAGE_SIZE - 16;
                 let resolved_pa =
                     if item.pa != PTE_UNMAPPED && item.remap_gen == cur_remap_gen && single_page {
-                        if self.physical.has_host_tracked_page(item.pa) {
-                            self.physical.write_tracked_resource(item.pa, &bytes);
-                        } else {
-                            self.physical.write_untracked(item.pa, &bytes);
-                        }
+                        self.physical.write_report_pa(item.pa, &bytes);
                         item.pa
                     } else if single_page {
                         let pa = self.translate(item.gpu_va);
                         if pa != PTE_UNMAPPED {
-                            if self.physical.has_host_tracked_page(pa) {
-                                self.physical.write_tracked_resource(pa, &bytes);
-                            } else {
-                                self.physical.write_untracked(pa, &bytes);
-                            }
+                            self.physical.write_report_pa(pa, &bytes);
                         }
                         pa
                     } else {
@@ -728,7 +740,10 @@ impl MemoryManager {
                     s.try_borrow_mut()
                         .map_or_else(|_| Vec::new(), |mut v| std::mem::take(&mut *v))
                 });
-                single_page_writes.reserve(ready.len());
+                let mut untracked_page_writes = UNTRACKED_PAGE_SCRATCH.with(|s| {
+                    s.try_borrow_mut()
+                        .map_or_else(|_| Vec::new(), |mut v| std::mem::take(&mut *v))
+                });
                 let mut last_page_base = u64::MAX;
                 let mut last_page_tracked = false;
                 for item in &ready {
@@ -754,12 +769,10 @@ impl MemoryManager {
                                 last_page_tracked = t;
                                 t
                             };
-                            // Untracked counter pages hold no GPU buffers/textures,
-                            // so write directly without sorting or signalling tracking.
                             if tracked {
                                 single_page_writes.push((pa, bytes));
                             } else {
-                                self.physical.write_untracked(pa, &bytes);
+                                untracked_page_writes.push((pa, bytes));
                             }
                         }
                         pa
@@ -768,6 +781,61 @@ impl MemoryManager {
                         PTE_UNMAPPED
                     };
                     written.push((item.gpu_va, resolved_pa));
+                }
+
+                let need_run_bytes =
+                    untracked_page_writes.len() > 1 || single_page_writes.len() > 1;
+                let mut run_bytes = if need_run_bytes {
+                    RUN_BYTES_SCRATCH.with(|s| {
+                        s.try_borrow_mut()
+                            .map_or_else(|_| Vec::new(), |mut v| std::mem::take(&mut *v))
+                    })
+                } else {
+                    Vec::new()
+                };
+
+                // Coalesce contiguous/overlapping untracked counter writebacks
+                // within each 4 KiB page into one `write_report_pa` call per
+                // contiguous run while preserving exact chronological last-write-wins
+                // order for duplicate PAs and never bridging gaps or crossing pages.
+                if untracked_page_writes.len() == 1 {
+                    let (pa, bytes) = untracked_page_writes[0];
+                    self.physical.write_report_pa(pa, &bytes);
+                } else if !untracked_page_writes.is_empty() {
+                    if !untracked_page_writes.is_sorted_by_key(|&(pa, _)| pa) {
+                        untracked_page_writes.sort_by_key(|&(pa, _)| pa);
+                    }
+                    let mut idx = 0usize;
+                    while idx < untracked_page_writes.len() {
+                        let (run_start, first_bytes) = untracked_page_writes[idx];
+                        let run_page = run_start & !PAGE_MASK;
+                        let mut run_end = run_start + 16;
+                        let mut end_idx = idx + 1;
+                        while end_idx < untracked_page_writes.len() {
+                            let next_pa = untracked_page_writes[end_idx].0;
+                            if next_pa > run_end || (next_pa & !PAGE_MASK) != run_page {
+                                break;
+                            }
+                            run_end = run_end.max(next_pa + 16);
+                            end_idx += 1;
+                        }
+                        if end_idx == idx + 1 {
+                            self.physical.write_report_pa(run_start, &first_bytes);
+                        } else if run_end == run_start + 16 {
+                            self.physical
+                                .write_report_pa(run_start, &untracked_page_writes[end_idx - 1].1);
+                        } else {
+                            let total_len = (run_end - run_start) as usize;
+                            run_bytes.clear();
+                            run_bytes.resize(total_len, 0);
+                            for &(pa, ref data) in &untracked_page_writes[idx..end_idx] {
+                                let off = (pa - run_start) as usize;
+                                run_bytes[off..off + 16].copy_from_slice(data);
+                            }
+                            self.physical.write_report_pa(run_start, &run_bytes);
+                        }
+                        idx = end_idx;
+                    }
                 }
 
                 // Group `single_page_writes` by `run_page` (even for 32B/64B-strided
@@ -786,10 +854,6 @@ impl MemoryManager {
                     if !single_page_writes.is_sorted_by_key(|&(pa, _)| pa) {
                         single_page_writes.sort_by_key(|&(pa, _)| pa);
                     }
-                    let mut run_bytes = RUN_BYTES_SCRATCH.with(|s| {
-                        s.try_borrow_mut()
-                            .map_or_else(|_| Vec::new(), |mut v| std::mem::take(&mut *v))
-                    });
                     let mut page_idx = 0usize;
                     while page_idx < single_page_writes.len() {
                         let run_page = single_page_writes[page_idx].0 & !PAGE_MASK;
@@ -858,6 +922,8 @@ impl MemoryManager {
                         }
                         page_idx = page_end;
                     }
+                }
+                if need_run_bytes {
                     run_bytes.clear();
                     if run_bytes.capacity() <= 65_536 {
                         RUN_BYTES_SCRATCH.with(|s| {
@@ -866,6 +932,14 @@ impl MemoryManager {
                             }
                         });
                     }
+                }
+                untracked_page_writes.clear();
+                if untracked_page_writes.capacity() <= 4096 {
+                    UNTRACKED_PAGE_SCRATCH.with(|s| {
+                        if let Ok(mut slot) = s.try_borrow_mut() {
+                            *slot = untracked_page_writes;
+                        }
+                    });
                 }
                 single_page_writes.clear();
                 if single_page_writes.capacity() <= 4096 {
@@ -3016,6 +3090,33 @@ mod tests {
         assert_eq!(unsafe { mm.read_val::<u64>(0x1010, false) }, 0x22);
         assert_eq!(unsafe { mm.read_val::<u64>(0x2000, false) }, 0x33);
         assert_eq!(unsafe { mm.read_val::<u64>(0x2020, false) }, 0x44);
+
+        // Contiguous untracked writes on page 0x3000 (out of order) plus an
+        // adjacent page-boundary write on 0x4000 coalesce into one 48-byte
+        // `write_report_pa` call on 0x3000 and one 16-byte call on 0x4000
+        // without crossing the 4 KiB page boundary.
+        tracked_writes.lock().clear();
+        untracked_writes.lock().clear();
+        mm.map(0x4000, 0x3000, PAGE_SIZE, PteKind::Pitch);
+        let remap_gen2 = mm.remap_generation();
+        for &(va, pa, val, ticks) in &[
+            (0x2FF0u64, 0x3FF0u64, 0xCCu64, 0xC00u64),
+            (0x2FD0, 0x3FD0, 0xAA, 0xA00),
+            (0x2FE0, 0x3FE0, 0xBB, 0xB00),
+            (0x3000, 0x4000, 0xDD, 0xD00),
+        ] {
+            let ev: Arc<dyn ryujinx_graphics_gal::CounterEvent> = test_event(Some(val), false);
+            mm.queue_counter_writeback_with_pa(va, pa, remap_gen2, ev, ticks, true);
+        }
+        batch.clear();
+        mm.flush_counter_writebacks_if_changed_batch(u64::MAX, |w| batch.extend_from_slice(w));
+        assert_eq!(batch.len(), 4);
+        assert_eq!(*tracked_writes.lock(), [] as [(u64, usize); 0]);
+        assert_eq!(*untracked_writes.lock(), [(0x3FD0, 48), (0x4000, 16)]);
+        assert_eq!(unsafe { mm.read_val::<u64>(0x2FD0, false) }, 0xAA);
+        assert_eq!(unsafe { mm.read_val::<u64>(0x2FE0, false) }, 0xBB);
+        assert_eq!(unsafe { mm.read_val::<u64>(0x2FF0, false) }, 0xCC);
+        assert_eq!(unsafe { mm.read_val::<u64>(0x3000, false) }, 0xDD);
     }
 
     #[test]

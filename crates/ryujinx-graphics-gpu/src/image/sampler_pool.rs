@@ -118,6 +118,47 @@ fn alloc_sampler_shadow_page() -> Box<[u64; SAMPLER_PAGE_WORDS]> {
     }
 }
 
+/// Read-only 4-way unrolled equality check of a 4 KiB volatile sampler page in
+/// linear backing memory against `shadow`.
+#[inline]
+fn volatile_sampler_page_eq_backing(
+    guest: &[AtomicU64; SAMPLER_PAGE_WORDS],
+    shadow: &[u64; SAMPLER_PAGE_WORDS],
+) -> bool {
+    let mut d0 = 0u64;
+    let mut d1 = 0u64;
+    let mut d2 = 0u64;
+    let mut d3 = 0u64;
+    for (g, s) in guest.chunks_exact(4).zip(shadow.chunks_exact(4)) {
+        d0 |= u64::from_le(g[0].load(AtomicOrdering::Relaxed)) ^ s[0];
+        d1 |= u64::from_le(g[1].load(AtomicOrdering::Relaxed)) ^ s[1];
+        d2 |= u64::from_le(g[2].load(AtomicOrdering::Relaxed)) ^ s[2];
+        d3 |= u64::from_le(g[3].load(AtomicOrdering::Relaxed)) ^ s[3];
+    }
+    (d0 | d1 | d2 | d3) == 0
+}
+
+/// Read-only 4-way unrolled equality check of a 4 KiB volatile sampler page
+/// byte copy against `shadow`.
+#[inline]
+fn volatile_sampler_page_eq_bytes(bytes: &[u8; 4096], shadow: &[u64; SAMPLER_PAGE_WORDS]) -> bool {
+    let mut d0 = 0u64;
+    let mut d1 = 0u64;
+    let mut d2 = 0u64;
+    let mut d3 = 0u64;
+    for (src, s) in bytes
+        .chunks_exact(DESCRIPTOR_SIZE as usize)
+        .zip(shadow.chunks_exact(4))
+    {
+        let w = sampler_words_from_bytes(src);
+        d0 |= w[0] ^ s[0];
+        d1 |= w[1] ^ s[1];
+        d2 |= w[2] ^ s[2];
+        d3 |= w[3] ^ s[3];
+    }
+    (d0 | d1 | d2 | d3) == 0
+}
+
 /// 4-way unrolled whole-page comparison of a 4 KiB volatile sampler page in
 /// linear backing memory against `shadow`, updating only changed 32-byte slots
 /// in `shadow` and recording their within-page slot indices in `changed_slots`.
@@ -222,6 +263,10 @@ pub struct SamplerPool<R: Renderer> {
     volatile_shadows: Vec<Option<Box<[u64; SAMPLER_PAGE_WORDS]>>>,
     /// Reusable 4 KiB scratch buffer for non-backing `read_bytes` shadow diffs.
     sync_page_buf: Vec<u8>,
+    /// Test-only counter of unchanged volatile sweeps handled in-place by
+    /// [`Self::try_fast_sync_volatile_unchanged`].
+    #[cfg(test)]
+    fast_vol_unchanged_hits: u64,
     /// Linked-list timestamp for the pool cache (`IPool` equivalent).
     pub cache_timestamp: u64,
 }
@@ -247,6 +292,8 @@ impl<R: Renderer + 'static> SamplerPool<R> {
             sync_changed: Vec::new(),
             volatile_shadows: (0..full_pages).map(|_| None).collect(),
             sync_page_buf: Vec::new(),
+            #[cfg(test)]
+            fast_vol_unchanged_hits: 0,
             cache_timestamp: 0,
         }
     }
@@ -431,6 +478,78 @@ impl<R: Renderer + 'static> SamplerPool<R> {
         self.pool.modified_sequence_number()
     }
 
+    /// Fast read-only shadow-vs-backing check across all volatile pages in this
+    /// sampler pool.
+    ///
+    /// When 0 sampler descriptors changed (and no non-volatile write fault or
+    /// precise volatile write is pending), marks `volatile_gen` synced in place
+    /// without the `RefCell` + `std::mem::take` churn of [`Self::synchronize_slow`].
+    fn try_fast_sync_volatile_unchanged(&mut self, volatile_gen: u64) -> bool {
+        if !self.pool.has_volatile_pages() || self.pool.needs_non_volatile_sync() {
+            return false;
+        }
+        let full_pages = self.volatile_shadows.len();
+        let total_pages = (self.pool.size() as usize).div_ceil(4096);
+        if full_pages < total_pages && self.pool.is_page_volatile(full_pages) {
+            return false;
+        }
+
+        let pool_addr = self.pool.address();
+        let word_count = self.pool.volatile_bitmap_word_count();
+        let mut seen_any = false;
+
+        for w in 0..word_count {
+            let mut bits = self.pool.volatile_bitmap_word(w);
+            let base = w << 6;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let p = base | bit;
+                seen_any = true;
+                let Some(shadow) = self.volatile_shadows.get(p).and_then(Option::as_deref) else {
+                    return false;
+                };
+                let page_addr = pool_addr + (p as u64) * 4096;
+                let matches = self
+                    .pool
+                    .physical_memory()
+                    .with_backing_slice(page_addr, 4096, |words| {
+                        <&[AtomicU64; SAMPLER_PAGE_WORDS]>::try_from(words)
+                            .ok()
+                            .map(|arr| volatile_sampler_page_eq_backing(arr, shadow))
+                    })
+                    .flatten();
+                match matches {
+                    Some(true) => {}
+                    Some(false) => return false,
+                    None => {
+                        if self.sync_page_buf.len() < 4096 {
+                            self.sync_page_buf.resize(4096, 0);
+                        }
+                        self.pool
+                            .physical_memory()
+                            .read_bytes(page_addr, &mut self.sync_page_buf[..4096]);
+                        let eq = <&[u8; 4096]>::try_from(&self.sync_page_buf[..4096])
+                            .is_ok_and(|bytes| volatile_sampler_page_eq_bytes(bytes, shadow));
+                        if !eq {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !seen_any {
+            return false;
+        }
+        self.pool.mark_volatile_synced(volatile_gen);
+        #[cfg(test)]
+        {
+            self.fast_vol_unchanged_hits += 1;
+        }
+        true
+    }
+
     /// Synchronize with guest memory for sequence number `ctx_seq`, removing
     /// the samplers whose descriptor changed.
     #[inline]
@@ -438,12 +557,16 @@ impl<R: Renderer + 'static> SamplerPool<R> {
         self.pool.set_sequence_number(ctx_seq);
 
         let current_aniso = self.pool.context().config().max_anisotropy;
-        if (self.forced_anisotropy - current_aniso).abs() > f32::EPSILON
-            || self.pool.needs_non_volatile_sync()
-            || self.pool.needs_volatile_sync(volatile_gen)
+        let aniso_changed = (self.forced_anisotropy - current_aniso).abs() > f32::EPSILON;
+        let needs_non_vol = self.pool.needs_non_volatile_sync();
+        let needs_vol = self.pool.needs_volatile_sync(volatile_gen);
+        if !aniso_changed
+            && !needs_non_vol
+            && (!needs_vol || self.try_fast_sync_volatile_unchanged(volatile_gen))
         {
-            self.synchronize_slow(current_aniso, volatile_gen);
+            return;
         }
+        self.synchronize_slow(current_aniso, volatile_gen);
     }
 
     #[cold]
@@ -913,6 +1036,76 @@ mod tests {
         let msn_reverted = pool.check_modified();
         assert_ne!(msn_reverted, msn_after);
         assert!(!pool.is_slot_unchanged_synced(1, stamp1_new));
+        assert!(pool.is_slot_unchanged_synced(2, stamp2));
+    }
+
+    #[test]
+    fn volatile_sampler_pool_unchanged_fast_sync_skips_slow_path_and_detects_edits() {
+        let mut pool = make_sampler_pool(256);
+        let ctx = Arc::clone(pool.pool.context());
+        ctx.set_gpu_thread();
+
+        write_sampler(&pool, 1, 3);
+        write_sampler(&pool, 2, 4);
+        ctx.advance_sequence();
+        let msn_init = pool.check_modified();
+        let stamp1 = pool.get_synced_with_stamp(1).map(|(_, s)| s);
+        let stamp2 = pool.get_synced_with_stamp(2).map(|(_, s)| s);
+        assert!(stamp1.is_some() && stamp2.is_some());
+
+        // Non-volatile pool: advancing `ctx_seq` and `guest_pool_barrier_gen`
+        // skips `synchronize_slow` completely without touching fast volatile path.
+        assert!(!pool.pool.has_volatile_pages());
+        ctx.advance_sequence();
+        ctx.bump_guest_pool_barrier_gen();
+        let msn_nonvol = pool.check_modified();
+        assert_eq!(msn_nonvol, msn_init);
+        assert_eq!(pool.fast_vol_unchanged_hits, 0);
+        assert!(pool.is_slot_unchanged_synced(1, stamp1));
+        assert!(pool.is_slot_unchanged_synced(2, stamp2));
+
+        // Promote page 0 to volatile.
+        for step in 0..32u32 {
+            write_sampler(&pool, 12, step + 10);
+            ctx.advance_sequence();
+            let _ = pool.check_modified();
+            if pool.pool.is_page_volatile(0) {
+                break;
+            }
+        }
+        assert!(pool.pool.is_page_volatile(0));
+        assert!(pool.volatile_shadows[0].is_some());
+
+        // Unchanged volatile sweeps via both `check_modified` and `get` must hit
+        // `try_fast_sync_volatile_unchanged`, keep `modified_sequence_number`
+        // steady, and mark `needs_volatile_sync == false`.
+        let msn_before = pool.modified_sequence_number();
+        let hits_before = pool.fast_vol_unchanged_hits;
+        ctx.bump_guest_pool_barrier_gen();
+        assert!(pool.needs_volatile_sync(ctx.guest_pool_barrier_gen()));
+        assert_eq!(pool.check_modified(), msn_before);
+        assert!(!pool.needs_volatile_sync(ctx.guest_pool_barrier_gen()));
+        assert_eq!(pool.fast_vol_unchanged_hits, hits_before + 1);
+
+        ctx.bump_guest_pool_barrier_gen();
+        assert!(pool.get(1).is_some());
+        assert!(!pool.needs_volatile_sync(ctx.guest_pool_barrier_gen()));
+        assert_eq!(pool.fast_vol_unchanged_hits, hits_before + 2);
+        assert_eq!(pool.modified_sequence_number(), msn_before);
+        assert!(pool.is_slot_unchanged_synced(1, stamp1));
+        assert!(pool.is_slot_unchanged_synced(2, stamp2));
+
+        // Mutating slot 1 untracked on the volatile page must bail out of the
+        // fast read-only check into `synchronize_slow` and invalidate ONLY slot 1.
+        let word1: u32 = 1 | (1 << 4) | (1 << 6) | (99 << 12);
+        pool.pool
+            .physical_memory()
+            .write_untracked(pool.address() + DESCRIPTOR_SIZE + 4, &word1.to_le_bytes());
+        ctx.bump_guest_pool_barrier_gen();
+        let msn_changed = pool.check_modified();
+        assert_eq!(pool.fast_vol_unchanged_hits, hits_before + 2);
+        assert_ne!(msn_changed, msn_before);
+        assert!(!pool.is_slot_unchanged_synced(1, stamp1));
         assert!(pool.is_slot_unchanged_synced(2, stamp2));
     }
 }

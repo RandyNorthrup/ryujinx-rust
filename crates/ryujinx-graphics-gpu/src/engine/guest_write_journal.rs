@@ -47,12 +47,12 @@ const MAX_RELEASED_SEMAPHORES: usize = 256;
 
 /// Direct-mapped lock-free hot cache of recently released semaphores already
 /// registered in `State::gpu_semaphores`.
-const HOT_SEMAPHORE_SLOTS: usize = 128;
+const HOT_SEMAPHORE_SLOTS: usize = 256;
 
 #[inline]
 const fn hot_semaphore_slot(pa: u64) -> usize {
-    const { assert!(HOT_SEMAPHORE_SLOTS == 128) };
-    (((pa >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 57) as usize
+    const { assert!(HOT_SEMAPHORE_SLOTS == 256) };
+    (((pa >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 56) as usize
 }
 
 /// One direct-mapped lock-free seqlock slot for a hot released semaphore.
@@ -312,7 +312,7 @@ impl GuestWriteJournal {
     fn invalidate_locked(&self, state: &mut State, cause: InvalidationCause) {
         state.invalidate(cause);
         self.writes_epoch.fetch_add(1, Ordering::AcqRel);
-        self.recording.store(false, Ordering::Relaxed);
+        self.recording.store(false, Ordering::Release);
     }
 
     #[inline]
@@ -511,14 +511,46 @@ impl GuestWriteJournal {
                 recorded_epoch = self.writes_epoch.load(Ordering::Acquire);
             }
         }
-        let semaphores = &mut state.gpu_semaphores;
-        if semaphores.len() >= MAX_RELEASED_SEMAPHORES && !semaphores.contains_key(&pa) {
-            // Acquiring any of those just has all buffers searched again.
-            semaphores.clear();
-            self.clear_all_hot_semaphores();
+        if slot.pa.load(Ordering::Relaxed) == pa {
+            // `pa` is already registered in `state.gpu_semaphores` and occupies
+            // `slot`; skip HashMap probe/insert and only update the seqlock slot
+            // when payload or recorded epoch/size actually changed.
+            let payload_same = slot.payload.load(Ordering::Relaxed) == payload;
+            let epoch_same = recorded_epoch == u64::MAX
+                || (slot.recorded_epoch.load(Ordering::Relaxed) == recorded_epoch
+                    && slot.recorded_size.load(Ordering::Relaxed) >= size);
+            if !(payload_same && epoch_same) {
+                if !payload_same {
+                    if let Some(entry) = state.gpu_semaphores.get_mut(&pa) {
+                        *entry = payload;
+                    } else {
+                        state.gpu_semaphores.insert(pa, payload);
+                    }
+                }
+                let s = slot.lock_write();
+                slot.payload.store(payload, Ordering::Relaxed);
+                if recorded_epoch != u64::MAX {
+                    if slot.recorded_epoch.load(Ordering::Relaxed) == recorded_epoch {
+                        if size > slot.recorded_size.load(Ordering::Relaxed) {
+                            slot.recorded_size.store(size, Ordering::Relaxed);
+                        }
+                    } else {
+                        slot.recorded_epoch.store(recorded_epoch, Ordering::Relaxed);
+                        slot.recorded_size.store(size, Ordering::Relaxed);
+                    }
+                }
+                slot.seq.store(s + 2, Ordering::Release);
+            }
+        } else {
+            let semaphores = &mut state.gpu_semaphores;
+            if semaphores.len() >= MAX_RELEASED_SEMAPHORES && !semaphores.contains_key(&pa) {
+                // Acquiring any of those just has all buffers searched again.
+                semaphores.clear();
+                self.clear_all_hot_semaphores();
+            }
+            semaphores.insert(pa, payload);
+            self.install_hot_semaphore_locked(&mut state, pa, payload, recorded_epoch, size);
         }
-        semaphores.insert(pa, payload);
-        self.install_hot_semaphore_locked(&mut state, pa, payload, recorded_epoch, size);
     }
 
     /// Records that a channel which shares this journal released the semaphore at `gpu_va`
@@ -609,9 +641,25 @@ impl GuestWriteJournal {
     /// Records a write to physical memory.
     #[inline]
     pub fn record(&self, address: u64, size: u64) {
-        if size != 0 && self.recording.load(Ordering::Relaxed) {
-            self.record_all(&[(address, size)]);
+        if size == 0 || !self.recording.load(Ordering::Acquire) {
+            return;
         }
+        // Lock-free skip when `(address, size)` was already recorded in
+        // `state.writes` for the current `writes_epoch`.
+        let slot = &self.hot_semaphores[hot_semaphore_slot(address)];
+        let s0 = slot.seq.load(Ordering::Acquire);
+        if (s0 & 1) == 0
+            && slot.pa.load(Ordering::Relaxed) == address
+            && slot.recorded_epoch.load(Ordering::Relaxed)
+                == self.writes_epoch.load(Ordering::Acquire)
+            && slot.recorded_size.load(Ordering::Relaxed) >= size
+        {
+            std::sync::atomic::fence(Ordering::Acquire);
+            if slot.seq.load(Ordering::Relaxed) == s0 {
+                return;
+            }
+        }
+        self.record_all(&[(address, size)]);
     }
 
     /// Records a batch of physical memory `(address, size)` writes under a
@@ -762,18 +810,20 @@ impl GuestWriteJournal {
         }
         let (searched, mut writes) = {
             let mut state = self.state.lock();
+            // Advance `writes_epoch` before clearing `has_pending_writes` so no
+            // lock-free reader can observe the stale epoch after pending writes
+            // have been drained or invalidated.
+            self.writes_epoch.fetch_add(1, Ordering::AcqRel);
             // Either way, none are left.
             self.has_pending_writes.store(false, Ordering::Release);
             match state.searched {
                 Some(searched) if state.covered == current.writes => {
-                    self.writes_epoch.fetch_add(1, Ordering::AcqRel);
                     (searched, std::mem::take(&mut state.writes))
                 }
                 _ => {
                     // Unless there was no search yet, or this was noted already, something
                     // advanced the sequence number without recording what it wrote.
                     state.invalidate(InvalidationCause::Other);
-                    self.writes_epoch.fetch_add(1, Ordering::AcqRel);
                     // The buffer cache skips the search if it did one for this
                     // sequence number already. Nothing may be derived from a
                     // search that did not take place.
@@ -1433,5 +1483,44 @@ mod tests {
 
         // Unseen syncpoint ID always returns `true`.
         assert!(journal.note_syncpoint_wait(&sync, ID + 1));
+    }
+
+    #[test]
+    fn record_semaphore_release_hot_slot_updates_and_eviction_keep_map_consistent() {
+        let context = make_context();
+        let cache = empty_cache();
+        let journal = GuestWriteJournal::default();
+
+        // Start recording so `record_semaphore_release_pa` exercises both the
+        // locked hot-slot update path (when recording size grows) and the
+        // lock-free hot-slot update path + eviction write-back.
+        let _ = journal.prepare_bda_sync(&context, &cache);
+        let pa1 = 0x1000u64;
+        let slot1 = hot_semaphore_slot(pa1);
+        let pa2 = (1u64..4096)
+            .map(|k| pa1 + k * 4)
+            .find(|&p| hot_semaphore_slot(p) == slot1)
+            .expect("colliding hot semaphore slot");
+
+        // Initial install into `gpu_semaphores` + hot slot.
+        journal.record_semaphore_release_pa(pa1, 4, 10);
+        assert_eq!(journal.read_hot_semaphore(pa1), Some(10));
+        assert_eq!(journal.state.lock().gpu_semaphores.get(&pa1), Some(&10));
+
+        // Locked path (`size` grows 4 -> 16, so epoch_ok is false) must update
+        // BOTH the hot slot AND `state.gpu_semaphores`.
+        journal.record_semaphore_release_pa(pa1, 16, 20);
+        assert_eq!(journal.read_hot_semaphore(pa1), Some(20));
+        assert_eq!(journal.state.lock().gpu_semaphores.get(&pa1), Some(&20));
+
+        // Lock-free fast path (`size` <= recorded_size) updates hot slot to 30;
+        // colliding install of `pa2` must flush 30 back into `state.gpu_semaphores`.
+        journal.record_semaphore_release_pa(pa1, 16, 30);
+        assert_eq!(journal.read_hot_semaphore(pa1), Some(30));
+        journal.record_semaphore_release_pa(pa2, 4, 99);
+        assert_eq!(journal.read_hot_semaphore(pa1), None);
+        assert_eq!(journal.read_hot_semaphore(pa2), Some(99));
+        assert_eq!(journal.state.lock().gpu_semaphores.get(&pa1), Some(&30));
+        assert_eq!(journal.state.lock().gpu_semaphores.get(&pa2), Some(&99));
     }
 }

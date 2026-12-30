@@ -1349,12 +1349,17 @@ impl SyncSpans {
     }
 
     #[inline]
-    fn is_empty(&self) -> bool {
+    fn len(&self) -> usize {
         match self {
-            Self::Empty => true,
-            Self::Inline { len, .. } => *len == 0,
-            Self::Heap(v) => v.is_empty(),
+            Self::Empty => 0,
+            Self::Inline { len, .. } => *len,
+            Self::Heap(v) => v.len(),
         }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     fn push(&mut self, span: (u64, u64)) {
@@ -1377,6 +1382,35 @@ impl SyncSpans {
             }
             Self::Heap(v) => v.push(span),
         }
+    }
+
+    /// Rounds `(addr, size)` to 4 KiB page boundaries clamped to
+    /// `[buf_start, buf_end)` and merges with the trailing span when
+    /// overlapping or adjacent.
+    fn push_page_coalesced(&mut self, addr: u64, size: u64, buf_start: u64, buf_end: u64) {
+        if size == 0 {
+            return;
+        }
+        let p_lo = (addr & !PAGE_MASK).max(buf_start);
+        let p_hi = (addr.saturating_add(size).saturating_add(PAGE_MASK) & !PAGE_MASK).min(buf_end);
+        if p_lo >= p_hi {
+            return;
+        }
+        let last_opt = match self {
+            Self::Empty => None,
+            Self::Inline { spans, len } => (*len > 0).then(|| &mut spans[*len - 1]),
+            Self::Heap(v) => v.last_mut(),
+        };
+        if let Some(last) = last_opt {
+            let last_end = last.0.saturating_add(last.1);
+            if p_lo <= last_end && p_hi >= last.0 {
+                let lo = last.0.min(p_lo);
+                let hi = last_end.max(p_hi);
+                *last = (lo, hi - lo);
+                return;
+            }
+        }
+        self.push((p_lo, p_hi - p_lo));
     }
 
     /// Sorts spans by start address and coalesces overlapping or adjacent spans.
@@ -7490,17 +7524,16 @@ impl Buffer {
         }
     }
 
-    /// Full-4 KiB-page streaming filter + upload for `streak >= 2`
-    /// non-BDA-exposed volatile UBO pages (`<= 17` pages = `<= 64 KiB`).
+    /// Full-4 KiB-page single-pass streaming filter + upload for `streak >= 2`
+    /// volatile UBO pages (`<= 17` pages = `<= 64 KiB`).
     ///
-    /// Runs a read-only, lock-free `hash_words_128` pre-filter against
-    /// `volatile_fast_hashes` BEFORE acquiring `BatchStream`: when every page
-    /// still matches its published fast-hash tag, returns `0` immediately with
-    /// zero locks, zero writes, and zero `BatchStream` touches. Only changed
-    /// pages invoke [`BufferRendererOps::set_buffer_data_cpu_sync_with`]
-    /// directly into `BatchStream::bytes` (keeping coalesced 4 KiB pages;
-    /// falling back to thread-local scratch only when `has_virtual_deps` is
-    /// set).
+    /// Streams every candidate page straight into `BatchStream` staging via one
+    /// AVX2 `copy_and_hash_128` pass per 4 KiB page (zero redundant pre-filter
+    /// read on `streak == 2` pages and zero scratch double-copy even when
+    /// `has_virtual_deps` is set): unchanged pages skip `staging.commit` (zero
+    /// upload!) and decay `3 -> 2`, while changed pages commit full coalesced
+    /// 4 KiB spans and notify any overlapping dependant virtual buffers right
+    /// after staging returns.
     ///
     /// Returns `uploaded_mask` (bit `idx` set when `cand_slice[idx]` changed
     /// and was uploaded as a full 4 KiB page).
@@ -7517,275 +7550,62 @@ impl Buffer {
         claimed_pages: Option<(usize, usize)>,
         has_unclaimed_inline: bool,
     ) -> u32 {
-        if cand_slice.is_empty() {
+        let cand_len = cand_slice.len().min(17);
+        if cand_len == 0 {
             return 0;
         }
+        let active_cands = &cand_slice[..cand_len];
         self.ensure_volatile_fast_hash_epoch_hi(cur_bda_epoch);
         let fast_hashes_opt = self.volatile_fast_hashes.get();
-        let mut dirty_cands = [(0usize, 0usize); 17];
         let mut prev_tags = [0u64; 17];
         let mut force_upload_mask = 0u32;
-        let mut dirty_len = 0usize;
-        let mut fast_checked = 0u32;
-        let mut fast_unchanged = 0u32;
 
-        // Saturated `streak == 3` streaming pages skip the 1st `hash_words_128`
-        // pre-filter read completely and go straight to single-pass
-        // `copy_and_hash_128` into `BatchStream` staging, skipping `commit`
-        // (zero upload) and decaying `3 -> 2` if the copied hash matches
-        // `prev_tags[idx]`.
-        let any_need_prefilter = fast_hashes_opt.is_some()
-            && cand_slice
-                .iter()
-                .any(|&p| Self::volatile_page_streak(pages[p].load(Ordering::Relaxed)) < 3);
-
-        if any_need_prefilter {
+        // Every page in `active_cands` already has `streak >= 2`: skip any
+        // separate 1st `hash_words_128` pre-filter read and go straight to
+        // single-pass `copy_and_hash_128` into `BatchStream` staging, skipping
+        // `staging.commit` (zero upload) if the copied hash matches `prev_tags`.
+        for (idx, &p) in active_cands.iter().enumerate() {
+            let page_base = self.address + (p as u64) * PAGE_SIZE;
+            let page_len = (buf_end - page_base).min(PAGE_SIZE);
+            let force_upload = claimed_pages.is_some_and(|(df, dl)| p >= df && p <= dl)
+                || (has_unclaimed_inline && self.has_inline_dirty_overlapping(page_base, page_len));
+            if force_upload {
+                force_upload_mask |= 1u32 << idx;
+            }
             if let Some(fast_hashes) = fast_hashes_opt {
-                let mut filter_cand = |idx: usize, p: usize, words_opt: Option<&[AtomicU64]>| {
-                    let page_base = self.address + (p as u64) * PAGE_SIZE;
-                    let page_len = (buf_end - page_base).min(PAGE_SIZE) as usize;
-                    let fast_tag = fast_hashes.get(p).map_or(0, |s| s.load(Ordering::Acquire));
-                    let prev_streak = Self::volatile_page_streak(pages[p].load(Ordering::Relaxed));
-                    let force_upload = claimed_pages.is_some_and(|(df, dl)| p >= df && p <= dl)
-                        || (has_unclaimed_inline
-                            && self.has_inline_dirty_overlapping(page_base, page_len as u64));
-                    if prev_streak < 3 && !force_upload && (page_len & 7) == 0 && fast_tag != 0 {
-                        let hash = match words_opt {
-                            Some(words) => Some(hash_words_128(words)),
-                            None => self.physical_memory.with_backing_slice(
-                                page_base,
-                                page_len,
-                                hash_words_128,
-                            ),
-                        };
-                        if let Some((h_lo, _)) = hash {
-                            fast_checked += 1;
-                            if Self::fast_hash_tag_matches(
-                                fast_tag,
-                                h_lo,
-                                cur_bda_epoch,
-                                may_have_bda_writes,
-                            ) {
-                                fast_unchanged += 1;
-                                return;
-                            }
-                        }
-                    }
-                    if force_upload {
-                        force_upload_mask |= 1u32 << idx;
-                    }
-                    if idx < prev_tags.len() {
-                        prev_tags[idx] = fast_tag;
-                    }
-                    if dirty_len < dirty_cands.len() {
-                        dirty_cands[dirty_len] = (idx, p);
-                        dirty_len += 1;
-                    }
-                };
-                let first_p = cand_slice[0];
-                let last_p = cand_slice[cand_slice.len() - 1];
-                let is_contiguous = last_p - first_p + 1 == cand_slice.len();
-                let hoisted_fast = if is_contiguous {
-                    let first_addr = self.address + (first_p as u64) * PAGE_SIZE;
-                    let last_end = (self.address + ((last_p + 1) as u64) * PAGE_SIZE).min(buf_end);
-                    let total_len = (last_end - first_addr) as usize;
-                    if (total_len & 7) == 0 {
-                        self.physical_memory
-                            .with_backing_slice(first_addr, total_len, |all_words| {
-                                for (idx, &p) in cand_slice.iter().enumerate() {
-                                    let page_base = self.address + (p as u64) * PAGE_SIZE;
-                                    let page_len = (buf_end - page_base).min(PAGE_SIZE) as usize;
-                                    let word_start = (p - first_p) * (PAGE_SIZE as usize / 8);
-                                    let word_len = page_len >> 3;
-                                    filter_cand(
-                                        idx,
-                                        p,
-                                        Some(&all_words[word_start..word_start + word_len]),
-                                    );
-                                }
-                            })
-                            .is_some()
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                if !hoisted_fast {
-                    for (idx, &p) in cand_slice.iter().enumerate() {
-                        filter_cand(idx, p, None);
-                    }
-                }
-            }
-        } else {
-            for (idx, &p) in cand_slice.iter().enumerate().take(dirty_cands.len()) {
-                let page_base = self.address + (p as u64) * PAGE_SIZE;
-                let page_len = (buf_end - page_base).min(PAGE_SIZE);
-                let force_upload = claimed_pages.is_some_and(|(df, dl)| p >= df && p <= dl)
-                    || (has_unclaimed_inline
-                        && self.has_inline_dirty_overlapping(page_base, page_len));
-                if force_upload {
-                    force_upload_mask |= 1u32 << idx;
-                }
-                if let Some(fast_hashes) = fast_hashes_opt {
-                    if idx < prev_tags.len() {
-                        prev_tags[idx] =
-                            fast_hashes.get(p).map_or(0, |s| s.load(Ordering::Acquire));
-                    }
-                }
-                dirty_cands[dirty_len] = (idx, p);
-                dirty_len += 1;
+                prev_tags[idx] = fast_hashes.get(p).map_or(0, |s| s.load(Ordering::Acquire));
             }
         }
 
-        if fast_checked != 0 && ext_flush_diag_enabled() {
-            PAGES_CHECKED.fetch_add(u64::from(fast_checked), Ordering::Relaxed);
-            PAGES_UNCHANGED.fetch_add(u64::from(fast_unchanged), Ordering::Relaxed);
-        }
-
-        if dirty_len == 0 {
-            return 0;
-        }
-
-        let dirty_slice = &dirty_cands[..dirty_len];
         let mut new_tags = [0u64; 17];
+        let mut uploaded_spans = [(0_i32, 0_usize); 17];
         let mut uploaded_mask = 0u32;
         let mut unchanged_mask = 0u32;
         let mut needs_vh_invalidate = false;
         let mut inv_start = u64::MAX;
         let mut inv_end = 0u64;
+        let mut span_count_out = 0usize;
 
-        let first_p = dirty_slice[0].1;
-        let last_p = dirty_slice[dirty_len - 1].1;
-        let is_contiguous = last_p - first_p + 1 == dirty_len;
+        let first_p = active_cands[0];
+        let last_p = active_cands[cand_len - 1];
+        let is_contiguous = last_p - first_p + 1 == cand_len;
 
-        #[allow(clippy::if_not_else)]
-        if !self.has_virtual_deps.load(Ordering::Acquire) {
-            let mut span_count_out = 0usize;
-            self.renderer.set_buffer_data_cpu_sync_with(
-                self.handle(),
-                dirty_len,
-                &mut |staging, out_spans| {
-                    let mut span_count = 0usize;
-                    let mut handle_page =
-                        |idx: usize, p: usize, words_opt: Option<&[AtomicU64]>| {
-                            let page_base = self.address + (p as u64) * PAGE_SIZE;
-                            let page_len = (buf_end - page_base).min(PAGE_SIZE) as usize;
-                            let dst = staging.tail_mut(page_len);
-                            let (h_lo, _) = match words_opt {
-                                Some(words) => copy_and_hash_128(words, dst),
-                                None => self.copy_and_hash_guest(page_base, dst),
-                            };
-                            let tag = Self::pack_fast_hash_tag(h_lo, cur_bda_epoch);
-                            let bit = 1u32 << idx;
-                            let prev_tag = prev_tags.get(idx).copied().unwrap_or(0);
-                            if (force_upload_mask & bit) == 0
-                                && Self::fast_hash_tag_matches(
-                                    prev_tag,
-                                    h_lo,
-                                    cur_bda_epoch,
-                                    may_have_bda_writes,
-                                )
-                            {
-                                unchanged_mask |= bit;
-                                return;
-                            }
-                            let rel = staging.commit(page_len);
-                            if idx < new_tags.len() {
-                                new_tags[idx] = tag;
-                            }
-                            uploaded_mask |= bit;
-                            if (pages[p].load(Ordering::Relaxed) & Self::VOLATILE_HASH_CLEARED_BIT)
-                                == 0
-                            {
-                                needs_vh_invalidate = true;
-                                inv_start = inv_start.min(page_base);
-                                inv_end = inv_end.max(page_base + page_len as u64);
-                            }
-                            let offset = (page_base - self.address) as i32;
-                            if span_count > 0 {
-                                let last = &mut out_spans[span_count - 1];
-                                if last.0 + last.2 as i32 == offset && last.1 + last.2 == rel {
-                                    last.2 += page_len;
-                                    return;
-                                }
-                            }
-                            out_spans[span_count] = (offset, rel, page_len);
-                            span_count += 1;
-                        };
-
-                    let hoisted = if is_contiguous {
-                        let first_addr = self.address + (first_p as u64) * PAGE_SIZE;
-                        let last_end =
-                            (self.address + ((last_p + 1) as u64) * PAGE_SIZE).min(buf_end);
-                        let total_len = (last_end - first_addr) as usize;
-                        if (total_len & 7) == 0 {
-                            self.physical_memory
-                                .with_backing_slice(first_addr, total_len, |all_words| {
-                                    for &(idx, p) in dirty_slice {
-                                        let page_base = self.address + (p as u64) * PAGE_SIZE;
-                                        let page_len =
-                                            (buf_end - page_base).min(PAGE_SIZE) as usize;
-                                        let word_start = (p - first_p) * (PAGE_SIZE as usize / 8);
-                                        let word_len = page_len >> 3;
-                                        handle_page(
-                                            idx,
-                                            p,
-                                            Some(&all_words[word_start..word_start + word_len]),
-                                        );
-                                    }
-                                })
-                                .is_some()
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    if !hoisted {
-                        for &(idx, p) in dirty_slice {
-                            handle_page(idx, p, None);
-                        }
-                    }
-                    span_count_out = span_count;
-                    span_count
-                },
-            );
-            if span_count_out != 0
-                && self.can_swap_backing
-                && !self.host_backed.load(Ordering::Relaxed)
-                && !self.backing_settled.load(Ordering::Acquire)
-            {
-                let mut backing_state = self.backing_state.write();
-                for _ in 0..span_count_out {
-                    backing_state.record_set();
-                }
-            }
-        } else {
-            let scratch_need = dirty_len.saturating_mul(PAGE_SIZE as usize);
-            let mut spans = BUFFER_SYNC_SPANS.take();
-            spans.clear();
-            with_sync_scratch(scratch_need, |scratch| {
-                let scratch_cap = scratch.len();
-                let mut packed_len = 0usize;
+        self.renderer.set_buffer_data_cpu_sync_with(
+            self.handle(),
+            cand_len,
+            &mut |staging, out_spans| {
+                let mut span_count = 0usize;
                 let mut handle_page = |idx: usize, p: usize, words_opt: Option<&[AtomicU64]>| {
                     let page_base = self.address + (p as u64) * PAGE_SIZE;
                     let page_len = (buf_end - page_base).min(PAGE_SIZE) as usize;
-                    if packed_len + page_len > scratch.len() {
-                        if !spans.is_empty() {
-                            self.upload_spans(&spans, &scratch[..packed_len], true);
-                            spans.clear();
-                        }
-                        packed_len = 0;
-                    }
-                    let dst = &mut scratch[packed_len..packed_len + page_len];
+                    let dst = staging.tail_mut(page_len);
                     let (h_lo, _) = match words_opt {
                         Some(words) => copy_and_hash_128(words, dst),
                         None => self.copy_and_hash_guest(page_base, dst),
                     };
                     let tag = Self::pack_fast_hash_tag(h_lo, cur_bda_epoch);
                     let bit = 1u32 << idx;
-                    let prev_tag = prev_tags.get(idx).copied().unwrap_or(0);
+                    let prev_tag = prev_tags[idx];
                     if (force_upload_mask & bit) == 0
                         && Self::fast_hash_tag_matches(
                             prev_tag,
@@ -7797,9 +7617,8 @@ impl Buffer {
                         unchanged_mask |= bit;
                         return;
                     }
-                    if idx < new_tags.len() {
-                        new_tags[idx] = tag;
-                    }
+                    let rel = staging.commit(page_len);
+                    new_tags[idx] = tag;
                     uploaded_mask |= bit;
                     if (pages[p].load(Ordering::Relaxed) & Self::VOLATILE_HASH_CLEARED_BIT) == 0 {
                         needs_vh_invalidate = true;
@@ -7807,23 +7626,25 @@ impl Buffer {
                         inv_end = inv_end.max(page_base + page_len as u64);
                     }
                     let offset = (page_base - self.address) as i32;
-                    match spans.last_mut() {
-                        Some(last) if last.0 + last.2 as i32 == offset => {
+                    if span_count > 0 {
+                        let last = &mut out_spans[span_count - 1];
+                        if last.0 + last.2 as i32 == offset && last.1 + last.2 == rel {
                             last.2 += page_len;
+                            return;
                         }
-                        _ => spans.push((offset, packed_len, page_len)),
                     }
-                    packed_len += page_len;
+                    out_spans[span_count] = (offset, rel, page_len);
+                    span_count += 1;
                 };
 
                 let hoisted = if is_contiguous {
                     let first_addr = self.address + (first_p as u64) * PAGE_SIZE;
                     let last_end = (self.address + ((last_p + 1) as u64) * PAGE_SIZE).min(buf_end);
                     let total_len = (last_end - first_addr) as usize;
-                    if (total_len & 7) == 0 && total_len <= scratch_cap {
+                    if (total_len & 7) == 0 {
                         self.physical_memory
                             .with_backing_slice(first_addr, total_len, |all_words| {
-                                for &(idx, p) in dirty_slice {
+                                for (idx, &p) in active_cands.iter().enumerate() {
                                     let page_base = self.address + (p as u64) * PAGE_SIZE;
                                     let page_len = (buf_end - page_base).min(PAGE_SIZE) as usize;
                                     let word_start = (p - first_p) * (PAGE_SIZE as usize / 8);
@@ -7843,17 +7664,32 @@ impl Buffer {
                     false
                 };
                 if !hoisted {
-                    for &(idx, p) in dirty_slice {
+                    for (idx, &p) in active_cands.iter().enumerate() {
                         handle_page(idx, p, None);
                     }
                 }
-                if !spans.is_empty() {
-                    self.upload_spans(&spans, &scratch[..packed_len], true);
-                    spans.clear();
+                for (dst_span, &(offset, _, len)) in
+                    uploaded_spans.iter_mut().zip(&out_spans[..span_count])
+                {
+                    *dst_span = (offset, len);
                 }
-            });
-            spans.clear();
-            BUFFER_SYNC_SPANS.set(spans);
+                span_count_out = span_count;
+                span_count
+            },
+        );
+        if span_count_out != 0 {
+            if self.can_swap_backing
+                && !self.host_backed.load(Ordering::Relaxed)
+                && !self.backing_settled.load(Ordering::Acquire)
+            {
+                let mut backing_state = self.backing_state.write();
+                for _ in 0..span_count_out {
+                    backing_state.record_set();
+                }
+            }
+            if self.has_virtual_deps.load(Ordering::Acquire) {
+                self.copy_spans_to_dependant_virtual_buffers(&uploaded_spans[..span_count_out]);
+            }
         }
 
         if unchanged_mask != 0 && ext_flush_diag_enabled() {
@@ -8496,13 +8332,18 @@ impl Buffer {
                 || (!self.use_granular && self.is_whole_buffer_clean_fast()))
     }
 
-    /// Collect all currently GPU-modified ranges of this buffer.
+    /// Collect all currently GPU-modified ranges of this buffer, coalescing
+    /// same-page and adjacent-page spans so arming and dirty filtering operate
+    /// on minimal sorted spans.
     fn collect_modified_spans(&self) -> SyncSpans {
         if self.use_granular {
+            let buf_end = self.end_address();
             let state = std::cell::RefCell::new(SyncSpans::Empty);
             if let Some(ranges) = self.modified_ranges.get() {
                 ranges.get_ranges(self.address, self.size(), &|addr, sz| {
-                    state.borrow_mut().push((addr, sz));
+                    state
+                        .borrow_mut()
+                        .push_page_coalesced(addr, sz, self.address, buf_end);
                 });
             }
             state.into_inner()
@@ -8547,6 +8388,31 @@ impl Buffer {
         dirty
     }
 
+    /// Lock-free check for whether `[bbox_start, bbox_start + bbox_len)` has
+    /// zero pending CPU writes for `(sequence_number, cur_cpu_gen)`.
+    #[inline]
+    fn is_bbox_range_clean(&self, bbox_start: u64, bbox_len: u64, cur_cpu_gen: u32) -> bool {
+        if self.has_inline_dirty(bbox_start, bbox_len) {
+            return false;
+        }
+        if self.is_range_granular_clean_fast(bbox_start, bbox_len)
+            || !self.has_tracked_writes_for_seq(
+                bbox_start,
+                bbox_len,
+                self.context.sequence_number(),
+            )
+        {
+            return true;
+        }
+        if self.is_range_volatile_verified_for_cpu_gen(bbox_start, bbox_len, cur_cpu_gen) {
+            if ext_flush_diag_enabled() {
+                POST_DIAG_VOL_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            }
+            return true;
+        }
+        false
+    }
+
     /// Lock-free check for whether the entire buffer or its armed bounding box
     /// has zero pending CPU writes for `(sequence_number, cur_cpu_gen)`.
     fn is_armed_bbox_clean(&self, cur_cpu_gen: u32) -> bool {
@@ -8556,26 +8422,7 @@ impl Buffer {
         let bbox_start = self.armed_bbox_start.load(Ordering::Acquire);
         let bbox_end = self.armed_bbox_end.load(Ordering::Acquire);
         if bbox_end > bbox_start {
-            let bbox_len = bbox_end - bbox_start;
-            if self.has_inline_dirty(bbox_start, bbox_len) {
-                return false;
-            }
-            if self.is_range_granular_clean_fast(bbox_start, bbox_len)
-                || !self.has_tracked_writes_for_seq(
-                    bbox_start,
-                    bbox_len,
-                    self.context.sequence_number(),
-                )
-            {
-                return true;
-            }
-            if self.is_range_volatile_verified_for_cpu_gen(bbox_start, bbox_len, cur_cpu_gen) {
-                if ext_flush_diag_enabled() {
-                    POST_DIAG_VOL_SKIPPED.fetch_add(1, Ordering::Relaxed);
-                }
-                return true;
-            }
-            false
+            self.is_bbox_range_clean(bbox_start, bbox_end - bbox_start, cur_cpu_gen)
         } else {
             false
         }
@@ -8653,7 +8500,6 @@ impl Buffer {
         if !need_full_arm && fault_pages_len != 0 {
             let buf_end = self.end_address();
             let has_mod = self.has_modified_ranges.load(Ordering::Acquire);
-            let mut added_fault = false;
             if has_mod {
                 for &p in &fault_pages[..fault_pages_len] {
                     let page_addr = self.address.saturating_add((p as u64) * PAGE_SIZE);
@@ -8661,14 +8507,13 @@ impl Buffer {
                         let page_len = (buf_end - page_addr).min(PAGE_SIZE);
                         if self.is_modified(page_addr, page_len) {
                             pending_spans.push((page_addr, page_len));
-                            added_fault = true;
                         }
                     }
                 }
             }
-            if added_fault {
-                pending_spans.sort_and_dedup();
-            }
+        }
+        if !need_full_arm && pending_spans.len() > 1 {
+            pending_spans.sort_and_dedup();
         }
         if !need_full_arm && pending_spans.is_empty() {
             if let Some(cur_fg) = folded_fault_gen {
@@ -8698,6 +8543,70 @@ impl Buffer {
         if !need_full_arm {
             let prev_bbox_start = self.armed_bbox_start.load(Ordering::Acquire);
             let prev_bbox_end = self.armed_bbox_end.load(Ordering::Acquire);
+            // Skip `PreparedSyncAction`, `ReprotectBatch`, and `tracking_lock`
+            // completely when every incremental span is already armed in
+            // `granular.armed_words` and the extended armed bounding box has
+            // zero pending CPU writes.
+            let already_armed_granular = if fault_pages_len == 0 {
+                self.memory_tracking_granular.as_ref().filter(|granular| {
+                    pending_spans
+                        .as_slice()
+                        .iter()
+                        .all(|&(a, s)| granular.is_range_armed_fast(a, s))
+                })
+            } else {
+                None
+            };
+            if let Some(granular) = already_armed_granular {
+                let buf_end = self.end_address();
+                let mut new_lo = if prev_bbox_end > prev_bbox_start {
+                    prev_bbox_start
+                } else {
+                    u64::MAX
+                };
+                let mut new_hi = prev_bbox_end;
+                for &(a, s) in pending_spans.as_slice() {
+                    let p_lo = (a & !PAGE_MASK).max(self.address);
+                    let p_hi =
+                        (a.saturating_add(s).saturating_add(PAGE_MASK) & !PAGE_MASK).min(buf_end);
+                    new_lo = new_lo.min(p_lo);
+                    new_hi = new_hi.max(p_hi);
+                }
+                let clean = self.is_whole_sync_clean_fast()
+                    || (new_hi > new_lo
+                        && self.is_bbox_range_clean(new_lo, new_hi - new_lo, cur_cpu_gen));
+                if clean {
+                    if new_hi > new_lo {
+                        self.armed_bbox_start.store(new_lo, Ordering::Release);
+                        self.armed_bbox_end.store(new_hi, Ordering::Release);
+                    }
+                    let mut c_lo = self.armed_contig_start.load(Ordering::Acquire);
+                    let mut c_hi = self.armed_contig_end.load(Ordering::Acquire);
+                    if c_hi > c_lo
+                        && self.armed_contig_lift_gen.load(Ordering::Acquire)
+                            == granular.lift_disarm_gen()
+                    {
+                        let mut contig_extended = false;
+                        for &(a, s) in pending_spans.as_slice() {
+                            let p_lo = (a & !PAGE_MASK).max(self.address);
+                            let p_hi = (a.saturating_add(s).saturating_add(PAGE_MASK) & !PAGE_MASK)
+                                .min(buf_end);
+                            if p_lo <= c_hi && p_hi >= c_lo {
+                                c_lo = c_lo.min(p_lo);
+                                c_hi = c_hi.max(p_hi);
+                                contig_extended = true;
+                            }
+                        }
+                        if contig_extended {
+                            self.armed_contig_start.store(c_lo, Ordering::Release);
+                            self.armed_contig_end.store(c_hi, Ordering::Release);
+                        }
+                    }
+                    self.armed_sync
+                        .fetch_max(self.context.sync_number(), Ordering::Release);
+                    return None;
+                }
+            }
             return Some(PreparedSyncAction {
                 buf_idx,
                 arm: SyncArmPlan::Incremental {
@@ -8889,26 +8798,53 @@ impl Buffer {
         let mut extended_any = false;
         if spans.len() <= ARM_AHEAD_STACK_CAP {
             let mut buf = [(0u64, 0u64); ARM_AHEAD_STACK_CAP];
-            for (i, (dst, &(a, s))) in buf.iter_mut().zip(spans).enumerate() {
-                let next_start = spans.get(i + 1).map(|&(na, _)| na);
-                let (ea, es, ext) = self.extend_arm_ahead_span(granular, a, s, next_start);
-                *dst = (ea, es);
-                extended_any |= ext;
-            }
-            if extended_any {
-                self.did_arm_ahead.store(true, Ordering::Release);
-                return ArmedSpans::Stack(buf, spans.len());
-            }
-        } else {
-            let mut vec = Vec::with_capacity(spans.len());
+            let mut out_len = 0usize;
             for (i, &(a, s)) in spans.iter().enumerate() {
                 let next_start = spans.get(i + 1).map(|&(na, _)| na);
                 let (ea, es, ext) = self.extend_arm_ahead_span(granular, a, s, next_start);
-                vec.push((ea, es));
                 extended_any |= ext;
+                if out_len > 0 {
+                    let (prev_a, prev_s) = buf[out_len - 1];
+                    let prev_end = prev_a.saturating_add(prev_s);
+                    let ea_end = ea.saturating_add(es);
+                    if ea <= prev_end && ea_end >= prev_a {
+                        let lo = prev_a.min(ea);
+                        let hi = prev_end.max(ea_end);
+                        buf[out_len - 1] = (lo, hi - lo);
+                        continue;
+                    }
+                }
+                buf[out_len] = (ea, es);
+                out_len += 1;
             }
             if extended_any {
                 self.did_arm_ahead.store(true, Ordering::Release);
+            }
+            if extended_any || out_len < spans.len() {
+                return ArmedSpans::Stack(buf, out_len);
+            }
+        } else {
+            let mut vec: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+            for (i, &(a, s)) in spans.iter().enumerate() {
+                let next_start = spans.get(i + 1).map(|&(na, _)| na);
+                let (ea, es, ext) = self.extend_arm_ahead_span(granular, a, s, next_start);
+                extended_any |= ext;
+                if let Some(last) = vec.last_mut() {
+                    let prev_end = last.0.saturating_add(last.1);
+                    let ea_end = ea.saturating_add(es);
+                    if ea <= prev_end && ea_end >= last.0 {
+                        let lo = last.0.min(ea);
+                        let hi = prev_end.max(ea_end);
+                        *last = (lo, hi - lo);
+                        continue;
+                    }
+                }
+                vec.push((ea, es));
+            }
+            if extended_any {
+                self.did_arm_ahead.store(true, Ordering::Release);
+            }
+            if extended_any || vec.len() < spans.len() {
                 return ArmedSpans::Heap(vec);
             }
         }
@@ -12916,6 +12852,43 @@ impl Buffer {
                         dst_off,
                         &data[data_off..data_off + copy_len],
                     );
+                }
+            }
+        }
+    }
+
+    /// Propagates a compact batch of `(offset, len)` spans streamed into this
+    /// physical buffer into any overlapping dependant virtual
+    /// (`MultiRangeBuffer`) host buffers under a single dependency snapshot.
+    fn copy_spans_to_dependant_virtual_buffers(&self, spans: &[(i32, usize)]) {
+        if spans.is_empty() {
+            return;
+        }
+        let deps = self.get_virtual_dependencies();
+        if deps.is_empty() {
+            return;
+        }
+        let src_handle = self.handle();
+        for &(offset, len) in spans {
+            if len == 0 {
+                continue;
+            }
+            let address = self.address.saturating_add(offset as u64);
+            let end = address.saturating_add(len as u64);
+            for dep in &deps {
+                let dst_handle = dep.handle();
+                for (phys_off, virt_off, sz) in dep.physical_dependencies_for(self) {
+                    let dep_start = self.address.saturating_add(phys_off);
+                    let dep_end = dep_start.saturating_add(sz);
+                    let o_start = address.max(dep_start);
+                    let o_end = end.min(dep_end);
+                    if o_start < o_end {
+                        let src_off = (o_start - self.address) as i32;
+                        let dst_off = (virt_off + (o_start - dep_start)) as i32;
+                        let copy_sz = (o_end - o_start) as i32;
+                        self.renderer
+                            .copy_buffer(src_handle, dst_handle, src_off, dst_off, copy_sz);
+                    }
                 }
             }
         }
@@ -21638,6 +21611,145 @@ pub(crate) mod tests {
         assert!(out.handled);
         assert_eq!(out.copied_cpu_sync_spans, [] as [(i32, usize, usize); 0]);
         assert!(out.overflow_runs.is_empty());
+    }
+
+    #[test]
+    fn prepare_sync_action_skips_already_armed_clean_incremental_spans() {
+        let f = DeviceBackedFixture::new(16 * PAGE_SIZE);
+        f.buf.synchronize_memory(0x1000, 16 * PAGE_SIZE);
+
+        // Initial full arm on page 0 (`0x1000..0x2000`).
+        f.record_gpu_write(0x1000, 0x100, 1);
+        f.ctx.run_sync_actions();
+        assert!(f.is_armed(0));
+
+        // Pre-arm pages 4..6 (`0x5000..0x7000`) outside `armed_contig`.
+        let granular = f.buf.memory_tracking_granular.as_ref().expect("granular");
+        granular.arm_action_spans(&[(0x5000, 0x2000)], f.buf.external_flush_action());
+        assert!(granular.is_range_armed_fast(0x5000, 0x2000));
+
+        // GPU writes to already-armed clean page 4: lands in `pending_arm_spans`,
+        // but `prepare_sync_action` must skip `PreparedSyncAction`, extend
+        // `armed_bbox`, and bump `armed_sync` directly.
+        f.ctx.sync_number.fetch_add(1, Ordering::Relaxed);
+        let sync_before = f.ctx.sync_number();
+        f.record_gpu_write(0x5000, 0x100, 2);
+        let mut completed = None;
+        assert!(
+            f.buf.prepare_sync_action(0, &mut completed, 0).is_none(),
+            "already-armed clean incremental span must bypass PreparedSyncAction"
+        );
+        assert_eq!(f.buf.armed_bbox_start.load(Ordering::Acquire), 0x1000);
+        assert_eq!(f.buf.armed_bbox_end.load(Ordering::Acquire), 0x6000);
+        assert_eq!(f.buf.armed_sync.load(Ordering::Acquire), sync_before);
+
+        // If an already-armed incremental page has a pending dirty CPU write,
+        // `prepare_sync_action` MUST NOT skip (returns `Some` so Phase 4 uploads it).
+        f.record_gpu_write(0x6000, 0x100, 3);
+        f.buf.mark_dirty_without_clear(0x6200, 4);
+        assert!(
+            f.buf.prepare_sync_action(0, &mut completed, 0).is_some(),
+            "dirty incremental span must still produce a PreparedSyncAction"
+        );
+    }
+
+    #[test]
+    fn streaming_volatile_ubo_streak2_unchanged_skips_commit_and_has_virtual_deps_notifies() {
+        let f = HashedFixture::volatile(0x3000);
+        f.has_backing.store(true, Ordering::Relaxed);
+        f.ctx.frame_number.store(2, Ordering::Relaxed);
+
+        // Attach a dependant virtual buffer covering `[0x1000, 0x1400)` -> `virt_off = 0x100`.
+        let vbuf = crate::memory::MultiRangeBuffer::new(
+            f.renderer.clone(),
+            ryujinx_memory::range::MultiRange::single(0x1000, 0x800),
+        );
+        vbuf.add_physical_dependency(Arc::clone(&f.buf), 0x1000, 0x100, 0x400);
+        assert!(f.buf.has_virtual_deps());
+
+        // Prime page 0 (`0x1000`) and page 2 (`0x3000`) to `streak == 2`.
+        f.phys.write_untracked(0x1000, &[0x11; 16]);
+        f.phys.write_untracked(0x3000, &[0xA1; 16]);
+        assert_eq!(
+            f.buf.synchronize_volatile_ubo_exact(0x1000, 0x1000, 1),
+            (true, true)
+        );
+        assert_eq!(
+            f.buf.synchronize_volatile_ubo_exact(0x3000, 0x1000, 1),
+            (true, true)
+        );
+        f.phys.write_untracked(0x1000, &[0x22; 16]);
+        f.phys.write_untracked(0x3000, &[0xA2; 16]);
+        assert_eq!(
+            f.buf.synchronize_volatile_ubo_exact(0x1000, 0x1000, 2),
+            (true, true)
+        );
+        assert_eq!(
+            f.buf.synchronize_volatile_ubo_exact(0x3000, 0x1000, 2),
+            (true, true)
+        );
+        let pages = f.buf.volatile_page_verified_cpu_gen.get().unwrap();
+        assert_eq!(
+            Buffer::volatile_page_streak(pages[0].load(Ordering::Acquire)),
+            2
+        );
+        assert_eq!(
+            Buffer::volatile_page_streak(pages[2].load(Ordering::Acquire)),
+            2
+        );
+
+        // Unchanged page 0 at `streak == 2` goes straight through single-pass
+        // streaming without committing (`uploads == 0`, zero virtual copy).
+        f.renderer.copy_log.lock().unwrap().clear();
+        assert_eq!(
+            f.uploads(|buf| {
+                assert_eq!(
+                    buf.synchronize_volatile_ubo_exact(0x1000, 0x1000, 3),
+                    (false, true)
+                );
+            }),
+            0
+        );
+        assert_eq!(f.renderer.copy_log.lock().unwrap().len(), 0);
+        assert_eq!(
+            Buffer::volatile_page_streak(pages[0].load(Ordering::Acquire)),
+            2
+        );
+
+        // Mutating page 0 at `streak == 2` streams directly via
+        // `set_buffer_data_cpu_sync_with` AND notifies `vbuf` at `virt_off = 0x100`.
+        f.phys.write_untracked(0x1000, &[0x33; 16]);
+        assert_eq!(
+            f.uploads(|buf| {
+                assert_eq!(
+                    buf.synchronize_volatile_ubo_exact(0x1000, 0x1000, 4),
+                    (true, true)
+                );
+            }),
+            1
+        );
+        assert_eq!(f.host_data(0, 16), [0x33; 16]);
+        assert_eq!(
+            f.renderer.get_buffer_data(vbuf.handle(), 0x100, 16),
+            [0x33; 16]
+        );
+        assert_eq!(f.renderer.copy_log.lock().unwrap().len(), 1);
+
+        // Mutating disjoint page 2 (`0x3000`, outside `vbuf`) uploads with ZERO
+        // virtual-dependency copies.
+        f.renderer.copy_log.lock().unwrap().clear();
+        f.phys.write_untracked(0x3000, &[0xA3; 16]);
+        assert_eq!(
+            f.uploads(|buf| {
+                assert_eq!(
+                    buf.synchronize_volatile_ubo_exact(0x3000, 0x1000, 5),
+                    (true, true)
+                );
+            }),
+            1
+        );
+        assert_eq!(f.host_data(0x2000, 16), [0xA3; 16]);
+        assert_eq!(f.renderer.copy_log.lock().unwrap().len(), 0);
     }
 }
 

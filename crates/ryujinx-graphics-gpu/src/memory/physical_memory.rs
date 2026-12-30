@@ -242,11 +242,21 @@ pub(super) fn is_overwriting(address: u64, size: u64) -> bool {
 // Untracked write watch
 // ---------------------------------------------------------------------------
 
+/// Number of 64-bit words in [`UntrackedWriteWatch::page_bloom`] (`256 * 64 = 16384` bits = 2 KiB,
+/// 64 MiB stride at 4 KiB page granularity).
+const CODE_WATCH_BLOOM_WORDS: usize = 256;
+/// Total 4 KiB-page slots in [`UntrackedWriteWatch::page_bloom`].
+const CODE_WATCH_BLOOM_BITS: usize = CODE_WATCH_BLOOM_WORDS * 64;
+
 /// Notices writes to a few watched ranges that do not go through memory tracking.
 struct UntrackedWriteWatch {
     /// Bounding box of `ranges`, which rejects most writes without a lock.
     start: AtomicU64,
     end: AtomicU64,
+    /// Lock-free 4 KiB-page presence filter over `ranges`, rejecting report and
+    /// semaphore pool writes between disjoint shader-code segments without
+    /// acquiring `self.ranges.read()`.
+    page_bloom: [AtomicU64; CODE_WATCH_BLOOM_WORDS],
     /// Sorted, disjoint `[start, end)` ranges.
     ranges: RwLock<Vec<(u64, u64)>>,
     /// Number of writes that touched `ranges`.
@@ -258,13 +268,36 @@ impl UntrackedWriteWatch {
         Self {
             start: AtomicU64::new(u64::MAX),
             end: AtomicU64::new(0),
+            page_bloom: [const { AtomicU64::new(0) }; CODE_WATCH_BLOOM_WORDS],
             ranges: RwLock::new(Vec::new()),
             generation: AtomicU64::new(0),
         }
     }
 
+    fn mark_bloom_range(&self, start: u64, end: u64) {
+        if end <= start {
+            return;
+        }
+        let first_page = start >> 12;
+        let last_page = (end - 1) >> 12;
+        let page_count = last_page - first_page + 1;
+        if page_count >= CODE_WATCH_BLOOM_BITS as u64 {
+            for word in &self.page_bloom {
+                word.store(u64::MAX, Ordering::Release);
+            }
+            return;
+        }
+        for page in first_page..=last_page {
+            let bit = (page as usize) & (CODE_WATCH_BLOOM_BITS - 1);
+            self.page_bloom[bit >> 6].fetch_or(1u64 << (bit & 63), Ordering::Release);
+        }
+    }
+
     /// Watch `[address, address + size)` from now on.
     fn add(&self, address: u64, size: u64) {
+        if size == 0 {
+            return;
+        }
         let (mut start, mut end) = (address, address.saturating_add(size));
         let mut ranges = self.ranges.write();
         let first = ranges.partition_point(|&(_, e)| e < start);
@@ -274,22 +307,58 @@ impl UntrackedWriteWatch {
             end = end.max(ranges[last - 1].1);
         }
         ranges.splice(first..last, [(start, end)]);
+        self.mark_bloom_range(start, end);
         self.start.fetch_min(start, Ordering::AcqRel);
         self.end.fetch_max(end, Ordering::AcqRel);
+    }
+
+    /// Lock-free conservative check for whether `[address, address + size)` may
+    /// intersect any watched code range. Guaranteed zero false negatives.
+    #[inline]
+    fn has_any_in_range(&self, address: u64, size: usize) -> bool {
+        if size == 0 {
+            return false;
+        }
+        let end = address.saturating_add(size as u64);
+        if address >= self.end.load(Ordering::Acquire) || end <= self.start.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let first_page = address >> 12;
+        let last_page = (end - 1) >> 12;
+        if first_page == last_page {
+            let bit = (first_page as usize) & (CODE_WATCH_BLOOM_BITS - 1);
+            return (self.page_bloom[bit >> 6].load(Ordering::Acquire) & (1u64 << (bit & 63))) != 0;
+        }
+        let page_count = last_page - first_page + 1;
+        if page_count >= CODE_WATCH_BLOOM_BITS as u64 {
+            return true;
+        }
+        for page in first_page..=last_page {
+            let bit = (page as usize) & (CODE_WATCH_BLOOM_BITS - 1);
+            if (self.page_bloom[bit >> 6].load(Ordering::Acquire) & (1u64 << (bit & 63))) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn note_write_locked(&self, address: u64, size: usize) {
+        let end = address.saturating_add(size as u64);
+        let ranges = self.ranges.read();
+        let first = ranges.partition_point(|&(_, e)| e <= address);
+        if ranges.get(first).is_some_and(|&(s, _)| s < end) {
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     /// Record a write that just completed.
     #[inline]
     fn note_write(&self, address: u64, size: usize) {
-        let end = address.saturating_add(size as u64);
-        if address >= self.end.load(Ordering::Acquire) || end <= self.start.load(Ordering::Acquire)
-        {
-            return;
-        }
-        let ranges = self.ranges.read();
-        let first = ranges.partition_point(|&(_, e)| e <= address);
-        if ranges.get(first).is_some_and(|&(s, _)| s < end) {
-            self.generation.fetch_add(1, Ordering::AcqRel);
+        if self.has_any_in_range(address, size) {
+            self.note_write_locked(address, size);
         }
     }
 }
@@ -631,6 +700,20 @@ impl PhysicalMemory {
         self.code_writes.note_write(address, data.len());
     }
 
+    /// Writes single-page report/semaphore data at `pa`, fusing the lock-free
+    /// host-tracked-page check and code-write watch skip into one call.
+    #[inline]
+    pub fn write_report_pa(&self, pa: u64, data: &[u8]) {
+        if self.has_host_tracked_page_fast(pa) {
+            self.write_tracked_resource(pa, data);
+        } else {
+            self.cpu_memory.write_untracked(pa, data);
+            if self.code_writes.has_any_in_range(pa, data.len()) {
+                self.code_writes.note_write_locked(pa, data.len());
+            }
+        }
+    }
+
     /// Writes data to a multi-range region without write tracking.
     pub fn write_untracked_multi(&self, range: &MultiRange, data: &[u8]) {
         Self::write_impl(&*self.cpu_memory, range, data, |m, a, d| {
@@ -831,6 +914,10 @@ impl super::memory_manager::PhysicalMemoryOps for PhysicalMemory {
 
     fn write_untracked(&self, pa: u64, data: &[u8]) {
         self.write_untracked(pa, data);
+    }
+
+    fn write_report_pa(&self, pa: u64, data: &[u8]) {
+        self.write_report_pa(pa, data);
     }
 
     fn write_with_redundancy_check(&self, pa: u64, data: &[u8]) -> bool {
@@ -1310,7 +1397,11 @@ pub(crate) mod tests {
             "sorted, with overlapping and adjacent ranges merged"
         );
 
-        // Next to and between the ranges.
+        // Next to and between the ranges (including interior page `0x2000`
+        // rejected lock-free by `page_bloom`).
+        assert!(!watch.has_any_in_range(0x2000, 16));
+        assert!(watch.has_any_in_range(0x1000, 16));
+        assert!(watch.has_any_in_range(0x3000, 16));
         watch.note_write(0xFFF, 1);
         watch.note_write(0x1200, 0x1E00);
         watch.note_write(0x3100, 4);
