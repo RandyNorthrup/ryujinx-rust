@@ -1496,41 +1496,73 @@ impl KernelContext {
         &self,
         selected: &[Option<ThreadId>; crate::constants::MAX_CPU_CORES_COUNT],
     ) -> SchedulerYieldHints {
+        self.scheduler_yield_hints_dirty(selected, self.all_cores_mask(), true)
+    }
+
+    /// Dirty-core-aware variant of [`Self::scheduler_yield_hints`]:
+    /// - Evaluates `same_prio[c]` only for cores in `touched_mask` when
+    ///   `has_unselected` is `true` (when `!has_unselected`, every core has at
+    ///   most one runnable thread so `same_prio` is guaranteed all `false`).
+    /// - Skips scanning the global `suggested` queue (`fill_eligible_yield_neg1`)
+    ///   completely when `compute_yield_neg1` is `false` (i.e. before the title
+    ///   has ever invoked `svcSleepThread(-1)`).
+    #[must_use]
+    pub fn scheduler_yield_hints_dirty(
+        &self,
+        selected: &[Option<ThreadId>; crate::constants::MAX_CPU_CORES_COUNT],
+        touched_mask: u8,
+        compute_yield_neg1: bool,
+    ) -> SchedulerYieldHints {
         let cores = self
             .scheduler
             .cores()
             .min(crate::constants::MAX_CPU_CORES_COUNT);
-        let mut same_prio = [false; crate::constants::MAX_CPU_CORES_COUNT];
-        let mut any_core_multiple = false;
-        for (c, slot) in same_prio.iter_mut().enumerate().take(cores) {
-            *slot = self.scheduler.queue().highest_scheduled_bucket_len(c) > 1;
-            if self.scheduler.queue().scheduled_count(c) > 1 {
-                any_core_multiple = true;
-            }
-        }
         // Every selected thread is runnable and selected on one core only, so
         // any runnable thread beyond that number is waiting for a core.
         let selected_count = selected[..cores].iter().flatten().count();
-        let has_unselected = any_core_multiple || self.runnable_threads > selected_count;
+        let has_unselected = self.runnable_threads > selected_count;
+        let mut same_prio = [false; crate::constants::MAX_CPU_CORES_COUNT];
         let mut yield_to_any_noop = [false; crate::constants::MAX_CPU_CORES_COUNT];
-        let mut eligible_yield_neg1 = same_prio;
+        let mut eligible_yield_neg1 = [false; crate::constants::MAX_CPU_CORES_COUNT];
         if has_unselected {
-            self.fill_eligible_yield_neg1(cores, selected, &mut eligible_yield_neg1);
-        } else if self.low_prio_thread_count == 0 {
-            for (slot, sel) in yield_to_any_noop
-                .iter_mut()
-                .zip(selected.iter())
-                .take(cores)
-            {
-                *slot = sel.is_some();
+            let mut tm = touched_mask;
+            while tm != 0 {
+                let c = tm.trailing_zeros() as usize;
+                tm &= tm - 1;
+                if c < cores {
+                    same_prio[c] = self.scheduler.queue().highest_scheduled_bucket_len(c) > 1;
+                }
+            }
+            if compute_yield_neg1 {
+                for (c, slot) in eligible_yield_neg1.iter_mut().enumerate().take(cores) {
+                    *slot = if (touched_mask & (1u8 << c)) != 0 {
+                        same_prio[c]
+                    } else {
+                        self.scheduler.queue().highest_scheduled_bucket_len(c) > 1
+                    };
+                }
+                self.fill_eligible_yield_neg1(cores, selected, &mut eligible_yield_neg1);
             }
         } else {
-            for c in 0..cores {
-                yield_to_any_noop[c] = selected[c].is_some_and(|tid| {
-                    self.threads
-                        .get(&tid)
-                        .is_some_and(|t| t.is_pinned || t.priority >= 2)
-                });
+            debug_assert!(
+                (0..cores).all(|c| self.scheduler.queue().highest_scheduled_bucket_len(c) <= 1)
+            );
+            if self.low_prio_thread_count == 0 {
+                for (slot, sel) in yield_to_any_noop
+                    .iter_mut()
+                    .zip(selected.iter())
+                    .take(cores)
+                {
+                    *slot = sel.is_some();
+                }
+            } else {
+                for c in 0..cores {
+                    yield_to_any_noop[c] = selected[c].is_some_and(|tid| {
+                        self.threads
+                            .get(&tid)
+                            .is_some_and(|t| t.is_pinned || t.priority >= 2)
+                    });
+                }
             }
         }
         SchedulerYieldHints {
@@ -5620,7 +5652,7 @@ impl KernelContext {
         wait_result: u32,
         wake_gen: u64,
     ) {
-        let (enqueue_info, kind, slot) = {
+        let (enqueue_info, fallback_kind) = {
             let Some(thread) = self.threads.get_mut(&tid) else {
                 return;
             };
@@ -5635,9 +5667,22 @@ impl KernelContext {
             thread.sched_state =
                 ThreadSchedState::from_bits(high | ThreadSchedState::RUNNING.low());
             thread.wait_generation = wake_gen;
+            let had_timeout = thread.wait_has_timeout;
             thread.wait_has_timeout = false;
             let kind = std::mem::take(&mut thread.wait_kind);
-            let slot = thread.wait_result_slot.clone();
+            // Publish directly through `&thread.wait_result_slot` (zero
+            // `Arc::clone`/`Arc::drop` inside `kernel.lock()`), and skip
+            // `slot.finish` completely for untimed `WaitKind::Plain` (`0x1A`/`0x1B`).
+            let fallback_kind = thread.wait_result_slot.as_ref().map_or(Some(kind), |slot| {
+                if kind != WaitKind::Plain || had_timeout {
+                    let completion = match kind {
+                        WaitKind::CondVar | WaitKind::Arbiter => Some((wait_result, 0)),
+                        WaitKind::Plain | WaitKind::Sync => None,
+                    };
+                    slot.finish(wake_gen, completion);
+                }
+                None
+            });
             let enqueue_info = if !was_runnable && thread.is_runnable() {
                 redirect_thread_to_idle_core(
                     &self.scheduler,
@@ -5649,32 +5694,30 @@ impl KernelContext {
             } else {
                 None
             };
-            (enqueue_info, kind, slot)
+            (enqueue_info, fallback_kind)
         };
         if let Some(info) = enqueue_info {
             self.enqueue_thread_in_scheduler_known(tid, info, false, true);
         }
-        if let Some(slot) = slot {
-            let completion = match kind {
-                WaitKind::CondVar | WaitKind::Arbiter => Some((wait_result, 0)),
-                WaitKind::Plain | WaitKind::Sync => None,
-            };
-            slot.finish(wake_gen, completion);
-        } else if kind == WaitKind::CondVar {
-            if wait_result == timed_out_code() {
-                self.condvar_timed_out.insert(tid);
-            } else if wait_result == invalid_handle_code() {
-                self.condvar_invalid_handle.insert(tid);
-            } else {
-                self.condvar_timed_out.remove(&tid);
-                self.condvar_invalid_handle.remove(&tid);
+        match fallback_kind {
+            Some(WaitKind::CondVar) => {
+                if wait_result == timed_out_code() {
+                    self.condvar_timed_out.insert(tid);
+                } else if wait_result == invalid_handle_code() {
+                    self.condvar_invalid_handle.insert(tid);
+                } else {
+                    self.condvar_timed_out.remove(&tid);
+                    self.condvar_invalid_handle.remove(&tid);
+                }
             }
-        } else if kind == WaitKind::Arbiter {
-            if wait_result == timed_out_code() {
-                self.arbiter_timed_out.insert(tid);
-            } else {
-                self.arbiter_timed_out.remove(&tid);
+            Some(WaitKind::Arbiter) => {
+                if wait_result == timed_out_code() {
+                    self.arbiter_timed_out.insert(tid);
+                } else {
+                    self.arbiter_timed_out.remove(&tid);
+                }
             }
+            _ => {}
         }
     }
 
@@ -6596,8 +6639,10 @@ impl KernelContext {
             thread.wait_generation = generation;
             thread.wait_has_timeout = has_timeout;
             thread.wait_kind = kind;
-            if let Some(slot) = &thread.wait_result_slot {
-                slot.begin(thread.wait_generation);
+            if kind != WaitKind::Plain || has_timeout {
+                if let Some(slot) = &thread.wait_result_slot {
+                    slot.begin(thread.wait_generation);
+                }
             }
             was_runnable.then_some((
                 thread.priority,
@@ -9866,6 +9911,12 @@ mod tests {
         assert_eq!(sel_neg1[1], Some(t_hi_other));
         assert!(kernel.scheduler_yield_hints(&sel_neg1).eligible_yield_neg1[0]);
         assert!(!kernel.scheduler_yield_hints(&sel_neg1).eligible_yield_neg1[1]);
+        // When `compute_yield_neg1 == false`, `scheduler_yield_hints_dirty`
+        // skips scanning `suggested` and evaluates `same_prio` only for `touched_mask`.
+        let skipped = kernel.scheduler_yield_hints_dirty(&sel_neg1, 1u8 << 1, false);
+        assert!(skipped.has_unselected);
+        assert!(!skipped.eligible_yield_neg1[0]);
+        assert!(!skipped.eligible_yield_neg1[1]);
         // `svcSleepThread(-1)` on core 1 (no eligible peer for prio 20 and sole
         // runnable at its priority) is a no-op and leaves `sched_dirty_cores() == 0`.
         kernel.yield_thread_with_mode(t_hi_other, -1);

@@ -3298,6 +3298,20 @@ impl<R: Renderer> Texture<R> {
         self.va_stamp_valid.store(true, Ordering::Release);
     }
 
+    /// Returns the recorded GPU page-table mapping generation stamp, if valid.
+    #[inline]
+    #[must_use]
+    pub(crate) fn va_mapping_stamp(&self) -> Option<(u64, u64, u64)> {
+        if !self.va_stamp_valid.load(Ordering::Acquire) {
+            return None;
+        }
+        Some((
+            self.va_stamp_remap.load(Ordering::Relaxed),
+            self.va_stamp_l0_start.load(Ordering::Relaxed),
+            self.va_stamp_l0_end.load(Ordering::Relaxed),
+        ))
+    }
+
     /// Clears `changed_mapping` after a caller compared the live GPU page table
     /// at this texture's `gpu_address` with its physical range and found them
     /// equal, making the texture eligible for the O(1) lookup path again.
@@ -5853,7 +5867,11 @@ impl<R: Renderer> Texture<R> {
     /// `consume` is set, observed dirty handles are reprotected. Returns `false`
     /// if no group is attached (e.g. a view, which defers to its storage).
     /// Mirrors C# `Texture.CheckModified`.
+    #[inline]
     pub fn check_modified(&self, consume: bool) -> bool {
+        if (self.sync_flags.load(Ordering::Acquire) & SYNC_FLAG_DIRTY) == 0 {
+            return false;
+        }
         self.with_group(|g| g.check_dirty_all(consume))
             .unwrap_or(false)
     }
@@ -9519,16 +9537,35 @@ impl<R: Renderer> Texture<R> {
     ///
     /// Panics if GPU capabilities are unavailable (see [`Self::make_create_info`]).
     pub fn create_default_host_texture(&self) {
+        self.create_default_host_texture_with_caps(TextureHostCaps::default());
+    }
+
+    /// Like [`Self::create_default_host_texture`], requesting explicit initial
+    /// [`TextureHostCaps`] (e.g. `force_storage_usage: true` for storage-image
+    /// bindings) so newly created host images carry the required usage flags on
+    /// first allocation instead of promoting via a second host image and GPU copy.
+    ///
+    /// Preserves `Self::is_sampler_owned` so sampler-owned textures keep their
+    /// ownership semantics.
+    ///
+    /// # Panics
+    ///
+    /// Panics if GPU capabilities are unavailable (see [`Self::make_create_info`]).
+    pub fn create_default_host_texture_with_caps(&self, caps: TextureHostCaps) {
         let create_info = self.make_create_info();
         if !self.is_view_texture {
             self.host_memory_bytes
                 .store(compute_host_memory_bytes(&create_info), Ordering::Release);
         }
         let renderer = self.context.renderer();
-        let host = if self.is_sampler_owned() {
-            renderer.create_sampled_texture(create_info)
+        let host = if caps == TextureHostCaps::default() {
+            if self.is_sampler_owned() {
+                renderer.create_sampled_texture(create_info)
+            } else {
+                renderer.create_texture(create_info)
+            }
         } else {
-            renderer.create_texture(create_info)
+            renderer.create_texture_with_caps(create_info, self.is_sampler_owned(), caps)
         };
         self.store_host_caps(&host);
         {

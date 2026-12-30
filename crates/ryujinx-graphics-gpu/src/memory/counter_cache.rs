@@ -241,6 +241,11 @@ struct CounterCacheInner {
     /// counter stream drains strictly in O(1) FIFO order independent of other
     /// counter kinds.
     fifos: [KindFifo; COUNTER_KIND_COUNT],
+    /// Bitmask of hardware counter stream kinds (`1u8 << k`) whose `fifos[k]`
+    /// currently has pending entries or uncompacted tombstones, allowing
+    /// [`CounterCache::drain_resolved_writebacks`] to skip empty `KindFifo`s
+    /// immediately.
+    nonempty_kind_mask: u8,
     /// Total number of live (non-tombstone) entries across all `fifos`.
     pending_writebacks: usize,
     /// Exact per-bit reference counts for [`CounterCache::live_event_bloom`],
@@ -263,6 +268,7 @@ impl CounterCacheInner {
         Self {
             map: CounterMap::default(),
             fifos: std::array::from_fn(|_| KindFifo::default()),
+            nonempty_kind_mask: 0,
             pending_writebacks: 0,
             bloom_counts: vec![0u16; BLOOM_BITS].into_boxed_slice(),
             bloom_saturated: false,
@@ -282,15 +288,22 @@ impl CounterCacheInner {
         }
     }
 
-    /// Compacts `fifos[kind_idx]` if empty or sparse (`> 4x + 256` tombstones).
+    /// Compacts `fifos[kind_idx]` if empty or sparse (`> 4x + 256` tombstones)
+    /// and clears its bit in `nonempty_kind_mask` once drained.
     fn compact_kind_if_sparse(&mut self, kind_idx: usize) {
         self.fifos[kind_idx].compact_if_sparse(kind_idx as u8, &mut self.map);
+        if self.fifos[kind_idx].pending == 0 && self.fifos[kind_idx].deque.is_empty() {
+            self.nonempty_kind_mask &= !(1u8 << kind_idx);
+        }
     }
 
     /// Compacts all per-kind FIFOs that are empty or sparse.
     fn compact_all_if_sparse(&mut self) {
-        for kind_idx in 0..COUNTER_KIND_COUNT {
-            self.fifos[kind_idx].compact_if_sparse(kind_idx as u8, &mut self.map);
+        let mut mask = self.nonempty_kind_mask;
+        while mask != 0 {
+            let kind_idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            self.compact_kind_if_sparse(kind_idx);
         }
     }
 
@@ -725,12 +738,14 @@ impl CounterCache {
             let CounterCacheInner {
                 map,
                 fifos,
+                nonempty_kind_mask,
                 pending_writebacks,
                 ..
             } = &mut *inner;
             match map.entry(gpu_va) {
                 Entry::Vacant(vac) => {
                     let seq = fifos[new_k].push(gpu_va, event, meta);
+                    *nonempty_kind_mask |= 1u8 << new_k;
                     *pending_writebacks += 1;
                     vac.insert(CounterEntry::Pending {
                         kind: new_k_u8,
@@ -778,6 +793,7 @@ impl CounterCache {
                                 event
                             };
                             let new_seq = fifos[new_k].push(gpu_va, ev_to_store, meta);
+                            *nonempty_kind_mask |= 1u8 << new_k;
                             *kind = new_k_u8;
                             *seq = new_seq;
                             compact_kind = Some(old_k);
@@ -802,6 +818,7 @@ impl CounterCache {
                             event
                         };
                         let seq = fifos[new_k].push(gpu_va, ev_to_store, meta);
+                        *nonempty_kind_mask |= 1u8 << new_k;
                         *pending_writebacks += 1;
                         *occ.get_mut() = CounterEntry::Pending {
                             kind: new_k_u8,
@@ -1132,12 +1149,16 @@ impl CounterCache {
             let mut phase12_removed = 0usize;
             let mut touched_kinds = 0u8;
             let prev_immediate_gen = self.last_immediate_counter_gen.load(Ordering::Acquire);
-            for k in 0..COUNTER_KIND_COUNT {
+            let mut active_kinds = inner.nonempty_kind_mask;
+            while active_kinds != 0 {
+                let k = active_kinds.trailing_zeros() as usize;
+                active_kinds &= active_kinds - 1;
                 if inner.fifos[k].pending == 0 {
                     if !inner.fifos[k].deque.is_empty() {
                         inner.fifos[k].head_seq += inner.fifos[k].deque.len() as u64;
                         inner.fifos[k].deque.clear();
                     }
+                    inner.nonempty_kind_mask &= !(1u8 << k);
                     continue;
                 }
                 // Phase 1: O(1) front pop for resolved entries and leading tombstones.
@@ -1203,6 +1224,8 @@ impl CounterCache {
 
                 if !all_pending_only {
                     inner.compact_kind_if_sparse(k);
+                } else if inner.fifos[k].pending == 0 && inner.fifos[k].deque.is_empty() {
+                    inner.nonempty_kind_mask &= !(1u8 << k);
                 }
             }
 
@@ -1230,12 +1253,17 @@ impl CounterCache {
                     } else {
                         self.clear_all_bloom_locked(&mut inner);
                     }
-                    for fifo in &mut inner.fifos {
+                    let mut clear_mask = inner.nonempty_kind_mask;
+                    while clear_mask != 0 {
+                        let k = clear_mask.trailing_zeros() as usize;
+                        clear_mask &= clear_mask - 1;
+                        let fifo = &mut inner.fifos[k];
                         if !fifo.deque.is_empty() {
                             fifo.head_seq += fifo.deque.len() as u64;
                             fifo.deque.clear();
                         }
                     }
+                    inner.nonempty_kind_mask = 0;
                     removed_events += phase12_removed;
                 } else {
                     for &va in &drained_vas {

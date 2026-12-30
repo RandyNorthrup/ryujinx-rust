@@ -5,8 +5,8 @@
 //!
 //! Mirrors C# `MultiRegionHandle` and `IMultiRegionHandle`.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 
@@ -17,7 +17,7 @@ use super::bitmap::BitMap;
 use super::concurrent_bitmap::{BitmapWatcher, ConcurrentBitmap};
 use super::flags::RegionFlags;
 use super::flush_batched_reprotects;
-use super::region_handle::{RegionHandle, SubPageHandler};
+use super::region_handle::{RegionHandle, SharedRegionSignal, SubPageHandler};
 
 /// Capacity of the lock-free faulted-page ring on [`MultiRegionHandle`].
 pub const FAULT_PAGE_RING_CAP: usize = 4;
@@ -126,6 +126,49 @@ impl FaultPageRing {
             && cur_gen
                 .checked_sub(saved_gen)
                 .is_some_and(|d| d <= FAULT_PAGE_RING_CAP as u64)
+    }
+}
+
+/// Shared parent-side `pre_action` tracking bundle owned by [`MultiRegionHandle`]
+/// and referenced via a single [`Arc`] from every child [`RegionHandle`].
+///
+/// Consolidates the fault ring, lift disarm generation, Dekker disarm-start
+/// sequence, per-page armed bitmap, and `OnceLock<SharedRegionSignal>` callback
+/// so [`MultiRegionHandle::arm_action_spans_batched`] performs zero per-page
+/// `Arc::clone` RMWs and 1 `armed_words` `fetch_or` per 64-page word.
+pub struct ParentPreActionTracking {
+    /// Wait-free 4-entry faulted-page ring + monotonic counter incremented
+    /// under a child's `pre_action` lock when a CPU fault / host access
+    /// consumes an armed `pre_action` (or a child handle is detached).
+    pub(super) fault_ring: FaultPageRing,
+    /// Monotonic counter incremented under a child's `pre_action` lock when
+    /// `clear_pre_action_flag_if_idle` cleanly lifts read protection.
+    pub(super) lift_disarm_gen: AtomicU64,
+    /// Monotonic counter incremented with `SeqCst` before clearing a child's
+    /// bit in `armed_words`, allowing batched per-word `fetch_or` arming to
+    /// detect and reconcile any concurrent disarm lock-free.
+    pub(super) disarm_start_seq: AtomicU64,
+    /// Lock-free per-page bitmap mirroring each child handle's armed
+    /// `pre_action` state (`1` bit = child has an armed `pre_action`).
+    pub(super) armed_words: Box<[AtomicU64]>,
+    /// Shared `pre_action` callback initialized once on first arm so child
+    /// handles arm/disarm by flipping an enum tag with zero `Arc::clone`/`drop`.
+    pub(super) shared_action: OnceLock<SharedRegionSignal>,
+}
+
+impl ParentPreActionTracking {
+    fn new(word_count: usize) -> Self {
+        let armed_words = (0..word_count)
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            fault_ring: FaultPageRing::new(),
+            lift_disarm_gen: AtomicU64::new(0),
+            disarm_start_seq: AtomicU64::new(0),
+            armed_words,
+            shared_action: OnceLock::new(),
+        }
     }
 }
 
@@ -322,23 +365,9 @@ pub struct MultiRegionHandle {
     /// `true` when at least one child handle was inherited from a previous
     /// `MultiRegionHandle` and therefore tracks `dirty_ahead` locally.
     has_reparented_dirty_ahead: bool,
-    /// Wait-free 4-entry faulted-page ring + monotonic counter incremented
-    /// under a child's `pre_action` lock ONLY when a CPU fault / host access
-    /// consumes an armed `pre_action` (or a child handle is detached),
-    /// allowing callers to fold `1..=4` isolated faults into incremental
-    /// re-arms instead of forcing full modified-span walks.
-    fault_ring: Arc<FaultPageRing>,
-    /// Monotonic counter incremented under a child's `pre_action` lock when
-    /// `clear_pre_action_flag_if_idle` cleanly lifts read protection on an
-    /// idle/retired page.
-    lift_disarm_gen: Arc<AtomicU64>,
-    /// Lock-free per-page bitmap mirroring each child handle's armed
-    /// `pre_action` state (`1` bit = child has an armed `pre_action`), updated
-    /// strictly under each child's `pre_action` lock so `arm_action_spans` and
-    /// `clear_pre_actions_in_range` skip 64 already-armed or unarmed pages per
-    /// word without chasing child `Arc<RegionHandle>` pointers or taking
-    /// `tracking_lock`.
-    armed_words: Arc<[AtomicU64]>,
+    /// Shared parent-side `pre_action` tracking bundle (`fault_ring`,
+    /// `lift_disarm_gen`, `disarm_start_seq`, `armed_words`, `shared_action`).
+    pre_action_tracking: Arc<ParentPreActionTracking>,
     /// Lock-free per-page bitmap mirroring each child handle's `is_volatile()`
     /// state (`1` bit = child handle is currently volatile).
     ///
@@ -417,13 +446,7 @@ impl MultiRegionHandle {
         let dirty_ahead = Arc::new(AtomicBool::new(false));
         let any_unmapped = Arc::new(AtomicBool::new(false));
         let mut has_reparented_dirty_ahead = false;
-        let fault_ring = Arc::new(FaultPageRing::new());
-        let lift_disarm_gen = Arc::new(AtomicU64::new(0));
-        let armed_words: Arc<[AtomicU64]> = Arc::from(
-            (0..word_count)
-                .map(|_| AtomicU64::new(0))
-                .collect::<Vec<_>>(),
-        );
+        let pre_action_tracking = Arc::new(ParentPreActionTracking::new(word_count));
         let mut wire = |handle: &RegionHandle, bit_idx: usize| {
             handle.set_parent_dirty_flag(Arc::clone(&dirty));
             if !handle.set_parent_dirty_ahead(Arc::clone(&dirty_ahead)) {
@@ -432,12 +455,7 @@ impl MultiRegionHandle {
             if !handle.set_parent_any_unmapped(Arc::clone(&any_unmapped)) {
                 any_unmapped.store(true, Ordering::Release);
             }
-            handle.set_parent_pre_action_tracking(
-                Arc::clone(&fault_ring),
-                Arc::clone(&lift_disarm_gen),
-                Arc::clone(&armed_words),
-                bit_idx,
-            );
+            handle.set_parent_pre_action_tracking(Arc::clone(&pre_action_tracking), bit_idx);
         };
         let mut handles: Vec<Arc<RegionHandle>> = Vec::with_capacity(handle_count);
 
@@ -584,9 +602,7 @@ impl MultiRegionHandle {
             dirty,
             dirty_ahead,
             has_reparented_dirty_ahead,
-            fault_ring,
-            lift_disarm_gen,
-            armed_words,
+            pre_action_tracking,
             volatile_words,
             uniform_page_bounds,
             any_unmapped,
@@ -610,13 +626,22 @@ impl MultiRegionHandle {
         }
     }
 
+    /// [`Self::classify_range_fast`] result: no dirty or volatile pages intersect the range.
+    pub const RANGE_CLEAN: u8 = 0;
+    /// [`Self::classify_range_fast`] result: only volatile pages are dirty, with at least one clean page in the range.
+    pub const RANGE_VOLATILE_PARTIAL: u8 = 1;
+    /// [`Self::classify_range_fast`] result: every covered page in the range is marked volatile.
+    pub const RANGE_VOLATILE_ALL: u8 = 2;
+    /// [`Self::classify_range_fast`] result: at least one non-volatile page is dirty in the range.
+    pub const RANGE_NON_VOLATILE_DIRTY: u8 = 3;
+
     /// Monotonic counter incremented whenever a CPU fault or host access
     /// consumes an armed `pre_action` on any child handle (or a child handle is
     /// detached).
     #[inline]
     #[must_use]
     pub fn fault_disarm_gen(&self) -> u64 {
-        self.fault_ring.disarm_gen()
+        self.pre_action_tracking.fault_ring.disarm_gen()
     }
 
     /// Reads the `0..=4` child page indices whose `pre_action` was consumed by
@@ -631,7 +656,7 @@ impl MultiRegionHandle {
         &self,
         saved_gen: u64,
     ) -> Option<([usize; FAULT_PAGE_RING_CAP], usize, u64)> {
-        self.fault_ring.take_since(saved_gen)
+        self.pre_action_tracking.fault_ring.take_since(saved_gen)
     }
 
     /// Lock-free check for whether `saved_gen` is still within the unoverflowed
@@ -639,7 +664,9 @@ impl MultiRegionHandle {
     #[inline]
     #[must_use]
     pub fn can_fold_faults_since(&self, saved_gen: u64) -> bool {
-        self.fault_ring.can_fold_since(saved_gen)
+        self.pre_action_tracking
+            .fault_ring
+            .can_fold_since(saved_gen)
     }
 
     /// Monotonic counter incremented whenever `clear_pre_action_flag_if_idle`
@@ -647,7 +674,9 @@ impl MultiRegionHandle {
     #[inline]
     #[must_use]
     pub fn lift_disarm_gen(&self) -> u64 {
-        self.lift_disarm_gen.load(Ordering::Acquire)
+        self.pre_action_tracking
+            .lift_disarm_gen
+            .load(Ordering::Acquire)
     }
 
     /// Records that child handle `idx` is now volatile in the lock-free mirror.
@@ -1374,7 +1403,7 @@ impl MultiRegionHandle {
                 let dirty = self.dirty_bitmap.read_word(w) as u64;
                 let vol = self.volatile_words[w].load(Ordering::Acquire);
                 let blockers = (dirty | vol) & mask;
-                let armed = self.armed_words[w].load(Ordering::Acquire);
+                let armed = self.pre_action_tracking.armed_words[w].load(Ordering::Acquire);
                 if blockers == 0 {
                     let unarmed = (!armed) & mask;
                     if unarmed != 0 {
@@ -1408,7 +1437,7 @@ impl MultiRegionHandle {
                 let dirty = self.dirty_bitmap.read_word(w) as u64;
                 let vol = self.volatile_words[w].load(Ordering::Acquire);
                 let blockers = (dirty | vol) & mask;
-                let armed = self.armed_words[w].load(Ordering::Acquire);
+                let armed = self.pre_action_tracking.armed_words[w].load(Ordering::Acquire);
                 if blockers == 0 {
                     let unarmed = (!armed) & mask;
                     if unarmed != 0 {
@@ -1450,7 +1479,9 @@ impl MultiRegionHandle {
         let (start, last) = self.handle_range(clamped_start, clamped_end - clamped_start);
         if start == last {
             let bit = 1_u64 << (start & 63);
-            return (self.armed_words[start >> 6].load(Ordering::Acquire) & bit) != 0;
+            return (self.pre_action_tracking.armed_words[start >> 6].load(Ordering::Acquire)
+                & bit)
+                != 0;
         }
         let start_word = start >> 6;
         let end_word = last >> 6;
@@ -1466,7 +1497,7 @@ impl MultiRegionHandle {
                 u64::MAX
             };
             let mask = low & high;
-            if (self.armed_words[w].load(Ordering::Acquire) & mask) != mask {
+            if (self.pre_action_tracking.armed_words[w].load(Ordering::Acquire) & mask) != mask {
                 return false;
             }
         }
@@ -1556,6 +1587,115 @@ impl MultiRegionHandle {
             }
             let vol = self.volatile_words[w].load(Ordering::Acquire);
             if (dirty & !vol) != 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Single lock-free pass classifying `[address, address + size)` across
+    /// `dirty_bitmap` and `volatile_words`, returning one of
+    /// [`Self::RANGE_CLEAN`], [`Self::RANGE_VOLATILE_PARTIAL`],
+    /// [`Self::RANGE_VOLATILE_ALL`], or [`Self::RANGE_NON_VOLATILE_DIRTY`].
+    #[inline]
+    #[must_use]
+    pub fn classify_range_fast(&self, address: u64, size: u64) -> u8 {
+        if size == 0 {
+            return Self::RANGE_CLEAN;
+        }
+        let clamped_start = address.max(self.address);
+        let clamped_end = address
+            .saturating_add(size)
+            .min(self.address.saturating_add(self.size));
+        if clamped_start >= clamped_end {
+            return Self::RANGE_CLEAN;
+        }
+        let (start, last) = self.handle_range(clamped_start, clamped_end - clamped_start);
+        if start == last {
+            let w = start >> 6;
+            let bit = 1u64 << (start & 63);
+            #[allow(clippy::cast_sign_loss)]
+            if (self.dirty_bitmap.read_word(w) as u64 & bit) == 0 {
+                return Self::RANGE_CLEAN;
+            }
+            return if (self.volatile_words[w].load(Ordering::Acquire) & bit) != 0 {
+                Self::RANGE_VOLATILE_ALL
+            } else {
+                Self::RANGE_NON_VOLATILE_DIRTY
+            };
+        }
+        let start_word = start >> 6;
+        let end_word = last >> 6;
+        let mut any_dirty = false;
+        let mut all_volatile = true;
+        for w in start_word..=end_word {
+            let low = if w == start_word {
+                u64::MAX << (start & 63)
+            } else {
+                u64::MAX
+            };
+            let high = if w == end_word {
+                u64::MAX >> (63 - (last & 63))
+            } else {
+                u64::MAX
+            };
+            let mask = low & high;
+            #[allow(clippy::cast_sign_loss)]
+            let dirty = (self.dirty_bitmap.read_word(w) as u64) & mask;
+            if dirty == 0 {
+                all_volatile = false;
+                continue;
+            }
+            any_dirty = true;
+            let vol = self.volatile_words[w].load(Ordering::Acquire);
+            if (dirty & !vol) != 0 {
+                return Self::RANGE_NON_VOLATILE_DIRTY;
+            }
+            if dirty != mask {
+                all_volatile = false;
+            }
+        }
+        if !any_dirty {
+            Self::RANGE_CLEAN
+        } else if all_volatile {
+            Self::RANGE_VOLATILE_ALL
+        } else {
+            Self::RANGE_VOLATILE_PARTIAL
+        }
+    }
+
+    /// Lock-free O(1) check for whether every granular page overlapping
+    /// `[address, address + size)` has its bit set in `dirty_bitmap`.
+    #[inline]
+    #[must_use]
+    pub fn is_range_all_dirty_fast(&self, address: u64, size: u64) -> bool {
+        if size == 0 {
+            return false;
+        }
+        let clamped_start = address.max(self.address);
+        let clamped_end = address
+            .saturating_add(size)
+            .min(self.address.saturating_add(self.size));
+        if clamped_start >= clamped_end {
+            return false;
+        }
+        let (start, last) = self.handle_range(clamped_start, clamped_end - clamped_start);
+        let start_word = start >> 6;
+        let end_word = last >> 6;
+        for w in start_word..=end_word {
+            let low = if w == start_word {
+                u64::MAX << (start & 63)
+            } else {
+                u64::MAX
+            };
+            let high = if w == end_word {
+                u64::MAX >> (63 - (last & 63))
+            } else {
+                u64::MAX
+            };
+            let mask = low & high;
+            #[allow(clippy::cast_sign_loss)]
+            if ((self.dirty_bitmap.read_word(w) as u64) & mask) != mask {
                 return false;
             }
         }
@@ -2458,6 +2598,65 @@ impl MultiRegionHandle {
         self.arm_action_spans_batched(spans, action, &mut batch);
     }
 
+    /// Arms unarmed bits in `armed_words[w]` matching `mask` under each child's
+    /// `pre_action` lock, performing a single `SeqCst` `fetch_or` per 64-page
+    /// word and reconciling under `pre_action.lock()` only if a concurrent
+    /// disarm raced via `disarm_start_seq`.
+    #[inline]
+    fn arm_word_unarmed_bits(
+        &self,
+        w: usize,
+        mask: u64,
+        matches_shared: bool,
+        action: &SharedRegionSignal,
+        armed: &mut SmallCopyVec<usize, 16>,
+    ) {
+        let mut unarmed = (!self.pre_action_tracking.armed_words[w].load(Ordering::Acquire)) & mask;
+        if unarmed == 0 {
+            return;
+        }
+        let disarm_seq_before = self
+            .pre_action_tracking
+            .disarm_start_seq
+            .load(Ordering::Acquire);
+        let mut word_mask = 0u64;
+        while unarmed != 0 {
+            let bit = unarmed.trailing_zeros() as usize;
+            unarmed &= unarmed - 1;
+            let idx = (w << 6) | bit;
+            let (did_arm, defer_bit) = if matches_shared {
+                self.handles[idx]
+                    .arm_pre_action_parent_shared_deferred_bitmap(&self.pre_action_tracking, action)
+            } else {
+                self.handles[idx]
+                    .arm_pre_action_custom_deferred_bitmap(&self.pre_action_tracking, action)
+            };
+            if did_arm {
+                if defer_bit {
+                    word_mask |= 1u64 << bit;
+                }
+                armed.push(idx);
+            }
+        }
+        if word_mask != 0 {
+            self.pre_action_tracking.armed_words[w].fetch_or(word_mask, Ordering::SeqCst);
+            if self
+                .pre_action_tracking
+                .disarm_start_seq
+                .load(Ordering::SeqCst)
+                != disarm_seq_before
+            {
+                let mut reconcile = word_mask;
+                while reconcile != 0 {
+                    let bit = reconcile.trailing_zeros() as usize;
+                    reconcile &= reconcile - 1;
+                    self.handles[(w << 6) | bit]
+                        .reconcile_parent_armed_bit(&self.pre_action_tracking);
+                }
+            }
+        }
+    }
+
     /// [`Self::arm_action_spans`] collecting deferred protection updates into `batch`.
     ///
     /// Coalesces multiple handles armed in the same host sync into one
@@ -2468,6 +2667,11 @@ impl MultiRegionHandle {
         action: &Arc<dyn Fn(u64, u64) + Send + Sync>,
         batch: &mut ReprotectBatch<'a>,
     ) {
+        let shared = self
+            .pre_action_tracking
+            .shared_action
+            .get_or_init(|| Arc::clone(action));
+        let matches_shared = Arc::ptr_eq(shared, action);
         let self_end = self.address.saturating_add(self.size);
         let mut armed = SmallCopyVec::<usize, 16>::new(0);
         for &(address, size) in spans {
@@ -2493,15 +2697,7 @@ impl MultiRegionHandle {
                 } else {
                     u64::MAX
                 };
-                let mut unarmed = (!self.armed_words[w].load(Ordering::Acquire)) & low & high;
-                while unarmed != 0 {
-                    let bit = unarmed.trailing_zeros() as usize;
-                    unarmed &= unarmed - 1;
-                    let idx = (w << 6) | bit;
-                    if self.handles[idx].arm_pre_action_shared_flag(action) {
-                        armed.push(idx);
-                    }
-                }
+                self.arm_word_unarmed_bits(w, low & high, matches_shared, action, &mut armed);
             }
         }
         let armed_slice = armed.as_slice();
@@ -2603,7 +2799,9 @@ impl MultiRegionHandle {
             let (start, last) = self.handle_range(clamped_start, clamped_end - clamped_start);
             if start == last {
                 let bit = 1u64 << (start & 63);
-                if (self.armed_words[start >> 6].load(Ordering::Acquire) & bit) == 0 {
+                if (self.pre_action_tracking.armed_words[start >> 6].load(Ordering::Acquire) & bit)
+                    == 0
+                {
                     return;
                 }
                 let handle = &self.handles[start];
@@ -2647,7 +2845,8 @@ impl MultiRegionHandle {
                 } else {
                     u64::MAX
                 };
-                let mut armed = self.armed_words[w].load(Ordering::Acquire) & low & high;
+                let mut armed =
+                    self.pre_action_tracking.armed_words[w].load(Ordering::Acquire) & low & high;
                 while armed != 0 {
                     let bit = armed.trailing_zeros() as usize;
                     armed &= armed - 1;

@@ -804,6 +804,9 @@ impl<R: Renderer> TextureGroup<R> {
     /// storage-texture check; C# `CheckDirty` with `texture == Storage`). When
     /// `consume` is set, observed dirty handles are reprotected.
     pub(crate) fn check_dirty_all(&self, consume: bool) -> bool {
+        if (self.sync_flags.load(Ordering::Acquire) & SYNC_FLAG_DIRTY) == 0 {
+            return false;
+        }
         let dirty = std::cell::Cell::new(false);
         self.evaluate_all_handles(
             &|base, region_count, _split, _special| {

@@ -25,7 +25,7 @@ use ryujinx_graphics_gal::traits::Pipeline;
 use ryujinx_graphics_shader::enums::{BufferUsageFlags, TextureHandleType};
 use ryujinx_graphics_shader::texture_handle;
 use ryujinx_graphics_shader::translation::handle_expr::HandleExpr;
-use ryujinx_memory::range::AddressRange;
+use ryujinx_memory::range::{AddressRange, MultiRange};
 
 use super::compute_class_state::ComputeClassState;
 use super::compute_qmd::ComputeQmd;
@@ -846,17 +846,20 @@ impl SbSnapStamp {
     };
 }
 
-/// Decoded SSBO address and resolved byte size cached per descriptor entry
-/// inside [`SbSnapWay`], valid while `MemoryManager::remap_generation` matches.
-///
-/// Both `chosen_size` and `explicit_raw_sz` are bounded by
-/// `AMPERE_MAX_UNKNOWN_STORAGE_SIZE` (`64 MiB`), so packing them as `u32` keeps
-/// each slot to 16 bytes for tight L1/L2 cache density.
-#[derive(Clone, Copy)]
+/// Decoded SSBO address, resolved byte size, and cached physical span inside
+/// [`SbSnapWay`], valid while `MemoryManager::remap_generation` matches
+/// (`resolved_*` fields are independently guarded by `resolved_cache_gen ==
+/// ComputeClass::cp_ssbo_cache_buf_gen`).
+#[derive(Clone)]
 struct SbSnapSlot {
     sb_va: u64,
     chosen_size: u32,
     explicit_raw_sz: u32,
+    resolved_pa: u64,
+    resolved_aligned_size: u32,
+    resolved_cache_gen: u64,
+    resolved_pool_cslot: u16,
+    resolved_multi: Option<Arc<MultiRange>>,
 }
 
 impl SbSnapSlot {
@@ -864,6 +867,11 @@ impl SbSnapSlot {
         sb_va: 0,
         chosen_size: 0,
         explicit_raw_sz: 0,
+        resolved_pa: PTE_UNMAPPED,
+        resolved_aligned_size: 0,
+        resolved_cache_gen: u64::MAX,
+        resolved_pool_cslot: u16::MAX,
+        resolved_multi: None,
     };
 }
 
@@ -897,7 +905,7 @@ impl SbSnapWay {
             has_dup_slot: false,
             has_wide_slot: false,
             descs: [[0u8; 16]; TOTAL_CP_STORAGE_BUFFERS],
-            slots: [SbSnapSlot::EMPTY; TOTAL_CP_STORAGE_BUFFERS],
+            slots: [const { SbSnapSlot::EMPTY }; TOTAL_CP_STORAGE_BUFFERS],
         }
     }
 }
@@ -1164,7 +1172,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                 .ok()
                 .expect("SB_SNAP_SETS"),
             scratch_sb_descs: [[0u8; 16]; TOTAL_CP_STORAGE_BUFFERS],
-            scratch_sb_slots: [SbSnapSlot::EMPTY; TOTAL_CP_STORAGE_BUFFERS],
+            scratch_sb_slots: [const { SbSnapSlot::EMPTY }; TOTAL_CP_STORAGE_BUFFERS],
             scratch_sb_bulk: Box::new([0u8; BULK_CB_CAP]),
             scratch_sb_bulk2: Box::new([0u8; BULK2_CB_CAP]),
             cp_contig_spans: [ContigSpan::EMPTY; CONTIG_SPAN_WAYS],
@@ -2088,29 +2096,85 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                 w.valid_mask = 0;
                 w.has_dup_slot = false;
                 w.has_wide_slot = false;
+                for s in &mut w.slots {
+                    s.resolved_cache_gen = u64::MAX;
+                    s.resolved_multi = None;
+                }
             }
         }
     }
 
     /// Binds one already-decoded compute storage buffer slot (`sb_va`, `chosen_size`,
-    /// `explicit_raw_sz`), trying the single-range compute SB pool first before falling
-    /// back to `BufferManager::set_compute_storage_buffer`.
+    /// `explicit_raw_sz`), bypassing pool lookup / PTE walk when `s.resolved_cache_gen`
+    /// matches `self.cp_ssbo_cache_buf_gen` and otherwise refreshing `s`'s cached
+    /// physical span (returning `true` when `s` was updated).
     fn bind_resolved_compute_sb_slot(
         &mut self,
         deps: &mut StateUpdaterDeps<'_, R>,
         capabilities: &ryujinx_graphics_gal::Capabilities,
         slot: usize,
-        s: SbSnapSlot,
+        s: &mut SbSnapSlot,
         flags: BufferUsageFlags,
         sb_alignment: u64,
         remap_gen: u64,
         cur_frame: u64,
-    ) where
+    ) -> bool
+    where
         R: 'static,
         R::Program: 'static,
     {
         let chosen_size = u64::from(s.chosen_size);
         let explicit_raw_sz = u64::from(s.explicit_raw_sz);
+        let slot_key = (s.sb_va, explicit_raw_sz, remap_gen, flags);
+        if s.resolved_cache_gen == self.cp_ssbo_cache_buf_gen && s.sb_va != 0 && chosen_size > 0 {
+            if s.resolved_pa != PTE_UNMAPPED && s.resolved_aligned_size != 0 {
+                let aligned_size = u64::from(s.resolved_aligned_size);
+                self.diag.sb_pool_hits += 1;
+                deps.buffer_manager.touch_compute_sb_pool_slot(
+                    slot,
+                    s.resolved_pool_cslot,
+                    s.resolved_pa,
+                    aligned_size,
+                    self.cp_ssbo_cache_buf_gen,
+                    cur_frame,
+                );
+                deps.buffer_manager.set_compute_storage_buffer_resolved(
+                    capabilities,
+                    slot,
+                    s.sb_va,
+                    chosen_size,
+                    s.resolved_pa,
+                    aligned_size,
+                    flags,
+                    remap_gen,
+                    self.cp_ssbo_cache_buf_gen,
+                );
+                if slot < TOTAL_CP_STORAGE_BUFFERS {
+                    self.cp_ssbo_slot_cache[slot] = slot_key;
+                    self.cp_ssbo_slot_size[slot] = chosen_size;
+                }
+                return false;
+            }
+            if let Some(ref arc_range) = s.resolved_multi {
+                self.diag.sb_pool_hits += 1;
+                deps.buffer_manager
+                    .set_compute_storage_buffer_multi_resolved(
+                        capabilities,
+                        slot,
+                        s.sb_va,
+                        chosen_size,
+                        arc_range,
+                        flags,
+                        remap_gen,
+                        self.cp_ssbo_cache_buf_gen,
+                    );
+                if slot < TOTAL_CP_STORAGE_BUFFERS {
+                    self.cp_ssbo_slot_cache[slot] = slot_key;
+                    self.cp_ssbo_slot_size[slot] = chosen_size;
+                }
+                return false;
+            }
+        }
         let is_nvn_16b = explicit_raw_sz != 0 && chosen_size == explicit_raw_sz;
         let nc_idx = cp_sb_noncontig_idx(s.sb_va, explicit_raw_sz);
         let known_noncontig = is_nvn_16b && s.sb_va != 0 && {
@@ -2121,7 +2185,6 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                 && nc.buf_gen == self.cp_ssbo_cache_buf_gen
                 && nc.misses >= 2
         };
-        let slot_key = (s.sb_va, explicit_raw_sz, remap_gen, flags);
         if !known_noncontig && s.sb_va != 0 && chosen_size > 0 {
             if let Some((aligned_pa, aligned_size, _)) =
                 deps.buffer_manager.try_lookup_compute_sb_pool_with_frame(
@@ -2146,11 +2209,18 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                     remap_gen,
                     self.cp_ssbo_cache_buf_gen,
                 );
+                if let Ok(aligned_sz_u32) = u32::try_from(aligned_size) {
+                    s.resolved_pa = aligned_pa;
+                    s.resolved_aligned_size = aligned_sz_u32;
+                    s.resolved_cache_gen = self.cp_ssbo_cache_buf_gen;
+                    s.resolved_pool_cslot = deps.buffer_manager.cp_sb_last_hit_cache_slot();
+                    s.resolved_multi = None;
+                }
                 if slot < TOTAL_CP_STORAGE_BUFFERS {
                     self.cp_ssbo_slot_cache[slot] = slot_key;
                     self.cp_ssbo_slot_size[slot] = chosen_size;
                 }
-                return;
+                return true;
             }
         }
         if is_nvn_16b {
@@ -2173,6 +2243,18 @@ impl<R: Renderer + 'static> ComputeClass<R> {
             self.cp_ssbo_slot_size = [0; TOTAL_CP_STORAGE_BUFFERS];
             self.cp_ssbo_cache_buf_gen = post_buf_gen;
         }
+        let (r_pa, r_sz, r_cslot, r_multi) = deps
+            .buffer_manager
+            .capture_compute_sb_resolved(slot, post_buf_gen);
+        s.resolved_pa = r_pa;
+        s.resolved_aligned_size = r_sz;
+        s.resolved_cache_gen = if r_pa != PTE_UNMAPPED || r_multi.is_some() {
+            post_buf_gen
+        } else {
+            u64::MAX
+        };
+        s.resolved_pool_cslot = r_cslot;
+        s.resolved_multi = r_multi;
         // Only record a buffer in `cp_sb_noncontig` when it is genuinely
         // non-contiguous (`range.count() > 1`), never when a contiguous buffer
         // merely missed/evicted from `cp_sb_pool`.
@@ -2198,6 +2280,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
             self.cp_ssbo_slot_cache[slot] = slot_key;
             self.cp_ssbo_slot_size[slot] = chosen_size;
         }
+        true
     }
 
     /// Invalidates channel-local compute texture/pool caches whenever a
@@ -3359,7 +3442,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                                         return true;
                                     }
                                     let slot = usize::from(sb.slot);
-                                    let s = self.sb_snap_table[hit_set_idx][0].slots[i];
+                                    let s = &self.sb_snap_table[hit_set_idx][0].slots[i];
                                     slot < TOTAL_CP_STORAGE_BUFFERS
                                         && self.cp_ssbo_slot_cache[slot]
                                             == (
@@ -3379,14 +3462,13 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                                     if (cur_valid_mask & (1u16 << i)) == 0 {
                                         continue;
                                     }
-                                    let s = self.sb_snap_table[hit_set_idx][0].slots[i];
+                                    let (sb_va, explicit_raw_sz) = {
+                                        let s = &self.sb_snap_table[hit_set_idx][0].slots[i];
+                                        (s.sb_va, s.explicit_raw_sz)
+                                    };
                                     let slot = usize::from(sb.slot);
-                                    let slot_key = (
-                                        s.sb_va,
-                                        u64::from(s.explicit_raw_sz),
-                                        remap_gen,
-                                        sb.flags,
-                                    );
+                                    let slot_key =
+                                        (sb_va, u64::from(explicit_raw_sz), remap_gen, sb.flags);
                                     if !has_dup_slot
                                         && slot < TOTAL_CP_STORAGE_BUFFERS
                                         && self.cp_ssbo_slot_cache[slot] == slot_key
@@ -3394,16 +3476,19 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                                         self.diag.sb_slot_hits += 1;
                                         continue;
                                     }
-                                    self.bind_resolved_compute_sb_slot(
+                                    let mut s = self.sb_snap_table[hit_set_idx][0].slots[i].clone();
+                                    if self.bind_resolved_compute_sb_slot(
                                         deps,
                                         capabilities,
                                         slot,
-                                        s,
+                                        &mut s,
                                         sb.flags,
                                         sb_alignment,
                                         remap_gen,
                                         cur_frame,
-                                    );
+                                    ) {
+                                        self.sb_snap_table[hit_set_idx][0].slots[i] = s;
+                                    }
                                 }
                                 sb_snap_handled = true;
                             }
@@ -3446,8 +3531,8 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                                         continue;
                                     }
                                     if in_place_way && (diff_mask & desc_bit) == 0 {
-                                        let s = self.sb_snap_table[base_set_idx][0].slots[i];
-                                        self.scratch_sb_slots[i] = s;
+                                        let mut s =
+                                            self.sb_snap_table[base_set_idx][0].slots[i].clone();
                                         let slot_key = (
                                             s.sb_va,
                                             u64::from(s.explicit_raw_sz),
@@ -3458,30 +3543,36 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                                             && slot < TOTAL_CP_STORAGE_BUFFERS
                                             && self.cp_ssbo_slot_cache[slot] == slot_key
                                         {
+                                            self.scratch_sb_slots[i] = s;
                                             self.diag.sb_slot_hits += 1;
                                             continue;
                                         }
-                                        self.bind_resolved_compute_sb_slot(
+                                        if self.bind_resolved_compute_sb_slot(
                                             deps,
                                             capabilities,
                                             slot,
-                                            s,
+                                            &mut s,
                                             sb.flags,
                                             sb_alignment,
                                             remap_gen,
                                             cur_frame,
-                                        );
+                                        ) {
+                                            self.sb_snap_table[base_set_idx][0].slots[i] =
+                                                s.clone();
+                                        }
+                                        self.scratch_sb_slots[i] = s;
                                         continue;
                                     }
                                     let cur_desc_bytes = self.scratch_sb_descs[i];
                                     if !in_place_way {
                                         if let Some(w_idx) = partial_way {
-                                            let w = &self.sb_snap_table[base_set_idx][w_idx];
-                                            if (w.valid_mask & desc_bit) != 0
-                                                && cur_desc_bytes == w.descs[i]
-                                            {
-                                                let s = w.slots[i];
-                                                self.scratch_sb_slots[i] = s;
+                                            let matched_slot = {
+                                                let w = &self.sb_snap_table[base_set_idx][w_idx];
+                                                ((w.valid_mask & desc_bit) != 0
+                                                    && cur_desc_bytes == w.descs[i])
+                                                    .then(|| w.slots[i].clone())
+                                            };
+                                            if let Some(mut s) = matched_slot {
                                                 let slot_key = (
                                                     s.sb_va,
                                                     u64::from(s.explicit_raw_sz),
@@ -3492,19 +3583,24 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                                                     && slot < TOTAL_CP_STORAGE_BUFFERS
                                                     && self.cp_ssbo_slot_cache[slot] == slot_key
                                                 {
+                                                    self.scratch_sb_slots[i] = s;
                                                     self.diag.sb_slot_hits += 1;
                                                     continue;
                                                 }
-                                                self.bind_resolved_compute_sb_slot(
+                                                if self.bind_resolved_compute_sb_slot(
                                                     deps,
                                                     capabilities,
                                                     slot,
-                                                    s,
+                                                    &mut s,
                                                     sb.flags,
                                                     sb_alignment,
                                                     remap_gen,
                                                     cur_frame,
-                                                );
+                                                ) {
+                                                    self.sb_snap_table[base_set_idx][w_idx].slots
+                                                        [i] = s.clone();
+                                                }
+                                                self.scratch_sb_slots[i] = s;
                                                 continue;
                                             }
                                         }
@@ -3653,17 +3749,33 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                                 {
                                     self.diag.sb_slot_hits += 1;
                                     if use_desc_scratch {
+                                        let (r_pa, r_sz, r_cslot, r_multi) =
+                                            deps.buffer_manager.capture_compute_sb_resolved(
+                                                slot,
+                                                self.cp_ssbo_cache_buf_gen,
+                                            );
                                         let new_slot = SbSnapSlot {
                                             sb_va,
                                             chosen_size: self.cp_ssbo_slot_size[slot] as u32,
                                             explicit_raw_sz: explicit_raw_sz as u32,
+                                            resolved_pa: r_pa,
+                                            resolved_aligned_size: r_sz,
+                                            resolved_cache_gen: if r_pa != PTE_UNMAPPED
+                                                || r_multi.is_some()
+                                            {
+                                                self.cp_ssbo_cache_buf_gen
+                                            } else {
+                                                u64::MAX
+                                            },
+                                            resolved_pool_cslot: r_cslot,
+                                            resolved_multi: r_multi,
                                         };
-                                        self.scratch_sb_slots[i] = new_slot;
                                         if in_place_way {
                                             let w = &mut self.sb_snap_table[base_set_idx][0];
                                             w.descs[i] = self.scratch_sb_descs[i];
-                                            w.slots[i] = new_slot;
+                                            w.slots[i] = new_slot.clone();
                                         }
+                                        self.scratch_sb_slots[i] = new_slot;
                                     }
                                     continue;
                                 }
@@ -3718,17 +3830,33 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                                             self.cp_ssbo_slot_size[slot] = raw_sz;
                                         }
                                         if use_desc_scratch {
+                                            let aligned_sz_u32 = u32::try_from(aligned_size).ok();
                                             let new_slot = SbSnapSlot {
                                                 sb_va,
                                                 chosen_size: raw_sz as u32,
                                                 explicit_raw_sz: explicit_raw_sz as u32,
+                                                resolved_pa: if aligned_sz_u32.is_some() {
+                                                    aligned_pa
+                                                } else {
+                                                    PTE_UNMAPPED
+                                                },
+                                                resolved_aligned_size: aligned_sz_u32.unwrap_or(0),
+                                                resolved_cache_gen: if aligned_sz_u32.is_some() {
+                                                    self.cp_ssbo_cache_buf_gen
+                                                } else {
+                                                    u64::MAX
+                                                },
+                                                resolved_pool_cslot: deps
+                                                    .buffer_manager
+                                                    .cp_sb_last_hit_cache_slot(),
+                                                resolved_multi: None,
                                             };
-                                            self.scratch_sb_slots[i] = new_slot;
                                             if in_place_way {
                                                 let w = &mut self.sb_snap_table[base_set_idx][0];
                                                 w.descs[i] = self.scratch_sb_descs[i];
-                                                w.slots[i] = new_slot;
+                                                w.slots[i] = new_slot.clone();
                                             }
+                                            self.scratch_sb_slots[i] = new_slot;
                                         }
                                         continue;
                                     }
@@ -3806,19 +3934,6 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                                         len
                                     }
                                 };
-                                if use_desc_scratch {
-                                    let new_slot = SbSnapSlot {
-                                        sb_va,
-                                        chosen_size: size as u32,
-                                        explicit_raw_sz: explicit_raw_sz as u32,
-                                    };
-                                    self.scratch_sb_slots[i] = new_slot;
-                                    if in_place_way {
-                                        let w = &mut self.sb_snap_table[base_set_idx][0];
-                                        w.descs[i] = self.scratch_sb_descs[i];
-                                        w.slots[i] = new_slot;
-                                    }
-                                }
                                 if !is_nvn_16b_ssbo && sb_va != 0 && size > 0 {
                                     if let Some((aligned_pa, aligned_size, _)) =
                                         deps.buffer_manager.try_lookup_compute_sb_pool_with_frame(
@@ -3856,6 +3971,35 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                                             self.cp_ssbo_slot_cache[slot] = slot_key;
                                             self.cp_ssbo_slot_size[slot] = size;
                                         }
+                                        if use_desc_scratch {
+                                            let aligned_sz_u32 = u32::try_from(aligned_size).ok();
+                                            let new_slot = SbSnapSlot {
+                                                sb_va,
+                                                chosen_size: size as u32,
+                                                explicit_raw_sz: explicit_raw_sz as u32,
+                                                resolved_pa: if aligned_sz_u32.is_some() {
+                                                    aligned_pa
+                                                } else {
+                                                    PTE_UNMAPPED
+                                                },
+                                                resolved_aligned_size: aligned_sz_u32.unwrap_or(0),
+                                                resolved_cache_gen: if aligned_sz_u32.is_some() {
+                                                    self.cp_ssbo_cache_buf_gen
+                                                } else {
+                                                    u64::MAX
+                                                },
+                                                resolved_pool_cslot: deps
+                                                    .buffer_manager
+                                                    .cp_sb_last_hit_cache_slot(),
+                                                resolved_multi: None,
+                                            };
+                                            if in_place_way {
+                                                let w = &mut self.sb_snap_table[base_set_idx][0];
+                                                w.descs[i] = self.scratch_sb_descs[i];
+                                                w.slots[i] = new_slot.clone();
+                                            }
+                                            self.scratch_sb_slots[i] = new_slot;
+                                        }
                                         continue;
                                     }
                                 }
@@ -3889,6 +4033,33 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                                         [CP_SSBO_SLOT_EMPTY; TOTAL_CP_STORAGE_BUFFERS];
                                     self.cp_ssbo_slot_size = [0; TOTAL_CP_STORAGE_BUFFERS];
                                     self.cp_ssbo_cache_buf_gen = post_buf_gen;
+                                }
+                                if use_desc_scratch {
+                                    let (r_pa, r_sz, r_cslot, r_multi) = deps
+                                        .buffer_manager
+                                        .capture_compute_sb_resolved(slot, post_buf_gen);
+                                    let new_slot = SbSnapSlot {
+                                        sb_va,
+                                        chosen_size: size as u32,
+                                        explicit_raw_sz: explicit_raw_sz as u32,
+                                        resolved_pa: r_pa,
+                                        resolved_aligned_size: r_sz,
+                                        resolved_cache_gen: if r_pa != PTE_UNMAPPED
+                                            || r_multi.is_some()
+                                        {
+                                            post_buf_gen
+                                        } else {
+                                            u64::MAX
+                                        },
+                                        resolved_pool_cslot: r_cslot,
+                                        resolved_multi: r_multi,
+                                    };
+                                    if in_place_way {
+                                        let w = &mut self.sb_snap_table[base_set_idx][0];
+                                        w.descs[i] = self.scratch_sb_descs[i];
+                                        w.slots[i] = new_slot.clone();
+                                    }
+                                    self.scratch_sb_slots[i] = new_slot;
                                 }
                                 if is_nvn_16b_ssbo
                                     && is_multi_range
@@ -3971,7 +4142,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                                 w.descs[..desc_count]
                                     .copy_from_slice(&self.scratch_sb_descs[..desc_count]);
                                 w.slots[..desc_count]
-                                    .copy_from_slice(&self.scratch_sb_slots[..desc_count]);
+                                    .clone_from_slice(&self.scratch_sb_slots[..desc_count]);
                                 // Seed `base_set_idx` way 0 on cold miss when
                                 // distinct from `keyed_set_idx` so steady
                                 // follow-ups hit `base_set_idx[0]` zero-copy &
@@ -3994,7 +4165,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                                     bw.descs[..desc_count]
                                         .copy_from_slice(&self.scratch_sb_descs[..desc_count]);
                                     bw.slots[..desc_count]
-                                        .copy_from_slice(&self.scratch_sb_slots[..desc_count]);
+                                        .clone_from_slice(&self.scratch_sb_slots[..desc_count]);
                                 }
                             }
                         }
@@ -7874,5 +8045,143 @@ mod tests {
             (1u32 << 3) | (1u32 << 5),
             "extra CB mask must retain array and sampler-only slots for QMDv3 lazy CB binding"
         );
+    }
+
+    #[test]
+    fn sb_snap_slot_cached_resolution_bypasses_slow_path_for_contig_and_multi() {
+        use crate::image::sampler_pool_cache::SamplerPoolCache;
+        use crate::image::texture_cache::TextureCache;
+        use crate::image::texture_manager::TextureManager;
+        use crate::image::texture_pool_cache::TexturePoolCache;
+        use crate::memory::buffer::tests_support::make_test_deps;
+        use crate::memory::support_buffer_updater::SupportBufferUpdater;
+        use crate::memory::{BufferCache, BufferManager};
+        use crate::shader::ShaderCache;
+
+        const { assert!(SB_SNAP_WAYS == 2) };
+
+        let ctx = Arc::new(GpuContext::new(
+            RecordingRenderer::new(),
+            GraphicsConfig::default(),
+            DirtyHacks::default(),
+        ));
+        ctx.set_gpu_thread();
+        let (buffer_renderer, phys, buffer_ctx) = make_test_deps(0x4_0000);
+        let mm = Arc::new(MemoryManager::new(Box::new(Arc::clone(&phys))));
+        // Contiguous SSBO at VA 0x1_0000 -> PA 0x4000 (4 KiB).
+        mm.map(0x4000, 0x1_0000, 0x1000, PteKind::Pitch);
+        // Non-contiguous 2-page SSBO at VA 0x2_0000 -> PA 0x8000 + PA 0xC000.
+        mm.map(0x8000, 0x2_0000, 0x1000, PteKind::Pitch);
+        mm.map(0xC000, 0x2_1000, 0x1000, PteKind::Pitch);
+
+        let channel = Arc::new(GpuChannel::new(Arc::new(GPFifoDevice::new())));
+        channel.bind_memory(Arc::clone(&mm));
+        let mut engine = ComputeClass::new(Arc::clone(&ctx), channel);
+
+        let mut bm = BufferManager::new();
+        let mut bc = BufferCache::new(buffer_renderer, Arc::clone(&phys), buffer_ctx);
+        let mut tm = TextureManager::new();
+        let mut tc = TextureCache::new(Arc::clone(&ctx), Arc::clone(&phys));
+        let mut tpc = TexturePoolCache::new(Arc::clone(&ctx));
+        let mut spc = SamplerPoolCache::new(Arc::clone(&ctx));
+        let mut sc = ShaderCache::new(Arc::clone(&ctx), Arc::new(RecordingRenderer::new()));
+        let mut sbu = SupportBufferUpdater::new();
+        let guest_writes = GuestWriteJournal::default();
+        let mut deps = StateUpdaterDeps {
+            context: &ctx,
+            memory_manager: &mm,
+            physical_memory: &phys,
+            buffer_manager: &mut bm,
+            buffer_cache: &mut bc,
+            texture_manager: &mut tm,
+            texture_cache: &mut tc,
+            texture_pool_cache: &mut tpc,
+            sampler_pool_cache: &mut spc,
+            shader_cache: &mut sc,
+            support_buffer_updater: &mut sbu,
+            guest_writes: &guest_writes,
+        };
+        let caps = ryujinx_graphics_gal::Capabilities {
+            storage_buffer_offset_alignment: 16,
+            ..ctx.capabilities().clone()
+        };
+        let align = caps.storage_buffer_offset_alignment as u64;
+        let remap_gen = mm.remap_generation();
+        let frame = deps.buffer_cache.frame_number();
+        engine.cp_ssbo_cache_buf_gen = deps.buffer_cache.removal_generation();
+
+        // 1) Cold contiguous bind populates `resolved_pa` / `resolved_cache_gen`.
+        let mut contig = SbSnapSlot {
+            sb_va: 0x1_0000,
+            chosen_size: 0x1000,
+            explicit_raw_sz: 0x1000,
+            ..SbSnapSlot::EMPTY
+        };
+        assert!(engine.bind_resolved_compute_sb_slot(
+            &mut deps,
+            &caps,
+            0,
+            &mut contig,
+            BufferUsageFlags::WRITE,
+            align,
+            remap_gen,
+            frame,
+        ));
+        assert_eq!(contig.resolved_pa, 0x4000);
+        assert_eq!(contig.resolved_aligned_size, 0x1000);
+        assert_eq!(contig.resolved_cache_gen, engine.cp_ssbo_cache_buf_gen);
+        assert!(contig.resolved_multi.is_none());
+
+        // 2) Cold non-contiguous bind populates `resolved_multi`.
+        let mut multi = SbSnapSlot {
+            sb_va: 0x2_0000,
+            chosen_size: 0x2000,
+            explicit_raw_sz: 0x2000,
+            ..SbSnapSlot::EMPTY
+        };
+        assert!(engine.bind_resolved_compute_sb_slot(
+            &mut deps,
+            &caps,
+            0,
+            &mut multi,
+            BufferUsageFlags::empty(),
+            align,
+            remap_gen,
+            frame,
+        ));
+        assert_eq!(multi.resolved_pa, PTE_UNMAPPED);
+        assert_eq!(multi.resolved_cache_gen, engine.cp_ssbo_cache_buf_gen);
+        assert_eq!(
+            multi.resolved_multi.as_ref().expect("multi cached").count(),
+            2
+        );
+
+        // 3) Ping-pong rebind of BOTH contiguous and multi hits cached resolution
+        //    with zero slow binds (`updated == false`, `sb_slow_16b` unchanged).
+        assert_eq!(contig.resolved_cache_gen, engine.cp_ssbo_cache_buf_gen);
+        let slow_before = engine.diag.sb_slow_16b;
+        let pool_hits_before = engine.diag.sb_pool_hits;
+        assert!(!engine.bind_resolved_compute_sb_slot(
+            &mut deps,
+            &caps,
+            0,
+            &mut contig,
+            BufferUsageFlags::WRITE,
+            align,
+            remap_gen,
+            frame,
+        ));
+        assert!(!engine.bind_resolved_compute_sb_slot(
+            &mut deps,
+            &caps,
+            0,
+            &mut multi,
+            BufferUsageFlags::empty(),
+            align,
+            remap_gen,
+            frame,
+        ));
+        assert_eq!(engine.diag.sb_slow_16b, slow_before);
+        assert_eq!(engine.diag.sb_pool_hits, pool_hits_before + 2);
     }
 }

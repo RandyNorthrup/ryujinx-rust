@@ -11535,11 +11535,15 @@ impl VulkanDevice {
         image: vk::Image,
         allocation: crate::memory::Allocation,
     ) {
-        if allocation.is_sampled_vram() {
+        let sampled = allocation.is_sampled_vram();
+        let spilled = allocation.is_spilled();
+        if sampled {
             self.release_sampled_vram_bytes(allocation.size());
-        } else if allocation.is_spilled() {
+        }
+        if spilled {
             self.release_spilled_bytes(allocation.size());
-        } else {
+        }
+        if !sampled && !spilled {
             self.release_routed_allocation(&allocation);
         }
         // Destroy any remaining cached MSAA slice framebuffers/views referencing
@@ -14806,11 +14810,15 @@ impl VulkanDevice {
         buffer: vk::Buffer,
         allocation: crate::memory::Allocation,
     ) {
-        if allocation.is_sampled_vram() {
+        let sampled = allocation.is_sampled_vram();
+        let spilled = allocation.is_spilled();
+        if sampled {
             self.release_sampled_vram_bytes(allocation.size());
-        } else if allocation.is_spilled() {
+        }
+        if spilled {
             self.release_spilled_bytes(allocation.size());
-        } else {
+        }
+        if !sampled && !spilled {
             self.release_routed_allocation(&allocation);
         }
         self.destroy_cached_buffer_views_for_buffer(buffer);

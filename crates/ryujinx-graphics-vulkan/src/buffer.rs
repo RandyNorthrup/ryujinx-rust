@@ -321,6 +321,16 @@ impl StorageReach {
     const fn covers(self, first: u64, end: usize) -> bool {
         self.sub_id >= first && self.from < end
     }
+
+    /// Highest unretired submission (`> retired`) that may reach a byte before
+    /// `end`, or `0` if none.
+    const fn sub_covering(self, retired: u64, end: usize) -> u64 {
+        if self.sub_id > retired && self.from < end {
+            self.sub_id
+        } else {
+            0
+        }
+    }
 }
 
 /// A CPU upload that [`BufferRegistry::record_gpu_buffer_update`] recorded.
@@ -2094,7 +2104,9 @@ impl VulkanBuffer {
         if len == 0 || offset.saturating_add(len) > self.size {
             return false;
         }
-        if self.real_gpu_written_sub_for_range(retired, offset, len) != 0 {
+        if self.real_gpu_written_sub_for_range(retired, offset, len) != 0
+            || self.storage_write_sub_for_range(retired, offset, len) != 0
+        {
             return false;
         }
         let end = offset + len;
@@ -2186,6 +2198,27 @@ impl VulkanBuffer {
             self.shadow_pages
                 .retain(|&page, _| (page + 1) * SHADOW_PAGE_SIZE <= offset);
         }
+    }
+
+    /// Highest unretired submission (`> retired`) that may write any byte of
+    /// `[offset, offset + len)` through a storage binding, or `0`.
+    #[inline]
+    fn storage_write_sub_for_range(&self, retired: u64, offset: usize, len: usize) -> u64 {
+        let end = offset.saturating_add(len).min(self.size);
+        if offset >= end {
+            return 0;
+        }
+        self.storage_write_reach.sub_covering(retired, end)
+    }
+
+    /// Whether any unretired submission (`> retired`) may access any byte of
+    /// `[offset, offset + len)` through a storage binding (read or write).
+    #[inline]
+    fn has_storage_reach_overlap(&self, retired: u64, offset: usize, len: usize) -> bool {
+        let end = offset.saturating_add(len).min(self.size);
+        offset < end
+            && (self.storage_reach.sub_covering(retired, end) != 0
+                || self.storage_write_reach.sub_covering(retired, end) != 0)
     }
 
     /// Whether no submission after `retired` writes any of `[offset, offset + len)`, so
@@ -4810,6 +4843,7 @@ impl BufferRegistry {
                 let backings = buf.sparse_backings.clone()?;
                 let mut max_sub = buf
                     .real_gpu_written_sub_for_range(retired_fast, offset, len)
+                    .max(buf.storage_write_sub_for_range(retired_fast, offset, len))
                     .max(buf.gpu_update_sub_for_range(retired_fast, offset, len));
                 if buf.bda_exposed && last_bda_write_sub > retired_fast {
                     max_sub = max_sub.max(last_bda_write_sub);
@@ -4840,6 +4874,7 @@ impl BufferRegistry {
                     any_m |= b.has_overlapping_mirror(cur_epoch, b_off, ov_len);
                     max_sub = max_sub
                         .max(b.real_gpu_written_sub_for_range(retired_fast, b_off, ov_len))
+                        .max(b.storage_write_sub_for_range(retired_fast, b_off, ov_len))
                         .max(b.gpu_update_sub_for_range(retired_fast, b_off, ov_len));
                     if b.bda_exposed && last_bda_write_sub > retired_fast {
                         max_sub = max_sub.max(last_bda_write_sub);
@@ -4867,6 +4902,7 @@ impl BufferRegistry {
                 let has_m = buf.has_overlapping_mirror(cur_epoch, offset, len);
                 let mut sub = buf
                     .real_gpu_written_sub_for_range(retired_fast, offset, len)
+                    .max(buf.storage_write_sub_for_range(retired_fast, offset, len))
                     .max(buf.gpu_update_sub_for_range(retired_fast, offset, len));
                 if buf.bda_exposed && last_bda_write_sub > retired_fast {
                     sub = sub.max(last_bda_write_sub);
@@ -5277,12 +5313,20 @@ impl BufferRegistry {
                 .as_ref()
                 .map_or(u64::MAX, |d| d.retired_submission_id_fast());
             let mut buffers = self.buffers.lock();
+            let last_bda_write_sub = attached
+                .as_ref()
+                .map_or(0, |d| self.raw_writes_locked(&mut buffers, d).last_sub);
             let Some(buffer) = buffers.get_mut(handle) else {
                 return;
             };
             let was_tracked = buffer.is_quad_index_source;
             buffer.is_quad_index_source = true;
-            let real_sub = buffer.real_gpu_written_sub_for_range(retired, offset, size);
+            let mut real_sub = buffer
+                .real_gpu_written_sub_for_range(retired, offset, size)
+                .max(buffer.storage_write_sub_for_range(retired, offset, size));
+            if buffer.bda_exposed && last_bda_write_sub > retired {
+                real_sub = real_sub.max(last_bda_write_sub);
+            }
             let upd_sub = buffer.gpu_update_sub_for_range(retired, offset, size);
             let need_sync = if real_sub > retired {
                 Some(real_sub.max(upd_sub))
@@ -5388,11 +5432,18 @@ impl BufferRegistry {
                 {
                     return bytes;
                 }
+                let last_bda_write_sub = self.raw_writes_locked(&mut buffers, device).last_sub;
                 buffers.get_mut(handle).map_or((0, false), |b| {
                     let has_m = b.has_overlapping_mirror(cur_epoch, offset, size);
-                    let real_sub = b.real_gpu_written_sub_for_range(retired_fast, offset, size);
+                    let real_sub = b
+                        .real_gpu_written_sub_for_range(retired_fast, offset, size)
+                        .max(b.storage_write_sub_for_range(retired_fast, offset, size));
                     let upd_sub = b.gpu_update_sub_for_range(retired_fast, offset, size);
-                    (real_sub.max(upd_sub), has_m)
+                    let mut sub = real_sub.max(upd_sub);
+                    if b.bda_exposed && last_bda_write_sub > retired_fast {
+                        sub = sub.max(last_bda_write_sub);
+                    }
+                    (sub, has_m)
                 })
             };
             if has_mirrors {
@@ -5480,11 +5531,13 @@ impl BufferRegistry {
             return;
         }
         if let Some(device) = self.attached_device() {
+            let current_sub = device.current_submission_id_fast();
             let retired = device.retired_submission_id_fast();
             let cur_epoch = device.mirror_epoch_fast();
             let last_bda_sub = device.last_bda_submission_fast();
             let target = {
                 let mut buffers = self.buffers.lock();
+                let raw = self.raw_writes_locked(&mut buffers, &device);
                 if let Some(b) = buffers.get_mut(handle) {
                     let end = offset.saturating_add(size).min(b.size);
                     let total_len = end.saturating_sub(offset);
@@ -5499,7 +5552,8 @@ impl BufferRegistry {
                         self.set_data_with_device(Some(&device), handle, offset, &data);
                         return;
                     }
-                    let bda_busy = b.bda_exposed && last_bda_sub > retired;
+                    let bda_busy =
+                        b.bda_exposed && (last_bda_sub > retired || raw.last_sub > retired);
                     let can_host_fill = total_len <= 1024 * 1024
                         && !b.is_sparse()
                         && !b.has_sparse_alias_overlap(offset, total_len)
@@ -5509,6 +5563,7 @@ impl BufferRegistry {
                             .and_then(Allocation::mapped_ptr)
                             .is_some()
                         && !b.is_range_in_use(retired, offset, total_len)
+                        && !b.has_storage_reach_overlap(retired, offset, total_len)
                         && b.real_gpu_written_sub_for_range(retired, offset, total_len) == 0
                         && b.gpu_update_sub_for_range(retired, offset, total_len) == 0
                         && !b.has_overlapping_mirror(cur_epoch, offset, total_len);
@@ -5551,6 +5606,9 @@ impl BufferRegistry {
                                     };
                                     b.update_existing_shadow_pages(retired, offset, filled);
                                 }
+                                b.drop_readback_snapshots(offset, total_len);
+                                b.drop_sub_uploads(offset, total_len);
+                                b.last_cpu_write_sub = b.last_cpu_write_sub.max(current_sub);
                                 b.write_gen = b.write_gen.wrapping_add(1);
                                 if diag_rpe_bcp_enabled() {
                                     RPE_BCP_FILL_FAST.fetch_add(1, AtomicOrdering::Relaxed);
@@ -5700,6 +5758,7 @@ impl BufferRegistry {
             && !s.has_sparse_alias_overlap(src_offset, len)
             && !(s.bda_exposed && last_bda_write_sub > retired)
             && s.real_gpu_written_sub_for_range(retired, src_offset, len) == 0
+            && s.storage_write_sub_for_range(retired, src_offset, len) == 0
             && s.gpu_update_sub_for_range(retired, src_offset, len) == 0
             && !s.has_overlapping_mirror(device.mirror_epoch_fast(), src_offset, len);
         let alloc = s.allocation.as_ref().filter(|_| readable)?;
@@ -5732,6 +5791,7 @@ impl BufferRegistry {
                 self.set_data_with_device(Some(&device), dst, dst_offset, &bytes);
                 return;
             }
+            let current_sub = device.current_submission_id_fast();
             let retired = device.retired_submission_id_fast();
             let cur_epoch = device.mirror_epoch_fast();
             let last_bda_sub = device.last_bda_submission_fast();
@@ -5757,7 +5817,8 @@ impl BufferRegistry {
                         miss_reason = 1;
                     } else if src == dst {
                         if let Some(b) = buffers.get_mut(src) {
-                            let bda_busy = b.bda_exposed && last_bda_sub > retired;
+                            let bda_busy =
+                                b.bda_exposed && (last_bda_sub > retired || raw.last_sub > retired);
                             let mapped = b.allocation.as_ref().and_then(Allocation::mapped_ptr);
                             let eligible = !b.is_sparse()
                                 && !b.has_sparse_alias_overlap(src_offset, copy_size)
@@ -5770,11 +5831,14 @@ impl BufferRegistry {
                             } else if b
                                 .real_gpu_written_sub_for_range(retired, src_offset, copy_size)
                                 != 0
+                                || b.storage_write_sub_for_range(retired, src_offset, copy_size)
+                                    != 0
                                 || b.gpu_update_sub_for_range(retired, src_offset, copy_size) != 0
                                 || b.has_overlapping_mirror(cur_epoch, src_offset, copy_size)
                             {
                                 miss_reason = 2;
                             } else if b.is_range_in_use(retired, dst_offset, copy_size)
+                                || b.has_storage_reach_overlap(retired, dst_offset, copy_size)
                                 || b.real_gpu_written_sub_for_range(retired, dst_offset, copy_size)
                                     != 0
                                 || b.gpu_update_sub_for_range(retired, dst_offset, copy_size) != 0
@@ -5811,6 +5875,9 @@ impl BufferRegistry {
                                         };
                                         b.update_existing_shadow_pages(retired, dst_offset, copied);
                                     }
+                                    b.drop_readback_snapshots(dst_offset, copy_size);
+                                    b.drop_sub_uploads(dst_offset, copy_size);
+                                    b.last_cpu_write_sub = b.last_cpu_write_sub.max(current_sub);
                                     if b.is_quad_index_source {
                                         b.prune_pending_updates(retired);
                                     }
@@ -5821,7 +5888,8 @@ impl BufferRegistry {
                         }
                     } else if let Some((s, d)) = buffers.get_two_mut(src, dst) {
                         let s_bda_busy = s.bda_exposed && raw.last_sub > retired;
-                        let d_bda_busy = d.bda_exposed && last_bda_sub > retired;
+                        let d_bda_busy =
+                            d.bda_exposed && (last_bda_sub > retired || raw.last_sub > retired);
                         if s.is_sparse()
                             || s.has_sparse_alias_overlap(src_offset, copy_size)
                             || !s.is_host_cached
@@ -5835,6 +5903,7 @@ impl BufferRegistry {
                         {
                             miss_reason = 1;
                         } else if d.is_range_in_use(retired, dst_offset, copy_size)
+                            || d.has_storage_reach_overlap(retired, dst_offset, copy_size)
                             || d.real_gpu_written_sub_for_range(retired, dst_offset, copy_size) != 0
                             || d.gpu_update_sub_for_range(retired, dst_offset, copy_size) != 0
                             || d.has_overlapping_mirror(cur_epoch, dst_offset, copy_size)
@@ -5844,6 +5913,8 @@ impl BufferRegistry {
                             let s_clean_canonical = s
                                 .real_gpu_written_sub_for_range(retired, src_offset, copy_size)
                                 == 0
+                                && s.storage_write_sub_for_range(retired, src_offset, copy_size)
+                                    == 0
                                 && s.gpu_update_sub_for_range(retired, src_offset, copy_size) == 0
                                 && !s.has_overlapping_mirror(cur_epoch, src_offset, copy_size);
                             s.sync_shadow_pages(raw);
@@ -5904,6 +5975,9 @@ impl BufferRegistry {
                                         };
                                         d.update_existing_shadow_pages(retired, dst_offset, copied);
                                     }
+                                    d.drop_readback_snapshots(dst_offset, copy_size);
+                                    d.drop_sub_uploads(dst_offset, copy_size);
+                                    d.last_cpu_write_sub = d.last_cpu_write_sub.max(current_sub);
                                     if d.is_quad_index_source {
                                         d.prune_pending_updates(retired);
                                     }
@@ -6877,6 +6951,41 @@ mod tests {
         reach.note(7, 6, 3072);
         assert!(!reach.covers(7, 3072));
         assert!(reach.covers(7, 3073));
+        assert_eq!(reach.sub_covering(6, 3072), 0);
+        assert_eq!(reach.sub_covering(6, 3073), 7);
+        assert_eq!(reach.sub_covering(7, usize::MAX), 0);
+    }
+
+    #[test]
+    fn storage_reach_helpers_track_unretired_reads_writes_and_host_shadow() {
+        with_buffer(|_, registry, handle| {
+            let mut buffers = registry.buffers.lock();
+            let buf = buffers.get_mut(handle).expect("buffer");
+
+            // Read-only SSBO at offset 1024 blocks writes overlapping `[1024..size)`,
+            // without marking `storage_write_sub_for_range` or blocking host-shadow reads.
+            buf.note_storage_reach(5, 4, 1024, false);
+            assert!(!buf.has_storage_reach_overlap(4, 0, 1024));
+            assert!(buf.has_storage_reach_overlap(4, 1024, 16));
+            assert!(buf.has_storage_reach_overlap(4, 2048, 16));
+            assert!(!buf.has_storage_reach_overlap(5, 1024, 16));
+            assert_eq!(buf.storage_write_sub_for_range(4, 1024, 16), 0);
+            assert!(buf.can_read_host_shadow(4, 0, 1024, 16));
+
+            // Writable SSBO at offset 512 in submission 6 blocks both writes and CPU reads
+            // (including `can_read_host_shadow`) until submission 6 retires.
+            buf.note_storage_reach(6, 4, 512, true);
+            assert_eq!(buf.storage_write_sub_for_range(4, 0, 512), 0);
+            assert_eq!(buf.storage_write_sub_for_range(4, 512, 16), 6);
+            assert_eq!(buf.storage_write_sub_for_range(4, 2048, 16), 6);
+            assert_eq!(buf.storage_write_sub_for_range(6, 512, 16), 0);
+            assert_eq!(buf.storage_write_sub_for_range(4, 512, 0), 0);
+            assert!(buf.has_storage_reach_overlap(4, 512, 16));
+            assert!(!buf.can_read_host_shadow(4, 0, 512, 16));
+            assert!(buf.can_read_host_shadow(4, 0, 0, 512));
+            assert!(buf.can_read_host_shadow(6, 0, 512, 16));
+            drop(buffers);
+        });
     }
 
     #[test]

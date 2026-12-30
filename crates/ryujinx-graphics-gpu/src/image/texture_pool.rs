@@ -1339,6 +1339,13 @@ fn descriptor_mapping_unchanged<R: Renderer + 'static>(
     is_ampere: bool,
     memory_manager: &MemoryManager,
 ) -> bool {
+    if descriptor.unpack_base_level() == 0 {
+        let desc_va = descriptor.unpack_address();
+        if tex.info().gpu_address == desc_va && tex.is_va_mapping_unchanged(memory_manager) {
+            tex.note_mapping_verified();
+            return true;
+        }
+    }
     // The descriptor may alias the texture through a different GPU VA than the
     // one the texture was created with, so check the descriptor's own address.
     let (info, _) = get_info_with_ampere(descriptor, is_ampere);
@@ -1970,6 +1977,20 @@ impl<R: Renderer + 'static> TexturePool<R> {
             .sync_generation(self.pool.physical_memory())
     }
 
+    /// Lock-free check of whether the internal `BackingPageCache` is already
+    /// synchronized for `cur_cpu_remap_gen`, allowing batch callers to pre-seed
+    /// `backing_cache_enabled = Some(true)` and stay on the inline 4-word XOR
+    /// fast path without entering `validate_volatile_slot_cold`.
+    #[inline]
+    #[must_use]
+    pub const fn fast_backing_cache_enabled(&self, cur_cpu_remap_gen: u64) -> Option<bool> {
+        if cur_cpu_remap_gen != 0 && self.backing_pages.cached_cpu_remap_gen == cur_cpu_remap_gen {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
     /// Read-only fast empty-slot check for already-synced pools (used by
     /// `SettledStage::validate_and_revalidate`). Returns `true` when `id` is out
     /// of range or confirmed empty/invalid with no cached texture.
@@ -2099,22 +2120,11 @@ impl<R: Renderer + 'static> TexturePool<R> {
                         }
                     }
                 }
-            }
-        }
-
-        for w in 0..word_limit {
-            let mut bits = self.volatile_page_bits[w];
-            let base = w << 6;
-            while bits != 0 {
-                let bit = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let p = base | bit;
-                if p >= page_limit {
-                    break;
-                }
-                if self.volatile_page_checked_gen[p] >= volatile_gen {
-                    continue;
-                }
+                // Stamp each matched page immediately (guarded by the top-of-fn
+                // `cur_frame == self.last_demote_check_frame` check) so if a
+                // later page `k` mismatches and falls back to
+                // `sync_with_cache_capped`, `skip_volatile_page` skips `0..k-1`
+                // in O(1).
                 self.volatile_page_checked_gen[p] = volatile_gen;
                 if let Some(cnt) = self.volatile_unchanged_sweeps.get_mut(p) {
                     *cnt = cnt.saturating_add(1);
@@ -2207,6 +2217,33 @@ impl<R: Renderer + 'static> TexturePool<R> {
             && self.slot_checked_gen[idx] >= low_gen
         {
             return false;
+        }
+        if self.slot_checked_epoch == epoch
+            && idx < self.slot_checked_gen.len()
+            && self.backing_pages.cached_cpu_remap_gen != 0
+            && self.pool.physical_memory().cpu_remap_generation()
+                == self.backing_pages.cached_cpu_remap_gen
+        {
+            if let Some(shadow) = self.volatile_shadows.get(page_idx) {
+                // SAFETY: `self.backing_pages.cached_cpu_remap_gen` is non-zero
+                // and matches the live `cpu_remap_generation()`, and `self.pool`
+                // owns the backing `PhysicalMemory` outliving `&self`.
+                if let Some(guest_page) = unsafe { self.backing_pages.cached_page(page_idx) } {
+                    let base = (idx & 127) * 4;
+                    let diff = (shadow[base]
+                        ^ u64::from_le(guest_page[base].load(AtomicOrdering::Relaxed)))
+                        | (shadow[base + 1]
+                            ^ u64::from_le(guest_page[base + 1].load(AtomicOrdering::Relaxed)))
+                        | (shadow[base + 2]
+                            ^ u64::from_le(guest_page[base + 2].load(AtomicOrdering::Relaxed)))
+                        | (shadow[base + 3]
+                            ^ u64::from_le(guest_page[base + 3].load(AtomicOrdering::Relaxed)));
+                    if diff == 0 {
+                        self.slot_checked_gen[idx] = low_gen;
+                        return false;
+                    }
+                }
+            }
         }
         self.validate_volatile_slot_cold(idx, page_idx, volatile_gen, None, cache)
     }
@@ -2476,6 +2513,13 @@ impl<R: Renderer + 'static> TexturePool<R> {
     #[must_use]
     pub fn has_pending_invalidations_or_remaps(&self) -> bool {
         self.invalidator.has_pending() || self.invalidator.has_pending_remaps()
+    }
+
+    /// Whether any cross-thread pending GPU remaps are queued on this pool.
+    #[inline]
+    #[must_use]
+    pub fn has_pending_remaps(&self) -> bool {
+        self.invalidator.has_pending_remaps()
     }
 
     /// Returns the per-slot version counter for `id` (`0` if out of range or
@@ -3699,10 +3743,24 @@ impl<R: Renderer + 'static> TexturePool<R> {
         expected: &Arc<Texture<R>>,
         cache: &mut TextureCache<R>,
     ) -> bool {
+        self.is_slot_unchanged_synced_vol_checked(id, expected, false, cache)
+    }
+
+    /// Like [`Self::is_slot_unchanged_synced`], skipping the redundant
+    /// [`Self::validate_slot_volatile`] probe when `already_vol_validated` is
+    /// `true`.
+    #[inline]
+    pub fn is_slot_unchanged_synced_vol_checked(
+        &mut self,
+        id: i32,
+        expected: &Arc<Texture<R>>,
+        already_vol_validated: bool,
+        cache: &mut TextureCache<R>,
+    ) -> bool {
         if !self.pool.is_valid_id(id) {
             return false;
         }
-        if self.pool.has_volatile_pages() {
+        if !already_vol_validated && self.pool.has_volatile_pages() {
             let volatile_gen = self.pool.context().guest_tex_pool_barrier_gen();
             self.validate_slot_volatile(id, volatile_gen, cache);
         }
@@ -3746,10 +3804,23 @@ impl<R: Renderer + 'static> TexturePool<R> {
     /// Pre-synced variant of [`Self::is_slot_empty_unchanged`].
     #[inline]
     pub fn is_slot_empty_unchanged_synced(&mut self, id: i32, cache: &mut TextureCache<R>) -> bool {
+        self.is_slot_empty_unchanged_synced_vol_checked(id, false, cache)
+    }
+
+    /// Like [`Self::is_slot_empty_unchanged_synced`], skipping the redundant
+    /// [`Self::validate_slot_volatile`] probe when `already_vol_validated` is
+    /// `true`.
+    #[inline]
+    pub fn is_slot_empty_unchanged_synced_vol_checked(
+        &mut self,
+        id: i32,
+        already_vol_validated: bool,
+        cache: &mut TextureCache<R>,
+    ) -> bool {
         if !self.pool.is_valid_id(id) {
             return true;
         }
-        if self.pool.has_volatile_pages() {
+        if !already_vol_validated && self.pool.has_volatile_pages() {
             let volatile_gen = self.pool.context().guest_tex_pool_barrier_gen();
             self.validate_slot_volatile(id, volatile_gen, cache);
         }
@@ -3928,6 +3999,35 @@ impl<R: Renderer + 'static> TexturePool<R> {
         memory_manager: &MemoryManager,
         cache: &mut TextureCache<R>,
     ) -> Option<PresyncedEntry<'_, R>> {
+        self.get_presynced_entry_vol_checked_with_flags(
+            id,
+            cur_seq,
+            cur_frame,
+            cur_dirty_gen,
+            already_vol_validated,
+            TextureSearchFlags::FOR_SAMPLER,
+            memory_manager,
+            cache,
+        )
+    }
+
+    /// Like [`Self::get_presynced_entry_vol_checked`], passing explicit
+    /// `create_flags` (e.g. `FOR_SAMPLER | FOR_STORAGE` for storage images) on
+    /// cold slot resolution so newly created host textures request required
+    /// usage flags up front.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_presynced_entry_vol_checked_with_flags(
+        &mut self,
+        id: i32,
+        cur_seq: i32,
+        cur_frame: u64,
+        cur_dirty_gen: u64,
+        already_vol_validated: bool,
+        create_flags: TextureSearchFlags,
+        memory_manager: &MemoryManager,
+        cache: &mut TextureCache<R>,
+    ) -> Option<PresyncedEntry<'_, R>> {
         if !self.pool.is_valid_id(id) {
             return None;
         }
@@ -3969,8 +4069,13 @@ impl<R: Renderer + 'static> TexturePool<R> {
                 return None;
             }
             let descriptor = self.pool.get_descriptor(id);
-            let flags = TextureSearchFlags::FOR_SAMPLER;
-            if !self.resolve_slot_from_descriptor(idx, descriptor, memory_manager, cache, flags) {
+            if !self.resolve_slot_from_descriptor(
+                idx,
+                descriptor,
+                memory_manager,
+                cache,
+                create_flags,
+            ) {
                 return None;
             }
             if let Some(tex) = &self.pool.items()[idx] {

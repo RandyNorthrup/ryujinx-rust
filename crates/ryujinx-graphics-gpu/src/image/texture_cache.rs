@@ -22,7 +22,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use ryujinx_common::utilities::bit_utils::{align_down_i32, align_up_i32, div_round_up_i32};
-use ryujinx_graphics_gal::{Format, Renderer, Target};
+use ryujinx_graphics_gal::{Format, Renderer, Target, TextureHostCaps};
 use ryujinx_graphics_texture::size_calculator::get_mip_gob_block_sizes;
 use ryujinx_memory::range::{
     AddressRange, MemoryRange, MultiRange, MultiRangeItem, MultiRangeList,
@@ -2752,6 +2752,11 @@ impl<R: Renderer> TextureCache<R> {
         self.evict_for_vram_pressure(upcoming_bytes);
 
         let is_sampler = flags.contains(TextureSearchFlags::FOR_SAMPLER);
+        let for_storage = flags.contains(TextureSearchFlags::FOR_STORAGE);
+        let init_caps = TextureHostCaps {
+            force_storage_usage: for_storage,
+            force_unrestricted_mutable: false,
+        };
         let discard = flags.contains(TextureSearchFlags::DISCARD_DATA);
         let is_direct_bindless = flags.contains(TextureSearchFlags::FOR_DIRECT_BINDLESS);
 
@@ -2811,6 +2816,14 @@ impl<R: Renderer> TextureCache<R> {
                     first_layer,
                     first_level,
                 ) {
+                    if view.info().gpu_address == storage.info().gpu_address
+                        && view.size() <= storage.size()
+                        && !storage.changed_mapping()
+                    {
+                        if let Some(stamp) = storage.va_mapping_stamp() {
+                            view.set_va_mapping_stamp(stamp);
+                        }
+                    }
                     let view_storage = view.storage_texture();
                     for (idx, overlap) in overlaps.iter().enumerate() {
                         if idx == best_idx {
@@ -2864,7 +2877,11 @@ impl<R: Renderer> TextureCache<R> {
                     texture.mark_sampler_owned();
                 }
                 self.choose_astc_mip_drop(&texture, &overlaps);
-                texture.create_default_host_texture();
+                if for_storage {
+                    texture.create_default_host_texture_with_caps(init_caps);
+                } else {
+                    texture.create_default_host_texture();
+                }
                 texture.initialize_group(false, false);
                 if is_direct_bindless {
                     texture.mark_direct_bindless();
@@ -2932,7 +2949,11 @@ impl<R: Renderer> TextureCache<R> {
                 texture.mark_sampler_owned();
             }
             self.choose_astc_mip_drop(&texture, &overlaps);
-            texture.create_default_host_texture();
+            if for_storage {
+                texture.create_default_host_texture_with_caps(init_caps);
+            } else {
+                texture.create_default_host_texture();
+            }
             texture.initialize_group(false, false);
             if is_direct_bindless {
                 texture.mark_direct_bindless();
@@ -3125,7 +3146,11 @@ impl<R: Renderer> TextureCache<R> {
             texture.mark_sampler_owned();
         }
         self.choose_astc_mip_drop(&texture, &[]);
-        texture.create_default_host_texture();
+        if for_storage {
+            texture.create_default_host_texture_with_caps(init_caps);
+        } else {
+            texture.create_default_host_texture();
+        }
         texture.initialize_group(false, false);
         if is_direct_bindless {
             texture.mark_direct_bindless();

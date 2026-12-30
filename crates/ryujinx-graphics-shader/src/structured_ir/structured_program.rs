@@ -101,10 +101,11 @@ pub fn make_structured_program(
         }
 
         let mut gotos = ctx.take_gotos();
-        goto_elimination::eliminate(&mut ctx.arena, &mut gotos);
+        let current_function = ctx.current_function.as_mut().expect("function set");
+        goto_elimination::eliminate(&mut ctx.arena, &mut gotos, &mut current_function.locals);
         ast_optimizer::optimize(
             &mut ctx.arena,
-            ctx.current_function.as_mut().expect("function set"),
+            current_function,
             ctx.debug_mode,
             target_language != TargetLanguage::Spirv,
         );
