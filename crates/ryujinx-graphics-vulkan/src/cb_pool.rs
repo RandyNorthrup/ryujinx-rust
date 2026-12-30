@@ -2830,6 +2830,7 @@ impl PersistentSetCache {
         self.active_pool = self.active_pool.saturating_sub(retire_count);
         self.cold_sweep_missed_layouts = [(vk::DescriptorSetLayout::null(), 0); 4];
         self.cold_sweep_missed_cursor = 0;
+        self.flush_l1_sub();
         self.l1.fill(EMPTY_PERSISTENT_L1_ENTRY);
         self.l1_sub.fill(0);
         self.sets.retain(|_, entry| entry.pool_gen > cutoff_gen);
@@ -7771,16 +7772,32 @@ impl CommandRecorder {
             // Dynamic rendering without `VK_KHR_dynamic_rendering_local_read`
             // forbids `vkCmdPipelineBarrier` inside `vkCmdBeginRendering`
             // (`VUID-vkCmdPipelineBarrier-None-09553` / `07318` / `07891`).
-            // End rendering, emit the barrier outside rendering, and reopen
-            // immediately with `LOAD_OP_LOAD`. Queries cannot span the two.
+            // End rendering, drain queued readbacks/occlusion copies, emit the
+            // barrier outside rendering, and reopen immediately with
+            // `LOAD_OP_LOAD`. Queries cannot span the two, and Set 0 push
+            // descriptors must be forgotten across the dynamic rendering split.
             self.end_all_active_rp_queries(device);
+            self.bound_graphics_push0.forget();
             // SAFETY: `cmd` is inside an active dynamic rendering pass started
-            // by `begin_render_pass`; ending, barriering, and reopening preserves
-            // all attachment contents (`STORE_OP_STORE` + `LOAD_OP_LOAD`).
+            // by `begin_render_pass`; ending moves recording outside any render
+            // pass so pending readbacks, occlusion query copies, and the
+            // barrier execute legally before reopening with `LOAD_OP_LOAD`.
             #[cfg(test)]
             note_rp_command(RpCommand::EndPass);
             unsafe {
                 device.cmd_end_rendering(cmd);
+            }
+            self.active_render_pass = None;
+            if !self.pending_readback_copies.is_empty() {
+                self.record_readback_copies(device, true);
+                self.barrier_dirty.mark_dirty();
+            }
+            self.flush_pending_occ_copies(device);
+            self.last_cmd_was_readback_copy = false;
+            // SAFETY: `cmd` is recording outside any render pass; this barrier
+            // orders prior graphics/attachment writes as well as drained
+            // readback/occlusion transfers before reopening with `LOAD_OP_LOAD`.
+            unsafe {
                 device.checkpoint(cmd, CheckpointKind::Barrier, 0);
                 device.device().cmd_pipeline_barrier(
                     cmd,
@@ -7793,6 +7810,7 @@ impl CommandRecorder {
                 );
                 record_begin_rendering(device, cmd, &active, 0, None, false);
             }
+            self.active_render_pass = Some(active);
         } else {
             // SAFETY: `cmd` is inside a legacy `VkRenderPass` whose subpass
             // self-dependency covers `ALL_GRAPHICS -> ALL_GRAPHICS` with these masks.

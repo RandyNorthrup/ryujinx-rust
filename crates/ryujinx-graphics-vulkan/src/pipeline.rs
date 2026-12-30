@@ -1800,14 +1800,19 @@ impl PipelineState {
                 }
                 let active_atts = &atts[..att_count];
                 let mut mask = 0u16;
+                let mut any_bound_aliases_rt = false;
                 if !active_atts.is_empty() {
                     for (binding, entry) in self.gfx.textures.iter() {
-                        if !inline_usage.uses_sampled(binding) || entry.image == vk::Image::null() {
+                        if entry.image == vk::Image::null() {
                             continue;
                         }
+                        let used = inline_usage.uses_sampled(binding);
                         for &(bit, att_img) in active_atts {
                             if att_img == entry.image {
-                                mask |= bit;
+                                any_bound_aliases_rt = true;
+                                if used {
+                                    mask |= bit;
+                                }
                             }
                         }
                         if mask == all_bits {
@@ -1839,7 +1844,7 @@ impl PipelineState {
                     samples_bindless,
                     mask,
                 ));
-                self.gfx.textures_may_alias_rt = false;
+                self.gfx.textures_may_alias_rt = any_bound_aliases_rt;
                 mask
             }
         }
@@ -6597,6 +6602,7 @@ impl VulkanPipelineCore {
                     std::ptr::write_bytes(dst_ptr.add(tail_off), 0, out_len - tail_off);
                 }
             }
+            self.device.flush_allocation(&alloc, 0, out_len as u64);
         }
         Some((stg, alloc, out_len as u64))
     }
@@ -7911,6 +7917,10 @@ impl VulkanPipelineCore {
                             expanded.len(),
                         );
                     }
+                    if !expanded.is_empty() {
+                        self.device
+                            .flush_allocation(&alloc, 0, expanded.len() as u64);
+                    }
                 }
                 resolved
                     .pending_transient_buffers
@@ -8191,7 +8201,7 @@ impl VulkanPipelineCore {
                     || target_needs_zero != resolved.vids_needs_zero));
         let ib_changed =
             resolved.fast_ib_gen != state.ib_gen || resolved.fast_ib_is_indexed != is_indexed;
-        if vb_changed
+        if (vb_changed || vids_changed)
             && (self.device.min_vertex_input_binding_stride_alignment() > 1
                 || !resolved.repacked_vbs.is_empty())
         {

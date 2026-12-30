@@ -4484,6 +4484,14 @@ impl<R: BackendRenderer + 'static> BatchStream<R> {
         self.invoke_tagged(0, command)
     }
 
+    /// Wake any blocked waiters without destroying the render thread so
+    /// `gpu.stop()` can join `GPU.MainThread` before `context.dispose()`.
+    pub(crate) fn begin_shutdown(&self) {
+        self.shared.sync_sig.close();
+        self.shared.present_sig.close();
+        self.shared.batch_bp.close();
+    }
+
     /// Flush pending commands, wake any blocked waiters, and shut down the
     /// render thread.
     pub(crate) fn shutdown(&self) {

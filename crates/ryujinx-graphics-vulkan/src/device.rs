@@ -4200,7 +4200,7 @@ impl VulkanDevice {
                     return result.inspect_err(|&err| self.note_device_lost(err, context));
                 }
             }
-            if self.is_device_lost() {
+            if self.is_device_lost() || self.is_shutting_down() {
                 return Err(vk::Result::ERROR_DEVICE_LOST);
             }
             if !warned && started.elapsed() >= GPU_WAIT_WARNING {

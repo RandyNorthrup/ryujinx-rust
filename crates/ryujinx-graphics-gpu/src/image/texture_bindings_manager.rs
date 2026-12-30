@@ -7674,45 +7674,73 @@ fn flush_settled_batch<'s, R: Renderer + 'static>(
         return;
     }
 
-    let mut remaining = 0u32;
-    {
-        let mut ready = [const { None }; MAX_TEXTURE_BATCH];
-        let mut ready_meta = [(usize::MAX, HostBoundTex::UNKNOWN); MAX_TEXTURE_BATCH];
-        let mut count = 0usize;
-        for (i, &entry) in dirty.iter().enumerate() {
-            match entry {
-                SettledDirtyItem::Tex { idx, ring_idx } => {
-                    let item = &bound_slots[idx];
-                    let tex_opt = if item.is_ring {
+    // Pass 1: resolve every dirty texture and run touch/synchronize_memory()
+    // BEFORE acquiring any `try_target_host_guard` read locks. Two dirty slots
+    // can alias the same `Texture`; taking `self.state.write()` inside
+    // `synchronize_memory()` while an earlier slot in this batch still holds
+    // `self.state.read()` in `ready[]` would self-deadlock on `GPU.MainThread`.
+    let mut resolved_dirty: [Option<&Arc<Texture<R>>>; MAX_TEXTURE_BATCH] =
+        [None; MAX_TEXTURE_BATCH];
+    for (i, &entry) in dirty.iter().enumerate() {
+        match entry {
+            SettledDirtyItem::Tex { idx, ring_idx } => {
+                let item = &bound_slots[idx];
+                let tex_opt =
+                    if item.is_ring {
                         ring_textures.get(ring_idx)
                     } else {
                         resolved_pool_tex.get(idx).copied().flatten().or_else(|| {
                             texture_pool.and_then(|p| p.get_cached_texture(item.tex_id))
                         })
                     };
-                    let Some(tex) = tex_opt else {
-                        if needs_sync {
-                            *all_synced_clean = false;
-                        }
-                        *all_bound = false;
-                        continue;
-                    };
-                    if need_touch_or_sync {
-                        if frame_changed {
-                            if item.is_ring {
-                                texture_cache.touch(tex);
-                            } else {
-                                tex.touch_used_frame(cur_frame);
-                            }
-                        }
-                        if touch_seq {
-                            tex.touch_used_seq(cur_seq);
-                        }
-                        if needs_sync {
-                            tex.synchronize_memory();
-                            *all_synced_clean &= !tex.needs_synchronize();
+                let Some(tex) = tex_opt else {
+                    if needs_sync {
+                        *all_synced_clean = false;
+                    }
+                    *all_bound = false;
+                    continue;
+                };
+                if need_touch_or_sync {
+                    if frame_changed {
+                        if item.is_ring {
+                            texture_cache.touch(tex);
+                        } else {
+                            tex.touch_used_frame(cur_frame);
                         }
                     }
+                    if touch_seq {
+                        tex.touch_used_seq(cur_seq);
+                    }
+                    if needs_sync {
+                        tex.synchronize_memory();
+                        *all_synced_clean &= !tex.needs_synchronize();
+                    }
+                }
+                resolved_dirty[i] = Some(tex);
+            }
+            SettledDirtyItem::Buf { idx } => {
+                let b = &bound_buffers[idx];
+                let Some(tex) = texture_pool.and_then(|p| p.get_cached_texture(b.tex_id)) else {
+                    *all_bound = false;
+                    continue;
+                };
+                resolved_dirty[i] = Some(tex);
+            }
+        }
+    }
+
+    let mut remaining = 0u32;
+    {
+        let mut ready = [const { None }; MAX_TEXTURE_BATCH];
+        let mut ready_meta = [(usize::MAX, HostBoundTex::UNKNOWN); MAX_TEXTURE_BATCH];
+        let mut count = 0usize;
+        for (i, &entry) in dirty.iter().enumerate() {
+            let Some(tex) = resolved_dirty[i] else {
+                continue;
+            };
+            match entry {
+                SettledDirtyItem::Tex { idx, .. } => {
+                    let item = &bound_slots[idx];
                     if let Some(host) = tex.try_target_host_guard(item.target, item.format_override)
                     {
                         ready[count] = Some((
@@ -7741,11 +7769,6 @@ fn flush_settled_batch<'s, R: Renderer + 'static>(
                 }
                 SettledDirtyItem::Buf { idx } => {
                     let b = &bound_buffers[idx];
-                    let Some(tex) = texture_pool.and_then(|p| p.get_cached_texture(b.tex_id))
-                    else {
-                        *all_bound = false;
-                        continue;
-                    };
                     if let Some(host) = tex.try_target_host_guard(b.target, None) {
                         ready[count] = Some((b.binding, host, None));
                         let slot = usize::try_from(b.binding)

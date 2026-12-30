@@ -395,13 +395,25 @@ const SATURATED_SHARD_PIPELINES: u32 = 16;
 /// compiles stop growing it without wiping healthy warm shards.
 const DENSE_SHARD_SATURATED_PIPELINES: u32 = 6;
 
+/// Minimum serialized shard size before non-growth after compiles or merges is treated
+/// as driver-cache saturation. Small warm shards (e.g. 2-3 MiB) routinely absorb
+/// already-cached or deduplicated pipeline variants without growing in size and must
+/// never be rotated/wiped for non-growth.
+const fn min_saturated_shard_bytes(carried_limit: u64) -> u64 {
+    carried_limit / 2
+}
+
 /// Unabsorbed compile threshold for a shard currently serializing to `cache_bytes` on a
-/// host with `carried_limit` from [`max_carried_shard_bytes`].
-const fn saturation_threshold_for(cache_bytes: usize, carried_limit: u64) -> u32 {
-    if (cache_bytes as u64) > carried_limit {
-        DENSE_SHARD_SATURATED_PIPELINES
+/// host with `carried_limit` from [`max_carried_shard_bytes`]. Returns `None` when the
+/// shard is below [`min_saturated_shard_bytes`] so healthy small shards never rotate.
+const fn saturation_threshold_for(cache_bytes: usize, carried_limit: u64) -> Option<u32> {
+    let bytes = cache_bytes as u64;
+    if bytes < min_saturated_shard_bytes(carried_limit) {
+        None
+    } else if bytes > carried_limit {
+        Some(DENSE_SHARD_SATURATED_PIPELINES)
     } else {
-        SATURATED_SHARD_PIPELINES
+        Some(SATURATED_SHARD_PIPELINES)
     }
 }
 
@@ -1149,16 +1161,19 @@ impl DriverPipelineCache {
                             .stalled_merges
                             .fetch_add(added, Ordering::AcqRel)
                             .saturating_add(added);
-                        let threshold = saturation_threshold_for(before, self.carried_shard_bytes);
-                        if stalled >= threshold {
-                            tracing::warn!(
-                                shard = shard_idx,
-                                cache_bytes = before,
-                                stalled_merges = stalled,
-                                threshold,
-                                "pipeline cache shard stopped growing after merges; rotating saturated shard"
-                            );
-                            let _ = self.rotate_shard_locked(shard_idx, &to_merge);
+                        if let Some(threshold) =
+                            saturation_threshold_for(before, self.carried_shard_bytes)
+                        {
+                            if stalled >= threshold {
+                                tracing::warn!(
+                                    shard = shard_idx,
+                                    cache_bytes = before,
+                                    stalled_merges = stalled,
+                                    threshold,
+                                    "pipeline cache shard stopped growing after merges; rotating saturated shard"
+                                );
+                                let _ = self.rotate_shard_locked(shard_idx, &to_merge);
+                            }
                         }
                     }
                 }
@@ -1855,22 +1870,23 @@ impl DriverPipelineCache {
         let stalled = shard.stalled_merges.load(Ordering::Acquire);
         let confirmed = shard.confirmed_compiles.load(Ordering::Acquire);
         let unabsorbed = stalled.max(confirmed);
-        let threshold = saturation_threshold_for(cache_bytes, self.carried_shard_bytes);
-        if shard_idx < self.program_shards()
-            && self.can_create_temp_cache
-            && unabsorbed >= threshold
-        {
-            tracing::warn!(
-                shard = shard_idx,
-                ?path,
-                cache_bytes,
-                new_pipelines,
-                stalled_merges = stalled,
-                confirmed_compiles = confirmed,
-                threshold,
-                "pipeline cache shard failed to grow after new compiles; rotating saturated shard"
-            );
-            return (self.rotate_shard_locked(shard_idx, &[]), unabsorbed);
+        if shard_idx < self.program_shards() && self.can_create_temp_cache {
+            if let Some(threshold) = saturation_threshold_for(cache_bytes, self.carried_shard_bytes)
+            {
+                if unabsorbed >= threshold {
+                    tracing::warn!(
+                        shard = shard_idx,
+                        ?path,
+                        cache_bytes,
+                        new_pipelines,
+                        stalled_merges = stalled,
+                        confirmed_compiles = confirmed,
+                        threshold,
+                        "pipeline cache shard failed to grow after new compiles; rotating saturated shard"
+                    );
+                    return (self.rotate_shard_locked(shard_idx, &[]), unabsorbed);
+                }
+            }
         }
         (None, unabsorbed)
     }
@@ -3532,7 +3548,9 @@ mod tests {
         const DEVICE: u64 = 0xdc10;
         let dir = temp_dir("saturated_merge");
         let path = dir.join("vulkan_pso.bin");
-        let file = DriverPipelineCache::new_with_options(fake_driver::new(DEVICE), 2, true);
+        let mut file = DriverPipelineCache::new_with_options(fake_driver::new(DEVICE), 2, true);
+        // Set a small carried limit so the 100-byte test shard sits above the saturation floor.
+        file.carried_shard_bytes = 128;
         file.add_program(1, &[(ShaderStage::Compute, vec![1; 16])]);
         let shard_idx = file.home(1).shard;
         let shard = &file.shards[shard_idx];
@@ -3607,31 +3625,62 @@ mod tests {
     #[test]
     fn write_shard_rotates_saturated_shards_without_wiping_healthy_ones() {
         const DEVICE: u64 = 0xdc11;
+        // Small healthy warm shards below carried_limit / 2 must never rotate for non-growth.
+        assert_eq!(saturation_threshold_for(1024, 16 * MIB), None);
         assert_eq!(
-            saturation_threshold_for(1024, 16 * MIB),
-            SATURATED_SHARD_PIPELINES
+            saturation_threshold_for(usize::try_from(4 * MIB).expect("fits"), 16 * MIB),
+            None
+        );
+        assert_eq!(
+            saturation_threshold_for(usize::try_from(8 * MIB).expect("fits"), 16 * MIB),
+            Some(SATURATED_SHARD_PIPELINES)
         );
         assert_eq!(
             saturation_threshold_for(usize::try_from(16 * MIB).expect("fits"), 16 * MIB),
-            SATURATED_SHARD_PIPELINES
+            Some(SATURATED_SHARD_PIPELINES)
         );
         assert_eq!(
             saturation_threshold_for(usize::try_from(16 * MIB + 1).expect("fits"), 16 * MIB),
-            DENSE_SHARD_SATURATED_PIPELINES
+            Some(DENSE_SHARD_SATURATED_PIPELINES)
         );
 
         let dir = temp_dir("saturated_write_shard");
         let path = dir.join("vulkan_pso.bin");
-        let file = DriverPipelineCache::new(fake_driver::new(DEVICE), 1);
+        let mut file = DriverPipelineCache::new(fake_driver::new(DEVICE), 1);
         file.add_program(1, &[(ShaderStage::Compute, vec![2; 16])]);
-        let shard = &file.shards[0];
-        let shard_path = file.shard_path(&path, shard);
+        let shard_path = file.shard_path(&path, &file.shards[0]);
         assert!(write_file(&shard_path, &[0x77; 1024]));
         file.open(path);
         file.begin_startup_lookup();
         assert!(file.finish_startup_lookup());
 
-        let old_handle = shard.handle();
+        // First verify a small warm shard (1 KiB << carried_shard_bytes/2) is NOT wiped even
+        // after >= SATURATED_SHARD_PIPELINES cache-hit / non-growing compiles.
+        let old_handle = file.shards[0].handle();
+        for _ in 0..(SATURATED_SHARD_PIPELINES + 4) {
+            file.record_program_compiled(1);
+        }
+        file.save();
+        assert_eq!(
+            file.shards[0].handle(),
+            old_handle,
+            "small warm shard below saturation floor must not be wiped"
+        );
+        assert_eq!(
+            std::fs::metadata(&shard_path).expect("still there").len(),
+            1024
+        );
+
+        // Now lower `carried_shard_bytes` so the 1 KiB shard sits above the saturation floor
+        // and reset counters to test dense-shard rotation.
+        file.carried_shard_bytes = 2048;
+        file.shards[0]
+            .confirmed_compiles
+            .store(0, Ordering::Release);
+        file.shards[0]
+            .new_pipelines_since_save
+            .store(0, Ordering::Release);
+        let shard = &file.shards[0];
         for _ in 0..(SATURATED_SHARD_PIPELINES - 1) {
             file.record_program_compiled(1);
         }
