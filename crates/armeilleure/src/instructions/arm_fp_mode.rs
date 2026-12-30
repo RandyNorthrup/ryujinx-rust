@@ -36,6 +36,7 @@
 //!   the full guest-register flush and reload.
 
 use crate::decoders::{InstName, OpCode};
+#[cfg(target_arch = "x86_64")]
 use crate::intermediate_repr::OperandType;
 #[cfg(target_arch = "x86_64")]
 use crate::intermediate_repr::{Register, RegisterType};

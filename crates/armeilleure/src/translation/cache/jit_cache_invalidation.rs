@@ -16,7 +16,7 @@
 ///
 /// `ptr` must point to a valid, mapped memory region of at least `size` bytes.
 #[cfg(target_arch = "aarch64")]
-pub const unsafe fn invalidate(ptr: *const u8, size: usize) {
+pub unsafe fn invalidate(ptr: *const u8, size: usize) {
     // SAFETY: Caller guarantees the pointer and size are valid.
     // The inline assembly uses standard ARM cache maintenance instructions.
     unsafe {
