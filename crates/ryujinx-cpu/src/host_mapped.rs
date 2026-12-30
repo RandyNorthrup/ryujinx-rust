@@ -705,6 +705,7 @@ type FlatKpaL1 = Box<[(u64, u32); 1024]>;
 struct FlatKpaTable {
     l0: Box<[Option<FlatKpaL1>]>,
     overflow: HashMap<u64, (u64, u32)>,
+    #[cfg(any(unix, test))]
     len: usize,
 }
 
@@ -721,10 +722,12 @@ impl FlatKpaTable {
         Self {
             l0: slots.into_boxed_slice(),
             overflow: HashMap::new(),
+            #[cfg(any(unix, test))]
             len: 0,
         }
     }
 
+    #[cfg(any(unix, test))]
     #[inline]
     const fn is_empty(&self) -> bool {
         self.len == 0
@@ -774,12 +777,19 @@ impl FlatKpaTable {
         debug_assert!(value.1 > 0);
         if let Some((l0, l1)) = Self::flat_indices(kpa) {
             let leaf = self.l0[l0].get_or_insert_with(|| Box::new([(0, 0); Self::L1_LEN]));
+            #[cfg(any(unix, test))]
             if leaf[l1].1 == 0 {
                 self.len += 1;
             }
             leaf[l1] = value;
-        } else if self.overflow.insert(kpa, value).is_none() {
-            self.len += 1;
+        } else {
+            let prev = self.overflow.insert(kpa, value);
+            #[cfg(any(unix, test))]
+            if prev.is_none() {
+                self.len += 1;
+            }
+            #[cfg(not(any(unix, test)))]
+            let _ = prev;
         }
     }
 
@@ -790,11 +800,20 @@ impl FlatKpaTable {
             if let Some(leaf) = self.l0[l0].as_mut() {
                 if leaf[l1].1 != 0 {
                     leaf[l1] = (0, 0);
-                    self.len = self.len.saturating_sub(1);
+                    #[cfg(any(unix, test))]
+                    {
+                        self.len = self.len.saturating_sub(1);
+                    }
                 }
             }
-        } else if self.overflow.remove(kpa).is_some() {
-            self.len = self.len.saturating_sub(1);
+        } else {
+            let removed = self.overflow.remove(kpa);
+            #[cfg(any(unix, test))]
+            if removed.is_some() {
+                self.len = self.len.saturating_sub(1);
+            }
+            #[cfg(not(any(unix, test)))]
+            let _ = removed;
         }
     }
 }

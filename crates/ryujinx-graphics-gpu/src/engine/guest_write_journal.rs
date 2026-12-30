@@ -42,17 +42,18 @@ use crate::synchronization::{IncrementRun, SynchronizationManager, SyncpointOrig
 /// Recorded writes above which searching all buffers is the better choice.
 const MAX_RECORDED_WRITES: usize = 16384;
 
-/// Released semaphores to remember. There are about as many as there are channels.
-const MAX_RELEASED_SEMAPHORES: usize = 256;
+/// Released semaphores to remember. Raised to 1024 to absorb large multi-channel
+/// semaphore/payload rings without triggering periodic map clears.
+const MAX_RELEASED_SEMAPHORES: usize = 1024;
 
 /// Direct-mapped lock-free hot cache of recently released semaphores already
 /// registered in `State::gpu_semaphores`.
-const HOT_SEMAPHORE_SLOTS: usize = 256;
+const HOT_SEMAPHORE_SLOTS: usize = 1024;
 
 #[inline]
 const fn hot_semaphore_slot(pa: u64) -> usize {
-    const { assert!(HOT_SEMAPHORE_SLOTS == 256) };
-    (((pa >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 56) as usize
+    const { assert!(HOT_SEMAPHORE_SLOTS == 1024) };
+    (((pa >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 54) as usize
 }
 
 /// One direct-mapped lock-free seqlock slot for a hot released semaphore.
@@ -1107,7 +1108,7 @@ mod tests {
         fn new() -> Self {
             let (renderer, phys, ctx) = make_test_deps(0x10000);
             let memory = MemoryManager::new(Box::new(Arc::clone(&phys)));
-            memory.map(SEMAPHORE_PA, SEMAPHORE_VA, 0x2000, PteKind::Pitch);
+            memory.map(SEMAPHORE_PA, SEMAPHORE_VA, 0x5000, PteKind::Pitch);
             let fixture = Self {
                 journal: GuestWriteJournal::default(),
                 context: make_context(),

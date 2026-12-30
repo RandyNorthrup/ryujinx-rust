@@ -141,11 +141,22 @@ pub trait GsvVideoDecoderBackend: Send {
 pub type GsvVideoDecoderFactory =
     Arc<dyn Fn(GsvVideoCodec) -> Option<Box<dyn GsvVideoDecoderBackend>> + Send + Sync>;
 
-/// Maximum number of Switch 2 syncpoint shared-memory tables served via the
-/// lock-free seqlock fast path before falling back to [`GsvBridge::syncpt_shms`].
-const FAST_SYNCPT_SHM_CAP: usize = 16;
+/// Registered `UserSession::204` SHM bindings alongside deduplicated unique
+/// `ro_va` value-table addresses so sessions sharing a page never perform
+/// redundant writes or exhaust [`FAST_SYNCPT_SHM_CAP`].
+#[derive(Default)]
+struct SyncptShmState {
+    bindings: Vec<SyncptShmBinding>,
+    unique_ro_vas: Vec<u64>,
+}
+
+/// Maximum number of unique Switch 2 syncpoint shared-memory value tables
+/// served via the lock-free seqlock fast path before falling back to
+/// [`GsvBridge::syncpt_shms`].
+const FAST_SYNCPT_SHM_CAP: usize = 32;
 /// Sentinel stored in [`SyncptShmFastTable::fast_ro_count`] when more than
-/// [`FAST_SYNCPT_SHM_CAP`] SHMs are registered or a binding has an invalid VA.
+/// [`FAST_SYNCPT_SHM_CAP`] unique SHM `ro_va`s are registered or a binding has
+/// an invalid VA.
 const FAST_SYNCPT_SHM_OVERFLOW: u8 = u8::MAX;
 
 /// Leaf syncpoint SHM publish table shared by [`Arc`] between [`GsvBridge`]
@@ -153,11 +164,11 @@ const FAST_SYNCPT_SHM_OVERFLOW: u8 = u8::MAX;
 ///
 /// Holds no reference back to [`GsvBridge`] or `syncpoints` (zero reference
 /// cycles), eliminates per-increment `Weak::upgrade()` / `Arc::drop` atomics,
-/// and serves up to [`FAST_SYNCPT_SHM_CAP`] registered SHMs lock-free under
-/// the `sync_gen` seqlock.
+/// and serves up to [`FAST_SYNCPT_SHM_CAP`] unique registered SHMs lock-free
+/// under the `sync_gen` seqlock.
 struct SyncptShmFastTable {
     guest_memory: Arc<dyn AudioMemoryManager>,
-    /// Lock-free mirror of up to [`FAST_SYNCPT_SHM_CAP`] registered `ro_va` addresses.
+    /// Lock-free mirror of up to [`FAST_SYNCPT_SHM_CAP`] unique registered `ro_va` addresses.
     fast_ro_vas: [AtomicU64; FAST_SYNCPT_SHM_CAP],
     /// Count of active entries in `fast_ro_vas` (`0..=FAST_SYNCPT_SHM_CAP`), or
     /// [`FAST_SYNCPT_SHM_OVERFLOW`] to fall back to `GsvBridge::syncpt_shms`.
@@ -177,12 +188,12 @@ impl SyncptShmFastTable {
     }
 
     /// Lock-free seqlock fast path publishing `value` for syncpoint `id` to up
-    /// to [`FAST_SYNCPT_SHM_CAP`] registered SHMs.
+    /// to [`FAST_SYNCPT_SHM_CAP`] unique registered SHMs.
     ///
     /// Returns `true` when fully handled (including out-of-range `id` or zero
     /// registered SHMs) or `false` when the caller must fall back to the
     /// bridge's locked path (concurrent full SHM sync, concurrent registration,
-    /// or `> 4` SHMs).
+    /// or `> FAST_SYNCPT_SHM_CAP` unique SHMs).
     #[inline]
     fn try_publish_fast(&self, id: usize, value: u32) -> bool {
         if id >= MAX_SYNCPOINTS {
@@ -202,12 +213,20 @@ impl SyncptShmFastTable {
         let n = usize::from(count).min(FAST_SYNCPT_SHM_CAP);
         let bytes = u64::from(value).to_le_bytes();
         let offset = 0x40 + id as u64 * 8;
-        for slot in &self.fast_ro_vas[..n] {
-            let ro_va = slot.load(Ordering::Acquire);
+        if n == 1 {
+            let ro_va = self.fast_ro_vas[0].load(Ordering::Acquire);
             if ro_va == 0 {
                 return false;
             }
             self.guest_memory.write(ro_va + offset, &bytes);
+        } else {
+            for slot in &self.fast_ro_vas[..n] {
+                let ro_va = slot.load(Ordering::Acquire);
+                if ro_va == 0 {
+                    return false;
+                }
+                self.guest_memory.write(ro_va + offset, &bytes);
+            }
         }
         std::sync::atomic::fence(Ordering::SeqCst);
         self.sync_gen.load(Ordering::Acquire) == gen_before
@@ -221,7 +240,7 @@ pub struct GsvBridge {
     gpu: Option<Arc<dyn GpuChannelBackend>>,
     syncpoints: Option<Arc<dyn GpuSyncpoints>>,
     video_decoder_factory: Option<GsvVideoDecoderFactory>,
-    syncpt_shms: Mutex<Vec<SyncptShmBinding>>,
+    syncpt_shms: Mutex<SyncptShmState>,
     /// Leaf lock-free syncpoint SHM publish table (shared directly with the
     /// increment observer callback with zero `Weak::upgrade()` overhead).
     fast_table: Arc<SyncptShmFastTable>,
@@ -246,7 +265,7 @@ impl GsvBridge {
             gpu,
             syncpoints,
             video_decoder_factory,
-            syncpt_shms: Mutex::new(Vec::new()),
+            syncpt_shms: Mutex::new(SyncptShmState::default()),
             fast_table: Arc::new(SyncptShmFastTable::new(guest_memory)),
             observer_registered: AtomicBool::new(false),
         })
@@ -279,31 +298,34 @@ impl GsvBridge {
             }
         }));
         {
-            let mut bindings = self.syncpt_shms.lock();
-            bindings.push(SyncptShmBinding {
+            let mut shms = self.syncpt_shms.lock();
+            shms.bindings.push(SyncptShmBinding {
                 rw_va,
                 ro_va: read_only_va,
                 doorbell,
                 ack,
             });
-            let count = bindings.len();
-            let already_overflow =
-                self.fast_table.fast_ro_count.load(Ordering::Relaxed) == FAST_SYNCPT_SHM_OVERFLOW;
-            if !already_overflow
-                && count <= FAST_SYNCPT_SHM_CAP
-                && read_only_va != 0
-                && read_only_va != u64::MAX
-            {
-                let idx = count - 1;
-                self.fast_table.fast_ro_vas[idx].store(read_only_va, Ordering::Release);
-                let count_u8 = u8::try_from(count).unwrap_or(FAST_SYNCPT_SHM_OVERFLOW);
-                self.fast_table
-                    .fast_ro_count
-                    .store(count_u8, Ordering::Release);
-            } else {
-                self.fast_table
-                    .fast_ro_count
-                    .store(FAST_SYNCPT_SHM_OVERFLOW, Ordering::Release);
+            if !shms.unique_ro_vas.contains(&read_only_va) {
+                shms.unique_ro_vas.push(read_only_va);
+                let unique_count = shms.unique_ro_vas.len();
+                let already_overflow = self.fast_table.fast_ro_count.load(Ordering::Relaxed)
+                    == FAST_SYNCPT_SHM_OVERFLOW;
+                if !already_overflow
+                    && unique_count <= FAST_SYNCPT_SHM_CAP
+                    && read_only_va != 0
+                    && read_only_va != u64::MAX
+                {
+                    let idx = unique_count - 1;
+                    self.fast_table.fast_ro_vas[idx].store(read_only_va, Ordering::Release);
+                    let count_u8 = u8::try_from(unique_count).unwrap_or(FAST_SYNCPT_SHM_OVERFLOW);
+                    self.fast_table
+                        .fast_ro_count
+                        .store(count_u8, Ordering::Release);
+                } else {
+                    self.fast_table
+                        .fast_ro_count
+                        .store(FAST_SYNCPT_SHM_OVERFLOW, Ordering::Release);
+                }
             }
             self.fast_table.sync_gen.fetch_add(2, Ordering::SeqCst);
         }
@@ -335,7 +357,7 @@ impl GsvBridge {
 
     /// Locked fallback for [`Self::publish_syncpoint_value`] when a full SHM
     /// sync or registration raced with the seqlock or more than
-    /// [`FAST_SYNCPT_SHM_CAP`] SHMs are registered.
+    /// [`FAST_SYNCPT_SHM_CAP`] unique SHMs are registered.
     fn publish_syncpoint_value_slow(&self, id: usize, value: u32) {
         if id >= MAX_SYNCPOINTS {
             return;
@@ -349,11 +371,9 @@ impl GsvBridge {
         }
         let bytes = u64::from(value).to_le_bytes();
         let offset = 0x40 + id as u64 * 8;
-        let bindings = self.syncpt_shms.lock();
-        for binding in &*bindings {
-            self.fast_table
-                .guest_memory
-                .write(binding.ro_va + offset, &bytes);
+        let shms = self.syncpt_shms.lock();
+        for &ro_va in &shms.unique_ro_vas {
+            self.fast_table.guest_memory.write(ro_va + offset, &bytes);
         }
     }
 
@@ -364,8 +384,8 @@ impl GsvBridge {
         if id >= MAX_SYNCPOINTS {
             return;
         }
-        let bindings = self.syncpt_shms.lock();
-        if bindings.is_empty() {
+        let shms = self.syncpt_shms.lock();
+        if shms.unique_ro_vas.is_empty() {
             return;
         }
         // Read under the lock: publishers are then ordered like the values they
@@ -374,10 +394,9 @@ impl GsvBridge {
             return;
         };
         let bytes = u64::from(value).to_le_bytes();
-        for binding in bindings.iter() {
-            self.fast_table
-                .guest_memory
-                .write(binding.ro_va + 0x40 + id as u64 * 8, &bytes);
+        let offset = 0x40 + id as u64 * 8;
+        for &ro_va in &shms.unique_ro_vas {
+            self.fast_table.guest_memory.write(ro_va + offset, &bytes);
         }
     }
 
@@ -389,8 +408,8 @@ impl GsvBridge {
     /// Never panics: the fixed 8-byte slices inside `rw_req_bits` and
     /// `ro_ack_bits` always convert to `[u8; 8]`.
     pub fn sync_syncpt_shms(&self) {
-        let bindings = self.syncpt_shms.lock();
-        if bindings.is_empty() {
+        let shms = self.syncpt_shms.lock();
+        if shms.bindings.is_empty() {
             return;
         }
         let _sync_guard = SyncGenGuard::enter(&self.fast_table.sync_gen);
@@ -402,12 +421,13 @@ impl GsvBridge {
                 values_bytes[id * 8..(id + 1) * 8].copy_from_slice(&val.to_le_bytes());
             }
         }
-        for binding in bindings.iter() {
-            // Publish fresh 64-bit syncpoint counters at `ro_va + 0x40`.
+        // Publish fresh 64-bit syncpoint counters at `ro_va + 0x40` once per unique table.
+        for &ro_va in &shms.unique_ro_vas {
             self.fast_table
                 .guest_memory
-                .write(binding.ro_va + 0x40, &values_bytes);
-
+                .write(ro_va + 0x40, &values_bytes);
+        }
+        for binding in &shms.bindings {
             let mut rw_req_group = [0u8; 8];
             let mut rw_req_bits = [0u8; 64];
             let mut ro_ack_bits = [0u8; 64];
@@ -4170,6 +4190,71 @@ mod tests {
         let bridge_weak = Arc::downgrade(&bridge);
         drop(bridge);
         assert!(bridge_weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn register_syncpt_shm_deduplicates_ro_va_and_avoids_duplicate_writes() {
+        struct CountingMemory {
+            buf: Mutex<Vec<u8>>,
+            write_calls: AtomicU64,
+        }
+        impl AudioMemoryManager for CountingMemory {
+            fn read(&self, address: u64, dst: &mut [u8]) {
+                let start = usize::try_from(address).unwrap();
+                dst.copy_from_slice(&self.buf.lock()[start..start + dst.len()]);
+            }
+            fn write(&self, address: u64, src: &[u8]) {
+                self.write_calls.fetch_add(1, Ordering::Relaxed);
+                let start = usize::try_from(address).unwrap();
+                self.buf.lock()[start..start + src.len()].copy_from_slice(src);
+            }
+        }
+
+        const SHARED_RO_VA: u64 = 0x2000;
+        const SECOND_RO_VA: u64 = 0x6000;
+        let syncpoints = Arc::new(LocalSyncpoints::new());
+        let memory = Arc::new(CountingMemory {
+            buf: Mutex::new(vec![0; 0x1_0000]),
+            write_calls: AtomicU64::new(0),
+        });
+        let bridge = GsvBridge::new(
+            None,
+            Some(Arc::clone(&syncpoints) as Arc<dyn GpuSyncpoints>),
+            Arc::clone(&memory) as Arc<dyn AudioMemoryManager>,
+            None,
+        );
+
+        // Register 40 sessions sharing 2 unique `ro_va` tables (> FAST_SYNCPT_SHM_CAP = 32
+        // total bindings, but only 2 unique tables): must deduplicate `fast_ro_vas`
+        // and stay on the lock-free fast path without overflowing.
+        for i in 0..40usize {
+            let ro_va = if (i & 1) == 0 {
+                SHARED_RO_VA
+            } else {
+                SECOND_RO_VA
+            };
+            bridge.register_syncpt_shm(0, ro_va, ServiceEvent::new(), ServiceEvent::new());
+        }
+        assert_eq!(bridge.fast_table.fast_ro_count.load(Ordering::Acquire), 2);
+        assert_eq!(
+            bridge.fast_table.fast_ro_vas[0].load(Ordering::Acquire),
+            SHARED_RO_VA
+        );
+        assert_eq!(
+            bridge.fast_table.fast_ro_vas[1].load(Ordering::Acquire),
+            SECOND_RO_VA
+        );
+
+        // Publishing one syncpoint value writes each unique `ro_va` exactly ONCE (2 writes, not 40).
+        memory.write_calls.store(0, Ordering::Relaxed);
+        assert!(bridge.fast_table.try_publish_fast(9, 555));
+        assert_eq!(memory.write_calls.load(Ordering::Relaxed), 2);
+
+        let mut bytes = [0u8; 8];
+        memory.read(SHARED_RO_VA + 0x40 + 9 * 8, &mut bytes);
+        assert_eq!(u64::from_le_bytes(bytes), 555);
+        memory.read(SECOND_RO_VA + 0x40 + 9 * 8, &mut bytes);
+        assert_eq!(u64::from_le_bytes(bytes), 555);
     }
 
     #[test]

@@ -188,7 +188,7 @@ const REPORT_PAGE_TLS_CACHE_LEN: usize = 64;
 struct ReportPageCacheEntry {
     mm_id: u64,
     va_page: u64,
-    remap_gen: u64,
+    l0_gen: u64,
     page_pa: u64,
 }
 
@@ -196,16 +196,18 @@ impl ReportPageCacheEntry {
     const EMPTY: Self = Self {
         mm_id: u64::MAX,
         va_page: u64::MAX,
-        remap_gen: u64::MAX,
+        l0_gen: u64::MAX,
         page_pa: PTE_UNMAPPED,
     };
 }
 
 /// Direct-mapped 256-entry 4 KiB report/semaphore page cache owned by
-/// [`ThreeDClass`](super::threed_class::ThreeDClass), eliminating thread-local
-/// `RefCell` borrow checks and cutting cache collisions 4x compared to the
-/// legacy 64-entry TLS table.
+/// [`ThreeDClass`](super::threed_class::ThreeDClass), validated per 64 MiB L0
+/// slot (`l0_generation`) with an inline 1-entry MRU hit fast path to avoid
+/// global `remap_generation` invalidations and hash/pointer-chase overhead on
+/// repeated semaphore/payload reports.
 pub(crate) struct ReportPageCache {
+    last: ReportPageCacheEntry,
     entries: Box<[ReportPageCacheEntry; REPORT_PAGE_CACHE_LEN]>,
 }
 
@@ -214,53 +216,69 @@ impl ReportPageCache {
     #[must_use]
     pub(crate) fn new() -> Self {
         Self {
+            last: ReportPageCacheEntry::EMPTY,
             entries: Box::new([ReportPageCacheEntry::EMPTY; REPORT_PAGE_CACHE_LEN]),
         }
     }
 
     /// Marks the 64 KiB physical pool containing `gpu_va` as an NVN report /
-    /// semaphore pool and returns `(page_pa, remap_gen)`, skipping
-    /// `MemoryManager::translate` and `mark_report_page` on cache hits.
+    /// semaphore pool and returns `page_pa`, validated against the enclosing
+    /// 64 MiB L0 slot's `l0_generation` so unrelated GPU VA remaps never
+    /// invalidate cached report pages.
     #[inline]
     pub(crate) fn mark_and_translate(
         &mut self,
         memory_manager: &MemoryManager,
         gpu_va: u64,
-    ) -> (u64, u64) {
-        let mm_id = memory_manager.id();
+    ) -> u64 {
         let va_page = gpu_va & !0xFFF;
-        let remap_gen = memory_manager.remap_generation();
+        if (va_page >> 40) != 0 {
+            return PTE_UNMAPPED;
+        }
+        let mm_id = memory_manager.id();
+        let l0_gen = memory_manager.l0_generation((va_page >> 26) as usize);
+        let last = self.last;
+        if last.mm_id == mm_id && last.va_page == va_page && last.l0_gen == l0_gen {
+            return last.page_pa;
+        }
         const { assert!(REPORT_PAGE_CACHE_LEN == 256) };
         let slot = ((va_page >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize;
         let entry = self.entries[slot];
-        if entry.mm_id == mm_id && entry.va_page == va_page && entry.remap_gen == remap_gen {
-            return (entry.page_pa, remap_gen);
+        if entry.mm_id == mm_id && entry.va_page == va_page && entry.l0_gen == l0_gen {
+            self.last = entry;
+            return entry.page_pa;
         }
         memory_manager.mark_report_page(gpu_va);
         let page_pa = memory_manager.translate(va_page);
-        self.entries[slot] = ReportPageCacheEntry {
+        let fresh = ReportPageCacheEntry {
             mm_id,
             va_page,
-            remap_gen,
+            l0_gen,
             page_pa,
         };
-        (page_pa, remap_gen)
+        self.entries[slot] = fresh;
+        self.last = fresh;
+        page_pa
     }
 }
 
 /// Marks the 64 KiB physical pool containing `gpu_va` as an NVN report /
-/// semaphore pool and returns `(page_pa, remap_gen)` where `page_pa` is the
-/// translated physical base address of the 4 KiB page containing `gpu_va`
-/// (`PTE_UNMAPPED` if unmapped). Uses `page_cache` when provided, falling back
-/// to a `Cell`-based TLS table for standalone/compute callers.
+/// semaphore pool and returns `page_pa` (the translated physical base address
+/// of the 4 KiB page containing `gpu_va`, or `PTE_UNMAPPED` if unmapped).
+/// Uses `page_cache` when provided, falling back to a `Cell`-based TLS table
+/// for standalone/compute callers.
 #[inline]
 fn mark_report_page_cached(
     memory_manager: &MemoryManager,
     gpu_va: u64,
     page_cache: Option<&mut ReportPageCache>,
-) -> (u64, u64) {
+) -> u64 {
     if let Some(cache) = page_cache {
         return cache.mark_and_translate(memory_manager, gpu_va);
+    }
+    let va_page = gpu_va & !0xFFF;
+    if (va_page >> 40) != 0 {
+        return PTE_UNMAPPED;
     }
     type TlsReportEntry = std::cell::Cell<ReportPageCacheEntry>;
     std::thread_local! {
@@ -269,17 +287,16 @@ fn mark_report_page_cached(
         };
     }
     let mm_id = memory_manager.id();
-    let va_page = gpu_va & !0xFFF;
-    let remap_gen = memory_manager.remap_generation();
+    let l0_gen = memory_manager.l0_generation((va_page >> 26) as usize);
     const { assert!(REPORT_PAGE_TLS_CACHE_LEN == 64) };
     let slot = ((va_page >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize;
     let hit = CACHE.with(|cache| {
         let entry = cache[slot].get();
-        (entry.mm_id == mm_id && entry.va_page == va_page && entry.remap_gen == remap_gen)
+        (entry.mm_id == mm_id && entry.va_page == va_page && entry.l0_gen == l0_gen)
             .then_some(entry.page_pa)
     });
     if let Some(page_pa) = hit {
-        return (page_pa, remap_gen);
+        return page_pa;
     }
     memory_manager.mark_report_page(gpu_va);
     let page_pa = memory_manager.translate(va_page);
@@ -287,11 +304,11 @@ fn mark_report_page_cached(
         cache[slot].set(ReportPageCacheEntry {
             mm_id,
             va_page,
-            remap_gen,
+            l0_gen,
             page_pa,
         });
     });
-    (page_pa, remap_gen)
+    page_pa
 }
 
 /// Counter type for GPU counter reset.
@@ -833,7 +850,7 @@ fn release_semaphore<R: Renderer>(
         u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX)
     });
     let t1 = diag.then(std::time::Instant::now);
-    let (page_pa, _) = mark_report_page_cached(memory_manager, gpu_va, page_cache);
+    let page_pa = mark_report_page_cached(memory_manager, gpu_va, page_cache);
     let payload = u64::from(semaphore_payload as u32);
     if four_words {
         let data = CounterData {
@@ -1128,7 +1145,7 @@ fn write_ampere_release<R: Renderer>(
         u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX)
     });
     let t1 = diag.then(std::time::Instant::now);
-    let (page_pa, _) = mark_report_page_cached(memory_manager, gpu_va, page_cache);
+    let page_pa = mark_report_page_cached(memory_manager, gpu_va, page_cache);
     let write = |data: &[u8], payload: u64| {
         write_semaphore_at_page(memory_manager, guest_writes, gpu_va, page_pa, data, payload);
     };
@@ -1174,7 +1191,14 @@ fn report_counter<R: Renderer + 'static>(
     let diag = sem_diag::enabled();
     let t0 = diag.then(std::time::Instant::now);
     let gpu_va = semaphore_address.pack();
-    let (page_pa, remap_gen) = mark_report_page_cached(memory_manager, gpu_va, page_cache);
+    // Sample `remap_generation` BEFORE translating/caching `page_pa` so a
+    // concurrent remap cannot pair a pre-remap `page_pa` with a newer `remap_gen`.
+    let remap_gen = if matches!(report_type, 0x15 | 0x12 | 0xb) {
+        memory_manager.remap_generation()
+    } else {
+        0
+    };
+    let page_pa = mark_report_page_cached(memory_manager, gpu_va, page_cache);
     let ticks = context.get_timestamp();
 
     match report_type {

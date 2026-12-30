@@ -24,21 +24,22 @@
 //! No path holding `KernelContext` ever acquires a `SyncShard`, making lock
 //! inversion impossible by construction.
 //!
-//! Contended mutex blocks (`0x1A`) and `0x1D` held-mutex PI boosts hold their
-//! owning shard guard across `hooks.with_kernel(...)` so `0x1A` blocks `tid`
-//! and evaluates authoritative `KernelContext` priorities atomically under the
-//! shard — closing the priority-inversion windows where a concurrent
-//! `svcSetThreadPriority` or transitive PI could observe `tid.is_runnable() ==
-//! true` or stale mirrored priorities, and preventing concurrent `0x1B`
-//! unlocks from observing an unboosted owner before PI finishes. `0x1C`
-//! (`condvar_wait`) and `0x34` (`arbiter_wait`) drop their `SyncShard`
-//! guard(s) BEFORE calling `hooks.with_kernel(...)`, guarding the window with
-//! `wait_gen` and `pending_wake_result` so concurrent `0x1D`/`0x35` wakes
-//! never convoy behind the global kernel lock while racing wakes and timeouts
-//! are preserved race-free. Pure wake handoffs (`0x1B`, `0x1D` free-mutex
-//! wakes, `0x35`, and sharded timeouts) record `pending_wake_result` and
-//! advance the woken waiter's monotonic `wake_gen` while still holding the
-//! shard, then drop that shard BEFORE calling `hooks.with_kernel(...)`.
+//! Contended mutex blocks (`0x1A`) that need priority inheritance (or old-owner
+//! deboost) and `0x1D` held-mutex PI boosts hold their owning shard guard across
+//! `hooks.with_kernel(...)` so `0x1B` observes the boosted priority atomically.
+//! Unboosted `0x1A`, `0x1C` (`condvar_wait`), and `0x34` (`arbiter_wait`)
+//! publish `BS_PRE_BLOCK` in `ThreadSyncSlot::block_state`, drop their
+//! `SyncShard` guard(s), and run a bounded adaptive pre-kernel spin before
+//! committing `BS_PRE_BLOCK -> BS_IN_KERNEL` and calling `hooks.with_kernel`.
+//! Wakers (`0x1B`, `0x1D` free-mutex wakes, `0x35`, and sharded timeouts)
+//! publish `pending_wake_result`, advance `wake_gen`, clear `wait_state`, write
+//! any guest lock word, and attempt `CAS(BS_PRE_BLOCK -> BS_WOKEN_PRE)` under
+//! the shard: when the CAS succeeds, BOTH waiter and waker bypass
+//! `KernelContext`, `park()`/`unpark()`, and `KTimeManager` completely. For
+//! unboosted `0x1A` waiters that do commit to `BS_IN_KERNEL`, an authoritative
+//! `KernelContext` PI check paired via Dekker `fence(SeqCst)` with
+//! `pop_mutex_handoff`'s `may_be_pi_boosted` closes all stale-priority and
+//! concurrent-unlock races without holding the shard across `KernelContext`.
 //!
 //! # Ticket-Safe `0x1D` Held-Mutex Scheduler Bypass
 //!
@@ -97,6 +98,27 @@ const INLINE_FULL_BIT: u32 = 1 << 1;
 const INLINE_STATE_MASK: u32 = INLINE_BUSY_BIT | INLINE_FULL_BIT;
 const INLINE_SEQ_STEP: u32 = 1 << 2;
 
+/// Pre-kernel wait handshake tags packed in the low 2 bits of
+/// `ThreadSyncSlot::block_state` as `(wait_gen << 2) | tag`:
+/// - `BS_PRE_BLOCK`: waiter is queued in a shard and has not yet committed to
+///   entering `KernelContext`.
+/// - `BS_IN_KERNEL`: waiter has committed to entering `KernelContext` (waker
+///   must wake it through `KernelContext`).
+/// - `BS_WOKEN_PRE`: waker won the pre-kernel handoff lock-free (waiter skips
+///   `KernelContext`, `park()`, and `KTimeManager`).
+const BS_PRE_BLOCK: u64 = 0;
+const BS_IN_KERNEL: u64 = 1;
+const BS_WOKEN_PRE: u64 = 2;
+
+/// Inline `(address, value)` entries stored per shard map before spilling to a
+/// boxed [`FastIntMap`].
+const SMALL_ADDR_MAP_CAP: usize = 4;
+
+#[inline]
+const fn pack_block_state(wait_gen: u64, tag: u64) -> u64 {
+    (wait_gen << 2) | tag
+}
+
 #[inline]
 fn pause_for_transit(spins: &mut u32) {
     if *spins < WAIT_TRANSIT_SPINS {
@@ -130,14 +152,36 @@ pub const fn sync_shard_index(address: u64) -> usize {
     (((address >> 2) ^ (address >> 8) ^ (address >> 14)) as usize) & (SYNC_SHARDS - 1)
 }
 
-/// Callback hook for sharded `0x1A..0x1D` scheduler and PI operations.
+/// Callback hook for sharded `0x1A..0x1D` and `0x34..0x35` scheduler, PI, and
+/// pre-kernel handoff operations.
 ///
 /// Invoked by [`SyncTable`] only when an operation needs [`KernelContext`]
 /// access (strict lock order: `SyncShard[lo] -> SyncShard[hi] ->
-/// KernelContext`).
+/// KernelContext`) or bounded pre-kernel spin hints.
 pub trait KernelSyncHooks {
     /// Execute `f` with exclusive access to [`KernelContext`].
     fn with_kernel(&mut self, f: impl FnOnce(&mut KernelContext));
+
+    /// Maximum bounded pre-kernel `spin_loop` iterations before committing
+    /// `BS_PRE_BLOCK -> BS_IN_KERNEL` and acquiring [`KernelContext`].
+    /// Returns `0` when pre-kernel spinning should be skipped.
+    #[inline]
+    fn pre_kernel_spin_iters(&self) -> u32 {
+        0
+    }
+
+    /// Returns `true` if pre-kernel spinning should abort immediately (e.g.,
+    /// the calling thread was deselected/preempted or the process is stopping).
+    #[inline]
+    fn should_abort_pre_kernel_spin(&self) -> bool {
+        false
+    }
+
+    /// Notifies the caller that a wait won the lock-free
+    /// `BS_PRE_BLOCK -> BS_WOKEN_PRE` handoff so adaptive short-park heuristics
+    /// stay armed.
+    #[inline]
+    fn on_pre_kernel_wake(&mut self) {}
 }
 
 /// Parameters for [`SyncTable::condvar_wait`] (`svcWaitProcessWideKeyAtomic`).
@@ -164,6 +208,17 @@ pub struct CondVarWaitOutcome {
     /// Monotonic wait generation allocated for this wait (used to arm
     /// `KTimeManager` when `blocked && timeout > 0`).
     pub wait_gen: u64,
+}
+
+impl CondVarWaitOutcome {
+    #[inline]
+    const fn unblocked(result_x0: u64) -> Self {
+        Self {
+            result_x0,
+            blocked: false,
+            wait_gen: 0,
+        }
+    }
 }
 
 /// Parameters for [`SyncTable::arbiter_wait`] (`svcWaitForAddress`).
@@ -232,6 +287,8 @@ struct ThreadSyncSlot {
     overflow_count: AtomicU32,
     /// Monotonic generation incremented on every wait start and wake.
     wake_gen: AtomicU64,
+    /// Pre-kernel wait handshake word packed as `(wait_gen << 2) | BS_*`.
+    block_state: AtomicU64,
     /// Guest address of the condvar (`WAIT_STATE_CONDVAR`) or mutex
     /// (`WAIT_STATE_MUTEX` / `WAIT_STATE_CONDVAR_MUTEX`) this thread awaits.
     wait_addr: AtomicU64,
@@ -260,6 +317,7 @@ impl ThreadSyncSlot {
             inline_tid: AtomicU32::new(0),
             overflow_count: AtomicU32::new(0),
             wake_gen: AtomicU64::new(0),
+            block_state: AtomicU64::new(BS_IN_KERNEL),
             wait_addr: AtomicU64::new(0),
             wait_mutex_addr: AtomicU64::new(0),
             inline_addr: AtomicU64::new(u64::MAX),
@@ -269,6 +327,67 @@ impl ThreadSyncSlot {
 
     fn lock_held(&self) -> MutexGuard<'_, InlineWaiters<HeldWaiter>> {
         self.held_mutex_waiters.lock()
+    }
+
+    /// Attempts to claim the waiter's pre-kernel `BS_PRE_BLOCK -> BS_WOKEN_PRE`
+    /// handoff for `prev_gen`. Caller MUST have already published
+    /// `pending_wake_result`, advanced `wake_gen`, cleared `wait_state`, and
+    /// written any guest lock word before invoking this.
+    #[inline]
+    fn try_wake_pre_kernel(&self, prev_gen: u64) -> bool {
+        self.block_state
+            .compare_exchange(
+                pack_block_state(prev_gen, BS_PRE_BLOCK),
+                pack_block_state(prev_gen, BS_WOKEN_PRE),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Runs a bounded adaptive pre-kernel spin (zero locks held) and commits
+    /// `BS_PRE_BLOCK -> BS_IN_KERNEL`. Returns `Some(result)` iff a concurrent
+    /// waker won `BS_PRE_BLOCK -> BS_WOKEN_PRE`, or `None` once `BS_IN_KERNEL`
+    /// is committed and the caller must block in `KernelContext`.
+    fn try_finish_pre_kernel_wait<H: KernelSyncHooks>(
+        &self,
+        hooks: &mut H,
+        wait_gen: u64,
+        allow_spin: bool,
+    ) -> Option<u32> {
+        let pre = pack_block_state(wait_gen, BS_PRE_BLOCK);
+        let in_kernel = pack_block_state(wait_gen, BS_IN_KERNEL);
+        let woken_pre = pack_block_state(wait_gen, BS_WOKEN_PRE);
+
+        if self.block_state.load(Ordering::Acquire) == woken_pre {
+            hooks.on_pre_kernel_wake();
+            return Some(self.pending_wake_result.load(Ordering::Acquire));
+        }
+
+        if allow_spin {
+            let max_spins = hooks.pre_kernel_spin_iters();
+            for _ in 0..max_spins {
+                std::hint::spin_loop();
+                if self.block_state.load(Ordering::Acquire) == woken_pre {
+                    hooks.on_pre_kernel_wake();
+                    return Some(self.pending_wake_result.load(Ordering::Acquire));
+                }
+                if hooks.should_abort_pre_kernel_spin() {
+                    break;
+                }
+            }
+        }
+
+        if self
+            .block_state
+            .compare_exchange(pre, in_kernel, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            None
+        } else {
+            hooks.on_pre_kernel_wake();
+            Some(self.pending_wake_result.load(Ordering::Acquire))
+        }
     }
 
     /// Removes the lock-free inline `HeldWaiter` if it belongs to `mutex_addr`
@@ -399,11 +518,102 @@ struct ShardedMutexLock {
     waiters: InlineWaiters<ThreadId>,
 }
 
+/// 100%-safe 4-entry inline map keyed by guest address (`u64`) backed by an
+/// optional boxed [`FastIntMap`] overflow.
+///
+/// Over 95% of active shards hold `<= 4` live addresses per table, avoiding
+/// `SwissTable` hashing and tombstone churn on hot `0x1A..0x35` paths.
+///
+/// Invariant: no key appears in both `inline[..len]` and `overflow`.
+struct SmallAddrMap<V> {
+    inline: [(u64, V); SMALL_ADDR_MAP_CAP],
+    len: u8,
+    overflow: Option<Box<FastIntMap<u64, V>>>,
+}
+
+impl<V: Default> Default for SmallAddrMap<V> {
+    fn default() -> Self {
+        Self {
+            inline: std::array::from_fn(|_| (0, V::default())),
+            len: 0,
+            overflow: None,
+        }
+    }
+}
+
+impl<V: Default> SmallAddrMap<V> {
+    #[inline]
+    fn get(&self, key: u64) -> Option<&V> {
+        let len = usize::from(self.len);
+        for (k, v) in &self.inline[..len] {
+            if *k == key {
+                return Some(v);
+            }
+        }
+        self.overflow.as_deref().and_then(|m| m.get(&key))
+    }
+
+    #[inline]
+    fn get_mut(&mut self, key: u64) -> Option<&mut V> {
+        let len = usize::from(self.len);
+        for (k, v) in &mut self.inline[..len] {
+            if *k == key {
+                return Some(v);
+            }
+        }
+        self.overflow.as_deref_mut().and_then(|m| m.get_mut(&key))
+    }
+
+    fn get_or_insert_default(&mut self, key: u64) -> &mut V {
+        let len = usize::from(self.len);
+        if let Some(pos) = self.inline[..len].iter().position(|(k, _)| *k == key) {
+            return &mut self.inline[pos].1;
+        }
+        if self
+            .overflow
+            .as_deref()
+            .is_some_and(|m| m.contains_key(&key))
+        {
+            return self
+                .overflow
+                .as_deref_mut()
+                .and_then(|m| m.get_mut(&key))
+                .expect("key present in overflow");
+        }
+        if len < SMALL_ADDR_MAP_CAP {
+            self.inline[len] = (key, V::default());
+            self.len += 1;
+            return &mut self.inline[len].1;
+        }
+        self.overflow
+            .get_or_insert_with(Box::default)
+            .entry(key)
+            .or_default()
+    }
+
+    fn remove(&mut self, key: u64) -> Option<V> {
+        let len = usize::from(self.len);
+        if let Some(pos) = self.inline[..len].iter().position(|(k, _)| *k == key) {
+            let last = len - 1;
+            let removed = if pos == last {
+                std::mem::take(&mut self.inline[last].1)
+            } else {
+                let moved = std::mem::take(&mut self.inline[last]);
+                std::mem::replace(&mut self.inline[pos], moved).1
+            };
+            self.inline[last].0 = 0;
+            self.len -= 1;
+            return Some(removed);
+        }
+        self.overflow.as_deref_mut().and_then(|m| m.remove(&key))
+    }
+}
+
 #[derive(Default)]
 struct SyncShardState {
-    mutexes: FastIntMap<u64, ShardedMutexLock>,
-    condvars: FastIntMap<u64, InlineWaiters<ThreadId>>,
-    arbiters: FastIntMap<u64, InlineWaiters<ThreadId>>,
+    mutexes: SmallAddrMap<ShardedMutexLock>,
+    condvars: SmallAddrMap<InlineWaiters<ThreadId>>,
+    arbiters: SmallAddrMap<InlineWaiters<ThreadId>>,
 }
 
 #[repr(align(64))]
@@ -668,8 +878,8 @@ impl SyncTable {
     #[inline]
     fn may_be_pi_boosted(&self, tid: ThreadId) -> bool {
         let slot = self.slot(tid);
-        let prio = slot.priority.load(Ordering::Acquire);
-        let base = slot.base_priority.load(Ordering::Acquire);
+        let prio = slot.priority.load(Ordering::SeqCst);
+        let base = slot.base_priority.load(Ordering::SeqCst);
         prio != base || base == u8::MAX
     }
 
@@ -686,6 +896,7 @@ impl SyncTable {
         if let Some(old_owner) = lock.pi_owner {
             if old_owner != owner {
                 self.transfer_mutex_pi_owner(mutex_addr, old_owner, owner, &lock.waiters);
+                std::sync::atomic::fence(Ordering::SeqCst);
                 if self.may_be_pi_boosted(old_owner) {
                     deboost = Some(old_owner);
                 }
@@ -870,12 +1081,14 @@ impl SyncTable {
     /// Sharded `svcArbitrateLock` (`0x1A`): checks `*address` under the address's
     /// shard lock and only acquires `KernelContext` when the thread must block.
     ///
-    /// Keeps `SyncShard` held across `block_sharded_waiter_for_gen` and
-    /// authoritative priority-inheritance checks (strict lock order
-    /// `SyncShard -> KernelContext`) so no concurrent `svcSetThreadPriority`,
-    /// transitive PI, or `0x1B` unlock can observe `tid` queued while still
-    /// runnable or with stale mirrored priorities. Returns `true` if `tid` was
-    /// blocked.
+    /// Holds `SyncShard` across `hooks.with_kernel` ONLY when mirrored
+    /// priorities indicate a PI boost or an old PI owner needs deboosting.
+    /// Unboosted locks publish `BS_PRE_BLOCK`, drop `SyncShard` before
+    /// pre-kernel spinning and `KernelContext`, and pair an authoritative
+    /// `KernelContext` PI check with `pop_mutex_handoff` via a Dekker
+    /// `fence(SeqCst)` so stale mirrored priorities and concurrent unlocks
+    /// never lose a boost or leave an unlocked owner permanently boosted.
+    /// Returns `true` if `tid` was blocked.
     pub fn arbitrate_lock<G: GuestContext, H: KernelSyncHooks>(
         &self,
         guest: &G,
@@ -900,7 +1113,7 @@ impl SyncTable {
         let wait_gen = self.advance_wake_gen(tid);
 
         let mut deboost_old_owner = None;
-        let lock = shard.mutexes.entry(address).or_default();
+        let lock = shard.mutexes.get_or_insert_default(address);
         if let Some(owner) = owner_tid {
             deboost_old_owner = self.assign_mutex_pi_owner(address, lock, owner);
             self.slot(owner).add_held_waiter(address, tid);
@@ -915,39 +1128,104 @@ impl SyncTable {
         let mirrored_need_pi = owner_tid
             .is_some_and(|owner| waiter_prio < self.slot(owner).priority.load(Ordering::Acquire));
 
-        // Strict lock order: `SyncShard` -> `KernelContext`. Hold `shard`
-        // across `block_sharded_waiter_for_gen` and authoritative PI checks so
-        // (1) a concurrent `svcSetThreadPriority(tid)` or transitive PI cannot
-        // observe `tid.is_runnable() == true` after `tid` joined `lock.waiters`
-        // and stop before boosting `owner`, (2) live `KernelContext` priorities
-        // catch any concurrent `svcSetThreadPriority(owner, lower_prio)` racing
-        // with mirrored `slot.priority`, and (3) `pop_mutex_handoff` observes
-        // the boosted priority before checking `may_be_pi_boosted`.
+        if mirrored_need_pi || deboost_old_owner.is_some() {
+            // Strict lock order: `SyncShard` -> `KernelContext`. Hold `shard`
+            // across `block_sharded_waiter_for_gen` and PI updates when boost
+            // or old-owner deboost is needed so `pop_mutex_handoff` observes
+            // the boosted priority atomically.
+            slot.block_state
+                .store(pack_block_state(wait_gen, BS_IN_KERNEL), Ordering::Release);
+            let mut blocked = false;
+            hooks.with_kernel(|kernel| {
+                blocked =
+                    kernel.block_sharded_waiter_for_gen(tid, false, WaitKind::Plain, wait_gen);
+                if let Some(old_owner) = deboost_old_owner {
+                    kernel.update_priority_inheritance_pub(old_owner, None);
+                }
+                if let Some(owner) = owner_tid {
+                    let need_pi = mirrored_need_pi
+                        || kernel
+                            .thread(tid)
+                            .zip(kernel.thread(owner))
+                            .is_some_and(|(w, o)| w.priority < o.priority);
+                    if need_pi {
+                        kernel.update_priority_inheritance_pub(owner, None);
+                    }
+                }
+            });
+            drop(shard);
+            return blocked;
+        }
+
+        // Unboosted path: publish `BS_PRE_BLOCK` and drop `shard` BEFORE
+        // spinning / acquiring `KernelContext` so concurrent `0x1B` unlocks
+        // never convoy behind `kernel.lock()` and can hand off lock-free.
+        slot.block_state
+            .store(pack_block_state(wait_gen, BS_PRE_BLOCK), Ordering::Release);
+        drop(shard);
+
+        if slot
+            .try_finish_pre_kernel_wait(hooks, wait_gen, true)
+            .is_some()
+        {
+            return false;
+        }
+        if self.current_wake_gen(tid) != wait_gen {
+            return false;
+        }
+
         let mut blocked = false;
         hooks.with_kernel(|kernel| {
             blocked = kernel.block_sharded_waiter_for_gen(tid, false, WaitKind::Plain, wait_gen);
-            if let Some(old_owner) = deboost_old_owner {
-                kernel.update_priority_inheritance_pub(old_owner, None);
-            }
-            if let Some(owner) = owner_tid {
-                let need_pi = mirrored_need_pi
-                    || kernel
-                        .thread(tid)
-                        .zip(kernel.thread(owner))
-                        .is_some_and(|(w, o)| w.priority < o.priority);
-                if need_pi {
-                    kernel.update_priority_inheritance_pub(owner, None);
-                }
+            if blocked {
+                self.reconcile_unboosted_lock_pi(kernel, tid, wait_gen);
             }
         });
-        drop(shard);
         blocked
     }
 
+    /// Authoritative `KernelContext` PI check for unboosted `arbitrate_lock`
+    /// closing stale mirrored priorities and concurrent `svcSetThreadPriority`
+    /// races. Paired via Dekker `fence(SeqCst)` with `pop_mutex_handoff`'s
+    /// `may_be_pi_boosted` so a concurrent `0x1B` unlock never leaves
+    /// `live_owner` permanently boosted.
+    fn reconcile_unboosted_lock_pi(
+        &self,
+        kernel: &mut KernelContext,
+        tid: ThreadId,
+        wait_gen: u64,
+    ) {
+        for _ in 0..4 {
+            let Some(live_owner) = self.waiting_owner(tid) else {
+                break;
+            };
+            let need_pi = kernel
+                .thread(tid)
+                .zip(kernel.thread(live_owner))
+                .is_some_and(|(w, o)| w.priority < o.priority);
+            if !need_pi {
+                break;
+            }
+            kernel.update_priority_inheritance_pub(live_owner, None);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if self.current_wake_gen(tid) != wait_gen {
+                kernel.update_priority_inheritance_pub(live_owner, None);
+                break;
+            }
+            if self.waiting_owner(tid) != Some(live_owner) {
+                kernel.update_priority_inheritance_pub(live_owner, None);
+                continue;
+            }
+            break;
+        }
+    }
+
     /// Sharded `svcArbitrateUnlock` (`0x1B`): releases the address-keyed mutex
-    /// under its shard lock, dropping the shard before invoking `KernelContext`,
-    /// and bypassing `KernelContext` completely when zero waiters remain and no
-    /// PI de-boost is needed.
+    /// under its shard lock, writes the guest lock word, attempts a lock-free
+    /// `BS_PRE_BLOCK -> BS_WOKEN_PRE` handoff, drops the shard before invoking
+    /// `KernelContext`, and bypasses `KernelContext` completely when zero
+    /// waiters remain (or the popped waiter won `BS_WOKEN_PRE`) and no PI
+    /// adjustment is needed.
     pub fn arbitrate_unlock<G: GuestContext, H: KernelSyncHooks>(
         &self,
         guest: &mut G,
@@ -957,8 +1235,7 @@ impl SyncTable {
     ) {
         let shard_idx = sync_shard_index(address);
         let mut shard = self.shards[shard_idx].lock();
-        let (mutex_word, unlock_action) = self.pop_mutex_handoff(&mut shard, address);
-        guest.atomic_store_u32(address, mutex_word);
+        let unlock_action = self.pop_mutex_handoff(guest, &mut shard, address);
         drop(shard);
         if unlock_action.needs_kernel() {
             hooks.with_kernel(|kernel| {
@@ -969,7 +1246,8 @@ impl SyncTable {
 
     /// Sharded `svcWaitProcessWideKeyAtomic` (`0x1C`): locks both shards in
     /// ascending order, registers the condvar waiter, releases the mutex, and
-    /// blocks `tid` atomically under `KernelContext`.
+    /// completes lock-free via `BS_PRE_BLOCK -> BS_WOKEN_PRE` when signaled
+    /// before committing `BS_IN_KERNEL`.
     pub fn condvar_wait<G: GuestContext, H: KernelSyncHooks>(
         &self,
         guest: &mut G,
@@ -984,11 +1262,7 @@ impl SyncTable {
             timeout,
         } = req;
         if (mutex & 3) != 0 || (cond_var & 3) != 0 {
-            return CondVarWaitOutcome {
-                result_x0: u64::from(invalid_address_code()),
-                blocked: false,
-                wait_gen: 0,
-            };
+            return CondVarWaitOutcome::unblocked(u64::from(invalid_address_code()));
         }
         let slot = self.slot(tid);
         slot.user_mutex_tag.store(tag, Ordering::Release);
@@ -997,11 +1271,7 @@ impl SyncTable {
             // Zero timeout releases the mutex and immediately returns `TimedOut`
             // without registering on `cond_var` or blocking.
             self.arbitrate_unlock(guest, hooks, tid, mutex);
-            return CondVarWaitOutcome {
-                result_x0: u64::from(timed_out_code()),
-                blocked: false,
-                wait_gen: 0,
-            };
+            return CondVarWaitOutcome::unblocked(u64::from(timed_out_code()));
         }
 
         let s_m = sync_shard_index(mutex);
@@ -1010,14 +1280,15 @@ impl SyncTable {
 
         let wait_gen = self.advance_wake_gen(tid);
         let has_timeout = timeout > 0 && timeout < SENTINEL_INFINITE_TIMEOUT_NS;
+        slot.block_state
+            .store(pack_block_state(wait_gen, BS_PRE_BLOCK), Ordering::Release);
 
         // Announce waiter into shared bucket counter BEFORE storing `*cond_var = 1`
         // so `try_signal_idle_condvar` cannot clobber the published word.
         announce_condvar_waiter_in_buckets(&self.condvar_bucket_counts, cond_var);
         two.shard_b_mut()
             .condvars
-            .entry(cond_var)
-            .or_default()
+            .get_or_insert_default(cond_var)
             .push(tid);
         slot.wait_mutex_addr.store(mutex, Ordering::Release);
         slot.wait_has_timeout.store(has_timeout, Ordering::Release);
@@ -1025,24 +1296,26 @@ impl SyncTable {
         slot.wait_state.store(WAIT_STATE_CONDVAR, Ordering::Release);
         guest.atomic_store_u32(cond_var, 1);
 
-        let (mutex_word, unlock_action) = self.pop_mutex_handoff(two.shard_a_mut(), mutex);
-        guest.atomic_store_u32(mutex, mutex_word);
+        let unlock_action = self.pop_mutex_handoff(guest, two.shard_a_mut(), mutex);
 
         // Release BOTH `shard_a` (mutex) and `shard_b` (condvar) BEFORE
-        // acquiring `KernelContext` so concurrent `0x1D` signals on `cond_var`
-        // never stall behind the global kernel lock. `wait_gen` guards the
-        // window: if a racing `0x1D`/`0x1B`/timeout already popped `tid` and
-        // advanced `wake_gen`, we skip blocking (and skip `KernelContext`
-        // completely when `!unlock_action.needs_kernel()`).
+        // pre-kernel spinning or acquiring `KernelContext` so concurrent `0x1D`
+        // signals on `cond_var` never stall behind the global kernel lock.
         drop(two);
+
+        let allow_spin = !unlock_action.needs_kernel();
+        if let Some(result) = slot.try_finish_pre_kernel_wait(hooks, wait_gen, allow_spin) {
+            if unlock_action.needs_kernel() {
+                hooks.with_kernel(|kernel| {
+                    unlock_action.apply_in_kernel(kernel, Some(tid));
+                });
+            }
+            return CondVarWaitOutcome::unblocked(u64::from(result));
+        }
 
         if !unlock_action.needs_kernel() && self.current_wake_gen(tid) != wait_gen {
             let result = slot.pending_wake_result.load(Ordering::Acquire);
-            return CondVarWaitOutcome {
-                result_x0: u64::from(result),
-                blocked: false,
-                wait_gen: 0,
-            };
+            return CondVarWaitOutcome::unblocked(u64::from(result));
         }
 
         let mut blocked = false;
@@ -1054,11 +1327,7 @@ impl SyncTable {
 
         if !blocked {
             let result = slot.pending_wake_result.load(Ordering::Acquire);
-            return CondVarWaitOutcome {
-                result_x0: u64::from(result),
-                blocked: false,
-                wait_gen: 0,
-            };
+            return CondVarWaitOutcome::unblocked(u64::from(result));
         }
 
         CondVarWaitOutcome {
@@ -1188,11 +1457,21 @@ impl SyncTable {
         let slot = self.slot(tid);
         let wait_gen = self.advance_wake_gen(tid);
         let has_timeout = timeout > 0 && timeout < SENTINEL_INFINITE_TIMEOUT_NS;
-        shard.arbiters.entry(address).or_default().push(tid);
+        slot.block_state
+            .store(pack_block_state(wait_gen, BS_PRE_BLOCK), Ordering::Release);
+        shard.arbiters.get_or_insert_default(address).push(tid);
         slot.wait_has_timeout.store(has_timeout, Ordering::Release);
         slot.wait_addr.store(address, Ordering::Release);
         slot.wait_state.store(WAIT_STATE_ARBITER, Ordering::Release);
         drop(shard);
+
+        if let Some(result) = slot.try_finish_pre_kernel_wait(hooks, wait_gen, true) {
+            return ArbiterWaitOutcome {
+                result_x0: u64::from(result),
+                blocked: false,
+                wait_gen: 0,
+            };
+        }
 
         if self.current_wake_gen(tid) != wait_gen {
             let result = slot.pending_wake_result.load(Ordering::Acquire);
@@ -1249,29 +1528,23 @@ impl SyncTable {
         let shard_idx = sync_shard_index(address);
         let mut shard = self.shards[shard_idx].lock();
 
-        if sig_type == 1 {
-            let expected = u32::from_ne_bytes(value.to_ne_bytes());
-            let next = u32::from_ne_bytes(value.wrapping_add(1).to_ne_bytes());
-            if !matches!(
-                guest.atomic_compare_exchange_u32(address, expected, next),
-                Some(Ok(_))
-            ) {
-                drop(shard);
-                return u64::from(invalid_state_code());
-            }
-        } else if sig_type == 2 {
-            let waiting_len = shard.arbiters.get(&address).map_or(0, InlineWaiters::len);
-            let waiting = i32::try_from(waiting_len).unwrap_or(i32::MAX);
-            let addend = if waiting > 0 {
-                if count <= 0 {
-                    -2
-                } else if waiting <= count {
-                    -1
-                } else {
-                    0
-                }
-            } else {
+        if sig_type != 0 {
+            let addend = if sig_type == 1 {
                 1
+            } else {
+                let waiting_len = shard.arbiters.get(address).map_or(0, InlineWaiters::len);
+                let waiting = i32::try_from(waiting_len).unwrap_or(i32::MAX);
+                if waiting > 0 {
+                    if count <= 0 {
+                        -2
+                    } else if waiting <= count {
+                        -1
+                    } else {
+                        0
+                    }
+                } else {
+                    1
+                }
             };
             let expected = u32::from_ne_bytes(value.to_ne_bytes());
             let next = u32::from_ne_bytes(value.wrapping_add(addend).to_ne_bytes());
@@ -1284,31 +1557,50 @@ impl SyncTable {
             }
         }
 
-        let mut stack_buf = [(0 as ThreadId, 0u64); 8];
-        let mut stack_len = 0usize;
-        let mut overflow: Vec<(ThreadId, u64)> = Vec::new();
+        let mut popped_stack = [0 as ThreadId; 8];
+        let mut popped_len = 0usize;
+        let mut popped_overflow: Vec<ThreadId> = Vec::new();
         let mut popped = 0u32;
 
+        // Finalize each waiter's `pending_wake_result` and `wait_state = WAIT_STATE_NONE`
+        // BEFORE decrementing `arbiter_bucket_counts` and BEFORE calling
+        // `advance_wake_gen(wtid)` (which is the single atomic release point for
+        // spinning pre-kernel waiters).
         self.pop_priority_waiters(&mut shard.arbiters, address, count, |wtid| {
             let wslot = self.slot(wtid);
             wslot.pending_wake_result.store(0, Ordering::Release);
-            let wake_gen = self.advance_wake_gen(wtid);
             wslot.wait_state.store(WAIT_STATE_NONE, Ordering::Release);
             popped += 1;
-            if stack_len < stack_buf.len() {
-                stack_buf[stack_len] = (wtid, wake_gen);
-                stack_len += 1;
+            if popped_len < popped_stack.len() {
+                popped_stack[popped_len] = wtid;
+                popped_len += 1;
             } else {
-                overflow.push((wtid, wake_gen));
+                popped_overflow.push(wtid);
             }
         });
+        let mut stack_buf = [(0 as ThreadId, 0u64); 8];
+        let mut stack_len = 0usize;
+        let mut overflow: Vec<(ThreadId, u64)> = Vec::new();
         if popped > 0 {
             self.arbiter_bucket_counts[arbiter_bucket_index(address)]
                 .fetch_sub(popped, Ordering::Release);
+            for &wtid in &popped_stack[..popped_len] {
+                let wgen = self.advance_wake_gen(wtid);
+                if !self.slot(wtid).try_wake_pre_kernel(wgen - 1) {
+                    stack_buf[stack_len] = (wtid, wgen);
+                    stack_len += 1;
+                }
+            }
+            for wtid in popped_overflow {
+                let wgen = self.advance_wake_gen(wtid);
+                if !self.slot(wtid).try_wake_pre_kernel(wgen - 1) {
+                    overflow.push((wtid, wgen));
+                }
+            }
         }
         drop(shard);
 
-        if popped == 0 {
+        if stack_len == 0 && overflow.is_empty() {
             return 0;
         }
         hooks.with_kernel(|kernel| {
@@ -1338,12 +1630,16 @@ impl SyncTable {
         let slot = self.slot(tid);
         let mut transit_spins = 0u32;
         loop {
-            // Read `wait_state` BEFORE `wake_gen`: wakers advance `wake_gen`
-            // (`AcqRel`) before clearing `wait_state` to `WAIT_STATE_NONE`
-            // (`Release`) and dropping the shard. Checking in reverse order
-            // guarantees that observing `WAIT_STATE_NONE` after a sharded wake
-            // also observes the new `wake_gen` and returns `Some(false)` rather
-            // than falling back to `KernelContext` before the wake lands.
+            // Read `wait_state` BEFORE `wake_gen`: wakers clear `wait_state`
+            // to `WAIT_STATE_NONE` (`Release`) and then advance `wake_gen`
+            // (`AcqRel`) before dropping the shard, so `advance_wake_gen` is
+            // the single atomic release point for spinning pre-kernel waiters
+            // (preventing trailing `wait_state = WAIT_STATE_NONE` stores from
+            // clobbering a subsequent wait on another shard). After `drop(shard)`
+            // any racing timeout sees `wake_gen != generation` and returns
+            // `Some(false)` lock-free; in the ~2 ns window between the two
+            // stores while the waker holds the shard, returning `None` falls
+            // back harmlessly to the legacy kernel check (returning `false`).
             let state = slot.wait_state.load(Ordering::Acquire);
             if slot.wake_gen.load(Ordering::Acquire) != generation {
                 return Some(false);
@@ -1410,12 +1706,12 @@ impl SyncTable {
             return false;
         }
         let mut removed = false;
-        if let Some(queue) = shard.arbiters.get_mut(&addr) {
+        if let Some(queue) = shard.arbiters.get_mut(addr) {
             let before = queue.len();
             queue.retain(|&wtid| wtid != tid);
             removed = queue.len() != before;
             if queue.is_empty() {
-                shard.arbiters.remove(&addr);
+                shard.arbiters.remove(addr);
             }
         }
         if !removed {
@@ -1425,9 +1721,13 @@ impl SyncTable {
         self.arbiter_bucket_counts[arbiter_bucket_index(addr)].fetch_sub(1, Ordering::Release);
         slot.pending_wake_result
             .store(timed_out_code(), Ordering::Release);
-        let wake_gen = self.advance_wake_gen(tid);
         slot.wait_state.store(WAIT_STATE_NONE, Ordering::Release);
+        let wake_gen = self.advance_wake_gen(tid);
+        let woke_fast = slot.try_wake_pre_kernel(wake_gen - 1);
         drop(shard);
+        if woke_fast {
+            return true;
+        }
         let mut woke = false;
         hooks.with_kernel(|kernel| {
             woke = kernel.complete_sharded_timeout_with_gen(tid, generation, wake_gen);
@@ -1449,12 +1749,12 @@ impl SyncTable {
             return false;
         }
         let mut removed = false;
-        if let Some(queue) = shard.condvars.get_mut(&addr) {
+        if let Some(queue) = shard.condvars.get_mut(addr) {
             let before = queue.len();
             queue.retain(|&wtid| wtid != tid);
             removed = queue.len() != before;
             if queue.is_empty() {
-                shard.condvars.remove(&addr);
+                shard.condvars.remove(addr);
             }
         }
         if !removed {
@@ -1464,9 +1764,13 @@ impl SyncTable {
         self.condvar_bucket_counts[arbiter_bucket_index(addr)].fetch_sub(1, Ordering::Release);
         slot.pending_wake_result
             .store(timed_out_code(), Ordering::Release);
-        let wake_gen = self.advance_wake_gen(tid);
         slot.wait_state.store(WAIT_STATE_NONE, Ordering::Release);
+        let wake_gen = self.advance_wake_gen(tid);
+        let woke_fast = slot.try_wake_pre_kernel(wake_gen - 1);
         drop(shard);
+        if woke_fast {
+            return true;
+        }
         let mut woke = false;
         hooks.with_kernel(|kernel| {
             woke = kernel.complete_sharded_timeout_with_gen(tid, generation, wake_gen);
@@ -1489,7 +1793,7 @@ impl SyncTable {
         }
         let mut removed = false;
         let mut old_owner = None;
-        if let Some(lock) = shard.mutexes.get_mut(&addr) {
+        if let Some(lock) = shard.mutexes.get_mut(addr) {
             let before = lock.waiters.len();
             lock.waiters.retain(|&wtid| wtid != tid);
             removed = lock.waiters.len() != before;
@@ -1497,7 +1801,7 @@ impl SyncTable {
                 old_owner = lock.pi_owner;
                 if lock.waiters.is_empty() {
                     lock.pi_owner = None;
-                    shard.mutexes.remove(&addr);
+                    shard.mutexes.remove(addr);
                 }
             }
         }
@@ -1510,14 +1814,25 @@ impl SyncTable {
         }
         slot.pending_wake_result
             .store(timed_out_code(), Ordering::Release);
-        let wake_gen = self.advance_wake_gen(tid);
         slot.waiting_owner.store(0, Ordering::Release);
         slot.wait_state.store(WAIT_STATE_NONE, Ordering::Release);
+        let wake_gen = self.advance_wake_gen(tid);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let deboost_owner = old_owner.filter(|&o| self.may_be_pi_boosted(o));
+        let woke_fast = slot.try_wake_pre_kernel(wake_gen - 1);
         drop(shard);
+        if woke_fast {
+            if let Some(owner) = deboost_owner {
+                hooks.with_kernel(|kernel| {
+                    kernel.update_priority_inheritance_pub(owner, None);
+                });
+            }
+            return true;
+        }
         let mut woke = false;
         hooks.with_kernel(|kernel| {
             woke = kernel.complete_sharded_timeout_with_gen(tid, generation, wake_gen);
-            if let Some(owner) = old_owner {
+            if let Some(owner) = deboost_owner {
                 kernel.update_priority_inheritance_pub(owner, None);
             }
         });
@@ -1557,12 +1872,12 @@ impl SyncTable {
             match cur_state {
                 WAIT_STATE_CONDVAR => {
                     let mut removed = false;
-                    if let Some(queue) = shard.condvars.get_mut(&addr) {
+                    if let Some(queue) = shard.condvars.get_mut(addr) {
                         let before = queue.len();
                         queue.retain(|&wtid| wtid != tid);
                         removed = queue.len() != before;
                         if queue.is_empty() {
-                            shard.condvars.remove(&addr);
+                            shard.condvars.remove(addr);
                         }
                     }
                     if removed {
@@ -1575,12 +1890,12 @@ impl SyncTable {
                 }
                 WAIT_STATE_ARBITER => {
                     let mut removed = false;
-                    if let Some(queue) = shard.arbiters.get_mut(&addr) {
+                    if let Some(queue) = shard.arbiters.get_mut(addr) {
                         let before = queue.len();
                         queue.retain(|&wtid| wtid != tid);
                         removed = queue.len() != before;
                         if queue.is_empty() {
-                            shard.arbiters.remove(&addr);
+                            shard.arbiters.remove(addr);
                         }
                     }
                     if removed {
@@ -1593,14 +1908,14 @@ impl SyncTable {
                 }
                 WAIT_STATE_MUTEX | WAIT_STATE_CONDVAR_MUTEX => {
                     let mut old_owner = None;
-                    if let Some(lock) = shard.mutexes.get_mut(&addr) {
+                    if let Some(lock) = shard.mutexes.get_mut(addr) {
                         let before = lock.waiters.len();
                         lock.waiters.retain(|&wtid| wtid != tid);
                         if lock.waiters.len() != before {
                             old_owner = lock.pi_owner;
                             if lock.waiters.is_empty() {
                                 lock.pi_owner = None;
-                                shard.mutexes.remove(&addr);
+                                shard.mutexes.remove(addr);
                             }
                         }
                     }
@@ -1654,7 +1969,7 @@ impl SyncTable {
             match guest.atomic_compare_exchange_u32(mutex_addr, mutex_value, new_value) {
                 Some(Ok(_)) => {
                     if let Some(owner) = owner_tid {
-                        let lock = shard.mutexes.entry(mutex_addr).or_default();
+                        let lock = shard.mutexes.get_or_insert_default(mutex_addr);
                         let deboost_old_owner = self.assign_mutex_pi_owner(mutex_addr, lock, owner);
                         lock.waiters.push(waiter_tid);
                         self.slot(owner).add_held_waiter(mutex_addr, waiter_tid);
@@ -1693,17 +2008,19 @@ impl SyncTable {
         };
 
         if let Some(result) = wake_result {
-            // Publish `pending_wake_result` and advance `wake_gen` BEFORE
-            // clearing `WAIT_STATE_TRANSIT` and dropping `shard` so any racing
-            // timeout returns `Some(false)` and any racing `0x1C` caller that
-            // has not yet entered `KernelContext` observes the exact result.
+            // Publish `pending_wake_result` and clear `wait_state` strictly
+            // BEFORE `advance_wake_gen` releases the spinning pre-kernel waiter
+            // (note: `*mutex_addr` already holds `tag`).
             slot_w.pending_wake_result.store(result, Ordering::Release);
-            let wake_gen = self.advance_wake_gen(waiter_tid);
             slot_w.wait_state.store(WAIT_STATE_NONE, Ordering::Release);
+            let wake_gen = self.advance_wake_gen(waiter_tid);
+            let woke_fast = slot_w.try_wake_pre_kernel(wake_gen - 1);
             drop(shard);
-            hooks.with_kernel(|kernel| {
-                kernel.wake_sharded_waiter_with_gen(waiter_tid, result, wake_gen);
-            });
+            if !woke_fast {
+                hooks.with_kernel(|kernel| {
+                    kernel.wake_sharded_waiter_with_gen(waiter_tid, result, wake_gen);
+                });
+            }
         } else {
             drop(shard);
         }
@@ -1740,16 +2057,16 @@ impl SyncTable {
 
     fn pop_priority_waiters(
         &self,
-        queues: &mut FastIntMap<u64, InlineWaiters<ThreadId>>,
+        queues: &mut SmallAddrMap<InlineWaiters<ThreadId>>,
         address: u64,
         count: i32,
         mut on_pop: impl FnMut(ThreadId),
     ) {
-        let Some(queue) = queues.get_mut(&address) else {
+        let Some(queue) = queues.get_mut(address) else {
             return;
         };
         if queue.is_empty() {
-            queues.remove(&address);
+            queues.remove(address);
             return;
         }
         // Use live dynamic priority for each queued waiter in case PI changed it.
@@ -1765,7 +2082,7 @@ impl SyncTable {
             }
             let woken = queue.remove(best_idx);
             if queue.is_empty() {
-                queues.remove(&address);
+                queues.remove(address);
             }
             on_pop(woken);
             return;
@@ -1779,7 +2096,7 @@ impl SyncTable {
             return;
         }
         if take == queue.len() {
-            let mut drained = queues.remove(&address).unwrap_or_default();
+            let mut drained = queues.remove(address).unwrap_or_default();
             drained.drain_sorted_by_key(
                 |&wtid| usize::from(self.slot(wtid).priority.load(Ordering::Acquire)),
                 on_pop,
@@ -1799,40 +2116,38 @@ impl SyncTable {
             on_pop(queue.remove(best_idx));
         }
         if queue.is_empty() {
-            queues.remove(&address);
+            queues.remove(address);
         }
     }
 
-    fn pop_mutex_handoff(
+    fn pop_mutex_handoff<G: GuestContext>(
         &self,
+        guest: &mut G,
         shard: &mut SyncShardState,
         address: u64,
-    ) -> (u32, MutexUnlockAction) {
-        let Some(lock) = shard.mutexes.get_mut(&address) else {
-            return (0, MutexUnlockAction::EMPTY);
+    ) -> MutexUnlockAction {
+        let Some(lock) = shard.mutexes.get_mut(address) else {
+            guest.atomic_store_u32(address, 0);
+            return MutexUnlockAction::EMPTY;
         };
         let old_pi_owner = lock.pi_owner;
-        let deboost_old_owner = old_pi_owner.filter(|&old| self.may_be_pi_boosted(old));
         if lock.waiters.is_empty() {
             lock.pi_owner = None;
-            shard.mutexes.remove(&address);
+            shard.mutexes.remove(address);
             if let Some(old) = old_pi_owner {
                 self.slot(old).remove_all_for_mutex(address);
             }
-            return (
-                0,
-                MutexUnlockAction {
-                    deboost_old_owner,
-                    woken: None,
-                    wake_gen: 0,
-                    more_waiters: false,
-                    min_remaining_prio: u8::MAX,
-                },
-            );
+            guest.atomic_store_u32(address, 0);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            let deboost_old_owner = old_pi_owner.filter(|&old| self.may_be_pi_boosted(old));
+            return MutexUnlockAction {
+                deboost_old_owner,
+                ..MutexUnlockAction::EMPTY
+            };
         }
 
-        let best = if lock.waiters.len() == 1 {
-            lock.waiters.pop_front().expect("len == 1")
+        let (best, best_prio) = if lock.waiters.len() == 1 {
+            (lock.waiters.pop_front().expect("len == 1"), u8::MAX)
         } else {
             let mut best_idx = 0usize;
             let mut best_prio = self
@@ -1846,19 +2161,22 @@ impl SyncTable {
                     best_idx = i;
                 }
             }
-            lock.waiters.remove(best_idx)
+            (lock.waiters.remove(best_idx), best_prio)
         };
 
         if let Some(old) = old_pi_owner {
             self.slot(old).remove_all_for_mutex(address);
         }
-        // Publish `pending_wake_result` and advance `wake_gen` under the shard
-        // BEFORE clearing `wait_state` to `WAIT_STATE_NONE` and dropping the
-        // shard, so any racing `try_timeout_for_generation` returns `Some(false)`
-        // and any racing `0x1C` caller observes `0` without blocking.
+        // Complete ALL slot cleanup (`user_mutex_tag.load`, `pending_wake_result`,
+        // `waiting_owner = 0`, `wait_state = WAIT_STATE_NONE`, `add_held_waiters_batch`)
+        // AND the guest mutex lock-word store strictly BEFORE `advance_wake_gen(best)`:
+        // `advance_wake_gen(best)` is the single atomic release point for a spinning
+        // pre-kernel waiter (`current_wake_gen != wait_gen`), so `best` must NEVER
+        // resume guest userspace while `*address` or `best_slot.wait_state` is still
+        // pending writes from this waker.
         let best_slot = self.slot(best);
+        let tag = best_slot.user_mutex_tag.load(Ordering::Acquire);
         best_slot.pending_wake_result.store(0, Ordering::Release);
-        let wake_gen = self.advance_wake_gen(best);
         best_slot.waiting_owner.store(0, Ordering::Release);
         best_slot
             .wait_state
@@ -1877,26 +2195,34 @@ impl SyncTable {
             min_p
         } else {
             lock.pi_owner = None;
-            shard.mutexes.remove(&address);
+            shard.mutexes.remove(address);
             u8::MAX
         };
 
-        let tag = best_slot.user_mutex_tag.load(Ordering::Acquire);
         let word = if more_waiters {
             tag | MUTEX_HAS_LISTENERS_MASK
         } else {
             tag
         };
-        (
-            word,
-            MutexUnlockAction {
-                deboost_old_owner,
-                woken: Some(best),
-                wake_gen,
-                more_waiters,
-                min_remaining_prio,
-            },
-        )
+        guest.atomic_store_u32(address, word);
+
+        // Single atomic release point for `best`, followed by the Dekker fence
+        // paired with unboosted `arbitrate_lock`'s `reconcile_unboosted_lock_pi`
+        // and the generation-tagged `BS_PRE_BLOCK -> BS_WOKEN_PRE` handoff.
+        let wake_gen = self.advance_wake_gen(best);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let deboost_old_owner = old_pi_owner.filter(|&old| self.may_be_pi_boosted(old));
+        let woken_needs_kernel = !best_slot.try_wake_pre_kernel(wake_gen - 1);
+
+        MutexUnlockAction {
+            deboost_old_owner,
+            woken: Some(best),
+            woken_needs_kernel,
+            woken_prio: best_prio,
+            wake_gen,
+            more_waiters,
+            min_remaining_prio,
+        }
     }
 }
 
@@ -1904,6 +2230,8 @@ impl SyncTable {
 struct MutexUnlockAction {
     deboost_old_owner: Option<ThreadId>,
     woken: Option<ThreadId>,
+    woken_needs_kernel: bool,
+    woken_prio: u8,
     wake_gen: u64,
     more_waiters: bool,
     min_remaining_prio: u8,
@@ -1913,18 +2241,26 @@ impl MutexUnlockAction {
     const EMPTY: Self = Self {
         deboost_old_owner: None,
         woken: None,
+        woken_needs_kernel: false,
+        woken_prio: u8::MAX,
         wake_gen: 0,
         more_waiters: false,
         min_remaining_prio: u8::MAX,
     };
 
     const fn needs_kernel(&self) -> bool {
-        self.woken.is_some() || self.deboost_old_owner.is_some()
+        self.woken_needs_kernel
+            || self.deboost_old_owner.is_some()
+            || (self.woken.is_some()
+                && self.more_waiters
+                && self.min_remaining_prio < self.woken_prio)
     }
 
     fn apply_in_kernel(self, kernel: &mut KernelContext, current_tid: Option<ThreadId>) {
-        if let Some(next) = self.woken {
-            kernel.wake_sharded_waiter_with_gen(next, 0, self.wake_gen);
+        if self.woken_needs_kernel {
+            if let Some(next) = self.woken {
+                kernel.wake_sharded_waiter_with_gen(next, 0, self.wake_gen);
+            }
         }
         if let Some(old) = self.deboost_old_owner {
             if kernel
@@ -2226,13 +2562,15 @@ mod tests {
                 .to_ne_bytes(),
         );
         let sync_table = kernel.sync_table();
-        // Simulate a stale mirrored waiter priority (`44 >= 40`) racing with a
-        // concurrent priority raise (`20 < 40`) in `KernelContext`.
-        sync_table.sync_thread_priority(waiter, 44, 44, false);
-
         let mutex_addr = 0x1000u64;
         let shard_idx = sync_shard_index(mutex_addr);
-        let guest = WordGuest {
+
+        // 1. Stale mirrored waiter priority (`44 >= 40`) racing with a higher
+        //    authoritative priority (`20 < 40`) in `KernelContext`: unboosted
+        //    `arbitrate_lock` drops `SyncShard` BEFORE `with_kernel`, yet STILL
+        //    boosts `owner` to `20`, and `0x1B` cleanly restores `owner` to `40`.
+        sync_table.sync_thread_priority(waiter, 44, 44, false);
+        let mut guest = WordGuest {
             word: u64::from(owner_tag | MUTEX_HAS_LISTENERS_MASK),
             base: mutex_addr,
         };
@@ -2240,21 +2578,64 @@ mod tests {
             kernel: &mut kernel,
             table: &sync_table,
             shard_idx,
-            saw_shard_locked: false,
+            saw_shard_locked: true,
         };
         let blocked = sync_table.arbitrate_lock(
             &guest, &mut hooks, waiter, owner_tag, mutex_addr, waiter_tag,
         );
-        let saw_shard_locked = hooks.saw_shard_locked;
         assert!(blocked);
         assert!(
-            saw_shard_locked,
-            "arbitrate_lock must hold SyncShard across KernelContext"
+            !hooks.saw_shard_locked,
+            "unboosted arbitrate_lock must drop SyncShard before KernelContext"
         );
         assert!(sync_table.shards[shard_idx].inner.try_lock().is_some());
         assert!(!kernel.thread(waiter).unwrap().is_runnable());
         assert_eq!(kernel.thread(owner).unwrap().priority, 20);
         assert_eq!(sync_table.slot(owner).priority.load(Ordering::Acquire), 20);
+
+        let mut unlock_hooks = ShardCheckHooks {
+            kernel: &mut kernel,
+            table: &sync_table,
+            shard_idx,
+            saw_shard_locked: true,
+        };
+        sync_table.arbitrate_unlock(&mut guest, &mut unlock_hooks, owner, mutex_addr);
+        assert_eq!(kernel.thread(owner).unwrap().priority, 40);
+        assert_eq!(sync_table.slot(owner).priority.load(Ordering::Acquire), 40);
+        assert!(kernel.thread(waiter).unwrap().is_runnable());
+
+        // 2. When mirrored priority DOES require PI (`20 < 40`), `arbitrate_lock`
+        //    holds `SyncShard` across `with_kernel` and boosts `owner` atomically.
+        sync_table.sync_thread_priority(waiter, 20, 20, false);
+        guest.word = u64::from(owner_tag | MUTEX_HAS_LISTENERS_MASK);
+        let mut pi_hooks = ShardCheckHooks {
+            kernel: &mut kernel,
+            table: &sync_table,
+            shard_idx,
+            saw_shard_locked: false,
+        };
+        let blocked_pi = sync_table.arbitrate_lock(
+            &guest,
+            &mut pi_hooks,
+            waiter,
+            owner_tag,
+            mutex_addr,
+            waiter_tag,
+        );
+        assert!(blocked_pi);
+        assert!(
+            pi_hooks.saw_shard_locked,
+            "PI-boosted arbitrate_lock must hold SyncShard across KernelContext"
+        );
+        assert_eq!(kernel.thread(owner).unwrap().priority, 20);
+        let mut unlock_hooks2 = ShardCheckHooks {
+            kernel: &mut kernel,
+            table: &sync_table,
+            shard_idx,
+            saw_shard_locked: true,
+        };
+        sync_table.arbitrate_unlock(&mut guest, &mut unlock_hooks2, owner, mutex_addr);
+        assert_eq!(kernel.thread(owner).unwrap().priority, 40);
     }
 
     #[test]
@@ -2342,5 +2723,1078 @@ mod tests {
             );
             assert_eq!(kernel.thread(tid).unwrap().wait_has_timeout, expected);
         }
+    }
+
+    #[test]
+    fn small_addr_map_inline_overflow_and_disjointness() {
+        use super::SmallAddrMap;
+
+        let mut map: SmallAddrMap<u32> = SmallAddrMap::default();
+        // Fill all 4 inline slots without allocating `overflow`.
+        for i in 1u64..=4 {
+            *map.get_or_insert_default(i * 4) = u32::try_from(i * 10).unwrap();
+        }
+        assert!(map.overflow.is_none());
+        assert_eq!(map.get(4), Some(&10));
+        assert_eq!(map.get(16), Some(&40));
+
+        // 5th and 6th entries spill cleanly to `overflow`.
+        *map.get_or_insert_default(20) = 50;
+        *map.get_or_insert_default(24) = 60;
+        assert!(map.overflow.is_some());
+        assert_eq!(map.get(20), Some(&50));
+        assert_eq!(map.get(24), Some(&60));
+
+        // Removing an inline key frees a slot, yet `get_or_insert_default` for
+        // a key already in `overflow` MUST update the overflow entry rather than
+        // creating a duplicate in `inline`.
+        assert_eq!(map.remove(8), Some(20));
+        assert_eq!(map.get(8), None);
+        *map.get_or_insert_default(20) = 55;
+        assert_eq!(map.get(20), Some(&55));
+        assert_eq!(map.remove(20), Some(55));
+        assert_eq!(map.get(20), None);
+        assert_eq!(map.remove(4), Some(10));
+        assert_eq!(map.remove(16), Some(40));
+        assert_eq!(map.remove(12), Some(30));
+        assert_eq!(map.remove(24), Some(60));
+        assert_eq!(map.len, 0);
+    }
+
+    #[derive(Clone)]
+    struct AtomicPairGuest {
+        base: u64,
+        words: Arc<[AtomicU32; 2]>,
+    }
+
+    impl AtomicPairGuest {
+        fn new(base: u64, w0: u32, w1: u32) -> Self {
+            Self {
+                base,
+                words: Arc::new([AtomicU32::new(w0), AtomicU32::new(w1)]),
+            }
+        }
+
+        fn word(&self, address: u64) -> Option<&AtomicU32> {
+            match address.checked_sub(self.base)? {
+                0 => Some(&self.words[0]),
+                4 => Some(&self.words[1]),
+                _ => None,
+            }
+        }
+    }
+
+    impl GuestContext for AtomicPairGuest {
+        fn read_register(&self, _index: usize) -> u64 {
+            0
+        }
+        fn write_register(&mut self, _index: usize, _value: u64) {}
+        fn read_memory(&self, address: u64, len: usize) -> Vec<u8> {
+            let mut out = vec![0u8; len];
+            if len == 4 {
+                if let Some(w) = self.word(address) {
+                    out.copy_from_slice(&w.load(Ordering::Acquire).to_le_bytes());
+                }
+            }
+            out
+        }
+        fn write_memory(&mut self, address: u64, data: &[u8]) {
+            if data.len() == 4 {
+                if let Some(w) = self.word(address) {
+                    w.store(
+                        u32::from_le_bytes([data[0], data[1], data[2], data[3]]),
+                        Ordering::Release,
+                    );
+                }
+            }
+        }
+        fn atomic_load_u32(&self, address: u64) -> Option<u32> {
+            self.word(address).map(|w| w.load(Ordering::Acquire))
+        }
+        fn atomic_store_u32(&mut self, address: u64, value: u32) -> bool {
+            self.word(address).is_some_and(|w| {
+                w.store(value, Ordering::Release);
+                true
+            })
+        }
+        fn atomic_compare_exchange_u32(
+            &mut self,
+            address: u64,
+            current: u32,
+            new: u32,
+        ) -> Option<Result<u32, u32>> {
+            self.word(address)
+                .map(|w| w.compare_exchange(current, new, Ordering::AcqRel, Ordering::Acquire))
+        }
+    }
+
+    struct RegsGuest([u64; 8]);
+
+    impl GuestContext for RegsGuest {
+        fn read_register(&self, index: usize) -> u64 {
+            self.0.get(index).copied().unwrap_or(0)
+        }
+        fn write_register(&mut self, index: usize, value: u64) {
+            if let Some(slot) = self.0.get_mut(index) {
+                *slot = value;
+            }
+        }
+        fn read_memory(&self, _address: u64, len: usize) -> Vec<u8> {
+            vec![0; len]
+        }
+        fn write_memory(&mut self, _address: u64, _data: &[u8]) {}
+    }
+
+    struct LockedKernelHooks<'a> {
+        kernel: &'a Arc<parking_lot::Mutex<KernelContext>>,
+        wake_cv: &'a Arc<parking_lot::Condvar>,
+        spin_iters: u32,
+        kernel_calls: usize,
+    }
+
+    impl KernelSyncHooks for LockedKernelHooks<'_> {
+        fn with_kernel(&mut self, f: impl FnOnce(&mut KernelContext)) {
+            self.kernel_calls += 1;
+            let mut k = self.kernel.lock();
+            f(&mut k);
+            self.wake_cv.notify_all();
+        }
+
+        fn pre_kernel_spin_iters(&self) -> u32 {
+            self.spin_iters
+        }
+    }
+
+    struct DeterministicPreKernelHooks<'a> {
+        kernel: &'a Arc<parking_lot::Mutex<KernelContext>>,
+        wake_cv: &'a Arc<parking_lot::Condvar>,
+        in_pre_block: &'a Arc<std::sync::atomic::AtomicBool>,
+        waker_done: &'a Arc<std::sync::atomic::AtomicBool>,
+        kernel_calls: usize,
+        pre_kernel_wakes: usize,
+    }
+
+    impl KernelSyncHooks for DeterministicPreKernelHooks<'_> {
+        fn with_kernel(&mut self, f: impl FnOnce(&mut KernelContext)) {
+            self.kernel_calls += 1;
+            let mut k = self.kernel.lock();
+            f(&mut k);
+            self.wake_cv.notify_all();
+        }
+
+        fn pre_kernel_spin_iters(&self) -> u32 {
+            self.in_pre_block.store(true, Ordering::Release);
+            while !self.waker_done.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            1
+        }
+
+        fn on_pre_kernel_wake(&mut self) {
+            self.pre_kernel_wakes += 1;
+        }
+    }
+
+    fn wait_until_runnable(
+        kernel: &parking_lot::Mutex<KernelContext>,
+        wake_cv: &parking_lot::Condvar,
+        tid: super::ThreadId,
+    ) {
+        let mut k = kernel.lock();
+        while !k
+            .thread(tid)
+            .is_some_and(crate::threading::KThread::is_runnable)
+        {
+            wake_cv.wait(&mut k);
+        }
+    }
+
+    /// Concurrent `0x34 <-> 0x35` Dekker + `BS_PRE_BLOCK -> BS_WOKEN_PRE /
+    /// BS_IN_KERNEL` stress test: verifies zero lost wakeups across both fast
+    /// lock-free pre-kernel handoffs (zero `KernelContext` calls) and in-kernel
+    /// waits.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn arbiter_wait_signal_dekker_pre_kernel_handoff_stress() {
+        const ROUNDS: u32 = 300;
+        const ADDR: u64 = 0x5000;
+
+        let mut k = KernelContext::new(4);
+        let pid = k
+            .create_process(1, "arb_stress", KProcessCapabilities::default())
+            .unwrap();
+        let waiter = k.create_thread(pid, "waiter", 0, 0, 0, 44, 0);
+        k.start_thread(waiter);
+        let sync_table = k.sync_table();
+        let arbiter_buckets = k.arbiter_bucket_counts();
+        let bucket = arbiter_bucket_index(ADDR);
+        let kernel = Arc::new(parking_lot::Mutex::new(k));
+        let wake_cv = Arc::new(parking_lot::Condvar::new());
+        let guest = AtomicPairGuest::new(ADDR, 0, 0);
+
+        // 1. Deterministic pre-kernel `BS_PRE_BLOCK -> BS_WOKEN_PRE` handoff:
+        //    ZERO `KernelContext` locks on BOTH `0x34` waiter and `0x35` waker.
+        let in_pre_block = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waker_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let det_table = Arc::clone(&sync_table);
+        let det_kernel = Arc::clone(&kernel);
+        let det_cv = Arc::clone(&wake_cv);
+        let det_in = Arc::clone(&in_pre_block);
+        let det_done = Arc::clone(&waker_done);
+        let mut det_guest = guest.clone();
+        let det_waiter = std::thread::spawn(move || {
+            let mut hooks = DeterministicPreKernelHooks {
+                kernel: &det_kernel,
+                wake_cv: &det_cv,
+                in_pre_block: &det_in,
+                waker_done: &det_done,
+                kernel_calls: 0,
+                pre_kernel_wakes: 0,
+            };
+            let out = det_table.arbiter_wait(
+                &mut det_guest,
+                &mut hooks,
+                waiter,
+                ArbiterWaitRequest {
+                    address: ADDR,
+                    arb_type: 2,
+                    raw_value: 0,
+                    timeout: -1,
+                },
+            );
+            (out, hooks.kernel_calls, hooks.pre_kernel_wakes)
+        });
+        while !in_pre_block.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        let mut s_guest = guest.clone();
+        assert!(s_guest.atomic_store_u32(ADDR, 1));
+        let mut s_hooks = LockedKernelHooks {
+            kernel: &kernel,
+            wake_cv: &wake_cv,
+            spin_iters: 0,
+            kernel_calls: 0,
+        };
+        assert_eq!(
+            sync_table.arbiter_signal(&mut s_guest, &mut s_hooks, ADDR, 0, 0, 1),
+            0
+        );
+        waker_done.store(true, Ordering::Release);
+        let (det_out, w_kcalls, w_pre) = det_waiter.join().expect("det waiter");
+        assert_eq!(
+            det_out,
+            ArbiterWaitOutcome {
+                result_x0: 0,
+                blocked: false,
+                wait_gen: 0,
+            }
+        );
+        assert_eq!(
+            w_kcalls, 0,
+            "pre-kernel 0x34 waiter must skip KernelContext"
+        );
+        assert_eq!(
+            s_hooks.kernel_calls, 0,
+            "pre-kernel 0x35 waker must skip KernelContext"
+        );
+        assert_eq!(w_pre, 1);
+        assert_eq!(arbiter_buckets[bucket].load(Ordering::SeqCst), 0);
+
+        // 2. Concurrent Dekker stress mixing pre-kernel spin (`spin_iters = 32`)
+        //    and immediate `BS_IN_KERNEL` (`spin_iters = 0`) across 300 rounds.
+        let round_ready = Arc::new(AtomicU32::new(0));
+        let round_done = Arc::new(AtomicU32::new(0));
+
+        let w_table = Arc::clone(&sync_table);
+        let w_kernel = Arc::clone(&kernel);
+        let w_cv = Arc::clone(&wake_cv);
+        let mut w_guest = guest;
+        let w_ready = Arc::clone(&round_ready);
+        let w_done = Arc::clone(&round_done);
+        let w_thread = std::thread::spawn(move || {
+            for r in 1..=ROUNDS {
+                while w_ready.load(Ordering::Acquire) < r {
+                    std::hint::spin_loop();
+                }
+                let mut hooks = LockedKernelHooks {
+                    kernel: &w_kernel,
+                    wake_cv: &w_cv,
+                    spin_iters: if r % 2 == 0 { 32 } else { 0 },
+                    kernel_calls: 0,
+                };
+                let out = w_table.arbiter_wait(
+                    &mut w_guest,
+                    &mut hooks,
+                    waiter,
+                    ArbiterWaitRequest {
+                        address: ADDR,
+                        arb_type: 2,
+                        raw_value: 0,
+                        timeout: -1,
+                    },
+                );
+                if out.blocked {
+                    wait_until_runnable(&w_kernel, &w_cv, waiter);
+                } else {
+                    assert!(
+                        out.result_x0 == 0 || out.result_x0 == u64::from(invalid_state_code()),
+                        "unexpected arbiter_wait result: {:#x}",
+                        out.result_x0
+                    );
+                }
+                w_done.store(r, Ordering::Release);
+            }
+        });
+
+        for r in 1..=ROUNDS {
+            assert!(s_guest.atomic_store_u32(ADDR, 0));
+            round_ready.store(r, Ordering::Release);
+            if r % 3 == 0 {
+                std::thread::yield_now();
+            } else if r % 5 == 0 {
+                for _ in 0..8 {
+                    std::hint::spin_loop();
+                }
+            }
+            assert!(s_guest.atomic_store_u32(ADDR, 1));
+            // Exact Opt #5.1 Dekker check: Relaxed pre-check, full SeqCst
+            // fence + SeqCst load before skipping `arbiter_signal`.
+            let needs_signal = if arbiter_buckets[bucket].load(Ordering::Relaxed) == 0 {
+                std::sync::atomic::fence(Ordering::SeqCst);
+                arbiter_buckets[bucket].load(Ordering::SeqCst) != 0
+            } else {
+                true
+            };
+            if needs_signal {
+                assert_eq!(
+                    sync_table.arbiter_signal(&mut s_guest, &mut s_hooks, ADDR, 0, 0, 1),
+                    0
+                );
+            }
+            while round_done.load(Ordering::Acquire) < r {
+                std::hint::spin_loop();
+            }
+        }
+        w_thread.join().expect("stress waiter finished");
+        assert_eq!(arbiter_buckets[bucket].load(Ordering::SeqCst), 0);
+    }
+
+    /// `0x1C -> 0x1D (held mutex transfer) -> 0x1B` pre-kernel `BS_PRE_BLOCK ->
+    /// BS_WOKEN_PRE` handoff (zero `KernelContext` locks) plus 3-thread
+    /// concurrent `0x1C` / `0x1D -> 0x1B` / `try_timeout_for_generation` race.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn condvar_transfer_unlock_pre_kernel_handoff_vs_timeout_race() {
+        use super::CondVarWaitOutcome;
+        use crate::threading::WaitResultSlot;
+
+        const MUTEX_ADDR: u64 = 0x6000;
+        const CV_ADDR: u64 = 0x6004;
+        const ROUNDS: u32 = 200;
+
+        let mut k = KernelContext::new(4);
+        let pid = k
+            .create_process(1, "cv_handoff", KProcessCapabilities::default())
+            .unwrap();
+        let waiter = k.create_thread(pid, "waiter", 0, 0, 0, 44, 0);
+        let signaler = k.create_thread(pid, "signaler", 0, 0, 0, 44, 1);
+        k.start_thread(waiter);
+        k.start_thread(signaler);
+        let waiter_slot = Arc::new(WaitResultSlot::new());
+        k.attach_wait_result_slot(waiter, Arc::clone(&waiter_slot));
+        let waiter_tag =
+            u32::from_ne_bytes(k.generate_thread_handle(pid, waiter).unwrap().to_ne_bytes());
+        let signaler_tag = u32::from_ne_bytes(
+            k.generate_thread_handle(pid, signaler)
+                .unwrap()
+                .to_ne_bytes(),
+        );
+        let sync_table = k.sync_table();
+        let cv_buckets = k.condvar_bucket_counts();
+        let cv_bucket = arbiter_bucket_index(CV_ADDR);
+        let kernel = Arc::new(parking_lot::Mutex::new(k));
+        let wake_cv = Arc::new(parking_lot::Condvar::new());
+        let guest = AtomicPairGuest::new(MUTEX_ADDR, waiter_tag, 0);
+
+        // 1. Deterministic `0x1C -> 0x1D (held mutex transfer) -> 0x1B`:
+        //    `0x1D` transfers `waiter` without touching `block_state`, and
+        //    `0x1B` claims `BS_PRE_BLOCK -> BS_WOKEN_PRE` with ZERO kernel locks!
+        let in_pre_block = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waker_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let det_table = Arc::clone(&sync_table);
+        let det_kernel = Arc::clone(&kernel);
+        let det_cv = Arc::clone(&wake_cv);
+        let det_in = Arc::clone(&in_pre_block);
+        let det_done = Arc::clone(&waker_done);
+        let mut det_guest = guest.clone();
+        let det_waiter = std::thread::spawn(move || {
+            let mut hooks = DeterministicPreKernelHooks {
+                kernel: &det_kernel,
+                wake_cv: &det_cv,
+                in_pre_block: &det_in,
+                waker_done: &det_done,
+                kernel_calls: 0,
+                pre_kernel_wakes: 0,
+            };
+            let out = det_table.condvar_wait(
+                &mut det_guest,
+                &mut hooks,
+                waiter,
+                CondVarWaitRequest {
+                    mutex: MUTEX_ADDR,
+                    cond_var: CV_ADDR,
+                    tag: waiter_tag,
+                    timeout: -1,
+                },
+            );
+            (out, hooks.kernel_calls, hooks.pre_kernel_wakes)
+        });
+        while !in_pre_block.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        assert_eq!(guest.atomic_load_u32(MUTEX_ADDR), Some(0));
+        assert_eq!(
+            sync_table.slot(waiter).wait_state.load(Ordering::Acquire),
+            super::WAIT_STATE_CONDVAR
+        );
+        let mut s_guest = guest.clone();
+        assert!(s_guest.atomic_store_u32(MUTEX_ADDR, signaler_tag));
+        let mut s_hooks = LockedKernelHooks {
+            kernel: &kernel,
+            wake_cv: &wake_cv,
+            spin_iters: 0,
+            kernel_calls: 0,
+        };
+        sync_table.condvar_signal(&mut s_guest, &mut s_hooks, signaler, CV_ADDR, 1);
+        assert_eq!(
+            sync_table.slot(waiter).wait_state.load(Ordering::Acquire),
+            super::WAIT_STATE_CONDVAR_MUTEX
+        );
+        assert_eq!(s_hooks.kernel_calls, 0);
+        sync_table.arbitrate_unlock(&mut s_guest, &mut s_hooks, signaler, MUTEX_ADDR);
+        waker_done.store(true, Ordering::Release);
+        let (det_out, w_kcalls, w_pre) = det_waiter.join().expect("det cv waiter");
+        assert_eq!(
+            det_out,
+            CondVarWaitOutcome {
+                result_x0: 0,
+                blocked: false,
+                wait_gen: 0,
+            }
+        );
+        assert_eq!(
+            w_kcalls, 0,
+            "0x1C waiter must skip KernelContext on pre-kernel handoff"
+        );
+        assert_eq!(
+            s_hooks.kernel_calls, 0,
+            "0x1D+0x1B must skip KernelContext on pre-kernel handoff"
+        );
+        assert_eq!(w_pre, 1);
+        assert_eq!(guest.atomic_load_u32(MUTEX_ADDR), Some(waiter_tag));
+        assert_eq!(cv_buckets[cv_bucket].load(Ordering::SeqCst), 0);
+
+        // 2. Concurrent 3-thread race: `0x1C` (finite timeout) vs `0x1D -> 0x1B`
+        //    vs `try_timeout_for_generation` across 200 rounds.
+        let round_ready = Arc::new(AtomicU32::new(0));
+        let waiter_done = Arc::new(AtomicU32::new(0));
+        let signaler_done = Arc::new(AtomicU32::new(0));
+        let timeout_done = Arc::new(AtomicU32::new(0));
+        let waiter_outcome = Arc::new(AtomicU32::new(0));
+        let expected_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+        let w_table = Arc::clone(&sync_table);
+        let w_kernel = Arc::clone(&kernel);
+        let w_cv = Arc::clone(&wake_cv);
+        let mut w_guest = guest.clone();
+        let w_slot = Arc::clone(&waiter_slot);
+        let w_ready = Arc::clone(&round_ready);
+        let w_done = Arc::clone(&waiter_done);
+        let w_res = Arc::clone(&waiter_outcome);
+        let w_thread = std::thread::spawn(move || {
+            for r in 1..=ROUNDS {
+                while w_ready.load(Ordering::Acquire) < r {
+                    std::hint::spin_loop();
+                }
+                let mut hooks = LockedKernelHooks {
+                    kernel: &w_kernel,
+                    wake_cv: &w_cv,
+                    spin_iters: if r % 2 == 0 { 32 } else { 0 },
+                    kernel_calls: 0,
+                };
+                let out = w_table.condvar_wait(
+                    &mut w_guest,
+                    &mut hooks,
+                    waiter,
+                    CondVarWaitRequest {
+                        mutex: MUTEX_ADDR,
+                        cond_var: CV_ADDR,
+                        tag: waiter_tag,
+                        timeout: 1_000_000,
+                    },
+                );
+                let result_code = if out.blocked {
+                    wait_until_runnable(&w_kernel, &w_cv, waiter);
+                    w_slot.take().map_or(0, |(code, _)| code)
+                } else {
+                    u32::try_from(out.result_x0).unwrap_or(u32::MAX)
+                };
+                w_res.store(result_code, Ordering::Release);
+                w_done.store(r, Ordering::Release);
+            }
+        });
+
+        let sig_table = Arc::clone(&sync_table);
+        let sig_kernel = Arc::clone(&kernel);
+        let sig_cv = Arc::clone(&wake_cv);
+        let mut sig_guest = guest.clone();
+        let sig_ready = Arc::clone(&round_ready);
+        let sig_done = Arc::clone(&signaler_done);
+        let sig_thread = std::thread::spawn(move || {
+            let mut hooks = LockedKernelHooks {
+                kernel: &sig_kernel,
+                wake_cv: &sig_cv,
+                spin_iters: 0,
+                kernel_calls: 0,
+            };
+            for r in 1..=ROUNDS {
+                while sig_ready.load(Ordering::Acquire) < r {
+                    std::hint::spin_loop();
+                }
+                while !matches!(
+                    sig_guest.atomic_compare_exchange_u32(MUTEX_ADDR, 0, signaler_tag),
+                    Some(Ok(_))
+                ) {
+                    std::hint::spin_loop();
+                }
+                sig_table.condvar_signal(&mut sig_guest, &mut hooks, signaler, CV_ADDR, 1);
+                if !matches!(
+                    sig_guest.atomic_compare_exchange_u32(MUTEX_ADDR, signaler_tag, 0),
+                    Some(Ok(_))
+                ) {
+                    sig_table.arbitrate_unlock(&mut sig_guest, &mut hooks, signaler, MUTEX_ADDR);
+                }
+                sig_done.store(r, Ordering::Release);
+            }
+        });
+
+        let t_table = Arc::clone(&sync_table);
+        let t_kernel = Arc::clone(&kernel);
+        let t_cv = Arc::clone(&wake_cv);
+        let t_ready = Arc::clone(&round_ready);
+        let t_done = Arc::clone(&timeout_done);
+        let t_gen = Arc::clone(&expected_gen);
+        let t_thread = std::thread::spawn(move || {
+            let mut hooks = LockedKernelHooks {
+                kernel: &t_kernel,
+                wake_cv: &t_cv,
+                spin_iters: 0,
+                kernel_calls: 0,
+            };
+            for r in 1..=ROUNDS {
+                while t_ready.load(Ordering::Acquire) < r {
+                    std::hint::spin_loop();
+                }
+                let target_gen = t_gen.load(Ordering::Acquire);
+                while t_table.current_wake_gen(waiter) < target_gen {
+                    std::hint::spin_loop();
+                }
+                if r % 3 == 0 {
+                    std::thread::yield_now();
+                }
+                let _ = t_table.try_timeout_for_generation(&mut hooks, waiter, target_gen);
+                t_done.store(r, Ordering::Release);
+            }
+        });
+
+        for r in 1..=ROUNDS {
+            assert!(s_guest.atomic_store_u32(MUTEX_ADDR, waiter_tag));
+            assert!(s_guest.atomic_store_u32(CV_ADDR, 0));
+            let next_gen = sync_table.current_wake_gen(waiter) + 1;
+            expected_gen.store(next_gen, Ordering::Release);
+            round_ready.store(r, Ordering::Release);
+            while waiter_done.load(Ordering::Acquire) < r
+                || signaler_done.load(Ordering::Acquire) < r
+                || timeout_done.load(Ordering::Acquire) < r
+            {
+                std::hint::spin_loop();
+            }
+            let code = waiter_outcome.load(Ordering::Acquire);
+            if code == 0 {
+                assert_eq!(
+                    guest.atomic_load_u32(MUTEX_ADDR),
+                    Some(waiter_tag),
+                    "signaled waiter must own mutex on round {r}"
+                );
+            } else {
+                assert_eq!(code, timed_out_code(), "unexpected result on round {r}");
+                assert_eq!(
+                    guest.atomic_load_u32(MUTEX_ADDR),
+                    Some(0),
+                    "timed-out waiter must leave mutex unlocked on round {r}"
+                );
+            }
+        }
+        w_thread.join().expect("cv waiter finished");
+        sig_thread.join().expect("cv signaler finished");
+        t_thread.join().expect("cv timeout finished");
+        assert_eq!(cv_buckets[cv_bucket].load(Ordering::SeqCst), 0);
+    }
+
+    /// Concurrent `0x1A` unboosted shard-drop + `svcSetThreadPriority` + `0x1B`
+    /// unlock stress test: verifies `owner` is never left permanently boosted
+    /// across any interleaving of priority raises and unlocks.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn arbitrate_lock_unboosted_shard_drop_concurrent_prio_raise_and_unlock() {
+        const MUTEX_ADDR: u64 = 0x7000;
+        const ROUNDS: u32 = 200;
+
+        let mut caps = KProcessCapabilities::default();
+        caps.svc_access_mask.fill(0xFF);
+        caps.allowed_thread_prios_mask = u64::MAX;
+
+        let mut k = KernelContext::new(4);
+        let pid = k.create_process(1, "pi_race", caps).unwrap();
+        let owner = k.create_thread(pid, "owner", 0, 0, 0, 40, 0);
+        let waiter = k.create_thread(pid, "waiter", 0, 0, 0, 44, 1);
+        k.start_thread(owner);
+        k.start_thread(waiter);
+        let owner_tag =
+            u32::from_ne_bytes(k.generate_thread_handle(pid, owner).unwrap().to_ne_bytes());
+        let waiter_tag =
+            u32::from_ne_bytes(k.generate_thread_handle(pid, waiter).unwrap().to_ne_bytes());
+        let sync_table = k.sync_table();
+        let kernel = Arc::new(parking_lot::Mutex::new(k));
+        let wake_cv = Arc::new(parking_lot::Condvar::new());
+        let guest = AtomicPairGuest::new(MUTEX_ADDR, owner_tag | MUTEX_HAS_LISTENERS_MASK, 0);
+
+        let round_ready = Arc::new(AtomicU32::new(0));
+        let waiter_done = Arc::new(AtomicU32::new(0));
+        let booster_done = Arc::new(AtomicU32::new(0));
+        let unlocker_done = Arc::new(AtomicU32::new(0));
+
+        let w_table = Arc::clone(&sync_table);
+        let w_kernel = Arc::clone(&kernel);
+        let w_cv = Arc::clone(&wake_cv);
+        let w_guest = guest.clone();
+        let w_ready = Arc::clone(&round_ready);
+        let w_done = Arc::clone(&waiter_done);
+        let w_thread = std::thread::spawn(move || {
+            for r in 1..=ROUNDS {
+                while w_ready.load(Ordering::Acquire) < r {
+                    std::hint::spin_loop();
+                }
+                let mut hooks = LockedKernelHooks {
+                    kernel: &w_kernel,
+                    wake_cv: &w_cv,
+                    spin_iters: if r % 2 == 0 { 16 } else { 0 },
+                    kernel_calls: 0,
+                };
+                let blocked = w_table.arbitrate_lock(
+                    &w_guest, &mut hooks, waiter, owner_tag, MUTEX_ADDR, waiter_tag,
+                );
+                if blocked {
+                    wait_until_runnable(&w_kernel, &w_cv, waiter);
+                }
+                w_done.store(r, Ordering::Release);
+            }
+        });
+
+        let b_kernel = Arc::clone(&kernel);
+        let b_ready = Arc::clone(&round_ready);
+        let b_done = Arc::clone(&booster_done);
+        let b_thread = std::thread::spawn(move || {
+            for r in 1..=ROUNDS {
+                while b_ready.load(Ordering::Acquire) < r {
+                    std::hint::spin_loop();
+                }
+                if r % 3 == 0 {
+                    std::thread::yield_now();
+                }
+                let mut reg_guest = RegsGuest([u64::from(waiter_tag), 20, 0, 0, 0, 0, 0, 0]);
+                b_kernel
+                    .lock()
+                    .handle_svc(
+                        crate::kernel::svc::SET_THREAD_PRIORITY,
+                        &mut reg_guest,
+                        owner,
+                    )
+                    .unwrap();
+                assert_eq!(reg_guest.0[0], 0);
+                b_done.store(r, Ordering::Release);
+            }
+        });
+
+        let u_table = Arc::clone(&sync_table);
+        let u_kernel = Arc::clone(&kernel);
+        let u_cv = Arc::clone(&wake_cv);
+        let mut u_guest = guest.clone();
+        let u_ready = Arc::clone(&round_ready);
+        let u_done = Arc::clone(&unlocker_done);
+        let u_thread = std::thread::spawn(move || {
+            let mut hooks = LockedKernelHooks {
+                kernel: &u_kernel,
+                wake_cv: &u_cv,
+                spin_iters: 0,
+                kernel_calls: 0,
+            };
+            for r in 1..=ROUNDS {
+                while u_ready.load(Ordering::Acquire) < r {
+                    std::hint::spin_loop();
+                }
+                if r % 2 == 1 {
+                    std::thread::yield_now();
+                }
+                u_table.arbitrate_unlock(&mut u_guest, &mut hooks, owner, MUTEX_ADDR);
+                u_done.store(r, Ordering::Release);
+            }
+        });
+
+        let mut m_guest = guest;
+        for r in 1..=ROUNDS {
+            {
+                let mut reg_guest = RegsGuest([u64::from(waiter_tag), 44, 0, 0, 0, 0, 0, 0]);
+                kernel
+                    .lock()
+                    .handle_svc(
+                        crate::kernel::svc::SET_THREAD_PRIORITY,
+                        &mut reg_guest,
+                        owner,
+                    )
+                    .unwrap();
+            }
+            assert!(m_guest.atomic_store_u32(MUTEX_ADDR, owner_tag | MUTEX_HAS_LISTENERS_MASK));
+            round_ready.store(r, Ordering::Release);
+            while waiter_done.load(Ordering::Acquire) < r
+                || booster_done.load(Ordering::Acquire) < r
+                || unlocker_done.load(Ordering::Acquire) < r
+            {
+                std::hint::spin_loop();
+            }
+            let k_guard = kernel.lock();
+            assert!(k_guard.thread(waiter).unwrap().is_runnable());
+            assert_eq!(
+                k_guard.thread(owner).unwrap().priority,
+                40,
+                "owner must never remain permanently boosted after unlock on round {r}"
+            );
+            assert_eq!(
+                sync_table.slot(owner).priority.load(Ordering::SeqCst),
+                40,
+                "mirrored owner priority must match base 40 after unlock on round {r}"
+            );
+        }
+        w_thread.join().expect("pi waiter finished");
+        b_thread.join().expect("pi booster finished");
+        u_thread.join().expect("pi unlocker finished");
+    }
+
+    /// Regression test for the Wave 21.62 P0 deadlock/corruption bug:
+    /// `advance_wake_gen` is the single atomic release point for spinning
+    /// pre-kernel waiters, so `pop_mutex_handoff` / `arbiter_signal` MUST
+    /// publish `wait_state = WAIT_STATE_NONE`, `waiting_owner = 0`, and
+    /// `guest.atomic_store_u32(mutex, word)` strictly BEFORE `advance_wake_gen`.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn waker_publishes_mutex_word_and_clears_wait_state_before_releasing_waiter() {
+        use super::{WAIT_STATE_MUTEX, WAIT_STATE_NONE};
+        use crate::threading::ThreadId;
+        use parking_lot::{Condvar, Mutex};
+        use std::sync::atomic::AtomicBool;
+
+        const MUTEX_ADDR: u64 = 0x5000_2000;
+        // Choose a second address on a distinct shard (`sync_shard_index` differs).
+        const ARB2_ADDR: u64 = 0x5000_2040;
+        const ROUNDS: u32 = 200;
+
+        #[derive(Clone)]
+        struct DualShardGuest {
+            words: Arc<[AtomicU32; 2]>,
+        }
+        impl DualShardGuest {
+            fn new(w0: u32, w1: u32) -> Self {
+                Self {
+                    words: Arc::new([AtomicU32::new(w0), AtomicU32::new(w1)]),
+                }
+            }
+            fn word(&self, addr: u64) -> Option<&AtomicU32> {
+                match addr {
+                    MUTEX_ADDR => Some(&self.words[0]),
+                    ARB2_ADDR => Some(&self.words[1]),
+                    _ => None,
+                }
+            }
+        }
+        impl GuestContext for DualShardGuest {
+            fn read_register(&self, _index: usize) -> u64 {
+                0
+            }
+            fn write_register(&mut self, _index: usize, _value: u64) {}
+            fn read_memory(&self, address: u64, len: usize) -> Vec<u8> {
+                let mut out = vec![0u8; len];
+                if len == 4 {
+                    if let Some(w) = self.word(address) {
+                        out.copy_from_slice(&w.load(Ordering::Acquire).to_le_bytes());
+                    }
+                }
+                out
+            }
+            fn write_memory(&mut self, address: u64, data: &[u8]) {
+                if data.len() == 4 {
+                    if let Some(w) = self.word(address) {
+                        w.store(
+                            u32::from_le_bytes([data[0], data[1], data[2], data[3]]),
+                            Ordering::Release,
+                        );
+                    }
+                }
+            }
+            fn atomic_load_u32(&self, address: u64) -> Option<u32> {
+                self.word(address).map(|w| w.load(Ordering::Acquire))
+            }
+            fn atomic_store_u32(&mut self, address: u64, value: u32) -> bool {
+                self.word(address).is_some_and(|w| {
+                    w.store(value, Ordering::Release);
+                    true
+                })
+            }
+            fn atomic_compare_exchange_u32(
+                &mut self,
+                address: u64,
+                current: u32,
+                new: u32,
+            ) -> Option<Result<u32, u32>> {
+                self.word(address)
+                    .map(|w| w.compare_exchange(current, new, Ordering::AcqRel, Ordering::Acquire))
+            }
+        }
+
+        // Part 1 helper: Deterministic check via custom `GuestContext` on `arbitrate_unlock`
+        // proving `guest.atomic_store_u32(MUTEX_ADDR, waiter_tag)` runs BEFORE
+        // `advance_wake_gen(waiter)` and AFTER `wait_state = WAIT_STATE_NONE`.
+        struct OrderCheckGuest {
+            inner: DualShardGuest,
+            sync_table: Arc<SyncTable>,
+            waiter: ThreadId,
+            expected_gen: u64,
+            expected_word: u32,
+            saw_store: Arc<AtomicBool>,
+        }
+        impl GuestContext for OrderCheckGuest {
+            fn read_register(&self, _index: usize) -> u64 {
+                0
+            }
+            fn write_register(&mut self, _index: usize, _value: u64) {}
+            fn read_memory(&self, addr: u64, len: usize) -> Vec<u8> {
+                self.inner.read_memory(addr, len)
+            }
+            fn write_memory(&mut self, addr: u64, data: &[u8]) {
+                self.inner.write_memory(addr, data);
+            }
+            fn atomic_load_u32(&self, addr: u64) -> Option<u32> {
+                self.inner.atomic_load_u32(addr)
+            }
+            fn atomic_store_u32(&mut self, addr: u64, val: u32) -> bool {
+                if addr == MUTEX_ADDR {
+                    assert_eq!(val, self.expected_word);
+                    assert_eq!(
+                        self.sync_table.current_wake_gen(self.waiter),
+                        self.expected_gen,
+                        "guest mutex store must execute BEFORE advance_wake_gen releases waiter"
+                    );
+                    assert_eq!(
+                        self.sync_table
+                            .slot(self.waiter)
+                            .wait_state
+                            .load(Ordering::Acquire),
+                        WAIT_STATE_NONE,
+                        "wait_state must be WAIT_STATE_NONE BEFORE advance_wake_gen"
+                    );
+                    assert_eq!(
+                        self.sync_table
+                            .slot(self.waiter)
+                            .waiting_owner
+                            .load(Ordering::Acquire),
+                        0,
+                        "waiting_owner must be 0 BEFORE advance_wake_gen"
+                    );
+                    self.saw_store.store(true, Ordering::Release);
+                }
+                self.inner.atomic_store_u32(addr, val)
+            }
+            fn atomic_compare_exchange_u32(
+                &mut self,
+                addr: u64,
+                expected: u32,
+                desired: u32,
+            ) -> Option<Result<u32, u32>> {
+                self.inner
+                    .atomic_compare_exchange_u32(addr, expected, desired)
+            }
+        }
+
+        assert_ne!(sync_shard_index(MUTEX_ADDR), sync_shard_index(ARB2_ADDR));
+
+        let kernel = Arc::new(Mutex::new(KernelContext::new(4)));
+        let (owner, waiter, owner_tag, waiter_tag) = {
+            let mut k = kernel.lock();
+            let mut caps = KProcessCapabilities::default();
+            caps.svc_access_mask.fill(0xFF);
+            caps.allowed_thread_prios_mask = u64::MAX;
+            let pid = k.create_process(1, "w21_62_1_reg", caps).unwrap();
+            let owner = k.create_thread(pid, "owner", 0, 0, 0, 40, 0);
+            let waiter = k.create_thread(pid, "waiter", 0, 0, 0, 44, 1);
+            k.start_thread(owner);
+            k.start_thread(waiter);
+            let o_tag =
+                u32::from_ne_bytes(k.generate_thread_handle(pid, owner).unwrap().to_ne_bytes());
+            let w_tag =
+                u32::from_ne_bytes(k.generate_thread_handle(pid, waiter).unwrap().to_ne_bytes());
+            (owner, waiter, o_tag, w_tag)
+        };
+        let sync_table = kernel.lock().sync_table();
+        let wake_cv = Arc::new(Condvar::new());
+
+        let guest = DualShardGuest::new(owner_tag | MUTEX_HAS_LISTENERS_MASK, 0);
+        // Enqueue `waiter` on `MUTEX_ADDR` by running unboosted `0x1A` while
+        // `owner` holds it (`spin_iters = 0` so it blocks deterministically).
+        let g_wait = guest.clone();
+        let mut hooks_wait = LockedKernelHooks {
+            kernel: &kernel,
+            wake_cv: &wake_cv,
+            spin_iters: 0,
+            kernel_calls: 0,
+        };
+        assert!(sync_table.arbitrate_lock(
+            &g_wait,
+            &mut hooks_wait,
+            waiter,
+            owner_tag,
+            MUTEX_ADDR,
+            waiter_tag,
+        ));
+        let wait_gen_before = sync_table.current_wake_gen(waiter);
+        let saw_store = Arc::new(AtomicBool::new(false));
+        let mut check_guest = OrderCheckGuest {
+            inner: guest.clone(),
+            sync_table: Arc::clone(&sync_table),
+            waiter,
+            expected_gen: wait_gen_before,
+            expected_word: waiter_tag,
+            saw_store: Arc::clone(&saw_store),
+        };
+        let mut hooks_unlock = LockedKernelHooks {
+            kernel: &kernel,
+            wake_cv: &wake_cv,
+            spin_iters: 0,
+            kernel_calls: 0,
+        };
+        sync_table.arbitrate_unlock(&mut check_guest, &mut hooks_unlock, owner, MUTEX_ADDR);
+        assert!(saw_store.load(Ordering::Acquire));
+        assert_eq!(sync_table.current_wake_gen(waiter), wait_gen_before + 1);
+        assert_eq!(guest.atomic_load_u32(MUTEX_ADDR), Some(waiter_tag));
+
+        // Part 2: 200-round concurrent pre-kernel spin stress where `waiter`
+        // immediately verifies `*MUTEX_ADDR == waiter_tag`, unlocks it, enters
+        // a timed `0x34` wait on a second shard `ARB2_ADDR`, and verifies
+        // `try_timeout_for_generation` never loses `wait_state`.
+        let round_ready = Arc::new(AtomicU32::new(0));
+        let waiter_on_arb2 = Arc::new(AtomicU32::new(0));
+        let round_done = Arc::new(AtomicU32::new(0));
+        let arb_guest = DualShardGuest::new(0, 0);
+
+        let w_table = Arc::clone(&sync_table);
+        let w_kernel = Arc::clone(&kernel);
+        let w_cv = Arc::clone(&wake_cv);
+        let mut w_guest = arb_guest.clone();
+        let w_ready = Arc::clone(&round_ready);
+        let w_arb2 = Arc::clone(&waiter_on_arb2);
+        let w_done = Arc::clone(&round_done);
+        let w_thread = std::thread::spawn(move || {
+            for r in 1..=ROUNDS {
+                while w_ready.load(Ordering::Acquire) < r {
+                    std::hint::spin_loop();
+                }
+                let mut hooks = LockedKernelHooks {
+                    kernel: &w_kernel,
+                    wake_cv: &w_cv,
+                    spin_iters: 32,
+                    kernel_calls: 0,
+                };
+                let blocked = w_table.arbitrate_lock(
+                    &w_guest, &mut hooks, waiter, owner_tag, MUTEX_ADDR, waiter_tag,
+                );
+                if blocked {
+                    let mut guard = w_kernel.lock();
+                    while !guard.thread(waiter).unwrap().is_runnable() {
+                        w_cv.wait(&mut guard);
+                    }
+                }
+                assert_eq!(
+                    w_guest.atomic_load_u32(MUTEX_ADDR),
+                    Some(waiter_tag),
+                    "mutex word must already hold waiter_tag when 0x1A returns on round {r}"
+                );
+                assert!(w_guest.atomic_store_u32(MUTEX_ADDR, 0));
+
+                // Immediately enter a timed `0x34` wait on distinct shard `ARB2_ADDR`.
+                let mut hooks2 = LockedKernelHooks {
+                    kernel: &w_kernel,
+                    wake_cv: &w_cv,
+                    spin_iters: 0,
+                    kernel_calls: 0,
+                };
+                let outcome = w_table.arbiter_wait(
+                    &mut w_guest,
+                    &mut hooks2,
+                    waiter,
+                    ArbiterWaitRequest {
+                        address: ARB2_ADDR,
+                        arb_type: 2, // WaitIfEqual
+                        raw_value: 0,
+                        timeout: 1_000_000,
+                    },
+                );
+                assert!(outcome.blocked);
+                w_arb2.store(r, Ordering::Release);
+                {
+                    let mut guard = w_kernel.lock();
+                    while !guard.thread(waiter).unwrap().is_runnable() {
+                        w_cv.wait(&mut guard);
+                    }
+                }
+                w_done.store(r, Ordering::Release);
+            }
+        });
+
+        let mut u_guest = arb_guest;
+        let mut u_hooks = LockedKernelHooks {
+            kernel: &kernel,
+            wake_cv: &wake_cv,
+            spin_iters: 0,
+            kernel_calls: 0,
+        };
+        for r in 1..=ROUNDS {
+            assert!(u_guest.atomic_store_u32(MUTEX_ADDR, owner_tag | MUTEX_HAS_LISTENERS_MASK));
+            round_ready.store(r, Ordering::Release);
+            while sync_table.slot(waiter).wait_state.load(Ordering::Acquire) != WAIT_STATE_MUTEX {
+                std::hint::spin_loop();
+            }
+            sync_table.arbitrate_unlock(&mut u_guest, &mut u_hooks, owner, MUTEX_ADDR);
+            while waiter_on_arb2.load(Ordering::Acquire) < r {
+                std::hint::spin_loop();
+            }
+            let arb_gen = sync_table.current_wake_gen(waiter);
+            assert_eq!(
+                sync_table.try_timeout_for_generation(&mut u_hooks, waiter, arb_gen),
+                Some(true),
+                "second sharded wait on ARB2_ADDR must never lose its wait_state/timeout on round {r}"
+            );
+            while round_done.load(Ordering::Acquire) < r {
+                std::hint::spin_loop();
+            }
+        }
+        w_thread.join().expect("regression waiter finished");
     }
 }

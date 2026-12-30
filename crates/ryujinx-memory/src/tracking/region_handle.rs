@@ -14,7 +14,7 @@
 //! reach the handle's dirty flag and actions. Dropping the wrapper mirrors
 //! C# `RegionHandle.Dispose`, unlinking the state from all regions.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -25,7 +25,7 @@ use super::ReprotectBatch;
 use super::concurrent_bitmap::{BitmapWatcher, ConcurrentBitmap};
 use super::flags::RegionFlags;
 use super::flush_batched_reprotects;
-use super::multi_region_handle::FaultPageRing;
+use super::multi_region_handle::ParentPreActionTracking;
 use super::signals::{PreciseRegionSignal, RegionSignal};
 use super::virtual_region::VirtualRegion;
 use crate::enums::MemoryPermission;
@@ -259,34 +259,73 @@ struct DirtyBit {
     bit: usize,
 }
 
-/// Armed `pre_action` callback paired with optional parent disarm counters and
-/// armed-bitmap mirror:
-/// - `fault_ring`: 4-entry fault-page ring + `fault_disarm_gen` bumped when a
-///   CPU fault or host access consumes `pre_action` (or when the handle is
-///   re-parented away from an older parent).
-/// - `lift_disarm_gen`: bumped when idle read protection is cleanly lifted.
-/// - `parent_armed_bit`: `(armed_words, bit_idx)` mirror in the owning
-///   [`super::MultiRegionHandle`] updated exclusively under `pre_action.lock()`
-///   so `arm_action_spans` and `clear_pre_actions_in_range` can skip 64
-///   already-armed or unarmed pages per instruction without chasing child arcs.
+/// Armed state of a [`RegionHandleState`]'s `pre_action` callback.
+#[derive(Default)]
+enum ArmedPreAction {
+    /// No `pre_action` is currently armed.
+    #[default]
+    None,
+    /// Armed with the owning [`super::MultiRegionHandle`]'s shared callback
+    /// (`ParentPreActionTracking::shared_action`), avoiding per-page
+    /// `Arc::clone` / `Arc::drop` atomic RMWs during bulk arm/disarm passes.
+    ParentShared,
+    /// Armed with a per-handle / standalone [`SharedRegionSignal`].
+    Custom(SharedRegionSignal),
+}
+
+/// Armed `pre_action` callback paired with optional parent tracking bundle:
+/// - `parent`: shared [`ParentPreActionTracking`] holding `fault_ring`,
+///   `lift_disarm_gen`, `disarm_start_seq`, `armed_words`, and `shared_action`.
+/// - `parent_bit_idx`: this handle's page index inside `parent.armed_words`
+///   and `parent.fault_ring`.
 #[derive(Default)]
 struct PreActionSlot {
-    action: Option<SharedRegionSignal>,
-    fault_ring: Option<Arc<FaultPageRing>>,
-    lift_disarm_gen: Option<Arc<AtomicU64>>,
-    parent_armed_bit: Option<(Arc<[AtomicU64]>, usize)>,
+    action: ArmedPreAction,
+    parent: Option<Arc<ParentPreActionTracking>>,
+    parent_bit_idx: usize,
 }
 
 impl PreActionSlot {
     #[inline]
+    const fn is_armed(&self) -> bool {
+        !matches!(self.action, ArmedPreAction::None)
+    }
+
+    #[inline]
     fn set_parent_armed(&self, armed: bool) {
-        if let Some((ref words, bit_idx)) = self.parent_armed_bit {
-            let mask = 1u64 << (bit_idx & 63);
+        if let Some(ref parent) = self.parent {
+            let mask = 1u64 << (self.parent_bit_idx & 63);
             if armed {
-                words[bit_idx >> 6].fetch_or(mask, Ordering::Release);
+                parent.armed_words[self.parent_bit_idx >> 6].fetch_or(mask, Ordering::SeqCst);
             } else {
-                words[bit_idx >> 6].fetch_and(!mask, Ordering::Release);
+                parent.armed_words[self.parent_bit_idx >> 6].fetch_and(!mask, Ordering::SeqCst);
             }
+        }
+    }
+}
+
+/// Immutable initial [`VirtualRegion`]s populated once in
+/// [`RegionHandle::new_impl`]. Granular 4 KiB handles cover exactly 2 regions
+/// (1 host + 1 guest) and store them inline with zero heap allocation or mutex
+/// acquisition on the hot arm/reprotect walk.
+enum InitialRegions {
+    Inline([Arc<VirtualRegion>; 2]),
+    Heap(Box<[Arc<VirtualRegion>]>),
+}
+
+impl InitialRegions {
+    fn from_vec(regions: Vec<Arc<VirtualRegion>>) -> Self {
+        match <[Arc<VirtualRegion>; 2]>::try_from(regions) {
+            Ok(arr) => Self::Inline(arr),
+            Err(vec) => Self::Heap(vec.into_boxed_slice()),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Arc<VirtualRegion>] {
+        match self {
+            Self::Inline(arr) => arr.as_slice(),
+            Self::Heap(boxed) => boxed,
         }
     }
 }
@@ -408,9 +447,17 @@ pub struct RegionHandleState {
     /// Mirrors C# `Parent?.SignalWrite()` (invoked on every write signal).
     parent_signal: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 
-    /// All virtual regions this handle is registered on (host and guest).
-    /// Mirrors C# `_allRegions`.
-    regions: Mutex<Vec<Arc<VirtualRegion>>>,
+    /// Immutable initial virtual regions populated once in [`RegionHandle::new_impl`].
+    /// Read lock-free on every arm/reprotect walk without taking a per-page mutex.
+    initial_regions: InitialRegions,
+    /// Overflow regions added after construction by [`VirtualRegion::split`]
+    /// (only possible for multi-page handles; always empty for 4 KiB granular handles).
+    split_regions: Mutex<Vec<Arc<VirtualRegion>>>,
+    /// Lock-free mirror of `!split_regions.is_empty()`.
+    has_split_regions: AtomicBool,
+    /// Set to `true` once [`RegionHandle::unlink_deferred`] or [`RegionHandle::drop`]
+    /// has unlinked this handle from every virtual region.
+    unlinked: AtomicBool,
 
     /// Tracking back-reference (for reprotection and the tracking lock).
     /// Mirrors C# `_tracking`.
@@ -472,15 +519,21 @@ impl RegionHandleState {
     /// parent armed bitmap in sync. Mirrors C# `Interlocked.Exchange(ref _preAction, null)`.
     fn take_pre_action(&self) -> Option<SharedRegionSignal> {
         let mut guard = self.pre_action.lock();
-        let action = guard.action.take();
+        let action = match std::mem::replace(&mut guard.action, ArmedPreAction::None) {
+            ArmedPreAction::None => None,
+            ArmedPreAction::ParentShared => guard
+                .parent
+                .as_ref()
+                .and_then(|p| p.shared_action.get())
+                .cloned(),
+            ArmedPreAction::Custom(a) => Some(a),
+        };
         if action.is_some() {
             self.has_pre_action.store(false, Ordering::Release);
-            guard.set_parent_armed(false);
-            if let Some(ref fault_ring) = guard.fault_ring {
-                match guard.parent_armed_bit {
-                    Some((_, bit_idx)) => fault_ring.record_fault(bit_idx),
-                    None => fault_ring.record_overflow(),
-                }
+            if let Some(ref parent) = guard.parent {
+                parent.disarm_start_seq.fetch_add(1, Ordering::SeqCst);
+                guard.set_parent_armed(false);
+                parent.fault_ring.record_fault(guard.parent_bit_idx);
             }
         }
         drop(guard);
@@ -555,17 +608,19 @@ impl RegionHandleState {
             return false;
         }
         let mut guard = self.pre_action.lock();
-        if guard.action.is_some()
+        if guard.is_armed()
             && self.pre_action_in_flight.load(Ordering::Acquire) == 0
             && should_clear()
         {
-            guard.action = None;
+            let old = std::mem::replace(&mut guard.action, ArmedPreAction::None);
             self.has_pre_action.store(false, Ordering::Release);
-            guard.set_parent_armed(false);
-            if let Some(ref lift_gen) = guard.lift_disarm_gen {
-                lift_gen.fetch_add(1, Ordering::SeqCst);
+            if let Some(ref parent) = guard.parent {
+                parent.disarm_start_seq.fetch_add(1, Ordering::SeqCst);
+                guard.set_parent_armed(false);
+                parent.lift_disarm_gen.fetch_add(1, Ordering::SeqCst);
             }
             drop(guard);
+            drop(old);
             true
         } else {
             drop(guard);
@@ -583,9 +638,9 @@ impl RegionHandleState {
         if cleared {
             let mut pending = InlinePending::<8>::new();
             let _lock = self.tracking.tracking_lock.lock();
-            for region in self.regions.lock().iter() {
+            self.for_each_region(|region| {
                 pending.add(region.update_protection_deferred());
-            }
+            });
             pending.flush(&self.tracking);
         }
         cleared
@@ -838,7 +893,57 @@ impl RegionHandleState {
     /// Mirrors C# `RegionHandle.AddChild` (the single merged region list
     /// replaces the C# `_regions`/`_guestRegions`/`_allRegions` triple).
     pub fn add_child(&self, region: Arc<VirtualRegion>) {
-        self.regions.lock().push(region);
+        self.split_regions.lock().push(region);
+        self.has_split_regions.store(true, Ordering::Release);
+    }
+
+    /// Visits every [`VirtualRegion`] currently covering this handle without
+    /// acquiring any mutex on unsplit handles (including all 4 KiB granular handles).
+    #[inline]
+    fn for_each_region(&self, mut f: impl FnMut(&Arc<VirtualRegion>)) {
+        if self.unlinked.load(Ordering::Acquire) {
+            return;
+        }
+        for region in self.initial_regions.as_slice() {
+            f(region);
+        }
+        if self.has_split_regions.load(Ordering::Acquire) {
+            for region in self.split_regions.lock().iter() {
+                f(region);
+            }
+        }
+    }
+
+    /// Returns `true` when `pred` holds for every [`VirtualRegion`] covering
+    /// this handle, lock-free on unsplit handles.
+    #[inline]
+    fn all_regions(&self, mut pred: impl FnMut(&Arc<VirtualRegion>) -> bool) -> bool {
+        if self.unlinked.load(Ordering::Acquire) {
+            return true;
+        }
+        if !self.initial_regions.as_slice().iter().all(&mut pred) {
+            return false;
+        }
+        if self.has_split_regions.load(Ordering::Acquire) {
+            return self.split_regions.lock().iter().all(pred);
+        }
+        true
+    }
+
+    /// Returns `true` when `pred` holds for any [`VirtualRegion`] covering
+    /// this handle, lock-free on unsplit handles.
+    #[inline]
+    fn any_region(&self, mut pred: impl FnMut(&Arc<VirtualRegion>) -> bool) -> bool {
+        if self.unlinked.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.initial_regions.as_slice().iter().any(&mut pred) {
+            return true;
+        }
+        if self.has_split_regions.load(Ordering::Acquire) {
+            return self.split_regions.lock().iter().any(pred);
+        }
+        false
     }
 
     /// `volatile_count` from which on this handle is volatile.
@@ -893,13 +998,28 @@ impl RegionHandleState {
     /// The page is then writable at once, rather than having to become volatile
     /// again through as many more write faults.
     pub(crate) fn set_pre_action_shared_flag(&self, action: SharedRegionSignal) -> bool {
-        let mut guard = self.pre_action.lock();
-        let last_was_none = guard.action.replace(action).is_none();
-        self.has_pre_action.store(true, Ordering::Release);
-        if last_was_none {
-            guard.set_parent_armed(true);
-        }
-        drop(guard);
+        let (last_was_none, old_action) = {
+            let mut guard = self.pre_action.lock();
+            let last_was_none = !guard.is_armed();
+            let new_action = if guard
+                .parent
+                .as_ref()
+                .and_then(|p| p.shared_action.get())
+                .is_some_and(|shared| Arc::ptr_eq(shared, &action))
+            {
+                ArmedPreAction::ParentShared
+            } else {
+                ArmedPreAction::Custom(action)
+            };
+            let old_action = std::mem::replace(&mut guard.action, new_action);
+            self.has_pre_action.store(true, Ordering::Release);
+            if last_was_none {
+                guard.set_parent_armed(true);
+            }
+            drop(guard);
+            (last_was_none, old_action)
+        };
+        drop(old_action);
         last_was_none
     }
 
@@ -913,15 +1033,103 @@ impl RegionHandleState {
     /// modification recorded before this call.
     pub(crate) fn arm_pre_action_shared_flag(&self, action: &SharedRegionSignal) -> bool {
         let mut guard = self.pre_action.lock();
-        if guard.action.is_some() {
+        if guard.is_armed() {
             drop(guard);
             return false;
         }
-        guard.action = Some(Arc::clone(action));
+        guard.action = if guard
+            .parent
+            .as_ref()
+            .and_then(|p| p.shared_action.get())
+            .is_some_and(|shared| Arc::ptr_eq(shared, action))
+        {
+            ArmedPreAction::ParentShared
+        } else {
+            ArmedPreAction::Custom(Arc::clone(action))
+        };
         self.has_pre_action.store(true, Ordering::Release);
         guard.set_parent_armed(true);
         drop(guard);
         true
+    }
+
+    /// Batched parent-shared variant of [`Self::arm_pre_action_shared_flag`]:
+    /// arms `ArmedPreAction::ParentShared` with ZERO `Arc::clone` when this
+    /// handle still belongs to `expected_parent`, deferring the `armed_words`
+    /// bitmap `fetch_or` to the caller's per-word batch.
+    ///
+    /// Returns `(did_arm, defer_bitmap_bit)`.
+    pub(crate) fn arm_pre_action_parent_shared_deferred_bitmap(
+        &self,
+        expected_parent: &Arc<ParentPreActionTracking>,
+        action: &SharedRegionSignal,
+    ) -> (bool, bool) {
+        let mut guard = self.pre_action.lock();
+        if guard.is_armed() {
+            drop(guard);
+            return (false, false);
+        }
+        if guard
+            .parent
+            .as_ref()
+            .is_some_and(|p| Arc::ptr_eq(p, expected_parent))
+        {
+            guard.action = ArmedPreAction::ParentShared;
+            self.has_pre_action.store(true, Ordering::Release);
+            drop(guard);
+            (true, true)
+        } else {
+            guard.action = ArmedPreAction::Custom(Arc::clone(action));
+            self.has_pre_action.store(true, Ordering::Release);
+            guard.set_parent_armed(true);
+            drop(guard);
+            (true, false)
+        }
+    }
+
+    /// Batched custom-action variant of [`Self::arm_pre_action_shared_flag`]
+    /// used when `action` differs from `expected_parent.shared_action`.
+    ///
+    /// Returns `(did_arm, defer_bitmap_bit)`.
+    pub(crate) fn arm_pre_action_custom_deferred_bitmap(
+        &self,
+        expected_parent: &Arc<ParentPreActionTracking>,
+        action: &SharedRegionSignal,
+    ) -> (bool, bool) {
+        let mut guard = self.pre_action.lock();
+        if guard.is_armed() {
+            drop(guard);
+            return (false, false);
+        }
+        let same_parent = guard
+            .parent
+            .as_ref()
+            .is_some_and(|p| Arc::ptr_eq(p, expected_parent));
+        guard.action = ArmedPreAction::Custom(Arc::clone(action));
+        self.has_pre_action.store(true, Ordering::Release);
+        if !same_parent {
+            guard.set_parent_armed(true);
+        }
+        drop(guard);
+        (true, same_parent)
+    }
+
+    /// Reconciles this handle's bit in `expected_parent.armed_words` under
+    /// `self.pre_action.lock()` after a concurrent disarm raced with a batched
+    /// per-word `armed_words.fetch_or`.
+    pub(crate) fn reconcile_parent_armed_bit(
+        &self,
+        expected_parent: &Arc<ParentPreActionTracking>,
+    ) {
+        let guard = self.pre_action.lock();
+        if guard
+            .parent
+            .as_ref()
+            .is_some_and(|p| Arc::ptr_eq(p, expected_parent))
+        {
+            guard.set_parent_armed(guard.is_armed());
+        }
+        drop(guard);
     }
 
     /// Whether a query on a neighboring page may consume this handle's dirty
@@ -1082,11 +1290,11 @@ impl RegionHandleState {
         &self,
         pending: &mut Vec<(u64, u64, MemoryPermission, bool)>,
     ) {
-        for region in self.regions.lock().iter() {
+        self.for_each_region(|region| {
             if let Some(update) = region.update_protection_deferred() {
                 pending.push(update);
             }
-        }
+        });
     }
 
     /// Collect deferred protection updates right after arming a `pre_action` on
@@ -1116,7 +1324,7 @@ impl RegionHandleState {
     ) {
         let demands_none =
             !self.unmapped.load(Ordering::Acquire) && self.has_pending_or_inflight_pre_action();
-        for region in self.regions.lock().iter() {
+        self.for_each_region(|region| {
             let update = if demands_none {
                 region.force_none_protection_deferred()
             } else {
@@ -1125,7 +1333,7 @@ impl RegionHandleState {
             if let Some((addr, size, perm, guest)) = update {
                 emit(addr, size, perm, guest);
             }
-        }
+        });
     }
 
     /// Apply `NONE` (or fallback) protection updates for this single handle
@@ -1135,14 +1343,14 @@ impl RegionHandleState {
         let _lock = self.tracking.tracking_lock.lock();
         let demands_none =
             !self.unmapped.load(Ordering::Acquire) && self.has_pending_or_inflight_pre_action();
-        for region in self.regions.lock().iter() {
+        self.for_each_region(|region| {
             let update = if demands_none {
                 region.force_none_protection_deferred()
             } else {
                 region.update_protection_deferred()
             };
             pending.add(update);
-        }
+        });
         pending.flush(&self.tracking);
     }
 
@@ -1178,11 +1386,7 @@ impl RegionHandleState {
         if !as_dirty
             && self.has_pre_action.load(Ordering::Acquire)
             && !self.unmapped.load(Ordering::Acquire)
-            && self
-                .regions
-                .lock()
-                .iter()
-                .all(|region| region.has_permission(MemoryPermission::NONE))
+            && self.all_regions(|region| region.has_permission(MemoryPermission::NONE))
         {
             if self.tracking.frame_number() == 0 && self.check_count.load(Ordering::Relaxed) > 0 {
                 self.check_count.fetch_sub(1, Ordering::Relaxed);
@@ -1190,11 +1394,7 @@ impl RegionHandleState {
             return;
         }
 
-        let protection_changes = self
-            .regions
-            .lock()
-            .iter()
-            .any(|region| region.is_protection_outdated());
+        let protection_changes = self.any_region(|region| region.is_protection_outdated());
         if !protection_changes {
             // Counteract the check count being incremented when this handle
             // was forced dirty. It doesn't count for protected write
@@ -1354,6 +1554,23 @@ impl RegionHandle {
         // freshly created single-bit bitmap is already seeded).
         bitmap.set(bit, mapped);
 
+        // Mirrors C# `GetVirtualRegionsForHandle` (host regions) plus
+        // `GetGuestRegions` (guest regions, possibly widened for unaligned
+        // access), then `InitializeRegions` linking both directions.
+        let mut all_regions = tracking.get_virtual_regions_for_handle(address, size, false);
+
+        let (guest_address, guest_size) = if flags.contains(RegionFlags::UNALIGNED_ACCESS) {
+            tracking.get_unaligned_safe_region(address, size)
+        } else {
+            (address, size)
+        };
+        all_regions.extend(tracking.get_virtual_regions_for_handle(
+            guest_address,
+            guest_size,
+            true,
+        ));
+        let initial_regions = InitialRegions::from_vec(all_regions);
+
         let state = Arc::new(RegionHandleState {
             address,
             size,
@@ -1391,31 +1608,17 @@ impl RegionHandle {
             parent_dirty_flag: OnceLock::new(),
             has_custom_parent_signal: AtomicBool::new(false),
             parent_signal: Mutex::new(None),
-            regions: Mutex::new(Vec::new()),
+            initial_regions,
+            split_regions: Mutex::new(Vec::new()),
+            has_split_regions: AtomicBool::new(false),
+            unlinked: AtomicBool::new(false),
             tracking,
         });
         let tracking = &state.tracking;
 
-        // Mirrors C# `GetVirtualRegionsForHandle` (host regions) plus
-        // `GetGuestRegions` (guest regions, possibly widened for unaligned
-        // access), then `InitializeRegions` linking both directions.
-        let mut all_regions = tracking.get_virtual_regions_for_handle(address, size, false);
-
-        let (guest_address, guest_size) = if flags.contains(RegionFlags::UNALIGNED_ACCESS) {
-            tracking.get_unaligned_safe_region(address, size)
-        } else {
-            (address, size)
-        };
-        all_regions.extend(tracking.get_virtual_regions_for_handle(
-            guest_address,
-            guest_size,
-            true,
-        ));
-
-        for region in &all_regions {
+        for region in state.initial_regions.as_slice() {
             region.add_handle(Arc::clone(&state));
         }
-        *state.regions.lock() = all_regions;
 
         // Re-check mapping state after publishing to `virtual_regions` so a
         // concurrent lock-free `MemoryTracking::map`/`unmap` fast-path cannot
@@ -1800,34 +2003,45 @@ impl RegionHandle {
     /// Wire this handle's `pre_action` disarm notifications and armed-bitmap
     /// bit to the parent [`super::MultiRegionHandle`].
     ///
-    /// When re-parenting a detached handle away from a previous parent, clears
+    /// When re-parenting a detached handle away from a previous parent,
+    /// materializes any parent-shared action into a standalone callback, clears
     /// the previous parent's armed bit and bumps its counters so it cannot
     /// observe a stale armed state; if this handle already has an armed action,
-    /// mirrors it into `armed_words[bit_idx]`.
+    /// mirrors it into `parent.armed_words[bit_idx]`.
     pub(crate) fn set_parent_pre_action_tracking(
         &self,
-        fault_ring: Arc<FaultPageRing>,
-        lift_gen: Arc<AtomicU64>,
-        armed_words: Arc<[AtomicU64]>,
+        parent: Arc<ParentPreActionTracking>,
         bit_idx: usize,
     ) {
-        let (old_fault, old_lift) = {
+        let old_parent = {
             let mut guard = self.state.pre_action.lock();
-            guard.set_parent_armed(false);
-            guard.parent_armed_bit = Some((armed_words, bit_idx));
-            if guard.action.is_some() {
+            if matches!(guard.action, ArmedPreAction::ParentShared) {
+                let old_action = guard
+                    .parent
+                    .as_ref()
+                    .and_then(|p| p.shared_action.get())
+                    .cloned();
+                if let Some(action) = old_action {
+                    guard.action = ArmedPreAction::Custom(action);
+                } else {
+                    guard.action = ArmedPreAction::None;
+                    self.state.has_pre_action.store(false, Ordering::Release);
+                }
+            }
+            if let Some(ref old_p) = guard.parent {
+                old_p.disarm_start_seq.fetch_add(1, Ordering::SeqCst);
+                guard.set_parent_armed(false);
+            }
+            let prev = guard.parent.replace(parent);
+            guard.parent_bit_idx = bit_idx;
+            if guard.is_armed() {
                 guard.set_parent_armed(true);
             }
-            (
-                guard.fault_ring.replace(fault_ring),
-                guard.lift_disarm_gen.replace(lift_gen),
-            )
+            prev
         };
-        if let Some(old_fault) = old_fault {
-            old_fault.record_overflow();
-        }
-        if let Some(old_lift) = old_lift {
-            old_lift.fetch_add(1, Ordering::SeqCst);
+        if let Some(old_parent) = old_parent {
+            old_parent.fault_ring.record_overflow();
+            old_parent.lift_disarm_gen.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -1835,7 +2049,18 @@ impl RegionHandle {
     /// Mirrors the C# internal `PreAction` getter.
     #[must_use]
     pub(crate) fn pre_action_shared(&self) -> Option<SharedRegionSignal> {
-        self.state.pre_action.lock().action.clone()
+        let guard = self.state.pre_action.lock();
+        let action = match &guard.action {
+            ArmedPreAction::None => None,
+            ArmedPreAction::ParentShared => guard
+                .parent
+                .as_ref()
+                .and_then(|p| p.shared_action.get())
+                .cloned(),
+            ArmedPreAction::Custom(a) => Some(Arc::clone(a)),
+        };
+        drop(guard);
+        action
     }
 
     /// Signal that a memory access occurred. Mirrors C# `Signal`.
@@ -1949,6 +2174,37 @@ impl RegionHandle {
         self.state.arm_pre_action_shared_flag(action)
     }
 
+    /// Batched parent-shared arm variant with zero per-page `Arc::clone` and
+    /// deferred per-word `armed_words` bitmap update.
+    pub(crate) fn arm_pre_action_parent_shared_deferred_bitmap(
+        &self,
+        expected_parent: &Arc<ParentPreActionTracking>,
+        action: &SharedRegionSignal,
+    ) -> (bool, bool) {
+        self.state
+            .arm_pre_action_parent_shared_deferred_bitmap(expected_parent, action)
+    }
+
+    /// Batched custom-action arm variant with deferred per-word `armed_words`
+    /// bitmap update.
+    pub(crate) fn arm_pre_action_custom_deferred_bitmap(
+        &self,
+        expected_parent: &Arc<ParentPreActionTracking>,
+        action: &SharedRegionSignal,
+    ) -> (bool, bool) {
+        self.state
+            .arm_pre_action_custom_deferred_bitmap(expected_parent, action)
+    }
+
+    /// Reconciles this handle's bit in `expected_parent.armed_words` under
+    /// `pre_action.lock()` after a concurrent disarm race.
+    pub(crate) fn reconcile_parent_armed_bit(
+        &self,
+        expected_parent: &Arc<ParentPreActionTracking>,
+    ) {
+        self.state.reconcile_parent_armed_bit(expected_parent);
+    }
+
     /// Whether a neighboring query may consume this handle's dirty state early.
     pub(crate) fn can_consume_ahead(&self) -> bool {
         self.state.can_consume_ahead()
@@ -2001,10 +2257,20 @@ impl RegionHandle {
         pending: &mut Vec<(u64, u64, MemoryPermission, bool)>,
         empty: &mut Vec<Arc<VirtualRegion>>,
     ) {
-        let regions = std::mem::take(&mut *self.state.regions.lock());
-        for region in regions {
+        if self.state.unlinked.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        for region in self.state.initial_regions.as_slice() {
             if region.remove_handle_deferred(&self.state, pending) {
-                empty.push(region);
+                empty.push(Arc::clone(region));
+            }
+        }
+        if self.state.has_split_regions.swap(false, Ordering::AcqRel) {
+            let split = std::mem::take(&mut *self.state.split_regions.lock());
+            for region in split {
+                if region.remove_handle_deferred(&self.state, pending) {
+                    empty.push(region);
+                }
             }
         }
     }
@@ -2180,18 +2446,26 @@ impl Drop for RegionHandle {
     /// removes references from virtual regions (empty regions are removed
     /// from the tracking and their protection restored).
     fn drop(&mut self) {
-        // Already unlinked by `unlink_deferred`. Only regions listing this
-        // handle can add to its list, so it stays empty without the lock.
-        if self.state.regions.lock().is_empty() {
+        // Already unlinked by `unlink_deferred`.
+        if self.state.unlinked.load(Ordering::Acquire) {
             return;
         }
 
         let tracking = Arc::clone(&self.state.tracking);
         let _lock = tracking.tracking_lock.lock();
+        if self.state.unlinked.swap(true, Ordering::AcqRel) {
+            return;
+        }
 
-        let regions: Vec<Arc<VirtualRegion>> = std::mem::take(&mut *self.state.regions.lock());
-        for region in &regions {
+        for region in self.state.initial_regions.as_slice() {
             region.remove_handle(&self.state, &tracking);
+        }
+        if self.state.has_split_regions.swap(false, Ordering::AcqRel) {
+            let split: Vec<Arc<VirtualRegion>> =
+                std::mem::take(&mut *self.state.split_regions.lock());
+            for region in &split {
+                region.remove_handle(&self.state, &tracking);
+            }
         }
     }
 }

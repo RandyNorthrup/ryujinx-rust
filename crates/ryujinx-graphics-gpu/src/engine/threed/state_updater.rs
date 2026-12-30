@@ -266,8 +266,8 @@ pub(crate) mod draw_diag {
     }
 }
 
-/// Metadata identifying the exact graphics SSBO descriptors cached in
-/// [`StateUpdater::last_gp_sb_descs`].
+/// Metadata identifying the exact graphics SSBO descriptors cached in one way
+/// of [`StateUpdater::last_gp_sb_snaps`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct GpSbSnapStamp {
     remap_gen: u64,
@@ -283,6 +283,46 @@ impl GpSbSnapStamp {
         rebind_gen: u64::MAX,
         len: 0,
     };
+}
+
+/// One way of the 2-way MRU graphics SSBO descriptor snapshot cache
+/// ([`StateUpdater::last_gp_sb_snaps`]).
+struct GpSbSnap {
+    /// Graphics program whose SSBO descriptors are snapshotted (ABA-safe via [`Weak`]).
+    program: Option<Weak<CachedShaderProgram>>,
+    /// Generation and count stamp paired with `descs`.
+    stamp: GpSbSnapStamp,
+    /// Decoded `(sb_va, explicit_raw)` values of the snapshotted shader's SSBO
+    /// descriptors (ignoring unrelated uniforms sitting between CB offsets).
+    descs: Box<[(u64, u64); CachedShaderProgram::MAX_GP_SB_SNAP]>,
+}
+
+impl GpSbSnap {
+    fn empty() -> Self {
+        Self {
+            program: None,
+            stamp: GpSbSnapStamp::EMPTY,
+            descs: Box::new([(0, 0); CachedShaderProgram::MAX_GP_SB_SNAP]),
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.program = None;
+        self.stamp = GpSbSnapStamp::EMPTY;
+    }
+
+    #[inline]
+    fn matches_program(&self, stamp: GpSbSnapStamp, shader: &Arc<CachedShaderProgram>) -> bool {
+        self.stamp == stamp && self.is_program(shader)
+    }
+
+    #[inline]
+    fn is_program(&self, shader: &Arc<CachedShaderProgram>) -> bool {
+        self.program.as_ref().is_some_and(|prev| {
+            prev.strong_count() > 0 && std::ptr::eq(prev.as_ptr(), Arc::as_ptr(shader))
+        })
+    }
 }
 
 /// Reusable heap-allocated scratch buffers for [`StateUpdater::update_storage_buffers`],
@@ -2865,6 +2905,10 @@ pub struct StateUpdater<R: Renderer + 'static> {
     prev_draw_uses_engine_state: bool,
     /// Whether transform feedback was begun on the host (C# `_prevTfEnable`).
     prev_tf_enable: bool,
+    /// Guest `tf_enable` state from the previous draw (tracked independently of
+    /// `caps.supports_transform_feedback` so emulated TF on hosts without native
+    /// transform feedback inserts a barrier on `true -> false` transitions).
+    prev_raw_tf_enable: bool,
     /// Previous no-alpha render target mask (C# `_prevRtNoAlphaMask`).
     prev_rt_no_alpha_mask: u32,
     /// Whether this channel bound an Ampere (`0xC797`) 3D class (uses 64-bit
@@ -3019,14 +3063,8 @@ pub struct StateUpdater<R: Renderer + 'static> {
     /// Shared [`BufferCache::removal_generation`] that `ssbo_slot_cache`
     /// belongs to.
     ssbo_slot_cache_buf_gen: u64,
-    /// Last graphics program whose SSBO descriptors were snapshotted in
-    /// `last_gp_sb_descs` (ABA-safe via [`Weak`]).
-    last_gp_sb_program: Option<Weak<CachedShaderProgram>>,
-    /// Generation and count stamp paired with `last_gp_sb_descs`.
-    last_gp_sb_stamp: GpSbSnapStamp,
-    /// Decoded `(sb_va, explicit_raw)` values of the snapshotted shader's SSBO
-    /// descriptors (ignoring unrelated uniforms sitting between CB offsets).
-    last_gp_sb_descs: Box<[(u64, u64); CachedShaderProgram::MAX_GP_SB_SNAP]>,
+    /// 2-way MRU graphics SSBO descriptor snapshots.
+    last_gp_sb_snaps: [GpSbSnap; 2],
     /// Reusable scratch buffers for `update_storage_buffers` bulk CB reads.
     gp_sb_scratch: Box<GpSbScratch>,
     /// Physical backing buffers for CB slots holding graphics SSBO descriptors
@@ -3482,6 +3520,7 @@ where
             prev_draw_indirect: false,
             prev_draw_uses_engine_state: false,
             prev_tf_enable: false,
+            prev_raw_tf_enable: false,
             prev_rt_no_alpha_mask: 0,
             is_ampere: false,
             last_shader_vas: (0, 0),
@@ -3542,9 +3581,7 @@ where
             storage_buffers_source: None,
             ssbo_slot_cache: [[SSBO_SLOT_EMPTY; TOTAL_GP_STORAGE_BUFFERS]; SHADER_STAGES],
             ssbo_slot_cache_buf_gen: u64::MAX,
-            last_gp_sb_program: None,
-            last_gp_sb_stamp: GpSbSnapStamp::EMPTY,
-            last_gp_sb_descs: Box::new([(0, 0); CachedShaderProgram::MAX_GP_SB_SNAP]),
+            last_gp_sb_snaps: [GpSbSnap::empty(), GpSbSnap::empty()],
             gp_sb_scratch: GpSbScratch::new(),
             ssbo_cb_track_bufs: Vec::new(),
             ssbo_cb_track_valid: false,
@@ -3666,7 +3703,7 @@ where
         self.cbuf_backing_size = 0;
         self.cbuf_page_cache.clear();
         self.storage_buffers_source = None;
-        self.last_gp_sb_program = None;
+        self.clear_gp_sb_snaps();
         self.ssbo_cb_track_bufs.clear();
         self.ssbo_cb_track_valid = false;
         self.ssbo_cb_track_cb_masks = [0; SHADER_STAGES];
@@ -3738,7 +3775,7 @@ where
         self.cbuf_backing_size = 0;
         self.cbuf_page_cache.clear();
         self.storage_buffers_source = None;
-        self.last_gp_sb_program = None;
+        self.clear_gp_sb_snaps();
         self.ssbo_cb_track_bufs.clear();
         self.ssbo_cb_track_valid = false;
         self.ssbo_cb_track_cb_masks = [0; SHADER_STAGES];
@@ -4134,8 +4171,15 @@ where
             }
         }
 
-        let tf_enable = read_bool(state, offset_of!(ThreedClassState, tf_enable))
-            && caps.supports_transform_feedback;
+        let raw_tf_enable = read_bool(state, offset_of!(ThreedClassState, tf_enable));
+        let tf_enable = raw_tf_enable && caps.supports_transform_feedback;
+
+        if !raw_tf_enable && self.prev_raw_tf_enable && !caps.supports_transform_feedback {
+            // Order vertex-stage emulated transform-feedback SSBO writes before
+            // subsequent vertex-buffer reads on hosts without native TF (e.g. MoltenVK).
+            deps.context.renderer().pipeline().barrier();
+        }
+        self.prev_raw_tf_enable = raw_tf_enable;
 
         if !tf_enable && self.prev_tf_enable {
             deps.context.renderer().pipeline().end_transform_feedback();
@@ -4753,6 +4797,58 @@ where
         )
     }
 
+    /// Invalidates both ways of [`Self::last_gp_sb_snaps`].
+    #[inline]
+    fn clear_gp_sb_snaps(&mut self) {
+        self.last_gp_sb_snaps[0].clear();
+        self.last_gp_sb_snaps[1].clear();
+    }
+
+    /// Lock-free zero-`Arc` check for whether every active mapped CB sub-range
+    /// in `cb_slot_masks` is already `fully_contains`-covered by `track_bufs`,
+    /// letting [`Self::update_storage_buffers`] reuse `ssbo_cb_track_bufs`
+    /// across streaming UBO offset advances inside the same physical ring buffer.
+    #[inline]
+    fn ssbo_cb_track_bufs_cover_masks(
+        buffer_manager: &BufferManager,
+        cb_slot_masks: &[u32; SHADER_STAGES],
+        track_bufs: &[Arc<Buffer>],
+    ) -> bool {
+        for (stage, &stage_mask) in cb_slot_masks.iter().enumerate() {
+            let mut mask = stage_mask;
+            if mask == 0 {
+                continue;
+            }
+            let use_mask = buffer_manager.get_graphics_uniform_buffer_use_mask(stage);
+            while mask != 0 {
+                let cb_slot = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if cb_slot >= TOTAL_GP_UNIFORM_BUFFERS {
+                    return false;
+                }
+                if (use_mask & (1u32 << cb_slot)) == 0 {
+                    continue;
+                }
+                let bounds = buffer_manager.get_uniform_buffer_bounds(false, stage, cb_slot);
+                for i in 0..bounds.range.count() {
+                    let sub = bounds.range.get_sub_range(i);
+                    let sub_addr = sub.address();
+                    let sub_size = sub.size();
+                    if sub_addr == crate::memory::PTE_UNMAPPED || sub_size == 0 {
+                        continue;
+                    }
+                    if !track_bufs
+                        .iter()
+                        .any(|existing| existing.fully_contains(sub_addr, sub_size))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// Collects and deduplicates the physical [`Buffer`]s backing every
     /// graphics CB slot selected by `cb_slot_masks` for exact per-buffer
     /// `force_dirty_gen` and `has_non_ubo_gpu_write()` tracking, reusing any
@@ -4955,7 +5051,8 @@ where
         if self.ssbo_slot_cache_buf_gen != cur_buf_gen {
             self.ssbo_slot_cache = [[SSBO_SLOT_EMPTY; TOTAL_GP_STORAGE_BUFFERS]; SHADER_STAGES];
             self.ssbo_slot_cache_buf_gen = cur_buf_gen;
-            self.last_gp_sb_program = None;
+            self.last_gp_sb_snaps[0].clear();
+            self.last_gp_sb_snaps[1].clear();
             self.ssbo_cb_track_bufs.clear();
             self.ssbo_cb_track_valid = false;
             self.ssbo_cb_track_failed = None;
@@ -4991,18 +5088,28 @@ where
                         self.ssbo_slot_cache =
                             [[SSBO_SLOT_EMPTY; TOTAL_GP_STORAGE_BUFFERS]; SHADER_STAGES];
                         self.ssbo_slot_cache_buf_gen = cur_buf_gen;
-                        self.last_gp_sb_program = None;
+                        self.last_gp_sb_snaps[0].clear();
+                        self.last_gp_sb_snaps[1].clear();
                         self.ssbo_cb_track_bufs.clear();
                         self.ssbo_cb_track_valid = false;
                         self.ssbo_cb_track_failed = None;
                     }
-                    let ok = Self::collect_ssbo_cb_track_bufs(
-                        deps.buffer_manager,
-                        deps.buffer_cache,
-                        cur_buf_gen,
-                        &shader.graphics_ssbo_cb_slot_mask,
-                        &mut self.ssbo_cb_track_bufs,
-                    );
+                    let reused_track = self.ssbo_cb_track_valid
+                        && self.ssbo_cb_track_buf_gen == cur_buf_gen
+                        && self.ssbo_cb_track_cb_masks == shader.graphics_ssbo_cb_slot_mask
+                        && Self::ssbo_cb_track_bufs_cover_masks(
+                            deps.buffer_manager,
+                            &shader.graphics_ssbo_cb_slot_mask,
+                            &self.ssbo_cb_track_bufs,
+                        );
+                    let ok = reused_track
+                        || Self::collect_ssbo_cb_track_bufs(
+                            deps.buffer_manager,
+                            deps.buffer_cache,
+                            cur_buf_gen,
+                            &shader.graphics_ssbo_cb_slot_mask,
+                            &mut self.ssbo_cb_track_bufs,
+                        );
                     if ok {
                         self.ssbo_cb_track_valid = true;
                         self.ssbo_cb_track_cb_masks = shader.graphics_ssbo_cb_slot_mask;
@@ -5164,11 +5271,15 @@ where
                 rebind_gen: deps.buffer_manager.rebind_generation(),
                 len: n as u8,
             };
-            let mut inline_snap_matching = !sb_trace
-                && self.last_gp_sb_stamp == pre_loop_gp_stamp
-                && self.last_gp_sb_program.as_ref().is_some_and(|prev| {
-                    prev.strong_count() > 0 && std::ptr::eq(prev.as_ptr(), Arc::as_ptr(shader))
-                });
+            let mut inline_snap_way = if sb_trace {
+                None
+            } else if self.last_gp_sb_snaps[0].matches_program(pre_loop_gp_stamp, shader) {
+                Some(0usize)
+            } else if self.last_gp_sb_snaps[1].matches_program(pre_loop_gp_stamp, shader) {
+                Some(1usize)
+            } else {
+                None
+            };
 
             for (idx, entry) in layout.entries.iter().copied().enumerate() {
                 let pair = if sb_trace {
@@ -5344,11 +5455,12 @@ where
                     }
                 };
 
-                if inline_snap_matching {
-                    if self.last_gp_sb_descs[idx] != pair {
-                        scratch.cur_descs[..idx].copy_from_slice(&self.last_gp_sb_descs[..idx]);
+                if let Some(snap_way) = inline_snap_way {
+                    if self.last_gp_sb_snaps[snap_way].descs[idx] != pair {
+                        scratch.cur_descs[..idx]
+                            .copy_from_slice(&self.last_gp_sb_snaps[snap_way].descs[..idx]);
                         scratch.cur_descs[idx] = pair;
-                        inline_snap_matching = false;
+                        inline_snap_way = None;
                     }
                 } else {
                     scratch.cur_descs[idx] = pair;
@@ -5358,16 +5470,17 @@ where
             if !resolved_all_cb_masks {
                 let post_read_gen = deps.buffer_cache.removal_generation();
                 if post_read_gen != cur_buf_gen {
-                    if inline_snap_matching {
-                        scratch.cur_descs[..n].copy_from_slice(&self.last_gp_sb_descs[..n]);
-                        inline_snap_matching = false;
+                    if let Some(snap_way) = inline_snap_way.take() {
+                        scratch.cur_descs[..n]
+                            .copy_from_slice(&self.last_gp_sb_snaps[snap_way].descs[..n]);
                     }
                     cur_buf_gen = post_read_gen;
                     pre_read_buf_gen = post_read_gen;
                     self.ssbo_slot_cache =
                         [[SSBO_SLOT_EMPTY; TOTAL_GP_STORAGE_BUFFERS]; SHADER_STAGES];
                     self.ssbo_slot_cache_buf_gen = post_read_gen;
-                    self.last_gp_sb_program = None;
+                    self.last_gp_sb_snaps[0].clear();
+                    self.last_gp_sb_snaps[1].clear();
                     if uses_cb
                         && self.ssbo_cb_track_valid
                         && self.ssbo_cb_track_bufs.iter().all(|b| !b.is_disposed())
@@ -5387,18 +5500,37 @@ where
                 }
             }
 
-            if inline_snap_matching {
-                if draw_diag::enabled() {
-                    draw_diag::record_gp_sb_snap(true);
+            if let Some(snap_way) = inline_snap_way {
+                let way_bound_ok = snap_way == 0
+                    || layout.entries.iter().enumerate().all(|(idx, entry)| {
+                        let stage = usize::from(entry.stage);
+                        let slot_idx = usize::from(entry.slot_idx);
+                        if slot_idx >= TOTAL_GP_STORAGE_BUFFERS {
+                            return false;
+                        }
+                        let (sb_va, explicit_raw) = self.last_gp_sb_snaps[1].descs[idx];
+                        let is_write = entry
+                            .flags
+                            .contains(ryujinx_graphics_shader::enums::BufferUsageFlags::WRITE);
+                        self.ssbo_slot_cache[stage][slot_idx]
+                            == (sb_va, explicit_raw, source.remap_gen, is_write)
+                    });
+                if way_bound_ok {
+                    if snap_way == 1 {
+                        self.last_gp_sb_snaps.swap(0, 1);
+                    }
+                    if draw_diag::enabled() {
+                        draw_diag::record_gp_sb_snap(true);
+                    }
+                    source.buf_cache_gen = pre_read_buf_gen;
+                    self.storage_buffers_source = Some(source);
+                    return;
                 }
-                source.buf_cache_gen = pre_read_buf_gen;
-                self.storage_buffers_source = Some(source);
-                return;
+                scratch.cur_descs[..n].copy_from_slice(&self.last_gp_sb_snaps[snap_way].descs[..n]);
             }
             if draw_diag::enabled() {
                 draw_diag::record_gp_sb_snap(false);
             }
-            self.last_gp_sb_program = None;
             let gp_stamp = GpSbSnapStamp {
                 remap_gen: source.remap_gen,
                 buf_cache_gen: pre_read_buf_gen,
@@ -5453,22 +5585,32 @@ where
             }
 
             if cur_buf_gen == pre_read_buf_gen {
-                self.last_gp_sb_program = Some(Arc::downgrade(shader));
-                self.last_gp_sb_stamp = gp_stamp;
-                self.last_gp_sb_descs[..n].copy_from_slice(&scratch.cur_descs[..n]);
-            } else if uses_cb {
-                if self.ssbo_cb_track_valid
-                    && self.ssbo_cb_track_bufs.iter().all(|b| !b.is_disposed())
-                {
-                    self.ssbo_cb_track_buf_gen = cur_buf_gen;
-                } else {
-                    self.ssbo_cb_track_bufs.clear();
-                    self.ssbo_cb_track_valid = false;
-                    self.ssbo_cb_track_failed = None;
-                    source.force_dirty_gen = global_force_dirty_gen();
-                    source.force_dirty_exact = false;
-                    source.uses_cpu_write_gen = false;
-                    source.write_seq = deps.context.sequence_number() as u64;
+                if !self.last_gp_sb_snaps[0].is_program(shader) {
+                    self.last_gp_sb_snaps.swap(0, 1);
+                }
+                let snap0 = &mut self.last_gp_sb_snaps[0];
+                if !snap0.is_program(shader) {
+                    snap0.program = Some(Arc::downgrade(shader));
+                }
+                snap0.stamp = gp_stamp;
+                snap0.descs[..n].copy_from_slice(&scratch.cur_descs[..n]);
+            } else {
+                self.last_gp_sb_snaps[0].clear();
+                self.last_gp_sb_snaps[1].clear();
+                if uses_cb {
+                    if self.ssbo_cb_track_valid
+                        && self.ssbo_cb_track_bufs.iter().all(|b| !b.is_disposed())
+                    {
+                        self.ssbo_cb_track_buf_gen = cur_buf_gen;
+                    } else {
+                        self.ssbo_cb_track_bufs.clear();
+                        self.ssbo_cb_track_valid = false;
+                        self.ssbo_cb_track_failed = None;
+                        source.force_dirty_gen = global_force_dirty_gen();
+                        source.force_dirty_exact = false;
+                        source.uses_cpu_write_gen = false;
+                        source.write_seq = deps.context.sequence_number() as u64;
+                    }
                 }
             }
             // Includes the buffers created for the bindings themselves.
@@ -5480,7 +5622,8 @@ where
         if draw_diag::enabled() {
             draw_diag::record_gp_sb_snap(false);
         }
-        self.last_gp_sb_program = None;
+        self.last_gp_sb_snaps[0].clear();
+        self.last_gp_sb_snaps[1].clear();
 
         for stage in 0..SHADER_STAGES {
             if shader.graphics_ssbo_stage_mask & (1u8 << stage) == 0 {
@@ -6426,11 +6569,10 @@ where
             size
         };
 
-        // 32-set 2-way (64-entry) L0 `(gpu_va, index_type)` IB cache covering
-        // both contiguous and non-contiguous multi-range IBs, keyed globally on
-        // `(ib_epoch, ib_l0_invalidation_gen)` with per-entry `cache_gen`
-        // revalidation so unrelated `BufferCache::removal_generation` bumps do
-        // not wipe all 64 cached entries.
+        // Inline O(1) pool fast path ahead of `ib_l0_cache` for hot contiguous
+        // IB arenas (keeping 32-set `ib_l0_cache` intact for multi-range &
+        // out-of-pool IBs and `cache_gen` revalidation).
+        let cur_frame = deps.context.frame_number();
         if gpu_va != 0 && size != 0 {
             let ib_epoch = pre_ib_epoch.unwrap_or_else(|| {
                 let epoch = deps
@@ -6439,6 +6581,29 @@ where
                 pre_ib_epoch = Some(epoch);
                 epoch
             });
+            if let Some(covered_size) = deps.buffer_manager.try_set_index_buffer_pool_inline(
+                gpu_va,
+                size,
+                max_limit,
+                index_type_from_raw(index_type),
+                ib_epoch,
+                cache_gen,
+                deps.buffer_cache.sequence_number(),
+                cur_frame,
+            ) {
+                self.index_buffer_source = Some(IndexBufferSource {
+                    gpu_va,
+                    first_index: draw_state.first_index,
+                    index_count: draw_state.index_count,
+                    index_type,
+                    remap_gen,
+                    ib_epoch,
+                    buf_cache_gen: cache_gen,
+                    covered_size,
+                    ib_override_gen,
+                });
+                return;
+            }
             let ib_l0_inv_gen = deps.buffer_manager.ib_l0_invalidation_gen();
             let l0_gens = (ib_epoch, ib_l0_inv_gen);
             if self.ib_l0_cache_gens == l0_gens {
@@ -6470,7 +6635,7 @@ where
                                 deps.buffer_cache,
                                 &entry.binding,
                                 cache_gen,
-                                deps.context.frame_number(),
+                                cur_frame,
                             )
                         };
                         if let Some(valid_gen) = valid_gen {
@@ -6504,7 +6669,6 @@ where
             }
         }
 
-        let cur_frame = deps.context.frame_number();
         let resolved_ib_epoch = pre_ib_epoch.unwrap_or_else(|| {
             deps.buffer_manager
                 .resolve_ib_epoch(deps.memory_manager, remap_gen)
@@ -9066,7 +9230,7 @@ where
                 // have been used for something else in a previous draw.
                 deps.buffer_manager
                     .force_transform_feedback_and_storage_buffers_dirty();
-                self.last_gp_sb_program = None;
+                self.clear_gp_sb_snaps();
             }
 
             deps.buffer_manager.has_transform_feedback_outputs = summary.has_transform_feedback;
@@ -18555,11 +18719,11 @@ mod tests {
 
         write_desc(&fx, 0x10000, 0x200);
         assert_eq!(update_ssbo(&mut fx), 0x10000);
-        assert_eq!(fx.updater.last_gp_sb_descs[0], (0x10000, 0x200));
+        assert_eq!(fx.updater.last_gp_sb_snaps[0].descs[0], (0x10000, 0x200));
 
         // Poison `gp_sb_scratch.cur_descs[0]` and bump `guest_cpu_write_gen`
         // without changing the CB descriptor: inline compare matches
-        // `last_gp_sb_descs[0]` directly without overwriting `cur_descs[0]`.
+        // `last_gp_sb_snaps[0].descs[0]` directly without overwriting `cur_descs[0]`.
         fx.updater.gp_sb_scratch.cur_descs[0] = (0xDEAD_BEEF, 0xBAD);
         fx.ctx.bump_guest_cpu_write_gen();
         assert_eq!(update_ssbo(&mut fx), 0x10000);
@@ -18575,7 +18739,7 @@ mod tests {
         fx.ctx.bump_guest_cpu_write_gen();
         assert_eq!(update_ssbo(&mut fx), 0x12000);
         assert_eq!(fx.updater.gp_sb_scratch.cur_descs[0], (0x12000, 0x400));
-        assert_eq!(fx.updater.last_gp_sb_descs[0], (0x12000, 0x400));
+        assert_eq!(fx.updater.last_gp_sb_snaps[0].descs[0], (0x12000, 0x400));
     }
 
     #[test]

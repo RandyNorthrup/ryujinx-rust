@@ -45,7 +45,22 @@ fn empty_suggested() -> [VecDeque<(ThreadId, u64)>; PRIORITIES_COUNT] {
     std::array::from_fn(|_| VecDeque::new())
 }
 
+#[inline]
 fn remove_thread(queue: &mut VecDeque<ThreadId>, thread: ThreadId) -> bool {
+    if queue.front().copied() == Some(thread) {
+        queue.pop_front();
+        return true;
+    }
+    if queue.len() <= 1 {
+        return false;
+    }
+    if queue.back().copied() == Some(thread) {
+        queue.pop_back();
+        return true;
+    }
+    if queue.len() == 2 {
+        return false;
+    }
     let Some(index) = queue.iter().position(|&t| t == thread) else {
         return false;
     };
@@ -203,16 +218,26 @@ impl KPriorityQueue {
     }
 
     /// Removes `thread` from the global suggested queue at `prio` across all
-    /// cores in a single scan.
+    /// cores in a single scan, with O(1) `front()`/`back()` fast checks.
     pub fn unsuggest_all(&mut self, prio: usize, thread: ThreadId) {
         if prio >= PRIORITIES_COUNT {
             return;
         }
         let queue = &mut self.suggested[prio];
-        let Some(idx) = queue.iter().position(|&(t, _)| t == thread) else {
+        let removed_mask = if queue.front().is_some_and(|&(t, _)| t == thread) {
+            queue.pop_front().map_or(0, |(_, m)| m)
+        } else if queue.len() <= 1 {
             return;
+        } else if queue.back().is_some_and(|&(t, _)| t == thread) {
+            queue.pop_back().map_or(0, |(_, m)| m)
+        } else if queue.len() == 2 {
+            return;
+        } else {
+            let Some(idx) = queue.iter().position(|&(t, _)| t == thread) else {
+                return;
+            };
+            queue.remove(idx).map_or(0, |(_, m)| m)
         };
-        let removed_mask = queue.remove(idx).map_or(0, |(_, m)| m);
         if queue.is_empty() {
             self.suggested_prio_mask &= !(1u64 << prio);
         }
@@ -596,5 +621,53 @@ mod tests {
         for c in 0..6 {
             assert!(!q.has_suggested(c));
         }
+    }
+
+    #[test]
+    fn unschedule_and_unsuggest_all_handle_front_back_middle_and_missing() {
+        let mut q = KPriorityQueue::new(4);
+        // Empty and single-element missing checks.
+        q.unschedule(10, 0, 99);
+        q.unsuggest_all(10, 99);
+
+        q.schedule(10, 0, 1);
+        q.unschedule(10, 0, 99);
+        assert_eq!(q.scheduled_threads(0), vec![1]);
+
+        q.schedule(10, 0, 2);
+        q.schedule(10, 0, 3);
+        q.schedule(10, 0, 4);
+        // Front O(1) removal.
+        q.unschedule(10, 0, 1);
+        assert_eq!(q.scheduled_threads(0), vec![2, 3, 4]);
+        // Back O(1) removal.
+        q.unschedule(10, 0, 4);
+        assert_eq!(q.scheduled_threads(0), vec![2, 3]);
+        // Re-add and test middle removal.
+        q.schedule(10, 0, 5);
+        q.unschedule(10, 0, 3);
+        assert_eq!(q.scheduled_threads(0), vec![2, 5]);
+        // Missing in 2-element queue.
+        q.unschedule(10, 0, 99);
+        assert_eq!(q.scheduled_threads(0), vec![2, 5]);
+
+        // Suggested queue front/back/middle/missing removals.
+        q.suggest_mask_fresh(15, 0b0010, 10);
+        q.suggest_mask_fresh(15, 0b0100, 20);
+        q.suggest_mask_fresh(15, 0b1000, 30);
+        q.suggest_mask_fresh(15, 0b0001, 40);
+        // Order in `suggested[15]` is [40, 30, 20, 10].
+        q.unsuggest_all(15, 40); // front
+        assert!(!q.has_suggested(0));
+        q.unsuggest_all(15, 10); // back
+        assert!(!q.has_suggested(1));
+        q.suggest_mask_fresh(15, 0b0001, 50); // [50, 30, 20]
+        q.unsuggest_all(15, 30); // middle
+        assert!(!q.has_suggested(3));
+        assert!(q.has_suggested(0));
+        assert!(q.has_suggested(2));
+        q.unsuggest_all(15, 99); // missing in 2-element queue
+        assert!(q.has_suggested(0));
+        assert!(q.has_suggested(2));
     }
 }

@@ -2323,8 +2323,27 @@ struct ResolveBuffersFastKey {
     is_indexed: bool,
 }
 
-/// Cached transient vertex buffer produced by repacking an unaligned-stride
-/// vertex buffer on `VK_KHR_portability_subset` devices with
+/// Per-attribute copy entry for repacking a vertex binding whose attribute
+/// offsets violate `VK_KHR_portability_subset` alignment constraints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RepackAttribCopy {
+    location: u32,
+    src_offset: u32,
+    dst_offset: u32,
+    copy_bytes: u32,
+}
+
+/// Alignment repack plan for one active vertex binding slot on devices with
+/// `minVertexInputBindingStrideAlignment > 1`.
+struct SlotRepackPlan {
+    aligned_stride: u32,
+    vertex_bytes: u32,
+    attribs: Vec<RepackAttribCopy>,
+    attribs_hash: (u64, u64),
+}
+
+/// Cached transient vertex buffer produced by repacking an unaligned vertex
+/// buffer on `VK_KHR_portability_subset` devices with
 /// `minVertexInputBindingStrideAlignment > 1`.
 #[derive(Clone, Copy)]
 struct RepackedVbEntry {
@@ -2333,6 +2352,8 @@ struct RepackedVbEntry {
     offset: usize,
     len: usize,
     stride: u32,
+    aligned_stride: u32,
+    attribs_hash: (u64, u64),
     bgen: u64,
     write_gen: u64,
     buf: vk::Buffer,
@@ -2347,6 +2368,9 @@ struct PendingVbRepack {
     len: usize,
     stride: u32,
     aligned_stride: u32,
+    vertex_bytes: u32,
+    attribs: Vec<RepackAttribCopy>,
+    attribs_hash: (u64, u64),
     bgen: u64,
 }
 
@@ -3233,7 +3257,7 @@ type CachedSsboEntry = (BufferRange, u64, (vk::Buffer, u64, u64), usize, bool, u
 type CachedVbEntry = (BufferRange, u64, vk::Buffer, u64, usize, u64);
 /// `(range, idx_ty, bgen, vk_buf, off, eff_len, mirrored_epoch)` (`0` = canonical).
 type CachedIbEntry = (BufferRange, IndexType, u64, vk::Buffer, u64, usize, u64);
-type QuadCacheKey = (u64, usize, usize, u8, u64);
+type QuadCacheKey = (u64, usize, usize, u8, bool, u64);
 type IndexedQuadBuffer = (
     vk::Buffer,
     u64,
@@ -4748,7 +4772,7 @@ struct QuadIndexRing {
     allocation: Option<crate::memory::Allocation>,
     capacity: usize,
     cursor: usize,
-    /// `(handle_raw, byte_offset, byte_len, idx_ty_discrim, write_gen) -> (ring_offset, out_indices)`
+    /// `(handle_raw, byte_offset, byte_len, idx_ty_discrim, primitive_restart, write_gen) -> (ring_offset, out_indices)`
     cache: HashMap<QuadCacheKey, (u64, u32)>,
 }
 
@@ -5341,6 +5365,10 @@ impl VulkanPipelineCore {
     /// serving repeated draws of unchanged index buffers from a persistent 4 MiB
     /// ring cache with zero per-draw buffer allocation or GPU fence stalls.
     ///
+    /// When `primitive_restart` is enabled, restart sentinels (`0xFF`, `0xFFFF`,
+    /// `0xFFFFFFFF`) reset the partial quad accumulator instead of widening the
+    /// sentinel into an out-of-bounds `u32` vertex index.
+    ///
     /// Returns `(vk_buf, byte_offset, out_indices, optional_transient_alloc)`.
     #[allow(clippy::significant_drop_tightening)]
     fn build_indexed_quad_buffer(
@@ -5349,6 +5377,7 @@ impl VulkanPipelineCore {
         idx_ty: IndexType,
         first_index: u32,
         index_count: u32,
+        primitive_restart: bool,
         raw_scratch: &mut Vec<u8>,
     ) -> Option<IndexedQuadBuffer> {
         const QUAD_RING_BYTES: usize = 4 * 1024 * 1024;
@@ -5364,24 +5393,30 @@ impl VulkanPipelineCore {
         let byte_offset = usize::try_from(range.offset)
             .ok()?
             .checked_add((first_index as usize).checked_mul(elem_size)?)?;
-        let byte_len = (quads as usize * 4).checked_mul(elem_size)?;
-        let out_indices = quads * 6;
-        let out_bytes_len = (out_indices as usize) * 4;
+        let src_indices = if primitive_restart {
+            index_count as usize
+        } else {
+            (quads as usize) * 4
+        };
+        let byte_len = src_indices.checked_mul(elem_size)?;
+        let max_out_indices = quads.checked_mul(6)?;
+        let max_out_bytes_len = (max_out_indices as usize).checked_mul(4)?;
         let write_gen = self.buffers.write_generation(range.handle)?;
         let cache_key = (
             range.handle.as_raw(),
             byte_offset,
             byte_len,
             idx_discrim,
+            primitive_restart,
             write_gen,
         );
 
         // Fast cache hit: static/unchanged index buffer already converted in the ring.
-        if out_bytes_len <= QUAD_RING_BYTES / 2 {
+        if max_out_bytes_len <= QUAD_RING_BYTES / 2 {
             let guard = self.indexed_quad_ring.lock().expect("quad ring lock");
             if let Some(ring) = guard.as_ref() {
                 if let Some(&(ring_off, count)) = ring.cache.get(&cache_key) {
-                    return Some((ring.buffer, ring_off, count, None));
+                    return (count > 0).then_some((ring.buffer, ring_off, count, None));
                 }
             }
         }
@@ -5389,28 +5424,12 @@ impl VulkanPipelineCore {
         self.buffers
             .read_quad_index_data(range.handle, byte_offset, byte_len, raw_scratch);
         let raw = raw_scratch.as_slice();
-        let read_idx = |i: usize| -> u32 {
-            let off = i * elem_size;
-            match idx_ty {
-                IndexType::UByte => u32::from(*raw.get(off).unwrap_or(&0)),
-                IndexType::UShort => u32::from(u16::from_le_bytes([
-                    *raw.get(off).unwrap_or(&0),
-                    *raw.get(off + 1).unwrap_or(&0),
-                ])),
-                IndexType::UInt => u32::from_le_bytes([
-                    *raw.get(off).unwrap_or(&0),
-                    *raw.get(off + 1).unwrap_or(&0),
-                    *raw.get(off + 2).unwrap_or(&0),
-                    *raw.get(off + 3).unwrap_or(&0),
-                ]),
-            }
-        };
 
-        if out_bytes_len <= QUAD_RING_BYTES / 2 {
+        if max_out_bytes_len <= QUAD_RING_BYTES / 2 {
             let mut guard = self.indexed_quad_ring.lock().expect("quad ring lock");
             let needs_new_ring = guard
                 .as_ref()
-                .is_none_or(|r| r.cursor.saturating_add(out_bytes_len) > r.capacity);
+                .is_none_or(|r| r.cursor.saturating_add(max_out_bytes_len) > r.capacity);
             if needs_new_ring {
                 if let Some(mut old) = guard.take() {
                     if let Some(alloc) = old.allocation.take() {
@@ -5440,24 +5459,21 @@ impl VulkanPipelineCore {
             let ring_off = ring.cursor;
             let alloc = ring.allocation.as_ref()?;
             let base_ptr = alloc.mapped_ptr()?.as_ptr().cast::<u8>();
-            // SAFETY: `ring_off` is 4-byte aligned and `ring_off + out_bytes_len <= ring.capacity`.
+            // SAFETY: `ring_off` is 4-byte aligned and `ring_off + max_out_bytes_len <= ring.capacity`.
             #[allow(clippy::cast_ptr_alignment)]
-            unsafe {
-                let ptr = base_ptr.add(ring_off).cast::<u32>();
-                for q in 0..(quads as usize) {
-                    let a = read_idx(q * 4);
-                    let b = read_idx(q * 4 + 1);
-                    let c = read_idx(q * 4 + 2);
-                    let d = read_idx(q * 4 + 3);
-                    let dst = ptr.add(q * 6);
-                    dst.write(a);
-                    dst.add(1).write(b);
-                    dst.add(2).write(c);
-                    dst.add(3).write(a);
-                    dst.add(4).write(c);
-                    dst.add(5).write(d);
-                }
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(
+                    base_ptr.add(ring_off).cast::<u32>(),
+                    max_out_indices as usize,
+                )
+            };
+            let out_indices =
+                expand_indexed_quads_into(raw, idx_ty, index_count, primitive_restart, dst);
+            if out_indices == 0 {
+                ring.cache.insert(cache_key, (0, 0));
+                return None;
             }
+            let out_bytes_len = (out_indices as usize) * 4;
             self.device
                 .flush_allocation(alloc, ring_off as u64, out_bytes_len as u64);
             ring.cursor += out_bytes_len;
@@ -5468,31 +5484,29 @@ impl VulkanPipelineCore {
         let (buf, alloc) = self
             .device
             .create_host_buffer(
-                out_bytes_len,
+                max_out_bytes_len,
                 vk::BufferUsageFlags::INDEX_BUFFER,
                 gpu_allocator::MemoryLocation::CpuToGpu,
             )
             .ok()?;
-        let ptr = alloc.mapped_ptr()?.as_ptr().cast::<u32>();
-        // SAFETY: `alloc` is CpuToGpu mapped for at least `out_indices` u32s.
-        unsafe {
-            for q in 0..(quads as usize) {
-                let a = read_idx(q * 4);
-                let b = read_idx(q * 4 + 1);
-                let c = read_idx(q * 4 + 2);
-                let d = read_idx(q * 4 + 3);
-                let dst = ptr.add(q * 6);
-                dst.write(a);
-                dst.add(1).write(b);
-                dst.add(2).write(c);
-                dst.add(3).write(a);
-                dst.add(4).write(c);
-                dst.add(5).write(d);
-            }
+        let Some(mapped) = alloc.mapped_ptr() else {
+            self.device.destroy_buffer_alloc(buf, alloc);
+            return None;
+        };
+        // SAFETY: `alloc` is CpuToGpu mapped for at least `max_out_indices` u32s.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(mapped.as_ptr().cast::<u32>(), max_out_indices as usize)
+        };
+        let out_indices =
+            expand_indexed_quads_into(raw, idx_ty, index_count, primitive_restart, dst);
+        if out_indices == 0 {
+            self.device.destroy_buffer_alloc(buf, alloc);
+            return None;
         }
+        let out_bytes_len = (out_indices as usize) * 4;
         self.device
             .flush_allocation(&alloc, 0, out_bytes_len as u64);
-        Some((buf, 0, out_indices, Some((alloc, out_bytes_len as u64))))
+        Some((buf, 0, out_indices, Some((alloc, max_out_bytes_len as u64))))
     }
 
     /// Ends the current counter span for `counter_type` asynchronously with
@@ -6385,6 +6399,96 @@ impl VulkanPipelineCore {
         Some((buckets, has_sparse, has_mirror))
     }
 
+    /// Build a per-attribute repack plan for vertex binding `slot` when at
+    /// least one active attribute on `slot` has an offset that violates
+    /// `stride_align` (`> 1`). Returns `None` when every active attribute
+    /// offset is already aligned (or when any active format size is unknown or
+    /// the repacked stride would exceed `aligned_max_stride`).
+    fn plan_attrib_repack(
+        &self,
+        state: &PipelineState,
+        slot: u32,
+        stride: u32,
+        stride_align: u32,
+        aligned_max_stride: u32,
+    ) -> Option<SlotRepackPlan> {
+        let mut any_unaligned = false;
+        for (loc, a) in state.vertex_attribs.iter().enumerate() {
+            if a.is_zero
+                || !reads_input(state.vertex_input_mask, loc)
+                || u32::try_from(a.offset).unwrap_or(0) % stride_align == 0
+            {
+                continue;
+            }
+            let attr_slot = u32::try_from(a.buffer_index)
+                .ok()
+                .and_then(|idx| idx.checked_add(1));
+            if attr_slot != Some(slot) {
+                continue;
+            }
+            if self.device.vertex_vk_format(a.format) == vk::Format::UNDEFINED {
+                continue;
+            }
+            any_unaligned = true;
+            break;
+        }
+        if !any_unaligned {
+            return None;
+        }
+        let mut attribs = Vec::new();
+        let mut cursor = 0u32;
+        let mut hasher = SetContentHasher::new(10);
+        for (loc, a) in state.vertex_attribs.iter().enumerate() {
+            if a.is_zero || !reads_input(state.vertex_input_mask, loc) {
+                continue;
+            }
+            let attr_slot = u32::try_from(a.buffer_index)
+                .ok()
+                .and_then(|idx| idx.checked_add(1));
+            if attr_slot != Some(slot) {
+                continue;
+            }
+            let vk_fmt = self.device.vertex_vk_format(a.format);
+            if vk_fmt == vk::Format::UNDEFINED {
+                continue;
+            }
+            let src_bytes = vk_format_byte_size(crate::format_table::gal_to_vk_format(a.format))?;
+            let dst_bytes = vk_format_byte_size(vk_fmt)?;
+            let location = u32::try_from(loc).unwrap_or(0);
+            let src_offset = u32::try_from(a.offset).unwrap_or(0);
+            let dst_offset = cursor;
+            let copy_bytes = src_bytes.min(dst_bytes);
+            cursor = cursor
+                .checked_add(dst_bytes)?
+                .checked_next_multiple_of(stride_align)?;
+            attribs.push(RepackAttribCopy {
+                location,
+                src_offset,
+                dst_offset,
+                copy_bytes,
+            });
+            hasher.mix((u64::from(location) << 32) | u64::from(src_offset));
+            hasher.mix((u64::from(dst_offset) << 32) | u64::from(copy_bytes));
+        }
+        if attribs.is_empty() || cursor == 0 {
+            return None;
+        }
+        let aligned_stride = if stride == 0 {
+            0
+        } else {
+            cursor.max(stride_align)
+        };
+        if aligned_stride > aligned_max_stride {
+            return None;
+        }
+        Some(SlotRepackPlan {
+            aligned_stride,
+            vertex_bytes: cursor,
+            attribs,
+            attribs_hash: hasher.finish(),
+        })
+    }
+
     /// Describe the vertex attributes the shader reads and the bindings they come from.
     /// Attributes of slots not in `bound_slots` read the zero buffer at binding 0.
     #[allow(clippy::too_many_lines)]
@@ -6411,6 +6515,41 @@ impl VulkanPipelineCore {
         resolved.vids_bindings.clear();
         resolved.vids_attribs.clear();
 
+        let mut attrib_repack_plans: Vec<(u32, SlotRepackPlan)> = Vec::new();
+        if stride_align > 1 {
+            let mut unaligned_attrib_slots = 0u64;
+            for (loc, a) in state.vertex_attribs.iter().enumerate() {
+                if a.is_zero
+                    || !reads_input(inputs, loc)
+                    || u32::try_from(a.offset).unwrap_or(0) % stride_align == 0
+                {
+                    continue;
+                }
+                if self.device.vertex_vk_format(a.format) == vk::Format::UNDEFINED {
+                    continue;
+                }
+                if let Some(s) = u32::try_from(a.buffer_index)
+                    .ok()
+                    .and_then(|idx| idx.checked_add(1))
+                    .filter(|&s| s < 64 && bound_slots & (1u64 << s) != 0)
+                {
+                    unaligned_attrib_slots |= 1u64 << s;
+                }
+            }
+            while unaligned_attrib_slots != 0 {
+                let s = unaligned_attrib_slots.trailing_zeros();
+                unaligned_attrib_slots &= unaligned_attrib_slots - 1;
+                if let Some(vb) = state.vertex_buffers.get((s - 1) as usize) {
+                    let stride = u32::try_from(vb.stride).unwrap_or(0).min(max_stride);
+                    if let Some(plan) =
+                        self.plan_attrib_repack(state, s, stride, stride_align, aligned_max_stride)
+                    {
+                        attrib_repack_plans.push((s, plan));
+                    }
+                }
+            }
+        }
+
         let mut needs_zero = false;
         let mut used_slots = 0u64;
         for (loc, a) in state.vertex_attribs.iter().enumerate() {
@@ -6431,8 +6570,21 @@ impl VulkanPipelineCore {
             } else {
                 needs_zero = true;
             }
-            let (binding, offset) =
-                slot.map_or((0, 0), |s| (s, u32::try_from(a.offset).unwrap_or(0)));
+            let (binding, offset) = slot.map_or((0, 0), |s| {
+                let remapped = attrib_repack_plans
+                    .iter()
+                    .find(|(ps, _)| *ps == s)
+                    .and_then(|(_, plan)| {
+                        plan.attribs
+                            .iter()
+                            .find(|ra| ra.location == location)
+                            .map(|ra| ra.dst_offset)
+                    });
+                (
+                    s,
+                    remapped.unwrap_or_else(|| u32::try_from(a.offset).unwrap_or(0)),
+                )
+            });
             if use_vids {
                 resolved.vids_attribs.push(
                     vk::VertexInputAttributeDescription2EXT::default()
@@ -6479,7 +6631,9 @@ impl VulkanPipelineCore {
                 continue;
             }
             let mut stride = u32::try_from(vb.stride).unwrap_or(0).min(max_stride);
-            if stride_align > 1 && stride != 0 && stride % stride_align != 0 {
+            if let Some((_, plan)) = attrib_repack_plans.iter().find(|(ps, _)| *ps == slot) {
+                stride = plan.aligned_stride;
+            } else if stride_align > 1 && stride != 0 && stride % stride_align != 0 {
                 stride = stride
                     .next_multiple_of(stride_align)
                     .min(aligned_max_stride);
@@ -6521,37 +6675,36 @@ impl VulkanPipelineCore {
         resolved.vids_needs_zero = needs_zero;
     }
 
-    /// Repacks a vertex buffer slice whose byte `stride` violates
-    /// `VK_KHR_portability_subset`'s `minVertexInputBindingStrideAlignment`
-    /// (e.g., `stride = 6` on AMD Polaris / Intel Mac Metal where alignment is
-    /// `4`) into a host-visible `VERTEX_BUFFER` with `aligned_stride`.
+    /// Repacks a vertex buffer slice whose byte `stride`, bind `offset`, or
+    /// attribute offsets violate `VK_KHR_portability_subset`'s
+    /// `minVertexInputBindingStrideAlignment` (e.g., `stride = 6` or
+    /// `offset = 2` on AMD Polaris / Intel Mac Metal where alignment is `4`)
+    /// into a 0-offset host-visible `VERTEX_BUFFER`.
     ///
     /// Returns `(buf, alloc, byte_weight)` for the caller to attach to
     /// `ResolvedBindings::pending_transient_buffers` so its lifetime is tied to
     /// the draw's open recording submission (or destroyed immediately on bail).
     fn repack_unaligned_vertex_buffer(
         &self,
-        handle: BufferHandle,
-        offset: usize,
-        eff_len: usize,
-        stride: u32,
-        aligned_stride: u32,
+        req: &PendingVbRepack,
     ) -> Option<(vk::Buffer, crate::memory::Allocation, u64)> {
         const MAX_REPACK_SRC_BYTES: usize = 64 * 1024 * 1024;
-        let stride_usize = stride as usize;
-        let aligned_usize = aligned_stride as usize;
-        if stride_usize == 0 || aligned_usize <= stride_usize || eff_len == 0 {
+        const MAX_REPACK_DST_BYTES: usize = 128 * 1024 * 1024;
+        if req.len == 0 {
             return None;
         }
-        let clamped_len = eff_len.min(MAX_REPACK_SRC_BYTES);
-        let full_verts = clamped_len / stride_usize;
-        let rem = clamped_len % stride_usize;
-        let total_verts = full_verts + usize::from(rem > 0);
-        let out_len = total_verts.checked_mul(aligned_usize)?;
-        if out_len == 0 {
+        let clamped_len = req.len.min(MAX_REPACK_SRC_BYTES);
+        let out_len = repacked_vertex_buffer_len(
+            clamped_len,
+            req.stride,
+            req.aligned_stride,
+            req.vertex_bytes,
+            !req.attribs.is_empty(),
+        )?;
+        if out_len == 0 || out_len > MAX_REPACK_DST_BYTES {
             return None;
         }
-        let raw = self.buffers.get_data(handle, offset, clamped_len);
+        let raw = self.buffers.get_data(req.handle, req.offset, clamped_len);
         if raw.is_empty() {
             return None;
         }
@@ -6564,44 +6717,16 @@ impl VulkanPipelineCore {
             )
             .ok()?;
         if let Some(ptr) = alloc.mapped_ptr() {
-            let dst_ptr = ptr.as_ptr().cast::<u8>();
-            let pad = aligned_usize - stride_usize;
-            let avail = raw.len().min(clamped_len);
-            let avail_full = avail / stride_usize;
-            let avail_rem = avail % stride_usize;
-            // SAFETY: `alloc` is persistently mapped for at least `out_len` bytes,
-            // and `avail <= clamped_len` so all writes stay within `out_len`.
-            unsafe {
-                for v in 0..avail_full {
-                    let src_off = v * stride_usize;
-                    let dst_off = v * aligned_usize;
-                    std::ptr::copy_nonoverlapping(
-                        raw.as_ptr().add(src_off),
-                        dst_ptr.add(dst_off),
-                        stride_usize,
-                    );
-                    std::ptr::write_bytes(dst_ptr.add(dst_off + stride_usize), 0, pad);
-                }
-                if avail_rem > 0 {
-                    let src_off = avail_full * stride_usize;
-                    let dst_off = avail_full * aligned_usize;
-                    std::ptr::copy_nonoverlapping(
-                        raw.as_ptr().add(src_off),
-                        dst_ptr.add(dst_off),
-                        avail_rem,
-                    );
-                    std::ptr::write_bytes(
-                        dst_ptr.add(dst_off + avail_rem),
-                        0,
-                        aligned_usize - avail_rem,
-                    );
-                }
-                let written_verts = avail_full + usize::from(avail_rem > 0);
-                if written_verts < total_verts {
-                    let tail_off = written_verts * aligned_usize;
-                    std::ptr::write_bytes(dst_ptr.add(tail_off), 0, out_len - tail_off);
-                }
-            }
+            // SAFETY: `alloc` is persistently mapped for at least `out_len` bytes.
+            let dst = unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr().cast::<u8>(), out_len) };
+            repack_vertex_bytes_into(
+                &raw,
+                clamped_len,
+                req.stride,
+                req.aligned_stride,
+                &req.attribs,
+                dst,
+            );
             self.device.flush_allocation(&alloc, 0, out_len as u64);
         }
         Some((stg, alloc, out_len as u64))
@@ -6802,9 +6927,12 @@ impl VulkanPipelineCore {
             resolved.any_sparse_bound =
                 resolved.ubo_has_sparse || resolved.ssbo_has_sparse || resolved.texel_has_sparse;
             if !resolved.repacked_vbs.is_empty()
-                && (!resolved.ssbo_written.is_empty() || state.program_writes_bda)
+                && (!resolved.ssbo_written.is_empty()
+                    || !resolved.texel_written.is_empty()
+                    || state.program_writes_bda)
             {
                 resolved.repacked_vbs.clear();
+                resolved.repacked_vbs_sub_id = 0;
                 resolved.vb_valid = false;
             }
             return true;
@@ -7414,7 +7542,31 @@ impl VulkanPipelineCore {
                     .mirror_bucket_cache
                     .get(&self.device, vb.buffer.handle);
                 let stride = u32::try_from(vb.stride).unwrap_or(0).min(max_stride);
-                if stride_align > 1 && stride != 0 && stride % stride_align != 0 {
+                let repack_plan = if stride_align > 1 {
+                    let stride_unaligned = stride != 0 && stride % stride_align != 0;
+                    let offset_unaligned = off_usize % (stride_align as usize) != 0;
+                    self.plan_attrib_repack(state, slot, stride, stride_align, aligned_max_stride)
+                        .or_else(|| {
+                            (stride_unaligned || offset_unaligned).then(|| {
+                                let aligned_stride = if stride_unaligned {
+                                    stride
+                                        .next_multiple_of(stride_align)
+                                        .min(aligned_max_stride)
+                                } else {
+                                    stride
+                                };
+                                SlotRepackPlan {
+                                    aligned_stride,
+                                    vertex_bytes: aligned_stride,
+                                    attribs: Vec::new(),
+                                    attribs_hash: (0, 0),
+                                }
+                            })
+                        })
+                } else {
+                    None
+                };
+                if let Some(plan) = repack_plan {
                     let req_usize = usize::try_from(vb.buffer.size).unwrap_or(0);
                     let bg = buffers_guard
                         .get_or_insert_with(|| self.buffers.lock_guard(retired, mirror_epoch));
@@ -7435,9 +7587,6 @@ impl VulkanPipelineCore {
                     } else {
                         req_usize.min(buf_size.saturating_sub(off_usize))
                     };
-                    let aligned_stride = stride
-                        .next_multiple_of(stride_align)
-                        .min(aligned_max_stride);
                     resolved
                         .vb_used
                         .push((vb.buffer.handle, off_usize, eff_len));
@@ -7448,7 +7597,10 @@ impl VulkanPipelineCore {
                         offset: off_usize,
                         len: eff_len,
                         stride,
-                        aligned_stride,
+                        aligned_stride: plan.aligned_stride,
+                        vertex_bytes: plan.vertex_bytes,
+                        attribs: plan.attribs,
+                        attribs_hash: plan.attribs_hash,
                         bgen,
                     });
                     bound_slots |= 1u64 << slot;
@@ -7824,9 +7976,10 @@ impl VulkanPipelineCore {
         }
         drop(buffers_guard);
 
-        // Repack active vertex buffers whose stride violates
-        // `VK_KHR_portability_subset`'s `minVertexInputBindingStrideAlignment`
-        // (zero cost on devices with alignment `<= 1`).
+        // Repack active vertex buffers whose stride, bind offset, or attribute
+        // offsets violate `VK_KHR_portability_subset`'s
+        // `minVertexInputBindingStrideAlignment` (zero cost on devices with
+        // alignment `<= 1`).
         for req in vb_stride_repacks {
             if resolved.vids_used_slots & (1u64 << req.slot) == 0 {
                 continue;
@@ -7838,17 +7991,13 @@ impl VulkanPipelineCore {
                     && e.offset == req.offset
                     && e.len == req.len
                     && e.stride == req.stride
+                    && e.aligned_stride == req.aligned_stride
+                    && e.attribs_hash == req.attribs_hash
                     && e.bgen == req.bgen
                     && e.write_gen == write_gen
             }) {
                 Some(hit.buf)
-            } else if let Some((stg, alloc, weight)) = self.repack_unaligned_vertex_buffer(
-                req.handle,
-                req.offset,
-                req.len,
-                req.stride,
-                req.aligned_stride,
-            ) {
+            } else if let Some((stg, alloc, weight)) = self.repack_unaligned_vertex_buffer(&req) {
                 resolved
                     .pending_transient_buffers
                     .push((stg, alloc, weight));
@@ -7862,6 +8011,8 @@ impl VulkanPipelineCore {
                     offset: req.offset,
                     len: req.len,
                     stride: req.stride,
+                    aligned_stride: req.aligned_stride,
+                    attribs_hash: req.attribs_hash,
                     bgen: req.bgen,
                     write_gen,
                     buf: stg,
@@ -7880,6 +8031,7 @@ impl VulkanPipelineCore {
         }
         if !resolved.repacked_vbs.is_empty()
             && (!resolved.ssbo_written.is_empty()
+                || !resolved.texel_written.is_empty()
                 || !resolved.extra_written.is_empty()
                 || state.program_writes_bda)
         {
@@ -7899,10 +8051,7 @@ impl VulkanPipelineCore {
                 usize::try_from(off).unwrap_or(0),
                 usize::try_from(byte_len).unwrap_or(0),
             );
-            let expanded: Vec<u8> = raw
-                .iter()
-                .flat_map(|&b| u16::from(b).to_le_bytes())
-                .collect();
+            let expanded = expand_uint8_indices_to_u16(&raw, state.primitive_restart);
             if let Ok((stg, alloc)) = self.device.create_host_buffer(
                 expanded.len().max(2),
                 vk::BufferUsageFlags::INDEX_BUFFER,
@@ -15684,6 +15833,7 @@ impl VulkanPipelineCore {
                         idx_ty,
                         first_index,
                         index_count,
+                        primitive_restart,
                         &mut scratch.quad_raw_scratch,
                     ) else {
                         self.discard_pending_transient_buffers(&mut scratch.resolved);
@@ -17268,6 +17418,14 @@ impl VulkanPipelineCore {
             .expect("note compute dispatch");
         drop(rec);
 
+        if !resolved.repacked_vbs.is_empty() {
+            // Compute dispatches may overwrite buffers backing cached repacked
+            // vertex buffers; force subsequent draws to re-read fresh GPU bytes.
+            resolved.repacked_vbs.clear();
+            resolved.repacked_vbs_sub_id = 0;
+            resolved.vb_valid = false;
+            resolved.last_gfx_fast_key = None;
+        }
         last.ubo_gen = state.ubo_gen;
         scratch.last_compute_fast = Some(last);
         true
@@ -17514,6 +17672,12 @@ impl VulkanPipelineCore {
             .expect("note compute dispatch");
         drop(rec);
 
+        if !scratch.resolved.repacked_vbs.is_empty() {
+            scratch.resolved.repacked_vbs.clear();
+            scratch.resolved.repacked_vbs_sub_id = 0;
+            scratch.resolved.vb_valid = false;
+            scratch.resolved.last_gfx_fast_key = None;
+        }
         last.ubo_gen = state.ubo_gen;
         last.ssbo_gen = state.ssbo_gen;
         last.ssbo_resolved_gen = scratch.resolved.ssbo_resolved_gen;
@@ -17866,12 +18030,318 @@ impl VulkanPipelineCore {
             .expect("note compute dispatch");
         drop(rec);
 
+        if !scratch.resolved.repacked_vbs.is_empty() {
+            // Compute dispatches may write buffers backing cached repacked
+            // vertex buffers; invalidate so the next draw reads fresh GPU data.
+            scratch.resolved.repacked_vbs.clear();
+            scratch.resolved.repacked_vbs_sub_id = 0;
+            scratch.resolved.vb_valid = false;
+            scratch.resolved.last_gfx_fast_key = None;
+        }
         if actual_sub_id != sub_id {
             scratch
                 .resolved
                 .mark_compute_used(&self.buffers, actual_sub_id, actual_retired);
         }
         scratch.last_compute_fast = next_compute_fast;
+    }
+}
+
+/// Expand 8-bit index bytes to little-endian 16-bit indices for Vulkan devices
+/// lacking `VK_EXT_index_type_uint8`. When `primitive_restart` is enabled, the
+/// 8-bit restart sentinel `0xFF` maps to the 16-bit Vulkan restart sentinel
+/// `0xFFFF` instead of vertex index `255`.
+fn expand_uint8_indices_to_u16(raw: &[u8], primitive_restart: bool) -> Vec<u8> {
+    let mut expanded = Vec::with_capacity(raw.len().saturating_mul(2));
+    for &b in raw {
+        let idx = if primitive_restart && b == u8::MAX {
+            u16::MAX
+        } else {
+            u16::from(b)
+        };
+        expanded.extend_from_slice(&idx.to_le_bytes());
+    }
+    expanded
+}
+
+/// Expand `index_count` packed `idx_ty` quad indices from `raw` into
+/// `TriangleList` `u32` indices (`[a, b, c, a, c, d]` per complete quad),
+/// writing into `dst` (which must hold at least `(index_count / 4) * 6`
+/// elements) and returning the number of `u32` indices written.
+///
+/// When `primitive_restart` is enabled, any restart sentinel (`0xFF` for
+/// `UByte`, `0xFFFF` for `UShort`, `0xFFFFFFFF` for `UInt`) discards the
+/// partial quad in progress and starts the next quad at the following index,
+/// preventing restart sentinels from being widened into out-of-bounds vertices.
+fn expand_indexed_quads_into(
+    raw: &[u8],
+    idx_ty: IndexType,
+    index_count: u32,
+    primitive_restart: bool,
+    dst: &mut [u32],
+) -> u32 {
+    let elem_size: usize = match idx_ty {
+        IndexType::UByte => 1,
+        IndexType::UShort => 2,
+        IndexType::UInt => 4,
+    };
+    let read_idx = |i: usize| -> u32 {
+        let off = i * elem_size;
+        match idx_ty {
+            IndexType::UByte => u32::from(*raw.get(off).unwrap_or(&0)),
+            IndexType::UShort => u32::from(u16::from_le_bytes([
+                *raw.get(off).unwrap_or(&0),
+                *raw.get(off + 1).unwrap_or(&0),
+            ])),
+            IndexType::UInt => u32::from_le_bytes([
+                *raw.get(off).unwrap_or(&0),
+                *raw.get(off + 1).unwrap_or(&0),
+                *raw.get(off + 2).unwrap_or(&0),
+                *raw.get(off + 3).unwrap_or(&0),
+            ]),
+        }
+    };
+    if !primitive_restart {
+        let quads = (index_count / 4) as usize;
+        for q in 0..quads {
+            let a = read_idx(q * 4);
+            let b = read_idx(q * 4 + 1);
+            let c = read_idx(q * 4 + 2);
+            let d = read_idx(q * 4 + 3);
+            let out = &mut dst[q * 6..q * 6 + 6];
+            out[0] = a;
+            out[1] = b;
+            out[2] = c;
+            out[3] = a;
+            out[4] = c;
+            out[5] = d;
+        }
+        return (index_count / 4) * 6;
+    }
+    let sentinel = match idx_ty {
+        IndexType::UByte => u32::from(u8::MAX),
+        IndexType::UShort => u32::from(u16::MAX),
+        IndexType::UInt => u32::MAX,
+    };
+    let mut quad = [0u32; 4];
+    let mut n = 0usize;
+    let mut written = 0usize;
+    for i in 0..(index_count as usize) {
+        let idx = read_idx(i);
+        if idx == sentinel {
+            n = 0;
+            continue;
+        }
+        quad[n] = idx;
+        n += 1;
+        if n == 4 {
+            let out = &mut dst[written..written + 6];
+            out[0] = quad[0];
+            out[1] = quad[1];
+            out[2] = quad[2];
+            out[3] = quad[0];
+            out[4] = quad[2];
+            out[5] = quad[3];
+            written += 6;
+            n = 0;
+        }
+    }
+    u32::try_from(written).unwrap_or(u32::MAX)
+}
+
+/// Byte size of a single vertex attribute element in `fmt`, or `None` for
+/// non-vertex / block-compressed / depth formats.
+const fn vk_format_byte_size(fmt: vk::Format) -> Option<u32> {
+    match fmt {
+        vk::Format::R8_UNORM
+        | vk::Format::R8_SNORM
+        | vk::Format::R8_UINT
+        | vk::Format::R8_SINT
+        | vk::Format::R8_USCALED
+        | vk::Format::R8_SSCALED
+        | vk::Format::R4G4_UNORM_PACK8 => Some(1),
+        vk::Format::R8G8_UNORM
+        | vk::Format::R8G8_SNORM
+        | vk::Format::R8G8_UINT
+        | vk::Format::R8G8_SINT
+        | vk::Format::R8G8_USCALED
+        | vk::Format::R8G8_SSCALED
+        | vk::Format::R16_SFLOAT
+        | vk::Format::R16_UNORM
+        | vk::Format::R16_SNORM
+        | vk::Format::R16_UINT
+        | vk::Format::R16_SINT
+        | vk::Format::R16_USCALED
+        | vk::Format::R16_SSCALED
+        | vk::Format::R5G6B5_UNORM_PACK16
+        | vk::Format::A1R5G5B5_UNORM_PACK16
+        | vk::Format::R5G5B5A1_UNORM_PACK16
+        | vk::Format::A4B4G4R4_UNORM_PACK16_EXT
+        | vk::Format::R4G4B4A4_UNORM_PACK16 => Some(2),
+        vk::Format::R8G8B8_UNORM
+        | vk::Format::R8G8B8_SNORM
+        | vk::Format::R8G8B8_UINT
+        | vk::Format::R8G8B8_SINT
+        | vk::Format::R8G8B8_USCALED
+        | vk::Format::R8G8B8_SSCALED => Some(3),
+        vk::Format::R8G8B8A8_UNORM
+        | vk::Format::R8G8B8A8_SNORM
+        | vk::Format::R8G8B8A8_UINT
+        | vk::Format::R8G8B8A8_SINT
+        | vk::Format::R8G8B8A8_USCALED
+        | vk::Format::R8G8B8A8_SSCALED
+        | vk::Format::R8G8B8A8_SRGB
+        | vk::Format::B8G8R8A8_UNORM
+        | vk::Format::B8G8R8A8_SRGB
+        | vk::Format::A8B8G8R8_UINT_PACK32
+        | vk::Format::R16G16_SFLOAT
+        | vk::Format::R16G16_UNORM
+        | vk::Format::R16G16_SNORM
+        | vk::Format::R16G16_UINT
+        | vk::Format::R16G16_SINT
+        | vk::Format::R16G16_USCALED
+        | vk::Format::R16G16_SSCALED
+        | vk::Format::R32_SFLOAT
+        | vk::Format::R32_UINT
+        | vk::Format::R32_SINT
+        | vk::Format::A2B10G10R10_UNORM_PACK32
+        | vk::Format::A2B10G10R10_SNORM_PACK32
+        | vk::Format::A2B10G10R10_UINT_PACK32
+        | vk::Format::A2B10G10R10_SINT_PACK32
+        | vk::Format::A2B10G10R10_USCALED_PACK32
+        | vk::Format::A2B10G10R10_SSCALED_PACK32
+        | vk::Format::A2R10G10B10_UNORM_PACK32
+        | vk::Format::B10G11R11_UFLOAT_PACK32
+        | vk::Format::E5B9G9R9_UFLOAT_PACK32 => Some(4),
+        vk::Format::R16G16B16_SFLOAT
+        | vk::Format::R16G16B16_UNORM
+        | vk::Format::R16G16B16_SNORM
+        | vk::Format::R16G16B16_UINT
+        | vk::Format::R16G16B16_SINT
+        | vk::Format::R16G16B16_USCALED
+        | vk::Format::R16G16B16_SSCALED => Some(6),
+        vk::Format::R16G16B16A16_SFLOAT
+        | vk::Format::R16G16B16A16_UNORM
+        | vk::Format::R16G16B16A16_SNORM
+        | vk::Format::R16G16B16A16_UINT
+        | vk::Format::R16G16B16A16_SINT
+        | vk::Format::R16G16B16A16_USCALED
+        | vk::Format::R16G16B16A16_SSCALED
+        | vk::Format::R32G32_SFLOAT
+        | vk::Format::R32G32_UINT
+        | vk::Format::R32G32_SINT => Some(8),
+        vk::Format::R32G32B32_SFLOAT | vk::Format::R32G32B32_UINT | vk::Format::R32G32B32_SINT => {
+            Some(12)
+        }
+        vk::Format::R32G32B32A32_SFLOAT
+        | vk::Format::R32G32B32A32_UINT
+        | vk::Format::R32G32B32A32_SINT => Some(16),
+        _ => None,
+    }
+}
+
+/// Compute the destination byte length for repacking a vertex buffer slice
+/// under `VK_KHR_portability_subset` alignment constraints.
+const fn repacked_vertex_buffer_len(
+    clamped_len: usize,
+    stride: u32,
+    aligned_stride: u32,
+    vertex_bytes: u32,
+    has_attrib_repack: bool,
+) -> Option<usize> {
+    if clamped_len == 0 {
+        return None;
+    }
+    let stride_usize = stride as usize;
+    let aligned_usize = aligned_stride as usize;
+    if has_attrib_repack {
+        if stride_usize == 0 {
+            let vbytes = vertex_bytes as usize;
+            if vbytes == 0 {
+                return None;
+            }
+            return Some(vbytes);
+        }
+        if aligned_usize == 0 {
+            return None;
+        }
+        let total_verts = clamped_len.div_ceil(stride_usize);
+        return total_verts.checked_mul(aligned_usize);
+    }
+    if stride_usize != 0 && aligned_usize > stride_usize {
+        let total_verts = clamped_len.div_ceil(stride_usize);
+        return total_verts.checked_mul(aligned_usize);
+    }
+    // Offset-only re-alignment (`stride == 0` or `aligned_stride == stride`):
+    // copy bytes verbatim into a 0-offset buffer.
+    Some(clamped_len)
+}
+
+/// Repack vertex bytes from `raw` into `dst` (sized via
+/// [`repacked_vertex_buffer_len`]) for devices requiring aligned vertex buffer
+/// strides, bind offsets, or attribute offsets.
+fn repack_vertex_bytes_into(
+    raw: &[u8],
+    clamped_len: usize,
+    stride: u32,
+    aligned_stride: u32,
+    attribs: &[RepackAttribCopy],
+    dst: &mut [u8],
+) {
+    let avail = raw.len().min(clamped_len);
+    let stride_usize = stride as usize;
+    let aligned_usize = aligned_stride as usize;
+    if !attribs.is_empty() {
+        dst.fill(0);
+        let total_verts = if stride_usize == 0 {
+            1
+        } else {
+            clamped_len.div_ceil(stride_usize)
+        };
+        for v in 0..total_verts {
+            let v_src_base = v * stride_usize;
+            let v_dst_base = v * aligned_usize;
+            for attr in attribs {
+                let src_off = v_src_base + (attr.src_offset as usize);
+                let dst_off = v_dst_base + (attr.dst_offset as usize);
+                let copy_len = (attr.copy_bytes as usize)
+                    .min(avail.saturating_sub(src_off))
+                    .min(dst.len().saturating_sub(dst_off));
+                if copy_len > 0 {
+                    dst[dst_off..dst_off + copy_len]
+                        .copy_from_slice(&raw[src_off..src_off + copy_len]);
+                }
+            }
+        }
+        return;
+    }
+    if stride_usize != 0 && aligned_usize > stride_usize {
+        let avail_full = avail / stride_usize;
+        let avail_rem = avail % stride_usize;
+        for v in 0..avail_full {
+            let src_off = v * stride_usize;
+            let dst_off = v * aligned_usize;
+            dst[dst_off..dst_off + stride_usize]
+                .copy_from_slice(&raw[src_off..src_off + stride_usize]);
+            dst[dst_off + stride_usize..dst_off + aligned_usize].fill(0);
+        }
+        if avail_rem > 0 {
+            let src_off = avail_full * stride_usize;
+            let dst_off = avail_full * aligned_usize;
+            dst[dst_off..dst_off + avail_rem].copy_from_slice(&raw[src_off..src_off + avail_rem]);
+            dst[dst_off + avail_rem..dst_off + aligned_usize].fill(0);
+        }
+        let written_bytes = avail.div_ceil(stride_usize) * aligned_usize;
+        if written_bytes < dst.len() {
+            dst[written_bytes..].fill(0);
+        }
+        return;
+    }
+    // Offset-only re-alignment: copy verbatim to 0-offset destination.
+    let copy_len = avail.min(dst.len());
+    dst[..copy_len].copy_from_slice(&raw[..copy_len]);
+    if copy_len < dst.len() {
+        dst[copy_len..].fill(0);
     }
 }
 
@@ -21113,10 +21583,42 @@ impl Pipeline for VulkanPipeline {
     }
 
     fn end_transform_feedback(&self) {
-        let mut state = self.state.lock();
-        state.tf_active = false;
-        state.tf_has_counter_data = false;
-        state.bump_draw_structural();
+        let was_active = {
+            let mut state = self.state.lock();
+            let was_active = state.tf_active;
+            state.tf_active = false;
+            state.tf_has_counter_data = false;
+            state.bump_draw_structural();
+            was_active
+        };
+        if !was_active || self.core.device.is_shutting_down() {
+            return;
+        }
+        let mut rec = self.core.device.recorder();
+        if rec.active_cmd_in_render_pass().is_some() {
+            if !rec.has_rp_transform_feedback() {
+                return;
+            }
+            if self.core.device.dynamic_rendering_supported()
+                && rec
+                    .active_render_pass()
+                    .is_some_and(|rp| rp.render_pass == vk::RenderPass::null())
+            {
+                // Defer splitting the dynamic-rendering pass until another draw
+                // continues it so a subsequent VB consumer observes TF writes;
+                // if the pass ends first, `close_render_pass` folds this into
+                // `defer_full_gfx_barrier()`.
+                rec.request_full_barrier_in_pass();
+            } else {
+                // Legacy `VkRenderPass` `dep_self` / `dep_out` do not include
+                // `TRANSFORM_FEEDBACK_WRITE_EXT`; end the pass and defer a full
+                // graphics barrier so subsequent draws observe TF writes.
+                rec.end_render_pass_keep_mirrors(&self.core.device, 8);
+                rec.defer_full_gfx_barrier();
+            }
+        } else {
+            rec.defer_full_gfx_barrier();
+        }
     }
 
     fn try_host_conditional_rendering_value(
@@ -25048,14 +25550,15 @@ mod tests {
         }
         let buffers = Arc::new(BufferRegistry::default());
         buffers.attach_device(&device);
-        let [red, black, unused] = [1.0_f32, 0.0, 0.5].map(|texel| {
-            let buffer = buffers.create(&device, 16).expect("buffer");
-            buffers.set_data(buffer, 0, &texel.to_le_bytes().repeat(4));
-            let tex = VulkanTexture::new_buffer_texture(Arc::clone(&device), Format::R32Float)
-                .with_buffer_registry(Arc::clone(&buffers));
-            tex.set_storage(BufferRange::new(buffer, 0, 16));
-            tex
-        });
+        let [(red, _red_buf), (black, _black_buf), (unused, unused_buf)] =
+            [1.0_f32, 0.0, 0.5].map(|texel| {
+                let buffer = buffers.create(&device, 16).expect("buffer");
+                buffers.set_data(buffer, 0, &texel.to_le_bytes().repeat(4));
+                let tex = VulkanTexture::new_buffer_texture(Arc::clone(&device), Format::R32Float)
+                    .with_buffer_registry(Arc::clone(&buffers));
+                tex.set_storage(BufferRange::new(buffer, 0, 16));
+                (tex, buffer)
+            });
         let rt = VulkanTexture::new(Arc::clone(&device), 4, 4).expect("render target");
         let array = VulkanImageArray::new(64, true);
         let pipeline = VulkanPipeline::new(Arc::clone(&device), Arc::clone(&buffers));
@@ -25086,8 +25589,10 @@ mod tests {
         assert_eq!(found[2].descriptor, dummy);
         assert!(found.iter().all(|element| !element.dead));
 
-        // The view of a texture that is gone is replaced in the sets that have it.
+        // The view of a texture whose backing buffer is gone is replaced in the
+        // sets that have it (cached `VkBufferView`s live with their backing buffer).
         drop(unused);
+        buffers.delete(&device, unused_buf);
         let (found, _) = resolve_image_elements(&pipeline, &program, 5, &[1]);
         assert!(found[0].dead);
         assert_eq!(found[0].descriptor, dummy);
@@ -29947,5 +30452,124 @@ mod tests {
         );
 
         device.flush_and_wait().expect("drain");
+    }
+
+    #[test]
+    fn uint8_expand_maps_restart_sentinel_only_when_enabled() {
+        use super::expand_uint8_indices_to_u16;
+
+        let raw = [0u8, 1, 0xFE, 0xFF, 2];
+        let without_restart = expand_uint8_indices_to_u16(&raw, false);
+        let without_u16: Vec<u16> = without_restart
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(without_u16, [0u16, 1, 0x00FE, 0x00FF, 2]);
+
+        let with_restart = expand_uint8_indices_to_u16(&raw, true);
+        let with_u16: Vec<u16> = with_restart
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(with_u16, [0u16, 1, 0x00FE, 0xFFFF, 2]);
+    }
+
+    #[test]
+    fn indexed_quad_expansion_discards_partial_quads_on_primitive_restart() {
+        use super::expand_indexed_quads_into;
+
+        // 1. UShort: without primitive restart, 0xFFFF is treated as vertex 65535.
+        let raw_u16: Vec<u8> = [0u16, 1, 0xFFFF, 3]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut out = [0u32; 12];
+        let n = expand_indexed_quads_into(&raw_u16, IndexType::UShort, 4, false, &mut out[..6]);
+        assert_eq!(n, 6);
+        assert_eq!(&out[..6], &[0, 1, 65535, 0, 65535, 3]);
+
+        // With primitive restart, partial quad `[0, 1, 0xFFFF, 3]` produces zero triangles.
+        let n = expand_indexed_quads_into(&raw_u16, IndexType::UShort, 4, true, &mut out[..6]);
+        assert_eq!(n, 0);
+
+        // 2. UShort: inter-quad sentinel preserves BOTH complete quads (`index_count = 9`).
+        let split_u16: Vec<u8> = [0u16, 1, 2, 3, 0xFFFF, 4, 5, 6, 7]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let n = expand_indexed_quads_into(&split_u16, IndexType::UShort, 9, true, &mut out[..12]);
+        assert_eq!(n, 12);
+        assert_eq!(&out[..12], &[0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]);
+
+        // 3. UByte: partial quad `[0, 1]` before `0xFF` is discarded; following quad succeeds.
+        let raw_u8 = [0u8, 1, 0xFF, 2, 3, 4, 5];
+        let n = expand_indexed_quads_into(&raw_u8, IndexType::UByte, 7, true, &mut out[..6]);
+        assert_eq!(n, 6);
+        assert_eq!(&out[..6], &[2, 3, 4, 2, 4, 5]);
+
+        // 4. UInt: `0xFFFFFFFF` resets partial quad.
+        let raw_u32: Vec<u8> = [10u32, 11, u32::MAX, 20, 21, 22, 23]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let n = expand_indexed_quads_into(&raw_u32, IndexType::UInt, 7, true, &mut out[..6]);
+        assert_eq!(n, 6);
+        assert_eq!(&out[..6], &[20, 21, 22, 20, 22, 23]);
+    }
+
+    #[test]
+    fn repack_vertex_bytes_handles_unaligned_stride_offset_and_attrib_offsets() {
+        use super::{RepackAttribCopy, repack_vertex_bytes_into, repacked_vertex_buffer_len};
+
+        // 1. Offset-only re-alignment (`stride == 8`, `aligned_stride == 8`).
+        let src = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let len = repacked_vertex_buffer_len(src.len(), 8, 8, 8, false).expect("len");
+        assert_eq!(len, 8);
+        let mut dst = vec![0xAAu8; len];
+        repack_vertex_bytes_into(&src, src.len(), 8, 8, &[], &mut dst);
+        assert_eq!(dst, src);
+
+        // 2. Stride-only padding (`stride == 6` -> `aligned_stride == 8`).
+        let src6 = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let len = repacked_vertex_buffer_len(src6.len(), 6, 8, 8, false).expect("len");
+        assert_eq!(len, 16);
+        let mut dst = vec![0xAAu8; len];
+        repack_vertex_bytes_into(&src6, src6.len(), 6, 8, &[], &mut dst);
+        assert_eq!(dst, [1, 2, 3, 4, 5, 6, 0, 0, 7, 8, 9, 10, 11, 12, 0, 0]);
+
+        // 3. Per-attribute repack (`stride == 6`, attr0 @ 0 len 2 -> dst 0, attr1 @ 2 len 4 -> dst 4, `aligned_stride == 8`).
+        let attribs = [
+            RepackAttribCopy {
+                location: 0,
+                src_offset: 0,
+                dst_offset: 0,
+                copy_bytes: 2,
+            },
+            RepackAttribCopy {
+                location: 1,
+                src_offset: 2,
+                dst_offset: 4,
+                copy_bytes: 4,
+            },
+        ];
+        let len = repacked_vertex_buffer_len(src6.len(), 6, 8, 8, true).expect("len");
+        assert_eq!(len, 16);
+        let mut dst = vec![0xAAu8; len];
+        repack_vertex_bytes_into(&src6, src6.len(), 6, 8, &attribs, &mut dst);
+        assert_eq!(dst, [1, 2, 0, 0, 3, 4, 5, 6, 7, 8, 0, 0, 9, 10, 11, 12]);
+
+        // 4. Per-attribute repack with `stride == 0` (constant vertex at unaligned offset 2).
+        let const_src = [0xEEu8, 0xEE, 10, 20, 30, 40];
+        let const_attribs = [RepackAttribCopy {
+            location: 0,
+            src_offset: 2,
+            dst_offset: 0,
+            copy_bytes: 4,
+        }];
+        let len = repacked_vertex_buffer_len(const_src.len(), 0, 0, 4, true).expect("len");
+        assert_eq!(len, 4);
+        let mut dst = vec![0xAAu8; len];
+        repack_vertex_bytes_into(&const_src, const_src.len(), 0, 0, &const_attribs, &mut dst);
+        assert_eq!(dst, [10, 20, 30, 40]);
     }
 }

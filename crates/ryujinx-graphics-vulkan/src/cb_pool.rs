@@ -6056,6 +6056,7 @@ impl CommandRecorder {
     fn take_pending_post_barriers(
         &mut self,
         include_dr_inter_pass: bool,
+        transform_feedback_supported: bool,
     ) -> (
         vk::PipelineStageFlags,
         vk::PipelineStageFlags,
@@ -6108,6 +6109,9 @@ impl CommandRecorder {
             src_stages |= vk::PipelineStageFlags::ALL_GRAPHICS
                 | vk::PipelineStageFlags::COMPUTE_SHADER
                 | vk::PipelineStageFlags::TRANSFER;
+            if transform_feedback_supported {
+                src_stages |= vk::PipelineStageFlags::TRANSFORM_FEEDBACK_EXT;
+            }
             dst_stages |= vk::PipelineStageFlags::ALL_GRAPHICS
                 | vk::PipelineStageFlags::COMPUTE_SHADER
                 | vk::PipelineStageFlags::TRANSFER
@@ -6120,10 +6124,13 @@ impl CommandRecorder {
         };
         if include_dr_inter_pass && self.pending_dr_post_barrier {
             self.pending_dr_post_barrier = false;
-            let dr = dr_inter_pass_memory_barrier();
+            let dr = dr_inter_pass_memory_barrier(transform_feedback_supported);
             src_stages |= vk::PipelineStageFlags::ALL_GRAPHICS
                 | vk::PipelineStageFlags::COMPUTE_SHADER
                 | vk::PipelineStageFlags::TRANSFER;
+            if transform_feedback_supported {
+                src_stages |= vk::PipelineStageFlags::TRANSFORM_FEEDBACK_EXT;
+            }
             dst_stages |=
                 vk::PipelineStageFlags::ALL_GRAPHICS | vk::PipelineStageFlags::DRAW_INDIRECT;
             src_access |= dr.src_access_mask;
@@ -6150,8 +6157,11 @@ impl CommandRecorder {
         let Some(idx) = self.active_slot else {
             return;
         };
-        let (src_stages, dst_stages, src_access, dst_access, flushed_buf, flushed_full_gfx) =
-            self.take_pending_post_barriers(include_dr_inter_pass);
+        let (src_stages, dst_stages, src_access, dst_access, flushed_buf, flushed_full_gfx) = self
+            .take_pending_post_barriers(
+                include_dr_inter_pass,
+                device.transform_feedback_supported(),
+            );
         if src_stages.is_empty() {
             return;
         }
@@ -6201,8 +6211,10 @@ impl CommandRecorder {
         include_dr_inter_pass: bool,
     ) -> Result<(usize, vk::CommandBuffer), VulkanError> {
         let (idx, cmd) = self.ensure_recording_raw(device)?;
-        let (p_src, p_dst, p_src_acc, p_dst_acc, flushed_buf, _) =
-            self.take_pending_post_barriers(include_dr_inter_pass);
+        let (p_src, p_dst, p_src_acc, p_dst_acc, flushed_buf, _) = self.take_pending_post_barriers(
+            include_dr_inter_pass,
+            device.transform_feedback_supported(),
+        );
         let src_stages = p_src | image_src_stages;
         let dst_stages = p_dst | image_dst_stages;
         if !src_stages.is_empty() || !image_barriers.is_empty() {
@@ -6285,6 +6297,9 @@ impl CommandRecorder {
             src_stages |= vk::PipelineStageFlags::ALL_GRAPHICS
                 | vk::PipelineStageFlags::COMPUTE_SHADER
                 | vk::PipelineStageFlags::TRANSFER;
+            if device.transform_feedback_supported() {
+                src_stages |= vk::PipelineStageFlags::TRANSFORM_FEEDBACK_EXT;
+            }
             dst_stages |= vk::PipelineStageFlags::ALL_GRAPHICS
                 | vk::PipelineStageFlags::COMPUTE_SHADER
                 | vk::PipelineStageFlags::TRANSFER
@@ -6309,6 +6324,11 @@ impl CommandRecorder {
                     | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
                     | vk::AccessFlags::SHADER_WRITE
                     | vk::AccessFlags::TRANSFER_WRITE;
+                if device.transform_feedback_supported() {
+                    src_stages |= vk::PipelineStageFlags::TRANSFORM_FEEDBACK_EXT;
+                    src_access |= vk::AccessFlags::TRANSFORM_FEEDBACK_WRITE_EXT
+                        | vk::AccessFlags::TRANSFORM_FEEDBACK_COUNTER_WRITE_EXT;
+                }
             }
             dst_access |= vk::AccessFlags::SHADER_READ
                 | vk::AccessFlags::SHADER_WRITE
@@ -7474,6 +7494,12 @@ impl CommandRecorder {
         self.rp_transform_feedback = true;
     }
 
+    /// Whether the open render pass recorded any transform-feedback writes.
+    #[must_use]
+    pub(crate) const fn has_rp_transform_feedback(&self) -> bool {
+        self.rp_transform_feedback
+    }
+
     /// End the open render pass if it holds back snapshots that a draw about to write
     /// buffers could change. Call before preparing the render pass of that draw.
     pub(crate) fn finish_snapshots_before_buffer_writes(&mut self, device: &VulkanDevice) {
@@ -7691,6 +7717,12 @@ impl CommandRecorder {
             }
             self.flush_pending_occ_copies(device);
             self.last_cmd_was_readback_copy = false;
+            let mut src_stages = vk::PipelineStageFlags::ALL_GRAPHICS
+                | vk::PipelineStageFlags::COMPUTE_SHADER
+                | vk::PipelineStageFlags::TRANSFER;
+            if device.transform_feedback_supported() {
+                src_stages |= vk::PipelineStageFlags::TRANSFORM_FEEDBACK_EXT;
+            }
             // SAFETY: `cmd` is recording outside any render pass; this full
             // barrier orders prior graphics/attachment/shader/XFB writes as
             // well as drained readback/occlusion transfers before reopening
@@ -7699,9 +7731,7 @@ impl CommandRecorder {
                 device.checkpoint(cmd, CheckpointKind::Barrier, 0);
                 device.device().cmd_pipeline_barrier(
                     cmd,
-                    vk::PipelineStageFlags::ALL_GRAPHICS
-                        | vk::PipelineStageFlags::COMPUTE_SHADER
-                        | vk::PipelineStageFlags::TRANSFER,
+                    src_stages,
                     vk::PipelineStageFlags::ALL_COMMANDS,
                     vk::DependencyFlags::empty(),
                     &[barrier],
@@ -10826,17 +10856,10 @@ impl CommandRecorder {
                         return;
                     }
                 } else if sync.is_readback_trailing {
-                    // Leaving a render pass submits the readback CB before starting
-                    // a new pass; outside a pass, wait until overdue or GPU idle
-                    // without disarming the readback deferral.
-                    if self.active_render_pass.is_none()
-                        && !self.gpu_is_idle(device)
-                        && self.active_slot.is_some_and(|idx| {
-                            !sync.is_overdue(self.slots[idx].cmd_count, sync.since.elapsed())
-                        })
-                    {
-                        return;
-                    }
+                    // Starting a new render pass (whether leaving an existing
+                    // pass or entering one from outside) submits the already-
+                    // synced readback CB first so the readback is never buried
+                    // behind a brand-new graphics pass on the GPU queue.
                 } else if !self.gpu_is_idle(device) {
                     // The GPU got other work since the kick was armed.
                     self.clear_strict_deferral(device);
@@ -11645,17 +11668,23 @@ impl CommandRecorder {
 }
 
 /// Coalesced inter-pass `vk::MemoryBarrier` ordering prior dynamic-rendering,
-/// shader, compute, and transfer writes before a subsequent `vkCmdBeginRendering`
+/// shader, compute, transfer, and (when `VK_EXT_transform_feedback` is enabled)
+/// transform-feedback writes before a subsequent `vkCmdBeginRendering`
 /// (replacing legacy `VkRenderPass` `dep_in` / `dep_out` subpass dependencies).
 #[inline]
-pub(crate) fn dr_inter_pass_memory_barrier() -> vk::MemoryBarrier<'static> {
+pub(crate) fn dr_inter_pass_memory_barrier(
+    transform_feedback_supported: bool,
+) -> vk::MemoryBarrier<'static> {
+    let mut src_access = vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+        | vk::AccessFlags::SHADER_WRITE
+        | vk::AccessFlags::TRANSFER_WRITE;
+    if transform_feedback_supported {
+        src_access |= vk::AccessFlags::TRANSFORM_FEEDBACK_WRITE_EXT
+            | vk::AccessFlags::TRANSFORM_FEEDBACK_COUNTER_WRITE_EXT;
+    }
     vk::MemoryBarrier::default()
-        .src_access_mask(
-            vk::AccessFlags::COLOR_ATTACHMENT_WRITE
-                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
-                | vk::AccessFlags::SHADER_WRITE
-                | vk::AccessFlags::TRANSFER_WRITE,
-        )
+        .src_access_mask(src_access)
         .dst_access_mask(
             vk::AccessFlags::COLOR_ATTACHMENT_READ
                 | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
@@ -17845,6 +17874,38 @@ mod tests {
             "overdue outside-pass readback must flush before starting a new render pass"
         );
         device.flush_and_wait().expect("drain case 2");
+
+        // Case 3: Once a guest sync (`create_sync(..., false)`) has armed
+        // `is_readback_trailing` on an outside-pass readback, starting a new
+        // render pass submits the readback CB immediately even when the GPU is
+        // busy and trailing commands are below `READBACK_TRAILING_FLUSH_CMDS`,
+        // so the synced readback is never buried behind a new graphics pass.
+        {
+            let Some(_gate) = GpuGate::submit(&device) else {
+                renderer.delete_buffer(buf);
+                return;
+            };
+            let sub_before_synced = device.current_submission_id_fast();
+            assert!(renderer.snapshot_buffer_for_readback(buf, 0, 64, 602, Box::new(|_| {})));
+            {
+                let mut rec = device.recorder();
+                rec.create_sync(&device, 602, false);
+                if let Some((_, since)) = rec.readback_recorded_at.as_mut() {
+                    *since = Instant::now() + Duration::from_secs(60);
+                }
+                if let Some(sync) = rec.strict_flush_pending.as_mut() {
+                    sync.since = Instant::now() + Duration::from_secs(60);
+                }
+            }
+            assert_eq!(device.current_submission_id_fast(), sub_before_synced);
+            pipeline.draw(3, 1, 0, 0);
+            assert_eq!(
+                device.current_submission_id_fast(),
+                sub_before_synced + 1,
+                "synced outside-pass readback must flush before starting a new render pass"
+            );
+        }
+        device.flush_and_wait().expect("drain case 3");
         renderer.delete_buffer(buf);
     }
 
@@ -18159,5 +18220,32 @@ mod tests {
             taken += 1;
         }
         assert_eq!(taken, PERSISTENT_COLD_SWEEP_LIMIT);
+    }
+
+    #[test]
+    fn dr_inter_pass_memory_barrier_gates_transform_feedback_flags() {
+        let tf_bits = vk::AccessFlags::TRANSFORM_FEEDBACK_WRITE_EXT
+            | vk::AccessFlags::TRANSFORM_FEEDBACK_COUNTER_WRITE_EXT;
+        let without_tf = super::dr_inter_pass_memory_barrier(false);
+        assert!(
+            !without_tf.src_access_mask.intersects(tf_bits),
+            "devices without VK_EXT_transform_feedback must not emit TF access bits"
+        );
+        assert!(
+            without_tf
+                .dst_access_mask
+                .contains(vk::AccessFlags::VERTEX_ATTRIBUTE_READ)
+        );
+
+        let with_tf = super::dr_inter_pass_memory_barrier(true);
+        assert!(
+            with_tf.src_access_mask.contains(tf_bits),
+            "devices with VK_EXT_transform_feedback must order TF data and counter writes"
+        );
+        assert!(
+            with_tf
+                .dst_access_mask
+                .contains(vk::AccessFlags::VERTEX_ATTRIBUTE_READ)
+        );
     }
 }

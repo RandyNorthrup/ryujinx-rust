@@ -1098,10 +1098,48 @@ fn gen_ballot(ctx: &mut CodeGenContext<'_>, sources: &[NodeId], index: i32) -> O
     OperationResult::new(AggregateType::U32, result)
 }
 
+fn emit_divergent_barrier_memory_fallback(ctx: &mut CodeGenContext<'_>, label: &str) {
+    if ctx.definitions.stage == crate::enums::ShaderStage::TessellationControl {
+        // Vulkan forbids `WorkgroupMemory` semantics in TessellationControl
+        // (`VUID-StandaloneSpirv-OpControlBarrier-04650` /
+        // `VUID-StandaloneSpirv-OpMemoryBarrier-04732`).
+        return;
+    }
+
+    let u32_ty = ctx.type_u32();
+    if ctx.shared_mem_bda_stride_bytes > 0 {
+        let dev = ctx
+            .module
+            .constant_bit32(u32_ty, spirv::Scope::Device as u32);
+        let sem = ctx.module.constant_bit32(
+            u32_ty,
+            (spirv::MemorySemantics::WORKGROUP_MEMORY
+                | spirv::MemorySemantics::UNIFORM_MEMORY
+                | spirv::MemorySemantics::ACQUIRE_RELEASE)
+                .bits(),
+        );
+        ctx.module.memory_barrier(dev, sem).expect(label);
+    } else {
+        let wg = ctx
+            .module
+            .constant_bit32(u32_ty, spirv::Scope::Workgroup as u32);
+        let sem = ctx.module.constant_bit32(
+            u32_ty,
+            (spirv::MemorySemantics::WORKGROUP_MEMORY | spirv::MemorySemantics::ACQUIRE_RELEASE)
+                .bits(),
+        );
+        ctx.module.memory_barrier(wg, sem).expect(label);
+    }
+}
+
 fn gen_barrier(ctx: &mut CodeGenContext<'_>, node: NodeId) -> OperationResult {
+    // On hosts without divergent barrier support (e.g. Intel ANV), a divergent
+    // `OpControlBarrier` can deadlock. Fall back to a memory-only fence unless
+    // the barrier is proven workgroup-uniform in `main`.
     if !ctx.host_capabilities.supports_shader_barrier_divergence
         && (!ctx.is_main_function || !ctx.uniform_barriers.contains(&node))
     {
+        emit_divergent_barrier_memory_fallback(ctx, "barrier_memory_fallback");
         return OperationResult::INVALID;
     }
 
@@ -1149,46 +1187,17 @@ fn gen_barrier(ctx: &mut CodeGenContext<'_>, node: NodeId) -> OperationResult {
 }
 
 fn gen_subgroup_barrier(ctx: &mut CodeGenContext<'_>, node: NodeId) -> OperationResult {
-    let u32_ty = ctx.type_u32();
     // On hosts without divergent barrier support (Intel and pre-Volta NVIDIA
     // lock-step warps), a divergent `OpControlBarrier` can deadlock. Fall back
     // to a memory-only fence unless the barrier is proven uniform in `main`.
     if !ctx.host_capabilities.supports_shader_barrier_divergence
         && (!ctx.is_main_function || !ctx.uniform_barriers.contains(&node))
     {
-        if ctx.definitions.stage != crate::enums::ShaderStage::TessellationControl {
-            if ctx.shared_mem_bda_stride_bytes > 0 {
-                let dev = ctx
-                    .module
-                    .constant_bit32(u32_ty, spirv::Scope::Device as u32);
-                let sem = ctx.module.constant_bit32(
-                    u32_ty,
-                    (spirv::MemorySemantics::WORKGROUP_MEMORY
-                        | spirv::MemorySemantics::UNIFORM_MEMORY
-                        | spirv::MemorySemantics::ACQUIRE_RELEASE)
-                        .bits(),
-                );
-                ctx.module
-                    .memory_barrier(dev, sem)
-                    .expect("subgroup_memory_barrier");
-            } else {
-                let wg = ctx
-                    .module
-                    .constant_bit32(u32_ty, spirv::Scope::Workgroup as u32);
-                let sem = ctx.module.constant_bit32(
-                    u32_ty,
-                    (spirv::MemorySemantics::WORKGROUP_MEMORY
-                        | spirv::MemorySemantics::ACQUIRE_RELEASE)
-                        .bits(),
-                );
-                ctx.module
-                    .memory_barrier(wg, sem)
-                    .expect("subgroup_memory_barrier");
-            }
-        }
+        emit_divergent_barrier_memory_fallback(ctx, "subgroup_memory_barrier");
         return OperationResult::INVALID;
     }
 
+    let u32_ty = ctx.type_u32();
     let sg = ctx
         .module
         .constant_bit32(u32_ty, spirv::Scope::Subgroup as u32);
@@ -3663,5 +3672,166 @@ fn get_swizzled_result(
         ctx.module
             .vector_shuffle(rt, vector, vector, &components)
             .expect("shuffle")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codegen::parameters::CodeGenParameters;
+    use crate::enums::ShaderStage;
+    use crate::structured_ir::ast_node::AstArena;
+    use crate::structured_ir::shader_properties::ShaderProperties;
+    use crate::structured_ir::structured_program_info::StructuredProgramInfo;
+    use crate::translation::attribute_usage::AttributeUsage;
+    use crate::translation::host_capabilities::HostCapabilities;
+    use crate::translation::shader_definitions::ShaderDefinitions;
+    use crate::translation::target::TargetApi;
+
+    fn decode_spirv_ops(words: &[u32]) -> Vec<(u32, Vec<u32>)> {
+        let mut ops = Vec::new();
+        let mut i = 5;
+        while i < words.len() {
+            let len = (words[i] >> 16) as usize;
+            ops.push((words[i] & 0xFFFF, words[i + 1..i + len].to_vec()));
+            i += len;
+        }
+        ops
+    }
+
+    fn const_u32(ops: &[(u32, Vec<u32>)], id: u32) -> u32 {
+        ops.iter()
+            .find_map(|(op, args)| {
+                (*op == spirv::Op::Constant as u32 && args.len() >= 3 && args[1] == id)
+                    .then(|| args[2])
+            })
+            .expect("constant u32 operand")
+    }
+
+    fn emit_single_barrier_ops(
+        stage: ShaderStage,
+        is_uniform: bool,
+        bda_stride_bytes: u64,
+    ) -> Vec<(u32, Vec<u32>)> {
+        let mut arena = AstArena::new();
+        let barrier_node =
+            arena.alloc_operation(Instruction::BARRIER, StorageKind::None, false, 0, vec![], 0);
+        let info = StructuredProgramInfo::new();
+        let usage = AttributeUsage::new();
+        let defs = ShaderDefinitions::compute(stage, 1, 1, 1);
+        let host = HostCapabilities {
+            supports_shader_barrier_divergence: false,
+            ..HostCapabilities::default()
+        };
+        let props = ShaderProperties::new();
+        let params = CodeGenParameters {
+            attribute_usage: &usage,
+            definitions: &defs,
+            properties: &props,
+            host_capabilities: &host,
+            target_api: TargetApi::Vulkan,
+        };
+        let mut ctx = CodeGenContext::new(&info, &arena, &params);
+        ctx.is_main_function = true;
+        ctx.shared_mem_bda_stride_bytes = bda_stride_bytes;
+        if is_uniform {
+            ctx.uniform_barriers.insert(barrier_node);
+        }
+
+        let void_ty = ctx.module.type_void();
+        let fn_ty = ctx.module.type_function(void_ty, []);
+        ctx.module
+            .begin_function(void_ty, None, spirv::FunctionControl::NONE, fn_ty)
+            .expect("begin_function");
+        ctx.module.begin_block(None).expect("begin_block");
+        let _ = gen_barrier(&mut ctx, barrier_node);
+        ctx.module.ret().expect("ret");
+        ctx.module.end_function().expect("end_function");
+
+        decode_spirv_ops(&ctx.module.generate_words())
+    }
+
+    #[test]
+    fn divergent_barrier_fallback_emits_workgroup_memory_barrier_for_onchip_smem() {
+        let ops = emit_single_barrier_ops(ShaderStage::Compute, false, 0);
+        assert!(
+            !ops.iter()
+                .any(|(op, _)| *op == spirv::Op::ControlBarrier as u32),
+            "non-uniform BARRIER must not emit OpControlBarrier without barrier divergence support"
+        );
+        let mem_barriers: Vec<&[u32]> = ops
+            .iter()
+            .filter_map(|(op, args)| {
+                (*op == spirv::Op::MemoryBarrier as u32).then_some(args.as_slice())
+            })
+            .collect();
+        assert_eq!(mem_barriers.len(), 1);
+        assert_eq!(
+            const_u32(&ops, mem_barriers[0][0]),
+            spirv::Scope::Workgroup as u32
+        );
+        assert_eq!(
+            const_u32(&ops, mem_barriers[0][1]),
+            (spirv::MemorySemantics::WORKGROUP_MEMORY | spirv::MemorySemantics::ACQUIRE_RELEASE)
+                .bits()
+        );
+    }
+
+    #[test]
+    fn divergent_barrier_fallback_emits_device_memory_barrier_for_spilled_bda_smem() {
+        let ops = emit_single_barrier_ops(ShaderStage::Compute, false, 49_152);
+        assert!(
+            !ops.iter()
+                .any(|(op, _)| *op == spirv::Op::ControlBarrier as u32),
+            "non-uniform BARRIER must not emit OpControlBarrier without barrier divergence support"
+        );
+        let mem_barriers: Vec<&[u32]> = ops
+            .iter()
+            .filter_map(|(op, args)| {
+                (*op == spirv::Op::MemoryBarrier as u32).then_some(args.as_slice())
+            })
+            .collect();
+        assert_eq!(mem_barriers.len(), 1);
+        assert_eq!(
+            const_u32(&ops, mem_barriers[0][0]),
+            spirv::Scope::Device as u32
+        );
+        assert_eq!(
+            const_u32(&ops, mem_barriers[0][1]),
+            (spirv::MemorySemantics::WORKGROUP_MEMORY
+                | spirv::MemorySemantics::UNIFORM_MEMORY
+                | spirv::MemorySemantics::ACQUIRE_RELEASE)
+                .bits()
+        );
+    }
+
+    #[test]
+    fn divergent_barrier_fallback_skips_memory_barrier_in_tessellation_control() {
+        let ops = emit_single_barrier_ops(ShaderStage::TessellationControl, false, 0);
+        assert!(
+            !ops.iter()
+                .any(|(op, _)| *op == spirv::Op::ControlBarrier as u32),
+            "non-uniform TCS BARRIER must not emit OpControlBarrier"
+        );
+        assert!(
+            !ops.iter()
+                .any(|(op, _)| *op == spirv::Op::MemoryBarrier as u32),
+            "TCS must not emit WorkgroupMemory OpMemoryBarrier (VUID-04732)"
+        );
+    }
+
+    #[test]
+    fn uniform_barrier_keeps_control_barrier_without_memory_fallback() {
+        let ops = emit_single_barrier_ops(ShaderStage::Compute, true, 0);
+        let ctrl_barriers = ops
+            .iter()
+            .filter(|(op, _)| *op == spirv::Op::ControlBarrier as u32)
+            .count();
+        assert_eq!(ctrl_barriers, 1);
+        assert!(
+            !ops.iter()
+                .any(|(op, _)| *op == spirv::Op::MemoryBarrier as u32),
+            "uniform BARRIER must emit OpControlBarrier directly, not fallback OpMemoryBarrier"
+        );
     }
 }
