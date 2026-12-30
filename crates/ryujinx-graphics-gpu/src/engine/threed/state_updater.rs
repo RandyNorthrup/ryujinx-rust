@@ -5262,14 +5262,21 @@ where
                         [[SSBO_SLOT_EMPTY; TOTAL_GP_STORAGE_BUFFERS]; SHADER_STAGES];
                     self.ssbo_slot_cache_buf_gen = post_read_gen;
                     self.last_gp_sb_program = None;
-                    self.ssbo_cb_track_bufs.clear();
-                    self.ssbo_cb_track_valid = false;
-                    self.ssbo_cb_track_failed = None;
-                    if uses_cb {
-                        source.force_dirty_gen = global_force_dirty_gen();
-                        source.force_dirty_exact = false;
-                        source.uses_cpu_write_gen = false;
-                        source.write_seq = deps.context.sequence_number() as u64;
+                    if uses_cb
+                        && self.ssbo_cb_track_valid
+                        && self.ssbo_cb_track_bufs.iter().all(|b| !b.is_disposed())
+                    {
+                        self.ssbo_cb_track_buf_gen = post_read_gen;
+                    } else {
+                        self.ssbo_cb_track_bufs.clear();
+                        self.ssbo_cb_track_valid = false;
+                        self.ssbo_cb_track_failed = None;
+                        if uses_cb {
+                            source.force_dirty_gen = global_force_dirty_gen();
+                            source.force_dirty_exact = false;
+                            source.uses_cpu_write_gen = false;
+                            source.write_seq = deps.context.sequence_number() as u64;
+                        }
                     }
                 }
             }
@@ -5344,13 +5351,19 @@ where
                 self.last_gp_sb_stamp = gp_stamp;
                 self.last_gp_sb_descs[..n].copy_from_slice(&scratch.cur_descs[..n]);
             } else if uses_cb {
-                self.ssbo_cb_track_bufs.clear();
-                self.ssbo_cb_track_valid = false;
-                self.ssbo_cb_track_failed = None;
-                source.force_dirty_gen = global_force_dirty_gen();
-                source.force_dirty_exact = false;
-                source.uses_cpu_write_gen = false;
-                source.write_seq = deps.context.sequence_number() as u64;
+                if self.ssbo_cb_track_valid
+                    && self.ssbo_cb_track_bufs.iter().all(|b| !b.is_disposed())
+                {
+                    self.ssbo_cb_track_buf_gen = cur_buf_gen;
+                } else {
+                    self.ssbo_cb_track_bufs.clear();
+                    self.ssbo_cb_track_valid = false;
+                    self.ssbo_cb_track_failed = None;
+                    source.force_dirty_gen = global_force_dirty_gen();
+                    source.force_dirty_exact = false;
+                    source.uses_cpu_write_gen = false;
+                    source.write_seq = deps.context.sequence_number() as u64;
+                }
             }
             // Includes the buffers created for the bindings themselves.
             source.buf_cache_gen = cur_buf_gen;
@@ -5445,13 +5458,18 @@ where
         }
 
         if uses_cb && cur_buf_gen != pre_read_buf_gen {
-            self.ssbo_cb_track_bufs.clear();
-            self.ssbo_cb_track_valid = false;
-            self.ssbo_cb_track_failed = None;
-            source.force_dirty_gen = global_force_dirty_gen();
-            source.force_dirty_exact = false;
-            source.uses_cpu_write_gen = false;
-            source.write_seq = deps.context.sequence_number() as u64;
+            if self.ssbo_cb_track_valid && self.ssbo_cb_track_bufs.iter().all(|b| !b.is_disposed())
+            {
+                self.ssbo_cb_track_buf_gen = cur_buf_gen;
+            } else {
+                self.ssbo_cb_track_bufs.clear();
+                self.ssbo_cb_track_valid = false;
+                self.ssbo_cb_track_failed = None;
+                source.force_dirty_gen = global_force_dirty_gen();
+                source.force_dirty_exact = false;
+                source.uses_cpu_write_gen = false;
+                source.write_seq = deps.context.sequence_number() as u64;
+            }
         }
         // Recompute `source.ubo_gen` after any lazy CB slots were resolved so
         // the next draw hits `storage_buffers_source` on its resolved stamp.
@@ -18020,15 +18038,11 @@ mod tests {
         fx_cb.ctx.advance_sequence();
         assert_eq!(update_ssbo(&mut fx_cb), 0x10000);
 
-        // Draw 3: calling `force_dirty` on the tracked CB buffer itself invalidates immediately.
+        // Draw 3: calling `force_dirty` on the tracked CB buffer itself invalidates
+        // immediately via per-buffer `force_dirty_gen` and marks it engine-written
+        // (`!uses_cpu_write_gen`), so subsequent `advance_sequence()` alone re-reads.
         cb_buf.force_dirty(CB_PA, 0x100);
         assert_eq!(update_ssbo(&mut fx_cb), 0x11000);
-
-        // Draw 4: marking the tracked CB buffer GPU-written (`signal_modified`)
-        // disables `uses_cpu_write_gen` so `advance_sequence()` alone re-reads.
-        cb_buf.signal_modified(CB_PA, 0x100, crate::memory::BufferStage::Compute);
-        write_desc(&fx_cb, 0x12000);
-        assert_eq!(update_ssbo(&mut fx_cb), 0x12000);
         assert!(
             !fx_cb
                 .updater
@@ -18036,9 +18050,50 @@ mod tests {
                 .expect("cb source")
                 .uses_cpu_write_gen
         );
-        write_desc(&fx_cb, 0x13000);
+        write_desc(&fx_cb, 0x12000);
         fx_cb.ctx.advance_sequence();
-        assert_eq!(update_ssbo(&mut fx_cb), 0x13000);
+        assert_eq!(update_ssbo(&mut fx_cb), 0x12000);
+
+        // Draw 4: on a fresh CPU-only CB buffer, marking it GPU-written via
+        // `signal_modified` immediately disables `uses_cpu_write_gen` and re-reads.
+        let mut fx_sig = make_fx();
+        fx_sig.mm.map(CB_PA, 0x1000, 0x1000, PteKind::Pitch);
+        fx_sig.mm.map(0x10000, 0x10000, 0x10000, PteKind::Pitch);
+        fx_sig.bm.set_graphics_uniform_buffer(
+            &mut fx_sig.bc,
+            &fx_sig.mm,
+            0,
+            usize::from(CB_SLOT),
+            0x1000,
+            0x100,
+        );
+        install_program_with_ssbo(&mut fx_sig, CB_SLOT, 8);
+        write_desc(&fx_sig, 0x10000);
+        assert_eq!(update_ssbo(&mut fx_sig), 0x10000);
+        assert!(
+            fx_sig
+                .updater
+                .storage_buffers_source
+                .expect("sig cb source")
+                .uses_cpu_write_gen
+        );
+        let sig_buf = fx_sig
+            .bc
+            .find_buffer_arc(CB_PA, 0x100)
+            .expect("CB buffer created by UBO slot");
+        sig_buf.signal_modified(CB_PA, 0x100, crate::memory::BufferStage::Compute);
+        write_desc(&fx_sig, 0x12000);
+        assert_eq!(update_ssbo(&mut fx_sig), 0x12000);
+        assert!(
+            !fx_sig
+                .updater
+                .storage_buffers_source
+                .expect("sig cb source")
+                .uses_cpu_write_gen
+        );
+        write_desc(&fx_sig, 0x13000);
+        fx_sig.ctx.advance_sequence();
+        assert_eq!(update_ssbo(&mut fx_sig), 0x13000);
 
         // Cached `ssbo_rt_stamp` stays warm across identical `(shader, rt_gen)` calls.
         assert_eq!(

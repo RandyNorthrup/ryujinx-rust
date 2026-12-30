@@ -4207,9 +4207,11 @@ struct DrawScratch {
     /// Inputs of the last draw whose layout transitions were worked out.
     last_layout_check: Option<DrawLayoutCheck>,
     /// Bitmask of inline texture bindings (`0..256`) that were either not in their
-    /// sampled layout or aliased an active attachment after `last_layout_check`.
+    /// sampled layout or aliased an active attachment or inline storage image
+    /// after `last_layout_check`.
     last_layout_non_sampled_mask: [u128; 2],
-    /// True if any inline texture binding `>= 256` was non-sampled or attachment-aliased.
+    /// True if any inline texture binding `>= 256` was non-sampled or aliased
+    /// an active attachment or inline storage image.
     last_layout_non_sampled_overflow: bool,
     /// Bitmask of inline storage image bindings (`0..128`) that were either not in
     /// `GENERAL` or aliased an active attachment after `last_layout_check`.
@@ -9516,18 +9518,22 @@ impl VulkanPipelineCore {
                 continue;
             };
             let cur = cell.get();
-            if !inline_usage.uses_sampled(binding)
-                || is_draw_attachment(entry.image)
-                || is_inline_storage(entry.image)
-            {
-                if cur != sampled_layout(cell) || is_draw_attachment(entry.image) {
+            let draw_att = is_draw_attachment(entry.image);
+            let inline_storage = is_inline_storage(entry.image);
+            if !inline_usage.uses_sampled(binding) || draw_att || inline_storage {
+                if cur != sampled_layout(cell) || draw_att || inline_storage {
                     if binding < 256 {
                         non_sampled_mask[(binding / 128) as usize] |= 1u128 << (binding % 128);
                     } else {
                         non_sampled_overflow = true;
                     }
                 }
-                sampled_layouts = mix_sampled_layout(sampled_layouts, entry.image, cur);
+                let effective = if inline_storage {
+                    vk::ImageLayout::GENERAL
+                } else {
+                    cur
+                };
+                sampled_layouts = mix_sampled_layout(sampled_layouts, entry.image, effective);
                 continue;
             }
             let desired = sampled_layout(cell);
@@ -9565,7 +9571,12 @@ impl VulkanPipelineCore {
             };
             let cur = cell.get();
             if !inline_usage.uses_storage(binding) {
-                if cur != vk::ImageLayout::GENERAL || is_draw_attachment(entry.image) {
+                if cur != vk::ImageLayout::GENERAL
+                    || is_draw_attachment(entry.image)
+                    || pending
+                        .iter()
+                        .any(|t| t.image == entry.image && t.new_layout != vk::ImageLayout::GENERAL)
+                {
                     if binding < 128 {
                         non_general_img_mask |= 1u128 << binding;
                     } else {
@@ -25570,82 +25581,71 @@ mod tests {
         };
         let device = Arc::new(device);
         let buffers = Arc::new(BufferRegistry::default());
-        let pipeline = VulkanPipeline::new(Arc::clone(&device), Arc::clone(&buffers));
+        buffers.attach_device(&device);
 
+        // Open a render pass so in-use buffer writes allocate a genuine staging mirror.
+        let prog = VulkanProgram::new(
+            Arc::clone(&device),
+            &[
+                spirv_source(crate::shaders::TRIANGLE_VERT_SPV, ShaderStage::Vertex),
+                spirv_source(crate::shaders::TRIANGLE_FRAG_SPV, ShaderStage::Fragment),
+            ],
+        )
+        .expect("prog");
+        let rt = VulkanTexture::new(Arc::clone(&device), 16, 16).expect("rt");
+        let drawing = VulkanPipeline::new(Arc::clone(&device), Arc::clone(&buffers));
+        drawing.set_program(&prog);
+        drawing.set_render_targets(&[Some(&rt)], None);
+        drawing.draw(3, 1, 0, 0);
+        assert!(device.recorder().has_active_render_pass());
+
+        let pipeline = VulkanPipeline::new(Arc::clone(&device), Arc::clone(&buffers));
+        let sub_id = device.current_submission_id_fast();
         let ubo_bound = buffers.create(&device, 256).expect("bound ubo");
         let ubo_other = buffers.create(&device, 256).expect("other ubo");
+        let vk_bound = buffers.vk_buffer(ubo_bound).expect("vk bound");
         assert_ne!(
             VulkanDevice::mirror_bucket_bit(ubo_bound),
             VulkanDevice::mirror_bucket_bit(ubo_other),
-            "distinct handles must map to distinct mirror buckets"
         );
 
         pipeline.set_uniform_buffers(&[BufferAssignment::new(
             0,
             BufferRange::new(ubo_bound, 0, 256),
         )]);
-
-        let draw = super::DrawKind::Direct {
-            vertex_count: 3,
-            instance_count: 1,
-            first_vertex: 0,
-            first_instance: 0,
-        };
-        let state = pipeline.state.lock();
         let mut resolved = super::ResolvedBindings::default();
-        assert!(pipeline.resolve_buffers_for_draw(
-            &state,
-            &draw,
-            false,
-            1,
-            0,
-            device.mirror_epoch_fast(),
-            false,
-            &mut resolved,
-        ));
-        let gen_after_initial = resolved.ubo_resolved_gen;
+        resolve_draw(&pipeline, false, sub_id, &mut resolved);
+        let gen_initial = resolved.ubo_resolved_gen;
+        let sum_initial = resolved.ubo_buckets.1;
         assert_eq!(
             resolved.ubo_buckets.0,
             VulkanDevice::mirror_bucket_bit(ubo_bound)
         );
+        assert_eq!(resolved.ubos.get(&0), Some(&(vk_bound, 0, 256)));
 
-        // Unrelated mirror write bumps `mirror_write_gen` but leaves `ubo_bound`'s
-        // bucket intact -> `need_ubos` stays false and `ubo_resolved_gen` does not bump!
+        // Unrelated mirror write leaves `ubo_bound`'s bucket intact -> no re-resolve.
         device.bump_mirror_bucket_gen(ubo_other);
-        assert!(pipeline.resolve_buffers_for_draw(
-            &state,
-            &draw,
-            false,
-            1,
-            0,
-            device.mirror_epoch_fast(),
-            false,
-            &mut resolved,
-        ));
-        assert_eq!(
-            resolved.ubo_resolved_gen, gen_after_initial,
-            "unrelated mirror write must not bust UBO group or Set 0 cache"
-        );
+        resolve_draw(&pipeline, false, sub_id, &mut resolved);
+        assert_eq!(resolved.fast_ubo_mirror_gen, device.mirror_write_gen_fast());
+        assert_eq!(resolved.ubo_buckets.1, sum_initial);
+        assert_eq!(resolved.ubo_resolved_gen, gen_initial);
 
-        // Mirror write hitting `ubo_bound`'s bucket MUST invalidate and re-resolve UBOs.
+        // Bound bucket bump without changing `(vk::Buffer, offset, range)` re-resolves
+        // (advancing `fast_ubo_mirror_gen` & bucket sum) while preserving `ubo_resolved_gen`.
         device.bump_mirror_bucket_gen(ubo_bound);
-        assert!(pipeline.resolve_buffers_for_draw(
-            &state,
-            &draw,
-            false,
-            1,
-            0,
-            device.mirror_epoch_fast(),
-            false,
-            &mut resolved,
-        ));
-        assert_eq!(
-            resolved.ubo_resolved_gen,
-            gen_after_initial + 1,
-            "mirror write to bound UBO bucket must re-resolve UBOs"
-        );
+        resolve_draw(&pipeline, false, sub_id, &mut resolved);
+        assert_eq!(resolved.fast_ubo_mirror_gen, device.mirror_write_gen_fast());
+        assert_ne!(resolved.ubo_buckets.1, sum_initial);
+        assert_eq!(resolved.ubo_resolved_gen, gen_initial);
 
-        drop(state);
+        // Genuine in-use mirror write replaces `vk::Buffer` and bumps `ubo_resolved_gen`.
+        buffers.set_data(ubo_bound, 0, &[0xAB; 256]);
+        resolve_draw(&pipeline, false, sub_id, &mut resolved);
+        assert_ne!(resolved.ubos.get(&0).expect("mirrored ubo").0, vk_bound);
+        assert_eq!(resolved.ubo_resolved_gen, gen_initial + 1);
+
+        device.end_render_pass_reason(5);
+        device.flush_and_wait().expect("drain");
         buffers.clear(&device);
     }
 
@@ -27339,6 +27339,7 @@ mod tests {
         pipeline.state.lock().program_usage.uniform_buffers = u128::MAX;
         pipeline.state.lock().program_id = 2;
         resolve(&mut resolved);
+        pipeline.state.lock().clear_dirty_buffers();
         pipeline.state.lock().program_usage.uniform_buffers = !(1 << 1);
         pipeline.state.lock().program_id = 3;
         let gen_before = resolved.ubo_resolved_gen;
@@ -29850,5 +29851,91 @@ mod tests {
             Layout::SHADER_READ_ONLY_OPTIMAL,
             false,
         ));
+    }
+
+    #[test]
+    fn inline_storage_aliased_texture_is_marked_in_non_sampled_mask_across_shader_switch() {
+        use super::vk;
+        use ryujinx_graphics_gal::{ResourceType, Texture as _};
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let prog_storage = program_with_layout(
+            &device,
+            crate::shaders::TRIANGLE_VERT_SPV,
+            crate::shaders::TRIANGLE_FRAG_SPV,
+            &[(3, 0, ResourceType::Image)],
+        );
+        let prog_sampled = program_with_layout(
+            &device,
+            crate::shaders::TRIANGLE_VERT_SPV,
+            crate::shaders::TRIANGLE_FRAG_SPV,
+            &[(2, 0, ResourceType::TextureAndSampler)],
+        );
+        let sampler = nearest_sampler(&device);
+        let rt = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("rt");
+        let tex = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("tex");
+        tex.set_data([0u8, 255, 0, 255].repeat(64));
+
+        // After upload under persistent optimal layouts, `tex` starts in
+        // `SHADER_READ_ONLY_OPTIMAL`. Bind it at both inline texture binding 0
+        // and inline storage image binding 0.
+        assert_eq!(
+            tex.current_layout(),
+            tex.layout_cell().preferred_sampled_layout()
+        );
+        let pipeline =
+            VulkanPipeline::new(Arc::clone(&device), Arc::new(BufferRegistry::default()));
+        pipeline.set_render_targets(&[Some(&rt)], None);
+        pipeline.set_texture_and_sampler(ShaderStage::Fragment, 0, &tex, Some(&sampler));
+        pipeline.set_image(ShaderStage::Fragment, 0, &tex);
+
+        // Draw 1: `prog_storage` accesses storage image binding 0 (NOT texture 0).
+        // Step 2 transitions `tex` to `GENERAL`, so `non_sampled_mask` MUST mark
+        // texture binding 0 even though `cur` was `SHADER_READ_ONLY_OPTIMAL` in step 1.
+        pipeline.set_program(&prog_storage);
+        pipeline.draw(3, 1, 0, 0);
+        assert_eq!(tex.current_layout(), vk::ImageLayout::GENERAL);
+        assert_ne!(
+            pipeline.state.lock().scratch.last_layout_non_sampled_mask[0] & 1,
+            0,
+            "inline storage-aliased texture binding 0 must be marked in non_sampled_mask"
+        );
+
+        // Draw 2: switch to `prog_sampled` (sampling texture binding 0 without
+        // rebinding textures). `transition_draw_layouts` MUST NOT fast-skip and
+        // MUST transition `tex` back from `GENERAL` to its sampled layout.
+        pipeline.set_program(&prog_sampled);
+        pipeline.draw(3, 1, 0, 0);
+        assert_eq!(
+            tex.current_layout(),
+            tex.layout_cell().preferred_sampled_layout(),
+            "shader switch to sampling texture binding 0 must transition aliased image out of GENERAL"
+        );
+        assert_ne!(
+            pipeline
+                .state
+                .lock()
+                .scratch
+                .last_layout_non_general_img_mask
+                & 1,
+            0,
+            "unused inline storage binding 0 transitioned out of GENERAL must be marked in non_general_img_mask"
+        );
+
+        // Draw 3: switch back to `prog_storage` without rebinding images.
+        // `transition_draw_layouts` MUST transition `tex` back to `GENERAL`.
+        pipeline.set_program(&prog_storage);
+        pipeline.draw(3, 1, 0, 0);
+        assert_eq!(
+            tex.current_layout(),
+            vk::ImageLayout::GENERAL,
+            "shader switch back to storage image binding 0 must transition aliased image to GENERAL"
+        );
+
+        device.flush_and_wait().expect("drain");
     }
 }

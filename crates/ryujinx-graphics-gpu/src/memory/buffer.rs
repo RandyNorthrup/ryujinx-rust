@@ -1020,17 +1020,15 @@ const ARM_AHEAD_MIN_INCREMENTAL_ARMS: u32 = 2;
 /// Minimum full arm passes on a granular buffer before enabling
 /// conservative clean-page arm-ahead for sequential GPU scratch/ring arenas.
 const ARM_AHEAD_MIN_FULL_ARMS: u32 = 2;
-/// Adaptive forward-only clean-page arm-ahead window steps:
-/// `level 0 -> 256 KiB`, `1 -> 64 KiB`, `2 -> 16 KiB`, `3 -> 0` (paused).
-const ARM_AHEAD_LEVEL_BYTES: [u64; 4] = [64 * PAGE_SIZE, 16 * PAGE_SIZE, 4 * PAGE_SIZE, 0];
+/// Monotonically decaying forward-only clean-page arm-ahead window steps:
+/// `level 0 -> 1 MiB`, `1 -> 256 KiB`, `2 -> 64 KiB`, `3 -> 0` (permanently
+/// disabled for this buffer once spurious arm-ahead faults decay it to `0`).
+const ARM_AHEAD_LEVEL_BYTES: [u64; 4] = [256 * PAGE_SIZE, 64 * PAGE_SIZE, 16 * PAGE_SIZE, 0];
 /// Default forward-only clean, non-volatile, unarmed tail bytes armed ahead of
-/// an arm span (`256 KiB` = 64 pages).
+/// an arm span (`1 MiB` = 256 pages).
 const ARM_AHEAD_BYTES: u64 = ARM_AHEAD_LEVEL_BYTES[0];
-/// Maximum clean-page arm-ahead window (`256 KiB`).
+/// Maximum clean-page arm-ahead window (`1 MiB`).
 const ARM_AHEAD_MAX_BYTES: u64 = ARM_AHEAD_BYTES;
-/// Consecutive clean arms required while backed off (`arm_ahead_level > 0`)
-/// before stepping the forward arm-ahead window back up by one level.
-const ARM_AHEAD_RECOVER_ARMS: u32 = 64;
 /// Stack capacity for extended incremental arm spans before spilling to `Vec`.
 const ARM_AHEAD_STACK_CAP: usize = 16;
 
@@ -2637,7 +2635,7 @@ const BDA_SEARCH_BATCH: usize = 512;
 
 /// Minimum pages in a single [`BdaDirtyQueue::sync_tracked_batch`] before
 /// waking [`BdaHashPool`] workers to pre-hash or copy-and-hash in parallel.
-const BDA_PREHASH_MIN_PAGES: usize = 96;
+const BDA_PREHASH_MIN_PAGES: usize = 32;
 
 /// Minimum demoted pages across a batch in [`BdaDirtyQueue::apply_batched_demotions`]
 /// before pre-hashing post-demotion re-check spans in parallel on [`BdaHashPool`].
@@ -2845,9 +2843,109 @@ struct DisjointCopyBuf(*mut u8);
 // workers to complete before creating shared slices into `copy_buf`.
 unsafe impl Sync for DisjointCopyBuf {}
 
-/// Minimum buffers in a [`BdaDirtyQueue::sync_tracked_batch`] before running
-/// per-buffer `finish` hash verification in parallel across [`BdaHashPool`].
-const BDA_PARALLEL_FINISH_MIN_BUFFERS: usize = 16;
+/// Minimum active buffers with dirty runs in [`BdaDirtyQueue::sync_tracked_batch`]
+/// before running per-buffer `finish` hash verification in parallel across
+/// [`BdaHashPool`].
+const BDA_PARALLEL_FINISH_MIN_ACTIVE: usize = 2;
+
+/// Minimum total dirty-run pages in [`BdaDirtyQueue::sync_tracked_batch`] before
+/// using [`Buffer::finish_bda_tracked_parallel_check`] even when fewer than
+/// [`BDA_PARALLEL_FINISH_MIN_ACTIVE`] buffers have runs (e.g. a single large pool
+/// buffer), enabling zero-copy owned-`Arc` submission.
+const BDA_PARALLEL_FINISH_MIN_PAGES: usize = 64;
+
+/// Maximum changed-page payload bytes copied per buffer inside
+/// [`Buffer::finish_bda_tracked_parallel_check`] into an owned `Arc<Vec<u8>>`
+/// (`4 MiB`). Any remaining tail streams sequentially via bounded scratch.
+const BDA_PARALLEL_FINISH_COPY_MAX_PER_BUFFER: usize = 4 * 1024 * 1024;
+
+/// Maximum total changed-page payload bytes copied across all workers in one
+/// [`BdaDirtyQueue::sync_tracked_batch`] parallel `finish` pass (`16 MiB`).
+const BDA_PARALLEL_FINISH_COPY_MAX_TOTAL: usize = 16 * 1024 * 1024;
+
+/// Maximum recycled owned `Arc<Vec<u8>>` buffers retained in
+/// `SearchScratch::finish_copy_pool` across consecutive parallel `finish` passes.
+const BDA_FINISH_COPY_POOL_MAX: usize = 16;
+
+/// Remainder of a dirty run whose changed pages exceeded the parallel-finish
+/// owned-copy memory cap and must be streamed sequentially on the GPU thread.
+#[derive(Clone, Copy)]
+struct ParallelFinishOverflow {
+    address: u64,
+    size: u64,
+    was_volatile: bool,
+    cpu_sync: bool,
+    local_idx: usize,
+    allow_prehash: bool,
+}
+
+/// Atomically reserves `bytes` from the shared parallel-finish copy budget
+/// without exceeding `limit` (MSRV 1.85 compatible `compare_exchange_weak`).
+#[inline]
+fn try_reserve_copy_budget(used: &AtomicUsize, bytes: usize, limit: usize) -> bool {
+    let mut cur = used.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = cur.checked_add(bytes) else {
+            return false;
+        };
+        if next > limit {
+            return false;
+        }
+        match used.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Recycles an owned `Arc<Vec<u8>>` from parallel `finish` into `pool` while
+/// keeping both slot count and aggregate retained capacity strictly bounded.
+fn recycle_finish_copy_arc(pool: &mut Vec<Arc<Vec<u8>>>, arc: Arc<Vec<u8>>) {
+    let cap = arc.capacity();
+    if cap < PAGE_SIZE as usize || cap > BDA_PARALLEL_FINISH_COPY_MAX_PER_BUFFER {
+        return;
+    }
+    let total_cap = pool
+        .iter()
+        .fold(0usize, |acc, entry| acc.saturating_add(entry.capacity()));
+    if pool.len() < BDA_FINISH_COPY_POOL_MAX
+        && total_cap.saturating_add(cap) <= BDA_PARALLEL_FINISH_COPY_MAX_TOTAL
+    {
+        pool.push(arc);
+        return;
+    }
+    if let Some((min_idx, _)) = pool
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            let entry_cap = entry.capacity();
+            Arc::strong_count(entry) == 1
+                && entry_cap < cap
+                && total_cap.saturating_sub(entry_cap).saturating_add(cap)
+                    <= BDA_PARALLEL_FINISH_COPY_MAX_TOTAL
+        })
+        .map(|(idx, entry)| (idx, entry.capacity()))
+        .min_by_key(|&(_, entry_cap)| entry_cap)
+    {
+        pool[min_idx] = arc;
+    }
+}
+
+/// Borrows an idle (`Arc::strong_count == 1`) cleared `Arc<Vec<u8>>` from
+/// `pool` for reuse by a parallel `finish` worker.
+fn take_idle_finish_copy_arc(pool: &mut Vec<Arc<Vec<u8>>>) -> Option<Arc<Vec<u8>>> {
+    let idx = pool
+        .iter()
+        .position(|entry| Arc::strong_count(entry) == 1)?;
+    let mut arc = pool.swap_remove(idx);
+    let cleared = if let Some(vec) = Arc::get_mut(&mut arc) {
+        vec.clear();
+        true
+    } else {
+        false
+    };
+    cleared.then_some(arc)
+}
 
 /// Per-buffer output produced by parallel `finish` hash checking on
 /// [`BdaHashPool`] and consumed sequentially on the GPU thread for host
@@ -2865,16 +2963,21 @@ struct ParallelFinishResult {
     /// Changed spans backed directly by `PrehashScratch::active_copy_buf`
     /// with `cpu_sync == false`.
     precopied_gpu_spans: Vec<SyncSpan>,
-    /// Changed page bytes copied from guest memory when not pre-copied.
-    copied_bytes: Vec<u8>,
-    /// Changed spans inside `copied_bytes` with `cpu_sync == true`.
+    /// Owned buffer of changed page bytes copied from guest memory when not
+    /// pre-copied in `PrehashScratch::active_copy_buf`, submitted zero-copy
+    /// via [`Buffer::upload_spans_owned`].
+    copied_arc: Option<Arc<Vec<u8>>>,
+    /// Changed spans inside `copied_arc` with `cpu_sync == true`.
     copied_cpu_sync_spans: Vec<SyncSpan>,
-    /// Changed spans inside `copied_bytes` with `cpu_sync == false`.
+    /// Changed spans inside `copied_arc` with `cpu_sync == false`.
     copied_gpu_spans: Vec<SyncSpan>,
+    /// Run tails that exceeded the owned-copy budget and must be streamed
+    /// sequentially on the GPU thread through bounded scratch.
+    overflow_runs: Vec<ParallelFinishOverflow>,
 }
 
 impl ParallelFinishResult {
-    fn reset(&mut self) {
+    fn reset_into(&mut self, pool: &mut Vec<Arc<Vec<u8>>>) {
         self.handled = false;
         self.any_volatile = false;
         self.findings.settled.clear();
@@ -2883,13 +2986,26 @@ impl ParallelFinishResult {
         self.findings.unsettled.clear();
         self.precopied_cpu_sync_spans.clear();
         self.precopied_gpu_spans.clear();
-        if self.copied_bytes.capacity() > 256 * 1024 {
-            self.copied_bytes = Vec::new();
-        } else {
-            self.copied_bytes.clear();
+        if let Some(arc) = self.copied_arc.take() {
+            recycle_finish_copy_arc(pool, arc);
         }
         self.copied_cpu_sync_spans.clear();
         self.copied_gpu_spans.clear();
+        self.overflow_runs.clear();
+    }
+
+    /// Returns mutable access to a uniquely owned `Vec<u8>` inside
+    /// `copied_arc`, lazily allocating a fresh `Arc<Vec<u8>>` when absent.
+    #[inline]
+    fn ensure_copied_vec_mut(copied_arc: &mut Option<Arc<Vec<u8>>>) -> &mut Vec<u8> {
+        let need_alloc = copied_arc
+            .as_mut()
+            .is_none_or(|arc| Arc::get_mut(arc).is_none());
+        if need_alloc {
+            *copied_arc = Some(Arc::new(Vec::new()));
+        }
+        Arc::get_mut(copied_arc.as_mut().expect("copied_arc initialized"))
+            .expect("fresh or verified-unique Arc")
     }
 }
 
@@ -3179,6 +3295,9 @@ struct SearchScratch {
     finish_active: Vec<usize>,
     /// Per-buffer outputs populated in parallel by `BdaHashPool` during `finish`.
     finish_results: Vec<ParallelFinishResult>,
+    /// Recycled owned `Arc<Vec<u8>>` buffers shared across parallel `finish`
+    /// passes to avoid repeated heap/mmap churn for zero-copy batch uploads.
+    finish_copy_pool: Vec<Arc<Vec<u8>>>,
 }
 
 impl BdaDirtyQueue {
@@ -3252,6 +3371,7 @@ impl BdaDirtyQueue {
             mut finish_slices,
             mut finish_active,
             mut finish_results,
+            mut finish_copy_pool,
         } = std::mem::take(&mut *self.scratch.lock());
         // Preserve `queued`'s allocation capacity so `sync_tracked_batch`
         // refills and returns it to `self.tracked` without reallocating.
@@ -3280,6 +3400,7 @@ impl BdaDirtyQueue {
                 &mut finish_slices,
                 &mut finish_active,
                 &mut finish_results,
+                &mut finish_copy_pool,
                 &mut queued,
             );
         }
@@ -3295,7 +3416,7 @@ impl BdaDirtyQueue {
         finish_slices.clear();
         finish_active.clear();
         for res in &mut finish_results {
-            res.reset();
+            res.reset_into(&mut finish_copy_pool);
         }
         *self.scratch.lock() = SearchScratch {
             buffers,
@@ -3306,6 +3427,7 @@ impl BdaDirtyQueue {
             finish_slices,
             finish_active,
             finish_results,
+            finish_copy_pool,
         };
         {
             let mut tracked = self.tracked.lock();
@@ -3382,16 +3504,6 @@ impl BdaDirtyQueue {
                                     out_offset,
                                     copy_byte_offset: copy_base_off,
                                 };
-                                Self::push_prehash_chunks(
-                                    &mut prehash.chunks,
-                                    owner,
-                                    clamped_start,
-                                    page_count,
-                                    out_offset,
-                                    Some(copy_base_off),
-                                    run.was_volatile,
-                                    BDA_PREHASH_CHUNK_PAGES,
-                                );
                             } else if run.was_volatile && has_hashes {
                                 // Copy budget exhausted: fall back to read-only hash-only
                                 // pre-hashing instead of dropping the run from the pool.
@@ -3403,16 +3515,6 @@ impl BdaDirtyQueue {
                                     out_offset,
                                     copy_byte_offset: usize::MAX,
                                 };
-                                Self::push_prehash_chunks(
-                                    &mut prehash.chunks,
-                                    owner,
-                                    clamped_start,
-                                    page_count,
-                                    out_offset,
-                                    None,
-                                    true,
-                                    BDA_PREHASH_CHUNK_PAGES,
-                                );
                             }
                         } else if run.was_volatile && has_hashes {
                             let out_offset = total_pages;
@@ -3423,16 +3525,6 @@ impl BdaDirtyQueue {
                                 out_offset,
                                 copy_byte_offset: usize::MAX,
                             };
-                            Self::push_prehash_chunks(
-                                &mut prehash.chunks,
-                                owner,
-                                clamped_start,
-                                page_count,
-                                out_offset,
-                                None,
-                                true,
-                                BDA_PREHASH_CHUNK_PAGES,
-                            );
                         }
                     }
                 }
@@ -3440,16 +3532,31 @@ impl BdaDirtyQueue {
             prehash.run_meta.push(meta);
         }
 
-        Self::build_prehash_worker_groups(
-            &prehash.chunks,
-            BDA_PREHASH_CHUNK_PAGES,
-            &mut prehash.worker_groups,
-        );
-        if total_pages < BDA_PREHASH_MIN_PAGES || prehash.worker_groups.len() <= 1 {
+        if total_pages < BDA_PREHASH_MIN_PAGES {
             return false;
         }
         let pool = bda_hash_pool();
-        if pool.worker_count == 0 {
+        let workers = pool.worker_count.saturating_add(1);
+        let chunk_pages = (total_pages / workers).clamp(8, BDA_PREHASH_CHUNK_PAGES);
+        for (&(owner, run), &meta) in runs.iter().zip(prehash.run_meta.iter()) {
+            if meta.page_count == 0 {
+                continue;
+            }
+            let copy_base_off =
+                (meta.copy_byte_offset != usize::MAX).then_some(meta.copy_byte_offset);
+            Self::push_prehash_chunks(
+                &mut prehash.chunks,
+                owner,
+                meta.start_addr,
+                meta.page_count,
+                meta.out_offset,
+                copy_base_off,
+                run.was_volatile,
+                chunk_pages,
+            );
+        }
+        Self::build_prehash_worker_groups(&prehash.chunks, chunk_pages, &mut prehash.worker_groups);
+        if prehash.worker_groups.len() <= 1 || pool.worker_count == 0 {
             return false;
         }
         prehash.ensure_hash_capacity(total_pages);
@@ -3940,6 +4047,7 @@ impl BdaDirtyQueue {
         finish_slices: &mut Vec<(usize, usize)>,
         finish_active: &mut Vec<usize>,
         finish_results: &mut Vec<ParallelFinishResult>,
+        finish_copy_pool: &mut Vec<Arc<Vec<u8>>>,
         kept: &mut Vec<Weak<Buffer>>,
     ) {
         let diag = ext_flush_diag_enabled();
@@ -3973,16 +4081,19 @@ impl BdaDirtyQueue {
 
         let t_finish = diag.then(std::time::Instant::now);
         let mut own_empty_cnt = 0u64;
-        let use_parallel_finish = if buffers.len() >= BDA_PARALLEL_FINISH_MIN_BUFFERS
-            && !runs.is_empty()
-            && bda_hash_pool().worker_count > 0
-        {
+        let has_workers = bda_hash_pool().worker_count > 0;
+        let use_parallel_finish = if runs.is_empty() {
+            false
+        } else {
             finish_slices.clear();
             finish_active.clear();
             let mut cursor = 0usize;
+            let mut total_run_pages = 0usize;
             for index in 0..buffers.len() {
                 let start = cursor;
                 while cursor < runs.len() && runs[cursor].0 == index {
+                    total_run_pages +=
+                        (runs[cursor].1.size.saturating_add(PAGE_MASK) >> 12) as usize;
                     cursor += 1;
                 }
                 finish_slices.push((start, cursor));
@@ -3992,9 +4103,8 @@ impl BdaDirtyQueue {
                     finish_active.push(index);
                 }
             }
-            finish_active.len() >= 4
-        } else {
-            false
+            (has_workers && finish_active.len() >= BDA_PARALLEL_FINISH_MIN_ACTIVE)
+                || total_run_pages >= BDA_PARALLEL_FINISH_MIN_PAGES
         };
 
         if use_parallel_finish {
@@ -4002,8 +4112,18 @@ impl BdaDirtyQueue {
                 finish_results.resize_with(buffers.len(), ParallelFinishResult::default);
             }
             for &owner in finish_active.as_slice() {
-                finish_results[owner].reset();
+                let res = &mut finish_results[owner];
+                res.reset_into(finish_copy_pool);
+                let (r_start, r_end) = finish_slices[owner];
+                let needs_copy_arc = !has_prehash
+                    || (r_start..r_end)
+                        .any(|idx| prehash.run_meta[idx].copy_byte_offset == usize::MAX);
+                if needs_copy_arc {
+                    res.copied_arc = take_idle_finish_copy_arc(finish_copy_pool);
+                }
             }
+            let copy_budget = AtomicUsize::new(0);
+            let copy_budget_ref = &copy_budget;
             let results_ptr = DisjointFinishResults(finish_results.as_mut_ptr());
             let results_ref = &results_ptr;
             let buffers_ref: &[(Arc<Buffer>, Weak<Buffer>)] = &*buffers;
@@ -4021,13 +4141,17 @@ impl BdaDirtyQueue {
                 // SAFETY: Every `owner` in `active_ref` is unique and `< buffers.len() <= finish_results.len()`,
                 // and `parallel_for` executes each `slot` at most once.
                 let out = unsafe { &mut *results.0.add(owner) };
-                buffers_ref[owner]
-                    .0
-                    .finish_bda_tracked_parallel_check(own, own_prehash, out);
+                buffers_ref[owner].0.finish_bda_tracked_parallel_check(
+                    own,
+                    own_prehash,
+                    copy_budget_ref,
+                    out,
+                );
             });
 
-            // Apply renderer uploads, demotion collection, and queue retention
-            // strictly sequentially on the GPU thread in exact original order.
+            // Apply renderer uploads, overflow streaming, demotion collection,
+            // and queue retention strictly sequentially on the GPU thread in
+            // exact original order.
             for (index, (buffer, weak)) in buffers.iter_mut().enumerate() {
                 let (r_start, r_end) = finish_slices[index];
                 if r_start == r_end {
@@ -4050,11 +4174,31 @@ impl BdaDirtyQueue {
                             );
                         }
                     }
-                    if !res.copied_cpu_sync_spans.is_empty() {
-                        buffer.upload_spans(&res.copied_cpu_sync_spans, &res.copied_bytes, true);
+                    if let Some(ref copy_arc) = res.copied_arc {
+                        if !res.copied_cpu_sync_spans.is_empty() {
+                            buffer.upload_spans_owned(&res.copied_cpu_sync_spans, copy_arc);
+                        }
+                        if !res.copied_gpu_spans.is_empty() {
+                            buffer.upload_spans(&res.copied_gpu_spans, copy_arc.as_slice(), false);
+                        }
                     }
-                    if !res.copied_gpu_spans.is_empty() {
-                        buffer.upload_spans(&res.copied_gpu_spans, &res.copied_bytes, false);
+                    if !res.overflow_runs.is_empty() {
+                        for &ov in &res.overflow_runs {
+                            let run_prehash = if has_prehash && ov.allow_prehash {
+                                prehash.run_slice(prehash.run_meta[r_start + ov.local_idx])
+                            } else {
+                                None
+                            };
+                            buffer.load_region_hashed_inner(
+                                ov.address,
+                                ov.size,
+                                !ov.was_volatile,
+                                ov.was_volatile,
+                                ov.cpu_sync,
+                                run_prehash,
+                                &mut res.findings,
+                            );
+                        }
                     }
                     if !res.findings.is_empty() {
                         pending_demotions.push(PendingDemotion {
@@ -4065,8 +4209,9 @@ impl BdaDirtyQueue {
                     } else if buffer.finalize_bda_tracked(false, res.any_volatile, false) {
                         kept.push(std::mem::take(weak));
                     }
-                    res.reset();
+                    res.reset_into(finish_copy_pool);
                 } else {
+                    res.reset_into(finish_copy_pool);
                     let own = &runs[r_start..r_end];
                     let own_prehash = has_prehash.then_some((&*prehash, r_start));
                     if buffer.finish_bda_tracked(index, own, own_prehash, pending_demotions) {
@@ -4322,13 +4467,10 @@ pub struct Buffer {
     /// Set once clean-page arm-ahead extended an arm span so a spurious guest
     /// fault knows to back off arm-ahead and clean up the speculative tail.
     did_arm_ahead: AtomicBool,
-    /// Adaptive forward-only arm-ahead backoff level into
-    /// [`ARM_AHEAD_LEVEL_BYTES`] (`0 = 256 KiB`, `1 = 64 KiB`, `2 = 16 KiB`,
-    /// `3 = 0`), stepping down on spurious faults and recovering after
-    /// [`ARM_AHEAD_RECOVER_ARMS`] clean arms.
+    /// Monotonically decaying forward-only arm-ahead backoff level into
+    /// [`ARM_AHEAD_LEVEL_BYTES`] (`0 = 1 MiB`, `1 = 256 KiB`, `2 = 64 KiB`,
+    /// `3 = 0`), stepping down on spurious guest faults without re-escalating.
     arm_ahead_level: AtomicU8,
-    /// Consecutive clean arms observed while `arm_ahead_level > 0`.
-    arm_ahead_clean_arms: AtomicU32,
     /// Whether the current backing was requested in host memory because of
     /// [`prefers_host_memory`].
     host_backed: AtomicBool,
@@ -4964,7 +5106,6 @@ impl Buffer {
                 full_arm_count: AtomicU32::new(0),
                 did_arm_ahead: AtomicBool::new(false),
                 arm_ahead_level: AtomicU8::new(arm_ahead_level),
-                arm_ahead_clean_arms: AtomicU32::new(0),
                 host_backed: AtomicBool::new(host_backed),
                 buffer_inherited: AtomicBool::new(false),
                 reference_count: AtomicI32::new(1),
@@ -5679,20 +5820,31 @@ impl Buffer {
         &self,
         own: &[(usize, ModifiedRun)],
         prehash: Option<(&PrehashScratch, usize)>,
+        copy_budget: &AtomicUsize,
         out: &mut ParallelFinishResult,
     ) {
-        if !self.is_bda_exposed()
-            || own.is_empty()
-            || self.has_modified_ranges.load(Ordering::Acquire)
-        {
+        if !self.is_bda_exposed() || own.is_empty() {
             return;
         }
         let buf_end = self.address + self.size();
+        let active_ranges = if self.has_modified_ranges.load(Ordering::Acquire) {
+            self.modified_ranges
+                .get()
+                .map(Arc::as_ref)
+                .filter(|ranges| !ranges.is_empty_fast())
+        } else {
+            None
+        };
         for &(_, run) in own {
             let m_addr = run.address.max(self.address);
             let max_sz = buf_end.saturating_sub(m_addr);
             let m_size = run.size.min(max_sz);
             if !run.was_volatile && m_size > MAX_HASHED_UPLOAD_SIZE {
+                return;
+            }
+            if m_size > 0
+                && active_ranges.is_some_and(|ranges| ranges.is_guest_stale(m_addr, m_size))
+            {
                 return;
             }
         }
@@ -5713,9 +5865,10 @@ impl Buffer {
             findings,
             precopied_cpu_sync_spans,
             precopied_gpu_spans,
-            copied_bytes,
+            copied_arc,
             copied_cpu_sync_spans,
             copied_gpu_spans,
+            overflow_runs,
             ..
         } = out;
 
@@ -5914,7 +6067,6 @@ impl Buffer {
                                 if (page_len & 7) != 0 {
                                     break;
                                 }
-                                checked_pages += 1;
                                 let word_off = ((cur_addr - base_addr) >> 3) as usize;
                                 let word_len = page_len >> 3;
                                 let words = &all_words[word_off..word_off + word_len];
@@ -5951,10 +6103,34 @@ impl Buffer {
                                         }
                                     };
                                 if skip_in_place {
+                                    checked_pages += 1;
                                     unchanged_pages += 1;
                                     cur_addr = page_end;
                                     continue;
                                 }
+                                let cur_copied_len = copied_arc.as_deref().map_or(0, Vec::len);
+                                if cur_copied_len.saturating_add(page_len)
+                                    > BDA_PARALLEL_FINISH_COPY_MAX_PER_BUFFER
+                                    || !try_reserve_copy_budget(
+                                        copy_budget,
+                                        page_len,
+                                        BDA_PARALLEL_FINISH_COPY_MAX_TOTAL,
+                                    )
+                                {
+                                    overflow_runs.push(ParallelFinishOverflow {
+                                        address: cur_addr,
+                                        size: end_address - cur_addr,
+                                        was_volatile: run.was_volatile,
+                                        cpu_sync,
+                                        local_idx,
+                                        allow_prehash: allow_pre_hash,
+                                    });
+                                    cur_addr = end_address;
+                                    break;
+                                }
+                                checked_pages += 1;
+                                let copied_bytes =
+                                    ParallelFinishResult::ensure_copied_vec_mut(copied_arc);
                                 let start_in_copied = copied_bytes.len();
                                 copied_bytes.resize(start_in_copied + page_len, 0);
                                 let page = &mut copied_bytes[start_in_copied..];
@@ -5973,6 +6149,7 @@ impl Buffer {
                                     &mut any_hash_stored,
                                 ) {
                                     copied_bytes.truncate(start_in_copied);
+                                    copy_budget.fetch_sub(page_len, Ordering::Relaxed);
                                     unchanged_pages += 1;
                                 } else {
                                     let offset = (cur_addr - self.address) as i32;
@@ -5993,7 +6170,6 @@ impl Buffer {
             while cur_addr < end_address {
                 let page_end = end_address.min((cur_addr & !PAGE_MASK) + PAGE_SIZE);
                 let page_len = (page_end - cur_addr) as usize;
-                checked_pages += 1;
                 let pre_for_page = if allow_pre_hash { run_prehash } else { None };
                 if cur_addr != first_miss_addr
                     && self.is_unchanged_in_place(
@@ -6004,10 +6180,31 @@ impl Buffer {
                         &mut check,
                     )
                 {
+                    checked_pages += 1;
                     unchanged_pages += 1;
                     cur_addr = page_end;
                     continue;
                 }
+                let cur_copied_len = copied_arc.as_deref().map_or(0, Vec::len);
+                if cur_copied_len.saturating_add(page_len) > BDA_PARALLEL_FINISH_COPY_MAX_PER_BUFFER
+                    || !try_reserve_copy_budget(
+                        copy_budget,
+                        page_len,
+                        BDA_PARALLEL_FINISH_COPY_MAX_TOTAL,
+                    )
+                {
+                    overflow_runs.push(ParallelFinishOverflow {
+                        address: cur_addr,
+                        size: end_address - cur_addr,
+                        was_volatile: run.was_volatile,
+                        cpu_sync,
+                        local_idx,
+                        allow_prehash: allow_pre_hash,
+                    });
+                    break;
+                }
+                checked_pages += 1;
+                let copied_bytes = ParallelFinishResult::ensure_copied_vec_mut(copied_arc);
                 let start_in_copied = copied_bytes.len();
                 copied_bytes.resize(start_in_copied + page_len, 0);
                 let page = &mut copied_bytes[start_in_copied..];
@@ -6027,6 +6224,7 @@ impl Buffer {
                     &mut any_hash_stored,
                 ) {
                     copied_bytes.truncate(start_in_copied);
+                    copy_budget.fetch_sub(page_len, Ordering::Relaxed);
                     unchanged_pages += 1;
                 } else {
                     let offset = (cur_addr - self.address) as i32;
@@ -8551,8 +8749,8 @@ impl Buffer {
             || self.had_guest_write_hit.load(Ordering::Acquire)
     }
 
-    /// Current adaptive forward-only clean-page arm-ahead window
-    /// (`256 KiB -> 64 KiB -> 16 KiB -> 0`).
+    /// Current forward-only clean-page arm-ahead window
+    /// (`1 MiB -> 256 KiB -> 64 KiB -> 0`).
     #[inline]
     fn arm_ahead_bytes(&self) -> u64 {
         let lvl = usize::from(self.arm_ahead_level.load(Ordering::Acquire))
@@ -8679,22 +8877,6 @@ impl Buffer {
             inc_arms >= ARM_AHEAD_MIN_INCREMENTAL_ARMS
                 || self.full_arm_count.load(Ordering::Relaxed) >= ARM_AHEAD_MIN_FULL_ARMS
         };
-        let cur_level = self.arm_ahead_level.load(Ordering::Acquire);
-        if cur_level > 0 {
-            let clean = self
-                .arm_ahead_clean_arms
-                .fetch_add(1, Ordering::Relaxed)
-                .saturating_add(1);
-            if clean >= ARM_AHEAD_RECOVER_ARMS {
-                self.arm_ahead_clean_arms.store(0, Ordering::Release);
-                let _ = self.arm_ahead_level.compare_exchange(
-                    cur_level,
-                    cur_level - 1,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                );
-            }
-        }
         let allow_arm_ahead = qualified
             && !spans.is_empty()
             && self.arm_ahead_bytes() != 0
@@ -9512,7 +9694,23 @@ impl Buffer {
         if settled.is_empty() && spans.is_empty() {
             return;
         }
-        if !self.has_modified_ranges.load(Ordering::Acquire) {
+        let buf_end = self.address + self.size();
+        let any_span_guest_stale = if self.has_modified_ranges.load(Ordering::Acquire) {
+            self.modified_ranges
+                .get()
+                .filter(|ranges| !ranges.is_empty_fast())
+                .is_some_and(|ranges| {
+                    spans.iter().any(|&(_, raw_addr, raw_size)| {
+                        let m_addr = raw_addr.max(self.address);
+                        let max_size = buf_end.saturating_sub(m_addr);
+                        let m_size = raw_size.min(max_size);
+                        m_size > 0 && ranges.is_guest_stale(m_addr, m_size)
+                    })
+                })
+        } else {
+            false
+        };
+        if !any_span_guest_stale {
             let mut stack_sync = [true; 16];
             let mut heap_sync = Vec::new();
             let cpu_syncs: &mut [bool] = if spans.len() <= stack_sync.len() {
@@ -9521,7 +9719,6 @@ impl Buffer {
                 heap_sync.resize(spans.len(), true);
                 &mut heap_sync
             };
-            let buf_end = self.address + self.size();
             for (slot, &(_, raw_addr, raw_size)) in cpu_syncs.iter_mut().zip(spans) {
                 let m_addr = raw_addr.max(self.address);
                 let max_size = buf_end.saturating_sub(m_addr);
@@ -11667,7 +11864,6 @@ impl Buffer {
                     let first_spurious_arm_ahead =
                         spurious_arm_ahead && self.did_arm_ahead.swap(false, Ordering::AcqRel);
                     if spurious_arm_ahead {
-                        self.arm_ahead_clean_arms.store(0, Ordering::Release);
                         let cur_lvl = self.arm_ahead_level.load(Ordering::Acquire);
                         let max_lvl = (ARM_AHEAD_LEVEL_BYTES.len() - 1) as u8;
                         if cur_lvl < max_lvl {
@@ -19814,7 +20010,7 @@ pub(crate) mod tests {
         // Guest CPU write to armed-ahead clean page 8 (which has NO GPU-modified
         // range): incurs ZERO GPU waits, marks page 8 dirty so `synchronize_memory`
         // uploads the guest bytes cleanly, lifts the empty forward arm-ahead tail,
-        // and steps adaptive `arm_ahead_level` down `0 -> 1` (`256 KiB -> 64 KiB`).
+        // and monotonically steps `arm_ahead_level` down `0 -> 1` (`1 MiB -> 256 KiB`).
         let waits_before = f.waits();
         f.guest_write(0x1000 + 8 * PAGE_SIZE + 0x20, &[0xDE, 0xAD, 0xBE, 0xEF]);
         assert_eq!(f.waits(), waits_before);
@@ -19843,7 +20039,6 @@ pub(crate) mod tests {
         // page 20 followed by an incremental arm on page 21 MUST NOT arm ahead
         // clean page 22 (and forward-only never bleeds backward into page 19).
         f.buf.arm_ahead_level.store(3, Ordering::Release);
-        f.buf.arm_ahead_clean_arms.store(0, Ordering::Release);
         assert_eq!(f.buf.arm_ahead_bytes(), 0);
         f.buf.synchronize_memory(0x1000, 48 * PAGE_SIZE);
         f.buf.invalidate_armed_state();
@@ -19860,31 +20055,33 @@ pub(crate) mod tests {
         assert!(f.is_armed(21));
         assert!(
             !f.is_armed(22),
-            "arm-ahead must remain paused at level 3 until ARM_AHEAD_RECOVER_ARMS clean arms"
+            "arm-ahead must remain permanently disabled at level 3"
         );
 
-        // Stepping `ARM_AHEAD_RECOVER_ARMS` clean arms recovers level `3 -> 2` (`16 KiB`).
-        f.buf
-            .arm_ahead_clean_arms
-            .store(ARM_AHEAD_RECOVER_ARMS - 1, Ordering::Release);
-        f.record_gpu_write(0x1000 + 23 * PAGE_SIZE, 0x100, 0x23);
-        f.ctx.run_sync_actions();
-        assert_eq!(f.buf.arm_ahead_level.load(Ordering::Acquire), 2);
-        assert_eq!(f.buf.arm_ahead_bytes(), ARM_AHEAD_LEVEL_BYTES[2]);
+        // Even after 64+ subsequent clean arms, level 3 MUST NEVER re-escalate
+        // back up into periodic SEH fault waves.
+        for _ in 0..70 {
+            f.buf.invalidate_armed_state();
+            f.record_gpu_write(0x1000 + 23 * PAGE_SIZE, 0x100, 0x23);
+            f.ctx.run_sync_actions();
+        }
+        assert_eq!(f.buf.arm_ahead_level.load(Ordering::Acquire), 3);
+        assert_eq!(f.buf.arm_ahead_bytes(), 0);
+        assert!(f.is_armed(23));
         assert!(
-            f.is_armed(24),
-            "recovered 16 KiB level must resume forward arm-ahead"
+            !f.is_armed(24),
+            "permanently disabled arm-ahead must never re-escalate on clean arms"
         );
         assert!(
             !f.is_armed(22),
-            "forward-only arm-ahead must not bleed backward on recovery"
+            "forward-only arm-ahead must never bleed backward"
         );
     }
 
     #[test]
     fn full_arm_ahead_arms_one_mib_tail_and_self_disables_on_spurious_fault() {
-        // 128-page (> 256 KiB) clean granular scratch arena.
-        let total_pages = 128usize;
+        // 300-page (> 1 MiB) clean granular scratch arena.
+        let total_pages = 300usize;
         let f = DeviceBackedFixture::new(total_pages as u64 * PAGE_SIZE);
         f.buf
             .synchronize_memory(0x1000, total_pages as u64 * PAGE_SIZE);
@@ -19918,13 +20115,13 @@ pub(crate) mod tests {
         assert!(f.is_armed(11));
 
         // Force Full arm #2 on page 12 (`full_arm_count == 2 >= 2`): arms page
-        // 12 AND extends forward ONLY by `ARM_AHEAD_BYTES` (64 pages = 256 KiB:
-        // pages 13..77) with zero backward bleed into page 9.
+        // 12 AND extends forward ONLY by `ARM_AHEAD_BYTES` (256 pages = 1 MiB:
+        // pages 13..269) with zero backward bleed into page 9.
         f.buf.invalidate_armed_state();
         f.record_gpu_write(0x1000 + 12 * PAGE_SIZE, 0x100, 3);
         f.ctx.run_sync_actions();
         let tail_end = 13 + (ARM_AHEAD_BYTES / PAGE_SIZE) as usize;
-        assert_eq!(tail_end, 77);
+        assert_eq!(tail_end, 269);
         assert!(f.buf.did_arm_ahead.load(Ordering::Acquire));
         assert!(
             !f.is_armed(9),
@@ -19933,21 +20130,21 @@ pub(crate) mod tests {
         assert!((12..tail_end).all(|p| f.is_armed(p)));
         assert!(
             !f.is_armed(tail_end),
-            "full arm-ahead must cap strictly at ARM_AHEAD_BYTES (256 KiB)"
+            "full arm-ahead must cap strictly at ARM_AHEAD_BYTES (1 MiB)"
         );
 
-        // Sequential GPU writes inside the 256 KiB armed tail hit `covered_by_armed`
+        // Sequential GPU writes inside the 1 MiB armed tail hit `covered_by_armed`
         // with ZERO additional OS reprotects.
         let reprotects_before = f.reprotects();
-        for p in [13u64, 32, 64, 76] {
+        for p in [13u64, 64, 128, 256, 268] {
             f.record_gpu_write(0x1000 + p * PAGE_SIZE, 0x100, (p & 0xFF) as u8);
             f.ctx.run_sync_actions();
         }
         assert_eq!(f.reprotects(), reprotects_before);
 
-        // Spurious guest write to clean page 50 inside the 256 KiB tail incurs
+        // Spurious guest write to clean page 50 inside the 1 MiB tail incurs
         // ZERO GPU waits, preserves guest bytes, lifts the speculative tail,
-        // and backs off `arm_ahead_level` (`0 -> 1`: 64 KiB).
+        // and backs off `arm_ahead_level` (`0 -> 1`: 256 KiB).
         let f2 = DeviceBackedFixture::new(total_pages as u64 * PAGE_SIZE);
         f2.buf
             .synchronize_memory(0x1000, total_pages as u64 * PAGE_SIZE);
@@ -19979,7 +20176,6 @@ pub(crate) mod tests {
         // Once backed off to level 3 (`0` bytes), subsequent Full arm on page
         // 80 MUST NOT arm ahead clean page 81.
         f2.buf.arm_ahead_level.store(3, Ordering::Release);
-        f2.buf.arm_ahead_clean_arms.store(0, Ordering::Release);
         f2.buf
             .synchronize_memory(0x1000, total_pages as u64 * PAGE_SIZE);
         f2.buf.invalidate_armed_state();
@@ -21169,6 +21365,279 @@ pub(crate) mod tests {
             ubo.buf.is_non_granular_volatile_only(),
             "non-BDA non-granular UBO must promote to volatile after consecutive writes"
         );
+    }
+
+    #[test]
+    fn bda_parallel_finish_gpu_written_non_overlapping_cleared_and_excludes_overlap() {
+        // 72 volatile pages (>= BDA_PARALLEL_FINISH_MIN_PAGES = 64) in a single
+        // GPU-written pool buffer (sticky `has_modified_ranges == true`).
+        let pages = 72u64;
+        let f = HashedFixture::volatile(pages * PAGE_SIZE);
+        f.has_backing.store(true, Ordering::Relaxed);
+        let queue = f.expose();
+
+        // Mark page 70 GPU-modified -> sets sticky `has_modified_ranges == true`.
+        let gpu_page_addr = 0x1000 + 70 * PAGE_SIZE;
+        f.buf
+            .signal_modified(gpu_page_addr, 0x100, BufferStage::Compute);
+        assert!(f.buf.has_modified_ranges.load(Ordering::Acquire));
+        f.renderer
+            .set_buffer_data(f.buf.handle(), (70 * PAGE_SIZE) as i32, &[0xEE; 0x100]);
+        // Write stale guest bytes at the GPU-modified sub-range and fresh guest
+        // bytes on an adjacent non-overlapping sub-range + disjoint pages.
+        f.phys.write_untracked(gpu_page_addr, &[0x11; 0x100]);
+        f.phys
+            .write_untracked(gpu_page_addr + 0x100, &[0x22; 0x100]);
+        f.phys.write_untracked(0x1000 + 2 * PAGE_SIZE, &[0xA2; 64]);
+
+        // 1) Non-overlapping run (pages 0..64) MUST be handled in parallel even
+        //    while page 70 has an active GPU-modified range!
+        let mut out = ParallelFinishResult::default();
+        let budget = AtomicUsize::new(0);
+        let non_overlapping = [(
+            0usize,
+            ModifiedRun {
+                address: 0x1000,
+                size: 64 * PAGE_SIZE,
+                was_volatile: true,
+            },
+        )];
+        f.buf
+            .finish_bda_tracked_parallel_check(&non_overlapping, None, &budget, &mut out);
+        assert!(
+            out.handled,
+            "non-overlapping run must not bail on sticky has_modified_ranges"
+        );
+        let copy_arc = out.copied_arc.as_ref().expect("changed page copied");
+        assert_eq!(
+            out.copied_cpu_sync_spans,
+            [((2 * PAGE_SIZE) as i32, 0, PAGE_SIZE as usize)]
+        );
+        f.buf
+            .upload_spans_owned(&out.copied_cpu_sync_spans, copy_arc);
+        assert_eq!(f.host_data((2 * PAGE_SIZE) as i32, 64), [0xA2; 64]);
+        assert_eq!(f.host_data((70 * PAGE_SIZE) as i32, 0x100), [0xEE; 0x100]);
+
+        // 2) Run overlapping GPU-modified page 70 MUST bail (`out.handled == false`)
+        //    so `finish_bda_tracked -> exclude_modified_regions` preserves GPU data.
+        let mut pool = Vec::new();
+        out.reset_into(&mut pool);
+        let overlapping = [(
+            0usize,
+            ModifiedRun {
+                address: 0x1000 + 68 * PAGE_SIZE,
+                size: 4 * PAGE_SIZE,
+                was_volatile: true,
+            },
+        )];
+        f.buf
+            .finish_bda_tracked_parallel_check(&overlapping, None, &budget, &mut out);
+        assert!(
+            !out.handled,
+            "run overlapping active GPU-modified range must fall back to exclude_modified_regions"
+        );
+
+        // 3) End-to-end `sync_tracked`: page 69 and page 71 + uncovered tail of
+        //    page 70 upload cleanly while GPU-modified `[page 70, +0x100)` stays intact.
+        f.phys.write_untracked(0x1000 + 69 * PAGE_SIZE, &[0xB9; 64]);
+        f.phys.write_untracked(0x1000 + 71 * PAGE_SIZE, &[0xC1; 64]);
+        f.next_sequence();
+        f.search(&queue);
+        assert_eq!(f.host_data((69 * PAGE_SIZE) as i32, 64), [0xB9; 64]);
+        assert_eq!(f.host_data((71 * PAGE_SIZE) as i32, 64), [0xC1; 64]);
+        assert_eq!(
+            f.host_data((70 * PAGE_SIZE) as i32, 0x100),
+            [0xEE; 0x100],
+            "active GPU-modified sub-range must never be overwritten by guest RAM"
+        );
+        assert_eq!(
+            f.host_data((70 * PAGE_SIZE + 0x100) as i32, 0x100),
+            [0x22; 0x100]
+        );
+
+        // 4) Once modified ranges are cleared (`is_empty_fast() == true`, sticky
+        //    `has_modified_ranges` still `true`), a single 72-page buffer in
+        //    read-only hash mode (`volatile_changes_likely == false`) takes the
+        //    parallel finish path and submits zero-copy via `set_buffer_data_batch_cpu_sync_owned`.
+        let ranges = f.buf.modified_ranges.get().expect("range list exists");
+        ranges.clear_all();
+        assert!(f.buf.has_modified_ranges.load(Ordering::Acquire));
+        assert!(ranges.is_empty_fast());
+        f.buf
+            .volatile_changes_likely
+            .store(false, Ordering::Relaxed);
+        f.phys.write_untracked(0x1000 + 5 * PAGE_SIZE, &[0xD5; 64]);
+        f.phys.write_untracked(gpu_page_addr, &[0xD7; 0x100]);
+        f.renderer.owned_batch_calls.store(0, Ordering::Relaxed);
+
+        f.next_sequence();
+        f.search(&queue);
+        assert!(
+            f.renderer.owned_batch_calls.load(Ordering::Relaxed) >= 1,
+            "single >=64-page buffer with cleared modified_ranges must upload via owned Arc"
+        );
+        assert_eq!(f.host_data((5 * PAGE_SIZE) as i32, 64), [0xD5; 64]);
+        assert_eq!(f.host_data((70 * PAGE_SIZE) as i32, 0x100), [0xD7; 0x100]);
+    }
+
+    #[test]
+    fn bda_complete_batched_demotion_spans_fast_path_and_overlap_exclusion() {
+        let f = HashedFixture::volatile(8 * PAGE_SIZE);
+        f.has_backing.store(true, Ordering::Relaxed);
+        f.ctx.frame_number.store(42, Ordering::Relaxed);
+
+        // GPU writes `[page 7, +0x100)` -> sticky `has_modified_ranges == true`.
+        let page7_addr = 0x1000 + 7 * PAGE_SIZE;
+        f.buf
+            .signal_modified(page7_addr, 0x100, BufferStage::Compute);
+        assert!(f.buf.has_modified_ranges.load(Ordering::Acquire));
+        f.renderer
+            .set_buffer_data(f.buf.handle(), (7 * PAGE_SIZE) as i32, &[0xEE; 0x100]);
+        f.phys.write_untracked(page7_addr, &[0x22; 0x100]);
+        f.phys.write_untracked(page7_addr + 0x100, &[0x33; 0x100]);
+
+        // 1) Non-overlapping demoted spans take the single-lock coalesced fast path.
+        f.phys.write_untracked(0x1000 + PAGE_SIZE, &[0xA1; 32]);
+        f.phys.write_untracked(0x1000 + 4 * PAGE_SIZE, &[0xA4; 32]);
+        f.buf.complete_batched_demotion_spans(
+            &[0, 1, 3, 4],
+            &[(0, 0x1000, 2 * PAGE_SIZE), (0, 0x4000, 2 * PAGE_SIZE)],
+            |_| None,
+        );
+        {
+            let vh = f.buf.volatile_page_hashes.lock();
+            // Unchanged settled pages keep their demotion frame timestamp, while
+            // pages modified during the demotion re-check window (`1` and `4`)
+            // have `demoted_frame` consumed by `note_write` after uploading.
+            for page in [0usize, 3] {
+                assert_eq!(vh.history[page].demoted_frame, Some(42));
+            }
+            for page in [1usize, 4] {
+                assert_eq!(vh.history[page].demoted_frame, None);
+            }
+        }
+        assert_eq!(f.host_data(PAGE_SIZE as i32, 32), [0xA1; 32]);
+        assert_eq!(f.host_data((4 * PAGE_SIZE) as i32, 32), [0xA4; 32]);
+        assert_eq!(f.host_data((7 * PAGE_SIZE) as i32, 0x100), [0xEE; 0x100]);
+
+        // 2) Demoted span overlapping GPU-modified page 7 falls back cleanly to
+        //    `exclude_modified_regions`, preserving `[page 7, +0x100)` while
+        //    uploading `[page 7 + 0x100, +0x100)`.
+        f.buf
+            .complete_batched_demotion_spans(&[7], &[(0, page7_addr, PAGE_SIZE)], |_| None);
+        assert_eq!(
+            f.buf.volatile_page_hashes.lock().history[7].demoted_frame,
+            Some(42)
+        );
+        assert_eq!(f.host_data((7 * PAGE_SIZE) as i32, 0x100), [0xEE; 0x100]);
+        assert_eq!(
+            f.host_data((7 * PAGE_SIZE + 0x100) as i32, 0x100),
+            [0x33; 0x100]
+        );
+
+        // 3) Once modified ranges clear (`is_empty_fast() == true`), page 7 takes
+        //    the coalesced fast path and uploads guest bytes across the whole page.
+        f.buf
+            .modified_ranges
+            .get()
+            .expect("range list exists")
+            .clear_all();
+        f.phys.write_untracked(page7_addr, &[0x77; 0x100]);
+        f.buf
+            .complete_batched_demotion_spans(&[7], &[(0, page7_addr, PAGE_SIZE)], |_| None);
+        assert_eq!(f.host_data((7 * PAGE_SIZE) as i32, 0x100), [0x77; 0x100]);
+    }
+
+    #[test]
+    fn bda_prehash_min_pages_32_and_parallel_finish_copy_budget_overflow() {
+        // Part A: `BDA_PREHASH_MIN_PAGES == 32` populates chunks at 32 pages
+        // and skips at 31 pages.
+        let f32 = HashedFixture::volatile(32 * PAGE_SIZE);
+        f32.has_backing.store(true, Ordering::Relaxed);
+        let _q32 = f32.expose();
+        let buffers = vec![(Arc::clone(&f32.buf), Arc::downgrade(&f32.buf))];
+        let mut scratch = PrehashScratch::default();
+
+        let small_runs = vec![(
+            0usize,
+            ModifiedRun {
+                address: 0x1000,
+                size: 31 * PAGE_SIZE,
+                was_volatile: true,
+            },
+        )];
+        assert!(!BdaDirtyQueue::prehash_batch(
+            &buffers,
+            &small_runs,
+            &mut scratch,
+            false
+        ));
+        assert!(scratch.chunks.is_empty());
+
+        let min_runs = vec![(
+            0usize,
+            ModifiedRun {
+                address: 0x1000,
+                size: 32 * PAGE_SIZE,
+                was_volatile: true,
+            },
+        )];
+        let _ = BdaDirtyQueue::prehash_batch(&buffers, &min_runs, &mut scratch, false);
+        assert!(
+            !scratch.chunks.is_empty(),
+            "32-page volatile run must reach BDA_PREHASH_MIN_PAGES"
+        );
+
+        // Part B: When the shared parallel-finish copy budget leaves room for
+        // only 1 page, the first changed page copies into `copied_arc` while
+        // the remaining run overflows cleanly to `overflow_runs` without
+        // mutating hashes or dropping subsequent changed pages.
+        f32.phys.write_untracked(0x1000 + PAGE_SIZE, &[0xE1; 64]);
+        f32.phys
+            .write_untracked(0x1000 + 5 * PAGE_SIZE, &[0xE5; 64]);
+        f32.phys
+            .write_untracked(0x1000 + 10 * PAGE_SIZE, &[0xEA; 64]);
+
+        let tight_budget =
+            AtomicUsize::new(BDA_PARALLEL_FINISH_COPY_MAX_TOTAL - PAGE_SIZE as usize);
+        let mut out = ParallelFinishResult::default();
+        f32.buf
+            .finish_bda_tracked_parallel_check(&min_runs, None, &tight_budget, &mut out);
+        assert!(out.handled);
+        assert_eq!(
+            out.copied_cpu_sync_spans,
+            [(PAGE_SIZE as i32, 0, PAGE_SIZE as usize)]
+        );
+        assert_eq!(out.overflow_runs.len(), 1);
+        assert_eq!(out.overflow_runs[0].address, 0x1000 + 5 * PAGE_SIZE);
+
+        let copy_arc = out.copied_arc.as_ref().expect("first changed page copied");
+        f32.buf
+            .upload_spans_owned(&out.copied_cpu_sync_spans, copy_arc);
+        for &ov in &out.overflow_runs {
+            f32.buf.load_region_hashed_inner(
+                ov.address,
+                ov.size,
+                !ov.was_volatile,
+                ov.was_volatile,
+                ov.cpu_sync,
+                None,
+                &mut out.findings,
+            );
+        }
+        assert_eq!(f32.host_data(PAGE_SIZE as i32, 64), [0xE1; 64]);
+        assert_eq!(f32.host_data((5 * PAGE_SIZE) as i32, 64), [0xE5; 64]);
+        assert_eq!(f32.host_data((10 * PAGE_SIZE) as i32, 64), [0xEA; 64]);
+
+        // Follow-up check finds all 32 pages unchanged (stored hashes match!).
+        let fresh_budget = AtomicUsize::new(0);
+        let mut pool = Vec::new();
+        out.reset_into(&mut pool);
+        f32.buf
+            .finish_bda_tracked_parallel_check(&min_runs, None, &fresh_budget, &mut out);
+        assert!(out.handled);
+        assert_eq!(out.copied_cpu_sync_spans, [] as [(i32, usize, usize); 0]);
+        assert!(out.overflow_runs.is_empty());
     }
 }
 

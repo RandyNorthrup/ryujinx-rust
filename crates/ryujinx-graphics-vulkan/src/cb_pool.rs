@@ -84,7 +84,7 @@ const STRICT_DEFER_SMALL_CB: u32 = 64;
 
 /// Commands that may follow a deferred strict sync before it is submitted even if
 /// that splits the open render pass.
-const STRICT_DEFER_MAX_COMMANDS: u32 = 256;
+const STRICT_DEFER_MAX_COMMANDS: u32 = 192;
 
 /// Longest a strict sync stays deferred while commands keep being recorded.
 const STRICT_DEFER_MAX_TIME: std::time::Duration = std::time::Duration::from_millis(4);
@@ -7446,14 +7446,19 @@ impl CommandRecorder {
         }
     }
 
-    /// Whether the open render pass can contain a write that a later draw in the
-    /// same pass reads: a sampled attachment (feedback loop) or a graphics shader
-    /// storage write. Without either there is nothing for a self-dependency
-    /// barrier to order.
+    /// Whether the open render pass can contain or follow a write that a later
+    /// draw in the same pass reads: a sampled attachment (feedback loop), a
+    /// graphics shader storage write (in this pass or an earlier unsynced
+    /// pass), or transform feedback output. Without any of these there is
+    /// nothing for a self-dependency or intra-pass barrier to order.
     #[must_use]
     pub fn open_pass_has_self_hazard(&self) -> bool {
-        self.active_render_pass
-            .is_some_and(|rp| self.rp_shader_writes || rp.base.rp_key.general_subpass_mask != 0)
+        self.active_render_pass.is_some_and(|rp| {
+            self.rp_shader_writes
+                || self.rp_transform_feedback
+                || self.gfx_shader_writes_unsynced
+                || rp.base.rp_key.general_subpass_mask != 0
+        })
     }
 
     /// Record that the draw just recorded may write storage buffers or images
@@ -7499,9 +7504,11 @@ impl CommandRecorder {
     }
 
     /// Note a guest full barrier inside the open render pass, to be completed for
-    /// later passes once this one ends (if graphics shaders wrote storage).
+    /// later passes once this one ends (if graphics shaders wrote storage or
+    /// transform feedback wrote buffers).
     pub const fn request_full_barrier_after_pass(&mut self) {
-        self.full_barrier_after_pass = self.gfx_shader_writes_unsynced;
+        self.full_barrier_after_pass |=
+            self.gfx_shader_writes_unsynced || self.rp_transform_feedback;
     }
 
     /// Defer a full graphics barrier inside an open dynamic-rendering pass until
@@ -7661,25 +7668,39 @@ impl CommandRecorder {
         };
         if active.base.render_pass == vk::RenderPass::null() {
             self.end_all_active_rp_queries(device);
+            self.bound_graphics_push0.forget();
             let barrier = vk::MemoryBarrier::default()
-                .src_access_mask(
-                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE
-                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
-                        | vk::AccessFlags::SHADER_WRITE,
-                )
+                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
                 .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
             #[cfg(test)]
             note_rp_command(RpCommand::EndPass);
             // SAFETY: `cmd` is inside an active dynamic rendering pass started
-            // by `begin_render_pass_target`; ending, emitting the barrier, and
-            // reopening preserves all attachment contents (`STORE_OP_STORE` +
-            // `LOAD_OP_LOAD`).
+            // by `begin_render_pass_target`; ending moves recording outside any
+            // render pass so pending readbacks, occlusion query copies, and the
+            // full barrier execute legally before reopening.
             unsafe {
                 device.cmd_end_rendering(cmd);
+            }
+            // Clear `active_render_pass` while outside dynamic rendering so
+            // `flush_pending_occ_copies` executes instead of deferring.
+            self.active_render_pass = None;
+            if !self.pending_readback_copies.is_empty() {
+                self.record_readback_copies(device, true);
+                self.barrier_dirty.mark_dirty();
+            }
+            self.flush_pending_occ_copies(device);
+            self.last_cmd_was_readback_copy = false;
+            // SAFETY: `cmd` is recording outside any render pass; this full
+            // barrier orders prior graphics/attachment/shader/XFB writes as
+            // well as drained readback/occlusion transfers before reopening
+            // with `STORE_OP_STORE` + `LOAD_OP_LOAD`.
+            unsafe {
                 device.checkpoint(cmd, CheckpointKind::Barrier, 0);
                 device.device().cmd_pipeline_barrier(
                     cmd,
-                    vk::PipelineStageFlags::ALL_GRAPHICS,
+                    vk::PipelineStageFlags::ALL_GRAPHICS
+                        | vk::PipelineStageFlags::COMPUTE_SHADER
+                        | vk::PipelineStageFlags::TRANSFER,
                     vk::PipelineStageFlags::ALL_COMMANDS,
                     vk::DependencyFlags::empty(),
                     &[barrier],
@@ -7688,6 +7709,9 @@ impl CommandRecorder {
                 );
                 record_begin_rendering(device, cmd, &active, 0, None, false);
             }
+            self.active_render_pass = Some(active);
+            self.rp_shader_writes = false;
+            self.rp_transform_feedback = false;
             self.clear_unsynced_graphics_writes();
             if ryujinx_common::performance_counter::perf_prof::enabled() {
                 ryujinx_common::performance_counter::perf_prof::record_vk_barrier_all();
@@ -12709,6 +12733,121 @@ mod tests {
     }
 
     #[test]
+    fn full_barrier_in_pass_detects_xfb_and_prior_pass_writes_and_drains_readbacks() {
+        use crate::VulkanRenderer;
+        use ryujinx_graphics_gal::{BackendRenderer, BufferAccess, Pipeline};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let Ok(renderer) = VulkanRenderer::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::clone(renderer.device());
+        let buf = renderer.create_buffer(256, BufferAccess::DEFAULT);
+        let contents: [u8; 256] = std::array::from_fn(|i| u8::try_from(i).expect("byte"));
+        renderer.set_buffer_data(buf, 0, &contents);
+        let (pipeline, _program) = triangle_pipeline(&device);
+        let rt = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("rt");
+        pipeline.set_render_targets(&[Some(&rt)], None);
+        device.flush_and_wait().expect("drain setup");
+        device.recorder().early_kick_enabled = Some(false);
+
+        // 1. Transform feedback writes in an open pass arm `open_pass_has_self_hazard()`.
+        pipeline.draw(3, 1, 0, 0);
+        {
+            let mut rec = device.recorder();
+            assert!(rec.has_active_render_pass());
+            assert!(!rec.open_pass_has_self_hazard());
+            rec.note_transform_feedback_writes();
+            assert!(
+                rec.open_pass_has_self_hazard(),
+                "transform feedback writes must arm open_pass_has_self_hazard"
+            );
+            rec.end_render_pass(&device);
+        }
+
+        // 2. Prior-pass `gfx_shader_writes_unsynced` persists into the next open
+        //    pass and MUST arm `open_pass_has_self_hazard()` even before any draw
+        //    in the new pass writes storage.
+        pipeline.draw(3, 1, 0, 0);
+        {
+            let mut rec = device.recorder();
+            rec.note_graphics_shader_writes();
+            rec.end_render_pass(&device);
+            let has_unsynced = rec.has_unsynced_graphics_writes();
+            drop(rec);
+            assert!(has_unsynced);
+        }
+        pipeline.draw(3, 1, 0, 0);
+        {
+            let rec = device.recorder();
+            let active = rec.has_active_render_pass();
+            let rp_writes = rec.rp_shader_writes;
+            let has_unsynced = rec.has_unsynced_graphics_writes();
+            let self_hazard = rec.open_pass_has_self_hazard();
+            drop(rec);
+            assert!(active);
+            assert!(!rp_writes);
+            assert!(has_unsynced);
+            assert!(
+                self_hazard,
+                "prior-pass gfx_shader_writes_unsynced must arm open_pass_has_self_hazard"
+            );
+        }
+
+        // 3. With a pending readback queued during this clean-for-buffers pass
+        //    (`!rp_shader_writes && !rp_transform_feedback`), requesting a full
+        //    barrier in-pass and flushing it (dynamic rendering split) MUST drain
+        //    `pending_readback_copies` outside the pass, forget `bound_graphics_push0`,
+        //    and deliver the exact snapshot bytes.
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        assert!(renderer.snapshot_buffer_for_readback(
+            buf,
+            0,
+            64,
+            1,
+            Box::new(move |bytes| {
+                let _ = tx.send(bytes.to_vec());
+            }),
+        ));
+        {
+            let mut rec = device.recorder();
+            assert!(rec.has_active_render_pass());
+            assert_eq!(rec.pending_readback_copies.len(), 1);
+            rec.bound_graphics_push0.valid_mask = 1;
+            assert!(rec.bound_graphics_push0.has_any());
+            rec.request_full_barrier_in_pass();
+            let is_dynamic_rendering = rec
+                .active_render_pass()
+                .is_some_and(|rp| rp.render_pass == vk::RenderPass::null());
+            rec.flush_pending_full_barrier_in_pass(&device);
+            let active = rec.has_active_render_pass();
+            let empty_readbacks = rec.pending_readback_copies.is_empty();
+            let unsynced = rec.has_unsynced_graphics_writes();
+            let push0_any = rec.bound_graphics_push0.has_any();
+            drop(rec);
+            if is_dynamic_rendering {
+                assert!(
+                    active,
+                    "dynamic rendering pass must reopen after in-pass full barrier"
+                );
+                assert!(
+                    empty_readbacks,
+                    "pending_readback_copies must drain while outside dynamic rendering"
+                );
+                assert!(!unsynced);
+                assert!(!push0_any);
+            }
+        }
+
+        device.flush_and_wait().expect("drain snapshots");
+        let got = rx.recv_timeout(Duration::from_secs(5)).expect("snapshot");
+        assert_eq!(got, contents[0..64]);
+        renderer.delete_buffer(buf);
+    }
+
+    #[test]
     fn independent_dispatches_only_wait_for_what_came_before_their_batch() {
         use super::{ComputeAccesses, take_recorded_barrier_count};
 
@@ -14888,7 +15027,7 @@ mod tests {
         );
         assert_eq!(MAX_COMMANDS_PER_CB, 4096);
         assert_eq!(MAX_COMPUTE_WORK_WEIGHT_PER_CB, 4096);
-        assert_eq!(STRICT_DEFER_MAX_COMMANDS, 256);
+        assert_eq!(STRICT_DEFER_MAX_COMMANDS, 192);
         assert_eq!(STRICT_DEFER_MAX_TIME, std::time::Duration::from_millis(4));
     }
 

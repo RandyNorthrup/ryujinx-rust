@@ -309,6 +309,7 @@ impl GlPipeline {
         // objects created here are deleted before return; all attached textures
         // and buffers are live GL names.
         unsafe {
+            gl::Enable(gl::FRAMEBUFFER_SRGB);
             let mut fbo = 0u32;
             gl::GenFramebuffers(1, &raw mut fbo);
             gl::BindFramebuffer(gl::FRAMEBUFFER, fbo);
@@ -920,6 +921,7 @@ impl Pipeline for GlPipeline {
         // SAFETY: a GL context is current; `target_id` is a live 2D colour
         // texture attached to a temporary FBO that is deleted before return.
         unsafe {
+            gl::Enable(gl::FRAMEBUFFER_SRGB);
             let mut fbo = 0u32;
             gl::GenFramebuffers(1, &raw mut fbo);
             gl::BindFramebuffer(gl::DRAW_FRAMEBUFFER, fbo);
@@ -1332,6 +1334,7 @@ impl Pipeline for GlPipeline {
         // A temporary FBO is created and deleted here; draw/read buffers are set
         // to NONE so a colourless depth-only framebuffer is complete.
         unsafe {
+            gl::Enable(gl::FRAMEBUFFER_SRGB);
             let mut fbo = 0u32;
             gl::GenFramebuffers(1, &raw mut fbo);
             gl::BindFramebuffer(gl::DRAW_FRAMEBUFFER, fbo);

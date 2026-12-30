@@ -23810,7 +23810,7 @@ mod tests {
         // Dirty B while B sits inactive in way 1: promoting B restores B's old
         // `(force_dirty_gen, granular_fdg)` which no longer matches B's bumped
         // generations, so `is_way0_clean_for_seq` returns `false`.
-        buf_b.signal_modified(PA_B, 0x100, BufferStage::Compute);
+        buf_b.force_dirty(PA_B, 0x100);
         assert!(slot.promote_matching(PA_B, 0x100));
         assert!(!slot.is_way0_clean_for_seq(7));
     }
