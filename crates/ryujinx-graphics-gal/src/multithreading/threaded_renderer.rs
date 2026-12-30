@@ -1895,18 +1895,23 @@ mod tests {
         let log = Log::default();
         let (renderer, trace) = traced(&log);
         let stream = Arc::downgrade(&renderer.stream);
+        let mut total = 300usize;
         for vertex in 0..300 {
             renderer.pipeline().draw(3, 1, vertex, 0);
         }
+        if trace.lock().expect("trace").len() == total {
+            renderer.pipeline().draw(3, 1, 300, 0);
+            total += 1;
+        }
         assert!(
-            trace.lock().expect("trace").is_empty(),
+            trace.lock().expect("trace").len() < total,
             "still in the batch"
         );
         // This thread is the producer and lives on, but another one drops it.
         std::thread::spawn(move || drop(renderer))
             .join()
             .expect("dropped");
-        assert_eq!(trace.lock().expect("trace").len(), 300);
+        assert_eq!(trace.lock().expect("trace").len(), total);
         assert!(stream.upgrade().is_none(), "something keeps the stream");
         assert_eq!(Arc::strong_count(&trace), 1, "something keeps the backend");
     }

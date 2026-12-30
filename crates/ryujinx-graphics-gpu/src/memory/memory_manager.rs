@@ -690,9 +690,9 @@ impl MemoryManager {
                 const { std::cell::RefCell::new(Vec::new()) };
             static WRITTEN_SCRATCH: std::cell::RefCell<Vec<(u64, u64)>> =
                 const { std::cell::RefCell::new(Vec::new()) };
-            static SINGLE_PAGE_SCRATCH: std::cell::RefCell<Vec<(u64, [u8; 16])>> =
+            static SINGLE_PAGE_SCRATCH: std::cell::RefCell<Vec<(u64, u32, [u8; 16])>> =
                 const { std::cell::RefCell::new(Vec::new()) };
-            static UNTRACKED_PAGE_SCRATCH: std::cell::RefCell<Vec<(u64, [u8; 16])>> =
+            static UNTRACKED_PAGE_SCRATCH: std::cell::RefCell<Vec<(u64, u32, [u8; 16])>> =
                 const { std::cell::RefCell::new(Vec::new()) };
             static RUN_BYTES_SCRATCH: std::cell::RefCell<Vec<u8>> =
                 const { std::cell::RefCell::new(Vec::new()) };
@@ -746,7 +746,8 @@ impl MemoryManager {
                 });
                 let mut last_page_base = u64::MAX;
                 let mut last_page_tracked = false;
-                for item in &ready {
+                for (seq_idx, item) in ready.iter().enumerate() {
+                    let seq = u32::try_from(seq_idx).unwrap_or(u32::MAX);
                     // CounterData: { counter: u64, timestamp: u64 } as little-endian
                     // bytes (matches the `#[repr(C)]` struct the Payload path writes).
                     let mut bytes = [0u8; 16];
@@ -770,9 +771,9 @@ impl MemoryManager {
                                 t
                             };
                             if tracked {
-                                single_page_writes.push((pa, bytes));
+                                single_page_writes.push((pa, seq, bytes));
                             } else {
-                                untracked_page_writes.push((pa, bytes));
+                                untracked_page_writes.push((pa, seq, bytes));
                             }
                         }
                         pa
@@ -797,17 +798,18 @@ impl MemoryManager {
                 // Coalesce contiguous/overlapping untracked counter writebacks
                 // within each 4 KiB page into one `write_report_pa` call per
                 // contiguous run while preserving exact chronological last-write-wins
-                // order for duplicate PAs and never bridging gaps or crossing pages.
+                // order for duplicate or partially overlapping PAs and never
+                // bridging gaps or crossing pages.
                 if untracked_page_writes.len() == 1 {
-                    let (pa, bytes) = untracked_page_writes[0];
+                    let (pa, _, bytes) = untracked_page_writes[0];
                     self.physical.write_report_pa(pa, &bytes);
                 } else if !untracked_page_writes.is_empty() {
-                    if !untracked_page_writes.is_sorted_by_key(|&(pa, _)| pa) {
-                        untracked_page_writes.sort_by_key(|&(pa, _)| pa);
+                    if !untracked_page_writes.is_sorted_by_key(|&(pa, _, _)| pa) {
+                        untracked_page_writes.sort_by_key(|&(pa, _, _)| pa);
                     }
                     let mut idx = 0usize;
                     while idx < untracked_page_writes.len() {
-                        let (run_start, first_bytes) = untracked_page_writes[idx];
+                        let (run_start, _, first_bytes) = untracked_page_writes[idx];
                         let run_page = run_start & !PAGE_MASK;
                         let mut run_end = run_start + 16;
                         let mut end_idx = idx + 1;
@@ -823,12 +825,19 @@ impl MemoryManager {
                             self.physical.write_report_pa(run_start, &first_bytes);
                         } else if run_end == run_start + 16 {
                             self.physical
-                                .write_report_pa(run_start, &untracked_page_writes[end_idx - 1].1);
+                                .write_report_pa(run_start, &untracked_page_writes[end_idx - 1].2);
                         } else {
+                            let run = &mut untracked_page_writes[idx..end_idx];
+                            if run
+                                .windows(2)
+                                .any(|w| w[1].0 != w[0].0 && w[1].0 < w[0].0 + 16)
+                            {
+                                run.sort_unstable_by_key(|&(_, seq, _)| seq);
+                            }
                             let total_len = (run_end - run_start) as usize;
                             run_bytes.clear();
                             run_bytes.resize(total_len, 0);
-                            for &(pa, ref data) in &untracked_page_writes[idx..end_idx] {
+                            for &(pa, _, ref data) in &*run {
                                 let off = (pa - run_start) as usize;
                                 run_bytes[off..off + 16].copy_from_slice(data);
                             }
@@ -845,14 +854,14 @@ impl MemoryManager {
                 // while preserving exact 16-byte hole-punch semantics (never
                 // touching or clearing untouched bytes between strided slots).
                 if single_page_writes.len() == 1 {
-                    let (pa, bytes) = single_page_writes[0];
+                    let (pa, _, bytes) = single_page_writes[0];
                     self.physical.write_tracked_resource(pa, &bytes);
                 } else if !single_page_writes.is_empty() {
-                    // Stable sort preserves `ready` order for aliased/overlapping PAs
-                    // so the later write wins in guest memory, and groups all writes
-                    // sharing a 4 KiB `run_page` together.
-                    if !single_page_writes.is_sorted_by_key(|&(pa, _)| pa) {
-                        single_page_writes.sort_by_key(|&(pa, _)| pa);
+                    // Stable sort preserves `ready` order for aliased PAs and
+                    // groups all writes sharing a 4 KiB `run_page` together;
+                    // partially overlapping PAs replay in chronological `seq` order.
+                    if !single_page_writes.is_sorted_by_key(|&(pa, _, _)| pa) {
+                        single_page_writes.sort_by_key(|&(pa, _, _)| pa);
                     }
                     let mut page_idx = 0usize;
                     while page_idx < single_page_writes.len() {
@@ -863,7 +872,7 @@ impl MemoryManager {
                         {
                             page_end += 1;
                         }
-                        let page_writes = &single_page_writes[page_idx..page_end];
+                        let page_writes = &mut single_page_writes[page_idx..page_end];
                         let page_min_pa = page_writes[0].0;
                         let page_max_end = page_writes[page_writes.len() - 1].0 + 16;
                         if page_writes.len() > 1
@@ -875,21 +884,31 @@ impl MemoryManager {
                             // Coalesced single `signal_memory_tracking` across
                             // the entire same-page span while preserving exact
                             // 16-byte hole-punch writes in chronological order.
-                            for (w_idx, &(pa, ref data)) in page_writes.iter().enumerate() {
-                                if page_writes
-                                    .get(w_idx + 1)
-                                    .is_some_and(|&(next_pa, _)| next_pa == pa)
-                                {
-                                    continue;
+                            if page_writes
+                                .windows(2)
+                                .any(|w| w[1].0 != w[0].0 && w[1].0 < w[0].0 + 16)
+                            {
+                                page_writes.sort_unstable_by_key(|&(_, seq, _)| seq);
+                                for &(pa, _, ref data) in &*page_writes {
+                                    self.physical.write_untracked(pa, data);
                                 }
-                                self.physical.write_untracked(pa, data);
+                            } else {
+                                for (w_idx, &(pa, _, ref data)) in page_writes.iter().enumerate() {
+                                    if page_writes
+                                        .get(w_idx + 1)
+                                        .is_some_and(|&(next_pa, _, _)| next_pa == pa)
+                                    {
+                                        continue;
+                                    }
+                                    self.physical.write_untracked(pa, data);
+                                }
                             }
                             page_idx = page_end;
                             continue;
                         }
                         let mut idx = 0usize;
                         while idx < page_writes.len() {
-                            let (run_start, first_bytes) = page_writes[idx];
+                            let (run_start, _, first_bytes) = page_writes[idx];
                             let mut run_end = run_start + 16;
                             let mut end_idx = idx + 1;
                             while end_idx < page_writes.len() {
@@ -907,12 +926,19 @@ impl MemoryManager {
                                 // Identical PA overwritten multiple times in one batch:
                                 // stable sort kept the chronologically latest write last.
                                 self.physical
-                                    .write_tracked_resource(run_start, &page_writes[end_idx - 1].1);
+                                    .write_tracked_resource(run_start, &page_writes[end_idx - 1].2);
                             } else {
+                                let run = &mut page_writes[idx..end_idx];
+                                if run
+                                    .windows(2)
+                                    .any(|w| w[1].0 != w[0].0 && w[1].0 < w[0].0 + 16)
+                                {
+                                    run.sort_unstable_by_key(|&(_, seq, _)| seq);
+                                }
                                 let total_len = (run_end - run_start) as usize;
                                 run_bytes.clear();
                                 run_bytes.resize(total_len, 0);
-                                for &(pa, ref data) in &page_writes[idx..end_idx] {
+                                for &(pa, _, ref data) in &*run {
                                     let off = (pa - run_start) as usize;
                                     run_bytes[off..off + 16].copy_from_slice(data);
                                 }
@@ -3117,6 +3143,38 @@ mod tests {
         assert_eq!(unsafe { mm.read_val::<u64>(0x2FE0, false) }, 0xBB);
         assert_eq!(unsafe { mm.read_val::<u64>(0x2FF0, false) }, 0xCC);
         assert_eq!(unsafe { mm.read_val::<u64>(0x3000, false) }, 0xDD);
+
+        // Partial overlap on an untracked page: report at `0x2008` followed by
+        // `0x2000` must preserve chronological write order so the later report's
+        // timestamp wins at `0x2008..0x2010` while the earlier report's timestamp
+        // remains intact at `0x2010..0x2018`.
+        untracked_writes.lock().clear();
+        let ev_first: Arc<dyn ryujinx_graphics_gal::CounterEvent> = test_event(Some(0x1111), false);
+        let ev_second: Arc<dyn ryujinx_graphics_gal::CounterEvent> =
+            test_event(Some(0x2222), false);
+        mm.queue_counter_writeback_with_pa(0x2008, 0x3008, remap_gen2, ev_first, 0xAAAA, true);
+        mm.queue_counter_writeback_with_pa(0x2000, 0x3000, remap_gen2, ev_second, 0xBBBB, true);
+        batch.clear();
+        mm.flush_counter_writebacks_if_changed_batch(u64::MAX, |w| batch.extend_from_slice(w));
+        assert_eq!(batch.len(), 2);
+        assert_eq!(*untracked_writes.lock(), [(0x3000, 24)]);
+        assert_eq!(unsafe { mm.read_val::<u64>(0x2000, false) }, 0x2222);
+        assert_eq!(unsafe { mm.read_val::<u64>(0x2008, false) }, 0xBBBB);
+        assert_eq!(unsafe { mm.read_val::<u64>(0x2010, false) }, 0xAAAA);
+
+        // Same partial-overlap chronological order invariant on a tracked page.
+        tracked_writes.lock().clear();
+        untracked_writes.lock().clear();
+        let ev_t1: Arc<dyn ryujinx_graphics_gal::CounterEvent> = test_event(Some(0x3333), false);
+        let ev_t2: Arc<dyn ryujinx_graphics_gal::CounterEvent> = test_event(Some(0x4444), false);
+        mm.queue_counter_writeback_with_pa(0x1008, 0x2008, remap_gen2, ev_t1, 0xCCCC, true);
+        mm.queue_counter_writeback_with_pa(0x1000, 0x2000, remap_gen2, ev_t2, 0xDDDD, true);
+        batch.clear();
+        mm.flush_counter_writebacks_if_changed_batch(u64::MAX, |w| batch.extend_from_slice(w));
+        assert_eq!(batch.len(), 2);
+        assert_eq!(unsafe { mm.read_val::<u64>(0x1000, false) }, 0x4444);
+        assert_eq!(unsafe { mm.read_val::<u64>(0x1008, false) }, 0xDDDD);
+        assert_eq!(unsafe { mm.read_val::<u64>(0x1010, false) }, 0xCCCC);
     }
 
     #[test]
