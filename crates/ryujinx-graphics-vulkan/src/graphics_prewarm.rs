@@ -799,11 +799,14 @@ impl GraphicsGplPrewarmer {
         self.live_handles.store(live, Ordering::Relaxed);
     }
 
-    /// Whether any background worker is currently active. Those that wait for enough RAM
-    /// are not, so that what is compiled by then gets saved.
+    /// Whether any background worker is currently active, or has a pending
+    /// cache lookup to wake up for. Workers that only wait for enough RAM are
+    /// not active, so that what is compiled by then gets saved.
     #[must_use]
     pub(crate) fn has_active_workers(&self) -> bool {
-        self.state.lock().workers > self.sleeping_workers.load(Ordering::Relaxed)
+        let state = self.state.lock();
+        state.workers > self.sleeping_workers.load(Ordering::Relaxed)
+            || (state.workers > 0 && !state.to_look_up.is_empty())
     }
 
     /// Whether workers still have programs to compile that are not left over. Those that
@@ -1537,7 +1540,12 @@ mod tests {
                 // Neither do programs start that are queued by then.
                 prewarm.enqueue(dummy_job(MISSING + 1));
                 prewarm.changed.notify_all();
-                wait_until("all workers wait", || !prewarm.has_active_workers());
+                wait_until("all workers wait", || {
+                    !prewarm.has_active_workers() && {
+                        let state = prewarm.state.lock();
+                        state.to_look_up.is_empty() && state.compiling.is_empty()
+                    }
+                });
                 let changed = if is_small_cpu {
                     &mut others
                 } else {
@@ -2633,5 +2641,27 @@ mod tests {
         prewarm.cancel();
         prewarm.finish_startup_lookup();
         assert!(!prewarm.has_active_workers());
+    }
+
+    #[test]
+    fn has_active_workers_counts_pending_lookups_for_sleeping_workers() {
+        let prewarm = fake_prewarmer(0x6f0f, &Arc::default(), 0, None);
+        // With no workers spawned, pending lookups alone do not report active workers.
+        prewarm.state.lock().to_look_up.push_back((1, 1));
+        assert!(!prewarm.has_active_workers());
+
+        // A sleeping worker with a newly queued lookup is considered active until
+        // it wakes up and drains `to_look_up`.
+        prewarm.state.lock().workers = 1;
+        prewarm.sleeping_workers.store(1, Ordering::Relaxed);
+        assert!(prewarm.has_active_workers());
+
+        // Once `to_look_up` is drained while the worker is sleeping, it is inactive.
+        prewarm.state.lock().to_look_up.clear();
+        assert!(!prewarm.has_active_workers());
+
+        // Clean up simulated state so drop invariants stay consistent.
+        prewarm.state.lock().workers = 0;
+        prewarm.sleeping_workers.store(0, Ordering::Relaxed);
     }
 }
