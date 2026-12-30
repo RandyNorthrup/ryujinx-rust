@@ -3299,6 +3299,73 @@ struct ReadbackSnapshot {
     raw_gen: u64,
 }
 
+/// Inline stack capacity for batched CPU-sync upload span partitions before
+/// spilling to a heap `Vec`.
+const STACK_SPANS: usize = 32;
+
+/// Stack-backed `(offset, bytes)` span list avoiding heap allocation in
+/// `BufferRegistry::set_unused_spans` for batches of `<= STACK_SPANS` spans.
+struct SpanBuf<'a> {
+    stack: [(usize, &'a [u8]); STACK_SPANS],
+    stack_len: usize,
+    heap: Vec<(usize, &'a [u8])>,
+}
+
+impl<'a> SpanBuf<'a> {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            stack: [(0, &[]); STACK_SPANS],
+            stack_len: 0,
+            heap: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, item: (usize, &'a [u8])) {
+        if self.heap.is_empty() && self.stack_len < STACK_SPANS {
+            self.stack[self.stack_len] = item;
+            self.stack_len += 1;
+        } else {
+            if self.heap.is_empty() {
+                self.heap.reserve(self.stack_len + 1);
+                self.heap.extend_from_slice(&self.stack[..self.stack_len]);
+                self.stack_len = 0;
+            }
+            self.heap.push(item);
+        }
+    }
+
+    #[inline]
+    fn extend_from_slice(&mut self, items: &[(usize, &'a [u8])]) {
+        if self.heap.is_empty() && self.stack_len + items.len() <= STACK_SPANS {
+            self.stack[self.stack_len..self.stack_len + items.len()].copy_from_slice(items);
+            self.stack_len += items.len();
+        } else {
+            if self.heap.is_empty() && self.stack_len > 0 {
+                self.heap.reserve(self.stack_len + items.len());
+                self.heap.extend_from_slice(&self.stack[..self.stack_len]);
+                self.stack_len = 0;
+            }
+            self.heap.extend_from_slice(items);
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(usize, &'a [u8])] {
+        if self.heap.is_empty() {
+            &self.stack[..self.stack_len]
+        } else {
+            &self.heap
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.stack_len == 0 && self.heap.is_empty()
+    }
+}
+
 /// Maps opaque GAL [`BufferHandle`]s to live [`VulkanBuffer`]s. Owned by the
 /// renderer; handles encode `(generation << 32) | slot_idx` (`0` is [`BufferHandle::NULL`]).
 #[derive(Default)]
@@ -3662,7 +3729,6 @@ impl BufferRegistry {
         handle: BufferHandle,
         spans: &[(i32, &[u8])],
     ) {
-        const STACK_SPANS: usize = 32;
         if spans.is_empty() {
             return;
         }
@@ -3678,7 +3744,7 @@ impl BufferRegistry {
             off0.saturating_add(pair[0].1.len()) <= off1
         });
         if let Some(device) = dev.filter(|_| is_disjoint) {
-            let (used, refused) = if spans.len() <= STACK_SPANS {
+            let (used, mut fallback) = if spans.len() <= STACK_SPANS {
                 let mut stack: [(usize, &[u8]); STACK_SPANS] = [(0, &[]); STACK_SPANS];
                 for (dst, &(offset, data)) in stack.iter_mut().zip(spans.iter()) {
                     *dst = (usize::try_from(offset).unwrap_or(0), data);
@@ -3691,11 +3757,10 @@ impl BufferRegistry {
                     .collect();
                 self.set_unused_spans(device, handle, &heap)
             };
-            let mut fallback = refused;
-            if !self.set_used_spans(device, handle, &used) {
-                fallback.extend(used);
+            if !self.set_used_spans(device, handle, used.as_slice()) {
+                fallback.extend_from_slice(used.as_slice());
             }
-            for (offset, data) in fallback {
+            for &(offset, data) in fallback.as_slice() {
                 self.set_data_cpu_sync(dev, handle, offset, data);
             }
             return;
@@ -3708,13 +3773,13 @@ impl BufferRegistry {
     /// Write those of the disjoint `spans` that the active command buffer does not use
     /// yet, directly or ahead of it. Returns the ones that it does use, and those that there
     /// was no room for ahead of it.
-    #[allow(clippy::type_complexity, clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines)]
     fn set_unused_spans<'a>(
         &self,
         device: &VulkanDevice,
         handle: BufferHandle,
         spans: &[(usize, &'a [u8])],
-    ) -> (Vec<(usize, &'a [u8])>, Vec<(usize, &'a [u8])>) {
+    ) -> (SpanBuf<'a>, SpanBuf<'a>) {
         let t_prof =
             ryujinx_common::performance_counter::perf_prof::enabled().then(std::time::Instant::now);
         let current_sub = device.current_submission_id_fast();
@@ -3723,10 +3788,10 @@ impl BufferRegistry {
             // Direct writes are the cheapest ones.
             retired = device.reclaim_nonblocking_throttled();
         }
-        let mut idle_vram = Vec::new();
-        let mut hoisted = Vec::new();
-        let mut used = Vec::new();
-        let mut refused = Vec::new();
+        let mut idle_vram = SpanBuf::new();
+        let mut hoisted = SpanBuf::new();
+        let mut used = SpanBuf::new();
+        let mut refused = SpanBuf::new();
         let mut direct = 0u64;
         let mut vram_idle_count = 0u64;
         let mut refreshed = false;
@@ -3801,37 +3866,41 @@ impl BufferRegistry {
         drop(bda_direct_guard);
         let mut need_heavy_flush = false;
         if !idle_vram.is_empty() {
+            let idle_slice = idle_vram.as_slice();
             let (queued, heavy) = {
                 let mut rec = device.recorder();
-                let q = rec.queue_idle_prologue_spans(device, buffer.handle(), &idle_vram);
+                let q = rec.queue_idle_prologue_spans(device, buffer.handle(), idle_slice);
                 (q, rec.needs_heavy_prologue_flush())
             };
             need_heavy_flush = heavy;
             if let Some(sub_id) = queued {
                 let bda_write_gen = device.bda_write_gen_fast();
                 buffer.canonical_gpu_update_sub = buffer.canonical_gpu_update_sub.max(sub_id);
-                for &(offset, data) in &idle_vram {
+                for &(offset, data) in idle_slice {
                     refreshed |= buffer.write_shadow(bda_write_gen, offset, data);
                     buffer.mark_gpu_update(sub_id, retired, offset, data);
                     buffer.mark_prologue_update(sub_id, retired, offset, data.len());
                 }
-                vram_idle_count = idle_vram.len() as u64;
+                vram_idle_count = idle_slice.len() as u64;
             } else {
-                refused.append(&mut idle_vram);
+                refused.extend_from_slice(idle_slice);
             }
         }
+        let mut hoisted_count = 0u64;
         if !hoisted.is_empty() {
+            let hoisted_slice = hoisted.as_slice();
             let queued = device
                 .recorder()
-                .try_hoist_spans(device, buffer.handle(), &hoisted);
+                .try_hoist_spans(device, buffer.handle(), hoisted_slice);
             if let Some(sub_id) = queued {
                 let bda_write_gen = device.bda_write_gen_fast();
-                for &(offset, data) in &hoisted {
+                for &(offset, data) in hoisted_slice {
                     refreshed |= buffer.write_shadow(bda_write_gen, offset, data);
                     buffer.note_hoisted_upload(sub_id, retired, raw, offset, data);
                 }
+                hoisted_count = hoisted_slice.len() as u64;
             } else {
-                refused.append(&mut hoisted);
+                refused.extend_from_slice(hoisted_slice);
             }
         }
         drop(buffers);
@@ -3842,7 +3911,7 @@ impl BufferRegistry {
         if refreshed {
             device.bump_mirror_bucket_gen(handle);
         }
-        let handled = direct + vram_idle_count + hoisted.len() as u64;
+        let handled = direct + vram_idle_count + hoisted_count;
         if diag_rpe_bcp_enabled() {
             if direct > 0 {
                 SET_DATA_CPU_DIRECT.fetch_add(direct, AtomicOrdering::Relaxed);
@@ -3850,8 +3919,8 @@ impl BufferRegistry {
             if vram_idle_count > 0 {
                 SET_DATA_VRAM_IDLE.fetch_add(vram_idle_count, AtomicOrdering::Relaxed);
             }
-            if !hoisted.is_empty() {
-                SET_DATA_HOISTED.fetch_add(hoisted.len() as u64, AtomicOrdering::Relaxed);
+            if hoisted_count > 0 {
+                SET_DATA_HOISTED.fetch_add(hoisted_count, AtomicOrdering::Relaxed);
             }
         }
         if let Some(t0) = t_prof.filter(|_| handled > 0) {
@@ -4027,6 +4096,16 @@ impl BufferRegistry {
         data: &[u8],
         source: UploadSource,
     ) {
+        struct InUseUpload {
+            vk_buf: vk::Buffer,
+            len: usize,
+            eff_sub: u64,
+            covered_in_current: bool,
+            mirror_code: u8,
+            exposure: MirrorExposure,
+            hoistable: bool,
+            is_bda_only: bool,
+        }
         if data.is_empty() {
             return;
         }
@@ -4125,16 +4204,16 @@ impl BufferRegistry {
                     SET_DATA_GPU_SPARSE.fetch_add(1, AtomicOrdering::Relaxed);
                 }
                 let exposure = compute_exposure(buffer.is_gpu_target);
-                Some((
-                    buffer.handle(),
+                Some(InUseUpload {
+                    vk_buf: buffer.handle(),
                     len,
-                    current_sub,
-                    false,
-                    3u8,
+                    eff_sub: current_sub,
+                    covered_in_current: false,
+                    mirror_code: 3,
                     exposure,
-                    false,
-                    false,
-                ))
+                    hoistable: false,
+                    is_bda_only: false,
+                })
             } else if let Some((max_sub, covered_in_current)) =
                 buffer.range_in_use_state(retired, current_sub, offset, len)
             {
@@ -4186,7 +4265,7 @@ impl BufferRegistry {
                 // When the active CB already references this range (`eff_sub >= current_sub`),
                 // fence polling cannot retire it. Collapse the hoist or mirror upload
                 // directly under the existing `buffers` lock (`buffers -> recorder` order),
-                // eliminating the second `buffers` lock on the hot mid-pass upload path.
+                // avoiding both fence polling and a second `buffers` lock on the hot path.
                 let mut done = false;
                 if let Some(device) = dev.filter(|_| eff_sub >= current_sub) {
                     if hoistable
@@ -4216,16 +4295,16 @@ impl BufferRegistry {
                     completed_inline = true;
                     None
                 } else {
-                    Some((
-                        buffer.handle(),
+                    Some(InUseUpload {
+                        vk_buf: buffer.handle(),
                         len,
                         eff_sub,
                         covered_in_current,
                         mirror_code,
                         exposure,
                         hoistable,
-                        false,
-                    ))
+                        is_bda_only: false,
+                    })
                 }
             } else if bda_active_sub > 0 {
                 let is_cpu_sync = source == UploadSource::GuestCpu;
@@ -4330,16 +4409,16 @@ impl BufferRegistry {
                         completed_inline = true;
                         None
                     } else {
-                        Some((
-                            buffer.handle(),
+                        Some(InUseUpload {
+                            vk_buf: buffer.handle(),
                             len,
-                            poll_sub,
-                            false,
+                            eff_sub: poll_sub,
+                            covered_in_current: false,
                             mirror_code,
                             exposure,
                             hoistable,
-                            true,
-                        ))
+                            is_bda_only: true,
+                        })
                     }
                 }
             } else if is_unmapped_vram {
@@ -4398,77 +4477,102 @@ impl BufferRegistry {
         }
 
         if let (
-            Some((
+            Some(InUseUpload {
                 vk_buf,
                 len,
-                max_sub,
+                eff_sub,
                 covered_in_current,
                 mirror_code,
                 exposure,
                 hoistable,
                 is_bda_only,
-            )),
+            }),
             Some(device),
         ) = (in_use_info, dev)
         {
-            // Only poll fences when every referencing submission is already
-            // submitted (`max_sub < current_sub`); a range referenced by the
-            // still-recording command buffer (`max_sub >= current_sub`) cannot
-            // possibly have retired yet. Throttle repeated `NOT_READY` polls to
-            // avoid 200k+ WDDM `vkGetFenceStatus` locks in tight upload bursts.
-            let new_retired = if max_sub < current_sub {
+            let slice = &data[..len];
+            // Poll fences ONLY on the slow path where every referencing
+            // submission is already submitted (`eff_sub < current_sub`);
+            // ranges referenced by the still-recording CB (`eff_sub >= current_sub`)
+            // cannot have retired yet and already tried inline hoist/mirror
+            // under Lock #1.
+            let new_retired = if eff_sub < current_sub {
                 let polled = device.reclaim_nonblocking_throttled();
-                if polled > retired {
+                let can_mirror = mirror_code == 0;
+                if polled > retired || hoistable || can_mirror {
                     let mut post_heavy_flush = false;
                     let mut finished = false;
+                    let mut hoisted_ok = false;
+                    let mut mirrored_ok = false;
+                    let mut newly_exposed = false;
                     {
                         let mut buffers = self.buffers.lock();
                         let raw = self.raw_writes_locked(&mut buffers, device);
                         if let Some(buffer) = buffers.get_mut(handle) {
-                            let bda_still_busy =
-                                buffer.bda_exposed && device.last_bda_submission_fast() > polled;
-                            let range_in_use = buffer.is_range_in_use(polled, offset, len);
-                            if !bda_still_busy && !range_in_use {
-                                if buffer.is_unmapped_vram() {
-                                    post_heavy_flush = Self::upload_idle_vram_locked(
-                                        device,
-                                        buffer,
-                                        offset,
-                                        &data[..len],
-                                        polled,
-                                    );
-                                } else {
-                                    if is_bda_only && diag_rpe_bcp_enabled() {
-                                        SET_DATA_CPU_DIRECT.fetch_add(1, AtomicOrdering::Relaxed);
-                                    }
-                                    buffer.write_idle(Some(device), polled, offset, &data[..len]);
-                                }
-                                finished = true;
-                            } else if source == UploadSource::GuestCpu && !range_in_use {
-                                let cur_sub_now = device.current_submission_id_fast();
-                                if buffer.can_direct_write_before_bda_submit(
-                                    cur_sub_now,
-                                    polled,
-                                    raw,
-                                    offset,
-                                    len,
-                                ) {
-                                    if let Some(bda_guard) =
-                                        device.try_begin_bda_direct_write(polled)
-                                    {
-                                        if diag_rpe_bcp_enabled() {
+                            if polled > retired {
+                                let bda_still_busy = buffer.bda_exposed
+                                    && device.last_bda_submission_fast() > polled;
+                                let range_in_use = buffer.is_range_in_use(polled, offset, len);
+                                if !bda_still_busy && !range_in_use {
+                                    if buffer.is_unmapped_vram() {
+                                        post_heavy_flush = Self::upload_idle_vram_locked(
+                                            device, buffer, offset, slice, polled,
+                                        );
+                                    } else {
+                                        if is_bda_only && diag_rpe_bcp_enabled() {
                                             SET_DATA_CPU_DIRECT
                                                 .fetch_add(1, AtomicOrdering::Relaxed);
                                         }
-                                        buffer.write_idle(
-                                            Some(device),
-                                            polled,
-                                            offset,
-                                            &data[..len],
-                                        );
-                                        drop(bda_guard);
-                                        finished = true;
+                                        buffer.write_idle(Some(device), polled, offset, slice);
                                     }
+                                    finished = true;
+                                } else if source == UploadSource::GuestCpu
+                                    && !range_in_use
+                                    && device.last_submitted_bda_sub_fast() <= polled
+                                {
+                                    let cur_sub_now = device.current_submission_id_fast();
+                                    if buffer.can_direct_write_before_bda_submit(
+                                        cur_sub_now,
+                                        polled,
+                                        raw,
+                                        offset,
+                                        len,
+                                    ) {
+                                        if let Some(bda_guard) =
+                                            device.try_begin_bda_direct_write(polled)
+                                        {
+                                            if diag_rpe_bcp_enabled() {
+                                                SET_DATA_CPU_DIRECT
+                                                    .fetch_add(1, AtomicOrdering::Relaxed);
+                                            }
+                                            buffer.write_idle(Some(device), polled, offset, slice);
+                                            drop(bda_guard);
+                                            finished = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if !finished {
+                                if hoistable
+                                    && Self::try_hoist_upload_locked(
+                                        device, buffer, raw, offset, slice, polled,
+                                    )
+                                {
+                                    hoisted_ok = true;
+                                } else if can_mirror {
+                                    newly_exposed = buffer.bda_exposed
+                                        && matches!(exposure, MirrorExposure::Bindings);
+                                    mirrored_ok = Self::try_mirror_upload_locked(
+                                        device,
+                                        buffer,
+                                        raw,
+                                        offset,
+                                        slice,
+                                        polled,
+                                        current_sub,
+                                        covered_in_current,
+                                        exposure,
+                                    );
                                 }
                             }
                         }
@@ -4476,7 +4580,21 @@ impl BufferRegistry {
                     if post_heavy_flush {
                         device.recorder().flush_heavy_prologue(device);
                     }
-                    if finished {
+                    if mirrored_ok {
+                        if is_bda_only && diag_rpe_bcp_enabled() {
+                            SET_DATA_GPU_BDA_ONLY.fetch_add(1, AtomicOrdering::Relaxed);
+                        }
+                        if newly_exposed {
+                            device.set_has_bda_deferred_mirrors(true);
+                            publish_mirrors(device, &MIRRORS_PUBLISHED_EXPOSED);
+                        } else if matches!(exposure, MirrorExposure::Raw)
+                            && source == UploadSource::Host
+                        {
+                            publish_mirrors(device, &MIRRORS_PUBLISHED_HOST);
+                        }
+                        device.bump_mirror_bucket_gen(handle);
+                    }
+                    if finished || hoisted_ok || mirrored_ok {
                         if let Some(t0) = t_prof {
                             ryujinx_common::performance_counter::perf_prof::record_vk_buf_set(
                                 u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -4491,77 +4609,7 @@ impl BufferRegistry {
                 retired
             };
 
-            let slice = &data[..len];
-            // Single-lock attempt for hoist or mid-pass mirror (`buffers -> recorder`
-            // lock order) so neither path takes `self.buffers` twice.
-            let can_mirror = mirror_code == 0;
-            if hoistable || can_mirror {
-                let mut hoisted_ok = false;
-                let mut mirrored_ok = false;
-                let mut newly_exposed = false;
-                {
-                    let mut buffers = self.buffers.lock();
-                    let raw = self.raw_writes_locked(&mut buffers, device);
-                    if let Some(buffer) = buffers.get_mut(handle) {
-                        if hoistable
-                            && Self::try_hoist_upload_locked(
-                                device,
-                                buffer,
-                                raw,
-                                offset,
-                                slice,
-                                new_retired,
-                            )
-                        {
-                            hoisted_ok = true;
-                        } else if can_mirror {
-                            if is_bda_only && diag_rpe_bcp_enabled() {
-                                SET_DATA_GPU_BDA_ONLY.fetch_add(1, AtomicOrdering::Relaxed);
-                            }
-                            newly_exposed =
-                                buffer.bda_exposed && matches!(exposure, MirrorExposure::Bindings);
-                            mirrored_ok = Self::try_mirror_upload_locked(
-                                device,
-                                buffer,
-                                raw,
-                                offset,
-                                slice,
-                                new_retired,
-                                current_sub,
-                                covered_in_current,
-                                exposure,
-                            );
-                        }
-                    }
-                }
-                if hoisted_ok {
-                    if let Some(t0) = t_prof {
-                        ryujinx_common::performance_counter::perf_prof::record_vk_buf_set(
-                            u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                            false,
-                        );
-                    }
-                    return;
-                }
-                if mirrored_ok {
-                    if newly_exposed {
-                        device.set_has_bda_deferred_mirrors(true);
-                        publish_mirrors(device, &MIRRORS_PUBLISHED_EXPOSED);
-                    } else if matches!(exposure, MirrorExposure::Raw)
-                        && source == UploadSource::Host
-                    {
-                        publish_mirrors(device, &MIRRORS_PUBLISHED_HOST);
-                    }
-                    device.bump_mirror_bucket_gen(handle);
-                    if let Some(t0) = t_prof {
-                        ryujinx_common::performance_counter::perf_prof::record_vk_buf_set(
-                            u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                            false,
-                        );
-                    }
-                    return;
-                }
-            } else if is_bda_only && diag_rpe_bcp_enabled() {
+            if is_bda_only && diag_rpe_bcp_enabled() {
                 SET_DATA_GPU_BDA_ONLY.fetch_add(1, AtomicOrdering::Relaxed);
             }
             // Read ahead of the upload, so that raw writes racing with it count as newer.

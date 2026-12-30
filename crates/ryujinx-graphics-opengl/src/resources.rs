@@ -292,6 +292,7 @@ impl Window for GlWindow {
                     gl::BindFramebuffer(gl::DRAW_FRAMEBUFFER, 0);
                     if gl::CheckFramebufferStatus(gl::DRAW_FRAMEBUFFER) == gl::FRAMEBUFFER_COMPLETE
                     {
+                        gl::Disable(gl::FRAMEBUFFER_SRGB);
                         gl::Disable(gl::SCISSOR_TEST);
                         gl::ColorMask(gl::TRUE, gl::TRUE, gl::TRUE, gl::TRUE);
                         gl::ClearColor(0.0, 0.0, 0.0, 1.0);
@@ -321,6 +322,7 @@ impl Window for GlWindow {
                         );
                         gl::BindFramebuffer(gl::READ_FRAMEBUFFER, 0);
                         gl::DeleteFramebuffers(1, &raw const read_fbo);
+                        gl::Enable(gl::FRAMEBUFFER_SRGB);
                     }
                 }
             }

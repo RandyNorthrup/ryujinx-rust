@@ -1002,12 +1002,13 @@ where
         op: u32,
         report_type: u32,
     ) {
-        let is_syncpt = try_decode_syncpt_shim(gpu_va).is_some();
-        let is_hw_query = !is_syncpt && op == 2 && matches!(report_type, 0x0b | 0x12 | 0x15);
-        let needs_ubo_flush = if is_syncpt || (!is_hw_query && self.context.has_pending_sync()) {
-            self.cb_updater.has_pending_dirty()
-        } else {
-            self.cb_updater.has_staged_data()
+        if !self.cb_updater.has_pending_dirty() {
+            return;
+        }
+        let needs_ubo_flush = self.cb_updater.has_staged_data() || {
+            let is_syncpt = try_decode_syncpt_shim(gpu_va).is_some();
+            let is_hw_query = !is_syncpt && op == 2 && matches!(report_type, 0x0b | 0x12 | 0x15);
+            is_syncpt || (!is_hw_query && self.context.has_pending_sync())
         };
         if needs_ubo_flush {
             let (mm, _, bc, _) = fast_deps.get();
@@ -4923,8 +4924,6 @@ where
                                     offset_of!(ThreedClassState, shader_state) == 0x2000
                                         && core::mem::size_of::<ShaderState>() == 64
                                 );
-                                const SHADER_DIRTY_BIT: u64 = 1u64
-                                    << crate::engine::threed::state_updater::SHADER_STATE_INDEX;
                                 let r0_arg = arg0 as u32;
                                 let r2_base = r0_arg.wrapping_mul(4);
                                 let r5_slot = r2_base.wrapping_add(0x500);
@@ -4982,7 +4981,9 @@ where
                                                 w(ctrl_m, v_ctrl);
                                             }
                                             if changed {
-                                                local_dirty |= SHADER_DIRTY_BIT;
+                                                let g = (self.plain_group_table[ctrl_m] >> 8) as u8;
+                                                local_dirty |=
+                                                    u64::from(g != 0) << (g.wrapping_sub(1) & 63);
                                             }
                                         } else {
                                             Self::write_plain_one_direct(
@@ -7744,7 +7745,7 @@ where
     /// idle, the side effect of an `InvalidateTextureHeaderCacheNoWfi` write
     /// (mirrors C# `ThreedClass.InvalidateTextureHeaderCacheNoWfi`).
     fn invalidate_texture_header_cache_no_wfi(&self) {
-        self.context.bump_guest_pool_barrier_gen();
+        self.context.bump_guest_tex_pool_barrier_gen();
     }
 
     /// Issues a texture barrier -- waits until prior GPU texture writes
@@ -8745,9 +8746,9 @@ mod tests {
             tex1, tex0,
             "sampler-cache invalidate must not bump guest_tex_pool_barrier_gen"
         );
-        assert!(
-            pool2 > pool1,
-            "texture-header-cache invalidate bumps guest_pool_barrier_gen"
+        assert_eq!(
+            pool2, pool1,
+            "texture-header-cache invalidate must not bump guest_pool_barrier_gen"
         );
         assert!(
             tex2 > tex1,
@@ -10735,6 +10736,39 @@ mod tests {
                 full_calls + 1,
                 "remap_gen change must invalidate multi-page fast lookup"
             );
+        }
+    }
+
+    #[test]
+    fn plain_group_table_separates_hot_vs_fs_from_rare_shader_stages_for_ampere_bind() {
+        let mut fx = make_fx();
+        let shader_idx = crate::engine::threed::state_updater::SHADER_STATE_INDEX;
+        let shader_bit = 1u64 << shader_idx;
+        for hw_stage in 0usize..6 {
+            let ctrl_m = 0x800 | (hw_stage << 4);
+            let g = (fx.td.plain_group_table[ctrl_m] >> 8) as u8;
+            assert_ne!(g, 0, "shader_state[{hw_stage}].control must map to a group");
+            let bit = 1u64 << (g - 1);
+            if matches!(hw_stage, 1 | 5) {
+                assert_eq!(
+                    bit, shader_bit,
+                    "hot VS/FS stage {hw_stage} must map to SHADER_STATE_INDEX"
+                );
+            } else {
+                assert_ne!(
+                    bit, shader_bit,
+                    "rare stage {hw_stage} must map to RARE_SHADER_GROUP (not SHADER_STATE_INDEX)"
+                );
+                let (_, dirty_ptr) = fx.td.state_updater.window_pointers();
+                // SAFETY: exclusive `&mut fx` test access.
+                unsafe {
+                    *dirty_ptr = bit;
+                }
+                assert!(
+                    fx.td.state_updater.is_group_dirty(shader_idx),
+                    "rare stage {hw_stage} group bit must dirty SHADER_STATE_INDEX"
+                );
+            }
         }
     }
 }

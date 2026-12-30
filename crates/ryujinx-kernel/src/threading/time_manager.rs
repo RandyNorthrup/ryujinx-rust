@@ -108,19 +108,33 @@ impl TimerState {
         }
     }
 
-    /// Discards stale entries off the top and returns the nearest live deadline
-    /// (mirrors `GetNextWaitingObject`).
-    fn next_deadline(&mut self) -> Option<u64> {
+    /// Discards superseded or externally-stale entries off the top and returns
+    /// the nearest live deadline (mirrors `GetNextWaitingObject`).
+    fn next_deadline_filtering(
+        &mut self,
+        mut is_stale: impl FnMut(ThreadId, u64) -> bool,
+    ) -> Option<u64> {
         while let Some(Reverse(next)) = self.waiters.peek() {
             if self.live.get(&next.thread) == Some(&next.sequence) {
-                return Some(next.deadline_guest_ns);
+                if !is_stale(next.thread, next.generation) {
+                    return Some(next.deadline_guest_ns);
+                }
+                let thread = next.thread;
+                self.live.remove(&thread);
             }
             self.waiters.pop();
         }
         None
     }
 
-    /// Removes the wake [`Self::next_deadline`] just reported.
+    /// Discards superseded entries off the top and returns the nearest live
+    /// deadline (mirrors `GetNextWaitingObject`).
+    #[cfg(test)]
+    fn next_deadline(&mut self) -> Option<u64> {
+        self.next_deadline_filtering(|_, _| false)
+    }
+
+    /// Removes the wake [`Self::next_deadline_filtering`] just reported.
     fn pop_next(&mut self) -> Option<WaitingObject> {
         let Reverse(next) = self.waiters.pop()?;
         self.live.remove(&next.thread);
@@ -165,6 +179,26 @@ impl KTimeManager {
     /// Panics if the worker thread cannot be spawned.
     #[must_use]
     pub fn new_with_generation(on_time_up: impl Fn(ThreadId, u64) + Send + 'static) -> Self {
+        Self::new_with_stale_filter(|_, _| false, on_time_up)
+    }
+
+    /// Creates a time manager whose worker skips any heap entry for which
+    /// lock-free `is_stale(tid, generation)` returns `true` (discarding it
+    /// before sleeping or invoking `on_time_up`), and calls
+    /// `on_time_up(tid, generation)` once a live entry's deadline elapses.
+    ///
+    /// `is_stale` runs while the internal timer mutex is held and must be
+    /// lock-free and monotonic (once `true` for a given `(tid, generation)`,
+    /// that wait can never become live again).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the worker thread cannot be spawned.
+    #[must_use]
+    pub fn new_with_stale_filter(
+        is_stale: impl Fn(ThreadId, u64) -> bool + Send + 'static,
+        on_time_up: impl Fn(ThreadId, u64) + Send + 'static,
+    ) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(TimerState::new()),
             cvar: Condvar::new(),
@@ -172,7 +206,7 @@ impl KTimeManager {
         let worker_shared = Arc::clone(&shared);
         let worker = thread::Builder::new()
             .name("HLE.TimeManager".into())
-            .spawn(move || run(&worker_shared, on_time_up))
+            .spawn(move || run(&worker_shared, is_stale, on_time_up))
             .expect("spawn time manager worker");
         Self {
             shared,
@@ -234,14 +268,18 @@ impl KTimeManager {
 /// faster than 1:1 wall time (and pauses during foreground Tier-0 JIT
 /// compilation), sleeping for `deadline_guest_ns - guest_now` never wakes early
 /// and automatically defers timers across cold-boot JIT bursts without polling.
-fn run(shared: &Arc<Shared>, on_time_up: impl Fn(ThreadId, u64)) {
+fn run(
+    shared: &Arc<Shared>,
+    is_stale: impl Fn(ThreadId, u64) -> bool,
+    on_time_up: impl Fn(ThreadId, u64),
+) {
     let fine_timer = HighResSleepTimer::new();
     let mut state = shared.state.lock();
     loop {
         if !state.keep_running {
             return;
         }
-        match state.next_deadline() {
+        match state.next_deadline_filtering(&is_stale) {
             None => {
                 // Nothing scheduled: sleep until a schedule (or stop) notifies us.
                 state.worker_sleeping_until_ns = u64::MAX;
@@ -421,6 +459,59 @@ mod tests {
             *fired.lock().unwrap(),
             vec![11],
             "timer must fire promptly once guest time resumes after JIT compilation"
+        );
+    }
+
+    #[test]
+    fn stale_filter_skips_already_woken_entries_without_firing() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        // Direct heap-level check: `next_deadline_filtering` pops stale entries
+        // and clears their `live` record before returning the nearest live wake.
+        let mut state = TimerState::new();
+        state.schedule(1, 10, 100);
+        state.schedule(2, 20, 200);
+        state.schedule(3, 30, 300);
+        assert_eq!(
+            state.next_deadline_filtering(
+                |tid, wait_gen| (tid == 1 && wait_gen == 10) || (tid == 2 && wait_gen == 20)
+            ),
+            Some(300)
+        );
+        assert!(!state.live.contains_key(&1));
+        assert!(!state.live.contains_key(&2));
+        assert!(state.live.contains_key(&3));
+        let next = state.pop_next().expect("live thread 3");
+        assert_eq!((next.thread, next.generation), (3, 30));
+        assert_eq!(state.next_deadline_filtering(|_, _| false), None);
+
+        // Worker-thread check: a timer whose generation advances before firing
+        // is discarded inside `next_deadline_filtering` and never invokes `on_time_up`.
+        let gen1 = Arc::new(AtomicU64::new(1));
+        let gen2 = Arc::new(AtomicU64::new(1));
+        let fired = Arc::new(Mutex::new(Vec::new()));
+        let g1 = Arc::clone(&gen1);
+        let g2 = Arc::clone(&gen2);
+        let sink = Arc::clone(&fired);
+        let tm = KTimeManager::new_with_stale_filter(
+            move |tid, wait_gen| match tid {
+                1 => g1.load(Ordering::Acquire) != wait_gen,
+                2 => g2.load(Ordering::Acquire) != wait_gen,
+                _ => false,
+            },
+            move |tid, wait_gen| sink.lock().expect("fired").push((tid, wait_gen)),
+        );
+        // Mark thread 1's generation stale immediately after scheduling, while
+        // keeping thread 2 live.
+        tm.schedule_future_invocation_gen(1, 1, Duration::from_millis(25));
+        gen1.store(2, Ordering::Release);
+        tm.schedule_future_invocation_gen(2, 1, Duration::from_millis(40));
+
+        std::thread::sleep(Duration::from_millis(160));
+        assert_eq!(
+            *fired.lock().unwrap(),
+            vec![(2, 1)],
+            "only the live timer fires; stale timer is filtered before callback"
         );
     }
 }

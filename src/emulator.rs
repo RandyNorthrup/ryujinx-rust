@@ -1278,7 +1278,7 @@ impl PreparedSession {
     /// Runs the prepared session to completion (blocking until guest exits or
     /// execution cap expires). `input_sampler` feeds live input to the recorder.
     #[must_use]
-    pub fn run_blocking(self, input_sampler: InputSampler) -> RunReport {
+    pub fn run_blocking(mut self, input_sampler: InputSampler) -> RunReport {
         let start = std::time::Instant::now();
         self.input_recorder.reset_origin(start);
         let title_id = self.title_id;
@@ -1296,6 +1296,17 @@ impl PreparedSession {
             Arc::clone(&monitor_done),
             Arc::clone(&self.final_shot_req),
         );
+
+        // Initiate GPU shutdown before `run_threaded` joins guest host threads
+        // so any thread blocked inside `svcSendSyncRequest` -> `nvdrv` ->
+        // `wait_sync` unblocks immediately on `svcBreak` or external stop.
+        // Subsequent `gpu.stop()` calls are idempotent and serialized.
+        let on_stop_gpu = Arc::clone(&gpu);
+        let on_stop_monitor_done = Arc::clone(&monitor_done);
+        self.exec.set_on_stop(Some(Arc::new(move || {
+            on_stop_monitor_done.store(true, std::sync::atomic::Ordering::Release);
+            on_stop_gpu.stop();
+        })));
 
         let (reason, _space) = self.exec.run_threaded(self.host.into_server());
         monitor_done.store(true, std::sync::atomic::Ordering::Release);

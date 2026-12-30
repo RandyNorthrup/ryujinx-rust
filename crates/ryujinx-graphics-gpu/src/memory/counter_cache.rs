@@ -86,6 +86,10 @@ struct PendingWriteEntry {
     /// `None` marks a cancelled or unmapped tombstone compacted on the next sweep.
     event: Option<Arc<dyn CounterEvent>>,
     meta: CounterWritebackMeta,
+    /// `true` iff `CounterCacheInner::map[gpu_va]` currently points to this
+    /// exact FIFO entry, allowing Phase-1/Phase-2 drains to perform one direct
+    /// `map.remove(&gpu_va)` instead of `map.entry()` + variant match.
+    still_in_map: bool,
 }
 
 /// Value stored in [`CounterCacheInner::map`].
@@ -178,6 +182,7 @@ impl KindFifo {
             gpu_va,
             event: Some(event),
             meta,
+            still_in_map: true,
         });
         self.pending += 1;
         seq
@@ -186,6 +191,7 @@ impl KindFifo {
     #[inline]
     fn take_slot_event(&mut self, slot_idx: usize) -> Option<Arc<dyn CounterEvent>> {
         let entry = self.deque.get_mut(slot_idx)?;
+        entry.still_in_map = false;
         let ev = entry.event.take()?;
         self.pending = self.pending.saturating_sub(1);
         Some(ev)
@@ -238,9 +244,12 @@ struct CounterCacheInner {
     /// Total number of live (non-tombstone) entries across all `fifos`.
     pending_writebacks: usize,
     /// Exact per-bit reference counts for [`CounterCache::live_event_bloom`],
-    /// heap-allocated to keep `CounterCache` lean while updating the lock-free
-    /// 16384-bit bloom mask in O(1) with zero stale-bit drift.
-    bloom_counts: Box<[u32]>,
+    /// heap-allocated as `u16` (32 KiB, fitting in L1D) saturating stickily at
+    /// `u16::MAX` until the next empty reset (`live_events == 0`).
+    bloom_counts: Box<[u16]>,
+    /// Set if any slot in `bloom_counts` saturated at `u16::MAX`, triggering a
+    /// full bloom clear once `live_events` returns to `0`.
+    bloom_saturated: bool,
     /// Conservative minimum GPU VA among live `Some(CounterEvent)` entries
     /// (`u64::MAX` when empty; reset only when `live_events == 0`).
     min_live_va: u64,
@@ -255,7 +264,8 @@ impl CounterCacheInner {
             map: CounterMap::default(),
             fifos: std::array::from_fn(|_| KindFifo::default()),
             pending_writebacks: 0,
-            bloom_counts: vec![0u32; BLOOM_BITS].into_boxed_slice(),
+            bloom_counts: vec![0u16; BLOOM_BITS].into_boxed_slice(),
+            bloom_saturated: false,
             min_live_va: u64::MAX,
             max_live_va: 0,
         }
@@ -270,22 +280,6 @@ impl CounterCacheInner {
         } else {
             COUNTER_KIND_OTHER as usize
         }
-    }
-
-    /// Removes the map entry for `gpu_va` if it still points to
-    /// `Pending { kind, seq }`.
-    #[inline]
-    fn remove_pending_map_entry(&mut self, gpu_va: u64, kind: u8, seq: u64) -> bool {
-        if let Entry::Occupied(occ) = self.map.entry(gpu_va) {
-            if matches!(
-                occ.get(),
-                CounterEntry::Pending { kind: k, seq: s } if *k == kind && *s == seq
-            ) {
-                occ.remove();
-                return true;
-            }
-        }
-        false
     }
 
     /// Compacts `fifos[kind_idx]` if empty or sparse (`> 4x + 256` tombstones).
@@ -493,21 +487,31 @@ impl CounterCache {
     #[inline]
     fn record_live_va_added(&self, inner: &mut CounterCacheInner, gpu_va: u64) {
         let (h1, h2) = va_bloom_hashes(gpu_va);
-        inner.bloom_counts[h1] += 1;
-        if inner.bloom_counts[h1] == 1 {
+        let c1 = inner.bloom_counts[h1];
+        if c1 == 0 {
             let word = &self.live_event_bloom[h1 >> 6];
             word.store(
                 word.load(Ordering::Relaxed) | (1u64 << (h1 & 63)),
                 Ordering::Release,
             );
         }
-        inner.bloom_counts[h2] += 1;
-        if inner.bloom_counts[h2] == 1 {
+        let next1 = c1.saturating_add(1);
+        inner.bloom_counts[h1] = next1;
+        if next1 == u16::MAX {
+            inner.bloom_saturated = true;
+        }
+        let c2 = inner.bloom_counts[h2];
+        if c2 == 0 {
             let word = &self.live_event_bloom[h2 >> 6];
             word.store(
                 word.load(Ordering::Relaxed) | (1u64 << (h2 & 63)),
                 Ordering::Release,
             );
+        }
+        let next2 = c2.saturating_add(1);
+        inner.bloom_counts[h2] = next2;
+        if next2 == u16::MAX {
+            inner.bloom_saturated = true;
         }
         if gpu_va < inner.min_live_va {
             inner.min_live_va = gpu_va;
@@ -527,27 +531,55 @@ impl CounterCache {
     }
 
     /// Decrements the two bloom refcounts for `gpu_va` and clears any bit that
-    /// reached zero via plain `store(..., Ordering::Release)`.
+    /// reached zero via plain `store(..., Ordering::Release)`. Counts that
+    /// saturated at `u16::MAX` stay sticky until the next empty reset.
     /// Caller must hold `self.items` lock.
     #[inline]
-    fn clear_bloom_va(&self, bloom_counts: &mut [u32], gpu_va: u64) {
+    fn clear_bloom_va(&self, bloom_counts: &mut [u16], gpu_va: u64) {
         let (h1, h2) = va_bloom_hashes(gpu_va);
-        bloom_counts[h1] -= 1;
-        if bloom_counts[h1] == 0 {
-            let word = &self.live_event_bloom[h1 >> 6];
-            word.store(
-                word.load(Ordering::Relaxed) & !(1u64 << (h1 & 63)),
-                Ordering::Release,
-            );
+        let c1 = bloom_counts[h1];
+        if c1 != u16::MAX && c1 != 0 {
+            let next = c1 - 1;
+            bloom_counts[h1] = next;
+            if next == 0 {
+                let word = &self.live_event_bloom[h1 >> 6];
+                word.store(
+                    word.load(Ordering::Relaxed) & !(1u64 << (h1 & 63)),
+                    Ordering::Release,
+                );
+            }
         }
-        bloom_counts[h2] -= 1;
-        if bloom_counts[h2] == 0 {
-            let word = &self.live_event_bloom[h2 >> 6];
-            word.store(
-                word.load(Ordering::Relaxed) & !(1u64 << (h2 & 63)),
-                Ordering::Release,
-            );
+        let c2 = bloom_counts[h2];
+        if c2 != u16::MAX && c2 != 0 {
+            let next = c2 - 1;
+            bloom_counts[h2] = next;
+            if next == 0 {
+                let word = &self.live_event_bloom[h2 >> 6];
+                word.store(
+                    word.load(Ordering::Relaxed) & !(1u64 << (h2 & 63)),
+                    Ordering::Release,
+                );
+            }
         }
+    }
+
+    /// Clears every non-zero word in [`Self::live_event_bloom`] and zeroes only
+    /// the corresponding `bloom_counts` slots. Caller must hold `self.items`
+    /// lock and guarantee zero live events remain.
+    fn clear_all_bloom_locked(&self, inner: &mut CounterCacheInner) {
+        for (w_idx, word) in self.live_event_bloom.iter().enumerate() {
+            let mut bits = word.load(Ordering::Relaxed);
+            if bits != 0 {
+                word.store(0, Ordering::Release);
+                let base = w_idx << 6;
+                while bits != 0 {
+                    let b = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    inner.bloom_counts[base | b] = 0;
+                }
+            }
+        }
+        inner.bloom_saturated = false;
     }
 
     /// Updates bloom bits, live VA bounds, and atomic counters when a live
@@ -562,6 +594,9 @@ impl CounterCache {
         let new_live = prev_live - 1;
         self.live_events.store(new_live, Ordering::Release);
         if new_live == 0 {
+            if inner.bloom_saturated {
+                self.clear_all_bloom_locked(inner);
+            }
             inner.min_live_va = u64::MAX;
             inner.max_live_va = 0;
             self.min_live_va.store(u64::MAX, Ordering::Release);
@@ -578,6 +613,9 @@ impl CounterCache {
         let new_live = prev_live - removed_events;
         self.live_events.store(new_live, Ordering::Release);
         if new_live == 0 {
+            if inner.bloom_saturated {
+                self.clear_all_bloom_locked(inner);
+            }
             inner.min_live_va = u64::MAX;
             inner.max_live_va = 0;
             self.min_live_va.store(u64::MAX, Ordering::Release);
@@ -1016,6 +1054,8 @@ impl CounterCache {
         std::thread_local! {
             static DRAIN_DROP_SCRATCH: std::cell::RefCell<Vec<Arc<dyn CounterEvent>>> =
                 const { std::cell::RefCell::new(Vec::new()) };
+            static DRAIN_VA_SCRATCH: std::cell::RefCell<Vec<u64>> =
+                const { std::cell::RefCell::new(Vec::new()) };
         }
         let mut to_drop = DRAIN_DROP_SCRATCH.with(|s| {
             s.try_borrow_mut()
@@ -1029,6 +1069,7 @@ impl CounterCache {
         // Phase 0: O(k) drain of any out-of-band immediate-ready GPU VAs via a
         // single `map.entry(va)` probe per key.
         let immediate_overflow = self.immediate_ready.take_overflow();
+        let mut phase0_touched_kinds = 0u8;
         {
             let CounterCacheInner {
                 map,
@@ -1050,6 +1091,7 @@ impl CounterCache {
                                 }
                                 self.clear_bloom_va(bloom_counts, va);
                                 removed_events += 1;
+                                phase0_touched_kinds |= 1u8 << k;
                             }
                         }
                     }
@@ -1057,79 +1099,177 @@ impl CounterCache {
             }
         }
 
-        // Phase 1 + Phase 2 per independent hardware counter kind.
-        let prev_immediate_gen = self.last_immediate_counter_gen.load(Ordering::Acquire);
-        for k in 0..COUNTER_KIND_COUNT {
-            if inner.fifos[k].pending == 0 {
-                if !inner.fifos[k].deque.is_empty() {
-                    inner.fifos[k].head_seq += inner.fifos[k].deque.len() as u64;
-                    inner.fifos[k].deque.clear();
-                }
-                continue;
-            }
-            let kind_u8 = k as u8;
+        // When only `immediate_ready` triggered this sweep (backend `resolved_gen`
+        // is unchanged and `immediate_ready` did not overflow), Phase 0 already
+        // drained every newly ready counter — skip polling all 4 `KindFifo` fronts.
+        let skip_fifo_phases = resolved_gen != u64::MAX
+            && resolved_gen == self.last_flushed_counter_gen.load(Ordering::Acquire)
+            && !immediate_overflow;
 
-            // Phase 1: O(1) front pop for resolved entries and leading tombstones.
-            while let Some(front) = inner.fifos[k].deque.front() {
-                if front.event.is_none() {
-                    inner.fifos[k].deque.pop_front();
-                    inner.fifos[k].head_seq += 1;
+        if skip_fifo_phases {
+            let mut mask = phase0_touched_kinds;
+            while mask != 0 {
+                let k = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                inner.compact_kind_if_sparse(k);
+            }
+        } else {
+            // Phase 1 + Phase 2 per independent hardware counter kind.
+            // When every map entry is a pending writeback (no `EventOnly` entries),
+            // defer per-key `map.remove` + bloom decrements so full drains clear
+            // `inner.map` and `live_event_bloom` in bulk without 500 hash removes.
+            let all_pending_only = inner.map.len() == inner.pending_writebacks;
+            let mut drained_vas = if all_pending_only {
+                let mut v = DRAIN_VA_SCRATCH.with(|s| {
+                    s.try_borrow_mut()
+                        .map_or_else(|_| Vec::new(), |mut slot| std::mem::take(&mut *slot))
+                });
+                v.clear();
+                v
+            } else {
+                Vec::new()
+            };
+            let mut phase12_removed = 0usize;
+            let mut touched_kinds = 0u8;
+            let prev_immediate_gen = self.last_immediate_counter_gen.load(Ordering::Acquire);
+            for k in 0..COUNTER_KIND_COUNT {
+                if inner.fifos[k].pending == 0 {
+                    if !inner.fifos[k].deque.is_empty() {
+                        inner.fifos[k].head_seq += inner.fifos[k].deque.len() as u64;
+                        inner.fifos[k].deque.clear();
+                    }
                     continue;
                 }
-                if !poll_pending_writeback(front, ready) {
-                    break;
-                }
-                let seq = inner.fifos[k].head_seq;
-                if let Some(mut popped) = inner.fifos[k].deque.pop_front() {
-                    inner.fifos[k].head_seq += 1;
-                    inner.fifos[k].pending = inner.fifos[k].pending.saturating_sub(1);
-                    inner.pending_writebacks -= 1;
-                    if let Some(ev) = popped.event.take() {
-                        to_drop.push(ev);
-                    }
-                    if inner.remove_pending_map_entry(popped.gpu_va, kind_u8, seq) {
-                        self.clear_bloom_va(&mut inner.bloom_counts, popped.gpu_va);
-                        removed_events += 1;
-                    }
-                }
-            }
-
-            // Phase 2: In-place tombstoning behind an unresolved front entry
-            // ONLY when this specific kind's immediate-counter lane changed
-            // (or on overflow / unknown generation).
-            let need_tail_scan = inner.fifos[k].deque.len() > 1
-                && (immediate_overflow
-                    || resolved_gen == u64::MAX
-                    || kind_immediate_changed(prev_immediate_gen, immediate_gen, k));
-            if need_tail_scan {
-                for offset in 1..inner.fifos[k].deque.len() {
-                    if !poll_pending_writeback(&inner.fifos[k].deque[offset], ready) {
+                // Phase 1: O(1) front pop for resolved entries and leading tombstones.
+                while let Some(front) = inner.fifos[k].deque.front() {
+                    if front.event.is_none() {
+                        inner.fifos[k].deque.pop_front();
+                        inner.fifos[k].head_seq += 1;
                         continue;
                     }
-                    let gpu_va = inner.fifos[k].deque[offset].gpu_va;
-                    let seq = inner.fifos[k].head_seq + offset as u64;
-                    if let Some(ev) = inner.fifos[k].take_slot_event(offset) {
-                        to_drop.push(ev);
+                    if !poll_pending_writeback(front, ready) {
+                        break;
+                    }
+                    if let Some(mut popped) = inner.fifos[k].deque.pop_front() {
+                        inner.fifos[k].head_seq += 1;
+                        inner.fifos[k].pending = inner.fifos[k].pending.saturating_sub(1);
                         inner.pending_writebacks -= 1;
+                        touched_kinds |= 1u8 << k;
+                        if let Some(ev) = popped.event.take() {
+                            to_drop.push(ev);
+                        }
+                        if popped.still_in_map {
+                            if all_pending_only {
+                                drained_vas.push(popped.gpu_va);
+                                phase12_removed += 1;
+                            } else if inner.map.remove(&popped.gpu_va).is_some() {
+                                self.clear_bloom_va(&mut inner.bloom_counts, popped.gpu_va);
+                                removed_events += 1;
+                            }
+                        }
                     }
-                    if inner.remove_pending_map_entry(gpu_va, kind_u8, seq) {
-                        self.clear_bloom_va(&mut inner.bloom_counts, gpu_va);
-                        removed_events += 1;
+                }
+
+                // Phase 2: In-place tombstoning behind an unresolved front entry
+                // ONLY when this specific kind's immediate-counter lane changed
+                // (or on overflow / unknown generation).
+                let need_tail_scan = inner.fifos[k].deque.len() > 1
+                    && (immediate_overflow
+                        || resolved_gen == u64::MAX
+                        || kind_immediate_changed(prev_immediate_gen, immediate_gen, k));
+                if need_tail_scan {
+                    for offset in 1..inner.fifos[k].deque.len() {
+                        if !poll_pending_writeback(&inner.fifos[k].deque[offset], ready) {
+                            continue;
+                        }
+                        let gpu_va = inner.fifos[k].deque[offset].gpu_va;
+                        let was_in_map = inner.fifos[k].deque[offset].still_in_map;
+                        if let Some(ev) = inner.fifos[k].take_slot_event(offset) {
+                            to_drop.push(ev);
+                            inner.pending_writebacks -= 1;
+                            touched_kinds |= 1u8 << k;
+                        }
+                        if was_in_map {
+                            if all_pending_only {
+                                drained_vas.push(gpu_va);
+                                phase12_removed += 1;
+                            } else if inner.map.remove(&gpu_va).is_some() {
+                                self.clear_bloom_va(&mut inner.bloom_counts, gpu_va);
+                                removed_events += 1;
+                            }
+                        }
                     }
+                }
+
+                if !all_pending_only {
+                    inner.compact_kind_if_sparse(k);
                 }
             }
 
-            inner.compact_kind_if_sparse(k);
+            if all_pending_only {
+                if phase12_removed != 0
+                    && inner.pending_writebacks == 0
+                    && inner.map.len() == phase12_removed
+                {
+                    // Full-drain bulk clear: every live entry drained in this sweep.
+                    inner.map.clear();
+                    if drained_vas.len() <= 32 && !inner.bloom_saturated {
+                        for &va in &drained_vas {
+                            let (h1, h2) = va_bloom_hashes(va);
+                            inner.bloom_counts[h1] = 0;
+                            inner.bloom_counts[h2] = 0;
+                            let w1 = &self.live_event_bloom[h1 >> 6];
+                            if w1.load(Ordering::Relaxed) != 0 {
+                                w1.store(0, Ordering::Release);
+                            }
+                            let w2 = &self.live_event_bloom[h2 >> 6];
+                            if w2.load(Ordering::Relaxed) != 0 {
+                                w2.store(0, Ordering::Release);
+                            }
+                        }
+                    } else {
+                        self.clear_all_bloom_locked(&mut inner);
+                    }
+                    for fifo in &mut inner.fifos {
+                        if !fifo.deque.is_empty() {
+                            fifo.head_seq += fifo.deque.len() as u64;
+                            fifo.deque.clear();
+                        }
+                    }
+                    removed_events += phase12_removed;
+                } else {
+                    for &va in &drained_vas {
+                        if inner.map.remove(&va).is_some() {
+                            self.clear_bloom_va(&mut inner.bloom_counts, va);
+                            removed_events += 1;
+                        }
+                    }
+                    let mut mask = touched_kinds | phase0_touched_kinds;
+                    while mask != 0 {
+                        let k = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        inner.compact_kind_if_sparse(k);
+                    }
+                }
+                drained_vas.clear();
+                if drained_vas.capacity() <= 4096 {
+                    DRAIN_VA_SCRATCH.with(|s| {
+                        if let Ok(mut slot) = s.try_borrow_mut() {
+                            *slot = drained_vas;
+                        }
+                    });
+                }
+            }
         }
 
         if inner.pending_writebacks == 0 {
             self.has_writebacks.store(false, Ordering::Release);
         }
-        if resolved_gen != u64::MAX {
+        if !skip_fifo_phases && resolved_gen != u64::MAX {
             self.last_flushed_counter_gen
                 .store(resolved_gen, Ordering::Release);
         }
-        if immediate_gen != u64::MAX {
+        if !skip_fifo_phases && immediate_gen != u64::MAX {
             self.last_immediate_counter_gen
                 .store(immediate_gen, Ordering::Release);
         }
@@ -2230,7 +2370,7 @@ mod tests {
 
         // Pushing directly through the shared `ImmediateCounterQueue` wakes
         // `needs_writeback_sweep` even with unchanged `resolved_gen == 1` and
-        // drains ONLY index 11 in O(1) (1 Phase-0 poll + 1 Phase-1 front check).
+        // drains ONLY index 11 in Phase 0 (1 poll, zero Phase-1/Phase-2 FIFO polls!).
         events[11].resolve(1111);
         notifier.push(0x60_0000 + 11 * 0x10);
         assert!(cache.needs_writeback_sweep(1));
@@ -2240,7 +2380,7 @@ mod tests {
             (ready[0].gpu_va, ready[0].result),
             (0x60_0000 + 11 * 0x10, 1111)
         );
-        assert_eq!(polls.swap(0, Ordering::Relaxed), 2);
+        assert_eq!(polls.swap(0, Ordering::Relaxed), 1);
         assert!(!cache.needs_writeback_sweep(1));
 
         // Overflowing the 256-slot `ImmediateCounterQueue` sets the overflow
@@ -2259,5 +2399,118 @@ mod tests {
             (0x60_0000 + 14 * 0x10, 1414)
         );
         assert!(!notifier.has_overflow());
+    }
+
+    #[test]
+    fn drain_resolved_writebacks_immediate_only_skips_fifos_and_bulk_clears() {
+        struct PollCountingEvent {
+            polls: Arc<AtomicUsize>,
+            ready: AtomicBool,
+            result: AtomicU64,
+        }
+        impl PollCountingEvent {
+            fn new(polls: Arc<AtomicUsize>) -> Arc<Self> {
+                Arc::new(Self {
+                    polls,
+                    ready: AtomicBool::new(false),
+                    result: AtomicU64::new(0),
+                })
+            }
+            fn resolve(&self, val: u64) {
+                self.result.store(val, Ordering::Release);
+                self.ready.store(true, Ordering::Release);
+            }
+        }
+        impl CounterEvent for PollCountingEvent {
+            fn invalid(&self) -> bool {
+                false
+            }
+            fn set_invalid(&self, _: bool) {}
+            fn reserve_for_host_access(&self) -> bool {
+                false
+            }
+            fn flush(&self) {}
+            fn poll_result(&self) -> Option<u64> {
+                self.polls.fetch_add(1, Ordering::Relaxed);
+                self.ready
+                    .load(Ordering::Acquire)
+                    .then(|| self.result.load(Ordering::Acquire))
+            }
+        }
+
+        let cache = CounterCache::new();
+        let notifier = Arc::clone(cache.immediate_ready_notifier());
+        let polls = Arc::new(AtomicUsize::new(0));
+        let mut all_events = Vec::new();
+        // Populate all 4 counter kinds with 16 entries each (64 total > 32 bulk threshold).
+        for kind_idx in [
+            COUNTER_KIND_SAMPLES_PASSED,
+            COUNTER_KIND_PRIMITIVES_GENERATED,
+            COUNTER_KIND_TRANSFORM_FEEDBACK,
+            COUNTER_KIND_OTHER,
+        ] {
+            let meta = CounterWritebackMeta {
+                ticks: u64::from(kind_idx) + 1,
+                pa: 0x2000,
+                remap_gen: 1,
+                kind_idx,
+            };
+            for i in 0..16u64 {
+                let va = 0x10_0000 + u64::from(kind_idx) * 0x1000 + i * 0x10;
+                let ev = PollCountingEvent::new(Arc::clone(&polls));
+                cache.register_with_writeback(va, Arc::clone(&ev) as _, meta, false);
+                all_events.push((va, ev));
+            }
+        }
+
+        // Prime `last_flushed_counter_gen = 10`.
+        let mut ready = Vec::new();
+        cache.drain_resolved_writebacks(10, PACKED_IMMEDIATE_TAG, &mut ready);
+        assert_eq!(ready.len(), 0);
+        assert_eq!(polls.swap(0, Ordering::Relaxed), 64);
+
+        // Notify ONE interior counter via `immediate_ready_notifier` with
+        // unchanged `resolved_gen == 10`: Phase 0 polls ONLY that 1 entry and
+        // skips polling all 4 `KindFifo` fronts completely!
+        let target_va = all_events[25].0;
+        all_events[25].1.resolve(4242);
+        notifier.push(target_va);
+        cache.drain_resolved_writebacks(10, PACKED_IMMEDIATE_TAG, &mut ready);
+        assert_eq!(ready.len(), 1);
+        assert_eq!((ready[0].gpu_va, ready[0].result), (target_va, 4242));
+        assert_eq!(
+            polls.swap(0, Ordering::Relaxed),
+            1,
+            "immediate-only sweep must skip Phase 1 and Phase 2 across all 4 kinds"
+        );
+
+        // Resolve all remaining 63 entries across all 4 kinds and sweep at bumped
+        // `resolved_gen == 11`: exercises full-drain O(1) bulk clear (`> 32` entries).
+        ready.clear();
+        for (idx, (_, ev)) in all_events.iter().enumerate() {
+            if idx != 25 {
+                ev.resolve(1000 + idx as u64);
+            }
+        }
+        cache.drain_resolved_writebacks(11, PACKED_IMMEDIATE_TAG, &mut ready);
+        assert_eq!(ready.len(), 63);
+        assert!(cache.is_empty());
+        assert!(!cache.has_live_events());
+        assert!(!cache.has_pending_writebacks());
+        assert_eq!(cache.min_live_va.load(Ordering::Acquire), u64::MAX);
+        assert_eq!(cache.max_live_va.load(Ordering::Acquire), 0);
+        {
+            let inner = cache.items.lock();
+            assert_eq!(inner.map.len(), 0);
+            assert_eq!(inner.pending_writebacks, 0);
+            assert!(inner.bloom_counts.iter().all(|&c| c == 0));
+            assert!(
+                cache
+                    .live_event_bloom
+                    .iter()
+                    .all(|w| w.load(Ordering::Acquire) == 0)
+            );
+            assert!(inner.fifos.iter().all(|f| f.deque.is_empty()));
+        }
     }
 }

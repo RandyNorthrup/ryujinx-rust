@@ -803,6 +803,13 @@ impl ForegroundCompiles {
                 && self.idle_us() < Self::COOLDOWN_US)
     }
 
+    /// Clears the post-compile cooldown window for deterministic unit tests.
+    #[cfg(test)]
+    pub(crate) fn clear_cooldown(&self) {
+        self.last_end_us
+            .store(0, std::sync::atomic::Ordering::Release);
+    }
+
     /// Whether a compilation is in flight.
     fn is_active(&self) -> bool {
         self.active.load(std::sync::atomic::Ordering::Acquire) > 0
@@ -4193,7 +4200,7 @@ impl VulkanDevice {
                     return result.inspect_err(|&err| self.note_device_lost(err, context));
                 }
             }
-            if self.is_device_lost() {
+            if self.is_device_lost() || self.is_shutting_down() {
                 return Err(vk::Result::ERROR_DEVICE_LOST);
             }
             if !warned && started.elapsed() >= GPU_WAIT_WARNING {
@@ -5422,8 +5429,10 @@ impl VulkanDevice {
     /// Save the pipeline caches on a worker thread once a burst of compiles is over,
     /// so that a crash or a killed process does not throw its pipelines away.
     ///
-    /// While background workers are still busy, only the caches that have grown a lot are
-    /// written. The rest follows once the workers are done, or at exit.
+    /// While background workers are still busy or occasional foreground compiles prevent a
+    /// long quiet window, periodically checkpoint ripe shards in the background. Serializing
+    /// releases each shard's lock before disk I/O so checkpointing never blocks foreground
+    /// rendering. The rest follows once compiles settle, or at exit.
     fn save_pipeline_cache_when_settled(&self) {
         use std::sync::atomic::Ordering::Relaxed;
         const SETTLE_US: u64 = 5_000_000;
@@ -5433,22 +5442,29 @@ impl VulkanDevice {
         let now_us = u64::try_from(self.epoch_instant.elapsed().as_micros()).unwrap_or(u64::MAX);
         let interval = self.driver_cache.save_interval().as_micros();
         let interval_us = u64::try_from(interval).unwrap_or(u64::MAX);
-        let last_save_us = self.last_cache_save_us.load(Relaxed);
-        if self.foreground_compiles.idle_us() < SETTLE_US
-            || now_us.saturating_sub(last_save_us) < interval_us
-            || self.compiling_pipelines.load(Relaxed) > 0
+        let elapsed_since_save = now_us.saturating_sub(self.last_cache_save_us.load(Relaxed));
+        if elapsed_since_save < interval_us {
+            return;
+        }
+        let prewarm_active =
+            self.compute_prewarm.has_active_workers() || self.graphics_prewarm.has_active_workers();
+        let fully_settled = self.foreground_compiles.idle_us() >= SETTLE_US
+            && self.compiling_pipelines.load(Relaxed) == 0
+            && !prewarm_active;
+        if fully_settled {
+            self.last_cache_save_us.store(now_us, Relaxed);
+            self.save_pipeline_cache_in_background();
+            return;
+        }
+        if self.foreground_compiles.is_busy() && elapsed_since_save < interval_us.saturating_mul(2)
         {
             return;
         }
         self.last_cache_save_us.store(now_us, Relaxed);
-        if self.compute_prewarm.has_active_workers() || self.graphics_prewarm.has_active_workers() {
-            let driver_cache = Arc::clone(&self.driver_cache);
-            self.spawn_background(Box::new(move || {
-                driver_cache.checkpoint();
-            }));
-            return;
-        }
-        self.save_pipeline_cache_in_background();
+        let driver_cache = Arc::clone(&self.driver_cache);
+        self.spawn_background(Box::new(move || {
+            driver_cache.checkpoint();
+        }));
     }
 
     /// Cached host-supported `VERTEX_BUFFER` [`vk::Format`] for a GAL vertex

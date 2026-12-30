@@ -71,8 +71,9 @@ const MAX_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(60);
 /// a checkpoint only writes the shards that have changed enough.
 const SAVE_TIME_SHARE: u32 = 10;
 
-/// RAM that a checkpoint leaves available.
-const CHECKPOINT_SPARE_KIB: u64 = 512 * 1024;
+/// RAM that a checkpoint leaves available. Only one serialized shard buffer is allocated per
+/// save worker thread at a time.
+const CHECKPOINT_SPARE_KIB: u64 = 128 * 1024;
 
 /// Time until a checkpoint that had to be put off is tried again.
 const CHECKPOINT_RETRY: Duration = Duration::from_secs(5);
@@ -375,6 +376,47 @@ const fn load_threads(threads: usize) -> usize {
     if threads <= SMALL_CPU_THREADS { 2 } else { 4 }
 }
 
+/// Number of threads that write dirty shards in parallel during a checkpoint or exit save.
+/// Bounded to `2..=4` so each worker holds at most one serialized shard buffer at a time.
+const fn save_threads(threads: usize, total_ram_kib: Option<u64>) -> usize {
+    if threads <= SMALL_CPU_THREADS || is_small_host_ram(total_ram_kib) {
+        2
+    } else {
+        4
+    }
+}
+
+/// Confirmed newly compiled pipelines without cache byte growth before a shard is treated
+/// as saturated (e.g. NVIDIA silently dropping entries from a dense cache) and rotated.
+const SATURATED_SHARD_PIPELINES: u32 = 16;
+
+/// Lower saturation threshold for dense shards already above [`max_carried_shard_bytes`],
+/// so a shard sitting in the dead zone between carried and hard max size recovers once new
+/// compiles stop growing it without wiping healthy warm shards.
+const DENSE_SHARD_SATURATED_PIPELINES: u32 = 6;
+
+/// Minimum serialized shard size before non-growth after compiles or merges is treated
+/// as driver-cache saturation. Small warm shards (e.g. 2-3 MiB) routinely absorb
+/// already-cached or deduplicated pipeline variants without growing in size and must
+/// never be rotated/wiped for non-growth.
+const fn min_saturated_shard_bytes(carried_limit: u64) -> u64 {
+    carried_limit / 2
+}
+
+/// Unabsorbed compile threshold for a shard currently serializing to `cache_bytes` on a
+/// host with `carried_limit` from [`max_carried_shard_bytes`]. Returns `None` when the
+/// shard is below [`min_saturated_shard_bytes`] so healthy small shards never rotate.
+const fn saturation_threshold_for(cache_bytes: usize, carried_limit: u64) -> Option<u32> {
+    let bytes = cache_bytes as u64;
+    if bytes < min_saturated_shard_bytes(carried_limit) {
+        None
+    } else if bytes > carried_limit {
+        Some(DENSE_SHARD_SATURATED_PIPELINES)
+    } else {
+        Some(SATURATED_SHARD_PIPELINES)
+    }
+}
+
 /// A checkpoint rewrites a shard that has grown by one part in this many.
 const CHECKPOINT_GROWTH: usize = 8;
 
@@ -443,6 +485,12 @@ struct Shard {
     /// Pipelines compiled against `cache` that a checkpoint has not seen in the file yet. Those
     /// that the driver found in `cache` count too, see [`DriverPipelineCache::write_shard`].
     new_pipelines_since_save: AtomicU32,
+    /// Non-empty temporary caches merged into `cache` whose `vkMergePipelineCaches` returned
+    /// `VK_SUCCESS` without increasing `cache_bytes`. Reset when the shard grows or rotates.
+    stalled_merges: AtomicU32,
+    /// Pipelines confirmed to have compiled against `cache` (slow direct compiles or
+    /// post-lookup background compiles) since the last observed growth or rotation.
+    confirmed_compiles: AtomicU32,
 }
 
 impl Shard {
@@ -453,6 +501,8 @@ impl Shard {
             compile_lock: Mutex::new(()),
             file: Mutex::new(None),
             new_pipelines_since_save: AtomicU32::new(0),
+            stalled_merges: AtomicU32::new(0),
+            confirmed_compiles: AtomicU32::new(0),
         }
     }
 
@@ -681,6 +731,11 @@ pub struct DriverPipelineCache {
     /// Always `true` on real Vulkan devices (`new_with_options`) and `false` for mock test
     /// devices (`with_caches` / `serialized`) that do not stub `vkCreatePipelineCache`.
     can_create_temp_cache: bool,
+    /// Serialized byte length of a freshly created empty `VkPipelineCache` on this device
+    /// (the driver's cache header size, or `0` for mock devices).
+    empty_cache_bytes: usize,
+    /// Carried shard size target for this host's RAM (see [`max_carried_shard_bytes`]).
+    carried_shard_bytes: u64,
     /// Lock-free hint that [`Self::pending_merges`] has at least one temporary cache waiting
     /// to be merged into its home shard.
     has_pending_merges: AtomicBool,
@@ -709,13 +764,20 @@ impl DriverPipelineCache {
     /// `serialize_gpl` is what [`Self::serializes_gpl`] returns from then on.
     pub fn new_with_options(device: ash::Device, shards: usize, serialize_gpl: bool) -> Self {
         let info = vk::PipelineCacheCreateInfo::default();
-        let caches = (0..=shards.max(1))
+        let caches: Vec<vk::PipelineCache> = (0..=shards.max(1))
             // SAFETY: valid create info; destroyed by `destroy`.
             .map(|_| unsafe { device.create_pipeline_cache(&info, None) }.unwrap_or_default())
             .collect();
+        let empty_cache_bytes = caches
+            .first()
+            .copied()
+            .filter(|&cache| cache != vk::PipelineCache::null())
+            .and_then(|cache| query_cache_bytes(&device, cache))
+            .unwrap_or(0);
         Self {
             serialize_gpl,
             can_create_temp_cache: true,
+            empty_cache_bytes,
             ..Self::with_caches(device, caches)
         }
     }
@@ -738,6 +800,8 @@ impl DriverPipelineCache {
             stats: PsoStats::default(),
             serialize_gpl: false,
             can_create_temp_cache: false,
+            empty_cache_bytes: 0,
+            carried_shard_bytes: max_carried_shard_bytes(total_host_ram_kib()),
             has_pending_merges: AtomicBool::new(false),
             pending_merges: Mutex::new(Vec::new()),
             gpl_compile_lock: Mutex::new(()),
@@ -1003,28 +1067,131 @@ impl DriverPipelineCache {
         to_merge
     }
 
-    /// Merge and destroy all pending temporary caches targeting `shard_idx`.
+    /// Replace a program shard's `VkPipelineCache` with a fresh empty cache, optionally
+    /// seeding it by merging `seed_caches` before publishing the new handle.
+    ///
+    /// Caller MUST hold `self.shards[shard_idx].in_use.write()`. The primary shard
+    /// (`shard_idx == self.program_shards()`) is never rotated because [`Self::primary`]
+    /// hands out a copy of its handle to `VulkanDevice`.
+    fn rotate_shard_locked(
+        &self,
+        shard_idx: usize,
+        seed_caches: &[vk::PipelineCache],
+    ) -> Option<vk::PipelineCache> {
+        if shard_idx >= self.program_shards() || !self.can_create_temp_cache {
+            return None;
+        }
+        let info = vk::PipelineCacheCreateInfo::default();
+        // SAFETY: valid default create info; installed into `shard.cache` below.
+        let fresh = unsafe { self.device.create_pipeline_cache(&info, None) }
+            .ok()
+            .filter(|&cache| cache != vk::PipelineCache::null())?;
+        if !seed_caches.is_empty() {
+            // SAFETY: `fresh` is newly created and exclusively owned here; `seed_caches` are live.
+            if let Err(err) = unsafe { self.device.merge_pipeline_caches(fresh, seed_caches) } {
+                tracing::warn!(
+                    shard = shard_idx,
+                    sources = seed_caches.len(),
+                    ?err,
+                    "vkMergePipelineCaches failed when seeding rotated pipeline cache shard"
+                );
+            }
+        }
+        let shard = &self.shards[shard_idx];
+        let old = {
+            let mut handle = shard.cache.write();
+            std::mem::replace(&mut *handle, fresh)
+        };
+        if old != vk::PipelineCache::null() {
+            // SAFETY: caller holds `shard.in_use.write()` and `shard.cache` now holds `fresh`,
+            // so no `CacheLease` can still reference `old` (`primary` is excluded above).
+            unsafe { self.device.destroy_pipeline_cache(old, None) };
+        }
+        *shard.file.lock() = None;
+        shard.stalled_merges.store(0, Ordering::Release);
+        shard.confirmed_compiles.store(0, Ordering::Release);
+        Some(fresh)
+    }
+
+    /// Merge and destroy `to_merge` into `self.shards[shard_idx]`, checking the `VkResult`
+    /// and tracking whether non-empty temporary caches actually grew the destination shard.
     ///
     /// Caller MUST hold `self.shards[shard_idx].in_use.write()`, guaranteeing exclusive host
     /// access to the destination `VkPipelineCache` as required by `vkMergePipelineCaches`.
-    #[allow(clippy::significant_drop_tightening)] // Keep `cache` read guard across merge.
-    fn merge_pending_for(&self, shard_idx: usize) {
-        let to_merge = self.take_pending_merges_for(shard_idx);
+    fn merge_temps_into_shard(&self, shard_idx: usize, to_merge: Vec<vk::PipelineCache>) {
         if to_merge.is_empty() {
             return;
         }
-        let handle_guard = self.shards[shard_idx].cache.read();
-        let dst_cache = *handle_guard;
+        let non_empty_sources = to_merge
+            .iter()
+            .filter(|&&temp| {
+                temp != vk::PipelineCache::null()
+                    && self
+                        .cache_bytes(temp)
+                        .is_some_and(|bytes| bytes > self.empty_cache_bytes)
+            })
+            .count();
+        let dst_cache = self.shards[shard_idx].handle();
         if dst_cache != vk::PipelineCache::null() {
+            let before_bytes = self.cache_bytes(dst_cache);
             // SAFETY: `dst_cache` and every handle in `to_merge` are live on `self.device`;
             // caller holds `in_use.write()`, guaranteeing external synchronization on `dst_cache`.
-            let _ = unsafe { self.device.merge_pipeline_caches(dst_cache, &to_merge) };
+            let merge_result = unsafe { self.device.merge_pipeline_caches(dst_cache, &to_merge) };
+            if let Err(err) = merge_result {
+                tracing::warn!(
+                    shard = shard_idx,
+                    sources = to_merge.len(),
+                    non_empty_sources,
+                    ?err,
+                    "vkMergePipelineCaches failed for pipeline cache shard"
+                );
+                if non_empty_sources > 0 {
+                    let _ = self.rotate_shard_locked(shard_idx, &to_merge);
+                }
+            } else {
+                let after_bytes = self.cache_bytes(dst_cache);
+                if let (Some(before), Some(after)) = (before_bytes, after_bytes) {
+                    let shard = &self.shards[shard_idx];
+                    if after > before {
+                        shard.stalled_merges.store(0, Ordering::Release);
+                        shard.confirmed_compiles.store(0, Ordering::Release);
+                    } else if non_empty_sources > 0 {
+                        let added = u32::try_from(non_empty_sources).unwrap_or(u32::MAX);
+                        let stalled = shard
+                            .stalled_merges
+                            .fetch_add(added, Ordering::AcqRel)
+                            .saturating_add(added);
+                        if let Some(threshold) =
+                            saturation_threshold_for(before, self.carried_shard_bytes)
+                        {
+                            if stalled >= threshold {
+                                tracing::warn!(
+                                    shard = shard_idx,
+                                    cache_bytes = before,
+                                    stalled_merges = stalled,
+                                    threshold,
+                                    "pipeline cache shard stopped growing after merges; rotating saturated shard"
+                                );
+                                let _ = self.rotate_shard_locked(shard_idx, &to_merge);
+                            }
+                        }
+                    }
+                }
+            }
         }
-        drop(handle_guard);
         for temp in to_merge {
             // SAFETY: temporary caches are owned exclusively here and are no longer used.
             unsafe { self.device.destroy_pipeline_cache(temp, None) };
         }
+    }
+
+    /// Merge and destroy all pending temporary caches targeting `shard_idx`.
+    ///
+    /// Caller MUST hold `self.shards[shard_idx].in_use.write()`, guaranteeing exclusive host
+    /// access to the destination `VkPipelineCache` as required by `vkMergePipelineCaches`.
+    fn merge_pending_for(&self, shard_idx: usize) {
+        let to_merge = self.take_pending_merges_for(shard_idx);
+        self.merge_temps_into_shard(shard_idx, to_merge);
     }
 
     /// Best-effort non-blocking merge of any pending temporary caches for `shard_idx`.
@@ -1045,19 +1212,8 @@ impl DriverPipelineCache {
         if let Some(idle) = self.shards[shard_idx].in_use.try_write() {
             let mut to_merge = self.take_pending_merges_for(shard_idx);
             to_merge.push(temp);
-            let handle_guard = self.shards[shard_idx].cache.read();
-            let dst_cache = *handle_guard;
-            if dst_cache != vk::PipelineCache::null() {
-                // SAFETY: `dst_cache` and every handle in `to_merge` are live on `self.device`;
-                // `idle` holds `in_use.write()`, guaranteeing external synchronization on `dst_cache`.
-                let _ = unsafe { self.device.merge_pipeline_caches(dst_cache, &to_merge) };
-            }
-            drop(handle_guard);
+            self.merge_temps_into_shard(shard_idx, to_merge);
             drop(idle);
-            for cache in to_merge {
-                // SAFETY: temporary caches are owned exclusively here and are no longer used.
-                unsafe { self.device.destroy_pipeline_cache(cache, None) };
-            }
         } else {
             let mut pending = self.pending_merges.lock();
             pending.push((shard_idx, temp));
@@ -1135,11 +1291,16 @@ impl DriverPipelineCache {
             .try_lease_index(home.shard)
             .or_else(|| self.try_lease_index_for(home.shard, Duration::from_millis(25)));
         if let Some(lease) = lease {
+            let started = Instant::now();
             let created = create(lease.cache(), vk::PipelineCreateFlags::empty());
             if created.is_ok() {
-                self.shards[home.shard]
+                let shard = &self.shards[home.shard];
+                shard
                     .new_pipelines_since_save
                     .fetch_add(1, Ordering::AcqRel);
+                if started.elapsed() >= SLOW_PSO {
+                    shard.confirmed_compiles.fetch_add(1, Ordering::AcqRel);
+                }
             }
             return created;
         }
@@ -1334,9 +1495,13 @@ impl DriverPipelineCache {
     /// Like [`Self::record_compiled`], for one that was compiled against what
     /// [`Self::lease_shard`] returned for its program.
     pub fn record_program_compiled(&self, program_id: u64) {
-        self.shards[self.home(program_id).shard]
+        let shard = &self.shards[self.home(program_id).shard];
+        shard
             .new_pipelines_since_save
             .fetch_add(1, Ordering::AcqRel);
+        if self.can_look_up() {
+            shard.confirmed_compiles.fetch_add(1, Ordering::AcqRel);
+        }
         self.record_compiled();
     }
 
@@ -1406,7 +1571,18 @@ impl DriverPipelineCache {
                 return;
             };
             cache = filled;
+            if file_bytes > self.carried_shard_bytes {
+                tracing::debug!(
+                    ?path,
+                    file_bytes,
+                    carried_limit = self.carried_shard_bytes,
+                    max_bytes,
+                    "loaded dense pipeline cache shard above carried-size target; monitoring for saturation"
+                );
+            }
         }
+        shard.stalled_merges.store(0, Ordering::Release);
+        shard.confirmed_compiles.store(0, Ordering::Release);
         *shard.file.lock() = self.cache_bytes(cache).map(|cache_bytes| FileState {
             file_bytes,
             cache_bytes,
@@ -1448,17 +1624,7 @@ impl DriverPipelineCache {
     /// Serialized size of a cache, or `None` if the driver fails to tell. Asking for it
     /// takes NVIDIA 4 ms at most, even with 1 GiB in the cache.
     fn cache_bytes(&self, cache: vk::PipelineCache) -> Option<usize> {
-        let mut size = 0;
-        // SAFETY: `cache` is live, and without a buffer only its size is written.
-        let result = unsafe {
-            (self.device.fp_v1_0().get_pipeline_cache_data)(
-                self.device.handle(),
-                cache,
-                &raw mut size,
-                std::ptr::null_mut(),
-            )
-        };
-        (result == vk::Result::SUCCESS).then_some(size)
+        query_cache_bytes(&self.device, cache)
     }
 
     /// How long to wait after a save until the next one, based on how long it took.
@@ -1540,8 +1706,16 @@ impl DriverPipelineCache {
             .shards
             .iter()
             .filter_map(|shard| shard.file.lock().map(|file| file.file_bytes))
-            .max();
-        if !has_memory_for_checkpoint(largest.unwrap_or(0), available_memory_kib()) {
+            .max()
+            .unwrap_or(0);
+        let available_kib = available_memory_kib();
+        if !has_memory_for_checkpoint(largest, available_kib) {
+            tracing::debug!(
+                largest_shard_bytes = largest,
+                ?available_kib,
+                spare_kib = CHECKPOINT_SPARE_KIB,
+                "skipping pipeline cache checkpoint due to low available RAM"
+            );
             return false;
         }
         let Some(guard) = self.path.try_lock() else {
@@ -1550,6 +1724,81 @@ impl DriverPipelineCache {
         guard
             .as_deref()
             .is_none_or(|path| self.write_shards(path, SaveScope::Ripe))
+    }
+
+    /// Worker loop for [`Self::run_shard_pass`], claiming shards via `next`.
+    fn run_shard_worker(
+        &self,
+        path: &Path,
+        scope: SaveScope,
+        entries: &[(usize, &Shard)],
+        deadline: Option<Instant>,
+        next: &AtomicUsize,
+    ) -> Vec<(usize, Outcome)> {
+        let mut local = Vec::new();
+        while let Some(&(shard_idx, shard)) = entries.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let outcome = self.write_shard(
+                shard_idx,
+                shard,
+                &self.shard_path(path, shard),
+                scope,
+                deadline,
+            );
+            local.push((shard_idx, outcome));
+        }
+        local
+    }
+
+    /// Run a pass of [`Self::write_shard`] over `entries`, parallelized across up to
+    /// `workers` threads when more than one shard is present.
+    fn run_shard_pass(
+        &self,
+        path: &Path,
+        scope: SaveScope,
+        entries: &[(usize, &Shard)],
+        deadline: Option<Instant>,
+        workers: usize,
+    ) -> Vec<Outcome> {
+        let workers = workers.min(entries.len());
+        if workers <= 1 {
+            return entries
+                .iter()
+                .map(|&(shard_idx, shard)| {
+                    self.write_shard(
+                        shard_idx,
+                        shard,
+                        &self.shard_path(path, shard),
+                        scope,
+                        deadline,
+                    )
+                })
+                .collect();
+        }
+        let next = AtomicUsize::new(0);
+        let mut by_shard: HashMap<usize, Outcome> = HashMap::with_capacity(entries.len());
+        std::thread::scope(|thread_scope| {
+            let handles: Vec<_> = (1..workers)
+                .map(|_| {
+                    thread_scope
+                        .spawn(|| self.run_shard_worker(path, scope, entries, deadline, &next))
+                })
+                .collect();
+            for (shard_idx, outcome) in self.run_shard_worker(path, scope, entries, deadline, &next)
+            {
+                by_shard.insert(shard_idx, outcome);
+            }
+            for handle in handles {
+                if let Ok(local) = handle.join() {
+                    for (shard_idx, outcome) in local {
+                        by_shard.insert(shard_idx, outcome);
+                    }
+                }
+            }
+        });
+        entries
+            .iter()
+            .map(|&(shard_idx, _)| by_shard.get(&shard_idx).copied().unwrap_or(Outcome::Failed))
+            .collect()
     }
 
     /// Write each shard whose file at `path` does not have everything yet, as far as `scope`
@@ -1567,24 +1816,24 @@ impl DriverPipelineCache {
             .enumerate()
             .filter(|(_, shard)| shard.handle() != vk::PipelineCache::null())
             .collect();
-        let write = |shard_idx: usize, shard: &Shard, deadline| {
-            self.write_shard(
-                shard_idx,
-                shard,
-                &self.shard_path(path, shard),
-                scope,
-                deadline,
-            )
-        };
-        let mut outcomes: Vec<Outcome> = shards
-            .iter()
-            .map(|&(shard_idx, shard)| write(shard_idx, shard, None))
-            .collect();
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        let workers = save_threads(threads, total_host_ram_kib());
+        let mut outcomes = self.run_shard_pass(path, scope, &shards, None, workers);
         if let SaveScope::All(deadline) = scope {
-            // Those that did not have to wait are safe by now.
-            for (&(shard_idx, shard), outcome) in shards.iter().zip(&mut outcomes) {
-                if *outcome == Outcome::Busy {
-                    *outcome = write(shard_idx, shard, Some(deadline));
+            // Those that did not have to wait are safe by now; retry any still-busy shards
+            // concurrently so multiple finishing compiles share the exit timeout.
+            let busy_positions: Vec<usize> = outcomes
+                .iter()
+                .enumerate()
+                .filter_map(|(pos, &outcome)| (outcome == Outcome::Busy).then_some(pos))
+                .collect();
+            if !busy_positions.is_empty() {
+                let busy_shards: Vec<(usize, &Shard)> =
+                    busy_positions.iter().map(|&pos| shards[pos]).collect();
+                let retry_outcomes =
+                    self.run_shard_pass(path, scope, &busy_shards, Some(deadline), workers);
+                for (pos, outcome) in busy_positions.into_iter().zip(retry_outcomes) {
+                    outcomes[pos] = outcome;
                 }
             }
         }
@@ -1606,12 +1855,50 @@ impl DriverPipelineCache {
         tried || !outcomes.contains(&Outcome::Busy)
     }
 
+    /// Rotate `shard_idx` if unabsorbed compiles reached its saturation threshold while
+    /// `cache_bytes` stayed unchanged. Returns `(rotated_cache, unabsorbed)`.
+    ///
+    /// Caller MUST hold `self.shards[shard_idx].in_use.write()`.
+    fn maybe_rotate_saturated_locked(
+        &self,
+        shard_idx: usize,
+        path: &Path,
+        cache_bytes: usize,
+        new_pipelines: u32,
+    ) -> (Option<vk::PipelineCache>, u32) {
+        let shard = &self.shards[shard_idx];
+        let stalled = shard.stalled_merges.load(Ordering::Acquire);
+        let confirmed = shard.confirmed_compiles.load(Ordering::Acquire);
+        let unabsorbed = stalled.max(confirmed);
+        if shard_idx < self.program_shards() && self.can_create_temp_cache {
+            if let Some(threshold) = saturation_threshold_for(cache_bytes, self.carried_shard_bytes)
+            {
+                if unabsorbed >= threshold {
+                    tracing::warn!(
+                        shard = shard_idx,
+                        ?path,
+                        cache_bytes,
+                        new_pipelines,
+                        stalled_merges = stalled,
+                        confirmed_compiles = confirmed,
+                        threshold,
+                        "pipeline cache shard failed to grow after new compiles; rotating saturated shard"
+                    );
+                    return (self.rotate_shard_locked(shard_idx, &[]), unabsorbed);
+                }
+            }
+        }
+        (None, unabsorbed)
+    }
+
     /// Pipelines count as compiled even if the driver found them in a cache, which is all
     /// that happens in a session without anything new. Writing them out again would only
     /// wear out the disk.
     ///
-    /// Compiles against the shard get until `deadline` to end, if there is one.
-    #[allow(clippy::significant_drop_tightening)] // The cache stays unused meanwhile.
+    /// Compiles against the shard get until `deadline` to end, if there is one. The
+    /// `shard.in_use` write guard is dropped immediately after serializing
+    /// `vkGetPipelineCacheData` so disk I/O never stalls foreground pipeline creation.
+    #[allow(clippy::significant_drop_tightening)] // `idle` held across serialization, dropped before disk I/O.
     fn write_shard(
         &self,
         shard_idx: usize,
@@ -1620,14 +1907,15 @@ impl DriverPipelineCache {
         scope: SaveScope,
         deadline: Option<Instant>,
     ) -> Outcome {
+        let on_disk = std::fs::metadata(path).map_or(0, |metadata| metadata.len());
         let idle = deadline.map_or_else(
             || shard.in_use.try_write(),
             |deadline| shard.in_use.try_write_until(deadline),
         );
-        let Some(_idle) = idle else {
+        let Some(idle) = idle else {
             return Outcome::Busy;
         };
-        // Merge any temporary caches targeting this shard while `_idle` holds exclusive access.
+        // Merge any temporary caches targeting this shard while `idle` holds exclusive access.
         self.merge_pending_for(shard_idx);
         // The render thread may go on compiling, and that may miss this save.
         let new_pipelines = shard.new_pipelines_since_save.load(Ordering::Acquire);
@@ -1636,39 +1924,84 @@ impl DriverPipelineCache {
                 .new_pipelines_since_save
                 .fetch_sub(new_pipelines, Ordering::AcqRel)
         };
-        // Only `open` replaces it, which does not run during a save, see `path`.
-        let cache = shard.handle();
-        let cache_bytes = self.cache_bytes(cache);
+        // Only `open` or saturation rotation replaces it while `idle` is held.
+        let mut cache = shard.handle();
+        let mut cache_bytes = self.cache_bytes(cache);
+        let mut rotated = false;
         let file = *shard.file.lock();
-        if let (Some(file), Some(cache_bytes)) = (file, cache_bytes) {
-            let on_disk = std::fs::metadata(path).map_or(0, |metadata| metadata.len());
-            if cache_bytes == file.cache_bytes && on_disk == file.file_bytes {
-                count_as_saved();
-                return Outcome::Current;
+        if let (Some(file), Some(bytes)) = (file, cache_bytes) {
+            if bytes > file.cache_bytes {
+                shard.stalled_merges.store(0, Ordering::Release);
+                shard.confirmed_compiles.store(0, Ordering::Release);
+            } else if bytes == file.cache_bytes && on_disk == file.file_bytes {
+                let (fresh, unabsorbed) =
+                    self.maybe_rotate_saturated_locked(shard_idx, path, bytes, new_pipelines);
+                if let Some(fresh) = fresh {
+                    cache = fresh;
+                    cache_bytes = self.cache_bytes(cache);
+                    rotated = true;
+                } else {
+                    if unabsorbed == 0 {
+                        count_as_saved();
+                    }
+                    return Outcome::Current;
+                }
             }
-            let grown = cache_bytes.saturating_sub(file.cache_bytes);
-            let age = file.since.elapsed();
-            let ripe = is_ripe(grown, file.cache_bytes, new_pipelines, age);
-            if matches!(scope, SaveScope::Ripe) && !ripe {
-                return Outcome::Unripe;
+            if !rotated {
+                let grown = bytes.saturating_sub(file.cache_bytes);
+                let ripe = is_ripe(grown, file.cache_bytes, new_pipelines, file.since.elapsed());
+                if matches!(scope, SaveScope::Ripe) && !ripe {
+                    return Outcome::Unripe;
+                }
             }
         }
-        // SAFETY: the cache is live. Reading it needs no exclusive access.
+        // SAFETY: `cache` is live and `idle` prevents concurrent modification or rotation.
         let data = unsafe { self.device.get_pipeline_cache_data(cache) };
-        let Some(data) = data.ok().filter(|data| !data.is_empty()) else {
-            return Outcome::Failed;
+        drop(idle);
+        let data = match data {
+            Ok(data) if !data.is_empty() => data,
+            Ok(_) if rotated => {
+                let _ = std::fs::remove_file(path);
+                if shard.handle() == cache {
+                    *shard.file.lock() = Some(FileState {
+                        file_bytes: 0,
+                        cache_bytes: cache_bytes.unwrap_or(0),
+                        since: Instant::now(),
+                    });
+                }
+                count_as_saved();
+                return Outcome::Written;
+            }
+            _ => return Outcome::Failed,
         };
         if !write_file(path, &data) {
             return Outcome::Failed;
         }
-        *shard.file.lock() = cache_bytes.map(|cache_bytes| FileState {
-            file_bytes: data.len() as u64,
-            cache_bytes,
-            since: Instant::now(),
-        });
+        if shard.handle() == cache {
+            *shard.file.lock() = cache_bytes.map(|cache_bytes| FileState {
+                file_bytes: data.len() as u64,
+                cache_bytes,
+                since: Instant::now(),
+            });
+        }
         count_as_saved();
         Outcome::Written
     }
+}
+
+/// Serialized size of `cache`, or `None` if the driver fails to tell.
+fn query_cache_bytes(device: &ash::Device, cache: vk::PipelineCache) -> Option<usize> {
+    let mut size = 0;
+    // SAFETY: `cache` is live, and without a buffer only its size is written.
+    let result = unsafe {
+        (device.fp_v1_0().get_pipeline_cache_data)(
+            device.handle(),
+            cache,
+            &raw mut size,
+            std::ptr::null_mut(),
+        )
+    };
+    (result == vk::Result::SUCCESS).then_some(size)
 }
 
 /// Whether the file of an earlier version is not worth keeping, given how many programs
@@ -1706,12 +2039,14 @@ mod tests {
 
     use super::{
         CHECKPOINT_AGE, CHECKPOINT_INTERVAL, CHECKPOINT_PIPELINES, CHECKPOINT_RETRY,
-        CHECKPOINT_SPARE_KIB, CheckpointTimer, DriverPipelineCache, LEGACY_MIN_LOOKUPS,
-        LegacyCache, MAX_CHECKPOINT_INTERVAL, MAX_SHARD_BYTES, MAX_VRAM_EXHAUSTED_COOLDOWN,
-        PRUNE_POLICY_VERSION, PsoStats, PsoWork, SHARDS, Shard, VRAM_EXHAUSTED_COOLDOWN,
-        VramPressure, has_memory_for_checkpoint, is_legacy_useless, is_ripe, is_vram_tight,
-        load_threads, max_carried_legacy_bytes, max_carried_shard_bytes, max_shard_bytes,
-        prune_stale_pipeline_caches_for_ram, save_interval, shard_file, spirv_hash, write_file,
+        CHECKPOINT_SPARE_KIB, CheckpointTimer, DENSE_SHARD_SATURATED_PIPELINES,
+        DriverPipelineCache, LEGACY_MIN_LOOKUPS, LegacyCache, MAX_CHECKPOINT_INTERVAL,
+        MAX_SHARD_BYTES, MAX_VRAM_EXHAUSTED_COOLDOWN, PRUNE_POLICY_VERSION, PsoStats, PsoWork,
+        SATURATED_SHARD_PIPELINES, SHARDS, Shard, VRAM_EXHAUSTED_COOLDOWN, VramPressure,
+        has_memory_for_checkpoint, is_legacy_useless, is_ripe, is_vram_tight, load_threads,
+        max_carried_legacy_bytes, max_carried_shard_bytes, max_shard_bytes,
+        prune_stale_pipeline_caches_for_ram, saturation_threshold_for, save_interval, save_threads,
+        shard_file, spirv_hash, write_file,
     };
     use crate::compute_prewarm::{ComputeJob, fake_device, test_shaders};
     use crate::device::VulkanDevice;
@@ -1726,11 +2061,23 @@ mod tests {
         use ash::vk::{self, Handle as _};
         use parking_lot::Mutex;
 
+        /// How `vkMergePipelineCaches` behaves for a `(device, destination)` pair.
+        #[derive(Clone, Copy)]
+        pub enum MergeMode {
+            /// Return `VK_SUCCESS` without appending bytes (simulates a saturated cache).
+            DropWrites,
+            /// Return an error result from `vkMergePipelineCaches`.
+            Fail(vk::Result),
+        }
+
         /// Contents of the live caches, by device and handle.
         static CACHES: Mutex<BTreeMap<(u64, u64), Vec<u8>>> = Mutex::new(BTreeMap::new());
 
         /// Device and destination of each `vkMergePipelineCaches` call.
         static MERGES: Mutex<Vec<(u64, vk::PipelineCache)>> = Mutex::new(Vec::new());
+
+        /// Optional failure / drop-writes overrides per `(device, destination)` cache.
+        static MERGE_MODES: Mutex<BTreeMap<(u64, u64), MergeMode>> = Mutex::new(BTreeMap::new());
 
         unsafe extern "system" fn create(
             device: vk::Device,
@@ -1760,7 +2107,9 @@ mod tests {
             cache: vk::PipelineCache,
             _allocator: *const vk::AllocationCallbacks<'_>,
         ) {
-            CACHES.lock().remove(&(device.as_raw(), cache.as_raw()));
+            let key = (device.as_raw(), cache.as_raw());
+            CACHES.lock().remove(&key);
+            MERGE_MODES.lock().remove(&key);
         }
 
         unsafe extern "system" fn get_data(
@@ -1791,6 +2140,15 @@ mod tests {
         ) -> vk::Result {
             let device = device.as_raw();
             MERGES.lock().push((device, destination));
+            let mode = MERGE_MODES
+                .lock()
+                .get(&(device, destination.as_raw()))
+                .copied();
+            match mode {
+                Some(MergeMode::Fail(err)) => return err,
+                Some(MergeMode::DropWrites) => return vk::Result::SUCCESS,
+                None => {}
+            }
             for index in 0..count as usize {
                 // SAFETY: there are `count` sources.
                 let source = unsafe { *sources.add(index) };
@@ -1846,6 +2204,11 @@ mod tests {
         pub fn merged(id: u64) -> Vec<vk::PipelineCache> {
             let destination = |&(device, cache): &_| (device == id).then_some(cache);
             MERGES.lock().iter().filter_map(destination).collect()
+        }
+
+        /// Override how `vkMergePipelineCaches` behaves when merging into `cache`.
+        pub fn set_merge_mode(id: u64, cache: vk::PipelineCache, mode: MergeMode) {
+            MERGE_MODES.lock().insert((id, cache.as_raw()), mode);
         }
     }
 
@@ -3177,6 +3540,214 @@ mod tests {
 
         // SAFETY: nothing uses the caches anymore.
         unsafe { cache.destroy() };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saturated_shard_rotates_after_stalled_merges_and_persists_new_pipelines() {
+        const DEVICE: u64 = 0xdc10;
+        let dir = temp_dir("saturated_merge");
+        let path = dir.join("vulkan_pso.bin");
+        let mut file = DriverPipelineCache::new_with_options(fake_driver::new(DEVICE), 2, true);
+        // Set a small carried limit so the 100-byte test shard sits above the saturation floor.
+        file.carried_shard_bytes = 128;
+        file.add_program(1, &[(ShaderStage::Compute, vec![1; 16])]);
+        let shard_idx = file.home(1).shard;
+        let shard = &file.shards[shard_idx];
+        let shard_path = file.shard_path(&path, shard);
+        assert!(write_file(&shard_path, &[0x55; 100]));
+        file.open(path);
+
+        let old_handle = shard.handle();
+        fake_driver::set_merge_mode(DEVICE, old_handle, fake_driver::MergeMode::DropWrites);
+        for _ in 0..(SATURATED_SHARD_PIPELINES - 1) {
+            let out = file.create_compute_background(1, |temp| {
+                fake_driver::grow(DEVICE, temp, 32);
+                Some(())
+            });
+            assert_eq!(out, Some(()));
+        }
+        assert_eq!(shard.handle(), old_handle, "below saturation threshold");
+        assert_eq!(
+            shard.stalled_merges.load(Ordering::Acquire),
+            SATURATED_SHARD_PIPELINES - 1
+        );
+
+        // The 16th non-growing merge triggers clean rotation and seeds the fresh cache with
+        // the latest compiled temp cache so newly compiled pipelines persist on disk.
+        let out = file.create_compute_background(1, |temp| {
+            fake_driver::grow(DEVICE, temp, 48);
+            Some(())
+        });
+        assert_eq!(out, Some(()));
+        let rotated_handle = shard.handle();
+        assert_ne!(rotated_handle, old_handle, "saturated shard must rotate");
+        assert_eq!(fake_driver::contents(DEVICE, old_handle), None);
+        assert_eq!(
+            fake_driver::contents(DEVICE, rotated_handle).map(|data| data.len()),
+            Some(48)
+        );
+        assert!(shard.file.lock().is_none());
+        assert_eq!(shard.stalled_merges.load(Ordering::Acquire), 0);
+
+        file.record_program_compiled(1);
+        assert!(file.checkpoint());
+        assert_eq!(
+            std::fs::metadata(&shard_path).expect("saved").len(),
+            48,
+            "fresh shard must replace the dead file on disk"
+        );
+
+        // An explicit `vkMergePipelineCaches` error rotates immediately and preserves `temp`.
+        fake_driver::set_merge_mode(
+            DEVICE,
+            rotated_handle,
+            fake_driver::MergeMode::Fail(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
+        );
+        let out = file.create_compute_background(1, |temp| {
+            fake_driver::grow(DEVICE, temp, 64);
+            Some(())
+        });
+        assert_eq!(out, Some(()));
+        let recovered_handle = shard.handle();
+        assert_ne!(recovered_handle, rotated_handle);
+        assert_eq!(
+            fake_driver::contents(DEVICE, recovered_handle).map(|data| data.len()),
+            Some(64)
+        );
+
+        // SAFETY: nothing uses the caches anymore.
+        unsafe { file.destroy() };
+        assert_eq!(fake_driver::live_caches(DEVICE), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_shard_rotates_saturated_shards_without_wiping_healthy_ones() {
+        const DEVICE: u64 = 0xdc11;
+        // Small healthy warm shards below carried_limit / 2 must never rotate for non-growth.
+        assert_eq!(saturation_threshold_for(1024, 16 * MIB), None);
+        assert_eq!(
+            saturation_threshold_for(usize::try_from(4 * MIB).expect("fits"), 16 * MIB),
+            None
+        );
+        assert_eq!(
+            saturation_threshold_for(usize::try_from(8 * MIB).expect("fits"), 16 * MIB),
+            Some(SATURATED_SHARD_PIPELINES)
+        );
+        assert_eq!(
+            saturation_threshold_for(usize::try_from(16 * MIB).expect("fits"), 16 * MIB),
+            Some(SATURATED_SHARD_PIPELINES)
+        );
+        assert_eq!(
+            saturation_threshold_for(usize::try_from(16 * MIB + 1).expect("fits"), 16 * MIB),
+            Some(DENSE_SHARD_SATURATED_PIPELINES)
+        );
+
+        let dir = temp_dir("saturated_write_shard");
+        let path = dir.join("vulkan_pso.bin");
+        let mut file = DriverPipelineCache::new(fake_driver::new(DEVICE), 1);
+        file.add_program(1, &[(ShaderStage::Compute, vec![2; 16])]);
+        let shard_path = file.shard_path(&path, &file.shards[0]);
+        assert!(write_file(&shard_path, &[0x77; 1024]));
+        file.open(path);
+        file.begin_startup_lookup();
+        assert!(file.finish_startup_lookup());
+
+        // First verify a small warm shard (1 KiB << carried_shard_bytes/2) is NOT wiped even
+        // after >= SATURATED_SHARD_PIPELINES cache-hit / non-growing compiles.
+        let old_handle = file.shards[0].handle();
+        for _ in 0..(SATURATED_SHARD_PIPELINES + 4) {
+            file.record_program_compiled(1);
+        }
+        file.save();
+        assert_eq!(
+            file.shards[0].handle(),
+            old_handle,
+            "small warm shard below saturation floor must not be wiped"
+        );
+        assert_eq!(
+            std::fs::metadata(&shard_path).expect("still there").len(),
+            1024
+        );
+
+        // Now lower `carried_shard_bytes` so the 1 KiB shard sits above the saturation floor
+        // and reset counters to test dense-shard rotation.
+        file.carried_shard_bytes = 2048;
+        file.shards[0]
+            .confirmed_compiles
+            .store(0, Ordering::Release);
+        file.shards[0]
+            .new_pipelines_since_save
+            .store(0, Ordering::Release);
+        let shard = &file.shards[0];
+        for _ in 0..(SATURATED_SHARD_PIPELINES - 1) {
+            file.record_program_compiled(1);
+        }
+        file.save();
+        assert_eq!(shard.handle(), old_handle);
+        assert_eq!(
+            shard.new_pipelines_since_save.load(Ordering::Acquire),
+            SATURATED_SHARD_PIPELINES - 1,
+            "unabsorbed compiles must not be silently discarded"
+        );
+        assert_eq!(
+            std::fs::metadata(&shard_path).expect("still there").len(),
+            1024
+        );
+
+        // One more confirmed compile without byte growth triggers rotation and cleans up the
+        // dead on-disk file.
+        file.record_program_compiled(1);
+        file.save();
+        assert_ne!(shard.handle(), old_handle);
+        assert_eq!(fake_driver::contents(DEVICE, old_handle), None);
+        assert!(
+            !shard_path.exists(),
+            "empty rotated fake shard removes stale file"
+        );
+        assert_eq!(shard.confirmed_compiles.load(Ordering::Acquire), 0);
+        assert_eq!(shard.new_pipelines_since_save.load(Ordering::Acquire), 0);
+
+        // SAFETY: nothing uses the caches anymore.
+        unsafe { file.destroy() };
+        assert_eq!(fake_driver::live_caches(DEVICE), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_write_shards_persists_all_shards_and_respects_save_thread_bounds() {
+        const DEVICE: u64 = 0xdc12;
+        assert_eq!(CHECKPOINT_SPARE_KIB, 128 * 1024);
+        assert_eq!(save_threads(4, RAM_32_GIB), 2);
+        assert_eq!(save_threads(6, RAM_32_GIB), 2);
+        assert_eq!(save_threads(16, RAM_16_GIB), 2);
+        assert_eq!(save_threads(8, RAM_32_GIB), 4);
+        assert_eq!(save_threads(16, None), 4);
+
+        let dir = temp_dir("parallel_save");
+        let path = dir.join("vulkan_pso.bin");
+        let file = DriverPipelineCache::new(fake_driver::new(DEVICE), SHARDS);
+        file.open(path.clone());
+        for (idx, shard) in file.shards.iter().enumerate() {
+            fake_driver::grow(DEVICE, shard.handle(), (idx + 1) * 16);
+        }
+        file.record_compiled();
+        file.save();
+        assert!(!file.has_unsaved());
+        for (idx, shard) in file.shards.iter().enumerate() {
+            let shard_path = file.shard_path(&path, shard);
+            let expected = ((idx + 1) * 16) as u64;
+            assert_eq!(
+                std::fs::metadata(&shard_path).expect("shard written").len(),
+                expected,
+                "shard {idx} mismatch"
+            );
+        }
+
+        // SAFETY: nothing uses the caches anymore.
+        unsafe { file.destroy() };
+        assert_eq!(fake_driver::live_caches(DEVICE), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

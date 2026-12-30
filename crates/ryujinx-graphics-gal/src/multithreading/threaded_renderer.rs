@@ -781,6 +781,7 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
         if self.shutting_down.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.stream.begin_shutdown();
         if let Some(ref hooks) = self.hooks {
             (hooks.begin_shutdown)();
         }

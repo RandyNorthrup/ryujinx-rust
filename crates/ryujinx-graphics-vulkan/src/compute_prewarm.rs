@@ -547,6 +547,15 @@ impl PrewarmState {
         self.compiling.values().filter(|entry| entry.calm).count()
     }
 
+    /// Number of pipelines currently being compiled by background workers (calm or promoted),
+    /// excluding foreground `claim()` reservations.
+    fn active_worker_compiles(&self) -> usize {
+        self.compiling
+            .values()
+            .filter(|entry| entry.calm || entry.promoted)
+            .count()
+    }
+
     /// Mark an in-flight worker compile for `key` as priority-boosted once,
     /// returning its OS thread ID so the caller can raise it to normal priority.
     fn boost_if_worker(&mut self, key: ComputePipelineKey) -> Option<WorkerThreadId> {
@@ -693,8 +702,9 @@ impl Drop for WaiterGuard<'_> {
 
 /// How soon the pipeline a worker compiles is needed.
 enum Urgency<'a> {
-    /// The render thread is about to need it.
-    Promoted,
+    /// The render thread is about to need it. `lowered` keeps the worker at lowered OS
+    /// priority when throttling speculative storm compiles on small CPUs.
+    Promoted { lowered: bool },
     /// Nobody waits for it. Holds the turn at the [`CompileGate`] on small CPUs.
     Calm(#[allow(dead_code)] Option<MutexGuard<'a, ()>>),
     /// The driver cache may already have it. It must not be compiled before that is known.
@@ -800,10 +810,33 @@ impl ComputePrewarmer {
         storm_worker_limit(cpu_threads(), is_limited, memory_gib)
     }
 
+    /// Whether this host has a small CPU (`<= SMALL_CPU_THREADS` hardware threads).
+    fn is_small_cpu(&self) -> bool {
+        self.bg_compile_gate
+            .as_deref()
+            .is_some_and(CompileGate::is_small_cpu)
+    }
+
+    /// Whether speculative storm compiles should throttle to at most one lowered-priority
+    /// worker: on small CPUs while the render thread is actively compiling a pipeline itself
+    /// and not waiting on any background worker.
+    fn should_throttle_speculative_storm(
+        &self,
+        state: &PrewarmState,
+        foreground_busy: bool,
+    ) -> bool {
+        self.is_small_cpu() && foreground_busy && state.waiters.is_empty() && !state.claim_waits
+    }
+
     /// Start workers for the promoted jobs, up to [`Self::storm_limit`]. While the render
     /// thread waits for one of them instead of compiling, another one takes its place if
     /// there is enough memory.
     fn start_storm_workers(self: &Arc<Self>, state: &mut PrewarmState) {
+        if self.should_throttle_speculative_storm(state, self.foreground.is_busy()) {
+            self.start_workers(state, 1);
+            self.changed.notify_all();
+            return;
+        }
         let has_memory = !self.is_vram_exhausted() && !self.is_ram_short();
         let stand_in = usize::from(state.claim_waits && has_memory);
         let limit = self.storm_limit(state) + stand_in;
@@ -1115,7 +1148,7 @@ impl ComputePrewarmer {
                 if !lowered
                     && !matches!(
                         urgency,
-                        Urgency::Promoted | Urgency::LookUp { promoted: true }
+                        Urgency::Promoted { lowered: false } | Urgency::LookUp { promoted: true }
                     )
                 {
                     ryujinx_common::system_interop::lower_current_thread_priority();
@@ -1160,7 +1193,12 @@ impl ComputePrewarmer {
                 }
                 // There may be room for another worker by now.
                 if !worker.state.stopped && !worker.state.queue.is_empty() {
-                    self.start_calm_workers(&mut worker.state);
+                    let busy = self.foreground.is_busy();
+                    if worker.state.is_storm(Instant::now(), busy) && !self.is_vram_exhausted() {
+                        self.start_storm_workers(&mut worker.state);
+                    } else {
+                        self.start_calm_workers(&mut worker.state);
+                    }
                 }
                 self.pause(&mut worker.state);
             }
@@ -1206,6 +1244,19 @@ impl ComputePrewarmer {
                 if let Some(job) = state.next_promoted_look_up(worker_thread) {
                     return Some((job, Urgency::LookUp { promoted: true }));
                 }
+                // On small CPUs (`<= SMALL_CPU_THREADS`), when the render thread is actively
+                // compiling a pipeline itself and not waiting on any background worker, cap
+                // total active background compiles (including any in-flight calm compiles) to
+                // at most one lowered-priority worker so 2-3 normal-priority compiler threads
+                // never contend with guest CPU cores and foreground PSO compilation.
+                if self.should_throttle_speculative_storm(state, busy) {
+                    if state.active_worker_compiles() == 0 {
+                        let job = state.next_promoted_job(worker_thread, false)?;
+                        return Some((job, Urgency::Promoted { lowered: true }));
+                    }
+                    self.changed.wait_for(state, FOREGROUND_POLL);
+                    continue;
+                }
                 // While foreground graphics PSO compilation is active and no render thread is
                 // actively blocked in `claim()`, halve speculative storm concurrency so
                 // background compute builds do not starve foreground frame submission.
@@ -1223,7 +1274,7 @@ impl ComputePrewarmer {
                         return None;
                     }
                     let job = state.next_promoted_job(worker_thread, raised)?;
-                    return Some((job, Urgency::Promoted));
+                    return Some((job, Urgency::Promoted { lowered: false }));
                 }
                 self.changed.wait_for(state, FOREGROUND_POLL);
                 continue;
@@ -2527,7 +2578,10 @@ mod tests {
             assert!(state.begin(key(id)));
         }
         let next = prewarm.next_job(&mut state, None, false);
-        assert!(matches!(next, Some((_, Urgency::Promoted))));
+        assert!(matches!(
+            next,
+            Some((_, Urgency::Promoted { lowered: false }))
+        ));
 
         prewarm.file.vram().report_exhausted(Instant::now());
         assert_eq!(prewarm.workers_out_of_the_way(&state), 0, "VRAM is short");
@@ -2740,7 +2794,10 @@ mod tests {
 
         // Take the first job from it, which it cannot do while the state is locked.
         let next = prewarm.next_job(&mut state, None, false);
-        assert!(matches!(next, Some((_, Urgency::Promoted))));
+        assert!(matches!(
+            next,
+            Some((_, Urgency::Promoted { lowered: false }))
+        ));
         assert!(state.has_storm_compile());
         drop(state);
         std::thread::sleep(Duration::from_millis(60));
@@ -2754,6 +2811,81 @@ mod tests {
             prewarm.storm_limit(&prewarm.state.lock()),
             storm_worker_limit(cpu_threads(), false, host_memory_gib())
         );
+    }
+
+    #[test]
+    fn small_cpu_throttles_speculative_storm_while_foreground_compiles() {
+        let foreground = Arc::new(ForegroundCompiles::default());
+        let prewarm = capped_prewarmer(0xc018, &foreground, 0, Some(gate_with_ram()));
+        let full_limit = prewarm.storm_limit(&prewarm.state.lock());
+        assert!(full_limit >= 2);
+
+        // While foreground compilation is active and nobody waits in `claim()`, a small CPU
+        // caps speculative storm concurrency to at most one lowered-priority worker total
+        // (including any in-flight calm compiles).
+        foreground.begin();
+        let calm_key = {
+            let mut state = prewarm.state.lock();
+            state.last_stall = Some(Instant::now());
+            for id in 1..=10 {
+                assert!(state.push_promoted(job(id)));
+            }
+            assert!(prewarm.should_throttle_speculative_storm(&state, true));
+            prewarm.start_storm_workers(&mut state);
+            assert_eq!(state.workers, 1, "must not spawn multiple storm workers");
+
+            // Even a lowered worker takes the single throttled slot at lowered priority
+            // without spawning a normal-priority replacement thread.
+            let first = prewarm.next_job(&mut state, None, true);
+            let Some((first_job, Urgency::Promoted { lowered: true })) = first else {
+                panic!("expected throttled lowered-priority promoted job");
+            };
+            assert_eq!(state.workers, 1, "no replacement normal-priority worker");
+            assert_eq!(state.active_worker_compiles(), 1);
+            assert_eq!(state.finish(first_job.key, None), (None, false));
+
+            // An active calm compile occupies the single allowed background compile slot.
+            let calm_job = state.next_calm_job(None).expect("calm job");
+            assert_eq!(state.calm_compiles(), 1);
+            assert_eq!(state.active_worker_compiles(), 1);
+            calm_job.key
+        };
+
+        // The spawned worker must stay paused while the calm compile occupies the single
+        // throttled background compile slot.
+        std::thread::sleep(Duration::from_millis(60));
+        {
+            let mut state = prewarm.state.lock();
+            assert_eq!(
+                queued(&state),
+                [3, 4, 5, 6, 7, 8, 9, 10],
+                "in-flight calm compile must block launching a second speculative storm compile"
+            );
+
+            // Once a foreground `claim()` is actively waiting on a worker, full storm
+            // throughput resumes immediately at normal priority.
+            state.add_waiter(calm_key);
+            assert!(!prewarm.should_throttle_speculative_storm(&state, true));
+            let urgent = prewarm.next_job(&mut state, None, false);
+            let Some((urgent_job, Urgency::Promoted { lowered: false })) = urgent else {
+                panic!("expected unthrottled normal-priority promoted job when waiter exists");
+            };
+            state.remove_waiter(calm_key);
+            assert_eq!(state.finish(calm_key, None), (None, false));
+            assert_eq!(state.finish(urgent_job.key, None), (None, false));
+
+            // Immediately after foreground finishes, cooldown still keeps speculative
+            // storm throttled; once cooldown expires, full storm throughput resumes.
+            foreground.end();
+            assert!(foreground.is_busy());
+            assert!(prewarm.should_throttle_speculative_storm(&state, foreground.is_busy()));
+            foreground.clear_cooldown();
+            assert!(!foreground.is_busy());
+            assert!(!prewarm.should_throttle_speculative_storm(&state, foreground.is_busy()));
+            prewarm.start_storm_workers(&mut state);
+            assert_eq!(state.workers, full_limit);
+        }
+        assert!(prewarm.stop(Duration::from_secs(20)));
     }
 
     #[test]
@@ -2818,7 +2950,10 @@ mod tests {
         // Little free VRAM does not matter to them.
         prewarm.file.vram().report_usage(3111, 3299, 0);
         let first = prewarm.next_job(&mut state, None, false);
-        assert!(matches!(first, Some((_, Urgency::Promoted))));
+        assert!(matches!(
+            first,
+            Some((_, Urgency::Promoted { lowered: false }))
+        ));
         prewarm.file.vram().report_exhausted(Instant::now());
         assert!(prewarm.next_job(&mut state, None, false).is_none());
         // The one that is left goes on.

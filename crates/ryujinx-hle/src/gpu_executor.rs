@@ -416,13 +416,22 @@ pub fn start(view: GuestMemoryView) -> Arc<dyn GpuExecutorHandle> {
     start_with_backend(&choice, view).0
 }
 
+/// Bound channel processor state cached on [`ChannelSlot`] after
+/// `bind_channel`, including the pre-interned [`GPFifoDevice`] `processor_id`
+/// and GPU [`MemoryManager`] for lock-free hot GPFIFO submission.
+struct BoundChannel<R: Renderer + 'static> {
+    processor: Arc<ChannelProcessorContext<R>>,
+    processor_id: u16,
+    memory_manager: Arc<MemoryManager>,
+}
+
 /// One GPU channel: created at `/dev/nvhost-gpu` open, its processor context
 /// (the engine set) materializes when `BindChannel` attaches an address space
 /// -- the C# split between `GpuContext.CreateChannel()` (constructor) and
 /// `Channel.BindMemory` (as-gpu `BindChannel`).
 struct ChannelSlot<R: Renderer + 'static> {
     channel: Arc<GpuChannel>,
-    processor: Option<Arc<ChannelProcessorContext<R>>>,
+    bound: Option<BoundChannel<R>>,
 }
 
 /// The live GPU executor (see module docs). Generic over the backend
@@ -836,7 +845,7 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
             id,
             ChannelSlot {
                 channel,
-                processor: None,
+                bound: None,
             },
         );
         id
@@ -890,11 +899,22 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
             eprintln!("[gpu-exec] bind_channel on unknown channel {channel}");
             return;
         };
-        let processor =
-            ChannelProcessorContext::new(Arc::clone(&self.context), gpu_channel, manager, physical);
+        let processor = ChannelProcessorContext::new(
+            Arc::clone(&self.context),
+            gpu_channel,
+            Arc::clone(&manager),
+            physical,
+        );
         processor.initialize_state();
+        let processor_dyn: Arc<dyn FifoProcessor> =
+            Arc::clone(&processor) as Arc<dyn FifoProcessor>;
+        let processor_id = self.device.intern_processor(&processor_dyn);
         if let Some(slot) = self.channels.write().get_mut(&channel) {
-            slot.processor = Some(processor);
+            slot.bound = Some(BoundChannel {
+                processor,
+                processor_id,
+                memory_manager: manager,
+            });
         }
     }
 
@@ -904,7 +924,7 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
             .channels
             .read()
             .get(&channel)
-            .and_then(|s| s.processor.clone());
+            .and_then(|s| s.bound.as_ref().map(|b| Arc::clone(&b.processor)));
         let Some(processor) = processor else {
             eprintln!("[gpu-exec] push_entries on unbound channel {channel}; entries dropped");
             return;
@@ -930,7 +950,7 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
             .channels
             .read()
             .get(&channel)
-            .and_then(|s| s.processor.clone());
+            .and_then(|s| s.bound.as_ref().map(|b| Arc::clone(&b.processor)));
         let Some(processor) = processor else {
             eprintln!("[gpu-exec] host command buffer on unbound channel {channel}; dropped");
             return;
@@ -951,19 +971,20 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
         increment_words: Option<&[u32]>,
     ) {
         static GPU_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let processor = self
-            .channels
-            .read()
-            .get(&channel)
-            .and_then(|s| s.processor.clone());
-        let Some(processor) = processor else {
+        let bound = {
+            let channels = self.channels.read();
+            channels
+                .get(&channel)
+                .and_then(|s| s.bound.as_ref())
+                .map(|b| (b.processor_id, Arc::clone(&b.memory_manager)))
+        };
+        let Some((processor_id, mm)) = bound else {
             eprintln!(
                 "[gpu-exec] submit_gpfifo_batch on unbound channel {channel}; submission dropped"
             );
             return;
         };
         if *GPU_TRACE.get_or_init(|| std::env::var_os("RYUJINX_GPU_TRACE").is_some()) {
-            let mm = processor.memory_manager();
             for &raw in entries {
                 let va = (raw & 0xFFFF_FFFC) | (((raw >> 32) & 0xFF) << 32);
                 let words = (raw >> 42) & 0x1F_FFFF;
@@ -971,9 +992,13 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
                 eprintln!("[gpu-trace] entry va={va:#x} words={words} mapped={mapped}");
             }
         }
-        let processor: Arc<dyn FifoProcessor> = processor;
-        self.device
-            .submit_gpfifo_batch(&processor, wait_words, entries, increment_words);
+        self.device.submit_gpfifo_batch_by_id(
+            processor_id,
+            &mm,
+            wait_words,
+            entries,
+            increment_words,
+        );
     }
 
     fn interrupt(&self) {

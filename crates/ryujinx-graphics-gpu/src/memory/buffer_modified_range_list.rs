@@ -88,15 +88,20 @@ impl InFlightFlushes {
         }
     }
 
+    /// Whether any write-back is currently in flight.
+    #[inline]
+    fn has_any(&self) -> bool {
+        self.count.load(Ordering::Acquire) != 0
+    }
+
     /// Whether a pending write-back overlaps `[address, end_address)`.
     fn overlaps(&self, address: u64, end_address: u64) -> bool {
-        self.count.load(Ordering::Acquire) != 0
-            && Self::any_overlap(&self.spans.lock(), address, end_address)
+        self.has_any() && Self::any_overlap(&self.spans.lock(), address, end_address)
     }
 
     /// Block until no pending write-back overlaps `[address, end_address)`.
     fn wait(&self, address: u64, end_address: u64) {
-        if self.count.load(Ordering::Acquire) == 0 {
+        if !self.has_any() {
             return;
         }
         let mut spans = self.spans.lock();
@@ -289,6 +294,19 @@ impl BufferModifiedRangeList {
     #[must_use]
     pub fn min_sync_number_fast(&self) -> u64 {
         self.min_sync_number.load(Ordering::Acquire)
+    }
+
+    /// Lock-free check for whether no GPU-modified ranges and no in-flight
+    /// write-backs are currently active.
+    ///
+    /// Loads `min_sync_number` before `in_flight`: ranges move from `ranges`
+    /// into `in_flight` (recording `in_flight` before publishing the updated
+    /// `min_sync_number`), never back, so observing both empty guarantees
+    /// neither holds an active entry and every prior write-back has landed.
+    #[inline]
+    #[must_use]
+    pub fn is_empty_fast(&self) -> bool {
+        self.min_sync_number_fast() == u64::MAX && !self.in_flight.has_any()
     }
 
     /// Recomputes and publishes `min_sync_number` from `ranges`.
@@ -692,43 +710,57 @@ impl BufferModifiedRangeList {
     /// Waits for write-backs into the region that are still in flight, so the
     /// loaded guest bytes never predate GPU data that just left the list.
     pub fn exclude_modified_regions(&self, address: u64, size: u64, action: &dyn Fn(u64, u64)) {
+        let end = address.saturating_add(size);
+        if self.is_empty_fast() {
+            if end > address {
+                action(address, end - address);
+            }
+            return;
+        }
         // Compute uncovered sub-ranges under the read lock, then release it
         // BEFORE invoking `action`: `action` (e.g. `Buffer::is_modified`) may
         // read tracked guest pages, trigger a page-fault tracking signal, and
         // re-entrantly call `wait_for_and_flush_ranges` (write lock) on this
         // exact list.
-        let sub_ranges: Vec<(u64, u64)> = {
+        let sub_ranges: Option<Vec<(u64, u64)>> = {
             let ranges = self.ranges.read();
-            let end = address.saturating_add(size);
-            let mut out = Vec::new();
-            let mut current = address;
-
             let first = ranges.partition_point(|r| r.end_address() <= address);
-            for r in &ranges[first..] {
-                if r.address >= end {
-                    break;
-                }
-                if r.address > current {
-                    out.push((current, r.address - current));
-                }
-                let r_end = r.end_address();
-                if r_end > current {
-                    current = r_end;
-                }
-                if current >= end {
-                    break;
-                }
-            }
+            if ranges.get(first).is_none_or(|r| r.address >= end) {
+                None
+            } else {
+                let mut out = Vec::new();
+                let mut current = address;
 
-            if current < end {
-                out.push((current, end - current));
+                for r in &ranges[first..] {
+                    if r.address >= end {
+                        break;
+                    }
+                    if r.address > current {
+                        out.push((current, r.address - current));
+                    }
+                    let r_end = r.end_address();
+                    if r_end > current {
+                        current = r_end;
+                    }
+                    if current >= end {
+                        break;
+                    }
+                }
+
+                if current < end {
+                    out.push((current, end - current));
+                }
+                Some(out)
             }
-            out
         };
-        self.in_flight.wait(address, address.saturating_add(size));
+        self.in_flight.wait(address, end);
 
-        for (addr, len) in sub_ranges {
-            action(addr, len);
+        if let Some(sub_ranges) = sub_ranges {
+            for (addr, len) in sub_ranges {
+                action(addr, len);
+            }
+        } else if end > address {
+            action(address, end - address);
         }
     }
 
@@ -787,6 +819,9 @@ impl BufferModifiedRangeList {
     /// Whether guest memory in `[address, address + size)` is stale: covered by
     /// a modified range, or by a write-back that has not landed yet.
     pub fn is_guest_stale(&self, address: u64, size: u64) -> bool {
+        if self.is_empty_fast() {
+            return false;
+        }
         // The list must be checked first: a range moves from the list to
         // `in_flight`, never back.
         self.has_range(address, size)
@@ -1029,8 +1064,11 @@ impl BufferModifiedRangeList {
                 return false;
             }
             self.invalidate_sig_cache();
-            self.refresh_min_sync(&ranges);
+            // Record in-flight spans BEFORE updating `min_sync_number` so a
+            // lock-free `is_empty_fast()` check can never observe both empty
+            // while a write-back is transitioning out of `ranges`.
             let landing = self.in_flight.begin(&spans);
+            self.refresh_min_sync(&ranges);
             (spans, landing)
         };
         for (addr, len) in spans {
@@ -1242,7 +1280,6 @@ impl BufferModifiedRangeList {
             }
             if !removed.is_empty() {
                 self.invalidate_sig_cache();
-                self.refresh_min_sync(&ranges);
             }
             removed.reverse();
             let mut merged: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
@@ -1255,7 +1292,13 @@ impl BufferModifiedRangeList {
                 }
                 merged.push((addr, len));
             }
+            // Record in-flight spans BEFORE updating `min_sync_number` so a
+            // lock-free `is_empty_fast()` check can never observe both empty
+            // while a write-back is transitioning out of `ranges`.
             let landing = self.in_flight.begin(&merged);
+            if !removed.is_empty() {
+                self.refresh_min_sync(&ranges);
+            }
             (merged, landing, removed, newer)
         };
 
@@ -2346,5 +2389,89 @@ mod tests {
             list.probe_subpage_state(0x1000, 0x1000, 0x1000, 0x1008, 105),
             SubPageRangeState::AllCompletedHit
         );
+    }
+
+    #[test]
+    fn is_empty_fast_tracks_ranges_and_in_flight_transitions() {
+        use std::sync::Barrier;
+
+        let list = make_list(1);
+        assert!(list.is_empty_fast());
+        assert!(!list.is_guest_stale(0x1000, 0x1000));
+
+        // Signal -> non-empty; clear -> empty again.
+        list.signal_modified(0x1000, 0x1000);
+        assert!(!list.is_empty_fast());
+        assert!(list.is_guest_stale(0x1000, 0x1000));
+        assert!(!list.is_guest_stale(0x2000, 0x1000));
+        list.clear(0x1000, 0x1000);
+        assert!(list.is_empty_fast());
+
+        // Signal -> clear_all -> empty again.
+        list.signal_modified(0x2000, 0x1000);
+        assert!(!list.is_empty_fast());
+        list.clear_all();
+        assert!(list.is_empty_fast());
+
+        // While `write_back_completed` has moved the last range into `in_flight`
+        // (`min_sync_number_fast() == u64::MAX`), `is_empty_fast()` MUST stay
+        // `false` until the write-back lands.
+        list.signal_modified(0x1000, 0x1000);
+        assert!(!list.is_empty_fast());
+        let saw_in_flight = AtomicBool::new(false);
+        assert!(list.write_back_completed(0x1000, 0x1000, 1, &|addr, sz| {
+            assert_eq!(list.min_sync_number_fast(), u64::MAX);
+            assert!(!list.is_empty_fast());
+            assert!(list.is_guest_stale(addr, sz));
+            saw_in_flight.store(true, Ordering::Relaxed);
+        }));
+        assert!(saw_in_flight.load(Ordering::Relaxed));
+        assert!(list.is_empty_fast());
+        assert!(!list.is_guest_stale(0x1000, 0x1000));
+
+        // Same invariant across threads during `wait_for_and_flush_ranges_coalesced`.
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let entered_cb = Arc::clone(&entered);
+        let release_cb = Arc::clone(&release);
+        let threaded = Arc::new(BufferModifiedRangeList::new(
+            Box::new(move |_, _, _| {
+                entered_cb.wait();
+                release_cb.wait();
+            }),
+            Box::new(|| 1),
+        ));
+        assert!(threaded.is_empty_fast());
+        threaded.signal_modified(0x4000, 0x1000);
+        assert!(!threaded.is_empty_fast());
+
+        let flusher_list = Arc::clone(&threaded);
+        let flusher = std::thread::spawn(move || {
+            flusher_list.wait_for_and_flush_ranges_coalesced(0x4000, 0x1000, 0, 5, &|_| {});
+        });
+        entered.wait();
+        assert_eq!(threaded.min_sync_number_fast(), u64::MAX);
+        assert!(!threaded.is_empty_fast());
+        assert!(threaded.is_guest_stale(0x4000, 0x1000));
+        release.wait();
+        flusher.join().expect("flusher");
+        assert!(threaded.is_empty_fast());
+
+        // `exclude_modified_regions` fast paths: empty, non-overlapping, and overlapping.
+        let seen = StdMutex::new(Vec::new());
+        let record = |addr, sz| seen.lock().unwrap().push((addr, sz));
+        threaded.exclude_modified_regions(0x4000, 0x2000, &record);
+        assert_eq!(*seen.lock().unwrap(), [(0x4000, 0x2000)]);
+
+        seen.lock().unwrap().clear();
+        threaded.signal_modified(0x5000, 0x100);
+        // Disjoint query hits the zero-allocation no-overlap fast path.
+        threaded.exclude_modified_regions(0x4000, 0x1000, &record);
+        assert_eq!(*seen.lock().unwrap(), [(0x4000, 0x1000)]);
+
+        // Overlapping query still excludes the GPU-modified sub-range.
+        seen.lock().unwrap().clear();
+        threaded.exclude_modified_regions(0x4F00, 0x300, &record);
+        assert_eq!(*seen.lock().unwrap(), [(0x4F00, 0x100), (0x5100, 0x100)]);
     }
 }

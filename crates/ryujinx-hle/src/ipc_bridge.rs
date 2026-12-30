@@ -358,7 +358,7 @@ fn timeout_writes(
     let Some(mut timeout) = timeout else {
         return Vec::new();
     };
-    let mut writes = vec![(ipc_buffer_addr, timeout.reply)];
+    let mut writes = vec![(ipc_buffer_addr, timeout.reply.to_vec())];
     if let Some((address, size)) = out_buffer {
         timeout
             .recv_data
@@ -409,7 +409,7 @@ pub fn dispatch_send_sync_request_ex<'a, M: MemoryManager>(
     dynamic_code_ranges: Option<&DynamicCodeRanges>,
     invalidate_jit: Option<&'a JitRangeInvalidator<'a>>,
 ) -> SendSyncRequestOutcome {
-    let mut request = vec![0u8; IPC_BUFFER_SIZE];
+    let mut request = [0u8; IPC_BUFFER_SIZE];
     memory.read_bytes(ipc_buffer_addr, &mut request);
 
     // Resolve the request's input buffers from guest memory (their bytes live at
@@ -474,7 +474,14 @@ pub fn dispatch_send_sync_request_ex<'a, M: MemoryManager>(
         }
     }
     let mut reply_buffer = [0u8; IPC_BUFFER_SIZE];
-    let reply = bridge_event_handles(server, kernel, pid, &request, &out.reply, &mut reply_buffer);
+    let reply = bridge_event_handles(
+        server,
+        kernel,
+        pid,
+        &request,
+        out.reply.as_slice(),
+        &mut reply_buffer,
+    );
     memory.write_bytes(ipc_buffer_addr, &reply);
     ipc_trace(handle, &request, &reply);
     // Copy receive-buffer output into guest memory at the request's output-buffer
@@ -937,7 +944,7 @@ pub fn dispatch_send_sync_request_threaded<'a>(
             }
         }
     }
-    let reply_slice: &[u8] = rewritten_reply.as_deref().unwrap_or(&out.reply);
+    let reply_slice: &[u8] = rewritten_reply.as_deref().unwrap_or(out.reply.as_slice());
     memory.write(ipc_buffer_addr, reply_slice);
     ipc_trace(handle, &request, reply_slice);
 

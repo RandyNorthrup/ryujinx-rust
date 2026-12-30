@@ -13,8 +13,12 @@
 //! `*ForMultiStream` commands) is a tracked follow-up -- it needs the
 //! multi-stream parameter block and a multi-stream libopus decoder.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
+use parking_lot::Mutex;
 use ryujinx_audio::codec::{
     CodecError, DecodeResult, OpusDecoder, OpusMultiStreamDecoder, is_valid_channel_count,
     is_valid_multi_channel_count, is_valid_number_of_streams, is_valid_sample_rate,
@@ -22,6 +26,10 @@ use ryujinx_audio::codec::{
     work_buffer_size_multistream_ex,
 };
 use ryujinx_audio::integration::AudioMemoryManager;
+
+use crate::services::UNKNOWN_COMMAND;
+use crate::sf::event::ServiceEvent;
+use crate::sf::service::{IpcService, RequestMemory, ServiceContext, ServiceReply};
 
 /// Maximum channel-mapping entries in a multi-stream parameter block.
 const CHANNEL_MAPPING_SIZE: usize = 0x100;
@@ -31,10 +39,20 @@ const MULTISTREAM_MAPPING_OFFSET: usize = 16;
 /// where a flags + reserved field precedes it.
 const MULTISTREAM_MAPPING_OFFSET_EX: usize = 24;
 
-use crate::services::UNKNOWN_COMMAND;
-use crate::sf::event::ServiceEvent;
-use crate::sf::service::{IpcService, RequestMemory, ServiceContext, ServiceReply};
-use parking_lot::Mutex;
+/// Converts interleaved PCM16 samples into little-endian bytes inside a
+/// persistent reusable scratch buffer (zero heap allocations after warmup).
+fn write_pcm_le<'a>(out_bytes_buf: &'a mut Vec<u8>, pcm: &[i16]) -> &'a [u8] {
+    let byte_len = pcm.len().saturating_mul(2);
+    if out_bytes_buf.len() < byte_len {
+        out_bytes_buf.resize(byte_len, 0);
+    }
+    for (dst, &sample) in out_bytes_buf[..byte_len].chunks_exact_mut(2).zip(pcm) {
+        let le = sample.to_le_bytes();
+        dst[0] = le[0];
+        dst[1] = le[1];
+    }
+    &out_bytes_buf[..byte_len]
+}
 
 mod rc {
     use crate::services::result;
@@ -152,11 +170,20 @@ impl DecoderKind {
 pub struct HardwareOpusDecoder {
     decoder: DecoderKind,
     memory: Arc<dyn AudioMemoryManager>,
+    packet_buf: Vec<u8>,
+    pcm_buf: Vec<i16>,
+    out_bytes_buf: Vec<u8>,
 }
 
 impl HardwareOpusDecoder {
-    fn new(decoder: DecoderKind, memory: Arc<dyn AudioMemoryManager>) -> Self {
-        Self { decoder, memory }
+    const fn new(decoder: DecoderKind, memory: Arc<dyn AudioMemoryManager>) -> Self {
+        Self {
+            decoder,
+            memory,
+            packet_buf: Vec::new(),
+            pcm_buf: Vec::new(),
+            out_bytes_buf: Vec::new(),
+        }
     }
 
     /// Decodes one packet from the input buffer into the output buffer. `with_perf`
@@ -177,25 +204,31 @@ impl HardwareOpusDecoder {
 
         let input_len = usize::try_from(in_size).unwrap_or(0);
         let output_len = usize::try_from(out_size).unwrap_or(0);
-        let input = if let Some(data) = ctx.request.send_data.first().filter(|d| !d.is_empty()) {
-            data.clone()
-        } else {
-            let mut buf = vec![0u8; input_len];
-            self.memory.read(in_addr, &mut buf);
-            buf
-        };
-        let mut pcm = vec![0i16; output_len / 2];
+        let input: &[u8] =
+            if let Some(data) = ctx.request.send_data.first().filter(|d| !d.is_empty()) {
+                data.as_slice()
+            } else {
+                if self.packet_buf.len() < input_len {
+                    self.packet_buf.resize(input_len, 0);
+                }
+                self.memory.read(in_addr, &mut self.packet_buf[..input_len]);
+                &self.packet_buf[..input_len]
+            };
+        let pcm_len = output_len / 2;
+        if self.pcm_buf.len() < pcm_len {
+            self.pcm_buf.resize(pcm_len, 0);
+        }
 
-        match self.decoder.decode_interleaved(&input, &mut pcm, reset) {
+        match self
+            .decoder
+            .decode_interleaved(input, &mut self.pcm_buf[..pcm_len], reset)
+        {
             Ok(result) => {
                 let channels = usize::try_from(self.decoder.channel_count()).unwrap_or(0);
-                let written = result.samples.saturating_mul(channels).min(pcm.len());
-                let mut bytes = Vec::with_capacity(written * 2);
-                for &sample in &pcm[..written] {
-                    bytes.extend_from_slice(&sample.to_le_bytes());
-                }
+                let written = result.samples.saturating_mul(channels).min(pcm_len);
+                let bytes = write_pcm_le(&mut self.out_bytes_buf, &self.pcm_buf[..written]);
                 if out_addr != 0 {
-                    self.memory.write(out_addr, &bytes);
+                    self.memory.write(out_addr, bytes);
                 }
 
                 let consumed = u32::try_from(result.consumed).unwrap_or(0);
@@ -207,11 +240,11 @@ impl HardwareOpusDecoder {
                         .first()
                         .is_none_or(|b| b.address == 0)
                     {
-                        bytes
+                        bytes.to_vec()
                     } else {
                         Vec::new()
                     },
-                    ..ServiceReply::ok(decode_reply(consumed, samples, with_perf))
+                    ..decode_reply(consumed, samples, with_perf)
                 }
             }
             Err(error) => ServiceReply::err(codec_result(error)),
@@ -219,26 +252,20 @@ impl HardwareOpusDecoder {
     }
 }
 
-/// Builds the `DecodeInterleaved` reply.
+/// Builds the `DecodeInterleaved` reply inline without heap allocation.
 ///
 /// CMIF stable-sorts output arguments by ascending alignment
 /// (`RawDataOffsetCalculator.CalculateCmif`), so
 /// `(out int consumed, out long timeTaken, out int samples)` packs as
 /// `[consumed: u32 @ 0][samples: u32 @ 4][timeTaken: u64 @ 8]` (16 bytes),
 /// whereas the non-perf form is `[consumed: u32 @ 0][samples: u32 @ 4]` (8 bytes).
-fn decode_reply(consumed: u32, samples: u32, with_perf: bool) -> Vec<u8> {
-    if with_perf {
-        let mut out = vec![0u8; 16];
-        out[0..4].copy_from_slice(&consumed.to_le_bytes());
-        out[4..8].copy_from_slice(&samples.to_le_bytes());
-        // out[8..16] = timeTaken (0).
-        out
-    } else {
-        let mut out = vec![0u8; 8];
-        out[0..4].copy_from_slice(&consumed.to_le_bytes());
-        out[4..8].copy_from_slice(&samples.to_le_bytes());
-        out
-    }
+fn decode_reply(consumed: u32, samples: u32, with_perf: bool) -> ServiceReply {
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&consumed.to_le_bytes());
+    out[4..8].copy_from_slice(&samples.to_le_bytes());
+    // out[8..16] = timeTaken (0).
+    let len = if with_perf { 16 } else { 8 };
+    ServiceReply::ok_inline(&out[..len])
 }
 
 /// Whether the request's first input byte (the `reset` argument) is set.
@@ -255,7 +282,7 @@ impl IpcService for HardwareOpusDecoder {
             // DecodeInterleavedOld / ForMultiStreamOld (no perf, no reset).
             0 | 2 => self.decode_interleaved(ctx, false, false),
             // SetContext / SetContextForMultiStream -- stubbed, as in Ryujinx.
-            1 | 3 => ServiceReply::ok(vec![]),
+            1 | 3 => ServiceReply::ok_empty(),
             // *WithPerf (perf, no reset).
             4 | 5 => self.decode_interleaved(ctx, false, true),
             // *WithPerfAndReset / DecodeInterleaved / ForMultiStream (perf + reset).
@@ -267,33 +294,25 @@ impl IpcService for HardwareOpusDecoder {
 
 /// Shared registry of active Switch 2 `hwopus` V2 async `TransferMemory` sessions.
 ///
-/// Pumped from `ServerManager::tick` so lock-free shared-memory Opus decode rings
-/// execute in real time even when the guest submits requests without IPC calls.
+/// Pumped from `ServerManager::tick` to prune closed sessions without contending
+/// on per-session decoder worker state.
 pub struct HwOpusV2Shared {
     memory: Arc<dyn AudioMemoryManager>,
-    next_session_id: Mutex<u32>,
-    sessions: Mutex<Vec<Arc<Mutex<HwOpusV2AsyncState>>>>,
-    tick_counter: Mutex<u64>,
+    next_session_id: AtomicU32,
+    sessions: Mutex<Vec<Arc<AtomicBool>>>,
+    tick_counter: AtomicU64,
 }
 
 struct HwOpusV2AsyncState {
-    session_id: u32,
-    tmem_va: u64,
-    tmem_size: u64,
-    resp_ring_offset: u64,
-    resp_ring_size: u64,
     client_va: u64,
-    client_size: u64,
     req_ring_offset: u64,
-    req_ring_size: u64,
     in_slot_size: u32,
     out_slot_size: u32,
     max_requests: u32,
     resp_write_index: u32,
     ring_header_initialized: bool,
-    closed: bool,
     completion_event: ServiceEvent,
-    decoders: std::collections::HashMap<u32, DecoderKind>,
+    decoders: HashMap<u32, DecoderKind>,
 }
 
 impl HwOpusV2Shared {
@@ -302,33 +321,31 @@ impl HwOpusV2Shared {
     pub fn new(memory: Arc<dyn AudioMemoryManager>) -> Self {
         Self {
             memory,
-            next_session_id: Mutex::new(1),
+            next_session_id: AtomicU32::new(1),
             sessions: Mutex::new(Vec::new()),
-            tick_counter: Mutex::new(0),
+            tick_counter: AtomicU64::new(0),
         }
     }
 
     fn alloc_session_id(&self) -> u32 {
-        let mut g = self.next_session_id.lock();
-        let id = *g;
-        *g = id.wrapping_add(1).max(1);
-        id
+        self.next_session_id.fetch_add(1, Ordering::Relaxed).max(1)
     }
 
-    fn register(&self, state: Arc<Mutex<HwOpusV2AsyncState>>) {
-        self.sessions.lock().push(state);
+    fn register(&self, closed: Arc<AtomicBool>) {
+        self.sessions.lock().push(closed);
     }
 
     /// Periodic tick driven by `ServerManager::tick`: prunes closed V2 async sessions.
     pub fn tick(&self) {
-        let tick_no = {
-            let mut tc = self.tick_counter.lock();
-            *tc = tc.wrapping_add(1);
-            *tc
-        };
+        let tick_no = self
+            .tick_counter
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
         if tick_no % 256 == 0 {
             let _ = &self.memory;
-            self.sessions.lock().retain(|s| !s.lock().closed);
+            self.sessions
+                .lock()
+                .retain(|closed| !closed.load(Ordering::Acquire));
         }
     }
 }
@@ -593,17 +610,17 @@ impl HardwareOpusDecoderManagerV2 {
             // 0: GetWorkBufferSize(in buf[0x120], bool) -> u32 size.
             0 => self.work_buffer_size_v2(ctx),
             // 1: GetWorkBufferSizeForAudio(u32 max_channels_or_flags, bool) -> u32 size.
-            1 => ServiceReply::ok(0x1_0000u32.to_le_bytes().to_vec()),
+            1 => ServiceReply::ok_u32(0x1_0000),
             // 2 / 3 / 4: OpenHardwareOpusDecoderV2 -> HardwareOpusDecoder (single or multistream).
             2..=4 => {
-                let desc = read_v2_descriptor(self.memory.as_ref(), ctx);
+                let desc = read_v2_descriptor(self.memory.as_ref(), ctx, 0x200);
                 match create_v2_decoder_from_bytes(&desc) {
                     Ok(decoder) => {
                         self.pending.push(Box::new(HardwareOpusDecoder::new(
                             decoder,
                             Arc::clone(&self.memory),
                         )));
-                        ServiceReply::ok(vec![])
+                        ServiceReply::ok_empty()
                     }
                     Err(e) => ServiceReply::err(codec_result(e)),
                 }
@@ -612,7 +629,6 @@ impl HardwareOpusDecoderManagerV2 {
             // -> (u32 session_id, copy_handle Event, sub-object HardwareOpusDecoderV2Session).
             10 | 11 => {
                 let session_id = self.shared_v2.alloc_session_id();
-                let (tmem_va, tmem_size) = tmem_resolved.unwrap_or((0, 0));
                 let u32_at = |idx: usize| -> u32 {
                     ctx.input
                         .get(idx * 4..idx * 4 + 4)
@@ -621,43 +637,36 @@ impl HardwareOpusDecoderManagerV2 {
                 let u64_at = |idx: usize| -> u64 {
                     u64::from(u32_at(idx)) | (u64::from(u32_at(idx + 1)) << 32)
                 };
-                let resp_ring_size = u64::from(u32_at(5));
-                let resp_ring_offset = u64::from(u32_at(6));
-                let req_ring_size = u64::from(u32_at(10));
                 let req_ring_offset = u64::from(u32_at(11));
                 let in_slot_size = u32_at(15);
                 let out_slot_size = u32_at(16);
                 let max_requests = u32_at(17);
                 let client_va = u64_at(26);
-                let client_size = u64_at(28);
+                let is_hwacod_ring =
+                    client_va != 0 && in_slot_size > 0 && out_slot_size >= 2 && max_requests > 0;
                 let event = ServiceEvent::new();
-                let state = Arc::new(Mutex::new(HwOpusV2AsyncState {
-                    session_id,
-                    tmem_va,
-                    tmem_size,
-                    resp_ring_offset,
-                    resp_ring_size,
+                let closed = Arc::new(AtomicBool::new(false));
+                let state = HwOpusV2AsyncState {
                     client_va,
-                    client_size,
                     req_ring_offset,
-                    req_ring_size,
                     in_slot_size,
                     out_slot_size,
                     max_requests,
                     resp_write_index: 0,
                     ring_header_initialized: false,
-                    closed: false,
                     completion_event: event.clone(),
-                    decoders: std::collections::HashMap::new(),
-                }));
-                self.shared_v2.register(Arc::clone(&state));
+                    decoders: HashMap::new(),
+                };
+                self.shared_v2.register(Arc::clone(&closed));
                 self.pending_events.push(event);
                 self.pending
                     .push(Box::new(HardwareOpusDecoderV2Session::new(
                         Arc::clone(&self.memory),
                         state,
+                        closed,
+                        is_hwacod_ring,
                     )));
-                ServiceReply::ok(session_id.to_le_bytes().to_vec())
+                ServiceReply::ok_u32(session_id)
             }
             _ => {
                 tracing::warn!(
@@ -753,21 +762,197 @@ fn create_v2_decoder_from_bytes(desc: &[u8]) -> Result<DecoderKind, CodecError> 
     OpusDecoder::new(48_000, 2).map(DecoderKind::Single)
 }
 
-/// Reads the V2 `0x120`-byte parameter descriptor from `send_data`, `in_buffer(0)`,
-/// or inline `ctx.input`.
-fn read_v2_descriptor(memory: &dyn AudioMemoryManager, ctx: &ServiceContext) -> Vec<u8> {
+/// Reads a V2 parameter descriptor or request buffer from `send_data` (zero-copy
+/// borrow), `in_buffer(0)` (capped at `max_len`), or inline `ctx.input`.
+fn read_v2_descriptor<'a>(
+    memory: &dyn AudioMemoryManager,
+    ctx: &ServiceContext<'a>,
+    max_len: usize,
+) -> Cow<'a, [u8]> {
     if let Some(data) = ctx.request.send_data.first().filter(|d| !d.is_empty()) {
-        return data.clone();
+        return Cow::Borrowed(data.as_slice());
     }
     if let Some((addr, len)) = ctx.request.in_buffer(0) {
-        let n = usize::try_from(len).unwrap_or(0).min(0x200);
+        let n = usize::try_from(len).unwrap_or(0).min(max_len);
         if addr != 0 && n > 0 {
             let mut buf = vec![0u8; n];
             memory.read(addr, &mut buf);
-            return buf;
+            return Cow::Owned(buf);
         }
     }
-    ctx.input.to_vec()
+    Cow::Borrowed(ctx.input)
+}
+
+/// Persistent reusable scratch buffers owned by [`HardwareOpusDecoderV2Session`],
+/// eliminating per-batch packet/PCM/LE-byte heap allocations on hot `SubmitRequests`.
+struct HwOpusV2Scratch {
+    packet_buf: Vec<u8>,
+    pcm_buf: Vec<i16>,
+    out_bytes: Vec<u8>,
+}
+
+impl HwOpusV2Scratch {
+    const fn new() -> Self {
+        Self {
+            packet_buf: Vec::new(),
+            pcm_buf: Vec::new(),
+            out_bytes: Vec::new(),
+        }
+    }
+}
+
+/// Decodes one `hwacod` slot packet into PCM16 and writes little-endian PCM
+/// bytes back to `out_va` using persistent scratch buffers.
+#[allow(clippy::too_many_arguments)]
+fn decode_hwacod_slot(
+    memory: &dyn AudioMemoryManager,
+    decoders: &mut HashMap<u32, DecoderKind>,
+    scratch: &mut HwOpusV2Scratch,
+    in_va: u64,
+    out_va: u64,
+    instance_id: u16,
+    in_size: usize,
+    pcm_cap: usize,
+    reset: bool,
+) -> (u32, u32) {
+    memory.read(in_va, &mut scratch.packet_buf[..in_size]);
+    decoders
+        .get_mut(&u32::from(instance_id))
+        .map_or((0u32, rc::OPUS_BAD_ARG), |decoder| {
+            let channels = usize::try_from(decoder.channel_count()).unwrap_or(2).max(1);
+            let max_pcm = (pcm_cap / channels) * channels;
+            match decoder.decode_interleaved(
+                &scratch.packet_buf[..in_size],
+                &mut scratch.pcm_buf[..max_pcm],
+                reset,
+            ) {
+                Ok(res) => {
+                    let written = res.samples.saturating_mul(channels).min(max_pcm);
+                    let out_bytes =
+                        write_pcm_le(&mut scratch.out_bytes, &scratch.pcm_buf[..written]);
+                    memory.write(out_va, out_bytes);
+                    (u32::try_from(out_bytes.len()).unwrap_or(0), 0u32)
+                }
+                Err(err) => (0u32, codec_result(err)),
+            }
+        })
+}
+
+/// Executes a batch of Switch 2 `nn::codec::hwacod` 16-byte task entries:
+/// `[session_id: u16, instance_id: u16, io_buf_idx: u16, task_seq: u16,
+///   input_size: u32, reset: u8, signal_event: u8, pad: u16]`.
+///
+/// Runs synchronously inline inside `SubmitRequests` using persistent scratch
+/// buffers (zero per-batch heap allocations, zero race between guest
+/// `svcResetSignal` and completion signaling). Reads each Nintendo-framed Opus
+/// packet from `client_va + io_buf_idx * (in_slot_size + out_slot_size)`,
+/// decodes via the slot's real `libopus` instance, writes interleaved PCM16 to
+/// `in_va + in_slot_size`, appends a 64-byte (`0x40`) completion record to the
+/// shared response ring at `client_va + req_ring_offset`, publishes with
+/// `Ordering::Release` before updating the producer `write_index` at `+0x04`,
+/// and signals `completion_event`.
+fn decode_hwacod_16byte_batch(
+    memory: &dyn AudioMemoryManager,
+    st: &mut HwOpusV2AsyncState,
+    scratch: &mut HwOpusV2Scratch,
+    req_bytes: &[u8],
+) {
+    let client_va = st.client_va;
+    let in_slot = u64::from(st.in_slot_size);
+    let out_slot = u64::from(st.out_slot_size);
+    let slot_stride = in_slot.saturating_add(out_slot);
+    let max_req = st.max_requests;
+    if client_va == 0 || in_slot == 0 || out_slot < 2 || max_req == 0 {
+        return;
+    }
+    let ring_base = client_va.wrapping_add(st.req_ring_offset);
+    let ring_capacity = max_req.saturating_add(1);
+    let entries_base = ring_base.wrapping_add(0x80);
+    let in_slot_usize = usize::try_from(in_slot).unwrap_or(0);
+    let out_slot_usize = usize::try_from(out_slot).unwrap_or(0);
+    if scratch.packet_buf.len() < in_slot_usize {
+        scratch.packet_buf.resize(in_slot_usize, 0);
+    }
+    let pcm_cap = out_slot_usize / 2;
+    if scratch.pcm_buf.len() < pcm_cap {
+        scratch.pcm_buf.resize(pcm_cap, 0);
+    }
+    let mut should_signal = false;
+
+    for chunk in req_bytes.chunks_exact(16) {
+        let sess_id = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let instance_id = u16::from_le_bytes([chunk[2], chunk[3]]);
+        let io_buf_idx = u16::from_le_bytes([chunk[4], chunk[5]]);
+        let task_seq = u16::from_le_bytes([chunk[6], chunk[7]]);
+        let in_size = usize::try_from(u32::from_le_bytes([
+            chunk[8], chunk[9], chunk[10], chunk[11],
+        ]))
+        .unwrap_or(0)
+        .min(in_slot_usize);
+        let reset = chunk[12] != 0;
+        if chunk[13] != 0 {
+            should_signal = true;
+        }
+
+        let t0 = std::time::Instant::now();
+        let (out_byte_len, result_code) = if u32::from(io_buf_idx) < max_req && in_size > 0 {
+            let in_va = client_va.wrapping_add(u64::from(io_buf_idx).saturating_mul(slot_stride));
+            let out_va = in_va.wrapping_add(in_slot);
+            decode_hwacod_slot(
+                memory,
+                &mut st.decoders,
+                scratch,
+                in_va,
+                out_va,
+                instance_id,
+                in_size,
+                pcm_cap,
+                reset,
+            )
+        } else {
+            (0u32, rc::INVALID_LENGTH)
+        };
+        let elapsed_ns = u64::try_from(t0.elapsed().as_nanos())
+            .unwrap_or(1_000)
+            .max(1);
+
+        // Write 64-byte (`0x40`) completion record into the shared response ring.
+        let write_idx = st.resp_write_index;
+        let mut resp = [0u8; 64];
+        resp[0..2].copy_from_slice(&sess_id.to_le_bytes());
+        resp[2..4].copy_from_slice(&instance_id.to_le_bytes());
+        resp[4..6].copy_from_slice(&io_buf_idx.to_le_bytes());
+        resp[6..8].copy_from_slice(&task_seq.to_le_bytes());
+        resp[8..16].copy_from_slice(&elapsed_ns.to_le_bytes());
+        resp[16..20].copy_from_slice(&out_byte_len.to_le_bytes());
+        resp[20..24].copy_from_slice(&result_code.to_le_bytes());
+
+        let entry_va = entries_base.wrapping_add(u64::from(write_idx).saturating_mul(0x40));
+        memory.write(entry_va, &resp);
+
+        let next_idx = write_idx.wrapping_add(1);
+        st.resp_write_index = if next_idx >= ring_capacity {
+            0
+        } else {
+            next_idx
+        };
+    }
+
+    // Publish response records before advancing the producer `write_index` at `+0x04`.
+    fence(Ordering::Release);
+    if !st.ring_header_initialized {
+        memory.write(ring_base, &1u32.to_le_bytes());
+        st.ring_header_initialized = true;
+    }
+    memory.write(
+        ring_base.wrapping_add(4),
+        &st.resp_write_index.to_le_bytes(),
+    );
+    fence(Ordering::Release);
+
+    if should_signal {
+        st.completion_event.signal();
+    }
 }
 
 impl IpcService for HardwareOpusDecoderManagerV2 {
@@ -793,32 +978,47 @@ impl IpcService for HardwareOpusDecoderManagerV2 {
     }
 }
 
-/// Switch 2 (`hwopus` V2 cmd `10`/`11`) async hardware Opus decoder session.
+/// Switch 2 (`hwopus` V2 cmd `10`/`11`) hardware Opus decoder session.
 ///
 /// Maintains a slot table of real `libopus` single- and multi-stream decoders
 /// (`InitializeDecoder` / `FinalizeDecoder`) and executes batched Opus decode
-/// requests on `SubmitRequests` (cmd `10`) or shared `TransferMemory` rings,
-/// writing decoded PCM16 and out-status headers back to guest memory before
-/// signaling `completion_event`.
+/// requests synchronously inline on `SubmitRequests` (cmd `10`) using
+/// persistent reusable scratch buffers, writing decoded PCM16 and out-status
+/// headers back to guest memory with `Ordering::Release` before signaling
+/// `completion_event`.
 pub struct HardwareOpusDecoderV2Session {
     memory: Arc<dyn AudioMemoryManager>,
-    state: Arc<Mutex<HwOpusV2AsyncState>>,
+    state: HwOpusV2AsyncState,
+    closed: Arc<AtomicBool>,
+    is_hwacod_ring: bool,
+    scratch: HwOpusV2Scratch,
 }
 
 impl Drop for HardwareOpusDecoderV2Session {
     fn drop(&mut self) {
-        self.state.lock().closed = true;
+        self.closed.store(true, Ordering::Release);
     }
 }
 
 impl HardwareOpusDecoderV2Session {
-    fn new(memory: Arc<dyn AudioMemoryManager>, state: Arc<Mutex<HwOpusV2AsyncState>>) -> Self {
-        Self { memory, state }
+    const fn new(
+        memory: Arc<dyn AudioMemoryManager>,
+        state: HwOpusV2AsyncState,
+        closed: Arc<AtomicBool>,
+        is_hwacod_ring: bool,
+    ) -> Self {
+        Self {
+            memory,
+            state,
+            closed,
+            is_hwacod_ring,
+            scratch: HwOpusV2Scratch::new(),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn decode_one_request(
-        &self,
+        &mut self,
         slot_id: u32,
         in_va: u64,
         in_len: usize,
@@ -830,29 +1030,33 @@ impl HardwareOpusDecoderV2Session {
         if in_va == 0 || in_len == 0 || out_va == 0 || out_len < 2 {
             return;
         }
-        let mut packet = vec![0u8; in_len.min(1024 * 1024)];
-        self.memory.read(in_va, &mut packet);
-        let (channels, pcm, decode_res) = {
-            let mut st_guard = self.state.lock();
-            let Some(decoder) = st_guard.decoders.get_mut(&slot_id) else {
-                drop(st_guard);
-                return;
-            };
-            let channels = usize::try_from(decoder.channel_count()).unwrap_or(2).max(1);
-            let max_pcm = (out_len / 2 / channels) * channels;
-            let mut pcm = vec![0i16; max_pcm];
-            let res = decoder.decode_interleaved(&packet, &mut pcm, reset);
-            drop(st_guard);
-            (channels, pcm, res)
+        let read_len = in_len.min(1024 * 1024);
+        if self.scratch.packet_buf.len() < read_len {
+            self.scratch.packet_buf.resize(read_len, 0);
+        }
+        self.memory
+            .read(in_va, &mut self.scratch.packet_buf[..read_len]);
+        let Some(decoder) = self.state.decoders.get_mut(&slot_id) else {
+            return;
         };
+        let channels = usize::try_from(decoder.channel_count()).unwrap_or(2).max(1);
+        let max_pcm = (out_len / 2 / channels) * channels;
+        if self.scratch.pcm_buf.len() < max_pcm {
+            self.scratch.pcm_buf.resize(max_pcm, 0);
+        }
+        let decode_res = decoder.decode_interleaved(
+            &self.scratch.packet_buf[..read_len],
+            &mut self.scratch.pcm_buf[..max_pcm],
+            reset,
+        );
         match decode_res {
             Ok(res) => {
-                let written = res.samples.saturating_mul(channels).min(pcm.len());
-                let mut bytes = Vec::with_capacity(written * 2);
-                for &s in &pcm[..written] {
-                    bytes.extend_from_slice(&s.to_le_bytes());
-                }
-                self.memory.write(out_va, &bytes);
+                let written = res.samples.saturating_mul(channels).min(max_pcm);
+                let bytes = write_pcm_le(
+                    &mut self.scratch.out_bytes,
+                    &self.scratch.pcm_buf[..written],
+                );
+                self.memory.write(out_va, bytes);
                 if status_va != 0 {
                     let mut st = [0u8; 16];
                     st[0..4].copy_from_slice(&0u32.to_le_bytes()); // Result = Success
@@ -872,126 +1076,6 @@ impl HardwareOpusDecoderV2Session {
             }
         }
     }
-    /// Executes a batch of Switch 2 `nn::codec::hwacod` 16-byte task entries:
-    /// `[session_id: u16, instance_id: u16, io_buf_idx: u16, task_seq: u16,
-    ///   input_size: u32, reset: u8, signal_event: u8, pad: u16]`.
-    ///
-    /// Reads each Nintendo-framed Opus packet from
-    /// `client_va + io_buf_idx * (in_slot_size + out_slot_size)`, decodes via
-    /// the slot's real `libopus` instance, writes interleaved PCM16 to
-    /// `in_va + in_slot_size`, appends a 64-byte (`0x40`) completion record to
-    /// the shared response ring at `client_va + req_ring_offset`, updates the
-    /// producer `write_index` at `+0x04`, and signals `completion_event`.
-    fn decode_hwacod_16byte_batch(&self, req_bytes: &[u8]) {
-        let mut st = self.state.lock();
-        let client_va = st.client_va;
-        let in_slot = u64::from(st.in_slot_size);
-        let out_slot = u64::from(st.out_slot_size);
-        let slot_stride = in_slot.saturating_add(out_slot);
-        let max_req = st.max_requests;
-        if client_va == 0 || in_slot == 0 || out_slot < 2 || max_req == 0 {
-            return;
-        }
-        let ring_base = client_va.wrapping_add(st.req_ring_offset);
-        let ring_capacity = max_req.saturating_add(1);
-        let entries_base = ring_base.wrapping_add(0x80);
-        let in_slot_usize = usize::try_from(in_slot).unwrap_or(0);
-        let out_slot_usize = usize::try_from(out_slot).unwrap_or(0);
-        let mut packet_buf = vec![0u8; in_slot_usize];
-        let mut pcm_buf = vec![0i16; out_slot_usize / 2];
-        let mut out_bytes_buf = Vec::with_capacity(out_slot_usize);
-        let mut should_signal = false;
-
-        for chunk in req_bytes.chunks_exact(16) {
-            let sess_id = u16::from_le_bytes([chunk[0], chunk[1]]);
-            let instance_id = u16::from_le_bytes([chunk[2], chunk[3]]);
-            let io_buf_idx = u16::from_le_bytes([chunk[4], chunk[5]]);
-            let task_seq = u16::from_le_bytes([chunk[6], chunk[7]]);
-            let in_size = usize::try_from(u32::from_le_bytes([
-                chunk[8], chunk[9], chunk[10], chunk[11],
-            ]))
-            .unwrap_or(0)
-            .min(in_slot_usize);
-            let reset = chunk[12] != 0;
-            if chunk[13] != 0 {
-                should_signal = true;
-            }
-
-            let t0 = std::time::Instant::now();
-            let (out_byte_len, result_code) = if u32::from(io_buf_idx) < max_req && in_size > 0 {
-                let in_va =
-                    client_va.wrapping_add(u64::from(io_buf_idx).saturating_mul(slot_stride));
-                let out_va = in_va.wrapping_add(in_slot);
-                self.memory.read(in_va, &mut packet_buf[..in_size]);
-
-                st.decoders.get_mut(&u32::from(instance_id)).map_or(
-                    (0u32, rc::OPUS_BAD_ARG),
-                    |decoder| {
-                        let channels = usize::try_from(decoder.channel_count()).unwrap_or(2).max(1);
-                        let max_pcm = (out_slot_usize / 2 / channels) * channels;
-                        match decoder.decode_interleaved(
-                            &packet_buf[..in_size],
-                            &mut pcm_buf[..max_pcm],
-                            reset,
-                        ) {
-                            Ok(res) => {
-                                let written = res.samples.saturating_mul(channels).min(max_pcm);
-                                out_bytes_buf.clear();
-                                for &s in &pcm_buf[..written] {
-                                    out_bytes_buf.extend_from_slice(&s.to_le_bytes());
-                                }
-                                self.memory.write(out_va, &out_bytes_buf);
-                                (u32::try_from(out_bytes_buf.len()).unwrap_or(0), 0u32)
-                            }
-                            Err(err) => (0u32, codec_result(err)),
-                        }
-                    },
-                )
-            } else {
-                (0u32, rc::INVALID_LENGTH)
-            };
-            let elapsed_ns = u64::try_from(t0.elapsed().as_nanos())
-                .unwrap_or(1_000)
-                .max(1);
-
-            // Write 64-byte (`0x40`) completion record into the shared response ring.
-            let write_idx = st.resp_write_index;
-            let mut resp = [0u8; 64];
-            resp[0..2].copy_from_slice(&sess_id.to_le_bytes());
-            resp[2..4].copy_from_slice(&instance_id.to_le_bytes());
-            resp[4..6].copy_from_slice(&io_buf_idx.to_le_bytes());
-            resp[6..8].copy_from_slice(&task_seq.to_le_bytes());
-            resp[8..16].copy_from_slice(&elapsed_ns.to_le_bytes());
-            resp[16..20].copy_from_slice(&out_byte_len.to_le_bytes());
-            resp[20..24].copy_from_slice(&result_code.to_le_bytes());
-
-            let entry_va = entries_base.wrapping_add(u64::from(write_idx).saturating_mul(0x40));
-            self.memory.write(entry_va, &resp);
-
-            let next_idx = write_idx.wrapping_add(1);
-            st.resp_write_index = if next_idx >= ring_capacity {
-                0
-            } else {
-                next_idx
-            };
-        }
-
-        // Publish response records before advancing the producer `write_index` at `+0x04`.
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-        if !st.ring_header_initialized {
-            self.memory.write(ring_base, &1u32.to_le_bytes());
-            st.ring_header_initialized = true;
-        }
-        self.memory.write(
-            ring_base.wrapping_add(4),
-            &st.resp_write_index.to_le_bytes(),
-        );
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-
-        if should_signal {
-            st.completion_event.signal();
-        }
-    }
 }
 
 impl IpcService for HardwareOpusDecoderV2Session {
@@ -1003,11 +1087,11 @@ impl IpcService for HardwareOpusDecoderV2Session {
                     .input
                     .get(0..4)
                     .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or([0; 4])));
-                let desc = read_v2_descriptor(self.memory.as_ref(), ctx);
+                let desc = read_v2_descriptor(self.memory.as_ref(), ctx, 0x200);
                 match create_v2_decoder_from_bytes(&desc) {
                     Ok(decoder) => {
-                        self.state.lock().decoders.insert(slot_id, decoder);
-                        ServiceReply::ok(vec![])
+                        self.state.decoders.insert(slot_id, decoder);
+                        ServiceReply::ok_empty()
                     }
                     Err(e) => ServiceReply::err(codec_result(e)),
                 }
@@ -1018,31 +1102,20 @@ impl IpcService for HardwareOpusDecoderV2Session {
                     .input
                     .get(0..4)
                     .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or([0; 4])));
-                self.state.lock().decoders.remove(&slot_id);
-                ServiceReply::ok(vec![])
+                self.state.decoders.remove(&slot_id);
+                ServiceReply::ok_empty()
             }
             // 10: SubmitRequests(in buf descriptors; optional out buf for direct PCM).
             10 => {
-                let req_bytes = read_v2_descriptor(self.memory.as_ref(), ctx);
-                let is_hwacod_ring = {
-                    let st = self.state.lock();
-                    let _ = (
-                        st.tmem_va,
-                        st.tmem_size,
-                        st.resp_ring_offset,
-                        st.resp_ring_size,
-                        st.client_size,
-                        st.req_ring_size,
-                        st.session_id,
+                let req_bytes = read_v2_descriptor(self.memory.as_ref(), ctx, 64 * 1024);
+                if self.is_hwacod_ring && req_bytes.len() >= 16 && req_bytes.len() % 16 == 0 {
+                    decode_hwacod_16byte_batch(
+                        self.memory.as_ref(),
+                        &mut self.state,
+                        &mut self.scratch,
+                        &req_bytes,
                     );
-                    st.client_va != 0
-                        && st.in_slot_size > 0
-                        && st.out_slot_size > 0
-                        && st.max_requests > 0
-                };
-                if is_hwacod_ring && req_bytes.len() >= 16 && req_bytes.len() % 16 == 0 {
-                    self.decode_hwacod_16byte_batch(&req_bytes);
-                    return ServiceReply::ok(vec![]);
+                    return ServiceReply::ok_empty();
                 }
                 // Fallback: 40-byte pointer-based async request structs or inline IPC buffer pair.
                 if req_bytes.len() >= 40 && req_bytes.len() % 40 == 0 {
@@ -1089,8 +1162,8 @@ impl IpcService for HardwareOpusDecoderV2Session {
                         reset,
                     );
                 }
-                self.state.lock().completion_event.signal();
-                ServiceReply::ok(vec![])
+                self.state.completion_event.signal();
+                ServiceReply::ok_empty()
             }
             _ => {
                 tracing::warn!(
@@ -1416,13 +1489,15 @@ mod tests {
         assert_eq!(out_u32_at(&reply_perf, 3), 0);
     }
 
-    /// E2E: Switch 2 `hwopus` V2 (`nn::codec::hwacod`) async session decodes a
-    /// 5-task (80-byte, divisible by both 16 and 40) batch of 16-byte requests
-    /// from the interleaved `client_va` I/O pool, writes non-silent PCM16 to
-    /// each slot's output region, populates the 64-byte response ring at
-    /// `client_va + req_ring_offset + 0x80`, and advances `write_index` at `+0x04`.
-    #[test]
-    fn hwopus_v2_async_16byte_ring_decodes_real_opus() {
+    struct V2AsyncFixture {
+        memory: Arc<dyn AudioMemoryManager>,
+        server: ServerManager,
+        session: u32,
+        completion_event: u32,
+        submit: Vec<u8>,
+    }
+
+    fn setup_v2_async_session() -> V2AsyncFixture {
         let mem_size = 0x40_000usize;
         let memory: Arc<dyn AudioMemoryManager> =
             Arc::new(FlatMemory(Mutex::new(vec![0u8; mem_size])));
@@ -1437,13 +1512,10 @@ mod tests {
             .unwrap()
             .move_handles[0];
 
-        // Open HardwareOpusDecoderManagerV2 via cmd 100.
         let reply = server.process(hwopus, &req(100, &[])).unwrap();
         assert_eq!(out_result(&reply), 0);
         let mgr_v2 = HipcMessage::parse(&reply).unwrap().move_handles[0];
 
-        // Open async session via cmd 10 with 8 interleaved I/O slots (1536 in + 3840 out)
-        // and response ring at client_va + 0x10000 (size 0x2000).
         let client_va = 0x1_0000u64;
         let in_slot_size = 1536u32;
         let out_slot_size = 3840u32;
@@ -1466,9 +1538,10 @@ mod tests {
         let reply = server.process(mgr_v2, &req(10, &cfg_bytes)).unwrap();
         assert_eq!(out_result(&reply), 0);
         let session_id = out_u32_at(&reply, 0);
-        let session = HipcMessage::parse(&reply).unwrap().move_handles[0];
+        let open_msg = HipcMessage::parse(&reply).unwrap();
+        let session = open_msg.move_handles[0];
+        let completion_event = open_msg.copy_handles[0];
 
-        // Initialize stereo 48 kHz decoder slot 0 (hwacod V2 single-stream mode=1).
         let mut desc = vec![0u8; 0x120];
         desc[0..4].copy_from_slice(&1u32.to_le_bytes()); // mode = 1 (single-stream)
         desc[8..12].copy_from_slice(&48_000u32.to_le_bytes());
@@ -1484,7 +1557,6 @@ mod tests {
         .encode();
         assert_eq!(out_result(&server.process(session, &init_msg).unwrap()), 0);
 
-        // Encode 5 consecutive 960-sample stereo sine-wave frames into slots 0..5.
         let mut encoder =
             opus::Encoder::new(48_000, opus::Channels::Stereo, opus::Application::Audio).unwrap();
         let stride = u64::from(in_slot_size + out_slot_size);
@@ -1507,7 +1579,6 @@ mod tests {
             framed.extend_from_slice(&pkt[..n]);
             memory.write(client_va + u64::from(slot) * stride, &framed);
 
-            // 16-byte hwacod task descriptor.
             tasks.extend_from_slice(&u16::try_from(session_id).unwrap().to_le_bytes());
             tasks.extend_from_slice(&0u16.to_le_bytes()); // instance_id = 0
             tasks.extend_from_slice(&slot.to_le_bytes()); // io_buf_idx = slot
@@ -1527,28 +1598,65 @@ mod tests {
             ..HipcMessage::default()
         }
         .encode();
-        assert_eq!(out_result(&server.process(session, &submit).unwrap()), 0);
+        V2AsyncFixture {
+            memory,
+            server,
+            session,
+            completion_event,
+            submit,
+        }
+    }
 
-        // Verify response ring write_index advanced to 5 and all 5 entries have 3840 bytes & Result=0.
+    /// E2E: Switch 2 `hwopus` V2 (`nn::codec::hwacod`) session decodes a 5-task
+    /// (80-byte, divisible by both 16 and 40) batch of 16-byte requests
+    /// synchronously inline inside `SubmitRequests`, initializes `ring_base + 0`
+    /// to `1`, advances `write_index` at `+0x04` to `5`, writes non-silent PCM16
+    /// to each slot's output region, populates the 64-byte response ring at
+    /// `client_va + req_ring_offset + 0x80`, and signals `completion_event`
+    /// before returning.
+    #[test]
+    fn hwopus_v2_sync_16byte_ring_decodes_real_opus() {
+        let client_va = 0x1_0000u64;
+        let in_slot_size = 1536u32;
+        let out_slot_size = 3840u32;
+        let req_ring_offset = 0x1_0000u32;
+        let stride = u64::from(in_slot_size + out_slot_size);
+        let mut fx = setup_v2_async_session();
+
+        assert_eq!(
+            out_result(&fx.server.process(fx.session, &fx.submit).unwrap()),
+            0
+        );
+
+        // Synchronous inline decode must signal `completion_event` and publish
+        // both header words before `SubmitRequests` returns.
+        assert_eq!(fx.server.event_is_signaled(fx.completion_event), Some(true));
+
         let ring_base = client_va + u64::from(req_ring_offset);
         let mut hdr = [0u8; 8];
-        memory.read(ring_base, &mut hdr);
+        fx.memory.read(ring_base, &mut hdr);
+        assert_eq!(u32::from_le_bytes(hdr[0..4].try_into().unwrap()), 1);
         assert_eq!(u32::from_le_bytes(hdr[4..8].try_into().unwrap()), 5);
 
         let mut any_nonzero_pcm = false;
         for slot in 0u64..5 {
             let mut entry = [0u8; 64];
-            memory.read(ring_base + 0x80 + slot * 0x40, &mut entry);
+            fx.memory.read(ring_base + 0x80 + slot * 0x40, &mut entry);
             assert_eq!(u16::from_le_bytes(entry[2..4].try_into().unwrap()), 0);
             assert_eq!(
                 u16::from_le_bytes(entry[4..6].try_into().unwrap()),
                 u16::try_from(slot).unwrap()
             );
+            assert_eq!(
+                u16::from_le_bytes(entry[6..8].try_into().unwrap()),
+                u16::try_from(slot).unwrap()
+            );
+            assert!(u64::from_le_bytes(entry[8..16].try_into().unwrap()) >= 1);
             assert_eq!(u32::from_le_bytes(entry[16..20].try_into().unwrap()), 3840);
             assert_eq!(u32::from_le_bytes(entry[20..24].try_into().unwrap()), 0);
 
             let mut pcm_out = vec![0u8; 3840];
-            memory.read(
+            fx.memory.read(
                 client_va + slot * stride + u64::from(in_slot_size),
                 &mut pcm_out,
             );
@@ -1563,5 +1671,62 @@ mod tests {
             any_nonzero_pcm,
             "decoded PCM16 must contain real sine-wave audio"
         );
+    }
+
+    /// Repeated synchronous inline batches reuse persistent scratch buffers
+    /// cleanly, wrap `resp_write_index` modulo `max_requests + 1`, preserve
+    /// `ring_base + 0 == 1`, and observe `FinalizeDecoder` immediately in order.
+    #[test]
+    fn hwopus_v2_sync_repeated_batches_wrap_ring_and_respect_finalize() {
+        let ring_base = 0x2_0000u64;
+        let mut fx = setup_v2_async_session();
+
+        // Batch 1: 5 tasks -> write_index = 5 (ring_capacity = max_requests + 1 = 9).
+        assert_eq!(
+            out_result(&fx.server.process(fx.session, &fx.submit).unwrap()),
+            0
+        );
+        assert_eq!(fx.server.event_is_signaled(fx.completion_event), Some(true));
+        let mut hdr = [0u8; 8];
+        fx.memory.read(ring_base, &mut hdr);
+        assert_eq!(u32::from_le_bytes(hdr[0..4].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(hdr[4..8].try_into().unwrap()), 5);
+
+        // Batch 2: 5 more tasks reusing scratch buffers -> wraps (5 + 5) % 9 = 1.
+        assert_eq!(
+            out_result(&fx.server.process(fx.session, &fx.submit).unwrap()),
+            0
+        );
+        fx.memory.read(ring_base, &mut hdr);
+        assert_eq!(u32::from_le_bytes(hdr[0..4].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(hdr[4..8].try_into().unwrap()), 1);
+        for ring_idx in [5u64, 6, 7, 8, 0] {
+            let mut entry = [0u8; 64];
+            fx.memory
+                .read(ring_base + 0x80 + ring_idx * 0x40, &mut entry);
+            assert_eq!(u32::from_le_bytes(entry[16..20].try_into().unwrap()), 3840);
+            assert_eq!(u32::from_le_bytes(entry[20..24].try_into().unwrap()), 0);
+        }
+
+        // FinalizeDecoder removes slot 0 synchronously; a subsequent submit
+        // records OPUS_BAD_ARG (nonzero result, 0 bytes) without panicking.
+        let finalize_msg = req(1, &0u32.to_le_bytes());
+        assert_eq!(
+            out_result(&fx.server.process(fx.session, &finalize_msg).unwrap()),
+            0
+        );
+        assert_eq!(
+            out_result(&fx.server.process(fx.session, &fx.submit).unwrap()),
+            0
+        );
+        fx.memory.read(ring_base, &mut hdr);
+        assert_eq!(u32::from_le_bytes(hdr[4..8].try_into().unwrap()), 6);
+        for ring_idx in 1u64..6 {
+            let mut entry = [0u8; 64];
+            fx.memory
+                .read(ring_base + 0x80 + ring_idx * 0x40, &mut entry);
+            assert_eq!(u32::from_le_bytes(entry[16..20].try_into().unwrap()), 0);
+            assert_ne!(u32::from_le_bytes(entry[20..24].try_into().unwrap()), 0);
+        }
     }
 }

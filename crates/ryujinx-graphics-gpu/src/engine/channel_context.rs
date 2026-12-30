@@ -1024,8 +1024,32 @@ impl<R: Renderer + 'static> Drop for ChannelDepsGuards<'_, R> {
 }
 
 impl<R: Renderer + 'static> ChannelProcessorContext<R> {
+    /// Locks `buffer_cache` and `texture_cache` in the documented order and
+    /// immediately drains any deferred GPU unmap notifications.
+    #[inline]
+    fn lock_bc_tc(&self) -> (MutexGuard<'_, BufferCache>, MutexGuard<'_, TextureCache<R>>) {
+        let bc = self.buffer_cache.lock();
+        let mut tc = self.texture_cache.lock();
+        self.drain_pending_unmaps_locked(&bc, &mut tc);
+        (bc, tc)
+    }
+
+    /// Locks `buffer_cache`, draining any deferred GPU unmap notifications first
+    /// if `has_pending_unmaps` is armed (zero `texture_cache` lock on the common
+    /// empty path).
+    #[inline]
+    fn lock_buffer_cache_draining(&self) -> MutexGuard<'_, BufferCache> {
+        let bc = self.buffer_cache.lock();
+        if self.has_pending_unmaps.load(Ordering::Acquire) {
+            let mut tc = self.texture_cache.lock();
+            self.drain_pending_unmaps_locked(&bc, &mut tc);
+        }
+        bc
+    }
+
     /// Applies any deferred GPU unmap notifications accumulated while the GPU
-    /// thread held `buffer_cache`/`texture_cache`.
+    /// thread held `buffer_cache`/`texture_cache` (or deferred unconditionally
+    /// from guest CPU `MemoryManager::unmap`/`map`).
     #[inline]
     fn drain_pending_unmaps_locked(&self, bc: &BufferCache, tc: &mut TextureCache<R>) {
         if !self.has_pending_unmaps.load(Ordering::Acquire) {
@@ -1140,59 +1164,29 @@ where
         // Mirror C# `MemoryManager` constructor + `GpuChannel.BindMemory`:
         // notify `CounterCache`, `BufferCache`, `TextureCache`, `TexturePool`,
         // and `TextureManager` whenever GPU virtual address mappings change.
+        // Always defer `buffer_cache`/`texture_cache` invalidation onto
+        // `pending_unmaps` so guest CPU `MemoryManager::unmap`/`map` never
+        // locks GPU caches (drained immediately before any GPU cache access).
         let unmap_mm = Arc::downgrade(&memory_manager);
-        let unmap_buffers = Arc::clone(&caches.buffer_cache);
-        let unmap_textures = Arc::clone(&caches.texture_cache);
         let reload_pools_flag = texture_manager.reload_pools_flag();
         let pending_unmaps: Arc<Mutex<Vec<MultiRange>>> = Arc::new(Mutex::new(Vec::new()));
         let has_pending_unmaps = Arc::new(AtomicBool::new(false));
         let unmap_pending = Arc::clone(&pending_unmaps);
         let unmap_has_pending = Arc::clone(&has_pending_unmaps);
         let unmap_reload_flag = Arc::clone(&reload_pools_flag);
-        memory_manager.add_unmap_handler(Box::new(move |e| {
+        memory_manager.add_unmap_regions_handler(Box::new(move |e, unmapped_opt| {
             let Some(mm) = unmap_mm.upgrade() else {
                 return;
             };
             mm.counter_cache().memory_unmapped_handler(e);
-            if mm.is_range_unmapped(e.address, e.size) {
-                let flag = Arc::clone(&unmap_reload_flag);
-                e.add_remap_action(Box::new(move || {
-                    flag.store(true, Ordering::Release);
-                }));
-                return;
-            }
-            let unmapped = mm.get_physical_regions(e.address, e.size);
-            if let Some((bc, mut tc)) = unmap_buffers
-                .try_lock()
-                .and_then(|bc| Some((bc, unmap_textures.try_lock()?)))
-            {
-                for i in 0..unmapped.count() {
-                    let sub = unmapped.get_sub_range(i);
-                    if sub.address() != crate::memory::PTE_UNMAPPED {
-                        bc.memory_unmapped_handler(sub.address(), sub.size());
-                    }
+            if let Some(unmapped) = unmapped_opt {
+                {
+                    let mut pending = unmap_pending.lock();
+                    pending.push(unmapped);
+                    unmap_has_pending.store(true, Ordering::Release);
                 }
-                let affected_textures = tc.memory_unmapped_handler(&unmapped);
-                drop(tc);
-                drop(bc);
-                let flag = Arc::clone(&unmap_reload_flag);
-                e.add_remap_action(Box::new(move || {
-                    for tex in affected_textures {
-                        tex.update_pool_mappings();
-                    }
-                    flag.store(true, Ordering::Release);
-                }));
-                return;
+                unmap_reload_flag.store(true, Ordering::Release);
             }
-            // Contended (GPU thread holds `buffer_cache` or `texture_cache`):
-            // defer invalidation onto the channel's pending queue so the guest
-            // CPU thread returns immediately instead of stalling on the GPU.
-            {
-                let mut pending = unmap_pending.lock();
-                pending.push(unmapped);
-                unmap_has_pending.store(true, Ordering::Release);
-            }
-            unmap_reload_flag.store(true, Ordering::Release);
             let flag = Arc::clone(&unmap_reload_flag);
             e.add_remap_action(Box::new(move || {
                 flag.store(true, Ordering::Release);
@@ -1360,8 +1354,7 @@ where
                 == crate::engine::inline_to_memory::inline_to_memory_class::offsets::LOAD_INLINE_DATA
             {
                 self.context.note_guest_barrier(GuestBarrier::EngineSwitch);
-                let mut bc = self.buffer_cache.lock();
-                let mut tc = self.texture_cache.lock();
+                let (mut bc, mut tc) = self.lock_bc_tc();
                 guard.write_with_caches(byte_offset, argument, &mut bc, &mut tc)
             } else {
                 guard.write(byte_offset, argument)
@@ -1399,8 +1392,7 @@ where
                 == crate::engine::inline_to_memory::inline_to_memory_class::offsets::LOAD_INLINE_DATA
             {
                 self.context.note_guest_barrier(GuestBarrier::EngineSwitch);
-                let mut bc = self.buffer_cache.lock();
-                let mut tc = self.texture_cache.lock();
+                let (mut bc, mut tc) = self.lock_bc_tc();
                 i2m.write_with_caches(byte_offset, argument, &mut bc, &mut tc);
             } else {
                 i2m.write(byte_offset, argument);
@@ -1431,8 +1423,7 @@ where
                 eprintln!("[gpu-method] sub=3 offset={byte_offset:#x} arg={argument:#x}");
             }
             if byte_offset == TWOD_LAUNCH_OFFSET {
-                let mut bc = self.buffer_cache.lock();
-                let mut tc = self.texture_cache.lock();
+                let (mut bc, mut tc) = self.lock_bc_tc();
                 launch_twod_blit(self, &mut twod, argument, &mut bc, &mut tc);
             } else {
                 twod.write_initial_register(byte_offset, argument);
@@ -1471,8 +1462,7 @@ where
                 self.flush_ubo_dirty();
                 self.context.note_guest_barrier(GuestBarrier::EngineSwitch);
                 let guard = dma.get_or_insert_with(|| self.dma.lock());
-                let mut bc = self.buffer_cache.lock();
-                let mut tc = self.texture_cache.lock();
+                let (mut bc, mut tc) = self.lock_bc_tc();
                 guard.write_with_caches(byte_offset, argument, &mut bc, &mut tc);
             } else {
                 dma.get_or_insert_with(|| self.dma.lock())
@@ -1775,8 +1765,7 @@ where
                     let mut compute = self.compute.lock();
                     if byte_offset == crate::engine::inline_to_memory::inline_to_memory_class::offsets::LOAD_INLINE_DATA {
                         self.context.note_guest_barrier(GuestBarrier::EngineSwitch);
-                        let mut bc = self.buffer_cache.lock();
-                        let mut tc = self.texture_cache.lock();
+                        let (mut bc, mut tc) = self.lock_bc_tc();
                         compute.write_with_caches(byte_offset, argument, &mut bc, &mut tc)
                     } else {
                         compute.write(byte_offset, argument)
@@ -1794,8 +1783,7 @@ where
                 let mut i2m = self.i2m.lock();
                 if byte_offset == crate::engine::inline_to_memory::inline_to_memory_class::offsets::LOAD_INLINE_DATA {
                     self.context.note_guest_barrier(GuestBarrier::EngineSwitch);
-                    let mut bc = self.buffer_cache.lock();
-                    let mut tc = self.texture_cache.lock();
+                    let (mut bc, mut tc) = self.lock_bc_tc();
                     i2m.write_with_caches(byte_offset, argument, &mut bc, &mut tc);
                 } else {
                     i2m.write(byte_offset, argument);
@@ -1810,8 +1798,7 @@ where
                 let t0 = prof.then(std::time::Instant::now);
                 let mut twod = self.twod.lock();
                 if byte_offset == TWOD_LAUNCH_OFFSET {
-                    let mut bc = self.buffer_cache.lock();
-                    let mut tc = self.texture_cache.lock();
+                    let (mut bc, mut tc) = self.lock_bc_tc();
                     launch_twod_blit(self, &mut twod, argument, &mut bc, &mut tc);
                 } else {
                     twod.write_initial_register(byte_offset, argument);
@@ -1834,8 +1821,7 @@ where
                     self.flush_ubo_dirty();
                     self.context.note_guest_barrier(GuestBarrier::EngineSwitch);
                     let mut dma = self.dma.lock();
-                    let mut bc = self.buffer_cache.lock();
-                    let mut tc = self.texture_cache.lock();
+                    let (mut bc, mut tc) = self.lock_bc_tc();
                     dma.write_with_caches(byte_offset, argument, &mut bc, &mut tc);
                 } else {
                     self.dma.lock().write(byte_offset, argument);
@@ -1859,20 +1845,17 @@ where
         match subchannel {
             0 => {
                 let mut threed = self.threed.lock();
-                let mut bc = self.buffer_cache.lock();
-                let mut tc = self.texture_cache.lock();
+                let (mut bc, mut tc) = self.lock_bc_tc();
                 threed.load_inline_data_with_caches(data, &mut bc, &mut tc);
             }
             1 => {
                 let mut compute = self.compute.lock();
-                let mut bc = self.buffer_cache.lock();
-                let mut tc = self.texture_cache.lock();
+                let (mut bc, mut tc) = self.lock_bc_tc();
                 compute.load_inline_data_with_caches(data, &mut bc, &mut tc);
             }
             _ => {
                 let mut i2m = self.i2m.lock();
-                let mut bc = self.buffer_cache.lock();
-                let mut tc = self.texture_cache.lock();
+                let (mut bc, mut tc) = self.lock_bc_tc();
                 i2m.load_inline_data_with_caches(data, &mut bc, &mut tc);
             }
         }
@@ -1885,7 +1868,7 @@ where
         self.threed.lock().constant_buffer_update_bulk(
             data,
             &self.memory_manager,
-            &mut self.buffer_cache.lock(),
+            &mut self.lock_buffer_cache_draining(),
         );
         if let Some(t) = t0 {
             ryujinx_common::performance_counter::perf_prof::record_gpu_ubo(
@@ -1902,7 +1885,7 @@ where
         let t0 =
             ryujinx_common::performance_counter::perf_prof::enabled().then(std::time::Instant::now);
         // C# `ThreedClass.FlushUboDirty()`.
-        threed.flush_ubo_dirty(&self.memory_manager, &mut self.buffer_cache.lock());
+        threed.flush_ubo_dirty(&self.memory_manager, &mut self.lock_buffer_cache_draining());
         if let Some(t) = t0 {
             ryujinx_common::performance_counter::perf_prof::record_gpu_ubo(
                 u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -1975,7 +1958,7 @@ where
                             let use_buf = contiguous
                                 && is_indirect_grid_modified(
                                     &self.memory_manager,
-                                    &self.buffer_cache.lock(),
+                                    &self.lock_buffer_cache_draining(),
                                     arg0_va,
                                 );
                             shared.set_indirect_grid(
@@ -2060,7 +2043,7 @@ where
                             let use_buf = contiguous
                                 && is_indirect_grid_modified(
                                     &self.memory_manager,
-                                    &self.buffer_cache.lock(),
+                                    &self.lock_buffer_cache_draining(),
                                     arg0_va,
                                 );
                             shared.set_indirect_grid(
@@ -2075,8 +2058,7 @@ where
                             self.flush_ubo_dirty();
                             self.context.note_guest_barrier(GuestBarrier::EngineSwitch);
                             let mut compute = self.compute.lock();
-                            let mut bc = self.buffer_cache.lock();
-                            let mut tc = self.texture_cache.lock();
+                            let (mut bc, mut tc) = self.lock_bc_tc();
                             let dst_va =
                                 compute.upload_inline_ubo(arg0, fifo, shared, &mut bc, &mut tc);
                             if let Some(grid_va) = shared.indirect_grid_gpu_va() {
@@ -2145,8 +2127,7 @@ where
             }
             3 => {
                 let mut twod = self.twod.lock();
-                let mut bc = self.buffer_cache.lock();
-                let mut tc = self.texture_cache.lock();
+                let (mut bc, mut tc) = self.lock_bc_tc();
                 let mut target = TwodMacroTarget {
                     channel: self,
                     twod: &mut twod,
@@ -2197,6 +2178,14 @@ impl<'a, R: Renderer + 'static> SharedCacheGuards<'a, R> {
             shader_cache: channel.shader_cache.lock(),
             support_buffer_updater: channel.context.support_buffer_updater().lock(),
         }
+    }
+
+    /// Drains any unmaps that arrived while this guard was already held
+    /// (single `Acquire` bool check when empty).
+    #[inline]
+    fn drain_if_pending(&mut self) {
+        self.channel
+            .drain_pending_unmaps_locked(&self.buffer_cache, &mut self.texture_cache);
     }
 }
 
@@ -2266,7 +2255,9 @@ where
         ctx: &'b LockedChannelContext<'a, R>,
     ) -> std::cell::RefMut<'b, SharedCacheGuards<'a, R>> {
         std::cell::RefMut::map(ctx.shared_caches.borrow_mut(), |opt| {
-            opt.get_or_insert_with(|| SharedCacheGuards::lock(ctx.channel))
+            let sc = opt.get_or_insert_with(|| SharedCacheGuards::lock(ctx.channel));
+            sc.drain_if_pending();
+            sc
         })
     }
 
@@ -2830,7 +2821,9 @@ where
     #[inline]
     fn with_shared_caches<T>(&self, f: impl FnOnce(&mut SharedCacheGuards<'a, R>) -> T) -> T {
         let mut sc_opt = self.shared_caches.borrow_mut();
-        f(sc_opt.get_or_insert_with(|| SharedCacheGuards::lock(self.channel)))
+        let sc = sc_opt.get_or_insert_with(|| SharedCacheGuards::lock(self.channel));
+        sc.drain_if_pending();
+        f(sc)
     }
 
     fn with_threed_and_deps<F, T>(&self, f: F) -> T
@@ -2847,6 +2840,7 @@ where
         } = &mut *gfx;
         let mut sc_opt = self.shared_caches.borrow_mut();
         let sc = sc_opt.get_or_insert_with(|| SharedCacheGuards::lock(self.channel));
+        sc.drain_if_pending();
         let mut deps = StateUpdaterDeps {
             context: &self.channel.context,
             memory_manager: &self.channel.memory_manager,
@@ -2878,6 +2872,7 @@ where
         let gfx = &mut *gfx_guard;
         let mut sc_opt = self.shared_caches.borrow_mut();
         let sc = sc_opt.get_or_insert_with(|| SharedCacheGuards::lock(self.channel));
+        sc.drain_if_pending();
         let mut deps = StateUpdaterDeps {
             context: &self.channel.context,
             memory_manager: &self.channel.memory_manager,
@@ -2909,6 +2904,7 @@ where
         {
             let mut sc_opt = self.shared_caches.borrow_mut();
             let sc = sc_opt.get_or_insert_with(|| SharedCacheGuards::lock(self.channel));
+            sc.drain_if_pending();
             let mut deps = StateUpdaterDeps {
                 context: &self.channel.context,
                 memory_manager: &self.channel.memory_manager,
@@ -4345,6 +4341,7 @@ where
                         let mut sc_opt = self.shared_caches.borrow_mut();
                         let sc =
                             sc_opt.get_or_insert_with(|| SharedCacheGuards::lock(self.channel));
+                        sc.drain_if_pending();
                         let mut target = ComputeMacroTarget {
                             compute: &mut compute,
                             deps: StateUpdaterDeps {
@@ -7623,6 +7620,17 @@ mod tests {
         assert!(h.proc_ctx.has_pending_unmaps.load(Ordering::Acquire));
         assert!(!h.proc_ctx.pending_unmaps.lock().is_empty());
         drop(guards);
+        assert!(!h.proc_ctx.has_pending_unmaps.load(Ordering::Acquire));
+        assert!(h.proc_ctx.pending_unmaps.lock().is_empty());
+
+        // 4. Even when `buffer_cache` and `texture_cache` are completely
+        //    uncontended, `unmap` always defers onto `pending_unmaps` and
+        //    drains immediately on the next cache lock (`lock_bc_tc`).
+        h.mm.map(0, VA_BASE, 0x2000, PteKind::Pitch);
+        h.mm.unmap(VA_BASE, 0x2000);
+        assert!(h.proc_ctx.has_pending_unmaps.load(Ordering::Acquire));
+        assert_eq!(h.proc_ctx.pending_unmaps.lock().len(), 1);
+        let _bc_tc = h.proc_ctx.lock_bc_tc();
         assert!(!h.proc_ctx.has_pending_unmaps.load(Ordering::Acquire));
         assert!(h.proc_ctx.pending_unmaps.lock().is_empty());
     }

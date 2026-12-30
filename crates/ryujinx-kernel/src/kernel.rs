@@ -2906,8 +2906,10 @@ impl KernelContext {
         }
 
         // Pass 2: idle-core affinity load balancing (skipped in O(1) when all
-        // active cores are busy).
-        if (self.idle_cores_mask & cores_mask) != 0 {
+        // active cores are busy, or when every runnable thread is already
+        // selected on a busy core so no unselected/secondary candidate exists).
+        let busy_cores = (cores_mask & !self.idle_cores_mask).count_ones() as usize;
+        if (self.idle_cores_mask & cores_mask) != 0 && self.runnable_threads > busy_cores {
             self.load_balance_idle_cores(cores_mask, &mut touched_mask);
             self.sched_dirty_cores = 0;
         }
@@ -3136,17 +3138,18 @@ impl KernelContext {
         if !runnable || !valid {
             return;
         }
-        if timeout == 0 || timeout == -1 {
-            self.mark_core_dirty(core);
-        } else {
-            self.mark_all_cores_dirty();
-        }
         match timeout {
             0 => {
                 // YieldWithoutLoadBalancing: rotate `current_tid` to back of its priority queue.
-                self.scheduler
+                // Skip dirtying `core` when this thread is the sole runnable at its priority
+                // and already selected (no-op yield).
+                let next = self
+                    .scheduler
                     .queue_mut()
                     .reschedule(prio, core, current_tid);
+                if next != Some(current_tid) || self.scheduler.current(core) != Some(current_tid) {
+                    self.mark_core_dirty(core);
+                }
             }
             -1 => {
                 // YieldWithLoadBalancing (`KScheduler.cs:540-607`).
@@ -3186,6 +3189,8 @@ impl KernelContext {
                 });
                 if let Some(dst_tid) = dst {
                     self.transfer_thread_to_core(dst_tid, Some(core));
+                } else if next != current_tid || self.scheduler.current(core) != Some(current_tid) {
+                    self.mark_core_dirty(core);
                 }
             }
             _ => {
@@ -9861,9 +9866,10 @@ mod tests {
         assert_eq!(sel_neg1[1], Some(t_hi_other));
         assert!(kernel.scheduler_yield_hints(&sel_neg1).eligible_yield_neg1[0]);
         assert!(!kernel.scheduler_yield_hints(&sel_neg1).eligible_yield_neg1[1]);
-        // `svcSleepThread(-1)` on core 1 (no eligible peer for prio 20) dirties ONLY core 1.
+        // `svcSleepThread(-1)` on core 1 (no eligible peer for prio 20 and sole
+        // runnable at its priority) is a no-op and leaves `sched_dirty_cores() == 0`.
         kernel.yield_thread_with_mode(t_hi_other, -1);
-        assert_eq!(kernel.sched_dirty_cores(), 1u8 << 1);
+        assert_eq!(kernel.sched_dirty_cores(), 0);
         let _ = kernel.select_scheduled_threads();
         kernel.terminate_thread_by_id(t_mid_other);
         kernel.terminate_thread_by_id(t_hi_other);
@@ -11212,5 +11218,72 @@ mod tests {
         assert!(kernel.thread(waiter).unwrap().is_runnable());
         assert_eq!(kernel.thread(owner).unwrap().priority, 52);
         assert_eq!(read_lock_word(&guest, mutex_addr), waiter_tag);
+    }
+
+    #[test]
+    fn idle_load_balance_o1_guard_and_noop_yield_dirty_cores() {
+        let mut kernel = KernelContext::new(4);
+
+        let pid = kernel.create_process(1, "yield_guard", all_svcs()).unwrap();
+        let t0 = kernel.create_thread(pid, "t0", 0x1000, 0, 0x8000, 30, 0);
+        let t1 = kernel.create_thread(pid, "t1", 0x1000, 0, 0x9000, 30, 1);
+        kernel.threads.get_mut(&t0).unwrap().affinity_mask = 0b1111;
+        kernel.threads.get_mut(&t1).unwrap().affinity_mask = 0b1111;
+        kernel.start_thread(t0);
+        kernel.start_thread(t1);
+
+        // With 2 runnable threads on 2 busy cores and 2 idle cores (`runnable_threads == busy_cores`),
+        // Pass 2 load balancing is skipped in O(1) without spuriously moving `t0` or `t1`.
+        let (sel, _) = kernel.select_scheduled_threads_dirty();
+        assert_eq!(&sel[..4], &[Some(t0), Some(t1), None, None]);
+        assert_eq!(kernel.sched_dirty_cores(), 0);
+
+        let hints = kernel.scheduler_yield_hints(&sel);
+        assert!(!hints.has_unselected);
+        assert!(!hints.same_prio[0]);
+        assert!(hints.yield_to_any_noop[0]);
+
+        // No-op cooperative yields (`0` and `-1`) must not mark any core dirty.
+        kernel.yield_thread_with_mode(t0, 0);
+        assert_eq!(kernel.sched_dirty_cores(), 0);
+        kernel.yield_thread_with_mode(t0, -1);
+        assert_eq!(kernel.sched_dirty_cores(), 0);
+
+        // Starting a 3rd multi-core-affinity runnable thread on busy core 0 makes
+        // `runnable_threads (3) > busy_cores (2)` so Pass 2 migrates it onto idle core 2.
+        let t2 = kernel.create_thread(pid, "t2", 0x1000, 0, 0xA000, 30, 0);
+        kernel.threads.get_mut(&t2).unwrap().affinity_mask = 0b1111;
+        kernel.start_thread(t2);
+        let (sel2, _) = kernel.select_scheduled_threads_dirty();
+        assert_eq!(&sel2[..4], &[Some(t0), Some(t1), Some(t2), None]);
+
+        // Detaching a runnable thread (`transfer_thread_to_core(t2, None)`) leaves
+        // `runnable_threads (3) > busy_cores (2)` so Pass 2 immediately places it on an idle core.
+        kernel.transfer_thread_to_core(t2, None);
+        let (sel3, _) = kernel.select_scheduled_threads_dirty();
+        assert_eq!(sel3.iter().flatten().count(), 3);
+        assert!(sel3.contains(&Some(t2)));
+
+        // Fill the remaining idle core so all 4 cores are busy, then add a
+        // same-priority sibling pinned to core 0; `yield_thread_with_mode(t0, 0)`
+        // must dirty ONLY core 0 and rotate to the sibling.
+        let idle_core = (0..4).find(|&c| sel3[c].is_none()).unwrap();
+        let t_idle = kernel.create_thread(pid, "t_idle", 0x1000, 0, 0xB000, 30, idle_core);
+        kernel.start_thread(t_idle);
+        let (sel_full, _) = kernel.select_scheduled_threads_dirty();
+        assert_eq!(sel_full[0], Some(t0));
+        assert_eq!(sel_full.iter().flatten().count(), 4);
+
+        let t3 = kernel.create_thread(pid, "t3", 0x1000, 0, 0xC000, 30, 0);
+        kernel.start_thread(t3);
+        let (sel4, _) = kernel.select_scheduled_threads_dirty();
+        assert_eq!(sel4[0], Some(t0));
+        assert!(kernel.scheduler_yield_hints(&sel4).same_prio[0]);
+
+        kernel.yield_thread_with_mode(t0, 0);
+        assert_eq!(kernel.sched_dirty_cores(), 1u8 << 0);
+        let (sel5, touched) = kernel.select_scheduled_threads_dirty();
+        assert_eq!(touched, 1u8 << 0);
+        assert_eq!(sel5[0], Some(t3));
     }
 }

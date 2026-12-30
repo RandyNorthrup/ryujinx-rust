@@ -9,10 +9,88 @@
 //! into a HIPC reply packet. Mirrors C# `Ryujinx.Horizon.Sf` `IServiceObject`
 //! dispatch.
 
+use core::fmt;
 use std::sync::Arc;
 
-use super::cmif::{self, CmifInHeader};
-use super::hipc::{HipcError, HipcMessage, HipcStaticDescriptor};
+use super::cmif::{self, CmifInHeader, CmifOutHeader};
+use super::hipc::{HIPC_PACKET_SIZE, HipcError, HipcMessage, HipcStaticDescriptor, InlineVec};
+
+/// Encoded HIPC reply packet stored inline up to [`HIPC_PACKET_SIZE`] (256
+/// bytes, the Switch TLS IPC buffer size), spilling to the heap only for
+/// oversized synthetic packets.
+pub type ReplyPacket = InlineVec<u8, HIPC_PACKET_SIZE>;
+
+/// Compact inline byte storage for small CMIF/TIPC reply outputs (`<= 64`
+/// bytes), avoiding per-reply heap allocations on hot IPC paths.
+#[derive(Clone, Copy)]
+pub struct InlineOutput {
+    bytes: [u8; Self::CAP],
+    len: u8,
+}
+
+impl InlineOutput {
+    /// Maximum number of output bytes stored inline without heap allocation.
+    pub const CAP: usize = 64;
+
+    /// Creates an empty inline output buffer.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            bytes: [0u8; Self::CAP],
+            len: 0,
+        }
+    }
+
+    /// Copies `src` into inline storage, returning `None` if `src.len() > Self::CAP`.
+    #[must_use]
+    pub fn from_slice(src: &[u8]) -> Option<Self> {
+        if src.len() > Self::CAP {
+            return None;
+        }
+        let mut out = Self::new();
+        out.bytes[..src.len()].copy_from_slice(src);
+        out.len = u8::try_from(src.len()).unwrap_or(0);
+        Some(out)
+    }
+
+    /// Returns the stored output bytes as a slice.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+
+    /// Returns `true` when no inline bytes are stored.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Returns the number of stored bytes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        usize::from(self.len)
+    }
+}
+
+impl Default for InlineOutput {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for InlineOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
+
+impl PartialEq for InlineOutput {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for InlineOutput {}
 
 /// The decoded request handed to a service command handler.
 pub struct ServiceContext<'a> {
@@ -126,12 +204,20 @@ pub trait RequestMemory {
 
 /// A service command's result: a `Result` code plus CMIF output and any
 /// transferred handles.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct ServiceReply {
     /// Result code (0 = success).
     pub result: u32,
-    /// CMIF output arguments (placed after the out-header).
+    /// Heap-backed CMIF output arguments (placed after the out-header).
+    ///
+    /// Small hot-path outputs (`<= 64` bytes) may instead live in
+    /// [`inline_output`](Self::inline_output) via [`ServiceReply::ok_inline`],
+    /// [`ServiceReply::ok_u32`], or [`ServiceReply::ok_u64`]. Use
+    /// [`output_bytes`](Self::output_bytes) to read the effective payload.
     pub output: Vec<u8>,
+    /// Zero-allocation inline CMIF/TIPC output payload (`<= 64` bytes), read
+    /// when [`output`](Self::output) is empty.
+    pub inline_output: InlineOutput,
     /// Handles copied (borrowed) to the caller.
     pub copy_handles: Vec<u32>,
     /// Handles moved (transferred) to the caller.
@@ -171,6 +257,23 @@ pub struct ServiceReply {
     pub defer_timeout: Option<DeferredTimeoutReply>,
 }
 
+impl PartialEq for ServiceReply {
+    fn eq(&self, other: &Self) -> bool {
+        self.result == other.result
+            && self.output_bytes() == other.output_bytes()
+            && self.copy_handles == other.copy_handles
+            && self.move_handles == other.move_handles
+            && self.recv_data == other.recv_data
+            && self.inline_recv_data == other.inline_recv_data
+            && self.guest_writes == other.guest_writes
+            && self.defer_sleep_ns == other.defer_sleep_ns
+            && self.defer_wait_event == other.defer_wait_event
+            && self.defer_timeout == other.defer_timeout
+    }
+}
+
+impl Eq for ServiceReply {}
+
 /// The parts of a [`ServiceReply`] that differ when a deferred wait times out.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeferredTimeoutReply {
@@ -188,6 +291,49 @@ impl ServiceReply {
             result: 0,
             output,
             ..Self::default()
+        }
+    }
+
+    /// A zero-allocation success reply carrying no output bytes and no handles.
+    #[must_use]
+    pub fn ok_empty() -> Self {
+        Self::default()
+    }
+
+    /// A success reply storing `output` inline when `output.len() <= 64`
+    /// (zero heap allocations), spilling to [`Self::output`] only if larger.
+    #[must_use]
+    pub fn ok_inline(output: &[u8]) -> Self {
+        InlineOutput::from_slice(output).map_or_else(
+            || Self::ok(output.to_vec()),
+            |inline_output| Self {
+                result: 0,
+                inline_output,
+                ..Self::default()
+            },
+        )
+    }
+
+    /// A zero-allocation success reply carrying a single little-endian `u32`.
+    #[must_use]
+    pub fn ok_u32(value: u32) -> Self {
+        Self::ok_inline(&value.to_le_bytes())
+    }
+
+    /// A zero-allocation success reply carrying a single little-endian `u64`.
+    #[must_use]
+    pub fn ok_u64(value: u64) -> Self {
+        Self::ok_inline(&value.to_le_bytes())
+    }
+
+    /// Returns the effective output payload slice, whether stored inline or on
+    /// the heap.
+    #[must_use]
+    pub fn output_bytes(&self) -> &[u8] {
+        if self.output.is_empty() {
+            self.inline_output.as_slice()
+        } else {
+            &self.output
         }
     }
 
@@ -505,6 +651,81 @@ pub fn dispatch_parsed_concurrent(
     Ok((request.kind, reply))
 }
 
+/// Encodes a [`HipcMessage`] into inline [`ReplyPacket`] storage when it fits
+/// inside [`HIPC_PACKET_SIZE`], spilling to the heap only if oversized.
+fn encode_hipc_to_packet(msg: &HipcMessage) -> ReplyPacket {
+    let mut buf = [0u8; HIPC_PACKET_SIZE];
+    let len = msg.encode_into(&mut buf);
+    buf.get(..len).map_or_else(
+        || ReplyPacket::from(msg.encode()),
+        |slice| {
+            let mut packet = ReplyPacket::new();
+            packet.extend_from_slice(slice);
+            packet
+        },
+    )
+}
+
+/// Encodes a HIPC reply with no `X`/`A`/`B`/`W`/`C` descriptors directly into
+/// inline [`ReplyPacket`] storage with zero heap allocations. Returns `None`
+/// when the encoded packet exceeds [`HIPC_PACKET_SIZE`].
+fn try_encode_reply_inline(
+    kind: u16,
+    copy_handles: &[u32],
+    move_handles: &[u32],
+    raw_len: usize,
+    write_raw: impl FnOnce(&mut [u8]),
+) -> Option<ReplyPacket> {
+    let has_special = !copy_handles.is_empty() || !move_handles.is_empty();
+    let cmif = (1..TIPC_COMMAND_BASE).contains(&kind);
+    let special_len = if has_special {
+        4 + 4 * (copy_handles.len() + move_handles.len())
+    } else {
+        0
+    };
+    let descriptors_end = 8 + special_len;
+    let raw_aligned = raw_len.next_multiple_of(4);
+    let (pad0, pad1) = if cmif {
+        let pad0 = descriptors_end.next_multiple_of(16) - descriptors_end;
+        (pad0, 16 - pad0)
+    } else {
+        (0, 0)
+    };
+    let raw_words = (raw_aligned + pad0 + pad1) / 4;
+    let recv_list_count = usize::from(cmif);
+    let packet_len = descriptors_end + raw_words * 4 + recv_list_count * 8;
+    if packet_len > HIPC_PACKET_SIZE {
+        return None;
+    }
+
+    let mut buf = [0u8; HIPC_PACKET_SIZE];
+    let recv_list_flags: u32 = if cmif { 2 } else { 0 };
+    let word0 = u32::from(kind);
+    let word1 = (u32::try_from(raw_words).ok()? & 0x3FF)
+        | (recv_list_flags << 10)
+        | (u32::from(has_special) << 31);
+    buf[0..4].copy_from_slice(&word0.to_le_bytes());
+    buf[4..8].copy_from_slice(&word1.to_le_bytes());
+
+    let mut pos = 8;
+    if has_special {
+        let special = ((u32::try_from(copy_handles.len()).ok()? & 0xF) << 1)
+            | ((u32::try_from(move_handles.len()).ok()? & 0xF) << 5);
+        buf[pos..pos + 4].copy_from_slice(&special.to_le_bytes());
+        pos += 4;
+        for &h in copy_handles.iter().chain(move_handles) {
+            buf[pos..pos + 4].copy_from_slice(&h.to_le_bytes());
+            pos += 4;
+        }
+    }
+    pos += pad0;
+    write_raw(&mut buf[pos..pos + raw_len]);
+
+    let mut packet = ReplyPacket::new();
+    packet.extend_from_slice(&buf[..packet_len]);
+    Some(packet)
+}
+
 /// Encode a [`ServiceReply`] into a **TIPC** HIPC reply packet (`kind = 0`,
 /// raw data = `result` followed immediately by `output`, with any copy/move
 /// handles in the special header).
@@ -513,28 +734,51 @@ pub fn encode_tipc_reply(reply: &ServiceReply) -> Vec<u8> {
     encode_reply_parts(
         TIPC_COMMAND_BASE,
         reply.result,
-        &reply.output,
+        reply.output_bytes(),
         reply.copy_handles.clone(),
         reply.move_handles.clone(),
         Vec::new(),
     )
+    .to_vec()
 }
 
-/// Encode a [`ServiceReply`] into a HIPC reply packet of the given `kind`.
-#[must_use]
-pub fn encode_reply(kind: u16, reply: &ServiceReply) -> Vec<u8> {
-    let response_raw = cmif::build_response(reply.result, &reply.output);
-    // A reply with moved/copied handles needs the special header; `encode`
-    // emits it automatically when any are present.
-    HipcMessage {
+/// Encode a [`ServiceReply`] into a CMIF HIPC reply packet of the given `kind`,
+/// keeping standard (`<= 256`-byte) replies inline with zero heap allocations.
+pub(crate) fn encode_reply_packet(kind: u16, reply: &ServiceReply) -> ReplyPacket {
+    let output = reply.output_bytes();
+    let raw_len = cmif::CMIF_HEADER_SIZE + output.len();
+    if let Some(packet) = try_encode_reply_inline(
+        kind,
+        &reply.copy_handles,
+        &reply.move_handles,
+        raw_len,
+        |dst| {
+            CmifOutHeader {
+                version: 0,
+                result: reply.result,
+                token: 0,
+            }
+            .write(dst);
+            dst[cmif::CMIF_HEADER_SIZE..].copy_from_slice(output);
+        },
+    ) {
+        return packet;
+    }
+    let response_raw = cmif::build_response(reply.result, output);
+    encode_hipc_to_packet(&HipcMessage {
         kind,
         raw_data: response_raw,
         copy_handles: reply.copy_handles.clone(),
         move_handles: reply.move_handles.clone(),
         send_pid: None,
         ..HipcMessage::default()
-    }
-    .encode()
+    })
+}
+
+/// Encode a [`ServiceReply`] into a HIPC reply packet of the given `kind`.
+#[must_use]
+pub fn encode_reply(kind: u16, reply: &ServiceReply) -> Vec<u8> {
+    encode_reply_packet(kind, reply).to_vec()
 }
 
 /// Encode the reply to a request of `request_kind` (CMIF, or TIPC from
@@ -547,7 +791,35 @@ pub(crate) fn encode_reply_parts(
     copy_handles: Vec<u32>,
     move_handles: Vec<u32>,
     send_statics: Vec<HipcStaticDescriptor>,
-) -> Vec<u8> {
+) -> ReplyPacket {
+    if send_statics.is_empty() {
+        let encoded = if request_kind >= TIPC_COMMAND_BASE {
+            try_encode_reply_inline(0, &copy_handles, &move_handles, 4 + output.len(), |dst| {
+                dst[0..4].copy_from_slice(&result.to_le_bytes());
+                dst[4..].copy_from_slice(output);
+            })
+        } else {
+            try_encode_reply_inline(
+                request_kind,
+                &copy_handles,
+                &move_handles,
+                cmif::CMIF_HEADER_SIZE + output.len(),
+                |dst| {
+                    CmifOutHeader {
+                        version: 0,
+                        result,
+                        token: 0,
+                    }
+                    .write(dst);
+                    dst[cmif::CMIF_HEADER_SIZE..].copy_from_slice(output);
+                },
+            )
+        };
+        if let Some(packet) = encoded {
+            return packet;
+        }
+    }
+
     let (kind, raw_data) = if request_kind >= TIPC_COMMAND_BASE {
         let mut raw = Vec::with_capacity(4 + output.len());
         raw.extend_from_slice(&result.to_le_bytes());
@@ -556,15 +828,79 @@ pub(crate) fn encode_reply_parts(
     } else {
         (request_kind, cmif::build_response(result, output))
     };
-    HipcMessage {
+    encode_hipc_to_packet(&HipcMessage {
         kind,
         send_statics,
         copy_handles,
         move_handles,
         raw_data,
         ..HipcMessage::default()
+    })
+}
+
+/// Encode a CMIF domain reply (`CmifDomainOutHeader` + `CmifOutHeader` +
+/// `output` + `out_ids`) in one pass, staying inline with zero heap allocations
+/// whenever `send_statics` is empty and the packet fits in [`HIPC_PACKET_SIZE`].
+pub(crate) fn encode_domain_reply_parts(
+    kind: u16,
+    result: u32,
+    output: &[u8],
+    out_ids: &[i32],
+    copy_handles: Vec<u32>,
+    move_handles: Vec<u32>,
+    send_statics: Vec<HipcStaticDescriptor>,
+) -> ReplyPacket {
+    const DOMAIN_HEADER_SIZE: usize = 16;
+    if send_statics.is_empty() {
+        let raw_len =
+            DOMAIN_HEADER_SIZE + cmif::CMIF_HEADER_SIZE + output.len() + out_ids.len() * 4;
+        if let Some(packet) =
+            try_encode_reply_inline(kind, &copy_handles, &move_handles, raw_len, |dst| {
+                dst[0..4].copy_from_slice(
+                    &u32::try_from(out_ids.len())
+                        .unwrap_or_default()
+                        .to_le_bytes(),
+                );
+                CmifOutHeader {
+                    version: 0,
+                    result,
+                    token: 0,
+                }
+                .write(&mut dst[DOMAIN_HEADER_SIZE..]);
+                let out_start = DOMAIN_HEADER_SIZE + cmif::CMIF_HEADER_SIZE;
+                dst[out_start..out_start + output.len()].copy_from_slice(output);
+                let mut id_pos = out_start + output.len();
+                for id in out_ids {
+                    dst[id_pos..id_pos + 4].copy_from_slice(&id.to_le_bytes());
+                    id_pos += 4;
+                }
+            })
+        {
+            return packet;
+        }
     }
-    .encode()
+
+    let mut raw = Vec::with_capacity(
+        DOMAIN_HEADER_SIZE + cmif::CMIF_HEADER_SIZE + output.len() + out_ids.len() * 4,
+    );
+    raw.extend_from_slice(
+        &u32::try_from(out_ids.len())
+            .unwrap_or_default()
+            .to_le_bytes(),
+    );
+    raw.resize(DOMAIN_HEADER_SIZE, 0);
+    raw.extend_from_slice(&cmif::build_response(result, output));
+    for id in out_ids {
+        raw.extend_from_slice(&id.to_le_bytes());
+    }
+    encode_hipc_to_packet(&HipcMessage {
+        kind,
+        raw_data: raw,
+        send_statics,
+        copy_handles,
+        move_handles,
+        ..HipcMessage::default()
+    })
 }
 
 #[cfg(test)]
@@ -698,6 +1034,114 @@ mod tests {
             u32::from_le_bytes(reply.output[0..4].try_into().unwrap()),
             42
         );
+    }
+
+    #[test]
+    fn inline_output_and_reply_packet_match_hipc_encode() {
+        use super::{InlineOutput, encode_domain_reply_parts, encode_reply_parts};
+        use crate::sf::hipc::HipcStaticDescriptor;
+
+        let u32_reply = ServiceReply::ok_u32(0x1234_5678);
+        assert_eq!(u32_reply.output, [] as [u8; 0]);
+        assert_eq!(u32_reply.output_bytes(), &0x1234_5678u32.to_le_bytes());
+        assert_eq!(
+            u32_reply,
+            ServiceReply::ok(0x1234_5678u32.to_le_bytes().to_vec())
+        );
+
+        let large = vec![0xABu8; InlineOutput::CAP + 1];
+        let spilled = ServiceReply::ok_inline(&large);
+        assert_eq!(spilled.output, large);
+        assert!(spilled.inline_output.is_empty());
+        assert_eq!(spilled.output_bytes(), large.as_slice());
+
+        // Compare direct CMIF, TIPC, and domain fast encoders bit-for-bit
+        // against `HipcMessage::encode()`.
+        for kind in [0u16, 2, 4, 5, 6, 7, 16, 17] {
+            for len in [0usize, 1, 3, 4, 8, 16, 64, 200, 300] {
+                let payload: Vec<u8> = (0..len)
+                    .map(|i| u8::try_from(i & 0xFF).unwrap_or(0))
+                    .collect();
+                for (copy, mv) in [
+                    (Vec::new(), Vec::new()),
+                    (vec![0x11], Vec::new()),
+                    (vec![0x11, 0x22], vec![0x33]),
+                ] {
+                    let fast = encode_reply_parts(
+                        kind,
+                        0x1234,
+                        &payload,
+                        copy.clone(),
+                        mv.clone(),
+                        Vec::new(),
+                    );
+                    let (ref_kind, ref_raw) = if kind >= 16 {
+                        let mut raw = 0x1234u32.to_le_bytes().to_vec();
+                        raw.extend_from_slice(&payload);
+                        (0u16, raw)
+                    } else {
+                        (kind, cmif::build_response(0x1234, &payload))
+                    };
+                    let expected = HipcMessage {
+                        kind: ref_kind,
+                        copy_handles: copy,
+                        move_handles: mv,
+                        raw_data: ref_raw,
+                        ..HipcMessage::default()
+                    }
+                    .encode();
+                    assert_eq!(
+                        fast.as_slice(),
+                        expected.as_slice(),
+                        "direct kind={kind} len={len}"
+                    );
+                }
+            }
+        }
+
+        for out_ids in [&[][..], &[2i32][..], &[2i32, 3, 4][..]] {
+            let payload = [9u8; 12];
+            let fast = encode_domain_reply_parts(
+                4,
+                0,
+                &payload,
+                out_ids,
+                vec![0xAA],
+                vec![0xBB],
+                Vec::new(),
+            );
+            let mut raw = u32::try_from(out_ids.len()).unwrap().to_le_bytes().to_vec();
+            raw.resize(16, 0);
+            raw.extend_from_slice(&cmif::build_response(0, &payload));
+            for id in out_ids {
+                raw.extend_from_slice(&id.to_le_bytes());
+            }
+            let expected = HipcMessage {
+                kind: 4,
+                raw_data: raw,
+                copy_handles: vec![0xAA],
+                move_handles: vec![0xBB],
+                ..HipcMessage::default()
+            }
+            .encode();
+            assert_eq!(fast.as_slice(), expected.as_slice());
+        }
+
+        // With send_statics present, fallback still produces exact bytes.
+        let statics = vec![HipcStaticDescriptor {
+            address: 0x5000,
+            size: 0x20,
+            index: 0,
+        }];
+        let fast = encode_reply_parts(4, 0, &[1, 2, 3, 4], Vec::new(), Vec::new(), statics.clone());
+        let expected = HipcMessage {
+            kind: 4,
+            send_statics: statics,
+            raw_data: cmif::build_response(0, &[1, 2, 3, 4]),
+            ..HipcMessage::default()
+        }
+        .encode();
+        assert_eq!(fast.as_slice(), expected.as_slice());
     }
 }
 

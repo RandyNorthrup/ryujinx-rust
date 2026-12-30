@@ -235,6 +235,8 @@ impl CommandBuffer {
 /// there before the first of them was pushed, so that one starts the submission. If the
 /// others did as well, all buffers would be searched again for nothing.
 struct OpenSubmission {
+    /// Interned index of the owning channel processor in `GPFifoDevice::processors`.
+    processor_id: u16,
     /// Whose submission it is. Keeps the address from being used for another one.
     processor: Weak<dyn FifoProcessor>,
     /// Whether its entries were pushed already, so that all that may follow is a single
@@ -256,9 +258,18 @@ impl OpenSubmission {
             .filter(|open| std::ptr::addr_eq(open.processor.as_ptr(), Arc::as_ptr(processor)))
     }
 
+    /// Takes the submission that this thread is in the middle of, if it is for
+    /// `processor_id` and that processor is still alive.
+    fn take_by_id(processor_id: u16) -> Option<Self> {
+        OPEN_SUBMISSION
+            .take()
+            .filter(|open| open.processor_id == processor_id && open.processor.strong_count() > 0)
+    }
+
     /// Has this thread be in the middle of a submission for `processor`.
-    fn put(processor: &Arc<dyn FifoProcessor>, has_entries: bool) {
+    fn put(processor_id: u16, processor: &Arc<dyn FifoProcessor>, has_entries: bool) {
         OPEN_SUBMISSION.set(Some(Self {
+            processor_id,
             processor: Arc::downgrade(processor),
             has_entries,
         }));
@@ -1811,8 +1822,12 @@ impl GPFifoDevice {
 
     /// Returns the deduplicated `u16` table index for `processor`, inserting it
     /// on first sight.
+    ///
+    /// Callers can pre-intern a channel's processor once at bind time and pass
+    /// the returned id to [`Self::submit_gpfifo_batch_by_id`] to avoid per-call
+    /// `processors.read()` scans and `Arc<dyn FifoProcessor>` refcount churn.
     #[inline]
-    fn intern_processor(&self, processor: &Arc<dyn FifoProcessor>) -> u16 {
+    pub fn intern_processor(&self, processor: &Arc<dyn FifoProcessor>) -> u16 {
         {
             let list = self.processors.read();
             for (idx, existing) in list.iter().enumerate() {
@@ -1849,12 +1864,12 @@ impl GPFifoDevice {
         command_buffer: Vec<i32>,
     ) {
         let count = command_buffer.len() as u32;
+        let processor_id = self.intern_processor(&processor);
         let is_last = OpenSubmission::take(&processor).is_some_and(|open| open.has_entries);
         let starts_submission = (!is_last).then(|| {
-            OpenSubmission::put(&processor, false);
+            OpenSubmission::put(processor_id, &processor, false);
             SubmissionSerial::next()
         });
-        let processor_id = self.intern_processor(&processor);
         let words = if command_buffer.len() <= INLINE_PREFETCH_WORDS {
             PrefetchWords::copy_of(&command_buffer, &self.prefetch_pool)
         } else {
@@ -1874,12 +1889,12 @@ impl GPFifoDevice {
     /// `PrefetchWords` storage (zero heap allocation for `<= 16` words).
     pub fn push_host_command_buffer_u32(&self, processor: Arc<dyn FifoProcessor>, words: &[u32]) {
         let count = words.len() as u32;
+        let processor_id = self.intern_processor(&processor);
         let is_last = OpenSubmission::take(&processor).is_some_and(|open| open.has_entries);
         let starts_submission = (!is_last).then(|| {
-            OpenSubmission::put(&processor, false);
+            OpenSubmission::put(processor_id, &processor, false);
             SubmissionSerial::next()
         });
-        let processor_id = self.intern_processor(&processor);
         self.command_buffer_queue.push(CommandBuffer {
             processor_id,
             cb_type: CommandBufferType::Prefetch,
@@ -1890,20 +1905,20 @@ impl GPFifoDevice {
         });
     }
 
-    /// Atomically pushes one complete `SubmitGpfifo` submission (optional wait
-    /// buffer, raw GPFIFO entries, optional increment buffer) and wakes the GPU
-    /// thread while interning `processor` only once and keeping small synthetic
-    /// buffers inline with zero heap allocation.
-    pub fn submit_gpfifo_batch(
+    /// Atomically pushes one complete `SubmitGpfifo` submission using a
+    /// pre-interned `processor_id` (from [`Self::intern_processor`]) and its
+    /// GPU [`MemoryManager`], avoiding per-submission `Arc<dyn FifoProcessor>`
+    /// refcount churn and `processors.read()` table lookup on hot `nvdrv` paths.
+    pub fn submit_gpfifo_batch_by_id(
         &self,
-        processor: &Arc<dyn FifoProcessor>,
+        processor_id: u16,
+        mm: &MemoryManager,
         wait_words: Option<&[u32]>,
         entries: &[u64],
         increment_words: Option<&[u32]>,
     ) {
-        let is_started = OpenSubmission::take(processor).is_some();
+        let is_started = OpenSubmission::take_by_id(processor_id).is_some();
         let mut starts_submission = (!is_started).then(SubmissionSerial::next);
-        let processor_id = self.intern_processor(processor);
 
         if let Some(words) = wait_words {
             self.command_buffer_queue.push(CommandBuffer {
@@ -1917,7 +1932,6 @@ impl GPFifoDevice {
         }
 
         if !entries.is_empty() {
-            let mm = processor.memory_manager();
             let mut before_barrier = true;
             for &raw_entry in entries {
                 let entry = GpEntry {
@@ -1952,6 +1966,27 @@ impl GPFifoDevice {
         self.signal_new_entries();
     }
 
+    /// Atomically pushes one complete `SubmitGpfifo` submission (optional wait
+    /// buffer, raw GPFIFO entries, optional increment buffer) and wakes the GPU
+    /// thread while interning `processor` only once and keeping small synthetic
+    /// buffers inline with zero heap allocation.
+    pub fn submit_gpfifo_batch(
+        &self,
+        processor: &Arc<dyn FifoProcessor>,
+        wait_words: Option<&[u32]>,
+        entries: &[u64],
+        increment_words: Option<&[u32]>,
+    ) {
+        let processor_id = self.intern_processor(processor);
+        self.submit_gpfifo_batch_by_id(
+            processor_id,
+            processor.memory_manager(),
+            wait_words,
+            entries,
+            increment_words,
+        );
+    }
+
     /// Creates a [`CommandBuffer`] from a GPU FIFO entry.
     fn create_command_buffer(processor_id: u16, entry: GpEntry) -> CommandBuffer {
         let cb_type = if entry.entry1_sync() == Entry1Sync::Wait {
@@ -1980,14 +2015,14 @@ impl GPFifoDevice {
     pub fn push_entries(&self, processor: Arc<dyn FifoProcessor>, entries: &[u64]) {
         let mm = processor.memory_manager();
         let mut before_barrier = true;
+        let processor_id = self.intern_processor(&processor);
         let is_started = OpenSubmission::take(&processor).is_some_and(|open| !open.has_entries);
         // Without any entries, it is up to the host command buffer behind them to start it.
         if is_started || !entries.is_empty() {
-            OpenSubmission::put(&processor, true);
+            OpenSubmission::put(processor_id, &processor, true);
         }
         let mut starts_submission =
             (!is_started && !entries.is_empty()).then(SubmissionSerial::next);
-        let processor_id = self.intern_processor(&processor);
 
         for &raw_entry in entries {
             // Reinterpret u64 as GpEntry (two u32 words, little-endian).

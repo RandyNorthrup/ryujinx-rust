@@ -490,6 +490,43 @@ impl<R: Renderer + 'static> TwodClass<R> {
             && dst_x2 == dst_info.width
             && dst_y2 == dst_info.height
             && (scale - dst_scale).abs() <= f32::EPSILON;
+        // When a bitwise same-bpp copy falls back to `copy_to_region` (e.g.
+        // mixed-scale `SRGB` vs `UNORM` cached textures at `res_scale != 1.0`
+        // or partial sub-rect), reinterpret `src` as `dst`'s host format via a
+        // transient view so `vkCmdBlitImage` never accidentally linearizes sRGB
+        // or converts unrelated same-bpp bits.
+        let src_view_ci = if bitwise_same_bpp
+            && !use_bitwise_copy_to
+            && src_info.format_info.format != dst_info.format_info.format
+            && src_info.format_info.block_width == 1
+            && src_info.format_info.block_height == 1
+            && dst_info.format_info.block_width == 1
+            && dst_info.format_info.block_height == 1
+            && src_info.format_info.bytes_per_pixel == dst_info.format_info.bytes_per_pixel
+            && !src_info.format_info.format.is_depth_or_stencil()
+            && !dst_info.format_info.format.is_depth_or_stencil()
+        {
+            let mut src_ci = src_texture.make_create_info();
+            let dst_ci = dst_texture.make_create_info();
+            let valid_target = matches!(
+                src_ci.target,
+                ryujinx_graphics_gal::Target::Texture2D
+                    | ryujinx_graphics_gal::Target::Texture2DArray
+                    | ryujinx_graphics_gal::Target::Cubemap
+                    | ryujinx_graphics_gal::Target::CubemapArray
+            );
+            if valid_target && src_ci.samples <= 1 && src_ci.format != dst_ci.format {
+                src_ci.target = ryujinx_graphics_gal::Target::Texture2D;
+                src_ci.depth = 1;
+                src_ci.levels = 1;
+                src_ci.format = dst_ci.format;
+                Some(src_ci)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if use_bitwise_copy_to {
             src_texture.prepare_host_copy_to(&dst_texture);
         }
@@ -499,6 +536,11 @@ impl<R: Renderer + 'static> TwodClass<R> {
                     if let Some(dst_host) = dst_host {
                         if use_bitwise_copy_to {
                             src_host.copy_to_layer(dst_host, 0, 0, 0, 0);
+                        } else if let Some(view_ci) = src_view_ci {
+                            let eff_filter = linear_filter && !view_ci.format.is_int();
+                            let src_view = src_host.create_view(view_ci, 0, 0);
+                            src_view.copy_to_region(dst_host, src_region, dst_region, eff_filter);
+                            src_view.release();
                         } else {
                             src_host.copy_to_region(
                                 dst_host,

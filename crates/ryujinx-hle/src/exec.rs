@@ -261,6 +261,10 @@ pub struct SysmoduleExecutor {
     /// Shared cooperative stop flag so external callers (window close, GUI stop,
     /// headless cap) can cleanly halt all guest CPU threads.
     stop: Arc<AtomicBool>,
+    /// Optional one-shot callback invoked as soon as emulation stops (before
+    /// joining guest host threads), so host subsystems such as the GPU executor
+    /// can begin shutdown and unblock threads stuck inside host-side sync waits.
+    on_stop: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Shared cooperative pause flag (`F5`) parking guest CPU threads until resumed.
     pause: Arc<AtomicBool>,
     /// Deterministic fingerprint of the loaded program image bytes (used to
@@ -513,6 +517,7 @@ impl SysmoduleExecutor {
             next_tls: user_exception_context + TLS_PAGES * PAGE_SIZE,
             tls_region_end: layout.tls_io_region_end,
             stop: Arc::new(AtomicBool::new(false)),
+            on_stop: None,
             pause: Arc::new(AtomicBool::new(false)),
             image_fingerprint,
             pptc_cache_path: None,
@@ -533,6 +538,14 @@ impl SysmoduleExecutor {
     #[must_use]
     pub fn stop_handle(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.stop)
+    }
+
+    /// Registers an optional one-shot callback invoked when emulation stops
+    /// (e.g. `svcBreak`, `svcExitProcess`, or external stop) strictly before
+    /// [`run_threaded`](Self::run_threaded) joins guest host threads, allowing
+    /// host subsystems such as the GPU executor to abort pending waits cleanly.
+    pub fn set_on_stop(&mut self, callback: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.on_stop = callback;
     }
 
     /// Shared cooperative pause flag (`F5`) suspending all guest CPU threads
@@ -1797,36 +1810,55 @@ impl CoreSlot {
         cur & CORE_LENT_FLAG != 0
             && self
                 .owner_tid
-                .compare_exchange(cur, tid, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(cur, tid, Ordering::SeqCst, Ordering::Acquire)
                 .is_ok()
     }
 
-    /// Gives up `tid`'s ownership, leaving `successor` in its place, and wakes
-    /// any thread waiting to claim the core. Returns `true` iff `tid` still
-    /// owned the slot and `notify_all()` was performed.
+    /// Gives up `tid`'s exclusive ownership lock-free (`SeqCst` CAS to
+    /// `successor`), returning `true` iff `tid` still owned the slot.
     #[inline]
-    fn hand_over(&self, tid: ThreadId, successor: u32) -> bool {
-        if self
-            .owner_tid
+    fn hand_over_owner_only(&self, tid: ThreadId, successor: u32) -> bool {
+        self.owner_tid
             .compare_exchange(tid, successor, Ordering::SeqCst, Ordering::Relaxed)
             .is_ok()
-        {
+    }
+
+    /// Releases `tid`'s exclusive ownership lock-free (single `SeqCst` CAS,
+    /// zero mutex or OS condvar syscalls). Pair with
+    /// [`finish_early_released_core`] once any enclosing `kernel.lock()` drops.
+    #[inline]
+    fn release_owner_only(&self, tid: ThreadId) -> bool {
+        self.hand_over_owner_only(tid, NO_SELECTED_TID)
+    }
+
+    /// Lends `tid`'s exclusive ownership lock-free so another thread may claim
+    /// the core while `tid` runs host-side service code.
+    #[inline]
+    fn lend_owner_only(&self, tid: ThreadId) -> bool {
+        self.hand_over_owner_only(tid, tid | CORE_LENT_FLAG)
+    }
+
+    /// Gives up `tid`'s ownership and wakes any thread waiting to claim the
+    /// core. Returns `true` iff `tid` still owned the slot.
+    #[inline]
+    fn release(&self, tid: ThreadId) -> bool {
+        if self.release_owner_only(tid) {
             self.notify_all();
             return true;
         }
         false
     }
 
-    #[inline]
-    fn release(&self, tid: ThreadId) -> bool {
-        self.hand_over(tid, NO_SELECTED_TID)
-    }
-
     /// Lets any other thread claim the core until `tid` calls [`Self::reclaim`].
-    /// `tid` must not execute guest code in between.
+    /// `tid` must not execute guest code in between. Returns `true` iff `tid`
+    /// owned the slot and transitioned it to lent.
     #[inline]
-    fn lend(&self, tid: ThreadId) {
-        let _ = self.hand_over(tid, tid | CORE_LENT_FLAG);
+    fn lend(&self, tid: ThreadId) -> bool {
+        if self.lend_owner_only(tid) {
+            self.notify_all();
+            return true;
+        }
+        false
     }
 
     /// Ends [`Self::lend`], returning whether `tid` still owns the core.
@@ -1836,7 +1868,7 @@ impl CoreSlot {
             .compare_exchange(
                 tid | CORE_LENT_FLAG,
                 tid,
-                Ordering::AcqRel,
+                Ordering::SeqCst,
                 Ordering::Relaxed,
             )
             .is_ok()
@@ -2030,6 +2062,24 @@ impl ThreadActivityState {
 /// Dense `ThreadId`-indexed table of active [`ThreadActivityState`] entries.
 type ThreadActivityTable = Arc<PlRwLock<Vec<Option<Arc<ThreadActivityState>>>>>;
 
+/// Per-chunk sizing for the lock-free [`ThreadActivityState`] lookup table
+/// (`64 * 256 = 16,384` O(1) lock-free slots, with fallback to
+/// `thread_activity` for higher thread IDs).
+const ACTIVITY_CHUNK_SIZE: usize = 256;
+const ACTIVITY_CHUNKS: usize = 64;
+type ActivityChunk = Box<[OnceLock<Arc<ThreadActivityState>>; ACTIVITY_CHUNK_SIZE]>;
+
+/// Allocates `[OnceLock<T>; N]` directly on the heap to keep large arrays off
+/// the stack.
+fn boxed_once_lock_array<T, const N: usize>() -> Box<[OnceLock<T>; N]> {
+    (0..N)
+        .map(|_| OnceLock::new())
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("OnceLock array length matches N"))
+}
+
 /// Cache-line-padded per-virtual-core scheduler notification state so updates
 /// to one core's selection or yield hints never false-share across guest cores.
 #[repr(align(64))]
@@ -2074,6 +2124,9 @@ struct SchedNotify {
     /// Per-virtual-core mutual-exclusion gates ensuring zero concurrent guest
     /// execution overlap between two threads assigned to the same virtual core.
     core_slots: Arc<[CoreSlot; MAX_GUEST_CORES]>,
+    /// Lock-free `OnceLock`-chunked `ThreadId -> Arc<ThreadActivityState>`
+    /// fast lookup table for zero-lock `CoreSlot` handoffs and `KTimeManager` checks.
+    activity_fast: Arc<[OnceLock<ActivityChunk>; ACTIVITY_CHUNKS]>,
     /// Dense `tid`-indexed per-thread activity table for out-of-kernel lookups
     /// (`KTimeManager`, `svcSetThreadActivity`, `svcGetThreadContext3`, teardown).
     thread_activity: ThreadActivityTable,
@@ -2086,7 +2139,21 @@ impl SchedNotify {
             has_unselected_runnable: Arc::new(AtomicBool::new(true)),
             eligible_yield_neg1_mask: Arc::new(AtomicU8::new(u8::MAX)),
             core_slots: Arc::new(std::array::from_fn(|_| CoreSlot::new())),
+            activity_fast: Arc::from(boxed_once_lock_array::<ActivityChunk, ACTIVITY_CHUNKS>()),
             thread_activity: Arc::new(PlRwLock::new(Vec::with_capacity(128))),
+        }
+    }
+
+    #[inline]
+    fn get_activity_fast(&self, tid: ThreadId) -> Option<&ThreadActivityState> {
+        let idx = tid as usize;
+        if idx < ACTIVITY_CHUNKS * ACTIVITY_CHUNK_SIZE {
+            self.activity_fast[idx / ACTIVITY_CHUNK_SIZE]
+                .get()
+                .and_then(|chunk| chunk[idx % ACTIVITY_CHUNK_SIZE].get())
+                .map(Arc::as_ref)
+        } else {
+            None
         }
     }
 
@@ -2100,6 +2167,12 @@ impl SchedNotify {
 
     fn insert_activity(&self, tid: ThreadId, activity: Arc<ThreadActivityState>) {
         let idx = tid as usize;
+        if idx < ACTIVITY_CHUNKS * ACTIVITY_CHUNK_SIZE {
+            let chunk = self.activity_fast[idx / ACTIVITY_CHUNK_SIZE].get_or_init(
+                boxed_once_lock_array::<Arc<ThreadActivityState>, ACTIVITY_CHUNK_SIZE>,
+            );
+            let _ = chunk[idx % ACTIVITY_CHUNK_SIZE].set(Arc::clone(&activity));
+        }
         let mut table = self.thread_activity.write();
         if table.len() <= idx {
             table.resize_with(idx + 1, || None);
@@ -2111,6 +2184,38 @@ impl SchedNotify {
         let idx = tid as usize;
         let mut table = self.thread_activity.write();
         table.get_mut(idx).and_then(Option::take)
+    }
+
+    /// Lock-free Dekker check: unpark `tid` iff it is currently `PARK_PARKED`
+    /// and not cooperatively activity-paused.
+    #[inline]
+    fn unpark_if_parked(&self, tid: ThreadId) {
+        let try_unpark = |act: &ThreadActivityState| {
+            if act.park_state.load(Ordering::SeqCst) == PARK_PARKED
+                && (act.sched_flags.load(Ordering::SeqCst) & SCHED_FLAG_ACTIVITY_PAUSE) == 0
+            {
+                if let Some(handle) = act.host_thread.get() {
+                    handle.unpark();
+                }
+            }
+        };
+        if let Some(act) = self.get_activity_fast(tid) {
+            try_unpark(act);
+            return;
+        }
+        if let Some(act) = self.get_activity(tid) {
+            try_unpark(&act);
+        }
+    }
+
+    /// Releases `core_slots[core]` owned by `tid` (used when `tid` acquired the
+    /// slot before publishing `held_core`) and completes the deferred incoming-
+    /// thread unpark handshake.
+    #[inline]
+    fn release_core_slot(&self, core: usize, tid: ThreadId) {
+        if core < MAX_GUEST_CORES && self.core_slots[core].release(tid) {
+            unpark_deferred_selected(self, tid, core);
+        }
     }
 
     fn is_selected(&self, tid: ThreadId) -> bool {
@@ -2149,8 +2254,48 @@ impl SchedNotify {
     }
 }
 
+/// Unpark any thread selected for `core` whose unpark was deferred while
+/// `core_slots[core]` was occupied. Must run strictly AFTER the outgoing
+/// owner's `SeqCst` `owner_tid` transition to `NO_SELECTED_TID` or
+/// `tid | CORE_LENT_FLAG`.
+#[inline]
+fn unpark_deferred_selected(notify: &SchedNotify, tid: ThreadId, core: usize) {
+    let next = notify.cores[core].selected.load(Ordering::SeqCst);
+    if next != NO_SELECTED_TID && next != tid {
+        notify.unpark_if_parked(next);
+    }
+}
+
+/// Relinquish this thread's `CoreSlot` ownership lock-free (single `SeqCst`
+/// CAS, zero mutex or OS syscalls) BEFORE dropping `kernel.lock()`, returning
+/// `Some(core)` if ownership was released. Caller MUST invoke
+/// [`finish_early_released_core`] immediately after dropping `kernel.lock()`.
+#[inline]
+fn release_held_core_owner_only(
+    notify: &SchedNotify,
+    tid: ThreadId,
+    activity: &ThreadActivityState,
+) -> Option<usize> {
+    let c = activity.held_core.swap(NO_HELD_CORE, Ordering::AcqRel);
+    let core = usize::from(c);
+    if core < MAX_GUEST_CORES && notify.core_slots[core].release_owner_only(tid) {
+        return Some(core);
+    }
+    None
+}
+
+/// Finish post-release notifications after [`release_held_core_owner_only`]
+/// once `kernel.lock()` has been dropped: wake any `CoreSlot` condvar waiters
+/// and unpark any deferred incoming thread selected for `core`.
+#[inline]
+fn finish_early_released_core(notify: &SchedNotify, tid: ThreadId, core: usize) {
+    notify.core_slots[core].notify_all();
+    unpark_deferred_selected(notify, tid, core);
+}
+
 /// Release this thread's exclusive execution hold on its virtual core (if any),
-/// waking any newly-selected thread waiting to enter that core.
+/// waking any newly-selected thread waiting to enter that core or deferred
+/// while this core was occupied.
 ///
 /// Returns `Some(core)` when this call released and notified `core_slots[core]`,
 /// allowing the caller to clear `core`'s duplicate bit in [`PendingUnparks`].
@@ -2162,6 +2307,7 @@ fn release_held_core(
     let c = activity.held_core.swap(NO_HELD_CORE, Ordering::AcqRel);
     let core = usize::from(c);
     if core < MAX_GUEST_CORES && notify.core_slots[core].release(tid) {
+        unpark_deferred_selected(notify, tid, core);
         return Some(core);
     }
     None
@@ -2172,7 +2318,9 @@ fn release_held_core(
 fn lend_held_core(notify: &SchedNotify, tid: ThreadId, activity: &ThreadActivityState) {
     let core = usize::from(activity.held_core.load(Ordering::Relaxed));
     if let Some(slot) = notify.core_slots.get(core) {
-        slot.lend(tid);
+        if slot.lend(tid) {
+            unpark_deferred_selected(notify, tid, core);
+        }
     }
 }
 
@@ -2284,6 +2432,13 @@ fn sleep_noop_yield_backoff(duration: Duration) {
 /// - On hosts with spare cores (`host_threads > guest_cores`):
 ///   `1..=8` return immediately, `9..=48` yield, and `>= 49` sleep `50 us`.
 ///
+/// When `lend_core` is `Some((notify, tid))` (user preemption enabled), lends
+/// the caller's `CoreSlot` around `Yield`/`Sleep` and reclaims it afterward so
+/// a higher-priority guest thread preempting this core enters immediately
+/// instead of stalling behind the host sleep. Callers MUST check
+/// `activity.held_core == NO_HELD_CORE` and `activity.sched_flags != 0`
+/// afterward and re-acquire/park cleanly if preempted.
+///
 /// Returns the intentional yield/sleep backoff duration in nanoseconds when
 /// `prof_enabled` is `true` (so CPU profiling attributes it to `svc_park_ns`
 /// instead of active `CPU_PROF_SVC_NS`), or `0` otherwise.
@@ -2291,19 +2446,32 @@ fn back_off_noop_yield(
     activity: &ThreadActivityState,
     tier: HostContentionTier,
     prof_enabled: bool,
+    lend_core: Option<(&SchedNotify, ThreadId)>,
 ) -> u64 {
     match advance_noop_yield_streak(activity, tier) {
         NoopYieldAction::Spin => 0,
         NoopYieldAction::Yield => {
             let t0 = prof_enabled.then(Instant::now);
+            if let Some((notify, tid)) = lend_core {
+                lend_held_core(notify, tid, activity);
+            }
             thread::yield_now();
+            if let Some((notify, tid)) = lend_core {
+                reclaim_lent_core(notify, tid, activity);
+            }
             t0.map_or(0, |s| {
                 u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
             })
         }
         NoopYieldAction::Sleep => {
             let t0 = prof_enabled.then(Instant::now);
+            if let Some((notify, tid)) = lend_core {
+                lend_held_core(notify, tid, activity);
+            }
             sleep_noop_yield_backoff(NOOP_YIELD_SLEEP);
+            if let Some((notify, tid)) = lend_core {
+                reclaim_lent_core(notify, tid, activity);
+            }
             t0.map_or(0, |s| {
                 u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
             })
@@ -2371,13 +2539,16 @@ fn publish_yield_hints(notify: &SchedNotify, hints: &SchedulerYieldHints, touche
 }
 
 /// Re-run the Horizon priority scheduler under an already-held `kernel` lock,
-/// publish any changed core selections and lock-free yield hints to `notify`,
-/// zero outgoing threads' JIT counters for immediate preemption, and return the
-/// stack-allocated list of host threads + `CoreSlot` notifications to dispatch
-/// AFTER dropping `kernel.lock()` and releasing any relinquished `CoreSlot`.
+/// publish any changed core selections and per-dirty-core lock-free yield hints
+/// to `notify`, zero outgoing threads' JIT counters for immediate preemption,
+/// and return the stack-allocated list of host threads + `CoreSlot`
+/// notifications to dispatch AFTER dropping `kernel.lock()` and releasing any
+/// relinquished `CoreSlot`.
 ///
 /// Reads [`ThreadActivityState`] directly from `KThread::host_data` (avoiding
-/// both `PlRwLock<HashMap>` reads on the hot scheduling path).
+/// `PlRwLock` reads on the hot scheduling path) and always unparks newly
+/// selected parked threads immediately so OS thread wakeup overlaps with
+/// outgoing core handoff without 4-core starvation.
 #[must_use]
 fn reconcile_schedule_locked(kernel: &mut KernelContext, notify: &SchedNotify) -> PendingUnparks {
     if kernel.sched_dirty_cores() == 0 {
@@ -2396,7 +2567,7 @@ fn reconcile_schedule_locked(kernel: &mut KernelContext, notify: &SchedNotify) -
         let next = selected[c].unwrap_or(NO_SELECTED_TID);
         prev_selected[c] = prev;
         if prev != next {
-            notify.cores[c].selected.store(next, Ordering::Release);
+            notify.cores[c].selected.store(next, Ordering::SeqCst);
             changed_mask |= 1u8 << c;
         }
     }
@@ -2416,14 +2587,14 @@ fn reconcile_schedule_locked(kernel: &mut KernelContext, notify: &SchedNotify) -
                 .and_then(|d| d.downcast_ref::<ThreadActivityState>())
             {
                 act.sched_flags
-                    .fetch_or(SCHED_FLAG_NOT_SELECTED, Ordering::Release);
+                    .fetch_or(SCHED_FLAG_NOT_SELECTED, Ordering::SeqCst);
                 act.zero_jit_counter();
             }
         }
     }
-    // Update incoming threads' `sched_flags` BEFORE the single `SeqCst` fence
-    // so both `cores[c].selected` and `sched_flags` are visible to any thread
-    // whose `park_state.store(PARK_PARKED, SeqCst)` orders after the fence.
+    // Update incoming threads' `sched_flags` BEFORE the `SeqCst` fence so both
+    // `cores[c].selected` and `sched_flags` are visible to any thread whose
+    // `park_state.store(PARK_PARKED, SeqCst)` orders after the fence.
     let mut candidates: [Option<(&Arc<dyn std::any::Any + Send + Sync>, &ThreadActivityState)>;
         MAX_GUEST_CORES] = [None; MAX_GUEST_CORES];
     let mut cand_len = 0usize;
@@ -2440,32 +2611,33 @@ fn reconcile_schedule_locked(kernel: &mut KernelContext, notify: &SchedNotify) -
         let Some(act) = host_data.downcast_ref::<ThreadActivityState>() else {
             continue;
         };
-        let held = act.held_core.load(Ordering::Acquire);
+        let held = act.held_core.load(Ordering::SeqCst);
         if usize::from(held) < MAX_GUEST_CORES && usize::from(held) != target_core {
             act.sched_flags
-                .fetch_or(SCHED_FLAG_MIGRATE, Ordering::Release);
+                .fetch_or(SCHED_FLAG_MIGRATE, Ordering::SeqCst);
             act.zero_jit_counter();
         }
         let prev = act
             .sched_flags
-            .fetch_and(!SCHED_FLAG_NOT_SELECTED, Ordering::AcqRel);
+            .fetch_and(!SCHED_FLAG_NOT_SELECTED, Ordering::SeqCst);
         if (prev & SCHED_FLAG_ACTIVITY_PAUSE) == 0 && act.host_thread.get().is_some() {
             candidates[cand_len] = Some((host_data, act));
             cand_len += 1;
         }
     }
-    // Single full `SeqCst` fence covering all changed `cores[c].selected`
-    // stores and incoming `sched_flags` clears, pairing with:
+    // Full `SeqCst` fence covering all changed `cores[c].selected` stores and
+    // incoming `sched_flags` clears, pairing with:
     //  1. `acquire_occupied_core_slot`: `waiters.fetch_add(1, SeqCst)` -> `selected.load(SeqCst)`
-    //  2. `micro_spin_and_park`: `park_state.store(PARK_PARKED, SeqCst)` ->
-    //     `sched_flags` / `selected` loads (`SeqCst`)
+    //  2. `micro_spin_and_park`: `park_state.store(PARK_PARKED, SeqCst)` -> `sched_flags`/`selected` (`SeqCst`)
+    //  3. `release_held_core`/`release_held_core_owner_only`/`lend_held_core`:
+    //     `owner_tid.CAS(SeqCst)` -> `selected.load(SeqCst)` -> `park_state.load(SeqCst)`
     std::sync::atomic::fence(Ordering::SeqCst);
     let mut unparks = PendingUnparks::empty();
     let mut cm = changed_mask;
     while cm != 0 {
         let c = cm.trailing_zeros() as usize;
         cm &= cm - 1;
-        if notify.core_slots[c].waiters.load(Ordering::Acquire) != 0 {
+        if notify.core_slots[c].waiters.load(Ordering::SeqCst) != 0 {
             unparks.core_notify_mask |= 1u8 << c;
         }
     }
@@ -2473,7 +2645,7 @@ fn reconcile_schedule_locked(kernel: &mut KernelContext, notify: &SchedNotify) -
         // Fast skip BEFORE cloning `Arc`: if the thread is still `PARK_RUNNING`
         // or `PARK_SPINNING` after our `SeqCst` fence, any later `PARK_PARKED`
         // store will observe our `selected` + `sched_flags` writes.
-        if act.park_state.load(Ordering::Acquire) != PARK_PARKED {
+        if act.park_state.load(Ordering::SeqCst) != PARK_PARKED {
             continue;
         }
         if let Ok(act_arc) = Arc::clone(host_data).downcast::<ThreadActivityState>() {
@@ -3113,6 +3285,12 @@ struct ThreadedShared {
     /// Set once any thread records a terminal condition; every dispatcher loop
     /// checks it between blocks and unwinds, and parked threads wake and stop.
     stop: Arc<AtomicBool>,
+    /// Optional one-shot callback invoked as soon as emulation stops and before
+    /// guest host threads are joined (e.g. to initiate GPU shutdown and unblock
+    /// guest threads waiting inside host-side IPC/sync calls).
+    on_stop: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Ensures `on_stop` executes at most once across concurrent stop paths.
+    on_stop_fired: Arc<AtomicBool>,
     /// Set when the frontend pauses emulation (`F5`); guest threads sleep cleanly
     /// between blocks until resumed or stopped.
     pause: Arc<AtomicBool>,
@@ -3180,6 +3358,17 @@ struct ThreadedShared {
     /// Worker-thread owned `(tls_addr, tag_handle)` pairs so `retire_guest_thread`
     /// releases both the kernel handle and 4 KiB TLS mapping on exit.
     worker_resources: Arc<Mutex<HashMap<ThreadId, (u64, i32)>>>,
+}
+
+impl ThreadedShared {
+    /// Invokes the optional `on_stop` callback at most once.
+    fn fire_on_stop_once(&self) {
+        if !self.on_stop_fired.swap(true, Ordering::AcqRel) {
+            if let Some(ref cb) = self.on_stop {
+                cb();
+            }
+        }
+    }
 }
 
 /// Everything one guest thread's host thread needs to start running.
@@ -3259,62 +3448,71 @@ fn build_time_manager(
 
     let kernel = Arc::clone(kernel);
     let sync_table = Arc::clone(sync_table);
+    let stale_sync_table = Arc::clone(&sync_table);
     let sched_notify = sched_notify.clone();
-    Arc::new(KTimeManager::new_with_generation(move |tid, generation| {
-        // A thread woken early leaves its timer behind, so most firings are for
-        // waits that already ended; check `SyncTable`'s lock-free `wake_gen`
-        // BEFORE locking `thread_activity.read()` or cloning an `Arc`.
-        if sync_table.current_wake_gen(tid) != generation {
-            return;
-        }
-        let already_ended = sched_notify
-            .get_activity(tid)
-            .is_some_and(|act| act.wait_result.generation() != generation);
-        if already_ended {
-            return;
-        }
-        // Check sharded `0x1C`/`0x34` condvar / held-mutex / arbiter waits FIRST
-        // so lock order `SyncShard -> kernel.lock()` is strictly preserved.
-        let mut hooks = TimerSyncHooks {
-            kernel: &kernel,
-            sched_notify: &sched_notify,
-            unparks: PendingUnparks::empty(),
-        };
-        if sync_table
-            .try_timeout_for_generation(&mut hooks, tid, generation)
-            .is_some()
-        {
-            hooks.unparks.finish(&sched_notify);
-            return;
-        }
-        let mut kernel_guard = kernel.lock();
-        // Deliver any host-side service-event signals that arrived before the
-        // timer acquired `kernel`, so an already-signalled event (e.g.
-        // `AudioRenderer::Start`, vsync, nvdrv) never loses a race to timeout.
-        let reconciled = kernel_guard.reconcile_sync_waits();
-        let watch_on = SYNC_WATCH.get().is_some_and(|v| !v.is_empty());
-        let before = if watch_on {
-            kernel_guard.describe_thread_wait(tid)
-        } else {
-            None
-        };
-        let mut guest = ViewOnlyGuest(&memory_view);
-        let woke =
-            kernel_guard.condvar_timeout_with_memory_for_generation(&mut guest, tid, generation);
-        if watch_on && before.is_some() {
-            let after = kernel_guard.describe_thread_wait(tid);
-            eprintln!(
-                "[sync-watch] timeout tid={tid} woke={woke} before={before:?} after={after:?}"
+    Arc::new(KTimeManager::new_with_stale_filter(
+        move |tid, generation| stale_sync_table.current_wake_gen(tid) != generation,
+        move |tid, generation| {
+            // A thread woken early leaves its timer behind, so most firings are for
+            // waits that already ended; check `SyncTable`'s lock-free `wake_gen`
+            // BEFORE checking `WaitResultSlot::generation`.
+            if sync_table.current_wake_gen(tid) != generation {
+                return;
+            }
+            let already_ended = sched_notify.get_activity_fast(tid).map_or_else(
+                || {
+                    sched_notify
+                        .get_activity(tid)
+                        .is_some_and(|act| act.wait_result.generation() != generation)
+                },
+                |act| act.wait_result.generation() != generation,
             );
-        }
-        let unparks = if reconciled || woke {
-            reconcile_schedule_locked(&mut kernel_guard, &sched_notify)
-        } else {
-            PendingUnparks::empty()
-        };
-        drop(kernel_guard);
-        unparks.finish(&sched_notify);
-    }))
+            if already_ended {
+                return;
+            }
+            // Check sharded `0x1C`/`0x34` condvar / held-mutex / arbiter waits FIRST
+            // so lock order `SyncShard -> kernel.lock()` is strictly preserved.
+            let mut hooks = TimerSyncHooks {
+                kernel: &kernel,
+                sched_notify: &sched_notify,
+                unparks: PendingUnparks::empty(),
+            };
+            if sync_table
+                .try_timeout_for_generation(&mut hooks, tid, generation)
+                .is_some()
+            {
+                hooks.unparks.finish(&sched_notify);
+                return;
+            }
+            let mut kernel_guard = kernel.lock();
+            // Deliver any host-side service-event signals that arrived before the
+            // timer acquired `kernel`, so an already-signalled event (e.g.
+            // `AudioRenderer::Start`, vsync, nvdrv) never loses a race to timeout.
+            let reconciled = kernel_guard.reconcile_sync_waits();
+            let watch_on = SYNC_WATCH.get().is_some_and(|v| !v.is_empty());
+            let before = if watch_on {
+                kernel_guard.describe_thread_wait(tid)
+            } else {
+                None
+            };
+            let mut guest = ViewOnlyGuest(&memory_view);
+            let woke = kernel_guard
+                .condvar_timeout_with_memory_for_generation(&mut guest, tid, generation);
+            if watch_on && before.is_some() {
+                let after = kernel_guard.describe_thread_wait(tid);
+                eprintln!(
+                    "[sync-watch] timeout tid={tid} woke={woke} before={before:?} after={after:?}"
+                );
+            }
+            let unparks = if reconciled || woke {
+                reconcile_schedule_locked(&mut kernel_guard, &sched_notify)
+            } else {
+                PendingUnparks::empty()
+            };
+            drop(kernel_guard);
+            unparks.finish(&sched_notify);
+        },
+    ))
 }
 
 impl SysmoduleExecutor {
@@ -3353,6 +3551,7 @@ impl SysmoduleExecutor {
             title_id,
             entry: _,
             stop,
+            on_stop,
             pause,
             image_fingerprint,
             pptc_cache_path,
@@ -3435,6 +3634,8 @@ impl SysmoduleExecutor {
             unblocked_workers: Arc::new(AtomicU32::new(0)),
             exit: Arc::new(Mutex::new(ExitState::default())),
             stop,
+            on_stop,
+            on_stop_fired: Arc::new(AtomicBool::new(false)),
             pause,
             translator,
             jit,
@@ -3568,6 +3769,11 @@ impl SysmoduleExecutor {
                 handle.unpark();
             }
         }
+        // Notify host subsystems (e.g. GPU executor) BEFORE joining guest host
+        // threads so any thread blocked inside `svcSendSyncRequest` /
+        // `VulkanDevice::wait_sync` unblocks promptly instead of deadlocking
+        // teardown after `svcBreak`.
+        shared.fire_on_stop_once();
         for h in handles {
             let _ = h.join();
         }
@@ -6992,22 +7198,58 @@ fn service_threaded_svc(
                     if !shared.is_64bit {
                         zero_a32_tail_regs(ctx, false, 0);
                     }
-                    let backoff_ns = back_off_noop_yield(
+                    let mut svc_park_ns = back_off_noop_yield(
                         my_activity,
                         shared.host_contention_tier,
                         t_svc_total.is_some(),
+                        Some((&shared.sched_notify, tid)),
                     );
+                    let lost_or_deselected = my_activity.held_core.load(Ordering::Acquire)
+                        == NO_HELD_CORE
+                        || my_activity.sched_flags.load(Ordering::SeqCst) != 0;
+                    if lost_or_deselected {
+                        if my_activity.noop_yields.load(Ordering::Relaxed) != 0 {
+                            my_activity.noop_yields.store(0, Ordering::Relaxed);
+                        }
+                        if !shared.stop.load(Ordering::Acquire) {
+                            let t_park = cpu_prof_enabled().then(Instant::now);
+                            if shared.has_used_thread_activity.load(Ordering::Relaxed) {
+                                let return_pc = if shared.is_64bit {
+                                    ctx.get_x(30)
+                                } else {
+                                    ctx.get_x(14) & 0xFFFF_FFFF
+                                };
+                                *my_activity.snapshot.lock().expect("activity snapshot") =
+                                    ThreadContextSnapshot::capture(ctx, return_pc, shared.is_64bit);
+                            }
+                            my_activity.is_paused.store(true, Ordering::Release);
+                            let acquired = acquire_selected_core_or_park(shared, tid, my_activity);
+                            my_activity.is_paused.store(false, Ordering::Release);
+                            if let Some(t0) = t_park {
+                                svc_park_ns = svc_park_ns.saturating_add(
+                                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                                );
+                            }
+                            if !acquired {
+                                ctx.stop_running();
+                            }
+                        }
+                    }
+                    if shared.stop.load(Ordering::Acquire) {
+                        release_held_core(&shared.sched_notify, tid, my_activity);
+                        ctx.stop_running();
+                    }
                     if let Some(t0) = t_svc_total {
                         let idx = (svc as usize).min(127);
                         let active_ns = u64::try_from(t0.elapsed().as_nanos())
                             .unwrap_or(u64::MAX)
-                            .saturating_sub(backoff_ns);
+                            .saturating_sub(svc_park_ns);
                         CPU_PROF_SVC_CNT[idx].fetch_add(1, Ordering::Relaxed);
                         CPU_PROF_SVC_NS[idx].fetch_add(active_ns, Ordering::Relaxed);
-                        if backoff_ns > 0 {
-                            CPU_PROF_SVC_PARK_NS.fetch_add(backoff_ns, Ordering::Relaxed);
+                        if svc_park_ns > 0 {
+                            CPU_PROF_SVC_PARK_NS.fetch_add(svc_park_ns, Ordering::Relaxed);
                             CPU_PROF_SVC_PARK_BY_SVC_NS[idx]
-                                .fetch_add(backoff_ns, Ordering::Relaxed);
+                                .fetch_add(svc_park_ns, Ordering::Relaxed);
                         }
                     }
                     return;
@@ -7439,6 +7681,7 @@ fn service_threaded_svc(
         let mut ipc_wait_gen = 0u64;
         let mut raw_ipc_timeout = i64::try_from(outcome.defer_sleep_ns).unwrap_or(i64::MAX);
         let mut ipc_unparks = PendingUnparks::empty();
+        let mut early_released_core = None;
         // Direct zero-hop wakeups in `event_signal_hook` (plus `run_coordinator`
         // fallback when contended) deliver service-event signals without
         // forcing every post-IPC core to contend on `kernel.lock()`.
@@ -7499,6 +7742,13 @@ fn service_threaded_svc(
             if blocked_after_ipc || woke_sync {
                 ipc_unparks = reconcile_schedule_locked(&mut kernel, &shared.sched_notify);
             }
+            if blocked_after_ipc || my_activity.sched_flags.load(Ordering::Acquire) != 0 {
+                early_released_core =
+                    release_held_core_owner_only(&shared.sched_notify, tid, my_activity);
+                if let Some(c) = early_released_core {
+                    ipc_unparks.clear_core_notify(c);
+                }
+            }
             if let Some(t0) = t_body {
                 CPU_PROF_SVC_BODY_NS.fetch_add(
                     u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -7507,9 +7757,11 @@ fn service_threaded_svc(
             }
             drop(kernel);
         }
-        let deselected = my_activity.sched_flags.load(Ordering::Acquire) != 0;
+        let deselected = my_activity.sched_flags.load(Ordering::SeqCst) != 0;
         // Hand the core over BEFORE unparking whoever runs on it next.
-        if blocked_after_ipc || deselected {
+        if let Some(c) = early_released_core {
+            finish_early_released_core(&shared.sched_notify, tid, c);
+        } else if blocked_after_ipc || deselected {
             if let Some(c) = release_held_core(&shared.sched_notify, tid, my_activity) {
                 ipc_unparks.clear_core_notify(c);
             }
@@ -7585,6 +7837,7 @@ fn service_threaded_svc(
     let mut ipc_timeout_fixup = None;
     let new_threads: Vec<ThreadId>;
     let mut pending_unparks: PendingUnparks;
+    let early_released_core: Option<usize>;
     let guest_signals;
     {
         let t_lock = cpu_prof_enabled().then(Instant::now);
@@ -7729,6 +7982,15 @@ fn service_threaded_svc(
         } else {
             PendingUnparks::empty()
         };
+        let deselected_locked = my_activity.sched_flags.load(Ordering::Acquire) != 0;
+        early_released_core = if blocked_after_svc || terminated_after_svc || deselected_locked {
+            release_held_core_owner_only(&shared.sched_notify, tid, my_activity)
+        } else {
+            None
+        };
+        if let Some(c) = early_released_core {
+            pending_unparks.clear_core_notify(c);
+        }
         if let Some(t0) = t_body {
             CPU_PROF_SVC_BODY_NS.fetch_add(
                 u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -7738,12 +8000,12 @@ fn service_threaded_svc(
         drop(kernel);
     }
     let deselected = my_activity.sched_flags.load(Ordering::Acquire) != 0;
-    // Release our relinquished/migrated `CoreSlot` strictly AFTER dropping
-    // `kernel.lock()` and BEFORE unparking incoming threads so direct core
-    // handoffs (e.g. `svcSignalToAddress`, `svcWaitForAddress`,
-    // `svcSleepThread(0)`) succeed without holding `kernel.lock()` across
-    // `CoreSlot` notify syscalls.
-    if blocked_after_svc || terminated_after_svc || deselected {
+    // Complete post-release wakeups (after `release_held_core_owner_only` freed
+    // `owner_tid` before `drop(kernel)`) strictly AFTER dropping `kernel.lock()`
+    // and BEFORE unparking other cores' threads.
+    if let Some(c) = early_released_core {
+        finish_early_released_core(&shared.sched_notify, tid, c);
+    } else if blocked_after_svc || terminated_after_svc || deselected {
         if let Some(c) = release_held_core(&shared.sched_notify, tid, my_activity) {
             pending_unparks.clear_core_notify(c);
         }
@@ -7763,8 +8025,9 @@ fn service_threaded_svc(
         );
     }
     if is_terminal {
-        shared.stop.store(true, Ordering::Release);
+        shared.stop.store(true, Ordering::SeqCst);
         shared.sched_notify.notify_all_core_slots();
+        coord_wake.notify_event();
     } else if newly_pinned_in_svc {
         shared.sched_notify.notify_all_core_slots();
     }
@@ -7773,14 +8036,18 @@ fn service_threaded_svc(
     }
 
     // If a cooperative guest yield (`svcSleepThread(<= 0)`) kept this thread
-    // selected (no sibling runnable on its core), back off briefly so polling
-    // loops waiting on host GPU/vsync stay polite.
+    // selected (no sibling runnable on its core), back off briefly (lending the
+    // core slot while yielding/sleeping unless preemption is disabled) so
+    // polling loops waiting on host GPU/vsync stay polite without blocking
+    // incoming higher-priority threads.
     let mut svc_park_ns = 0u64;
     if is_yield && !deselected {
+        let lend_core = (!user_preemption_disabled).then_some((&shared.sched_notify, tid));
         let backoff_ns = back_off_noop_yield(
             my_activity,
             shared.host_contention_tier,
             t_svc_total.is_some(),
+            lend_core,
         );
         if backoff_ns > 0 {
             svc_park_ns = svc_park_ns.saturating_add(backoff_ns);
@@ -7794,7 +8061,8 @@ fn service_threaded_svc(
         && !terminated_after_svc
         && (blocked_after_svc
             || deselected
-            || my_activity.held_core.load(Ordering::Relaxed) == NO_HELD_CORE);
+            || my_activity.sched_flags.load(Ordering::SeqCst) != 0
+            || my_activity.held_core.load(Ordering::Acquire) == NO_HELD_CORE);
     if needs_core_reacquire {
         let t_park = cpu_prof_enabled().then(Instant::now);
         // Snapshot live registers only when `svcSetThreadActivity` has been
@@ -7910,6 +8178,7 @@ fn service_sharded_sync_svc(
         unparks: PendingUnparks,
         can_block: bool,
         blocked: bool,
+        early_released_core: Option<usize>,
     }
 
     impl KernelSyncHooks for ExecSyncHooks<'_> {
@@ -7943,6 +8212,14 @@ fn service_sharded_sync_svc(
             }
             let more = reconcile_schedule_locked(&mut kernel, &self.shared.sched_notify);
             self.unparks.merge(more);
+            if self.blocked || self.activity.sched_flags.load(Ordering::Acquire) != 0 {
+                if let Some(c) =
+                    release_held_core_owner_only(&self.shared.sched_notify, self.tid, self.activity)
+                {
+                    self.unparks.clear_core_notify(c);
+                    self.early_released_core = Some(c);
+                }
+            }
             if let Some(t0) = t_body {
                 CPU_PROF_SVC_BODY_NS.fetch_add(
                     u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -8017,6 +8294,7 @@ fn service_sharded_sync_svc(
         unparks: PendingUnparks::empty(),
         can_block,
         blocked: false,
+        early_released_core: None,
     };
 
     let is_condvar_wait = svc == ryujinx_kernel::kernel::svc::WAIT_PROCESS_WIDE_KEY_ATOMIC;
@@ -8134,7 +8412,9 @@ fn service_sharded_sync_svc(
     }
 
     let deselected = my_activity.sched_flags.load(Ordering::Acquire) != 0;
-    if hooks.blocked || deselected {
+    if let Some(c) = hooks.early_released_core {
+        finish_early_released_core(&shared.sched_notify, tid, c);
+    } else if hooks.blocked || deselected {
         if let Some(c) = release_held_core(&shared.sched_notify, tid, my_activity) {
             hooks.unparks.clear_core_notify(c);
         }
@@ -9379,24 +9659,30 @@ fn acquire_selected_core_or_park(
             slot.try_acquire(tid) || acquire_occupied_core_slot(shared, tid, activity, core, slot);
         if shared.stop.load(Ordering::Acquire) {
             if acquired {
-                slot.release(tid);
+                shared.sched_notify.release_core_slot(core, tid);
             }
             return false;
         }
         if !acquired {
             continue;
         }
-        if (activity.sched_flags.load(Ordering::Acquire) & !SCHED_FLAG_MIGRATE) != 0
+        // Publish `held_core` (`SeqCst`) BEFORE re-checking `sched_flags` and
+        // `cores[core].selected` (`SeqCst`): pairs with `reconcile_schedule_locked`'s
+        // `selected.store(SeqCst)` -> `held_core.load(SeqCst)` so a concurrent
+        // migration off `core` either is caught here (releasing `core` immediately
+        // and unparking any deferred thread) or sees `held_core == core` and sets
+        // `SCHED_FLAG_MIGRATE` + zeroes our JIT counter.
+        #[allow(clippy::cast_possible_truncation)]
+        activity.held_core.store(core as u8, Ordering::SeqCst);
+        if (activity.sched_flags.load(Ordering::SeqCst) & !SCHED_FLAG_MIGRATE) != 0
             || shared.sched_notify.cores[core]
                 .selected
-                .load(Ordering::Acquire)
+                .load(Ordering::SeqCst)
                 != tid
         {
-            slot.release(tid);
+            release_held_core(&shared.sched_notify, tid, activity);
             continue;
         }
-        #[allow(clippy::cast_possible_truncation)]
-        activity.held_core.store(core as u8, Ordering::Release);
         return true;
     }
 }
@@ -11635,5 +11921,281 @@ mod tests {
         assert!(is_finite_timeout(SENTINEL_INFINITE_TIMEOUT_NS - 1));
         assert!(!is_finite_timeout(SENTINEL_INFINITE_TIMEOUT_NS));
         assert!(!is_finite_timeout(i64::MAX));
+    }
+
+    /// `reconcile_schedule_locked` immediately unparks newly selected parked
+    /// threads even when the target `CoreSlot` is occupied (preventing 4-core
+    /// starvation), keeps per-core yield hints fresh under `kernel.lock()` with
+    /// no global staleness flag, preserves early lock-free `CoreSlot` release,
+    /// and lends/reclaims `CoreSlot` cleanly around `back_off_noop_yield`.
+    #[test]
+    fn occupied_core_unparks_immediately_and_backoff_lends_core_slot() {
+        use super::{
+            HostContentionTier, NO_HELD_CORE, NO_SELECTED_TID, PARK_PARKED, PARK_RUNNING,
+            SCHED_FLAG_NOT_SELECTED, SchedNotify, ThreadActivityState, back_off_noop_yield,
+            finish_early_released_core, lend_held_core, reclaim_lent_core,
+            reconcile_schedule_locked, release_held_core_owner_only,
+        };
+
+        let mut kernel = ryujinx_kernel::kernel::KernelContext::new(4);
+        let mut caps = ryujinx_kernel::process::KProcessCapabilities::default();
+        caps.svc_access_mask.fill(0xFF);
+        caps.allowed_thread_prios_mask = u64::MAX;
+        let pid = kernel.create_process(1, "unpark_and_lend", caps).unwrap();
+        let t_out = kernel.create_thread(pid, "out", 0x1000, 0, 0x8000, 44, 0);
+        let t_in = kernel.create_thread(pid, "in", 0x1000, 0, 0x9000, 30, 0);
+
+        let act_out = Arc::new(ThreadActivityState::new(0, true));
+        let act_in = Arc::new(ThreadActivityState::new(0, true));
+        let _ = act_out.host_thread.set(std::thread::current());
+        let _ = act_in.host_thread.set(std::thread::current());
+        kernel.attach_thread_host_data(
+            t_out,
+            Arc::clone(&act_out) as Arc<dyn std::any::Any + Send + Sync>,
+        );
+        kernel.attach_thread_host_data(
+            t_in,
+            Arc::clone(&act_in) as Arc<dyn std::any::Any + Send + Sync>,
+        );
+
+        let notify = SchedNotify::new();
+        notify.insert_activity(t_out, Arc::clone(&act_out));
+        notify.insert_activity(t_in, Arc::clone(&act_in));
+        assert!(notify.get_activity_fast(t_in).is_some());
+
+        // Start `t_out` on core 0: `reconcile_schedule_locked` immediately
+        // refreshes yield hints for core 0 without any lazy staleness flag.
+        kernel.start_thread(t_out);
+        let _ = reconcile_schedule_locked(&mut kernel, &notify);
+        assert!(
+            !notify.cores[0]
+                .has_same_prio_sibling
+                .load(Ordering::Acquire)
+        );
+        assert!(
+            notify.cores[0]
+                .can_yield_to_any_noop
+                .load(Ordering::Acquire)
+        );
+
+        assert!(notify.core_slots[0].try_acquire(t_out));
+        act_out.held_core.store(0, Ordering::Release);
+        act_out.park_state.store(PARK_RUNNING, Ordering::SeqCst);
+
+        // Preempt `t_out` with higher-priority parked `t_in`: even while core 0
+        // is exclusively occupied by `t_out`, `reconcile_schedule_locked` MUST
+        // unpark `t_in` immediately (`unparks.len == 1`) and update hints.
+        act_in.park_state.store(PARK_PARKED, Ordering::SeqCst);
+        act_in
+            .sched_flags
+            .store(SCHED_FLAG_NOT_SELECTED, Ordering::SeqCst);
+        kernel.start_thread(t_in);
+        let unparks = reconcile_schedule_locked(&mut kernel, &notify);
+        assert_eq!(
+            unparks.len, 1,
+            "occupied core must unpark incoming thread immediately"
+        );
+        assert_eq!(notify.cores[0].selected.load(Ordering::SeqCst), t_in);
+        assert!(
+            !notify.cores[0]
+                .can_yield_to_any_noop
+                .load(Ordering::Acquire)
+        );
+
+        // Early lock-free release clears `held_core` and `owner_tid` immediately.
+        let early_core = release_held_core_owner_only(&notify, t_out, &act_out);
+        assert_eq!(early_core, Some(0));
+        assert_eq!(act_out.held_core.load(Ordering::Acquire), NO_HELD_CORE);
+        assert_eq!(
+            notify.core_slots[0].owner_tid.load(Ordering::SeqCst),
+            NO_SELECTED_TID
+        );
+        finish_early_released_core(&notify, t_out, 0);
+
+        // Uncontended `back_off_noop_yield` lends and reclaims `core_slots[0]`
+        // cleanly on `SeverelyOversubscribed` (`Yield` path), retaining ownership.
+        assert!(notify.core_slots[0].try_acquire(t_out));
+        act_out.held_core.store(0, Ordering::Release);
+        let _ = back_off_noop_yield(
+            &act_out,
+            HostContentionTier::SeverelyOversubscribed,
+            false,
+            Some((&notify, t_out)),
+        );
+        assert_eq!(act_out.held_core.load(Ordering::Acquire), 0);
+        assert_eq!(notify.core_slots[0].owner_tid.load(Ordering::SeqCst), t_out);
+
+        // When another thread claims the lent slot during backoff,
+        // `reclaim_lent_core` detects the handoff and clears `held_core`.
+        lend_held_core(&notify, t_out, &act_out);
+        assert!(notify.core_slots[0].try_acquire(t_in));
+        reclaim_lent_core(&notify, t_out, &act_out);
+        assert_eq!(act_out.held_core.load(Ordering::Acquire), NO_HELD_CORE);
+        assert_eq!(notify.core_slots[0].owner_tid.load(Ordering::SeqCst), t_in);
+        let _ = notify.core_slots[0].release(t_in);
+    }
+
+    /// Concurrent 3-thread Dekker stress test for `CoreSlot` handoff: races
+    /// `reconcile_schedule_locked` selection + immediate unpark against
+    /// concurrent `release_held_core` / `lend_held_core` /
+    /// `release_held_core_owner_only` + `finish_early_released_core` and
+    /// `micro_spin_and_park`, verifying ZERO lost wakeups across 500 rounds.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn dekker_core_handoff_never_loses_wakeup() {
+        use super::{
+            NO_SELECTED_TID, PARK_PARKED, PARK_RUNNING, PendingUnparks, SCHED_FLAG_NOT_SELECTED,
+            SchedNotify, ThreadActivityState, finish_early_released_core, lend_held_core,
+            release_held_core, release_held_core_owner_only,
+        };
+
+        const ROUNDS: u32 = 500;
+        const OUT_TID: u32 = 1;
+        const IN_TID: u32 = 2;
+
+        let notify = SchedNotify::new();
+        let out_act = Arc::new(ThreadActivityState::new(0, true));
+        let in_act = Arc::new(ThreadActivityState::new(0, true));
+        notify.insert_activity(OUT_TID, Arc::clone(&out_act));
+        notify.insert_activity(IN_TID, Arc::clone(&in_act));
+
+        let round_start = Arc::new(AtomicU32::new(0));
+        let in_ready = Arc::new(AtomicU32::new(0));
+        let in_done = Arc::new(AtomicU32::new(0));
+        let out_done = Arc::new(AtomicU32::new(0));
+
+        // Incoming thread: parks using the exact `micro_spin_and_park` Dekker
+        // barrier (`park_state = PARK_PARKED` `SeqCst` -> re-check `sched_flags`
+        // and `selected` `SeqCst` -> `thread::park()`), then acquires `core_slots[0]`.
+        let incoming_notify = notify.clone();
+        let incoming_act = Arc::clone(&in_act);
+        let incoming_start = Arc::clone(&round_start);
+        let incoming_ready = Arc::clone(&in_ready);
+        let incoming_done = Arc::clone(&in_done);
+        let incoming = std::thread::spawn(move || {
+            let _ = incoming_act.host_thread.set(std::thread::current());
+            incoming_ready.store(1, Ordering::Release);
+            for r in 1..=ROUNDS {
+                while incoming_start.load(Ordering::Acquire) < r {
+                    std::hint::spin_loop();
+                }
+                loop {
+                    incoming_act.park_state.store(PARK_PARKED, Ordering::SeqCst);
+                    if incoming_act.sched_flags.load(Ordering::SeqCst) == 0
+                        && incoming_notify.selected_core_of_seqcst(IN_TID) == Some(0)
+                    {
+                        incoming_act
+                            .park_state
+                            .store(PARK_RUNNING, Ordering::Release);
+                        break;
+                    }
+                    std::thread::park();
+                    incoming_act
+                        .park_state
+                        .store(PARK_RUNNING, Ordering::Release);
+                    if incoming_act.sched_flags.load(Ordering::Acquire) == 0
+                        && incoming_notify.selected_core_of(IN_TID) == Some(0)
+                    {
+                        break;
+                    }
+                }
+                while !incoming_notify.core_slots[0].try_acquire(IN_TID) {
+                    std::hint::spin_loop();
+                }
+                incoming_notify.release_core_slot(0, IN_TID);
+                incoming_done.store(r, Ordering::Release);
+            }
+        });
+
+        // Outgoing thread: releases or lends `core_slots[0]` concurrently with
+        // the scheduler selecting `IN_TID` on core 0.
+        let o_notify = notify.clone();
+        let o_act = Arc::clone(&out_act);
+        let o_start = Arc::clone(&round_start);
+        let o_done = Arc::clone(&out_done);
+        let outgoing = std::thread::spawn(move || {
+            for r in 1..=ROUNDS {
+                while o_start.load(Ordering::Acquire) < r {
+                    std::hint::spin_loop();
+                }
+                match r % 3 {
+                    0 => {
+                        let _ = release_held_core(&o_notify, OUT_TID, &o_act);
+                    }
+                    1 => {
+                        if let Some(c) = release_held_core_owner_only(&o_notify, OUT_TID, &o_act) {
+                            finish_early_released_core(&o_notify, OUT_TID, c);
+                        }
+                    }
+                    _ => {
+                        lend_held_core(&o_notify, OUT_TID, &o_act);
+                    }
+                }
+                o_done.store(r, Ordering::Release);
+            }
+        });
+
+        while in_ready.load(Ordering::Acquire) == 0 {
+            std::hint::spin_loop();
+        }
+        for r in 1..=ROUNDS {
+            notify.cores[0].selected.store(OUT_TID, Ordering::SeqCst);
+            in_act
+                .sched_flags
+                .store(SCHED_FLAG_NOT_SELECTED, Ordering::SeqCst);
+            assert!(notify.core_slots[0].try_acquire(OUT_TID));
+            out_act.held_core.store(0, Ordering::SeqCst);
+
+            // Release both `incoming` and `outgoing` concurrently.
+            round_start.store(r, Ordering::Release);
+            if r % 4 == 0 {
+                std::thread::yield_now();
+            }
+
+            // Mirror `reconcile_schedule_locked` selection + immediate unpark.
+            notify.cores[0].selected.store(IN_TID, Ordering::SeqCst);
+            in_act
+                .sched_flags
+                .fetch_and(!SCHED_FLAG_NOT_SELECTED, Ordering::SeqCst);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            let mut unparks = PendingUnparks::empty();
+            if in_act.park_state.load(Ordering::SeqCst) == PARK_PARKED {
+                unparks.push(Arc::clone(&in_act));
+            }
+            unparks.finish(&notify);
+
+            while in_done.load(Ordering::Acquire) < r || out_done.load(Ordering::Acquire) < r {
+                std::hint::spin_loop();
+            }
+            // Clear any lent owner state left if `IN_TID` did not reclaim.
+            let _ = notify.core_slots[0].reclaim(OUT_TID);
+            let _ = notify.core_slots[0].release(OUT_TID);
+            notify.cores[0]
+                .selected
+                .store(NO_SELECTED_TID, Ordering::SeqCst);
+        }
+        incoming.join().expect("incoming thread finished");
+        outgoing.join().expect("outgoing thread finished");
+    }
+
+    /// `set_on_stop` invokes its registered callback exactly once on
+    /// terminating `svcBreak(0)` before guest teardown finishes.
+    #[test]
+    fn terminating_break_invokes_on_stop_once() {
+        const CODE: [u32; 2] = [0xD400_04C1, 0xD65F_03C0]; // SVC #0x26 ; RET
+        let nso = Nso::read(&build_nso(&CODE)).expect("nso");
+        let image = ProgramImage::from_nso(&nso, 0);
+        let mut exec = SysmoduleExecutor::load(&image);
+        let fired = Arc::new(AtomicU32::new(0));
+        let fired_cb = Arc::clone(&fired);
+        exec.set_on_stop(Some(Arc::new(move || {
+            fired_cb.fetch_add(1, Ordering::SeqCst);
+        })));
+        exec.context().set_x(0, 0);
+        assert_eq!(
+            exec.run_threaded(ServerManager::new()).0,
+            ExitReason::Break(0)
+        );
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
     }
 }

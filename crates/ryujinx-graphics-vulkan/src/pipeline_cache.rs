@@ -307,6 +307,10 @@ pub struct PipelineLayoutEntry {
     pub set2_binding_mask: [u128; 2],
     /// True when any Set-2 descriptor binding index is `>= 256`.
     pub set2_binding_overflow: bool,
+    /// Precomputed per-set `(descriptor_type, count)` descriptor pool
+    /// requirements for fixed-size layouts, avoiding per-allocation scans of
+    /// `key.sets`.
+    pub set_required_counts: Vec<Box<[(vk::DescriptorType, u32)]>>,
     /// The combined Vulkan pipeline layout.
     pub pipeline_layout: vk::PipelineLayout,
 }
@@ -840,6 +844,23 @@ impl PipelineLayoutCache {
             } else {
                 ([0u128; 2], false, vk::DescriptorUpdateTemplate::null(), 0)
             };
+        let set_required_counts: Vec<Box<[(vk::DescriptorType, u32)]>> = key
+            .sets
+            .iter()
+            .map(|specs| {
+                let mut counts: Vec<(vk::DescriptorType, u32)> = Vec::new();
+                for spec in specs {
+                    let ty = spec.descriptor_type();
+                    let cnt = spec.count.max(1);
+                    if let Some((_, existing)) = counts.iter_mut().find(|(t, _)| *t == ty) {
+                        *existing = existing.saturating_add(cnt);
+                    } else {
+                        counts.push((ty, cnt));
+                    }
+                }
+                counts.into_boxed_slice()
+            })
+            .collect();
         let entry = Arc::new(PipelineLayoutEntry {
             key: key.clone(),
             set_layouts,
@@ -857,6 +878,7 @@ impl PipelineLayoutCache {
             set3_template_slots,
             set2_binding_mask,
             set2_binding_overflow,
+            set_required_counts,
             pipeline_layout,
         });
         self.pipeline_layouts.insert(key, Arc::clone(&entry));
