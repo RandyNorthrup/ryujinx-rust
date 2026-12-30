@@ -10,7 +10,8 @@
 <p align="center">
   <a href="https://github.com/RandyNorthrup/ryujinx-rust/stargazers"><img src="https://img.shields.io/github/stars/RandyNorthrup/ryujinx-rust?style=for-the-badge&logo=github&color=FF3B5C" alt="GitHub Stars" /></a>
   <a href="https://github.com/RandyNorthrup/ryujinx-rust/releases"><img src="https://img.shields.io/github/downloads/RandyNorthrup/ryujinx-rust/total?style=for-the-badge&logo=github&color=00D8FF" alt="Total Downloads" /></a>
-  <a href="https://github.com/RandyNorthrup/ryujinx-rust/releases/latest"><img src="https://img.shields.io/github/v/release/RandyNorthrup/ryujinx-rust?style=for-the-badge&color=00D8FF" alt="Latest Release" /></a>
+  <a href="https://github.com/RandyNorthrup/ryujinx-rust/releases/latest"><img src="https://img.shields.io/github/v/release/RandyNorthrup/ryujinx-rust?style=for-the-badge&color=00D8FF" alt="Latest Stable Release" /></a>
+  <a href="https://github.com/RandyNorthrup/ryujinx-rust/releases/tag/nightly"><img src="https://img.shields.io/badge/Nightly-Pre--Release-7C3AED?style=for-the-badge&logo=github" alt="Nightly Pre-Release" /></a>
   <a href="https://compat.switchemu.dev"><img src="https://img.shields.io/badge/Compat_DB-25%2C394_Catalog_%7C_119_Tested-00E676?style=for-the-badge" alt="Live Compatibility Portal" /></a>
   <a href="https://discord.gg/UJwzDaa5aY"><img src="https://img.shields.io/badge/Discord-Join_Community-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="SwitchEmu Discord Community" /></a>
   <a href="https://github.com/RandyNorthrup/ryujinx-rust/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-1f6feb?style=for-the-badge" alt="MIT License" /></a>
@@ -32,6 +33,7 @@
   <a href="https://github.com/RandyNorthrup/ryujinx-rust/wiki"><strong>GitHub Wiki</strong></a> •
   <a href="https://git.switchemu.dev/RandyNorthrup/ryujinx-rust/wiki"><strong>Forgejo Wiki</strong></a> •
   <a href="https://github.com/RandyNorthrup/ryujinx-rust/releases"><strong>Downloads</strong></a> •
+  <a href="https://github.com/RandyNorthrup/ryujinx-rust/releases/tag/nightly"><strong>Nightly Builds</strong></a> •
   <a href="docs/ARCHITECTURE.md"><strong>Architecture</strong></a> •
   <a href="SECURITY.md"><strong>Security</strong></a> •
   <a href="CONTRIBUTING.md"><strong>Contributing</strong></a>
@@ -246,9 +248,12 @@ Measured sequentially on the identical i9-12900HK + Intel Iris Xe system (`1× D
 
 ## Quick Start
 
-### 1. Download a Release
+### 1. Download a Release (Stable or Nightly)
 
-Download the latest **Linux (`x86_64`)** or **Windows (`x86_64`)** release from [GitHub Releases](https://github.com/RandyNorthrup/ryujinx-rust/releases) or [Forgejo Releases](https://git.switchemu.dev/RandyNorthrup/ryujinx-rust/releases) and verify checksums + Sigstore provenance:
+- **Stable Releases (`v*.*.*`)**: Download the latest certified **Linux (`x86_64`)** or **Windows (`x86_64`)** release from [GitHub Releases (Latest)](https://github.com/RandyNorthrup/ryujinx-rust/releases/latest) or [Forgejo Releases](https://git.switchemu.dev/RandyNorthrup/ryujinx-rust/releases). New stable tags are cut only after full multi-GPU & compatibility floor gates pass.
+- **Nightly Pre-Releases (`nightly` branch)**: Automated rolling pre-release builds synced from `main` after CI passes (`.github/workflows/nightly.yml`), available for **Linux (`x86_64`)**, **Windows (`x86_64`)**, and **macOS (`arm64` & `x86_64` via MoltenVK, experimental)** at [GitHub Nightly Pre-Release](https://github.com/RandyNorthrup/ryujinx-rust/releases/tag/nightly) (also mirrored to [Forgejo](https://git.switchemu.dev/RandyNorthrup/ryujinx-rust/releases)). Use Nightly to test the latest Switch 1 & Switch 2 optimizations before the next stable release is cut. (The built-in `--check-update` / `--self-update` updater tracks stable releases only and never silently upgrades stable installs to nightly.)
+
+Verify checksums + Sigstore build provenance for either channel:
 
 ```bash
 sha256sum -c SHA256SUMS.txt

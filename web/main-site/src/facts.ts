@@ -87,12 +87,12 @@ export const FEATURES: { title: string; text: string }[] = [
     },
     {
         title: "Builds you can verify",
-        text: "Every release has SHA-256 checksums, an SPDX software bill of materials, and GitHub build attestations.",
+        text: "Every stable and nightly build has SHA-256 checksums, an SPDX software bill of materials, and GitHub build attestations.",
     },
 ];
 
 export const REQUIREMENTS: [string, string, string][] = [
-    ["System", "Windows 10 or 11 (64-bit), or Linux x86_64 with glibc 2.31+", "Windows 11 or Ubuntu 24.04"],
+    ["System", "Windows 10 or 11 (64-bit), Linux x86_64 (glibc 2.31+), or macOS 15+ (experimental nightly via MoltenVK)", "Windows 11 or Ubuntu 24.04"],
     ["CPU", "x86_64 with 4 threads", "8 threads or more with AVX2"],
     ["GPU", "Vulkan 1.2 or OpenGL 4.6", "Vulkan 1.3 with VK_EXT_graphics_pipeline_library"],
     ["Memory", "8 GB", "16 GB, especially for Switch 2 titles"],

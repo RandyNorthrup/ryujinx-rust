@@ -195,6 +195,7 @@ ${s.body}
             <div>
                 <strong>SwitchEmu (ryujinx-rust)</strong>, MIT licensed.
                 <a href="${LINKS.releases}">Download</a> ·
+                <a href="${LINKS.nightly}">Nightly</a> ·
                 <a href="${LINKS.wiki}">Wiki</a> ·
                 <a href="${LINKS.discord}">Discord</a> ·
                 <a href="${LINKS.forgejo}">Forgejo mirror</a> ·

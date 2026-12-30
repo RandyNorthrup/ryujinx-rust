@@ -74,8 +74,12 @@ function buildFaq(live: LiveData | null): Faq[] {
             a: "From your own console. SwitchEmu contains no Nintendo code, firmware, keys, or games, and the project does not link to places that offer them. Rules on copying software you own differ between countries, so check the law where you live.",
         },
         {
+            q: "What is the difference between Stable and Nightly builds?",
+            a: "Stable releases are tagged versions cut after major compatibility and performance milestones. Nightly builds are rolling pre-releases built automatically from main (and tracked on the nightly branch) after CI passes, so you can try recent improvements before the next stable release.",
+        },
+        {
             q: "Does it run on macOS, Android, or Steam Deck?",
-            a: "Releases are built for 64-bit Windows and Linux PCs only. There are no macOS or Android builds. Steam Deck runs x86_64 Linux, but the project has not published test results for it.",
+            a: "Stable releases target 64-bit Windows and Linux PCs, and experimental macOS builds (Apple Silicon and Intel, using MoltenVK) are published on the Nightly channel. There are no Android builds. Steam Deck runs x86_64 Linux, but the project has not published test results for it.",
         },
         {
             q: "How do I report a game that works or breaks?",
@@ -110,6 +114,7 @@ const HEADER = `<a class="skip" href="#main">Skip to content</a>
     <nav aria-label="Main">
         <a href="${COMPAT}/">Compatibility</a>
         <a href="${LINKS.releases}">Download</a>
+        <a href="${LINKS.nightly}">Nightly</a>
         <a href="${LINKS.wiki}">Wiki</a>
         <a href="${LINKS.discord}">Discord</a>
         <a class="star" href="${LINKS.github}">${STAR_ICON}Star on GitHub</a>
@@ -246,9 +251,10 @@ ${HEADER}
         <p>SwitchEmu is written in Rust and runs games dumped from your own console on Windows and Linux PCs. It is a young project: speed varies a lot from game to game, and every test result is public.</p>
         <div class="actions">
             <a class="btn btn-red" href="${LINKS.releases}/latest">Download SwitchEmu</a>
+            <a class="btn btn-line" href="${LINKS.nightly}">Nightly builds</a>
             <a class="btn btn-line" href="${LINKS.gettingStarted}">Setup guide</a>
         </div>
-        <p class="small">${version}Windows and Linux, 64-bit. Free under the MIT license.</p>
+        <p class="small">${version}Windows, Linux, and experimental macOS (Nightly). Free under the MIT license.</p>
     </div>
     <figure class="shot">
         <picture>
@@ -279,7 +285,7 @@ ${switch2Section(live)}
     <div>
         <h2 id="start">Set it up</h2>
         <ol class="steps">
-            <li><h3>Download a build</h3><p>Get the Windows or Linux archive from <a href="${LINKS.releases}">GitHub Releases</a> or the <a href="${LINKS.forgejoReleases}">Forgejo mirror</a>.</p></li>
+            <li><h3>Download a build</h3><p>Get the latest stable archive from <a href="${LINKS.releases}/latest">GitHub Releases</a>, try rolling <a href="${LINKS.nightly}">Nightly builds</a> built from <code>main</code> (<a href="${LINKS.nightlyBranch}">nightly branch</a>), or use the <a href="${LINKS.forgejoReleases}">Forgejo mirror</a>.</p></li>
             <li><h3>Add your keys and firmware</h3><p>Dump them from your own console, then install both under Settings, System.</p></li>
             <li><h3>Point it at your games</h3><p>Choose Add Folder in the library and select the folder with your dumped titles.</p></li>
             <li><h3>Tune it for your PC</h3><p>Start at 1080p and raise the resolution from there. The <a href="${LINKS.tuning}">graphics guide</a> explains each setting.</p></li>
@@ -401,7 +407,7 @@ Live counts are unavailable right now. Read them from ${COMPAT}/api/stats.
 - ${m(LINEAGE)}
 - Not affiliated with Nintendo or the Ryujinx team
 - ${m(LEGAL_NOTE)}
-- There are no macOS or Android builds
+- Experimental macOS (MoltenVK) builds are published on the rolling Nightly pre-release channel; there are no Android builds
 
 ${status}## System requirements
 
@@ -415,7 +421,8 @@ ${REQUIREMENTS.map(([k, min, rec]) => `- ${m(k)}: ${m(min)} (recommended: ${m(re
 
 ## Project
 
-- [Downloads](${LINKS.releases}): Windows and Linux x86_64 builds with checksums and attestations
+- [Stable downloads](${LINKS.releases}/latest): tagged Windows and Linux x86_64 releases with checksums and attestations
+- [Nightly pre-releases](${LINKS.nightly}): automated rolling builds synced from main (nightly branch) for Windows, Linux, and experimental macOS (MoltenVK)
 - [Setup guide](${LINKS.gettingStarted}): keys, firmware, and first launch
 - [Wiki](${LINKS.wiki}): controls, graphics settings, and troubleshooting
 - [GitHub repository](${LINKS.github}): source code and issues

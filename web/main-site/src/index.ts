@@ -24,6 +24,7 @@ const DEGRADED_CACHE = "no-store";
 
 const SHORTCUTS: Record<string, string> = {
     "/download": LINKS.releases,
+    "/nightly": LINKS.nightly,
     "/github": LINKS.github,
     "/wiki": LINKS.wiki,
     "/discord": LINKS.discord,
