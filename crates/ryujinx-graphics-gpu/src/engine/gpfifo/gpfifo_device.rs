@@ -1871,7 +1871,7 @@ impl GPFifoDevice {
     }
 
     /// Pushes a host-originated `u32` command buffer slice directly into inline
-    /// [`PrefetchWords`] storage (zero heap allocation for `<= 16` words).
+    /// `PrefetchWords` storage (zero heap allocation for `<= 16` words).
     pub fn push_host_command_buffer_u32(&self, processor: Arc<dyn FifoProcessor>, words: &[u32]) {
         let count = words.len() as u32;
         let is_last = OpenSubmission::take(&processor).is_some_and(|open| open.has_entries);

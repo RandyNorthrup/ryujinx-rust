@@ -6050,7 +6050,7 @@ impl VulkanDevice {
 
     /// Adjust the lock-free count of guest threads actively waiting in
     /// `wait_sync` (`+1` before `BatchStream::wait_sync_created`, `-1` on
-    /// exit). Feeds [`Self::waiting_sync_threads_fast`] so `gal-render` stops
+    /// exit). Feeds `Self::waiting_sync_threads_fast` so `gal-render` stops
     /// deferring outside-pass strict syncs and readbacks while the guest waits.
     #[inline]
     pub fn note_guest_sync_waiter(&self, delta: i32) {
