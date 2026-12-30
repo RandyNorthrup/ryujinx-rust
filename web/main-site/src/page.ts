@@ -34,7 +34,8 @@ import {
     TITLE,
 } from "./facts.ts";
 import type { LiveData } from "./live.ts";
-import styles from "./styles.css";
+import rawStyles from "./styles.css";
+const styles = rawStyles.replace(/\r\n?/g, "\n");
 
 const NOT_NINTENDO =
     "SwitchEmu is not affiliated with or endorsed by Nintendo. Nintendo Switch is a trademark of Nintendo. Game names and images belong to their owners.";
