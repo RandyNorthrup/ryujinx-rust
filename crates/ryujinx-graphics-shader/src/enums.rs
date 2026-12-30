@@ -617,6 +617,9 @@ pub enum TextureHandleType {
     SeparateConstantSamplerHandle = 3,
     /// Direct handle.
     Direct = 4,
+    /// Handle that is computed from memory that is constant for the draw. The
+    /// texture offset is an index for `ShaderProgramInfo::handle_expr`.
+    Computed = 5,
 }
 
 bitflags! {

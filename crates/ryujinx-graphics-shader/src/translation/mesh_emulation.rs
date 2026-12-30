@@ -14,22 +14,41 @@
 //!   - `vertex_counts.z` = `max_out_verts` (`SB 0` vertex record cap)
 //!   - `vertex_counts.w` = `payload_stride_words` (per-task payload stride in `SB 2`)
 //!   - `geometry_counts.x` = `max_mesh_wgs_cap` (`SB 1` mesh work-table cap)
-//! - `SB 0`: flat emitted vertex records (`u32[]`), `record_words` per corner vertex.
-//! - `SB 1`: words `0..4` = `VkDrawIndirectCommand { vertexCount, 1, 0, 0 }`;
-//!   words `4..` = `task_work_table` (`[task_wg, local_mesh_wg]` pairs).
+//!   - `geometry_counts.y` = word of `SB 1` at which `task_work_table` starts
+//!   - `geometry_counts.z` = word of `SB 2` at which `task_payload_buf` starts
+//! - `SB 0`: `max_out_verts` vertex records (`u32[]`) of `record_words` each, followed
+//!   by the index buffer with `max_out_verts` indices.
+//! - `SB 1`: words `0..5` = `VkDrawIndexedIndirectCommand { indexCount, 1, 0, 0, 0 }`;
+//!   word `5` = vertices reserved so far ([`MESH_VERTEX_CURSOR_WORD`]);
+//!   `task_work_table` = `[task_wg, local_mesh_wg]` pairs.
 //! - `SB 2`: words `0..4` = `VkDispatchIndirectCommand { x, 1, 1, 0 }`;
-//!   words `4..` = `task_payload_buf` (`[task_wg * payload_stride_words + i]`).
+//!   `task_payload_buf` = `[task_wg * payload_stride_words + i]`.
+//!
+//! The headers of `SB 1` and `SB 2` are apart from their tables, so that the headers of
+//! many draws can be reset at once.
+//!
+//! The Mesh epilogue has two modes, and both are drawn with the index buffer:
+//!
+//! - **Indexed**: every vertex of a workgroup is written once, and the indices are those
+//!   of the guest. The host reuses vertices it already transformed.
+//! - **Flat**: every corner of a primitive is written as a vertex of its own, and the
+//!   indices only count up. Needed for per-primitive outputs, which are copied to the
+//!   corners ([`MeshRecordLayout::supports_indexed_emission`]).
 
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
+    clippy::similar_names,
     clippy::too_many_lines
 )]
 
 use crate::ir::{Instruction, IoVariable, Operand, StorageKind};
 use crate::translation::emitter_context::{EmitterContext, const_f, const_val, label, local};
 use crate::translation::shader_header::MeshOutputComp;
+
+/// Word of `SB 1` that counts the vertices reserved by indexed emission.
+pub const MESH_VERTEX_CURSOR_WORD: i32 = 5;
 
 /// Configuration for translating an Ampere Task or Mesh shader as compute.
 #[derive(Debug, Clone)]
@@ -76,7 +95,7 @@ impl AmpereMeshStageKind {
     }
 }
 
-/// Source of one 32-bit word in an emitted corner-vertex record in `SB 0`.
+/// Source of one 32-bit word in an emitted vertex record in `SB 0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MeshRecordSource {
     /// Per-vertex skew component index in `stage[2]` (`0..vertex_comps.len()`).
@@ -85,10 +104,10 @@ pub enum MeshRecordSource {
     PrimSkew(u32),
 }
 
-/// One scalar field packed into the flat `SB 0` vertex output record.
+/// One scalar field packed into the `SB 0` vertex output record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MeshRecordField {
-    /// Word offset inside the per-corner vertex record (`0..record_words`).
+    /// Word offset inside the vertex record (`0..record_words`).
     pub record_offset: u32,
     /// Destination vertex output component forwarded by the passthrough VS.
     pub comp: MeshOutputComp,
@@ -96,13 +115,13 @@ pub struct MeshRecordField {
     pub source: MeshRecordSource,
 }
 
-/// Flat `SB 0` output layout shared between a Mesh compute shader epilogue and
+/// `SB 0` output layout shared between a Mesh compute shader epilogue and
 /// its paired passthrough vertex shader.
 #[derive(Debug, Clone)]
 pub struct MeshRecordLayout {
-    /// Ordered list of fields packed into each output corner vertex.
+    /// Ordered list of fields packed into each output vertex.
     pub fields: Vec<MeshRecordField>,
-    /// Total `u32` words per emitted corner vertex (`>= 1`).
+    /// Total `u32` words per emitted vertex (`>= 1`).
     pub record_words: u32,
     /// Record word offset of `Position.x`, if present (used to emit NaN on culled prims).
     pub pos_x_record_offset: Option<u32>,
@@ -213,6 +232,17 @@ impl MeshRecordLayout {
             writes_point_size,
             position_mask,
         }
+    }
+
+    /// Whether primitives can share the vertices of this layout.
+    ///
+    /// They can't when a field has a value of its own for each primitive.
+    #[must_use]
+    pub fn supports_indexed_emission(&self) -> bool {
+        !self
+            .fields
+            .iter()
+            .any(|field| matches!(field.source, MeshRecordSource::PrimSkew(_)))
     }
 }
 
@@ -523,7 +553,10 @@ pub fn emit_task_epilogue(
     let payload_stride =
         ctx.load_binding_2(StorageKind::ConstantBuffer, cb1, const_val(0), const_val(3));
     let pay_off = ctx.i_multiply(wg_x, payload_stride);
-    let pay_base = ctx.i_add(const_val(4), pay_off);
+    // geometry_counts.z = first word of the payloads.
+    let pay_table =
+        ctx.load_binding_2(StorageKind::ConstantBuffer, cb1, const_val(1), const_val(2));
+    let pay_base = ctx.i_add(pay_table, pay_off);
     let pay_words = ctx.i_minimum_u32(const_val(layout.payload_words as i32), payload_stride);
 
     ctx.store_binding(StorageKind::LocalMemory, loop_var_id, tid);
@@ -550,6 +583,9 @@ pub fn emit_task_epilogue(
         const_val(smem_id),
         const_val(s0_w + 1),
     );
+    // geometry_counts.y = first word of the work table.
+    let work_table =
+        ctx.load_binding_2(StorageKind::ConstantBuffer, cb1, const_val(1), const_val(1));
     ctx.store_binding(StorageKind::LocalMemory, loop_var_id, tid);
     let lbl_wt_loop = label();
     ctx.mark_label(lbl_wt_loop);
@@ -559,7 +595,7 @@ pub fn emit_task_epilogue(
 
     let entry = ctx.i_add(base_wg, j);
     let entry_x2 = ctx.shift_left(entry, const_val(1));
-    let wt0 = ctx.i_add(const_val(4), entry_x2);
+    let wt0 = ctx.i_add(work_table, entry_x2);
     let wt1 = ctx.i_add(wt0, const_val(1));
     ctx.store_binding_2(StorageKind::StorageBuffer, sb1, const_val(0), wt0, wg_x);
     ctx.store_binding_2(StorageKind::StorageBuffer, sb1, const_val(0), wt1, j);
@@ -615,8 +651,10 @@ pub fn emit_mesh_prologue(
     );
 
     if has_task_shader {
+        let work_table =
+            ctx.load_binding_2(StorageKind::ConstantBuffer, cb1, const_val(1), const_val(1));
         let entry_x2 = ctx.shift_left(wg_x, const_val(1));
-        let wt0 = ctx.i_add(const_val(4), entry_x2);
+        let wt0 = ctx.i_add(work_table, entry_x2);
         let wt1 = ctx.i_add(wt0, const_val(1));
         let task_slot = ctx.load_binding_2(StorageKind::StorageBuffer, sb1, const_val(0), wt0);
         let local_mesh_id = ctx.load_binding_2(StorageKind::StorageBuffer, sb1, const_val(0), wt1);
@@ -624,7 +662,9 @@ pub fn emit_mesh_prologue(
         let payload_stride =
             ctx.load_binding_2(StorageKind::ConstantBuffer, cb1, const_val(0), const_val(3));
         let pay_off = ctx.i_multiply(task_slot, payload_stride);
-        let pay_base = ctx.i_add(const_val(4), pay_off);
+        let pay_table =
+            ctx.load_binding_2(StorageKind::ConstantBuffer, cb1, const_val(1), const_val(2));
+        let pay_base = ctx.i_add(pay_table, pay_off);
         let pay_words = ctx.i_minimum_u32(const_val(layout.payload_words as i32), payload_stride);
 
         // Cooperatively copy parent task payload into stage[1].
@@ -698,17 +738,326 @@ pub fn emit_mesh_prologue(
     ctx.barrier();
 }
 
+/// Adds a constant, which takes no instruction if it is `0`.
+fn add_offset(ctx: &mut EmitterContext, base: Operand, offset: i32) -> Operand {
+    if offset == 0 {
+        base
+    } else {
+        ctx.i_add(base, const_val(offset))
+    }
+}
+
+/// What the parts of the Mesh epilogue have in common.
+struct MeshEpilogue<'a> {
+    layout: &'a AmpereStageMemoryLayout,
+    record: &'a MeshRecordLayout,
+    smem_id: i32,
+    cb1: i32,
+    sb0: i32,
+    sb1: i32,
+    loop_var_id: i32,
+    /// Index of the invocation in its workgroup.
+    tid: Operand,
+    thread_count: i32,
+    max_vertices: i32,
+    max_primitives: i32,
+    /// Indices per primitive.
+    ipp: i32,
+    /// Whether vertices are written once, instead of once per corner.
+    indexed: bool,
+}
+
+impl MeshEpilogue<'_> {
+    fn load_shared(&self, ctx: &mut EmitterContext, word: Operand) -> Operand {
+        ctx.load_2(StorageKind::SharedMemory, const_val(self.smem_id), word)
+    }
+
+    fn store_shared(&self, ctx: &mut EmitterContext, word: i32, value: Operand) {
+        ctx.store_3(
+            StorageKind::SharedMemory,
+            const_val(self.smem_id),
+            const_val(word),
+            value,
+        );
+    }
+
+    fn store_output(&self, ctx: &mut EmitterContext, word: Operand, value: Operand) {
+        ctx.store_binding_2(
+            StorageKind::StorageBuffer,
+            self.sb0,
+            const_val(0),
+            word,
+            value,
+        );
+    }
+
+    /// Loads the most vertices, and also the most indices, that fit in `SB 0`.
+    fn load_max_out_verts(&self, ctx: &mut EmitterContext) -> Operand {
+        ctx.load_binding_2(
+            StorageKind::ConstantBuffer,
+            self.cb1,
+            const_val(0),
+            const_val(2),
+        )
+    }
+
+    /// Starts a loop in which the invocations of the workgroup share the items
+    /// `0..count`. Returns the label that repeats it, and the current item.
+    fn begin_shared_loop(
+        &self,
+        ctx: &mut EmitterContext,
+        count: Operand,
+        lbl_exit: Operand,
+    ) -> (Operand, Operand) {
+        ctx.store_binding(StorageKind::LocalMemory, self.loop_var_id, self.tid);
+        let lbl_loop = label();
+        ctx.mark_label(lbl_loop);
+        let item = ctx.load_binding(StorageKind::LocalMemory, self.loop_var_id);
+        let cont = ctx.i_compare_less_unsigned(item, count);
+        ctx.branch_if_false(lbl_exit, cont);
+        (lbl_loop, item)
+    }
+
+    /// Goes on with the next item of a loop from [`Self::begin_shared_loop`].
+    fn end_shared_loop(&self, ctx: &mut EmitterContext, lbl_loop: Operand, item: Operand) {
+        let next = ctx.i_add(item, const_val(self.thread_count));
+        ctx.store_binding(StorageKind::LocalMemory, self.loop_var_id, next);
+        ctx.branch(lbl_loop);
+    }
+
+    /// Returns the word of the first component of vertex `v` in `stage[2]`.
+    fn vertex_word(&self, ctx: &mut EmitterContext, v: Operand) -> Operand {
+        let grp = ctx.shift_right_u32(v, const_val(5));
+        let lane = ctx.bitwise_and(v, const_val(31));
+        let grp_words = (self.layout.v_comp_count * 32) as i32;
+        let grp_off = ctx.i_multiply(grp, const_val(grp_words));
+        let in_grp = ctx.i_add(grp_off, lane);
+        ctx.i_add(const_val(self.layout.offsets[2] >> 2), in_grp)
+    }
+
+    /// Returns the word of the first component of primitive `p` in `stage[2]`.
+    fn primitive_word(&self, ctx: &mut EmitterContext, p: Operand) -> Operand {
+        let grp = ctx.shift_right_u32(p, const_val(5));
+        let lane = ctx.bitwise_and(p, const_val(31));
+        let grp_words = (self.layout.p_comp_count * 32) as i32;
+        let grp_off = ctx.i_multiply(grp, const_val(grp_words));
+        let in_grp = ctx.i_add(grp_off, lane);
+        let base = (self.layout.offsets[2] >> 2) + self.layout.v_total_words as i32;
+        ctx.i_add(const_val(base), in_grp)
+    }
+
+    /// Loads a component of the vertex or primitive that starts at `base_w`.
+    fn load_component(&self, ctx: &mut EmitterContext, base_w: Operand, skew_idx: u32) -> Operand {
+        let word = add_offset(ctx, base_w, (skew_idx * 32) as i32);
+        self.load_shared(ctx, word)
+    }
+
+    /// Returns whether the primitive that starts at `p_base_w` has an empty
+    /// `ViewportMask`, if the shader writes one.
+    fn is_culled(&self, ctx: &mut EmitterContext, p_base_w: Operand) -> Option<Operand> {
+        let skew_idx = self.record.prim_viewport_mask_skew?;
+        let mask = self.load_component(ctx, p_base_w, skew_idx);
+        Some(ctx.i_compare_equal(mask, const_val(0)))
+    }
+
+    /// Loads the vertex of a corner from the primitive map in `stage[3]`.
+    fn load_corner(&self, ctx: &mut EmitterContext, first_corner: Operand, k: i32) -> Operand {
+        let byte_pos = ctx.i_add(const_val(self.layout.offsets[3] + 4 + k), first_corner);
+        let map_w = ctx.shift_right_u32(byte_pos, const_val(2));
+        let byte_in_w = ctx.bitwise_and(byte_pos, const_val(3));
+        let bit_shift = ctx.shift_left(byte_in_w, const_val(3));
+        let packed = self.load_shared(ctx, map_w);
+        let shifted_idx = ctx.shift_right_u32(packed, bit_shift);
+        let raw_v = ctx.bitwise_and(shifted_idx, const_val(0xff));
+        ctx.i_minimum_u32(raw_v, const_val(self.max_vertices - 1))
+    }
+
+    /// Emits what thread 0 does: reserves room for the primitives of the workgroup.
+    ///
+    /// Leaves in `stage[0]` the first index (word 1), the primitives that fit (word 2)
+    /// and in indexed mode the first vertex (word 3). Goes to `lbl_none` with `0`
+    /// primitives if there is nothing to emit.
+    fn reserve_output(&self, ctx: &mut EmitterContext, lbl_none: Operand) {
+        let s0_w = self.layout.offsets[0] >> 2;
+        self.store_shared(ctx, s0_w + 1, const_val(0));
+        self.store_shared(ctx, s0_w + 2, const_val(0));
+
+        let hdr_word = self.load_shared(ctx, const_val(self.layout.offsets[3] >> 2));
+        let shifted = ctx.shift_right_u32(hdr_word, const_val(24));
+        let raw_prims = ctx.bitwise_and(shifted, const_val(0xff));
+        let prim_count = ctx.i_minimum_u32(raw_prims, const_val(self.max_primitives));
+        let has_prims = ctx.i_compare_not_equal(prim_count, const_val(0));
+        ctx.branch_if_false(lbl_none, has_prims);
+
+        let max_out_verts = self.load_max_out_verts(ctx);
+        if self.indexed {
+            // The guest doesn't tell how many vertices it wrote, so there has to be room
+            // for all it may write. Without that no primitive is emitted, and the indices
+            // must not be reserved either, as the draw would read them.
+            let base_vert = ctx.atomic_add(
+                StorageKind::StorageBuffer,
+                self.sb1,
+                const_val(0),
+                const_val(MESH_VERTEX_CURSOR_WORD),
+                const_val(self.max_vertices),
+            );
+            let end_vert = ctx.i_add(base_vert, const_val(self.max_vertices));
+            let fits = ctx.i_compare_less_or_equal_unsigned(end_vert, max_out_verts);
+            ctx.branch_if_false(lbl_none, fits);
+            self.store_shared(ctx, s0_w + 3, base_vert);
+        }
+
+        let emit_indices = ctx.i_multiply(prim_count, const_val(self.ipp));
+        let req_indices = ctx.i_minimum_u32(emit_indices, max_out_verts);
+        let base_index = ctx.atomic_add(
+            StorageKind::StorageBuffer,
+            self.sb1,
+            const_val(0),
+            const_val(0),
+            req_indices,
+        );
+
+        let in_bounds = ctx.i_compare_less_unsigned(base_index, max_out_verts);
+        let rem_indices = ctx.i_subtract(max_out_verts, base_index);
+        let fit_indices = ctx.i_minimum_u32(req_indices, rem_indices);
+        let safe_indices = ctx.conditional_select(in_bounds, fit_indices, const_val(0));
+
+        // Clamp VkDrawIndexedIndirectCommand.indexCount on overflow.
+        let overflow = ctx.i_compare_less_unsigned(safe_indices, emit_indices);
+        let lbl_no_ovf = label();
+        ctx.branch_if_false(lbl_no_ovf, overflow);
+        let _ = sb_atomic_min_u32(ctx, self.sb1, const_val(0), max_out_verts);
+        ctx.mark_label(lbl_no_ovf);
+
+        // Safe primitive count: if no overflow, use prim_count directly; else
+        // floor(safe_indices / ipp).
+        let safe_prims = if self.ipp == 1 {
+            safe_indices
+        } else if self.ipp == 2 {
+            ctx.shift_right_u32(safe_indices, const_val(1))
+        } else {
+            // Exact integer division by 3 for small unsigned values (safe_indices < 2^28):
+            // multiply_high_u32(x, 0x5555_5556) == floor(x / 3) for all x < 2^31.
+            let div3 = ctx.multiply_high_u32(safe_indices, const_val(0x5555_5556u32 as i32));
+            ctx.conditional_select(overflow, div3, prim_count)
+        };
+
+        self.store_shared(ctx, s0_w + 1, base_index);
+        self.store_shared(ctx, s0_w + 2, safe_prims);
+    }
+
+    /// Emits the first loop of indexed mode: writes every vertex of the workgroup once.
+    fn emit_vertices(&self, ctx: &mut EmitterContext, base_vert: Operand) {
+        let lbl_exit = label();
+        let (lbl_loop, v) = self.begin_shared_loop(ctx, const_val(self.max_vertices), lbl_exit);
+
+        let v_base_w = self.vertex_word(ctx, v);
+        let out_vert = ctx.i_add(base_vert, v);
+        let dst_base = ctx.i_multiply(out_vert, const_val(self.record.record_words as i32));
+        for field in &self.record.fields {
+            // There are no other fields in indexed mode.
+            if let MeshRecordSource::VertexSkew(skew_idx) = field.source {
+                let val = self.load_component(ctx, v_base_w, skew_idx);
+                let dst_w = add_offset(ctx, dst_base, field.record_offset as i32);
+                self.store_output(ctx, dst_w, val);
+            }
+        }
+
+        self.end_shared_loop(ctx, lbl_loop, v);
+        ctx.mark_label(lbl_exit);
+    }
+
+    /// Emits the second loop of indexed mode: writes the indices of the primitives from
+    /// word `index_base_w` of `SB 0` on.
+    fn emit_indices(
+        &self,
+        ctx: &mut EmitterContext,
+        safe_prims: Operand,
+        base_vert: Operand,
+        index_base_w: Operand,
+    ) {
+        let lbl_exit = label();
+        let (lbl_loop, p) = self.begin_shared_loop(ctx, safe_prims, lbl_exit);
+
+        let p_base_w = self.primitive_word(ctx, p);
+        let culled = self.is_culled(ctx, p_base_w);
+        let first_corner = ctx.i_multiply(p, const_val(self.ipp));
+        let dst_base = ctx.i_add(index_base_w, first_corner);
+        for k in 0..self.ipp {
+            let v = self.load_corner(ctx, first_corner, k);
+            let mut index = ctx.i_add(base_vert, v);
+            if let Some(is_culled) = culled {
+                // A triangle with three times the same vertex covers nothing.
+                index = ctx.conditional_select(is_culled, const_val(0), index);
+            }
+            let dst_w = add_offset(ctx, dst_base, k);
+            self.store_output(ctx, dst_w, index);
+        }
+
+        self.end_shared_loop(ctx, lbl_loop, p);
+        ctx.mark_label(lbl_exit);
+    }
+
+    /// Emits the loop of flat mode: writes every corner of the primitives as a vertex,
+    /// and an index that refers to it from word `index_base_w` of `SB 0` on.
+    fn emit_corners(
+        &self,
+        ctx: &mut EmitterContext,
+        safe_prims: Operand,
+        base_vert: Operand,
+        index_base_w: Operand,
+    ) {
+        let lbl_exit = label();
+        let (lbl_loop, p) = self.begin_shared_loop(ctx, safe_prims, lbl_exit);
+
+        let p_base_w = self.primitive_word(ctx, p);
+        let culled = self.is_culled(ctx, p_base_w);
+        let first_corner = ctx.i_multiply(p, const_val(self.ipp));
+        let out_vert_base = ctx.i_add(base_vert, first_corner);
+        let index_dst_base = ctx.i_add(index_base_w, first_corner);
+        for k in 0..self.ipp {
+            let v = self.load_corner(ctx, first_corner, k);
+            let v_base_w = self.vertex_word(ctx, v);
+            let out_vert = add_offset(ctx, out_vert_base, k);
+            let dst_base = ctx.i_multiply(out_vert, const_val(self.record.record_words as i32));
+
+            for field in &self.record.fields {
+                let (base_w, skew_idx) = match field.source {
+                    MeshRecordSource::VertexSkew(skew_idx) => (v_base_w, skew_idx),
+                    MeshRecordSource::PrimSkew(skew_idx) => (p_base_w, skew_idx),
+                };
+                let mut val = self.load_component(ctx, base_w, skew_idx);
+                if self.record.pos_x_record_offset == Some(field.record_offset) {
+                    if let Some(is_culled) = culled {
+                        // NaN Position.x causes hardware rasterizer to discard the primitive cleanly.
+                        let nan = const_val(0x7fc0_0000u32 as i32);
+                        val = ctx.conditional_select(is_culled, nan, val);
+                    }
+                }
+                let dst_w = add_offset(ctx, dst_base, field.record_offset as i32);
+                self.store_output(ctx, dst_w, val);
+            }
+
+            let index_dst_w = add_offset(ctx, index_dst_base, k);
+            self.store_output(ctx, index_dst_w, out_vert);
+        }
+
+        self.end_shared_loop(ctx, lbl_loop, p);
+        ctx.mark_label(lbl_exit);
+    }
+}
+
 /// Emits the Mesh shader compute epilogue into `SB 0` and `SB 1`.
 ///
-/// Reads `prim_count` from `stage[3]` byte 3, atomically appends emitted vertex
-/// corners into `SB 1[0]` (`VkDrawIndirectCommand.vertexCount`), and
-/// cooperatively unpacks `SoA` vertex and per-primitive attributes from
-/// `stage[2]` into flat vertex records in `SB 0`.
+/// Reads `prim_count` from `stage[3]` byte 3, atomically reserves room for the
+/// primitives in `SB 1` (`VkDrawIndexedIndirectCommand.indexCount` and the vertex
+/// cursor), and cooperatively unpacks the `SoA` attributes from `stage[2]` into
+/// vertex records and indices in `SB 0`.
 ///
 /// # Panics
 ///
 /// Panics if `ctx.resource_manager().reservations` has not been populated.
-#[allow(clippy::too_many_arguments, clippy::similar_names)]
+#[allow(clippy::too_many_arguments)]
 pub fn emit_mesh_epilogue(
     ctx: &mut EmitterContext,
     layout: &AmpereStageMemoryLayout,
@@ -736,210 +1085,68 @@ pub fn emit_mesh_epilogue(
     ctx.group_memory_barrier();
     ctx.barrier();
 
-    let s0_w = layout.offsets[0] >> 2;
-    let s2_w = layout.offsets[2] >> 2;
-    let s3_w = layout.offsets[3] >> 2;
-    let s3_b = layout.offsets[3];
-    let ipp = indices_per_prim.max(1) as i32;
-    let max_v_idx = max_vertices.saturating_sub(1) as i32;
-
     let tid = ctx.load_io_indexed(
         StorageKind::Input,
         &[const_val(IoVariable::ThreadId as i32), const_val(0)],
     );
+    let ipp = indices_per_prim.max(1) as i32;
+    let epilogue = MeshEpilogue {
+        layout,
+        record,
+        smem_id,
+        cb1,
+        sb0,
+        sb1,
+        loop_var_id,
+        tid,
+        thread_count: thread_count.max(1) as i32,
+        // Primitives refer to vertices with a byte, so none past that can be used.
+        max_vertices: max_vertices.clamp(1, 256) as i32,
+        max_primitives: max_primitives as i32,
+        ipp,
+        // Points and lines don't vanish when all their indices are the same, so
+        // primitives that may be culled need vertices of their own there.
+        indexed: record.supports_indexed_emission()
+            && (ipp >= 3 || record.prim_viewport_mask_skew.is_none()),
+    };
 
-    // Thread 0 extracts prim_count and reserves vertex slots in SB1[0].
+    // Thread 0 extracts prim_count and reserves room in SB0.
     let is_t0 = ctx.i_compare_equal(tid, const_val(0));
     let lbl_after_alloc = label();
     ctx.branch_if_false(lbl_after_alloc, is_t0);
-
-    ctx.store_3(
-        StorageKind::SharedMemory,
-        const_val(smem_id),
-        const_val(s0_w + 1),
-        const_val(0),
-    );
-    ctx.store_3(
-        StorageKind::SharedMemory,
-        const_val(smem_id),
-        const_val(s0_w + 2),
-        const_val(0),
-    );
-
-    let hdr_word = ctx.load_2(
-        StorageKind::SharedMemory,
-        const_val(smem_id),
-        const_val(s3_w),
-    );
-    let shifted = ctx.shift_right_u32(hdr_word, const_val(24));
-    let raw_prims = ctx.bitwise_and(shifted, const_val(0xff));
-    let prim_count = ctx.i_minimum_u32(raw_prims, const_val(max_primitives as i32));
-    let has_prims = ctx.i_compare_not_equal(prim_count, const_val(0));
-    ctx.branch_if_false(lbl_after_alloc, has_prims);
-
-    let max_out_verts =
-        ctx.load_binding_2(StorageKind::ConstantBuffer, cb1, const_val(0), const_val(2));
-    let emit_verts = ctx.i_multiply(prim_count, const_val(ipp));
-    let req_verts = ctx.i_minimum_u32(emit_verts, max_out_verts);
-    let base_vert = ctx.atomic_add(
-        StorageKind::StorageBuffer,
-        sb1,
-        const_val(0),
-        const_val(0),
-        req_verts,
-    );
-
-    let in_bounds = ctx.i_compare_less_unsigned(base_vert, max_out_verts);
-    let rem_verts = ctx.i_subtract(max_out_verts, base_vert);
-    let fit_verts = ctx.i_minimum_u32(req_verts, rem_verts);
-    let safe_verts = ctx.conditional_select(in_bounds, fit_verts, const_val(0));
-
-    // Clamp VkDrawIndirectCommand.vertexCount on overflow.
-    let overflow = ctx.i_compare_less_unsigned(safe_verts, req_verts);
-    let lbl_no_ovf = label();
-    ctx.branch_if_false(lbl_no_ovf, overflow);
-    let _ = sb_atomic_min_u32(ctx, sb1, const_val(0), max_out_verts);
-    ctx.mark_label(lbl_no_ovf);
-
-    // Safe primitive count: if no overflow, use prim_count directly; else floor(safe_verts / ipp).
-    let safe_prims = if ipp == 1 {
-        safe_verts
-    } else if ipp == 2 {
-        ctx.shift_right_u32(safe_verts, const_val(1))
-    } else {
-        // Exact integer division by 3 for small unsigned values (safe_verts < 2^28):
-        // multiply_high_u32(x, 0x5555_5556) == floor(x / 3) for all x < 2^31.
-        let div3 = ctx.multiply_high_u32(safe_verts, const_val(0x5555_5556u32 as i32));
-        ctx.conditional_select(overflow, div3, prim_count)
-    };
-
-    ctx.store_3(
-        StorageKind::SharedMemory,
-        const_val(smem_id),
-        const_val(s0_w + 1),
-        base_vert,
-    );
-    ctx.store_3(
-        StorageKind::SharedMemory,
-        const_val(smem_id),
-        const_val(s0_w + 2),
-        safe_prims,
-    );
-
+    epilogue.reserve_output(ctx, lbl_after_alloc);
     ctx.mark_label(lbl_after_alloc);
     ctx.group_memory_barrier();
     ctx.barrier();
 
-    let base_vert = ctx.load_2(
-        StorageKind::SharedMemory,
-        const_val(smem_id),
-        const_val(s0_w + 1),
-    );
-    let safe_prims = ctx.load_2(
-        StorageKind::SharedMemory,
-        const_val(smem_id),
-        const_val(s0_w + 2),
-    );
+    let s0_w = layout.offsets[0] >> 2;
+    let base_index = epilogue.load_shared(ctx, const_val(s0_w + 1));
+    let safe_prims = epilogue.load_shared(ctx, const_val(s0_w + 2));
     let has_safe = ctx.i_compare_not_equal(safe_prims, const_val(0));
     let lbl_done = label();
     ctx.branch_if_false(lbl_done, has_safe);
 
-    // Cooperative loop: each thread emits primitives p = tid, tid + thread_count, ...
-    ctx.store_binding(StorageKind::LocalMemory, loop_var_id, tid);
-    let lbl_prim_loop = label();
-    ctx.mark_label(lbl_prim_loop);
-    let p = ctx.load_binding(StorageKind::LocalMemory, loop_var_id);
-    let cont = ctx.i_compare_less_unsigned(p, safe_prims);
-    ctx.branch_if_false(lbl_done, cont);
+    // The indices follow the vertex records.
+    let max_out_verts = epilogue.load_max_out_verts(ctx);
+    let index_table = ctx.i_multiply(max_out_verts, const_val(record.record_words as i32));
+    let index_base_w = ctx.i_add(index_table, base_index);
 
-    let p_grp = ctx.shift_right_u32(p, const_val(5));
-    let p_lane = ctx.bitwise_and(p, const_val(31));
-    let p_grp_words = (layout.p_comp_count * 32) as i32;
-    let p_grp_off = ctx.i_multiply(p_grp, const_val(p_grp_words));
-    let p_in_grp = ctx.i_add(p_grp_off, p_lane);
-    let p_base_w = ctx.i_add(const_val(s2_w + layout.v_total_words as i32), p_in_grp);
-
-    // Optional per-primitive ViewportMask == 0 culling check.
-    let culled = record.prim_viewport_mask_skew.map(|vpm_skew| {
-        let vpm_w = ctx.i_add(p_base_w, const_val((vpm_skew * 32) as i32));
-        let vpm = ctx.load_2(StorageKind::SharedMemory, const_val(smem_id), vpm_w);
-        ctx.i_compare_equal(vpm, const_val(0))
-    });
-
-    let v_grp_words = (layout.v_comp_count * 32) as i32;
-    let p_corner_base = ctx.i_multiply(p, const_val(ipp));
-    let out_vert_base = ctx.i_add(base_vert, p_corner_base);
-    let map_prim_byte = ctx.i_add(const_val(s3_b + 4), p_corner_base);
-
-    for k in 0..ipp {
-        let byte_pos = if k == 0 {
-            map_prim_byte
-        } else {
-            ctx.i_add(map_prim_byte, const_val(k))
-        };
-        let map_w = ctx.shift_right_u32(byte_pos, const_val(2));
-        let byte_in_w = ctx.bitwise_and(byte_pos, const_val(3));
-        let bit_shift = ctx.shift_left(byte_in_w, const_val(3));
-        let packed = ctx.load_2(StorageKind::SharedMemory, const_val(smem_id), map_w);
-        let shifted_idx = ctx.shift_right_u32(packed, bit_shift);
-        let raw_v = ctx.bitwise_and(shifted_idx, const_val(0xff));
-        let v = ctx.i_minimum_u32(raw_v, const_val(max_v_idx));
-
-        let v_grp = ctx.shift_right_u32(v, const_val(5));
-        let v_lane = ctx.bitwise_and(v, const_val(31));
-        let v_grp_off = ctx.i_multiply(v_grp, const_val(v_grp_words));
-        let v_in_grp = ctx.i_add(v_grp_off, v_lane);
-        let v_base_w = ctx.i_add(const_val(s2_w), v_in_grp);
-
-        let out_vert = if k == 0 {
-            out_vert_base
-        } else {
-            ctx.i_add(out_vert_base, const_val(k))
-        };
-        let dst_base = ctx.i_multiply(out_vert, const_val(record.record_words as i32));
-
-        for field in &record.fields {
-            let src_w = match field.source {
-                MeshRecordSource::VertexSkew(skew_idx) => {
-                    if skew_idx == 0 {
-                        v_base_w
-                    } else {
-                        ctx.i_add(v_base_w, const_val((skew_idx * 32) as i32))
-                    }
-                }
-                MeshRecordSource::PrimSkew(skew_idx) => {
-                    if skew_idx == 0 {
-                        p_base_w
-                    } else {
-                        ctx.i_add(p_base_w, const_val((skew_idx * 32) as i32))
-                    }
-                }
-            };
-            let mut val = ctx.load_2(StorageKind::SharedMemory, const_val(smem_id), src_w);
-            if record.pos_x_record_offset == Some(field.record_offset) {
-                if let Some(is_culled) = culled {
-                    // NaN Position.x causes hardware rasterizer to discard the triangle cleanly.
-                    val = ctx.conditional_select(is_culled, const_val(0x7fc0_0000u32 as i32), val);
-                }
-            }
-            let dst_w = if field.record_offset == 0 {
-                dst_base
-            } else {
-                ctx.i_add(dst_base, const_val(field.record_offset as i32))
-            };
-            ctx.store_binding_2(StorageKind::StorageBuffer, sb0, const_val(0), dst_w, val);
-        }
+    if epilogue.indexed {
+        let base_vert = epilogue.load_shared(ctx, const_val(s0_w + 3));
+        epilogue.emit_vertices(ctx, base_vert);
+        epilogue.emit_indices(ctx, safe_prims, base_vert, index_base_w);
+    } else {
+        // There is a vertex for each index.
+        epilogue.emit_corners(ctx, safe_prims, base_index, index_base_w);
     }
-
-    let next_p = ctx.i_add(p, const_val(thread_count as i32));
-    ctx.store_binding(StorageKind::LocalMemory, loop_var_id, next_p);
-    ctx.branch(lbl_prim_loop);
 
     ctx.mark_label(lbl_done);
 }
 
 /// Emits the IR body for the Mesh passthrough Vertex Shader that unpacks each
 /// `gl_VertexIndex` record from `SB 0` into standard Vulkan vertex outputs.
+///
+/// `gl_VertexIndex` comes from the index buffer behind the records.
 pub fn emit_mesh_passthrough_vs_ir(
     ctx: &mut EmitterContext,
     record: &MeshRecordLayout,
@@ -1045,9 +1252,16 @@ pub fn emit_mesh_passthrough_vs_ir(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
     use super::*;
     use crate::descriptors::SetBindingPair;
+    use crate::enums::ShaderStage;
     use crate::gpu_accessor::GpuAccessor;
+    use crate::ir::{IrNode, OperandType, Operation};
+    use crate::translation::resource_manager::ResourceManager;
+    use crate::translation::resource_reservations::ResourceReservations;
     use crate::translation::shader_header::ShaderHeader;
     use crate::translation::target::{TargetApi, TargetLanguage, TranslationFlags};
     use crate::translation::translation_options::TranslationOptions;
@@ -1056,12 +1270,26 @@ mod tests {
     struct MeshTestAccessor {
         words: Vec<u64>,
         stage_mem: Option<[i32; 4]>,
+        reduced_precision: bool,
+    }
+
+    impl MeshTestAccessor {
+        fn new(words: Vec<u64>, stage_mem: Option<[i32; 4]>) -> Self {
+            Self {
+                words,
+                stage_mem,
+                reduced_precision: false,
+            }
+        }
     }
 
     impl GpuAccessor for MeshTestAccessor {
         fn get_code(&self, address: u64, _minimum_size: i32) -> &[u64] {
             let idx = (address / 8) as usize;
             self.words.get(idx..).unwrap_or(&[])
+        }
+        fn query_host_reduced_precision(&self) -> bool {
+            self.reduced_precision
         }
         fn query_ampere_stage_memory(&self) -> Option<&[i32]> {
             self.stage_mem.as_ref().map(<[i32; 4]>::as_slice)
@@ -1149,6 +1377,443 @@ mod tests {
         (lo, hi)
     }
 
+    /// Counts the instructions of a SPIR-V module that `matches` accepts, which gets
+    /// all words of each.
+    fn count_instructions(spv: &[u8], matches: impl Fn(&[u32]) -> bool) -> usize {
+        assert_eq!(spv.len() % 4, 0);
+        let words: Vec<u32> = spv
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let mut idx = 5;
+        let mut count = 0;
+        while idx < words.len() {
+            let wc = (words[idx] >> 16) as usize;
+            assert!(wc >= 1 && idx + wc <= words.len());
+            if matches(&words[idx..idx + wc]) {
+                count += 1;
+            }
+            idx += wc;
+        }
+        count
+    }
+
+    /// Counts `OpDecorate %id NoContraction` (opcode 71, decoration 42).
+    fn count_no_contraction(spv: &[u8]) -> usize {
+        count_instructions(spv, |inst| {
+            inst[0] & 0xffff == 71 && inst.get(2) == Some(&42)
+        })
+    }
+
+    /// Counts `OpAtomicIAdd` (opcode 234). Flat emission has one for the indices, and
+    /// indexed emission another for the vertices.
+    fn count_atomic_adds(spv: &[u8]) -> usize {
+        count_instructions(spv, |inst| inst[0] & 0xffff == 234)
+    }
+
+    const POSITION_COMPS: [MeshOutputComp; 4] = [
+        MeshOutputComp::Position(0),
+        MeshOutputComp::Position(1),
+        MeshOutputComp::Position(2),
+        MeshOutputComp::Position(3),
+    ];
+
+    /// Per-primitive output that is forwarded to the fragment shader.
+    const PRIM_USER_COMP: MeshOutputComp = MeshOutputComp::UserDefined {
+        location: 1,
+        component: 0,
+    };
+
+    /// Runs the IR of a compute stage with one invocation.
+    struct IrMachine {
+        /// `vertex_counts` and `geometry_counts` of `CB 1`.
+        constants: [[u32; 4]; 2],
+        /// Storage buffers by binding.
+        storage: HashMap<u32, Vec<u32>>,
+        shared: Vec<u32>,
+        private: u32,
+        input: u32,
+    }
+
+    impl IrMachine {
+        /// Returns the word that is at the operands of a load or store.
+        fn word(&mut self, kind: StorageKind, at: &[u32]) -> &mut u32 {
+            match kind {
+                StorageKind::ConstantBuffer => &mut self.constants[at[1] as usize][at[2] as usize],
+                StorageKind::StorageBuffer => {
+                    let buffer = self.storage.get_mut(&at[0]).expect("bound buffer");
+                    &mut buffer[at[2] as usize]
+                }
+                StorageKind::SharedMemory => &mut self.shared[at[1] as usize],
+                StorageKind::LocalMemory => &mut self.private,
+                StorageKind::Input => &mut self.input,
+                _ => panic!("unexpected storage kind {kind:?}"),
+            }
+        }
+
+        fn run(&mut self, code: &[IrNode]) {
+            let ops: Vec<&Operation> = code
+                .iter()
+                .map(|node| match node {
+                    IrNode::Op(op) => op,
+                    _ => panic!("unexpected node {node:?}"),
+                })
+                .collect();
+            let labels: HashMap<Operand, usize> = ops
+                .iter()
+                .enumerate()
+                .filter(|(_, op)| op.inst == Instruction::MARK_LABEL)
+                .map(|(index, op)| (op.dests[0], index))
+                .collect();
+            let mut locals: HashMap<Operand, u32> = HashMap::new();
+            let mut next = 0;
+
+            while let Some(op) = ops.get(next) {
+                next += 1;
+                let src: Vec<u32> = op
+                    .sources
+                    .iter()
+                    .map(|operand| match operand.op_type {
+                        OperandType::Constant => operand.value as u32,
+                        _ => locals[operand],
+                    })
+                    .collect();
+                let truth = |value: bool| if value { u32::MAX } else { 0 };
+
+                let value = match op.inst {
+                    Instruction::MARK_LABEL
+                    | Instruction::BARRIER
+                    | Instruction::GROUP_MEMORY_BARRIER => continue,
+                    Instruction::BRANCH => {
+                        next = labels[&op.dests[0]];
+                        continue;
+                    }
+                    Instruction::BRANCH_IF_FALSE => {
+                        if src[0] == 0 {
+                            next = labels[&op.dests[0]];
+                        }
+                        continue;
+                    }
+                    Instruction::STORE => {
+                        let (value, at) = src.split_last().expect("stored value");
+                        *self.word(op.storage_kind, at) = *value;
+                        continue;
+                    }
+                    Instruction::LOAD => *self.word(op.storage_kind, &src),
+                    Instruction::ATOMIC_ADD => {
+                        let (value, at) = src.split_last().expect("added value");
+                        let word = self.word(op.storage_kind, at);
+                        let old = *word;
+                        *word = old.wrapping_add(*value);
+                        old
+                    }
+                    Instruction::ATOMIC_MIN_U32 => {
+                        let (value, at) = src.split_last().expect("limit");
+                        let word = self.word(op.storage_kind, at);
+                        let old = *word;
+                        *word = old.min(*value);
+                        old
+                    }
+                    Instruction::ADD => src[0].wrapping_add(src[1]),
+                    Instruction::SUBTRACT => src[0].wrapping_sub(src[1]),
+                    Instruction::MULTIPLY => src[0].wrapping_mul(src[1]),
+                    Instruction::MULTIPLY_HIGH_U32 => {
+                        ((u64::from(src[0]) * u64::from(src[1])) >> 32) as u32
+                    }
+                    Instruction::MINIMUM_U32 => src[0].min(src[1]),
+                    Instruction::BITWISE_AND => src[0] & src[1],
+                    Instruction::SHIFT_LEFT => src[0] << src[1],
+                    Instruction::SHIFT_RIGHT_U32 => src[0] >> src[1],
+                    Instruction::COMPARE_EQUAL => truth(src[0] == src[1]),
+                    Instruction::COMPARE_NOT_EQUAL => truth(src[0] != src[1]),
+                    Instruction::COMPARE_LESS_U32 => truth(src[0] < src[1]),
+                    Instruction::COMPARE_LESS_OR_EQUAL_U32 => truth(src[0] <= src[1]),
+                    Instruction::CONDITIONAL_SELECT => {
+                        if src[0] == 0 {
+                            src[2]
+                        } else {
+                            src[1]
+                        }
+                    }
+                    inst => panic!("unexpected instruction {inst:?}"),
+                };
+                locals.insert(op.dests[0], value);
+            }
+        }
+    }
+
+    /// Word that no test writes.
+    const UNWRITTEN: u32 = 0xdead_beef;
+    /// Vertices the mesh shaders of the epilogue tests may write.
+    const TEST_VERTICES: u32 = 4;
+
+    /// What the epilogue tests expect as component `comp` of vertex `v`.
+    const fn vertex_value(v: u32, comp: u32) -> u32 {
+        0x100 + v * 16 + comp
+    }
+
+    /// Buffers after the mesh epilogue ran.
+    struct EpilogueOutput {
+        records: Vec<u32>,
+        indices: Vec<u32>,
+        /// Header of `SB 1`.
+        header: Vec<u32>,
+    }
+
+    /// Runs the epilogue for `workgroups` times the same primitives, each with the
+    /// values of its per-primitive outputs. Their vertices have [`vertex_value`]s.
+    fn run_mesh_epilogue(
+        p_comps: &[MeshOutputComp],
+        prims: &[(&[u8], &[u32])],
+        max_out_verts: u32,
+        workgroups: u32,
+    ) -> EpilogueOutput {
+        let ipp = prims[0].0.len() as u32;
+        let cfg = AmpereMeshStageKind::Mesh {
+            has_task_shader: false,
+            thread_count: 1,
+            max_vertices: TEST_VERTICES,
+            max_primitives: 8,
+            indices_per_prim: ipp,
+            payload_bytes: 0,
+            mesh_smem_bytes: 0,
+            vertex_comps: POSITION_COMPS.to_vec(),
+            prim_comps: p_comps.to_vec(),
+        };
+        let layout = compute_stage_memory_layout(&cfg, false);
+        let record = MeshRecordLayout::build(&POSITION_COMPS, p_comps, true, true);
+
+        let reservations = ResourceReservations::new(false, true);
+        let sb0 = reservations.vertex_output_storage_buffer_binding as u32;
+        let sb1 = reservations.geometry_vertex_output_storage_buffer_binding as u32;
+        let mut manager = ResourceManager::new(
+            ShaderStage::Compute,
+            Arc::new(MeshTestAccessor::new(Vec::new(), None)),
+            Some(reservations),
+        );
+        manager.set_current_shared_memory(layout.total_smem_bytes, true);
+        let loop_var_id = manager.add_private_u32("mesh_loop_idx");
+        let mut ctx = EmitterContext::new();
+        ctx.set_resource_manager(manager);
+        emit_mesh_epilogue(
+            &mut ctx,
+            &layout,
+            &record,
+            1,
+            TEST_VERTICES,
+            8,
+            ipp,
+            loop_var_id,
+        );
+        let code = ctx.get_operations();
+
+        // Shared memory as the guest shader leaves it.
+        let mut shared = vec![0u32; layout.total_smem_bytes as usize / 4];
+        let attributes = layout.offsets[2] as usize / 4;
+        for v in 0..TEST_VERTICES {
+            for comp in 0..POSITION_COMPS.len() as u32 {
+                shared[attributes + (comp * 32 + v) as usize] = vertex_value(v, comp);
+            }
+        }
+        let prim_attributes = attributes + layout.v_total_words as usize;
+        let mut map = vec![0, 0, 0, prims.len() as u8];
+        for (p, (corners, values)) in prims.iter().enumerate() {
+            map.extend_from_slice(corners);
+            for (comp, value) in values.iter().enumerate() {
+                shared[prim_attributes + comp * 32 + p] = *value;
+            }
+        }
+        for (i, byte) in map.into_iter().enumerate() {
+            shared[layout.offsets[3] as usize / 4 + i / 4] |= u32::from(byte) << (i % 4 * 8);
+        }
+
+        let record_words = max_out_verts * record.record_words;
+        let mut machine = IrMachine {
+            constants: [[0, 0, max_out_verts, 0], [0; 4]],
+            storage: HashMap::from([
+                (
+                    sb0,
+                    vec![UNWRITTEN; (record_words + max_out_verts) as usize],
+                ),
+                (sb1, vec![0, 1, 0, 0, 0, 0]),
+            ]),
+            shared,
+            private: 0,
+            input: 0,
+        };
+        for _ in 0..workgroups {
+            machine.run(&code);
+        }
+
+        let mut records = machine.storage.remove(&sb0).expect("SB 0");
+        let indices = records.split_off(record_words as usize);
+        EpilogueOutput {
+            records,
+            indices,
+            header: machine.storage.remove(&sb1).expect("SB 1"),
+        }
+    }
+
+    /// Records of the vertices `0..TEST_VERTICES`, written once.
+    fn unique_records() -> Vec<u32> {
+        (0..TEST_VERTICES)
+            .flat_map(|v| (0..4).map(move |comp| vertex_value(v, comp)))
+            .collect()
+    }
+
+    #[test]
+    fn only_primitive_fields_rule_out_indexed_emission() {
+        let build = |p_comps: &[MeshOutputComp]| {
+            MeshRecordLayout::build(&POSITION_COMPS, p_comps, true, true)
+        };
+        assert!(build(&[]).supports_indexed_emission());
+        // The mask only decides whether the primitive is there.
+        assert!(build(&[MeshOutputComp::ViewportMask]).supports_indexed_emission());
+        // Vertices have this one already.
+        assert!(build(&[MeshOutputComp::Position(0)]).supports_indexed_emission());
+        assert!(!build(&[PRIM_USER_COMP]).supports_indexed_emission());
+        assert!(
+            !build(&[MeshOutputComp::ViewportMask, PRIM_USER_COMP]).supports_indexed_emission()
+        );
+    }
+
+    #[test]
+    fn indexed_epilogue_writes_each_vertex_once() {
+        let prims: [(&[u8], &[u32]); 2] = [(&[0, 1, 2], &[]), (&[2, 1, 3], &[])];
+        let out = run_mesh_epilogue(&[], &prims, 16, 2);
+
+        assert_eq!(out.header, [12, 1, 0, 0, 0, 2 * TEST_VERTICES]);
+        assert_eq!(
+            out.records[..32],
+            [unique_records(), unique_records()].concat()
+        );
+        assert!(out.records[32..].iter().all(|&word| word == UNWRITTEN));
+        assert_eq!(out.indices[..12], [0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7]);
+        assert!(out.indices[12..].iter().all(|&word| word == UNWRITTEN));
+    }
+
+    #[test]
+    fn indexed_epilogue_makes_culled_triangles_degenerate() {
+        let prims: [(&[u8], &[u32]); 3] =
+            [(&[0, 1, 2], &[1]), (&[2, 1, 3], &[0]), (&[1, 2, 3], &[1])];
+        let out = run_mesh_epilogue(&[MeshOutputComp::ViewportMask], &prims, 16, 1);
+
+        assert_eq!(out.header, [9, 1, 0, 0, 0, TEST_VERTICES]);
+        assert_eq!(out.records[..16], unique_records());
+        assert_eq!(out.indices[..9], [0, 1, 2, 0, 0, 0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn indexed_epilogue_only_emits_workgroups_with_room_for_their_vertices() {
+        // Room for the vertices of one workgroup, but for the indices of two.
+        let prims: [(&[u8], &[u32]); 1] = [(&[0, 1, 2], &[])];
+        let out = run_mesh_epilogue(&[], &prims, 7, 2);
+
+        assert_eq!(out.header[0], 3);
+        assert_eq!(out.records[..16], unique_records());
+        assert!(out.records[16..].iter().all(|&word| word == UNWRITTEN));
+        assert_eq!(
+            out.indices,
+            [0, 1, 2, UNWRITTEN, UNWRITTEN, UNWRITTEN, UNWRITTEN]
+        );
+    }
+
+    #[test]
+    fn indexed_epilogue_only_emits_primitives_with_room_for_their_indices() {
+        let prims: [(&[u8], &[u32]); 3] = [(&[0, 1, 2], &[]), (&[2, 1, 3], &[]), (&[1, 2, 3], &[])];
+        let out = run_mesh_epilogue(&[], &prims, 8, 2);
+
+        // The last two indices make no triangle.
+        assert_eq!(out.header[0], 8);
+        assert_eq!(out.indices, [0, 1, 2, 2, 1, 3, UNWRITTEN, UNWRITTEN]);
+    }
+
+    #[test]
+    fn primitive_fields_make_the_epilogue_write_each_corner() {
+        let p_comps = [PRIM_USER_COMP, MeshOutputComp::ViewportMask];
+        let prims: [(&[u8], &[u32]); 2] = [(&[0, 1, 2], &[77, 1]), (&[2, 1, 3], &[88, 0])];
+        let out = run_mesh_epilogue(&p_comps, &prims, 16, 1);
+
+        // No vertices are reserved apart from the indices.
+        assert_eq!(out.header, [6, 1, 0, 0, 0, 0]);
+        assert_eq!(out.indices[..6], [0, 1, 2, 3, 4, 5]);
+        let mut expected = Vec::new();
+        for (v, prim, culled) in [
+            (0, 77, false),
+            (1, 77, false),
+            (2, 77, false),
+            (2, 88, true),
+            (1, 88, true),
+            (3, 88, true),
+        ] {
+            expected.push(if culled {
+                0x7fc0_0000
+            } else {
+                vertex_value(v, 0)
+            });
+            expected.extend((1..4).map(|comp| vertex_value(v, comp)));
+            expected.push(prim);
+        }
+        assert_eq!(out.records[..30], expected);
+        assert!(out.records[30..].iter().all(|&word| word == UNWRITTEN));
+    }
+
+    #[test]
+    fn lines_that_may_be_culled_keep_vertices_of_their_own() {
+        let prims: [(&[u8], &[u32]); 2] = [(&[0, 1], &[1]), (&[1, 2], &[0])];
+        let out = run_mesh_epilogue(&[MeshOutputComp::ViewportMask], &prims, 16, 1);
+
+        assert_eq!(out.header, [4, 1, 0, 0, 0, 0]);
+        assert_eq!(out.indices[..4], [0, 1, 2, 3]);
+        assert_eq!(out.records[0], vertex_value(0, 0));
+        assert_eq!(out.records[4], vertex_value(1, 0));
+        assert_eq!(out.records[8], 0x7fc0_0000);
+        assert_eq!(out.records[12], 0x7fc0_0000);
+
+        // Lines that are always drawn can share vertices.
+        let prims: [(&[u8], &[u32]); 2] = [(&[0, 1], &[]), (&[1, 2], &[])];
+        let out = run_mesh_epilogue(&[], &prims, 16, 1);
+        assert_eq!(out.header, [4, 1, 0, 0, 0, TEST_VERTICES]);
+        assert_eq!(out.indices[..4], [0, 1, 1, 2]);
+    }
+
+    #[test]
+    fn primitive_fields_make_the_mesh_shader_flat() {
+        let mesh_words = make_sph_v4_with_omap(
+            3,
+            0xfu32 << 28,
+            [0; 4],
+            0,
+            0,
+            &[ampere_isbewr(255, 0, 3, 0x80), ampere_exit()],
+        );
+        let p_comps = vec![PRIM_USER_COMP];
+        let record = MeshRecordLayout::build(&POSITION_COMPS, &p_comps, true, true);
+        assert!(!record.supports_indexed_emission());
+        let mesh_cfg = AmpereMeshStageKind::Mesh {
+            has_task_shader: false,
+            thread_count: 32,
+            max_vertices: 64,
+            max_primitives: 64,
+            indices_per_prim: 3,
+            payload_bytes: 0,
+            mesh_smem_bytes: 0,
+            vertex_comps: POSITION_COMPS.to_vec(),
+            prim_comps: p_comps,
+        };
+        let mesh_layout = compute_stage_memory_layout(&mesh_cfg, false);
+        let mesh_acc = MeshTestAccessor::new(mesh_words, Some(mesh_layout.offsets));
+        let opts = TranslationOptions {
+            target_language: TargetLanguage::Spirv,
+            target_api: TargetApi::Vulkan,
+            flags: TranslationFlags::AMPERE,
+        };
+        let mut mesh_ctx = translator::create_context(0, Box::new(mesh_acc), opts);
+        let mesh_prog = mesh_ctx.translate_ampere_mesh(&mesh_cfg, &mesh_layout, Some(&record));
+        let mesh_spv = mesh_prog.binary_code.as_ref().expect("mesh spirv");
+        assert_eq!(count_atomic_adds(mesh_spv), 1);
+    }
+
     #[test]
     fn sph_collect_vtg_output_components_order() {
         // Position.xyzw (bits 28..31) + Layer (bit 25) + UserDefined loc0.xy + ClipDistance[0] + ViewportMask
@@ -1157,10 +1822,7 @@ mod tests {
         let omap_c = 1u16 << 0;
         let omap_d = 1u8 << 0;
         let words = make_sph_v4_with_omap(3, omap_ab, omap_gen, omap_c, omap_d, &[ampere_exit()]);
-        let acc = MeshTestAccessor {
-            words,
-            stage_mem: None,
-        };
+        let acc = MeshTestAccessor::new(words, None);
         let hdr = ShaderHeader::new(&acc, 0);
         let comps = hdr.collect_vtg_output_components();
         assert_eq!(
@@ -1207,10 +1869,7 @@ mod tests {
             local_buffer_bytes: 256,
         };
         let task_layout = compute_stage_memory_layout(&task_cfg, false);
-        let task_acc = MeshTestAccessor {
-            words: task_words,
-            stage_mem: Some(task_layout.offsets),
-        };
+        let task_acc = MeshTestAccessor::new(task_words, Some(task_layout.offsets));
         let opts = TranslationOptions {
             target_language: TargetLanguage::Spirv,
             target_api: TargetApi::Vulkan,
@@ -1268,10 +1927,7 @@ mod tests {
         };
         let mesh_layout = compute_stage_memory_layout(&mesh_cfg, false);
         assert!(mesh_layout.total_smem_bytes < 16384);
-        let mesh_acc = MeshTestAccessor {
-            words: mesh_words,
-            stage_mem: Some(mesh_layout.offsets),
-        };
+        let mesh_acc = MeshTestAccessor::new(mesh_words, Some(mesh_layout.offsets));
         let mut mesh_ctx = translator::create_context(0, Box::new(mesh_acc), opts);
         let mesh_prog = mesh_ctx.translate_ampere_mesh(&mesh_cfg, &mesh_layout, Some(&record));
         let mesh_spv = mesh_prog.binary_code.as_ref().expect("mesh spirv");
@@ -1280,6 +1936,9 @@ mod tests {
             mesh_prog.info.stage,
             crate::enums::ShaderStage::TessellationEvaluation
         );
+        // A primitive `ViewportMask` alone doesn't rule out indexed emission.
+        assert!(record.supports_indexed_emission());
+        assert_eq!(count_atomic_adds(mesh_spv), 2);
 
         let vs_prog = mesh_ctx.generate_mesh_passthrough_vs(&record);
         let vs_spv = vs_prog.binary_code.as_ref().expect("vs spirv");
@@ -1300,10 +1959,7 @@ mod tests {
         insts.push((exit_lo, exit_hi | (1u64 << (116 - 64))));
 
         let words = make_sph_v4_with_omap(0, 0, [0; 4], 0, 0, &insts);
-        let acc = MeshTestAccessor {
-            words,
-            stage_mem: None,
-        };
+        let acc = MeshTestAccessor::new(words, None);
         let opts = TranslationOptions {
             target_language: TargetLanguage::Spirv,
             target_api: TargetApi::Vulkan,
@@ -1313,5 +1969,81 @@ mod tests {
         let prog = ctx.translate(false);
         let spv = prog.binary_code.as_ref().expect("spirv");
         assert!(spv.len() >= 20 && spv[0..4] == [0x03, 0x02, 0x23, 0x07]);
+    }
+
+    #[test]
+    fn ampere_mesh_emits_no_contraction_even_with_reduced_precision() {
+        // Load two runtime inputs via S2R (TID.X) -> I2F, compute FADD + FFMA, and
+        // write the result to ISBEWR so the optimizer cannot fold or eliminate them.
+        // Ampere register-form ALU: bits 0..12 = 0x200 | op9, guard = 7 (PT),
+        // Rd = bits 16..24, Ra = bits 24..32, Rb = bits 32..40, Rc = bits 64..72,
+        // wr_bar = 7 (bits 110..113 = no scoreboard barrier, immediate commit).
+        let no_wr_bar: u64 = 7u64 << (110 - 64);
+        let fadd_r2_r0_r1: (u64, u64) = (0x221 | (7 << 12) | (2 << 16) | (1 << 32), no_wr_bar);
+        let ffma_r3_r2_r1_r0: (u64, u64) = (
+            0x223 | (7 << 12) | (3 << 16) | (2 << 24) | (1 << 32),
+            no_wr_bar, // Rc = R0
+        );
+        let mesh_words = make_sph_v4_with_omap(
+            3,
+            0xfu32 << 28,
+            [0; 4],
+            0,
+            0,
+            &[
+                ampere_s2r(0, 0x21, 7, 0, 7, false), // R0 = TID.X (immediate)
+                ampere_s2r(1, 0x25, 7, 0, 7, false), // R1 = CTAID.X (immediate)
+                fadd_r2_r0_r1,
+                ffma_r3_r2_r1_r0,
+                // ISBEWR.B32 [RZ + 0], R3 (write Position.x to stage[2], mode 0xb8)
+                ampere_isbewr(255, 3, 0, 0xb8),
+                // ISBEWR.MAP.U8 [RZ + 3], R0 (prim_count)
+                ampere_isbewr(255, 0, 3, 0x80),
+                ampere_exit(),
+            ],
+        );
+
+        let v_comps = vec![
+            MeshOutputComp::Position(0),
+            MeshOutputComp::Position(1),
+            MeshOutputComp::Position(2),
+            MeshOutputComp::Position(3),
+        ];
+        let record = MeshRecordLayout::build(&v_comps, &[], true, true);
+        let mesh_cfg = AmpereMeshStageKind::Mesh {
+            has_task_shader: false,
+            thread_count: 32,
+            max_vertices: 64,
+            max_primitives: 64,
+            indices_per_prim: 3,
+            payload_bytes: 0,
+            mesh_smem_bytes: 0,
+            vertex_comps: v_comps,
+            prim_comps: vec![],
+        };
+        let mesh_layout = compute_stage_memory_layout(&mesh_cfg, false);
+        let mut mesh_acc = MeshTestAccessor::new(mesh_words, Some(mesh_layout.offsets));
+        mesh_acc.reduced_precision = true;
+
+        let opts = TranslationOptions {
+            target_language: TargetLanguage::Spirv,
+            target_api: TargetApi::Vulkan,
+            flags: TranslationFlags::AMPERE,
+        };
+        let mut mesh_ctx = translator::create_context(0, Box::new(mesh_acc), opts);
+        let mesh_prog = mesh_ctx.translate_ampere_mesh(&mesh_cfg, &mesh_layout, Some(&record));
+        let mesh_spv = mesh_prog.binary_code.as_ref().expect("mesh spirv");
+
+        // Both the FADD and the FFMA must carry `NoContraction` despite
+        // `query_host_reduced_precision() == true`, because compute-emulated
+        // mesh shaders cannot decorate `BuiltIn::Position` as `Invariant`.
+        assert!(
+            count_no_contraction(mesh_spv) >= 2,
+            "expected >= 2 NoContraction decorations in Ampere mesh SPIR-V, got {}",
+            count_no_contraction(mesh_spv),
+        );
+        // Also with indexed emission, which is what this shader gets.
+        assert!(record.supports_indexed_emission());
+        assert_eq!(count_atomic_adds(mesh_spv), 2);
     }
 }

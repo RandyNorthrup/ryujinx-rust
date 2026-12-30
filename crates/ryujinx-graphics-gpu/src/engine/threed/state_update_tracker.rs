@@ -9,7 +9,7 @@
 //! since the last draw call get their update callbacks invoked.
 
 /// Maximum number of u32 registers tracked.
-const BLOCK_SIZE: usize = 0xE00;
+pub(crate) const BLOCK_SIZE: usize = 0xE00;
 
 /// Size of each register in bytes.
 const REGISTER_SIZE: usize = std::mem::size_of::<u32>();
@@ -80,6 +80,14 @@ impl StateUpdateTracker {
         }
     }
 
+    /// Direct pointers to the register-to-group table (length [`BLOCK_SIZE`])
+    /// and the dirty bitmask, for native MME JIT register windows.
+    #[inline]
+    #[must_use]
+    pub(crate) fn window_pointers(&mut self) -> (*const u8, *mut u64) {
+        (self.register_to_group.as_ptr(), &raw mut self.dirty_mask)
+    }
+
     /// Marks the group associated with the register at `offset` (in bytes) as dirty.
     #[inline]
     pub fn set_dirty(&mut self, offset: i32) {
@@ -87,9 +95,7 @@ impl StateUpdateTracker {
 
         if index < BLOCK_SIZE {
             let group_index = self.register_to_group[index];
-            if group_index != 0 {
-                self.dirty_mask |= 1u64 << (group_index - 1);
-            }
+            self.dirty_mask |= u64::from(group_index != 0) << (group_index.wrapping_sub(1) & 63);
         }
     }
 

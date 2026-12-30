@@ -414,11 +414,55 @@ pub fn convert_block_linear_to_linear_multilevel_with_order(
     data: &[u8],
     ampere_gob: bool,
 ) -> Vec<u8> {
-    let out_size = get_texture_size(
+    convert_block_linear_to_linear_multilevel_from_level(
         width,
         height,
+        depth,
         slice_depth,
         levels,
+        0,
+        layers,
+        block_width,
+        block_height,
+        bytes_per_pixel,
+        gob_blocks_in_y,
+        gob_blocks_in_z,
+        gob_blocks_in_tile_x,
+        size_info,
+        data,
+        ampere_gob,
+    )
+}
+
+/// Like [`convert_block_linear_to_linear_multilevel_with_order`], but leaves out the
+/// levels before `start_level`. All dimensions, `levels` and `data` still are those of the
+/// whole texture, as the memory layout of a level depends on the ones before it.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn convert_block_linear_to_linear_multilevel_from_level(
+    width: i32,
+    height: i32,
+    depth: i32,
+    slice_depth: i32,
+    levels: i32,
+    start_level: i32,
+    layers: i32,
+    block_width: i32,
+    block_height: i32,
+    bytes_per_pixel: i32,
+    gob_blocks_in_y: i32,
+    gob_blocks_in_z: i32,
+    gob_blocks_in_tile_x: i32,
+    size_info: &SizeInfo,
+    data: &[u8],
+    ampere_gob: bool,
+) -> Vec<u8> {
+    let start_level = start_level.min(levels - 1).max(0);
+    let out_size = get_texture_size(
+        (width >> start_level).max(1),
+        (height >> start_level).max(1),
+        (slice_depth >> start_level).max(1),
+        levels - start_level,
         layers,
         block_width,
         block_height,
@@ -451,6 +495,11 @@ pub fn convert_block_linear_to_linear_multilevel_with_order(
 
         if level > 0 && d <= (mip_gob_blocks_in_z >> 1) && mip_gob_blocks_in_z != 1 {
             mip_gob_blocks_in_z >>= 1;
+        }
+
+        // Only now, as the block size of the next levels follows from this one.
+        if level < start_level {
+            continue;
         }
 
         let stride_trunc = align_down_i32(w * bytes_per_pixel, 16);
@@ -494,9 +543,14 @@ pub fn convert_block_linear_to_linear_multilevel_with_order(
         let layer_stride = size_info.layer_size;
 
         let max_workers = if level_written >= PARALLEL_DESWIZZLE_MIN_BYTES {
-            std::thread::available_parallelism()
-                .map_or(1, std::num::NonZeroUsize::get)
-                .clamp(1, 8)
+            let n = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+            if n <= 6 {
+                n.min(2)
+            } else if n <= 8 {
+                3
+            } else {
+                (n / 2).clamp(2, 6)
+            }
         } else {
             1
         };

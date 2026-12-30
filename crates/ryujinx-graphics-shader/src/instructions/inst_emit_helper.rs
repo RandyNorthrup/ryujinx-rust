@@ -10,8 +10,9 @@
 #![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
 
 use crate::decoders::operand_enums::{HalfSwizzle, OFmt};
+use crate::enums::TargetLanguage;
 use crate::ir::{Operand, RegisterType};
-use crate::translation::emitter_context::{self, EmitterContext};
+use crate::translation::emitter_context::{self, EmitterContext, Half2Flags};
 
 // ---------------------------------------------------------------------------
 // Flag registers (CC flags)
@@ -228,6 +229,113 @@ pub fn get_half_dest(context: &mut EmitterContext, rd: i32, is_high: bool) -> Op
     } else {
         context.unpack_half_2x16_low(dest)
     }
+}
+
+/// Source of a `HALF2` operation, which stays packed.
+#[derive(Debug, Clone, Copy)]
+pub struct HalfPackedSrc {
+    value: Operand,
+    swizzle: HalfSwizzle,
+    negate: bool,
+    absolute: bool,
+}
+
+/// Packed counterpart of [`get_half_src_reg`].
+#[must_use]
+pub fn get_half_packed_src_reg(
+    swizzle: HalfSwizzle,
+    ra: i32,
+    negate: bool,
+    absolute: bool,
+) -> HalfPackedSrc {
+    HalfPackedSrc {
+        value: emitter_context::register(ra, RegisterType::Gpr),
+        swizzle,
+        negate,
+        absolute,
+    }
+}
+
+/// Packed counterpart of [`get_half_src_imm10`].
+#[must_use]
+pub const fn get_half_packed_src_imm10(imm_h0: i32, imm_h1: i32) -> HalfPackedSrc {
+    let low = (imm_h0 << 6) & 0xFFFF;
+    let high = (imm_h1 << 6) & 0xFFFF;
+    get_half_packed_src_imm32((high << 16) | low)
+}
+
+/// Packed counterpart of [`get_half_src_imm32`].
+#[must_use]
+pub const fn get_half_packed_src_imm32(imm32: i32) -> HalfPackedSrc {
+    HalfPackedSrc {
+        value: emitter_context::const_val(imm32),
+        swizzle: HalfSwizzle::F16,
+        negate: false,
+        absolute: false,
+    }
+}
+
+/// Returns the operands and the modifiers for a `HALF2` operation that does the same as
+/// an instruction with a result in `format`, or `None` if it needs FP32 lanes.
+///
+/// Hosts without native FP16 arithmetic also use FP32 lanes, as the conversions between
+/// two instructions then cancel out.
+#[must_use]
+pub fn get_half_packed_operands<const N: usize>(
+    context: &EmitterContext,
+    format: OFmt,
+    srcs: [HalfPackedSrc; N],
+    saturate: bool,
+    flush: bool,
+) -> Option<([Operand; N], Half2Flags)> {
+    if context.options.target_language != TargetLanguage::Spirv
+        || !context.supports_shader_float16()
+        || format == OFmt::F32
+    {
+        return None;
+    }
+
+    let mut flags = Half2Flags::default()
+        .with_saturate(saturate)
+        .with_flush(flush);
+    for (index, src) in srcs.iter().enumerate() {
+        let lanes = match src.swizzle {
+            HalfSwizzle::F16 => Half2Flags::PACKED,
+            HalfSwizzle::F32 => return None,
+            HalfSwizzle::H0H0 => [0, 0],
+            HalfSwizzle::H1H1 => [1, 1],
+        };
+        flags = flags.with_operand(index, lanes, src.absolute, src.negate);
+    }
+    Some((srcs.map(|src| src.value), flags))
+}
+
+/// Writes the packed result of a `HALF2` operation. The merging formats keep the bits of
+/// the other half of the destination.
+///
+/// # Panics
+///
+/// Panics for [`OFmt::F32`], which [`get_half_packed_operands`] rejects.
+pub fn set_half_packed_dest(context: &mut EmitterContext, format: OFmt, packed: Operand, rd: i32) {
+    let dest = get_dest(rd);
+    let value = match format {
+        OFmt::F16 => packed,
+        OFmt::F32 => unreachable!("FP32 results are not packed"),
+        OFmt::MrgH0 => context.bitfield_insert(
+            dest,
+            packed,
+            emitter_context::const_val(0),
+            emitter_context::const_val(16),
+        ),
+        OFmt::MrgH1 => {
+            // An insertion at bit 16 would take the low half of the result.
+            let low = context.bitwise_and(dest, emitter_context::const_val(0x0000_FFFF));
+            let high =
+                context.bitwise_and(packed, emitter_context::const_val(0xFFFF_0000_u32 as i32));
+            context.bitwise_or(low, high)
+        }
+    };
+    context.copy_to(dest, value);
 }
 
 // ---------------------------------------------------------------------------

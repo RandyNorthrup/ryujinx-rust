@@ -23,6 +23,7 @@
 use crate::memory::MemoryManager;
 use crate::state::{ExecutionContext, NativeContext, V128};
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 // =========================================================================
 // Translator trait (subset needed by NativeInterface)
@@ -224,6 +225,7 @@ pub fn swap_jit_resolve_handler(handler: Option<JitResolveHandler>) -> Option<Ji
 /// chaining, returning its native entry pointer or `0` to fall back to the
 /// outer dispatcher.
 #[must_use]
+#[inline(never)]
 pub extern "C" fn resolve_jit_target(target: u64) -> u64 {
     JIT_RESOLVE_HANDLER.with(|cell| {
         cell.borrow_mut()
@@ -367,13 +369,17 @@ pub extern "C" fn on_undefined(address: u64, op_code: i32) {
 /// translated function's sole argument), whose storage outlives the call.
 #[inline(never)]
 pub unsafe extern "C" fn check_synchronization(ctx_base: *mut u8) -> u32 {
-    // The context storage is `repr(C)` with naturally-aligned `i32` fields, so
-    // the offset pointers are correctly aligned for the casts below.
+    // The context storage is `repr(C)` with naturally-aligned `AtomicI32` and
+    // `i32` fields, so the offset pointers are correctly aligned for the casts
+    // below.
     #[allow(clippy::cast_ptr_alignment)]
-    // SAFETY: per the contract above, `ctx_base` is the live context base.
+    // SAFETY: per the contract above, `ctx_base` is the live context base, and
+    // `NativeCtxStorage::counter` is an `AtomicI32` at `counter_offset`.
     unsafe {
-        let counter = ctx_base.add(NativeContext::counter_offset()).cast::<i32>();
-        counter.write(NativeContext::MIN_COUNT_FOR_CHECK);
+        let counter = ctx_base
+            .add(NativeContext::counter_offset())
+            .cast::<AtomicI32>();
+        (*counter).store(NativeContext::MIN_COUNT_FOR_CHECK, Ordering::Relaxed);
     }
     // Invoke any registered runtime synchronization handler (scheduler
     // preemption / cooperative activity pause) in place so self-looping JIT

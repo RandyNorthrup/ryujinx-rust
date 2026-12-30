@@ -23,7 +23,9 @@ use crate::services::save_data::{
 };
 use crate::services::{UNKNOWN_COMMAND, result};
 use crate::sf::event::ServiceEvent;
-use crate::sf::service::{IpcService, ServiceContext, ServiceReply};
+use crate::sf::service::{
+    ConcurrentIpcService, IpcService, RequestMemory, ServiceContext, ServiceReply,
+};
 
 /// A read-only data storage (an `IStorage` backing): the running program's `RomFS`.
 ///
@@ -210,6 +212,17 @@ mod storage_command {
     pub const OPERATE_RANGE: u32 = 5;
 }
 
+/// Chunk size (256 KiB) for zero-copy streaming `IStorage::Read` directly into
+/// guest memory via [`RequestMemory::write`], avoiding multi-megabyte per-read
+/// heap allocations and copies.
+const STORAGE_STREAM_CHUNK_SIZE: usize = 256 * 1024;
+
+thread_local! {
+    /// Reusable per-thread 256 KiB scratch buffer for [`StorageObject::read`].
+    static STORAGE_READ_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// An `IStorage` over a [`DataStorage`] (the program's `RomFS`). Serves `Read`
 /// and `GetSize`; the storage is read-only.
 pub struct StorageObject {
@@ -229,14 +242,22 @@ impl StorageObject {
     /// `fs` "out of range" result. Bounds the host allocation against both the
     /// backing storage size and the caller's declared output buffer so a
     /// malformed guest request cannot trigger an OOM abort.
-    fn read(&self, ctx: &ServiceContext) -> ServiceReply {
+    ///
+    /// When `memory` supports direct guest writes ([`RequestMemory::write`])
+    /// and an output buffer is present, streams directly into guest memory in
+    /// 256 KiB chunks via a thread-local scratch buffer (returning empty
+    /// `recv_data`), falling back to `ServiceReply::recv_data` otherwise.
+    fn read(&self, ctx: &ServiceContext, memory: Option<&dyn RequestMemory>) -> ServiceReply {
         const MAX_UNBOUNDED_READ: u64 = 64 * 1024 * 1024;
+        static SVC_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static FS_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let Some(bytes) = ctx.input.get(0..16) else {
             return ServiceReply::err(result(2, 4));
         };
         let offset = u64::from_le_bytes(bytes[0..8].try_into().expect("8 bytes"));
         let size = u64::from_le_bytes(bytes[8..16].try_into().expect("8 bytes"));
-        if let Some((_, buf_size)) = ctx.request.out_buffer(0) {
+        let out_buf = ctx.request.out_buffer(0);
+        if let Some((_, buf_size)) = out_buf {
             if size > buf_size {
                 return ServiceReply::err(fs_rc::OUT_OF_RANGE);
             }
@@ -252,11 +273,23 @@ impl StorageObject {
         let Ok(len) = usize::try_from(size) else {
             return ServiceReply::err(result(2, 4));
         };
+        if len == 0 {
+            return ServiceReply::ok(vec![]);
+        }
+
+        let svc_trace = *SVC_TRACE.get_or_init(|| std::env::var_os("RYUJINX_SVC_TRACE").is_some());
+        let fs_trace = *FS_TRACE.get_or_init(|| std::env::var_os("RYUJINX_FS_TRACE").is_some());
+
+        // Zero-copy 256 KiB chunked streaming directly into guest memory.
+        if !svc_trace && !fs_trace {
+            if let (Some(mem), Some((dst_va, _))) = (memory, out_buf) {
+                return self.read_streaming(offset, len, dst_va, mem);
+            }
+        }
+
         let mut buf = vec![0u8; len];
         if self.data.read(offset, &mut buf) {
-            static SVC_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            static FS_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *SVC_TRACE.get_or_init(|| std::env::var_os("RYUJINX_SVC_TRACE").is_some()) {
+            if svc_trace {
                 use std::fmt::Write as _;
                 let mut head = String::new();
                 for b in buf.iter().take(16) {
@@ -271,7 +304,7 @@ impl StorageObject {
             // sequence number + head and tail bytes, so a compressed chunk fed to
             // the guest's Oodle decoder can be recognized (a valid OodleLZ stream
             // has a structured header) and correlated against the failing decode.
-            if *FS_TRACE.get_or_init(|| std::env::var_os("RYUJINX_FS_TRACE").is_some()) {
+            if fs_trace {
                 use std::fmt::Write as _;
                 use std::sync::atomic::{AtomicU64, Ordering};
                 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -305,16 +338,107 @@ impl StorageObject {
             ServiceReply::err(result(2, 4))
         }
     }
+
+    /// Streams `len` bytes from `offset` straight into guest `dst_va` in
+    /// 256 KiB chunks using a reusable per-thread scratch buffer. Falls back to
+    /// [`ServiceReply::recv_data`] if `mem.write` is unsupported (`false`).
+    fn read_streaming(
+        &self,
+        offset: u64,
+        len: usize,
+        dst_va: u64,
+        mem: &dyn RequestMemory,
+    ) -> ServiceReply {
+        enum StreamOutcome {
+            Done,
+            Error,
+            Fallback(Vec<u8>),
+        }
+
+        let outcome = STORAGE_READ_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let target_cap = len.min(STORAGE_STREAM_CHUNK_SIZE);
+            if scratch.len() < target_cap {
+                scratch.resize(STORAGE_STREAM_CHUNK_SIZE, 0);
+            }
+            let mut done = 0usize;
+            while done < len {
+                let chunk = (len - done).min(STORAGE_STREAM_CHUNK_SIZE);
+                let src_off = offset.saturating_add(u64::try_from(done).unwrap_or(0));
+                if !self.data.read(src_off, &mut scratch[..chunk]) {
+                    return StreamOutcome::Error;
+                }
+                let dst = dst_va.wrapping_add(u64::try_from(done).unwrap_or(0));
+                if !mem.write(dst, &scratch[..chunk]) {
+                    if done == 0 {
+                        let mut buf = vec![0u8; len];
+                        buf[..chunk].copy_from_slice(&scratch[..chunk]);
+                        if chunk < len
+                            && !self.data.read(
+                                offset.saturating_add(u64::try_from(chunk).unwrap_or(0)),
+                                &mut buf[chunk..],
+                            )
+                        {
+                            return StreamOutcome::Error;
+                        }
+                        return StreamOutcome::Fallback(buf);
+                    }
+                    return StreamOutcome::Error;
+                }
+                done += chunk;
+            }
+            StreamOutcome::Done
+        });
+
+        match outcome {
+            StreamOutcome::Done => ServiceReply::ok(vec![]),
+            StreamOutcome::Error => ServiceReply::err(result(2, 4)),
+            StreamOutcome::Fallback(buf) => ServiceReply {
+                recv_data: buf,
+                ..ServiceReply::ok(vec![])
+            },
+        }
+    }
+}
+
+impl ConcurrentIpcService for StorageObject {
+    fn as_service(&self) -> &dyn IpcService {
+        self
+    }
+
+    fn dispatch_concurrent(
+        &self,
+        ctx: &ServiceContext,
+        _in_objects: &[&dyn IpcService],
+        memory: Option<&dyn RequestMemory>,
+    ) -> ServiceReply {
+        match ctx.command_id {
+            storage_command::GET_SIZE => ServiceReply::ok(self.data.size().to_le_bytes().to_vec()),
+            storage_command::READ => self.read(ctx, memory),
+            storage_command::OPERATE_RANGE => ServiceReply::ok(vec![0u8; 0x40]),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
 }
 
 impl IpcService for StorageObject {
     fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
-        match ctx.command_id {
-            storage_command::GET_SIZE => ServiceReply::ok(self.data.size().to_le_bytes().to_vec()),
-            storage_command::READ => self.read(ctx),
-            storage_command::OPERATE_RANGE => ServiceReply::ok(vec![0u8; 0x40]),
-            _ => ServiceReply::err(UNKNOWN_COMMAND),
-        }
+        self.dispatch_concurrent(ctx, &[], None)
+    }
+
+    fn dispatch_with_memory(
+        &mut self,
+        ctx: &ServiceContext,
+        in_objects: &[&dyn IpcService],
+        memory: Option<&dyn RequestMemory>,
+    ) -> ServiceReply {
+        self.dispatch_concurrent(ctx, in_objects, memory)
+    }
+
+    fn as_concurrent(&self) -> Option<Arc<dyn ConcurrentIpcService>> {
+        Some(Arc::new(Self {
+            data: Arc::clone(&self.data),
+        }))
     }
 }
 
@@ -1728,5 +1852,96 @@ mod tests {
         assert_eq!(rc_after, super::fs_rc::TARGET_NOT_FOUND);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn storage_object_streams_large_read_via_request_memory_write_and_runs_concurrently() {
+        use crate::sf::hipc::HipcBufferDescriptor;
+        use crate::sf::service::{RequestMemory, ServiceContext};
+
+        struct MockWritableMem {
+            base: u64,
+            data: Mutex<Vec<u8>>,
+            allow_write: bool,
+            write_calls: std::sync::atomic::AtomicUsize,
+        }
+
+        impl RequestMemory for MockWritableMem {
+            fn read(&self, _address: u64, size: usize) -> Vec<u8> {
+                vec![0u8; size]
+            }
+
+            fn write(&self, address: u64, src: &[u8]) -> bool {
+                if !self.allow_write {
+                    return false;
+                }
+                self.write_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let off = usize::try_from(address - self.base).unwrap();
+                let mut guard = self.data.lock();
+                guard[off..off + src.len()].copy_from_slice(src);
+                true
+            }
+        }
+
+        // 600 KiB payload (> 2 × 256 KiB streaming chunks).
+        let payload_len = 600 * 1024;
+        let payload: Arc<[u8]> = Arc::from(
+            (0..payload_len)
+                .map(|i| u8::try_from((i * 31 + 7) & 0xFF).unwrap())
+                .collect::<Vec<u8>>(),
+        );
+        let mut storage = StorageObject::new(Arc::new(InMemoryStorage::new(Arc::clone(&payload))));
+        assert!(
+            storage.as_concurrent().is_some(),
+            "StorageObject must opt into lock-free concurrent IPC dispatch"
+        );
+
+        let dst_va = 0x10_0000u64;
+        let mut req = HipcMessage::default();
+        req.recv_buffers.push(HipcBufferDescriptor {
+            address: dst_va,
+            size: u64::try_from(payload_len).unwrap(),
+            mode: 0,
+        });
+        let mut args = [0u8; 16];
+        args[0..8].copy_from_slice(&0u64.to_le_bytes());
+        args[8..16].copy_from_slice(&u64::try_from(payload_len).unwrap().to_le_bytes());
+        let ctx = ServiceContext {
+            command_id: storage_command::READ,
+            input: &args,
+            request: &req,
+        };
+
+        // 1. Direct streaming path (`RequestMemory::write` returns `true`):
+        //    streams in 3 chunks (256 KiB + 256 KiB + 88 KiB) and leaves `recv_data` empty.
+        let mem = MockWritableMem {
+            base: dst_va,
+            data: Mutex::new(vec![0u8; payload_len]),
+            allow_write: true,
+            write_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let reply = storage.dispatch_with_memory(&ctx, &[], Some(&mem));
+        assert_eq!(reply.result, 0);
+        assert!(
+            reply.recv_data.is_empty(),
+            "streaming write must return empty recv_data"
+        );
+        assert_eq!(
+            mem.write_calls.load(std::sync::atomic::Ordering::Relaxed),
+            3
+        );
+        assert_eq!(mem.data.lock().as_slice(), &*payload);
+
+        // 2. Fallback when `RequestMemory::write` returns `false`: returns data in `recv_data`.
+        let ro_mem = MockWritableMem {
+            base: dst_va,
+            data: Mutex::new(Vec::new()),
+            allow_write: false,
+            write_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let fallback_reply = storage.dispatch_with_memory(&ctx, &[], Some(&ro_mem));
+        assert_eq!(fallback_reply.result, 0);
+        assert_eq!(fallback_reply.recv_data.as_slice(), &*payload);
     }
 }

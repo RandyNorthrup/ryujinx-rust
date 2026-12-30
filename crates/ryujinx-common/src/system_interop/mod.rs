@@ -22,6 +22,79 @@ pub const fn force_dpi_aware() {
     // No-op on platforms that handle DPI natively.
 }
 
+/// Settings of NVIDIA's shader disk cache (`~/.cache/nvidia/GLCache`) that
+/// [`configure_nvidia_shader_cache_env`] makes the default.
+///
+/// The driver keeps it below 1 GiB for all programs together and evicts what does not fit
+/// without a word. The shaders of a single game can need more than that: with 4 GiB and no
+/// cleanup, Kirby Air Riders went from 2.4 to 6.8 FPS, and its 95th percentile frame time
+/// from 2,608 to 304 ms.
+#[cfg(any(test, target_os = "linux"))]
+const NVIDIA_SHADER_CACHE_DEFAULTS: [(&str, &str); 2] = [
+    // Bytes the cache may take (4 GiB).
+    ("__GL_SHADER_DISK_CACHE_SIZE", "4294967296"),
+    // Keeps the driver from evicting anything. Without this, it cleans up to its own limit.
+    ("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1"),
+];
+
+/// The [`NVIDIA_SHADER_CACHE_DEFAULTS`] whose variables are not set according to `is_set`.
+#[cfg(any(test, target_os = "linux"))]
+fn missing_nvidia_shader_cache_defaults(
+    is_set: impl Fn(&str) -> bool,
+) -> impl Iterator<Item = (&'static str, &'static str)> {
+    NVIDIA_SHADER_CACHE_DEFAULTS
+        .into_iter()
+        .filter(move |(name, _)| !is_set(name))
+}
+
+/// Have NVIDIA's Linux driver keep up to 4 GiB of compiled shaders on disk, instead of
+/// evicting them beyond 1 GiB. Does nothing on other systems.
+///
+/// Each variable is only set if the environment does not have it yet, not even with an empty
+/// value, so whatever the user has configured stays as it is. Other drivers ignore them.
+///
+/// The driver reads them when it is loaded, and the environment must not change while other
+/// threads may read it. Call this first thing in the process. Once there are other threads,
+/// it leaves the environment alone and returns `false`.
+#[must_use]
+#[allow(clippy::missing_const_for_fn)] // Only `const` where it does nothing.
+pub fn configure_nvidia_shader_cache_env() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let single_threaded =
+            std::fs::read_dir("/proc/self/task").is_ok_and(|threads| threads.count() == 1);
+        if single_threaded {
+            // SAFETY: this is the only thread, and it does not start any meanwhile.
+            #[allow(unsafe_code)]
+            unsafe {
+                set_nvidia_shader_cache_defaults();
+            }
+        }
+        single_threaded
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+/// Set the [`NVIDIA_SHADER_CACHE_DEFAULTS`] that the environment does not have.
+///
+/// # Safety
+///
+/// No other thread may read or change the environment meanwhile, not even through a C
+/// library.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+unsafe fn set_nvidia_shader_cache_defaults() {
+    for (name, value) in
+        missing_nvidia_shader_cache_defaults(|name| std::env::var_os(name).is_some())
+    {
+        // SAFETY: the caller guarantees that nothing else uses the environment.
+        unsafe { std::env::set_var(name, value) };
+    }
+}
+
 /// The host volume's available (`free = true`) or total bytes at `path`.
 ///
 /// The analogue of C# `DriveInfo.AvailableFreeSpace` / `TotalSize` (used by
@@ -313,18 +386,25 @@ pub fn boost_current_thread_priority() {
     }
 }
 
-/// Nice value of background compile and cache workers on Linux: a tenth of a
-/// default thread's CPU share when they compete, all of an otherwise idle core.
+/// Nice value of background compile and cache workers on Linux: lowest CFS
+/// share (~1.5% weight vs nice 0) when competing, all of an otherwise idle core.
 #[cfg(target_os = "linux")]
-const BACKGROUND_THREAD_NICE: i32 = 10;
+const BACKGROUND_THREAD_NICE: i32 = 19;
+
+/// Nice value for guest CPU host threads on constrained Linux hosts (`<= 8`
+/// hardware threads): gives `GPU.MainThread`, `gal-render`, `run_coordinator`,
+/// and `vsync-compositor` at nice 0 ~1.25x higher CFS weight and prompt wakeup
+/// preemption without starving guest worker pools or requiring root privileges.
+#[cfg(target_os = "linux")]
+const GUEST_CORE_OVERSUBSCRIBED_NICE: i32 = 1;
 
 /// Lower the calling thread's OS scheduling priority below normal.
 ///
 /// Used by non-critical background workers (shader/pipeline compilation, Tier-1
-/// JIT, cache checkpoints) so they never steal CPU time from guest execution
-/// cores or `gal-render`. Never raises the priority of a thread that already
-/// runs lower, and cannot be undone without privileges, so call it only from a
-/// dedicated thread.
+/// JIT, cache checkpoints, texture workers) so they never steal CPU time from
+/// guest execution cores or `gal-render`. Never raises the priority of a thread
+/// that already runs lower, and cannot be undone without privileges, so call it
+/// only from a dedicated thread.
 ///
 /// On Linux only the calling thread is affected: the kernel keeps one nice value
 /// per thread and reads `setpriority(PRIO_PROCESS, 0, ..)` as "the caller",
@@ -352,6 +432,79 @@ pub fn lower_current_thread_priority() {
         unsafe {
             if libc::getpriority(libc::PRIO_PROCESS, 0) < BACKGROUND_THREAD_NICE {
                 let _ = libc::setpriority(libc::PRIO_PROCESS, 0, BACKGROUND_THREAD_NICE);
+            }
+        }
+    }
+}
+
+/// Lower the calling background Tier-1 JIT compiler thread to OS idle priority.
+///
+/// On Linux, tries `SCHED_IDLE` via `sched_setscheduler` first so Tier-1 compiles
+/// only run when no normal-priority guest core or GPU thread is runnable, falling
+/// back to `nice +19` ([`lower_current_thread_priority`]) if rejected. On Windows,
+/// lowers the thread to `THREAD_PRIORITY_LOWEST`; on macOS and other targets,
+/// preserves [`lower_current_thread_priority`].
+#[allow(clippy::missing_const_for_fn)]
+pub fn lower_tier1_thread_priority() {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `pid == 0` targets only the calling thread, and `SCHED_IDLE`
+        // requires `sched_priority == 0`. `zeroed` initializes any libc-private
+        // padding fields portably across glibc and musl.
+        #[allow(unsafe_code)]
+        let ok = unsafe {
+            let mut param: libc::sched_param = std::mem::zeroed();
+            param.sched_priority = 0;
+            libc::sched_setscheduler(0, libc::SCHED_IDLE, &raw const param) == 0
+        };
+        if !ok {
+            lower_current_thread_priority();
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+        const THREAD_PRIORITY_LOWEST: i32 = -2;
+        lower_current_thread_priority();
+        // SAFETY: `GetCurrentThread()` returns the pseudo-handle for the calling
+        // thread, which is always valid for `SetThreadPriority`.
+        #[allow(unsafe_code)]
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        lower_current_thread_priority();
+    }
+}
+
+/// Set the calling guest CPU host thread's scheduling priority slightly below
+/// host GPU/compositor threads on constrained Linux hosts (`<= 8` hardware
+/// threads).
+///
+/// On Linux hosts with `available_parallelism() <= 8`, lowers the calling guest
+/// CPU thread to `nice +2` so `GPU.MainThread`, `gal-render`, `run_coordinator`,
+/// and `vsync-compositor` at `nice 0` get ~1.56x higher CFS weight and immediate
+/// wakeup preemption without requiring root privileges. No-op on hosts with more
+/// than 8 hardware threads or non-Linux platforms.
+#[allow(clippy::missing_const_for_fn)]
+pub fn set_guest_core_priority() {
+    #[cfg(target_os = "linux")]
+    {
+        static CONSTRAINED_HOST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let constrained = *CONSTRAINED_HOST.get_or_init(|| {
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) <= 8
+        });
+        if constrained {
+            // SAFETY: both calls take plain integers and only read or change the
+            // calling thread's own nice value. `getpriority` cannot fail for it.
+            #[allow(unsafe_code)]
+            unsafe {
+                if libc::getpriority(libc::PRIO_PROCESS, 0) < GUEST_CORE_OVERSUBSCRIBED_NICE {
+                    let _ =
+                        libc::setpriority(libc::PRIO_PROCESS, 0, GUEST_CORE_OVERSUBSCRIBED_NICE);
+                }
             }
         }
     }
@@ -420,7 +573,58 @@ pub fn process_resident_memory_mib() -> u64 {
         }
         0
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        #[repr(C)]
+        struct MachTaskBasicInfo {
+            virtual_size: u64,
+            resident_size: u64,
+            resident_size_max: u64,
+            user_time: [u32; 2],
+            system_time: [u32; 2],
+            policy: i32,
+            suspend_count: i32,
+        }
+        const MACH_TASK_BASIC_INFO: u32 = 20;
+        const KERN_SUCCESS: i32 = 0;
+        #[allow(unsafe_code)]
+        unsafe extern "C" {
+            fn mach_task_self() -> u32;
+            fn task_info(
+                target_task: u32,
+                flavor: u32,
+                task_info_out: *mut MachTaskBasicInfo,
+                task_info_out_cnt: *mut u32,
+            ) -> i32;
+        }
+        let mut info = MachTaskBasicInfo {
+            virtual_size: 0,
+            resident_size: 0,
+            resident_size_max: 0,
+            user_time: [0; 2],
+            system_time: [0; 2],
+            policy: 0,
+            suspend_count: 0,
+        };
+        let mut count =
+            u32::try_from(core::mem::size_of::<MachTaskBasicInfo>() / core::mem::size_of::<u32>())
+                .unwrap_or(0);
+        #[allow(unsafe_code)]
+        // SAFETY: `mach_task_self()` is the current task port and `info` has size `count` u32s.
+        let kr = unsafe {
+            task_info(
+                mach_task_self(),
+                MACH_TASK_BASIC_INFO,
+                &raw mut info,
+                &raw mut count,
+            )
+        };
+        if kr == KERN_SUCCESS {
+            return info.resident_size / (1024 * 1024);
+        }
+        0
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         0
     }
@@ -636,7 +840,29 @@ pub fn total_physical_memory_bytes() -> u64 {
         }
         0
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        let mib: [libc::c_int; 2] = [libc::CTL_HW, libc::HW_MEMSIZE];
+        let mut mem_bytes: u64 = 0;
+        let mut len = core::mem::size_of::<u64>();
+        #[allow(unsafe_code)]
+        // SAFETY: `mib` is a valid 2-element sysctl query writing into `mem_bytes` of size `len`.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_ptr().cast_mut(),
+                2,
+                (&raw mut mem_bytes).cast::<libc::c_void>(),
+                &raw mut len,
+                core::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 {
+            return mem_bytes;
+        }
+        0
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         0
     }
@@ -644,10 +870,83 @@ pub fn total_physical_memory_bytes() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use super::NVIDIA_SHADER_CACHE_DEFAULTS;
     use super::{
-        HighResSleepTimer, TimerResolutionGuard, process_resident_memory_mib,
-        total_physical_memory_bytes,
+        HighResSleepTimer, TimerResolutionGuard, missing_nvidia_shader_cache_defaults,
+        process_resident_memory_mib, total_physical_memory_bytes,
     };
+
+    #[test]
+    fn nvidia_shader_cache_defaults_only_fill_gaps() {
+        const SIZE: &str = "__GL_SHADER_DISK_CACHE_SIZE";
+        const SKIP_CLEANUP: &str = "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP";
+        let missing = |set: &[&str]| -> Vec<_> {
+            missing_nvidia_shader_cache_defaults(|name| set.contains(&name)).collect()
+        };
+        let size = (SIZE, "4294967296");
+        let skip_cleanup = (SKIP_CLEANUP, "1");
+        assert_eq!(missing(&[]), [size, skip_cleanup]);
+        assert_eq!(missing(&[SIZE]), [skip_cleanup]);
+        assert_eq!(missing(&[SKIP_CLEANUP]), [size]);
+        assert_eq!(missing(&[SIZE, SKIP_CLEANUP]), []);
+    }
+
+    /// Runs in a process of its own for the test below, because the environment is shared by
+    /// all tests of this one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "helper process of nvidia_shader_cache_env_is_populated_or_preserved"]
+    fn nvidia_shader_cache_env_helper() {
+        // SAFETY: the only other thread of this process waits for the test to end.
+        #[allow(unsafe_code)]
+        unsafe {
+            super::set_nvidia_shader_cache_defaults();
+        }
+        for (name, _) in NVIDIA_SHADER_CACHE_DEFAULTS {
+            println!("<{name}={}>", std::env::var(name).expect("set"));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nvidia_shader_cache_env_is_populated_or_preserved() {
+        let environment_after = |before: [Option<&str>; 2]| -> [String; 2] {
+            let mut helper =
+                std::process::Command::new(std::env::current_exe().expect("test binary"));
+            helper.args(["--ignored", "--nocapture", "--exact"]);
+            helper.arg("system_interop::tests::nvidia_shader_cache_env_helper");
+            for ((name, _), value) in NVIDIA_SHADER_CACHE_DEFAULTS.into_iter().zip(before) {
+                match value {
+                    Some(value) => helper.env(name, value),
+                    None => helper.env_remove(name),
+                };
+            }
+            let output = helper.output().expect("helper runs");
+            assert!(output.status.success(), "{output:?}");
+            let output = String::from_utf8(output.stdout).expect("UTF-8");
+            NVIDIA_SHADER_CACHE_DEFAULTS.map(|(name, _)| {
+                let value = output.split(&format!("<{name}=")).nth(1);
+                let value = value.and_then(|rest| rest.split('>').next());
+                value.expect("printed").to_owned()
+            })
+        };
+        assert_eq!(environment_after([None, None]), ["4294967296", "1"]);
+        assert_eq!(environment_after([Some("1000"), Some("0")]), ["1000", "0"]);
+        assert_eq!(environment_after([Some("1000"), None]), ["1000", "1"]);
+        assert_eq!(environment_after([None, Some("")]), ["4294967296", ""]);
+    }
+
+    /// Changing the environment would be undefined behavior then.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nvidia_shader_cache_env_is_left_alone_once_there_are_threads() {
+        let read = || NVIDIA_SHADER_CACHE_DEFAULTS.map(|(name, _)| std::env::var_os(name));
+        let before = read();
+        let configured = std::thread::spawn(super::configure_nvidia_shader_cache_env).join();
+        assert!(!configured.expect("no panic"));
+        assert_eq!(read(), before);
+    }
 
     #[test]
     fn timer_resolution_guard_activates_and_drops() {
@@ -701,9 +1000,24 @@ mod tests {
         assert_eq!(nice(), before, "the rest of the process keeps its priority");
 
         std::thread::spawn(|| {
-            // SAFETY: plain integers; lowers this thread below the helper's value.
+            super::lower_tier1_thread_priority();
+            // SAFETY: `pid == 0` queries only the calling thread's scheduling policy.
             #[allow(unsafe_code)]
-            let lowered = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 15) };
+            let policy = unsafe { libc::sched_getscheduler(0) };
+            assert!(
+                policy == libc::SCHED_IDLE || nice() >= BACKGROUND_THREAD_NICE,
+                "expected SCHED_IDLE or nice >= {BACKGROUND_THREAD_NICE}, got policy={policy} nice={}",
+                nice()
+            );
+        })
+        .join()
+        .expect("tier1 idle thread");
+
+        std::thread::spawn(|| {
+            // SAFETY: plain integers; lowers this thread to at least the helper's value.
+            #[allow(unsafe_code)]
+            let lowered =
+                unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, BACKGROUND_THREAD_NICE) };
             assert_eq!(lowered, 0);
             let lowest = nice();
             lower_current_thread_priority();

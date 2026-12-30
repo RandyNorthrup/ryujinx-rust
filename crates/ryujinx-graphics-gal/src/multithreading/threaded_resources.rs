@@ -12,7 +12,9 @@
 //! `Ryujinx.Graphics.GAL.Multithreading`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
+
+use crossbeam::queue::ArrayQueue;
 
 use super::batch_stream::{AsyncCounterSlot, BatchStream, RenderCmd};
 use super::render_thread::RenderThread;
@@ -60,13 +62,13 @@ impl<R: BackendRenderer + 'static> DispatchTarget<R> {
     }
 
     #[inline]
-    fn invoke<T, F>(&self, command: F) -> T
+    fn invoke_tagged<T, F>(&self, site: u8, command: F) -> T
     where
         F: FnOnce(&mut R) -> T + Send + 'static,
         T: Send + 'static,
     {
         match self {
-            Self::Stream(s) => s.invoke(command),
+            Self::Stream(s) => s.invoke_tagged(site, command),
             Self::Thread(t) => t.invoke(command),
         }
     }
@@ -158,6 +160,14 @@ impl<R: BackendRenderer + 'static> Texture for ThreadedTexture<R> {
         }
     }
 
+    fn has_storage_usage(&self) -> bool {
+        self.inner().has_storage_usage()
+    }
+
+    fn has_unrestricted_views(&self) -> bool {
+        self.inner().has_unrestricted_views()
+    }
+
     fn supports_clear_zero(&self) -> bool {
         self.inner().supports_clear_zero()
     }
@@ -213,13 +223,13 @@ impl<R: BackendRenderer + 'static> Texture for ThreadedTexture<R> {
 
     fn get_data(&self) -> Vec<u8> {
         let inner = Arc::clone(self.inner());
-        self.target.invoke(move |_| inner.get_data())
+        self.target.invoke_tagged(1, move |_| inner.get_data())
     }
 
     fn get_data_layer_level(&self, layer: i32, level: i32) -> Vec<u8> {
         let inner = Arc::clone(self.inner());
         self.target
-            .invoke(move |_| inner.get_data_layer_level(layer, level))
+            .invoke_tagged(1, move |_| inner.get_data_layer_level(layer, level))
     }
 
     fn copy_to(&self, dest: &Self, first_layer: i32, first_level: i32) {
@@ -334,14 +344,35 @@ impl<R: BackendRenderer + 'static> Texture for ThreadedTexture<R> {
         }
     }
 
+    fn supports_copy_from_buffer(&self) -> bool {
+        self.inner().supports_copy_from_buffer()
+    }
+
+    fn copy_from_buffer(&self, src: BufferRange, layer: i32, level: i32, row_stride: i32) {
+        let dst = Arc::clone(self.inner());
+        match &self.target {
+            DispatchTarget::Stream(s) => s.push(RenderCmd::TextureCopyFromBuffer {
+                dst,
+                src,
+                layer,
+                level,
+                row_stride,
+            }),
+            DispatchTarget::Thread(t) => {
+                t.run(move |_| dst.copy_from_buffer(src, layer, level, row_stride));
+            }
+        }
+    }
+
     fn create_view(&self, info: TextureCreateInfo, first_layer: i32, first_level: i32) -> Self {
         let (width, height) = (info.width, info.height);
         let inner = Arc::clone(self.inner());
         let view = if self.target.direct_reads_safe() {
             inner.create_view(info, first_layer, first_level)
         } else {
-            self.target
-                .invoke(move |_| inner.create_view(info, first_layer, first_level))
+            self.target.invoke_tagged(8, move |_| {
+                inner.create_view(info, first_layer, first_level)
+            })
         };
         Self {
             inner: Some(Arc::new(view)),
@@ -475,7 +506,7 @@ impl<R: BackendRenderer + 'static> Program for ThreadedProgram<R> {
         }
         let inner = Arc::clone(self.inner());
         self.target
-            .invoke(move |_| inner.check_program_link(blocking))
+            .invoke_tagged(9, move |_| inner.check_program_link(blocking))
     }
 
     fn get_binary(&self) -> Vec<u8> {
@@ -483,7 +514,7 @@ impl<R: BackendRenderer + 'static> Program for ThreadedProgram<R> {
             return self.inner().get_binary();
         }
         let inner = Arc::clone(self.inner());
-        self.target.invoke(move |_| inner.get_binary())
+        self.target.invoke_tagged(9, move |_| inner.get_binary())
     }
 
     fn ubo_used_sizes(&self) -> Option<&[u32]> {
@@ -502,16 +533,41 @@ impl<R: BackendRenderer + 'static> Program for ThreadedProgram<R> {
         }
     }
 
+    fn prewarm_graphics_pipeline(&self, samples: u32) {
+        if self.target.direct_reads_safe() {
+            self.inner().prewarm_graphics_pipeline(samples);
+        }
+    }
+
+    fn prewarm_graphics_pipeline_background(&self, samples: u32) {
+        if self.target.direct_reads_safe() {
+            self.inner().prewarm_graphics_pipeline_background(samples);
+        }
+    }
+
     fn as_any(&self) -> &dyn core::any::Any {
         self
     }
 }
+
+/// Lock-free recycle pool for [`AsyncCounterSlot`] allocations on thread-safe
+/// backends.
+pub(crate) type CounterSlotPool<R> = Arc<ArrayQueue<AsyncCounterSlot<R>>>;
+
+/// Lock-free recycle pool for whole `Arc<ThreadedCounterEvent<R>>` handles on
+/// thread-safe backends.
+///
+/// Each [`ThreadedCounterEvent`] holds only a [`Weak`] reference back to this
+/// pool so recycled handles never form an `Arc` reference cycle.
+pub(crate) type CounterEventPool<R> = Arc<ArrayQueue<Arc<ThreadedCounterEvent<R>>>>;
 
 /// A render-thread-backed counter-event proxy.
 pub struct ThreadedCounterEvent<R: BackendRenderer + 'static> {
     slot: Option<AsyncCounterSlot<R>>,
     invalid: AtomicBool,
     target: DispatchTarget<R>,
+    slot_pool: Option<CounterSlotPool<R>>,
+    event_pool: Option<Weak<ArrayQueue<Arc<Self>>>>,
 }
 
 impl<R: BackendRenderer + 'static> ThreadedCounterEvent<R> {
@@ -525,17 +581,43 @@ impl<R: BackendRenderer + 'static> ThreadedCounterEvent<R> {
             slot: Some(slot),
             invalid: AtomicBool::new(invalid),
             target: DispatchTarget::Thread(thread),
+            slot_pool: None,
+            event_pool: None,
         }
     }
 
     /// Wrap an asynchronously-populated counter slot sharing the renderer's
-    /// batched command stream.
+    /// batched command stream and optional slot recycle pool.
     #[must_use]
-    pub(crate) const fn from_slot(slot: AsyncCounterSlot<R>, stream: Arc<BatchStream<R>>) -> Self {
+    pub(crate) const fn from_slot(
+        slot: AsyncCounterSlot<R>,
+        stream: Arc<BatchStream<R>>,
+        slot_pool: Option<CounterSlotPool<R>>,
+    ) -> Self {
         Self {
             slot: Some(slot),
             invalid: AtomicBool::new(false),
             target: DispatchTarget::Stream(stream),
+            slot_pool,
+            event_pool: None,
+        }
+    }
+
+    /// Wrap an asynchronously-populated counter slot sharing the renderer's
+    /// batched command stream, slot pool, and whole-`Arc` event recycle pool.
+    #[must_use]
+    pub(crate) const fn from_slot_pooled(
+        slot: AsyncCounterSlot<R>,
+        stream: Arc<BatchStream<R>>,
+        slot_pool: Option<CounterSlotPool<R>>,
+        event_pool: Weak<ArrayQueue<Arc<Self>>>,
+    ) -> Self {
+        Self {
+            slot: Some(slot),
+            invalid: AtomicBool::new(false),
+            target: DispatchTarget::Stream(stream),
+            slot_pool,
+            event_pool: Some(event_pool),
         }
     }
 
@@ -567,7 +649,20 @@ impl<R: BackendRenderer + 'static> ThreadedCounterEvent<R> {
 
 impl<R: BackendRenderer + 'static> Drop for ThreadedCounterEvent<R> {
     fn drop(&mut self) {
-        if let Some(slot) = self.slot.take() {
+        if let Some(mut slot) = self.slot.take() {
+            if self.target.direct_reads_safe() {
+                // Thread-safe backends (Vulkan) can release and recycle the
+                // slot directly on the caller thread, avoiding per-counter
+                // `RenderCmd::DropCounter` commands and `Arc<OnceLock<_>>`
+                // heap churn.
+                if let Some(pool) = self.slot_pool.as_ref() {
+                    if let Some(cell) = Arc::get_mut(&mut slot) {
+                        let _ = cell.take();
+                        let _ = pool.push(slot);
+                    }
+                }
+                return;
+            }
             match &self.target {
                 DispatchTarget::Stream(s) => s.push(RenderCmd::DropCounter(slot)),
                 DispatchTarget::Thread(t) => t.run(move |_| drop(slot)),
@@ -578,19 +673,28 @@ impl<R: BackendRenderer + 'static> Drop for ThreadedCounterEvent<R> {
 
 impl<R: BackendRenderer + 'static> CounterEvent for ThreadedCounterEvent<R> {
     fn invalid(&self) -> bool {
+        if self.invalid.load(Ordering::Acquire) {
+            return true;
+        }
         if self.target.direct_reads_safe() {
             if let Some(ev) = self.slot().get() {
                 return ev.invalid();
             }
-            return self.invalid.load(Ordering::Acquire);
+            return false;
         }
         let slot = Arc::clone(self.slot());
         self.target
-            .invoke(move |_| slot.get().is_some_and(|ev| ev.invalid()))
+            .invoke_tagged(3, move |_| slot.get().is_some_and(|ev| ev.invalid()))
     }
 
     fn set_invalid(&self, value: bool) {
         self.invalid.store(value, Ordering::Release);
+        if self.target.direct_reads_safe() {
+            if let Some(ev) = self.slot().get() {
+                ev.set_invalid(value);
+            }
+            return;
+        }
         let slot = Arc::clone(self.slot());
         match &self.target {
             DispatchTarget::Stream(s) => s.push(RenderCmd::CounterSetInvalid { slot, value }),
@@ -609,13 +713,25 @@ impl<R: BackendRenderer + 'static> CounterEvent for ThreadedCounterEvent<R> {
             }
         }
         let slot = Arc::clone(self.slot());
-        self.target
-            .invoke(move |_| slot.get().is_some_and(|ev| ev.reserve_for_host_access()))
+        self.target.invoke_tagged(3, move |_| {
+            slot.get().is_some_and(|ev| ev.reserve_for_host_access())
+        })
     }
 
     fn flush(&self) {
+        if self.target.direct_reads_safe() {
+            // The render thread has recorded the query already, so whatever else is
+            // queued there does not affect the result. The backend submits the
+            // query itself if that is still to be done, as for `wait_sync`.
+            if let Some(ev) = self.slot().get() {
+                if ev.poll_result().is_none() {
+                    ev.flush();
+                }
+                return;
+            }
+        }
         let slot = Arc::clone(self.slot());
-        self.target.invoke(move |_| {
+        self.target.invoke_tagged(2, move |_| {
             if let Some(ev) = slot.get() {
                 ev.flush();
             }
@@ -631,11 +747,26 @@ impl<R: BackendRenderer + 'static> CounterEvent for ThreadedCounterEvent<R> {
         }
         let slot = Arc::clone(self.slot());
         self.target
-            .invoke(move |_| slot.get().and_then(|ev| ev.poll_result()))
+            .invoke_tagged(3, move |_| slot.get().and_then(|ev| ev.poll_result()))
     }
 
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
+    }
+
+    fn recycle(mut self: Arc<Self>) {
+        if !self.target.direct_reads_safe() {
+            return;
+        }
+        let pool = Arc::get_mut(&mut self).and_then(|ev| {
+            let cell = ev.slot.as_mut().and_then(Arc::get_mut)?;
+            let _ = cell.take();
+            ev.invalid.store(false, Ordering::Relaxed);
+            ev.event_pool.as_ref().and_then(Weak::upgrade)
+        });
+        if let Some(pool) = pool {
+            let _ = pool.push(self);
+        }
     }
 }
 
@@ -812,6 +943,56 @@ impl<R: BackendRenderer + 'static> TextureArray for ThreadedTextureArray<R> {
                 t.run(move |_| {
                     let refs: Vec<&R::Texture> = owned.iter().map(AsRef::as_ref).collect();
                     array.set_textures(index, &refs);
+                });
+            }
+        }
+    }
+
+    fn set_samplers_sparse(&self, updates: &[(i32, &Self::Sampler)]) {
+        if updates.is_empty() {
+            return;
+        }
+        let array = Arc::clone(self.inner());
+        let updates = updates.iter().map(|&(idx, s)| (idx, s.inner()));
+        match &self.target {
+            DispatchTarget::Stream(s) => s.with_batch(|batch| {
+                let updates = batch.push_sparse_samplers(updates);
+                batch
+                    .cmds
+                    .push(RenderCmd::TextureArraySetSamplersSparse { array, updates });
+            }),
+            DispatchTarget::Thread(t) => {
+                let owned: Vec<(i32, Arc<R::Sampler>)> =
+                    updates.map(|(idx, s)| (idx, Arc::clone(s))).collect();
+                t.run(move |_| {
+                    let refs: Vec<(i32, &R::Sampler)> =
+                        owned.iter().map(|(idx, s)| (*idx, s.as_ref())).collect();
+                    array.set_samplers_sparse(&refs);
+                });
+            }
+        }
+    }
+
+    fn set_textures_sparse(&self, updates: &[(i32, &Self::Texture)]) {
+        if updates.is_empty() {
+            return;
+        }
+        let array = Arc::clone(self.inner());
+        let updates = updates.iter().map(|&(idx, t)| (idx, t.inner()));
+        match &self.target {
+            DispatchTarget::Stream(s) => s.with_batch(|batch| {
+                let updates = batch.push_sparse_textures(updates);
+                batch
+                    .cmds
+                    .push(RenderCmd::TextureArraySetTexturesSparse { array, updates });
+            }),
+            DispatchTarget::Thread(t) => {
+                let owned: Vec<(i32, Arc<R::Texture>)> =
+                    updates.map(|(idx, t)| (idx, Arc::clone(t))).collect();
+                t.run(move |_| {
+                    let refs: Vec<(i32, &R::Texture)> =
+                        owned.iter().map(|(idx, t)| (*idx, t.as_ref())).collect();
+                    array.set_textures_sparse(&refs);
                 });
             }
         }

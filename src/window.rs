@@ -4,7 +4,8 @@
 //! Native `winit` presentation window and live host input bridge.
 //!
 //! Attaches a live `VkSurfaceKHR` to [`VulkanWindow`] via `raw-window-handle`,
-//! forwards host keyboard, mouse, and touch events to [`HidState`] at 60 Hz,
+//! forwards host keyboard, mouse, and touch events to [`HidState`] at 60 Hz or
+//! the title's higher refresh rate,
 //! and handles resize, `F11` fullscreen toggle, and `F8` PNG screenshots.
 
 use std::path::PathBuf;
@@ -48,6 +49,10 @@ fn load_winit_window_icon() -> Option<Icon> {
 
 use crate::config::EmulatorConfig;
 use crate::emulator::{LaunchOptions, PreparedSession, RunReport};
+use crate::test_harness::{
+    InputSampler, RECORD_CONTROL_ENV, RecordControlCommand, SharedInputRecorder,
+    default_replay_filename, poll_record_control_command, replays_dir, sample_player1_from_hid,
+};
 
 /// Switch touchscreen logical width (720p handheld coordinate space).
 const TOUCH_SCREEN_W: f64 = 1280.0;
@@ -57,6 +62,28 @@ const TOUCH_SCREEN_H: f64 = 720.0;
 const SWITCH2_MOUSE_W: f64 = 1920.0;
 /// Switch 2 Joy-Con 2 Optical Mouse (`Nmouse`) logical height.
 const SWITCH2_MOUSE_H: f64 = 1080.0;
+
+/// Longest interval between host input polls, for titles running at up to 60 Hz.
+const MAX_INPUT_POLL_INTERVAL: Duration = Duration::from_millis(16);
+
+/// How often to poll host input: once per display refresh above 60 Hz.
+fn input_poll_interval(control: &CompositorControl) -> Duration {
+    let (_, refresh_ns) = control.effective_pacing();
+    Duration::from_nanos(refresh_ns).min(MAX_INPUT_POLL_INTERVAL)
+}
+
+/// Returns the poll time to record if an input poll is due at `now`. Late wake-ups
+/// do not shift the schedule, but polls missed altogether are not made up for.
+fn due_input_poll(last: Instant, now: Instant, interval: Duration) -> Option<Instant> {
+    let scheduled = last + interval;
+    if now < scheduled {
+        None
+    } else if now < scheduled + interval {
+        Some(scheduled)
+    } else {
+        Some(now)
+    }
+}
 
 /// Launches `opts` in a live native OS window and blocks until the window is
 /// closed or the guest exits.
@@ -98,11 +125,14 @@ struct WindowRunner {
     mouse_panning: bool,
     joycon2_mouse_mode: bool,
     ctrl_held: bool,
+    shift_held: bool,
     start_fullscreen: bool,
     screenshots_dir: PathBuf,
     compositor_control: Arc<CompositorControl>,
     pause: Arc<AtomicBool>,
     hid_state: Arc<Mutex<HidState>>,
+    input_recorder: SharedInputRecorder,
+    record_control_file: Option<PathBuf>,
     displays: SharedDisplay,
     amiibo: SharedAmiiboBridge,
     default_amiibo: AmiiboTag,
@@ -139,6 +169,9 @@ impl WindowRunner {
     ) -> Self {
         let now = Instant::now();
         let joycon2_mouse_mode = emulator_config.joycon2_mouse_mode;
+        let record_control_file = std::env::var_os(RECORD_CONTROL_ENV)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
         Self {
             title_id: session.title_id,
             title_name: session.title_name.clone(),
@@ -151,11 +184,14 @@ impl WindowRunner {
             mouse_panning: false,
             joycon2_mouse_mode,
             ctrl_held: false,
+            shift_held: false,
             start_fullscreen,
             screenshots_dir,
             compositor_control: Arc::clone(&session.compositor_control),
             pause: Arc::clone(&session.pause),
             hid_state: Arc::clone(&session.hid_state),
+            input_recorder: session.input_recorder.clone(),
+            record_control_file,
             displays: Arc::clone(&session.displays),
             amiibo: Arc::clone(&session.amiibo),
             default_amiibo: session.default_amiibo.clone(),
@@ -201,6 +237,15 @@ impl WindowRunner {
                 m.turbo_multiplier = turbo_mult;
                 m.paused = self.paused;
             });
+        }
+    }
+
+    /// Pick up the scale dynamic tuning currently renders at.
+    fn refresh_res_scale(&mut self) {
+        let live = self.gpu.effective_res_scale();
+        if (live - self.res_scale).abs() > f32::EPSILON {
+            self.res_scale = live;
+            self.sync_hud_metadata();
         }
     }
 
@@ -369,6 +414,7 @@ impl WindowRunner {
                 self.compositor_control = Arc::clone(&session.compositor_control);
                 self.pause = Arc::clone(&session.pause);
                 self.hid_state = Arc::clone(&session.hid_state);
+                self.input_recorder = session.input_recorder.clone();
                 self.displays = Arc::clone(&session.displays);
                 self.amiibo = Arc::clone(&session.amiibo);
                 self.default_amiibo = session.default_amiibo.clone();
@@ -404,7 +450,7 @@ impl WindowRunner {
                 }
                 self.sync_hud_metadata();
                 self.refresh_title(0);
-                match session.spawn() {
+                match session.spawn(InputSampler::Window) {
                     Ok(handle) => {
                         self.emu_thread = Some(handle);
                         true
@@ -436,6 +482,61 @@ impl WindowRunner {
         self.hid_state.lock().set_docked(self.docked);
         self.sync_hud_metadata();
         self.refresh_title(self.gpu.presented_frames());
+    }
+
+    fn flush_input_recording(&self) {
+        match self.input_recorder.stop_and_flush() {
+            Ok(Some(summary)) => {
+                tracing::info!(
+                    path = %summary.path.display(),
+                    events = summary.event_count,
+                    duration_ms = summary.duration_ms,
+                    "saved recorded input replay script"
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to save recorded input replay script");
+            }
+        }
+    }
+
+    fn toggle_input_recording(&self) {
+        if self.input_recorder.is_recording() {
+            self.flush_input_recording();
+        } else {
+            let out_path =
+                replays_dir(&self.data_dir).join(default_replay_filename(Some(self.title_id)));
+            self.input_recorder
+                .start(out_path.clone(), self.title_id, self.title_name.clone());
+            tracing::info!(
+                path = %out_path.display(),
+                "started live controller input recording (Ctrl+Shift+R)"
+            );
+        }
+        self.refresh_title(self.gpu.presented_frames());
+    }
+
+    fn poll_record_control(&self) {
+        let Some(ref ctl) = self.record_control_file else {
+            return;
+        };
+        let Some(cmd) = poll_record_control_command(ctl) else {
+            return;
+        };
+        match cmd {
+            RecordControlCommand::Start(path) => {
+                self.input_recorder
+                    .start(path.clone(), self.title_id, self.title_name.clone());
+                tracing::info!(
+                    path = %path.display(),
+                    "started live controller input recording from desktop UI"
+                );
+            }
+            RecordControlCommand::Stop => {
+                self.flush_input_recording();
+            }
+        }
     }
 
     fn toggle_mute(&mut self) {
@@ -483,14 +584,23 @@ impl WindowRunner {
             } else {
                 ""
             };
+            let rec_tag = if self.input_recorder.is_recording() {
+                " [REC]"
+            } else {
+                ""
+            };
             win.set_title(&format!(
-                "SwitchEmu - {}{state_tag}{pan_tag} | {:.1} FPS ({:.1} ms) | {} {:.2}x | {} | {vsync} | Vol {vol} | {frames}f [F1:VSync F3:HUD F4:Turbo F5:Pause F7:Pan F8:Shot F9:Dock F10:Mute F11:Full F12:JC2Mouse Ctrl+R:Reset]",
+                "SwitchEmu - {}{state_tag}{pan_tag}{rec_tag} | {:.1} FPS ({:.1} ms) | {} {:.2}x | {} | {vsync} | Vol {vol} | {frames}f [F1:VSync F3:HUD F4:Turbo F5:Pause F7:Pan F8:Shot F9:Dock F10:Mute F11:Full F12:JC2Mouse Ctrl+R:Reset Ctrl+Shift+R:Rec]",
                 self.title_name, self.last_fps, ms, self.backend_name, self.res_scale, mode
             ));
         }
     }
 
     fn shutdown_surface(&mut self) {
+        self.flush_input_recording();
+        if let Some(ref ctl) = self.record_control_file {
+            let _ = std::fs::remove_file(ctl);
+        }
         self.stop.store(true, Ordering::Release);
         self.cheats = None;
         if let Some(ref vw) = self.vulkan_window {
@@ -622,7 +732,7 @@ impl ApplicationHandler for WindowRunner {
         }
 
         if let Some(session) = self.pending_session.take() {
-            match session.spawn() {
+            match session.spawn(InputSampler::Window) {
                 Ok(handle) => self.emu_thread = Some(handle),
                 Err(err) => {
                     tracing::error!(error = %err, "failed to spawn emulation thread");
@@ -660,6 +770,9 @@ impl ApplicationHandler for WindowRunner {
                 if let PhysicalKey::Code(code) = key_ev.physical_key {
                     if matches!(code, KeyCode::ControlLeft | KeyCode::ControlRight) {
                         self.ctrl_held = pressed;
+                    }
+                    if matches!(code, KeyCode::ShiftLeft | KeyCode::ShiftRight) {
+                        self.shift_held = pressed;
                     }
                     if matches!(
                         code,
@@ -713,6 +826,10 @@ impl ApplicationHandler for WindowRunner {
                     }
                     if pressed && !key_ev.repeat {
                         match code {
+                            KeyCode::KeyR if self.ctrl_held && self.shift_held => {
+                                self.toggle_input_recording();
+                                return;
+                            }
                             KeyCode::KeyR if self.ctrl_held => {
                                 tracing::info!("Ctrl+R instant restart requested");
                                 if !self.restart_session(0) {
@@ -749,6 +866,7 @@ impl ApplicationHandler for WindowRunner {
                     self.set_joycon2_mouse_mode(false);
                 }
                 self.ctrl_held = false;
+                self.shift_held = false;
                 self.left_mouse_down = false;
                 let mut hid = self.hid_state.lock();
                 hid.keyboard = ryujinx_input::KeyboardStateSnapshot::default();
@@ -868,13 +986,23 @@ impl ApplicationHandler for WindowRunner {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
-        if now.duration_since(self.last_tick) >= Duration::from_millis(16) {
-            self.last_tick = now;
-            self.hid_state.lock().tick_input();
+        let poll_interval = input_poll_interval(&self.compositor_control);
+        if let Some(polled_at) = due_input_poll(self.last_tick, now, poll_interval) {
+            self.last_tick = polled_at;
+            if self.input_recorder.is_recording() {
+                let mut hid = self.hid_state.lock();
+                hid.tick_input();
+                let sample = sample_player1_from_hid(&hid);
+                drop(hid);
+                self.input_recorder.record_sample(sample);
+            } else {
+                self.hid_state.lock().tick_input();
+            }
             self.save_pending_screenshot();
         }
 
         if now.duration_since(self.last_fps_update) >= Duration::from_millis(250) {
+            self.poll_record_control();
             let elapsed = now.duration_since(self.last_fps_update).as_secs_f64();
             let frames = self.gpu.presented_frames();
             let delta = frames.saturating_sub(self.last_frame_count);
@@ -887,6 +1015,7 @@ impl ApplicationHandler for WindowRunner {
             self.last_fps_update = now;
             self.last_frame_count = frames;
             self.last_fps = fps;
+            self.refresh_res_scale();
             self.refresh_title(frames);
         }
 
@@ -916,7 +1045,7 @@ impl ApplicationHandler for WindowRunner {
             return;
         }
 
-        event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(16)));
+        event_loop.set_control_flow(ControlFlow::WaitUntil(self.last_tick + poll_interval));
     }
 }
 
@@ -1131,10 +1260,69 @@ const fn map_keycode(code: KeyCode) -> Option<Key> {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_joycon2_optical_delta, scale_to_switch2_mouse, scale_to_touchscreen,
-        write_screenshot_png,
+        MAX_INPUT_POLL_INTERVAL, apply_joycon2_optical_delta, due_input_poll, input_poll_interval,
+        scale_to_switch2_mouse, scale_to_touchscreen, write_screenshot_png,
     };
+    use ryujinx_common::configuration::VSyncMode;
     use ryujinx_graphics_gal::ScreenCaptureImageInfo;
+    use ryujinx_horizon::services::display::CompositorControl;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn input_is_polled_once_per_refresh_above_60_hz() {
+        let interval = |mode, native_hz, custom_hz| {
+            input_poll_interval(&CompositorControl::with_native_refresh_hz(
+                mode, native_hz, custom_hz, 2.0,
+            ))
+        };
+        assert_eq!(
+            interval(VSyncMode::Switch, 60, 240),
+            MAX_INPUT_POLL_INTERVAL
+        );
+        assert_eq!(
+            interval(VSyncMode::Custom, 120, 30),
+            MAX_INPUT_POLL_INTERVAL
+        );
+        for (mode, native_hz, custom_hz, refresh_hz) in [
+            (VSyncMode::Switch, 120, 60, 120),
+            (VSyncMode::Unbounded, 120, 60, 120),
+            (VSyncMode::Custom, 60, 144, 144),
+            (VSyncMode::Custom, 60, 240, 240),
+        ] {
+            assert_eq!(
+                interval(mode, native_hz, custom_hz),
+                Duration::from_nanos(1_000_000_000 / refresh_hz)
+            );
+        }
+
+        let control = CompositorControl::with_native_refresh_hz(VSyncMode::Switch, 60, 60, 2.0);
+        control.toggle_turbo();
+        assert!(input_poll_interval(&control) < Duration::from_millis(9));
+    }
+
+    #[test]
+    fn late_wakeups_do_not_lower_the_input_poll_rate() {
+        let interval = Duration::from_millis(8);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(due_input_poll(start, at(7), interval), None);
+        assert_eq!(due_input_poll(start, at(8), interval), Some(at(8)));
+        assert_eq!(due_input_poll(start, at(15), interval), Some(at(8)));
+        // Do not catch up after a stall.
+        assert_eq!(due_input_poll(start, at(16), interval), Some(at(16)));
+        assert_eq!(due_input_poll(start, at(500), interval), Some(at(500)));
+
+        // Waking up 3 ms late every time still polls 125 times a second.
+        let mut last = start;
+        let mut polls = 0;
+        let mut now = start;
+        while now < at(1000) {
+            now = last + interval + Duration::from_millis(3);
+            last = due_input_poll(last, now, interval).expect("due");
+            polls += 1;
+        }
+        assert!((124..=126).contains(&polls), "{polls} polls");
+    }
 
     #[test]
     fn switch2_joycon2_mouse_scaling_and_optical_delta_clamp_to_1080p() {

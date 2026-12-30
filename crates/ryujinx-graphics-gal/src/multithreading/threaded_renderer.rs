@@ -13,15 +13,17 @@
 
 #![allow(clippy::wildcard_imports)] // The GAL Renderer trait references many types.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use super::batch_stream::{BatchStream, RenderCmd};
+use crossbeam::queue::ArrayQueue;
+
+use super::batch_stream::{BatchStream, NO_COUNTER_NOTIFY, RenderCmd};
 use super::render_thread::RenderThread;
 use super::threaded_pipeline::ThreadedPipeline;
 use super::threaded_resources::{
-    ThreadedCounterEvent, ThreadedImageArray, ThreadedProgram, ThreadedSampler, ThreadedTexture,
-    ThreadedTextureArray,
+    CounterEventPool, CounterSlotPool, ThreadedCounterEvent, ThreadedImageArray, ThreadedProgram,
+    ThreadedSampler, ThreadedTexture, ThreadedTextureArray,
 };
 use crate::enums::*;
 use crate::traits::*;
@@ -29,6 +31,11 @@ use crate::types::*;
 
 /// Callback that schedules a background closure on the backend's worker pool.
 pub type BackgroundActionFn = Arc<dyn Fn(Box<dyn FnOnce() + Send>, bool) + Send + Sync>;
+
+/// Callback that queries `(mapped_ptr_addr, byte_size, is_host_coherent)` for
+/// a persistently mapped `BufferAccess::STREAM` ring buffer off the render thread.
+pub type StreamBufferMappedPtrFn =
+    Arc<dyn Fn(BufferHandle) -> Option<(usize, usize, bool)> + Send + Sync>;
 
 /// Optional direct thread-safe hooks for backends with off-thread sync.
 ///
@@ -39,6 +46,10 @@ pub struct DirectBackendHooks {
     /// Wait for guest sync `id` on the calling thread once `create_sync(id)` has
     /// executed on the render thread.
     pub wait_sync: Arc<dyn Fn(u64) + Send + Sync>,
+    /// Adjust the backend's lock-free count of guest threads actively waiting
+    /// in [`BackendRenderer::wait_sync`] (`+1` before `wait_sync_created`,
+    /// `-1` on exit via an unwind-safe guard).
+    pub note_guest_sync_waiter: Arc<dyn Fn(i32) + Send + Sync>,
     /// Lock-free query of the current completed GPU sync number.
     pub get_current_sync: Arc<dyn Fn() -> u64 + Send + Sync>,
     /// Dispatch a background action (e.g. async shader/pipeline compilation)
@@ -50,14 +61,33 @@ pub struct DirectBackendHooks {
     pub get_buffer_data_synced: Arc<dyn Fn(BufferHandle, i32, i32) -> Vec<u8> + Send + Sync>,
     /// Query a buffer's immutable Vulkan 64-bit device address directly on the
     /// calling thread without flushing or synchronizing the render thread.
-    pub get_buffer_device_address: Arc<dyn Fn(BufferHandle) -> u64 + Send + Sync>,
+    /// Returns `Some(addr)` whenever the handle exists (even if `addr == 0`),
+    /// and `None` only when the handle is absent from the backend registry.
+    pub get_buffer_device_address: Arc<dyn Fn(BufferHandle) -> Option<u64> + Send + Sync>,
+    /// Query `(mapped_ptr_addr, byte_size, is_host_coherent)` for a persistently
+    /// mapped `BufferAccess::STREAM` ring buffer directly on the calling thread
+    /// without flushing or synchronizing the render thread.
+    pub get_stream_buffer_mapped_ptr: StreamBufferMappedPtrFn,
     /// Query live `(used_vram_mib, budget_vram_mib)` on the calling thread
     /// without stalling the render thread (cached at 4 Hz by the backend).
     pub vram_usage_mib: Arc<dyn Fn() -> (u64, u64) + Send + Sync>,
     /// Lock-free query of cumulative VRAM overflow spill bytes.
     pub vram_spill_bytes: Arc<dyn Fn() -> u64 + Send + Sync>,
+    /// Lock-free query of the VRAM that is held for small resources but not in use.
+    pub vram_suballocator_free_bytes: Arc<dyn Fn() -> u64 + Send + Sync>,
     /// Lock-free query of whether foreground PSO compilation is active.
     pub is_foreground_pso_compiling: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Lock-free query of whether [`BackendRenderer::update_counters`] has completed
+    /// GPU counter spans or newly retired submissions to process.
+    pub has_ready_counters: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Lock-free claim check used by [`ThreadedRenderer`]'s
+    /// [`BackendRenderer::update_counters`] to deduplicate in-flight
+    /// `RenderCmd::UpdateCounters` pushes per retired GPU submission or newly
+    /// ready counter span.
+    pub try_claim_counter_update: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Lock-free monotonic generation bumped whenever any backend counter event
+    /// finishes resolving (`u64::MAX` disables skipping).
+    pub resolved_counter_generation: Arc<dyn Fn() -> u64 + Send + Sync>,
     /// Start saving the backend's caches to disk without waiting for it.
     pub flush_caches: Arc<dyn Fn() + Send + Sync>,
     /// Make the backend skip all rendering from now on, including commands that
@@ -66,6 +96,56 @@ pub struct DirectBackendHooks {
     /// Save whatever the backend's caches gained since the last save, on the
     /// calling thread. Called once the render thread is gone.
     pub finish_caches: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// RAII guard advertising an active guest [`BackendRenderer::wait_sync`] caller
+/// to the backend across both `BatchStream::wait_sync_created` and the GPU
+/// timeline wait, decrementing cleanly even on unwind.
+struct GuestSyncWaitGuard<'a>(&'a (dyn Fn(i32) + Send + Sync));
+
+impl<'a> GuestSyncWaitGuard<'a> {
+    #[inline]
+    fn new(note: &'a (dyn Fn(i32) + Send + Sync)) -> Self {
+        note(1);
+        Self(note)
+    }
+}
+
+impl Drop for GuestSyncWaitGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        (self.0)(-1);
+    }
+}
+
+fn wait_sync_diag_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RYUJINX_DIAG_STATS").is_some())
+}
+
+static WAIT_SYNC_CALLS: AtomicU64 = AtomicU64::new(0);
+static WAIT_SYNC_CREATED_NS: AtomicU64 = AtomicU64::new(0);
+static WAIT_SYNC_GPU_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Emit the `ThreadedRenderer::wait_sync` split (`wait_created` vs `gpu_wait`)
+/// when `RYUJINX_DIAG_STATS=1`, resetting accumulators so periodic dumps and
+/// shutdown never double-report.
+#[allow(clippy::cast_precision_loss)]
+fn dump_wait_sync_diag_stats() {
+    if !wait_sync_diag_enabled() {
+        return;
+    }
+    let calls = WAIT_SYNC_CALLS.swap(0, Ordering::Relaxed);
+    let created_ns = WAIT_SYNC_CREATED_NS.swap(0, Ordering::Relaxed);
+    let gpu_ns = WAIT_SYNC_GPU_NS.swap(0, Ordering::Relaxed);
+    if calls > 0 {
+        eprintln!(
+            "[diag-wait-sync] calls={calls} wait_created={:.1}ms gpu_wait={:.1}ms total={:.1}ms",
+            created_ns as f64 / 1e6,
+            gpu_ns as f64 / 1e6,
+            created_ns.saturating_add(gpu_ns) as f64 / 1e6,
+        );
+    }
 }
 
 /// A render-thread-backed window proxy.
@@ -140,6 +220,11 @@ impl<R: BackendRenderer + 'static> Window for ThreadedWindow<R> {
 pub struct DirectResourceHooks<R: BackendRenderer + 'static> {
     /// Direct off-thread `BackendRenderer::create_texture`.
     pub create_texture: Arc<dyn Fn(TextureCreateInfo) -> R::Texture + Send + Sync>,
+    /// Direct off-thread `BackendRenderer::create_sampled_texture`.
+    pub create_sampled_texture: Arc<dyn Fn(TextureCreateInfo) -> R::Texture + Send + Sync>,
+    /// Direct off-thread `BackendRenderer::create_texture_with_caps`.
+    pub create_texture_with_caps:
+        Arc<dyn Fn(TextureCreateInfo, bool, TextureHostCaps) -> R::Texture + Send + Sync>,
     /// Direct off-thread `BackendRenderer::create_texture_sparse`.
     pub create_texture_sparse: Arc<dyn Fn(TextureCreateInfo) -> R::Texture + Send + Sync>,
     /// Direct off-thread `BackendRenderer::create_sampler`.
@@ -158,6 +243,10 @@ pub struct DirectResourceHooks<R: BackendRenderer + 'static> {
     pub create_buffer_from_host_memory: Arc<dyn Fn(usize, i32) -> BufferHandle + Send + Sync>,
 }
 
+/// Maximum recycled `AsyncCounterSlot` allocations kept per thread-safe
+/// [`ThreadedRenderer`].
+const COUNTER_SLOT_POOL_CAPACITY: usize = 1024;
+
 /// The top-level threaded renderer proxy.
 pub struct ThreadedRenderer<R: BackendRenderer + 'static> {
     stream: Arc<BatchStream<R>>,
@@ -165,8 +254,12 @@ pub struct ThreadedRenderer<R: BackendRenderer + 'static> {
     window: ThreadedWindow<R>,
     hooks: Option<DirectBackendHooks>,
     direct_resources: Option<DirectResourceHooks<R>>,
+    counter_slot_pool: Option<CounterSlotPool<R>>,
+    counter_event_pool: Option<CounterEventPool<R>>,
     cached_caps: OnceLock<Capabilities>,
     cached_hw_info: OnceLock<HardwareInfo>,
+    cached_host_buffers_cached: OnceLock<bool>,
+    cached_all_buffers_host_visible: OnceLock<bool>,
     /// Set by the first `begin_shutdown`.
     shutting_down: AtomicBool,
     /// Set by the first `shutdown` (or drop).
@@ -181,14 +274,22 @@ impl<R: BackendRenderer + 'static> ThreadedRenderer<R> {
     ) -> Self {
         let direct_reads = hooks.is_some();
         let stream = Arc::new(BatchStream::new(thread, direct_reads));
+        let counter_slot_pool =
+            direct_reads.then(|| Arc::new(ArrayQueue::new(COUNTER_SLOT_POOL_CAPACITY)));
+        let counter_event_pool =
+            direct_reads.then(|| Arc::new(ArrayQueue::new(COUNTER_SLOT_POOL_CAPACITY)));
         Self {
             pipeline: ThreadedPipeline::with_stream(Arc::clone(&stream)),
             window: ThreadedWindow::with_stream(Arc::clone(&stream)),
             stream,
             hooks,
             direct_resources,
+            counter_slot_pool,
+            counter_event_pool,
             cached_caps: OnceLock::new(),
             cached_hw_info: OnceLock::new(),
+            cached_host_buffers_cached: OnceLock::new(),
+            cached_all_buffers_host_visible: OnceLock::new(),
             shutting_down: AtomicBool::new(false),
             shut_down: AtomicBool::new(false),
         }
@@ -201,7 +302,7 @@ impl<R: BackendRenderer + 'static> ThreadedRenderer<R> {
     where
         F: FnOnce() -> R + Send + 'static,
     {
-        Self::from_thread(Arc::new(RenderThread::new(factory)), None, None)
+        Self::from_thread(Arc::new(RenderThread::new_backend(factory)), None, None)
     }
 
     /// Spawn the render thread taking ownership of an already-constructed `Send`
@@ -211,7 +312,11 @@ impl<R: BackendRenderer + 'static> ThreadedRenderer<R> {
     where
         R: Send + 'static,
     {
-        Self::from_thread(Arc::new(RenderThread::from_existing(renderer)), None, None)
+        Self::from_thread(
+            Arc::new(RenderThread::from_existing_backend(renderer)),
+            None,
+            None,
+        )
     }
 
     /// Spawn the render thread taking ownership of `renderer` with optional
@@ -222,7 +327,11 @@ impl<R: BackendRenderer + 'static> ThreadedRenderer<R> {
     where
         R: Send + 'static,
     {
-        Self::from_thread(Arc::new(RenderThread::from_existing(renderer)), hooks, None)
+        Self::from_thread(
+            Arc::new(RenderThread::from_existing_backend(renderer)),
+            hooks,
+            None,
+        )
     }
 
     /// Spawn the render thread taking ownership of `renderer` with both direct
@@ -237,7 +346,7 @@ impl<R: BackendRenderer + 'static> ThreadedRenderer<R> {
         R: Send + 'static,
     {
         Self::from_thread(
-            Arc::new(RenderThread::from_existing(renderer)),
+            Arc::new(RenderThread::from_existing_backend(renderer)),
             hooks,
             direct_resources,
         )
@@ -254,7 +363,7 @@ impl<R: BackendRenderer + 'static> ThreadedRenderer<R> {
         F: FnOnce() -> Result<R, E> + Send + 'static,
         E: Send + 'static,
     {
-        let thread = Arc::new(RenderThread::try_new(factory)?);
+        let thread = Arc::new(RenderThread::try_new_backend(factory)?);
         Ok(Self::from_thread(thread, None, None))
     }
 
@@ -279,7 +388,14 @@ impl<R: BackendRenderer + 'static> ThreadedRenderer<R> {
     fn stop_render_thread(&self) {
         self.begin_shutdown();
         self.stream.shutdown();
+        if let Some(ref pool) = self.counter_event_pool {
+            while pool.pop().is_some() {}
+        }
+        if let Some(ref pool) = self.counter_slot_pool {
+            while pool.pop().is_some() {}
+        }
         if !self.shut_down.swap(true, Ordering::AcqRel) {
+            dump_wait_sync_diag_stats();
             if let Some(ref hooks) = self.hooks {
                 (hooks.finish_caches)();
             }
@@ -341,7 +457,36 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
         let backend = if let Some(ref direct) = self.direct_resources {
             (direct.create_texture)(info)
         } else {
-            self.stream.invoke(move |r| r.create_texture(info))
+            self.stream
+                .invoke_tagged(10, move |r| r.create_texture(info))
+        };
+        ThreadedTexture::with_stream(Arc::new(backend), Arc::clone(&self.stream), width, height)
+    }
+
+    fn create_sampled_texture(&self, info: TextureCreateInfo) -> Self::Texture {
+        let (width, height) = (info.width, info.height);
+        let backend = if let Some(ref direct) = self.direct_resources {
+            (direct.create_sampled_texture)(info)
+        } else {
+            self.stream
+                .invoke_tagged(10, move |r| r.create_sampled_texture(info))
+        };
+        ThreadedTexture::with_stream(Arc::new(backend), Arc::clone(&self.stream), width, height)
+    }
+
+    fn create_texture_with_caps(
+        &self,
+        info: TextureCreateInfo,
+        is_sampled: bool,
+        caps: TextureHostCaps,
+    ) -> Self::Texture {
+        let (width, height) = (info.width, info.height);
+        let backend = if let Some(ref direct) = self.direct_resources {
+            (direct.create_texture_with_caps)(info, is_sampled, caps)
+        } else {
+            self.stream.invoke_tagged(10, move |r| {
+                r.create_texture_with_caps(info, is_sampled, caps)
+            })
         };
         ThreadedTexture::with_stream(Arc::new(backend), Arc::clone(&self.stream), width, height)
     }
@@ -351,7 +496,8 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
         let backend = if let Some(ref direct) = self.direct_resources {
             (direct.create_texture_sparse)(info)
         } else {
-            self.stream.invoke(move |r| r.create_texture_sparse(info))
+            self.stream
+                .invoke_tagged(10, move |r| r.create_texture_sparse(info))
         };
         ThreadedTexture::with_stream(Arc::new(backend), Arc::clone(&self.stream), width, height)
     }
@@ -360,7 +506,8 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
         let backend = if let Some(ref direct) = self.direct_resources {
             (direct.create_sampler)(info)
         } else {
-            self.stream.invoke(move |r| r.create_sampler(info))
+            self.stream
+                .invoke_tagged(10, move |r| r.create_sampler(info))
         };
         ThreadedSampler::with_stream(Arc::new(backend), Arc::clone(&self.stream))
     }
@@ -370,7 +517,8 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
             (direct.create_program)(shaders, info)
         } else {
             let owned = shaders.to_vec();
-            self.stream.invoke(move |r| r.create_program(&owned, info))
+            self.stream
+                .invoke_tagged(10, move |r| r.create_program(&owned, info))
         };
         ThreadedProgram::with_stream(Arc::new(backend), Arc::clone(&self.stream))
     }
@@ -380,7 +528,7 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
             (direct.create_image_array)(size, is_buffer)
         } else {
             self.stream
-                .invoke(move |r| r.create_image_array(size, is_buffer))
+                .invoke_tagged(10, move |r| r.create_image_array(size, is_buffer))
         };
         ThreadedImageArray::with_stream(Arc::new(backend), Arc::clone(&self.stream))
     }
@@ -390,7 +538,7 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
             (direct.create_texture_array)(size, is_buffer)
         } else {
             self.stream
-                .invoke(move |r| r.create_texture_array(size, is_buffer))
+                .invoke_tagged(10, move |r| r.create_texture_array(size, is_buffer))
         };
         ThreadedTextureArray::with_stream(Arc::new(backend), Arc::clone(&self.stream))
     }
@@ -401,14 +549,90 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
         divisor: f32,
         host_reserved: bool,
     ) -> Self::CounterEvent {
-        let slot = Arc::new(OnceLock::new());
+        let (slot, slot_pool) = self.counter_slot_pool.as_ref().map_or_else(
+            || (Arc::new(OnceLock::new()), None),
+            |pool| {
+                let slot = pool.pop().unwrap_or_else(|| Arc::new(OnceLock::new()));
+                (slot, Some(Arc::clone(pool)))
+            },
+        );
         self.stream.push(RenderCmd::ReportCounter {
             slot: Arc::clone(&slot),
             counter_type,
             divisor,
             host_reserved,
+            notify_idx: NO_COUNTER_NOTIFY,
         });
-        ThreadedCounterEvent::from_slot(slot, Arc::clone(&self.stream))
+        ThreadedCounterEvent::from_slot(slot, Arc::clone(&self.stream), slot_pool)
+    }
+
+    fn report_counter_arc(
+        &self,
+        counter_type: CounterType,
+        divisor: f32,
+        host_reserved: bool,
+    ) -> ReportedCounter {
+        self.report_counter_arc_with_notify(counter_type, divisor, host_reserved, 0, None)
+    }
+
+    fn report_counter_arc_with_notify(
+        &self,
+        counter_type: CounterType,
+        divisor: f32,
+        host_reserved: bool,
+        tag: u64,
+        notifier: Option<&Arc<ImmediateCounterQueue>>,
+    ) -> ReportedCounter {
+        let ev = self.counter_event_pool.as_ref().map_or_else(
+            || {
+                let slot = Arc::new(OnceLock::new());
+                Arc::new(ThreadedCounterEvent::from_slot(
+                    slot,
+                    Arc::clone(&self.stream),
+                    None,
+                ))
+            },
+            |event_pool| {
+                event_pool.pop().unwrap_or_else(|| {
+                    let slot = self
+                        .counter_slot_pool
+                        .as_ref()
+                        .and_then(|pool| pool.pop())
+                        .unwrap_or_else(|| Arc::new(OnceLock::new()));
+                    Arc::new(ThreadedCounterEvent::from_slot_pooled(
+                        slot,
+                        Arc::clone(&self.stream),
+                        self.counter_slot_pool.as_ref().map(Arc::clone),
+                        Arc::downgrade(event_pool),
+                    ))
+                })
+            },
+        );
+        match notifier {
+            Some(target) => {
+                let slot = Arc::clone(ev.slot());
+                self.stream.with_batch(|batch| {
+                    let notify_idx = batch.push_counter_notify(tag, target);
+                    batch.cmds.push(RenderCmd::ReportCounter {
+                        slot,
+                        counter_type,
+                        divisor,
+                        host_reserved,
+                        notify_idx,
+                    });
+                });
+            }
+            None => {
+                self.stream.push(RenderCmd::ReportCounter {
+                    slot: Arc::clone(ev.slot()),
+                    counter_type,
+                    divisor,
+                    host_reserved,
+                    notify_idx: NO_COUNTER_NOTIFY,
+                });
+            }
+        }
+        ReportedCounter::Pending(ev)
     }
 
     fn load_program_binary(
@@ -421,8 +645,9 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
             (direct.load_program_binary)(program_binary, has_fragment_shader, info)
         } else {
             let owned = program_binary.to_vec();
-            self.stream
-                .invoke(move |r| r.load_program_binary(&owned, has_fragment_shader, info))
+            self.stream.invoke_tagged(10, move |r| {
+                r.load_program_binary(&owned, has_fragment_shader, info)
+            })
         };
         ThreadedProgram::with_stream(Arc::new(backend), Arc::clone(&self.stream))
     }
@@ -448,28 +673,36 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
 
     fn get_current_sync(&self) -> u64 {
         self.hooks.as_ref().map_or_else(
-            || self.stream.invoke(|r| r.get_current_sync()),
+            || self.stream.invoke_tagged(11, |r| r.get_current_sync()),
             |hooks| (hooks.get_current_sync)(),
         )
     }
 
     fn get_buffer_device_address(&self, buffer: BufferHandle) -> u64 {
         if let Some(ref hooks) = self.hooks {
-            let addr = (hooks.get_buffer_device_address)(buffer);
-            if addr != 0 {
+            if let Some(addr) = (hooks.get_buffer_device_address)(buffer) {
                 return addr;
             }
         }
         self.stream
-            .invoke(move |r| r.get_buffer_device_address(buffer))
+            .invoke_tagged(4, move |r| r.get_buffer_device_address(buffer))
+    }
+
+    fn get_stream_buffer_mapped_ptr(&self, buffer: BufferHandle) -> Option<(usize, usize, bool)> {
+        if let Some(ref hooks) = self.hooks {
+            return (hooks.get_stream_buffer_mapped_ptr)(buffer);
+        }
+        self.stream
+            .invoke_tagged(7, move |r| r.get_stream_buffer_mapped_ptr(buffer))
     }
 
     fn create_buffer_from_host_memory(&self, host_ptr: usize, size: i32) -> BufferHandle {
         if let Some(ref direct) = self.direct_resources {
             return (direct.create_buffer_from_host_memory)(host_ptr, size);
         }
-        self.stream
-            .invoke(move |r| r.create_buffer_from_host_memory(host_ptr, size))
+        self.stream.invoke_tagged(10, move |r| {
+            r.create_buffer_from_host_memory(host_ptr, size)
+        })
     }
 
     fn screenshot(&self) -> Option<ScreenCaptureImageInfo> {
@@ -485,7 +718,7 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
         if let Some(ref hooks) = self.hooks {
             (hooks.flush_caches)();
         } else {
-            self.stream.invoke(|r| r.flush_caches());
+            self.stream.invoke_tagged(11, |r| r.flush_caches());
         }
     }
 
@@ -494,6 +727,7 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
     }
 
     fn dump_diag_stats(&self) {
+        dump_wait_sync_diag_stats();
         if self.stream.thread().is_closed() {
             return;
         }
@@ -508,10 +742,39 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
         self.hooks.as_ref().map_or(0, |h| (h.vram_spill_bytes)())
     }
 
+    fn vram_suballocator_free_bytes(&self) -> u64 {
+        self.hooks
+            .as_ref()
+            .map_or(0, |h| (h.vram_suballocator_free_bytes)())
+    }
+
     fn is_foreground_pso_compiling(&self) -> bool {
         self.hooks
             .as_ref()
             .is_some_and(|h| (h.is_foreground_pso_compiling)())
+    }
+
+    fn snapshot_buffer_for_readback(
+        &self,
+        handle: BufferHandle,
+        offset: usize,
+        size: usize,
+        sync_id: u64,
+        on_retire: Box<dyn FnOnce(&[u8]) + Send>,
+    ) -> bool {
+        if !self.stream.direct_reads_safe() || self.stream.thread().is_closed() {
+            return false;
+        }
+        // Whether the backend takes it is only known on the render thread. If it does
+        // not, `on_retire` is dropped without being called.
+        self.stream.push(RenderCmd::SnapshotBufferForReadback {
+            handle,
+            offset,
+            size,
+            sync_id,
+            on_retire,
+        });
+        true
     }
 
     fn begin_shutdown(&self) {
@@ -533,7 +796,39 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
         self.stream.push_create_sync(id, strict);
     }
 
+    fn has_ready_counters(&self) -> bool {
+        self.hooks.as_ref().is_none_or(|h| (h.has_ready_counters)())
+    }
+
+    fn resolved_counter_generation(&self) -> u64 {
+        self.hooks.as_ref().map_or(u64::MAX, |h| {
+            let backend_gen = (h.resolved_counter_generation)();
+            if backend_gen == u64::MAX {
+                u64::MAX
+            } else {
+                let combined = backend_gen.wrapping_add(self.stream.immediate_counter_generation());
+                if combined == u64::MAX { 0 } else { combined }
+            }
+        })
+    }
+
+    fn immediate_counter_generation(&self) -> u64 {
+        if self.hooks.is_some() {
+            let imm = self.stream.immediate_counter_generation();
+            if imm == u64::MAX { 0 } else { imm }
+        } else {
+            u64::MAX
+        }
+    }
+
     fn update_counters(&self) {
+        let should_push = self
+            .hooks
+            .as_ref()
+            .is_none_or(|h| (h.try_claim_counter_update)());
+        if !should_push {
+            return;
+        }
         self.stream.push(RenderCmd::UpdateCounters);
     }
 
@@ -547,13 +842,34 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
 
     fn wait_sync(&self, id: u64) {
         if let Some(ref hooks) = self.hooks {
+            // Advertise this blocked guest thread BEFORE `wait_sync_created`
+            // drains `BatchStream`, so `gal-render` stops deferring outside-pass
+            // strict syncs and readbacks while we wait.
+            let _wait_guard = GuestSyncWaitGuard::new(hooks.note_guest_sync_waiter.as_ref());
+            let diag = wait_sync_diag_enabled();
+            let t0 = diag.then(std::time::Instant::now);
             // Wait only for `create_sync(id)` to execute on the render thread,
             // then wait on the GPU timeline semaphore on the calling thread so
             // the render thread keeps recording subsequent draws uninterrupted.
             self.stream.wait_sync_created(id);
+            let t1 = diag.then(std::time::Instant::now);
             (hooks.wait_sync)(id);
+            if let (Some(t0), Some(t1)) = (t0, t1) {
+                let created_ns =
+                    u64::try_from(t1.saturating_duration_since(t0).as_nanos()).unwrap_or(u64::MAX);
+                let gpu_ns = u64::try_from(t1.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                WAIT_SYNC_CALLS.fetch_add(1, Ordering::Relaxed);
+                WAIT_SYNC_CREATED_NS.fetch_add(created_ns, Ordering::Relaxed);
+                WAIT_SYNC_GPU_NS.fetch_add(gpu_ns, Ordering::Relaxed);
+            }
         } else {
-            self.stream.invoke(move |r| r.wait_sync(id));
+            self.stream.invoke_tagged(11, move |r| r.wait_sync(id));
+        }
+    }
+
+    fn note_guest_sync_waiter(&self, delta: i32) {
+        if let Some(ref hooks) = self.hooks {
+            (hooks.note_guest_sync_waiter)(delta);
         }
     }
 
@@ -568,7 +884,8 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
         if let Some(ref direct) = self.direct_resources {
             return (direct.create_buffer)(size, access);
         }
-        self.stream.invoke(move |r| r.create_buffer(size, access))
+        self.stream
+            .invoke_tagged(10, move |r| r.create_buffer(size, access))
     }
 
     // The GAL contract passes a raw host pointer; reading it requires `unsafe`
@@ -591,7 +908,7 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
         } else {
             Vec::new()
         };
-        self.stream.invoke(move |r| {
+        self.stream.invoke_tagged(10, move |r| {
             let handle = r.create_buffer(size, BufferAccess::DEFAULT);
             if !data.is_empty() {
                 r.set_buffer_data(handle, 0, &data);
@@ -602,7 +919,8 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
 
     fn create_buffer_sparse(&self, storage_buffers: &[BufferRange]) -> BufferHandle {
         let owned = storage_buffers.to_vec();
-        self.stream.invoke(move |r| r.create_buffer_sparse(&owned))
+        self.stream
+            .invoke_tagged(5, move |r| r.create_buffer_sparse(&owned))
     }
 
     fn delete_buffer(&self, buffer: BufferHandle) {
@@ -611,7 +929,7 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
 
     fn get_buffer_data(&self, buffer: BufferHandle, offset: i32, size: i32) -> Vec<u8> {
         self.stream
-            .invoke(move |r| r.get_buffer_data(buffer, offset, size))
+            .invoke_tagged(6, move |r| r.get_buffer_data(buffer, offset, size))
     }
 
     fn get_buffer_data_synced(&self, buffer: BufferHandle, offset: i32, size: i32) -> Vec<u8> {
@@ -619,7 +937,7 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
             (hooks.get_buffer_data_synced)(buffer, offset, size)
         } else {
             self.stream
-                .invoke(move |r| r.get_buffer_data_synced(buffer, offset, size))
+                .invoke_tagged(6, move |r| r.get_buffer_data_synced(buffer, offset, size))
         }
     }
 
@@ -632,6 +950,93 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
                 bytes,
             });
         });
+    }
+
+    fn set_buffer_data_engine(&self, buffer: BufferHandle, offset: i32, data: &[u8]) {
+        self.stream.with_batch(|batch| {
+            let bytes = batch.push_bytes(data);
+            batch.cmds.push(RenderCmd::SetBufferDataEngine {
+                buffer,
+                offset,
+                bytes,
+            });
+        });
+    }
+
+    fn set_buffer_data_cpu_sync(&self, buffer: BufferHandle, offset: i32, data: &[u8]) {
+        self.stream.with_batch(|batch| {
+            let bytes = batch.push_bytes(data);
+            batch.cmds.push(RenderCmd::SetBufferDataCpuSync {
+                buffer,
+                offset,
+                bytes,
+            });
+        });
+    }
+
+    fn set_buffer_data_batch_cpu_sync(&self, buffer: BufferHandle, spans: &[(i32, &[u8])]) {
+        if spans.is_empty() {
+            return;
+        }
+        self.stream.with_batch(|batch| {
+            let span_slice = batch.push_buf_spans(spans);
+            batch.cmds.push(RenderCmd::SetBufferDataBatchCpuSync {
+                buffer,
+                spans: span_slice,
+            });
+        });
+    }
+
+    fn set_buffer_data_batch_cpu_sync_owned(
+        &self,
+        buffer: BufferHandle,
+        bytes: Arc<Vec<u8>>,
+        spans: &[(i32, u32, u32)],
+    ) {
+        if spans.is_empty() {
+            return;
+        }
+        self.stream.with_batch(|batch| {
+            let args = batch.push_owned_buf_batch(buffer, bytes, spans);
+            batch.cmds.push(RenderCmd::SetBufferDataBatchOwned(args));
+        });
+    }
+
+    fn set_buffer_data_cpu_sync_with(
+        &self,
+        buffer: BufferHandle,
+        max_spans: usize,
+        fill: &mut dyn FnMut(&mut CpuSyncStaging<'_>, &mut [CpuSyncSpan]) -> usize,
+    ) {
+        if max_spans == 0 {
+            return;
+        }
+        self.stream.with_batch(|batch| {
+            batch.push_cpu_sync_with(buffer, max_spans, fill);
+        });
+    }
+
+    fn set_buffer_data_ubo_inline(&self, buffer: BufferHandle, offset: i32, data: &[u8]) {
+        self.stream.with_batch(|batch| {
+            let bytes = batch.push_bytes(data);
+            batch.cmds.push(RenderCmd::SetBufferDataUboInline {
+                buffer,
+                offset,
+                bytes,
+            });
+        });
+    }
+
+    fn host_buffers_are_cached(&self) -> bool {
+        *self
+            .cached_host_buffers_cached
+            .get_or_init(|| self.stream.invoke(|r| r.host_buffers_are_cached()))
+    }
+
+    fn all_buffers_are_host_visible(&self) -> bool {
+        *self
+            .cached_all_buffers_host_visible
+            .get_or_init(|| self.stream.invoke(|r| r.all_buffers_are_host_visible()))
     }
 }
 
@@ -646,12 +1051,18 @@ mod tests {
     /// What the backend and its hooks did, in order.
     type Log = Arc<Mutex<Vec<&'static str>>>;
 
+    /// The calls the backend got that tests check the exact order of, each with a
+    /// number that identifies it.
+    type Trace = Arc<Mutex<Vec<(&'static str, u64)>>>;
+
     /// A backend whose every resource, window, and pipeline is this type. Draws stop
     /// having an effect once `skip` is set, as in a real backend.
     struct Stub {
         kind: &'static str,
         log: Log,
+        trace: Trace,
         skip: Arc<AtomicBool>,
+        immediate_counter: Arc<AtomicU64>,
     }
 
     impl Stub {
@@ -659,8 +1070,15 @@ mod tests {
             Self {
                 kind,
                 log: Arc::clone(&self.log),
+                trace: Arc::clone(&self.trace),
                 skip: Arc::clone(&self.skip),
+                immediate_counter: Arc::clone(&self.immediate_counter),
             }
+        }
+
+        fn trace(&self, call: &'static str, id: impl TryInto<u64>) {
+            let id = id.try_into().unwrap_or(u64::MAX);
+            self.trace.lock().expect("trace").push((call, id));
         }
 
         fn note(&self, event: &'static str) {
@@ -718,6 +1136,12 @@ mod tests {
         fn get_binary(&self) -> Vec<u8> {
             Vec::new()
         }
+        fn prewarm_graphics_pipeline(&self, samples: u32) {
+            self.trace("prewarm", samples);
+        }
+        fn prewarm_graphics_pipeline_background(&self, samples: u32) {
+            self.trace("background prewarm", samples);
+        }
         fn as_any(&self) -> &dyn core::any::Any {
             self
         }
@@ -731,9 +1155,12 @@ mod tests {
         fn reserve_for_host_access(&self) -> bool {
             false
         }
-        fn flush(&self) {}
+        fn flush(&self) {
+            self.note("counter flushed");
+        }
         fn poll_result(&self) -> Option<u64> {
-            None
+            let v = self.immediate_counter.load(Ordering::Acquire);
+            (v != u64::MAX).then_some(v)
         }
     }
 
@@ -751,7 +1178,9 @@ mod tests {
 
     impl Window for Stub {
         type Texture = Self;
-        fn present(&self, _: &Self::Texture, _: ImageCrop, _: Box<dyn FnOnce() + Send>) {}
+        fn present(&self, _: &Self::Texture, crop: ImageCrop, _: Box<dyn FnOnce() + Send>) {
+            self.trace("present", crop.left);
+        }
         fn set_size(&self, _: i32, _: i32) {}
         fn change_vsync_mode(&self, _: VSyncMode) {}
         fn set_anti_aliasing(&self, _: AntiAliasing) {}
@@ -784,8 +1213,9 @@ mod tests {
         fn command_buffer_barrier(&self) {}
         fn copy_buffer(&self, _: BufferHandle, _: BufferHandle, _: i32, _: i32, _: i32) {}
         fn dispatch_compute(&self, _: i32, _: i32, _: i32) {}
-        fn draw(&self, _: i32, _: i32, _: i32, _: i32) {
+        fn draw(&self, _: i32, _: i32, first_vertex: i32, _: i32) {
             self.render();
+            self.trace("draw", first_vertex);
         }
         fn draw_indexed(&self, _: i32, _: i32, _: i32, _: i32, _: i32) {}
         fn draw_indexed_indirect(&self, _: BufferRange) {}
@@ -827,10 +1257,26 @@ mod tests {
         fn set_texture_and_sampler(
             &self,
             _: ShaderStage,
-            _: i32,
-            _: &Self::Texture,
-            _: Option<&Self::Sampler>,
+            binding: i32,
+            texture: &Self::Texture,
+            sampler: Option<&Self::Sampler>,
         ) {
+            assert_eq!(texture.kind, "texture");
+            let call = sampler.map_or("bind without sampler", |sampler| {
+                assert_eq!(sampler.kind, "sampler");
+                "bind"
+            });
+            self.trace(call, binding);
+        }
+        fn set_textures_and_samplers(
+            &self,
+            stage: ShaderStage,
+            binds: &[(i32, &Self::Texture, Option<&Self::Sampler>)],
+        ) {
+            self.trace("batch of binds", binds.len() as u64);
+            for &(binding, texture, sampler) in binds {
+                self.set_texture_and_sampler(stage, binding, texture, sampler);
+            }
         }
         fn set_texture_array(&self, _: ShaderStage, _: i32, _: &Self::TextureArray) {}
         fn set_texture_array_separate(&self, _: ShaderStage, _: i32, _: &Self::TextureArray) {}
@@ -842,6 +1288,9 @@ mod tests {
         fn set_viewports(&self, _: &[Viewport]) {}
         fn texture_barrier(&self) {}
         fn texture_barrier_tiled(&self) {}
+        fn publish_buffer_writes(&self) {
+            self.trace("publish", 0);
+        }
         fn begin_host_conditional_rendering_event(
             &self,
             _: &Self::CounterEvent,
@@ -888,6 +1337,9 @@ mod tests {
         fn create_texture(&self, _: TextureCreateInfo) -> Self::Texture {
             self.part("texture")
         }
+        fn create_sampled_texture(&self, _: TextureCreateInfo) -> Self::Texture {
+            self.part("sampled texture")
+        }
         fn create_sampler(&self, _: SamplerCreateInfo) -> Self::Sampler {
             self.part("sampler")
         }
@@ -915,13 +1367,22 @@ mod tests {
         fn create_buffer_sparse(&self, _: &[BufferRange]) -> BufferHandle {
             BufferHandle::NULL
         }
-        fn delete_buffer(&self, _: BufferHandle) {
+        fn delete_buffer(&self, buffer: BufferHandle) {
             self.note("buffer freed");
+            self.trace("delete", buffer.as_raw());
         }
         fn get_buffer_data(&self, _: BufferHandle, _: i32, _: i32) -> Vec<u8> {
             Vec::new()
         }
-        fn set_buffer_data(&self, _: BufferHandle, _: i32, _: &[u8]) {}
+        fn set_buffer_data(&self, _: BufferHandle, _: i32, data: &[u8]) {
+            self.trace("write", u64::from(data[0]));
+        }
+        fn set_buffer_data_engine(&self, _: BufferHandle, _: i32, data: &[u8]) {
+            self.trace("engine write", u64::from(data[0]));
+        }
+        fn set_buffer_data_cpu_sync(&self, _: BufferHandle, _: i32, data: &[u8]) {
+            self.trace("cpu write", u64::from(data[0]));
+        }
         fn get_capabilities(&self) -> Capabilities {
             Capabilities::default()
         }
@@ -941,9 +1402,27 @@ mod tests {
         fn get_current_sync(&self) -> u64 {
             0
         }
-        fn create_sync(&self, _: u64, _: bool) {}
+        fn create_sync(&self, id: u64, strict: bool) {
+            self.note(if strict { "strict sync" } else { "sync" });
+            self.trace("sync", id);
+        }
+        fn snapshot_buffer_for_readback(
+            &self,
+            handle: BufferHandle,
+            offset: usize,
+            size: usize,
+            sync_id: u64,
+            on_retire: Box<dyn FnOnce(&[u8]) + Send>,
+        ) -> bool {
+            assert_eq!((handle, offset), (BufferHandle::from_raw(7), 0x40));
+            self.trace("snapshot", sync_id);
+            on_retire(&vec![0xAB; size]);
+            true
+        }
         fn wait_sync(&self, _: u64) {}
-        fn update_counters(&self) {}
+        fn update_counters(&self) {
+            self.trace("update_counters", 0);
+        }
         fn pre_frame(&self) {}
         fn reset_counter(&self, _: CounterType) {}
         fn initialize(&mut self, _: GraphicsDebugLevel) {}
@@ -966,7 +1445,9 @@ mod tests {
         Stub {
             kind: "renderer",
             log: Arc::clone(log),
+            trace: Trace::default(),
             skip: Arc::new(AtomicBool::new(false)),
+            immediate_counter: Arc::new(AtomicU64::new(u64::MAX)),
         }
     }
 
@@ -977,18 +1458,30 @@ mod tests {
 
     /// A renderer with hooks that write to `log`, like the Vulkan backend's.
     fn hooked(log: &Log) -> ThreadedRenderer<Stub> {
+        traced(log).0
+    }
+
+    /// Like [`hooked`], along with the calls the backend gets.
+    fn traced(log: &Log) -> (ThreadedRenderer<Stub>, Trace) {
         let backend = stub(log);
+        let trace = Arc::clone(&backend.trace);
         let skip = Arc::clone(&backend.skip);
         let begun = noting(log, "shutdown begun");
         let hooks = DirectBackendHooks {
             wait_sync: Arc::new(|_| {}),
+            note_guest_sync_waiter: Arc::new(|_| {}),
             get_current_sync: Arc::new(|| 0),
             background_action: Arc::new(|action, _| action()),
             get_buffer_data_synced: Arc::new(|_, _, _| Vec::new()),
-            get_buffer_device_address: Arc::new(|_| 0),
+            get_buffer_device_address: Arc::new(|_| Some(0)),
+            get_stream_buffer_mapped_ptr: Arc::new(|_| None),
             vram_usage_mib: Arc::new(|| (0, 0)),
             vram_spill_bytes: Arc::new(|| 0),
+            vram_suballocator_free_bytes: Arc::new(|| 4096),
             is_foreground_pso_compiling: Arc::new(|| false),
+            has_ready_counters: Arc::new(|| true),
+            try_claim_counter_update: Arc::new(|| true),
+            resolved_counter_generation: Arc::new(|| u64::MAX),
             flush_caches: noting(log, "cache save started"),
             begin_shutdown: Arc::new(move || {
                 skip.store(true, Ordering::Release);
@@ -996,7 +1489,49 @@ mod tests {
             }),
             finish_caches: noting(log, "caches saved"),
         };
-        ThreadedRenderer::from_existing_with_hooks(backend, Some(hooks))
+        let renderer = ThreadedRenderer::from_existing_with_hooks(backend, Some(hooks));
+        (renderer, trace)
+    }
+
+    fn texture_info() -> TextureCreateInfo {
+        TextureCreateInfo {
+            width: 1,
+            height: 1,
+            depth: 1,
+            levels: 1,
+            samples: 1,
+            block_width: 1,
+            block_height: 1,
+            bytes_per_pixel: 4,
+            format: Format::R8G8B8A8Unorm,
+            depth_stencil_mode: DepthStencilMode::Depth,
+            target: Target::Texture2D,
+            swizzle_r: SwizzleComponent::Red,
+            swizzle_g: SwizzleComponent::Green,
+            swizzle_b: SwizzleComponent::Blue,
+            swizzle_a: SwizzleComponent::Alpha,
+        }
+    }
+
+    fn present(renderer: &ThreadedRenderer<Stub>, texture: &ThreadedTexture<Stub>, id: i32) {
+        let crop = ImageCrop {
+            left: id,
+            right: 0,
+            top: 0,
+            bottom: 0,
+            flip_x: false,
+            flip_y: false,
+            is_stretched: false,
+            aspect_ratio_x: 1.0,
+            aspect_ratio_y: 1.0,
+        };
+        renderer.window().present(texture, crop, Box::new(|| {}));
+    }
+
+    /// Everything the backend got so far, including what is still in the batch.
+    fn calls(renderer: &ThreadedRenderer<Stub>, trace: &Trace) -> Vec<(&'static str, u64)> {
+        let _ = renderer.program_count();
+        std::mem::take(&mut *trace.lock().expect("trace"))
     }
 
     /// Keep the render thread busy until something is sent (or the sender is dropped).
@@ -1016,23 +1551,7 @@ mod tests {
     fn shutdown_skips_queued_rendering_but_frees_every_resource() {
         let log = Log::default();
         let renderer = hooked(&log);
-        let texture = renderer.create_texture(TextureCreateInfo {
-            width: 1,
-            height: 1,
-            depth: 1,
-            levels: 1,
-            samples: 1,
-            block_width: 1,
-            block_height: 1,
-            bytes_per_pixel: 4,
-            format: Format::R8G8B8A8Unorm,
-            depth_stencil_mode: DepthStencilMode::Depth,
-            target: Target::Texture2D,
-            swizzle_r: SwizzleComponent::Red,
-            swizzle_g: SwizzleComponent::Green,
-            swizzle_b: SwizzleComponent::Blue,
-            swizzle_a: SwizzleComponent::Alpha,
-        });
+        let texture = renderer.create_texture(texture_info());
         renderer.pipeline().draw(3, 1, 0, 0);
         let _ = renderer.program_count();
         assert_eq!(events(&log), ["draw"], "draws run during the session");
@@ -1099,6 +1618,85 @@ mod tests {
     }
 
     #[test]
+    fn only_strict_syncs_flush_the_batch() {
+        let log = Log::default();
+        let renderer = hooked(&log);
+        // What the render thread got to see so far. This does not flush the batch.
+        let shipped = || {
+            renderer.thread().invoke(|_| {});
+            events(&log)
+        };
+
+        renderer.pipeline().draw(3, 1, 0, 0);
+        renderer.create_sync(1, false);
+        renderer.pipeline().draw(3, 1, 0, 0);
+        assert_eq!(shipped(), [] as [&str; 0]);
+        renderer.create_sync(2, true);
+        assert_eq!(shipped(), ["draw", "sync", "draw", "strict sync"]);
+
+        // Waiting for one flushes it.
+        renderer.create_sync(3, false);
+        assert_eq!(shipped().len(), 4);
+        renderer.wait_sync(3);
+        assert_eq!(events(&log).len(), 5);
+
+        // Unless that has happened already.
+        renderer.pipeline().draw(3, 1, 0, 0);
+        renderer.wait_sync(3);
+        renderer.wait_sync(2);
+        assert_eq!(shipped().len(), 5);
+        renderer.flush_commands();
+        assert_eq!(shipped().len(), 6);
+
+        // They still count toward the size limit of the batch.
+        for id in 4..2000 {
+            renderer.create_sync(id, false);
+        }
+        assert!(shipped().len() > 1000);
+    }
+
+    #[test]
+    fn waiting_for_a_sync_that_is_just_being_queued_does_not_hang() {
+        const ROUNDS: u64 = 5000;
+        let log = Log::default();
+        let renderer = hooked(&log);
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for id in 1..=ROUNDS {
+                    start.wait();
+                    renderer.create_sync(id, false);
+                }
+            });
+            // Nothing else flushes the batch.
+            for id in 1..=ROUNDS {
+                start.wait();
+                renderer.wait_sync(id);
+            }
+        });
+    }
+
+    #[test]
+    fn flushing_a_known_counter_does_not_wait_for_the_render_thread() {
+        let log = Log::default();
+        let renderer = hooked(&log);
+        let counter = renderer.report_counter(CounterType::SamplesPassed, 1.0, false);
+        // A synchronous call runs everything queued, including the counter report.
+        let _ = renderer.program_count();
+
+        let release = block(&renderer);
+        // This would deadlock here if it waited for the render thread.
+        counter.flush();
+        assert_eq!(events(&log), ["counter flushed"]);
+        release.send(()).expect("render thread waiting");
+
+        // One that was not created yet has to wait for that.
+        let pending = renderer.report_counter(CounterType::SamplesPassed, 1.0, false);
+        pending.flush();
+        assert_eq!(events(&log), ["counter flushed", "counter flushed"]);
+    }
+
+    #[test]
     fn a_backend_without_hooks_flushes_caches_on_its_own_thread() {
         let log = Log::default();
         let backend = stub(&log);
@@ -1113,5 +1711,584 @@ mod tests {
         assert_eq!(events(&log), ["caches flushed by the render thread"]);
         renderer.shutdown();
         assert!(renderer.is_shutting_down());
+    }
+
+    #[test]
+    fn sampled_textures_are_told_apart_with_and_without_direct_hooks() {
+        let log = Log::default();
+        let renderer = ThreadedRenderer::from_existing(stub(&log));
+        let texture = renderer.create_texture(texture_info());
+        assert_eq!(texture.inner().kind, "texture");
+        let sampled = renderer.create_sampled_texture(texture_info());
+        assert_eq!(sampled.inner().kind, "sampled texture");
+        let caps = TextureHostCaps {
+            force_storage_usage: true,
+            force_unrestricted_mutable: false,
+        };
+        let forced = renderer.create_texture_with_caps(texture_info(), true, caps);
+        assert_eq!(forced.inner().kind, "sampled texture");
+        let forced = renderer.create_texture_with_caps(texture_info(), false, caps);
+        assert_eq!(forced.inner().kind, "texture");
+
+        let make = |kind| {
+            let backend = stub(&log);
+            Arc::new(move |_| backend.part(kind))
+        };
+        let backend = stub(&log);
+        let direct = DirectResourceHooks {
+            create_texture: make("direct texture"),
+            create_sampled_texture: make("direct sampled texture"),
+            create_texture_with_caps: Arc::new(move |_, is_sampled, given| {
+                assert!(is_sampled);
+                assert_eq!(given, caps);
+                backend.part("direct texture with caps")
+            }),
+            create_texture_sparse: make("direct sparse texture"),
+            create_sampler: Arc::new(|_| unreachable!()),
+            create_program: Arc::new(|_, _| unreachable!()),
+            load_program_binary: Arc::new(|_, _, _| unreachable!()),
+            create_image_array: Arc::new(|_, _| unreachable!()),
+            create_texture_array: Arc::new(|_, _| unreachable!()),
+            create_buffer: Arc::new(|_, _| unreachable!()),
+            create_buffer_from_host_memory: Arc::new(|_, _| unreachable!()),
+        };
+        let renderer = ThreadedRenderer::from_existing_with_direct(stub(&log), None, Some(direct));
+        let sampled = renderer.create_sampled_texture(texture_info());
+        assert_eq!(sampled.inner().kind, "direct sampled texture");
+        let forced = renderer.create_texture_with_caps(texture_info(), true, caps);
+        assert_eq!(forced.inner().kind, "direct texture with caps");
+        let texture = renderer.create_texture(texture_info());
+        assert_eq!(texture.inner().kind, "direct texture");
+    }
+
+    #[test]
+    fn free_vram_is_queried_without_the_render_thread() {
+        let log = Log::default();
+        let renderer = hooked(&log);
+        let release = block(&renderer);
+        assert_eq!(renderer.vram_suballocator_free_bytes(), 4096);
+        release.send(()).expect("render thread waiting");
+
+        let renderer = ThreadedRenderer::from_existing(stub(&log));
+        assert_eq!(renderer.vram_suballocator_free_bytes(), 0, "unknown");
+    }
+
+    #[test]
+    fn calls_of_all_kinds_from_all_threads_keep_their_order() {
+        let log = Log::default();
+        let (renderer, trace) = traced(&log);
+        let texture = renderer.create_texture(texture_info());
+        let mut expected = Vec::new();
+        let (to_other, turns) = channel::<u64>();
+        let (done, other_done) = channel::<()>();
+        std::thread::scope(|scope| {
+            let (renderer, texture) = (&renderer, &texture);
+            scope.spawn(move || {
+                for turn in turns {
+                    match turn % 6 {
+                        0 => renderer.delete_buffer(BufferHandle::from_raw(turn)),
+                        1 => renderer.create_sync(turn, false),
+                        2 => renderer.create_sync(turn, true),
+                        3 => present(renderer, texture, i32::try_from(turn).expect("id")),
+                        4 => renderer.flush_commands(),
+                        _ => {
+                            let _ = renderer.program_count();
+                        }
+                    }
+                    done.send(()).expect("main thread waiting");
+                }
+            });
+
+            let mut vertex = 0;
+            for turn in 0..600u64 {
+                // Enough at times to become the producer, or to fill the batch.
+                let draws = match turn % 5 {
+                    0 => 1,
+                    1 => 100,
+                    2 => 3,
+                    3 => 700,
+                    _ => 65,
+                };
+                for _ in 0..draws {
+                    renderer.pipeline().draw(3, 1, vertex, 0);
+                    expected.push(("draw", u64::try_from(vertex).expect("id")));
+                    vertex += 1;
+                }
+                // The other thread goes after these draws, which it must not overtake.
+                to_other.send(turn).expect("other thread waiting");
+                other_done.recv().expect("other thread");
+                match turn % 6 {
+                    0 => expected.push(("delete", turn)),
+                    1 | 2 => expected.push(("sync", turn)),
+                    3 => expected.push(("present", turn)),
+                    _ => {}
+                }
+            }
+            drop(to_other);
+        });
+        assert!(calls(&renderer, &trace) == expected, "calls out of order");
+    }
+
+    #[test]
+    fn buffer_writes_keep_their_kind_and_their_order_to_publishes() {
+        let log = Log::default();
+        let (renderer, trace) = traced(&log);
+        let buffer = BufferHandle::from_raw(7);
+        renderer.set_buffer_data(buffer, 0, &[1]);
+        renderer.set_buffer_data_engine(buffer, 0, &[2]);
+        renderer.pipeline().draw(3, 1, 0, 0);
+        renderer.set_buffer_data_cpu_sync(buffer, 0, &[3]);
+        renderer.pipeline().publish_buffer_writes();
+        renderer.pipeline().draw(3, 1, 1, 0);
+        assert_eq!(
+            calls(&renderer, &trace),
+            [
+                ("write", 1),
+                ("engine write", 2),
+                ("draw", 0),
+                ("cpu write", 3),
+                ("publish", 0),
+                ("draw", 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn unsynchronized_threads_each_keep_their_own_order() {
+        const DRAWS: i32 = 60_000;
+        const DELETES: u64 = 2_000;
+        let log = Log::default();
+        let (renderer, trace) = traced(&log);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for vertex in 0..DRAWS {
+                    renderer.pipeline().draw(3, 1, vertex, 0);
+                }
+            });
+            scope.spawn(|| {
+                for id in 1..=DELETES {
+                    renderer.create_sync(id, id % 7 == 0);
+                    renderer.wait_sync(id);
+                }
+            });
+            scope.spawn(|| {
+                for id in 0..DELETES {
+                    renderer.delete_buffer(BufferHandle::from_raw(id));
+                    std::thread::yield_now();
+                }
+            });
+        });
+        let calls = calls(&renderer, &trace);
+        let of = |kind| {
+            let ids = calls.iter().filter(move |call| call.0 == kind);
+            ids.map(|call| call.1).collect::<Vec<_>>()
+        };
+        let draws = 0..u64::try_from(DRAWS).expect("id");
+        assert!(of("draw").into_iter().eq(draws), "draws out of order");
+        assert_eq!(of("sync"), (1..=DELETES).collect::<Vec<_>>());
+        assert_eq!(of("delete"), (0..DELETES).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn dropping_the_renderer_runs_what_a_live_producer_left_in_the_batch() {
+        let log = Log::default();
+        let (renderer, trace) = traced(&log);
+        let stream = Arc::downgrade(&renderer.stream);
+        for vertex in 0..300 {
+            renderer.pipeline().draw(3, 1, vertex, 0);
+        }
+        assert!(
+            trace.lock().expect("trace").is_empty(),
+            "still in the batch"
+        );
+        // This thread is the producer and lives on, but another one drops it.
+        std::thread::spawn(move || drop(renderer))
+            .join()
+            .expect("dropped");
+        assert_eq!(trace.lock().expect("trace").len(), 300);
+        assert!(stream.upgrade().is_none(), "something keeps the stream");
+        assert_eq!(Arc::strong_count(&trace), 1, "something keeps the backend");
+    }
+
+    #[test]
+    fn batched_binds_run_in_order_as_one_command() {
+        let log = Log::default();
+        let (renderer, trace) = traced(&log);
+        let texture = renderer.create_texture(texture_info());
+        let sampler = renderer.create_sampler(SamplerCreateInfo::create(
+            MinFilter::Linear,
+            MagFilter::Linear,
+        ));
+        let binds = |bindings: std::ops::Range<i32>| {
+            bindings
+                .map(|n| (n, &texture, (n % 2 == 0).then_some(&sampler)))
+                .collect::<Vec<_>>()
+        };
+        let bound = |bindings: std::ops::Range<u64>| {
+            bindings.map(|n| {
+                let even = n % 2 == 0;
+                (if even { "bind" } else { "bind without sampler" }, n)
+            })
+        };
+
+        let pipeline = renderer.pipeline();
+        pipeline.draw(3, 1, 1, 0);
+        pipeline.set_textures_and_samplers(ShaderStage::Fragment, &binds(0..5));
+        pipeline.set_textures_and_samplers(ShaderStage::Fragment, &[]);
+        pipeline.set_texture_and_sampler(ShaderStage::Fragment, 9, &texture, None);
+        pipeline.set_textures_and_samplers(ShaderStage::Fragment, &binds(5..6));
+        pipeline.draw(3, 1, 2, 0);
+        renderer.stream.with_batch(|batch| {
+            assert_eq!(batch.cmds.len(), 5);
+            assert_eq!(batch.texture_binds.len(), 6);
+        });
+        let mut expected = vec![("draw", 1), ("batch of binds", 5)];
+        expected.extend(bound(0..5));
+        expected.extend([("bind without sampler", 9), ("batch of binds", 1)]);
+        expected.extend(bound(5..6));
+        expected.push(("draw", 2));
+        assert_eq!(calls(&renderer, &trace), expected);
+
+        // Too many for one call to the backend.
+        pipeline.set_textures_and_samplers(ShaderStage::Fragment, &binds(0..70));
+        let mut expected = Vec::new();
+        for bindings in [0..32, 32..64, 64..70] {
+            expected.push(("batch of binds", bindings.end - bindings.start));
+            expected.extend(bound(bindings));
+        }
+        assert_eq!(calls(&renderer, &trace), expected);
+    }
+
+    #[test]
+    fn a_snapshot_runs_before_the_sync_it_belongs_to() {
+        let log = Log::default();
+        let (renderer, trace) = traced(&log);
+        let handle = BufferHandle::from_raw(7);
+        let (retired, snapshots) = channel();
+        let snapshot = |renderer: &ThreadedRenderer<Stub>, sync_id| {
+            let retired = retired.clone();
+            let on_retire = Box::new(move |data: &[u8]| {
+                retired.send((sync_id, data.to_vec())).expect("receiver");
+            });
+            renderer.snapshot_buffer_for_readback(handle, 0x40, 3, sync_id, on_retire)
+        };
+
+        renderer.pipeline().draw(3, 1, 1, 0);
+        assert!(snapshot(&renderer, 5));
+        renderer.create_sync(5, true);
+        assert!(snapshot(&renderer, 6));
+        renderer.create_sync(6, false);
+        renderer.wait_sync(6);
+        assert_eq!(
+            calls(&renderer, &trace),
+            [
+                ("draw", 1),
+                ("snapshot", 5),
+                ("sync", 5),
+                ("snapshot", 6),
+                ("sync", 6)
+            ]
+        );
+        let bytes = vec![0xAB; 3];
+        assert_eq!(
+            snapshots.try_iter().collect::<Vec<_>>(),
+            [(5, bytes.clone()), (6, bytes)]
+        );
+
+        // Not queued if it cannot run, or without the hooks to make use of it.
+        renderer.shutdown();
+        assert!(!snapshot(&renderer, 7));
+        let plain = ThreadedRenderer::from_existing(stub(&log));
+        assert!(!snapshot(&plain, 7));
+        assert_eq!(snapshots.try_iter().count(), 0);
+    }
+
+    #[test]
+    fn graphics_prewarming_is_forwarded_if_it_can_run_off_the_render_thread() {
+        let info = || ShaderInfo {
+            fragment_output_map: 0,
+            resource_layout: ResourceLayout {
+                sets: Vec::new(),
+                set_usages: Vec::new(),
+            },
+            pipeline_state: None,
+            from_cache: false,
+            uses_hmma: false,
+        };
+        let log = Log::default();
+        let (renderer, trace) = traced(&log);
+        let program = renderer.create_program(&[], info());
+        // The render thread is stuck, so this would hang if it waited for it.
+        let release = block(&renderer);
+        program.prewarm_graphics_pipeline(4);
+        program.prewarm_graphics_pipeline_background(2);
+        assert_eq!(
+            *trace.lock().expect("trace"),
+            [("prewarm", 4), ("background prewarm", 2)]
+        );
+        drop(release);
+
+        let backend = stub(&log);
+        let trace = Arc::clone(&backend.trace);
+        let plain = ThreadedRenderer::from_existing(backend);
+        let program = plain.create_program(&[], info());
+        program.prewarm_graphics_pipeline(4);
+        program.prewarm_graphics_pipeline_background(2);
+        assert_eq!(calls(&plain, &trace).len(), 0);
+    }
+
+    #[test]
+    fn update_counters_short_circuits_and_deduplicates_when_not_claimed() {
+        let log = Log::default();
+        let backend = stub(&log);
+        let trace = Arc::clone(&backend.trace);
+        let ready = Arc::new(AtomicBool::new(false));
+        let claim = Arc::new(AtomicBool::new(false));
+        let resolved_gen = Arc::new(std::sync::atomic::AtomicU64::new(7));
+        let ready_hook = Arc::clone(&ready);
+        let claim_hook = Arc::clone(&claim);
+        let gen_hook = Arc::clone(&resolved_gen);
+        let hooks = DirectBackendHooks {
+            wait_sync: Arc::new(|_| {}),
+            note_guest_sync_waiter: Arc::new(|_| {}),
+            get_current_sync: Arc::new(|| 0),
+            background_action: Arc::new(|action, _| action()),
+            get_buffer_data_synced: Arc::new(|_, _, _| Vec::new()),
+            get_buffer_device_address: Arc::new(|_| Some(0)),
+            get_stream_buffer_mapped_ptr: Arc::new(|_| None),
+            vram_usage_mib: Arc::new(|| (0, 0)),
+            vram_spill_bytes: Arc::new(|| 0),
+            vram_suballocator_free_bytes: Arc::new(|| 4096),
+            is_foreground_pso_compiling: Arc::new(|| false),
+            has_ready_counters: Arc::new(move || ready_hook.load(Ordering::Acquire)),
+            try_claim_counter_update: Arc::new(move || claim_hook.swap(false, Ordering::AcqRel)),
+            resolved_counter_generation: Arc::new(move || gen_hook.load(Ordering::Acquire)),
+            flush_caches: Arc::new(|| {}),
+            begin_shutdown: Arc::new(|| {}),
+            finish_caches: Arc::new(|| {}),
+        };
+        let renderer = ThreadedRenderer::from_existing_with_hooks(backend, Some(hooks));
+
+        assert!(!renderer.has_ready_counters());
+        assert_eq!(renderer.resolved_counter_generation(), 7);
+        for _ in 0..8 {
+            renderer.update_counters();
+        }
+        assert_eq!(calls(&renderer, &trace), []);
+
+        ready.store(true, Ordering::Release);
+        claim.store(true, Ordering::Release);
+        resolved_gen.store(8, Ordering::Release);
+        assert!(renderer.has_ready_counters());
+        assert_eq!(renderer.resolved_counter_generation(), 8);
+        // Burst of 8 update_counters() calls while only 1 claim is available must
+        // enqueue exactly one `RenderCmd::UpdateCounters`.
+        for _ in 0..8 {
+            renderer.update_counters();
+        }
+        assert_eq!(calls(&renderer, &trace), [("update_counters", 0)]);
+    }
+
+    #[test]
+    fn wait_sync_guest_waiter_guard_tracks_wait_and_unwinds_safely() {
+        use std::sync::atomic::AtomicI32;
+
+        let log = Log::default();
+        let backend = stub(&log);
+        let waiters = Arc::new(AtomicI32::new(0));
+        let observed_during_wait = Arc::new(AtomicI32::new(0));
+        let should_panic = Arc::new(AtomicBool::new(false));
+
+        let waiters_note = Arc::clone(&waiters);
+        let waiters_in_wait = Arc::clone(&waiters);
+        let observed_in_wait = Arc::clone(&observed_during_wait);
+        let panic_in_wait = Arc::clone(&should_panic);
+
+        let hooks = DirectBackendHooks {
+            wait_sync: Arc::new(move |_| {
+                observed_in_wait.store(waiters_in_wait.load(Ordering::Acquire), Ordering::Release);
+                assert!(!panic_in_wait.load(Ordering::Acquire), "simulated panic");
+            }),
+            note_guest_sync_waiter: Arc::new(move |delta| {
+                waiters_note.fetch_add(delta, Ordering::AcqRel);
+            }),
+            get_current_sync: Arc::new(|| 0),
+            background_action: Arc::new(|action, _| action()),
+            get_buffer_data_synced: Arc::new(|_, _, _| Vec::new()),
+            get_buffer_device_address: Arc::new(|_| Some(0)),
+            get_stream_buffer_mapped_ptr: Arc::new(|_| None),
+            vram_usage_mib: Arc::new(|| (0, 0)),
+            vram_spill_bytes: Arc::new(|| 0),
+            vram_suballocator_free_bytes: Arc::new(|| 4096),
+            is_foreground_pso_compiling: Arc::new(|| false),
+            has_ready_counters: Arc::new(|| true),
+            try_claim_counter_update: Arc::new(|| true),
+            resolved_counter_generation: Arc::new(|| u64::MAX),
+            flush_caches: Arc::new(|| {}),
+            begin_shutdown: Arc::new(|| {}),
+            finish_caches: Arc::new(|| {}),
+        };
+        let renderer = ThreadedRenderer::from_existing_with_hooks(backend, Some(hooks));
+
+        // Normal wait: counter is 1 throughout `wait_sync_created` + `hooks.wait_sync`
+        // and returns to 0 on exit.
+        renderer.create_sync(1, true);
+        renderer.wait_sync(1);
+        assert_eq!(observed_during_wait.load(Ordering::Acquire), 1);
+        assert_eq!(waiters.load(Ordering::Acquire), 0);
+
+        // Unwind safety: if `hooks.wait_sync` panics, `Drop` still decrements to 0.
+        should_panic.store(true, Ordering::Release);
+        renderer.create_sync(2, true);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            renderer.wait_sync(2);
+        }));
+        assert!(caught.is_err());
+        assert_eq!(waiters.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn set_buffer_data_batch_cpu_sync_owned_replays_zero_copy_spans() {
+        let log = Log::default();
+        let (renderer, trace) = traced(&log);
+        let bytes = Arc::new(vec![10u8, 20, 30, 40, 50, 60, 70, 80]);
+        let spans = [(0i32, 0u32, 2u32), (16, 3, 2), (64, 6, 2)];
+
+        renderer.set_buffer_data_batch_cpu_sync_owned(
+            BufferHandle::from_raw(1),
+            Arc::clone(&bytes),
+            &spans,
+        );
+        // Empty spans are ignored without queueing a command.
+        renderer.set_buffer_data_batch_cpu_sync_owned(
+            BufferHandle::from_raw(1),
+            Arc::clone(&bytes),
+            &[],
+        );
+
+        assert_eq!(
+            calls(&renderer, &trace),
+            [("cpu write", 10), ("cpu write", 40), ("cpu write", 70)]
+        );
+        assert_eq!(
+            Arc::strong_count(&bytes),
+            1,
+            "CommandBatch::clear must release shared Arc<Vec<u8>> after replay"
+        );
+    }
+
+    #[test]
+    fn direct_reads_safe_recycles_counter_slots_without_extra_allocations() {
+        let log = Log::default();
+        let (renderer, _trace) = traced(&log);
+
+        let first = renderer.report_counter(CounterType::SamplesPassed, 1.0, false);
+        let first_ptr = Arc::as_ptr(first.slot());
+        // Drain the render thread so `ReportCounter` populates and releases its clone.
+        let _ = renderer.program_count();
+        assert!(first.slot().get().is_some());
+        drop(first);
+
+        // Next `report_counter` must reuse the exact cleared `AsyncCounterSlot`
+        // from the lock-free pool rather than allocating a fresh `Arc<OnceLock<_>>`.
+        let second = renderer.report_counter(CounterType::SamplesPassed, 1.0, false);
+        assert_eq!(
+            Arc::as_ptr(second.slot()),
+            first_ptr,
+            "counter_slot_pool must recycle cleared AsyncCounterSlot allocations"
+        );
+        let _ = renderer.program_count();
+        assert!(second.slot().get().is_some());
+    }
+
+    #[test]
+    fn immediate_report_counter_advances_resolved_generation_without_update_counters() {
+        let log = Log::default();
+        let backend = stub(&log);
+        backend.immediate_counter.store(42, Ordering::Release);
+        let trace = Arc::clone(&backend.trace);
+        let hooks = DirectBackendHooks {
+            wait_sync: Arc::new(|_| {}),
+            note_guest_sync_waiter: Arc::new(|_| {}),
+            get_current_sync: Arc::new(|| 0),
+            background_action: Arc::new(|action, _| action()),
+            get_buffer_data_synced: Arc::new(|_, _, _| Vec::new()),
+            get_buffer_device_address: Arc::new(|_| Some(0)),
+            get_stream_buffer_mapped_ptr: Arc::new(|_| None),
+            vram_usage_mib: Arc::new(|| (0, 0)),
+            vram_spill_bytes: Arc::new(|| 0),
+            vram_suballocator_free_bytes: Arc::new(|| 4096),
+            is_foreground_pso_compiling: Arc::new(|| false),
+            has_ready_counters: Arc::new(|| false),
+            try_claim_counter_update: Arc::new(|| false),
+            resolved_counter_generation: Arc::new(|| 10),
+            flush_caches: Arc::new(|| {}),
+            begin_shutdown: Arc::new(|| {}),
+            finish_caches: Arc::new(|| {}),
+        };
+        let renderer = ThreadedRenderer::from_existing_with_hooks(backend, Some(hooks));
+
+        assert_eq!(renderer.resolved_counter_generation(), 10);
+        let ev1 = renderer.report_counter(CounterType::SamplesPassed, 1.0, false);
+        let ev2 = renderer.report_counter(CounterType::SamplesPassed, 1.0, false);
+        // Sync with render thread so the batch containing both immediate
+        // `ReportCounter` commands finishes executing.
+        let _ = renderer.program_count();
+
+        // Both slots are populated and `resolved_counter_generation()` advanced
+        // directly on `gal-render` with ZERO `RenderCmd::UpdateCounters` pushed.
+        assert_eq!(ev1.poll_result(), Some(42));
+        assert_eq!(ev2.poll_result(), Some(42));
+        assert!(renderer.resolved_counter_generation() > 10);
+        renderer.update_counters();
+        assert_eq!(calls(&renderer, &trace), []);
+    }
+
+    #[test]
+    fn report_counter_arc_recycles_whole_arc_preserves_downcast_and_skips_invalid_cmd() {
+        let log = Log::default();
+        let (renderer, _trace) = traced(&log);
+
+        let ReportedCounter::Pending(first) =
+            renderer.report_counter_arc(CounterType::SamplesPassed, 1.0, false)
+        else {
+            panic!("ThreadedRenderer::report_counter_arc must return Pending");
+        };
+        let first_ev = first
+            .as_any()
+            .and_then(|a| a.downcast_ref::<ThreadedCounterEvent<Stub>>())
+            .expect("pooled counter must downcast to ThreadedCounterEvent");
+        let first_ptr = std::ptr::from_ref(first_ev);
+        let first_slot_ptr = Arc::as_ptr(first_ev.slot());
+        // Drain the render thread so `ReportCounter` populates and releases its slot clone.
+        let _ = renderer.program_count();
+        first.set_invalid(true);
+        assert!(first.invalid());
+        first.recycle();
+
+        // Next `report_counter_arc` reuses the exact same `Arc<ThreadedCounterEvent>`
+        // and `AsyncCounterSlot` with `invalid` reset to `false`.
+        let ReportedCounter::Pending(second) =
+            renderer.report_counter_arc(CounterType::SamplesPassed, 1.0, false)
+        else {
+            panic!("expected Pending");
+        };
+        let second_ev = second
+            .as_any()
+            .and_then(|a| a.downcast_ref::<ThreadedCounterEvent<Stub>>())
+            .expect("downcast");
+        assert_eq!(std::ptr::from_ref(second_ev), first_ptr);
+        assert_eq!(Arc::as_ptr(second_ev.slot()), first_slot_ptr);
+        assert!(!second.invalid());
+
+        let _ = renderer.program_count();
+        second.recycle();
+        // Verify shutdown + drop releases every pooled handle cleanly (zero Arc cycles).
+        let stream_weak = Arc::downgrade(&renderer.stream);
+        drop(renderer);
+        assert!(
+            stream_weak.upgrade().is_none(),
+            "dropping ThreadedRenderer must not retain pooled Arc<BatchStream> cycles"
+        );
     }
 }

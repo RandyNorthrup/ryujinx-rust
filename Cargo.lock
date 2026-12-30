@@ -5228,6 +5228,7 @@ dependencies = [
  "bitflags 2.13.2",
  "byteorder",
  "crossbeam",
+ "libc",
  "mockall",
  "parking_lot",
  "ryujinx-common",
@@ -5241,6 +5242,11 @@ dependencies = [
  "bitflags 2.13.2",
  "brotli",
  "byteorder",
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-jit",
+ "cranelift-module",
+ "cranelift-native",
  "crossbeam",
  "flate2",
  "mockall",
@@ -5385,6 +5391,7 @@ dependencies = [
  "ryujinx-graphics-texture",
  "thiserror 2.0.24",
  "tracing",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5514,6 +5521,7 @@ name = "ryujinx-kernel"
 version = "0.5.0"
 dependencies = [
  "bitflags 2.13.2",
+ "parking_lot",
  "proptest",
  "ryujinx-common",
  "ryujinx-horizon-common",

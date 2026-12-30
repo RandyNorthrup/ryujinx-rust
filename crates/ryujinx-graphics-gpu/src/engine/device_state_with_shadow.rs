@@ -10,7 +10,7 @@ use super::shadow_state::{IShadowState, shadow_ram_control_mode};
 
 /// First register byte offset covered by shadow RAM; lower registers are
 /// always written straight through.
-const SHADOW_TRACKED_START: i32 = 0x200;
+pub(crate) const SHADOW_TRACKED_START: i32 = 0x200;
 
 /// Device state with additional shadow state for MME method tracking/replay.
 ///
@@ -30,6 +30,28 @@ impl<T: Send + Sync + IShadowState> DeviceStateWithShadow<T> {
             shadow_state: DeviceState::new(),
             shadow_ram_control: shadow_ram_control_mode(0),
         }
+    }
+
+    /// Current MME shadow-RAM control mode.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn shadow_ram_control(&self) -> SetMmeShadowRamControlMode {
+        self.shadow_ram_control
+    }
+
+    /// Direct mutable pointers to the live register file and shadow RAM, plus
+    /// the current shadow-RAM control mode, for native MME JIT register
+    /// windows.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn window_pointers(
+        &mut self,
+    ) -> (*mut i32, *mut i32, SetMmeShadowRamControlMode) {
+        (
+            self.state.as_mut_ptr(),
+            self.shadow_state.as_mut_ptr(),
+            self.shadow_ram_control,
+        )
     }
 
     /// Reads a register value at the given byte offset.
@@ -72,20 +94,44 @@ impl<T: Send + Sync + IShadowState> DeviceStateWithShadow<T> {
     /// - `MethodReplay`: read from shadow, write to state.
     #[inline]
     pub fn write_with_redundancy_check(&mut self, offset: i32, value: i32) -> bool {
-        let value = if self.shadow_ram_control == SetMmeShadowRamControlMode::MethodPassthrough
+        let idx = offset as usize / 4;
+        let count = self.state.register_count();
+        if idx >= count {
+            return false;
+        }
+        let live_ptr = self.state.as_mut_ptr();
+        let shadow_ptr = self.shadow_state.as_mut_ptr();
+        let actual = if self.shadow_ram_control == SetMmeShadowRamControlMode::MethodPassthrough
             || offset < SHADOW_TRACKED_START
         {
             value
         } else if self.shadow_ram_control == SetMmeShadowRamControlMode::MethodReplay {
-            self.shadow_state.read(offset)
+            // SAFETY: `idx < count`, valid within the zero-initialized shadow register file.
+            unsafe { *shadow_ptr.add(idx) }
         } else {
             // MethodTrack / MethodTrackWithFilter
-            self.shadow_state.write(offset, value);
+            // SAFETY: `idx < count`, valid within the zero-initialized shadow register file.
+            unsafe {
+                let shadow_slot = &mut *shadow_ptr.add(idx);
+                if *shadow_slot != value {
+                    *shadow_slot = value;
+                }
+            }
             value
         };
-        let changed = self.state.write_with_redundancy_check(offset, value);
+        // SAFETY: `idx < count`, valid within the live register file; `DeviceStateWithShadow`
+        // never registers `DeviceState` write callbacks.
+        let changed = unsafe {
+            let live_slot = &mut *live_ptr.add(idx);
+            if *live_slot == actual {
+                false
+            } else {
+                *live_slot = actual;
+                true
+            }
+        };
         if offset as usize == T::SHADOW_RAM_CONTROL_OFFSET {
-            self.shadow_ram_control = shadow_ram_control_mode(self.state.read(offset));
+            self.shadow_ram_control = shadow_ram_control_mode(actual);
         }
         changed
     }
@@ -98,28 +144,58 @@ impl<T: Send + Sync + IShadowState> DeviceStateWithShadow<T> {
     /// per word, but resolves the shadow RAM mode once for the whole burst.
     #[inline]
     pub fn write_increasing(&mut self, offset: i32, data: &[i32], mut on_changed: impl FnMut(i32)) {
-        let end = offset as usize + data.len() * 4;
+        if data.is_empty() {
+            return;
+        }
+        let start_idx = offset as usize / 4;
+        let count = self.state.register_count();
+        let end = (offset as usize).saturating_add(data.len().saturating_mul(4));
         let sets_mode = (offset as usize..end).contains(&T::SHADOW_RAM_CONTROL_OFFSET);
-        let offsets = (offset..).step_by(4);
+        let in_bounds = offset >= 0 && start_idx.saturating_add(data.len()) <= count;
 
-        if !sets_mode && self.shadow_ram_control == SetMmeShadowRamControlMode::MethodPassthrough {
-            for (reg, &value) in offsets.zip(data) {
-                if self.state.write_with_redundancy_check(reg, value) {
-                    on_changed(reg);
+        if in_bounds
+            && !sets_mode
+            && self.shadow_ram_control == SetMmeShadowRamControlMode::MethodPassthrough
+        {
+            let live_ptr = self.state.as_mut_ptr();
+            // SAFETY: `start_idx + data.len() <= count`; `DeviceStateWithShadow`
+            // never registers `DeviceState` write callbacks.
+            let live =
+                unsafe { core::slice::from_raw_parts_mut(live_ptr.add(start_idx), data.len()) };
+            for (i, (slot, &value)) in live.iter_mut().zip(data).enumerate() {
+                if *slot != value {
+                    *slot = value;
+                    on_changed(offset + (i as i32) * 4);
                 }
             }
-        } else if !sets_mode && offset >= SHADOW_TRACKED_START && self.shadow_ram_control.is_track()
+        } else if in_bounds
+            && !sets_mode
+            && offset >= SHADOW_TRACKED_START
+            && self.shadow_ram_control.is_track()
         {
-            for (reg, &value) in offsets.zip(data) {
-                self.shadow_state.write(reg, value);
-                if self.state.write_with_redundancy_check(reg, value) {
-                    on_changed(reg);
+            let live_ptr = self.state.as_mut_ptr();
+            let shadow_ptr = self.shadow_state.as_mut_ptr();
+            // SAFETY: `start_idx + data.len() <= count`; `live` and `shadow` are
+            // disjoint fields of `self`.
+            let live =
+                unsafe { core::slice::from_raw_parts_mut(live_ptr.add(start_idx), data.len()) };
+            let shadow =
+                unsafe { core::slice::from_raw_parts_mut(shadow_ptr.add(start_idx), data.len()) };
+            for (i, ((live_slot, shadow_slot), &value)) in
+                live.iter_mut().zip(shadow.iter_mut()).zip(data).enumerate()
+            {
+                if *shadow_slot != value {
+                    *shadow_slot = value;
+                }
+                if *live_slot != value {
+                    *live_slot = value;
+                    on_changed(offset + (i as i32) * 4);
                 }
             }
         } else {
             // Replay, a burst that changes the mode part-way, or one that
             // straddles the untracked range: decide per register.
-            for (reg, &value) in offsets.zip(data) {
+            for (reg, &value) in (offset..).step_by(4).zip(data) {
                 if self.write_with_redundancy_check(reg, value) {
                     on_changed(reg);
                 }

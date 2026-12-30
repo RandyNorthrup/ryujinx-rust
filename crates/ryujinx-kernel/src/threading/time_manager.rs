@@ -22,15 +22,18 @@
 //! stale firing by its wait generation need not unschedule at all.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
-use std::sync::{Arc, Condvar, Mutex};
+use std::collections::BinaryHeap;
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+
+use parking_lot::{Condvar, Mutex};
 
 use ryujinx_common::performance_counter::PerformanceCounter;
 use ryujinx_common::system_interop::HighResSleepTimer;
 
 use super::ThreadId;
+use super::fast_collections::FastIntMap;
 
 /// Maximum per-wait condvar timeout so huge guest deadlines never overflow OS
 /// wait primitives while still waking promptly when new timers are scheduled.
@@ -65,7 +68,7 @@ struct TimerState {
     /// Every scheduled wake, nearest deadline first, stale ones included.
     waiters: BinaryHeap<Reverse<WaitingObject>>,
     /// Each thread's live wake, by `sequence`; an entry not named here is stale.
-    live: HashMap<ThreadId, u64>,
+    live: FastIntMap<ThreadId, u64>,
     next_sequence: u64,
     /// Earliest guest-virtual deadline the worker is currently sleeping until
     /// (`u64::MAX` when idle, `0` when actively running/recomputing).
@@ -77,7 +80,7 @@ impl TimerState {
     fn new() -> Self {
         Self {
             waiters: BinaryHeap::new(),
-            live: HashMap::new(),
+            live: FastIntMap::default(),
             next_sequence: 0,
             worker_sleeping_until_ns: u64::MAX,
             keep_running: true,
@@ -204,7 +207,7 @@ impl KTimeManager {
         let timeout_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
         let deadline_guest_ns = guest_now.saturating_add(timeout_ns);
         let should_notify = {
-            let mut state = self.shared.state.lock().expect("timer state");
+            let mut state = self.shared.state.lock();
             state.schedule(tid, generation, deadline_guest_ns);
             deadline_guest_ns < state.worker_sleeping_until_ns
         };
@@ -217,19 +220,10 @@ impl KTimeManager {
 
     /// Cancel any pending wake for `tid` (mirrors `UnscheduleFutureInvocation`).
     /// Called once a thread is woken by a signal so its timer does not also fire.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the timer state lock is poisoned (a worker-thread panic).
     pub fn unschedule_future_invocation(&self, tid: ThreadId) {
         // No notify needed: removing a waiter only ever lengthens the next sleep,
         // which the worker re-evaluates when it next wakes.
-        self.shared
-            .state
-            .lock()
-            .expect("timer state")
-            .live
-            .remove(&tid);
+        self.shared.state.lock().live.remove(&tid);
     }
 }
 
@@ -242,7 +236,7 @@ impl KTimeManager {
 /// and automatically defers timers across cold-boot JIT bursts without polling.
 fn run(shared: &Arc<Shared>, on_time_up: impl Fn(ThreadId, u64)) {
     let fine_timer = HighResSleepTimer::new();
-    let mut state = shared.state.lock().expect("timer state");
+    let mut state = shared.state.lock();
     loop {
         if !state.keep_running {
             return;
@@ -251,7 +245,7 @@ fn run(shared: &Arc<Shared>, on_time_up: impl Fn(ThreadId, u64)) {
             None => {
                 // Nothing scheduled: sleep until a schedule (or stop) notifies us.
                 state.worker_sleeping_until_ns = u64::MAX;
-                state = shared.cvar.wait(state).expect("timer wait");
+                shared.cvar.wait(&mut state);
                 state.worker_sleeping_until_ns = 0;
             }
             Some(deadline_guest_ns) => {
@@ -260,11 +254,9 @@ fn run(shared: &Arc<Shared>, on_time_up: impl Fn(ThreadId, u64)) {
                 if remaining_ns > FINE_WAIT_NS {
                     let wait_ns = (remaining_ns - COARSE_WAIT_MARGIN_NS).min(MAX_WAIT_SLICE_NS);
                     state.worker_sleeping_until_ns = deadline_guest_ns;
-                    let (next_state, _) = shared
+                    let _ = shared
                         .cvar
-                        .wait_timeout(state, Duration::from_nanos(wait_ns))
-                        .expect("timer wait_timeout");
-                    state = next_state;
+                        .wait_for(&mut state, Duration::from_nanos(wait_ns));
                     state.worker_sleeping_until_ns = 0;
                 } else if remaining_ns > 0 {
                     // The lock is dropped and the heap re-read afterward, so a
@@ -273,13 +265,13 @@ fn run(shared: &Arc<Shared>, on_time_up: impl Fn(ThreadId, u64)) {
                     fine_timer.sleep(Duration::from_nanos(
                         remaining_ns.clamp(*FINE_SLICE_NS.start(), *FINE_SLICE_NS.end()),
                     ));
-                    state = shared.state.lock().expect("timer state");
+                    state = shared.state.lock();
                 } else if let Some(waiter) = state.pop_next() {
                     // Fire with the lock released: the callback may take the kernel
                     // lock / unpark, and must not contend the timer's own state.
                     drop(state);
                     on_time_up(waiter.thread, waiter.generation);
-                    state = shared.state.lock().expect("timer state");
+                    state = shared.state.lock();
                 }
             }
         }
@@ -289,7 +281,7 @@ fn run(shared: &Arc<Shared>, on_time_up: impl Fn(ThreadId, u64)) {
 impl Drop for KTimeManager {
     fn drop(&mut self) {
         {
-            let mut state = self.shared.state.lock().expect("timer state");
+            let mut state = self.shared.state.lock();
             state.keep_running = false;
         }
         self.shared.cvar.notify_all();

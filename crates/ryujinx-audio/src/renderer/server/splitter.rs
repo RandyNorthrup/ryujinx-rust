@@ -118,6 +118,8 @@ impl DestinationLayout {
 pub struct SplitterContext {
     destinations: Vec<SplitterDestinationState>,
     splitters: Vec<SplitterState>,
+    /// Bumped whenever an update changes which mixes a splitter feeds.
+    topology_generation: u64,
 }
 
 impl SplitterContext {
@@ -127,7 +129,16 @@ impl SplitterContext {
         Self {
             destinations: vec![SplitterDestinationState::default(); destination_count],
             splitters: vec![SplitterState::default(); splitter_count],
+            topology_generation: 0,
         }
+    }
+
+    /// A counter that changes whenever an update rewires a splitter (its
+    /// destination list, or a destination's target mix or in-use flag), so
+    /// callers can cache anything derived from the routing graph.
+    #[must_use]
+    pub const fn topology_generation(&self) -> u64 {
+        self.topology_generation
     }
 
     /// The splitter with id `id`, if any.
@@ -224,20 +235,26 @@ impl SplitterContext {
             *offset += SplitterInParameter::SIZE;
 
             let count = usize::try_from(parameter.destination_count.max(0)).unwrap_or(0);
-            let mut destination_ids = Vec::with_capacity(count);
-            for _ in 0..count {
-                let id = read_i32(section, *offset);
-                *offset += 4;
-                if let Ok(index) = usize::try_from(id) {
-                    destination_ids.push(index);
-                }
-            }
-            *offset += 0xC; // unused/unknown trailer after the destination ids
+            let destination_ids = section
+                .get(*offset..)
+                .unwrap_or(&[])
+                .chunks_exact(4)
+                .take(count)
+                .filter_map(|id| usize::try_from(read_i32(id, 0)).ok());
+            // The ids, then an unused/unknown trailer.
+            *offset += count * 4 + 0xC;
 
             if let Ok(id) = usize::try_from(parameter.id) {
                 if let Some(splitter) = self.splitters.get_mut(id) {
                     splitter.sample_rate = parameter.sample_rate;
-                    splitter.destination_ids = destination_ids;
+                    if !destination_ids
+                        .clone()
+                        .eq(splitter.destination_ids.iter().copied())
+                    {
+                        splitter.destination_ids.clear();
+                        splitter.destination_ids.extend(destination_ids);
+                        self.topology_generation = self.topology_generation.wrapping_add(1);
+                    }
                 }
             }
         }
@@ -302,6 +319,11 @@ impl SplitterContext {
             if let Ok(index) = usize::try_from(id) {
                 if let Some(destination) = self.destinations.get_mut(index) {
                     let newly_used = is_used && !destination.is_used;
+                    if destination.destination_mix_id != destination_mix_id
+                        || destination.is_used != is_used
+                    {
+                        self.topology_generation = self.topology_generation.wrapping_add(1);
+                    }
                     destination.destination_mix_id = destination_mix_id;
                     destination.is_used = is_used;
                     destination.mix_volume = mix_volume;

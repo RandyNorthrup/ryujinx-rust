@@ -7,8 +7,10 @@
 pub mod address_arbiter;
 pub mod critical_section;
 pub mod event;
+pub(crate) mod fast_collections;
 pub mod priority_queue;
 pub mod scheduler;
+pub mod sync_shards;
 pub mod synchronization;
 pub mod thread;
 pub mod thread_context;
@@ -21,6 +23,7 @@ pub use critical_section::KCriticalSection;
 pub use event::{KEvent, KReadableEvent};
 pub use priority_queue::{KPriorityQueue, PRIORITIES_COUNT, ThreadId};
 pub use scheduler::KScheduler;
+pub use sync_shards::{CondVarWaitOutcome, CondVarWaitRequest, KernelSyncHooks, SyncTable};
 pub use synchronization::{WaitResult, wait_synchronization};
 pub use thread::{KThread, LOWEST_PRIORITY};
 pub use thread_context::KThreadContext;

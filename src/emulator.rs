@@ -58,9 +58,19 @@ use crate::config::{
 };
 use crate::discord::DiscordRpcGuard;
 use crate::test_harness::{
-    AudioMetrics, AudioMetricsSnapshot, HarnessOutcome, MetricsAudioDriver, TestHarnessConfig,
-    TestRunReport, compute_in_game_stats, spawn_monitor, write_frametime_csv, write_report_json,
+    AudioMetrics, AudioMetricsSnapshot, HarnessOutcome, InputSampler, MetricsAudioDriver,
+    SharedInputRecorder, TestHarnessConfig, TestRunReport, compute_in_game_stats, spawn_monitor,
+    write_frametime_csv, write_report_json,
 };
+
+/// Scripted/timed headless harness sessions must be hermetic so live host
+/// gamepads, DSU servers, or keyboard focus cannot inject stray Start/Plus or
+/// stick events mid-benchmark. Live human controller recording
+/// (`--record-input-script`) must NEVER enable hermetic input!
+const fn should_use_hermetic_input(harness: &TestHarnessConfig, exec_cap_ms: Option<u64>) -> bool {
+    harness.record_input_script.is_none()
+        && (harness.input_script.is_some() || exec_cap_ms.is_some())
+}
 
 /// Supported Switch / Switch 2 ROM and homebrew file extensions.
 pub const ROM_EXTENSIONS: &[&str] = &["nsp", "xci", "nsz", "nup", "nro", "nso"];
@@ -598,6 +608,8 @@ pub struct PreparedSession {
     pub final_shot_req: Arc<std::sync::atomic::AtomicBool>,
     /// Live Atmosphère cheat engine handle (supports mid-game `F2` hot-reload).
     pub cheats: Option<Arc<CheatEngineHandle>>,
+    /// Lock-light shared live controller input recorder handle.
+    pub input_recorder: SharedInputRecorder,
     harness: TestHarnessConfig,
     exec: SysmoduleExecutor,
     host: ServiceHost,
@@ -662,10 +674,15 @@ impl PreparedSession {
                     .ok()
             })
             .flatten();
-        let gilrs_preinit = std::thread::Builder::new()
-            .name("gilrs-preinit".to_owned())
-            .spawn(GilrsGamepadDriver::new)
-            .ok();
+        let hermetic_input = should_use_hermetic_input(&opts.harness, opts.exec_cap_ms);
+        let gilrs_preinit = (!hermetic_input)
+            .then(|| {
+                std::thread::Builder::new()
+                    .name("gilrs-preinit".to_owned())
+                    .spawn(GilrsGamepadDriver::new)
+                    .ok()
+            })
+            .flatten();
 
         let keys_dir = config.resolve_keys_dir(data_dir, opts.keys_dir.as_deref());
         let mut keys = match &keys_dir {
@@ -824,19 +841,14 @@ impl PreparedSession {
         } else {
             sanitize_res_scale(config.res_scale)
         };
-        let effective_auto_fps = if config.vsync_mode
-            == ryujinx_common::configuration::VSyncMode::Custom
-            && opts.cli_overrides.auto_target_fps.is_none()
-        {
-            crate::config::sanitize_auto_target_fps(config.custom_vsync_interval)
-        } else {
-            crate::config::sanitize_auto_target_fps(config.auto_target_fps)
-        };
         let gfx_config = GraphicsConfig {
             res_scale,
             target_4k: config.target_4k && opts.cli_overrides.resolution_scale.is_none(),
             auto_performance_tune: config.auto_performance_tune,
-            auto_target_fps: effective_auto_fps,
+            auto_target_fps: effective_auto_target_fps(
+                config,
+                opts.cli_overrides.auto_target_fps.is_some(),
+            ),
             max_anisotropy: config.max_anisotropy,
             enable_texture_recompression: config.enable_texture_recompression,
             enable_macro_hle: config.enable_macro_hle,
@@ -869,6 +881,8 @@ impl PreparedSession {
             drop(vk_preinit);
             start_with_backend_and_config(&effective_backend, view.clone(), gfx_config)
         };
+        // Automatic tuning may start below the configured scale.
+        let res_scale = gpu.effective_res_scale();
 
         if let Some(ref vw) = vulkan_window {
             apply_vulkan_window_settings(vw, config);
@@ -917,11 +931,13 @@ impl PreparedSession {
         if !config.active_profile.trim().is_empty() {
             boot_config.keyboard_default_text = Some(config.active_profile.trim().to_owned());
         }
-        let gamepad_res = gilrs_preinit.map_or_else(GilrsGamepadDriver::new, |h| {
-            h.join().unwrap_or_else(|_| GilrsGamepadDriver::new())
-        });
-        if let Ok(driver) = gamepad_res {
-            boot_config.gamepad_driver = Some(Arc::new(driver));
+        if !hermetic_input {
+            let gamepad_res = gilrs_preinit.map_or_else(GilrsGamepadDriver::new, |h| {
+                h.join().unwrap_or_else(|_| GilrsGamepadDriver::new())
+            });
+            if let Ok(driver) = gamepad_res {
+                boot_config.gamepad_driver = Some(Arc::new(driver));
+            }
         }
         boot_config.gpu_syncpoints = Some(gpu.syncpoints());
         boot_config.gpu_backend = Some(Arc::clone(&gpu) as Arc<dyn GpuChannelBackend>);
@@ -934,7 +950,7 @@ impl PreparedSession {
         host.set_docked(config.docked_mode);
 
         let hid_state = host.hid_state();
-        let dsu_client = if config.dsu_enabled {
+        let dsu_client = if !hermetic_input && config.dsu_enabled {
             match ryujinx_input::DsuMotionClient::start(
                 &config.dsu_host,
                 config.dsu_port,
@@ -964,7 +980,7 @@ impl PreparedSession {
         };
         {
             let mut hid = hid_state.lock();
-            hid.keyboard_as_player1 = config.keyboard_as_player1;
+            hid.keyboard_as_player1 = !hermetic_input && config.keyboard_as_player1;
             hid.stick_deadzone = config.stick_deadzone.clamp(0.0, 0.5);
             hid.gyro_sensitivity = config.gyro_sensitivity.clamp(0.1, 4.0);
             hid.rumble_strength = config.rumble_strength.clamp(0.0, 1.0);
@@ -1188,11 +1204,7 @@ impl PreparedSession {
 
         let displays = host.displays();
         let applet = host.applet();
-        let compositor_control = Arc::new(CompositorControl::new(
-            config.vsync_mode,
-            config.custom_vsync_interval,
-            config.turbo_speed_multiplier,
-        ));
+        let compositor_control = Arc::new(compositor_control_for(config, is_switch2));
         let vsync = VsyncCompositor::start_for_displays_with_control(
             host.displays(),
             Arc::clone(&compositor_control),
@@ -1211,6 +1223,15 @@ impl PreparedSession {
         let mut harness = opts.harness.clone();
         if harness.single_screenshot.is_none() {
             harness.single_screenshot = parse_screenshot_env();
+        }
+        let input_recorder = SharedInputRecorder::new();
+        if let Some(ref rec_path) = harness.record_input_script {
+            input_recorder.start(rec_path.clone(), title_id, title_name.clone());
+            tracing::info!(
+                path = %rec_path.display(),
+                title_id = %tid_hex,
+                "armed live controller input recording"
+            );
         }
 
         let discord = DiscordRpcGuard::start(
@@ -1243,6 +1264,7 @@ impl PreparedSession {
             user_channel,
             final_shot_req: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cheats: cheat_engine,
+            input_recorder,
             harness,
             exec,
             host,
@@ -1254,20 +1276,23 @@ impl PreparedSession {
     }
 
     /// Runs the prepared session to completion (blocking until guest exits or
-    /// execution cap expires).
+    /// execution cap expires). `input_sampler` feeds live input to the recorder.
     #[must_use]
-    pub fn run_blocking(self) -> RunReport {
+    pub fn run_blocking(self, input_sampler: InputSampler) -> RunReport {
         let start = std::time::Instant::now();
+        self.input_recorder.reset_origin(start);
         let title_id = self.title_id;
         let title_name = self.title_name;
         let gpu = Arc::clone(&self.gpu);
         let audio_metrics = Arc::clone(&self.audio_metrics);
+        let input_recorder = self.input_recorder;
         let monitor_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let monitor_handle = spawn_monitor(
             self.harness,
             Arc::clone(&gpu),
             self.vulkan_window.as_ref().map(Arc::clone),
             Arc::clone(&self.hid_state),
+            input_sampler.monitor_recorder(&input_recorder),
             Arc::clone(&monitor_done),
             Arc::clone(&self.final_shot_req),
         );
@@ -1277,6 +1302,20 @@ impl PreparedSession {
         let harness_outcome = monitor_handle
             .and_then(|h| h.join().ok())
             .unwrap_or_default();
+        match input_recorder.stop_and_flush() {
+            Ok(Some(summary)) => {
+                tracing::info!(
+                    path = %summary.path.display(),
+                    events = summary.event_count,
+                    duration_ms = summary.duration_ms,
+                    "saved recorded input replay script"
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to save recorded input replay script");
+            }
+        }
         let presented = gpu.presented_frames();
         let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         gpu.stop();
@@ -1299,10 +1338,10 @@ impl PreparedSession {
     /// # Errors
     ///
     /// Returns an error if the OS refuses to spawn the emulation thread.
-    pub fn spawn(self) -> Result<std::thread::JoinHandle<RunReport>> {
+    pub fn spawn(self, input_sampler: InputSampler) -> Result<std::thread::JoinHandle<RunReport>> {
         std::thread::Builder::new()
             .name("Ryujinx.Emulation".to_owned())
-            .spawn(move || self.run_blocking())
+            .spawn(move || self.run_blocking(input_sampler))
             .context("spawn emulation thread")
     }
 }
@@ -1349,11 +1388,12 @@ pub fn run_headless(
         let gpu = Arc::clone(&session.gpu);
         let audio_metrics = Arc::clone(&session.audio_metrics);
         let final_shot_req = Arc::clone(&session.final_shot_req);
+        let input_recorder = session.input_recorder.clone();
         let has_shot_dir = session.harness.screenshot_dir.is_some();
 
         let iter_report = if let Some(overall_deadline) = deadline {
             let stop = Arc::clone(&session.stop);
-            let handle = session.spawn()?;
+            let handle = session.spawn(InputSampler::Monitor)?;
             while !handle.is_finished() && std::time::Instant::now() < overall_deadline {
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -1368,6 +1408,14 @@ pub fn run_headless(
                     while !handle.is_finished() && std::time::Instant::now() < shot_wait {
                         std::thread::sleep(Duration::from_millis(15));
                     }
+                }
+                if let Ok(Some(summary)) = input_recorder.stop_and_flush() {
+                    tracing::info!(
+                        path = %summary.path.display(),
+                        events = summary.event_count,
+                        duration_ms = summary.duration_ms,
+                        "saved recorded input replay script on timeout"
+                    );
                 }
                 stop.store(true, std::sync::atomic::Ordering::Release);
                 let grace = std::time::Instant::now() + Duration::from_secs(15);
@@ -1443,7 +1491,7 @@ pub fn run_headless(
                 }
             }
         } else {
-            session.run_blocking()
+            session.run_blocking(InputSampler::Monitor)
         };
 
         total_presented = total_presented.saturating_add(iter_report.presented_frames);
@@ -1557,6 +1605,32 @@ pub fn run_headless(
     }
 
     Ok(report)
+}
+
+/// The frame rate Auto-Adjust Performance aims for: `config.auto_target_fps`,
+/// whatever the `VSync` mode. A slower Custom refresh rate caps the title below it
+/// though, and lowering the resolution cannot change that, so aim for the cap
+/// instead unless the target was given `explicit`ly on the command line.
+fn effective_auto_target_fps(config: &EmulatorConfig, explicit: bool) -> u32 {
+    let target = crate::config::sanitize_auto_target_fps(config.auto_target_fps);
+    if explicit || config.vsync_mode != ryujinx_common::configuration::VSyncMode::Custom {
+        return target;
+    }
+    target.min(crate::config::sanitize_auto_target_fps(
+        config.custom_vsync_interval,
+    ))
+}
+
+/// The live `VSync` / Turbo control block for a title, pacing at the default refresh
+/// rate of its console: 60 Hz, which `set_native_refresh_hz` can raise live up to
+/// the 120 Hz of a Switch 2.
+fn compositor_control_for(config: &EmulatorConfig, is_switch2: bool) -> CompositorControl {
+    CompositorControl::with_native_refresh_hz(
+        config.vsync_mode,
+        VsyncCompositor::native_refresh_hz(is_switch2),
+        config.custom_vsync_interval,
+        config.turbo_speed_multiplier,
+    )
 }
 
 fn apply_vulkan_window_settings(vw: &VulkanWindow, config: &EmulatorConfig) {
@@ -1742,16 +1816,18 @@ fn load_rom_and_storage(
     } else if let Some(loc) = app.nup_romfs.clone() {
         // Serve `.nup` RomFS via positioned file I/O and drop the multi-GB mmap
         // immediately so 15-30 GiB Switch 2 ROMs never bloat process WorkingSet.
-        if let Ok(file) = std::fs::File::open(rom_path) {
-            if let Ok(meta) = file.metadata() {
-                retain_base_map = false;
-                Some(Arc::new(NupRomFsStorage::from_file(loc, file, meta.len())))
-            } else {
-                Some(Arc::new(NupRomFsStorage::new(loc, Arc::clone(&base_map))))
-            }
-        } else {
-            Some(Arc::new(NupRomFsStorage::new(loc, Arc::clone(&base_map))))
-        }
+        Some(
+            NupRomFsStorage::from_path(loc.clone(), rom_path).map_or_else(
+                |_| {
+                    Arc::new(NupRomFsStorage::new(loc, Arc::clone(&base_map)))
+                        as Arc<dyn DataStorage>
+                },
+                |storage| {
+                    retain_base_map = false;
+                    Arc::new(storage) as Arc<dyn DataStorage>
+                },
+            ),
+        )
     } else {
         app.slice_romfs.map(|(off, len)| {
             Arc::new(SliceRomFsStorage::new(off, len, Arc::clone(&base_map)))
@@ -1842,9 +1918,57 @@ mod tests {
 
     use ryujinx_common::configuration::{GraphicsBackend, VSyncMode};
 
-    use super::{CliOverrides, LaunchOptions};
+    use super::{
+        CliOverrides, LaunchOptions, VsyncCompositor, compositor_control_for,
+        effective_auto_target_fps,
+    };
     use crate::config::{EmulatorConfig, GameConfigOverride};
     use crate::test_harness::TestHarnessConfig;
+
+    #[test]
+    fn custom_vsync_does_not_raise_the_auto_tune_target() {
+        let config = |vsync_mode, custom_vsync_interval, auto_target_fps| EmulatorConfig {
+            vsync_mode,
+            custom_vsync_interval,
+            auto_target_fps,
+            ..EmulatorConfig::default()
+        };
+        for target in [30, 60, 90, 120] {
+            assert_eq!(
+                effective_auto_target_fps(&config(VSyncMode::Custom, 120, target), false),
+                target
+            );
+        }
+        // A title capped at 60 Hz would never reach 120 FPS, however low the resolution.
+        let capped = config(VSyncMode::Custom, 60, 120);
+        assert_eq!(effective_auto_target_fps(&capped, false), 60);
+        assert_eq!(effective_auto_target_fps(&capped, true), 120);
+        for vsync_mode in [VSyncMode::Switch, VSyncMode::Unbounded] {
+            assert_eq!(
+                effective_auto_target_fps(&config(vsync_mode, 60, 120), false),
+                120
+            );
+        }
+    }
+
+    #[test]
+    fn switch2_titles_default_to_60_hz_and_switch_live_to_120_hz() {
+        let config = EmulatorConfig {
+            custom_vsync_interval: 90,
+            ..EmulatorConfig::default()
+        };
+        for is_switch2 in [false, true] {
+            let control = compositor_control_for(&config, is_switch2);
+            assert_eq!(control.vsync_mode(), VSyncMode::Switch);
+            assert_eq!(control.native_refresh_hz(), 60);
+            assert_eq!(control.custom_vsync_hz(), 90);
+            assert_eq!(control.effective_pacing(), (false, 16_666_667));
+
+            control.set_native_refresh_hz(VsyncCompositor::SWITCH2_MAX_REFRESH_HZ);
+            assert_eq!(control.native_refresh_hz(), 120);
+            assert_eq!(control.effective_pacing(), (false, 8_333_333));
+        }
+    }
 
     #[test]
     fn effective_config_precedence_global_per_game_cli() {
@@ -1914,5 +2038,16 @@ mod tests {
         assert_ne!(bad_rep.issues, [] as [String; 0]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_input_script_disables_hermetic_input_even_with_exec_cap() {
+        let mut harness = TestHarnessConfig::default();
+        assert!(!super::should_use_hermetic_input(&harness, None));
+        assert!(super::should_use_hermetic_input(&harness, Some(10_000)));
+
+        harness.record_input_script = Some(PathBuf::from("replay.txt"));
+        assert!(!super::should_use_hermetic_input(&harness, None));
+        assert!(!super::should_use_hermetic_input(&harness, Some(10_000)));
     }
 }

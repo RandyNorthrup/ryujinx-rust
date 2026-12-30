@@ -8,6 +8,13 @@
 use super::AddressRange;
 use super::multi_range::MultiRange;
 
+/// Target number of span entries per chunk after a block split.
+const BLOCK_TARGET: usize = 256;
+
+/// Maximum number of span entries per chunk before splitting into two
+/// `BLOCK_TARGET`-entry chunks.
+const BLOCK_MAX: usize = 512;
+
 /// Trait for items stored in a [`MultiRangeList`].
 pub trait MultiRangeItem: Clone + Send + Sync {
     /// The multi-range identifying this item.
@@ -18,27 +25,41 @@ pub trait MultiRangeItem: Clone + Send + Sync {
     }
 }
 
-/// One mapped sub-range of an indexed item, sorted by `start` and augmented
-/// with `prefix_max_end = max_{j <= i} entries[j].end` for O(log N + K) queries.
+/// One mapped sub-range of an indexed item, kept sorted by `start` inside its
+/// block.
 #[derive(Clone, Copy)]
 struct SpanEntry {
     start: u64,
     end: u64,
-    prefix_max_end: u64,
     item_idx: usize,
     is_multi: bool,
 }
 
+/// Compact metadata header for one sorted [`SpanEntry`] block.
+///
+/// Keeping headers contiguous (`~120–400` headers for `30k–100k` spans) keeps
+/// block-level binary searches and `prefix_max_end` pruning in L1d while
+/// capping per-insert/remove shifts to at most [`BLOCK_MAX`] entries.
+#[derive(Clone, Copy)]
+struct BlockHeader {
+    min_start: u64,
+    max_end: u64,
+    prefix_max_end: u64,
+}
+
 /// A collection of items indexed by non-contiguous address ranges.
 ///
-/// Maintains an augmented sorted interval array (`start`, `end`, `prefix_max_end`)
-/// over all mapped sub-ranges so overlap queries run in `O(log N + K)` time
-/// instead of scanning every item linearly.
+/// Maintains a 2-level chunked sorted interval list (`headers` + bounded
+/// `<= 512`-entry blocks) augmented with block-level `max_end` and
+/// `prefix_max_end` so overlap queries run in `O(log(N/B) + K)` and single
+/// inserts/removes shift at most one small L1-resident block instead of
+/// `memmove`-ing the entire array.
 pub struct MultiRangeList<T: MultiRangeItem> {
     items: Vec<Option<T>>,
     free_slots: Vec<usize>,
     live_count: usize,
-    entries: Vec<SpanEntry>,
+    headers: Vec<BlockHeader>,
+    blocks: Vec<Vec<SpanEntry>>,
 }
 
 impl<T: MultiRangeItem> Default for MultiRangeList<T> {
@@ -55,23 +76,208 @@ impl<T: MultiRangeItem> MultiRangeList<T> {
             items: Vec::new(),
             free_slots: Vec::new(),
             live_count: 0,
-            entries: Vec::new(),
+            headers: Vec::new(),
+            blocks: Vec::new(),
         }
     }
 
-    /// Recompute `prefix_max_end` starting from index `from`.
-    fn recompute_prefix_max(&mut self, from: usize) {
+    /// Recompute `prefix_max_end` across `headers[from..]`.
+    fn recompute_header_prefix_max(&mut self, from: usize) {
+        if from >= self.headers.len() {
+            return;
+        }
         let mut cur_max = if from == 0 {
             0
         } else {
-            self.entries[from - 1].prefix_max_end
+            self.headers[from - 1].prefix_max_end
         };
-        for entry in &mut self.entries[from..] {
-            if entry.end > cur_max {
-                cur_max = entry.end;
+        for hdr in &mut self.headers[from..] {
+            if hdr.max_end > cur_max {
+                cur_max = hdr.max_end;
             }
-            entry.prefix_max_end = cur_max;
+            hdr.prefix_max_end = cur_max;
         }
+    }
+
+    /// Recompute `(min_start, max_end)` for non-empty block `block_idx`.
+    fn refresh_block_header(&mut self, block_idx: usize) {
+        let block = &self.blocks[block_idx];
+        let min_start = block[0].start;
+        let mut max_end = 0u64;
+        for entry in block {
+            if entry.end > max_end {
+                max_end = entry.end;
+            }
+        }
+        self.headers[block_idx].min_start = min_start;
+        self.headers[block_idx].max_end = max_end;
+    }
+
+    /// Insert a single span entry, splitting its block if it exceeds [`BLOCK_MAX`],
+    /// and return the block index where `prefix_max_end` may first change.
+    fn insert_span(&mut self, span: SpanEntry) -> usize {
+        if self.blocks.is_empty() {
+            let mut block = Vec::with_capacity(BLOCK_TARGET);
+            block.push(span);
+            self.blocks.push(block);
+            self.headers.push(BlockHeader {
+                min_start: span.start,
+                max_end: span.end,
+                prefix_max_end: span.end,
+            });
+            return 0;
+        }
+
+        let block_idx = self
+            .headers
+            .partition_point(|h| h.min_start <= span.start)
+            .saturating_sub(1);
+        let pos = self.blocks[block_idx].partition_point(|e| e.start < span.start);
+        self.blocks[block_idx].insert(pos, span);
+
+        if self.blocks[block_idx].len() > BLOCK_MAX {
+            let right = self.blocks[block_idx].split_off(BLOCK_TARGET);
+            let right_min = right[0].start;
+            let mut right_max = 0u64;
+            for entry in &right {
+                if entry.end > right_max {
+                    right_max = entry.end;
+                }
+            }
+            self.refresh_block_header(block_idx);
+            self.blocks.insert(block_idx + 1, right);
+            self.headers.insert(
+                block_idx + 1,
+                BlockHeader {
+                    min_start: right_min,
+                    max_end: right_max,
+                    prefix_max_end: right_max,
+                },
+            );
+        } else {
+            if pos == 0 {
+                self.headers[block_idx].min_start = span.start;
+            }
+            if span.end > self.headers[block_idx].max_end {
+                self.headers[block_idx].max_end = span.end;
+            }
+        }
+        block_idx
+    }
+
+    /// Locate the item slot matching `item` via its first mapped sub-range.
+    fn find_item_slot(&self, item: &T) -> Option<usize>
+    where
+        T: PartialEq,
+    {
+        if self.headers.is_empty() {
+            return self
+                .items
+                .iter()
+                .position(|slot| slot.as_ref() == Some(item));
+        }
+        if let Some(first_mapped) = item
+            .range()
+            .ranges()
+            .iter()
+            .find(|r| !r.is_unmapped() && r.size() > 0)
+        {
+            let target_start = first_mapped.address();
+            let first_block = self
+                .headers
+                .partition_point(|h| h.min_start < target_start)
+                .saturating_sub(1);
+            for (b, block) in self.blocks.iter().enumerate().skip(first_block) {
+                if b > first_block && self.headers[b].min_start > target_start {
+                    break;
+                }
+                let lo = block.partition_point(|e| e.start < target_start);
+                for entry in &block[lo..] {
+                    if entry.start != target_start {
+                        break;
+                    }
+                    if self.items[entry.item_idx].as_ref() == Some(item) {
+                        return Some(entry.item_idx);
+                    }
+                }
+            }
+        }
+        self.items
+            .iter()
+            .position(|slot| slot.as_ref() == Some(item))
+    }
+
+    /// Remove one exact `(target_start, target_end, slot)` span using block
+    /// binary search. Returns `Some(dirty_block)` if removed, or `None` if not
+    /// found.
+    fn remove_single_span(
+        &mut self,
+        target_start: u64,
+        target_end: u64,
+        slot: usize,
+    ) -> Option<usize> {
+        if self.headers.is_empty() {
+            return None;
+        }
+        let first_block = self
+            .headers
+            .partition_point(|h| h.min_start < target_start)
+            .saturating_sub(1);
+        for b in first_block..self.blocks.len() {
+            if b > first_block && self.headers[b].min_start > target_start {
+                break;
+            }
+            let lo = self.blocks[b].partition_point(|e| e.start < target_start);
+            let mut found_idx = None;
+            for (rel, entry) in self.blocks[b][lo..].iter().enumerate() {
+                if entry.start != target_start {
+                    break;
+                }
+                if entry.item_idx == slot && entry.end == target_end {
+                    found_idx = Some(lo + rel);
+                    break;
+                }
+            }
+            if let Some(idx) = found_idx {
+                self.blocks[b].remove(idx);
+                if self.blocks[b].is_empty() {
+                    self.blocks.remove(b);
+                    self.headers.remove(b);
+                } else {
+                    let need_max = target_end == self.headers[b].max_end;
+                    if need_max {
+                        self.refresh_block_header(b);
+                    } else if idx == 0 {
+                        self.headers[b].min_start = self.blocks[b][0].start;
+                    }
+                }
+                return Some(b);
+            }
+        }
+        None
+    }
+
+    /// Fallback sweep removing any residual spans for `slot` across all blocks.
+    fn sweep_remove_slot(&mut self, slot: usize) {
+        let mut first_dirty = self.blocks.len();
+        let mut b = 0usize;
+        while b < self.blocks.len() {
+            let old_len = self.blocks[b].len();
+            self.blocks[b].retain(|e| e.item_idx != slot);
+            if self.blocks[b].len() == old_len {
+                b += 1;
+                continue;
+            }
+            first_dirty = first_dirty.min(b);
+            if self.blocks[b].is_empty() {
+                self.blocks.remove(b);
+                self.headers.remove(b);
+            } else {
+                self.refresh_block_header(b);
+                b += 1;
+            }
+        }
+        self.recompute_header_prefix_max(first_dirty);
     }
 
     /// Add an item.
@@ -89,98 +295,52 @@ impl<T: MultiRangeItem> MultiRangeList<T> {
         let Some(stored) = self.items[slot].as_ref() else {
             return;
         };
-        let range = stored.range();
-        let sub_ranges = range.ranges();
+        let sub_ranges = stored.range().ranges();
         let is_multi = sub_ranges.len() > 1;
 
         if !is_multi {
-            if let Some(sub) = sub_ranges.first() {
-                if !sub.is_unmapped() && sub.size() > 0 {
-                    let start = sub.address();
-                    let end = sub.end_address();
-                    let pos = self.entries.partition_point(|e| e.start < start);
-                    self.entries.insert(
-                        pos,
-                        SpanEntry {
-                            start,
-                            end,
-                            prefix_max_end: end,
-                            item_idx: slot,
-                            is_multi: false,
-                        },
-                    );
-                    // Propagate updated prefix max forward; stop early once dominated.
-                    let mut cur_max = if pos == 0 {
-                        0
-                    } else {
-                        self.entries[pos - 1].prefix_max_end
-                    };
-                    for (offset, entry) in self.entries[pos..].iter_mut().enumerate() {
-                        let prev = entry.prefix_max_end;
-                        if entry.end > cur_max {
-                            cur_max = entry.end;
-                        }
-                        entry.prefix_max_end = cur_max;
-                        if offset > 0 && cur_max == prev {
-                            break;
-                        }
-                    }
-                }
+            let Some(sub) = sub_ranges.first() else {
+                return;
+            };
+            if !sub.is_unmapped() && sub.size() > 0 {
+                let dirty = self.insert_span(SpanEntry {
+                    start: sub.address(),
+                    end: sub.end_address(),
+                    item_idx: slot,
+                    is_multi: false,
+                });
+                self.recompute_header_prefix_max(dirty);
             }
             return;
         }
 
-        // Batch-merge multi-range entries in O(K log K + N) with a single reverse
-        // merge pass instead of K individual Vec::insert memmoves (eliminates
-        // gigabytes of memmove when inserting sparse-backed 1,024-subrange textures).
-        let mut new_entries: Vec<SpanEntry> = Vec::with_capacity(sub_ranges.len());
+        let mut spans: Vec<SpanEntry> = Vec::with_capacity(sub_ranges.len());
         for sub in sub_ranges {
             if sub.is_unmapped() || sub.size() == 0 {
                 continue;
             }
-            let start = sub.address();
-            let end = sub.end_address();
-            new_entries.push(SpanEntry {
-                start,
-                end,
-                prefix_max_end: end,
+            spans.push(SpanEntry {
+                start: sub.address(),
+                end: sub.end_address(),
                 item_idx: slot,
                 is_multi: true,
             });
         }
-        if new_entries.is_empty() {
+        if spans.is_empty() {
             return;
         }
-        new_entries.sort_unstable_by_key(|e| e.start);
+        spans.sort_unstable_by_key(|e| e.start);
 
-        let old_len = self.entries.len();
-        if old_len == 0 {
-            self.entries = new_entries;
-            self.recompute_prefix_max(0);
-            return;
-        }
-
-        let first_inserted = self
-            .entries
-            .partition_point(|e| e.start < new_entries[0].start);
-        let k = new_entries.len();
-        let total = old_len + k;
-        self.entries.resize(total, new_entries[0]);
-
-        let mut i = old_len;
-        let mut j = k;
-        let mut w = total;
-        while j > 0 {
-            w -= 1;
-            if i > first_inserted && self.entries[i - 1].start > new_entries[j - 1].start {
-                i -= 1;
-                self.entries[w] = self.entries[i];
-            } else {
-                j -= 1;
-                self.entries[w] = new_entries[j];
+        let mut min_dirty = usize::MAX;
+        for span in spans {
+            let dirty = self.insert_span(span);
+            if dirty < min_dirty {
+                min_dirty = dirty;
             }
         }
-        self.recompute_prefix_max(first_inserted);
+        if min_dirty != usize::MAX {
+            self.recompute_header_prefix_max(min_dirty);
+        }
     }
 
     /// Remove an item by equality.
@@ -188,81 +348,68 @@ impl<T: MultiRangeItem> MultiRangeList<T> {
     where
         T: PartialEq,
     {
-        // Fast path: locate candidate slot via first mapped sub-range in O(log N + K).
-        let mut found_slot: Option<usize> = None;
-        if let Some(first_mapped) = item
-            .range()
-            .ranges()
-            .iter()
-            .find(|r| !r.is_unmapped() && r.size() > 0)
-        {
-            let target_start = first_mapped.address();
-            let lo = self.entries.partition_point(|e| e.start < target_start);
-            for entry in &self.entries[lo..] {
-                if entry.start != target_start {
-                    break;
-                }
-                if self.items[entry.item_idx].as_ref() == Some(item) {
-                    found_slot = Some(entry.item_idx);
-                    break;
-                }
-            }
-        }
-        // Fallback for items with only unmapped/empty sub-ranges.
-        if found_slot.is_none() {
-            found_slot = self
-                .items
-                .iter()
-                .position(|slot| slot.as_ref() == Some(item));
-        }
-
-        let Some(slot) = found_slot else {
+        let Some(slot) = self.find_item_slot(item) else {
             return false;
         };
 
-        self.items[slot] = None;
+        let removed_item = self.items[slot].take();
         self.free_slots.push(slot);
         self.live_count -= 1;
 
-        let mut first_removed = self.entries.len();
-        let mut write = 0usize;
-        for read in 0..self.entries.len() {
-            if self.entries[read].item_idx == slot {
-                if first_removed == self.entries.len() {
-                    first_removed = write;
+        let range_ref = removed_item.as_ref().map_or_else(|| item.range(), T::range);
+        let mut min_dirty = usize::MAX;
+        let mut missed_any = false;
+        for sub in range_ref.ranges() {
+            if sub.is_unmapped() || sub.size() == 0 {
+                continue;
+            }
+            if let Some(dirty) = self.remove_single_span(sub.address(), sub.end_address(), slot) {
+                if dirty < min_dirty {
+                    min_dirty = dirty;
                 }
             } else {
-                if write != read {
-                    self.entries[write] = self.entries[read];
-                }
-                write += 1;
+                missed_any = true;
             }
         }
-        self.entries.truncate(write);
-        if first_removed < self.entries.len() {
-            self.recompute_prefix_max(first_removed);
+        if missed_any {
+            self.sweep_remove_slot(slot);
+        } else if min_dirty != usize::MAX {
+            self.recompute_header_prefix_max(min_dirty);
         }
         true
     }
 
-    /// Visit every item overlapping `[address, address + size)` in `O(log N + K)`
-    /// time without allocating on the common single-range / empty-hit path.
+    /// Visit every item overlapping `[address, address + size)` in
+    /// `O(log(N/B) + K)` time without allocating on the common single-range /
+    /// empty-hit path.
     pub fn for_each_overlap_range(&self, address: u64, size: u64, mut f: impl FnMut(&T)) {
-        if size == 0 || self.entries.is_empty() {
+        if size == 0 || self.blocks.is_empty() {
             return;
         }
         let query_end = address.saturating_add(size);
-        let end_idx = self.entries.partition_point(|e| e.start < query_end);
+        let end_block = self.headers.partition_point(|h| h.min_start < query_end);
         let mut seen_multi: Vec<usize> = Vec::new();
 
-        let mut i = end_idx;
-        while i > 0 {
-            i -= 1;
-            let e = self.entries[i];
-            if e.prefix_max_end <= address {
+        let mut b = end_block;
+        while b > 0 {
+            b -= 1;
+            let hdr = self.headers[b];
+            if hdr.prefix_max_end <= address {
                 break;
             }
-            if e.end > address {
+            if hdr.max_end <= address {
+                continue;
+            }
+            let block = &self.blocks[b];
+            let limit = if b + 1 == end_block {
+                block.partition_point(|e| e.start < query_end)
+            } else {
+                block.len()
+            };
+            for &e in &block[..limit] {
+                if e.end <= address {
+                    continue;
+                }
                 if e.is_multi {
                     if seen_multi.contains(&e.item_idx) {
                         continue;
@@ -286,7 +433,7 @@ impl<T: MultiRangeItem> MultiRangeList<T> {
 
     /// Visit every item overlapping any mapped sub-range of `range`.
     pub fn for_each_overlap_multi(&self, range: &MultiRange, mut f: impl FnMut(&T)) {
-        if self.entries.is_empty() {
+        if self.blocks.is_empty() {
             return;
         }
         let subs = range.ranges();
@@ -306,15 +453,27 @@ impl<T: MultiRangeItem> MultiRangeList<T> {
             }
             let address = sub.address();
             let query_end = sub.end_address();
-            let end_idx = self.entries.partition_point(|e| e.start < query_end);
-            let mut i = end_idx;
-            while i > 0 {
-                i -= 1;
-                let e = self.entries[i];
-                if e.prefix_max_end <= address {
+            let end_block = self.headers.partition_point(|h| h.min_start < query_end);
+            let mut b = end_block;
+            while b > 0 {
+                b -= 1;
+                let hdr = self.headers[b];
+                if hdr.prefix_max_end <= address {
                     break;
                 }
-                if e.end > address {
+                if hdr.max_end <= address {
+                    continue;
+                }
+                let block = &self.blocks[b];
+                let limit = if b + 1 == end_block {
+                    block.partition_point(|e| e.start < query_end)
+                } else {
+                    block.len()
+                };
+                for &e in &block[..limit] {
+                    if e.end <= address {
+                        continue;
+                    }
                     let is_new = if let Some(ref mut set) = seen_set {
                         set.insert(e.item_idx)
                     } else if seen_vec.contains(&e.item_idx) {
@@ -328,10 +487,11 @@ impl<T: MultiRangeItem> MultiRangeList<T> {
                         }
                         true
                     };
-                    if is_new {
-                        if let Some(ref item) = self.items[e.item_idx] {
-                            f(item);
-                        }
+                    if !is_new {
+                        continue;
+                    }
+                    if let Some(ref item) = self.items[e.item_idx] {
+                        f(item);
                     }
                 }
             }
@@ -483,5 +643,58 @@ mod tests {
         vals.dedup();
         assert_eq!(vals.len(), before);
         assert!(before >= 33);
+    }
+
+    #[test]
+    fn chunked_splits_duplicate_starts_and_removals_stay_consistent() {
+        let mut list = MultiRangeList::new();
+        // Add > 2x BLOCK_MAX items including duplicate starts across block boundaries
+        // and one large span covering the entire address space.
+        let wide = TestItem {
+            range: MultiRange::single(0x1000, 0x400_0000),
+            value: u32::MAX,
+        };
+        list.add(wide.clone());
+
+        let mut items = Vec::new();
+        for i in 0u32..1200 {
+            // Create groups of 4 items sharing each start address so duplicates
+            // straddle block split boundaries.
+            let addr = u64::from(i / 4) * 0x4000 + 0x2000;
+            let item = TestItem {
+                range: MultiRange::single(addr, 0x1000),
+                value: i,
+            };
+            list.add(item.clone());
+            items.push(item);
+        }
+        assert!(list.blocks.len() >= 3);
+        assert_eq!(list.count(), 1201);
+
+        // Remove the middle band completely (emptying middle blocks).
+        for item in &items[300..900] {
+            assert!(list.remove(item));
+        }
+        assert_eq!(list.count(), 601);
+
+        // Wide span must still be found at high addresses after middle-block removals.
+        let high_addr = u64::from(1199u32 / 4) * 0x4000 + 0x2000;
+        let hits = list.find_overlaps_range(high_addr, 0x100);
+        assert!(hits.iter().any(|h| h.value == u32::MAX));
+        assert!(hits.iter().any(|h| h.value == 1199));
+        // Removed middle range only hits the wide span.
+        let mid_addr = u64::from(600u32 / 4) * 0x4000 + 0x2000;
+        let mid_hits = list.find_overlaps_range(mid_addr, 0x100);
+        assert_eq!(mid_hits.len(), 1);
+        assert_eq!(mid_hits[0].value, u32::MAX);
+
+        // Remove remaining items including wide span.
+        assert!(list.remove(&wide));
+        for item in items[..300].iter().chain(items[900..].iter()) {
+            assert!(list.remove(item));
+        }
+        assert_eq!(list.count(), 0);
+        assert!(list.blocks.is_empty());
+        assert!(list.headers.is_empty());
     }
 }

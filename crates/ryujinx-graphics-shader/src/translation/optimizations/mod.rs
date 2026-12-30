@@ -9,6 +9,7 @@ pub mod bindless_elimination;
 pub mod bindless_to_array;
 pub mod branch_elimination;
 pub mod constant_folding;
+pub(crate) mod def_index;
 pub mod double_to_float;
 pub mod global_to_storage;
 pub mod optimizer;

@@ -17,15 +17,282 @@
 //! Note: TextureManager.RenderTargetScale is not yet available (`TextureManager`
 //! not ported). `SamplesPassed` uses a default scale of 1.0 until wired.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use ryujinx_graphics_gal::CounterType;
-use ryujinx_graphics_gal::Renderer;
+use ryujinx_graphics_gal::{CounterType, Renderer, ReportedCounter};
 
+use crate::engine::guest_write_journal::GuestWriteJournal;
 use crate::engine::types::GpuVa;
 use crate::gpu_context::GpuContext;
-use crate::memory::MemoryManager;
+use crate::memory::counter_cache::{
+    COUNTER_KIND_PRIMITIVES_GENERATED, COUNTER_KIND_SAMPLES_PASSED, COUNTER_KIND_TRANSFORM_FEEDBACK,
+};
+use crate::memory::{MemoryManager, PTE_UNMAPPED};
 use crate::synchronization::{HostSyncFlags, try_decode_syncpt_shim};
+
+/// Zero-overhead `RYUJINX_DIAG_STATS=1` breakdown of 3D/Ampere semaphore
+/// releases, syncpoint increments, and counter reports (`[diag-sem]`).
+pub(crate) mod sem_diag {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static REL_CNT: AtomicU64 = AtomicU64::new(0);
+    static REL_SYNC_NS: AtomicU64 = AtomicU64::new(0);
+    static REL_WRITE_NS: AtomicU64 = AtomicU64::new(0);
+    static SYNCPT_CNT: AtomicU64 = AtomicU64::new(0);
+    static SYNCPT_SYNC_NS: AtomicU64 = AtomicU64::new(0);
+    static SYNCPT_CNT_NS: AtomicU64 = AtomicU64::new(0);
+    static SYNCPT_CNT_UPD_NS: AtomicU64 = AtomicU64::new(0);
+    static SYNCPT_CNT_DRAIN_NS: AtomicU64 = AtomicU64::new(0);
+    static SYNCPT_CNT_WR_NS: AtomicU64 = AtomicU64::new(0);
+    static SYNCPT_CNT_INC_NS: AtomicU64 = AtomicU64::new(0);
+    static CNT_PAYLOAD: AtomicU64 = AtomicU64::new(0);
+    static CNT_PAYLOAD_NS: AtomicU64 = AtomicU64::new(0);
+    static CNT_HW: AtomicU64 = AtomicU64::new(0);
+    static CNT_HW_NS: AtomicU64 = AtomicU64::new(0);
+    static CNT_OTHER: AtomicU64 = AtomicU64::new(0);
+    static CNT_OTHER_NS: AtomicU64 = AtomicU64::new(0);
+    static AMP_REL: AtomicU64 = AtomicU64::new(0);
+    static AMP_CNT: AtomicU64 = AtomicU64::new(0);
+    static HS_FIRED: AtomicU64 = AtomicU64::new(0);
+    static HS_STRICT: AtomicU64 = AtomicU64::new(0);
+    static HS_ACTIONS: AtomicU64 = AtomicU64::new(0);
+    static HS_MIG_NS: AtomicU64 = AtomicU64::new(0);
+    static HS_PRE_NS: AtomicU64 = AtomicU64::new(0);
+    static HS_CREATE_NS: AtomicU64 = AtomicU64::new(0);
+    static HS_POST_NS: AtomicU64 = AtomicU64::new(0);
+
+    #[inline]
+    pub fn enabled() -> bool {
+        *ENABLED.get_or_init(|| std::env::var_os("RYUJINX_DIAG_STATS").is_some())
+    }
+
+    #[inline]
+    pub fn record_host_sync_mig(ns: u64) {
+        HS_MIG_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_host_sync(actions: u64, strict: bool, pre_ns: u64, create_ns: u64, post_ns: u64) {
+        HS_FIRED.fetch_add(1, Ordering::Relaxed);
+        if strict {
+            HS_STRICT.fetch_add(1, Ordering::Relaxed);
+        }
+        HS_ACTIONS.fetch_add(actions, Ordering::Relaxed);
+        HS_PRE_NS.fetch_add(pre_ns, Ordering::Relaxed);
+        HS_CREATE_NS.fetch_add(create_ns, Ordering::Relaxed);
+        HS_POST_NS.fetch_add(post_ns, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_release(sync_ns: u64, write_ns: u64, is_ampere: bool) {
+        REL_CNT.fetch_add(1, Ordering::Relaxed);
+        REL_SYNC_NS.fetch_add(sync_ns, Ordering::Relaxed);
+        REL_WRITE_NS.fetch_add(write_ns, Ordering::Relaxed);
+        if is_ampere {
+            AMP_REL.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn record_syncpt(
+        sync_ns: u64,
+        cnt_ns: u64,
+        upd_ns: u64,
+        drain_ns: u64,
+        wr_ns: u64,
+        inc_ns: u64,
+    ) {
+        SYNCPT_CNT.fetch_add(1, Ordering::Relaxed);
+        SYNCPT_SYNC_NS.fetch_add(sync_ns, Ordering::Relaxed);
+        SYNCPT_CNT_NS.fetch_add(cnt_ns, Ordering::Relaxed);
+        SYNCPT_CNT_UPD_NS.fetch_add(upd_ns, Ordering::Relaxed);
+        SYNCPT_CNT_DRAIN_NS.fetch_add(drain_ns, Ordering::Relaxed);
+        SYNCPT_CNT_WR_NS.fetch_add(wr_ns, Ordering::Relaxed);
+        SYNCPT_CNT_INC_NS.fetch_add(inc_ns, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_counter_payload(ns: u64) {
+        CNT_PAYLOAD.fetch_add(1, Ordering::Relaxed);
+        CNT_PAYLOAD_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_counter_hw(ns: u64) {
+        CNT_HW.fetch_add(1, Ordering::Relaxed);
+        CNT_HW_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_counter_other(ns: u64) {
+        CNT_OTHER.fetch_add(1, Ordering::Relaxed);
+        CNT_OTHER_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_ampere_counter() {
+        AMP_CNT.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Emits `[diag-sem]` summary when `RYUJINX_DIAG_STATS=1` and resets
+    /// accumulated counters so multi-channel drops never double-count.
+    pub fn dump() {
+        if !enabled() {
+            return;
+        }
+        let rel = REL_CNT.swap(0, Ordering::Relaxed);
+        let syncpt = SYNCPT_CNT.swap(0, Ordering::Relaxed);
+        let payload = CNT_PAYLOAD.swap(0, Ordering::Relaxed);
+        let hw = CNT_HW.swap(0, Ordering::Relaxed);
+        let other = CNT_OTHER.swap(0, Ordering::Relaxed);
+        let hs_fired = HS_FIRED.swap(0, Ordering::Relaxed);
+        if rel == 0 && syncpt == 0 && payload == 0 && hw == 0 && other == 0 && hs_fired == 0 {
+            return;
+        }
+        let rel_sync_ms = REL_SYNC_NS.swap(0, Ordering::Relaxed) as f64 / 1_000_000.0;
+        let rel_write_ms = REL_WRITE_NS.swap(0, Ordering::Relaxed) as f64 / 1_000_000.0;
+        let sp_sync_ms = SYNCPT_SYNC_NS.swap(0, Ordering::Relaxed) as f64 / 1_000_000.0;
+        let sp_cnt_ms = SYNCPT_CNT_NS.swap(0, Ordering::Relaxed) as f64 / 1_000_000.0;
+        let sp_upd_ms = SYNCPT_CNT_UPD_NS.swap(0, Ordering::Relaxed) as f64 / 1_000_000.0;
+        let sp_drain_ms = SYNCPT_CNT_DRAIN_NS.swap(0, Ordering::Relaxed) as f64 / 1_000_000.0;
+        let sp_wr_ms = SYNCPT_CNT_WR_NS.swap(0, Ordering::Relaxed) as f64 / 1_000_000.0;
+        let sp_inc_ms = SYNCPT_CNT_INC_NS.swap(0, Ordering::Relaxed) as f64 / 1_000_000.0;
+        let payload_ms = CNT_PAYLOAD_NS.swap(0, Ordering::Relaxed) as f64 / 1_000_000.0;
+        let hw_ms = CNT_HW_NS.swap(0, Ordering::Relaxed) as f64 / 1_000_000.0;
+        let other_ms = CNT_OTHER_NS.swap(0, Ordering::Relaxed) as f64 / 1_000_000.0;
+        let amp_rel = AMP_REL.swap(0, Ordering::Relaxed);
+        let amp_cnt = AMP_CNT.swap(0, Ordering::Relaxed);
+        let hs_strict = HS_STRICT.swap(0, Ordering::Relaxed);
+        let hs_acts = HS_ACTIONS.swap(0, Ordering::Relaxed);
+        let hs_mig_ms = HS_MIG_NS.swap(0, Ordering::Relaxed) as f64 / 1_000_000.0;
+        let hs_pre_ms = HS_PRE_NS.swap(0, Ordering::Relaxed) as f64 / 1_000_000.0;
+        let hs_create_ms = HS_CREATE_NS.swap(0, Ordering::Relaxed) as f64 / 1_000_000.0;
+        let hs_post_ms = HS_POST_NS.swap(0, Ordering::Relaxed) as f64 / 1_000_000.0;
+        eprintln!(
+            "[diag-sem] rel={rel}(sync={rel_sync_ms:.1}ms,wr={rel_write_ms:.1}ms,amp={amp_rel}) syncpt={syncpt}(sync={sp_sync_ms:.1}ms,cnt={sp_cnt_ms:.1}ms(upd={sp_upd_ms:.1},drain={sp_drain_ms:.1},wr={sp_wr_ms:.1},inc={sp_inc_ms:.1})) cnt_pay={payload}({payload_ms:.1}ms) cnt_hw={hw}({hw_ms:.1}ms) cnt_oth={other}({other_ms:.1}ms) amp_cnt={amp_cnt} | host_sync: fired={hs_fired}(strict={hs_strict},acts={hs_acts}) mig={hs_mig_ms:.1}ms pre={hs_pre_ms:.1}ms create={hs_create_ms:.1}ms post={hs_post_ms:.1}ms"
+        );
+    }
+}
+
+/// Number of 4 KiB pages cached per [`ReportPageCache`] instance as already
+/// registered in [`MemoryManager::mark_report_page`].
+const REPORT_PAGE_CACHE_LEN: usize = 256;
+
+/// Number of 4 KiB pages in the fallback TLS cache (used only by standalone
+/// callers without a channel-owned [`ReportPageCache`], e.g. compute/tests).
+const REPORT_PAGE_TLS_CACHE_LEN: usize = 64;
+
+#[derive(Clone, Copy)]
+struct ReportPageCacheEntry {
+    mm_id: u64,
+    va_page: u64,
+    remap_gen: u64,
+    page_pa: u64,
+}
+
+impl ReportPageCacheEntry {
+    const EMPTY: Self = Self {
+        mm_id: u64::MAX,
+        va_page: u64::MAX,
+        remap_gen: u64::MAX,
+        page_pa: PTE_UNMAPPED,
+    };
+}
+
+/// Direct-mapped 256-entry 4 KiB report/semaphore page cache owned by
+/// [`ThreeDClass`](super::threed_class::ThreeDClass), eliminating thread-local
+/// `RefCell` borrow checks and cutting cache collisions 4x compared to the
+/// legacy 64-entry TLS table.
+pub(crate) struct ReportPageCache {
+    entries: Box<[ReportPageCacheEntry; REPORT_PAGE_CACHE_LEN]>,
+}
+
+impl ReportPageCache {
+    /// Creates an empty report-page cache.
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Box::new([ReportPageCacheEntry::EMPTY; REPORT_PAGE_CACHE_LEN]),
+        }
+    }
+
+    /// Marks the 64 KiB physical pool containing `gpu_va` as an NVN report /
+    /// semaphore pool and returns `(page_pa, remap_gen)`, skipping
+    /// `MemoryManager::translate` and `mark_report_page` on cache hits.
+    #[inline]
+    pub(crate) fn mark_and_translate(
+        &mut self,
+        memory_manager: &MemoryManager,
+        gpu_va: u64,
+    ) -> (u64, u64) {
+        let mm_id = memory_manager.id();
+        let va_page = gpu_va & !0xFFF;
+        let remap_gen = memory_manager.remap_generation();
+        const { assert!(REPORT_PAGE_CACHE_LEN == 256) };
+        let slot = ((va_page >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize;
+        let entry = self.entries[slot];
+        if entry.mm_id == mm_id && entry.va_page == va_page && entry.remap_gen == remap_gen {
+            return (entry.page_pa, remap_gen);
+        }
+        memory_manager.mark_report_page(gpu_va);
+        let page_pa = memory_manager.translate(va_page);
+        self.entries[slot] = ReportPageCacheEntry {
+            mm_id,
+            va_page,
+            remap_gen,
+            page_pa,
+        };
+        (page_pa, remap_gen)
+    }
+}
+
+/// Marks the 64 KiB physical pool containing `gpu_va` as an NVN report /
+/// semaphore pool and returns `(page_pa, remap_gen)` where `page_pa` is the
+/// translated physical base address of the 4 KiB page containing `gpu_va`
+/// (`PTE_UNMAPPED` if unmapped). Uses `page_cache` when provided, falling back
+/// to a `Cell`-based TLS table for standalone/compute callers.
+#[inline]
+fn mark_report_page_cached(
+    memory_manager: &MemoryManager,
+    gpu_va: u64,
+    page_cache: Option<&mut ReportPageCache>,
+) -> (u64, u64) {
+    if let Some(cache) = page_cache {
+        return cache.mark_and_translate(memory_manager, gpu_va);
+    }
+    type TlsReportEntry = std::cell::Cell<ReportPageCacheEntry>;
+    std::thread_local! {
+        static CACHE: [TlsReportEntry; REPORT_PAGE_TLS_CACHE_LEN] = const {
+            [const { TlsReportEntry::new(ReportPageCacheEntry::EMPTY) }; REPORT_PAGE_TLS_CACHE_LEN]
+        };
+    }
+    let mm_id = memory_manager.id();
+    let va_page = gpu_va & !0xFFF;
+    let remap_gen = memory_manager.remap_generation();
+    const { assert!(REPORT_PAGE_TLS_CACHE_LEN == 64) };
+    let slot = ((va_page >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize;
+    let hit = CACHE.with(|cache| {
+        let entry = cache[slot].get();
+        (entry.mm_id == mm_id && entry.va_page == va_page && entry.remap_gen == remap_gen)
+            .then_some(entry.page_pa)
+    });
+    if let Some(page_pa) = hit {
+        return (page_pa, remap_gen);
+    }
+    memory_manager.mark_report_page(gpu_va);
+    let page_pa = memory_manager.translate(va_page);
+    CACHE.with(|cache| {
+        cache[slot].set(ReportPageCacheEntry {
+            mm_id,
+            va_page,
+            remap_gen,
+            page_pa,
+        });
+    });
+    (page_pa, remap_gen)
+}
 
 /// Counter type for GPU counter reset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +353,16 @@ pub struct CounterData {
     pub timestamp: u64,
 }
 
+impl CounterData {
+    /// The data as it is in guest memory.
+    fn to_le_bytes(self) -> [u8; 16] {
+        let mut bytes = [0u8; 16];
+        bytes[0..8].copy_from_slice(&self.counter.to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.timestamp.to_le_bytes());
+        bytes
+    }
+}
+
 /// Resets the value of an internal GPU counter back to zero.
 ///
 /// Caller provides the raw method argument and a reference to the GPU
@@ -104,6 +381,285 @@ pub fn reset_counter<R: Renderer>(context: &GpuContext<R>, argument: i32) {
     }
 }
 
+/// Whether the GPU was given work with results that the guest polls for.
+///
+/// Most results are read through tracked memory, and accessing that submits the
+/// work and waits for it if need be. GPU counters are only written to guest memory
+/// once they are available, though, and shaders writing through device addresses
+/// may do so directly. The guest can check either forever without the emulator
+/// noticing, so the work has to be submitted without being asked for.
+struct PolledResults(AtomicBool);
+
+impl PolledResults {
+    fn note(&self) {
+        if !self.0.load(Ordering::Acquire) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    /// Flags to create the host sync of a syncpoint increment with.
+    fn take_syncpoint_flags(&self) -> HostSyncFlags {
+        if self.0.swap(false, Ordering::AcqRel) {
+            // Forced, as nothing else may need a sync, without which there would not
+            // be a submission either.
+            HostSyncFlags::STRICT_SYNCPOINT | HostSyncFlags::FORCE
+        } else {
+            HostSyncFlags::SYNCPOINT
+        }
+    }
+}
+
+/// Shared by all channels, as they also share the command buffer.
+static POLLED_RESULTS: PolledResults = PolledResults(AtomicBool::new(false));
+
+/// Notes that work with results the guest may poll for was recorded, so that it is
+/// submitted at the next syncpoint increment at the latest.
+pub(crate) fn note_polled_results() {
+    POLLED_RESULTS.note();
+}
+
+/// Flags to create the host sync of a syncpoint increment with.
+///
+/// The increment itself does not wait for the GPU, and neither does anyone waiting
+/// for the syncpoint. Submitting at each would only split up the frame: whoever
+/// needs a result submits on demand, results that are known to be read back are
+/// submitted early at a limited rate (see `BufferSyncAction`), and presenting
+/// submits the rest. What is left is work with results that are polled for.
+pub(crate) fn syncpoint_sync_flags() -> HostSyncFlags {
+    POLLED_RESULTS.take_syncpoint_flags()
+}
+
+/// Number of address-space slots in the thread-local empty-counter drain cache.
+const EMPTY_COUNTER_DRAIN_SLOTS: usize = 4;
+
+#[derive(Clone, Copy)]
+struct EmptyCounterDrainStamp {
+    mm_id: u64,
+    insert_gen: u64,
+    remap_gen: u64,
+}
+
+impl EmptyCounterDrainStamp {
+    const EMPTY: Self = Self {
+        mm_id: u64::MAX,
+        insert_gen: u64::MAX,
+        remap_gen: u64::MAX,
+    };
+}
+
+/// Returns `true` at most once per `(mm_id, insert_gen, remap_gen)` transition
+/// when `CounterCache` has previously accepted hardware counter events
+/// (`insert_gen != 0`) and now holds zero live events (e.g. after
+/// `memory_unmapped_handler` invalidated them), so stranded invalidated
+/// write-backs drain promptly without touching `resolved_counter_generation()`
+/// on subsequent syncpoint increments.
+#[inline]
+fn should_drain_empty_counter_writebacks(mm_id: u64, insert_gen: u64, remap_gen: u64) -> bool {
+    if insert_gen == 0 {
+        return false;
+    }
+    std::thread_local! {
+        static EMPTY_DRAIN_STAMPS: [std::cell::Cell<EmptyCounterDrainStamp>; EMPTY_COUNTER_DRAIN_SLOTS] = const {
+            [
+                std::cell::Cell::new(EmptyCounterDrainStamp::EMPTY),
+                std::cell::Cell::new(EmptyCounterDrainStamp::EMPTY),
+                std::cell::Cell::new(EmptyCounterDrainStamp::EMPTY),
+                std::cell::Cell::new(EmptyCounterDrainStamp::EMPTY),
+            ]
+        };
+    }
+    let slot = (mm_id as usize) & (EMPTY_COUNTER_DRAIN_SLOTS - 1);
+    EMPTY_DRAIN_STAMPS.with(|stamps| {
+        let cell = &stamps[slot];
+        let cur = cell.get();
+        if cur.mm_id == mm_id && cur.insert_gen == insert_gen && cur.remap_gen == remap_gen {
+            false
+        } else {
+            cell.set(EmptyCounterDrainStamp {
+                mm_id,
+                insert_gen,
+                remap_gen,
+            });
+            true
+        }
+    })
+}
+
+/// Merges a sorted slice of physical addresses (each covering `span_size`
+/// bytes) into contiguous/overlapping `(start_pa, merged_len)` runs inside
+/// `out` without bridging gaps. Returns the number of merged runs written.
+#[inline]
+fn coalesce_sorted_pa_spans(sorted_pas: &[u64], span_size: u64, out: &mut [(u64, u64)]) -> usize {
+    if sorted_pas.is_empty() {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut cur_start = sorted_pas[0];
+    let mut cur_end = cur_start.saturating_add(span_size);
+    for &pa in &sorted_pas[1..] {
+        if pa <= cur_end {
+            cur_end = cur_end.max(pa.saturating_add(span_size));
+        } else {
+            out[count] = (cur_start, cur_end - cur_start);
+            count += 1;
+            cur_start = pa;
+            cur_end = pa.saturating_add(span_size);
+        }
+    }
+    out[count] = (cur_start, cur_end - cur_start);
+    count + 1
+}
+
+/// Drains resolved counter write-backs into guest memory and records coalesced
+/// written ranges in `guest_writes`.
+fn flush_counter_writebacks_to_journal(
+    memory_manager: &MemoryManager,
+    guest_writes: &GuestWriteJournal,
+    resolved_gen: u64,
+    immediate_gen: u64,
+    drain_ns_out: Option<&mut u64>,
+) {
+    memory_manager.flush_counter_writebacks_if_changed_batch_timed(
+        resolved_gen,
+        immediate_gen,
+        drain_ns_out,
+        |written| {
+            if !guest_writes.is_recording() || written.is_empty() {
+                return;
+            }
+            const COUNTER_SIZE: u64 = size_of::<CounterData>() as u64;
+            const STACK_CAP: usize = 64;
+            if written.len() == 1 {
+                let (gpu_va, pa) = written[0];
+                if pa == PTE_UNMAPPED {
+                    guest_writes.record_gpu_va(memory_manager, gpu_va, COUNTER_SIZE);
+                } else {
+                    guest_writes.record_physical_batch(&[(pa, COUNTER_SIZE)]);
+                }
+                return;
+            }
+            if written.len() <= STACK_CAP {
+                let mut pas = [0u64; STACK_CAP];
+                let mut pa_len = 0usize;
+                for &(gpu_va, pa) in written {
+                    if pa == PTE_UNMAPPED {
+                        guest_writes.record_gpu_va(memory_manager, gpu_va, COUNTER_SIZE);
+                    } else {
+                        pas[pa_len] = pa;
+                        pa_len += 1;
+                    }
+                }
+                if pa_len == 0 {
+                    return;
+                }
+                if pa_len == 1 {
+                    guest_writes.record_physical_batch(&[(pas[0], COUNTER_SIZE)]);
+                    return;
+                }
+                pas[..pa_len].sort_unstable();
+                let mut merged = [(0u64, 0u64); STACK_CAP];
+                let merged_len =
+                    coalesce_sorted_pa_spans(&pas[..pa_len], COUNTER_SIZE, &mut merged);
+                guest_writes.record_physical_batch(&merged[..merged_len]);
+            } else {
+                let mut pas = Vec::with_capacity(written.len());
+                for &(gpu_va, pa) in written {
+                    if pa == PTE_UNMAPPED {
+                        guest_writes.record_gpu_va(memory_manager, gpu_va, COUNTER_SIZE);
+                    } else {
+                        pas.push(pa);
+                    }
+                }
+                if pas.is_empty() {
+                    return;
+                }
+                pas.sort_unstable();
+                let mut merged = vec![(0u64, 0u64); pas.len()];
+                let merged_len = coalesce_sorted_pa_spans(&pas, COUNTER_SIZE, &mut merged);
+                guest_writes.record_physical_batch(&merged[..merged_len]);
+            }
+        },
+    );
+}
+
+/// Increments a syncpoint after resolving the counters reported so far.
+///
+/// The guest may want an updated result once it sees the increment, so this
+/// writes back all counters that have completed. Because `ThreadedRenderer` runs
+/// both calls in FIFO order on the render thread, a counter resolved by
+/// `update_counters` is observed by the write-back's `poll_result` in the same
+/// pass.
+pub fn increment_syncpoint<R: Renderer>(
+    context: &GpuContext<R>,
+    memory_manager: &MemoryManager,
+    guest_writes: &GuestWriteJournal,
+    syncpoint_id: u32,
+) {
+    let diag = sem_diag::enabled();
+    let t0 = diag.then(std::time::Instant::now);
+    context.create_host_sync_if_needed(syncpoint_sync_flags());
+    let sync_ns = t0.map_or(0, |t| {
+        u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    });
+    let t1 = diag.then(std::time::Instant::now);
+    let mut upd_ns = 0u64;
+    let mut drain_ns = 0u64;
+    let mut wr_ns = 0u64;
+    let counter_cache = memory_manager.counter_cache();
+    if counter_cache.has_live_events() {
+        context.renderer().update_counters();
+        let resolved_gen = context.renderer().resolved_counter_generation();
+        let immediate_gen = context.renderer().immediate_counter_generation();
+        let t_after_upd = diag.then(std::time::Instant::now);
+        if let (Some(ts), Some(te)) = (t1, t_after_upd) {
+            upd_ns = u64::try_from(te.saturating_duration_since(ts).as_nanos()).unwrap_or(u64::MAX);
+        }
+        flush_counter_writebacks_to_journal(
+            memory_manager,
+            guest_writes,
+            resolved_gen,
+            immediate_gen,
+            diag.then_some(&mut drain_ns),
+        );
+        if let Some(ts) = t_after_upd {
+            let flush_ns = u64::try_from(ts.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            wr_ns = flush_ns.saturating_sub(drain_ns);
+        }
+    } else {
+        let insert_gen = counter_cache.event_insert_gen();
+        if insert_gen != 0
+            && should_drain_empty_counter_writebacks(
+                memory_manager.id(),
+                insert_gen,
+                memory_manager.remap_generation(),
+            )
+        {
+            let t_flush = diag.then(std::time::Instant::now);
+            flush_counter_writebacks_to_journal(
+                memory_manager,
+                guest_writes,
+                u64::MAX,
+                u64::MAX,
+                diag.then_some(&mut drain_ns),
+            );
+            if let Some(ts) = t_flush {
+                let flush_ns = u64::try_from(ts.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                wr_ns = flush_ns.saturating_sub(drain_ns);
+            }
+        }
+    }
+    let t_inc = diag.then(std::time::Instant::now);
+    guest_writes.increment_syncpoint(context.synchronization(), syncpoint_id);
+    if let (Some(t_start), Some(t_i)) = (t1, t_inc) {
+        let t_end = std::time::Instant::now();
+        let inc_ns =
+            u64::try_from(t_end.saturating_duration_since(t_i).as_nanos()).unwrap_or(u64::MAX);
+        let cnt_ns =
+            u64::try_from(t_end.saturating_duration_since(t_start).as_nanos()).unwrap_or(u64::MAX);
+        sem_diag::record_syncpt(sync_ns, cnt_ns, upd_ns, drain_ns, wr_ns, inc_ns);
+    }
+}
+
 /// Writes a GPU counter or semaphore to guest memory.
 ///
 /// `semaphore_address` and `semaphore_payload` come from the 3D class state.
@@ -112,6 +668,55 @@ pub fn reset_counter<R: Renderer>(context: &GpuContext<R>, argument: i32) {
 pub fn report<R: Renderer + 'static>(
     context: &GpuContext<R>,
     memory_manager: &MemoryManager,
+    guest_writes: &GuestWriteJournal,
+    argument: i32,
+    semaphore_address: GpuVa,
+    semaphore_payload: i32,
+    render_target_scale: f32,
+) {
+    report_inner(
+        context,
+        memory_manager,
+        guest_writes,
+        None,
+        argument,
+        semaphore_address,
+        semaphore_payload,
+        render_target_scale,
+    );
+}
+
+/// Like [`report`], using a channel-owned [`ReportPageCache`] instead of TLS.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn report_with_cache<R: Renderer + 'static>(
+    context: &GpuContext<R>,
+    memory_manager: &MemoryManager,
+    guest_writes: &GuestWriteJournal,
+    page_cache: &mut ReportPageCache,
+    argument: i32,
+    semaphore_address: GpuVa,
+    semaphore_payload: i32,
+    render_target_scale: f32,
+) {
+    report_inner(
+        context,
+        memory_manager,
+        guest_writes,
+        Some(page_cache),
+        argument,
+        semaphore_address,
+        semaphore_payload,
+        render_target_scale,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn report_inner<R: Renderer + 'static>(
+    context: &GpuContext<R>,
+    memory_manager: &MemoryManager,
+    guest_writes: &GuestWriteJournal,
+    page_cache: Option<&mut ReportPageCache>,
     argument: i32,
     semaphore_address: GpuVa,
     semaphore_payload: i32,
@@ -128,6 +733,8 @@ pub fn report<R: Renderer + 'static>(
             release_semaphore(
                 context,
                 memory_manager,
+                guest_writes,
+                page_cache,
                 semaphore_address,
                 semaphore_payload,
                 four_words,
@@ -138,6 +745,8 @@ pub fn report<R: Renderer + 'static>(
             report_counter(
                 context,
                 memory_manager,
+                guest_writes,
+                page_cache,
                 report_type,
                 semaphore_address,
                 semaphore_payload,
@@ -189,6 +798,8 @@ pub fn report<R: Renderer + 'static>(
                 release_semaphore(
                     context,
                     memory_manager,
+                    guest_writes,
+                    page_cache,
                     semaphore_address,
                     reduced,
                     four_words,
@@ -200,35 +811,59 @@ pub fn report<R: Renderer + 'static>(
 }
 
 /// Writes (releases) a GPU semaphore value (4-byte or 16-byte timestamp struct) to guest memory.
+#[allow(clippy::too_many_arguments)]
 fn release_semaphore<R: Renderer>(
     context: &GpuContext<R>,
     memory_manager: &MemoryManager,
+    guest_writes: &GuestWriteJournal,
+    page_cache: Option<&mut ReportPageCache>,
     semaphore_address: GpuVa,
     semaphore_payload: i32,
     four_words: bool,
 ) {
     let gpu_va = semaphore_address.pack();
     if let Some(syncpt_id) = try_decode_syncpt_shim(gpu_va) {
-        context.advance_sequence();
-        context.create_host_sync_if_needed(HostSyncFlags::STRICT_SYNCPOINT);
-        context.renderer().update_counters();
-        memory_manager.flush_counter_writebacks();
-        context.synchronization().increment_syncpoint(syncpt_id);
+        increment_syncpoint(context, memory_manager, guest_writes, syncpt_id);
         return;
     }
+    let diag = sem_diag::enabled();
+    let t0 = diag.then(std::time::Instant::now);
     context.create_host_sync_if_needed(HostSyncFlags::NONE);
-    memory_manager.mark_report_page(gpu_va);
+    let sync_ns = t0.map_or(0, |t| {
+        u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    });
+    let t1 = diag.then(std::time::Instant::now);
+    let (page_pa, _) = mark_report_page_cached(memory_manager, gpu_va, page_cache);
+    let payload = u64::from(semaphore_payload as u32);
     if four_words {
-        let counter_data = CounterData {
-            counter: u64::from(semaphore_payload as u32),
+        let data = CounterData {
+            counter: payload,
             timestamp: context.get_timestamp(),
         };
-        write_counter_data(memory_manager, gpu_va, counter_data);
+        let data = data.to_le_bytes();
+        write_semaphore_at_page(
+            memory_manager,
+            guest_writes,
+            gpu_va,
+            page_pa,
+            &data,
+            payload,
+        );
     } else {
         let data = semaphore_payload.to_le_bytes();
-        memory_manager.write_tracked_resource(gpu_va, &data);
+        write_semaphore_at_page(
+            memory_manager,
+            guest_writes,
+            gpu_va,
+            page_pa,
+            &data,
+            payload,
+        );
     }
-    context.advance_sequence();
+    if let Some(t) = t1 {
+        let write_ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        sem_diag::record_release(sync_ns, write_ns, false);
+    }
 }
 
 /// Executes an Ampere `NVC797_REPORT_SEMAPHORE_EXECUTE` (`0x0168`) or
@@ -237,6 +872,63 @@ fn release_semaphore<R: Renderer>(
 pub fn report_ampere<R: Renderer + 'static>(
     context: &GpuContext<R>,
     memory_manager: &MemoryManager,
+    guest_writes: &GuestWriteJournal,
+    execute_word: i32,
+    gpu_va: u64,
+    payload_lo: u32,
+    payload_hi: u32,
+    render_target_scale: f32,
+    is_compute: bool,
+) {
+    report_ampere_inner(
+        context,
+        memory_manager,
+        guest_writes,
+        None,
+        execute_word,
+        gpu_va,
+        payload_lo,
+        payload_hi,
+        render_target_scale,
+        is_compute,
+    );
+}
+
+/// Like [`report_ampere`], using a channel-owned [`ReportPageCache`] instead of TLS.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn report_ampere_with_cache<R: Renderer + 'static>(
+    context: &GpuContext<R>,
+    memory_manager: &MemoryManager,
+    guest_writes: &GuestWriteJournal,
+    page_cache: &mut ReportPageCache,
+    execute_word: i32,
+    gpu_va: u64,
+    payload_lo: u32,
+    payload_hi: u32,
+    render_target_scale: f32,
+    is_compute: bool,
+) {
+    report_ampere_inner(
+        context,
+        memory_manager,
+        guest_writes,
+        Some(page_cache),
+        execute_word,
+        gpu_va,
+        payload_lo,
+        payload_hi,
+        render_target_scale,
+        is_compute,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn report_ampere_inner<R: Renderer + 'static>(
+    context: &GpuContext<R>,
+    memory_manager: &MemoryManager,
+    guest_writes: &GuestWriteJournal,
+    page_cache: Option<&mut ReportPageCache>,
     execute_word: i32,
     gpu_va: u64,
     payload_lo: u32,
@@ -271,11 +963,7 @@ pub fn report_ampere<R: Renderer + 'static>(
         // 0 = RELEASE
         0 => {
             if let Some(syncpt_id) = try_decode_syncpt_shim(gpu_va) {
-                context.advance_sequence();
-                context.create_host_sync_if_needed(HostSyncFlags::STRICT_SYNCPOINT);
-                context.renderer().update_counters();
-                memory_manager.flush_counter_writebacks();
-                context.synchronization().increment_syncpoint(syncpt_id);
+                increment_syncpoint(context, memory_manager, guest_writes, syncpt_id);
                 return;
             }
             let payload64 = (u64::from(payload_hi) << 32) | u64::from(payload_lo);
@@ -321,6 +1009,8 @@ pub fn report_ampere<R: Renderer + 'static>(
                         write_ampere_release(
                             context,
                             memory_manager,
+                            guest_writes,
+                            page_cache,
                             gpu_va,
                             out,
                             true,
@@ -366,6 +1056,8 @@ pub fn report_ampere<R: Renderer + 'static>(
                         write_ampere_release(
                             context,
                             memory_manager,
+                            guest_writes,
+                            page_cache,
                             gpu_va,
                             u64::from(out),
                             false,
@@ -377,6 +1069,8 @@ pub fn report_ampere<R: Renderer + 'static>(
                 write_ampere_release(
                     context,
                     memory_manager,
+                    guest_writes,
+                    page_cache,
                     gpu_va,
                     if payload64_en {
                         payload64
@@ -391,12 +1085,11 @@ pub fn report_ampere<R: Renderer + 'static>(
         // 2 = REPORT_ONLY
         2 => {
             if let Some(syncpt_id) = try_decode_syncpt_shim(gpu_va) {
-                context.advance_sequence();
-                context.create_host_sync_if_needed(HostSyncFlags::STRICT_SYNCPOINT);
-                context.renderer().update_counters();
-                memory_manager.flush_counter_writebacks();
-                context.synchronization().increment_syncpoint(syncpt_id);
+                increment_syncpoint(context, memory_manager, guest_writes, syncpt_id);
                 return;
+            }
+            if sem_diag::enabled() {
+                sem_diag::record_ampere_counter();
             }
             let addr = GpuVa {
                 high: (gpu_va >> 32) as u32,
@@ -405,6 +1098,8 @@ pub fn report_ampere<R: Renderer + 'static>(
             report_counter(
                 context,
                 memory_manager,
+                guest_writes,
+                page_cache,
                 report_type,
                 addr,
                 payload_lo as i32,
@@ -415,128 +1110,321 @@ pub fn report_ampere<R: Renderer + 'static>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_ampere_release<R: Renderer>(
     context: &GpuContext<R>,
     memory_manager: &MemoryManager,
+    guest_writes: &GuestWriteJournal,
+    page_cache: Option<&mut ReportPageCache>,
     gpu_va: u64,
     payload: u64,
     payload64: bool,
     structure_size: u32,
 ) {
+    let diag = sem_diag::enabled();
+    let t0 = diag.then(std::time::Instant::now);
     context.create_host_sync_if_needed(HostSyncFlags::NONE);
-    memory_manager.mark_report_page(gpu_va);
+    let sync_ns = t0.map_or(0, |t| {
+        u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    });
+    let t1 = diag.then(std::time::Instant::now);
+    let (page_pa, _) = mark_report_page_cached(memory_manager, gpu_va, page_cache);
+    let write = |data: &[u8], payload: u64| {
+        write_semaphore_at_page(memory_manager, guest_writes, gpu_va, page_pa, data, payload);
+    };
     match structure_size {
         // 0 = FOUR_WORDS (16 bytes: payload + timestamp)
         0 => {
-            let counter_data = CounterData {
+            let data = CounterData {
                 counter: payload,
                 timestamp: context.get_timestamp(),
             };
-            write_counter_data(memory_manager, gpu_va, counter_data);
+            write(&data.to_le_bytes(), payload);
         }
         // 2 = TWO_WORDS (8 bytes)
-        2 => {
-            memory_manager.write_tracked_resource(gpu_va, &payload.to_le_bytes());
-        }
+        2 => write(&payload.to_le_bytes(), payload),
         // 1 = ONE_WORD (4 bytes, or 8 bytes if payload64)
         _ => {
             if payload64 {
-                memory_manager.write_tracked_resource(gpu_va, &payload.to_le_bytes());
+                write(&payload.to_le_bytes(), payload);
             } else {
-                memory_manager.write_tracked_resource(gpu_va, &(payload as u32).to_le_bytes());
+                let payload = payload as u32;
+                write(&payload.to_le_bytes(), u64::from(payload));
             }
         }
     }
-    context.advance_sequence();
+    if let Some(t) = t1 {
+        let write_ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        sem_diag::record_release(sync_ns, write_ns, true);
+    }
 }
 
 /// Writes a GPU counter to guest memory with a timestamp.
+#[allow(clippy::too_many_arguments)]
 fn report_counter<R: Renderer + 'static>(
     context: &GpuContext<R>,
     memory_manager: &MemoryManager,
+    guest_writes: &GuestWriteJournal,
+    page_cache: Option<&mut ReportPageCache>,
     report_type: u32,
     semaphore_address: GpuVa,
     semaphore_payload: i32,
     render_target_scale: f32,
 ) {
+    let diag = sem_diag::enabled();
+    let t0 = diag.then(std::time::Instant::now);
     let gpu_va = semaphore_address.pack();
-    memory_manager.mark_report_page(gpu_va);
+    let (page_pa, remap_gen) = mark_report_page_cached(memory_manager, gpu_va, page_cache);
     let ticks = context.get_timestamp();
 
     match report_type {
         // Payload -- write immediately, zero-extending 32-bit payload so bit 31
         // does not sign-extend into the upper 32 bits. Clear any prior hardware
-        // counter event at `gpu_va` (matching C# `SemaphoreUpdater.ReportCounter`).
+        // counter event at `gpu_va` under a single lock when live events exist.
         0 => {
-            memory_manager.counter_cache().add_or_update(gpu_va, None);
-            let counter_data = CounterData {
+            if memory_manager.counter_cache().has_live_events() {
+                memory_manager
+                    .counter_cache()
+                    .clear_event_if_present(gpu_va);
+            }
+            let data = CounterData {
                 counter: u64::from(semaphore_payload as u32),
                 timestamp: ticks,
             };
-            write_counter_data(memory_manager, gpu_va, counter_data);
+            write_semaphore_at_page(
+                memory_manager,
+                guest_writes,
+                gpu_va,
+                page_pa,
+                &data.to_le_bytes(),
+                data.counter,
+            );
+            if let Some(t) = t0 {
+                sem_diag::record_counter_payload(
+                    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
+            }
         }
         // SamplesPassed
         0x15 => {
             let divisor = render_target_scale * render_target_scale;
-            let evt = context
-                .renderer()
-                .report_counter(CounterType::SamplesPassed, divisor, false);
-            register_counter(memory_manager, gpu_va, evt, ticks);
+            let notifier = memory_manager.counter_cache().immediate_ready_notifier();
+            let reported = context.renderer().report_counter_arc_with_notify(
+                CounterType::SamplesPassed,
+                divisor,
+                false,
+                gpu_va,
+                Some(notifier),
+            );
+            register_counter(
+                memory_manager,
+                guest_writes,
+                gpu_va,
+                page_pa,
+                remap_gen,
+                reported,
+                ticks,
+                COUNTER_KIND_SAMPLES_PASSED,
+            );
+            if let Some(t) = t0 {
+                sem_diag::record_counter_hw(
+                    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
+            }
         }
         // PrimitivesGenerated
         0x12 => {
-            let evt =
-                context
-                    .renderer()
-                    .report_counter(CounterType::PrimitivesGenerated, 1.0, false);
-            register_counter(memory_manager, gpu_va, evt, ticks);
+            let notifier = memory_manager.counter_cache().immediate_ready_notifier();
+            let reported = context.renderer().report_counter_arc_with_notify(
+                CounterType::PrimitivesGenerated,
+                1.0,
+                false,
+                gpu_va,
+                Some(notifier),
+            );
+            register_counter(
+                memory_manager,
+                guest_writes,
+                gpu_va,
+                page_pa,
+                remap_gen,
+                reported,
+                ticks,
+                COUNTER_KIND_PRIMITIVES_GENERATED,
+            );
+            if let Some(t) = t0 {
+                sem_diag::record_counter_hw(
+                    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
+            }
         }
         // TransformFeedbackPrimitivesWritten
         0xb => {
-            let evt = context.renderer().report_counter(
+            let notifier = memory_manager.counter_cache().immediate_ready_notifier();
+            let reported = context.renderer().report_counter_arc_with_notify(
                 CounterType::TransformFeedbackPrimitivesWritten,
                 1.0,
                 false,
+                gpu_va,
+                Some(notifier),
             );
-            register_counter(memory_manager, gpu_va, evt, ticks);
+            register_counter(
+                memory_manager,
+                guest_writes,
+                gpu_va,
+                page_pa,
+                remap_gen,
+                reported,
+                ticks,
+                COUNTER_KIND_TRANSFORM_FEEDBACK,
+            );
+            if let Some(t) = t0 {
+                sem_diag::record_counter_hw(
+                    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
+            }
         }
         // All other Maxwell report types (ZcullStats, shader invocations, etc.):
         // clear any prior counter event and write a 0 counter + live GPU timestamp
         // so guest spin-waits never deadlock.
         _ => {
-            memory_manager.counter_cache().add_or_update(gpu_va, None);
+            if memory_manager.counter_cache().has_live_events() {
+                memory_manager
+                    .counter_cache()
+                    .clear_event_if_present(gpu_va);
+            }
             let counter_data = CounterData {
                 counter: 0,
                 timestamp: ticks,
             };
-            write_counter_data(memory_manager, gpu_va, counter_data);
+            write_counter_data(memory_manager, guest_writes, gpu_va, page_pa, counter_data);
+            if let Some(t) = t0 {
+                sem_diag::record_counter_other(
+                    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
+            }
         }
     }
 }
 
-/// Registers a freshly reported GPU counter: stores it in the counter cache
-/// (for conditional rendering + unmap invalidation) and queues its deferred
-/// write-back to `gpu_va`. Mirrors C# `SemaphoreUpdater.ReportCounter` adding
-/// the event to `CounterCache` and registering its `resultHandler`.
-fn register_counter<E: ryujinx_graphics_gal::CounterEvent + 'static>(
+/// Registers a freshly reported GPU counter: when the event is already
+/// resolved (`ReportedCounter::Ready`, e.g. synchronous/immediate backend),
+/// writes `{val, ticks}` directly to guest memory with zero heap allocation or
+/// deferred queue entry; otherwise stores the (potentially pooled)
+/// `Arc<dyn CounterEvent>` in `CounterCache` (for conditional rendering + unmap
+/// invalidation) and queues its pre-translated deferred write-back to `gpu_va`.
+#[allow(clippy::too_many_arguments)]
+fn register_counter(
     memory_manager: &MemoryManager,
+    guest_writes: &GuestWriteJournal,
     gpu_va: u64,
-    evt: E,
+    page_pa: u64,
+    remap_gen: u64,
+    reported: ReportedCounter,
     ticks: u64,
+    kind_idx: u8,
 ) {
-    let event: Arc<dyn ryujinx_graphics_gal::CounterEvent> = Arc::new(evt);
+    let event = match reported {
+        ReportedCounter::Ready(counter) => {
+            if memory_manager.counter_cache().has_live_events() {
+                memory_manager
+                    .counter_cache()
+                    .clear_event_if_present(gpu_va);
+            }
+            write_counter_data(
+                memory_manager,
+                guest_writes,
+                gpu_va,
+                page_pa,
+                CounterData {
+                    counter,
+                    timestamp: ticks,
+                },
+            );
+            return;
+        }
+        ReportedCounter::Pending(event) => event,
+    };
+    let page_off = gpu_va & 0xFFF;
+    let pa = if page_pa != PTE_UNMAPPED && page_off <= 0xFF0 {
+        page_pa + page_off
+    } else {
+        PTE_UNMAPPED
+    };
     memory_manager
-        .counter_cache()
-        .add_or_update(gpu_va, Some(Arc::clone(&event)));
-    memory_manager.queue_counter_writeback(gpu_va, event, ticks);
+        .register_counter_with_writeback_kind(gpu_va, pa, remap_gen, event, ticks, false, kind_idx);
+    note_polled_results();
 }
 
 /// Writes `CounterData` to GPU virtual address.
-fn write_counter_data(memory_manager: &MemoryManager, gpu_va: u64, data: CounterData) {
-    let mut bytes = [0u8; 16];
-    bytes[0..8].copy_from_slice(&data.counter.to_le_bytes());
-    bytes[8..16].copy_from_slice(&data.timestamp.to_le_bytes());
-    memory_manager.write_tracked_resource(gpu_va, &bytes);
+fn write_counter_data(
+    memory_manager: &MemoryManager,
+    guest_writes: &GuestWriteJournal,
+    gpu_va: u64,
+    page_pa: u64,
+    data: CounterData,
+) {
+    write_report_at_page(
+        memory_manager,
+        guest_writes,
+        gpu_va,
+        page_pa,
+        &data.to_le_bytes(),
+    );
+}
+
+/// Writes `data`, which starts with `payload`, to GPU virtual address and records that in
+/// `guest_writes` as the release of a semaphore, reusing pre-translated `page_pa` for
+/// single-page writes to avoid redundant GPU page-table walks.
+fn write_semaphore_at_page(
+    memory_manager: &MemoryManager,
+    guest_writes: &GuestWriteJournal,
+    gpu_va: u64,
+    page_pa: u64,
+    data: &[u8],
+    payload: u64,
+) {
+    let page_off = gpu_va & 0xFFF;
+    let len = data.len() as u64;
+    if page_pa != PTE_UNMAPPED && page_off + len <= 0x1000 {
+        let pa = page_pa + page_off;
+        let physical = memory_manager.physical();
+        if physical.has_host_tracked_page(pa) {
+            physical.write_tracked_resource(pa, data);
+        } else {
+            physical.write_untracked(pa, data);
+        }
+        guest_writes.record_semaphore_release_pa(pa, len, payload);
+    } else {
+        memory_manager.write_tracked_resource(gpu_va, data);
+        guest_writes.record_semaphore_release(memory_manager, gpu_va, len, payload);
+    }
+}
+
+/// Writes `data` to GPU virtual address and records that in `guest_writes`, reusing
+/// pre-translated `page_pa` for single-page writes.
+fn write_report_at_page(
+    memory_manager: &MemoryManager,
+    guest_writes: &GuestWriteJournal,
+    gpu_va: u64,
+    page_pa: u64,
+    data: &[u8],
+) {
+    let page_off = gpu_va & 0xFFF;
+    let len = data.len() as u64;
+    if page_pa != PTE_UNMAPPED && page_off + len <= 0x1000 {
+        let pa = page_pa + page_off;
+        let physical = memory_manager.physical();
+        if physical.has_host_tracked_page(pa) {
+            physical.write_tracked_resource(pa, data);
+        } else {
+            physical.write_untracked(pa, data);
+        }
+        guest_writes.record(pa, len);
+    } else {
+        memory_manager.write_tracked_resource(gpu_va, data);
+        guest_writes.record_gpu_va(memory_manager, gpu_va, len);
+    }
 }
 
 #[cfg(test)]
@@ -579,12 +1467,31 @@ mod tests {
     }
 
     #[test]
+    fn syncpoints_only_submit_early_for_polled_results() {
+        // Not the shared instance, which other tests use at the same time.
+        let results = PolledResults(AtomicBool::new(false));
+        assert_eq!(results.take_syncpoint_flags(), HostSyncFlags::SYNCPOINT);
+
+        results.note();
+        results.note();
+        let flags = results.take_syncpoint_flags();
+        assert!(flags.contains(HostSyncFlags::STRICT_SYNCPOINT));
+        assert!(flags.contains(HostSyncFlags::FORCE));
+        assert_eq!(
+            results.take_syncpoint_flags(),
+            HostSyncFlags::SYNCPOINT,
+            "submitted already",
+        );
+    }
+
+    #[test]
     fn report_release_writes_payload_to_guest_memory() {
         use crate::engine::test_utils::MockRenderer;
-        use crate::gpu_context::GpuContext;
         use crate::graphics_config::GraphicsConfig;
+        use crate::memory::buffer::tests_support::make_test_deps;
         use crate::memory::memory_manager::PhysicalMemoryOps;
-        use crate::memory::{MemoryManager, PteKind};
+        use crate::memory::{BufferCache, PteKind};
+        use crate::synchronization::SYNCPT_SHIM_BASE;
         use ryujinx_common::configuration::DirtyHacks;
         use std::sync::Mutex;
 
@@ -643,7 +1550,11 @@ mod tests {
             high: u32::try_from(va >> 32).expect("high fits"),
             low: u32::try_from(va & 0xFFFF_FFFF).expect("low fits"),
         };
-        report(&context, &mm, 0, address, payload, 1.0);
+        let (renderer, phys, buffer_ctx) = make_test_deps(0x1000);
+        let buffer_cache = BufferCache::new(renderer, phys, buffer_ctx);
+        let journal = GuestWriteJournal::default();
+        let searched = journal.prepare_bda_sync(&context, &buffer_cache);
+        report(&context, &mm, &journal, 0, address, payload, 1.0);
 
         let stored = mm.get_span(va, 4, false);
         assert_eq!(
@@ -651,5 +1562,244 @@ mod tests {
             payload,
             "3D-class semaphore Release writes the fence payload to guest memory",
         );
+
+        // Neither that write nor a syncpoint increment is a reason to search all
+        // buffers for guest writes again.
+        let shim = GpuVa {
+            high: (SYNCPT_SHIM_BASE >> 32) as u32,
+            low: (SYNCPT_SHIM_BASE as u32) + 0x5000,
+        };
+        report(&context, &mm, &journal, 0, shim, 0, 1.0);
+        assert_eq!(context.synchronization().get_syncpoint_value(5), 1);
+        assert_eq!(
+            context.sequence_number(),
+            searched,
+            "GPU->CPU release/syncpoint signals must not advance the sequence number",
+        );
+        assert_eq!(journal.prepare_bda_sync(&context, &buffer_cache), searched);
+    }
+
+    #[test]
+    fn empty_counter_drain_gate_skips_idle_and_drains_on_unmap_transition() {
+        use crate::engine::test_utils::MockRenderer;
+        use crate::graphics_config::GraphicsConfig;
+        use crate::memory::memory_manager::PhysicalMemoryOps;
+        use crate::memory::{PteKind, UnmapEventArgs};
+        use ryujinx_common::configuration::DirtyHacks;
+        use ryujinx_graphics_gal::CounterEvent;
+        use std::sync::atomic::AtomicU64;
+        use std::sync::{Arc, Mutex};
+
+        struct TestMem(Mutex<Vec<u8>>);
+        impl PhysicalMemoryOps for TestMem {
+            fn read(&self, pa: u64, data: &mut [u8]) {
+                let m = self.0.lock().unwrap();
+                let s = usize::try_from(pa).expect("pa fits usize");
+                data.copy_from_slice(&m[s..s + data.len()]);
+            }
+            fn read_tracked(&self, pa: u64, data: &mut [u8]) {
+                self.read(pa, data);
+            }
+            fn get_span(&self, pa: u64, size: usize, _tracked: bool) -> Vec<u8> {
+                let mut v = vec![0u8; size];
+                self.read(pa, &mut v);
+                v
+            }
+            fn write(&self, pa: u64, data: &[u8]) {
+                let mut m = self.0.lock().unwrap();
+                let s = usize::try_from(pa).expect("pa fits usize");
+                m[s..s + data.len()].copy_from_slice(data);
+            }
+            fn write_tracked_resource(&self, pa: u64, data: &[u8]) {
+                self.write(pa, data);
+            }
+            fn write_untracked(&self, pa: u64, data: &[u8]) {
+                self.write(pa, data);
+            }
+            fn write_with_redundancy_check(&self, pa: u64, data: &[u8]) -> bool {
+                self.write(pa, data);
+                true
+            }
+            fn is_mapped(&self, _pa: u64) -> bool {
+                true
+            }
+        }
+
+        struct TestCounterEvent {
+            invalid: AtomicBool,
+            ready: AtomicBool,
+            value: AtomicU64,
+        }
+
+        impl TestCounterEvent {
+            const fn new(value: u64) -> Self {
+                Self {
+                    invalid: AtomicBool::new(false),
+                    ready: AtomicBool::new(false),
+                    value: AtomicU64::new(value),
+                }
+            }
+        }
+
+        impl CounterEvent for TestCounterEvent {
+            fn invalid(&self) -> bool {
+                self.invalid.load(Ordering::Acquire)
+            }
+            fn set_invalid(&self, value: bool) {
+                self.invalid.store(value, Ordering::Release);
+            }
+            fn reserve_for_host_access(&self) -> bool {
+                false
+            }
+            fn flush(&self) {}
+            fn poll_result(&self) -> Option<u64> {
+                self.ready
+                    .load(Ordering::Acquire)
+                    .then(|| self.value.load(Ordering::Acquire))
+            }
+        }
+
+        // Gate returns false when no HW counter was ever inserted (`insert_gen == 0`),
+        // fires once per `(mm_id, insert_gen, remap_gen)` transition, and suppresses repeats.
+        let mm_a = 0x5500_0001u64;
+        let mm_b = 0x5500_0002u64;
+        assert!(!should_drain_empty_counter_writebacks(mm_a, 0, 0));
+        assert!(should_drain_empty_counter_writebacks(mm_a, 1, 0));
+        assert!(!should_drain_empty_counter_writebacks(mm_a, 1, 0));
+        assert!(should_drain_empty_counter_writebacks(mm_a, 1, 1));
+        assert!(!should_drain_empty_counter_writebacks(mm_a, 1, 1));
+        assert!(should_drain_empty_counter_writebacks(mm_a, 2, 1));
+        assert!(!should_drain_empty_counter_writebacks(mm_a, 2, 1));
+        // Distinct `mm_id` in another slot does not evict `mm_a`.
+        assert!(should_drain_empty_counter_writebacks(mm_b, 1, 0));
+        assert!(!should_drain_empty_counter_writebacks(mm_a, 2, 1));
+
+        // End-to-end: unmapping a live counter clears `CounterCache` (`has_live_events() == false`)
+        // while stranding an invalidated write-back in `MemoryManager`; `increment_syncpoint`
+        // sweeps and drops the invalidated event on the next syncpoint.
+        let context = GpuContext::new(
+            MockRenderer,
+            GraphicsConfig::default(),
+            DirtyHacks::default(),
+        );
+        let mm = MemoryManager::new(Box::new(TestMem(Mutex::new(vec![0u8; 0x1_0000]))));
+        let journal = GuestWriteJournal::default();
+        mm.map(0x2000, 0x1000, 0x1000, PteKind::Pitch);
+
+        let evt = Arc::new(TestCounterEvent::new(0xDEAD_BEEF));
+        let dyn_evt: Arc<dyn CounterEvent> = Arc::clone(&evt) as Arc<dyn CounterEvent>;
+        mm.counter_cache()
+            .add_or_update(0x1000, Some(Arc::clone(&dyn_evt)));
+        mm.queue_counter_writeback_with_pa(
+            0x1000,
+            0x2000,
+            mm.remap_generation(),
+            dyn_evt,
+            99,
+            false,
+        );
+        assert!(Arc::strong_count(&evt) > 1);
+
+        // Resolving a live event writes `{value, ticks}` to guest memory on syncpoint increment.
+        evt.ready.store(true, Ordering::Release);
+        increment_syncpoint(&context, &mm, &journal, 1);
+        assert!(!mm.counter_cache().has_live_events());
+        assert_eq!(Arc::strong_count(&evt), 1);
+        let written = mm.get_span(0x1000, 16, false);
+        assert_eq!(
+            u64::from_le_bytes(written[0..8].try_into().expect("8 bytes")),
+            0xDEAD_BEEF
+        );
+        assert_eq!(
+            u64::from_le_bytes(written[8..16].try_into().expect("8 bytes")),
+            99
+        );
+
+        // Unmap clears `CounterCache` and marks an unresolved event invalid while bumping
+        // `remap_generation`; `increment_syncpoint` sweeps and drops the stranded write-back.
+        let evt_unmap = Arc::new(TestCounterEvent::new(0x1122_3344));
+        let dyn_unmap: Arc<dyn CounterEvent> = Arc::clone(&evt_unmap) as Arc<dyn CounterEvent>;
+        mm.counter_cache()
+            .add_or_update(0x1000, Some(Arc::clone(&dyn_unmap)));
+        mm.queue_counter_writeback_with_pa(
+            0x1000,
+            0x2000,
+            mm.remap_generation(),
+            dyn_unmap,
+            88,
+            false,
+        );
+        assert!(Arc::strong_count(&evt_unmap) > 1);
+
+        mm.unmap(0x1000, 0x1000);
+        mm.counter_cache()
+            .memory_unmapped_handler(&UnmapEventArgs::new(0x1000, 0x1000));
+        assert!(!mm.counter_cache().has_live_events());
+        assert!(evt_unmap.invalid());
+
+        increment_syncpoint(&context, &mm, &journal, 2);
+        assert_eq!(
+            Arc::strong_count(&evt_unmap),
+            1,
+            "stranded invalidated write-back must be dropped by empty-cache transition drain",
+        );
+
+        // Payload counter report clears and cancels a live pending counter at the same VA.
+        mm.map(0x2000, 0x1000, 0x1000, PteKind::Pitch);
+        let evt2 = Arc::new(TestCounterEvent::new(0xCAFE_BABE));
+        let dyn_evt2: Arc<dyn CounterEvent> = Arc::clone(&evt2) as Arc<dyn CounterEvent>;
+        mm.counter_cache()
+            .add_or_update(0x1000, Some(Arc::clone(&dyn_evt2)));
+        mm.queue_counter_writeback_with_pa(
+            0x1000,
+            0x2000,
+            mm.remap_generation(),
+            dyn_evt2,
+            77,
+            false,
+        );
+        assert!(Arc::strong_count(&evt2) > 1);
+
+        let gpu_va = GpuVa {
+            high: 0,
+            low: 0x1000,
+        };
+        report(&context, &mm, &journal, 2, gpu_va, 0x1234, 1.0);
+        assert!(!mm.counter_cache().has_live_events());
+        assert_eq!(
+            Arc::strong_count(&evt2),
+            1,
+            "payload counter report must cancel live write-back immediately",
+        );
+    }
+
+    #[test]
+    fn coalesce_counter_pa_spans_merges_contiguous_without_bridging_gaps() {
+        let mut out = [(0u64, 0u64); 8];
+
+        // Empty slice.
+        assert_eq!(coalesce_sorted_pa_spans(&[], 16, &mut out), 0);
+
+        // Single entry.
+        assert_eq!(coalesce_sorted_pa_spans(&[0x2000], 16, &mut out), 1);
+        assert_eq!(out[0], (0x2000, 16));
+
+        // Contiguous 16-byte spans coalesce into one 48-byte span.
+        let mut contiguous = [0x2020u64, 0x2000, 0x2010];
+        contiguous.sort_unstable();
+        let n = coalesce_sorted_pa_spans(&contiguous, 16, &mut out);
+        assert_eq!(&out[..n], [(0x2000, 48)]);
+
+        // Duplicate and overlapping spans coalesce without inflating length.
+        let mut overlap = [0x2000u64, 0x2000, 0x2008];
+        overlap.sort_unstable();
+        let n = coalesce_sorted_pa_spans(&overlap, 16, &mut out);
+        assert_eq!(&out[..n], [(0x2000, 24)]);
+
+        // Gaps are never bridged.
+        let mut gapped = [0x3000u64, 0x2010, 0x2050, 0x2000];
+        gapped.sort_unstable();
+        let n = coalesce_sorted_pa_spans(&gapped, 16, &mut out);
+        assert_eq!(&out[..n], [(0x2000, 32), (0x2050, 16), (0x3000, 16)]);
     }
 }

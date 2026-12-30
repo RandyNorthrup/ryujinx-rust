@@ -20,17 +20,28 @@ pub const PRIORITIES_COUNT: usize = 64;
 /// table).
 pub type ThreadId = u32;
 
-/// Per-core, per-priority scheduled and suggested thread queues.
+/// Per-core, per-priority scheduled queues and global priority-bucketed
+/// suggested thread queues.
 #[derive(Debug, Clone)]
 pub struct KPriorityQueue {
     scheduled: Vec<[VecDeque<ThreadId>; PRIORITIES_COUNT]>,
-    suggested: Vec<[VecDeque<ThreadId>; PRIORITIES_COUNT]>,
+    /// Global suggested threads bucketed by priority (`0..64`), storing each
+    /// thread once as `(thread_id, eligible_cores_bitmask)` instead of
+    /// duplicating entries across per-core queues.
+    suggested: [VecDeque<(ThreadId, u64)>; PRIORITIES_COUNT],
     scheduled_prio_mask: Vec<u64>,
-    suggested_prio_mask: Vec<u64>,
+    /// Bit `p` is set iff `suggested[p]` is non-empty.
+    suggested_prio_mask: u64,
+    /// Per-core count of entries in `suggested` with bit `core` set.
+    suggested_core_count: Vec<usize>,
     scheduled_count: Vec<usize>,
 }
 
 fn empty_priorities() -> [VecDeque<ThreadId>; PRIORITIES_COUNT] {
+    std::array::from_fn(|_| VecDeque::new())
+}
+
+fn empty_suggested() -> [VecDeque<(ThreadId, u64)>; PRIORITIES_COUNT] {
     std::array::from_fn(|_| VecDeque::new())
 }
 
@@ -48,10 +59,43 @@ impl KPriorityQueue {
     pub fn new(cores: usize) -> Self {
         Self {
             scheduled: (0..cores).map(|_| empty_priorities()).collect(),
-            suggested: (0..cores).map(|_| empty_priorities()).collect(),
+            suggested: empty_suggested(),
             scheduled_prio_mask: vec![0; cores],
-            suggested_prio_mask: vec![0; cores],
+            suggested_prio_mask: 0,
+            suggested_core_count: vec![0; cores],
             scheduled_count: vec![0; cores],
+        }
+    }
+
+    #[inline]
+    fn valid_cores_mask(&self) -> u64 {
+        let cores = self.scheduled.len();
+        if cores >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << cores) - 1
+        }
+    }
+
+    #[inline]
+    fn add_suggested_core_counts(&mut self, mut mask: u64) {
+        while mask != 0 {
+            let c = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(cnt) = self.suggested_core_count.get_mut(c) {
+                *cnt += 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn sub_suggested_core_counts(&mut self, mut mask: u64) {
+        while mask != 0 {
+            let c = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(cnt) = self.suggested_core_count.get_mut(c) {
+                *cnt = cnt.saturating_sub(1);
+            }
         }
     }
 
@@ -65,6 +109,20 @@ impl KPriorityQueue {
             queue.push_back(thread);
             self.scheduled_count[core] += 1;
         }
+        self.scheduled_prio_mask[core] |= 1u64 << prio;
+    }
+
+    /// Adds `thread` to the back of the scheduled queue for `(prio, core)`
+    /// without scanning for duplicates. Caller must guarantee `thread` is not
+    /// currently scheduled on `(prio, core)` (e.g. waking from a blocked state).
+    pub fn schedule_fresh(&mut self, prio: usize, core: usize, thread: ThreadId) {
+        if prio >= PRIORITIES_COUNT || core >= self.scheduled.len() {
+            return;
+        }
+        let queue = &mut self.scheduled[core][prio];
+        debug_assert!(!queue.contains(&thread));
+        queue.push_back(thread);
+        self.scheduled_count[core] += 1;
         self.scheduled_prio_mask[core] |= 1u64 << prio;
     }
 
@@ -107,26 +165,137 @@ impl KPriorityQueue {
         queue.front().copied()
     }
 
-    /// Adds `thread` to the front of the suggested queue for `(prio, core)`.
-    pub fn suggest(&mut self, prio: usize, core: usize, thread: ThreadId) {
-        if prio >= PRIORITIES_COUNT || core >= self.suggested.len() {
+    /// Adds `thread` to the front of the global suggested queue at `prio` for
+    /// all valid cores in `core_mask`.
+    pub fn suggest_mask(&mut self, prio: usize, core_mask: u64, thread: ThreadId) {
+        let mask = core_mask & self.valid_cores_mask();
+        if prio >= PRIORITIES_COUNT || mask == 0 {
             return;
         }
-        let queue = &mut self.suggested[core][prio];
-        remove_thread(queue, thread);
-        queue.push_front(thread);
-        self.suggested_prio_mask[core] |= 1u64 << prio;
+        let queue = &mut self.suggested[prio];
+        let old_mask = queue
+            .iter()
+            .position(|&(t, _)| t == thread)
+            .and_then(|idx| queue.remove(idx))
+            .map_or(0, |(_, m)| m);
+        let combined = old_mask | mask;
+        queue.push_front((thread, combined));
+        self.suggested_prio_mask |= 1u64 << prio;
+        let added = combined & !old_mask;
+        if added != 0 {
+            self.add_suggested_core_counts(added);
+        }
+    }
+
+    /// Adds `thread` to the front of the global suggested queue at `prio` for
+    /// all valid cores in `core_mask` without scanning for duplicates. Caller
+    /// must guarantee `thread` is not currently suggested at `prio`.
+    pub fn suggest_mask_fresh(&mut self, prio: usize, core_mask: u64, thread: ThreadId) {
+        let mask = core_mask & self.valid_cores_mask();
+        if prio >= PRIORITIES_COUNT || mask == 0 {
+            return;
+        }
+        let queue = &mut self.suggested[prio];
+        debug_assert!(!queue.iter().any(|&(t, _)| t == thread));
+        queue.push_front((thread, mask));
+        self.suggested_prio_mask |= 1u64 << prio;
+        self.add_suggested_core_counts(mask);
+    }
+
+    /// Removes `thread` from the global suggested queue at `prio` across all
+    /// cores in a single scan.
+    pub fn unsuggest_all(&mut self, prio: usize, thread: ThreadId) {
+        if prio >= PRIORITIES_COUNT {
+            return;
+        }
+        let queue = &mut self.suggested[prio];
+        let Some(idx) = queue.iter().position(|&(t, _)| t == thread) else {
+            return;
+        };
+        let removed_mask = queue.remove(idx).map_or(0, |(_, m)| m);
+        if queue.is_empty() {
+            self.suggested_prio_mask &= !(1u64 << prio);
+        }
+        self.sub_suggested_core_counts(removed_mask);
+    }
+
+    /// Atomically updates `thread`'s suggested core bitmask at `prio` by
+    /// clearing `remove_mask` and setting `add_mask` in a single scan.
+    pub fn update_suggested_cores(
+        &mut self,
+        prio: usize,
+        thread: ThreadId,
+        add_mask: u64,
+        remove_mask: u64,
+    ) {
+        if prio >= PRIORITIES_COUNT {
+            return;
+        }
+        let valid = self.valid_cores_mask();
+        let add = add_mask & valid;
+        let rem = remove_mask & valid;
+        if add == 0 && rem == 0 {
+            return;
+        }
+        let queue = &mut self.suggested[prio];
+        if let Some(idx) = queue.iter().position(|&(t, _)| t == thread) {
+            let old_mask = queue[idx].1;
+            let new_mask = (old_mask & !rem) | add;
+            if new_mask == 0 {
+                queue.remove(idx);
+                if queue.is_empty() {
+                    self.suggested_prio_mask &= !(1u64 << prio);
+                }
+            } else if add != 0 {
+                queue.remove(idx);
+                queue.push_front((thread, new_mask));
+            } else {
+                queue[idx].1 = new_mask;
+            }
+            let removed_bits = old_mask & !new_mask;
+            let added_bits = new_mask & !old_mask;
+            if removed_bits != 0 {
+                self.sub_suggested_core_counts(removed_bits);
+            }
+            if added_bits != 0 {
+                self.add_suggested_core_counts(added_bits);
+            }
+        } else if add != 0 {
+            queue.push_front((thread, add));
+            self.suggested_prio_mask |= 1u64 << prio;
+            self.add_suggested_core_counts(add);
+        }
+    }
+
+    /// Adds `thread` to the front of the suggested queue for `(prio, core)`.
+    pub fn suggest(&mut self, prio: usize, core: usize, thread: ThreadId) {
+        if core >= self.scheduled.len() || core >= 64 {
+            return;
+        }
+        self.suggest_mask(prio, 1u64 << core, thread);
+    }
+
+    /// Adds `thread` to the front of the suggested queue for `(prio, core)`
+    /// without expecting `(prio, core)` to already be set for `thread`.
+    pub fn suggest_fresh(&mut self, prio: usize, core: usize, thread: ThreadId) {
+        if prio >= PRIORITIES_COUNT || core >= self.scheduled.len() || core >= 64 {
+            return;
+        }
+        let bit = 1u64 << core;
+        debug_assert!(
+            !self.suggested[prio]
+                .iter()
+                .any(|&(t, m)| t == thread && (m & bit) != 0)
+        );
+        self.suggest_mask(prio, bit, thread);
     }
 
     /// Removes `thread` from the suggested queue for `(prio, core)`.
     pub fn unsuggest(&mut self, prio: usize, core: usize, thread: ThreadId) {
-        if prio >= PRIORITIES_COUNT || core >= self.suggested.len() {
+        if core >= self.scheduled.len() || core >= 64 {
             return;
         }
-        remove_thread(&mut self.suggested[core][prio], thread);
-        if self.suggested[core][prio].is_empty() {
-            self.suggested_prio_mask[core] &= !(1u64 << prio);
-        }
+        self.update_suggested_cores(prio, thread, 0, 1u64 << core);
     }
 
     /// The highest-priority scheduled thread on `core`, or `None` if the core
@@ -205,21 +374,45 @@ impl KPriorityQueue {
     /// `true` if `core` has any suggested threads eligible to migrate to it.
     #[must_use]
     pub fn has_suggested(&self, core: usize) -> bool {
-        core < self.suggested_prio_mask.len() && self.suggested_prio_mask[core] != 0
+        self.suggested_core_count.get(core).copied().unwrap_or(0) != 0
     }
 
     /// Visit suggested threads that may migrate to `core` in descending priority
     /// order without heap allocation, stopping early when `visitor` returns `false`.
     pub fn for_each_suggested(&self, core: usize, mut visitor: impl FnMut(ThreadId) -> bool) {
-        if core >= self.suggested.len() {
+        if core >= self.scheduled.len() || core >= 64 || !self.has_suggested(core) {
             return;
         }
-        let mut mask = self.suggested_prio_mask[core];
+        let core_bit = 1u64 << core;
+        let mut mask = self.suggested_prio_mask;
         while mask != 0 {
             let prio = mask.trailing_zeros() as usize;
-            mask &= !(1u64 << prio);
-            for &tid in &self.suggested[core][prio] {
-                if !visitor(tid) {
+            mask &= mask - 1;
+            for &(tid, core_mask) in &self.suggested[prio] {
+                if (core_mask & core_bit) != 0 && !visitor(tid) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Visit global suggested entries `(prio, thread, core_mask)` in descending
+    /// priority order up to and including `max_prio`, stopping early when
+    /// `visitor` returns `false`.
+    pub fn for_each_suggested_up_to_prio(
+        &self,
+        max_prio: usize,
+        mut visitor: impl FnMut(usize, ThreadId, u64) -> bool,
+    ) {
+        let mut mask = self.suggested_prio_mask;
+        while mask != 0 {
+            let prio = mask.trailing_zeros() as usize;
+            if prio > max_prio {
+                return;
+            }
+            mask &= mask - 1;
+            for &(tid, core_mask) in &self.suggested[prio] {
+                if !visitor(prio, tid, core_mask) {
                     return;
                 }
             }
@@ -245,16 +438,11 @@ impl KPriorityQueue {
     /// Suggested threads that may migrate to `core`, in descending priority order.
     #[must_use]
     pub fn suggested_threads(&self, core: usize) -> Vec<ThreadId> {
-        if core >= self.suggested.len() {
-            return Vec::new();
-        }
         let mut out = Vec::new();
-        let mut mask = self.suggested_prio_mask[core];
-        while mask != 0 {
-            let prio = mask.trailing_zeros() as usize;
-            mask &= !(1u64 << prio);
-            out.extend(self.suggested[core][prio].iter().copied());
-        }
+        self.for_each_suggested(core, |tid| {
+            out.push(tid);
+            true
+        });
         out
     }
 }
@@ -348,5 +536,65 @@ mod tests {
         q.unschedule(30, 0, 2);
         assert_eq!(q.scheduled_count(0), 0);
         assert_eq!(q.highest_scheduled_bucket_len(0), 0);
+    }
+
+    #[test]
+    fn schedule_fresh_and_suggest_fresh_match_standard_ops() {
+        let mut q = KPriorityQueue::new(4);
+        q.schedule_fresh(20, 0, 10);
+        q.schedule_fresh(20, 0, 11);
+        q.schedule_fresh(10, 0, 12);
+        assert_eq!(q.scheduled_count(0), 3);
+        assert_eq!(q.highest_scheduled(0), Some(12));
+        assert_eq!(q.scheduled_threads(0), vec![12, 10, 11]);
+
+        q.suggest_fresh(20, 1, 10);
+        q.suggest_fresh(10, 1, 12);
+        assert!(q.has_suggested(1));
+        assert_eq!(q.suggested_threads(1), vec![12, 10]);
+
+        q.unschedule(10, 0, 12);
+        q.unsuggest(10, 1, 12);
+        assert_eq!(q.scheduled_count(0), 2);
+        assert_eq!(q.highest_scheduled(0), Some(10));
+        assert_eq!(q.suggested_threads(1), vec![10]);
+    }
+
+    #[test]
+    fn global_suggested_mask_ops_stay_exact() {
+        let mut q = KPriorityQueue::new(6);
+        q.suggest_mask_fresh(30, 0b11_1110, 100);
+        q.suggest_mask_fresh(20, 0b00_1100, 200);
+        assert!(!q.has_suggested(0));
+        assert!(q.has_suggested(1));
+        assert!(q.has_suggested(2));
+        assert_eq!(q.suggested_threads(2), vec![200, 100]);
+        assert_eq!(q.suggested_threads(5), vec![100]);
+
+        // Transfer thread 100 from core 0 -> core 2: remove bit 2, add bit 0.
+        q.update_suggested_cores(30, 100, 1u64 << 0, 1u64 << 2);
+        assert!(q.has_suggested(0));
+        assert_eq!(q.suggested_threads(0), vec![100]);
+        assert_eq!(q.suggested_threads(2), vec![200]);
+
+        // Priority-capped global scan stops at max_prio.
+        let mut seen = Vec::new();
+        q.for_each_suggested_up_to_prio(25, |prio, tid, mask| {
+            seen.push((prio, tid, mask));
+            true
+        });
+        assert_eq!(seen, vec![(20, 200, 0b00_1100)]);
+
+        // Single-scan removal clears all cores for thread 100.
+        q.unsuggest_all(30, 100);
+        assert!(!q.has_suggested(0));
+        assert!(!q.has_suggested(1));
+        assert!(q.has_suggested(2));
+        assert!(!q.has_suggested(5));
+
+        q.unsuggest_all(20, 200);
+        for c in 0..6 {
+            assert!(!q.has_suggested(c));
+        }
     }
 }

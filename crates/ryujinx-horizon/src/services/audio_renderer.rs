@@ -16,17 +16,26 @@
 //! `Start` and on every 5 ms host renderer tick while started (matching C#
 //! `AudioRendererManager.Worker`), so guest audio threads waiting on the event
 //! before issuing `RequestUpdate` wake cleanly and pace at 200 Hz.
+//!
+//! In [`ExecutionMode::Auto`] the DSP work runs on a per-renderer `ryujinx-adsp`
+//! worker thread, one frame behind the guest, as the console's audio coprocessor
+//! does: `RequestUpdate` folds the blob, hands the frame to the worker, and
+//! replies without waiting for the mix. Every command that touches the render
+//! state waits for the frame in flight first, so the worker and the IPC side
+//! never interleave and the output matches rendering inline.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use ryujinx_audio::backends::DummyHardwareDeviceDriver;
 use ryujinx_audio::common::{AudioBuffer, SampleFormat};
 use ryujinx_audio::integration::{
     AudioMemoryManager, Direction, HardwareDeviceDriver, HardwareDeviceSession,
 };
-use ryujinx_audio::renderer::interleave_pcm16;
+use ryujinx_audio::renderer::dsp::saturate_to_i16;
 use ryujinx_audio::renderer::parameter::{AudioRendererConfiguration, ExecutionMode};
 use ryujinx_audio::renderer::server::AudioRenderSystem;
 use ryujinx_audio::renderer::server::behaviour::BehaviourInfo;
@@ -66,15 +75,34 @@ fn decode_device_name(bytes: &[u8]) -> &str {
     std::str::from_utf8(&bytes[..end]).unwrap_or("")
 }
 
-/// An `IAudioRenderer` instance: wraps an [`AudioRenderSystem`] and drives it
-/// from guest `RequestUpdate` blobs. Mirrors C# `IAudioRenderer`.
-pub struct AudioRenderer {
+/// The render state an [`AudioRenderer`] shares with its `ryujinx-adsp` worker.
+struct AdspState {
     system: AudioRenderSystem,
     memory: Arc<dyn AudioMemoryManager>,
-    driver: Arc<dyn HardwareDeviceDriver>,
     /// The output session, opened lazily on the first `Start`.
     session: Option<Arc<dyn HardwareDeviceSession>>,
     next_buffer_tag: u64,
+    rendering_time_limit: u32,
+    voice_drop_parameter: f32,
+    /// The interleaved PCM16 bytes of one output frame. The device session hands
+    /// the storage back after each push, so steady-state playback reuses it.
+    pcm_scratch: Vec<u8>,
+    /// Whether `RequestUpdate` accepted a frame the worker has yet to finish.
+    render_pending: bool,
+    /// Whether the renderer is closing: the worker exits once nothing is pending.
+    shutdown: bool,
+}
+
+/// An `IAudioRenderer` instance: wraps an [`AudioRenderSystem`] and drives it
+/// from guest `RequestUpdate` blobs. Mirrors C# `IAudioRenderer`.
+pub struct AudioRenderer {
+    /// The render state, and the condvar signaled whenever `render_pending` or
+    /// `shutdown` changes. Lock it through [`idle`](Self::idle).
+    adsp: Arc<(Mutex<AdspState>, Condvar)>,
+    /// The `ryujinx-adsp` thread, spawned by the first `Start` in `Auto` mode and
+    /// joined on drop.
+    worker: Option<JoinHandle<()>>,
+    driver: Arc<dyn HardwareDeviceDriver>,
     /// The per-frame event signalled on `Start` and every audio-renderer tick
     /// while active (matching C# `AudioRendererManager.SendCommands`); handed
     /// to the guest (as a real handle) by `QuerySystemEvent`.
@@ -86,52 +114,21 @@ pub struct AudioRenderer {
     active_flag: Arc<AtomicBool>,
     pending_events: Vec<ServiceEvent>,
     execution_mode: ExecutionMode,
-    rendering_time_limit: u32,
-    voice_drop_parameter: f32,
 }
 
-impl Drop for AudioRenderer {
-    fn drop(&mut self) {
-        self.active_flag.store(false, Ordering::Release);
-    }
-}
-
-impl AudioRenderer {
-    /// Command 4/10: `RequestUpdate` -- parse the input blob (a send buffer),
-    /// fold it into the renderer state, write the reply blob (a receive buffer),
-    /// and advance one render frame (routing its output to the device session).
-    fn request_update(&mut self, ctx: &ServiceContext) -> ServiceReply {
-        // The input blob is the first send buffer, resolved from real guest memory
-        // by the CPU<->service bridge (`send_data`) -- like every other buffer-taking
-        // service. `self.memory` is the audio-output backing (the unbound
-        // `NullAudioMemory` placeholder host-side), NOT the IPC buffers, so reading
-        // the blob from it yielded zeros and rejected every update (`InvalidUpdateInfo`).
-        let input = ctx.request.send_data.first().map_or(&[][..], Vec::as_slice);
-        let output_len = ctx
-            .request
-            .out_buffer(0)
-            .map_or(0, |(_, size)| usize::try_from(size).unwrap_or(0));
-        let mut output = vec![0u8; output_len];
-
-        match self.system.update(input, &mut output) {
-            Ok(()) => {
-                // Only render automatically when started AND in Auto execution mode
-                // (Manual mode renders explicitly via cmd 11 `ExecuteAudioRenderer`;
-                // rendering unconditionally caused double-speed audio in Manual mode
-                // and stray renders while Stopped).
-                if self.system.is_active() && self.execution_mode == ExecutionMode::Auto {
-                    self.render_frame();
-                }
-                // The reply blob goes back through the bridge into the guest's
-                // receive buffer. The system event is driven on `Start` and on
-                // each 5 ms renderer tick so guest audio threads pace properly
-                // instead of spinning at 0 ms.
-                ServiceReply {
-                    recv_data: output,
-                    ..ServiceReply::ok(vec![])
-                }
-            }
-            Err(_) => ServiceReply::err(rc::INVALID_UPDATE_INFO),
+impl AdspState {
+    /// The state of a stopped renderer for `config`, with no session yet.
+    fn new(config: &AudioRendererConfiguration, memory: Arc<dyn AudioMemoryManager>) -> Self {
+        Self {
+            system: AudioRenderSystem::new(config),
+            memory,
+            session: None,
+            next_buffer_tag: 0,
+            rendering_time_limit: 100,
+            voice_drop_parameter: 1.0,
+            pcm_scratch: Vec::new(),
+            render_pending: false,
+            shutdown: false,
         }
     }
 
@@ -139,7 +136,7 @@ impl AudioRenderer {
     /// and, if playback is active, queues its interleaved PCM16 output to the
     /// device session.
     fn render_frame(&mut self) {
-        let mix = self.system.render_device_output(self.memory.as_ref());
+        self.system.render_device_output(self.memory.as_ref());
         if tracing::enabled!(tracing::Level::DEBUG) && self.next_buffer_tag % 500 == 0 {
             let active_voices: Vec<_> = self
                 .system
@@ -191,7 +188,9 @@ impl AudioRenderer {
                     )
                 })
                 .collect();
-            let peak = mix
+            let peak = self
+                .system
+                .device_output()
                 .iter()
                 .flat_map(|ch| ch.iter())
                 .fold(0.0f32, |acc, &s| acc.max(s.abs()));
@@ -204,118 +203,209 @@ impl AudioRenderer {
                 "AudioRenderer frame snapshot"
             );
         }
-        self.push_output(&mix);
+        self.push_output();
     }
 
-    /// Interleaves the final mix buffers to stereo PCM16 (duplicating mono to
-    /// both channels and downmixing quad/5.1 cleanly so center/surround channels
-    /// are never dropped), applies a transparent `-0.5 dBFS` `C^1` soft-knee
-    /// peak safety limiter so loud multi-channel transients never hard-clip,
-    /// and queues them on the output session.
-    fn push_output(&mut self, mix: &[Vec<f32>]) {
-        let Some(session) = self.session.clone() else {
+    /// Encodes the last rendered frame as stereo PCM16 (see
+    /// [`write_stereo_pcm16`]) and queues it on the output session.
+    fn push_output(&mut self) {
+        let Some(session) = &self.session else {
             return;
         };
+        let mix = self.system.device_output();
         if mix.is_empty() {
             return;
         }
-        let mut downmixed_l: Vec<f32>;
-        let mut downmixed_r: Vec<f32>;
-        let inputs: Vec<&[f32]> = match mix.len() {
-            1 => vec![mix[0].as_slice(), mix[0].as_slice()],
-            4 => {
-                // Quad (FL, FR, RL, RR) -> stereo with -3 dB surround fold.
-                let n = mix.iter().map(Vec::len).min().unwrap_or(0);
-                let s = core::f32::consts::FRAC_1_SQRT_2;
-                downmixed_l = Vec::with_capacity(n);
-                downmixed_r = Vec::with_capacity(n);
-                for i in 0..n {
-                    downmixed_l.push(mix[2][i].mul_add(s, mix[0][i]));
-                    downmixed_r.push(mix[3][i].mul_add(s, mix[1][i]));
-                }
-                vec![downmixed_l.as_slice(), downmixed_r.as_slice()]
-            }
-            6.. => {
-                // 5.1 (FL, FR, FC, LFE, RL, RR) -> ITU-R BS.775 stereo downmix.
-                let n = mix.iter().take(6).map(Vec::len).min().unwrap_or(0);
-                let s = core::f32::consts::FRAC_1_SQRT_2;
-                downmixed_l = Vec::with_capacity(n);
-                downmixed_r = Vec::with_capacity(n);
-                for i in 0..n {
-                    let fc = mix[2][i] * s;
-                    downmixed_l.push(mix[4][i].mul_add(s, mix[0][i] + fc));
-                    downmixed_r.push(mix[5][i].mul_add(s, mix[1][i] + fc));
-                }
-                vec![downmixed_l.as_slice(), downmixed_r.as_slice()]
-            }
-            _ => mix
-                .iter()
-                .take(OUTPUT_CHANNEL_COUNT)
-                .map(Vec::as_slice)
-                .collect(),
-        };
-        let limited: Vec<Vec<f32>> = inputs
-            .iter()
-            .map(|ch| ch.iter().copied().map(soft_limit_mix_sample).collect())
-            .collect();
-        let limited_refs: Vec<&[f32]> = limited.iter().map(Vec::as_slice).collect();
-        let interleaved = interleave_pcm16(&limited_refs, OUTPUT_CHANNEL_COUNT);
-        let mut data = Vec::with_capacity(interleaved.len() * 2);
-        for sample in interleaved {
-            data.extend_from_slice(&sample.to_le_bytes());
-        }
-        let data_size = u64::try_from(data.len()).unwrap_or(0);
+        let mut data = std::mem::take(&mut self.pcm_scratch);
+        write_stereo_pcm16(mix, &mut data);
         self.next_buffer_tag += 1;
         // `data_pointer` is a non-zero sentinel so the session uses the host-side
         // `data` directly instead of reading guest memory.
         let mut buffer = AudioBuffer {
             buffer_tag: self.next_buffer_tag,
             data_pointer: 1,
-            data_size,
+            data_size: u64::try_from(data.len()).unwrap_or(0),
             played_timestamp: 0,
             data,
         };
         session.register_buffer(&mut buffer);
-        session.queue_buffer(buffer);
+        self.pcm_scratch = session.queue_buffer_reclaim(buffer);
+    }
+}
+
+/// The body of the `ryujinx-adsp` thread: renders each frame `RequestUpdate`
+/// hands over until the renderer closes. The state stays locked while a frame
+/// renders and is released only while waiting for the next one.
+fn run_adsp(adsp: &(Mutex<AdspState>, Condvar)) {
+    let (state, signal) = adsp;
+    let mut state = state.lock();
+    loop {
+        if state.render_pending {
+            // Clear the flag even if the frame panics; otherwise the next command
+            // and the join on drop would wait forever.
+            if catch_unwind(AssertUnwindSafe(|| state.render_frame())).is_err() {
+                tracing::error!("AudioRenderer frame panicked and was dropped");
+            }
+            state.render_pending = false;
+            signal.notify_all();
+        } else if state.shutdown {
+            break;
+        } else {
+            signal.wait(&mut state);
+        }
+    }
+    drop(state);
+}
+
+impl Drop for AudioRenderer {
+    fn drop(&mut self) {
+        self.active_flag.store(false, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let (state, signal) = &*self.adsp;
+            state.lock().shutdown = true;
+            signal.notify_all();
+            let _ = worker.join();
+        }
+    }
+}
+
+impl AudioRenderer {
+    /// Creates a stopped renderer for `config`. `system_event` and `active_flag`
+    /// are shared with the manager's tick hook.
+    fn new(
+        config: &AudioRendererConfiguration,
+        driver: Arc<dyn HardwareDeviceDriver>,
+        memory: Arc<dyn AudioMemoryManager>,
+        system_event: ServiceEvent,
+        active_flag: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            adsp: Arc::new((Mutex::new(AdspState::new(config, memory)), Condvar::new())),
+            worker: None,
+            driver,
+            system_event,
+            active_flag,
+            pending_events: Vec::new(),
+            execution_mode: config.execution_mode,
+        }
+    }
+
+    /// Locks the render state once no frame is in flight.
+    fn idle(&self) -> MutexGuard<'_, AdspState> {
+        let (state, signal) = &*self.adsp;
+        let mut state = state.lock();
+        while state.render_pending {
+            signal.wait(&mut state);
+        }
+        state
+    }
+
+    /// Spawns the `ryujinx-adsp` thread unless it already runs. If the host
+    /// refuses, `RequestUpdate` renders inline and the next `Start` retries.
+    fn start_worker(&mut self) {
+        if self.worker.is_some() {
+            return;
+        }
+        let adsp = Arc::clone(&self.adsp);
+        self.worker = std::thread::Builder::new()
+            .name("ryujinx-adsp".into())
+            .spawn(move || run_adsp(&adsp))
+            .inspect_err(|err| tracing::warn!("failed to spawn ryujinx-adsp: {err}"))
+            .ok();
+    }
+
+    /// Command 4/10: `RequestUpdate` -- parse the input blob (a send buffer),
+    /// fold it into the renderer state, write the reply blob (a receive buffer),
+    /// and advance one render frame (routing its output to the device session).
+    ///
+    /// The frame itself renders on the worker after this returns; only the
+    /// previous one, if still running, is waited for.
+    fn request_update(&self, ctx: &ServiceContext) -> ServiceReply {
+        // The input blob is the first send buffer, resolved from real guest memory
+        // by the CPU<->service bridge (`send_data`) -- like every other buffer-taking
+        // service. `AdspState::memory` is the audio-output backing (the unbound
+        // `NullAudioMemory` placeholder host-side), NOT the IPC buffers, so reading
+        // the blob from it yielded zeros and rejected every update (`InvalidUpdateInfo`).
+        let input = ctx.request.send_data.first().map_or(&[][..], Vec::as_slice);
+        let output_len = ctx
+            .request
+            .out_buffer(0)
+            .map_or(0, |(_, size)| usize::try_from(size).unwrap_or(0));
+        let mut output = vec![0u8; output_len];
+
+        let mut state = self.idle();
+        match state.system.update(input, &mut output) {
+            Ok(()) => {
+                // Only render automatically when started AND in Auto execution mode
+                // (Manual mode renders explicitly via cmd 11 `ExecuteAudioRenderer`;
+                // rendering unconditionally caused double-speed audio in Manual mode
+                // and stray renders while Stopped).
+                if state.system.is_active() && self.execution_mode == ExecutionMode::Auto {
+                    if self.worker.is_some() {
+                        state.render_pending = true;
+                        drop(state);
+                        self.adsp.1.notify_all();
+                    } else {
+                        state.render_frame();
+                        drop(state);
+                    }
+                }
+                // The reply blob goes back through the bridge into the guest's
+                // receive buffer. The system event is driven on `Start` and on
+                // each 5 ms renderer tick so guest audio threads pace properly
+                // instead of spinning at 0 ms.
+                ServiceReply {
+                    recv_data: output,
+                    ..ServiceReply::ok(vec![])
+                }
+            }
+            Err(_) => ServiceReply::err(rc::INVALID_UPDATE_INFO),
+        }
     }
 
     /// Command 5: `Start` -- mark the renderer active, open the output session
-    /// on the first start, and signal the system event immediately so any
+    /// (and spawn the `Auto`-mode worker) on the first start, and signal the system event immediately so any
     /// audio worker thread waiting on `QuerySystemEvent` before its first
     /// `RequestUpdate` wakes up (matching C# `AudioRenderSystem.SendCommands`).
     fn start(&mut self) {
-        self.system.set_active(true);
+        if self.execution_mode == ExecutionMode::Auto {
+            self.start_worker();
+        }
+        let mut state = self.idle();
+        state.system.set_active(true);
         self.active_flag.store(true, Ordering::Release);
-        if let Some(session) = &self.session {
+        if let Some(session) = &state.session {
             // Restarting after a prior `Stop` must call `session.start()` again;
             // skipping this branch permanently silenced audio after any Stop->Start.
             session.start();
         } else {
             let channels = u32::try_from(OUTPUT_CHANNEL_COUNT).unwrap_or(2);
-            let output_rate = if matches!(self.system.sample_count(), 40 | 80 | 160) {
+            let output_rate = if matches!(state.system.sample_count(), 40 | 80 | 160) {
                 ryujinx_audio::constants::TARGET_SAMPLE_RATE
             } else {
-                self.system.sample_rate()
+                state.system.sample_rate()
             };
             if let Ok(session) = self.driver.open_device_session(
                 Direction::Output,
-                Arc::clone(&self.memory),
+                Arc::clone(&state.memory),
                 SampleFormat::PcmInt16,
                 output_rate,
                 channels,
             ) {
                 session.start();
-                self.session = Some(session);
+                state.session = Some(session);
             }
         }
+        drop(state);
         self.system_event.signal();
     }
 
     /// Command 6: `Stop` -- mark the renderer inactive and stop the session.
-    fn stop(&mut self) {
+    fn stop(&self) {
         self.active_flag.store(false, Ordering::Release);
-        self.system.set_active(false);
-        if let Some(session) = &self.session {
+        let mut state = self.idle();
+        state.system.set_active(false);
+        if let Some(session) = &state.session {
             session.stop();
         }
     }
@@ -325,20 +415,20 @@ impl IpcService for AudioRenderer {
     fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
         match ctx.command_id {
             // GetSampleRate.
-            0 => ServiceReply::ok(self.system.sample_rate().to_le_bytes().to_vec()),
+            0 => ServiceReply::ok(self.idle().system.sample_rate().to_le_bytes().to_vec()),
             // GetSampleCount.
             1 => {
-                let count = u32::try_from(self.system.sample_count()).unwrap_or(0);
+                let count = u32::try_from(self.idle().system.sample_count()).unwrap_or(0);
                 ServiceReply::ok(count.to_le_bytes().to_vec())
             }
             // GetMixBufferCount.
             2 => {
-                let count = u32::try_from(self.system.mix_buffer_count()).unwrap_or(0);
+                let count = u32::try_from(self.idle().system.mix_buffer_count()).unwrap_or(0);
                 ServiceReply::ok(count.to_le_bytes().to_vec())
             }
             // GetState: 0 = Started, 1 = Stopped.
             3 => {
-                let state = u32::from(!self.system.is_active());
+                let state = u32::from(!self.idle().system.is_active());
                 ServiceReply::ok(state.to_le_bytes().to_vec())
             }
             // RequestUpdate / RequestUpdateAuto.
@@ -361,28 +451,28 @@ impl IpcService for AudioRenderer {
             // SetRenderingTimeLimit.
             8 => {
                 if ctx.input.len() >= 4 {
-                    self.rendering_time_limit =
+                    self.idle().rendering_time_limit =
                         u32::from_le_bytes(ctx.input[0..4].try_into().unwrap_or([0; 4]));
                 }
                 ServiceReply::ok(vec![])
             }
             // GetRenderingTimeLimit.
-            9 => ServiceReply::ok(self.rendering_time_limit.to_le_bytes().to_vec()),
+            9 => ServiceReply::ok(self.idle().rendering_time_limit.to_le_bytes().to_vec()),
             // ExecuteAudioRenderer (manual-execution render tick).
             11 => {
-                self.render_frame();
+                self.idle().render_frame();
                 ServiceReply::ok(vec![])
             }
             // SetVoiceDropParameter (15.0.0+).
             12 => {
                 if ctx.input.len() >= 4 {
-                    self.voice_drop_parameter =
+                    self.idle().voice_drop_parameter =
                         f32::from_le_bytes(ctx.input[0..4].try_into().unwrap_or([0; 4]));
                 }
                 ServiceReply::ok(vec![])
             }
             // GetVoiceDropParameter (15.0.0+).
-            13 => ServiceReply::ok(self.voice_drop_parameter.to_le_bytes().to_vec()),
+            13 => ServiceReply::ok(self.idle().voice_drop_parameter.to_le_bytes().to_vec()),
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }
@@ -689,19 +779,13 @@ impl AudioRendererManager {
         self.active_renderers
             .lock()
             .push((Arc::clone(&active_flag), system_event.clone()));
-        self.pending.push(Box::new(AudioRenderer {
-            system: AudioRenderSystem::new(&config),
-            memory: Arc::clone(&self.memory),
-            driver: Arc::clone(&self.driver),
-            session: None,
-            next_buffer_tag: 0,
+        self.pending.push(Box::new(AudioRenderer::new(
+            &config,
+            Arc::clone(&self.driver),
+            Arc::clone(&self.memory),
             system_event,
             active_flag,
-            pending_events: Vec::new(),
-            execution_mode: config.execution_mode,
-            rendering_time_limit: 100,
-            voice_drop_parameter: 1.0,
-        }));
+        )));
         ServiceReply::ok(vec![])
     }
 
@@ -832,6 +916,52 @@ impl IpcService for AudioUserService {
     }
 }
 
+/// Encodes one frame of `mix` channels as interleaved little-endian stereo
+/// PCM16, replacing the contents of `out`.
+///
+/// Mono is duplicated to both channels and quad/5.1 are downmixed so
+/// center/surround channels are never dropped; every sample then passes the
+/// transparent [`soft_limit_mix_sample`] so loud multi-channel transients never
+/// hard-clip.
+fn write_stereo_pcm16(mix: &[Vec<f32>], out: &mut Vec<u8>) {
+    const SURROUND: f32 = core::f32::consts::FRAC_1_SQRT_2;
+    let shortest = mix.iter().take(6).map(Vec::len).min().unwrap_or(0);
+    match mix {
+        [] => out.clear(),
+        [mono] => write_stereo_frames(out, mono.len(), |i| [mono[i]; 2]),
+        // Quad (FL, FR, RL, RR) -> stereo with -3 dB surround fold.
+        [fl, fr, rl, rr] => write_stereo_frames(out, shortest, |i| {
+            [
+                rl[i].mul_add(SURROUND, fl[i]),
+                rr[i].mul_add(SURROUND, fr[i]),
+            ]
+        }),
+        // 5.1 (FL, FR, FC, LFE, RL, RR) -> ITU-R BS.775 stereo downmix.
+        [fl, fr, fc, _, rl, rr, ..] => write_stereo_frames(out, shortest, |i| {
+            let center = fc[i] * SURROUND;
+            [
+                rl[i].mul_add(SURROUND, fl[i] + center),
+                rr[i].mul_add(SURROUND, fr[i] + center),
+            ]
+        }),
+        [left, right, ..] => write_stereo_frames(out, left.len(), |i| {
+            [left[i], right.get(i).copied().unwrap_or(0.0)]
+        }),
+    }
+}
+
+/// Limits and encodes `frames` stereo sample pairs produced by `frame` into
+/// `out`, reusing its storage.
+#[inline]
+fn write_stereo_frames(out: &mut Vec<u8>, frames: usize, frame: impl Fn(usize) -> [f32; 2]) {
+    out.resize(frames * OUTPUT_CHANNEL_COUNT * size_of::<i16>(), 0);
+    for (i, bytes) in out.chunks_exact_mut(4).enumerate() {
+        let [left, right] =
+            frame(i).map(|sample| saturate_to_i16(soft_limit_mix_sample(sample)).to_le_bytes());
+        bytes.copy_from_slice(&[left[0], left[1], right[0], right[1]]);
+    }
+}
+
 /// Transparent `-0.5 dBFS` `C^1`-continuous soft-knee safety limiter for
 /// `i16`-scaled `AudioRenderer` mix-buffer samples.
 ///
@@ -856,11 +986,12 @@ fn soft_limit_mix_sample(sample: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::AudioRendererManager;
+    use super::{AdspState, AudioRenderSystem, AudioRenderer, AudioRendererManager, ServiceEvent};
     use crate::sf::cmif::{self, CmifOutHeader};
     use crate::sf::hipc::{HipcBufferDescriptor, HipcMessage};
     use crate::sf::server::{SM_HANDLE, ServerManager, service_name};
-    use parking_lot::Mutex;
+    use crate::sf::service::{IpcService, ServiceContext, ServiceReply};
+    use parking_lot::{Condvar, Mutex};
     use ryujinx_audio::backends::DummyHardwareDeviceDriver;
     use ryujinx_audio::common::{AudioBuffer, SampleFormat};
     use ryujinx_audio::integration::{
@@ -868,11 +999,18 @@ mod tests {
         ResetEvent,
     };
     use ryujinx_audio::renderer::parameter::{
-        AudioRendererConfiguration, ExecutionMode, MixParameter, RenderingDevice, UpdateDataHeader,
+        AudioRendererConfiguration, ExecutionMode, MemoryPoolInParameter, MixParameter, PlayState,
+        RenderingDevice, SampleFormat as VoiceFormat, UpdateDataHeader,
+        VoiceChannelResourceInParameter, VoiceInParameter, WaveBufferInternal,
     };
     use ryujinx_audio::renderer::server::behaviour::BehaviourInfo;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::thread::{self, Thread};
+    use std::time::Duration;
+
+    /// How long a test waits for another thread before it counts as stuck.
+    const STUCK: Duration = Duration::from_secs(10);
 
     fn dummy_driver() -> Arc<dyn HardwareDeviceDriver> {
         Arc::new(DummyHardwareDeviceDriver::new())
@@ -934,6 +1072,93 @@ mod tests {
         fn queue_buffer(&self, buffer: AudioBuffer) {
             self.queued_bytes
                 .fetch_add(buffer.data_size, Ordering::AcqRel);
+        }
+        fn was_buffer_fully_consumed(&self, _buffer: &AudioBuffer) -> bool {
+            true
+        }
+        fn set_volume(&self, _volume: f32) {}
+        fn get_volume(&self) -> f32 {
+            1.0
+        }
+        fn get_played_sample_count(&self) -> u64 {
+            0
+        }
+        fn start(&self) {}
+        fn stop(&self) {}
+        fn prepare_to_close(&self) {}
+    }
+
+    /// One frame a [`RecordingSession`] received.
+    struct QueuedFrame {
+        tag: u64,
+        /// The address of the storage the frame was encoded into.
+        storage: usize,
+        pcm: Vec<u8>,
+        thread: Thread,
+    }
+
+    #[derive(Default)]
+    struct Gate {
+        closed: bool,
+        /// Whether a rendering thread is waiting for the gate to open.
+        held: bool,
+    }
+
+    /// A session that records each frame and hands its storage back. Closing the
+    /// gate holds the rendering thread inside the queue call.
+    #[derive(Default)]
+    struct RecordingSession {
+        frames: Mutex<Vec<QueuedFrame>>,
+        gate: Mutex<Gate>,
+        gate_changed: Condvar,
+    }
+
+    impl RecordingSession {
+        fn close_gate(&self) {
+            self.gate.lock().closed = true;
+        }
+        fn open_gate(&self) {
+            self.gate.lock().closed = false;
+            self.gate_changed.notify_all();
+        }
+        fn wait_until_held(&self) {
+            let mut gate = self.gate.lock();
+            let wait = self
+                .gate_changed
+                .wait_while_for(&mut gate, |gate| !gate.held, STUCK);
+            drop(gate);
+            assert!(!wait.timed_out(), "no frame reached the device session");
+        }
+        fn frame_count(&self) -> usize {
+            self.frames.lock().len()
+        }
+    }
+
+    impl HardwareDeviceSession for RecordingSession {
+        fn register_buffer(&self, _buffer: &mut AudioBuffer) -> bool {
+            true
+        }
+        fn unregister_buffer(&self, _buffer: &AudioBuffer) {}
+        fn queue_buffer(&self, buffer: AudioBuffer) {
+            self.queue_buffer_reclaim(buffer);
+        }
+        fn queue_buffer_reclaim(&self, buffer: AudioBuffer) -> Vec<u8> {
+            let mut gate = self.gate.lock();
+            if gate.closed {
+                gate.held = true;
+                self.gate_changed.notify_all();
+                self.gate_changed
+                    .wait_while_for(&mut gate, |gate| gate.closed, STUCK);
+                gate.held = false;
+            }
+            drop(gate);
+            self.frames.lock().push(QueuedFrame {
+                tag: buffer.buffer_tag,
+                storage: buffer.data.as_ptr().addr(),
+                pcm: buffer.data.clone(),
+                thread: thread::current(),
+            });
+            buffer.data
         }
         fn was_buffer_fully_consumed(&self, _buffer: &AudioBuffer) -> bool {
             true
@@ -1014,6 +1239,140 @@ mod tests {
         let total = u32::try_from(blob.len()).unwrap();
         blob[60..64].copy_from_slice(&total.to_le_bytes());
         blob
+    }
+
+    /// The guest address and sample count of the waveform [`voice_blob`] plays.
+    const WAVE_ADDRESS: u16 = 0x1000;
+    const WAVE_SAMPLES: u16 = 997;
+
+    fn wave_memory() -> Arc<dyn AudioMemoryManager> {
+        let mut bytes = vec![0u8; usize::from(WAVE_ADDRESS)];
+        for i in 0..i32::from(WAVE_SAMPLES) {
+            let sample = i16::try_from(i * 7919 % 40_001 - 20_000).unwrap();
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        Arc::new(FlatMemory(Mutex::new(bytes)))
+    }
+
+    /// [`config`] with one voice.
+    fn voice_config(execution_mode: ExecutionMode) -> AudioRendererConfiguration {
+        AudioRendererConfiguration {
+            voice_count: 1,
+            execution_mode,
+            ..config()
+        }
+    }
+
+    /// The `RequestUpdate` input blob of frame `frame` for [`voice_config`]: a
+    /// looping PCM16 voice whose volume changes every frame, so a frame rendered
+    /// before or after its own update sounds different.
+    fn voice_blob(frame: u16) -> Vec<u8> {
+        let u = |v: usize| u32::try_from(v).unwrap();
+        let revision = config().revision;
+        let mut header = UpdateDataHeader::new(revision);
+        header.behaviour_size = 16;
+        header.memory_pools_size = u(4 * MemoryPoolInParameter::SIZE);
+        header.voice_resources_size = u(VoiceChannelResourceInParameter::SIZE);
+        header.voices_size = u(VoiceInParameter::SIZE_V2);
+        header.mixes_size = u(32 + MixParameter::SIZE);
+        header.performance_buffer_size = 16;
+
+        let mut resource = VoiceChannelResourceInParameter {
+            is_used: true,
+            ..Default::default()
+        };
+        resource.mix[..2].copy_from_slice(&[1.0, 0.5]);
+        let mut voice = VoiceInParameter {
+            in_use: true,
+            is_new: frame == 0,
+            play_state: PlayState::Start,
+            sample_format: VoiceFormat::PcmInt16,
+            sample_rate: 48_000,
+            channel_count: 1,
+            pitch: 1.0,
+            volume: f32::from(frame % 7 + 1) / 8.0,
+            wave_buffers_count: 1,
+            ..VoiceInParameter::default()
+        };
+        voice.wave_buffers[0] = WaveBufferInternal {
+            address: u64::from(WAVE_ADDRESS),
+            size: u64::from(WAVE_SAMPLES) * 2,
+            end_sample_offset: u32::from(WAVE_SAMPLES),
+            should_loop: true,
+            loop_count: -1,
+            sent_to_server: frame != 0,
+            ..WaveBufferInternal::default()
+        };
+        let mix = MixParameter {
+            is_used: true,
+            volume: 1.0,
+            sample_rate: 48_000,
+            buffer_count: 2,
+            destination_mix_id: -1,
+            ..MixParameter::default()
+        };
+
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&header.to_bytes());
+        let mut behaviour = [0u8; 16];
+        behaviour[0..4].copy_from_slice(&revision.to_le_bytes());
+        blob.extend_from_slice(&behaviour);
+        for _ in 0..4 {
+            blob.extend_from_slice(&MemoryPoolInParameter::default().to_bytes());
+        }
+        blob.extend_from_slice(&resource.to_bytes());
+        blob.extend_from_slice(&voice.to_bytes_v2());
+        let mut dirty_hdr = [0u8; 32];
+        dirty_hdr[4..8].copy_from_slice(&1u32.to_le_bytes());
+        blob.extend_from_slice(&dirty_hdr);
+        blob.extend_from_slice(&mix.to_bytes());
+        blob.extend_from_slice(&[0u8; 16]);
+        let total = u(blob.len());
+        blob[60..64].copy_from_slice(&total.to_le_bytes());
+        blob
+    }
+
+    /// A renderer for [`voice_config`] whose output goes to `session`.
+    fn voice_renderer(
+        execution_mode: ExecutionMode,
+        memory: Arc<dyn AudioMemoryManager>,
+        session: &Arc<RecordingSession>,
+    ) -> AudioRenderer {
+        let renderer = AudioRenderer::new(
+            &voice_config(execution_mode),
+            dummy_driver(),
+            memory,
+            ServiceEvent::new(),
+            Arc::default(),
+        );
+        renderer.idle().session = Some(Arc::clone(session) as Arc<dyn HardwareDeviceSession>);
+        renderer
+    }
+
+    /// Sends a command with one `u32` argument, which only the setters read.
+    fn call(renderer: &mut AudioRenderer, command_id: u32) -> ServiceReply {
+        let reply = renderer.dispatch(&ServiceContext {
+            command_id,
+            input: &1u32.to_le_bytes(),
+            request: &HipcMessage::default(),
+        });
+        assert_eq!(reply.result, 0, "command {command_id}");
+        reply
+    }
+
+    /// Sends `RequestUpdate` with [`voice_blob`] and returns the reply blob.
+    fn request_update(renderer: &mut AudioRenderer, frame: u16) -> Vec<u8> {
+        let reply = renderer.dispatch(&ServiceContext {
+            command_id: 4,
+            input: &[],
+            request: &HipcMessage {
+                send_data: vec![voice_blob(frame)],
+                recv_buffers: vec![buf(0x4000, 0x400)],
+                ..HipcMessage::default()
+            },
+        });
+        assert_eq!(reply.result, 0, "update {frame}");
+        reply.recv_data
     }
 
     fn req(command_id: u32, args: &[u8]) -> Vec<u8> {
@@ -1194,6 +1553,11 @@ mod tests {
             0
         );
         assert_eq!(run_update(&mut server, blob), 0);
+        // The frame renders on the worker; any state query waits for it.
+        assert_eq!(
+            out_u32(&server.process(renderer, &req(1, &[])).unwrap()),
+            240
+        );
         assert_eq!(queued.load(Ordering::Acquire), 960);
     }
 
@@ -1384,6 +1748,300 @@ mod tests {
         assert!(server.clear_event(ev));
         server.tick();
         assert_eq!(server.event_is_signaled(ev), Some(false));
+    }
+
+    /// The staged pipeline `write_stereo_pcm16` fuses into one pass: downmix,
+    /// limit, interleave, then serialize, each into its own buffer.
+    fn staged_stereo_pcm16(mix: &[Vec<f32>]) -> Vec<u8> {
+        let s = core::f32::consts::FRAC_1_SQRT_2;
+        let n = mix.iter().take(6).map(Vec::len).min().unwrap();
+        let stereo: Vec<Vec<f32>> = match mix.len() {
+            1 => vec![mix[0].clone(), mix[0].clone()],
+            4 => (0..2)
+                .map(|c| {
+                    (0..n)
+                        .map(|i| mix[2 + c][i].mul_add(s, mix[c][i]))
+                        .collect()
+                })
+                .collect(),
+            6.. => (0..2)
+                .map(|c| {
+                    (0..n)
+                        .map(|i| {
+                            let center = mix[2][i] * s;
+                            mix[4 + c][i].mul_add(s, mix[c][i] + center)
+                        })
+                        .collect()
+                })
+                .collect(),
+            _ => mix[..2].to_vec(),
+        };
+        let limited: Vec<Vec<f32>> = stereo
+            .iter()
+            .map(|c| {
+                c.iter()
+                    .copied()
+                    .map(super::soft_limit_mix_sample)
+                    .collect()
+            })
+            .collect();
+        ryujinx_audio::renderer::interleave_pcm16(&[&limited[0], &limited[1]], 2)
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn single_pass_output_matches_the_staged_pipeline() {
+        // Ordinary levels, knee crossings, overload, fractions, and non-finite
+        // samples, offset per channel.
+        let special = [
+            0.0f32,
+            -0.0,
+            0.6,
+            -1.5,
+            30_900.0,
+            -30_901.0,
+            32_768.0,
+            -90_000.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            12_345.67,
+        ];
+        let channel = |c: usize, len: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| {
+                    let base = special[(i * 5 + c * 7) % special.len()];
+                    let swing = f32::from(i16::try_from(i * 97 % 20_000).unwrap());
+                    if i % 3 == 0 { base } else { swing - 10_000.0 }
+                })
+                .collect()
+        };
+        // One buffer throughout, shrinking and growing, as the renderer uses it.
+        let mut out = vec![0xAAu8; 4096];
+        for len in [240usize, 160, 240, 1, 0] {
+            for channels in 1..=8 {
+                let mix: Vec<Vec<f32>> = (0..channels).map(|c| channel(c, len)).collect();
+                super::write_stereo_pcm16(&mix, &mut out);
+                assert_eq!(out.len(), len * 4);
+                assert_eq!(
+                    out,
+                    staged_stereo_pcm16(&mix),
+                    "{channels} channels x {len}"
+                );
+                assert!(
+                    out.chunks_exact(2)
+                        .all(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs() <= 32_700),
+                    "no sample reaches the PCM16 rail"
+                );
+            }
+        }
+        super::write_stereo_pcm16(&[], &mut out);
+        assert_eq!(out, [] as [u8; 0]);
+    }
+
+    #[test]
+    fn output_storage_is_reused_between_frames() {
+        let session = Arc::new(RecordingSession::default());
+        let mut state = AdspState::new(
+            &config(),
+            Arc::new(FlatMemory(Mutex::new(vec![0u8; 0x100]))),
+        );
+        state.session = Some(Arc::clone(&session) as Arc<dyn HardwareDeviceSession>);
+        for _ in 0..4 {
+            state.render_frame();
+        }
+        let frames = std::mem::take(&mut *session.frames.lock());
+        assert_eq!(
+            frames.iter().map(|f| f.tag).collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+        assert!(frames.iter().all(|f| f.pcm == vec![0u8; 960]));
+        assert!(
+            frames.iter().all(|f| f.storage == frames[0].storage),
+            "every frame was encoded into the same allocation"
+        );
+    }
+
+    /// `RequestUpdate` replies while its frame is still rendering on the worker.
+    /// Every later command that touches the render state, and closing the
+    /// renderer, waits for that frame.
+    #[test]
+    fn auto_update_replies_at_once_and_later_commands_wait_for_its_frame() {
+        let commands = [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13].map(Some);
+        for command in commands.into_iter().chain([None]) {
+            let session = Arc::new(RecordingSession::default());
+            let mut renderer = voice_renderer(ExecutionMode::Auto, wave_memory(), &session);
+            call(&mut renderer, 5);
+
+            session.close_gate();
+            request_update(&mut renderer, 0);
+            session.wait_until_held();
+            // QuerySystemEvent does not touch the render state, so it never waits.
+            call(&mut renderer, 7);
+            assert_eq!(session.frame_count(), 0, "the reply waited for the frame");
+
+            let recorder = &session;
+            thread::scope(|scope| {
+                let (done, finished) = mpsc::channel();
+                let (ready, running) = mpsc::channel();
+                scope.spawn(move || {
+                    ready.send(()).unwrap();
+                    match command {
+                        Some(4 | 10) => {
+                            request_update(&mut renderer, 1);
+                        }
+                        Some(id) => {
+                            call(&mut renderer, id);
+                        }
+                        None => drop(renderer),
+                    }
+                    done.send(recorder.frame_count()).unwrap();
+                });
+                running.recv_timeout(STUCK).unwrap();
+                assert!(
+                    finished.recv_timeout(Duration::from_millis(50)).is_err(),
+                    "{command:?} overtook the frame in flight"
+                );
+                session.open_gate();
+                assert!(
+                    finished.recv_timeout(STUCK).unwrap() >= 1,
+                    "{command:?} finished before the frame"
+                );
+            });
+            assert_eq!(
+                session.frames.lock()[0].thread.name(),
+                Some("ryujinx-adsp"),
+                "{command:?}"
+            );
+        }
+    }
+
+    /// Replies, renderer state, and PCM from the worker are bit-identical to
+    /// updating and rendering inline.
+    #[test]
+    fn async_frames_match_inline_rendering_bit_for_bit() {
+        const FRAMES: u16 = 96;
+        let memory = wave_memory();
+        let session = Arc::new(RecordingSession::default());
+        let mut renderer = voice_renderer(ExecutionMode::Auto, Arc::clone(&memory), &session);
+        let mut inline = AudioRenderSystem::new(&voice_config(ExecutionMode::Auto));
+        inline.set_active(true);
+        call(&mut renderer, 5);
+
+        let mut expected = Vec::new();
+        for frame in 0..FRAMES {
+            let reply = request_update(&mut renderer, frame);
+            let mut inline_reply = vec![0u8; reply.len()];
+            inline
+                .update(&voice_blob(frame), &mut inline_reply)
+                .unwrap();
+            assert_eq!(reply, inline_reply, "reply {frame}");
+
+            inline.render_device_output(memory.as_ref());
+            let mut pcm = Vec::new();
+            super::write_stereo_pcm16(inline.device_output(), &mut pcm);
+            expected.push(pcm);
+
+            // Comparing the state drains the pipeline, so let most frames overlap.
+            if frame % 16 == 15 {
+                let system = format!("{:?}", renderer.idle().system);
+                assert_eq!(system, format!("{inline:?}"), "state after {frame}");
+            }
+        }
+        drop(renderer);
+
+        let frames = std::mem::take(&mut *session.frames.lock());
+        assert!(frames.iter().map(|f| f.tag).eq(1..=u64::from(FRAMES)));
+        for (frame, pcm) in frames.iter().zip(&expected) {
+            assert!(frame.pcm == *pcm, "PCM of frame {}", frame.tag);
+            assert!(pcm.iter().any(|&b| b != 0), "frame {} is silent", frame.tag);
+            assert_eq!(frame.thread.name(), Some("ryujinx-adsp"));
+            assert_eq!(frame.thread.id(), frames[0].thread.id(), "one worker");
+            assert_eq!(frame.storage, frames[0].storage, "one PCM allocation");
+        }
+    }
+
+    /// `Manual` mode never spawns the worker: only `ExecuteAudioRenderer`
+    /// renders, on the calling thread.
+    #[test]
+    fn manual_mode_renders_only_on_request_and_without_a_worker() {
+        let session = Arc::new(RecordingSession::default());
+        let mut renderer = voice_renderer(ExecutionMode::Manual, wave_memory(), &session);
+        call(&mut renderer, 5);
+        for frame in 0..4u16 {
+            request_update(&mut renderer, frame);
+            assert_eq!(session.frame_count(), usize::from(frame));
+            call(&mut renderer, 11);
+            assert_eq!(session.frame_count(), usize::from(frame) + 1);
+        }
+        assert!(renderer.worker.is_none());
+        let caller = thread::current().id();
+        assert!(
+            session
+                .frames
+                .lock()
+                .iter()
+                .all(|f| f.thread.id() == caller)
+        );
+    }
+
+    /// Dropping a renderer joins its worker and frees the shared state, whether
+    /// it never started, sits idle, or still has a frame in flight, and a frame
+    /// accepted before the drop still plays.
+    #[test]
+    fn repeated_renderer_lifecycles_leak_neither_threads_nor_state() {
+        for mode in [ExecutionMode::Auto, ExecutionMode::Manual] {
+            let never_started = Arc::new(RecordingSession::default());
+            let mut renderer = voice_renderer(mode, wave_memory(), &never_started);
+            request_update(&mut renderer, 0);
+            assert!(renderer.worker.is_none(), "only Start spawns the worker");
+            drop(renderer);
+            assert_eq!(never_started.frame_count(), 0);
+
+            for cycle in 0..48u16 {
+                let session = Arc::new(RecordingSession::default());
+                let mut renderer = voice_renderer(mode, wave_memory(), &session);
+                let state = Arc::downgrade(&renderer.adsp);
+                let updates = cycle % 4;
+                call(&mut renderer, 5);
+                if cycle % 3 == 0 {
+                    // A restart keeps the worker it already has.
+                    call(&mut renderer, 6);
+                    call(&mut renderer, 5);
+                }
+                for frame in 0..updates {
+                    request_update(&mut renderer, frame);
+                }
+                let auto = mode == ExecutionMode::Auto;
+                assert_eq!(renderer.worker.is_some(), auto);
+                assert_eq!(Arc::strong_count(&renderer.adsp), 1 + usize::from(auto));
+                drop(renderer);
+
+                assert!(state.upgrade().is_none(), "cycle {cycle} leaked its state");
+                assert_eq!(Arc::strong_count(&session), 1);
+                let queued = if auto { usize::from(updates) } else { 0 };
+                assert_eq!(session.frame_count(), queued, "cycle {cycle}");
+            }
+        }
+    }
+
+    /// A frame that panics is dropped without stranding the commands, or the
+    /// close, that wait for it.
+    #[test]
+    fn a_panicking_frame_does_not_strand_later_commands() {
+        let session = Arc::new(RecordingSession::default());
+        // Too small to hold the waveform, so reading the voice's samples panics.
+        let memory = Arc::new(FlatMemory(Mutex::new(vec![0u8; 0x10])));
+        let mut renderer = voice_renderer(ExecutionMode::Auto, memory, &session);
+        call(&mut renderer, 5);
+        for frame in 0..2 {
+            request_update(&mut renderer, frame);
+            assert_eq!(call(&mut renderer, 1).output, 240u32.to_le_bytes());
+        }
+        drop(renderer);
+        assert_eq!(session.frame_count(), 0);
     }
 
     #[test]

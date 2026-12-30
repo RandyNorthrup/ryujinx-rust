@@ -23,6 +23,15 @@ pub trait HardwareDeviceSession: Send + Sync {
     /// Submits `buffer` to be played (output) or filled (input).
     fn queue_buffer(&self, buffer: AudioBuffer);
 
+    /// [`queue_buffer`](Self::queue_buffer), handing back the storage behind
+    /// [`AudioBuffer::data`] once the backend has copied the samples out, so a
+    /// caller producing one buffer per audio frame can refill it instead of
+    /// allocating. Backends that keep the buffer return an empty `Vec`.
+    fn queue_buffer_reclaim(&self, buffer: AudioBuffer) -> Vec<u8> {
+        self.queue_buffer(buffer);
+        Vec::new()
+    }
+
     /// Returns whether `buffer` has finished playing/capturing.
     fn was_buffer_fully_consumed(&self, buffer: &AudioBuffer) -> bool;
 

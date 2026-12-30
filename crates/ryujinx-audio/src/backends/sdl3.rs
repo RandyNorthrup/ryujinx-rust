@@ -234,6 +234,10 @@ impl HardwareDeviceSession for Sdl3Session {
     fn unregister_buffer(&self, _buffer: &AudioBuffer) {}
 
     fn queue_buffer(&self, buffer: AudioBuffer) {
+        self.queue_buffer_reclaim(buffer);
+    }
+
+    fn queue_buffer_reclaim(&self, buffer: AudioBuffer) -> Vec<u8> {
         let samples = to_f32_samples(self.sample_format, &buffer.data);
         let frames = self.frame_count(samples.len());
         let end_frame = self.written_frames.fetch_add(frames, Ordering::AcqRel) + frames;
@@ -247,6 +251,7 @@ impl HardwareDeviceSession for Sdl3Session {
             bytes.extend_from_slice(&s.to_le_bytes());
         }
         self.ring_buffer.write(&bytes);
+        buffer.data
     }
 
     fn was_buffer_fully_consumed(&self, buffer: &AudioBuffer) -> bool {

@@ -15,7 +15,7 @@
 #![allow(dead_code)]
 
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 fn tp_diag_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -25,6 +25,7 @@ fn tp_diag_enabled() -> bool {
 static TP_GET_SYNC_CNT: AtomicU64 = AtomicU64::new(0);
 static TP_GET_SYNC_NS: AtomicU64 = AtomicU64::new(0);
 static TP_GET_HIT_CNT: AtomicU64 = AtomicU64::new(0);
+static TP_GET_RECENT_CNT: AtomicU64 = AtomicU64::new(0);
 static TP_GET_FAST_CNT: AtomicU64 = AtomicU64::new(0);
 static TP_GET_FAST_NS: AtomicU64 = AtomicU64::new(0);
 static TP_GET_SLOW_CNT: AtomicU64 = AtomicU64::new(0);
@@ -39,6 +40,41 @@ static TP_DROP_DESCRIPTOR_CNT: AtomicU64 = AtomicU64::new(0);
 static TP_DROP_FORCED_CNT: AtomicU64 = AtomicU64::new(0);
 static TP_REMAP_KEPT_CNT: AtomicU64 = AtomicU64::new(0);
 static TP_REMAP_DROPPED_CNT: AtomicU64 = AtomicU64::new(0);
+static TP_SYNC_NONVOL_CNT: AtomicU64 = AtomicU64::new(0);
+static TP_SYNC_NONVOL_NS: AtomicU64 = AtomicU64::new(0);
+static TP_SYNC_VOL_GC_CNT: AtomicU64 = AtomicU64::new(0);
+static TP_SYNC_VOL_GC_NS: AtomicU64 = AtomicU64::new(0);
+static TP_SYNC_VOL_DIR_CNT: AtomicU64 = AtomicU64::new(0);
+static TP_SYNC_VOL_DIR_NS: AtomicU64 = AtomicU64::new(0);
+static TP_SYNC_LAZY_VOL_CNT: AtomicU64 = AtomicU64::new(0);
+static TP_SYNC_LAZY_VOL_NS: AtomicU64 = AtomicU64::new(0);
+/// 1-in-64 sampling mask for [`TP_SYNC_LAZY_VOL_NS`] timers so diagnostic runs
+/// avoid millions of `Instant::now()` syscalls in `validate_volatile_slot_cold`.
+const TP_LAZY_VOL_DIAG_SAMPLE_MASK: u32 = 63;
+const TP_LAZY_VOL_DIAG_SAMPLE_SCALE: u64 = 64;
+
+/// Take and reset `(count, ns)` diagnostic counters for `[diag-psync]`:
+/// `[nonvol, vol_gc, vol_dir, lazy_vol]`.
+pub(crate) fn take_psync_stats() -> [(u64, u64); 4] {
+    [
+        (
+            TP_SYNC_NONVOL_CNT.swap(0, AtomicOrdering::Relaxed),
+            TP_SYNC_NONVOL_NS.swap(0, AtomicOrdering::Relaxed),
+        ),
+        (
+            TP_SYNC_VOL_GC_CNT.swap(0, AtomicOrdering::Relaxed),
+            TP_SYNC_VOL_GC_NS.swap(0, AtomicOrdering::Relaxed),
+        ),
+        (
+            TP_SYNC_VOL_DIR_CNT.swap(0, AtomicOrdering::Relaxed),
+            TP_SYNC_VOL_DIR_NS.swap(0, AtomicOrdering::Relaxed),
+        ),
+        (
+            TP_SYNC_LAZY_VOL_CNT.swap(0, AtomicOrdering::Relaxed),
+            TP_SYNC_LAZY_VOL_NS.swap(0, AtomicOrdering::Relaxed),
+        ),
+    ]
+}
 
 /// Emit `TexturePool::get` diagnostic breakdown when `RYUJINX_DIAG_STATS=1`.
 pub(crate) fn dump_tp_diag() {
@@ -48,6 +84,7 @@ pub(crate) fn dump_tp_diag() {
     let sc = TP_GET_SYNC_CNT.swap(0, AtomicOrdering::Relaxed);
     let sn = TP_GET_SYNC_NS.swap(0, AtomicOrdering::Relaxed);
     let hc = TP_GET_HIT_CNT.swap(0, AtomicOrdering::Relaxed);
+    let rc = TP_GET_RECENT_CNT.swap(0, AtomicOrdering::Relaxed);
     let fc = TP_GET_FAST_CNT.swap(0, AtomicOrdering::Relaxed);
     let fn_ = TP_GET_FAST_NS.swap(0, AtomicOrdering::Relaxed);
     let lc = TP_GET_SLOW_CNT.swap(0, AtomicOrdering::Relaxed);
@@ -56,23 +93,35 @@ pub(crate) fn dump_tp_diag() {
     let spn = TP_GET_SPARSE_NS.swap(0, AtomicOrdering::Relaxed);
     let uc = TP_GET_UNMAP_CNT.swap(0, AtomicOrdering::Relaxed);
     let un = TP_GET_UNMAP_NS.swap(0, AtomicOrdering::Relaxed);
-    if sc + hc + fc + lc + spc + uc > 0 {
+    if sc + hc + rc + fc + lc + spc + uc > 0 {
         eprintln!(
-            "[diag-tp] hit={hc} sync={sc}({:.1}ms) fast={fc}({:.1}ms) slow={lc}({:.1}ms) sparse={spc}({:.1}ms) unmap={uc}({:.1}ms)",
+            "[diag-tp] hit={hc} sync={sc}({:.1}ms) recent={rc} fast={fc}({:.1}ms) slow={lc}({:.1}ms) sparse={spc}({:.1}ms) unmap={uc}({:.1}ms)",
             sn as f64 / 1e6,
             fn_ as f64 / 1e6,
             ln as f64 / 1e6,
             spn as f64 / 1e6,
             un as f64 / 1e6,
         );
-        let [matched, view, copy, new, evicted] =
-            crate::image::texture_cache::take_sampler_resolve_stats();
+        let [matched, view, copy, new] = crate::image::texture_cache::take_sampler_resolve_stats();
+        let evicted = crate::image::texture_cache::take_eviction_stats()
+            .map(|(count, bytes)| format!("{count}({}MiB)", bytes / (1024 * 1024)));
+        let [scan, read_back, dropped] = crate::image::texture_cache::take_eviction_times()
+            .map(|(count, ns)| format!("{count}({:.1}ms)", ns as f64 / 1e6));
+        let read_back_mib = crate::image::texture_cache::take_read_back_bytes() / (1024 * 1024);
         let (astc_hits, astc_misses, astc_bytes, astc_budget) =
             crate::image::host_data_cache::take_stats();
+        let [astc_hit_ms, astc_miss_ms] =
+            crate::image::host_data_cache::take_times().map(|ns| ns as f64 / 1e6);
         eprintln!(
-            "[diag-tp-why] resolve[match={matched} view={view} copy={copy} new={new}] | drop[desc={} forced={} budget_evict={evicted}] | remap[kept={} dropped={}] | astc_cache[hit={astc_hits} miss={astc_misses} {}/{}MiB]",
+            "[diag-tp-why] resolve[match={matched} view={view} copy={copy} new={new}] | drop[desc={} forced={}] | evict[headroom={} severe={} spill={} sampler_budget={} reclaim={} | scan={scan} read_back={read_back}/{read_back_mib}MiB drop={dropped} reloaded={}] | remap[kept={} dropped={}] | astc_cache[hit={astc_hits}({astc_hit_ms:.1}ms) miss={astc_misses}({astc_miss_ms:.1}ms) {}/{}MiB]",
             TP_DROP_DESCRIPTOR_CNT.swap(0, AtomicOrdering::Relaxed),
             TP_DROP_FORCED_CNT.swap(0, AtomicOrdering::Relaxed),
+            evicted[0],
+            evicted[1],
+            evicted[2],
+            evicted[3],
+            evicted[4],
+            crate::image::texture_cache::take_eviction_reloads(),
             TP_REMAP_KEPT_CNT.swap(0, AtomicOrdering::Relaxed),
             TP_REMAP_DROPPED_CNT.swap(0, AtomicOrdering::Relaxed),
             astc_bytes / (1024 * 1024),
@@ -86,13 +135,13 @@ use ryujinx_graphics_texture::size_calculator;
 
 use crate::gpu_context::GpuContext;
 use crate::image::format_table;
-use crate::image::pool::{DESCRIPTOR_SIZE, Pool};
+use crate::image::pool::{DESCRIPTOR_SIZE, Pool, SlotDeltas};
 use crate::image::texture::{Texture, TexturePoolInvalidator};
 use crate::image::texture_cache::TextureCache;
 use crate::image::{
     FormatInfo, ITextureDescriptor, TextureComponentConverter, TextureDescriptor,
-    TextureDescriptorType, TextureInfo, TextureMsaaModeConverter, TextureSearchFlags,
-    TextureTargetConverter,
+    TextureDescriptorType, TextureInfo, TextureMsaaMode, TextureMsaaModeConverter,
+    TextureSearchFlags, TextureTarget, TextureTargetConverter,
 };
 use crate::memory::{MemoryManager, PhysicalMemory};
 
@@ -343,6 +392,1152 @@ const fn is_rg(component: SwizzleComponent) -> bool {
     matches!(component, SwizzleComponent::Red | SwizzleComponent::Green)
 }
 
+/// Number of sets in [`RecentDescriptors`] (4 ways per set = 8192 entries).
+const RECENT_DESCRIPTORS_SETS: usize = 2048;
+
+/// Associativity of [`RecentDescriptors`].
+const RECENT_DESCRIPTORS_WAYS: usize = 4;
+
+/// Total number of slots in [`RecentDescriptors`].
+#[cfg_attr(not(test), allow(dead_code))]
+const RECENT_DESCRIPTORS_LEN: usize = RECENT_DESCRIPTORS_SETS * RECENT_DESCRIPTORS_WAYS;
+
+/// Compact per-slot hot metadata for [`TexturePool::get_presynced_entry`].
+///
+/// 16 bytes per slot (4 slots per 64-byte cache line), indexed in parallel with
+/// `pool.items()`. Reset whenever a slot is installed, cleared, invalidated, or
+/// remapped so stale sync/touch generations never carry across textures.
+#[derive(Clone, Copy)]
+struct PoolSlotHotMeta {
+    /// `global_texture_dirty_gen()` at which this slot's texture was last
+    /// confirmed clean (`sync_flags == 0`, with no pending deferred copies).
+    /// `0` means unverified / needs sync (`GLOBAL_TEXTURE_DIRTY_GEN` starts at `1`).
+    clean_dirty_gen: u64,
+    /// Low 32 bits of the presented frame number at which this slot's texture
+    /// was last stamped via [`Texture::touch_used_frame`].
+    last_touch_frame: u32,
+    /// GPU sequence number at which this slot's texture was last stamped via
+    /// [`Texture::touch_used_seq`].
+    last_touch_seq: i32,
+}
+
+impl PoolSlotHotMeta {
+    const RESET: Self = Self {
+        clean_dirty_gen: 0,
+        last_touch_frame: u32::MAX,
+        last_touch_seq: i32::MIN,
+    };
+}
+
+/// Presynced lookup result returned by [`TexturePool::get_presynced_entry`].
+pub struct PresyncedEntry<'a, R: Renderer> {
+    /// Resolved live texture stored in the requested pool slot.
+    pub texture: &'a Arc<Texture<R>>,
+    /// Cached raw descriptor for the slot (borrowed lazily without copying
+    /// until the caller dereferences it).
+    pub descriptor: &'a TextureDescriptor,
+    /// Whether the caller must run [`Texture::synchronize_memory`] because
+    /// this slot has not yet been confirmed clean at `cur_dirty_gen` (or still
+    /// had deferred copies pending).
+    pub needs_sync: bool,
+    /// `true` when this call resolved an empty/disposed slot through
+    /// [`TextureCache`] (which may have bumped global invalidation/dirty
+    /// generations), `false` on a direct pool slot hit.
+    pub resolved_cold: bool,
+    /// Per-slot version stamp at the time of resolution (used by L2 caches
+    /// to validate slot stability in O(1)).
+    pub slot_version: u32,
+    /// Snapshot of [`TexturePool::has_volatile_pages`] after resolving this slot.
+    pub pool_has_volatile: bool,
+    clean_dirty_gen: &'a mut u64,
+}
+
+impl<R: Renderer> PresyncedEntry<'_, R> {
+    /// Record that `texture.synchronize_memory()` completed with no remaining
+    /// pending deferred copies at `dirty_gen`.
+    #[inline]
+    pub fn mark_clean(&mut self, dirty_gen: u64) {
+        *self.clean_dirty_gen = dirty_gen;
+    }
+}
+
+/// The contents of `descriptor` as 64-bit words, which are quick to compare.
+#[inline]
+pub(crate) const fn descriptor_words(descriptor: &TextureDescriptor) -> [u64; 4] {
+    let d = descriptor;
+    [
+        d.word0 as u64 | ((d.word1 as u64) << 32),
+        d.word2 as u64 | ((d.word3 as u64) << 32),
+        d.word4 as u64 | ((d.word5 as u64) << 32),
+        d.word6 as u64 | ((d.word7 as u64) << 32),
+    ]
+}
+
+/// The descriptor that has the contents `words`, see [`descriptor_words`].
+#[inline]
+pub(crate) const fn descriptor_from_words(words: &[u64; 4]) -> TextureDescriptor {
+    let [w01, w23, w45, w67] = *words;
+    TextureDescriptor {
+        word0: w01 as u32,
+        word1: (w01 >> 32) as u32,
+        word2: w23 as u32,
+        word3: (w23 >> 32) as u32,
+        word4: w45 as u32,
+        word5: (w45 >> 32) as u32,
+        word6: w67 as u32,
+        word7: (w67 >> 32) as u32,
+    }
+}
+
+/// Hash of [`descriptor_words`] for caches that find textures by their descriptor.
+#[inline]
+pub(crate) const fn hash_descriptor_words(words: &[u64; 4]) -> u32 {
+    let [w01, w23, w45, w67] = *words;
+    let mut hash = w01.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    hash ^= w23.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    hash ^= w45.wrapping_mul(0x94D0_49BB_1331_11EB);
+    hash ^= w67.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    hash ^= hash >> 32;
+    hash = hash.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (hash >> 32) as u32
+}
+
+/// [`descriptor_words`] of a descriptor as it is in guest memory.
+#[inline]
+fn descriptor_words_from_bytes(bytes: &[u8]) -> [u64; 4] {
+    std::array::from_fn(|i| {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&bytes[i * 8..i * 8 + 8]);
+        u64::from_le_bytes(word)
+    })
+}
+
+/// Single-bit position for host [`Target`] inside
+/// [`TexturePool::direct_wanted_targets_mask`].
+#[inline]
+pub(crate) const fn direct_target_bit(target: Target) -> u16 {
+    match target {
+        Target::Texture1D => 1 << 0,
+        Target::Texture2D => 1 << 1,
+        Target::Texture3D => 1 << 2,
+        Target::Texture1DArray => 1 << 3,
+        Target::Texture2DArray => 1 << 4,
+        Target::Texture2DMultisample => 1 << 5,
+        Target::Texture2DMultisampleArray => 1 << 6,
+        Target::Cubemap => 1 << 7,
+        Target::CubemapArray => 1 << 8,
+        Target::TextureBuffer => 1 << 9,
+    }
+}
+
+/// Exact bitmask of host [`Target`]s accepted by a direct-from-pool bindless
+/// array declared for `array_target` (mirrors `direct_array_accepts_texture`).
+#[inline]
+pub(crate) const fn direct_wanted_mask_for_array(array_target: Target) -> u16 {
+    match array_target {
+        Target::TextureBuffer => direct_target_bit(Target::TextureBuffer),
+        Target::Texture1D | Target::Texture1DArray => {
+            direct_target_bit(Target::Texture1D) | direct_target_bit(Target::Texture1DArray)
+        }
+        Target::Texture2D | Target::Texture2DArray | Target::Cubemap | Target::CubemapArray => {
+            direct_target_bit(Target::Texture2D)
+                | direct_target_bit(Target::Texture2DArray)
+                | direct_target_bit(Target::Cubemap)
+                | direct_target_bit(Target::CubemapArray)
+        }
+        Target::Texture2DMultisample | Target::Texture2DMultisampleArray => {
+            direct_target_bit(Target::Texture2DMultisample)
+                | direct_target_bit(Target::Texture2DMultisampleArray)
+        }
+        Target::Texture3D => direct_target_bit(Target::Texture3D),
+    }
+}
+
+/// Fast host [`Target`] classification of a raw [`TextureDescriptor`],
+/// matching [`get_info_with_ampere`] (including multisample and 1D->2D folding).
+#[inline]
+fn descriptor_host_target(desc: &TextureDescriptor) -> Target {
+    let is_ms = !matches!(desc.unpack_texture_msaa_mode(), TextureMsaaMode::Ms1x1);
+    let target = TextureTargetConverter::convert(desc.unpack_texture_target(), is_ms);
+    match target {
+        Target::Texture1D => Target::Texture2D,
+        Target::Texture1DArray => Target::Texture2DArray,
+        other => other,
+    }
+}
+
+/// Necessary validity filter for empty/unpopulated TIC slots before marking
+/// them dirty for incremental direct-bindless scans (rejects uninitialized /
+/// garbage formats, null/OOB VAs, invalid dimensions, and inverted mip ranges
+/// without ever rejecting a valid 1D, TBO, 2D, 3D, Cube, MSAA, or mip-shifted
+/// descriptor).
+#[inline]
+fn descriptor_empty_slot_plausible(desc: &TextureDescriptor, host_target: Target) -> bool {
+    let raw_va = desc.unpack_address();
+    if raw_va == 0 || raw_va >= (1u64 << 40) {
+        return false;
+    }
+    let fmt = desc.unpack_format();
+    if fmt == 0 || format_table::try_get_texture_format(fmt, desc.unpack_srgb()).is_none() {
+        return false;
+    }
+    if host_target == Target::TextureBuffer {
+        desc.unpack_buffer_texture_width() > 0
+    } else {
+        let w = desc.unpack_width();
+        let raw_t = desc.unpack_texture_target();
+        let h = if matches!(
+            raw_t,
+            TextureTarget::Texture1D | TextureTarget::Texture1DArray
+        ) {
+            1
+        } else {
+            desc.unpack_height()
+        };
+        let min_lod = desc.unpack_base_level();
+        let levels = desc.unpack_levels();
+        let max_lod = desc.unpack_max_level_inclusive();
+        let eff_levels = if (min_lod != 0 || max_lod + 1 != levels)
+            && desc.unpack_texture_descriptor_type() != TextureDescriptorType::Linear
+        {
+            (max_lod - min_lod) + 1
+        } else {
+            levels
+        };
+        w > 0
+            && h > 0
+            && eff_levels > 0
+            && (min_lod != 0 || (w <= 16_384 && h <= 16_384))
+            && ((host_target == Target::Texture3D && min_lod != 0) || desc.unpack_depth() <= 2048)
+    }
+}
+
+/// 64-byte cache-line-aligned 4 KiB volatile descriptor page shadow.
+///
+/// Holds `512` little-endian `u64` words (`128` × 32-byte TIC descriptors) in
+/// a contiguous flat slab so AVX2 256-bit loads/stores never split cache lines.
+#[repr(C, align(64))]
+struct AlignedShadowPage([u64; 512]);
+
+/// Contiguous flat-slab storage for lazily allocated 4 KiB volatile pool page
+/// shadows (`u16::MAX` sentinel in `slots` means no shadow allocated yet).
+#[derive(Default)]
+struct VolatileShadowSlab {
+    /// Maps `full_page_idx -> slab_idx` (`u16::MAX` = unallocated).
+    slots: Vec<u16>,
+    /// Contiguous 64-byte-aligned 4 KiB shadow pages.
+    slab: Vec<AlignedShadowPage>,
+    /// Recycled slab indices released by partial/unaligned page clears.
+    free: Vec<u16>,
+}
+
+impl VolatileShadowSlab {
+    const UNALLOCATED: u16 = u16::MAX;
+
+    fn new(full_pages: usize) -> Self {
+        Self {
+            slots: vec![Self::UNALLOCATED; full_pages],
+            slab: Vec::new(),
+            free: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
+    fn has_page(&self, full_page_idx: usize) -> bool {
+        self.slots
+            .get(full_page_idx)
+            .is_some_and(|&slot| slot != Self::UNALLOCATED)
+    }
+
+    #[inline]
+    fn get(&self, full_page_idx: usize) -> Option<&[u64; 512]> {
+        let slot = *self.slots.get(full_page_idx)?;
+        if slot == Self::UNALLOCATED {
+            return None;
+        }
+        Some(&self.slab[usize::from(slot)].0)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, full_page_idx: usize) -> Option<&mut [u64; 512]> {
+        let slot = *self.slots.get(full_page_idx)?;
+        if slot == Self::UNALLOCATED {
+            return None;
+        }
+        Some(&mut self.slab[usize::from(slot)].0)
+    }
+
+    fn alloc_page(&mut self, full_page_idx: usize) -> Option<&mut [u64; 512]> {
+        let slot_ref = self.slots.get_mut(full_page_idx)?;
+        if *slot_ref != Self::UNALLOCATED {
+            let idx = usize::from(*slot_ref);
+            return Some(&mut self.slab[idx].0);
+        }
+        let slab_idx = if let Some(reused) = self.free.pop() {
+            reused
+        } else {
+            let next = u16::try_from(self.slab.len()).ok()?;
+            if next == Self::UNALLOCATED {
+                return None;
+            }
+            self.slab.push(AlignedShadowPage([0u64; 512]));
+            next
+        };
+        *slot_ref = slab_idx;
+        Some(&mut self.slab[usize::from(slab_idx)].0)
+    }
+
+    #[inline]
+    fn clear_page(&mut self, full_page_idx: usize) {
+        if let Some(slot_ref) = self.slots.get_mut(full_page_idx) {
+            let prev = *slot_ref;
+            if prev != Self::UNALLOCATED {
+                *slot_ref = Self::UNALLOCATED;
+                self.free.push(prev);
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.slots.fill(Self::UNALLOCATED);
+        self.slab.clear();
+        self.free.clear();
+    }
+}
+
+/// Host pointer into a 4 KiB committed page of the unprotected guest DRAM
+/// backing view owned by `Pool::physical_memory()`.
+#[derive(Clone, Copy)]
+struct CachedBackingPtr(std::ptr::NonNull<[AtomicU64; 512]>);
+
+// SAFETY: `PhysicalMemory` is `Send + Sync`, its linear DRAM backing view
+// outlives the `TexturePool` (via `Pool`'s `Arc<PhysicalMemory>`), and all
+// reads through this pointer use relaxed `AtomicU64` loads.
+unsafe impl Send for CachedBackingPtr {}
+unsafe impl Sync for CachedBackingPtr {}
+
+/// Per-4 KiB-page cache of host backing pointers for a [`TexturePool`],
+/// stamped with [`PhysicalMemory::cpu_remap_generation`].
+///
+/// Caches the host backing slice of each 4 KiB pool page on first access so
+/// `vol_dir`/`vol_gc` sweeps and single-slot `lazy_vol` checks avoid repeating
+/// `PhysicalMemory::with_backing_slice` and guest page-table translations.
+/// Any guest CPU VA -> DRAM remap (`svcMapMemory`/`svcUnmapMemory`) increments
+/// `cpu_remap_generation()`, immediately invalidating all cached pointers.
+/// Backends returning `cpu_remap_generation() == 0` bypass the cache and fall
+/// back directly to live `with_backing_slice`.
+#[derive(Default)]
+struct BackingPageCache {
+    ptrs: Vec<Option<CachedBackingPtr>>,
+    probed: Vec<u64>,
+    cached_cpu_remap_gen: u64,
+    pool_word_aligned: bool,
+}
+
+impl BackingPageCache {
+    fn new(full_pages: usize, pool_address: u64) -> Self {
+        Self {
+            ptrs: vec![None; full_pages],
+            probed: vec![0u64; full_pages.div_ceil(64)],
+            cached_cpu_remap_gen: 0,
+            pool_word_aligned: (pool_address & 7) == 0,
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.ptrs.fill(None);
+        self.probed.fill(0);
+        self.cached_cpu_remap_gen = 0;
+    }
+
+    /// Synchronizes this cache against `physical_memory.cpu_remap_generation()`.
+    ///
+    /// Returns `true` when caching is enabled (`cpu_remap_gen != 0`) and valid
+    /// for the current generation; returns `false` when `cpu_remap_gen == 0`
+    /// (clearing any previously cached pointers so callers fall back to live
+    /// `with_backing_slice`).
+    #[inline]
+    fn sync_generation(&mut self, physical_memory: &PhysicalMemory) -> bool {
+        let cur_gen = physical_memory.cpu_remap_generation();
+        if cur_gen == 0 {
+            if self.cached_cpu_remap_gen != 0 {
+                self.clear();
+            }
+            return false;
+        }
+        if cur_gen != self.cached_cpu_remap_gen {
+            self.ptrs.fill(None);
+            self.probed.fill(0);
+            self.cached_cpu_remap_gen = cur_gen;
+        }
+        true
+    }
+
+    /// Runs `f` on the 4 KiB host backing slice for `full_page_idx` at
+    /// `page_addr` after the caller already called [`Self::sync_generation`]
+    /// and captured `cache_enabled`.
+    ///
+    /// # Safety
+    ///
+    /// `physical_memory` must be the exact [`PhysicalMemory`] instance owning
+    /// this pool's backing view, `cache_enabled` must come from a preceding
+    /// [`Self::sync_generation`] call on `physical_memory`, and the caller must
+    /// clear this cache on pool disposal.
+    #[inline]
+    unsafe fn with_page_synced<T>(
+        &mut self,
+        physical_memory: &PhysicalMemory,
+        full_page_idx: usize,
+        page_addr: u64,
+        cache_enabled: bool,
+        f: impl FnOnce(&[AtomicU64; 512]) -> T,
+    ) -> Option<T> {
+        if !self.pool_word_aligned {
+            return None;
+        }
+        if cache_enabled {
+            let slot = self.ptrs.get_mut(full_page_idx)?;
+            if let Some(CachedBackingPtr(ptr)) = *slot {
+                // SAFETY: `ptr` was produced by `physical_memory.with_backing_slice`
+                // for this exact 4 KiB committed span at the current
+                // `cpu_remap_generation()`; the backing view lives as long as
+                // `physical_memory` and holds `512` 8-byte-aligned `AtomicU64` words.
+                return Some(f(unsafe { ptr.as_ref() }));
+            }
+            let word = full_page_idx >> 6;
+            let mask = 1u64 << (full_page_idx & 63);
+            if (self.probed[word] & mask) != 0 {
+                return None;
+            }
+            self.probed[word] |= mask;
+            let resolved = physical_memory
+                .with_backing_slice(page_addr, 4096, |words| {
+                    <&[AtomicU64; 512]>::try_from(words)
+                        .ok()
+                        .filter(|arr| (arr.as_ptr() as usize) & 7 == 0)
+                        .map(|arr| CachedBackingPtr(std::ptr::NonNull::from(arr)))
+                })
+                .flatten();
+            if let Some(cached) = resolved {
+                *slot = Some(cached);
+                // SAFETY: `cached.0` was just validated by `with_backing_slice`
+                // to point to `512` 8-byte-aligned `AtomicU64` words inside
+                // `physical_memory`'s backing view.
+                return Some(f(unsafe { cached.0.as_ref() }));
+            }
+            None
+        } else {
+            physical_memory
+                .with_backing_slice(page_addr, 4096, |words| {
+                    <&[AtomicU64; 512]>::try_from(words)
+                        .ok()
+                        .filter(|arr| (arr.as_ptr() as usize) & 7 == 0)
+                        .map(f)
+                })
+                .flatten()
+        }
+    }
+
+    /// Returns the already-cached 4 KiB host backing page for `full_page_idx`
+    /// when the caller has already verified `sync_generation` returned `true`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must have already verified `sync_generation(physical_memory)`
+    /// returned `true` for the current batch (ensuring `cached_cpu_remap_gen`
+    /// matches the live `cpu_remap_generation()`), and `physical_memory`'s
+    /// backing view must outlive `&self`.
+    #[inline]
+    unsafe fn cached_page(&self, full_page_idx: usize) -> Option<&[AtomicU64; 512]> {
+        if !self.pool_word_aligned {
+            return None;
+        }
+        let CachedBackingPtr(ptr) = (*self.ptrs.get(full_page_idx)?)?;
+        // SAFETY: Caller verified `sync_generation` succeeded for this batch
+        // and `physical_memory` outlives `&self`; `ptr` points to 512 aligned
+        // `AtomicU64` words inside the committed linear DRAM backing view.
+        Some(unsafe { ptr.as_ref() })
+    }
+
+    /// Ensures `full_page_idx` is resolved in this cache (when the caller
+    /// already verified `sync_generation` returned `true`) and returns a
+    /// reference to its 4 KiB host backing slice borrowing ONLY `&self` (not
+    /// `physical_memory`), enabling zero-copy hashing & slot decoding while
+    /// mutating `Pool`.
+    ///
+    /// # Safety
+    ///
+    /// `physical_memory` must be the exact [`PhysicalMemory`] owning this
+    /// pool's backing view, the caller must have already verified
+    /// `sync_generation(physical_memory)` returned `true` for the current
+    /// batch, and the backing view must outlive `&self`.
+    #[inline]
+    unsafe fn ensure_page_synced(
+        &mut self,
+        physical_memory: &PhysicalMemory,
+        full_page_idx: usize,
+        page_addr: u64,
+    ) -> Option<&[AtomicU64; 512]> {
+        if !self.pool_word_aligned {
+            return None;
+        }
+        let slot = self.ptrs.get_mut(full_page_idx)?;
+        if let Some(CachedBackingPtr(ptr)) = *slot {
+            // SAFETY: `ptr` was validated for the current `cpu_remap_generation()`.
+            return Some(unsafe { ptr.as_ref() });
+        }
+        let word = full_page_idx >> 6;
+        let mask = 1u64 << (full_page_idx & 63);
+        if (self.probed[word] & mask) != 0 {
+            return None;
+        }
+        self.probed[word] |= mask;
+        let resolved = physical_memory
+            .with_backing_slice(page_addr, 4096, |words| {
+                <&[AtomicU64; 512]>::try_from(words)
+                    .ok()
+                    .filter(|arr| (arr.as_ptr() as usize) & 7 == 0)
+                    .map(|arr| CachedBackingPtr(std::ptr::NonNull::from(arr)))
+            })
+            .flatten();
+        if let Some(cached) = resolved {
+            *slot = Some(cached);
+            // SAFETY: `cached.0` was just validated inside `physical_memory`'s
+            // backing view which outlives `&self`.
+            return Some(unsafe { cached.0.as_ref() });
+        }
+        None
+    }
+
+    /// Read-only fast probe of an already-cached 4 KiB host backing page when
+    /// `cpu_remap_generation()` is non-zero and still matches
+    /// `cached_cpu_remap_gen`. Returns `None` on cache miss, remap, unaligned
+    /// pool, or backends reporting `cpu_remap_generation() == 0`.
+    ///
+    /// # Safety
+    ///
+    /// `physical_memory` must be the exact [`PhysicalMemory`] instance owning
+    /// this pool's backing view, and the caller must clear this cache on pool
+    /// disposal.
+    #[inline]
+    unsafe fn try_with_cached_page<T>(
+        &self,
+        physical_memory: &PhysicalMemory,
+        full_page_idx: usize,
+        f: impl FnOnce(&[AtomicU64; 512]) -> T,
+    ) -> Option<T> {
+        if !self.pool_word_aligned {
+            return None;
+        }
+        let cur_gen = physical_memory.cpu_remap_generation();
+        if cur_gen == 0 || cur_gen != self.cached_cpu_remap_gen {
+            return None;
+        }
+        let CachedBackingPtr(ptr) = (*self.ptrs.get(full_page_idx)?)?;
+        // SAFETY: `cur_gen != 0 && cur_gen == self.cached_cpu_remap_gen`, so
+        // `ptr` points to 512 aligned `AtomicU64` words inside `physical_memory`'s
+        // current backing view.
+        Some(f(unsafe { ptr.as_ref() }))
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[inline]
+fn has_avx2() -> bool {
+    static HAS_AVX2: OnceLock<bool> = OnceLock::new();
+    *HAS_AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+}
+
+/// Contiguous 256-bit AVX2 volatile page diff over a 4096-byte little-endian
+/// guest descriptor page pointed to by `g_ptr`.
+///
+/// Uses contiguous 256-bit `_mm256_loadu_si256` loads (4 × 32-byte TIC
+/// descriptors = 128 bytes per iteration, zero lane-gather shuffles) for an
+/// unchanged whole-page fast exit, then scans 4-slot blocks and updates
+/// `shadow` directly from YMM registers for any differing slots.
+///
+/// # Safety
+///
+/// Caller must verify `is_x86_feature_detected!("avx2")` and that `g_ptr` is
+/// valid for reads of 4096 bytes.
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::cast_ptr_alignment)]
+unsafe fn diff_volatile_page_raw_avx2(
+    g_ptr: *const u8,
+    shadow: &mut [u64; 512],
+    changed_slots: &mut [u8; 128],
+) -> usize {
+    use std::arch::x86_64::{
+        __m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_storeu_si256, _mm256_testz_si256,
+        _mm256_xor_si256,
+    };
+
+    let s_ptr = shadow.as_mut_ptr();
+
+    // SAFETY: Caller verified AVX2 and that `g_ptr` spans 4096 readable bytes;
+    // `shadow` spans 512 `u64` words (4096 bytes), so all 32-byte unaligned
+    // loads/stores stay strictly in bounds.
+    unsafe {
+        let mut acc0 = _mm256_xor_si256(
+            _mm256_loadu_si256(g_ptr.cast::<__m256i>()),
+            _mm256_loadu_si256(s_ptr.cast::<__m256i>()),
+        );
+        let mut acc1 = _mm256_xor_si256(
+            _mm256_loadu_si256(g_ptr.add(32).cast::<__m256i>()),
+            _mm256_loadu_si256(s_ptr.add(4).cast::<__m256i>()),
+        );
+        let mut acc2 = _mm256_xor_si256(
+            _mm256_loadu_si256(g_ptr.add(64).cast::<__m256i>()),
+            _mm256_loadu_si256(s_ptr.add(8).cast::<__m256i>()),
+        );
+        let mut acc3 = _mm256_xor_si256(
+            _mm256_loadu_si256(g_ptr.add(96).cast::<__m256i>()),
+            _mm256_loadu_si256(s_ptr.add(12).cast::<__m256i>()),
+        );
+        let mut off = 16usize;
+        while off < 512 {
+            let byte_off = off * 8;
+            let d0 = _mm256_xor_si256(
+                _mm256_loadu_si256(g_ptr.add(byte_off).cast::<__m256i>()),
+                _mm256_loadu_si256(s_ptr.add(off).cast::<__m256i>()),
+            );
+            let d1 = _mm256_xor_si256(
+                _mm256_loadu_si256(g_ptr.add(byte_off + 32).cast::<__m256i>()),
+                _mm256_loadu_si256(s_ptr.add(off + 4).cast::<__m256i>()),
+            );
+            let d2 = _mm256_xor_si256(
+                _mm256_loadu_si256(g_ptr.add(byte_off + 64).cast::<__m256i>()),
+                _mm256_loadu_si256(s_ptr.add(off + 8).cast::<__m256i>()),
+            );
+            let d3 = _mm256_xor_si256(
+                _mm256_loadu_si256(g_ptr.add(byte_off + 96).cast::<__m256i>()),
+                _mm256_loadu_si256(s_ptr.add(off + 12).cast::<__m256i>()),
+            );
+            acc0 = _mm256_or_si256(acc0, d0);
+            acc1 = _mm256_or_si256(acc1, d1);
+            acc2 = _mm256_or_si256(acc2, d2);
+            acc3 = _mm256_or_si256(acc3, d3);
+            off += 16;
+        }
+        let combined = _mm256_or_si256(_mm256_or_si256(acc0, acc1), _mm256_or_si256(acc2, acc3));
+        if _mm256_testz_si256(combined, combined) != 0 {
+            return 0;
+        }
+
+        let mut changed_count = 0usize;
+        let mut block = 0usize;
+        while block < 128 {
+            let base = block * 4;
+            let byte_base = base * 8;
+            let g0 = _mm256_loadu_si256(g_ptr.add(byte_base).cast::<__m256i>());
+            let g1 = _mm256_loadu_si256(g_ptr.add(byte_base + 32).cast::<__m256i>());
+            let g2 = _mm256_loadu_si256(g_ptr.add(byte_base + 64).cast::<__m256i>());
+            let g3 = _mm256_loadu_si256(g_ptr.add(byte_base + 96).cast::<__m256i>());
+            let d0 = _mm256_xor_si256(g0, _mm256_loadu_si256(s_ptr.add(base).cast::<__m256i>()));
+            let d1 = _mm256_xor_si256(
+                g1,
+                _mm256_loadu_si256(s_ptr.add(base + 4).cast::<__m256i>()),
+            );
+            let d2 = _mm256_xor_si256(
+                g2,
+                _mm256_loadu_si256(s_ptr.add(base + 8).cast::<__m256i>()),
+            );
+            let d3 = _mm256_xor_si256(
+                g3,
+                _mm256_loadu_si256(s_ptr.add(base + 12).cast::<__m256i>()),
+            );
+            let block_diff = _mm256_or_si256(_mm256_or_si256(d0, d1), _mm256_or_si256(d2, d3));
+            if _mm256_testz_si256(block_diff, block_diff) == 0 {
+                if _mm256_testz_si256(d0, d0) == 0 {
+                    _mm256_storeu_si256(s_ptr.add(base).cast::<__m256i>(), g0);
+                    changed_slots[changed_count] = block as u8;
+                    changed_count += 1;
+                }
+                if _mm256_testz_si256(d1, d1) == 0 {
+                    _mm256_storeu_si256(s_ptr.add(base + 4).cast::<__m256i>(), g1);
+                    changed_slots[changed_count] = (block + 1) as u8;
+                    changed_count += 1;
+                }
+                if _mm256_testz_si256(d2, d2) == 0 {
+                    _mm256_storeu_si256(s_ptr.add(base + 8).cast::<__m256i>(), g2);
+                    changed_slots[changed_count] = (block + 2) as u8;
+                    changed_count += 1;
+                }
+                if _mm256_testz_si256(d3, d3) == 0 {
+                    _mm256_storeu_si256(s_ptr.add(base + 12).cast::<__m256i>(), g3);
+                    changed_slots[changed_count] = (block + 3) as u8;
+                    changed_count += 1;
+                }
+            }
+            block += 4;
+        }
+        changed_count
+    }
+}
+
+/// Contiguous 256-bit AVX2 volatile page diff directly against `guest` DRAM.
+///
+/// # Safety
+///
+/// Caller must verify `is_x86_feature_detected!("avx2")` before invoking.
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[target_feature(enable = "avx2")]
+unsafe fn diff_volatile_page_avx2(
+    guest: &[AtomicU64; 512],
+    shadow: &mut [u64; 512],
+    changed_slots: &mut [u8; 128],
+) -> usize {
+    // SAFETY: Caller verified AVX2; `guest` spans `512 * 8 = 4096` bytes and
+    // `AtomicU64` has identical layout to little-endian `u64`.
+    unsafe { diff_volatile_page_raw_avx2(guest.as_ptr().cast::<u8>(), shadow, changed_slots) }
+}
+
+/// Portable 4-way unrolled scalar volatile page diff against `shadow`.
+///
+/// Runs a branchless 4-way unrolled whole-page `u64` XOR-OR equality pass (one
+/// branch per unchanged 4 KiB page), falling back to a single bitwise XOR-OR
+/// branch per 32-byte TIC slot when the page changed.
+fn diff_volatile_page_scalar(
+    guest: &[AtomicU64; 512],
+    shadow: &mut [u64; 512],
+    changed_slots: &mut [u8; 128],
+) -> usize {
+    let mut d0 = 0u64;
+    let mut d1 = 0u64;
+    let mut d2 = 0u64;
+    let mut d3 = 0u64;
+    for (g, s) in guest.chunks_exact(4).zip(shadow.chunks_exact(4)) {
+        d0 |= u64::from_le(g[0].load(AtomicOrdering::Relaxed)) ^ s[0];
+        d1 |= u64::from_le(g[1].load(AtomicOrdering::Relaxed)) ^ s[1];
+        d2 |= u64::from_le(g[2].load(AtomicOrdering::Relaxed)) ^ s[2];
+        d3 |= u64::from_le(g[3].load(AtomicOrdering::Relaxed)) ^ s[3];
+    }
+    if (d0 | d1 | d2 | d3) == 0 {
+        return 0;
+    }
+
+    let mut changed_count = 0usize;
+    for (slot, (dst, src)) in shadow
+        .chunks_exact_mut(4)
+        .zip(guest.chunks_exact(4))
+        .enumerate()
+    {
+        let w0 = u64::from_le(src[0].load(AtomicOrdering::Relaxed));
+        let w1 = u64::from_le(src[1].load(AtomicOrdering::Relaxed));
+        let w2 = u64::from_le(src[2].load(AtomicOrdering::Relaxed));
+        let w3 = u64::from_le(src[3].load(AtomicOrdering::Relaxed));
+        if ((dst[0] ^ w0) | (dst[1] ^ w1) | (dst[2] ^ w2) | (dst[3] ^ w3)) != 0 {
+            dst[0] = w0;
+            dst[1] = w1;
+            dst[2] = w2;
+            dst[3] = w3;
+            changed_slots[changed_count] = slot as u8;
+            changed_count += 1;
+        }
+    }
+    changed_count
+}
+
+/// Diffs a 4 KiB volatile descriptor page (`128 × 32B` TIC slots) against
+/// `shadow`, updating changed slots in-place and returning their count.
+///
+/// Uses a contiguous 256-bit AVX2 fast path on `x86_64` when supported and
+/// falls back to [`diff_volatile_page_scalar`] otherwise.
+#[inline]
+fn diff_volatile_page(
+    guest: &[AtomicU64; 512],
+    shadow: &mut [u64; 512],
+    changed_slots: &mut [u8; 128],
+) -> usize {
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    if has_avx2() {
+        // SAFETY: `has_avx2()` verified AVX2 support on this CPU.
+        return unsafe { diff_volatile_page_avx2(guest, shadow, changed_slots) };
+    }
+    diff_volatile_page_scalar(guest, shadow, changed_slots)
+}
+
+/// Scalar non-backing `read_bytes` fallback for comparing a 4 KiB volatile
+/// descriptor page against `shadow` using one bitwise XOR-OR branch per 32-byte slot.
+fn diff_volatile_page_bytes_scalar(
+    bytes: &[u8; 4096],
+    shadow: &mut [u64; 512],
+    changed_slots: &mut [u8; 128],
+) -> usize {
+    let mut changed_count = 0usize;
+    for (slot, (dst, src)) in shadow
+        .chunks_exact_mut(4)
+        .zip(bytes.chunks_exact(DESCRIPTOR_SIZE as usize))
+        .enumerate()
+    {
+        let w = descriptor_words_from_bytes(src);
+        if ((dst[0] ^ w[0]) | (dst[1] ^ w[1]) | (dst[2] ^ w[2]) | (dst[3] ^ w[3])) != 0 {
+            dst.copy_from_slice(&w);
+            changed_slots[changed_count] = slot as u8;
+            changed_count += 1;
+        }
+    }
+    changed_count
+}
+
+/// Non-backing `read_bytes` fallback for comparing a 4 KiB volatile descriptor
+/// page against `shadow`.
+///
+/// Uses the contiguous 256-bit AVX2 whole-page XOR-OR fast exit on `x86_64`
+/// when supported, falling back to [`diff_volatile_page_bytes_scalar`] otherwise.
+#[inline]
+fn diff_volatile_page_bytes(
+    bytes: &[u8; 4096],
+    shadow: &mut [u64; 512],
+    changed_slots: &mut [u8; 128],
+) -> usize {
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    if has_avx2() {
+        // SAFETY: `has_avx2()` verified AVX2 support and `bytes` spans 4096 bytes.
+        return unsafe { diff_volatile_page_raw_avx2(bytes.as_ptr(), shadow, changed_slots) };
+    }
+    diff_volatile_page_bytes_scalar(bytes, shadow, changed_slots)
+}
+
+/// Read-only contiguous 256-bit AVX2 whole-page equality check comparing a
+/// 4096-byte little-endian guest descriptor page at `g_ptr` against `shadow`.
+///
+/// # Safety
+///
+/// Caller must verify `is_x86_feature_detected!("avx2")` and that `g_ptr` is
+/// valid for 4096 readable bytes.
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::cast_ptr_alignment)]
+unsafe fn volatile_page_raw_eq_avx2(g_ptr: *const u8, shadow: &[u64; 512]) -> bool {
+    use std::arch::x86_64::{
+        __m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_testz_si256, _mm256_xor_si256,
+    };
+
+    let s_ptr = shadow.as_ptr();
+    // SAFETY: Caller verified AVX2 and that `g_ptr` spans 4096 readable bytes;
+    // `shadow` spans 512 `u64` words (4096 bytes).
+    unsafe {
+        let mut acc0 = _mm256_xor_si256(
+            _mm256_loadu_si256(g_ptr.cast::<__m256i>()),
+            _mm256_loadu_si256(s_ptr.cast::<__m256i>()),
+        );
+        let mut acc1 = _mm256_xor_si256(
+            _mm256_loadu_si256(g_ptr.add(32).cast::<__m256i>()),
+            _mm256_loadu_si256(s_ptr.add(4).cast::<__m256i>()),
+        );
+        let mut acc2 = _mm256_xor_si256(
+            _mm256_loadu_si256(g_ptr.add(64).cast::<__m256i>()),
+            _mm256_loadu_si256(s_ptr.add(8).cast::<__m256i>()),
+        );
+        let mut acc3 = _mm256_xor_si256(
+            _mm256_loadu_si256(g_ptr.add(96).cast::<__m256i>()),
+            _mm256_loadu_si256(s_ptr.add(12).cast::<__m256i>()),
+        );
+        let mut off = 16usize;
+        while off < 512 {
+            let byte_off = off * 8;
+            let d0 = _mm256_xor_si256(
+                _mm256_loadu_si256(g_ptr.add(byte_off).cast::<__m256i>()),
+                _mm256_loadu_si256(s_ptr.add(off).cast::<__m256i>()),
+            );
+            let d1 = _mm256_xor_si256(
+                _mm256_loadu_si256(g_ptr.add(byte_off + 32).cast::<__m256i>()),
+                _mm256_loadu_si256(s_ptr.add(off + 4).cast::<__m256i>()),
+            );
+            let d2 = _mm256_xor_si256(
+                _mm256_loadu_si256(g_ptr.add(byte_off + 64).cast::<__m256i>()),
+                _mm256_loadu_si256(s_ptr.add(off + 8).cast::<__m256i>()),
+            );
+            let d3 = _mm256_xor_si256(
+                _mm256_loadu_si256(g_ptr.add(byte_off + 96).cast::<__m256i>()),
+                _mm256_loadu_si256(s_ptr.add(off + 12).cast::<__m256i>()),
+            );
+            acc0 = _mm256_or_si256(acc0, d0);
+            acc1 = _mm256_or_si256(acc1, d1);
+            acc2 = _mm256_or_si256(acc2, d2);
+            acc3 = _mm256_or_si256(acc3, d3);
+            off += 16;
+        }
+        let combined = _mm256_or_si256(_mm256_or_si256(acc0, acc1), _mm256_or_si256(acc2, acc3));
+        _mm256_testz_si256(combined, combined) != 0
+    }
+}
+
+/// Portable 4-way unrolled scalar read-only whole-page equality check.
+fn volatile_page_eq_scalar(guest: &[AtomicU64; 512], shadow: &[u64; 512]) -> bool {
+    let mut d0 = 0u64;
+    let mut d1 = 0u64;
+    let mut d2 = 0u64;
+    let mut d3 = 0u64;
+    for (g, s) in guest.chunks_exact(4).zip(shadow.chunks_exact(4)) {
+        d0 |= u64::from_le(g[0].load(AtomicOrdering::Relaxed)) ^ s[0];
+        d1 |= u64::from_le(g[1].load(AtomicOrdering::Relaxed)) ^ s[1];
+        d2 |= u64::from_le(g[2].load(AtomicOrdering::Relaxed)) ^ s[2];
+        d3 |= u64::from_le(g[3].load(AtomicOrdering::Relaxed)) ^ s[3];
+    }
+    (d0 | d1 | d2 | d3) == 0
+}
+
+/// Read-only whole-page equality check against `shadow` directly on `guest` DRAM.
+#[inline]
+fn volatile_page_eq(guest: &[AtomicU64; 512], shadow: &[u64; 512]) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    if has_avx2() {
+        // SAFETY: `has_avx2()` verified AVX2 support; `guest` spans 4096 bytes.
+        return unsafe { volatile_page_raw_eq_avx2(guest.as_ptr().cast::<u8>(), shadow) };
+    }
+    volatile_page_eq_scalar(guest, shadow)
+}
+
+/// Portable scalar read-only whole-page equality check on a 4 KiB byte copy.
+fn volatile_page_bytes_eq_scalar(bytes: &[u8; 4096], shadow: &[u64; 512]) -> bool {
+    let mut d0 = 0u64;
+    let mut d1 = 0u64;
+    let mut d2 = 0u64;
+    let mut d3 = 0u64;
+    for (src, s) in bytes
+        .chunks_exact(DESCRIPTOR_SIZE as usize)
+        .zip(shadow.chunks_exact(4))
+    {
+        let w = descriptor_words_from_bytes(src);
+        d0 |= w[0] ^ s[0];
+        d1 |= w[1] ^ s[1];
+        d2 |= w[2] ^ s[2];
+        d3 |= w[3] ^ s[3];
+    }
+    (d0 | d1 | d2 | d3) == 0
+}
+
+/// Read-only whole-page equality check on a 4 KiB byte copy against `shadow`.
+#[inline]
+fn volatile_page_bytes_eq(bytes: &[u8; 4096], shadow: &[u64; 512]) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    if has_avx2() {
+        // SAFETY: `has_avx2()` verified AVX2 support and `bytes` spans 4096 bytes.
+        return unsafe { volatile_page_raw_eq_avx2(bytes.as_ptr(), shadow) };
+    }
+    volatile_page_bytes_eq_scalar(bytes, shadow)
+}
+
+/// Whether the GPU VA in `descriptor` still maps to exactly the physical pages
+/// `tex` was created over.
+fn descriptor_mapping_unchanged<R: Renderer + 'static>(
+    descriptor: &TextureDescriptor,
+    tex: &Texture<R>,
+    is_ampere: bool,
+    memory_manager: &MemoryManager,
+) -> bool {
+    // The descriptor may alias the texture through a different GPU VA than the
+    // one the texture was created with, so check the descriptor's own address.
+    let (info, _) = get_info_with_ampere(descriptor, is_ampere);
+    let stamp = memory_manager.snapshot_va_mapping_stamp(info.gpu_address, tex.size());
+    let range = memory_manager.get_physical_regions(info.gpu_address, tex.size());
+    if !tex.range_equals(&range) {
+        return false;
+    }
+    if tex.info().gpu_address == info.gpu_address {
+        tex.note_mapping_verified();
+        tex.set_va_mapping_stamp(stamp);
+    }
+    true
+}
+
+/// What a descriptor was last resolved to.
+struct RecentDescriptor<R: Renderer> {
+    descriptor: TextureDescriptor,
+    /// `MemoryManager::remap_generation()` from before it was resolved, or before
+    /// its mapping was last found to be the same as then.
+    remap_gen: u64,
+    /// [`Texture::invalidated_sequence`] of `texture` at that time.
+    invalidated_sequence: i32,
+    is_partially_mapped: bool,
+    /// Does not keep the texture alive, nor does it count as a use of it.
+    texture: Weak<Texture<R>>,
+}
+
+/// 2048x4-way set-associative (8192-entry) cache of recently resolved descriptors.
+///
+/// Games that write descriptors to a ring keep rewriting slots with descriptors
+/// that were in another slot shortly before. These resolve to the same texture
+/// again, without decoding the descriptor or searching the texture cache.
+///
+/// Sets are ordered from the most to the least recently inserted entry.
+struct RecentDescriptors<R: Renderer>(
+    Box<[[Option<RecentDescriptor<R>>; RECENT_DESCRIPTORS_WAYS]]>,
+);
+
+impl<R: Renderer> RecentDescriptors<R> {
+    fn new() -> Self {
+        Self(
+            (0..RECENT_DESCRIPTORS_SETS)
+                .map(|_| [const { None }; RECENT_DESCRIPTORS_WAYS])
+                .collect(),
+        )
+    }
+
+    #[inline]
+    fn set_index(descriptor: &TextureDescriptor) -> usize {
+        hash_descriptor_words(&descriptor_words(descriptor)) as usize
+            & (RECENT_DESCRIPTORS_SETS - 1)
+    }
+
+    /// The texture `descriptor` was resolved to, and whether it is partially
+    /// mapped, if resolving it again would have the same result.
+    ///
+    /// `remap_gen` is the current generation. `is_mapping_unchanged` tells whether
+    /// the descriptor still maps to the memory of a texture, and is only asked if
+    /// anything was remapped since. Most remaps are for unrelated addresses.
+    #[inline]
+    fn find(
+        &mut self,
+        descriptor: &TextureDescriptor,
+        remap_gen: u64,
+        is_mapping_unchanged: impl FnOnce(&Texture<R>) -> bool,
+    ) -> Option<(Arc<Texture<R>>, bool)> {
+        let entry = self.0[Self::set_index(descriptor)]
+            .iter_mut()
+            .flatten()
+            .find(|entry| entry.descriptor == *descriptor)?;
+        let texture = entry.texture.upgrade()?;
+        // The sequence covers textures that were replaced, unmapped, or removed
+        // from the pools. A pending copy means that another texture over the same
+        // memory was written last, which the search prefers over this one.
+        let is_valid = !texture.is_disposed()
+            && texture.invalidated_sequence() == entry.invalidated_sequence
+            && !texture.has_deferred_copies();
+        if !is_valid {
+            return None;
+        }
+        if entry.remap_gen != remap_gen {
+            if !is_mapping_unchanged(&texture) {
+                return None;
+            }
+            entry.remap_gen = remap_gen;
+        }
+        Some((texture, entry.is_partially_mapped))
+    }
+
+    fn insert(
+        &mut self,
+        descriptor: TextureDescriptor,
+        remap_gen: u64,
+        texture: &Arc<Texture<R>>,
+        is_partially_mapped: bool,
+    ) {
+        let set = &mut self.0[Self::set_index(&descriptor)];
+        let new_entry = RecentDescriptor {
+            descriptor,
+            remap_gen,
+            invalidated_sequence: texture.invalidated_sequence(),
+            is_partially_mapped,
+            texture: Arc::downgrade(texture),
+        };
+        let is_same = |e: &Option<RecentDescriptor<R>>| {
+            e.as_ref().is_some_and(|e| e.descriptor == descriptor)
+        };
+        let is_free = |e: &Option<RecentDescriptor<R>>| {
+            e.as_ref().is_none_or(|e| e.texture.strong_count() == 0)
+        };
+        let way = set
+            .iter()
+            .position(is_same)
+            .or_else(|| set.iter().position(is_free))
+            .unwrap_or(RECENT_DESCRIPTORS_WAYS - 1);
+        set[..=way].rotate_right(1);
+        set[0] = Some(new_entry);
+    }
+
+    fn clear(&mut self) {
+        for set in &mut self.0 {
+            set.fill_with(|| None);
+        }
+    }
+}
+
+/// Interval (in presented frames) between background full-pool volatile GC
+/// sweeps. Active slots validate lazily via [`TexturePool::validate_slot_volatile`]
+/// and direct-bindless arrays validate via [`TexturePool::sync_volatile_for_direct`],
+/// so background GC only needs to run periodically to release dead textures
+/// left behind in overwritten unused volatile slots.
+const VOLATILE_GC_INTERVAL_FRAMES: u64 = 60;
+/// Per-page write-fault threshold before promoting a [`TexturePool`] 4 KiB
+/// page to volatile (higher than default so warm-up bursts stay write-protected).
+const TEXTURE_POOL_VOLATILE_THRESHOLD: u8 = 12;
+/// Number of consecutive unchanged volatile sweeps after which a cold volatile
+/// [`TexturePool`] 4 KiB page becomes eligible for batch demotion back to OS
+/// write protection (also gated by [`VOLATILE_DEMOTE_MIN_COLD_FRAMES`]).
+const VOLATILE_DEMOTE_UNCHANGED_SWEEPS: u8 = 32;
+/// Minimum presented frames since the last observed mutation on a volatile
+/// [`TexturePool`] 4 KiB page before it may be demoted back to OS write
+/// protection (`30 << hasty_demotions.min(2)` = `30 / 60 / 120` frames).
+const VOLATILE_DEMOTE_MIN_COLD_FRAMES: u32 = 30;
+/// Frame window after demotion within which a re-promotion counts as a hasty
+/// demotion and doubles that page's future demotion hysteresis.
+const VOLATILE_HASTY_REPROMOTE_WINDOW_FRAMES: u32 = 30;
+/// Maximum exponential backoff shift applied to [`VOLATILE_DEMOTE_MIN_COLD_FRAMES`]
+/// (`30 << 2 = 120` frames).
+const VOLATILE_HASTY_DEMOTION_MAX_SHIFT: u8 = 2;
+/// Sentinel stored in [`TexturePool::volatile_demoted_frame`] when a page has
+/// no pending post-demotion re-promotion check.
+const VOLATILE_FRAME_NONE: u32 = u32::MAX;
+
+/// Folds a 128-bit page/sub-page content hash into a non-zero 64-bit stamp.
+#[inline]
+const fn fold_page_hash128(low: u64, high: u64) -> u64 {
+    let raw = low ^ high.rotate_left(13);
+    if raw == 0 { 1 } else { raw }
+}
+
+/// Seeds `full_page_hashes[p]` and `page_hashes[p * 8 .. p * 8 + 8]` directly
+/// from the up-to-date 4 KiB volatile `shadow` prior to freeing it on demotion,
+/// allowing subsequent non-volatile faults to hash-skip unchanged 512 B sub-pages.
+fn seed_page_hashes_from_shadow(
+    shadow: &[u64; 512],
+    full_page_hashes: &mut [u64],
+    page_hashes: &mut [u64],
+    p: usize,
+) {
+    let mut bytes = [0u8; 4096];
+    for (dst, &word) in bytes.chunks_exact_mut(8).zip(shadow.iter()) {
+        dst.copy_from_slice(&word.to_le_bytes());
+    }
+    if let Some(slot) = full_page_hashes.get_mut(p) {
+        let (lo, hi) = crate::memory::buffer::hash_bytes_128(&bytes);
+        *slot = fold_page_hash128(lo, hi);
+    }
+    let first_subpage = p * 8;
+    let end_subpage = (first_subpage + 8).min(page_hashes.len());
+    for (sub_i, slot) in page_hashes[first_subpage..end_subpage]
+        .iter_mut()
+        .enumerate()
+    {
+        let off = sub_i * 512;
+        let (lo, hi) = crate::memory::buffer::hash_bytes_128(&bytes[off..off + 512]);
+        *slot = fold_page_hash128(lo, hi);
+    }
+}
+
+/// Split a monotonic 64-bit `guest_tex_pool_barrier_gen` into `(epoch, low_gen)`
+/// where `low_gen` is strictly in `1..=0x8000_0000`, reserving `0` for unchecked
+/// slots in `TexturePool::slot_checked_gen`.
+///
+/// Storing 4-byte `u32` stamps halves the random-access footprint vs `Vec<u64>`
+/// while advancing `epoch` every `2^31` (~2.15B) barrier bumps clears the table.
+#[inline]
+const fn compact_vol_gen(volatile_gen: u64) -> (u32, u32) {
+    let epoch = (volatile_gen >> 31) as u32;
+    let low = ((volatile_gen as u32) & 0x7FFF_FFFF) + 1;
+    (epoch, low)
+}
+
 /// Maps guest texture-descriptor IDs to cached host textures, backed by the
 /// generic [`Pool`] (descriptor storage + write tracking). Corresponds to C#
 /// `TexturePool` (the cache-integrated half).
@@ -365,31 +1560,130 @@ pub struct TexturePool<R: Renderer> {
     /// Pool slot indices whose syntactically valid descriptor pointed to an
     /// unmapped sparse reservation; cleared from `invalid_map` on GPU remaps.
     unmapped_sparse_slots: Vec<usize>,
-    /// Persistent sorted `(slot_idx, texture)` snapshot for direct-from-pool
-    /// bindless arrays so multiple shaders/targets/stages reuse one pool scan
-    /// per modification sequence with zero allocations or `Arc::clone`s.
+    /// Persistent `(slot_idx, texture)` snapshot for direct-from-pool bindless arrays.
+    ///
+    /// Dense and unordered after incremental `swap_remove`/`push` updates so
+    /// multiple shaders/targets/stages reuse one pool scan per modification
+    /// sequence with zero allocations or `Arc::clone`s.
     direct_populated: Vec<(i32, Arc<Texture<R>>)>,
+    /// Dense `slot_idx -> pos` index into `direct_populated` (`u32::MAX` when
+    /// absent), enabling O(1) lookup, replacement, `swap_remove`, and `push`.
+    direct_slot_to_pos: Vec<u32>,
+    /// Bitmask of host [`Target`]s (`direct_target_bit`) ever requested by a
+    /// direct-from-pool bindless array on this pool.
+    ///
+    /// Unwanted targets (e.g. transient `TextureBuffer`, `Texture3D`, or MSAA
+    /// descriptors when only 2D bindless arrays are active) are skipped during
+    /// direct scans and empty-slot invalidations without dirtying
+    /// `direct_dirty_bitmap` or calling `resolve_direct_slot`.
+    direct_wanted_targets_mask: u16,
     /// Pool `modified_sequence_number` at which `direct_populated` was built.
     direct_populated_seq: i32,
     /// Exclusive upper slot bound for which `direct_populated` was scanned.
     direct_populated_limit: usize,
-    /// `global_texture_invalidate_gen()` when `direct_populated` was last validated.
+    /// `direct_bindless_oob_dispose_gen()` when `direct_populated` was last validated.
     direct_populated_inv_gen: u64,
-    /// Pool slot indices dirtied since `direct_populated_seq` for O(changed)
-    /// incremental direct-pool updates (bypassing 4,096-slot full rescans).
-    direct_dirty_slots: Vec<usize>,
-    /// Set when too many slots or a full remap invalidated incremental tracking.
-    direct_dirty_overflow: bool,
-    /// Bounded log of `(modified_seq, slot_idx, new_tex)` updates applied to
-    /// `direct_populated`, enabling direct-bindless `CachedArrayEntry` instances
-    /// to patch only changed slots in O(changed) instead of rescanning all 3,500+
-    /// textures across 6-10 descriptor arrays.
-    direct_deltas: Vec<(i32, i32, Option<Arc<Texture<R>>>)>,
-    /// Oldest `modified_sequence_number` from which `direct_deltas` is complete
-    /// (`i32::MAX` when no incremental history is available).
-    direct_delta_base_seq: i32,
+    /// Deduplicated bitset of pool slots dirtied since `direct_populated_seq`
+    /// for O(dirty words) incremental direct-pool updates without overflowing
+    /// into full rescans on large bursts.
+    direct_dirty_bitmap: Vec<u64>,
+    /// 2-level summary bitset (1 bit per 64-slot word in `direct_dirty_bitmap`)
+    /// so `scan_populated_direct_ref` skips zero regions in O(dirty words).
+    direct_dirty_summary: Vec<u64>,
+    /// Fast summary flag indicating whether any bit is set in `direct_dirty_bitmap`.
+    direct_dirty_any: bool,
+    /// Set only when `direct_populated` has not been built yet, was disposed,
+    /// or gained a new target bit in `direct_wanted_targets_mask`.
+    direct_dirty_full_rebuild: bool,
+    /// Bounded log of the updates applied to `direct_populated`, enabling
+    /// direct-bindless `CachedArrayEntry` instances to patch only changed slots in
+    /// O(changed) instead of rescanning all 3,500+ textures across 6-10 descriptor
+    /// arrays.
+    direct_deltas: SlotDeltas,
+    /// Reused by [`Self::sync_with_cache`] for the textures that left their slot.
+    sync_removed: Vec<(i32, Arc<Texture<R>>)>,
+    /// Reused by [`Self::sync_with_cache`] for the removed textures that the
+    /// texture cache should keep.
+    sync_lift_batch: Vec<Arc<Texture<R>>>,
     /// Reusable 32 KiB scratch buffer for bulk descriptor reads during direct scans.
     direct_chunk_buf: Vec<u8>,
+    /// Reusable 4 KiB scratch buffer for [`Self::invalidate_range_impl`]
+    /// fallback reads, avoiding per-call stack zeroing on the backing fast path.
+    sync_chunk_buf: Vec<u8>,
+    /// Textures that recently seen descriptors were resolved to.
+    recent_descriptors: RecentDescriptors<R>,
+    /// Compact per-slot hot metadata (clean dirty-gen + last-touched frame/seq)
+    /// indexed in parallel with `pool.items()` for [`Self::get_presynced_entry`].
+    slot_meta: Vec<PoolSlotHotMeta>,
+    /// Per-slot monotonic version counter (`0` = empty/unpopulated/disposed,
+    /// non-zero bumped on every install/clear/invalidation/remap) enabling O(1)
+    /// validation of L2 resolved-descriptor caches without touching `pool.items()`.
+    slot_versions: Vec<u32>,
+    /// Per-512-byte (16-descriptor) sub-page content hash (`0` = unhashed/dirty)
+    /// used by [`Self::invalidate_range_impl`] to skip unchanged sub-pages in
+    /// O(1) when guest memory writes modify a subset of slots on a 4 KiB page.
+    page_hashes: Vec<u64>,
+    /// Per-4 KiB (128-descriptor) whole-page content hash (`0` = unhashed/dirty)
+    /// checked before sub-page hashing in [`Self::invalidate_range_impl`] so
+    /// unchanged non-volatile pages skip in one hash call without copying guest RAM.
+    full_page_hashes: Vec<u64>,
+    /// Contiguous flat-slab storage for lazily allocated volatile-page shadows.
+    ///
+    /// Each 4 KiB page holds 128 × 32-byte TIC descriptors so
+    /// [`Self::invalidate_range_impl`] diffs volatile pages in one contiguous
+    /// 256-bit AVX2 (or scalar) pass without memcpy and
+    /// [`Self::validate_volatile_slot_cold`] checks single slots in 2 cache lines.
+    volatile_shadows: VolatileShadowSlab,
+    /// `cpu_remap_generation()`-stamped per-4 KiB-page host backing pointer
+    /// cache avoiding repeated `translate_to_backing_pa` calls on volatile
+    /// sweeps and single-slot lazy checks while staying 100% sound across
+    /// `svcMapMemory`/`svcUnmapMemory`.
+    backing_pages: BackingPageCache,
+    /// Compact 1-bit-per-4 KiB-page volatile mask checked before
+    /// `volatile_page_checked_gen` and `slot_checked_gen` so non-volatile pages
+    /// short-circuit in L1 cache without touching larger tracking arrays.
+    volatile_page_bits: Vec<u64>,
+    /// Per-4 KiB pool page `guest_pool_barrier_gen` at which that volatile page
+    /// was last full-swept (`u64::MAX` for non-volatile pages).
+    volatile_page_checked_gen: Vec<u64>,
+    /// Per-4 KiB pool page count of consecutive unchanged volatile sweeps
+    /// (`>= VOLATILE_DEMOTE_UNCHANGED_SWEEPS` plus frame-gated cold hysteresis
+    /// triggers race-free batch demotion back to OS write protection).
+    volatile_unchanged_sweeps: Vec<u8>,
+    /// Per-4 KiB pool page presented frame number when that volatile page was
+    /// last promoted or observed to change.
+    volatile_last_changed_frame: Vec<u32>,
+    /// Per-4 KiB pool page presented frame number at which it was last demoted
+    /// back to OS write protection (`VOLATILE_FRAME_NONE` when not pending
+    /// hasty-repromotion tracking).
+    volatile_demoted_frame: Vec<u32>,
+    /// Per-4 KiB pool page count of hasty demotions (re-promoted within
+    /// `VOLATILE_HASTY_REPROMOTE_WINDOW_FRAMES`), exponentially doubling the
+    /// minimum cold frame window (`4 << count.min(2)` = `4 / 8 / 16` frames).
+    volatile_hasty_demotions: Vec<u8>,
+    /// Current 31-bit epoch for compacted `slot_checked_gen` entries.
+    slot_checked_epoch: u32,
+    /// Lazily allocated compact 32-bit `guest_pool_barrier_gen` stamp (within
+    /// `slot_checked_epoch`; `0` = unchecked) at which an individual 32-byte TIC
+    /// slot on a volatile page was last validated via
+    /// [`Self::validate_slot_volatile`] or [`Self::validate_slot_volatile_synced`].
+    slot_checked_gen: Vec<u32>,
+    /// Last `guest_tex_pool_barrier_gen` swept by [`Self::sync_volatile_for_direct`]
+    /// or [`Self::scan_populated_direct_ref`] for pages `0..last_direct_vol_pages`.
+    last_direct_vol_gen: u64,
+    /// Exclusive upper page bound already swept at `last_direct_vol_gen`.
+    last_direct_vol_pages: usize,
+    /// 1-in-64 sampling counter for [`TP_SYNC_LAZY_VOL_NS`] diagnostic timers.
+    lazy_vol_diag_tick: u32,
+    /// Last presented frame number at which a full volatile-page GC sweep ran
+    /// (ensures overwritten unused slots drop dead textures periodically).
+    last_full_volatile_sweep_frame: u64,
+    /// Last presented frame number at which a volatile-page demotion check ran
+    /// (caps `sync_volatile_for_direct` demotion checks to at most once per
+    /// frame so mid-frame draws stay syscall-free without starving demotion).
+    last_demote_check_frame: u64,
+    /// Last presented frame number at which clean-check decay ran on `pool`.
+    last_clean_check_frame: u64,
     /// Linked-list timestamp for the pool cache (`IPool` equivalent).
     pub cache_timestamp: u64,
 }
@@ -404,22 +1698,59 @@ impl<R: Renderer + 'static> TexturePool<R> {
     ) -> Self {
         let count = (maximum_id.max(-1) + 1) as usize;
         let words = count.div_ceil(64);
+        let summary_words = words.div_ceil(64);
+        let subpages = count.div_ceil(16);
+        let full_pages = count.div_ceil(128);
+        let full_page_words = full_pages.div_ceil(64);
         Self {
-            pool: Pool::new(context, physical_memory, address, maximum_id),
+            pool: Pool::new_with_volatile_threshold(
+                context,
+                physical_memory,
+                address,
+                maximum_id,
+                Some(TEXTURE_POOL_VOLATILE_THRESHOLD),
+            ),
             invalid_map: vec![0u64; words],
             invalidator: Arc::new(TexturePoolInvalidator::default()),
             last_remap_gen: 0,
             partially_mapped_slots: Vec::new(),
             unmapped_sparse_slots: Vec::new(),
             direct_populated: Vec::new(),
+            direct_slot_to_pos: vec![u32::MAX; count],
+            direct_wanted_targets_mask: 0,
             direct_populated_seq: i32::MIN,
             direct_populated_limit: 0,
             direct_populated_inv_gen: 0,
-            direct_dirty_slots: Vec::new(),
-            direct_dirty_overflow: true,
-            direct_deltas: Vec::new(),
-            direct_delta_base_seq: i32::MAX,
+            direct_dirty_bitmap: vec![0u64; words],
+            direct_dirty_summary: vec![0u64; summary_words],
+            direct_dirty_any: false,
+            direct_dirty_full_rebuild: true,
+            direct_deltas: SlotDeltas::new(i32::MAX),
+            sync_removed: Vec::new(),
+            sync_lift_batch: Vec::new(),
             direct_chunk_buf: Vec::new(),
+            sync_chunk_buf: Vec::new(),
+            recent_descriptors: RecentDescriptors::new(),
+            slot_meta: vec![PoolSlotHotMeta::RESET; count],
+            slot_versions: vec![0u32; count],
+            page_hashes: vec![0u64; subpages],
+            full_page_hashes: vec![0u64; full_pages],
+            volatile_shadows: VolatileShadowSlab::new(full_pages),
+            backing_pages: BackingPageCache::new(full_pages, address),
+            volatile_page_bits: vec![0u64; full_page_words],
+            volatile_page_checked_gen: vec![u64::MAX; full_pages],
+            volatile_unchanged_sweeps: vec![0u8; full_pages],
+            volatile_last_changed_frame: vec![0u32; full_pages],
+            volatile_demoted_frame: vec![VOLATILE_FRAME_NONE; full_pages],
+            volatile_hasty_demotions: vec![0u8; full_pages],
+            slot_checked_epoch: 0,
+            slot_checked_gen: Vec::new(),
+            last_direct_vol_gen: 0,
+            last_direct_vol_pages: 0,
+            lazy_vol_diag_tick: 0,
+            last_full_volatile_sweep_frame: 0,
+            last_demote_check_frame: u64::MAX,
+            last_clean_check_frame: 0,
             cache_timestamp: 0,
         }
     }
@@ -431,10 +1762,82 @@ impl<R: Renderer + 'static> TexturePool<R> {
     }
 
     #[inline]
+    fn clear_page_hash(&mut self, idx: usize) {
+        let subpage = idx >> 4;
+        if let Some(slot) = self.page_hashes.get_mut(subpage) {
+            *slot = 0;
+        }
+        let full_page = idx >> 7;
+        if let Some(slot) = self.full_page_hashes.get_mut(full_page) {
+            *slot = 0;
+        }
+    }
+
+    #[inline]
+    fn update_volatile_shadow_slot(&mut self, idx: usize, words: &[u64; 4]) {
+        let full_page = idx >> 7;
+        if let Some(shadow) = self.volatile_shadows.get_mut(full_page) {
+            let base = (idx & 127) * 4;
+            shadow[base..base + 4].copy_from_slice(words);
+        } else {
+            self.clear_page_hash(idx);
+        }
+    }
+
+    /// Updates an already-allocated volatile shadow slot in-place when
+    /// `descriptor_cache[idx]` is populated so subsequent page diffs never
+    /// observe drift without clearing `page_hashes` / `full_page_hashes`.
+    #[inline]
+    fn sync_volatile_shadow_slot(&mut self, idx: usize, words: &[u64; 4]) {
+        let full_page = idx >> 7;
+        if let Some(shadow) = self.volatile_shadows.get_mut(full_page) {
+            let base = (idx & 127) * 4;
+            shadow[base..base + 4].copy_from_slice(words);
+        }
+    }
+
+    #[inline]
     fn set_invalid_slot(&mut self, idx: usize) {
         let word = idx >> 6;
         if let Some(bits) = self.invalid_map.get_mut(word) {
             *bits |= 1u64 << (idx & 63);
+        }
+    }
+
+    #[inline]
+    fn is_volatile_page_bit_set(&self, page_idx: usize) -> bool {
+        let word = page_idx >> 6;
+        word < self.volatile_page_bits.len()
+            && ((self.volatile_page_bits[word] >> (page_idx & 63)) & 1) != 0
+    }
+
+    #[inline]
+    fn set_volatile_page_bit(bits: &mut [u64], page_idx: usize) {
+        let word = page_idx >> 6;
+        if let Some(slot) = bits.get_mut(word) {
+            *slot |= 1u64 << (page_idx & 63);
+        }
+    }
+
+    #[inline]
+    fn clear_volatile_page_bit(bits: &mut [u64], page_idx: usize) {
+        let word = page_idx >> 6;
+        if let Some(slot) = bits.get_mut(word) {
+            *slot &= !(1u64 << (page_idx & 63));
+        }
+    }
+
+    #[inline]
+    fn set_invalid_slot_with_descriptor(&mut self, idx: usize, descriptor: TextureDescriptor) {
+        self.set_invalid_slot(idx);
+        self.pool.descriptor_cache_mut()[idx] = descriptor;
+        self.sync_volatile_shadow_slot(idx, &descriptor_words(&descriptor));
+        if idx < self.slot_checked_gen.len() {
+            let (epoch, low_gen) =
+                compact_vol_gen(self.pool.context().guest_tex_pool_barrier_gen());
+            if self.slot_checked_epoch == epoch {
+                self.slot_checked_gen[idx] = low_gen;
+            }
         }
     }
 
@@ -475,6 +1878,603 @@ impl<R: Renderer + 'static> TexturePool<R> {
         self.pool.address()
     }
 
+    /// Unique monotonic generation for this texture pool instance.
+    #[inline]
+    #[must_use]
+    pub const fn pool_gen(&self) -> u64 {
+        self.pool.pool_gen()
+    }
+
+    /// Relaxed check of whether the underlying tracking handle has dirty writes.
+    #[inline]
+    #[must_use]
+    pub fn is_dirty_relaxed(&self) -> bool {
+        self.pool.is_dirty_relaxed()
+    }
+
+    /// Whether any 4 KiB page in this texture pool is currently volatile.
+    #[inline]
+    #[must_use]
+    pub const fn has_volatile_pages(&self) -> bool {
+        self.pool.has_volatile_pages()
+    }
+
+    /// Whether volatile pages in this pool need re-checking for `volatile_gen`.
+    #[inline]
+    #[must_use]
+    pub fn needs_volatile_sync(&self, volatile_gen: u64) -> bool {
+        self.pool.needs_volatile_sync(volatile_gen)
+    }
+
+    /// Whether the periodic background full-pool volatile GC sweep is due for
+    /// `cur_frame` (every [`VOLATILE_GC_INTERVAL_FRAMES`] presented frames).
+    #[inline]
+    const fn is_volatile_gc_due(&self, cur_frame: u64) -> bool {
+        cur_frame != 0
+            && (self.last_full_volatile_sweep_frame == 0
+                || cur_frame.saturating_sub(self.last_full_volatile_sweep_frame)
+                    >= VOLATILE_GC_INTERVAL_FRAMES)
+    }
+
+    /// Whether [`Self::check_modified`] has eager synchronization work to run
+    /// (a non-volatile write fault, a targeted precise volatile write, or the
+    /// periodic full-pool volatile GC sweep).
+    ///
+    /// Within the GC interval, advancing `guest_pool_barrier_gen` does NOT
+    /// trigger an eager full volatile sweep: single-slot and indirect-array
+    /// paths validate only the 1 accessed volatile page lazily via
+    /// [`Self::validate_slot_volatile`], while direct-from-pool bindless arrays
+    /// sweep volatile pages on demand via [`Self::sync_volatile_for_direct`].
+    #[inline]
+    #[must_use]
+    pub fn needs_eager_sync(&self, cur_frame: u64) -> bool {
+        self.pool.needs_non_volatile_sync()
+            || (self.pool.has_volatile_pages() && self.is_volatile_gc_due(cur_frame))
+    }
+
+    /// Synchronize the internal `BackingPageCache` with
+    /// `PhysicalMemory::cpu_remap_generation()` once per commit batch,
+    /// returning whether cached backing pointers are active.
+    #[inline]
+    pub fn prepare_backing_pages(&mut self) -> bool {
+        self.backing_pages
+            .sync_generation(self.pool.physical_memory())
+    }
+
+    /// Read-only fast empty-slot check for already-synced pools (used by
+    /// `SettledStage::validate_and_revalidate`). Returns `true` when `id` is out
+    /// of range or confirmed empty/invalid with no cached texture.
+    #[inline]
+    #[must_use]
+    pub fn is_slot_empty_fast(&self, id: i32) -> bool {
+        if !self.pool.is_valid_id(id) {
+            return true;
+        }
+        let idx = id as usize;
+        self.pool.items()[idx].is_none() && self.is_invalid_slot(idx)
+    }
+
+    /// Whether slot `id` is either on a non-volatile page or already validated
+    /// for `volatile_gen` (via page sweep or single-slot validation).
+    #[inline]
+    #[must_use]
+    pub fn is_slot_volatile_checked(&self, id: i32, volatile_gen: u64) -> bool {
+        let idx = id as u32 as usize;
+        let page_idx = idx >> 7;
+        if !self.is_volatile_page_bit_set(page_idx) {
+            return true;
+        }
+        if self.volatile_page_checked_gen[page_idx] >= volatile_gen {
+            return true;
+        }
+        let (epoch, low_gen) = compact_vol_gen(volatile_gen);
+        self.slot_checked_epoch == epoch
+            && idx < self.slot_checked_gen.len()
+            && self.slot_checked_gen[idx] >= low_gen
+    }
+
+    /// Whether volatile pages covering `[0, elem_count)` need re-checking for
+    /// `volatile_gen` before evaluating a direct-from-pool bindless array.
+    #[inline]
+    #[must_use]
+    pub fn needs_volatile_sync_for_direct(&self, volatile_gen: u64, elem_count: usize) -> bool {
+        if !self.pool.needs_volatile_sync(volatile_gen) {
+            return false;
+        }
+        let cap_pages = elem_count.min(self.pool.items().len()).div_ceil(128);
+        if cap_pages == 0 {
+            return false;
+        }
+        !(self.last_direct_vol_gen == volatile_gen && self.last_direct_vol_pages >= cap_pages)
+    }
+
+    /// Fast read-only shadow-vs-backing check over volatile pages in
+    /// `0..cap_pages` for intra-frame [`Self::sync_volatile_for_direct`] calls.
+    ///
+    /// When 0 volatile pages differ (and no non-volatile sync, pending
+    /// invalidation, GC sweep, or once-per-frame demotion check is due),
+    /// advances `volatile_page_checked_gen`, `volatile_unchanged_sweeps`, and
+    /// `last_direct_vol_*` in place without taking/restoring the 16 `RefCell`
+    /// fields of [`Self::sync_with_cache_capped`].
+    fn try_fast_sync_volatile_unchanged(
+        &mut self,
+        volatile_gen: u64,
+        cap_pages: usize,
+        cur_frame: u64,
+    ) -> bool {
+        if self.invalidator.has_pending()
+            || self.pool.needs_non_volatile_sync()
+            || cur_frame != self.last_demote_check_frame
+            || cur_frame != self.last_clean_check_frame
+            || self.is_volatile_gc_due(cur_frame)
+        {
+            return false;
+        }
+        let page_limit = cap_pages
+            .min(self.volatile_page_checked_gen.len())
+            .min(self.volatile_shadows.len());
+        let total_pages = (self.pool.size() as usize).div_ceil(4096);
+        if page_limit < cap_pages.min(total_pages) && self.pool.is_page_volatile(page_limit) {
+            return false;
+        }
+        let t_sync = tp_diag_enabled().then(std::time::Instant::now);
+        let word_limit = page_limit.div_ceil(64).min(self.volatile_page_bits.len());
+        let backing_cache_enabled = self
+            .backing_pages
+            .sync_generation(self.pool.physical_memory());
+        let pool_addr = self.pool.address();
+
+        for w in 0..word_limit {
+            let mut bits = self.volatile_page_bits[w];
+            let base = w << 6;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let p = base | bit;
+                if p >= page_limit {
+                    break;
+                }
+                if self.volatile_page_checked_gen[p] >= volatile_gen {
+                    continue;
+                }
+                let Some(shadow) = self.volatile_shadows.get(p) else {
+                    return false;
+                };
+                let page_addr = pool_addr + (p as u64) * 4096;
+                // SAFETY: `self.pool.physical_memory()` owns the linear DRAM
+                // backing view cached in `self.backing_pages`, which was just
+                // synchronized via `sync_generation` above.
+                let matches = unsafe {
+                    self.backing_pages.with_page_synced(
+                        self.pool.physical_memory(),
+                        p,
+                        page_addr,
+                        backing_cache_enabled,
+                        |guest_arr| volatile_page_eq(guest_arr, shadow),
+                    )
+                };
+                match matches {
+                    Some(true) => {}
+                    Some(false) => return false,
+                    None => {
+                        if self.sync_chunk_buf.len() < 4096 {
+                            self.sync_chunk_buf.resize(4096, 0);
+                        }
+                        self.pool
+                            .physical_memory()
+                            .read_bytes(page_addr, &mut self.sync_chunk_buf[..4096]);
+                        let eq = <&[u8; 4096]>::try_from(&self.sync_chunk_buf[..4096])
+                            .is_ok_and(|bytes| volatile_page_bytes_eq(bytes, shadow));
+                        if !eq {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+
+        for w in 0..word_limit {
+            let mut bits = self.volatile_page_bits[w];
+            let base = w << 6;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let p = base | bit;
+                if p >= page_limit {
+                    break;
+                }
+                if self.volatile_page_checked_gen[p] >= volatile_gen {
+                    continue;
+                }
+                self.volatile_page_checked_gen[p] = volatile_gen;
+                if let Some(cnt) = self.volatile_unchanged_sweeps.get_mut(p) {
+                    *cnt = cnt.saturating_add(1);
+                }
+            }
+        }
+
+        let ctx_seq = self.pool.context().sequence_number();
+        if self.pool.sequence_number() != ctx_seq {
+            self.pool.set_sequence_number(ctx_seq);
+        }
+        if self.last_direct_vol_gen == volatile_gen {
+            self.last_direct_vol_pages = self.last_direct_vol_pages.max(cap_pages);
+        } else {
+            self.last_direct_vol_gen = volatile_gen;
+            self.last_direct_vol_pages = cap_pages;
+        }
+        if let Some(t0) = t_sync {
+            let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            TP_SYNC_VOL_DIR_CNT.fetch_add(1, AtomicOrdering::Relaxed);
+            TP_SYNC_VOL_DIR_NS.fetch_add(ns, AtomicOrdering::Relaxed);
+        }
+        true
+    }
+
+    /// Eagerly sweep volatile pool pages covering `[0, elem_count)` for
+    /// `volatile_gen` before evaluating a direct-from-pool bindless array
+    /// (avoiding scanning trailing transient ring pages past the bindless array).
+    ///
+    /// Returns `true` if `modified_sequence_number()` advanced.
+    #[inline]
+    pub fn sync_volatile_for_direct(
+        &mut self,
+        volatile_gen: u64,
+        elem_count: usize,
+        cur_frame: u64,
+        cache: &mut TextureCache<R>,
+    ) -> bool {
+        if !self.needs_volatile_sync_for_direct(volatile_gen, elem_count) {
+            return false;
+        }
+        let cap_pages = elem_count.min(self.pool.items().len()).div_ceil(128);
+        if self.try_fast_sync_volatile_unchanged(volatile_gen, cap_pages, cur_frame) {
+            return false;
+        }
+        let prev_mod_seq = self.pool.modified_sequence_number();
+        let ctx_seq = self.pool.context().sequence_number();
+        if self.pool.sequence_number() != ctx_seq {
+            self.pool.set_sequence_number(ctx_seq);
+        }
+        self.sync_with_cache_capped(cache, volatile_gen, cur_frame, true, Some(cap_pages));
+        if self.last_direct_vol_gen == volatile_gen {
+            self.last_direct_vol_pages = self.last_direct_vol_pages.max(cap_pages);
+        } else {
+            self.last_direct_vol_gen = volatile_gen;
+            self.last_direct_vol_pages = cap_pages;
+        }
+        self.pool.modified_sequence_number() != prev_mod_seq
+    }
+
+    /// Lazily validate the single 32-byte TIC slot `id` when its 4 KiB pool
+    /// page is volatile and `volatile_gen` has advanced since that page was
+    /// full-swept or that individual slot was last checked.
+    ///
+    /// Non-volatile pages exit immediately on the compact L1-hot
+    /// `volatile_page_bits` bitmap without touching `volatile_page_checked_gen`,
+    /// `slot_checked_gen`, or guest DRAM. On a mismatch, ONLY slot `id` is
+    /// invalidated and lifted/dropped — never sibling slots sharing the same
+    /// 4 KiB page.
+    ///
+    /// Returns `true` if slot `id`'s cached state changed.
+    #[inline]
+    pub fn validate_slot_volatile(
+        &mut self,
+        id: i32,
+        volatile_gen: u64,
+        cache: &mut TextureCache<R>,
+    ) -> bool {
+        let idx = id as u32 as usize;
+        let page_idx = idx >> 7;
+        if !self.is_volatile_page_bit_set(page_idx) {
+            return false;
+        }
+        if self.volatile_page_checked_gen[page_idx] >= volatile_gen {
+            return false;
+        }
+        let (epoch, low_gen) = compact_vol_gen(volatile_gen);
+        if self.slot_checked_epoch == epoch
+            && idx < self.slot_checked_gen.len()
+            && self.slot_checked_gen[idx] >= low_gen
+        {
+            return false;
+        }
+        self.validate_volatile_slot_cold(idx, page_idx, volatile_gen, None, cache)
+    }
+
+    /// Lazy batch-hoisted variant of [`Self::validate_slot_volatile`] for
+    /// callers (such as `TextureBindingsManager::commit_bindings`) that share a
+    /// per-commit `backing_cache_enabled: Option<bool>` cell: calls
+    /// [`Self::prepare_backing_pages`] ONLY lazily on the first cold volatile
+    /// slot check (zero virtual `cpu_remap_generation()` calls on non-volatile
+    /// or settled draws).
+    #[inline]
+    pub fn validate_slot_volatile_synced(
+        &mut self,
+        id: i32,
+        volatile_gen: u64,
+        backing_cache_enabled: &mut Option<bool>,
+        cache: &mut TextureCache<R>,
+    ) -> bool {
+        let idx = id as u32 as usize;
+        let page_idx = idx >> 7;
+        if !self.is_volatile_page_bit_set(page_idx) {
+            return false;
+        }
+        if self.volatile_page_checked_gen[page_idx] >= volatile_gen {
+            return false;
+        }
+        let (epoch, low_gen) = compact_vol_gen(volatile_gen);
+        if self.slot_checked_epoch == epoch
+            && idx < self.slot_checked_gen.len()
+            && self.slot_checked_gen[idx] >= low_gen
+        {
+            return false;
+        }
+        if *backing_cache_enabled == Some(true)
+            && self.slot_checked_epoch == epoch
+            && idx < self.slot_checked_gen.len()
+        {
+            if let Some(shadow) = self.volatile_shadows.get(page_idx) {
+                // SAFETY: `*backing_cache_enabled == Some(true)` guarantees
+                // `prepare_backing_pages()` succeeded for this commit, and
+                // `self.pool` owns the backing `PhysicalMemory` outliving `&self`.
+                if let Some(guest_page) = unsafe { self.backing_pages.cached_page(page_idx) } {
+                    let base = (idx & 127) * 4;
+                    let diff = (shadow[base]
+                        ^ u64::from_le(guest_page[base].load(AtomicOrdering::Relaxed)))
+                        | (shadow[base + 1]
+                            ^ u64::from_le(guest_page[base + 1].load(AtomicOrdering::Relaxed)))
+                        | (shadow[base + 2]
+                            ^ u64::from_le(guest_page[base + 2].load(AtomicOrdering::Relaxed)))
+                        | (shadow[base + 3]
+                            ^ u64::from_le(guest_page[base + 3].load(AtomicOrdering::Relaxed)));
+                    if diff == 0 {
+                        self.slot_checked_gen[idx] = low_gen;
+                        return false;
+                    }
+                }
+            }
+        }
+        self.validate_volatile_slot_cold(
+            idx,
+            page_idx,
+            volatile_gen,
+            Some(backing_cache_enabled),
+            cache,
+        )
+    }
+
+    fn invalidate_volatile_slot_words(
+        &mut self,
+        idx: usize,
+        words: [u64; 4],
+        cache: &mut TextureCache<R>,
+    ) -> bool {
+        let cached_words = descriptor_words(&self.pool.descriptor_cache()[idx]);
+        if self.pool.items()[idx].is_some() {
+            if cached_words == words {
+                Self::clear_invalid_slot(&mut self.invalid_map, idx);
+                self.sync_volatile_shadow_slot(idx, &words);
+                return false;
+            }
+            self.update_volatile_shadow_slot(idx, &words);
+            let mut mark_direct_dirty = true;
+            if let Some(old) = self.pool.items_mut()[idx].take() {
+                let wanted_mask = self.direct_wanted_targets_mask;
+                let old_wanted =
+                    wanted_mask != 0 && (wanted_mask & direct_target_bit(old.info().target)) != 0;
+                let new_wanted = words != [0; 4] && wanted_mask != 0 && {
+                    let desc = descriptor_from_words(&words);
+                    let host_t = descriptor_host_target(&desc);
+                    (wanted_mask & direct_target_bit(host_t)) != 0
+                        && descriptor_empty_slot_plausible(&desc, host_t)
+                };
+                mark_direct_dirty = old_wanted || new_wanted;
+                self.slot_meta[idx] = PoolSlotHotMeta::RESET;
+                self.bump_slot_version(idx);
+                TP_DROP_DESCRIPTOR_CNT.fetch_add(1, AtomicOrdering::Relaxed);
+                if !old.is_disposed() {
+                    let pool_addr = self.pool.address();
+                    let id_i32 = idx as i32;
+                    let is_lifted = (old.has_one_reference() || old.cache_node().is_some())
+                        && !old.is_sparse_virtual()
+                        && !old.changed_mapping()
+                        && old.info().target != Target::TextureBuffer
+                        && !old.check_modified(false);
+                    let is_tbo_lifted = old.has_one_reference()
+                        && old.is_buffer_texture()
+                        && !old.is_view()
+                        && !old.is_sparse_virtual()
+                        && !old.changed_mapping();
+                    if is_lifted {
+                        cache.lift_batch(std::slice::from_ref(&old));
+                    } else if is_tbo_lifted {
+                        cache.lift_tbo(&old);
+                    }
+                    if old.decrement_pool_reference_from_pool_sync(pool_addr, id_i32) {
+                        cache.remove_texture_from_cache(&old);
+                    }
+                }
+            }
+            if mark_direct_dirty {
+                self.note_direct_dirty_slot(idx);
+            }
+            true
+        } else if words == [0; 4] || (self.is_invalid_slot(idx) && cached_words == words) {
+            self.sync_volatile_shadow_slot(idx, &words);
+            false
+        } else {
+            let desc = descriptor_from_words(&words);
+            let host_target = descriptor_host_target(&desc);
+            if !descriptor_empty_slot_plausible(&desc, host_target) {
+                self.sync_volatile_shadow_slot(idx, &words);
+                return false;
+            }
+            Self::clear_invalid_slot(&mut self.invalid_map, idx);
+            self.update_volatile_shadow_slot(idx, &words);
+            if self.direct_wanted_targets_mask != 0
+                && (self.direct_wanted_targets_mask & direct_target_bit(host_target)) != 0
+            {
+                self.note_direct_dirty_slot(idx);
+            }
+            true
+        }
+    }
+
+    #[cold]
+    fn validate_volatile_slot_cold(
+        &mut self,
+        idx: usize,
+        page_idx: usize,
+        volatile_gen: u64,
+        presynced_backing: Option<&mut Option<bool>>,
+        cache: &mut TextureCache<R>,
+    ) -> bool {
+        let item_count = self.pool.items().len();
+        if idx >= item_count {
+            return false;
+        }
+        if !self.pool.is_page_volatile(page_idx) {
+            Self::clear_volatile_page_bit(&mut self.volatile_page_bits, page_idx);
+            self.volatile_page_checked_gen[page_idx] = u64::MAX;
+            return false;
+        }
+        let diag = tp_diag_enabled();
+        let t0 = if diag {
+            TP_SYNC_LAZY_VOL_CNT.fetch_add(1, AtomicOrdering::Relaxed);
+            let tick = self.lazy_vol_diag_tick;
+            self.lazy_vol_diag_tick = tick.wrapping_add(1);
+            (tick & TP_LAZY_VOL_DIAG_SAMPLE_MASK == 0).then(std::time::Instant::now)
+        } else {
+            None
+        };
+        let (epoch, low_gen) = compact_vol_gen(volatile_gen);
+        if self.slot_checked_epoch != epoch {
+            self.slot_checked_gen.fill(0);
+            self.slot_checked_epoch = epoch;
+        }
+        if self.slot_checked_gen.len() < item_count {
+            self.slot_checked_gen.resize(item_count, 0);
+        }
+        self.slot_checked_gen[idx] = low_gen;
+
+        let page_addr = self.pool.address() + (page_idx as u64) * 4096;
+        let slot_word_base = (idx & 127) * 4;
+        let backing_cache_enabled = if let Some(slot) = presynced_backing {
+            if let Some(enabled) = *slot {
+                enabled
+            } else {
+                let enabled = self.prepare_backing_pages();
+                *slot = Some(enabled);
+                enabled
+            }
+        } else {
+            self.prepare_backing_pages()
+        };
+        // SAFETY: `self.pool.physical_memory()` owns the backing DRAM view
+        // cached in `self.backing_pages`, which was synchronized via
+        // `sync_generation` either once by the batch caller or directly above
+        // (and bypasses caching when `cpu_remap_generation() == 0`).
+        let words = unsafe {
+            self.backing_pages.with_page_synced(
+                self.pool.physical_memory(),
+                page_idx,
+                page_addr,
+                backing_cache_enabled,
+                |guest_page| {
+                    [
+                        u64::from_le(guest_page[slot_word_base].load(AtomicOrdering::Relaxed)),
+                        u64::from_le(guest_page[slot_word_base + 1].load(AtomicOrdering::Relaxed)),
+                        u64::from_le(guest_page[slot_word_base + 2].load(AtomicOrdering::Relaxed)),
+                        u64::from_le(guest_page[slot_word_base + 3].load(AtomicOrdering::Relaxed)),
+                    ]
+                },
+            )
+        }
+        .unwrap_or_else(|| descriptor_words(&self.pool.get_descriptor(idx as i32)));
+
+        // Fast unchanged check BEFORE touching `pool.items()[idx]` or
+        // `invalid_map`: compare only the 4 words for slot `idx` directly
+        // against `volatile_shadows` (2 cache lines total).
+        let unchanged = if let Some(shadow) = self.volatile_shadows.get(page_idx) {
+            ((shadow[slot_word_base] ^ words[0])
+                | (shadow[slot_word_base + 1] ^ words[1])
+                | (shadow[slot_word_base + 2] ^ words[2])
+                | (shadow[slot_word_base + 3] ^ words[3]))
+                == 0
+        } else {
+            let cached_words = descriptor_words(&self.pool.descriptor_cache()[idx]);
+            cached_words == words && (self.pool.items()[idx].is_some() || self.is_invalid_slot(idx))
+        };
+
+        let changed = if unchanged {
+            false
+        } else {
+            let did_change = self.invalidate_volatile_slot_words(idx, words, cache);
+            if did_change {
+                if let Some(cnt) = self.volatile_unchanged_sweeps.get_mut(page_idx) {
+                    *cnt = 0;
+                }
+                if let Some(last_f) = self.volatile_last_changed_frame.get_mut(page_idx) {
+                    *last_f = self.pool.context().frame_number() as u32;
+                }
+                self.pool.bump_modified_sequence();
+            }
+            did_change
+        };
+
+        if let Some(t0) = t0 {
+            TP_SYNC_LAZY_VOL_NS.fetch_add(
+                u64::try_from(t0.elapsed().as_nanos())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(TP_LAZY_VOL_DIAG_SAMPLE_SCALE),
+                AtomicOrdering::Relaxed,
+            );
+        }
+        changed
+    }
+
+    /// Current sequence number synchronized by this pool.
+    #[inline]
+    #[must_use]
+    pub fn sequence_number(&self) -> i32 {
+        self.pool.sequence_number()
+    }
+
+    /// Whether any cross-thread slot invalidations or pending remaps are queued.
+    #[inline]
+    #[must_use]
+    pub fn has_pending_invalidations_or_remaps(&self) -> bool {
+        self.invalidator.has_pending() || self.invalidator.has_pending_remaps()
+    }
+
+    /// Returns the per-slot version counter for `id` (`0` if out of range or
+    /// never populated / disposed).
+    #[inline]
+    #[must_use]
+    pub fn slot_version_unchecked(&self, id: i32) -> u32 {
+        if (id as u32) < self.slot_versions.len() as u32 {
+            self.slot_versions[id as usize]
+        } else {
+            0
+        }
+    }
+
+    /// Borrows the cached texture currently installed in slot `id` without
+    /// cloning its `Arc`.
+    #[inline]
+    #[must_use]
+    pub fn get_cached_texture(&self, id: i32) -> Option<&Arc<Texture<R>>> {
+        self.pool.items().get(id as usize).and_then(Option::as_ref)
+    }
+
+    #[inline]
+    fn bump_slot_version(&mut self, idx: usize) {
+        let next = self.slot_versions[idx].wrapping_add(1);
+        self.slot_versions[idx] = if next == 0 { 1 } else { next };
+    }
+
     /// Whether `id` is within the pool's valid descriptor range.
     #[must_use]
     pub const fn is_valid_id(&self, id: i32) -> bool {
@@ -487,6 +2487,81 @@ impl<R: Renderer + 'static> TexturePool<R> {
     #[must_use]
     pub fn get_descriptor(&self, id: i32) -> TextureDescriptor {
         self.pool.get_descriptor(id)
+    }
+
+    /// Whether slot `id` holds no texture, because its descriptor was not resolved yet or
+    /// was overwritten since. `false` if it is out of range.
+    #[inline]
+    #[must_use]
+    pub fn slot_is_empty(&self, id: i32) -> bool {
+        self.pool.is_valid_id(id)
+            && self
+                .pool
+                .items()
+                .get(id as usize)
+                .is_some_and(Option::is_none)
+    }
+
+    /// The descriptor that guest memory has for slot `id` right now, as 64-bit words, or
+    /// `None` if the slot is out of range or known to have no texture.
+    #[inline]
+    #[must_use]
+    pub fn read_descriptor_words(&self, id: i32) -> Option<[u64; 4]> {
+        if !self.pool.is_valid_id(id) || self.is_invalid_slot(id as usize) {
+            return None;
+        }
+        let idx = id as usize;
+        let page_idx = idx >> 7;
+        let slot_word_base = (idx & 127) * 4;
+        // SAFETY: `self.pool.physical_memory()` owns the linear DRAM backing
+        // view cached in `self.backing_pages`; `try_with_cached_page` verifies
+        // `cpu_remap_generation() != 0` matches `cached_cpu_remap_gen` before
+        // dereferencing the cached page pointer, falling back to
+        // `self.pool.get_descriptor(id)` on any miss or remap.
+        let words = unsafe {
+            self.backing_pages.try_with_cached_page(
+                self.pool.physical_memory(),
+                page_idx,
+                |guest_page| {
+                    [
+                        u64::from_le(guest_page[slot_word_base].load(AtomicOrdering::Relaxed)),
+                        u64::from_le(guest_page[slot_word_base + 1].load(AtomicOrdering::Relaxed)),
+                        u64::from_le(guest_page[slot_word_base + 2].load(AtomicOrdering::Relaxed)),
+                        u64::from_le(guest_page[slot_word_base + 3].load(AtomicOrdering::Relaxed)),
+                    ]
+                },
+            )
+        }
+        .unwrap_or_else(|| descriptor_words(&self.pool.get_descriptor(id)));
+        Some(words)
+    }
+
+    /// Whether the descriptor with the contents `words` still maps to exactly the memory
+    /// of `texture`, which it was resolved to before.
+    pub(crate) fn is_descriptor_mapping_unchanged(
+        &self,
+        words: &[u64; 4],
+        texture: &Texture<R>,
+        memory_manager: &MemoryManager,
+    ) -> bool {
+        let is_ampere = self.pool.context().is_ampere();
+        let descriptor = descriptor_from_words(words);
+        // Most remaps are for unrelated addresses, which the page-table stamp rules out
+        // without walking the texture's pages.
+        let (info, _) = get_info_with_ampere(&descriptor, is_ampere);
+        (texture.info().gpu_address == info.gpu_address
+            && texture.is_va_mapping_unchanged(memory_manager))
+            || descriptor_mapping_unchanged(&descriptor, texture, is_ampere, memory_manager)
+    }
+
+    /// The texture in slot `id` together with the descriptor it was resolved
+    /// from, or `None` if the slot is not populated. Does not resolve anything:
+    /// see [`Self::get_synced_ref`].
+    #[inline]
+    #[must_use]
+    pub fn cached_entry(&self, id: i32) -> Option<(&Arc<Texture<R>>, &TextureDescriptor)> {
+        let texture = self.pool.get_cached_item(id)?;
+        Some((texture, &self.pool.descriptor_cache()[id as usize]))
     }
 
     /// Return the already-cached [`TextureDescriptor`] for a populated pool
@@ -506,33 +2581,60 @@ impl<R: Renderer + 'static> TexturePool<R> {
 
     #[inline]
     fn note_direct_dirty_slot(&mut self, idx: usize) {
-        if self.direct_dirty_overflow {
+        if self.direct_dirty_full_rebuild {
             return;
         }
-        if self.direct_dirty_slots.len() >= 2048 {
-            self.direct_dirty_overflow = true;
-            self.direct_dirty_slots.clear();
-        } else {
-            self.direct_dirty_slots.push(idx);
+        let word = idx >> 6;
+        if let Some(bits) = self.direct_dirty_bitmap.get_mut(word) {
+            *bits |= 1u64 << (idx & 63);
+            self.direct_dirty_summary[word >> 6] |= 1u64 << (word & 63);
+            self.direct_dirty_any = true;
         }
     }
 
-    /// Returns the recorded `(modified_seq, slot_idx, new_tex)` delta log if it
-    /// covers every pool modification since `since_seq` and `direct_populated`
-    /// is currently up-to-date.
+    #[inline]
+    fn clear_direct_dirty_all(&mut self) {
+        self.direct_dirty_bitmap.fill(0);
+        self.direct_dirty_summary.fill(0);
+        self.direct_dirty_any = false;
+    }
+
+    #[cfg(test)]
+    fn direct_dirty_slots_vec(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        for (w, &word) in self.direct_dirty_bitmap.iter().enumerate() {
+            let mut bits = word;
+            let base = w << 6;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                out.push(base | bit);
+            }
+        }
+        out
+    }
+
+    /// Collect the slots whose texture changed after `since_seq` into `slots`, for
+    /// lookup with [`Self::direct_texture`]. Returns `false` if the log does not
+    /// cover every pool modification since then, or `direct_populated` is not
+    /// up-to-date.
     #[inline]
     #[must_use]
-    pub fn direct_delta_since(
-        &self,
-        since_seq: i32,
-    ) -> Option<&[(i32, i32, Option<Arc<Texture<R>>>)]> {
-        if since_seq != i32::MIN
-            && since_seq >= self.direct_delta_base_seq
-            && self.direct_populated_seq == self.pool.modified_sequence_number()
-        {
-            Some(&self.direct_deltas)
-        } else {
+    pub fn direct_delta_since(&self, since_seq: i32, slots: &mut Vec<i32>) -> bool {
+        self.direct_populated_seq == self.pool.modified_sequence_number()
+            && self.direct_deltas.collect_since(since_seq, slots)
+    }
+
+    /// The texture that the last [`Self::scan_populated_direct_ref`] found in `slot`.
+    #[inline]
+    #[must_use]
+    pub fn direct_texture(&self, slot: i32) -> Option<&Arc<Texture<R>>> {
+        let idx = usize::try_from(slot).ok()?;
+        let pos = *self.direct_slot_to_pos.get(idx)?;
+        if pos == u32::MAX {
             None
+        } else {
+            Some(&self.direct_populated[pos as usize].1)
         }
     }
 
@@ -545,6 +2647,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
 
     /// Drain any cross-thread unmap/remap or overlap slot invalidations queued
     /// against this pool (mirrors C# `TexturePool.ProcessDereferenceQueue`).
+    #[cold]
     fn process_invalidations(&mut self, cache: &mut TextureCache<R>) {
         if self.invalidator.has_pending() {
             for disposed in self.drop_invalidated_slots() {
@@ -566,7 +2669,10 @@ impl<R: Renderer + 'static> TexturePool<R> {
             }
             let idx = id as usize;
             Self::clear_invalid_slot(&mut self.invalid_map, idx);
+            self.clear_page_hash(idx);
             if let Some(old) = self.pool.items_mut()[idx].take() {
+                self.slot_meta[idx] = PoolSlotHotMeta::RESET;
+                self.bump_slot_version(idx);
                 any_changed = true;
                 TP_DROP_FORCED_CNT.fetch_add(1, AtomicOrdering::Relaxed);
                 self.note_direct_dirty_slot(idx);
@@ -584,13 +2690,16 @@ impl<R: Renderer + 'static> TexturePool<R> {
     /// Compare slots whose texture overlapped a GPU unmap/remap against the live
     /// page table, dropping only those whose pages actually moved (mirrors the
     /// remapping half of C# `TexturePool.ProcessDereferenceQueue`).
+    ///
+    /// Returns `true` if any slot was invalidated.
+    #[cold]
     fn process_pending_remaps(
         &mut self,
         memory_manager: &MemoryManager,
         cache: &mut TextureCache<R>,
-    ) {
+    ) -> bool {
         if !self.invalidator.has_pending_remaps() {
-            return;
+            return false;
         }
         let mut ids = self.invalidator.take_pending_remaps();
         ids.sort_unstable();
@@ -611,6 +2720,8 @@ impl<R: Renderer + 'static> TexturePool<R> {
             }
             TP_REMAP_DROPPED_CNT.fetch_add(1, AtomicOrdering::Relaxed);
             self.pool.items_mut()[idx] = None;
+            self.slot_meta[idx] = PoolSlotHotMeta::RESET;
+            self.bump_slot_version(idx);
             Self::clear_invalid_slot(&mut self.invalid_map, idx);
             self.note_direct_dirty_slot(idx);
             any_changed = true;
@@ -621,6 +2732,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
         if any_changed {
             self.pool.bump_modified_sequence();
         }
+        any_changed
     }
 
     /// Whether the GPU VA in slot `idx`'s descriptor still maps to exactly the
@@ -635,104 +2747,507 @@ impl<R: Renderer + 'static> TexturePool<R> {
         if tex.is_sparse_virtual() {
             return true;
         }
-        // The slot may alias the texture through a different GPU VA than the one
-        // the texture was created with, so check the slot's own address.
-        let is_ampere = self.pool.context().is_ampere();
-        let (info, _) = get_info_with_ampere(&self.pool.descriptor_cache()[idx], is_ampere);
-        let stamp = memory_manager.snapshot_va_mapping_stamp(info.gpu_address, tex.size());
-        let range = memory_manager.get_physical_regions(info.gpu_address, tex.size());
-        if !tex.range_equals(&range) {
-            return false;
+        descriptor_mapping_unchanged(
+            &self.pool.descriptor_cache()[idx],
+            tex,
+            self.pool.context().is_ampere(),
+            memory_manager,
+        )
+    }
+
+    /// Flush `sync_removed` produced by [`Self::invalidate_range_impl`],
+    /// updating `slot_meta` and `slot_versions`, lifting clean evicted
+    /// textures, and releasing disposed pool references.
+    fn finalize_sync_changes(&mut self, cache: &mut TextureCache<R>) {
+        let mut removed = std::mem::take(&mut self.sync_removed);
+        if removed.is_empty() {
+            self.sync_removed = removed;
+            return;
         }
-        if tex.info().gpu_address == info.gpu_address {
-            tex.note_mapping_verified();
-            tex.set_va_mapping_stamp(stamp);
+        let pool_addr = self.pool.address();
+        let cur_frame = self.pool.context().frame_number();
+        // Textures to lift keep their pool reference until that is done. The others
+        // give it up in order, as only the last one counts as the only reference to
+        // a texture that was in several slots.
+        removed.retain(|(id, old)| {
+            self.slot_meta[*id as usize] = PoolSlotHotMeta::RESET;
+            self.bump_slot_version(*id as usize);
+            TP_DROP_DESCRIPTOR_CNT.fetch_add(1, AtomicOrdering::Relaxed);
+            if old.is_disposed() {
+                return false;
+            }
+            // Keep clean non-sparse, non-buffer textures evicted from
+            // transient ring-buffer TIC slots alive in `AutoDeleteCache`
+            // (bounded by VRAM budget) so static textures are not destroyed
+            // and re-uploaded every frame on slot wrap-around. Textures it
+            // already holds move to the most-recently-used end, unless they
+            // still have another live reference and were already touched this
+            // frame (avoids redundant `TextureGroup` lock + `lift_batch` churn).
+            let already_lifted_this_frame = !old.has_one_reference()
+                && old.cache_node().is_some()
+                && cur_frame != 0
+                && old.last_used_frame() == cur_frame;
+            let is_lifted = !already_lifted_this_frame
+                && (old.has_one_reference() || old.cache_node().is_some())
+                && !old.is_sparse_virtual()
+                && !old.changed_mapping()
+                && old.info().target != Target::TextureBuffer
+                && !old.check_modified(false);
+            if is_lifted {
+                self.sync_lift_batch.push(Arc::clone(old));
+            } else {
+                let is_tbo_lifted = old.has_one_reference()
+                    && old.is_buffer_texture()
+                    && !old.is_view()
+                    && !old.is_sparse_virtual()
+                    && !old.changed_mapping();
+                if is_tbo_lifted {
+                    cache.lift_tbo(old);
+                }
+                if old.decrement_pool_reference_from_pool_sync(pool_addr, *id) {
+                    cache.remove_texture_from_cache(old);
+                }
+            }
+            is_lifted
+        });
+        if !self.sync_lift_batch.is_empty() {
+            cache.lift_batch(&self.sync_lift_batch);
+            self.sync_lift_batch.clear();
         }
-        true
+        for (id, old) in &removed {
+            if old.decrement_pool_reference_from_pool_sync(pool_addr, *id) {
+                cache.remove_texture_from_cache(old);
+            }
+        }
+        removed.clear();
+        self.sync_removed = removed;
     }
 
     /// Synchronize the pool against guest memory and decrement reference
     /// counts on any replaced cached textures, removing disposed entries from
     /// `cache`.
-    fn sync_with_cache(&mut self, cache: &mut TextureCache<R>) {
-        self.process_invalidations(cache);
-        let removed: std::cell::RefCell<Vec<(i32, Arc<Texture<R>>)>> =
-            std::cell::RefCell::new(Vec::new());
-        let touched: std::cell::RefCell<Vec<usize>> = std::cell::RefCell::new(Vec::new());
-        let touched_overflow = std::cell::Cell::new(self.direct_dirty_overflow);
+    fn sync_with_cache(
+        &mut self,
+        cache: &mut TextureCache<R>,
+        volatile_gen: u64,
+        cur_frame: u64,
+        force_volatile_sweep: bool,
+    ) {
+        self.sync_with_cache_capped(cache, volatile_gen, cur_frame, force_volatile_sweep, None);
+    }
+
+    /// Like [`Self::sync_with_cache`], optionally capping volatile page sweeps
+    /// to `0..cap` pages when invoked by a bounded direct-from-pool bindless
+    /// array so trailing transient ring pages are not scanned.
+    fn sync_with_cache_capped(
+        &mut self,
+        cache: &mut TextureCache<R>,
+        volatile_gen: u64,
+        cur_frame: u64,
+        force_volatile_sweep: bool,
+        max_volatile_pages: Option<usize>,
+    ) {
+        if self.invalidator.has_pending() {
+            self.process_invalidations(cache);
+        }
+        if cur_frame != self.last_clean_check_frame {
+            self.pool.note_frame_clean_checks(cur_frame);
+            self.last_clean_check_frame = cur_frame;
+        }
+        let gc_due = self.is_volatile_gc_due(cur_frame);
+        let include_volatile = force_volatile_sweep || gc_due;
+        // When periodic GC is due, run a full uncapped sweep so overwritten
+        // unused slots in trailing volatile pages still release dead textures.
+        let effective_cap = if gc_due { None } else { max_volatile_pages };
+        let will_sweep_volatile = include_volatile && self.pool.needs_volatile_sync(volatile_gen);
+        if !self.pool.needs_non_volatile_sync() && !will_sweep_volatile {
+            if include_volatile && !force_volatile_sweep && effective_cap.is_none() {
+                self.last_full_volatile_sweep_frame = cur_frame;
+            }
+            return;
+        }
+        let t_sync = tp_diag_enabled().then(std::time::Instant::now);
+        let removed = std::cell::RefCell::new(std::mem::take(&mut self.sync_removed));
+        let direct_dirty_bitmap =
+            std::cell::RefCell::new(std::mem::take(&mut self.direct_dirty_bitmap));
+        let direct_dirty_summary =
+            std::cell::RefCell::new(std::mem::take(&mut self.direct_dirty_summary));
+        let direct_dirty_any = std::cell::Cell::new(self.direct_dirty_any);
+        let direct_dirty_full_rebuild = self.direct_dirty_full_rebuild;
         let invalid_map = std::cell::RefCell::new(std::mem::take(&mut self.invalid_map));
-        self.pool.synchronize_memory_checked(&|pool, addr, size| {
-            Self::invalidate_range_impl(
-                pool,
-                &mut invalid_map.borrow_mut(),
-                addr,
-                size,
-                &mut removed.borrow_mut(),
-                &mut touched.borrow_mut(),
-                &touched_overflow,
-            )
-        });
+        let page_hashes = std::cell::RefCell::new(std::mem::take(&mut self.page_hashes));
+        let full_page_hashes = std::cell::RefCell::new(std::mem::take(&mut self.full_page_hashes));
+        let volatile_shadows = std::cell::RefCell::new(std::mem::take(&mut self.volatile_shadows));
+        let backing_pages = std::cell::RefCell::new(std::mem::take(&mut self.backing_pages));
+        let sync_chunk_buf = std::cell::RefCell::new(std::mem::take(&mut self.sync_chunk_buf));
+        let direct_wanted_targets_mask = self.direct_wanted_targets_mask;
+        let cur_frame_u32 = cur_frame as u32;
+        let volatile_page_bits =
+            std::cell::RefCell::new(std::mem::take(&mut self.volatile_page_bits));
+        let volatile_page_checked_gen =
+            std::cell::RefCell::new(std::mem::take(&mut self.volatile_page_checked_gen));
+        let volatile_unchanged_sweeps =
+            std::cell::RefCell::new(std::mem::take(&mut self.volatile_unchanged_sweeps));
+        let volatile_last_changed_frame =
+            std::cell::RefCell::new(std::mem::take(&mut self.volatile_last_changed_frame));
+        let volatile_demoted_frame =
+            std::cell::RefCell::new(std::mem::take(&mut self.volatile_demoted_frame));
+        let volatile_hasty_demotions =
+            std::cell::RefCell::new(std::mem::take(&mut self.volatile_hasty_demotions));
+        let precise_hit_pages: std::cell::RefCell<Vec<usize>> = std::cell::RefCell::new(Vec::new());
+        let full_swept = self.pool.synchronize_memory_checked_with_volatile_range(
+            volatile_gen,
+            include_volatile,
+            effective_cap,
+            &|page_idx| {
+                let checked = volatile_page_checked_gen.borrow();
+                page_idx < checked.len() && checked[page_idx] >= volatile_gen
+            },
+            &|page_idx| {
+                Self::set_volatile_page_bit(&mut volatile_page_bits.borrow_mut(), page_idx);
+                if let Some(slot) = volatile_page_checked_gen.borrow_mut().get_mut(page_idx) {
+                    *slot = volatile_gen;
+                }
+                if let Some(cnt) = volatile_unchanged_sweeps.borrow_mut().get_mut(page_idx) {
+                    *cnt = 0;
+                }
+                if let Some(last_f) = volatile_last_changed_frame.borrow_mut().get_mut(page_idx) {
+                    *last_f = cur_frame_u32;
+                }
+                if let Some(demoted_f) = volatile_demoted_frame.borrow_mut().get_mut(page_idx) {
+                    if *demoted_f != VOLATILE_FRAME_NONE {
+                        if cur_frame_u32.wrapping_sub(*demoted_f)
+                            <= VOLATILE_HASTY_REPROMOTE_WINDOW_FRAMES
+                        {
+                            if let Some(hasty) =
+                                volatile_hasty_demotions.borrow_mut().get_mut(page_idx)
+                            {
+                                *hasty = hasty.saturating_add(1);
+                            }
+                        }
+                        *demoted_f = VOLATILE_FRAME_NONE;
+                    }
+                }
+            },
+            &|page_idx| {
+                precise_hit_pages.borrow_mut().push(page_idx);
+            },
+            &|pool, addr, size| {
+                Self::invalidate_range_impl(
+                    pool,
+                    &mut invalid_map.borrow_mut(),
+                    &mut page_hashes.borrow_mut(),
+                    &mut full_page_hashes.borrow_mut(),
+                    &mut volatile_shadows.borrow_mut(),
+                    &mut backing_pages.borrow_mut(),
+                    &mut sync_chunk_buf.borrow_mut(),
+                    direct_wanted_targets_mask,
+                    addr,
+                    size,
+                    &mut removed.borrow_mut(),
+                    &mut direct_dirty_bitmap.borrow_mut(),
+                    &mut direct_dirty_summary.borrow_mut(),
+                    &direct_dirty_any,
+                    direct_dirty_full_rebuild,
+                    Some((
+                        &mut volatile_unchanged_sweeps.borrow_mut(),
+                        &mut volatile_last_changed_frame.borrow_mut(),
+                        cur_frame_u32,
+                    )),
+                )
+            },
+        );
         self.invalid_map = invalid_map.into_inner();
-        if touched_overflow.get() {
-            self.direct_dirty_overflow = true;
-            self.direct_dirty_slots.clear();
-        } else {
-            for idx in touched.into_inner() {
-                self.note_direct_dirty_slot(idx);
+        self.page_hashes = page_hashes.into_inner();
+        self.full_page_hashes = full_page_hashes.into_inner();
+        self.volatile_shadows = volatile_shadows.into_inner();
+        self.backing_pages = backing_pages.into_inner();
+        self.sync_chunk_buf = sync_chunk_buf.into_inner();
+        self.volatile_page_bits = volatile_page_bits.into_inner();
+        self.volatile_page_checked_gen = volatile_page_checked_gen.into_inner();
+        self.volatile_unchanged_sweeps = volatile_unchanged_sweeps.into_inner();
+        self.volatile_last_changed_frame = volatile_last_changed_frame.into_inner();
+        self.volatile_demoted_frame = volatile_demoted_frame.into_inner();
+        self.volatile_hasty_demotions = volatile_hasty_demotions.into_inner();
+        self.sync_removed = removed.into_inner();
+        self.direct_dirty_bitmap = direct_dirty_bitmap.into_inner();
+        self.direct_dirty_summary = direct_dirty_summary.into_inner();
+        self.direct_dirty_any = direct_dirty_any.get();
+        for page_idx in precise_hit_pages.into_inner() {
+            if let Some(cnt) = self.volatile_unchanged_sweeps.get_mut(page_idx) {
+                *cnt = 0;
+            }
+            if let Some(last_f) = self.volatile_last_changed_frame.get_mut(page_idx) {
+                *last_f = cur_frame_u32;
             }
         }
-        let pool_addr = self.pool.address();
-        for (id, old) in removed.into_inner() {
-            TP_DROP_DESCRIPTOR_CNT.fetch_add(1, AtomicOrdering::Relaxed);
-            if !old.is_disposed() {
-                // Keep clean non-sparse, non-buffer textures evicted from
-                // transient ring-buffer TIC slots alive in `AutoDeleteCache`
-                // (bounded by VRAM budget) so static textures are not destroyed
-                // and re-uploaded every frame on slot wrap-around. Textures it
-                // already holds move to the most-recently-used end, since they
-                // were sampled long after the lift that put them there.
-                if (old.has_one_reference() || old.cache_node().is_some())
-                    && !old.is_sparse_virtual()
-                    && !old.changed_mapping()
-                    && old.info().target != Target::TextureBuffer
-                    && !old.check_modified(false)
-                {
-                    cache.lift(&old);
+        let mut swept_all_volatile = false;
+        if full_swept {
+            self.volatile_page_bits.fill(0);
+            for (p, slot) in self.volatile_page_checked_gen.iter_mut().enumerate() {
+                if self.pool.is_page_volatile(p) {
+                    *slot = volatile_gen;
+                    Self::set_volatile_page_bit(&mut self.volatile_page_bits, p);
+                } else {
+                    *slot = u64::MAX;
+                    self.volatile_unchanged_sweeps[p] = 0;
                 }
-                if old.decrement_pool_reference(pool_addr, id) {
-                    cache.remove_texture_from_cache(&old);
+            }
+            if !self.pool.has_volatile_pages() {
+                self.volatile_shadows.reset();
+            }
+            swept_all_volatile = true;
+        } else if will_sweep_volatile {
+            if let Some(cap) = effective_cap {
+                let page_limit = cap.min(self.volatile_page_checked_gen.len());
+                let word_limit = page_limit.div_ceil(64).min(self.volatile_page_bits.len());
+                for (w, &word) in self.volatile_page_bits[..word_limit].iter().enumerate() {
+                    let mut bits = word;
+                    let base = w << 6;
+                    while bits != 0 {
+                        let bit = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let p = base | bit;
+                        if p >= page_limit {
+                            break;
+                        }
+                        self.volatile_page_checked_gen[p] = volatile_gen;
+                    }
                 }
+            } else if !self.pool.needs_volatile_sync(volatile_gen) {
+                swept_all_volatile = true;
+            }
+        }
+
+        // Batch-demote cold volatile pages that survived `>= 8` unchanged
+        // sweeps back to OS write-protected tracking, running ONE mandatory
+        // post-reprotect final diff against `volatile_shadows` BEFORE clearing
+        // `volatile_bitmap` or freeing the shadow slab (race-free pattern).
+        // For mid-frame `sync_volatile_for_direct` (`force_volatile_sweep == true`),
+        // gate demotion checks to at most once per presented frame (`cur_frame !=
+        // self.last_demote_check_frame`) so intra-frame draws stay syscall-free
+        // while preventing `sync_volatile_for_direct` from starving demotion.
+        let mut ran_demote_check = false;
+        if will_sweep_volatile
+            && self.pool.has_volatile_pages()
+            && (!force_volatile_sweep || cur_frame != self.last_demote_check_frame)
+        {
+            ran_demote_check = true;
+            self.last_demote_check_frame = cur_frame;
+            let page_limit = if full_swept {
+                self.volatile_unchanged_sweeps.len()
+            } else {
+                effective_cap
+                    .unwrap_or(self.volatile_unchanged_sweeps.len())
+                    .min(self.volatile_unchanged_sweeps.len())
+            };
+            let word_limit = page_limit.div_ceil(64).min(self.volatile_page_bits.len());
+            let mut candidates: Vec<usize> = Vec::new();
+            for (w, &word) in self.volatile_page_bits[..word_limit].iter().enumerate() {
+                let mut bits = word;
+                let base = w << 6;
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let p = base | bit;
+                    if p >= page_limit {
+                        break;
+                    }
+                    let min_cold_frames = VOLATILE_DEMOTE_MIN_COLD_FRAMES
+                        << self.volatile_hasty_demotions[p].min(VOLATILE_HASTY_DEMOTION_MAX_SHIFT);
+                    if self.volatile_unchanged_sweeps[p] >= VOLATILE_DEMOTE_UNCHANGED_SWEEPS
+                        && cur_frame_u32.wrapping_sub(self.volatile_last_changed_frame[p])
+                            >= min_cold_frames
+                        && self.pool.is_page_volatile(p)
+                        && self.volatile_shadows.has_page(p)
+                    {
+                        candidates.push(p);
+                    }
+                }
+            }
+            if !candidates.is_empty() {
+                let demoted = self.pool.demote_volatile_pages(&candidates);
+                if !demoted.is_empty() {
+                    let pool_addr = self.pool.address();
+                    let pool_end = pool_addr + self.pool.size();
+                    let post_dirty_any = std::cell::Cell::new(self.direct_dirty_any);
+                    let mut any_post_changed = false;
+                    let mut run_addr = 0u64;
+                    let mut run_size = 0u64;
+                    for &p in &demoted {
+                        let addr = pool_addr + (p as u64) * 4096;
+                        if addr < pool_end {
+                            let sz = (pool_end - addr).min(4096);
+                            if run_size != 0 && run_addr + run_size == addr {
+                                run_size += sz;
+                            } else {
+                                if run_size != 0 {
+                                    any_post_changed |= Self::invalidate_range_impl(
+                                        &mut self.pool,
+                                        &mut self.invalid_map,
+                                        &mut self.page_hashes,
+                                        &mut self.full_page_hashes,
+                                        &mut self.volatile_shadows,
+                                        &mut self.backing_pages,
+                                        &mut self.sync_chunk_buf,
+                                        self.direct_wanted_targets_mask,
+                                        run_addr,
+                                        run_size,
+                                        &mut self.sync_removed,
+                                        &mut self.direct_dirty_bitmap,
+                                        &mut self.direct_dirty_summary,
+                                        &post_dirty_any,
+                                        self.direct_dirty_full_rebuild,
+                                        None,
+                                    );
+                                }
+                                run_addr = addr;
+                                run_size = sz;
+                            }
+                        }
+                    }
+                    if run_size != 0 {
+                        any_post_changed |= Self::invalidate_range_impl(
+                            &mut self.pool,
+                            &mut self.invalid_map,
+                            &mut self.page_hashes,
+                            &mut self.full_page_hashes,
+                            &mut self.volatile_shadows,
+                            &mut self.backing_pages,
+                            &mut self.sync_chunk_buf,
+                            self.direct_wanted_targets_mask,
+                            run_addr,
+                            run_size,
+                            &mut self.sync_removed,
+                            &mut self.direct_dirty_bitmap,
+                            &mut self.direct_dirty_summary,
+                            &post_dirty_any,
+                            self.direct_dirty_full_rebuild,
+                            None,
+                        );
+                    }
+                    self.direct_dirty_any = post_dirty_any.get();
+                    if any_post_changed {
+                        self.pool.bump_modified_sequence();
+                    }
+                    self.pool.finish_demote_volatile_pages(&demoted);
+                    let demoted_stamp = if cur_frame_u32 == VOLATILE_FRAME_NONE {
+                        VOLATILE_FRAME_NONE - 1
+                    } else {
+                        cur_frame_u32
+                    };
+                    for &p in &demoted {
+                        Self::clear_volatile_page_bit(&mut self.volatile_page_bits, p);
+                        self.volatile_page_checked_gen[p] = u64::MAX;
+                        self.volatile_unchanged_sweeps[p] = 0;
+                        self.volatile_demoted_frame[p] = demoted_stamp;
+                        if let Some(shadow) = self.volatile_shadows.get(p) {
+                            seed_page_hashes_from_shadow(
+                                shadow,
+                                &mut self.full_page_hashes,
+                                &mut self.page_hashes,
+                                p,
+                            );
+                        } else {
+                            if let Some(slot) = self.full_page_hashes.get_mut(p) {
+                                *slot = 0;
+                            }
+                            let first_subpage = p * 8;
+                            let end_subpage = (first_subpage + 8).min(self.page_hashes.len());
+                            self.page_hashes[first_subpage..end_subpage].fill(0);
+                        }
+                        self.volatile_shadows.clear_page(p);
+                    }
+                    if !self.pool.has_volatile_pages() {
+                        self.volatile_shadows.reset();
+                    }
+                }
+            }
+        }
+        if swept_all_volatile && (!force_volatile_sweep || ran_demote_check) {
+            self.last_full_volatile_sweep_frame = cur_frame;
+        }
+        self.finalize_sync_changes(cache);
+        if let Some(t0) = t_sync {
+            let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            if full_swept || (force_volatile_sweep && will_sweep_volatile) {
+                if force_volatile_sweep {
+                    TP_SYNC_VOL_DIR_CNT.fetch_add(1, AtomicOrdering::Relaxed);
+                    TP_SYNC_VOL_DIR_NS.fetch_add(ns, AtomicOrdering::Relaxed);
+                } else {
+                    TP_SYNC_VOL_GC_CNT.fetch_add(1, AtomicOrdering::Relaxed);
+                    TP_SYNC_VOL_GC_NS.fetch_add(ns, AtomicOrdering::Relaxed);
+                }
+            } else {
+                TP_SYNC_NONVOL_CNT.fetch_add(1, AtomicOrdering::Relaxed);
+                TP_SYNC_NONVOL_NS.fetch_add(ns, AtomicOrdering::Relaxed);
             }
         }
     }
 
     #[inline]
     fn sync_if_needed(&mut self, cache: &mut TextureCache<R>) {
-        self.process_invalidations(cache);
-        let ctx_seq = self.pool.context().sequence_number();
-        if self.pool.sequence_number() != ctx_seq {
+        if self.invalidator.has_pending() {
+            self.process_invalidations(cache);
+        }
+        let ctx = self.pool.context();
+        let ctx_seq = ctx.sequence_number();
+        let volatile_gen = ctx.guest_tex_pool_barrier_gen();
+        let cur_frame = ctx.frame_number();
+        if cur_frame != self.last_clean_check_frame {
+            self.pool.note_frame_clean_checks(cur_frame);
+            self.last_clean_check_frame = cur_frame;
+        }
+        if self.pool.sequence_number() != ctx_seq || self.needs_eager_sync(cur_frame) {
             self.pool.set_sequence_number(ctx_seq);
-            self.sync_with_cache(cache);
+            if self.needs_eager_sync(cur_frame) {
+                self.sync_with_cache(cache, volatile_gen, cur_frame, false);
+            }
         }
     }
 
     /// Re-evaluate sparsely mapped / previously-unmapped pool slots whenever
     /// the GPU page table has changed (e.g. `NVGPU_AS_IOCTL_REMAP` streaming
     /// tiles into a sparse 3D irradiance volume).
-    pub fn sync_remaps(&mut self, memory_manager: &MemoryManager, cache: &mut TextureCache<R>) {
-        self.process_pending_remaps(memory_manager, cache);
+    ///
+    /// Returns `true` only when at least one pool slot was invalidated or
+    /// cleared by remapping.
+    pub fn sync_remaps(
+        &mut self,
+        memory_manager: &MemoryManager,
+        cache: &mut TextureCache<R>,
+    ) -> bool {
+        if self.unmapped_sparse_slots.is_empty()
+            && self.partially_mapped_slots.is_empty()
+            && !self.invalidator.has_pending_remaps()
+        {
+            self.last_remap_gen = memory_manager.remap_generation();
+            return false;
+        }
+        let mut any_changed = false;
+        if self.invalidator.has_pending_remaps() {
+            any_changed |= self.process_pending_remaps(memory_manager, cache);
+        }
         let remap_gen = memory_manager.remap_generation();
         if remap_gen == self.last_remap_gen {
-            return;
+            return any_changed;
         }
         self.last_remap_gen = remap_gen;
 
-        let mut any_changed = false;
+        let mut remap_changed = false;
         let mut changed_slots: Vec<usize> = Vec::new();
         for idx in self.unmapped_sparse_slots.drain(..) {
             Self::clear_invalid_slot(&mut self.invalid_map, idx);
+            let subpage = idx >> 4;
+            if let Some(slot) = self.page_hashes.get_mut(subpage) {
+                *slot = 0;
+            }
+            let full_page = idx >> 7;
+            if let Some(slot) = self.full_page_hashes.get_mut(full_page) {
+                *slot = 0;
+            }
             changed_slots.push(idx);
-            any_changed = true;
+            remap_changed = true;
         }
 
         let pool_addr = self.pool.address();
@@ -744,8 +3259,10 @@ impl<R: Renderer + 'static> TexturePool<R> {
             };
             if tex.is_disposed() {
                 self.pool.items_mut()[idx] = None;
+                self.slot_meta[idx] = PoolSlotHotMeta::RESET;
+                self.bump_slot_version(idx);
                 changed_slots.push(idx);
-                any_changed = true;
+                remap_changed = true;
                 continue;
             }
             // Most remaps land elsewhere in the address space; the page-table
@@ -765,42 +3282,105 @@ impl<R: Renderer + 'static> TexturePool<R> {
                 }
             } else {
                 self.pool.items_mut()[idx] = None;
+                self.slot_meta[idx] = PoolSlotHotMeta::RESET;
+                self.bump_slot_version(idx);
                 Self::clear_invalid_slot(&mut self.invalid_map, idx);
                 if tex.decrement_pool_reference(pool_addr, idx as i32) {
                     cache.remove_texture_from_cache(&tex);
                 }
                 changed_slots.push(idx);
-                any_changed = true;
+                remap_changed = true;
             }
         }
         self.partially_mapped_slots = keep;
 
-        if any_changed {
+        if remap_changed {
             for idx in changed_slots {
                 self.note_direct_dirty_slot(idx);
             }
             self.pool.bump_modified_sequence();
+            any_changed = true;
+        }
+        any_changed
+    }
+
+    /// Populate slot `idx` with the texture `descriptor` was resolved to.
+    fn install_texture(
+        &mut self,
+        idx: usize,
+        descriptor: TextureDescriptor,
+        texture: Arc<Texture<R>>,
+        is_partially_mapped: bool,
+    ) {
+        texture.increment_pool_reference(
+            self.pool.address(),
+            idx as i32,
+            descriptor.unpack_address(),
+            Arc::downgrade(&self.invalidator),
+        );
+        self.pool.items_mut()[idx] = Some(texture);
+        self.pool.descriptor_cache_mut()[idx] = descriptor;
+        self.sync_volatile_shadow_slot(idx, &descriptor_words(&descriptor));
+        self.slot_meta[idx] = PoolSlotHotMeta::RESET;
+        self.bump_slot_version(idx);
+        if idx < self.slot_checked_gen.len() {
+            let (epoch, low_gen) =
+                compact_vol_gen(self.pool.context().guest_tex_pool_barrier_gen());
+            if self.slot_checked_epoch == epoch {
+                self.slot_checked_gen[idx] = low_gen;
+            }
+        }
+        if is_partially_mapped && !self.partially_mapped_slots.contains(&idx) {
+            self.partially_mapped_slots.push(idx);
         }
     }
 
     /// Resolve a non-cached slot from its already-read [`TextureDescriptor`],
-    /// recording empty/unmapped slots in `invalid_map`. Supports sparse virtual
+    /// recording empty/unmapped slots in `invalid_map`. Returns whether the slot
+    /// is populated now. Supports sparse virtual
     /// textures whose leading pages are unmapped by resolving via
     /// [`MemoryManager::translate_first_mapped`] (matching C# `TextureCache.FindOrCreateTexture`).
+    ///
+    /// `flags` are those to create a texture with if there is none yet.
     fn resolve_slot_from_descriptor(
         &mut self,
         idx: usize,
         descriptor: TextureDescriptor,
         memory_manager: &MemoryManager,
         cache: &mut TextureCache<R>,
-    ) -> Option<Arc<Texture<R>>> {
+        flags: TextureSearchFlags,
+    ) -> bool {
+        // Sampled before reading the page table, so that a remap in the meantime
+        // makes what is recorded below outdated.
+        let remap_gen = memory_manager.remap_generation();
+        let is_ampere = self.pool.context().is_ampere();
+        if let Some((texture, is_partially_mapped)) =
+            self.recent_descriptors
+                .find(&descriptor, remap_gen, |texture| {
+                    descriptor_mapping_unchanged(&descriptor, texture, is_ampere, memory_manager)
+                })
+        {
+            if tp_diag_enabled() {
+                TP_GET_RECENT_CNT.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+            texture.synchronize_memory();
+            texture.touch_used_frame(self.pool.context().frame_number());
+            let was_in_tbo_reuse = texture.is_in_tbo_reuse_cache();
+            self.install_texture(idx, descriptor, texture, is_partially_mapped);
+            if was_in_tbo_reuse {
+                if let Some(installed) = self.pool.items()[idx].as_ref() {
+                    cache.promote_tbo_from_reuse(installed);
+                }
+            }
+            return true;
+        }
+
         // A pool index may point at an uninitialized guest heap slot;
         // reject null or out-of-range GPU VAs before decoding fields.
         let raw_gpu_va = descriptor.unpack_address();
         if raw_gpu_va == 0 || raw_gpu_va >= (1u64 << 40) {
-            self.set_invalid_slot(idx);
-            self.pool.descriptor_cache_mut()[idx] = descriptor;
-            return None;
+            self.set_invalid_slot_with_descriptor(idx, descriptor);
+            return false;
         }
         // Validate format unconditionally before decoding or allocating so
         // uninitialized / garbage bindless TIC slots pointing into mapped GPU
@@ -809,9 +3389,8 @@ impl<R: Renderer + 'static> TexturePool<R> {
         let fmt = descriptor.unpack_format();
         if fmt == 0 || format_table::try_get_texture_format(fmt, descriptor.unpack_srgb()).is_none()
         {
-            self.set_invalid_slot(idx);
-            self.pool.descriptor_cache_mut()[idx] = descriptor;
-            return None;
+            self.set_invalid_slot_with_descriptor(idx, descriptor);
+            return false;
         }
         let (info, layer_size) = get_info_with_ampere(&descriptor, self.pool.context().is_ampere());
         if info.width < 1
@@ -827,16 +3406,14 @@ impl<R: Renderer + 'static> TexturePool<R> {
                     | Target::CubemapArray
             ) && info.depth_or_layers < 1)
         {
-            self.set_invalid_slot(idx);
-            self.pool.descriptor_cache_mut()[idx] = descriptor;
-            return None;
+            self.set_invalid_slot_with_descriptor(idx, descriptor);
+            return false;
         }
         let size_info = info.calculate_size_info(layer_size);
         let total_size_u64 = size_info.total_size_u64;
         if total_size_u64 == 0 {
-            self.set_invalid_slot(idx);
-            self.pool.descriptor_cache_mut()[idx] = descriptor;
-            return None;
+            self.set_invalid_slot_with_descriptor(idx, descriptor);
+            return false;
         }
 
         // Native Vulkan sparse virtual texture path for multi-GiB open-world
@@ -867,7 +3444,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
                     let first_mapped =
                         memory_manager.translate_first_mapped(info.gpu_address, total_size_u64);
                     if first_mapped == crate::memory::PTE_UNMAPPED {
-                        self.set_invalid_slot(idx);
+                        self.set_invalid_slot_with_descriptor(idx, descriptor);
                         if !self.unmapped_sparse_slots.contains(&idx) {
                             self.unmapped_sparse_slots.push(idx);
                         }
@@ -878,18 +3455,17 @@ impl<R: Renderer + 'static> TexturePool<R> {
                                 AtomicOrdering::Relaxed,
                             );
                         }
-                        return None;
+                        return false;
                     }
                     cache.find_or_create_sparse_texture(info, size_info, memory_manager)
                 };
-            texture.increment_pool_reference(
-                self.pool.address(),
-                idx as i32,
-                raw_gpu_va,
-                Arc::downgrade(&self.invalidator),
-            );
-            self.pool.items_mut()[idx] = Some(Arc::clone(&texture));
-            self.pool.descriptor_cache_mut()[idx] = descriptor;
+            // Drain any overlap invalidations queued against sibling slots by
+            // `find_or_create_sparse_texture` before installing `idx`.
+            if self.invalidator.has_pending() {
+                self.process_invalidations(cache);
+            }
+            // Follows remaps on its own, see `sync_sparse`.
+            self.install_texture(idx, descriptor, texture, false);
             if let Some(t0) = t_sp {
                 TP_GET_SPARSE_CNT.fetch_add(1, AtomicOrdering::Relaxed);
                 TP_GET_SPARSE_NS.fetch_add(
@@ -897,12 +3473,12 @@ impl<R: Renderer + 'static> TexturePool<R> {
                     AtomicOrdering::Relaxed,
                 );
             }
-            return Some(texture);
+            return true;
         }
 
         if total_size_u64 > 1024 * 1024 * 1024 {
-            self.set_invalid_slot(idx);
-            return None;
+            self.set_invalid_slot_with_descriptor(idx, descriptor);
+            return false;
         }
         let diag = tp_diag_enabled();
         let t_res = diag.then(std::time::Instant::now);
@@ -913,25 +3489,21 @@ impl<R: Renderer + 'static> TexturePool<R> {
         let (texture, is_partially_mapped) = if address == crate::memory::PTE_UNMAPPED {
             address = memory_manager.translate_first_mapped(info.gpu_address, total_size_u64);
             if address == crate::memory::PTE_UNMAPPED {
-                self.set_invalid_slot(idx);
+                self.set_invalid_slot_with_descriptor(idx, descriptor);
                 if !self.unmapped_sparse_slots.contains(&idx) {
                     self.unmapped_sparse_slots.push(idx);
                 }
-                return None;
+                return false;
             }
             let map_stamp =
                 memory_manager.snapshot_va_mapping_stamp(info.gpu_address, total_size_u64);
             let range = memory_manager.get_physical_regions(info.gpu_address, total_size_u64);
             let is_pm = range_is_partially_mapped(&range);
-            let Some(tex) = cache.find_or_create_texture(
-                address,
-                info,
-                TextureSearchFlags::FOR_SAMPLER,
-                Some(range),
-                layer_size,
-            ) else {
-                self.set_invalid_slot(idx);
-                return None;
+            let Some(tex) =
+                cache.find_or_create_texture(address, info, flags, Some(range), layer_size)
+            else {
+                self.set_invalid_slot_with_descriptor(idx, descriptor);
+                return false;
             };
             if tex.info().gpu_address == info.gpu_address && !tex.changed_mapping() {
                 tex.set_va_mapping_stamp(map_stamp);
@@ -965,15 +3537,11 @@ impl<R: Renderer + 'static> TexturePool<R> {
                 memory_manager.snapshot_va_mapping_stamp(info.gpu_address, total_size_u64);
             let range = memory_manager.get_physical_regions(info.gpu_address, total_size_u64);
             let is_pm = range_is_partially_mapped(&range);
-            let Some(tex) = cache.find_or_create_texture(
-                address,
-                info,
-                TextureSearchFlags::FOR_SAMPLER,
-                Some(range),
-                layer_size,
-            ) else {
-                self.set_invalid_slot(idx);
-                return None;
+            let Some(tex) =
+                cache.find_or_create_texture(address, info, flags, Some(range), layer_size)
+            else {
+                self.set_invalid_slot_with_descriptor(idx, descriptor);
+                return false;
             };
             if tex.info().gpu_address == info.gpu_address && !tex.changed_mapping() {
                 tex.set_va_mapping_stamp(map_stamp);
@@ -1028,18 +3596,40 @@ impl<R: Renderer + 'static> TexturePool<R> {
                 );
             }
         }
-        texture.increment_pool_reference(
-            self.pool.address(),
-            idx as i32,
-            raw_gpu_va,
-            Arc::downgrade(&self.invalidator),
-        );
-        self.pool.items_mut()[idx] = Some(Arc::clone(&texture));
-        self.pool.descriptor_cache_mut()[idx] = descriptor;
-        if is_partially_mapped && !self.partially_mapped_slots.contains(&idx) {
-            self.partially_mapped_slots.push(idx);
+        // Drain any overlap invalidations queued against sibling slots by
+        // `find_or_create_texture` before installing `idx`, so presynced
+        // callers never observe stale overlapped slots later in the same commit.
+        if self.invalidator.has_pending() {
+            self.process_invalidations(cache);
         }
-        Some(texture)
+        self.recent_descriptors
+            .insert(descriptor, remap_gen, &texture, is_partially_mapped);
+        let was_in_tbo_reuse = texture.is_in_tbo_reuse_cache();
+        self.install_texture(idx, descriptor, texture, is_partially_mapped);
+        if was_in_tbo_reuse {
+            if let Some(installed) = self.pool.items()[idx].as_ref() {
+                cache.promote_tbo_from_reuse(installed);
+            }
+        }
+        true
+    }
+
+    /// Resolve slot `slot` for a direct-from-pool bindless array.
+    fn resolve_direct_slot(
+        &mut self,
+        slot: usize,
+        descriptor: TextureDescriptor,
+        memory_manager: &MemoryManager,
+        cache: &mut TextureCache<R>,
+    ) -> Option<Arc<Texture<R>>> {
+        // Already set for the first upload, which happens on creation.
+        let flags = TextureSearchFlags::FOR_SAMPLER | TextureSearchFlags::FOR_DIRECT_BINDLESS;
+        if !self.resolve_slot_from_descriptor(slot, descriptor, memory_manager, cache, flags) {
+            return None;
+        }
+        let texture = self.pool.items()[slot].as_ref()?;
+        texture.mark_direct_bindless();
+        Some(Arc::clone(texture))
     }
 
     /// Fast slot validation: after syncing pool modifications and remaps, check
@@ -1073,6 +3663,10 @@ impl<R: Renderer + 'static> TexturePool<R> {
     ) -> bool {
         if !self.pool.is_valid_id(id) {
             return false;
+        }
+        if self.pool.has_volatile_pages() {
+            let volatile_gen = self.pool.context().guest_tex_pool_barrier_gen();
+            self.validate_slot_volatile(id, volatile_gen, cache);
         }
         if self.invalidator.has_pending() {
             self.process_invalidations(cache);
@@ -1117,6 +3711,10 @@ impl<R: Renderer + 'static> TexturePool<R> {
         if !self.pool.is_valid_id(id) {
             return true;
         }
+        if self.pool.has_volatile_pages() {
+            let volatile_gen = self.pool.context().guest_tex_pool_barrier_gen();
+            self.validate_slot_volatile(id, volatile_gen, cache);
+        }
         if self.invalidator.has_pending() {
             self.process_invalidations(cache);
         }
@@ -1124,10 +3722,11 @@ impl<R: Renderer + 'static> TexturePool<R> {
         self.pool.items()[idx].is_none() && self.is_invalid_slot(idx)
     }
 
-    /// Resolve descriptor `id` to its cached texture, creating it through
-    /// `cache` on a miss (translating the descriptor's GPU address via
-    /// `memory_manager`). Synchronizes the pool with guest memory once per
-    /// frame. Mirrors C# `TexturePool.Get`.
+    /// Resolve descriptor `id` to its cached texture, creating it on a miss.
+    ///
+    /// Translates the descriptor's GPU address via `memory_manager` and
+    /// synchronizes the pool with guest memory once per frame. Mirrors C#
+    /// `TexturePool.Get`.
     pub fn get(
         &mut self,
         id: i32,
@@ -1142,6 +3741,10 @@ impl<R: Renderer + 'static> TexturePool<R> {
         let t_sync = diag.then(std::time::Instant::now);
         let prev_seq = self.pool.sequence_number();
         self.sync_if_needed(cache);
+        if self.pool.has_volatile_pages() {
+            let volatile_gen = self.pool.context().guest_tex_pool_barrier_gen();
+            self.validate_slot_volatile(id, volatile_gen, cache);
+        }
         if let Some(t0) = t_sync {
             if prev_seq != self.pool.sequence_number() {
                 TP_GET_SYNC_CNT.fetch_add(1, AtomicOrdering::Relaxed);
@@ -1153,7 +3756,14 @@ impl<R: Renderer + 'static> TexturePool<R> {
         }
         self.sync_remaps(memory_manager, cache);
 
-        self.get_synced_inner(id, memory_manager, cache, diag)
+        if !self.populate_slot_synced(id, memory_manager, cache, diag) {
+            return None;
+        }
+        let tex = self.pool.items()[id as usize].clone();
+        if let Some(ref t) = tex {
+            t.mark_cached_in_bindings();
+        }
+        tex
     }
 
     /// Pre-synced variant of [`Self::get`] for callers that already ran
@@ -1165,24 +3775,204 @@ impl<R: Renderer + 'static> TexturePool<R> {
         memory_manager: &MemoryManager,
         cache: &mut TextureCache<R>,
     ) -> Option<Arc<Texture<R>>> {
+        self.get_synced_ref(id, memory_manager, cache).cloned()
+    }
+
+    /// Variant of [`Self::get_synced`] that lends the texture, for callers that
+    /// mostly just look at it. [`Self::cached_entry`] lends it again afterwards,
+    /// without borrowing the pool mutably.
+    #[inline]
+    pub fn get_synced_ref(
+        &mut self,
+        id: i32,
+        memory_manager: &MemoryManager,
+        cache: &mut TextureCache<R>,
+    ) -> Option<&Arc<Texture<R>>> {
         if !self.pool.is_valid_id(id) {
             return None;
+        }
+        if self.pool.has_volatile_pages() {
+            let volatile_gen = self.pool.context().guest_tex_pool_barrier_gen();
+            self.validate_slot_volatile(id, volatile_gen, cache);
         }
         if self.invalidator.has_pending() {
             self.process_invalidations(cache);
         }
-        self.process_pending_remaps(memory_manager, cache);
-        self.get_synced_inner(id, memory_manager, cache, tp_diag_enabled())
+        if self.invalidator.has_pending_remaps() {
+            self.process_pending_remaps(memory_manager, cache);
+        }
+        if !self.populate_slot_synced(id, memory_manager, cache, tp_diag_enabled()) {
+            return None;
+        }
+        let tex = self.pool.items()[id as usize].as_ref();
+        if let Some(t) = tex {
+            t.mark_cached_in_bindings();
+        }
+        tex
     }
 
+    /// Fused variant of [`Self::get_synced_ref`] and [`Self::cached_entry`]
+    /// that resolves slot `id` and returns both its texture and cached
+    /// [`TextureDescriptor`] in a single pool lookup.
     #[inline]
-    fn get_synced_inner(
+    pub fn get_synced_entry(
+        &mut self,
+        id: i32,
+        memory_manager: &MemoryManager,
+        cache: &mut TextureCache<R>,
+    ) -> Option<(&Arc<Texture<R>>, &TextureDescriptor)> {
+        if !self.pool.is_valid_id(id) {
+            return None;
+        }
+        if self.pool.has_volatile_pages() {
+            let volatile_gen = self.pool.context().guest_tex_pool_barrier_gen();
+            self.validate_slot_volatile(id, volatile_gen, cache);
+        }
+        if self.invalidator.has_pending() {
+            self.process_invalidations(cache);
+        }
+        if self.invalidator.has_pending_remaps() {
+            self.process_pending_remaps(memory_manager, cache);
+        }
+        if !self.populate_slot_synced(id, memory_manager, cache, tp_diag_enabled()) {
+            return None;
+        }
+        let idx = id as usize;
+        let texture = self.pool.items()[idx].as_ref()?;
+        texture.mark_cached_in_bindings();
+        Some((texture, &self.pool.descriptor_cache()[idx]))
+    }
+
+    /// Pre-synced hot-path variant of [`Self::get_synced_entry`] for callers
+    /// (specifically `TextureBindingsManager::commit_bindings`) that already
+    /// ran [`Self::sync_remaps`] and [`Self::check_modified`] at the top of the
+    /// current commit.
+    ///
+    /// Skips redundant `invalidator.has_pending()` / `has_pending_remaps()`
+    /// atomic checks on hits, deduplicates [`Texture::touch_used_seq`] and
+    /// [`Texture::touch_used_frame`] via compact per-slot metadata, and tracks
+    /// `clean_dirty_gen` so clean slots skip [`Texture::synchronize_memory`]
+    /// without chasing `Texture::sync_flags`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_presynced_entry(
+        &mut self,
+        id: i32,
+        cur_seq: i32,
+        cur_frame: u64,
+        cur_dirty_gen: u64,
+        memory_manager: &MemoryManager,
+        cache: &mut TextureCache<R>,
+    ) -> Option<PresyncedEntry<'_, R>> {
+        self.get_presynced_entry_vol_checked(
+            id,
+            cur_seq,
+            cur_frame,
+            cur_dirty_gen,
+            false,
+            memory_manager,
+            cache,
+        )
+    }
+
+    /// Like [`Self::get_presynced_entry`], skipping the redundant
+    /// [`Self::validate_slot_volatile`] probe when `already_vol_validated` is
+    /// `true` (caller already validated slot `id` for the current barrier gen).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_presynced_entry_vol_checked(
+        &mut self,
+        id: i32,
+        cur_seq: i32,
+        cur_frame: u64,
+        cur_dirty_gen: u64,
+        already_vol_validated: bool,
+        memory_manager: &MemoryManager,
+        cache: &mut TextureCache<R>,
+    ) -> Option<PresyncedEntry<'_, R>> {
+        if !self.pool.is_valid_id(id) {
+            return None;
+        }
+        if !already_vol_validated && self.pool.has_volatile_pages() {
+            let volatile_gen = self.pool.context().guest_tex_pool_barrier_gen();
+            self.validate_slot_volatile(id, volatile_gen, cache);
+        }
+        let idx = id as usize;
+        let cur_frame_u32 = cur_frame as u32;
+        let hit_live = if let Some(tex) = &self.pool.items()[idx] {
+            if tex.is_disposed() {
+                self.pool.items_mut()[idx] = None;
+                self.slot_meta[idx] = PoolSlotHotMeta::RESET;
+                self.bump_slot_version(idx);
+                false
+            } else {
+                let meta = &mut self.slot_meta[idx];
+                if meta.last_touch_seq != cur_seq {
+                    meta.last_touch_seq = cur_seq;
+                    tex.touch_used_seq(cur_seq);
+                }
+                if meta.last_touch_frame != cur_frame_u32 {
+                    meta.last_touch_frame = cur_frame_u32;
+                    tex.touch_used_frame(cur_frame);
+                }
+                true
+            }
+        } else {
+            false
+        };
+
+        let resolved_cold = if hit_live {
+            if tp_diag_enabled() {
+                TP_GET_HIT_CNT.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+            false
+        } else {
+            if self.is_invalid_slot(idx) {
+                return None;
+            }
+            let descriptor = self.pool.get_descriptor(id);
+            let flags = TextureSearchFlags::FOR_SAMPLER;
+            if !self.resolve_slot_from_descriptor(idx, descriptor, memory_manager, cache, flags) {
+                return None;
+            }
+            if let Some(tex) = &self.pool.items()[idx] {
+                let meta = &mut self.slot_meta[idx];
+                meta.last_touch_seq = cur_seq;
+                tex.touch_used_seq(cur_seq);
+                meta.last_touch_frame = cur_frame_u32;
+                tex.touch_used_frame(cur_frame);
+            }
+            true
+        };
+
+        let pool_has_volatile = self.pool.has_volatile_pages();
+        let texture = self.pool.items()[idx].as_ref()?;
+        texture.mark_cached_in_bindings();
+        let descriptor = &self.pool.descriptor_cache()[idx];
+        let slot_version = self.slot_versions[idx];
+        let meta = &mut self.slot_meta[idx];
+        let needs_sync = meta.clean_dirty_gen == 0 || meta.clean_dirty_gen != cur_dirty_gen;
+        Some(PresyncedEntry {
+            texture,
+            descriptor,
+            needs_sync,
+            resolved_cold,
+            slot_version,
+            pool_has_volatile,
+            clean_dirty_gen: &mut meta.clean_dirty_gen,
+        })
+    }
+
+    /// Make sure that slot `id` holds a live texture, and mark it as used.
+    /// Returns `false` if there is none for its descriptor.
+    #[inline]
+    fn populate_slot_synced(
         &mut self,
         id: i32,
         memory_manager: &MemoryManager,
         cache: &mut TextureCache<R>,
         diag: bool,
-    ) -> Option<Arc<Texture<R>>> {
+    ) -> bool {
         let idx = id as usize;
         // Never return a previously disposed texture whose host allocation was
         // released (e.g. if evicted outside the pool); clear the slot and
@@ -1193,24 +3983,58 @@ impl<R: Renderer + 'static> TexturePool<R> {
                     TP_GET_HIT_CNT.fetch_add(1, AtomicOrdering::Relaxed);
                 }
                 let ctx = self.pool.context();
-                tex.touch_used_seq(ctx.sequence_number());
-                tex.touch_used_frame(ctx.frame_number());
-                return Some(Arc::clone(tex));
+                let cur_seq = ctx.sequence_number();
+                let cur_frame = ctx.frame_number();
+                let cur_frame_u32 = cur_frame as u32;
+                let meta = &mut self.slot_meta[idx];
+                if meta.last_touch_seq != cur_seq {
+                    meta.last_touch_seq = cur_seq;
+                    tex.touch_used_seq(cur_seq);
+                }
+                if meta.last_touch_frame != cur_frame_u32 {
+                    meta.last_touch_frame = cur_frame_u32;
+                    tex.touch_used_frame(cur_frame);
+                }
+                return true;
             }
             self.pool.items_mut()[idx] = None;
+            self.slot_meta[idx] = PoolSlotHotMeta::RESET;
+            self.bump_slot_version(idx);
         }
 
         if self.is_invalid_slot(idx) {
-            return None;
+            return false;
         }
 
         let descriptor = self.pool.get_descriptor(id);
-        self.resolve_slot_from_descriptor(idx, descriptor, memory_manager, cache)
+        let flags = TextureSearchFlags::FOR_SAMPLER;
+        self.resolve_slot_from_descriptor(idx, descriptor, memory_manager, cache, flags)
     }
 
-    /// Bulk-scan `[0, count)` for a direct-from-pool bindless texture/image
-    /// array, returning a borrowed sorted slice of populated `(slot_idx, texture)`
-    /// pairs (callers should stop at `slot_idx >= count`).
+    /// Decode descriptor `slot` from the already-synced `volatile_shadows` slab
+    /// when present, avoiding a redundant `PhysicalMemory::read_bytes` call on
+    /// volatile pages during incremental direct-pool scans.
+    #[inline]
+    fn read_direct_descriptor_fast(&self, slot: usize) -> TextureDescriptor {
+        let full_page = slot >> 7;
+        if let Some(shadow) = self.volatile_shadows.get(full_page) {
+            let base = (slot & 127) * 4;
+            let words = [
+                shadow[base],
+                shadow[base + 1],
+                shadow[base + 2],
+                shadow[base + 3],
+            ];
+            return descriptor_from_words(&words);
+        }
+        self.pool.get_descriptor(slot as i32)
+    }
+
+    /// Bulk-scan `[0, count)` for a direct-from-pool bindless texture/image array.
+    ///
+    /// Returns a borrowed dense slice of populated `(slot_idx, texture)` pairs
+    /// (ascending on initial full scan, unordered after incremental
+    /// `swap_remove`/`push` updates; callers should skip `slot_idx >= count`).
     ///
     /// Caches the populated snapshot on the pool keyed by
     /// `(modified_sequence_number, limit, global_texture_invalidate_gen)` so
@@ -1219,6 +4043,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
     pub fn scan_populated_direct_ref(
         &mut self,
         count: i32,
+        wanted_targets_mask: u16,
         memory_manager: &MemoryManager,
         cache: &mut TextureCache<R>,
     ) -> &[(i32, Arc<Texture<R>>)] {
@@ -1227,52 +4052,78 @@ impl<R: Renderer + 'static> TexturePool<R> {
             return &[];
         }
 
-        self.sync_if_needed(cache);
-        self.sync_remaps(memory_manager, cache);
+        if (wanted_targets_mask & !self.direct_wanted_targets_mask) != 0 {
+            self.direct_wanted_targets_mask |= wanted_targets_mask;
+            self.direct_dirty_full_rebuild = true;
+            self.clear_direct_dirty_all();
+            self.direct_populated_seq = i32::MIN;
+        }
+
+        // Direct-from-pool bindless arrays observe only `[0, limit)`, so cap the
+        // volatile sweep to `0..limit.div_ceil(128)` pages (avoiding scanning
+        // trailing transient ring pages past the bindless array). Combine
+        // non-volatile + volatile sweeps into a single `sync_with_cache_capped`
+        // pass when a volatile sweep is due, and skip the direct-array re-walk
+        // whenever `modified_sequence_number()` did not advance.
+        let ctx = self.pool.context();
+        let volatile_gen = ctx.guest_tex_pool_barrier_gen();
+        let cur_frame = ctx.frame_number();
+        if self.needs_volatile_sync_for_direct(volatile_gen, limit) {
+            let _ = self.sync_volatile_for_direct(volatile_gen, limit, cur_frame, cache);
+        } else {
+            self.sync_if_needed(cache);
+        }
+        let _ = self.sync_remaps(memory_manager, cache);
 
         let mut cur_seq = self.pool.modified_sequence_number();
-        let cur_inv_gen = super::texture::global_texture_invalidate_gen();
-        if self.direct_populated_seq == cur_seq && self.direct_populated_limit >= limit {
-            if self.direct_populated_inv_gen == cur_inv_gen {
-                return &self.direct_populated;
-            }
-            if self.direct_populated.iter().all(|(_, t)| !t.is_disposed()) {
-                self.direct_populated_inv_gen = cur_inv_gen;
-                return &self.direct_populated;
-            }
+        let cur_inv_gen = super::texture::direct_bindless_oob_dispose_gen();
+        let seq_unchanged =
+            self.direct_populated_seq == cur_seq && self.direct_populated_limit >= limit;
+        if seq_unchanged && self.direct_populated_inv_gen == cur_inv_gen {
+            return &self.direct_populated;
         }
 
         // Incremental O(changed) patch path when `direct_populated` is already
-        // populated and only a bounded set of slots (or zero slots on a no-op
-        // TIC page touch) changed since the last scan. If any cached textures
-        // were disposed outside the pool (e.g. VRAM eviction), bump the pool's
-        // modified sequence number BEFORE recording deltas so every secondary
-        // bindless array observes `d_seq > prev_seq` instead of silently
-        // skipping the delta and keeping a destroyed `VkImageView` bound.
+        // populated and only changed slots (or zero slots on a no-op TIC page
+        // touch) changed since the last scan. Collect any out-of-band disposed
+        // textures in a SINGLE pass and bump the pool's modified sequence number
+        // BEFORE recording deltas so every secondary bindless array observes
+        // `d_seq > prev_seq`.
         if self.direct_populated_seq != i32::MIN
             && self.direct_populated_limit >= limit
-            && !self.direct_dirty_overflow
             && self.direct_populated_inv_gen != cur_inv_gen
         {
-            let mut disposed_slots: Vec<usize> = Vec::new();
-            for &(slot_i32, ref tex) in &self.direct_populated {
-                if tex.is_disposed() {
-                    disposed_slots.push(slot_i32 as usize);
+            if self.direct_dirty_full_rebuild {
+                if seq_unchanged && self.direct_populated.iter().all(|(_, t)| !t.is_disposed()) {
+                    self.direct_populated_inv_gen = cur_inv_gen;
+                    return &self.direct_populated;
                 }
-            }
-            if !disposed_slots.is_empty() {
-                self.pool.bump_modified_sequence();
-                cur_seq = self.pool.modified_sequence_number();
-                for slot in disposed_slots {
-                    self.note_direct_dirty_slot(slot);
+            } else {
+                let mut disposed_slots: Vec<usize> = Vec::new();
+                for &(slot_i32, ref tex) in &self.direct_populated {
+                    if tex.is_disposed() {
+                        disposed_slots.push(slot_i32 as usize);
+                    }
+                }
+                if disposed_slots.is_empty() {
+                    if seq_unchanged {
+                        self.direct_populated_inv_gen = cur_inv_gen;
+                        return &self.direct_populated;
+                    }
+                } else {
+                    self.pool.bump_modified_sequence();
+                    cur_seq = self.pool.modified_sequence_number();
+                    for slot in disposed_slots {
+                        self.note_direct_dirty_slot(slot);
+                    }
                 }
             }
         }
         let can_patch = self.direct_populated_seq != i32::MIN
             && self.direct_populated_limit >= limit
-            && !self.direct_dirty_overflow;
+            && !self.direct_dirty_full_rebuild;
         if can_patch {
-            if self.direct_dirty_slots.is_empty() {
+            if !self.direct_dirty_any {
                 // Page was touched by CPU without modifying any live or valid
                 // descriptor: advance sequence in O(1) while preserving
                 // `direct_deltas` so bindless arrays never fall back to a full rebuild.
@@ -1284,85 +4135,160 @@ impl<R: Renderer + 'static> TexturePool<R> {
                 self.pool.bump_modified_sequence();
                 cur_seq = self.pool.modified_sequence_number();
             }
-            let mut dirty = std::mem::take(&mut self.direct_dirty_slots);
-            dirty.sort_unstable();
-            dirty.dedup();
-            if self.direct_deltas.len() + dirty.len() > 4096 {
-                self.direct_deltas.clear();
-                self.direct_delta_base_seq = cur_seq.saturating_add(1);
-            }
             let scan_limit = self.direct_populated_limit;
-            for slot in dirty {
-                if slot >= scan_limit {
-                    continue;
-                }
-                let slot_i32 = slot as i32;
-                let resolved = if let Some(tex) = &self.pool.items()[slot] {
-                    if tex.is_disposed() {
-                        self.pool.items_mut()[slot] = None;
-                        if self.is_invalid_slot(slot) {
-                            None
-                        } else {
-                            let desc = self.pool.get_descriptor(slot_i32);
-                            let t = self.resolve_slot_from_descriptor(
-                                slot,
-                                desc,
-                                memory_manager,
-                                cache,
-                            );
-                            if let Some(ref tex) = t {
-                                tex.mark_direct_bindless();
-                            }
-                            t
-                        }
+            let word_limit = scan_limit.div_ceil(64).min(self.direct_dirty_bitmap.len());
+            let summary_limit = word_limit.div_ceil(64).min(self.direct_dirty_summary.len());
+            let mut passes = 0u32;
+            while self.direct_dirty_any && passes < 4 {
+                passes += 1;
+                self.direct_dirty_any = false;
+                for sw in 0..summary_limit {
+                    let mut sbits = self.direct_dirty_summary[sw];
+                    if sbits == 0 {
+                        continue;
+                    }
+                    let base_word = sw << 6;
+                    if base_word + 64 > word_limit {
+                        let rem = word_limit - base_word;
+                        let mask = (1u64 << rem) - 1;
+                        self.direct_dirty_summary[sw] &= !mask;
+                        sbits &= mask;
                     } else {
-                        tex.mark_direct_bindless();
-                        Some(Arc::clone(tex))
+                        self.direct_dirty_summary[sw] = 0;
                     }
-                } else if self.is_invalid_slot(slot) {
-                    None
-                } else {
-                    let desc = self.pool.get_descriptor(slot_i32);
-                    let t = self.resolve_slot_from_descriptor(slot, desc, memory_manager, cache);
-                    if let Some(ref tex) = t {
-                        tex.mark_direct_bindless();
-                    }
-                    t
-                };
-
-                let changed = match self
-                    .direct_populated
-                    .binary_search_by_key(&slot_i32, |(s, _)| *s)
-                {
-                    Ok(pos) => {
-                        if let Some(new_tex) = &resolved {
-                            if Arc::ptr_eq(&self.direct_populated[pos].1, new_tex) {
-                                false
-                            } else {
-                                self.direct_populated[pos].1 = Arc::clone(new_tex);
-                                true
+                    while sbits != 0 {
+                        let sbit = sbits.trailing_zeros() as usize;
+                        sbits &= sbits - 1;
+                        let w = base_word | sbit;
+                        let mut bits = self.direct_dirty_bitmap[w];
+                        if bits == 0 {
+                            continue;
+                        }
+                        self.direct_dirty_bitmap[w] = 0;
+                        let base_slot = w << 6;
+                        while bits != 0 {
+                            let bit = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            let slot = base_slot | bit;
+                            if slot >= scan_limit {
+                                break;
                             }
-                        } else {
-                            self.direct_populated.remove(pos);
-                            true
+                            let slot_i32 = slot as i32;
+                            let wanted_mask = self.direct_wanted_targets_mask;
+                            let resolved = if let Some(tex) = &self.pool.items()[slot] {
+                                if tex.is_disposed() {
+                                    self.pool.items_mut()[slot] = None;
+                                    self.slot_meta[slot] = PoolSlotHotMeta::RESET;
+                                    self.bump_slot_version(slot);
+                                    if self.is_invalid_slot(slot) {
+                                        None
+                                    } else {
+                                        let desc = self.read_direct_descriptor_fast(slot);
+                                        if (wanted_mask
+                                            & direct_target_bit(descriptor_host_target(&desc)))
+                                            != 0
+                                        {
+                                            self.resolve_direct_slot(
+                                                slot,
+                                                desc,
+                                                memory_manager,
+                                                cache,
+                                            )
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                } else if (wanted_mask & direct_target_bit(tex.info().target)) != 0
+                                {
+                                    tex.mark_direct_bindless();
+                                    Some(Arc::clone(tex))
+                                } else {
+                                    None
+                                }
+                            } else if self.is_invalid_slot(slot) {
+                                None
+                            } else {
+                                let desc = self.read_direct_descriptor_fast(slot);
+                                if (wanted_mask & direct_target_bit(descriptor_host_target(&desc)))
+                                    != 0
+                                {
+                                    self.resolve_direct_slot(slot, desc, memory_manager, cache)
+                                } else {
+                                    None
+                                }
+                            };
+
+                            let cur_pos = self.direct_slot_to_pos[slot];
+                            let changed = if cur_pos != u32::MAX {
+                                let pos = cur_pos as usize;
+                                if let Some(new_tex) = resolved {
+                                    if Arc::ptr_eq(&self.direct_populated[pos].1, &new_tex) {
+                                        false
+                                    } else {
+                                        self.direct_populated[pos].1 = new_tex;
+                                        true
+                                    }
+                                } else {
+                                    self.direct_populated.swap_remove(pos);
+                                    self.direct_slot_to_pos[slot] = u32::MAX;
+                                    if let Some(&(moved_slot, _)) = self.direct_populated.get(pos) {
+                                        self.direct_slot_to_pos[moved_slot as usize] = pos as u32;
+                                    }
+                                    true
+                                }
+                            } else if let Some(new_tex) = resolved {
+                                let new_pos = self.direct_populated.len() as u32;
+                                self.direct_populated.push((slot_i32, new_tex));
+                                self.direct_slot_to_pos[slot] = new_pos;
+                                true
+                            } else {
+                                false
+                            };
+                            if changed {
+                                cur_seq = self.pool.modified_sequence_number();
+                                self.direct_deltas.push(cur_seq, slot_i32);
+                            }
                         }
                     }
-                    Err(pos) => match &resolved {
-                        Some(new_tex) => {
-                            self.direct_populated
-                                .insert(pos, (slot_i32, Arc::clone(new_tex)));
-                            true
-                        }
-                        None => false,
-                    },
-                };
-                if changed && self.direct_delta_base_seq != cur_seq {
-                    self.direct_deltas.push((cur_seq, slot_i32, resolved));
                 }
             }
-            self.direct_populated_seq = cur_seq;
-            self.direct_populated_inv_gen = super::texture::global_texture_invalidate_gen();
-            return &self.direct_populated;
+            if word_limit < self.direct_dirty_bitmap.len() {
+                let first_tail_sw = word_limit >> 6;
+                if first_tail_sw < self.direct_dirty_summary.len() {
+                    let rem_bit = word_limit & 63;
+                    if rem_bit != 0 {
+                        let tail_mask = !((1u64 << rem_bit) - 1);
+                        let mut sbits = self.direct_dirty_summary[first_tail_sw] & tail_mask;
+                        self.direct_dirty_summary[first_tail_sw] &= !tail_mask;
+                        while sbits != 0 {
+                            let sbit = sbits.trailing_zeros() as usize;
+                            sbits &= sbits - 1;
+                            self.direct_dirty_bitmap[(first_tail_sw << 6) | sbit] = 0;
+                        }
+                    }
+                    let start_full_sw = word_limit.div_ceil(64);
+                    for sw in start_full_sw..self.direct_dirty_summary.len() {
+                        let mut sbits = self.direct_dirty_summary[sw];
+                        if sbits == 0 {
+                            continue;
+                        }
+                        self.direct_dirty_summary[sw] = 0;
+                        while sbits != 0 {
+                            let sbit = sbits.trailing_zeros() as usize;
+                            sbits &= sbits - 1;
+                            self.direct_dirty_bitmap[(sw << 6) | sbit] = 0;
+                        }
+                    }
+                }
+            }
+            if self.direct_dirty_any {
+                self.direct_dirty_full_rebuild = true;
+                self.clear_direct_dirty_all();
+            } else {
+                self.direct_populated_seq = self.pool.modified_sequence_number();
+                self.direct_populated_inv_gen = super::texture::direct_bindless_oob_dispose_gen();
+                return &self.direct_populated;
+            }
         }
 
         const CHUNK_SLOTS: usize = 1024; // 1024 * 32B = 32 KiB per bulk read
@@ -1378,6 +4304,13 @@ impl<R: Renderer + 'static> TexturePool<R> {
         }
 
         let scan_limit = limit.max(self.direct_populated_limit);
+        for &(slot_idx, _) in &self.direct_populated {
+            if let Ok(idx) = usize::try_from(slot_idx) {
+                if let Some(pos) = self.direct_slot_to_pos.get_mut(idx) {
+                    *pos = u32::MAX;
+                }
+            }
+        }
         self.direct_populated.clear();
         let mut chunk_buf = std::mem::take(&mut self.direct_chunk_buf);
         let pool_base = self.pool.address();
@@ -1403,6 +4336,8 @@ impl<R: Renderer + 'static> TexturePool<R> {
                 if let Some(tex) = &self.pool.items()[idx] {
                     if tex.is_disposed() {
                         self.pool.items_mut()[idx] = None;
+                        self.slot_meta[idx] = PoolSlotHotMeta::RESET;
+                        self.bump_slot_version(idx);
                         needs_read = true;
                     } else {
                         has_any_valid = true;
@@ -1415,12 +4350,19 @@ impl<R: Renderer + 'static> TexturePool<R> {
 
             if !needs_read {
                 if has_any_valid {
+                    let wanted_mask = self.direct_wanted_targets_mask;
                     let items = self.pool.items();
                     for (slot, item) in items[chunk_start..chunk_end].iter().enumerate() {
                         if let Some(tex) = item {
+                            if (wanted_mask & direct_target_bit(tex.info().target)) == 0 {
+                                continue;
+                            }
                             tex.mark_direct_bindless();
+                            let abs_slot = chunk_start + slot;
+                            let new_pos = self.direct_populated.len() as u32;
                             self.direct_populated
-                                .push(((chunk_start + slot) as i32, Arc::clone(tex)));
+                                .push((abs_slot as i32, Arc::clone(tex)));
+                            self.direct_slot_to_pos[abs_slot] = new_pos;
                         }
                     }
                 }
@@ -1438,25 +4380,34 @@ impl<R: Renderer + 'static> TexturePool<R> {
                 .physical_memory()
                 .read_bytes(chunk_addr, &mut chunk_buf[..byte_len]);
 
+            let wanted_mask = self.direct_wanted_targets_mask;
             for slot in chunk_start..chunk_end {
                 if let Some(tex) = &self.pool.items()[slot] {
                     if !tex.is_disposed() {
-                        tex.mark_direct_bindless();
-                        self.direct_populated.push((slot as i32, Arc::clone(tex)));
+                        if (wanted_mask & direct_target_bit(tex.info().target)) != 0 {
+                            tex.mark_direct_bindless();
+                            let new_pos = self.direct_populated.len() as u32;
+                            self.direct_populated.push((slot as i32, Arc::clone(tex)));
+                            self.direct_slot_to_pos[slot] = new_pos;
+                        }
                         continue;
                     }
                     self.pool.items_mut()[slot] = None;
+                    self.slot_meta[slot] = PoolSlotHotMeta::RESET;
+                    self.bump_slot_version(slot);
                 }
                 if self.is_invalid_slot(slot) {
                     continue;
                 }
                 let off = (slot - chunk_start) * DESC_BYTES;
                 let desc = Self::decode_descriptor_bytes(&chunk_buf[off..off + DESC_BYTES]);
-                if let Some(tex) =
-                    self.resolve_slot_from_descriptor(slot, desc, memory_manager, cache)
-                {
-                    tex.mark_direct_bindless();
+                if (wanted_mask & direct_target_bit(descriptor_host_target(&desc))) == 0 {
+                    continue;
+                }
+                if let Some(tex) = self.resolve_direct_slot(slot, desc, memory_manager, cache) {
+                    let new_pos = self.direct_populated.len() as u32;
                     self.direct_populated.push((slot as i32, tex));
+                    self.direct_slot_to_pos[slot] = new_pos;
                 }
             }
 
@@ -1466,11 +4417,10 @@ impl<R: Renderer + 'static> TexturePool<R> {
         self.direct_chunk_buf = chunk_buf;
         self.direct_populated_seq = cur_seq;
         self.direct_populated_limit = scan_limit;
-        self.direct_populated_inv_gen = super::texture::global_texture_invalidate_gen();
-        self.direct_dirty_slots.clear();
-        self.direct_dirty_overflow = false;
-        self.direct_deltas.clear();
-        self.direct_delta_base_seq = cur_seq;
+        self.direct_populated_inv_gen = super::texture::direct_bindless_oob_dispose_gen();
+        self.clear_direct_dirty_all();
+        self.direct_dirty_full_rebuild = false;
+        self.direct_deltas.reset(cur_seq);
         &self.direct_populated
     }
 
@@ -1483,9 +4433,9 @@ impl<R: Renderer + 'static> TexturePool<R> {
         cache: &mut TextureCache<R>,
     ) -> Vec<(i32, Arc<Texture<R>>)> {
         let limit = count.max(0);
-        self.scan_populated_direct_ref(count, memory_manager, cache)
+        self.scan_populated_direct_ref(count, u16::MAX, memory_manager, cache)
             .iter()
-            .take_while(|(slot_idx, _)| *slot_idx < limit)
+            .filter(|(slot_idx, _)| *slot_idx < limit)
             .cloned()
             .collect()
     }
@@ -1494,6 +4444,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
     /// where a modification was detected (a number that increments each time
     /// a modification is detected). Synchronizes with guest memory on first
     /// access per frame. Mirrors C# `TexturePool.CheckModified`.
+    #[inline]
     pub fn check_modified(&mut self, cache: &mut TextureCache<R>) -> i32 {
         self.sync_if_needed(cache);
         self.pool.modified_sequence_number()
@@ -1503,23 +4454,125 @@ impl<R: Renderer + 'static> TexturePool<R> {
     /// `synchronize_memory_checked` for each dirtied sub-range). Bulk-reads
     /// guest descriptors in 4 KiB chunks (up to 128 descriptors per read) and
     /// returns `true` only when at least one slot actually changed.
+    #[allow(clippy::too_many_arguments)]
     fn invalidate_range_impl(
         pool: &mut Pool<R, Arc<Texture<R>>, TextureDescriptor>,
         invalid_map: &mut [u64],
+        page_hashes: &mut [u64],
+        full_page_hashes: &mut [u64],
+        volatile_shadows: &mut VolatileShadowSlab,
+        backing_pages: &mut BackingPageCache,
+        sync_chunk_buf: &mut Vec<u8>,
+        direct_wanted_targets_mask: u16,
         address: u64,
         size: u64,
         removed: &mut Vec<(i32, Arc<Texture<R>>)>,
-        touched: &mut Vec<usize>,
-        touched_overflow: &std::cell::Cell<bool>,
+        direct_dirty_bitmap: &mut [u64],
+        direct_dirty_summary: &mut [u64],
+        direct_dirty_any: &std::cell::Cell<bool>,
+        direct_dirty_full_rebuild: bool,
+        mut volatile_sweep_state: Option<(&mut [u8], &mut [u32], u32)>,
     ) -> bool {
         const CHUNK_BYTES: usize = 4096;
+        const SUBPAGE_BYTES: usize = 512;
+        const SUBPAGE_SLOTS: usize = SUBPAGE_BYTES / DESCRIPTOR_SIZE as usize;
+        const FULL_PAGE_SLOTS: usize = CHUNK_BYTES / DESCRIPTOR_SIZE as usize;
         const DESC_BYTES: usize = DESCRIPTOR_SIZE as usize;
+
+        let fold_hash128 = fold_page_hash128;
 
         let pool_address = pool.address();
         let end_address = address + size;
         let mut addr = address;
-        let mut chunk_buf = [0u8; CHUNK_BYTES];
         let mut any_changed = false;
+        let mut note_changed = |id: usize, mark_direct_dirty: bool| {
+            any_changed = true;
+            if mark_direct_dirty && !direct_dirty_full_rebuild {
+                let word = id >> 6;
+                if let Some(bits) = direct_dirty_bitmap.get_mut(word) {
+                    *bits |= 1u64 << (id & 63);
+                    direct_dirty_summary[word >> 6] |= 1u64 << (word & 63);
+                    direct_dirty_any.set(true);
+                }
+            }
+        };
+        let mut invalidate_slot = |pool: &mut Pool<R, Arc<Texture<R>>, TextureDescriptor>,
+                                   id: usize,
+                                   words: [u64; 4]| {
+            let is_same = || {
+                pool.descriptor_cache()
+                    .get(id)
+                    .is_some_and(|cached| descriptor_words(cached) == words)
+            };
+
+            if pool.items().get(id).is_some_and(Option::is_some) {
+                if is_same() {
+                    Self::clear_invalid_slot(invalid_map, id);
+                    return;
+                }
+                // The descriptor changed: drop the stale texture so the next
+                // `get` recreates it and release the pool's reference.
+                let mut mark_direct_dirty = true;
+                if let Some(old) = pool.items_mut()[id].take() {
+                    let old_wanted = direct_wanted_targets_mask != 0
+                        && (direct_wanted_targets_mask & direct_target_bit(old.info().target)) != 0;
+                    let new_wanted = words != [0; 4] && direct_wanted_targets_mask != 0 && {
+                        let desc = descriptor_from_words(&words);
+                        let host_t = descriptor_host_target(&desc);
+                        (direct_wanted_targets_mask & direct_target_bit(host_t)) != 0
+                            && descriptor_empty_slot_plausible(&desc, host_t)
+                    };
+                    mark_direct_dirty = old_wanted || new_wanted;
+                    removed.push((id as i32, old));
+                }
+                note_changed(id, mark_direct_dirty);
+                return;
+            }
+            // Slot was empty or invalid. Only mark it changed (and clear its
+            // `invalid_map` bit) if guest memory actually contains a valid GPU
+            // VA (`1..(1 << 40)`), valid format, and plausible dimensions that
+            // differ from the cached invalid descriptor; otherwise touching 1
+            // slot on a 4 KiB page with 120 empty/garbage slots would re-dirty
+            // all of them and waste incremental direct-bindless scans.
+            if words == [0; 4] {
+                return;
+            }
+            let word = id >> 6;
+            let was_invalid =
+                word < invalid_map.len() && ((invalid_map[word] >> (id & 63)) & 1) != 0;
+            if was_invalid && is_same() {
+                return;
+            }
+            let desc = descriptor_from_words(&words);
+            let host_target = descriptor_host_target(&desc);
+            if !descriptor_empty_slot_plausible(&desc, host_target) {
+                return;
+            }
+            Self::clear_invalid_slot(invalid_map, id);
+            if direct_wanted_targets_mask == 0 {
+                if host_target == Target::TextureBuffer {
+                    return;
+                }
+                note_changed(id, false);
+            } else {
+                if (direct_wanted_targets_mask & direct_target_bit(host_target)) == 0 {
+                    return;
+                }
+                note_changed(id, true);
+            }
+        };
+
+        enum BackingPageCheck {
+            Unchanged,
+            CopiedHashed(u64),
+            CopiedUnhashed,
+        }
+
+        // Hoist the 128-byte changed-slot scratch and `cpu_remap_generation()`
+        // sync outside the page loop so unchanged volatile pages avoid per-page
+        // virtual dispatch and scratch zeroing.
+        let mut changed_slot_indices = [0u8; FULL_PAGE_SLOTS];
+        let backing_cache_enabled = backing_pages.sync_generation(pool.physical_memory());
 
         while addr < end_address {
             let rem = (end_address - addr) as usize;
@@ -1529,57 +4582,367 @@ impl<R: Renderer + 'static> TexturePool<R> {
                 break;
             }
             let byte_len = slot_count * DESC_BYTES;
-            pool.physical_memory()
-                .read_bytes(addr, &mut chunk_buf[..byte_len]);
+            let offset_from_pool = addr - pool_address;
+            let base_id = (offset_from_pool / DESCRIPTOR_SIZE) as usize;
+            let desc_aligned = (offset_from_pool % DESCRIPTOR_SIZE) == 0;
+            let full_page_idx = base_id >> 7;
+            let is_full_aligned_page = desc_aligned
+                && (base_id & (FULL_PAGE_SLOTS - 1)) == 0
+                && slot_count == FULL_PAGE_SLOTS
+                && full_page_idx < full_page_hashes.len()
+                && full_page_idx < volatile_shadows.len();
 
-            let base_id = ((addr - pool_address) / DESCRIPTOR_SIZE) as usize;
-            for i in 0..slot_count {
-                let id = base_id + i;
-                let off = i * DESC_BYTES;
-                let descriptor = Self::decode_descriptor_bytes(&chunk_buf[off..off + DESC_BYTES]);
-                let mut slot_changed = false;
-
-                if pool.items().get(id).is_some_and(Option::is_some) {
-                    if descriptor != pool.descriptor_cache()[id] {
-                        // The descriptor changed: drop the stale texture so the next
-                        // `get` recreates it and release the pool's reference.
-                        if let Some(old) = pool.items_mut()[id].take() {
-                            removed.push((id as i32, old));
+            // Contiguous flat-slab 4 KiB volatile-page shadow compare: diffs all
+            // 128 × 32-byte TIC slots in one contiguous 256-bit AVX2 (or scalar)
+            // pass via `backing_pages` (stamped with `cpu_remap_generation()`,
+            // falling back to live `with_backing_slice` when `0`), updates
+            // changed slots in-place, and invalidates only exact changed slots.
+            if is_full_aligned_page
+                && (volatile_shadows.has_page(full_page_idx)
+                    || pool.is_page_volatile(full_page_idx))
+            {
+                if let Some(shadow) = volatile_shadows.get_mut(full_page_idx) {
+                    // SAFETY: `pool.physical_memory()` owns the linear DRAM
+                    // backing view cached in `backing_pages`, which was just
+                    // synchronized via `sync_generation` above.
+                    let backing_count = unsafe {
+                        backing_pages.with_page_synced(
+                            pool.physical_memory(),
+                            full_page_idx,
+                            addr,
+                            backing_cache_enabled,
+                            |guest_arr| {
+                                diff_volatile_page(guest_arr, shadow, &mut changed_slot_indices)
+                            },
+                        )
+                    };
+                    let changed_count = backing_count.unwrap_or_else(|| {
+                        if sync_chunk_buf.len() < CHUNK_BYTES {
+                            sync_chunk_buf.resize(CHUNK_BYTES, 0);
                         }
-                        slot_changed = true;
-                    }
-                } else {
-                    // Slot was empty or invalid. Only mark it changed (and clear its
-                    // `invalid_map` bit) if guest memory actually contains a non-zero
-                    // texture address that differs from the cached invalid descriptor;
-                    // otherwise touching 1 slot on a 4 KiB page with 120 empty/garbage
-                    // slots would re-dirty all of them and overflow delta tracking.
-                    let word = id >> 6;
-                    let was_invalid =
-                        word < invalid_map.len() && ((invalid_map[word] >> (id & 63)) & 1) != 0;
-                    if descriptor.unpack_address() != 0
-                        && (!was_invalid || descriptor != pool.descriptor_cache()[id])
+                        pool.physical_memory()
+                            .read_bytes(addr, &mut sync_chunk_buf[..CHUNK_BYTES]);
+                        <&[u8; CHUNK_BYTES]>::try_from(&sync_chunk_buf[..CHUNK_BYTES]).map_or(
+                            0,
+                            |bytes_arr| {
+                                diff_volatile_page_bytes(
+                                    bytes_arr,
+                                    shadow,
+                                    &mut changed_slot_indices,
+                                )
+                            },
+                        )
+                    });
+                    if let Some((sweeps, last_frames, cur_frame_u32)) =
+                        volatile_sweep_state.as_mut()
                     {
-                        slot_changed = true;
-                        Self::clear_invalid_slot(invalid_map, id);
+                        if let Some(cnt) = sweeps.get_mut(full_page_idx) {
+                            if changed_count == 0 {
+                                if pool.is_page_volatile(full_page_idx) {
+                                    *cnt = cnt.saturating_add(1);
+                                }
+                            } else {
+                                *cnt = 0;
+                                if let Some(last_f) = last_frames.get_mut(full_page_idx) {
+                                    *last_f = *cur_frame_u32;
+                                }
+                            }
+                        }
                     }
+                    for &slot_u8 in &changed_slot_indices[..changed_count] {
+                        let slot = usize::from(slot_u8);
+                        let base = slot * 4;
+                        let slot_words = [
+                            shadow[base],
+                            shadow[base + 1],
+                            shadow[base + 2],
+                            shadow[base + 3],
+                        ];
+                        invalidate_slot(pool, base_id + slot, slot_words);
+                    }
+                    addr += byte_len as u64;
+                    continue;
                 }
+                if let Some(shadow) = volatile_shadows.alloc_page(full_page_idx) {
+                    if let Some((sweeps, last_frames, cur_frame_u32)) =
+                        volatile_sweep_state.as_mut()
+                    {
+                        if let Some(cnt) = sweeps.get_mut(full_page_idx) {
+                            *cnt = 0;
+                        }
+                        if let Some(last_f) = last_frames.get_mut(full_page_idx) {
+                            *last_f = *cur_frame_u32;
+                        }
+                    }
+                    // SAFETY: `pool.physical_memory()` owns the linear DRAM
+                    // backing view cached in `backing_pages`, which was just
+                    // synchronized via `sync_generation` above.
+                    let copied_from_backing = unsafe {
+                        backing_pages.with_page_synced(
+                            pool.physical_memory(),
+                            full_page_idx,
+                            addr,
+                            backing_cache_enabled,
+                            |words| {
+                                for (dst, src) in shadow.iter_mut().zip(words.iter()) {
+                                    *dst = u64::from_le(src.load(AtomicOrdering::Relaxed));
+                                }
+                                true
+                            },
+                        )
+                    }
+                    .unwrap_or(false);
+                    if !copied_from_backing {
+                        if sync_chunk_buf.len() < CHUNK_BYTES {
+                            sync_chunk_buf.resize(CHUNK_BYTES, 0);
+                        }
+                        pool.physical_memory()
+                            .read_bytes(addr, &mut sync_chunk_buf[..CHUNK_BYTES]);
+                        for (dst, src) in shadow
+                            .chunks_exact_mut(4)
+                            .zip(sync_chunk_buf[..CHUNK_BYTES].chunks_exact(DESC_BYTES))
+                        {
+                            let w = descriptor_words_from_bytes(src);
+                            dst.copy_from_slice(&w);
+                        }
+                    }
+                    // First volatile sweep for this page: compare every slot
+                    // against cached descriptors / `invalid_map` (preserving
+                    // exact first-check semantics), while retaining `shadow` in
+                    // the flat slab so subsequent sweeps diff in one pass.
+                    for (slot, slot_slice) in shadow.chunks_exact(4).enumerate() {
+                        let slot_words =
+                            [slot_slice[0], slot_slice[1], slot_slice[2], slot_slice[3]];
+                        invalidate_slot(pool, base_id + slot, slot_words);
+                    }
+                    full_page_hashes[full_page_idx] = 0;
+                    let first_subpage = base_id >> 4;
+                    let end_subpage = (first_subpage + 8).min(page_hashes.len());
+                    page_hashes[first_subpage..end_subpage].fill(0);
+                    addr += byte_len as u64;
+                    continue;
+                }
+            }
 
-                if slot_changed {
-                    any_changed = true;
-                    if !touched_overflow.get() {
-                        if touched.len() >= 2048 {
-                            touched_overflow.set(true);
-                            touched.clear();
+            // Zero-copy whole-page + 8x512B subpage hashing and slot decode
+            // directly on guest DRAM backing (eliminating the 4 KiB copy into
+            // `sync_chunk_buf` on non-volatile page changes).
+            if is_full_aligned_page && backing_cache_enabled {
+                // SAFETY: `pool.physical_memory()` owns the linear DRAM backing
+                // view cached in `backing_pages`, synchronized via `sync_generation`
+                // above; the returned reference borrows only `backing_pages`.
+                if let Some(words) = unsafe {
+                    backing_pages.ensure_page_synced(pool.physical_memory(), full_page_idx, addr)
+                } {
+                    let prev_hash = full_page_hashes[full_page_idx];
+                    let (lo, hi) = crate::memory::buffer::hash_words_128(&words[..]);
+                    let full_h = fold_hash128(lo, hi);
+                    if prev_hash != 0 && full_h == prev_hash {
+                        addr += byte_len as u64;
+                        continue;
+                    }
+                    let first_subpage = base_id >> 4;
+                    for sub in 0..8usize {
+                        let subpage_idx = first_subpage + sub;
+                        let sub_words = &words[sub * 64..(sub + 1) * 64];
+                        let subpage_hash = if subpage_idx < page_hashes.len() {
+                            let (slo, shi) = crate::memory::buffer::hash_words_128(sub_words);
+                            let sh = fold_hash128(slo, shi);
+                            if page_hashes[subpage_idx] == sh {
+                                continue;
+                            }
+                            Some((subpage_idx, sh))
                         } else {
-                            touched.push(id);
+                            None
+                        };
+                        let sub_base_id = base_id + sub * SUBPAGE_SLOTS;
+                        for j in 0..SUBPAGE_SLOTS {
+                            let base = j * 4;
+                            let slot_words = [
+                                u64::from_le(sub_words[base].load(AtomicOrdering::Relaxed)),
+                                u64::from_le(sub_words[base + 1].load(AtomicOrdering::Relaxed)),
+                                u64::from_le(sub_words[base + 2].load(AtomicOrdering::Relaxed)),
+                                u64::from_le(sub_words[base + 3].load(AtomicOrdering::Relaxed)),
+                            ];
+                            invalidate_slot(pool, sub_base_id + j, slot_words);
+                        }
+                        if let Some((idx, sh)) = subpage_hash {
+                            page_hashes[idx] = sh;
+                        }
+                    }
+                    full_page_hashes[full_page_idx] = full_h;
+                    addr += byte_len as u64;
+                    continue;
+                }
+            }
+
+            // Fallback path for non-full-page ranges or backends without a
+            // cached linear DRAM backing view (`backing_cache_enabled == false`).
+            let mut prefetched_full_hash: Option<u64> = None;
+            let chunk_buf: &[u8] = if is_full_aligned_page {
+                let mut copied_from_backing = false;
+                let prev_hash = full_page_hashes[full_page_idx];
+                // SAFETY: `pool.physical_memory()` owns the linear DRAM backing
+                // view cached in `backing_pages`, which was just synchronized
+                // via `sync_generation` above.
+                if let Some(backing_res) = unsafe {
+                    backing_pages.with_page_synced(
+                        pool.physical_memory(),
+                        full_page_idx,
+                        addr,
+                        backing_cache_enabled,
+                        |words| {
+                            if prev_hash != 0 {
+                                let (lo, hi) = crate::memory::buffer::hash_words_128(&words[..]);
+                                let h = fold_hash128(lo, hi);
+                                if h == prev_hash {
+                                    BackingPageCheck::Unchanged
+                                } else {
+                                    if sync_chunk_buf.len() < byte_len {
+                                        sync_chunk_buf.resize(byte_len, 0);
+                                    }
+                                    for (dst, w) in sync_chunk_buf[..byte_len]
+                                        .chunks_exact_mut(8)
+                                        .zip(words.iter())
+                                    {
+                                        dst.copy_from_slice(
+                                            &w.load(AtomicOrdering::Relaxed).to_ne_bytes(),
+                                        );
+                                    }
+                                    BackingPageCheck::CopiedHashed(h)
+                                }
+                            } else {
+                                if sync_chunk_buf.len() < byte_len {
+                                    sync_chunk_buf.resize(byte_len, 0);
+                                }
+                                for (dst, w) in sync_chunk_buf[..byte_len]
+                                    .chunks_exact_mut(8)
+                                    .zip(words.iter())
+                                {
+                                    dst.copy_from_slice(
+                                        &w.load(AtomicOrdering::Relaxed).to_ne_bytes(),
+                                    );
+                                }
+                                BackingPageCheck::CopiedUnhashed
+                            }
+                        },
+                    )
+                } {
+                    match backing_res {
+                        BackingPageCheck::Unchanged => {
+                            addr += byte_len as u64;
+                            continue;
+                        }
+                        BackingPageCheck::CopiedHashed(h) => {
+                            prefetched_full_hash = Some(h);
+                            copied_from_backing = true;
+                        }
+                        BackingPageCheck::CopiedUnhashed => {
+                            copied_from_backing = true;
                         }
                     }
                 }
-
-                if pool.items().get(id).is_some_and(Option::is_some) {
-                    Self::clear_invalid_slot(invalid_map, id);
+                if !copied_from_backing {
+                    if sync_chunk_buf.len() < byte_len {
+                        sync_chunk_buf.resize(byte_len, 0);
+                    }
+                    pool.physical_memory()
+                        .read_bytes(addr, &mut sync_chunk_buf[..byte_len]);
                 }
+                &sync_chunk_buf[..byte_len]
+            } else {
+                if sync_chunk_buf.len() < byte_len {
+                    sync_chunk_buf.resize(byte_len, 0);
+                }
+                pool.physical_memory()
+                    .read_bytes(addr, &mut sync_chunk_buf[..byte_len]);
+                &sync_chunk_buf[..byte_len]
+            };
+
+            let full_page_hash = if is_full_aligned_page {
+                let h = if let Some(h) = prefetched_full_hash {
+                    h
+                } else {
+                    let (lo, hi) = crate::memory::buffer::hash_bytes_128(chunk_buf);
+                    let h = fold_hash128(lo, hi);
+                    if full_page_hashes[full_page_idx] == h {
+                        addr += byte_len as u64;
+                        continue;
+                    }
+                    h
+                };
+                Some((full_page_idx, h))
+            } else {
+                let first_full_page = (offset_from_pool / CHUNK_BYTES as u64) as usize;
+                let last_full_page =
+                    ((offset_from_pool + byte_len as u64 - 1) / CHUNK_BYTES as u64) as usize;
+                for p in first_full_page..=last_full_page {
+                    if let Some(slot) = full_page_hashes.get_mut(p) {
+                        *slot = 0;
+                    }
+                    volatile_shadows.clear_page(p);
+                }
+                None
+            };
+
+            if desc_aligned {
+                let mut i = 0usize;
+                while i < slot_count {
+                    let sub_base_id = base_id + i;
+                    let subpage_idx = sub_base_id >> 4;
+                    let in_sub_slots = sub_base_id & (SUBPAGE_SLOTS - 1);
+                    let sub_slots = (SUBPAGE_SLOTS - in_sub_slots).min(slot_count - i);
+                    let sub_off = i * DESC_BYTES;
+
+                    let subpage_hash = if in_sub_slots == 0
+                        && sub_slots == SUBPAGE_SLOTS
+                        && subpage_idx < page_hashes.len()
+                    {
+                        let (lo, hi) = crate::memory::buffer::hash_bytes_128(
+                            &chunk_buf[sub_off..sub_off + SUBPAGE_BYTES],
+                        );
+                        let h = fold_hash128(lo, hi);
+                        if page_hashes[subpage_idx] == h {
+                            i += SUBPAGE_SLOTS;
+                            continue;
+                        }
+                        Some((subpage_idx, h))
+                    } else {
+                        if let Some(slot) = page_hashes.get_mut(subpage_idx) {
+                            *slot = 0;
+                        }
+                        None
+                    };
+
+                    for j in 0..sub_slots {
+                        let id = sub_base_id + j;
+                        let off = (i + j) * DESC_BYTES;
+                        let words = descriptor_words_from_bytes(&chunk_buf[off..off + DESC_BYTES]);
+                        invalidate_slot(pool, id, words);
+                    }
+                    if let Some((idx, h)) = subpage_hash {
+                        page_hashes[idx] = h;
+                    }
+                    i += sub_slots;
+                }
+            } else {
+                let first_subpage = (offset_from_pool / SUBPAGE_BYTES as u64) as usize;
+                let last_subpage =
+                    ((offset_from_pool + byte_len as u64 - 1) / SUBPAGE_BYTES as u64) as usize;
+                for p in first_subpage..=last_subpage {
+                    if let Some(slot) = page_hashes.get_mut(p) {
+                        *slot = 0;
+                    }
+                }
+                for i in 0..slot_count {
+                    let id = base_id + i;
+                    let off = i * DESC_BYTES;
+                    let words = descriptor_words_from_bytes(&chunk_buf[off..off + DESC_BYTES]);
+                    invalidate_slot(pool, id, words);
+                }
+            }
+            if let Some((idx, h)) = full_page_hash {
+                full_page_hashes[idx] = h;
             }
             addr += byte_len as u64;
         }
@@ -1590,12 +4953,35 @@ impl<R: Renderer + 'static> TexturePool<R> {
     pub fn dispose(&mut self) {
         let pool_addr = self.pool.address();
         self.direct_populated.clear();
+        self.direct_slot_to_pos.fill(u32::MAX);
+        self.direct_wanted_targets_mask = 0;
         self.direct_populated_seq = i32::MIN;
         self.direct_populated_limit = 0;
-        self.direct_dirty_slots.clear();
-        self.direct_dirty_overflow = true;
-        self.direct_deltas.clear();
-        self.direct_delta_base_seq = i32::MAX;
+        self.clear_direct_dirty_all();
+        self.direct_dirty_full_rebuild = true;
+        self.direct_deltas.reset(i32::MAX);
+        self.recent_descriptors.clear();
+        self.slot_meta.fill(PoolSlotHotMeta::RESET);
+        self.slot_versions.fill(0);
+        self.page_hashes.fill(0);
+        self.full_page_hashes.fill(0);
+        self.volatile_shadows.reset();
+        self.backing_pages.clear();
+        self.sync_chunk_buf.clear();
+        self.volatile_page_bits.fill(0);
+        self.volatile_page_checked_gen.fill(u64::MAX);
+        self.volatile_unchanged_sweeps.fill(0);
+        self.volatile_last_changed_frame.fill(0);
+        self.volatile_demoted_frame.fill(VOLATILE_FRAME_NONE);
+        self.volatile_hasty_demotions.fill(0);
+        self.slot_checked_epoch = 0;
+        self.slot_checked_gen.clear();
+        self.last_direct_vol_gen = 0;
+        self.last_direct_vol_pages = 0;
+        self.lazy_vol_diag_tick = 0;
+        self.last_full_volatile_sweep_frame = 0;
+        self.last_demote_check_frame = u64::MAX;
+        self.last_clean_check_frame = 0;
         self.pool.dispose(&|texture: &mut Arc<Texture<R>>| {
             texture.clear_pool_owners_for(pool_addr);
             if !texture.is_disposed() {
@@ -1926,6 +5312,135 @@ mod tests {
         assert_eq!(moved.range().base_address(), 0x30000);
     }
 
+    /// A descriptor that moves to another slot keeps its texture without another
+    /// search, unless that search might find something else.
+    #[test]
+    fn rewritten_slots_reuse_recently_resolved_descriptors() {
+        use crate::gpu_context::tests::make_test_gpu_context;
+        use crate::image::texture_cache::TextureCache;
+        use crate::memory::physical_memory::tests::make_test_physical_memory;
+        use crate::memory::{MemoryManager, PteKind};
+        use std::sync::Arc;
+
+        const POOL: u64 = 0x1000;
+        let ctx = Arc::new(make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x80000));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&pm)));
+        let tex_va: u64 = 0x2000_0000;
+        mm.map(0x10000, tex_va, 0x40000, PteKind::Pitch);
+
+        // 32x32 RGBA8 block-linear 2D texture, the `n`th one in memory.
+        let descriptor = |n: u32| TextureDescriptor {
+            word0: 0x08 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16),
+            word1: tex_va as u32 + n * 0x4000,
+            word4: 31 | (1 << 23),
+            word5: 31,
+            ..make_descriptor()
+        };
+        let write = |slot: u64, d: TextureDescriptor| {
+            let words = [
+                d.word0, d.word1, d.word2, d.word3, d.word4, d.word5, d.word6, d.word7,
+            ];
+            for (i, w) in words.iter().enumerate() {
+                pm.write(POOL + slot * 0x20 + i as u64 * 4, &w.to_le_bytes());
+            }
+            ctx.advance_sequence();
+        };
+
+        let mut pool = super::TexturePool::new(Arc::clone(&ctx), Arc::clone(&pm), POOL, 15);
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+        let (a, b) = (descriptor(0), descriptor(1));
+        write(1, a);
+        write(2, b);
+        let tex_a = pool.get(1, &mm, &mut cache).expect("resolved");
+        let tex_b = pool.get(2, &mm, &mut cache).expect("resolved");
+        assert!(!Arc::ptr_eq(&tex_a, &tex_b));
+        let is_ampere = ctx.is_ampere();
+        let found = |pool: &mut super::TexturePool<_>, d: &TextureDescriptor| {
+            let found = pool
+                .recent_descriptors
+                .find(d, mm.remap_generation(), |tex| {
+                    super::descriptor_mapping_unchanged(d, tex, is_ampere, &mm)
+                });
+            found.map(|(tex, _)| Arc::as_ptr(&tex))
+        };
+        assert_eq!(found(&mut pool, &a), Some(Arc::as_ptr(&tex_a)));
+        assert_eq!(found(&mut pool, &b), Some(Arc::as_ptr(&tex_b)));
+        assert_eq!(found(&mut pool, &descriptor(2)), None);
+
+        // The descriptor turns up in another slot.
+        write(3, a);
+        let again = pool.get(3, &mm, &mut cache).expect("resolved");
+        assert!(Arc::ptr_eq(&tex_a, &again));
+        let (cached, cached_descriptor) = pool.cached_entry(3).expect("populated");
+        assert!(Arc::ptr_eq(&tex_a, cached));
+        assert_eq!(*cached_descriptor, a);
+        // It counts as another reference, so that leaving slot 1 is harmless.
+        write(1, descriptor(2));
+        assert!(pool.get(1, &mm, &mut cache).is_some());
+        assert!(!tex_a.is_disposed());
+
+        // Resolving really goes by the recent descriptors: with a wrong entry it
+        // has a wrong result.
+        let remap_gen = mm.remap_generation();
+        pool.recent_descriptors.insert(a, remap_gen, &tex_b, false);
+        write(4, a);
+        let forged = pool.get(4, &mm, &mut cache).expect("resolved");
+        assert!(Arc::ptr_eq(&tex_b, &forged));
+
+        // Any remap makes it look at the mapping again, which corrects that.
+        mm.map(0x70000, 0x3000_0000, 0x1000, PteKind::Pitch);
+        assert_eq!(found(&mut pool, &a), None);
+        write(5, a);
+        let searched = pool.get(5, &mm, &mut cache).expect("resolved");
+        assert!(Arc::ptr_eq(&tex_a, &searched));
+        assert_eq!(found(&mut pool, &a), Some(Arc::as_ptr(&tex_a)));
+
+        // An entry whose mapping is still the same survives an unrelated remap, and
+        // its mapping is only looked at once per remap.
+        mm.map(0x70000, 0x3000_0000, 0x1000, PteKind::Pitch);
+        let remap_gen = mm.remap_generation();
+        assert_eq!(found(&mut pool, &a), Some(Arc::as_ptr(&tex_a)));
+        let without_check = pool
+            .recent_descriptors
+            .find(&a, remap_gen, |_| unreachable!("already looked at"));
+        assert!(without_check.is_some());
+
+        // Replacing its host texture or removing it from the pools means another search.
+        tex_a.set_scale(2.0);
+        assert_eq!(found(&mut pool, &a), None);
+        write(6, a);
+        assert!(pool.get(6, &mm, &mut cache).is_some());
+        assert_eq!(found(&mut pool, &a), Some(Arc::as_ptr(&tex_a)));
+
+        // So does moving any of its pages, even when the first one stays.
+        let taller = TextureDescriptor {
+            word5: 63,
+            ..descriptor(3)
+        };
+        write(8, taller);
+        let tex_taller = pool.get(8, &mm, &mut cache).expect("resolved");
+        assert_eq!(tex_taller.size(), 0x2000);
+        assert_eq!(found(&mut pool, &taller), Some(Arc::as_ptr(&tex_taller)));
+        mm.map(0x60000, tex_va + 0xD000, 0x1000, PteKind::Pitch);
+        assert_eq!(found(&mut pool, &taller), None);
+
+        // A disposed texture is never handed out again.
+        tex_a.dispose_for_shutdown();
+        cache.remove_texture_from_cache(&tex_a);
+        assert_eq!(found(&mut pool, &a), None);
+        write(7, a);
+        let recreated = pool.get(7, &mm, &mut cache).expect("resolved");
+        assert!(!Arc::ptr_eq(&tex_a, &recreated));
+        assert!(!recreated.is_disposed());
+
+        // Entries do not keep textures alive.
+        let strong = Arc::strong_count(&recreated);
+        pool.recent_descriptors.clear();
+        assert_eq!(Arc::strong_count(&recreated), strong);
+    }
+
     #[test]
     fn depth_stencil_mode_from_swizzle() {
         use SwizzleComponent::{Green, One, Red};
@@ -1989,7 +5504,8 @@ mod tests {
         let mut pool = super::TexturePool::new(Arc::clone(&ctx), Arc::clone(&pm), 0x1000, 15);
         let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
 
-        let initial = pool.scan_populated_direct_ref(16, &mm, &mut cache);
+        let mask_2d = super::direct_wanted_mask_for_array(Target::Texture2D);
+        let initial = pool.scan_populated_direct_ref(16, mask_2d, &mm, &mut cache);
         assert_eq!(initial.len(), 1);
         let orig_tex = Arc::clone(&initial[0].1);
         let seq_before = pool.check_modified(&mut cache);
@@ -1999,7 +5515,7 @@ mod tests {
         orig_tex.dispose_for_shutdown();
         cache.remove_texture_from_cache(&orig_tex);
 
-        let refreshed = pool.scan_populated_direct_ref(16, &mm, &mut cache);
+        let refreshed = pool.scan_populated_direct_ref(16, mask_2d, &mm, &mut cache);
         assert_eq!(refreshed.len(), 1);
         assert!(!Arc::ptr_eq(&orig_tex, &refreshed[0].1));
         let seq_after = pool.check_modified(&mut cache);
@@ -2007,14 +5523,2304 @@ mod tests {
             seq_after > seq_before,
             "disposing a cached direct-bindless texture must bump modified_sequence_number"
         );
-        let deltas = pool
-            .direct_delta_since(seq_before)
-            .expect("delta log must remain available after disposed-slot patch");
+        let mut slots = Vec::new();
         assert!(
-            deltas
-                .iter()
-                .any(|&(d_seq, slot_idx, _)| d_seq > seq_before && slot_idx == 2),
+            pool.direct_delta_since(seq_before, &mut slots),
+            "delta log must remain available after disposed-slot patch"
+        );
+        assert_eq!(
+            slots,
+            [2],
             "secondary bindless arrays must observe d_seq > prev_seq for evicted slot 2"
         );
+        let replacement = pool.direct_texture(2).expect("resolved again");
+        assert!(!Arc::ptr_eq(&orig_tex, replacement));
+        assert!(pool.direct_texture(1).is_none());
+    }
+
+    /// Sibling arrays can catch up from any of the last 16384 changes, rather than
+    /// starting over once 4096 of them were logged.
+    #[test]
+    fn direct_deltas_outlast_thousands_of_descriptor_writes() {
+        use crate::gpu_context::tests::make_test_gpu_context;
+        use crate::image::texture_cache::TextureCache;
+        use crate::memory::physical_memory::tests::make_test_physical_memory;
+        use crate::memory::{MemoryManager, PteKind};
+        use std::sync::Arc;
+
+        const POOL: u64 = 0x1000;
+        const WRITES: u32 = 4200;
+        let ctx = Arc::new(make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x80000));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&pm)));
+        let tex_va: u64 = 0x2000_0000;
+        mm.map(0x10000, tex_va, 0x40000, PteKind::Pitch);
+        let write = |slot: u64, n: u32| {
+            let words: [u32; 8] = [
+                0x08 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16),
+                tex_va as u32 + n * 0x4000,
+                3 << 21,
+                0,
+                7 | (1 << 23),
+                7,
+                0,
+                0,
+            ];
+            for (i, w) in words.iter().enumerate() {
+                pm.write(POOL + slot * 0x20 + i as u64 * 4, &w.to_le_bytes());
+            }
+            ctx.advance_sequence();
+        };
+
+        let mut pool = super::TexturePool::new(Arc::clone(&ctx), Arc::clone(&pm), POOL, 15);
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+        write(5, 0);
+        write(9, 0);
+        let mask_2d = super::direct_wanted_mask_for_array(Target::Texture2D);
+        assert_eq!(
+            pool.scan_populated_direct_ref(16, mask_2d, &mm, &mut cache)
+                .len(),
+            2
+        );
+        let start = pool.modified_sequence_number();
+
+        write(5, 1);
+        pool.scan_populated_direct_ref(16, mask_2d, &mm, &mut cache);
+        let second = pool.modified_sequence_number();
+        for i in 0..WRITES {
+            write(9, 1 + (i & 1));
+            pool.scan_populated_direct_ref(16, mask_2d, &mm, &mut cache);
+        }
+        let mut slots = Vec::new();
+        assert!(pool.direct_delta_since(start, &mut slots));
+        assert_eq!(slots, [5, 9], "each slot once, in order");
+        assert!(pool.direct_delta_since(second, &mut slots));
+        assert_eq!(slots, [9]);
+        let last = pool.modified_sequence_number();
+        assert!(pool.direct_delta_since(last, &mut slots));
+        assert_eq!(slots, []);
+
+        // The per-sync scratch space does not keep any texture alive.
+        assert!(pool.sync_removed.is_empty() && pool.sync_removed.capacity() > 0);
+        assert!(!pool.direct_dirty_any);
+        assert!(pool.sync_lift_batch.is_empty());
+    }
+
+    /// A clean texture whose last slot is overwritten moves to the texture cache,
+    /// also when it was in several slots that are overwritten at once.
+    #[test]
+    fn overwritten_slots_lift_their_texture_once_unreferenced() {
+        use crate::gpu_context::tests::make_test_gpu_context;
+        use crate::image::texture_cache::TextureCache;
+        use crate::memory::physical_memory::tests::make_test_physical_memory;
+        use crate::memory::{MemoryManager, PteKind};
+        use std::sync::Arc;
+
+        const POOL: u64 = 0x1000;
+        let ctx = Arc::new(make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x80000));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&pm)));
+        let tex_va: u64 = 0x2000_0000;
+        mm.map(0x10000, tex_va, 0x40000, PteKind::Pitch);
+        let write = |slot: u64, n: u32| {
+            let words: [u32; 8] = [
+                0x08 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16),
+                tex_va as u32 + n * 0x4000,
+                3 << 21,
+                0,
+                7 | (1 << 23),
+                7,
+                0,
+                0,
+            ];
+            for (i, w) in words.iter().enumerate() {
+                pm.write(POOL + slot * 0x20 + i as u64 * 4, &w.to_le_bytes());
+            }
+        };
+
+        let mut pool = super::TexturePool::new(Arc::clone(&ctx), Arc::clone(&pm), POOL, 15);
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+        for slot in 1..4 {
+            write(slot, 0);
+        }
+        ctx.advance_sequence();
+        let tex = pool.get(1, &mm, &mut cache).expect("resolved");
+        for slot in 2..4 {
+            let same = pool.get(slot, &mm, &mut cache).expect("resolved");
+            assert!(Arc::ptr_eq(&tex, &same));
+        }
+        assert_eq!(tex.reference_count(), 3);
+        assert!(tex.cache_node().is_none());
+
+        // Rewriting the page as it was drops nothing.
+        write(1, 0);
+        ctx.advance_sequence();
+        let seq = pool.modified_sequence_number();
+        assert_eq!(pool.check_modified(&mut cache), seq);
+        assert_eq!(tex.reference_count(), 3);
+
+        for slot in 1..4 {
+            write(slot, 1);
+        }
+        ctx.advance_sequence();
+        assert_ne!(pool.check_modified(&mut cache), seq);
+        assert!(!tex.is_disposed());
+        assert!(tex.cache_node().is_some());
+        assert_eq!(tex.reference_count(), 1, "only the cache refers to it");
+        for slot in 1..4 {
+            assert!(pool.cached_entry(slot).is_none());
+        }
+    }
+
+    #[test]
+    fn get_synced_entry_fuses_texture_and_descriptor_lookup() {
+        use std::sync::Arc;
+
+        use crate::engine::test_utils::MockRenderer;
+        use crate::gpu_context::GpuContext;
+        use crate::graphics_config::GraphicsConfig;
+        use crate::image::texture_cache::TextureCache;
+        use crate::memory::MemoryManager;
+        use crate::memory::physical_memory::tests::make_test_physical_memory;
+        use ryujinx_common::configuration::DirtyHacks;
+
+        let ctx = Arc::new(GpuContext::new(
+            MockRenderer,
+            GraphicsConfig::default(),
+            DirtyHacks::default(),
+        ));
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x80000));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&pm)));
+
+        let tex_va: u64 = 0x2000_0000;
+        mm.map(0x10000, tex_va, 0x10000, crate::memory::PteKind::Pitch);
+        let desc_words: [u32; 8] = [
+            0x08 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16),
+            tex_va as u32,
+            (((tex_va >> 32) as u32) & 0xFFFF) | (3 << 21),
+            0,
+            7 | (1 << 23),
+            7,
+            0,
+            0,
+        ];
+        let mut bytes = [0u8; 32];
+        for (i, w) in desc_words.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        pm.write(0x1000 + 3 * 0x20, &bytes);
+
+        let mut pool = super::TexturePool::new(Arc::clone(&ctx), Arc::clone(&pm), 0x1000, 15);
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+
+        // Out-of-range and empty slots return None.
+        assert!(pool.get_synced_entry(-1, &mm, &mut cache).is_none());
+        assert!(pool.get_synced_entry(16, &mm, &mut cache).is_none());
+        assert!(pool.get_synced_entry(0, &mm, &mut cache).is_none());
+
+        // Populated slot returns both texture and matching descriptor in one lookup.
+        let (tex, desc) = pool
+            .get_synced_entry(3, &mm, &mut cache)
+            .expect("slot 3 must resolve");
+        let tex_owned = Arc::clone(tex);
+        let desc_val = *desc;
+        assert_eq!(desc_val.word0, desc_words[0]);
+        assert_eq!(desc_val.word1, desc_words[1]);
+        assert_eq!(desc_val.word4, desc_words[4]);
+
+        // Subsequent call reuses the exact same cached Arc<Texture>.
+        let (tex2, desc2) = pool
+            .get_synced_entry(3, &mm, &mut cache)
+            .expect("slot 3 cached hit");
+        assert!(Arc::ptr_eq(&tex_owned, tex2));
+        assert_eq!(*desc2, desc_val);
+
+        // Disposing the cached texture causes `get_synced_entry` to re-resolve.
+        tex_owned.dispose_for_shutdown();
+        cache.remove_texture_from_cache(&tex_owned);
+        let (tex3, _) = pool
+            .get_synced_entry(3, &mm, &mut cache)
+            .expect("slot 3 must re-resolve after disposal");
+        assert!(!Arc::ptr_eq(&tex_owned, tex3));
+        assert!(!tex3.is_disposed());
+    }
+
+    #[test]
+    fn get_presynced_entry_deduplicates_touches_and_tracks_clean_dirty_gen() {
+        use std::sync::Arc;
+
+        use crate::engine::test_utils::MockRenderer;
+        use crate::gpu_context::GpuContext;
+        use crate::graphics_config::GraphicsConfig;
+        use crate::image::texture::{bump_global_texture_dirty_gen, global_texture_dirty_gen};
+        use crate::image::texture_cache::TextureCache;
+        use crate::memory::MemoryManager;
+        use crate::memory::physical_memory::tests::make_test_physical_memory;
+        use ryujinx_common::configuration::DirtyHacks;
+
+        let ctx = Arc::new(GpuContext::new(
+            MockRenderer,
+            GraphicsConfig::default(),
+            DirtyHacks::default(),
+        ));
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x80000));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&pm)));
+
+        let tex_va_a: u64 = 0x2000_0000;
+        let tex_va_b: u64 = 0x2001_0000;
+        mm.map(0x10000, tex_va_a, 0x10000, crate::memory::PteKind::Pitch);
+        mm.map(0x20000, tex_va_b, 0x10000, crate::memory::PteKind::Pitch);
+
+        let write_slot_desc = |slot: u64, va: u64| {
+            let desc_words: [u32; 8] = [
+                0x08 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16),
+                va as u32,
+                (((va >> 32) as u32) & 0xFFFF) | (3 << 21),
+                0,
+                7 | (1 << 23),
+                7,
+                0,
+                0,
+            ];
+            let mut bytes = [0u8; 32];
+            for (i, w) in desc_words.iter().enumerate() {
+                bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            pm.write(0x1000 + slot * 0x20, &bytes);
+        };
+        write_slot_desc(3, tex_va_a);
+
+        let mut pool = super::TexturePool::new(Arc::clone(&ctx), Arc::clone(&pm), 0x1000, 15);
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+
+        let g1 = global_texture_dirty_gen();
+        let tex_a = {
+            let mut entry = pool
+                .get_presynced_entry(3, 10, 1, g1, &mm, &mut cache)
+                .expect("slot 3 must resolve");
+            assert!(entry.resolved_cold);
+            assert!(entry.needs_sync, "newly installed slot must require sync");
+            assert_eq!(entry.texture.last_used_seq(), 10);
+            assert_eq!(entry.texture.last_used_frame(), 1);
+            entry.texture.synchronize_memory();
+            entry.mark_clean(g1);
+            Arc::clone(entry.texture)
+        };
+
+        // Repeat hit with the same (seq, frame, dirty_gen): skips sync and skips
+        // redundant touch_used_seq / touch_used_frame updates.
+        tex_a.touch_used_seq(77);
+        tex_a.touch_used_frame(77);
+        {
+            let entry = pool
+                .get_presynced_entry(3, 10, 1, g1, &mm, &mut cache)
+                .expect("slot 3 hot hit");
+            assert!(!entry.resolved_cold);
+            assert!(
+                !entry.needs_sync,
+                "clean slot at matching dirty_gen skips sync"
+            );
+            assert!(Arc::ptr_eq(&tex_a, entry.texture));
+            assert_eq!(
+                entry.texture.last_used_seq(),
+                77,
+                "same seq must skip redundant touch_used_seq"
+            );
+            assert_eq!(
+                entry.texture.last_used_frame(),
+                77,
+                "same frame must skip redundant touch_used_frame"
+            );
+        }
+
+        // Advancing seq touches seq once while still skipping frame touch and sync.
+        {
+            let entry = pool
+                .get_presynced_entry(3, 11, 1, g1, &mm, &mut cache)
+                .expect("slot 3 seq advance");
+            assert!(!entry.needs_sync);
+            assert_eq!(entry.texture.last_used_seq(), 11);
+            assert_eq!(entry.texture.last_used_frame(), 77);
+        }
+
+        // Advancing frame touches frame once while still skipping sync.
+        {
+            let entry = pool
+                .get_presynced_entry(3, 11, 2, g1, &mm, &mut cache)
+                .expect("slot 3 frame advance");
+            assert!(!entry.needs_sync);
+            assert_eq!(entry.texture.last_used_frame(), 2);
+        }
+
+        // Bumping global_texture_dirty_gen forces needs_sync back to true until marked clean.
+        bump_global_texture_dirty_gen();
+        let g2 = global_texture_dirty_gen();
+        assert_ne!(g1, g2);
+        {
+            let mut entry = pool
+                .get_presynced_entry(3, 11, 2, g2, &mm, &mut cache)
+                .expect("slot 3 after dirty_gen bump");
+            assert!(!entry.resolved_cold);
+            assert!(entry.needs_sync, "dirty_gen bump must require re-sync");
+            entry.texture.synchronize_memory();
+            entry.mark_clean(g2);
+        }
+        {
+            let entry = pool
+                .get_presynced_entry(3, 11, 2, g2, &mm, &mut cache)
+                .expect("slot 3 clean again at g2");
+            assert!(!entry.needs_sync);
+        }
+
+        // Overwriting the descriptor in slot 3 resets slot_meta so the new texture must re-sync.
+        write_slot_desc(3, tex_va_b);
+        ctx.advance_sequence();
+        let _ = pool.check_modified(&mut cache);
+        let tex_b = {
+            let mut entry = pool
+                .get_presynced_entry(3, 11, 2, g2, &mm, &mut cache)
+                .expect("slot 3 overwritten");
+            assert!(entry.resolved_cold);
+            assert!(entry.needs_sync, "overwritten slot must require sync");
+            assert!(!Arc::ptr_eq(&tex_a, entry.texture));
+            entry.texture.synchronize_memory();
+            entry.mark_clean(g2);
+            Arc::clone(entry.texture)
+        };
+
+        // Invalidating slot 3 via remove_from_pools + check_modified resets slot_meta.
+        tex_b.remove_from_pools();
+        let _ = pool.check_modified(&mut cache);
+        {
+            let entry = pool
+                .get_presynced_entry(3, 11, 2, g2, &mm, &mut cache)
+                .expect("slot 3 re-resolved after invalidation");
+            assert!(entry.resolved_cold);
+            assert!(entry.needs_sync, "invalidated slot must require sync");
+        }
+    }
+
+    #[test]
+    fn recent_descriptors_8192_avoids_256_stride_collisions() {
+        use std::sync::Arc;
+
+        use crate::gpu_context::tests::make_test_gpu_context;
+        use crate::image::texture_cache::TextureCache;
+        use crate::memory::physical_memory::tests::make_test_physical_memory;
+        use crate::memory::{MemoryManager, PteKind};
+
+        assert_eq!(super::RECENT_DESCRIPTORS_LEN, 8192);
+
+        const POOL: u64 = 0x1000;
+        let ctx = Arc::new(make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x100_0000));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&pm)));
+        let tex_va: u64 = 0x2000_0000;
+        mm.map(0x10000, tex_va, 0x80_0000, PteKind::Pitch);
+
+        let make_desc = |idx: u32| TextureDescriptor {
+            word0: 0x08 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16),
+            word1: tex_va as u32 + idx * 0x1000,
+            word4: 7 | (1 << 23),
+            word5: 7,
+            ..make_descriptor()
+        };
+
+        let mut pool = super::TexturePool::new(Arc::clone(&ctx), Arc::clone(&pm), POOL, 15);
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+
+        // Resolve one real live texture per descriptor so Weak refs stay valid.
+        let mut textures = Vec::with_capacity(512);
+        let mut descriptors = Vec::with_capacity(512);
+        for i in 0..512u32 {
+            let d = make_desc(i);
+            let words = [
+                d.word0, d.word1, d.word2, d.word3, d.word4, d.word5, d.word6, d.word7,
+            ];
+            let mut bytes = [0u8; 32];
+            for (k, w) in words.iter().enumerate() {
+                bytes[k * 4..k * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            pm.write(POOL + 0x20, &bytes);
+            ctx.advance_sequence();
+            let tex = pool.get(1, &mm, &mut cache).expect("texture resolves");
+            textures.push(tex);
+            descriptors.push(d);
+        }
+
+        let remap_gen = mm.remap_generation();
+        let same_gen = |_: &super::Texture<_>| -> bool { unreachable!("nothing was remapped") };
+        // Every 256-stride pair (i, i + 256) must coexist without evicting each other.
+        for i in 0..256usize {
+            pool.recent_descriptors.clear();
+            pool.recent_descriptors
+                .insert(descriptors[i], remap_gen, &textures[i], false);
+            pool.recent_descriptors.insert(
+                descriptors[i + 256],
+                remap_gen,
+                &textures[i + 256],
+                false,
+            );
+            let hit_a = pool
+                .recent_descriptors
+                .find(&descriptors[i], remap_gen, same_gen)
+                .map(|(t, _)| Arc::as_ptr(&t));
+            let hit_b = pool
+                .recent_descriptors
+                .find(&descriptors[i + 256], remap_gen, same_gen)
+                .map(|(t, _)| Arc::as_ptr(&t));
+            assert_eq!(hit_a, Some(Arc::as_ptr(&textures[i])));
+            assert_eq!(hit_b, Some(Arc::as_ptr(&textures[i + 256])));
+        }
+
+        // All 512 distinct descriptors are retained simultaneously, as they would need
+        // five in the same one of the 2048 sets to collide.
+        pool.recent_descriptors.clear();
+        for i in 0..512usize {
+            pool.recent_descriptors
+                .insert(descriptors[i], remap_gen, &textures[i], false);
+        }
+        for i in 0..512usize {
+            let hit = pool
+                .recent_descriptors
+                .find(&descriptors[i], remap_gen, same_gen);
+            assert!(hit.is_some_and(|(t, _)| Arc::ptr_eq(&t, &textures[i])));
+        }
+    }
+
+    /// A set keeps its four most recently inserted descriptors, giving up those of
+    /// textures that are gone first.
+    #[test]
+    fn recent_descriptors_evict_dead_then_oldest_entries() {
+        use crate::gpu_context::tests::make_test_gpu_context;
+        use crate::image::texture_cache::TextureCache;
+        use crate::memory::physical_memory::tests::make_test_physical_memory;
+        use crate::memory::{MemoryManager, PteKind};
+        use std::sync::Arc;
+
+        const POOL: u64 = 0x1000;
+        let ctx = Arc::new(make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x80000));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&pm)));
+        mm.map(0x10000, 0x2000_0000, 0x40000, PteKind::Pitch);
+        pm.write(POOL + 4, &0x2000_0000u32.to_le_bytes());
+        let word0: u32 = 0x08 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16);
+        pm.write(POOL, &word0.to_le_bytes());
+        pm.write(POOL + 8, &(3u32 << 21).to_le_bytes());
+        pm.write(POOL + 16, &(7u32 | (1 << 23)).to_le_bytes());
+        pm.write(POOL + 20, &7u32.to_le_bytes());
+        ctx.advance_sequence();
+        let mut pool = super::TexturePool::new(Arc::clone(&ctx), Arc::clone(&pm), POOL, 15);
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+        let tex = pool.get(0, &mm, &mut cache).expect("resolved");
+
+        // Six descriptors that share the first one's set.
+        let mut descriptors = vec![make_descriptor()];
+        let set = super::RecentDescriptors::<crate::engine::test_utils::MockRenderer>::set_index(
+            &descriptors[0],
+        );
+        descriptors.extend(
+            (1u32..)
+                .map(|word1| TextureDescriptor {
+                    word1,
+                    ..make_descriptor()
+                })
+                .filter(|d| {
+                    super::RecentDescriptors::<crate::engine::test_utils::MockRenderer>::set_index(
+                        d,
+                    ) == set
+                })
+                .take(5),
+        );
+
+        let recent = &mut pool.recent_descriptors;
+        recent.clear();
+        for d in &descriptors[..4] {
+            recent.insert(*d, 1, &tex, false);
+        }
+        // Inserting one again makes it the most recent one, without a duplicate.
+        recent.insert(descriptors[0], 1, &tex, true);
+        let hits = |recent: &mut super::RecentDescriptors<_>| -> Vec<bool> {
+            let found = descriptors.iter().map(|d| recent.find(d, 1, |_| false));
+            found.map(|found| found.is_some()).collect()
+        };
+        assert_eq!(hits(recent), [true, true, true, true, false, false]);
+        assert!(
+            recent
+                .find(&descriptors[0], 1, |_| false)
+                .is_some_and(|(_, is_partially_mapped)| is_partially_mapped)
+        );
+        recent.insert(descriptors[4], 1, &tex, false);
+        assert_eq!(hits(recent), [true, false, true, true, true, false]);
+
+        // The entry of a texture that is gone makes room for the next one.
+        let dead = recent.0[set][1].as_mut().expect("occupied");
+        assert_eq!(dead.descriptor, descriptors[0]);
+        dead.texture = std::sync::Weak::new();
+        recent.insert(descriptors[5], 1, &tex, false);
+        assert_eq!(hits(recent), [false, false, true, true, true, true]);
+    }
+
+    #[test]
+    fn slot_version_bumps_on_install_descriptor_change_invalidation_and_dispose() {
+        use crate::gpu_context::tests::make_test_gpu_context;
+        use crate::image::texture_cache::TextureCache;
+        use crate::memory::physical_memory::tests::make_test_physical_memory;
+        use crate::memory::{MemoryManager, PteKind};
+        use std::sync::Arc;
+
+        const POOL: u64 = 0x1000;
+        const VA_BASE: u64 = 0x10_0000;
+
+        let ctx = Arc::new(make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x4_0000));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&pm)));
+        mm.map(0, VA_BASE, 0x4_0000, PteKind::Pitch);
+
+        let write_desc = |slot: u64, tex_off: u64| {
+            let tex_va = VA_BASE + 0x8000 + tex_off;
+            let words: [u32; 8] = [
+                0x08 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16),
+                tex_va as u32,
+                0,
+                0,
+                7 | (1 << 23),
+                7,
+                0,
+                0,
+            ];
+            let mut bytes = [0u8; 32];
+            for (k, w) in words.iter().enumerate() {
+                bytes[k * 4..k * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            pm.write(POOL + slot * 0x20, &bytes);
+        };
+
+        let mut pool = super::TexturePool::new(Arc::clone(&ctx), Arc::clone(&pm), POOL, 7);
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+
+        assert_eq!(pool.slot_version_unchecked(2), 0);
+        assert_eq!(pool.slot_version_unchecked(99), 0);
+
+        write_desc(2, 0x0);
+        ctx.advance_sequence();
+        pool.check_modified(&mut cache);
+        let cur_seq = ctx.sequence_number();
+        let cur_dirty = crate::image::texture::global_texture_dirty_gen();
+        let (v1, tex1) = {
+            let e = pool
+                .get_presynced_entry(2, cur_seq, 1, cur_dirty, &mm, &mut cache)
+                .expect("slot 2 resolves");
+            (e.slot_version, Arc::clone(e.texture))
+        };
+        assert_ne!(v1, 0);
+        assert_eq!(pool.slot_version_unchecked(2), v1);
+
+        // Repeat lookup leaves slot_version unchanged.
+        let v1_again = pool
+            .get_presynced_entry(2, cur_seq, 1, cur_dirty, &mm, &mut cache)
+            .expect("slot 2 cached")
+            .slot_version;
+        assert_eq!(v1_again, v1);
+
+        // Overwriting descriptor in guest RAM + check_modified bumps slot_version.
+        write_desc(2, 0x1000);
+        ctx.advance_sequence();
+        pool.check_modified(&mut cache);
+        let v2_cleared = pool.slot_version_unchecked(2);
+        assert_ne!(v2_cleared, v1);
+
+        let cur_seq = ctx.sequence_number();
+        let (v3, tex2) = {
+            let e = pool
+                .get_presynced_entry(2, cur_seq, 2, cur_dirty, &mm, &mut cache)
+                .expect("slot 2 re-resolves");
+            (e.slot_version, Arc::clone(e.texture))
+        };
+        assert_ne!(v3, v2_cleared);
+        assert!(!Arc::ptr_eq(&tex1, &tex2));
+
+        // Cross-thread pool invalidation bumps slot_version.
+        tex2.remove_from_pools();
+        pool.check_modified(&mut cache);
+        let v4 = pool.slot_version_unchecked(2);
+        assert_ne!(v4, v3);
+
+        // Dispose resets all slot versions to 0.
+        pool.dispose();
+        assert_eq!(pool.slot_version_unchecked(2), 0);
+    }
+
+    #[test]
+    fn empty_slots_tell_what_descriptor_they_have() {
+        use crate::gpu_context::tests::make_test_gpu_context;
+        use crate::image::texture_cache::TextureCache;
+        use crate::memory::physical_memory::tests::make_test_physical_memory;
+        use crate::memory::{MemoryManager, PteKind};
+        use std::sync::Arc;
+
+        const POOL: u64 = 0x1000;
+        const TEX_VA: u64 = 0x2000_0000;
+        const ALIAS_VA: u64 = 0x3000_0000;
+        let ctx = Arc::new(make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x80000));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&pm)));
+        mm.map(0x10000, TEX_VA, 0x4000, PteKind::Pitch);
+        mm.map(0x10000, ALIAS_VA, 0x4000, PteKind::Pitch);
+        // 32x64 RGBA8 block-linear 2D texture, which takes two pages.
+        let descriptor = |va: u64| TextureDescriptor {
+            word0: 0x08 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16),
+            word1: va as u32,
+            word4: 31 | (1 << 23),
+            word5: 63,
+            ..make_descriptor()
+        };
+        let write = |slot: u64, d: TextureDescriptor| {
+            let words = super::descriptor_words(&d);
+            assert_eq!(super::descriptor_from_words(&words), d);
+            pm.write(POOL + slot * 0x20, &words.map(u64::to_le_bytes).concat());
+            ctx.advance_sequence();
+            words
+        };
+
+        let mut pool = super::TexturePool::new(Arc::clone(&ctx), Arc::clone(&pm), POOL, 15);
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+        for id in [-1, 16, i32::MAX] {
+            assert!(!pool.slot_is_empty(id));
+            assert_eq!(pool.read_descriptor_words(id), None);
+        }
+
+        let words = write(1, descriptor(TEX_VA));
+        let alias = write(2, descriptor(ALIAS_VA));
+        assert!(pool.slot_is_empty(1));
+        assert_eq!(pool.read_descriptor_words(1), Some(words));
+        let tex = pool.get(1, &mm, &mut cache).expect("resolved");
+        assert!(!pool.slot_is_empty(1));
+        write(1, descriptor(ALIAS_VA));
+        pool.check_modified(&mut cache);
+        assert!(pool.slot_is_empty(1));
+        assert_eq!(pool.read_descriptor_words(1), Some(alias));
+
+        // One that is known not to have a texture has none to compare either.
+        write(1, TextureDescriptor::default());
+        assert!(pool.get(1, &mm, &mut cache).is_none());
+        assert!(pool.slot_is_empty(1));
+        assert_eq!(pool.read_descriptor_words(1), None);
+
+        // Both addresses lead to the texture, until one of its pages is somewhere else.
+        let is_unchanged =
+            |words: &[u64; 4]| pool.is_descriptor_mapping_unchanged(words, &tex, &mm);
+        assert!(is_unchanged(&words) && is_unchanged(&alias));
+        mm.map(0x70000, 0x1000_0000, 0x1000, PteKind::Pitch);
+        assert!(is_unchanged(&words) && is_unchanged(&alias));
+        mm.map(0x60000, ALIAS_VA + 0x1000, 0x1000, PteKind::Pitch);
+        assert!(is_unchanged(&words) && !is_unchanged(&alias));
+        mm.unmap(TEX_VA + 0x1000, 0x1000);
+        assert!(!is_unchanged(&words));
+    }
+
+    #[test]
+    fn direct_scan_skips_texture_buffers_until_requested() {
+        use crate::gpu_context::tests::make_test_gpu_context;
+        use crate::image::texture_cache::TextureCache;
+        use crate::memory::physical_memory::tests::make_test_physical_memory;
+        use crate::memory::{MemoryManager, PteKind};
+        use std::sync::Arc;
+
+        const POOL: u64 = 0x1000;
+        const VA_BASE: u64 = 0x2000_0000;
+
+        let ctx = Arc::new(make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x8_0000));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&pm)));
+        mm.map(0x1_0000, VA_BASE, 0x4_0000, PteKind::Pitch);
+
+        let desc_2d = |va: u64| TextureDescriptor {
+            word0: 0x08 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16),
+            word1: va as u32,
+            word2: 3 << 21,
+            word4: 7 | (1 << 23),
+            word5: 7,
+            ..make_descriptor()
+        };
+        let desc_tbo = |va: u64| TextureDescriptor {
+            word0: 0x08 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16),
+            word1: va as u32,
+            word2: 0,
+            word4: 63 | (6 << 23),
+            word5: 0,
+            ..make_descriptor()
+        };
+        let write = |slot: u64, d: TextureDescriptor| {
+            let words = super::descriptor_words(&d);
+            pm.write(POOL + slot * 0x20, &words.map(u64::to_le_bytes).concat());
+            ctx.advance_sequence();
+        };
+
+        let mut pool = super::TexturePool::new(Arc::clone(&ctx), Arc::clone(&pm), POOL, 15);
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+
+        write(2, desc_2d(VA_BASE));
+        write(5, desc_tbo(VA_BASE + 0x4000));
+
+        let mask_2d = super::direct_wanted_mask_for_array(Target::Texture2D);
+        let mask_tbo = super::direct_wanted_mask_for_array(Target::TextureBuffer);
+
+        // Direct scan without TextureBuffer target bit skips slot 5's TextureBuffer.
+        let initial = pool.scan_populated_direct_ref(16, mask_2d, &mm, &mut cache);
+        assert_eq!(
+            initial.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+            [2],
+            "direct scan with 2D mask must skip TextureBuffer slots"
+        );
+        assert!(pool.get_cached_texture(5).is_none());
+        assert_eq!(
+            pool.direct_wanted_targets_mask & super::direct_target_bit(Target::TextureBuffer),
+            0
+        );
+
+        // Rotating transient TextureBuffer descriptors in empty slots must not
+        // mark `any_changed` or bump `modified_sequence_number`.
+        let seq_before = pool.modified_sequence_number();
+        write(5, desc_tbo(VA_BASE + 0x5000));
+        write(6, desc_tbo(VA_BASE + 0x6000));
+        let seq_after = pool.check_modified(&mut cache);
+        assert_eq!(
+            seq_after, seq_before,
+            "rotating empty TextureBuffer slots must not bump modified_sequence_number"
+        );
+        assert_eq!(pool.direct_dirty_slots_vec(), []);
+
+        // Lazy single-slot `get` still resolves TextureBuffer descriptors cleanly.
+        let tbo5 = pool
+            .get(5, &mm, &mut cache)
+            .expect("single-slot TBO resolves");
+        assert_eq!(tbo5.info().target, Target::TextureBuffer);
+        assert_eq!(
+            pool.scan_populated_direct_ref(16, mask_2d, &mm, &mut cache)
+                .iter()
+                .map(|(s, _)| *s)
+                .collect::<Vec<_>>(),
+            [2],
+            "cached single-slot TextureBuffer must not leak into non-buffer direct scan"
+        );
+
+        // Overwriting a previously non-empty 2D slot with a TextureBuffer must
+        // still drop the old 2D texture and remove it from `direct_populated`.
+        write(2, desc_tbo(VA_BASE + 0x7000));
+        let seq_drop = pool.check_modified(&mut cache);
+        assert!(
+            seq_drop > seq_before,
+            "overwriting a live 2D texture slot with a TextureBuffer must invalidate it"
+        );
+        assert!(
+            pool.scan_populated_direct_ref(16, mask_2d, &mm, &mut cache)
+                .is_empty(),
+            "removed 2D slot must drop out of direct_populated"
+        );
+
+        // The instant a caller adds the TextureBuffer bit, all TBO slots populate.
+        let with_bufs = pool.scan_populated_direct_ref(16, mask_tbo, &mm, &mut cache);
+        assert_eq!(
+            with_bufs.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+            [2, 5, 6],
+            "direct scan requesting TextureBuffer must populate all TextureBuffer slots"
+        );
+        assert_ne!(
+            pool.direct_wanted_targets_mask & super::direct_target_bit(Target::TextureBuffer),
+            0
+        );
+    }
+
+    #[test]
+    fn volatile_page_shadow_detects_single_slot_change_without_full_page_rehash() {
+        use crate::gpu_context::tests::make_test_gpu_context;
+        use crate::image::texture_cache::TextureCache;
+        use crate::memory::physical_memory::tests::make_test_physical_memory;
+        use crate::memory::{MemoryManager, PteKind};
+        use std::sync::Arc;
+
+        const POOL: u64 = 0x1000;
+        const VA_BASE: u64 = 0x2000_0000;
+
+        let ctx = Arc::new(make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x8_0000));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&pm)));
+        mm.map(0x1_0000, VA_BASE, 0x4_0000, PteKind::Pitch);
+
+        let desc_2d = |va: u64| TextureDescriptor {
+            word0: 0x08 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16),
+            word1: va as u32,
+            word2: 3 << 21,
+            word4: 7 | (1 << 23),
+            word5: 7,
+            ..make_descriptor()
+        };
+        let encode =
+            |d: TextureDescriptor| super::descriptor_words(&d).map(u64::to_le_bytes).concat();
+
+        // Use a full 4 KiB (128-slot) pool page so `is_full_aligned_page` is true.
+        let mut pool = super::TexturePool::new(Arc::clone(&ctx), Arc::clone(&pm), POOL, 127);
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+
+        // Establish initial tracking, then trigger enough write faults on page 0
+        // to promote it to volatile and initialize `volatile_page_shadows[0]`.
+        pool.check_modified(&mut cache);
+        for step in 0..(u64::from(super::TEXTURE_POOL_VOLATILE_THRESHOLD) + 4) {
+            pm.write(POOL + 3 * 0x20, &encode(desc_2d(VA_BASE + step * 0x1000)));
+            ctx.advance_sequence();
+            pool.check_modified(&mut cache);
+            if pool.has_volatile_pages() {
+                break;
+            }
+        }
+        assert!(
+            pool.has_volatile_pages(),
+            "repeated writes to page 0 must promote it to volatile"
+        );
+        assert!(
+            pool.volatile_shadows.has_page(0),
+            "first volatile sweep must initialize the 4 KiB flat-slab page shadow"
+        );
+        assert_eq!(
+            pool.full_page_hashes[0], 0,
+            "volatile shadow path must bypass full-page hashing"
+        );
+
+        // Populate slots 3 and 7 via direct scan (untracked writes simulate CPU
+        // writes to an already-volatile unprotected pool page).
+        let mask_2d = super::direct_wanted_mask_for_array(Target::Texture2D);
+        pm.write_untracked(POOL + 3 * 0x20, &encode(desc_2d(VA_BASE + 0x1_0000)));
+        pm.write_untracked(POOL + 7 * 0x20, &encode(desc_2d(VA_BASE + 0x1_2000)));
+        ctx.bump_guest_pool_barrier_gen();
+        let initial = pool.scan_populated_direct_ref(128, mask_2d, &mm, &mut cache);
+        assert_eq!(initial.iter().map(|(s, _)| *s).collect::<Vec<_>>(), [3, 7]);
+        let tex3 = Arc::clone(&initial[0].1);
+        let tex7 = Arc::clone(&initial[1].1);
+
+        // Unchanged volatile page: advancing barrier gen and sweeping must skip
+        // in one pass with zero modifications and zero full-page rehash.
+        ctx.bump_guest_pool_barrier_gen();
+        let changed_noop = pool.sync_volatile_for_direct(
+            ctx.guest_tex_pool_barrier_gen(),
+            128,
+            ctx.frame_number(),
+            &mut cache,
+        );
+        assert!(
+            !changed_noop,
+            "unchanged volatile page must skip cleanly via 4 KiB shadow"
+        );
+        assert_eq!(pool.full_page_hashes[0], 0);
+        assert!(
+            pool.get_cached_texture(3)
+                .is_some_and(|t| Arc::ptr_eq(t, &tex3))
+        );
+        assert!(
+            pool.get_cached_texture(7)
+                .is_some_and(|t| Arc::ptr_eq(t, &tex7))
+        );
+
+        // Mutate ONLY slot 7 (one 32-byte descriptor) and sweep.
+        pm.write_untracked(POOL + 7 * 0x20, &encode(desc_2d(VA_BASE + 0x1_4000)));
+        ctx.bump_guest_pool_barrier_gen();
+        let changed_one = pool.sync_volatile_for_direct(
+            ctx.guest_tex_pool_barrier_gen(),
+            128,
+            ctx.frame_number(),
+            &mut cache,
+        );
+        assert!(changed_one);
+        assert_eq!(pool.full_page_hashes[0], 0);
+        assert_eq!(
+            pool.direct_dirty_slots_vec(),
+            [7],
+            "single 32B slot mutation must detect ONLY exact slot 7"
+        );
+        assert!(
+            pool.get_cached_texture(3)
+                .is_some_and(|t| Arc::ptr_eq(t, &tex3)),
+            "untouched sibling slot 3 must remain intact"
+        );
+        assert!(pool.get_cached_texture(7).is_none());
+
+        let updated = pool.scan_populated_direct_ref(128, mask_2d, &mm, &mut cache);
+        assert_eq!(updated.iter().map(|(s, _)| *s).collect::<Vec<_>>(), [3, 7]);
+        assert!(Arc::ptr_eq(&updated[0].1, &tex3));
+        assert!(!Arc::ptr_eq(&updated[1].1, &tex7));
+
+        // Lazy single-slot validation must update the volatile shadow in-place
+        // so a subsequent direct volatile sweep does not re-dirty slot 7.
+        pm.write_untracked(POOL + 7 * 0x20, &encode(desc_2d(VA_BASE + 0x1_6000)));
+        ctx.bump_guest_pool_barrier_gen();
+        let barrier_gen = ctx.guest_tex_pool_barrier_gen();
+        assert!(pool.validate_slot_volatile(7, barrier_gen, &mut cache));
+        assert!(
+            !pool.sync_volatile_for_direct(barrier_gen, 128, ctx.frame_number(), &mut cache),
+            "shadow already updated in-place by validate_slot_volatile"
+        );
+        assert_eq!(pool.full_page_hashes[0], 0);
+
+        // Exercise O(1) non-append incremental insertions (slots 10..20 alongside slot 100).
+        pm.write_untracked(POOL + 100 * 0x20, &encode(desc_2d(VA_BASE + 0x1_8000)));
+        ctx.bump_guest_pool_barrier_gen();
+        let with_tail = pool.scan_populated_direct_ref(128, mask_2d, &mm, &mut cache);
+        let mut tail_slots: Vec<i32> = with_tail.iter().map(|(s, _)| *s).collect();
+        tail_slots.sort_unstable();
+        assert_eq!(tail_slots, [3, 7, 100]);
+        for slot in 10u64..20 {
+            pm.write_untracked(
+                POOL + slot * 0x20,
+                &encode(desc_2d(VA_BASE + 0x2_0000 + (slot - 10) * 0x1000)),
+            );
+        }
+        ctx.bump_guest_pool_barrier_gen();
+        let merged = pool.scan_populated_direct_ref(128, mask_2d, &mm, &mut cache);
+        let mut merged_slots: Vec<i32> = merged.iter().map(|(s, _)| *s).collect();
+        merged_slots.sort_unstable();
+        assert_eq!(
+            merged_slots,
+            [3, 7, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 100]
+        );
+        for &slot in &merged_slots {
+            assert!(
+                pool.direct_texture(slot).is_some(),
+                "O(1) direct_texture must resolve populated slot {slot}"
+            );
+        }
+        assert!(pool.direct_texture(99).is_none());
+    }
+
+    #[test]
+    fn diff_volatile_page_scalar_matches_bytes_and_updates_shadow() {
+        use std::sync::atomic::AtomicU64;
+
+        let make_guest = |base: &[u64; 512]| -> Box<[AtomicU64; 512]> {
+            let v: Vec<AtomicU64> = base.iter().map(|&w| AtomicU64::new(w.to_le())).collect();
+            v.into_boxed_slice().try_into().expect("512 words")
+        };
+
+        let mut base = [0u64; 512];
+        for (i, w) in base.iter_mut().enumerate() {
+            *w = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A_1234_5678;
+        }
+
+        // Test patterns: unchanged, single-slot edges (0, 1, 2, 3, 7, 127),
+        // multi-block sparse changes, and full 128-slot mutation.
+        let all_slots: Vec<usize> = (0..128).collect();
+        let patterns: [&[usize]; 6] = [
+            &[],
+            &[0],
+            &[3, 7, 127],
+            &[1, 2, 15, 16, 63, 64, 124, 125, 126, 127],
+            &[0, 4, 8, 12, 31, 32, 95, 96, 120, 127],
+            &all_slots,
+        ];
+
+        for changed_expected in patterns {
+            let mut mutated = base;
+            for (k, &slot) in changed_expected.iter().enumerate() {
+                mutated[slot * 4 + (k & 3)] ^= 1u64 << ((k * 7) & 63);
+            }
+            let guest = make_guest(&mutated);
+            let mut bytes = [0u8; 4096];
+            for (i, &w) in mutated.iter().enumerate() {
+                bytes[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+            }
+
+            let mut shadow_scalar = base;
+            let mut slots_scalar = [0u8; 128];
+            let n_scalar =
+                super::diff_volatile_page_scalar(&guest, &mut shadow_scalar, &mut slots_scalar);
+            let expected_u8: Vec<u8> = changed_expected.iter().map(|&s| s as u8).collect();
+            assert_eq!(&slots_scalar[..n_scalar], expected_u8.as_slice());
+            assert_eq!(shadow_scalar, mutated);
+
+            let mut shadow_dispatched = base;
+            let mut slots_dispatched = [0u8; 128];
+            let n_dispatched =
+                super::diff_volatile_page(&guest, &mut shadow_dispatched, &mut slots_dispatched);
+            assert_eq!(n_dispatched, n_scalar);
+            assert_eq!(&slots_dispatched[..n_dispatched], &slots_scalar[..n_scalar]);
+            assert_eq!(shadow_dispatched, shadow_scalar);
+
+            let mut shadow_bytes = base;
+            let mut slots_bytes = [0u8; 128];
+            let n_bytes =
+                super::diff_volatile_page_bytes(&bytes, &mut shadow_bytes, &mut slots_bytes);
+            assert_eq!(n_bytes, n_scalar);
+            assert_eq!(&slots_bytes[..n_bytes], &slots_scalar[..n_scalar]);
+            assert_eq!(shadow_bytes, shadow_scalar);
+
+            // Second call against already-updated shadow must report 0 changes.
+            assert_eq!(
+                super::diff_volatile_page(&guest, &mut shadow_dispatched, &mut slots_dispatched),
+                0
+            );
+        }
+
+        // Verify slab slot recycling via `clear_page` -> `alloc_page`.
+        let mut slab = super::VolatileShadowSlab::new(4);
+        assert!(!slab.has_page(2));
+        {
+            let p = slab.alloc_page(2).expect("alloc page 2");
+            p[0] = 0xDEAD_BEEF;
+        }
+        assert!(slab.has_page(2));
+        assert_eq!(slab.slab.len(), 1);
+        slab.clear_page(2);
+        assert!(!slab.has_page(2));
+        assert!(slab.alloc_page(3).is_some());
+        assert_eq!(slab.slab.len(), 1, "cleared slab slot must be recycled");
+        slab.reset();
+        assert!(!slab.has_page(3));
+        assert_eq!(slab.slab.len(), 0);
+    }
+
+    #[test]
+    fn direct_populated_o1_swap_remove_and_backing_page_cache_parity() {
+        use crate::gpu_context::tests::make_test_gpu_context;
+        use crate::image::texture_cache::TextureCache;
+        use crate::memory::physical_memory::tests::make_test_physical_memory;
+        use crate::memory::{MemoryManager, PteKind};
+        use std::sync::Arc;
+
+        const POOL: u64 = 0x1000;
+        const VA_BASE: u64 = 0x2000_0000;
+
+        let ctx = Arc::new(make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x8_0000));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&pm)));
+        mm.map(0x1_0000, VA_BASE, 0x4_0000, PteKind::Pitch);
+
+        let desc_2d = |va: u64| TextureDescriptor {
+            word0: 0x08 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16),
+            word1: va as u32,
+            word2: 3 << 21,
+            word4: 7 | (1 << 23),
+            word5: 7,
+            ..make_descriptor()
+        };
+        let write = |slot: u64, d: TextureDescriptor| {
+            let words = super::descriptor_words(&d);
+            pm.write(POOL + slot * 0x20, &words.map(u64::to_le_bytes).concat());
+            ctx.advance_sequence();
+        };
+        let clear = |slot: u64| {
+            pm.write(POOL + slot * 0x20, &[0u8; 32]);
+            ctx.advance_sequence();
+        };
+
+        let mut pool = super::TexturePool::new(Arc::clone(&ctx), Arc::clone(&pm), POOL, 127);
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+
+        for (i, slot) in [2u64, 5, 10, 40, 100].iter().enumerate() {
+            write(*slot, desc_2d(VA_BASE + (i as u64) * 0x1000));
+        }
+        let mask_2d = super::direct_wanted_mask_for_array(Target::Texture2D);
+        let init = pool.scan_populated_direct_ref(128, mask_2d, &mm, &mut cache);
+        assert_eq!(
+            init.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+            [2, 5, 10, 40, 100]
+        );
+        let tex10 = Arc::clone(pool.direct_texture(10).expect("slot 10 populated"));
+
+        // Remove head (2) and middle (10) via O(1) swap_remove, replace 5, insert 7.
+        clear(2);
+        clear(10);
+        write(5, desc_2d(VA_BASE + 0x1_0000));
+        write(7, desc_2d(VA_BASE + 0x1_1000));
+        let _ = pool.scan_populated_direct_ref(128, mask_2d, &mm, &mut cache);
+        assert!(pool.direct_texture(2).is_none());
+        assert!(pool.direct_texture(10).is_none());
+        assert!(pool.direct_texture(5).is_some());
+        assert!(pool.direct_texture(7).is_some());
+        assert!(pool.direct_texture(40).is_some());
+        assert!(pool.direct_texture(100).is_some());
+        assert!(!Arc::ptr_eq(
+            pool.direct_texture(5).expect("slot 5 present"),
+            &tex10
+        ));
+
+        // Verify `direct_slot_to_pos` matches every element of `direct_populated`.
+        for (pos, (slot_i32, tex)) in pool.direct_populated.iter().enumerate() {
+            let slot_i32 = *slot_i32;
+            assert_eq!(pool.direct_slot_to_pos[slot_i32 as usize], pos as u32);
+            assert!(Arc::ptr_eq(
+                pool.direct_texture(slot_i32)
+                    .expect("direct_texture matches direct_populated"),
+                tex
+            ));
+        }
+
+        // `scan_populated_direct(limit)` must filter accurately even when unordered.
+        let mut bounded: Vec<i32> = pool
+            .scan_populated_direct(50, &mm, &mut cache)
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        bounded.sort_unstable();
+        assert_eq!(bounded, [5, 7, 40]);
+
+        // Disposing resets `direct_slot_to_pos`, `direct_populated`, and `backing_pages`.
+        pool.dispose();
+        assert_eq!(pool.direct_populated.len(), 0);
+        assert!(pool.direct_texture(5).is_none());
+        assert!(pool.backing_pages.ptrs.iter().all(Option::is_none));
+        assert!(pool.backing_pages.probed.iter().all(|&w| w == 0));
+        assert_eq!(pool.backing_pages.cached_cpu_remap_gen, 0);
+    }
+
+    #[test]
+    fn sequential_lazy_vol_page_sweep_and_cpu_va_remap_soundness() {
+        use crate::gpu_context::tests::make_test_gpu_context;
+        use crate::image::texture_cache::TextureCache;
+        use crate::memory::physical_memory::{CpuMemoryBackend, PhysicalMemory};
+        use crate::memory::{MemoryManager, PteKind};
+        use parking_lot::RwLock;
+        use ryujinx_memory::range::HostMemoryRange;
+        use ryujinx_memory::tracking::{
+            MemoryTracking, MultiRegionHandle, RegionFlags, RegionHandle, SmartMultiRegionHandle,
+            TrackableMemory,
+        };
+        use ryujinx_memory::writable_region::WritableRegion;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        struct NoopTrackable;
+        impl TrackableMemory for NoopTrackable {
+            fn is_range_mapped(&self, _va: u64, _size: u64) -> bool {
+                true
+            }
+            fn tracking_reprotect(
+                &self,
+                _va: u64,
+                _size: u64,
+                _perm: ryujinx_memory::MemoryPermission,
+                _guest: bool,
+            ) {
+            }
+        }
+
+        struct RemappableBackingMem {
+            backing: Box<[AtomicU64]>,
+            page_map: RwLock<Vec<u64>>,
+            cpu_remap_gen: AtomicU64,
+            report_remap_gen: AtomicBool,
+            tracking: MemoryTracking,
+        }
+
+        impl RemappableBackingMem {
+            fn new(guest_pages: usize, backing_pages: usize) -> Self {
+                let backing: Vec<AtomicU64> = (0..backing_pages * 512)
+                    .map(|_| AtomicU64::new(0))
+                    .collect();
+                let tracking = MemoryTracking::new(Box::new(NoopTrackable), 4096, false);
+                tracking.map(0, (guest_pages as u64) * 4096);
+                Self {
+                    backing: backing.into_boxed_slice(),
+                    page_map: RwLock::new((0..guest_pages as u64).collect()),
+                    cpu_remap_gen: AtomicU64::new(1),
+                    report_remap_gen: AtomicBool::new(true),
+                    tracking,
+                }
+            }
+
+            fn write_word_raw(&self, backing_page: u64, word_idx: usize, val: u64) {
+                self.backing[(backing_page as usize) * 512 + word_idx]
+                    .store(val.to_le(), Ordering::Relaxed);
+            }
+
+            fn remap_guest_page(&self, guest_page: usize, backing_page: u64) {
+                self.page_map.write()[guest_page] = backing_page;
+                self.cpu_remap_gen.fetch_add(1, Ordering::Release);
+            }
+
+            fn copy_bytes_in(&self, va: u64, data: &[u8]) {
+                let map = self.page_map.read();
+                for (i, &b) in data.iter().enumerate() {
+                    let cur = va + (i as u64);
+                    let gp = (cur / 4096) as usize;
+                    let bp = map[gp] as usize;
+                    let off = (cur % 4096) as usize;
+                    let word_idx = bp * 512 + (off / 8);
+                    let shift = (off % 8) * 8;
+                    let cur_w = u64::from_le(self.backing[word_idx].load(Ordering::Relaxed));
+                    let next_w = (cur_w & !(0xFFu64 << shift)) | (u64::from(b) << shift);
+                    self.backing[word_idx].store(next_w.to_le(), Ordering::Relaxed);
+                }
+            }
+
+            fn copy_bytes_out(&self, va: u64, data: &mut [u8]) {
+                let map = self.page_map.read();
+                for (i, dst) in data.iter_mut().enumerate() {
+                    let cur = va + (i as u64);
+                    let gp = (cur / 4096) as usize;
+                    let bp = map[gp] as usize;
+                    let off = (cur % 4096) as usize;
+                    let word_idx = bp * 512 + (off / 8);
+                    let shift = (off % 8) * 8;
+                    let cur_w = u64::from_le(self.backing[word_idx].load(Ordering::Relaxed));
+                    *dst = ((cur_w >> shift) & 0xFF) as u8;
+                }
+            }
+        }
+
+        struct SharedBackingMem(Arc<RemappableBackingMem>);
+
+        impl CpuMemoryBackend for SharedBackingMem {
+            fn read(&self, va: u64, data: &mut [u8]) {
+                self.0.copy_bytes_out(va, data);
+            }
+            fn write(&self, va: u64, data: &[u8]) {
+                self.0.copy_bytes_in(va, data);
+                let _ = self.0.tracking.virtual_memory_event(
+                    va,
+                    data.len() as u64,
+                    true,
+                    false,
+                    None,
+                    false,
+                );
+            }
+            fn write_untracked(&self, va: u64, data: &[u8]) {
+                self.0.copy_bytes_in(va, data);
+            }
+            fn get_span(&self, va: u64, size: usize, _tracked: bool) -> Vec<u8> {
+                let mut out = vec![0u8; size];
+                self.0.copy_bytes_out(va, &mut out);
+                out
+            }
+            fn get_host_regions(&self, _va: u64, _size: u64) -> Vec<HostMemoryRange> {
+                Vec::new()
+            }
+            fn is_mapped(&self, va: u64) -> bool {
+                ((va / 4096) as usize) < self.0.page_map.read().len()
+            }
+            fn signal_memory_tracking(
+                &self,
+                va: u64,
+                size: u64,
+                write: bool,
+                precise: bool,
+                exempt_id: Option<i32>,
+            ) {
+                let _ = self
+                    .0
+                    .tracking
+                    .virtual_memory_event(va, size, write, precise, exempt_id, false);
+            }
+            fn get_writable_region(&self, va: u64, size: usize, _tracked: bool) -> WritableRegion {
+                WritableRegion::unmanaged(self.get_span(va, size, false))
+            }
+            fn write_with_redundancy_check(&self, va: u64, data: &[u8]) -> bool {
+                self.write(va, data);
+                true
+            }
+            fn begin_tracking(
+                &self,
+                address: u64,
+                size: u64,
+                id: i32,
+                flags: RegionFlags,
+            ) -> RegionHandle {
+                self.0.tracking.begin_tracking(address, size, id, flags)
+            }
+            fn begin_granular_tracking(
+                &self,
+                address: u64,
+                size: u64,
+                handles: Option<Vec<RegionHandle>>,
+                granularity: u64,
+                id: i32,
+                flags: RegionFlags,
+            ) -> MultiRegionHandle {
+                self.0.tracking.begin_granular_tracking(
+                    address,
+                    size,
+                    handles,
+                    granularity,
+                    id,
+                    flags,
+                )
+            }
+            fn begin_smart_granular_tracking(
+                &self,
+                address: u64,
+                size: u64,
+                granularity: u64,
+                id: i32,
+            ) -> SmartMultiRegionHandle {
+                self.0
+                    .tracking
+                    .begin_smart_granular_tracking(address, size, granularity, id)
+            }
+            fn backing_host_info(&self) -> Option<(usize, usize)> {
+                Some((
+                    self.0.backing.as_ptr() as usize,
+                    self.0.backing.len() * std::mem::size_of::<AtomicU64>(),
+                ))
+            }
+            fn translate_to_backing_pa(&self, va: u64) -> Option<u64> {
+                let gp = (va / 4096) as usize;
+                let bp = *self.0.page_map.read().get(gp)?;
+                Some(bp * 4096 + (va % 4096))
+            }
+            fn cpu_remap_generation(&self) -> u64 {
+                if self.0.report_remap_gen.load(Ordering::Acquire) {
+                    self.0.cpu_remap_gen.load(Ordering::Acquire)
+                } else {
+                    0
+                }
+            }
+        }
+
+        const POOL: u64 = 0x1000;
+        const VA_BASE: u64 = 0x2000_0000;
+        const ALT_BACKING_PAGE: u64 = 32;
+        const ALT_BACKING_PAGE_2: u64 = 33;
+
+        let mem = Arc::new(RemappableBackingMem::new(32, 40));
+        let ctx = Arc::new(make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(PhysicalMemory::new(Box::new(SharedBackingMem(Arc::clone(
+            &mem,
+        )))));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&pm)));
+        mm.map(0x4000, VA_BASE, 0x1_0000, PteKind::Pitch);
+
+        let desc_2d = |va: u64| TextureDescriptor {
+            word0: 0x08 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16),
+            word1: va as u32,
+            word2: 3 << 21,
+            word4: 7 | (1 << 23),
+            word5: 7,
+            ..make_descriptor()
+        };
+        let encode =
+            |d: TextureDescriptor| super::descriptor_words(&d).map(u64::to_le_bytes).concat();
+
+        let mut pool = super::TexturePool::new(Arc::clone(&ctx), Arc::clone(&pm), POOL, 127);
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+
+        // Populate slots 3 and 9 on page 0 and promote page 0 to volatile.
+        pm.write(POOL + 3 * 0x20, &encode(desc_2d(VA_BASE + 0x1000)));
+        pm.write(POOL + 9 * 0x20, &encode(desc_2d(VA_BASE + 0x2000)));
+        ctx.advance_sequence();
+        assert!(pool.get(3, &mm, &mut cache).is_some());
+        assert!(pool.get(9, &mm, &mut cache).is_some());
+
+        for i in 0..(u64::from(super::TEXTURE_POOL_VOLATILE_THRESHOLD) + 4) {
+            pm.write(
+                POOL + 11 * 0x20,
+                &encode(desc_2d(VA_BASE + 0x3000 + (i & 3) * 0x1000)),
+            );
+            ctx.advance_sequence();
+            let _ = pool.check_modified(&mut cache);
+        }
+        assert!(pool.has_volatile_pages(), "page 0 should be volatile");
+
+        // Mutate BOTH slot 3 and sibling slot 9 untracked on volatile page 0,
+        // then call `validate_slot_volatile(3, ...)`. Single-slot fast check
+        // must invalidate ONLY slot 3, stamp `slot_checked_gen[3]`, populate
+        // `BackingPageCache` at `cpu_remap_gen == 1`, and leave sibling slot 9
+        // untouched until slot 9 itself is checked.
+        pm.write_untracked(POOL + 3 * 0x20, &encode(desc_2d(VA_BASE + 0x5000)));
+        pm.write_untracked(POOL + 9 * 0x20, &encode(desc_2d(VA_BASE + 0x6000)));
+        ctx.bump_guest_pool_barrier_gen();
+        let gen1 = ctx.guest_tex_pool_barrier_gen();
+        assert!(pool.validate_slot_volatile(3, gen1, &mut cache));
+        assert_eq!(pool.slot_checked_gen[3], super::compact_vol_gen(gen1).1);
+        assert!(pool.volatile_page_checked_gen[0] < gen1);
+        assert_eq!(pool.backing_pages.cached_cpu_remap_gen, 1);
+        assert!(pool.backing_pages.ptrs[0].is_some());
+        assert!(pool.get_cached_texture(3).is_none());
+        assert!(
+            pool.get_cached_texture(9).is_some(),
+            "single-slot check on slot 3 must not sweep or invalidate sibling slot 9"
+        );
+        // Re-checking slot 3 at the same barrier_gen exits in O(1).
+        assert!(!pool.validate_slot_volatile(3, gen1, &mut cache));
+        // Checking sibling slot 9 at `gen1` independently detects its change.
+        assert!(pool.validate_slot_volatile(9, gen1, &mut cache));
+        assert_eq!(pool.slot_checked_gen[9], super::compact_vol_gen(gen1).1);
+        assert!(pool.get_cached_texture(9).is_none());
+
+        // Re-resolve slot 3, then simulate `svcUnmapMemory`/`svcMapMemory` by
+        // remapping CPU VA page 1 (`POOL`) to `ALT_BACKING_PAGE` with a fresh
+        // descriptor at slot 3 (with ZERO GPU remap!). The `cpu_remap_gen` bump
+        // must invalidate `BackingPageCache` immediately.
+        let old_tex3 = pool.get(3, &mm, &mut cache).expect("slot 3 resolved");
+        let remapped_words = super::descriptor_words(&desc_2d(VA_BASE + 0x9000));
+        for (k, &w) in remapped_words.iter().enumerate() {
+            mem.write_word_raw(ALT_BACKING_PAGE, 3 * 4 + k, w);
+        }
+        mem.remap_guest_page(1, ALT_BACKING_PAGE);
+        ctx.bump_guest_pool_barrier_gen();
+        let gen2 = ctx.guest_tex_pool_barrier_gen();
+        assert!(
+            pool.validate_slot_volatile(3, gen2, &mut cache),
+            "cpu_remap_gen bump must invalidate BackingPageCache and observe remap"
+        );
+        assert_eq!(pool.backing_pages.cached_cpu_remap_gen, 2);
+        let new_tex3 = pool.get(3, &mm, &mut cache).expect("slot 3 re-resolved");
+        assert!(!Arc::ptr_eq(&old_tex3, &new_tex3));
+
+        // When a backend reports `cpu_remap_generation() == 0`, `BackingPageCache`
+        // must clear and bypass caching via live `with_backing_slice`, remaining
+        // sound even if the page is remapped without a generation bump.
+        mem.report_remap_gen.store(false, Ordering::Release);
+        let remapped_words2 = super::descriptor_words(&desc_2d(VA_BASE + 0xA000));
+        for (k, &w) in remapped_words2.iter().enumerate() {
+            mem.write_word_raw(ALT_BACKING_PAGE_2, 3 * 4 + k, w);
+        }
+        mem.page_map.write()[1] = ALT_BACKING_PAGE_2;
+        ctx.bump_guest_pool_barrier_gen();
+        let gen3 = ctx.guest_tex_pool_barrier_gen();
+        assert!(
+            pool.validate_slot_volatile(3, gen3, &mut cache),
+            "cpu_remap_generation() == 0 must bypass BackingPageCache via live with_backing_slice"
+        );
+        assert_eq!(pool.backing_pages.cached_cpu_remap_gen, 0);
+        assert!(pool.backing_pages.ptrs.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn backing_page_cache_supports_non_4k_word_aligned_pool_and_survives_gpu_remap() {
+        use crate::gpu_context::tests::make_test_gpu_context;
+        use crate::image::texture_cache::TextureCache;
+        use crate::memory::physical_memory::{CpuMemoryBackend, PhysicalMemory};
+        use crate::memory::{MemoryManager, PteKind};
+        use parking_lot::RwLock;
+        use ryujinx_memory::range::HostMemoryRange;
+        use ryujinx_memory::tracking::{
+            MemoryTracking, MultiRegionHandle, RegionFlags, RegionHandle, SmartMultiRegionHandle,
+            TrackableMemory,
+        };
+        use ryujinx_memory::writable_region::WritableRegion;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct NoopTrackable;
+        impl TrackableMemory for NoopTrackable {
+            fn is_range_mapped(&self, _va: u64, _size: u64) -> bool {
+                true
+            }
+            fn tracking_reprotect(
+                &self,
+                _va: u64,
+                _size: u64,
+                _perm: ryujinx_memory::MemoryPermission,
+                _guest: bool,
+            ) {
+            }
+        }
+
+        struct StraddledBackingMem {
+            backing: Box<[AtomicU64]>,
+            page_map: RwLock<Vec<u64>>,
+            cpu_remap_gen: AtomicU64,
+            tracking: MemoryTracking,
+        }
+
+        impl StraddledBackingMem {
+            fn new(guest_pages: usize, backing_pages: usize) -> Self {
+                let backing: Vec<AtomicU64> = (0..backing_pages * 512)
+                    .map(|_| AtomicU64::new(0))
+                    .collect();
+                let tracking = MemoryTracking::new(Box::new(NoopTrackable), 4096, false);
+                tracking.map(0, (guest_pages as u64) * 4096);
+                Self {
+                    backing: backing.into_boxed_slice(),
+                    page_map: RwLock::new((0..guest_pages as u64).collect()),
+                    cpu_remap_gen: AtomicU64::new(1),
+                    tracking,
+                }
+            }
+
+            fn remap_guest_page(&self, guest_page: usize, backing_page: u64) {
+                self.page_map.write()[guest_page] = backing_page;
+                self.cpu_remap_gen.fetch_add(1, Ordering::Release);
+            }
+
+            fn copy_bytes_in(&self, va: u64, data: &[u8]) {
+                let map = self.page_map.read();
+                for (i, &b) in data.iter().enumerate() {
+                    let cur = va + (i as u64);
+                    let gp = (cur / 4096) as usize;
+                    let bp = map[gp] as usize;
+                    let off = (cur % 4096) as usize;
+                    let word_idx = bp * 512 + (off / 8);
+                    let shift = (off % 8) * 8;
+                    let cur_w = u64::from_le(self.backing[word_idx].load(Ordering::Relaxed));
+                    let next_w = (cur_w & !(0xFFu64 << shift)) | (u64::from(b) << shift);
+                    self.backing[word_idx].store(next_w.to_le(), Ordering::Relaxed);
+                }
+            }
+
+            fn copy_bytes_out(&self, va: u64, data: &mut [u8]) {
+                let map = self.page_map.read();
+                for (i, dst) in data.iter_mut().enumerate() {
+                    let cur = va + (i as u64);
+                    let gp = (cur / 4096) as usize;
+                    let bp = map[gp] as usize;
+                    let off = (cur % 4096) as usize;
+                    let word_idx = bp * 512 + (off / 8);
+                    let shift = (off % 8) * 8;
+                    let cur_w = u64::from_le(self.backing[word_idx].load(Ordering::Relaxed));
+                    *dst = ((cur_w >> shift) & 0xFF) as u8;
+                }
+            }
+        }
+
+        struct SharedStraddledMem(Arc<StraddledBackingMem>);
+
+        impl CpuMemoryBackend for SharedStraddledMem {
+            fn read(&self, va: u64, data: &mut [u8]) {
+                self.0.copy_bytes_out(va, data);
+            }
+            fn write(&self, va: u64, data: &[u8]) {
+                self.0.copy_bytes_in(va, data);
+                let _ = self.0.tracking.virtual_memory_event(
+                    va,
+                    data.len() as u64,
+                    true,
+                    false,
+                    None,
+                    false,
+                );
+            }
+            fn write_untracked(&self, va: u64, data: &[u8]) {
+                self.0.copy_bytes_in(va, data);
+            }
+            fn get_span(&self, va: u64, size: usize, _tracked: bool) -> Vec<u8> {
+                let mut out = vec![0u8; size];
+                self.0.copy_bytes_out(va, &mut out);
+                out
+            }
+            fn get_host_regions(&self, _va: u64, _size: u64) -> Vec<HostMemoryRange> {
+                Vec::new()
+            }
+            fn is_mapped(&self, va: u64) -> bool {
+                ((va / 4096) as usize) < self.0.page_map.read().len()
+            }
+            fn signal_memory_tracking(
+                &self,
+                va: u64,
+                size: u64,
+                write: bool,
+                precise: bool,
+                exempt_id: Option<i32>,
+            ) {
+                let _ = self
+                    .0
+                    .tracking
+                    .virtual_memory_event(va, size, write, precise, exempt_id, false);
+            }
+            fn get_writable_region(&self, va: u64, size: usize, _tracked: bool) -> WritableRegion {
+                WritableRegion::unmanaged(self.get_span(va, size, false))
+            }
+            fn write_with_redundancy_check(&self, va: u64, data: &[u8]) -> bool {
+                self.write(va, data);
+                true
+            }
+            fn begin_tracking(
+                &self,
+                address: u64,
+                size: u64,
+                id: i32,
+                flags: RegionFlags,
+            ) -> RegionHandle {
+                self.0.tracking.begin_tracking(address, size, id, flags)
+            }
+            fn begin_granular_tracking(
+                &self,
+                address: u64,
+                size: u64,
+                handles: Option<Vec<RegionHandle>>,
+                granularity: u64,
+                id: i32,
+                flags: RegionFlags,
+            ) -> MultiRegionHandle {
+                self.0.tracking.begin_granular_tracking(
+                    address,
+                    size,
+                    handles,
+                    granularity,
+                    id,
+                    flags,
+                )
+            }
+            fn begin_smart_granular_tracking(
+                &self,
+                address: u64,
+                size: u64,
+                granularity: u64,
+                id: i32,
+            ) -> SmartMultiRegionHandle {
+                self.0
+                    .tracking
+                    .begin_smart_granular_tracking(address, size, granularity, id)
+            }
+            fn backing_host_info(&self) -> Option<(usize, usize)> {
+                Some((
+                    self.0.backing.as_ptr() as usize,
+                    self.0.backing.len() * std::mem::size_of::<AtomicU64>(),
+                ))
+            }
+            fn translate_to_backing_pa(&self, va: u64) -> Option<u64> {
+                let gp = (va / 4096) as usize;
+                let bp = *self.0.page_map.read().get(gp)?;
+                Some(bp * 4096 + (va % 4096))
+            }
+            fn cpu_remap_generation(&self) -> u64 {
+                self.0.cpu_remap_gen.load(Ordering::Acquire)
+            }
+        }
+
+        // Pool starts at +0x200 inside guest page 1 (non-4K-aligned, 8-byte word-aligned)
+        // and straddles into contiguous guest page 2 (`0x1200..0x2200`).
+        const POOL: u64 = 0x1200;
+        const VA_BASE: u64 = 0x3000_0000;
+        const ALT_BACKING_PAGE: u64 = 24;
+
+        let mem = Arc::new(StraddledBackingMem::new(16, 32));
+        let ctx = Arc::new(make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(PhysicalMemory::new(Box::new(SharedStraddledMem(
+            Arc::clone(&mem),
+        ))));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&pm)));
+        for p in 0u64..12 {
+            mm.map(
+                0x4000 + p * 0x1000,
+                VA_BASE + p * 0x1000,
+                0x1000,
+                PteKind::Pitch,
+            );
+        }
+        let desc_2d = |va: u64| TextureDescriptor {
+            word0: 0x08 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16),
+            word1: va as u32,
+            word2: 3 << 21,
+            word4: 7 | (1 << 23),
+            word5: 7,
+            ..make_descriptor()
+        };
+        let encode =
+            |d: TextureDescriptor| super::descriptor_words(&d).map(u64::to_le_bytes).concat();
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+        let mut pool = super::TexturePool::new(Arc::clone(&ctx), Arc::clone(&pm), POOL, 127);
+        assert!(pool.backing_pages.pool_word_aligned);
+
+        // Non-8-byte-aligned address stays disabled.
+        let unaligned_cache = super::BackingPageCache::new(1, 0x1204);
+        assert!(!unaligned_cache.pool_word_aligned);
+
+        // Populate slot 120 (lives in straddled guest page 2 at 0x1200 + 120*0x20 = 0x2100).
+        pm.write(POOL + 120 * 0x20, &encode(desc_2d(VA_BASE + 0x1000)));
+        ctx.advance_sequence();
+        assert!(pool.get(120, &mm, &mut cache).is_some());
+
+        // Trigger volatile promotion on page 0.
+        for i in 0..(u64::from(super::TEXTURE_POOL_VOLATILE_THRESHOLD) + 4) {
+            pm.write(
+                POOL + 0x20,
+                &encode(desc_2d(VA_BASE + ((i & 3) + 2) * 0x1000)),
+            );
+            ctx.advance_sequence();
+            let _ = pool.check_modified(&mut cache);
+        }
+        assert!(pool.has_volatile_pages());
+
+        // Contiguous straddled backing page populates `BackingPageCache`.
+        pm.write_untracked(POOL + 120 * 0x20, &encode(desc_2d(VA_BASE + 0x9000)));
+        ctx.bump_guest_pool_barrier_gen();
+        let gen1 = ctx.guest_tex_pool_barrier_gen();
+        assert!(pool.validate_slot_volatile(120, gen1, &mut cache));
+        assert_eq!(pool.backing_pages.cached_cpu_remap_gen, 1);
+        assert!(pool.backing_pages.ptrs[0].is_some());
+
+        // Unrelated GPU remap must NOT clear `backing_pages` (CPU VA -> DRAM is unchanged).
+        mm.map(0xE000, VA_BASE + 0x40000, 0x1000, PteKind::Pitch);
+        pool.sync_remaps(&mm, &mut cache);
+        assert!(
+            pool.backing_pages.ptrs[0].is_some(),
+            "GPU remap must not discard CPU-VA BackingPageCache entries"
+        );
+
+        // Remapping straddled guest page 2 to a non-contiguous backing page bumps
+        // `cpu_remap_gen`, invalidating `BackingPageCache` and cleanly falling back.
+        let _ = pool.get(120, &mm, &mut cache);
+        mem.remap_guest_page(2, ALT_BACKING_PAGE);
+        pm.write_untracked(POOL + 120 * 0x20, &encode(desc_2d(VA_BASE + 0xA000)));
+        ctx.bump_guest_pool_barrier_gen();
+        let gen2 = ctx.guest_tex_pool_barrier_gen();
+        assert!(pool.validate_slot_volatile(120, gen2, &mut cache));
+        assert_eq!(pool.backing_pages.cached_cpu_remap_gen, 2);
+        assert!(
+            pool.backing_pages.ptrs[0].is_none(),
+            "non-contiguous straddled pages must not cache a backing pointer"
+        );
+    }
+
+    #[test]
+    fn diff_volatile_page_bytes_matches_scalar_parity() {
+        let mut bytes = [0u8; 4096];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(37)) ^ (i >> 3)) as u8;
+        }
+        let mut init_shadow = [0u64; 512];
+        for (dst, chunk) in init_shadow.iter_mut().zip(bytes.chunks_exact(8)) {
+            *dst = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+        }
+
+        // Identical page must report 0 changes.
+        let mut s_fast = init_shadow;
+        let mut s_scalar = init_shadow;
+        let mut idx_fast = [0u8; 128];
+        let mut idx_scalar = [0u8; 128];
+        assert_eq!(
+            super::diff_volatile_page_bytes(&bytes, &mut s_fast, &mut idx_fast),
+            0
+        );
+        assert_eq!(
+            super::diff_volatile_page_bytes_scalar(&bytes, &mut s_scalar, &mut idx_scalar),
+            0
+        );
+        assert_eq!(s_fast, s_scalar);
+
+        // Mutate individual slots spanning first, middle, and last 4-slot blocks.
+        let mutated_slots = [0usize, 1, 3, 4, 17, 63, 64, 125, 127];
+        for &slot in &mutated_slots {
+            bytes[slot * 32 + (slot % 32)] ^= 0x5A;
+        }
+        let n_fast = super::diff_volatile_page_bytes(&bytes, &mut s_fast, &mut idx_fast);
+        let n_scalar =
+            super::diff_volatile_page_bytes_scalar(&bytes, &mut s_scalar, &mut idx_scalar);
+        assert_eq!(n_fast, mutated_slots.len());
+        assert_eq!(n_fast, n_scalar);
+        assert_eq!(&idx_fast[..n_fast], &idx_scalar[..n_scalar]);
+        assert_eq!(s_fast, s_scalar);
+    }
+
+    #[test]
+    fn direct_dirty_bitmap_deduplicates_over_2048_slots_without_overflow_and_caps_volatile_sweep() {
+        use crate::gpu_context::tests::make_test_gpu_context;
+        use crate::image::texture_cache::TextureCache;
+        use crate::memory::physical_memory::tests::make_test_physical_memory;
+        use crate::memory::{MemoryManager, PteKind};
+        use std::sync::Arc;
+
+        // 4,096 slots = 32 pages (128 KiB): pages 0..24 are inside a 3,072-slot
+        // direct array while pages 24..32 are trailing transient ring pages.
+        const POOL: u64 = 0x1_0000;
+        const SLOTS: i32 = 4096;
+        const DIRECT_LIMIT: i32 = 3072;
+        const VA_BASE: u64 = 0x2000_0000;
+
+        let ctx = Arc::new(make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x8_0000));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&pm)));
+        mm.map(0x4_0000, VA_BASE, 0x2_0000, PteKind::Pitch);
+
+        let desc_2d = |va: u64| TextureDescriptor {
+            word0: 0x08 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16),
+            word1: va as u32,
+            word2: 3 << 21,
+            word4: 7 | (1 << 23),
+            word5: 7,
+            ..make_descriptor()
+        };
+        let encode =
+            |d: TextureDescriptor| super::descriptor_words(&d).map(u64::to_le_bytes).concat();
+
+        let mut pool = super::TexturePool::new(Arc::clone(&ctx), Arc::clone(&pm), POOL, SLOTS - 1);
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+
+        // Initial direct scan populates `direct_populated` and clears `direct_dirty_full_rebuild`.
+        let mask_2d = super::direct_wanted_mask_for_array(Target::Texture2D);
+        let init = pool.scan_populated_direct_ref(DIRECT_LIMIT, mask_2d, &mm, &mut cache);
+        assert_eq!(init.len(), 0);
+        assert!(!pool.direct_dirty_full_rebuild);
+
+        // Dirty 2,500 distinct slots (> previous 2,048 Vec cap) PLUS duplicate
+        // marks on the same slots — bitmap must deduplicate with ZERO overflow.
+        for s in 0..2500usize {
+            pool.note_direct_dirty_slot(s);
+            pool.note_direct_dirty_slot(s);
+        }
+        assert!(
+            !pool.direct_dirty_full_rebuild,
+            "marking >2048 dirty slots must never trigger full rebuild overflow"
+        );
+        assert!(pool.direct_dirty_any);
+        assert_eq!(pool.direct_dirty_slots_vec().len(), 2500);
+
+        // Write descriptors into 3 slots across the burst and verify incremental
+        // patch drains the bitmap cleanly and records deltas without resetting.
+        let seq_before = pool.modified_sequence_number();
+        pm.write(POOL + 10 * 0x20, &encode(desc_2d(VA_BASE + 0x1000)));
+        pm.write(POOL + 1500 * 0x20, &encode(desc_2d(VA_BASE + 0x2000)));
+        pm.write(POOL + 2499 * 0x20, &encode(desc_2d(VA_BASE + 0x3000)));
+        ctx.advance_sequence();
+
+        let patched = pool.scan_populated_direct_ref(DIRECT_LIMIT, mask_2d, &mm, &mut cache);
+        let mut patched_slots: Vec<i32> = patched.iter().map(|(s, _)| *s).collect();
+        patched_slots.sort_unstable();
+        assert_eq!(patched_slots, [10, 1500, 2499]);
+        assert!(!pool.direct_dirty_any);
+        assert!(!pool.direct_dirty_full_rebuild);
+        let mut deltas = Vec::new();
+        assert!(
+            pool.direct_delta_since(seq_before, &mut deltas),
+            "incremental patch after >2048 dirty marks must preserve direct_deltas"
+        );
+        assert_eq!(deltas, [10, 1500, 2499]);
+
+        // Promote a trailing ring page (page 25, slot 3200 >= DIRECT_LIMIT) to
+        // volatile, populate slot 3200, then mutate slot 3200 untracked.
+        // A capped `sync_volatile_for_direct(..., DIRECT_LIMIT, ...)` must NOT
+        // sweep page 25 (leaving slot 3200 cached until lazy validation).
+        let tail_slot = 3200usize;
+        let tail_page = tail_slot >> 7;
+        assert!(tail_page >= (DIRECT_LIMIT as usize).div_ceil(128));
+        for step in 0..(u64::from(super::TEXTURE_POOL_VOLATILE_THRESHOLD) + 4) {
+            pm.write(
+                POOL + (tail_slot as u64) * 0x20,
+                &encode(desc_2d(VA_BASE + ((step & 3) + 4) * 0x1000)),
+            );
+            ctx.advance_sequence();
+            let _ = pool.check_modified(&mut cache);
+        }
+        assert!(pool.is_volatile_page_bit_set(tail_page));
+        assert!(pool.get(tail_slot as i32, &mm, &mut cache).is_some());
+
+        pm.write_untracked(
+            POOL + (tail_slot as u64) * 0x20,
+            &encode(desc_2d(VA_BASE + 0xA000)),
+        );
+        ctx.bump_guest_pool_barrier_gen();
+        let gen1 = ctx.guest_tex_pool_barrier_gen();
+        let mut backing_ok = None;
+        assert!(
+            !pool.sync_volatile_for_direct(
+                gen1,
+                DIRECT_LIMIT as usize,
+                ctx.frame_number(),
+                &mut cache,
+            ),
+            "capped direct volatile sweep must skip trailing ring page {tail_page}"
+        );
+        assert!(
+            pool.get_cached_texture(tail_slot as i32).is_some(),
+            "trailing volatile ring slot must remain untouched by capped direct sweep"
+        );
+        assert!(
+            pool.validate_slot_volatile_synced(tail_slot as i32, gen1, &mut backing_ok, &mut cache),
+            "lazy validate_slot_volatile_synced must still detect change on trailing page"
+        );
+        assert!(
+            backing_ok.is_some(),
+            "cold volatile validation must lazily initialize backing_cache_enabled"
+        );
+        assert!(pool.get_cached_texture(tail_slot as i32).is_none());
+    }
+
+    #[test]
+    fn direct_dirty_summary_parity_invalid_slot_filter_and_cold_page_demotion() {
+        use crate::gpu_context::tests::make_test_gpu_context;
+        use crate::image::texture_cache::TextureCache;
+        use crate::memory::physical_memory::tests::make_test_physical_memory;
+        use crate::memory::{MemoryManager, PteKind};
+        use std::sync::Arc;
+
+        const POOL: u64 = 0x1000;
+        const VA_BASE: u64 = 0x2000_0000;
+        const SLOTS: i32 = 8192;
+
+        let ctx = Arc::new(make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x8_0000));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&pm)));
+        mm.map(0x4_4000, VA_BASE, 0x2_0000, PteKind::Pitch);
+
+        let desc_2d = |va: u64| TextureDescriptor {
+            word0: 0x08 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16),
+            word1: va as u32,
+            word2: ((va >> 32) as u32) | (3 << 21),
+            word4: 7 | (1 << 23),
+            word5: 7,
+            ..make_descriptor()
+        };
+        let encode =
+            |d: TextureDescriptor| super::descriptor_words(&d).map(u64::to_le_bytes).concat();
+
+        let mut pool = super::TexturePool::new(Arc::clone(&ctx), Arc::clone(&pm), POOL, SLOTS - 1);
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+
+        // 1) Initial scan builds `direct_populated` up to 4096 slots, clearing summary & bitmap.
+        let mask_2d = super::direct_wanted_mask_for_array(Target::Texture2D);
+        pm.write(POOL + 5 * 0x20, &encode(desc_2d(VA_BASE + 0x1000)));
+        ctx.advance_sequence();
+        let init = pool.scan_populated_direct_ref(4096, mask_2d, &mm, &mut cache);
+        assert_eq!(init.len(), 1);
+        assert!(pool.direct_dirty_summary.iter().all(|&w| w == 0));
+        assert!(pool.direct_dirty_bitmap.iter().all(|&w| w == 0));
+
+        // 2) `invalidate_slot` must reject `raw_va >= (1 << 40)` and `format == 0`
+        //    descriptors without dirtying `direct_dirty_bitmap` or `direct_dirty_summary`.
+        let bad_va_desc = desc_2d(1u64 << 40);
+        let bad_fmt_desc = TextureDescriptor {
+            word0: 0, // format == 0
+            word1: (VA_BASE + 0x2000) as u32,
+            word2: 3 << 21,
+            word4: 7 | (1 << 23),
+            word5: 7,
+            ..make_descriptor()
+        };
+        pm.write(POOL + 20 * 0x20, &encode(bad_va_desc));
+        pm.write(POOL + 21 * 0x20, &encode(bad_fmt_desc));
+        ctx.advance_sequence();
+        let _ = pool.check_modified(&mut cache);
+        assert!(
+            !pool.direct_dirty_any,
+            "invalid VA >= 1<<40 and format==0 slots must not mark direct_dirty"
+        );
+        assert!(pool.direct_dirty_summary.iter().all(|&w| w == 0));
+
+        // 3) `direct_dirty_summary` parity across sparse wide slots including tail > limit.
+        let wide_slots = [12usize, 63, 64, 4095, 4096, 5120, 8191];
+        for &s in &wide_slots {
+            pool.note_direct_dirty_slot(s);
+        }
+        assert_eq!(pool.direct_dirty_slots_vec(), wide_slots);
+        for (w, &word) in pool.direct_dirty_bitmap.iter().enumerate() {
+            let summary_bit = (pool.direct_dirty_summary[w >> 6] >> (w & 63)) & 1;
+            assert_eq!(
+                summary_bit != 0,
+                word != 0,
+                "summary word bit mismatch for bitmap word {w}"
+            );
+        }
+        pm.write(POOL + 64 * 0x20, &encode(desc_2d(VA_BASE + 0x3000)));
+        ctx.advance_sequence();
+        let patched = pool.scan_populated_direct_ref(4096, mask_2d, &mm, &mut cache);
+        let mut patched_ids: Vec<i32> = patched.iter().map(|(s, _)| *s).collect();
+        patched_ids.sort_unstable();
+        assert_eq!(patched_ids, [5, 64]);
+        assert!(
+            pool.direct_dirty_summary.iter().all(|&w| w == 0),
+            "scan_populated_direct_ref must clear both in-range and tail summary bits"
+        );
+        assert!(
+            pool.direct_dirty_bitmap.iter().all(|&w| w == 0),
+            "scan_populated_direct_ref must clear both in-range and tail bitmap words"
+        );
+
+        // 4) Frame-gated volatile page demotion + exponential backoff + seeded hashes.
+        for step in 0..(u64::from(super::TEXTURE_POOL_VOLATILE_THRESHOLD) + 4) {
+            pm.write(POOL + 9 * 0x20, &encode(desc_2d(VA_BASE + step * 0x1000)));
+            ctx.advance_sequence();
+            let _ = pool.check_modified(&mut cache);
+            if pool.is_volatile_page_bit_set(0) {
+                break;
+            }
+        }
+        assert!(
+            pool.is_volatile_page_bit_set(0),
+            "page 0 must become volatile"
+        );
+        assert!(pool.volatile_shadows.has_page(0));
+        assert_eq!(pool.volatile_unchanged_sweeps[0], 0);
+        assert_eq!(pool.volatile_hasty_demotions[0], 0);
+
+        // Confirm `read_descriptor_words` returns exact descriptor words for slot 5.
+        let expected_slot5 = super::descriptor_words(&desc_2d(VA_BASE + 0x1000));
+        assert_eq!(pool.read_descriptor_words(5), Some(expected_slot5));
+
+        // `VOLATILE_DEMOTE_UNCHANGED_SWEEPS` unchanged sweeps within the SAME
+        // frame must NOT demote page 0!
+        for sweep in 1..=super::VOLATILE_DEMOTE_UNCHANGED_SWEEPS {
+            ctx.bump_guest_pool_barrier_gen();
+            let _ = pool.sync_volatile_for_direct(
+                ctx.guest_tex_pool_barrier_gen(),
+                128,
+                ctx.frame_number(),
+                &mut cache,
+            );
+            assert!(
+                pool.is_volatile_page_bit_set(0),
+                "page 0 must stay volatile after {sweep} sweeps within 1 frame"
+            );
+            assert_eq!(pool.volatile_unchanged_sweeps[0], sweep);
+        }
+
+        // Advancing `VOLATILE_DEMOTE_MIN_COLD_FRAMES - 1` frames is still below
+        // the cold floor.
+        for _ in 0..(super::VOLATILE_DEMOTE_MIN_COLD_FRAMES - 1) {
+            ctx.advance_frame();
+        }
+        ctx.bump_guest_pool_barrier_gen();
+        pool.last_full_volatile_sweep_frame = 0;
+        let _ = pool.check_modified(&mut cache);
+        assert!(
+            pool.is_volatile_page_bit_set(0),
+            "frames below cold floor must NOT demote page 0 yet"
+        );
+
+        // Cold-floor frame + unchanged sweep batch-demotes page 0 via
+        // `sync_volatile_for_direct` (once-per-frame demotion check) and seeds
+        // hashes from shadow!
+        ctx.advance_frame();
+        ctx.bump_guest_pool_barrier_gen();
+        let _ = pool.sync_volatile_for_direct(
+            ctx.guest_tex_pool_barrier_gen(),
+            128,
+            ctx.frame_number(),
+            &mut cache,
+        );
+        assert!(
+            !pool.is_volatile_page_bit_set(0),
+            "cold-floor frames + unchanged sweeps must batch-demote page 0"
+        );
+        assert!(!pool.pool.is_page_volatile(0));
+        assert!(!pool.volatile_shadows.has_page(0));
+        assert_eq!(pool.volatile_unchanged_sweeps[0], 0);
+        assert_ne!(
+            pool.full_page_hashes[0], 0,
+            "demotion must seed full_page_hashes from volatile shadow"
+        );
+        let seeded_subpages: [u64; 8] = core::array::from_fn(|i| pool.page_hashes[i]);
+        assert!(
+            seeded_subpages.iter().all(|&h| h != 0),
+            "demotion must seed all 8 512B sub-page hashes from volatile shadow"
+        );
+
+        // After demotion, tracked writes to ONLY slot 5 (sub-page 0) invalidate
+        // slot 5 while leaving sub-pages 1..8 hashes intact!
+        pm.write(POOL + 5 * 0x20, &encode(desc_2d(VA_BASE + 0x8000)));
+        ctx.advance_sequence();
+        let _ = pool.check_modified(&mut cache);
+        assert!(
+            pool.get_cached_texture(5).is_none(),
+            "post-demotion tracked write must invalidate slot 5"
+        );
+        assert_ne!(pool.page_hashes[0], seeded_subpages[0]);
+        assert_eq!(
+            &pool.page_hashes[1..8],
+            &seeded_subpages[1..8],
+            "unchanged sub-pages 1..8 must retain seeded hashes"
+        );
+
+        // Re-promoting page 0 within 30 frames of demotion counts as hasty and
+        // doubles the required cold hysteresis from `MIN_COLD_FRAMES` to `2x`!
+        for _ in 0..10 {
+            ctx.advance_frame();
+        }
+        for step in 0..(u64::from(super::TEXTURE_POOL_VOLATILE_THRESHOLD) + 4) {
+            pm.write(
+                POOL + 9 * 0x20,
+                &encode(desc_2d(VA_BASE + 0x4_0000 + step * 0x1000)),
+            );
+            ctx.advance_sequence();
+            let _ = pool.check_modified(&mut cache);
+            if pool.is_volatile_page_bit_set(0) {
+                break;
+            }
+        }
+        assert!(pool.is_volatile_page_bit_set(0));
+        assert_eq!(
+            pool.volatile_hasty_demotions[0], 1,
+            "re-promotion within 30 frames must increment volatile_hasty_demotions"
+        );
+        for _ in 0..super::VOLATILE_DEMOTE_MIN_COLD_FRAMES {
+            ctx.advance_frame();
+        }
+        for _ in 0..super::VOLATILE_DEMOTE_UNCHANGED_SWEEPS {
+            ctx.bump_guest_pool_barrier_gen();
+            let _ = pool.sync_volatile_for_direct(
+                ctx.guest_tex_pool_barrier_gen(),
+                128,
+                ctx.frame_number(),
+                &mut cache,
+            );
+        }
+        assert!(
+            pool.is_volatile_page_bit_set(0),
+            "1x cold floor must NOT demote after hasty backoff doubled threshold to 2x"
+        );
+        for _ in 0..super::VOLATILE_DEMOTE_MIN_COLD_FRAMES {
+            ctx.advance_frame();
+        }
+        ctx.bump_guest_pool_barrier_gen();
+        let _ = pool.sync_volatile_for_direct(
+            ctx.guest_tex_pool_barrier_gen(),
+            128,
+            ctx.frame_number(),
+            &mut cache,
+        );
+        assert!(
+            !pool.is_volatile_page_bit_set(0),
+            "2x cold floor + unchanged sweeps must demote after 1x backoff"
+        );
+    }
+
+    #[test]
+    fn sync_volatile_for_direct_demotes_cold_pages_once_per_frame_without_starvation() {
+        use crate::gpu_context::tests::make_test_gpu_context;
+        use crate::image::texture_cache::TextureCache;
+        use crate::memory::physical_memory::tests::make_test_physical_memory;
+        use std::sync::Arc;
+
+        const POOL: u64 = 0x1000;
+        const VA_BASE: u64 = 0x2000_0000;
+        const SLOTS: i32 = 256; // Exactly 2 x 4 KiB pool pages (page 0 and page 1).
+
+        let ctx = Arc::new(make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x8_0000));
+
+        let desc_2d = |va: u64| TextureDescriptor {
+            word0: 0x08 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16),
+            word1: va as u32,
+            word2: ((va >> 32) as u32) | (3 << 21),
+            word4: 7 | (1 << 23),
+            word5: 7,
+            ..make_descriptor()
+        };
+        let encode =
+            |d: TextureDescriptor| super::descriptor_words(&d).map(u64::to_le_bytes).concat();
+
+        let mut pool = super::TexturePool::new(Arc::clone(&ctx), Arc::clone(&pm), POOL, SLOTS - 1);
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+
+        // Promote both page 0 (slot 1) and page 1 (slot 129) to volatile on frame 0.
+        for step in 0..(u64::from(super::TEXTURE_POOL_VOLATILE_THRESHOLD) + 4) {
+            pm.write(POOL + 0x20, &encode(desc_2d(VA_BASE + step * 0x1000)));
+            ctx.advance_sequence();
+            let _ = pool.check_modified(&mut cache);
+            if pool.is_volatile_page_bit_set(0) {
+                break;
+            }
+        }
+        for step in 0..(u64::from(super::TEXTURE_POOL_VOLATILE_THRESHOLD) + 4) {
+            pm.write(POOL + 129 * 0x20, &encode(desc_2d(VA_BASE + step * 0x1000)));
+            ctx.advance_sequence();
+            let _ = pool.check_modified(&mut cache);
+            if pool.is_volatile_page_bit_set(1) {
+                break;
+            }
+        }
+        assert!(pool.is_volatile_page_bit_set(0));
+        assert!(pool.is_volatile_page_bit_set(1));
+
+        // Accumulate >= `VOLATILE_DEMOTE_UNCHANGED_SWEEPS` unchanged sweeps on
+        // frame 0 via `sync_volatile_for_direct`.
+        for _ in 0..super::VOLATILE_DEMOTE_UNCHANGED_SWEEPS {
+            ctx.bump_guest_pool_barrier_gen();
+            let _ = pool.sync_volatile_for_direct(
+                ctx.guest_tex_pool_barrier_gen(),
+                256,
+                ctx.frame_number(),
+                &mut cache,
+            );
+        }
+        // Advance frames `1..=below_floor` sweeping via `sync_volatile_for_direct`
+        // every frame (never calling periodic GC `check_modified`): both pages stay
+        // volatile below the cold floor, and `last_full_volatile_sweep_frame`
+        // reaches `below_floor`.
+        let floor = u64::from(super::VOLATILE_DEMOTE_MIN_COLD_FRAMES);
+        let below_floor = floor - 1;
+        for _ in 0..below_floor {
+            ctx.advance_frame();
+            let _ = pool.sync_volatile_for_direct(
+                ctx.guest_tex_pool_barrier_gen(),
+                256,
+                ctx.frame_number(),
+                &mut cache,
+            );
+        }
+        assert_eq!(ctx.frame_number(), below_floor);
+        assert!(pool.is_volatile_page_bit_set(0));
+        assert!(pool.is_volatile_page_bit_set(1));
+        assert_eq!(pool.last_demote_check_frame, below_floor);
+        assert_eq!(pool.last_full_volatile_sweep_frame, below_floor);
+
+        // Cold-floor frame, 1st `sync_volatile_for_direct` (capped to page 0):
+        // demotes cold page 0 immediately (no starvation!), leaving page 1
+        // volatile and recording `last_demote_check_frame == floor`.
+        ctx.advance_frame();
+        assert_eq!(ctx.frame_number(), floor);
+        let _ = pool.sync_volatile_for_direct(
+            ctx.guest_tex_pool_barrier_gen(),
+            128,
+            ctx.frame_number(),
+            &mut cache,
+        );
+        assert!(
+            !pool.is_volatile_page_bit_set(0),
+            "first sync_volatile_for_direct on cold-floor frame must demote cold page 0"
+        );
+        assert!(
+            pool.is_volatile_page_bit_set(1),
+            "capped sweep for page 0 must leave page 1 volatile"
+        );
+        assert_eq!(pool.last_demote_check_frame, floor);
+        assert_eq!(pool.last_full_volatile_sweep_frame, below_floor);
+
+        // Cold-floor frame, 2nd `sync_volatile_for_direct` (uncapped across all
+        // 256 slots): intra-frame demotion check is gated off
+        // (`cur_frame == last_demote_check_frame`), so page 1 stays volatile
+        // mid-frame AND `last_full_volatile_sweep_frame` is NOT bumped when
+        // demotion did not run!
+        ctx.bump_guest_pool_barrier_gen();
+        let _ = pool.sync_volatile_for_direct(
+            ctx.guest_tex_pool_barrier_gen(),
+            256,
+            ctx.frame_number(),
+            &mut cache,
+        );
+        assert!(
+            pool.is_volatile_page_bit_set(1),
+            "second intra-frame sync_volatile_for_direct must skip demotion syscalls"
+        );
+        assert_eq!(
+            pool.last_full_volatile_sweep_frame, below_floor,
+            "force_volatile_sweep without demotion must not bump last_full_volatile_sweep_frame"
+        );
+
+        // Next frame (`floor + 1`): next `sync_volatile_for_direct` runs its
+        // once-per-frame demotion check, demotes cold page 1, and updates
+        // `last_full_volatile_sweep_frame`.
+        ctx.advance_frame();
+        assert_eq!(ctx.frame_number(), floor + 1);
+        let _ = pool.sync_volatile_for_direct(
+            ctx.guest_tex_pool_barrier_gen(),
+            256,
+            ctx.frame_number(),
+            &mut cache,
+        );
+        assert!(
+            !pool.is_volatile_page_bit_set(1),
+            "next frame's sync_volatile_for_direct must demote cold page 1"
+        );
+        assert!(!pool.pool.has_volatile_pages());
+        assert_eq!(pool.last_demote_check_frame, floor + 1);
+        assert_eq!(pool.last_full_volatile_sweep_frame, floor + 1);
     }
 }

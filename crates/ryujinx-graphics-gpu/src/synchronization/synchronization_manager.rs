@@ -2,13 +2,21 @@
 // Copyright (c) 2026 Randy Northrup
 
 use super::SyncpointWaiterHandle;
-use super::syncpoint::Syncpoint;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
+use super::syncpoint::{IncrementRun, Syncpoint, SyncpointOrigin};
+use parking_lot::RwLock;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 /// Maximum number of syncpoints supported by the GM20B.
 pub const MAX_HARDWARE_SYNCPOINTS: usize = 192;
+
+/// No SHM observer is currently installed.
+const OBSERVER_NONE: u8 = 0;
+/// Active SHM observer lives in the lock-free `OnceLock` fast slot.
+const OBSERVER_FAST: u8 = 1;
+/// Active SHM observer was replaced after initial registration; read via `RwLock`.
+const OBSERVER_LOCKED: u8 = 2;
 
 /// Receives `(id, value)` whenever a syncpoint advanced.
 pub type SyncpointObserver = Arc<dyn Fn(u32, u32) + Send + Sync>;
@@ -21,8 +29,10 @@ pub struct SynchronizationManager {
     syncpoints: Vec<Syncpoint>,
     /// Observer mirroring the values into guest-visible shared memory.
     shm_observer: RwLock<Option<SyncpointObserver>>,
-    /// Lock-free mirror of `shm_observer.is_some()`.
-    has_shm_observer: AtomicBool,
+    /// Lock-free single-init fast slot for the first registered observer.
+    fast_observer: OnceLock<SyncpointObserver>,
+    /// Active observer dispatch mode (`OBSERVER_NONE`, `OBSERVER_FAST`, or `OBSERVER_LOCKED`).
+    observer_state: AtomicU8,
 }
 
 impl SynchronizationManager {
@@ -35,7 +45,8 @@ impl SynchronizationManager {
         Self {
             syncpoints,
             shm_observer: RwLock::new(None),
-            has_shm_observer: AtomicBool::new(false),
+            fast_observer: OnceLock::new(),
+            observer_state: AtomicU8::new(OBSERVER_NONE),
         }
     }
 
@@ -47,12 +58,22 @@ impl SynchronizationManager {
     /// values it receives for one syncpoint never go back, but it may see the same
     /// one again. It must not increment syncpoints itself.
     pub fn set_shm_observer(&self, observer: Option<SyncpointObserver>) {
-        let is_some = observer.is_some();
-        *self
-            .shm_observer
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = observer;
-        self.has_shm_observer.store(is_some, Ordering::Release);
+        {
+            let mut guard = self.shm_observer.write();
+            let next_state = if let Some(obs) = observer {
+                let use_fast = self.fast_observer.set(Arc::clone(&obs)).is_ok();
+                *guard = Some(obs);
+                if use_fast {
+                    OBSERVER_FAST
+                } else {
+                    OBSERVER_LOCKED
+                }
+            } else {
+                *guard = None;
+                OBSERVER_NONE
+            };
+            self.observer_state.store(next_state, Ordering::Release);
+        }
         for syncpoint in &self.syncpoints {
             self.publish(syncpoint);
         }
@@ -61,15 +82,19 @@ impl SynchronizationManager {
     /// Reports the value of `syncpoint` to the observer, if there is one.
     #[inline]
     fn publish(&self, syncpoint: &Syncpoint) {
-        if !self.has_shm_observer.load(Ordering::Acquire) {
-            return;
-        }
-        let observer = self
-            .shm_observer
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(observer) = observer.as_ref() {
-            syncpoint.publish_value(|value| observer(syncpoint.id, value));
+        match self.observer_state.load(Ordering::Acquire) {
+            OBSERVER_NONE => {}
+            OBSERVER_FAST => {
+                if let Some(observer) = self.fast_observer.get() {
+                    syncpoint.publish_value(|value| observer(syncpoint.id, value));
+                }
+            }
+            _ => {
+                let observer = self.shm_observer.read();
+                if let Some(observer) = observer.as_ref() {
+                    syncpoint.publish_value(|value| observer(syncpoint.id, value));
+                }
+            }
         }
     }
 
@@ -80,11 +105,34 @@ impl SynchronizationManager {
     // Not `#[must_use]`: frequently called for its increment side effect, with
     // the returned value ignored.
     pub fn increment_syncpoint(&self, id: u32) -> u32 {
+        self.increment_syncpoint_by(id, SyncpointOrigin::OTHER)
+    }
+
+    /// [`Self::increment_syncpoint`] on behalf of `origin`, which can then find out if
+    /// it was the only one to do so.
+    ///
+    /// # Panics
+    /// Panics if `id >= MAX_HARDWARE_SYNCPOINTS`.
+    pub fn increment_syncpoint_by(&self, id: u32, origin: SyncpointOrigin) -> u32 {
         assert!(
             (id as usize) < MAX_HARDWARE_SYNCPOINTS,
             "syncpoint id {id} out of range"
         );
-        self.syncpoints[id as usize].increment_and_publish(|syncpoint| self.publish(syncpoint))
+        self.syncpoints[id as usize]
+            .increment_and_publish(origin, |syncpoint| self.publish(syncpoint))
+    }
+
+    /// Returns the last run of increments of the syncpoint with the given `id`.
+    ///
+    /// # Panics
+    /// Panics if `id >= MAX_HARDWARE_SYNCPOINTS`.
+    #[must_use]
+    pub fn last_increment_run(&self, id: u32) -> IncrementRun {
+        assert!(
+            (id as usize) < MAX_HARDWARE_SYNCPOINTS,
+            "syncpoint id {id} out of range"
+        );
+        self.syncpoints[id as usize].last_run()
     }
 
     /// Whether the syncpoint with the given `id` reached `threshold`, taking
@@ -341,5 +389,41 @@ mod tests {
         let timed_out = mgr.wait_on_syncpoint(20, 1, Duration::from_secs(5));
         assert!(!timed_out);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn shm_observer_fast_path_and_replacement_fallback() {
+        let mgr = SynchronizationManager::new();
+        assert_eq!(mgr.observer_state.load(Ordering::Acquire), OBSERVER_NONE);
+
+        let first = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let first_clone = Arc::clone(&first);
+        mgr.set_shm_observer(Some(Arc::new(move |id, value| {
+            if id == 9 {
+                first_clone.store(value, Ordering::SeqCst);
+            }
+        })));
+        assert_eq!(mgr.observer_state.load(Ordering::Acquire), OBSERVER_FAST);
+        mgr.increment_syncpoint(9);
+        assert_eq!(first.load(Ordering::SeqCst), 1);
+
+        // Replacing with a second observer transitions to the locked path and stops calling the first.
+        let second = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let second_clone = Arc::clone(&second);
+        mgr.set_shm_observer(Some(Arc::new(move |id, value| {
+            if id == 9 {
+                second_clone.store(value, Ordering::SeqCst);
+            }
+        })));
+        assert_eq!(mgr.observer_state.load(Ordering::Acquire), OBSERVER_LOCKED);
+        assert_eq!(second.load(Ordering::SeqCst), 1);
+        mgr.increment_syncpoint(9);
+        assert_eq!(first.load(Ordering::SeqCst), 1);
+        assert_eq!(second.load(Ordering::SeqCst), 2);
+
+        mgr.set_shm_observer(None);
+        assert_eq!(mgr.observer_state.load(Ordering::Acquire), OBSERVER_NONE);
+        mgr.increment_syncpoint(9);
+        assert_eq!(second.load(Ordering::SeqCst), 2);
     }
 }

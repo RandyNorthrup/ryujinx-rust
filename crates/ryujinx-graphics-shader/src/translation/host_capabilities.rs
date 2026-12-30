@@ -24,6 +24,11 @@ pub struct HostCapabilities {
     pub supports_shader_barrier_divergence: bool,
     /// `VK_KHR_shader_float16_int8` / Vulkan 1.2 `shaderFloat16`.
     pub supports_shader_float16: bool,
+    /// `VK_EXT_shader_demote_to_helper_invocation` / Vulkan 1.3
+    /// `shaderDemoteToHelperInvocation`.
+    pub supports_demote_to_helper_invocation: bool,
+    /// Subgroup quad operations (`GroupNonUniformQuad`) in fragment shaders.
+    pub supports_subgroup_quad: bool,
     /// Vulkan 1.2 `bufferDeviceAddress` (`PhysicalStorageBuffer64`).
     pub supports_buffer_device_address: bool,
     /// `GL_ARB_gpu_shader_fp64` / VK `shaderFloat64`.

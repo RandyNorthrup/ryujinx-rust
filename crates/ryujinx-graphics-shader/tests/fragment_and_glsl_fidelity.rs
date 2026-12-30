@@ -22,6 +22,8 @@ struct SliceGpuAccessor {
     code: Vec<u64>,
     state: GpuGraphicsState,
     supports_bgra: bool,
+    supports_demote: bool,
+    supports_subgroup_quad: bool,
     next_tex_binding: AtomicI32,
     next_img_binding: AtomicI32,
 }
@@ -32,6 +34,8 @@ impl SliceGpuAccessor {
             code,
             state,
             supports_bgra: true,
+            supports_demote: false,
+            supports_subgroup_quad: false,
             next_tex_binding: AtomicI32::new(0),
             next_img_binding: AtomicI32::new(0),
         }
@@ -76,6 +80,14 @@ impl GpuAccessor for SliceGpuAccessor {
 
     fn query_host_supports_bgra_format(&self) -> bool {
         self.supports_bgra
+    }
+
+    fn query_host_supports_demote_to_helper_invocation(&self) -> bool {
+        self.supports_demote
+    }
+
+    fn query_host_supports_subgroup_quad(&self) -> bool {
+        self.supports_subgroup_quad
     }
 
     fn query_sampler_array_length_from_pool(&self) -> i32 {
@@ -326,6 +338,274 @@ fn fragment_shader_emits_depth_alpha_test_and_a2c_dither() {
         translator::create_context(0, Box::new(SliceGpuAccessor::new(code, state)), spv_opts());
     let spv = spv_ctx.translate(false).binary_code.expect("SPIR-V");
     validate_spirv(&spv);
+}
+
+/// Opcodes of a SPIR-V module, in order.
+fn spirv_opcodes(bytes: &[u8]) -> Vec<u32> {
+    let words: Vec<u32> = bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let mut opcodes = Vec::new();
+    let mut idx = 5;
+    while idx < words.len() {
+        opcodes.push(words[idx] & 0xFFFF);
+        idx += ((words[idx] >> 16) as usize).max(1);
+    }
+    opcodes
+}
+
+#[test]
+fn conditional_discard_demotes_when_the_host_can() {
+    const OP_KILL: u32 = 252;
+    const OP_DEMOTE: u32 = 5380;
+
+    let code = build_fragment_shader(
+        0xF,
+        false,
+        &[
+            mov32i(0, 0.2),
+            mov32i(1, 0.4),
+            mov32i(2, 0.6),
+            mov32i(3, 0.75),
+            exit_inst(),
+        ],
+    );
+    let mut state = vulkan_state();
+    state.alpha_to_coverage_enable = true;
+    state.alpha_to_coverage_dither_enable = true;
+
+    for supports_demote in [false, true] {
+        let mut accessor = SliceGpuAccessor::new(code.clone(), state.clone());
+        accessor.supports_demote = supports_demote;
+        let mut ctx = translator::create_context(0, Box::new(accessor), spv_opts());
+        let spv = ctx.translate(false).binary_code.expect("SPIR-V");
+        validate_spirv(&spv);
+        let opcodes = spirv_opcodes(&spv);
+        assert_eq!(opcodes.contains(&OP_DEMOTE), supports_demote);
+        assert_eq!(opcodes.contains(&OP_KILL), !supports_demote);
+    }
+}
+
+/// Mode of a Maxwell `SHFL`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shfl {
+    Idx = 0,
+    Bfly = 3,
+}
+
+/// Encode Maxwell `SHFL.mode P0, Rd, Ra, lane, mask` (unconditional PT predicate).
+fn shfl(mode: Shfl, rd: u32, ra: u32, lane: u32, mask: u32) -> u64 {
+    (0b1_1101_1110_0010_u64 << 51)
+        | (u64::from(mask & 0x1FFF) << 34)
+        | ((mode as u64) << 30)
+        | (3u64 << 28) // Both the lane and the mask are immediates.
+        | (u64::from(lane & 0x1F) << 20)
+        | (7u64 << 16)
+        | (u64::from(ra & 0xFF) << 8)
+        | u64::from(rd & 0xFF)
+}
+
+/// Encode Maxwell `STS.32 [offset], Rd` (unconditional PT predicate).
+fn sts32(rd: u32, offset: u32) -> u64 {
+    (0b1_1101_1110_1011_u64 << 51)
+        | (4u64 << 48)
+        | (u64::from(offset & 0xFF_FFFF) << 20)
+        | (7u64 << 16)
+        | (0xFFu64 << 8)
+        | u64::from(rd & 0xFF)
+}
+
+/// Runs an instruction only if `P0` is true.
+const fn if_p0(inst: u64) -> u64 {
+    inst & !(7 << 16)
+}
+
+/// Instructions that use both results of a shuffle.
+fn shuffle_insts(mode: Shfl, lane: u32, mask: u32) -> Vec<u64> {
+    vec![
+        mov32i(1, 0.5),
+        mov32i(2, 0.0),
+        mov32i(3, 1.0),
+        shfl(mode, 0, 1, lane, mask),
+        if_p0(mov32i(2, 0.25)),
+        exit_inst(),
+    ]
+}
+
+/// Translates to SPIR-V, and returns the operands of each instruction with its opcode.
+fn translate_spirv(
+    code: Vec<u64>,
+    flags: TranslationFlags,
+    supports_subgroup_quad: bool,
+) -> Vec<(u32, Vec<u32>)> {
+    let mut accessor = SliceGpuAccessor::new(code, vulkan_state());
+    accessor.supports_subgroup_quad = supports_subgroup_quad;
+    let options = TranslationOptions {
+        flags,
+        ..spv_opts()
+    };
+    let mut ctx = translator::create_context(0, Box::new(accessor), options);
+    let spv = ctx.translate(false).binary_code.expect("SPIR-V");
+    validate_spirv(&spv);
+    // Fails for unknown operands or a wrong operand count.
+    spv_generator::dr::load_bytes(&spv).expect("valid SPIR-V grammar");
+
+    let words: Vec<u32> = spv
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let mut insts = Vec::new();
+    let mut idx = 5;
+    while idx < words.len() {
+        let len = ((words[idx] >> 16) as usize).max(1);
+        insts.push((words[idx] & 0xFFFF, words[idx + 1..idx + len].to_vec()));
+        idx += len;
+    }
+    insts
+}
+
+const OP_CAPABILITY: u32 = 17;
+const OP_CONSTANT_TRUE: u32 = 41;
+const OP_CONSTANT: u32 = 43;
+const OP_FUNCTION_CALL: u32 = 57;
+const OP_SELECT: u32 = 169;
+const OP_GROUP_NON_UNIFORM_BROADCAST: u32 = 337;
+const OP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 345;
+const OP_GROUP_NON_UNIFORM_QUAD_BROADCAST: u32 = 365;
+const OP_GROUP_NON_UNIFORM_QUAD_SWAP: u32 = 366;
+const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
+const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
+
+fn operands_of(insts: &[(u32, Vec<u32>)], opcode: u32) -> Vec<&[u32]> {
+    insts
+        .iter()
+        .filter(|(op, _)| *op == opcode)
+        .map(|(_, operands)| operands.as_slice())
+        .collect()
+}
+
+/// Subgroup capabilities, from `GroupNonUniform` to `GroupNonUniformQuad`.
+fn subgroup_capabilities(insts: &[(u32, Vec<u32>)]) -> Vec<u32> {
+    operands_of(insts, OP_CAPABILITY)
+        .into_iter()
+        .map(|operands| operands[0])
+        .filter(|cap| (61..=68).contains(cap))
+        .collect()
+}
+
+#[test]
+fn fragment_quad_shuffles_use_quad_operations() {
+    const SCOPE_SUBGROUP: u32 = 3;
+
+    let swap = OP_GROUP_NON_UNIFORM_QUAD_SWAP;
+    let broadcast = OP_GROUP_NON_UNIFORM_QUAD_BROADCAST;
+    for (mode, lane, expected) in [
+        (Shfl::Bfly, 0, None),
+        (Shfl::Bfly, 1, Some((swap, 0))),
+        (Shfl::Bfly, 2, Some((swap, 1))),
+        (Shfl::Bfly, 3, Some((swap, 2))),
+        (Shfl::Idx, 0, Some((broadcast, 0))),
+        (Shfl::Idx, 1, Some((broadcast, 1))),
+        (Shfl::Idx, 2, Some((broadcast, 2))),
+        (Shfl::Idx, 3, Some((broadcast, 3))),
+    ] {
+        let name = format!("{mode:?} {lane}");
+        let code = build_fragment_shader(0xF, false, &shuffle_insts(mode, lane, 0x1c03));
+        let insts = translate_spirv(code, TranslationFlags::NONE, true);
+        let constant = |id: u32| {
+            operands_of(&insts, OP_CONSTANT)
+                .into_iter()
+                .find(|operands| operands[1] == id)
+                .map(|operands| operands[2])
+        };
+
+        let quad_ops: Vec<_> = [swap, broadcast]
+            .into_iter()
+            .flat_map(|opcode| {
+                let ops = operands_of(&insts, opcode);
+                ops.into_iter().map(move |operands| (opcode, operands))
+            })
+            .map(|(opcode, operands)| {
+                assert_eq!(constant(operands[2]), Some(SCOPE_SUBGROUP), "{name}");
+                assert_eq!(constant(operands[3]), Some(0.5f32.to_bits()), "{name}");
+                (opcode, constant(operands[4]).expect("constant operand"))
+            })
+            .collect();
+        assert_eq!(quad_ops, Vec::from_iter(expected), "{name}");
+
+        let caps = expected.map(|_| CAP_GROUP_NON_UNIFORM_QUAD);
+        assert_eq!(
+            subgroup_capabilities(&insts),
+            Vec::from_iter(caps),
+            "{name}"
+        );
+        assert!(operands_of(&insts, OP_FUNCTION_CALL).is_empty(), "{name}");
+
+        // The predicate selects the result of the predicated move, and is always true.
+        let true_ids = operands_of(&insts, OP_CONSTANT_TRUE);
+        assert_eq!(true_ids.len(), 1, "{name}");
+        let selects = operands_of(&insts, OP_SELECT);
+        assert_eq!(selects.len(), 1, "{name}");
+        assert_eq!(selects[0][2], true_ids[0][1], "{name}");
+        assert_eq!(constant(selects[0][3]), Some(0.25f32.to_bits()), "{name}");
+    }
+}
+
+#[test]
+fn other_shuffles_do_not_use_quad_operations() {
+    let fragment = TranslationFlags::NONE;
+    for mode in [Shfl::Idx, Shfl::Bfly] {
+        for (flags, mask, supports_subgroup_quad) in [
+            // All lanes, and segments of 8.
+            (fragment, 0x001f, true),
+            (fragment, 0x1807, true),
+            // Without support for quad operations.
+            (fragment, 0x1c03, false),
+            // Only fragment shaders have quads.
+            (TranslationFlags::COMPUTE, 0x1c03, true),
+        ] {
+            let name = format!("{mode:?} {flags:?} {mask:#x} {supports_subgroup_quad}");
+            let mut insts = shuffle_insts(mode, 1, mask);
+            let code = if flags == fragment {
+                build_fragment_shader(0xF, false, &insts)
+            } else {
+                insts.pop();
+                insts.extend([sts32(0, 0), sts32(2, 4), exit_inst()]);
+                // Without the header.
+                build_fragment_shader(0, false, &insts).split_off(10)
+            };
+            let insts = translate_spirv(code, flags, supports_subgroup_quad);
+
+            assert!(
+                operands_of(&insts, OP_GROUP_NON_UNIFORM_QUAD_SWAP).is_empty()
+                    && operands_of(&insts, OP_GROUP_NON_UNIFORM_QUAD_BROADCAST).is_empty(),
+                "{name}"
+            );
+            let shuffles = operands_of(&insts, OP_GROUP_NON_UNIFORM_SHUFFLE);
+            assert_eq!(shuffles.len(), 1, "{name}");
+            assert!(
+                operands_of(&insts, OP_GROUP_NON_UNIFORM_BROADCAST).is_empty(),
+                "{name}"
+            );
+            let caps = subgroup_capabilities(&insts);
+            assert!(caps.contains(&CAP_GROUP_NON_UNIFORM_SHUFFLE), "{name}");
+            assert!(!caps.contains(&CAP_GROUP_NON_UNIFORM_QUAD), "{name}");
+        }
+    }
+}
+
+#[test]
+fn glsl_quad_shuffles_do_not_need_quad_operations() {
+    for mode in [Shfl::Idx, Shfl::Bfly] {
+        let code = build_fragment_shader(0xF, false, &shuffle_insts(mode, 1, 0x1c03));
+        let mut accessor = SliceGpuAccessor::new(code, GpuGraphicsState::default());
+        accessor.supports_subgroup_quad = true;
+        let mut ctx = translator::create_context(0, Box::new(accessor), glsl_opts());
+        let glsl = ctx.translate(false).code.expect("GLSL");
+        assert!(!glsl.contains("subgroupQuad"), "{glsl}");
+        validate_glsl(&glsl, "frag");
+    }
 }
 
 #[test]

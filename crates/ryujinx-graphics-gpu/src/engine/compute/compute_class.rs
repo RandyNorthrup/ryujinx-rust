@@ -17,29 +17,39 @@
 //!   `Pipeline::dispatch_compute`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use ryujinx_graphics_device::DeviceState;
 use ryujinx_graphics_gal::Renderer;
 use ryujinx_graphics_gal::traits::Pipeline;
+use ryujinx_graphics_shader::enums::{BufferUsageFlags, TextureHandleType};
+use ryujinx_graphics_shader::texture_handle;
+use ryujinx_graphics_shader::translation::handle_expr::HandleExpr;
 use ryujinx_memory::range::AddressRange;
 
 use super::compute_class_state::ComputeClassState;
 use super::compute_qmd::ComputeQmd;
 use crate::constants::{
-    DRIVER_RESERVED_UNIFORM_BUFFER, MAX_UNKNOWN_STORAGE_SIZE, TOTAL_CP_UNIFORM_BUFFERS,
+    DRIVER_RESERVED_UNIFORM_BUFFER, MAX_UNKNOWN_STORAGE_SIZE, TOTAL_CP_STORAGE_BUFFERS,
+    TOTAL_CP_UNIFORM_BUFFERS,
 };
 use crate::engine::guest_write_journal::GuestWriteJournal;
 use crate::engine::inline_to_memory::inline_to_memory_class::InlineToMemoryClass;
 use crate::engine::inline_to_memory::inline_to_memory_class_state::InlineToMemoryClassState;
 use crate::engine::mapped_size_cache::MappedSizeCache;
 use crate::engine::mme::{FifoWord, Mme2SharedState, macro_hle};
+use crate::engine::threed::semaphore_updater;
 use crate::engine::threed::state_updater::StateUpdaterDeps;
-use crate::engine::types::SbDescriptor;
+use crate::engine::types::{SamplerIndex, SbDescriptor};
 use crate::gpu_channel::GpuChannel;
-use crate::gpu_context::GpuContext;
+use crate::gpu_context::{GpuContext, GuestBarrier};
+use crate::image::TextureBindingInfo;
+use crate::image::texture_bindings_manager::{CbufHostWindow, ComputeImageTrackMode};
 use crate::memory::memory_manager::PTE_UNMAPPED;
-use crate::shader::{GpuChannelComputeState, GpuChannelPoolState, ShaderCodeAccessor};
+use crate::shader::{
+    COMPUTE_SB_BULK_CAP, COMPUTE_SB_BULK2_CAP, CachedShaderProgram, CachedShaderStage,
+    ComputeSbDescSource, GpuChannelComputeState, GpuChannelPoolState, ShaderCodeAccessor,
+};
 
 /// Stages of an Ampere compute dispatch timed by [`DispatchDiag`].
 #[derive(Clone, Copy)]
@@ -76,8 +86,53 @@ struct DispatchDiag {
     dispatches: u64,
     /// Number of dispatches that use the BDA page table.
     bda_dispatches: u64,
+    /// Number of those that may write through it, which all buffers are overlaid for.
+    bda_write_dispatches: u64,
     /// Number of those that had to search all buffers for guest writes.
     bda_searches: u64,
+    /// Number of read-only BDA dispatches that hit `last_bda_sync_key`.
+    bda_key_hits: u64,
+    /// Number of `last_bda_sync_key` hits that re-published the cached L1 BDA
+    /// after a channel switch without running `sync_bda_page_table`.
+    bda_l1_rebinds: u64,
+    /// Number of BDA dispatches that missed `last_bda_sync_key` (or wrote raw).
+    bda_key_misses: u64,
+    /// Breakdown of `bda_key_misses`: `[write, no_prev, remap, backing, evict, buf, delta, div, tex, tbl_ev, frame]`.
+    bda_miss_reasons: [u64; 11],
+    /// Accumulated pure page-table `sync_bda_page_table` nanoseconds per `bda_miss_reasons` bucket.
+    bda_miss_ns: [u64; 11],
+    /// Nanoseconds spent in `guest_writes.prepare_bda_sync`.
+    bda_prep_ns: u64,
+    /// Nanoseconds spent in `support_buffer_updater.sync_bda_page_table` excluding buffer sync.
+    bda_pt_ns: u64,
+    /// Nanoseconds spent in `buffer_cache.synchronize_bda_buffers` across key hits and misses.
+    bda_buf_ns: u64,
+    /// Whole-shader CB descriptor snapshot hits in `StorageBuffers`.
+    sb_snap_hits: u64,
+    /// Snapshot outcomes `[wide_cnt, no_way, wide_slot, fast_rebind, valid, desc]`.
+    sb_snap_miss: [u64; 6],
+    /// Per-slot `cp_ssbo_slot_cache` hits in `StorageBuffers`.
+    sb_slot_hits: u64,
+    /// Pool fast-path (`try_lookup_compute_sb_pool_with_frame`) hits in `StorageBuffers`.
+    sb_pool_hits: u64,
+    /// `cp_contig_spans` hits avoiding `MappedSizeCache` / PTE walks.
+    sb_span_hits: u64,
+    /// Slow 16-byte NVN SSBO binds falling back to `set_compute_storage_buffer`.
+    sb_slow_16b: u64,
+    /// Slow raw 8-byte pointer SSBO binds falling back to `set_compute_storage_buffer`.
+    sb_slow_raw: u64,
+    /// Shader re-fetches caused by `has_unaligned_storage_buffers` flipping.
+    sb_refetches: u64,
+    /// `last_qmd_pages` misses during `QmdWrite`.
+    qmd_page_misses: u64,
+    /// `QmdWrite` dispatches whose 4 KiB page overlapped a cached buffer.
+    qmd_ov_page: u64,
+    /// `QmdWrite` dispatches whose 256-byte QMD actually overlapped a cached buffer.
+    qmd_ov_256: u64,
+    /// `QMDv3` constant buffer slot cache hits.
+    cb_slot_hits: u64,
+    /// `QMDv3` constant buffer slot cache misses calling `set_compute_uniform_buffer`.
+    cb_slot_sets: u64,
     /// Accumulated time of each [`DispatchStage`] in nanoseconds.
     stage_ns: [u64; DISPATCH_STAGE_COUNT],
     /// End of the previous stage, `None` while diagnostics are off.
@@ -114,9 +169,10 @@ impl Drop for DispatchDiag {
         }
         let ms = |stage: DispatchStage| self.stage_ns[stage as usize] as f64 / 1e6;
         eprintln!(
-            "[diag-compute] dispatches={} bda={} (searches={}) total={:.1}ms | qmd={:.1} cb={:.1} shader={:.1} sb={:.1} tex={:.1} upscaler={:.1} bda={:.1} buf={:.1} dispatch={:.1} release={:.1}",
+            "[diag-compute] dispatches={} bda={} (writes={} searches={}) total={:.1}ms | qmd={:.1} cb={:.1} shader={:.1} sb={:.1} tex={:.1} upscaler={:.1} bda={:.1} buf={:.1} dispatch={:.1} release={:.1}",
             self.dispatches,
             self.bda_dispatches,
+            self.bda_write_dispatches,
             self.bda_searches,
             self.stage_ns.iter().sum::<u64>() as f64 / 1e6,
             ms(DispatchStage::QmdWrite),
@@ -130,6 +186,56 @@ impl Drop for DispatchDiag {
             ms(DispatchStage::Dispatch),
             ms(DispatchStage::Release),
         );
+        eprintln!(
+            "[diag-compute-sb] snap={} miss[wc={} way={} ws={} rebind={} val={} desc={}] slot={} pool={} span={} slow16={} slow_raw={} refetch={} | qmd_miss={} qmd_ov_pg={} qmd_ov_256={} | cb_hit={} cb_set={}",
+            self.sb_snap_hits,
+            self.sb_snap_miss[0],
+            self.sb_snap_miss[1],
+            self.sb_snap_miss[2],
+            self.sb_snap_miss[3],
+            self.sb_snap_miss[4],
+            self.sb_snap_miss[5],
+            self.sb_slot_hits,
+            self.sb_pool_hits,
+            self.sb_span_hits,
+            self.sb_slow_16b,
+            self.sb_slow_raw,
+            self.sb_refetches,
+            self.qmd_page_misses,
+            self.qmd_ov_page,
+            self.qmd_ov_256,
+            self.cb_slot_hits,
+            self.cb_slot_sets,
+        );
+        if self.bda_dispatches > 0 {
+            const MISS_NAMES: [&str; 11] = [
+                "write", "no_prev", "remap", "backing", "evict", "buf", "delta", "div", "tex",
+                "tbl_ev", "frame",
+            ];
+            let miss_parts: Vec<String> = self
+                .bda_miss_reasons
+                .iter()
+                .enumerate()
+                .filter(|&(_, &c)| c > 0)
+                .map(|(i, &c)| {
+                    format!(
+                        "{}={c}({:.1}ms)",
+                        MISS_NAMES[i],
+                        self.bda_miss_ns[i] as f64 / 1e6
+                    )
+                })
+                .collect();
+            eprintln!(
+                "[diag-bda-cs] hits={} rebind={} misses={} prep={:.1}ms pt={:.1}ms buf={:.1}ms | miss[{}]",
+                self.bda_key_hits,
+                self.bda_l1_rebinds,
+                self.bda_key_misses,
+                self.bda_prep_ns as f64 / 1e6,
+                self.bda_pt_ns as f64 / 1e6,
+                self.bda_buf_ns as f64 / 1e6,
+                miss_parts.join(" "),
+            );
+        }
     }
 }
 
@@ -157,6 +263,727 @@ pub enum ComputeClassAction {
     ReportLegacySemaphore(i32),
 }
 
+/// Sentinel entry for [`ComputeClass::cp_ssbo_slot_cache`] that never matches
+/// any real compute storage-buffer binding.
+const CP_SSBO_SLOT_EMPTY: (u64, u64, u64, BufferUsageFlags) =
+    (u64::MAX, u64::MAX, u64::MAX, BufferUsageFlags::empty());
+
+/// Sentinel entry for [`ComputeClass::cp_ubo_slot_cache`] that never matches
+/// any real `QMDv3` constant buffer binding.
+const CP_UBO_SLOT_EMPTY: (u64, u64, u64) = (u64::MAX, u64::MAX, u64::MAX);
+
+/// Maximum byte span bulk-read from the primary compute SSBO descriptor CB.
+const BULK_CB_CAP: usize = COMPUTE_SB_BULK_CAP;
+
+/// Maximum byte span bulk-read from an optional secondary compute SSBO descriptor CB.
+const BULK2_CB_CAP: usize = COMPUTE_SB_BULK2_CAP;
+
+/// Reads 16 bytes from a validated host pointer into live guest DRAM via
+/// relaxed atomic loads (data-race-free against concurrent guest CPU writes).
+///
+/// # Safety
+///
+/// `ptr..ptr.add(16)` must lie inside a committed contiguous span of the
+/// unprotected linear DRAM backing view valid for the duration of the call.
+#[inline]
+unsafe fn read_16_from_compute_host_ptr(ptr: *const u8) -> [u8; 16] {
+    let addr = ptr as usize;
+    if (addr & 7) == 0 {
+        // SAFETY: `ptr` is 8-byte aligned and valid for 16 bytes.
+        #[allow(clippy::cast_ptr_alignment)]
+        let atoms = unsafe { &*ptr.cast::<[std::sync::atomic::AtomicU64; 2]>() };
+        let w0 = atoms[0]
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .to_ne_bytes();
+        let w1 = atoms[1]
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .to_ne_bytes();
+        [
+            w0[0], w0[1], w0[2], w0[3], w0[4], w0[5], w0[6], w0[7], w1[0], w1[1], w1[2], w1[3],
+            w1[4], w1[5], w1[6], w1[7],
+        ]
+    } else if (addr & 3) == 0 {
+        // SAFETY: `ptr` is 4-byte aligned and valid for 16 bytes.
+        #[allow(clippy::cast_ptr_alignment)]
+        let atoms = unsafe { &*ptr.cast::<[std::sync::atomic::AtomicU32; 4]>() };
+        let w0 = atoms[0]
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .to_ne_bytes();
+        let w1 = atoms[1]
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .to_ne_bytes();
+        let w2 = atoms[2]
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .to_ne_bytes();
+        let w3 = atoms[3]
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .to_ne_bytes();
+        [
+            w0[0], w0[1], w0[2], w0[3], w1[0], w1[1], w1[2], w1[3], w2[0], w2[1], w2[2], w2[3],
+            w3[0], w3[1], w3[2], w3[3],
+        ]
+    } else {
+        let mut out = [0u8; 16];
+        for (i, dst) in out.iter_mut().enumerate() {
+            // SAFETY: `ptr.add(i)` is within the validated 16-byte span.
+            let atom = unsafe { &*ptr.add(i).cast::<std::sync::atomic::AtomicU8>() };
+            *dst = atom.load(std::sync::atomic::Ordering::Relaxed);
+        }
+        out
+    }
+}
+
+/// Backing source for a bulk-resolved compute SSBO descriptor CB span.
+#[derive(Clone, Copy)]
+enum SbBulkSource {
+    /// Not resolved.
+    None,
+    /// Direct validated contiguous host address inside the linear DRAM
+    /// backing view (`len` bytes valid from `host_addr`).
+    Direct { host_addr: usize, len: usize },
+    /// Copied into `scratch_sb_bulk` / `scratch_sb_bulk2` via `physical().read`.
+    Scratch,
+}
+
+/// Materializes one 16-byte storage-buffer descriptor from its bulk backing
+/// view or scratch buffer.
+#[inline]
+fn sb_bulk_desc_bytes(
+    source: ComputeSbDescSource,
+    bulk_src: SbBulkSource,
+    bulk2_src: SbBulkSource,
+    bulk: &[u8; BULK_CB_CAP],
+    bulk2: &[u8; BULK2_CB_CAP],
+    fallback: [u8; 16],
+) -> [u8; 16] {
+    match source {
+        ComputeSbDescSource::Primary(rel) => {
+            let off = usize::from(rel);
+            match bulk_src {
+                SbBulkSource::Direct { host_addr, len } => {
+                    debug_assert!(off + 16 <= len);
+                    // SAFETY: `host_addr..host_addr + len` was verified contiguous
+                    // inside the committed linear DRAM backing view for this dispatch.
+                    unsafe { read_16_from_compute_host_ptr((host_addr as *const u8).add(off)) }
+                }
+                SbBulkSource::Scratch => {
+                    let mut out = [0u8; 16];
+                    out.copy_from_slice(&bulk[off..off + 16]);
+                    out
+                }
+                SbBulkSource::None => [0u8; 16],
+            }
+        }
+        ComputeSbDescSource::Secondary(rel) => {
+            let off = usize::from(rel);
+            match bulk2_src {
+                SbBulkSource::Direct { host_addr, len } => {
+                    debug_assert!(off + 16 <= len);
+                    // SAFETY: `host_addr..host_addr + len` was verified contiguous
+                    // inside the committed linear DRAM backing view for this dispatch.
+                    unsafe { read_16_from_compute_host_ptr((host_addr as *const u8).add(off)) }
+                }
+                SbBulkSource::Scratch => {
+                    let mut out = [0u8; 16];
+                    out.copy_from_slice(&bulk2[off..off + 16]);
+                    out
+                }
+                SbBulkSource::None => [0u8; 16],
+            }
+        }
+        ComputeSbDescSource::Direct => fallback,
+    }
+}
+
+/// Number of direct-mapped 4 KiB page translation slots cached for inline QMD
+/// writes and `QMDv3` semaphore releases (power of 2; covers 4 MiB / 16,384 QMDs).
+const CACHED_PAGE_SLOTS: usize = 1024;
+
+/// Number of MRU physically contiguous GPU VA spans cached across compute
+/// storage-buffer descriptor lookups.
+const CONTIG_SPAN_WAYS: usize = 32;
+
+/// Number of 2-way sets in the 64 KiB-granule mapped-VA hash cache (512 entries,
+/// one 64-byte cache line per set) for 16-byte NVN SSBOs missing the pool cache.
+const CP_MAPPED_HASH_SETS: usize = 256;
+
+/// Forward lookahead (`2 MiB`) probed on a mapped-VA hash miss so advancing
+/// compute SSBO ring buffers verify once per 2 MiB instead of per dispatch.
+const CP_MAPPED_FORWARD_PROBE: u64 = 2 * 1024 * 1024;
+
+/// Maximum VA range (`4 MiB` = 64 granules) stamped into `cp_mapped_hash` per miss.
+const CP_MAPPED_STAMP_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Number of direct-mapped slots tracking repeated non-contiguous 16-byte SSBOs
+/// so they bypass redundant pool scans ahead of `set_compute_storage_buffer`.
+const CP_SB_NONCONTIG_SLOTS: usize = 256;
+
+/// Number of 2-way sets in the compute SSBO descriptor snapshot cache (`256` shaders).
+const SB_SNAP_SETS: usize = 128;
+
+/// Associativity (ways per set) of `sb_snap_table`.
+const SB_SNAP_WAYS: usize = 2;
+
+/// Number of `QMDv3` dispatches of one shader VA before attaching write-tracking
+/// handles to enable lazy constant-buffer binding (mirrors `ShaderCodeWatch`).
+const CP_KNOWN_SHADER_WATCH_THRESHOLD: u32 = 8;
+
+/// Maximum specialization variants cached per compute shader VA for lazy `QMDv3` CB binding.
+const CP_KNOWN_SHADER_MAX_VARIANTS: usize = 8;
+
+/// Base set index for a compute program pointer in `sb_snap_table` (used for
+/// partial-diff fallback when the exact `(cs_ptr, quick_desc_hash)` set misses).
+#[inline]
+const fn sb_snap_set_idx(prog_ptr: usize) -> usize {
+    let h = (prog_ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    ((h >> 57) as usize) & (SB_SNAP_SETS - 1)
+}
+
+/// Computes a fast non-zero 64-bit hash over `cur_valid_mask` and the active
+/// 16-byte SSBO descriptors so ping-pong descriptor variants of one compute
+/// shader map to distinct sets in `sb_snap_table` while keeping `SB_SNAP_WAYS = 2`.
+#[inline]
+fn sb_snap_quick_desc_hash(
+    cur_valid_mask: u16,
+    desc_count: usize,
+    descs: &[[u8; 16]; TOTAL_CP_STORAGE_BUFFERS],
+) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h = (u64::from(cur_valid_mask) << 16) | (desc_count as u64);
+    h = h.wrapping_mul(K);
+    for (i, b) in descs.iter().take(desc_count).enumerate() {
+        if (cur_valid_mask & (1u16 << i)) != 0 {
+            let lo = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            let hi = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+            h = (h.rotate_left(7) ^ lo).wrapping_mul(K);
+            h = (h.rotate_left(7) ^ hi).wrapping_mul(K);
+        }
+    }
+    if h == 0 { 1 } else { h }
+}
+
+/// Set index for an exact `(prog_ptr, desc_hash)` snapshot in `sb_snap_table`.
+#[inline]
+const fn sb_snap_keyed_set_idx(prog_ptr: usize, desc_hash: u64) -> usize {
+    let h = (prog_ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ desc_hash.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    (((h ^ (h >> 32)) >> 25) as usize) & (SB_SNAP_SETS - 1)
+}
+
+/// Promotes `ways[idx]` to MRU position `0`, preserving relative LRU order of
+/// `ways[..idx]` (`idx == SB_SNAP_WAYS - 1` rotates the LRU victim into slot `0`).
+#[inline]
+fn promote_sb_snap_way<T>(ways: &mut [T; SB_SNAP_WAYS], idx: usize) {
+    if idx != 0 {
+        ways[..=idx].rotate_right(1);
+    }
+}
+
+/// One 2-way set of verified mapped GPU VA spans `(va_start, va_end, remap_gen)`.
+type MappedHashSet = [(u64, u64, u64); 2];
+
+/// Empty [`MappedHashSet`] entry.
+const MAPPED_HASH_SET_EMPTY: MappedHashSet = [(u64::MAX, 0, u64::MAX); 2];
+
+/// Cached physically contiguous GPU VA span `[va_start, va_end)` valid while
+/// `MemoryManager::remap_generation() == remap_gen`.
+#[derive(Clone, Copy)]
+struct ContigSpan {
+    va_start: u64,
+    va_end: u64,
+    /// `true` when `va_end` is an exact unmapped or physical-discontinuity
+    /// boundary (walk terminated below the 64 MiB unknown-size cap).
+    exact_end: bool,
+    remap_gen: u64,
+}
+
+impl ContigSpan {
+    const EMPTY: Self = Self {
+        va_start: u64::MAX,
+        va_end: 0,
+        exact_end: false,
+        remap_gen: u64::MAX,
+    };
+}
+
+/// Looks up `sb_va` in the 32-way MRU contiguous-span cache, promoting hits to
+/// way 0 and returning `(remaining_bytes_to_va_end, exact_end)`.
+#[inline]
+fn lookup_contig_span(
+    spans: &mut [ContigSpan; CONTIG_SPAN_WAYS],
+    sb_va: u64,
+    remap_gen: u64,
+) -> Option<(u64, bool)> {
+    if spans[0].remap_gen == remap_gen && (spans[0].va_start..spans[0].va_end).contains(&sb_va) {
+        return Some((spans[0].va_end - sb_va, spans[0].exact_end));
+    }
+    if let Some(rel) = spans[1..]
+        .iter()
+        .position(|e| e.remap_gen == remap_gen && (e.va_start..e.va_end).contains(&sb_va))
+    {
+        spans[..=rel + 1].rotate_right(1);
+        return Some((spans[0].va_end - sb_va, spans[0].exact_end));
+    }
+    None
+}
+
+/// Records a physically contiguous span `[sb_va & !0xFFF, sb_va + len)` in the
+/// MRU cache, coalescing with any overlapping span at the same `remap_gen`.
+#[inline]
+fn record_contig_span(
+    spans: &mut [ContigSpan; CONTIG_SPAN_WAYS],
+    sb_va: u64,
+    len: u64,
+    exact_end: bool,
+    remap_gen: u64,
+) {
+    if len == 0 {
+        return;
+    }
+    let va_start = sb_va & !0xFFF;
+    let va_end = sb_va.saturating_add(len);
+    if let Some(pos) = spans
+        .iter()
+        .position(|e| e.remap_gen == remap_gen && va_start < e.va_end && va_end > e.va_start)
+    {
+        spans[pos].va_start = spans[pos].va_start.min(va_start);
+        if va_end > spans[pos].va_end {
+            spans[pos].va_end = va_end;
+            spans[pos].exact_end = exact_end;
+        } else if va_end == spans[pos].va_end {
+            spans[pos].exact_end |= exact_end;
+        }
+        spans[..=pos].rotate_right(1);
+        return;
+    }
+    spans.rotate_right(1);
+    spans[0] = ContigSpan {
+        va_start,
+        va_end,
+        exact_end,
+        remap_gen,
+    };
+}
+
+/// Looks up `[sb_va, sb_va + len)` in the 256-set × 2-way 64 KiB-granule
+/// mapped-VA hash cache in O(1) (one cache line).
+#[inline]
+fn lookup_mapped_hash(
+    table: &mut [MappedHashSet; CP_MAPPED_HASH_SETS],
+    sb_va: u64,
+    len: u64,
+    remap_gen: u64,
+) -> bool {
+    let Some(req_end) = sb_va.checked_add(len) else {
+        return false;
+    };
+    let set = &mut table[((sb_va >> 16) as usize) & (CP_MAPPED_HASH_SETS - 1)];
+    if set[0].2 == remap_gen && sb_va >= set[0].0 && req_end <= set[0].1 {
+        return true;
+    }
+    if set[1].2 == remap_gen && sb_va >= set[1].0 && req_end <= set[1].1 {
+        set.swap(0, 1);
+        return true;
+    }
+    false
+}
+
+/// Stamps a verified mapped span `[va_start, va_start + mapped_len)` across its
+/// 64 KiB granules (up to [`CP_MAPPED_STAMP_MAX_BYTES`]) in `table`, coalescing
+/// adjacent spans at the same `remap_gen`.
+#[inline]
+fn record_mapped_hash(
+    table: &mut [MappedHashSet; CP_MAPPED_HASH_SETS],
+    va_start: u64,
+    mapped_len: u64,
+    remap_gen: u64,
+) {
+    if mapped_len == 0 {
+        return;
+    }
+    let Some(va_end) = va_start.checked_add(mapped_len) else {
+        return;
+    };
+    let stamp_end = va_start.saturating_add(mapped_len.min(CP_MAPPED_STAMP_MAX_BYTES));
+    let first_granule = va_start >> 16;
+    let last_granule = stamp_end.saturating_sub(1) >> 16;
+    for g in first_granule..=last_granule {
+        let set = &mut table[(g as usize) & (CP_MAPPED_HASH_SETS - 1)];
+        if set[0].2 == remap_gen && va_start <= set[0].1 && va_end >= set[0].0 {
+            set[0].0 = set[0].0.min(va_start);
+            set[0].1 = set[0].1.max(va_end);
+        } else if set[1].2 == remap_gen && va_start <= set[1].1 && va_end >= set[1].0 {
+            set[1].0 = set[1].0.min(va_start);
+            set[1].1 = set[1].1.max(va_end);
+            set.swap(0, 1);
+        } else {
+            set[1] = set[0];
+            set[0] = (va_start, va_end, remap_gen);
+        }
+    }
+}
+
+/// One direct-mapped slot of [`ComputeClass::cp_sb_noncontig`], tracking
+/// repeated non-contiguous 16-byte SSBOs so they skip duplicate pool scans.
+#[derive(Clone, Copy)]
+struct NonContigSbEntry {
+    va: u64,
+    size: u64,
+    remap_gen: u64,
+    buf_gen: u64,
+    misses: u8,
+}
+
+impl NonContigSbEntry {
+    const EMPTY: Self = Self {
+        va: 0,
+        size: 0,
+        remap_gen: u64::MAX,
+        buf_gen: u64::MAX,
+        misses: 0,
+    };
+}
+
+/// Direct-mapped slot index for [`ComputeClass::cp_sb_noncontig`].
+#[inline]
+const fn cp_sb_noncontig_idx(sb_va: u64, raw_sz: u64) -> usize {
+    let h = (sb_va ^ raw_sz.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    ((h >> 56) as usize) & (CP_SB_NONCONTIG_SLOTS - 1)
+}
+
+/// Generation-validated 4 KiB page translation and buffer-cache overlap cache
+/// used for consecutive inline QMD writes and `QMDv3` semaphore releases.
+#[derive(Clone, Copy)]
+struct CachedPageOverlap {
+    page_va: u64,
+    page_pa: u64,
+    remap_gen: u64,
+    /// `BufferCache::removal_generation()` validating positive page overlaps
+    /// (`overlaps_buf == true` and `[ov_buf_start, ov_buf_end)`). Disjoint buffer
+    /// insertions leave `removal_gen` unchanged, keeping positive hits warm.
+    removal_gen: u64,
+    /// `BufferCache::structure_generation()` validating negative overlap bits
+    /// (`!overlaps_buf` and negative entries in `checked_256_mask`).
+    struct_gen: u64,
+    overlaps_buf: bool,
+    /// `[start, end)` physical bounds of a cached buffer overlapping this page
+    /// (allowing O(1) containment checks for 256-byte QMD writes without
+    /// querying `BufferCache` again).
+    ov_buf_start: u64,
+    ov_buf_end: u64,
+    /// Per-256B-slot bitmask of QMD sub-page offsets (`0..16`) whose overlap with
+    /// `BufferCache` has been checked for this `(page_va, remap_gen)`.
+    checked_256_mask: u16,
+    /// Cached overlap result for bits set in `checked_256_mask`.
+    overlap_256_mask: u16,
+}
+
+impl CachedPageOverlap {
+    const EMPTY: Self = Self {
+        page_va: u64::MAX,
+        page_pa: PTE_UNMAPPED,
+        remap_gen: u64::MAX,
+        removal_gen: u64::MAX,
+        struct_gen: u64::MAX,
+        overlaps_buf: true,
+        ov_buf_start: 0,
+        ov_buf_end: 0,
+        checked_256_mask: 0,
+        overlap_256_mask: 0,
+    };
+}
+
+/// Looks up `page_va` in a direct-mapped [`CachedPageOverlap`] cache, translating
+/// and checking physical buffer overlap only on miss. Returns `(entry, was_miss)`.
+#[inline]
+fn lookup_or_cache_page<'a>(
+    cache: &'a mut [CachedPageOverlap; CACHED_PAGE_SLOTS],
+    page_va: u64,
+    remap_gen: u64,
+    removal_gen: u64,
+    struct_gen: u64,
+    memory_manager: &crate::memory::MemoryManager,
+    buffer_cache: &crate::memory::BufferCache,
+) -> (&'a mut CachedPageOverlap, bool) {
+    let slot = ((page_va >> 12) & (CACHED_PAGE_SLOTS as u64 - 1)) as usize;
+    let entry = &mut cache[slot];
+    if entry.page_va == page_va && entry.remap_gen == remap_gen {
+        if entry.overlaps_buf && entry.removal_gen == removal_gen {
+            if entry.struct_gen != struct_gen {
+                // Keep positive 256B bits (still valid while `removal_gen` matches)
+                // and clear negative 256B bits so newly inserted disjoint buffers re-check.
+                entry.checked_256_mask &= entry.overlap_256_mask;
+                entry.struct_gen = struct_gen;
+            }
+            return (entry, false);
+        }
+        if !entry.overlaps_buf && entry.struct_gen == struct_gen {
+            return (entry, false);
+        }
+        // `page_pa` is still valid because `remap_gen` is unchanged; only refresh
+        // the `BufferCache` overlap bounds.
+        let page_pa = entry.page_pa;
+        let (overlaps_buf, ov_buf_start, ov_buf_end) = if page_pa == PTE_UNMAPPED {
+            (false, 0, 0)
+        } else {
+            buffer_cache
+                .lookup_physical_buffer_bounds(page_pa, 0x1000)
+                .map_or((false, 0, 0), |(start, end)| (true, start, end))
+        };
+        entry.removal_gen = removal_gen;
+        entry.struct_gen = struct_gen;
+        entry.overlaps_buf = overlaps_buf;
+        entry.ov_buf_start = ov_buf_start;
+        entry.ov_buf_end = ov_buf_end;
+        entry.checked_256_mask = 0;
+        entry.overlap_256_mask = 0;
+        return (entry, true);
+    }
+    let page_pa = memory_manager.translate(page_va);
+    let (overlaps_buf, ov_buf_start, ov_buf_end) = if page_pa == PTE_UNMAPPED {
+        (false, 0, 0)
+    } else {
+        buffer_cache
+            .lookup_physical_buffer_bounds(page_pa, 0x1000)
+            .map_or((false, 0, 0), |(start, end)| (true, start, end))
+    };
+    *entry = CachedPageOverlap {
+        page_va,
+        page_pa,
+        remap_gen,
+        removal_gen,
+        struct_gen,
+        overlaps_buf,
+        ov_buf_start,
+        ov_buf_end,
+        checked_256_mask: 0,
+        overlap_256_mask: 0,
+    };
+    (entry, true)
+}
+
+/// 4-way MRU cache of the physical [`crate::memory::Buffer`] covering an inline
+/// QMD writeback address, avoiding global `MemoryTracking` lock acquisitions on
+/// repeat QMD ring dispatches while retaining only a [`Weak`] reference so idle
+/// buffer eviction stays unaffected.
+struct CachedQmdBuf {
+    cache_id: u64,
+    removal_gen: u64,
+    start: u64,
+    end: u64,
+    buf: Weak<crate::memory::Buffer>,
+}
+
+impl CachedQmdBuf {
+    const fn empty() -> Self {
+        Self {
+            cache_id: u64::MAX,
+            removal_gen: u64::MAX,
+            start: 0,
+            end: 0,
+            buf: Weak::new(),
+        }
+    }
+}
+
+/// Resolves the live [`crate::memory::Buffer`] containing `[qmd_pa, qmd_end)`
+/// from a 4-way MRU weak cache, falling back to `BufferCache::find_buffer_arc`
+/// on miss.
+#[inline]
+fn lookup_qmd_buf(
+    cache: &mut [CachedQmdBuf; 4],
+    buffer_cache: &crate::memory::BufferCache,
+    removal_gen: u64,
+    qmd_pa: u64,
+    qmd_end: u64,
+) -> Option<Arc<crate::memory::Buffer>> {
+    let cache_id = buffer_cache.id();
+    let hit = cache.iter().enumerate().find_map(|(i, e)| {
+        if e.cache_id == cache_id
+            && e.removal_gen == removal_gen
+            && qmd_pa >= e.start
+            && qmd_end <= e.end
+        {
+            e.buf.upgrade().map(|buf| (i, buf))
+        } else {
+            None
+        }
+    });
+    if let Some((i, buf)) = hit {
+        if i > 0 {
+            cache[..=i].rotate_right(1);
+        }
+        return Some(buf);
+    }
+    let buf = buffer_cache.find_buffer_arc(qmd_pa, qmd_end - qmd_pa)?;
+    if qmd_pa >= buf.address() && qmd_end <= buf.end_address() {
+        cache.rotate_right(1);
+        cache[0] = CachedQmdBuf {
+            cache_id,
+            removal_gen,
+            start: buf.address(),
+            end: buf.end_address(),
+            buf: Arc::downgrade(&buf),
+        };
+    }
+    Some(buf)
+}
+
+/// Generation stamp validating one [`SbSnapWay`]. Intentionally excludes CB
+/// physical addresses, intervening non-SSBO constant bytes, host-only
+/// `rebind_gen`, and `BufferCache::removal_generation` (slot rebinds always
+/// validate live handles via `cp_ssbo_slot_cache` / `BufferManager`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SbSnapStamp {
+    remap_gen: u64,
+    desc_count: usize,
+}
+
+impl SbSnapStamp {
+    const EMPTY: Self = Self {
+        remap_gen: u64::MAX,
+        desc_count: usize::MAX,
+    };
+}
+
+/// Decoded SSBO address and resolved byte size cached per descriptor entry
+/// inside [`SbSnapWay`], valid while `MemoryManager::remap_generation` matches.
+///
+/// Both `chosen_size` and `explicit_raw_sz` are bounded by
+/// `AMPERE_MAX_UNKNOWN_STORAGE_SIZE` (`64 MiB`), so packing them as `u32` keeps
+/// each slot to 16 bytes for tight L1/L2 cache density.
+#[derive(Clone, Copy)]
+struct SbSnapSlot {
+    sb_va: u64,
+    chosen_size: u32,
+    explicit_raw_sz: u32,
+}
+
+impl SbSnapSlot {
+    const EMPTY: Self = Self {
+        sb_va: 0,
+        chosen_size: 0,
+        explicit_raw_sz: 0,
+    };
+}
+
+/// One way of the 128-set × 2-way compute SSBO descriptor snapshot cache.
+#[derive(Clone)]
+struct SbSnapWay {
+    program: Option<Weak<CachedShaderProgram>>,
+    stamp: SbSnapStamp,
+    /// Non-zero hash of `(valid_mask, descs[..desc_count])` for exact
+    /// `(cs_ptr, quick_desc_hash)` set lookup.
+    desc_hash: u64,
+    /// Bitmask of descriptor indices (`0..desc_count`) whose 16-byte CB read succeeded.
+    valid_mask: u16,
+    /// `true` if `info.s_buffers` binds the same `sb.slot` more than once.
+    has_dup_slot: bool,
+    /// `true` if any `sb.slot >= TOTAL_CP_STORAGE_BUFFERS`.
+    has_wide_slot: bool,
+    /// Exact 16-byte raw SSBO descriptors from the last dispatch of `program`.
+    descs: [[u8; 16]; TOTAL_CP_STORAGE_BUFFERS],
+    /// Decoded `(sb_va, chosen_size, explicit_raw_sz)` corresponding to `descs`.
+    slots: [SbSnapSlot; TOTAL_CP_STORAGE_BUFFERS],
+}
+
+impl SbSnapWay {
+    const fn empty() -> Self {
+        Self {
+            program: None,
+            stamp: SbSnapStamp::EMPTY,
+            desc_hash: 0,
+            valid_mask: 0,
+            has_dup_slot: false,
+            has_wide_slot: false,
+            descs: [[0u8; 16]; TOTAL_CP_STORAGE_BUFFERS],
+            slots: [SbSnapSlot::EMPTY; TOTAL_CP_STORAGE_BUFFERS],
+        }
+    }
+}
+
+/// Cached per-variant constant-buffer dependency masks for a previously seen
+/// Ampere `QMDv3` compute shader, allowing repeat dispatches to bind only the
+/// `QMDv3` CB slots the shader actually reads.
+struct CpKnownVariant {
+    program: Weak<CachedShaderProgram>,
+    /// Texture buffer index for which `(tex_cb_mask, img_cb_mask, used_cb_mask)`
+    /// were computed.
+    tbi: i32,
+    /// Compute CB slot mask read by texture/sampler handles (`u32::MAX` = unknown).
+    tex_cb_mask: u32,
+    /// Compute CB slot mask read by storage-image handles (`u32::MAX` = unknown).
+    img_cb_mask: u32,
+    /// Union of `QMDv3` CB slots (`0..8`) read by UBO bindings, SSBO descriptors,
+    /// and texture/image handles (`0xFF` when unknown).
+    used_cb_mask: u8,
+}
+
+/// Per-`shader_gpu_va` cache of previously compiled Ampere `QMDv3` compute
+/// variants paired with write-tracking handles guarding the guest shader code.
+struct CpKnownShader {
+    mm_id: u64,
+    remap_gen: u64,
+    code_size: u64,
+    untracked_writes: u64,
+    code_handles: Vec<ryujinx_memory::tracking::RegionHandle>,
+    lookups: u32,
+    variants: Vec<CpKnownVariant>,
+}
+
+/// Snapshot of every generation observed by
+/// `SupportBufferUpdater::sync_bda_page_table` for a BDA compute dispatch.
+/// Unrelated graphics `global_fdg` / `gpu_write_epoch` and per-frame ticks are
+/// excluded (`frame_bucket = frame >> 6` = 64 frames stays well inside
+/// `TEX_EVICT_MIN_FRAMES = 120` and `SLAB_PRUNE_MAX_FRAMES = 240` while
+/// matching `PROMOTE_PRUNE_COOLDOWN_FRAMES = 60`) so consecutive BDA dispatches
+/// on the same channel skip redundant table syncs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BdaSyncKey {
+    cache_id: u64,
+    remap_gen: u64,
+    buf_gen: u64,
+    backing_gen: u64,
+    eviction_gen: u64,
+    delta_cursor: u64,
+    tex_gen_bucket: u64,
+    frame_bucket: u64,
+    divergence_gen: u64,
+    bda_evict_gen: u64,
+}
+
+impl BdaSyncKey {
+    #[inline]
+    fn capture<R: Renderer + 'static>(deps: &StateUpdaterDeps<'_, R>) -> Self {
+        Self {
+            cache_id: deps.buffer_cache.id(),
+            remap_gen: deps.memory_manager.remap_generation(),
+            buf_gen: deps.buffer_cache.generation(),
+            backing_gen: deps.buffer_cache.backing_generation(),
+            eviction_gen: deps.buffer_cache.eviction_generation(),
+            delta_cursor: deps.buffer_cache.physical_delta_cursor(),
+            // Matches `TEX_EVICT_GEN_INTERVAL = 64` so single block-linear
+            // texture changes do not trigger full page-table sync checks.
+            tex_gen_bucket: deps.texture_cache.large_block_linear_generation() >> 6,
+            frame_bucket: deps.context.frame_number() >> 6,
+            divergence_gen: crate::memory::buffer::global_gpu_divergence_gen(),
+            bda_evict_gen: deps.support_buffer_updater.bda_evict_generation(),
+        }
+    }
+}
+
+/// Number of direct-mapped entries in [`ComputeClass::cp_shared_bindings`].
+const CP_SHARED_BINDINGS_CACHE_LEN: usize = 32;
+
+/// Cached `Arc`-backed compute shader texture/image binding slices keyed by
+/// `Weak<CachedShaderProgram>` so shader switches call `set_compute_bindings_arc`
+/// with zero slice copies or heap allocations.
+struct CachedCpShaderBindings {
+    program: Weak<CachedShaderProgram>,
+    textures: Arc<[TextureBindingInfo]>,
+    images: Arc<[TextureBindingInfo]>,
+}
+
 /// Compute engine class.
 ///
 /// Owns the compute register file and an embedded inline-to-memory engine
@@ -166,6 +993,8 @@ pub enum ComputeClassAction {
 pub struct ComputeClass<R: Renderer> {
     /// Backing register state.
     state: DeviceState<ComputeClassState>,
+    /// Shared GPU context (C# `_context`).
+    context: Arc<GpuContext<R>>,
     /// The embedded Inline-to-Memory engine, sharing this engine's register
     /// file: `LaunchDma`/`LoadInlineData` reinterpret the compute state as
     /// [`InlineToMemoryClassState`] (mirrors C# `Unsafe.As`).
@@ -183,8 +1012,116 @@ pub struct ComputeClass<R: Renderer> {
     /// Input 2D color texture bound by the immediately preceding non-`HMMA`
     /// compute dispatch (e.g. NVIDIA DLSS preprocess before `UNet` layers).
     last_non_hmma_color_input: Option<Arc<crate::image::texture::Texture<R>>>,
+    /// Sticky flag set once any `HMMA` compute shader has been dispatched on this
+    /// channel so non-`HMMA` titles skip per-dispatch `best_compute_color_input`
+    /// scans completely.
+    has_seen_hmma_shader: bool,
     /// Memoized mapped sizes behind storage buffer addresses.
     mapped_sizes: MappedSizeCache,
+    /// Constant buffer slots that the last dispatch assigned.
+    cp_ubo_bound_mask: u32,
+    /// Per-slot last programmed `(gpu_va, size, remap_gen)` for Ampere `QMDv3`
+    /// constant buffers (`0..8`), skipping `set_compute_uniform_buffer` on
+    /// unchanged slots while `cp_ubo_cache_buf_gen == BufferCache::removal_generation()`.
+    cp_ubo_slot_cache: [(u64, u64, u64); 8],
+    /// `BufferCache::removal_generation()` paired with `cp_ubo_slot_cache`,
+    /// invalidated on every buffer eviction/removal/merge so evicted compute
+    /// UBO handles are never served stale.
+    cp_ubo_cache_buf_gen: u64,
+    /// Previously compiled Ampere `QMDv3` compute shaders keyed by `shader_gpu_va`,
+    /// enabling lazy CB binding for verified code-unchanged cache hits.
+    cp_known_shaders: HashMap<u64, CpKnownShader>,
+    /// `MemoryManager::id()` for which `cached_backing_host` was queried.
+    cached_backing_mm_id: u64,
+    /// `PhysicalMemory::cpu_remap_generation()` paired with `cached_backing_host`.
+    cached_backing_cpu_remap_gen: u64,
+    /// Cached linear DRAM backing `(base_ptr, size)` for fast raw SSBO descriptor
+    /// and constant-buffer reads.
+    cached_backing_host: Option<(usize, usize)>,
+    /// Per-slot last programmed `(sb_va, explicit_raw_sz, remap_gen, flags)`
+    /// for Ampere compute storage buffers, skipping `mapped_sizes` queries and
+    /// `set_compute_storage_buffer` on unchanged slots.
+    cp_ssbo_slot_cache: [(u64, u64, u64, BufferUsageFlags); TOTAL_CP_STORAGE_BUFFERS],
+    /// Exact resolved byte size paired with each slot in `cp_ssbo_slot_cache`.
+    cp_ssbo_slot_size: [u64; TOTAL_CP_STORAGE_BUFFERS],
+    /// `BufferCache::removal_generation()` corresponding to `cp_ssbo_slot_cache`.
+    cp_ssbo_cache_buf_gen: u64,
+    /// 128-set × 4-way (`512`-shader) compute SSBO descriptor & decoded-slot
+    /// snapshot cache, enabling O(4) whole-shader hits, zero-decode fast slot
+    /// rebinds across multi-pass compute chains, and in-place updates on partial diffs.
+    sb_snap_table: Box<[[SbSnapWay; SB_SNAP_WAYS]; SB_SNAP_SETS]>,
+    /// Reusable per-dispatch 16-byte SSBO descriptor scratch (zero stack memset).
+    scratch_sb_descs: [[u8; 16]; TOTAL_CP_STORAGE_BUFFERS],
+    /// Reusable per-dispatch decoded SSBO slot scratch paired with `scratch_sb_descs`.
+    scratch_sb_slots: [SbSnapSlot; TOTAL_CP_STORAGE_BUFFERS],
+    /// Reusable bulk-read scratch for the primary compute SSBO descriptor CB.
+    scratch_sb_bulk: Box<[u8; BULK_CB_CAP]>,
+    /// Reusable bulk-read scratch for an optional secondary compute SSBO CB.
+    scratch_sb_bulk2: Box<[u8; BULK2_CB_CAP]>,
+    /// 32-way MRU physically contiguous VA span cache for raw-pointer compute SSBOs.
+    cp_contig_spans: [ContigSpan; CONTIG_SPAN_WAYS],
+    /// 256-set × 2-way 64 KiB-granule verified mapped GPU VA span cache with
+    /// 2 MiB forward lookahead for 16-byte NVN SSBOs missing the pool cache.
+    cp_mapped_hash: Box<[MappedHashSet; CP_MAPPED_HASH_SETS]>,
+    /// 256-slot direct-mapped cache tracking repeated multi-range 16-byte SSBOs
+    /// to skip duplicate pool scans ahead of `set_compute_storage_buffer`.
+    cp_sb_noncontig: Box<[NonContigSbEntry; CP_SB_NONCONTIG_SLOTS]>,
+    /// Address of the last `&BufferManager` observed by this `ComputeClass` so
+    /// switching managers (e.g. in tests) invalidates cached UBO/SSBO shadows.
+    last_bm_ptr: usize,
+    /// Last `BufferManager::rebind_generation()` observed on this channel; any
+    /// advance resets the cached compute texture/pool shadow state.
+    last_cp_rebind_gen: u64,
+    /// Last `BufferManager::channel_rebind_generation()` observed on this
+    /// channel; full channel switches mark `bda_l1_needs_rebind` so this
+    /// channel re-publishes its cached L1 BDA without rebuilding the table.
+    last_channel_rebind_gen: u64,
+    /// Last `(gpu_va, max_id, sampler_index)` pushed to `TextureManager::set_compute_sampler_pool`.
+    last_cp_sampler_pool: Option<(u64, i32, SamplerIndex)>,
+    /// Last `(gpu_va, max_id)` pushed to `TextureManager::set_compute_texture_pool`.
+    last_cp_texture_pool: Option<(u64, i32)>,
+    /// Last texture buffer index pushed to `TextureManager::set_compute_texture_buffer_index`.
+    last_cp_tbi: Option<i32>,
+    /// Last compute program whose texture/image bindings were pushed to
+    /// `TextureManager::set_compute_bindings_arc` (ABA-safe via [`Weak`]).
+    last_cp_tex_program: Option<Weak<CachedShaderProgram>>,
+    /// 32-entry direct-mapped cache of `Arc`-backed compute shader texture and
+    /// image binding slices avoiding per-switch `Vec` copies.
+    cp_shared_bindings: [Option<CachedCpShaderBindings>; CP_SHARED_BINDINGS_CACHE_LEN],
+    /// Persistent 8-slot host-mapped 4 KiB page cache shared across compute
+    /// `ComputeCbufReader` dispatches, keyed by `(slot_gen, cpu_remap_gen)`.
+    cp_cbuf_page_cache: PersistentComputeCbufPageCache,
+    /// Bitmask of compute CB slots referenced by `last_cp_tex_program`'s
+    /// texture/sampler handles (`u32::MAX` falls back to the global UBO gen).
+    last_cp_tex_cb_mask: u32,
+    /// Bitmask of compute CB slots referenced by `last_cp_tex_program`'s
+    /// storage-image handles (`u32::MAX` falls back to the global UBO gen).
+    last_cp_img_cb_mask: u32,
+    /// Direct-mapped 1024-slot 4 KiB page translations + buffer overlaps for inline QMD writes.
+    last_qmd_pages: Box<[CachedPageOverlap; CACHED_PAGE_SLOTS]>,
+    /// 4-way MRU weak cache of the physical buffer backing recent inline QMD writes.
+    last_qmd_bufs: [CachedQmdBuf; 4],
+    /// Direct-mapped 1024-slot 4 KiB page translations + buffer overlaps for `QMDv3` semaphore releases.
+    last_rel_pages: Box<[CachedPageOverlap; CACHED_PAGE_SLOTS]>,
+    /// Last `(shader_gpu_va, remap_gen)` verified mapped (`get_mapped_size >= 8`).
+    last_valid_shader_va: (u64, u64),
+    /// Last BDA page-table sync snapshot allowing consecutive BDA compute
+    /// dispatches to skip redundant `sync_bda_page_table` calls when nothing
+    /// affecting BDA tables changed.
+    last_bda_sync_key: Option<BdaSyncKey>,
+    /// Whether the sync recorded in `last_bda_sync_key` ran with `writes_raw = true`
+    /// (all buffers overlaid in this channel's BDA page table).
+    last_bda_writes_raw: bool,
+    /// `bda_unoverlaid_gen_for_mm(mm_id)` captured when `last_bda_writes_raw` was
+    /// recorded, invalidating write-capable hits only if this address space
+    /// subsequently left a clean buffer unoverlaid.
+    last_bda_unoverlaid_gen: u64,
+    /// Cached 64-bit host `VkDeviceAddress` of this channel's BDA page-table L1
+    /// directory from the most recent `sync_bda_page_table`.
+    last_bda_l1_addr: u64,
+    /// Whether a channel switch occurred since this channel last published
+    /// `last_bda_l1_addr` to the shared `SupportBufferUpdater`.
+    bda_l1_needs_rebind: bool,
     /// Words of the inline upload in progress, kept to reuse the allocation.
     upload_words: Vec<i32>,
     /// Per-stage dispatch timing.
@@ -200,15 +1137,129 @@ impl<R: Renderer + 'static> ComputeClass<R> {
     pub fn new(context: Arc<GpuContext<R>>, channel: Arc<GpuChannel>) -> Self {
         Self {
             state: DeviceState::new(),
-            i2m: InlineToMemoryClass::new(context, channel, false),
+            i2m: InlineToMemoryClass::new(Arc::clone(&context), channel, false),
+            context,
             pending_qmds: HashMap::new(),
             pending_hmma_tensor_chain: Vec::new(),
             confirmed_hmma_tensor_shaders: HashSet::new(),
             pending_hmma_chain_src_color: None,
             last_non_hmma_color_input: None,
+            has_seen_hmma_shader: false,
             mapped_sizes: MappedSizeCache::new(),
+            cp_ubo_bound_mask: 0,
+            cp_ubo_slot_cache: [CP_UBO_SLOT_EMPTY; 8],
+            cp_ubo_cache_buf_gen: u64::MAX,
+            cp_known_shaders: HashMap::new(),
+            cached_backing_mm_id: 0,
+            cached_backing_cpu_remap_gen: 0,
+            cached_backing_host: None,
+            cp_ssbo_slot_cache: [CP_SSBO_SLOT_EMPTY; TOTAL_CP_STORAGE_BUFFERS],
+            cp_ssbo_slot_size: [0; TOTAL_CP_STORAGE_BUFFERS],
+            cp_ssbo_cache_buf_gen: u64::MAX,
+            sb_snap_table: (0..SB_SNAP_SETS)
+                .map(|_| std::array::from_fn(|_| SbSnapWay::empty()))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+                .try_into()
+                .ok()
+                .expect("SB_SNAP_SETS"),
+            scratch_sb_descs: [[0u8; 16]; TOTAL_CP_STORAGE_BUFFERS],
+            scratch_sb_slots: [SbSnapSlot::EMPTY; TOTAL_CP_STORAGE_BUFFERS],
+            scratch_sb_bulk: Box::new([0u8; BULK_CB_CAP]),
+            scratch_sb_bulk2: Box::new([0u8; BULK2_CB_CAP]),
+            cp_contig_spans: [ContigSpan::EMPTY; CONTIG_SPAN_WAYS],
+            cp_mapped_hash: Box::new([MAPPED_HASH_SET_EMPTY; CP_MAPPED_HASH_SETS]),
+            cp_sb_noncontig: Box::new([NonContigSbEntry::EMPTY; CP_SB_NONCONTIG_SLOTS]),
+            last_bm_ptr: 0,
+            last_cp_rebind_gen: u64::MAX,
+            last_channel_rebind_gen: u64::MAX,
+            last_cp_sampler_pool: None,
+            last_cp_texture_pool: None,
+            last_cp_tbi: None,
+            last_cp_tex_program: None,
+            cp_shared_bindings: [const { None }; CP_SHARED_BINDINGS_CACHE_LEN],
+            cp_cbuf_page_cache: PersistentComputeCbufPageCache::new(),
+            last_cp_tex_cb_mask: u32::MAX,
+            last_cp_img_cb_mask: u32::MAX,
+            last_qmd_pages: vec![CachedPageOverlap::EMPTY; CACHED_PAGE_SLOTS]
+                .into_boxed_slice()
+                .try_into()
+                .ok()
+                .expect("CACHED_PAGE_SLOTS"),
+            last_qmd_bufs: [
+                CachedQmdBuf::empty(),
+                CachedQmdBuf::empty(),
+                CachedQmdBuf::empty(),
+                CachedQmdBuf::empty(),
+            ],
+            last_rel_pages: vec![CachedPageOverlap::EMPTY; CACHED_PAGE_SLOTS]
+                .into_boxed_slice()
+                .try_into()
+                .ok()
+                .expect("CACHED_PAGE_SLOTS"),
+            last_valid_shader_va: (0, u64::MAX),
+            last_bda_sync_key: None,
+            last_bda_writes_raw: false,
+            last_bda_unoverlaid_gen: 0,
+            last_bda_l1_addr: 0,
+            bda_l1_needs_rebind: false,
             upload_words: Vec::new(),
             diag: DispatchDiag::default(),
+        }
+    }
+
+    /// Looks up or populates cached `Arc`-backed compute texture and image
+    /// binding slices for `cs` so shader switches use zero-copy
+    /// `set_compute_bindings_arc`.
+    fn get_or_cache_compute_bindings(
+        &mut self,
+        cs: &Arc<CachedShaderProgram>,
+    ) -> (&Arc<[TextureBindingInfo]>, &Arc<[TextureBindingInfo]>) {
+        static EMPTY_BINDINGS: std::sync::OnceLock<Arc<[TextureBindingInfo]>> =
+            std::sync::OnceLock::new();
+        let ptr = Arc::as_ptr(cs);
+        let idx =
+            (((ptr as usize) >> 5).wrapping_mul(0x9E37_79B9)) & (CP_SHARED_BINDINGS_CACHE_LEN - 1);
+        let slot = &mut self.cp_shared_bindings[idx];
+        let hit = slot
+            .as_ref()
+            .is_some_and(|e| e.program.strong_count() > 0 && std::ptr::eq(e.program.as_ptr(), ptr));
+        if !hit {
+            let empty = EMPTY_BINDINGS.get_or_init(|| Arc::from([]));
+            let textures = cs
+                .bindings
+                .texture_bindings
+                .first()
+                .filter(|v| !v.is_empty())
+                .map_or_else(|| Arc::clone(empty), |v| Arc::from(v.as_slice()));
+            let images = cs
+                .bindings
+                .image_bindings
+                .first()
+                .filter(|v| !v.is_empty())
+                .map_or_else(|| Arc::clone(empty), |v| Arc::from(v.as_slice()));
+            *slot = Some(CachedCpShaderBindings {
+                program: Arc::downgrade(cs),
+                textures,
+                images,
+            });
+        }
+        let entry = slot.as_ref().expect("populated above");
+        (&entry.textures, &entry.images)
+    }
+
+    /// Computes the fine-grained compute storage-image tracking mode:
+    /// - `None` when no `HMMA` shader has been seen yet.
+    /// - `All` during `HMMA` shaders or active `>= 2`-pass `HMMA` tensor chains.
+    /// - `ColorInputsOnly` otherwise (only images matching `best_compute_color_input`).
+    #[inline]
+    fn compute_image_track_mode(&self, uses_hmma: bool) -> ComputeImageTrackMode {
+        if uses_hmma || self.pending_hmma_tensor_chain.len() >= 2 {
+            ComputeImageTrackMode::All
+        } else if self.has_seen_hmma_shader {
+            ComputeImageTrackMode::ColorInputsOnly
+        } else {
+            ComputeImageTrackMode::None
         }
     }
 
@@ -231,6 +1282,43 @@ impl<R: Renderer + 'static> ComputeClass<R> {
     /// Returns the action the caller must perform, if any.
     pub fn write(&mut self, offset: i32, data: i32) -> ComputeClassAction {
         self.write_inner(offset, data, None)
+    }
+
+    /// Fast path for contiguous increasing Ampere inline-QMD bursts inside
+    /// `0x0318..=0x041C` (`SET_INLINE_QMD_ADDRESS_A/B` +
+    /// `NVC7C0_LOAD_INLINE_QMD_DATA(0..63)`): copies all words into
+    /// `self.state` with one `copy_from_slice`, returning
+    /// [`ComputeClassAction::DispatchInlineQmd`] iff the final word (`0x041C`)
+    /// was written.
+    #[inline]
+    pub fn try_write_inline_qmd_slice(
+        &mut self,
+        start_byte_offset: i32,
+        data: &[i32],
+    ) -> Option<ComputeClassAction> {
+        const INLINE_QMD_BLOCK_START: usize = 0x0318;
+        const INLINE_QMD_LAST: usize = 0x041c;
+        const INLINE_QMD_BLOCK_WORDS: usize = 66;
+
+        let start = usize::try_from(start_byte_offset).ok()?;
+        if data.is_empty() || start < INLINE_QMD_BLOCK_START || (start & 3) != 0 {
+            return None;
+        }
+        let word_idx = (start - INLINE_QMD_BLOCK_START) >> 2;
+        let word_end = word_idx.checked_add(data.len())?;
+        if word_end > INLINE_QMD_BLOCK_WORDS {
+            return None;
+        }
+        let dst = self
+            .state
+            .field_mut::<[i32; INLINE_QMD_BLOCK_WORDS]>(INLINE_QMD_BLOCK_START);
+        dst[word_idx..word_end].copy_from_slice(data);
+        let last_off = INLINE_QMD_BLOCK_START + (word_end - 1) * 4;
+        Some(if last_off == INLINE_QMD_LAST {
+            ComputeClassAction::DispatchInlineQmd
+        } else {
+            ComputeClassAction::None
+        })
     }
 
     /// Writes a compute-class register while keeping the GPU buffer and texture
@@ -259,8 +1347,15 @@ impl<R: Renderer + 'static> ComputeClass<R> {
         use core::mem::offset_of;
         const AMPERE_REPORT_SEMAPHORE_EXECUTE: usize = 0x0168;
         const LEGACY_REPORT_SEMAPHORE_D: usize = 0x1b0c;
+        const WAIT_FOR_IDLE: usize = offset_of!(ComputeClassState, wait_for_idle);
         const LAUNCH_DMA: usize = offset_of!(ComputeClassState, launch_dma);
         const LOAD_INLINE_DATA: usize = offset_of!(ComputeClassState, load_inline_data);
+        const INVALIDATE_SHADER_CACHES: usize =
+            offset_of!(ComputeClassState, invalidate_shader_caches);
+        const INVALIDATE_SHADER_CACHES_NO_WFI: usize =
+            offset_of!(ComputeClassState, invalidate_shader_caches_no_wfi);
+        // Data (bit 4) and constant (bit 12) cache bits of both registers.
+        const INVALIDATE_DATA_OR_CONSTANT: i32 = (1 << 4) | (1 << 12);
         const SEND_SIGNALING_PCAS_B: usize = offset_of!(ComputeClassState, send_signaling_pcas_b);
         const SEND_SIGNALING_PCAS2_B: usize = 0x02c0;
         const LOAD_INLINE_QMD_DATA_LAST: usize = 0x041c;
@@ -271,6 +1366,16 @@ impl<R: Renderer + 'static> ComputeClass<R> {
         match offset {
             AMPERE_REPORT_SEMAPHORE_EXECUTE => ComputeClassAction::ReportAmpereSemaphore(data),
             LEGACY_REPORT_SEMAPHORE_D => ComputeClassAction::ReportLegacySemaphore(data),
+            WAIT_FOR_IDLE => {
+                self.invalidate_shader_data_cache();
+                ComputeClassAction::None
+            }
+            INVALIDATE_SHADER_CACHES | INVALIDATE_SHADER_CACHES_NO_WFI => {
+                if data & INVALIDATE_DATA_OR_CONSTANT != 0 {
+                    self.invalidate_shader_data_cache();
+                }
+                ComputeClassAction::None
+            }
             LAUNCH_DMA => {
                 self.launch_dma(data);
                 ComputeClassAction::None
@@ -299,6 +1404,17 @@ impl<R: Renderer + 'static> ComputeClass<R> {
         }
     }
 
+    /// Makes prior writes visible to the shaders of later dispatches, the side
+    /// effect of a `WaitForIdle` write, of `InvalidateShaderCaches` and
+    /// `InvalidateShaderCachesNoWfi` writes that select the data or constant
+    /// cache, and of QMDs that invalidate the shader data cache.
+    fn invalidate_shader_data_cache(&self) {
+        self.context
+            .renderer()
+            .pipeline()
+            .invalidate_shader_data_cache();
+    }
+
     /// Executes an Ampere `NVC7C0_REPORT_SEMAPHORE_EXECUTE` (`0x0168`) write.
     pub fn report_ampere_semaphore(&self, argument: i32, deps: &mut StateUpdaterDeps<'_, R>)
     where
@@ -309,9 +1425,10 @@ impl<R: Renderer + 'static> ComputeClass<R> {
         let addr_lo = self.state.field::<u32>(0x0160);
         let addr_hi = self.state.field::<u32>(0x0164) & 0x1_FFFF;
         let gpu_va = (u64::from(addr_hi) << 32) | u64::from(addr_lo);
-        crate::engine::threed::semaphore_updater::report_ampere(
+        semaphore_updater::report_ampere(
             deps.context,
             deps.memory_manager,
+            deps.guest_writes,
             argument,
             gpu_va,
             payload_lo,
@@ -346,13 +1463,12 @@ impl<R: Renderer + 'static> ComputeClass<R> {
             return;
         }
         if let Some(sp_id) = crate::synchronization::try_decode_syncpt_shim(gpu_va) {
-            deps.context.advance_sequence();
-            deps.context.create_host_sync_if_needed(
-                crate::synchronization::HostSyncFlags::STRICT_SYNCPOINT,
+            semaphore_updater::increment_syncpoint(
+                deps.context,
+                deps.memory_manager,
+                deps.guest_writes,
+                sp_id,
             );
-            deps.context.renderer().update_counters();
-            deps.memory_manager.flush_counter_writebacks();
-            deps.context.synchronization().increment_syncpoint(sp_id);
             return;
         }
         if gpu_va == 0 || !deps.memory_manager.is_mapped(gpu_va) {
@@ -413,7 +1529,12 @@ impl<R: Renderer + 'static> ComputeClass<R> {
             buf[8..16].copy_from_slice(&deps.context.get_timestamp().to_le_bytes());
             deps.memory_manager.write_tracked_resource(gpu_va, &buf);
         }
-        deps.context.advance_sequence();
+        deps.guest_writes.record_semaphore_release(
+            deps.memory_manager,
+            gpu_va,
+            if one_word { 4 } else { 16 },
+            u64::from(final_val),
+        );
     }
 
     /// Pushes a block of inline data words to the embedded inline-to-memory
@@ -435,6 +1556,31 @@ impl<R: Renderer + 'static> ComputeClass<R> {
             .load_inline_data_with_caches(data, buffer_cache, texture_cache);
     }
 
+    /// Executes Ampere NVN2 `slot=0x3d`, reading trailing words from a zero-copy
+    /// [`macro_hle::MacroArgs`] stream, and returns the destination GPU VA.
+    pub fn upload_inline_ubo_args(
+        &mut self,
+        arg0: i32,
+        args: &mut macro_hle::MacroArgs<'_>,
+        shared: &Mme2SharedState,
+        buffer_cache: &mut crate::memory::BufferCache,
+        texture_cache: &mut crate::image::texture_cache::TextureCache<R>,
+    ) -> u64 {
+        let mut words = std::mem::take(&mut self.upload_words);
+        let address = macro_hle::ampere_compute_upload_inline_ubo_core_args(
+            arg0,
+            args,
+            shared,
+            |offset, value| {
+                let _ = self.write(offset, value);
+            },
+            &mut words,
+        );
+        self.load_inline_data_with_caches(&words, buffer_cache, texture_cache);
+        self.upload_words = words;
+        address
+    }
+
     /// Executes Ampere NVN2 `slot=0x3d`, which uploads constants ahead of a
     /// dispatch, and returns the GPU virtual address they were uploaded to.
     pub fn upload_inline_ubo(
@@ -445,19 +1591,100 @@ impl<R: Renderer + 'static> ComputeClass<R> {
         buffer_cache: &mut crate::memory::BufferCache,
         texture_cache: &mut crate::image::texture_cache::TextureCache<R>,
     ) -> u64 {
-        let mut words = std::mem::take(&mut self.upload_words);
-        let address = macro_hle::ampere_compute_upload_inline_ubo_core(
-            arg0,
-            fifo,
-            shared,
-            |offset, value| {
-                let _ = self.write(offset, value);
-            },
-            &mut words,
-        );
-        self.load_inline_data_with_caches(&words, buffer_cache, texture_cache);
-        self.upload_words = words;
-        address
+        let mut args = macro_hle::MacroArgs::from_fifo(fifo);
+        self.upload_inline_ubo_args(arg0, &mut args, shared, buffer_cache, texture_cache)
+    }
+
+    /// Executes Ampere NVN2 `slot=0x44` (`AmpereComputePatchAndScheduleQmd`)
+    /// from a zero-copy [`macro_hle::MacroArgs`] stream: patches QMD `r4` via
+    /// two batched I2M transfers, schedules QMD `r3` (`action=3`), records
+    /// `dram[0x390] = r3`, and decrements dependence on QMD `r4` (`action=7`).
+    ///
+    /// Same caller obligations as for [`Self::dispatch_compute`].
+    pub fn patch_and_schedule_qmd_args(
+        &mut self,
+        arg0: i32,
+        args: &mut macro_hle::MacroArgs<'_>,
+        shared: &mut Mme2SharedState,
+        deps: &mut StateUpdaterDeps<'_, R>,
+    ) where
+        R: 'static,
+        R::Program: 'static,
+    {
+        let p = macro_hle::decode_ampere_compute_patch_and_schedule_qmd_args(arg0, args, shared);
+        deps.context.note_guest_barrier(GuestBarrier::EngineSwitch);
+        // 1) I2M write 1 word [a0] to ((r4 << 8) | 0x68).
+        self.state.write(0x0180, 4);
+        self.state.write(0x0184, 1);
+        self.state.write(0x0188, p.addr_hi);
+        self.state.write(0x018C, p.addr_lo_68);
+        self.state.write(0x01B0, 0x1041);
+        self.launch_dma(0x1041);
+        self.state.write(0x01B4, p.word0);
+        self.load_inline_data_with_caches(&[p.word0], deps.buffer_cache, deps.texture_cache);
+        // 2) I2M write 3 words [a1, packed_ctrl, a3] to ((r4 << 8) | 0xD0).
+        self.state.write(0x0180, 12);
+        self.state.write(0x0184, 1);
+        self.state.write(0x0188, p.addr_hi);
+        self.state.write(0x018C, p.addr_lo_d0);
+        self.state.write(0x01B0, 0x1041);
+        self.launch_dma(0x1041);
+        self.state.write(0x01B4, p.tail_words[2]);
+        self.load_inline_data_with_caches(&p.tail_words, deps.buffer_cache, deps.texture_cache);
+        // 3) Schedule QMD r3 (action=3).
+        self.state.write(0x02B4, p.schedule_qmd as i32);
+        self.state.write(0x02C0, 3);
+        self.dispatch_pcas2(3, deps);
+        // 4) Record r3 in MME2 DRAM & decrement dependence on QMD r4 (action=7).
+        self.state.write(0x02B4, p.target_qmd as i32);
+        shared.dram_write(0x390, p.schedule_qmd);
+        self.state.write(0x02C0, 7);
+        self.dispatch_pcas2(7, deps);
+    }
+
+    /// Executes Ampere NVN2 `slot=0x44` (`AmpereComputePatchAndScheduleQmd`)
+    /// from a `VecDeque<FifoWord>` argument stream.
+    ///
+    /// Same caller obligations as for [`Self::dispatch_compute`].
+    pub fn patch_and_schedule_qmd(
+        &mut self,
+        arg0: i32,
+        fifo: &mut VecDeque<FifoWord>,
+        shared: &mut Mme2SharedState,
+        deps: &mut StateUpdaterDeps<'_, R>,
+    ) where
+        R: 'static,
+        R::Program: 'static,
+    {
+        let mut args = macro_hle::MacroArgs::from_fifo(fifo);
+        self.patch_and_schedule_qmd_args(arg0, &mut args, shared, deps);
+    }
+
+    /// Executes Ampere NVN2 `slot=0x3b` from a zero-copy [`macro_hle::MacroArgs`]
+    /// stream: loads an inline QMD and dispatches it like
+    /// [`Self::dispatch_inline_qmd_indirect`].
+    ///
+    /// Same caller obligations as for [`Self::dispatch_compute`].
+    pub fn load_and_dispatch_inline_qmd_args(
+        &mut self,
+        arg0: i32,
+        args: &mut macro_hle::MacroArgs<'_>,
+        shared: &Mme2SharedState,
+        deps: &mut StateUpdaterDeps<'_, R>,
+    ) where
+        R: 'static,
+        R::Program: 'static,
+    {
+        let registers = macro_hle::ampere_dispatch_inline_qmd_core_args(arg0, args, shared);
+        // The registers have no side effects of their own, but a later QMD may be
+        // loaded only in part.
+        *self
+            .state
+            .field_mut::<[i32; macro_hle::INLINE_QMD_REGISTER_COUNT]>(
+                macro_hle::INLINE_QMD_REGISTERS_START as usize,
+            ) = registers;
+        let qmd = ComputeQmd::from_words(registers[1..].try_into().expect("64 QMD words"));
+        self.write_and_dispatch_inline_qmd(&qmd, shared.indirect_grid_gpu_va(), deps);
     }
 
     /// Executes Ampere NVN2 `slot=0x3b`: loads an inline QMD and dispatches it like
@@ -474,14 +1701,8 @@ impl<R: Renderer + 'static> ComputeClass<R> {
         R: 'static,
         R::Program: 'static,
     {
-        let registers = macro_hle::ampere_dispatch_inline_qmd_core(arg0, fifo, shared);
-        for (offset, value) in (macro_hle::INLINE_QMD_REGISTERS_START..)
-            .step_by(4)
-            .zip(registers)
-        {
-            self.state.write(offset, value);
-        }
-        self.dispatch_inline_qmd_indirect(shared.indirect_grid_gpu_va(), deps);
+        let mut args = macro_hle::MacroArgs::from_fifo(fifo);
+        self.load_and_dispatch_inline_qmd_args(arg0, &mut args, shared, deps);
     }
 
     /// Launches the inline-to-memory DMA copy, the side effect of a
@@ -556,21 +1777,132 @@ impl<R: Renderer + 'static> ComputeClass<R> {
         R: 'static,
         R::Program: 'static,
     {
+        let qmd = ComputeQmd::from_words(self.state.field::<[i32; 64]>(0x0320));
+        self.write_and_dispatch_inline_qmd(&qmd, indirect_grid_gpu_va, deps);
+    }
+
+    /// Writes an inline QMD back to its address in guest memory, and dispatches it.
+    fn write_and_dispatch_inline_qmd(
+        &mut self,
+        qmd: &ComputeQmd,
+        indirect_grid_gpu_va: Option<u64>,
+        deps: &mut StateUpdaterDeps<'_, R>,
+    ) where
+        R: 'static,
+        R::Program: 'static,
+    {
         let addr_a = self.state.field::<u32>(0x0318);
         let addr_b = self.state.field::<u32>(0x031c);
         let qmd_va = ((u64::from(addr_a) << 32) | u64::from(addr_b)) << 8;
 
-        let mut words = [0i32; 64];
-        for (i, w) in words.iter_mut().enumerate() {
-            *w = self.state.read((0x0320 + i * 4) as i32);
-        }
-        let qmd = ComputeQmd::from_words(words);
         self.diag.start();
-        if qmd_va != 0 && deps.memory_manager.is_mapped(qmd_va) {
-            let bytes = qmd.to_le_bytes();
-            deps.memory_manager.write_tracked_resource(qmd_va, &bytes);
-            deps.guest_writes
-                .record_gpu_va(deps.memory_manager, qmd_va, bytes.len() as u64);
+        if qmd_va != 0 {
+            let page_va = qmd_va & !0xFFF;
+            let page_off = qmd_va & 0xFFF;
+            let remap_gen = deps.memory_manager.remap_generation();
+            let removal_gen = deps.buffer_cache.removal_generation();
+            let struct_gen = deps.buffer_cache.structure_generation();
+            let (entry, missed) = lookup_or_cache_page(
+                &mut self.last_qmd_pages,
+                page_va,
+                remap_gen,
+                removal_gen,
+                struct_gen,
+                deps.memory_manager,
+                deps.buffer_cache,
+            );
+            self.diag.qmd_page_misses += u64::from(missed);
+            let page_pa = entry.page_pa;
+            if page_pa != PTE_UNMAPPED {
+                const _: () = assert!(core::mem::size_of::<ComputeQmd>() == 256);
+                #[cfg(target_endian = "little")]
+                // SAFETY: `ComputeQmd` is a `#[repr(C)]` array of 64 `i32`
+                // words with no padding, identical to little-endian guest
+                // QMD bytes on little-endian hosts.
+                let bytes: &[u8] = unsafe {
+                    core::slice::from_raw_parts(
+                        std::ptr::from_ref(qmd).cast::<u8>(),
+                        core::mem::size_of::<ComputeQmd>(),
+                    )
+                };
+                #[cfg(not(target_endian = "little"))]
+                let bytes_owned = qmd.to_le_bytes();
+                #[cfg(not(target_endian = "little"))]
+                let bytes: &[u8] = &bytes_owned;
+                let qmd_pa = page_pa + page_off;
+                let qmd_end = qmd_pa.saturating_add(bytes.len() as u64);
+                debug_assert!(page_off + (bytes.len() as u64) <= 0x1000);
+                // The guest memory always has to be up to date, as another QMD may
+                // refer to this one. Signaling the write is only of use to buffers
+                // though, and few of the QMDs written for each dispatch are in one.
+                let page_overlaps_buf = entry.overlaps_buf;
+                self.diag.qmd_ov_page += u64::from(page_overlaps_buf);
+                let single_buf_overlap = page_overlaps_buf
+                    && qmd_pa >= entry.ov_buf_start
+                    && qmd_end <= entry.ov_buf_end;
+                let overlaps_buf = if !page_overlaps_buf {
+                    false
+                } else if single_buf_overlap {
+                    true
+                } else {
+                    let sub_bit = 1u16 << ((page_off >> 8) as u32);
+                    if (entry.checked_256_mask & sub_bit) != 0 {
+                        (entry.overlap_256_mask & sub_bit) != 0
+                    } else {
+                        let ov = deps
+                            .buffer_cache
+                            .has_physical_buffer_overlap(qmd_pa, bytes.len() as u64);
+                        entry.checked_256_mask |= sub_bit;
+                        if ov {
+                            entry.overlap_256_mask |= sub_bit;
+                        }
+                        ov
+                    }
+                };
+                self.diag.qmd_ov_256 += u64::from(overlaps_buf);
+                let mut handled_single_buf = false;
+                if !qmd.v3_dependent_qmd0_enable() && single_buf_overlap {
+                    // The 256-byte QMD lies strictly inside one cached physical buffer:
+                    // write directly to guest RAM and invoke `Buffer::precise_action`
+                    // (identical dirtying to `write_tracked_resource`, including BDA
+                    // dirty-queue enqueuing when `buf.is_bda_exposed()`, without global
+                    // `MemoryTracking` lock contention or whole-page flush false positives).
+                    if let Some(buf) = lookup_qmd_buf(
+                        &mut self.last_qmd_bufs,
+                        deps.buffer_cache,
+                        removal_gen,
+                        qmd_pa,
+                        qmd_end,
+                    ) {
+                        deps.memory_manager
+                            .physical()
+                            .write_untracked(qmd_pa, bytes);
+                        handled_single_buf = buf.address() <= qmd_pa
+                            && buf.end_address() >= qmd_end
+                            && buf.precise_action(qmd_pa, bytes.len() as u64, true);
+                    } else {
+                        deps.memory_manager
+                            .physical()
+                            .write_tracked_resource(qmd_pa, bytes);
+                    }
+                } else if qmd.v3_dependent_qmd0_enable() || overlaps_buf {
+                    // `qmd_va` is 256-byte aligned so `bytes` (256 B) stays within `page_va`;
+                    // writing directly to `qmd_pa` skips redundant VA->PA translation.
+                    deps.memory_manager
+                        .physical()
+                        .write_tracked_resource(qmd_pa, bytes);
+                } else {
+                    // `qmd_va` is 256-byte aligned so `bytes` (256 B) stays within `page_va`.
+                    deps.memory_manager
+                        .physical()
+                        .write_untracked(qmd_pa, bytes);
+                }
+                if overlaps_buf && !handled_single_buf {
+                    // `qmd_va` is 256-byte aligned and stays within `page_va`, so
+                    // recording `qmd_pa` directly skips a redundant GPU page-table walk.
+                    deps.guest_writes.record(qmd_pa, bytes.len() as u64);
+                }
+            }
         }
         self.diag.end_stage(DispatchStage::QmdWrite);
         self.run_pcas2_queue(qmd_va, Some(qmd), 2, indirect_grid_gpu_va, deps);
@@ -601,7 +1933,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
     fn run_pcas2_queue(
         &mut self,
         root_va: u64,
-        mut inline_root: Option<ComputeQmd>,
+        mut inline_root: Option<&ComputeQmd>,
         action: u32,
         mut root_indirect_grid_va: Option<u64>,
         deps: &mut StateUpdaterDeps<'_, R>,
@@ -609,6 +1941,26 @@ impl<R: Renderer + 'static> ComputeClass<R> {
         R: 'static,
         R::Program: 'static,
     {
+        static GPU_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let gpu_trace = *GPU_TRACE.get_or_init(|| std::env::var_os("RYUJINX_GPU_TRACE").is_some());
+
+        // Zero-allocation fast path for the overwhelmingly common non-chained
+        // inline Ampere QMDv3 dispatch: skips `VecDeque` allocation, `HashMap`
+        // probe, and 256-byte `ComputeQmd` value copies.
+        if !gpu_trace {
+            if let Some(qmd) = inline_root {
+                if qmd.is_qmd_v3()
+                    && matches!(action, 2 | 3 | 9 | 0xA | 0xB)
+                    && qmd.v3_dependence_counter() == 0
+                    && self.pending_qmds.is_empty()
+                    && (!qmd.v3_dependent_qmd0_enable() || qmd.v3_dependent_qmd0_pointer() == 0)
+                {
+                    self.dispatch_single_qmd_v3(qmd, root_indirect_grid_va, deps);
+                    return;
+                }
+            }
+        }
+
         let mut queue: VecDeque<(u64, u32)> = VecDeque::new();
         queue.push_back((root_va, action));
 
@@ -618,19 +1970,21 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                 break;
             }
             steps += 1;
-            let qmd: ComputeQmd = if let Some(inline_qmd) = inline_root.take() {
+            let loaded_qmd: ComputeQmd;
+            let qmd: &ComputeQmd = if let Some(inline_qmd) = inline_root.take() {
                 inline_qmd
             } else {
                 if qmd_va == 0 || deps.memory_manager.translate(qmd_va) == PTE_UNMAPPED {
                     continue;
                 }
                 // SAFETY: `ComputeQmd` is a `#[repr(C)]` array of 64 `i32` words.
-                unsafe { deps.memory_manager.read_val::<ComputeQmd>(qmd_va, true) }
+                loaded_qmd = unsafe { deps.memory_manager.read_val::<ComputeQmd>(qmd_va, true) };
+                &loaded_qmd
             };
 
             if !qmd.is_qmd_v3() {
                 if matches!(act, 2 | 3 | 9 | 0xA | 0xB) {
-                    self.dispatch_single_qmd(&qmd, deps);
+                    self.dispatch_single_qmd(qmd, deps);
                     if qmd.dependent_qmd_schedule_enable() && qmd.dependent_qmd_pointer() != 0 {
                         let next_va = u64::from(qmd.dependent_qmd_pointer() as u32) << 8;
                         queue.push_back((next_va, 2));
@@ -644,7 +1998,9 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                 2 | 3 | 9 | 0xA | 0xB => {
                     let dep = qmd.v3_dependence_counter();
                     if dep == 0 {
-                        self.pending_qmds.remove(&qmd_va);
+                        if !self.pending_qmds.is_empty() {
+                            self.pending_qmds.remove(&qmd_va);
+                        }
                         true
                     } else {
                         self.pending_qmds.insert(qmd_va, dep);
@@ -682,12 +2038,9 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                 _ => false,
             };
 
-            {
-                static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if gpu_trace {
                 static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if *TRACE.get_or_init(|| std::env::var_os("RYUJINX_GPU_TRACE").is_some())
-                    && COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40
-                {
+                if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
                     let cur_pending = self.pending_qmds.get(&qmd_va).copied();
                     eprintln!(
                         "[qmd-v3] va={qmd_va:#x} act={act:#x} qmd_dep={} pending={cur_pending:?} exec={should_execute} prog={:#x} grid=({},{},{}) dep0=({},{:#x},{})",
@@ -708,7 +2061,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
             }
 
             let indirect_va = root_indirect_grid_va.take();
-            self.dispatch_single_qmd_v3(&qmd, indirect_va, deps);
+            self.dispatch_single_qmd_v3(qmd, indirect_va, deps);
 
             if qmd.v3_dependent_qmd0_enable() && qmd.v3_dependent_qmd0_pointer() != 0 {
                 let dep_va = u64::from(qmd.v3_dependent_qmd0_pointer()) << 8;
@@ -725,6 +2078,598 @@ impl<R: Renderer + 'static> ComputeClass<R> {
         }
     }
 
+    /// Invalidates all ways of the compute SSBO descriptor snapshot cache.
+    #[inline]
+    fn clear_sb_snap_ways(&mut self) {
+        for set in &mut *self.sb_snap_table {
+            for w in set {
+                w.program = None;
+                w.stamp = SbSnapStamp::EMPTY;
+                w.valid_mask = 0;
+                w.has_dup_slot = false;
+                w.has_wide_slot = false;
+            }
+        }
+    }
+
+    /// Binds one already-decoded compute storage buffer slot (`sb_va`, `chosen_size`,
+    /// `explicit_raw_sz`), trying the single-range compute SB pool first before falling
+    /// back to `BufferManager::set_compute_storage_buffer`.
+    fn bind_resolved_compute_sb_slot(
+        &mut self,
+        deps: &mut StateUpdaterDeps<'_, R>,
+        capabilities: &ryujinx_graphics_gal::Capabilities,
+        slot: usize,
+        s: SbSnapSlot,
+        flags: BufferUsageFlags,
+        sb_alignment: u64,
+        remap_gen: u64,
+        cur_frame: u64,
+    ) where
+        R: 'static,
+        R::Program: 'static,
+    {
+        let chosen_size = u64::from(s.chosen_size);
+        let explicit_raw_sz = u64::from(s.explicit_raw_sz);
+        let is_nvn_16b = explicit_raw_sz != 0 && chosen_size == explicit_raw_sz;
+        let nc_idx = cp_sb_noncontig_idx(s.sb_va, explicit_raw_sz);
+        let known_noncontig = is_nvn_16b && s.sb_va != 0 && {
+            let nc = self.cp_sb_noncontig[nc_idx];
+            nc.va == s.sb_va
+                && nc.size == explicit_raw_sz
+                && nc.remap_gen == remap_gen
+                && nc.buf_gen == self.cp_ssbo_cache_buf_gen
+                && nc.misses >= 2
+        };
+        let slot_key = (s.sb_va, explicit_raw_sz, remap_gen, flags);
+        if !known_noncontig && s.sb_va != 0 && chosen_size > 0 {
+            if let Some((aligned_pa, aligned_size, _)) =
+                deps.buffer_manager.try_lookup_compute_sb_pool_with_frame(
+                    deps.memory_manager,
+                    sb_alignment,
+                    s.sb_va,
+                    chosen_size,
+                    remap_gen,
+                    self.cp_ssbo_cache_buf_gen,
+                    cur_frame,
+                )
+            {
+                self.diag.sb_pool_hits += 1;
+                deps.buffer_manager.set_compute_storage_buffer_resolved(
+                    capabilities,
+                    slot,
+                    s.sb_va,
+                    chosen_size,
+                    aligned_pa,
+                    aligned_size,
+                    flags,
+                    remap_gen,
+                    self.cp_ssbo_cache_buf_gen,
+                );
+                if slot < TOTAL_CP_STORAGE_BUFFERS {
+                    self.cp_ssbo_slot_cache[slot] = slot_key;
+                    self.cp_ssbo_slot_size[slot] = chosen_size;
+                }
+                return;
+            }
+        }
+        if is_nvn_16b {
+            self.diag.sb_slow_16b += 1;
+        } else {
+            self.diag.sb_slow_raw += 1;
+        }
+        let is_multi_range = deps.buffer_manager.set_compute_storage_buffer(
+            deps.buffer_cache,
+            deps.memory_manager,
+            capabilities,
+            slot,
+            s.sb_va,
+            chosen_size,
+            flags,
+        );
+        let post_buf_gen = deps.buffer_cache.removal_generation();
+        if post_buf_gen != self.cp_ssbo_cache_buf_gen {
+            self.cp_ssbo_slot_cache = [CP_SSBO_SLOT_EMPTY; TOTAL_CP_STORAGE_BUFFERS];
+            self.cp_ssbo_slot_size = [0; TOTAL_CP_STORAGE_BUFFERS];
+            self.cp_ssbo_cache_buf_gen = post_buf_gen;
+        }
+        // Only record a buffer in `cp_sb_noncontig` when it is genuinely
+        // non-contiguous (`range.count() > 1`), never when a contiguous buffer
+        // merely missed/evicted from `cp_sb_pool`.
+        if is_nvn_16b && is_multi_range && s.sb_va != 0 && !known_noncontig {
+            let e = &mut self.cp_sb_noncontig[nc_idx];
+            if e.va == s.sb_va
+                && e.size == explicit_raw_sz
+                && e.remap_gen == remap_gen
+                && e.buf_gen == post_buf_gen
+            {
+                e.misses = e.misses.saturating_add(1).min(2);
+            } else {
+                *e = NonContigSbEntry {
+                    va: s.sb_va,
+                    size: explicit_raw_sz,
+                    remap_gen,
+                    buf_gen: post_buf_gen,
+                    misses: 1,
+                };
+            }
+        }
+        if slot < TOTAL_CP_STORAGE_BUFFERS {
+            self.cp_ssbo_slot_cache[slot] = slot_key;
+            self.cp_ssbo_slot_size[slot] = chosen_size;
+        }
+    }
+
+    /// Invalidates channel-local compute texture/pool caches whenever a
+    /// channel switch or `rebind` bumped
+    /// [`crate::memory::BufferManager::rebind_generation`].
+    ///
+    /// Note that `BufferManager::rebind` and `rebind_compute` only force host
+    /// pipeline re-emission on the next `commit_compute_bindings` without
+    /// modifying `cp_uniform_buffers` or `cp_storage_buffers`, so UBO/SSBO
+    /// slot shadows and `sb_snap_table` remain valid across channel switches
+    /// unless the `BufferManager` instance itself changed.
+    #[inline]
+    fn sync_rebind_generation(&mut self, buffer_manager: &crate::memory::BufferManager) {
+        let bm_ptr = std::ptr::from_ref(buffer_manager) as usize;
+        if self.last_bm_ptr != bm_ptr {
+            self.last_bm_ptr = bm_ptr;
+            self.cp_ubo_slot_cache = [CP_UBO_SLOT_EMPTY; 8];
+            self.cp_ubo_cache_buf_gen = u64::MAX;
+            self.cp_ssbo_slot_cache = [CP_SSBO_SLOT_EMPTY; TOTAL_CP_STORAGE_BUFFERS];
+            self.cp_ssbo_slot_size = [0; TOTAL_CP_STORAGE_BUFFERS];
+            self.cp_ssbo_cache_buf_gen = u64::MAX;
+            self.last_bda_sync_key = None;
+            self.last_bda_writes_raw = false;
+            self.cp_known_shaders.clear();
+            self.clear_sb_snap_ways();
+        }
+        let rebind_gen = buffer_manager.rebind_generation();
+        if self.last_cp_rebind_gen != rebind_gen {
+            self.last_cp_rebind_gen = rebind_gen;
+            self.last_cp_sampler_pool = None;
+            self.last_cp_texture_pool = None;
+            self.last_cp_tbi = None;
+            self.last_cp_tex_program = None;
+            self.last_cp_tex_cb_mask = u32::MAX;
+            self.last_cp_img_cb_mask = u32::MAX;
+        }
+        let channel_rebind_gen = buffer_manager.channel_rebind_generation();
+        if self.last_channel_rebind_gen != channel_rebind_gen {
+            self.last_channel_rebind_gen = channel_rebind_gen;
+            self.bda_l1_needs_rebind = true;
+        }
+    }
+
+    /// Returns whether `shader_gpu_va` has at least 8 mapped bytes, caching the
+    /// last verified `(shader_gpu_va, remap_gen)` across repeat dispatches.
+    #[inline]
+    fn is_shader_va_mapped(
+        &mut self,
+        memory_manager: &crate::memory::MemoryManager,
+        shader_gpu_va: u64,
+    ) -> bool {
+        if shader_gpu_va == 0 {
+            return false;
+        }
+        let remap_gen = memory_manager.remap_generation();
+        if self.last_valid_shader_va == (shader_gpu_va, remap_gen) {
+            return true;
+        }
+        if memory_manager.get_mapped_size(shader_gpu_va, 8) > 0 {
+            self.last_valid_shader_va = (shader_gpu_va, remap_gen);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Writes a `QMDv3` completion semaphore using [`Self::last_rel_pages`] to skip
+    /// `write_tracked_resource` whenever the semaphore page neither overlaps any
+    /// GPU buffer nor lies inside an active texture/sampler descriptor pool.
+    fn release_qmd_v3_semaphore_cached(
+        &mut self,
+        deps: &StateUpdaterDeps<'_, R>,
+        rel: super::compute_qmd::QmdV3Release,
+    ) {
+        if let Some(sp_id) = crate::synchronization::try_decode_syncpt_shim(rel.address) {
+            deps.context
+                .create_host_sync_if_needed(semaphore_updater::syncpoint_sync_flags());
+            deps.guest_writes
+                .increment_syncpoint(deps.context.synchronization(), sp_id);
+            return;
+        }
+        if rel.address == 0 {
+            return;
+        }
+        let page_va = rel.address & !0xFFF;
+        let page_off = rel.address & 0xFFF;
+        let remap_gen = deps.memory_manager.remap_generation();
+        let removal_gen = deps.buffer_cache.removal_generation();
+        let struct_gen = deps.buffer_cache.structure_generation();
+        let (entry, missed) = lookup_or_cache_page(
+            &mut self.last_rel_pages,
+            page_va,
+            remap_gen,
+            removal_gen,
+            struct_gen,
+            deps.memory_manager,
+            deps.buffer_cache,
+        );
+        let page_pa = entry.page_pa;
+        let overlaps_buf = entry.overlaps_buf;
+        if missed && page_pa != PTE_UNMAPPED {
+            deps.memory_manager.mark_report_page(rel.address);
+        }
+        if page_pa == PTE_UNMAPPED {
+            return;
+        }
+        let straddles_page = page_off > 0x1000 - 16;
+        let cmp = deps.texture_manager.compute();
+        let gfx = deps.texture_manager.graphics();
+        let in_pool = addr_in_descriptor_pool(
+            rel.address,
+            cmp.texture_pool_gpu_va(),
+            cmp.texture_pool_maximum_id(),
+        ) || addr_in_descriptor_pool(
+            rel.address,
+            cmp.sampler_pool_gpu_va(),
+            cmp.sampler_pool_maximum_id(),
+        ) || addr_in_descriptor_pool(
+            rel.address,
+            gfx.texture_pool_gpu_va(),
+            gfx.texture_pool_maximum_id(),
+        ) || addr_in_descriptor_pool(
+            rel.address,
+            gfx.sampler_pool_gpu_va(),
+            gfx.sampler_pool_maximum_id(),
+        );
+        let fast_untracked_pa =
+            (!overlaps_buf && !in_pool && !straddles_page).then_some(page_pa + page_off);
+        release_qmd_v3_semaphore_write(
+            deps.context,
+            deps.memory_manager,
+            deps.guest_writes,
+            rel,
+            fast_untracked_pa,
+        );
+    }
+
+    /// Returns the cached linear DRAM backing `(base_ptr, size)` and
+    /// `cpu_remap_generation()` for `memory_manager`, refreshing backing info
+    /// only when `(mm_id, cpu_remap_gen)` changes and avoiding repeat virtual
+    /// `memory_manager.physical().cpu_remap_generation()` calls per dispatch.
+    #[inline]
+    fn backing_host_and_remap(
+        &mut self,
+        memory_manager: &crate::memory::MemoryManager,
+        physical_memory: &crate::memory::PhysicalMemory,
+    ) -> (Option<(usize, usize)>, u64) {
+        let cpu_remap_gen = physical_memory.cpu_remap_generation();
+        let mm_id = memory_manager.id();
+        if cpu_remap_gen == 0 {
+            self.cached_backing_cpu_remap_gen = 0;
+            if self.cached_backing_mm_id != mm_id {
+                self.cached_backing_mm_id = mm_id;
+                self.cached_backing_host = memory_manager
+                    .physical()
+                    .backing_host_info()
+                    .filter(|&(base, size)| base != 0 && size >= COMPUTE_CBUF_PAGE_SIZE as usize);
+            }
+            return (self.cached_backing_host, 0);
+        }
+        if self.cached_backing_mm_id != mm_id || self.cached_backing_cpu_remap_gen != cpu_remap_gen
+        {
+            self.cached_backing_mm_id = mm_id;
+            self.cached_backing_cpu_remap_gen = cpu_remap_gen;
+            self.cached_backing_host = memory_manager
+                .physical()
+                .backing_host_info()
+                .filter(|&(base, size)| base != 0 && size >= COMPUTE_CBUF_PAGE_SIZE as usize);
+        }
+        (self.cached_backing_host, cpu_remap_gen)
+    }
+
+    /// Binds (or unbinds if invalid in `qmd_cb_valid`) only the `QMDv3` constant
+    /// buffer slots set in `slot_mask` (`0..8`), keeping `cp_ubo_bound_mask` and
+    /// `cp_ubo_slot_cache` in exact sync with `BufferManager`.
+    ///
+    /// Invalidates `cp_ubo_slot_cache` whenever `BufferCache::removal_generation`
+    /// changes (eviction, merge, or resize) so stale evicted compute UBO handles
+    /// are never bypassed.
+    fn bind_qmd_v3_cb_mask(
+        &mut self,
+        deps: &mut StateUpdaterDeps<'_, R>,
+        qmd_cb_va: &[u64; 8],
+        qmd_cb_sz: &[u64; 8],
+        qmd_cb_valid: u8,
+        slot_mask: u8,
+        cb_remap_gen: u64,
+    ) {
+        if slot_mask == 0 {
+            return;
+        }
+        let mut cur_buf_gen = deps.buffer_cache.removal_generation();
+        if self.cp_ubo_cache_buf_gen != cur_buf_gen {
+            self.cp_ubo_slot_cache = [CP_UBO_SLOT_EMPTY; 8];
+            self.cp_ubo_cache_buf_gen = cur_buf_gen;
+        }
+        let mut ubo_epoch: Option<u64> = None;
+        let mut rem = slot_mask;
+        while rem != 0 {
+            let index = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let bit = 1u32 << index;
+            if (qmd_cb_valid & (1u8 << index)) != 0 {
+                let va = qmd_cb_va[index];
+                let sz = qmd_cb_sz[index];
+                self.cp_ubo_bound_mask |= bit;
+                let key = (va, sz, cb_remap_gen);
+                if self.cp_ubo_slot_cache[index] == key {
+                    self.diag.cb_slot_hits += 1;
+                    continue;
+                }
+                self.diag.cb_slot_sets += 1;
+                let cur_ubo_epoch = ubo_epoch.unwrap_or_else(|| {
+                    deps.buffer_manager
+                        .resolve_ubo_epoch(deps.memory_manager, cb_remap_gen)
+                });
+                let (post_gen, post_ubo_epoch) =
+                    deps.buffer_manager.set_compute_uniform_buffer_with_gens(
+                        deps.buffer_cache,
+                        deps.memory_manager,
+                        index,
+                        va,
+                        sz,
+                        cb_remap_gen,
+                        cur_buf_gen,
+                        cur_ubo_epoch,
+                    );
+                if post_gen != cur_buf_gen {
+                    self.cp_ubo_slot_cache = [CP_UBO_SLOT_EMPTY; 8];
+                    self.cp_ubo_cache_buf_gen = post_gen;
+                    cur_buf_gen = post_gen;
+                }
+                ubo_epoch = Some(post_ubo_epoch);
+                self.cp_ubo_slot_cache[index] = key;
+            } else if (self.cp_ubo_bound_mask & bit) != 0 {
+                self.cp_ubo_bound_mask &= !bit;
+                self.diag.cb_slot_sets += 1;
+                let cur_ubo_epoch = ubo_epoch.unwrap_or_else(|| {
+                    deps.buffer_manager
+                        .resolve_ubo_epoch(deps.memory_manager, cb_remap_gen)
+                });
+                let (post_gen, post_ubo_epoch) =
+                    deps.buffer_manager.set_compute_uniform_buffer_with_gens(
+                        deps.buffer_cache,
+                        deps.memory_manager,
+                        index,
+                        0,
+                        0,
+                        cb_remap_gen,
+                        cur_buf_gen,
+                        cur_ubo_epoch,
+                    );
+                if post_gen != cur_buf_gen {
+                    self.cp_ubo_slot_cache = [CP_UBO_SLOT_EMPTY; 8];
+                    self.cp_ubo_cache_buf_gen = post_gen;
+                    cur_buf_gen = post_gen;
+                }
+                ubo_epoch = Some(post_ubo_epoch);
+                self.cp_ubo_slot_cache[index] = (0, 0, cb_remap_gen);
+            }
+        }
+    }
+
+    /// Checks whether `shader_gpu_va` has a code-verified cached `QMDv3` variant
+    /// matching `(pool_state, compute_state, qmd_cb_use_mask)`, returning its
+    /// `(tex_cb_mask, img_cb_mask, used_cb_mask)` so unused CB slots can be skipped.
+    fn try_match_known_qmd_v3_shader(
+        &mut self,
+        memory_manager: &crate::memory::MemoryManager,
+        shader_gpu_va: u64,
+        pool_state: &GpuChannelPoolState,
+        compute_state: &GpuChannelComputeState,
+        texture_buffer_index: i32,
+        qmd_cb_use_mask: u32,
+        cb_remap_gen: u64,
+    ) -> Option<(u32, u32, u8)> {
+        if crate::shader::ShaderCache::<R>::is_dumping_glsl() {
+            return None;
+        }
+        let mm_id = memory_manager.id();
+        let entry = self.cp_known_shaders.get_mut(&shader_gpu_va)?;
+        if entry.mm_id != mm_id || entry.remap_gen != cb_remap_gen || entry.code_handles.is_empty()
+        {
+            return None;
+        }
+        let cur_untracked = memory_manager.physical().untracked_write_generation();
+        if entry.untracked_writes != cur_untracked
+            || entry
+                .code_handles
+                .iter()
+                .any(|h| h.dirty() || h.is_volatile())
+        {
+            for h in &entry.code_handles {
+                h.reprotect(false);
+            }
+            entry.untracked_writes = cur_untracked;
+            entry.variants.clear();
+            return None;
+        }
+        for h in &entry.code_handles {
+            h.note_clean_check();
+        }
+        let cb_mask_provider = |_is_compute: bool, _stage: usize| qmd_cb_use_mask;
+        for variant in &mut entry.variants {
+            let Some(prog) = variant.program.upgrade() else {
+                continue;
+            };
+            let code_len = prog
+                .shaders
+                .first()
+                .and_then(Option::as_ref)
+                .and_then(|s| s.code.as_ref())
+                .map_or(0, |c| c.len() as u64);
+            if code_len == 0 || code_len > entry.code_size {
+                continue;
+            }
+            if prog.specialization_state.matches_compute(
+                pool_state,
+                compute_state,
+                true,
+                &cb_mask_provider,
+            ) {
+                if variant.tbi != texture_buffer_index {
+                    let (tex_mask, img_mask) =
+                        compute_tex_and_img_cb_slot_masks(&prog, texture_buffer_index);
+                    let extra_mask =
+                        compute_extra_tex_and_img_cb_slot_mask(&prog, texture_buffer_index);
+                    variant.tbi = texture_buffer_index;
+                    variant.tex_cb_mask = tex_mask;
+                    variant.img_cb_mask = img_mask;
+                    variant.used_cb_mask = compute_qmd_v3_used_cb_mask(
+                        &prog,
+                        union_cb_slot_mask(tex_mask, extra_mask),
+                        img_mask,
+                    );
+                }
+                return Some((
+                    variant.tex_cb_mask,
+                    variant.img_cb_mask,
+                    variant.used_cb_mask,
+                ));
+            }
+        }
+        None
+    }
+
+    /// Records a `QMDv3` compute shader variant into `cp_known_shaders` and
+    /// attaches write-tracking handles once the shader VA becomes hot, returning
+    /// its precomputed `(tex_cb_mask, img_cb_mask)`.
+    fn record_known_qmd_v3_shader(
+        &mut self,
+        memory_manager: &crate::memory::MemoryManager,
+        code_accessor: &ShaderCodeAccessor<'_>,
+        shader_gpu_va: u64,
+        cs: &Arc<CachedShaderProgram>,
+        texture_buffer_index: i32,
+        cb_remap_gen: u64,
+    ) -> (u32, u32) {
+        let (tex_cb_mask, img_cb_mask) =
+            compute_tex_and_img_cb_slot_masks(cs, texture_buffer_index);
+        let extra_cb_mask = compute_extra_tex_and_img_cb_slot_mask(cs, texture_buffer_index);
+        let used_cb_mask = compute_qmd_v3_used_cb_mask(
+            cs,
+            union_cb_slot_mask(tex_cb_mask, extra_cb_mask),
+            img_cb_mask,
+        );
+        let cs_code_len = cs
+            .shaders
+            .first()
+            .and_then(Option::as_ref)
+            .and_then(|s| s.code.as_deref())
+            .map_or(0, |c| c.len() as u64);
+        let mm_id = memory_manager.id();
+        let entry = self
+            .cp_known_shaders
+            .entry(shader_gpu_va)
+            .or_insert_with(|| CpKnownShader {
+                mm_id,
+                remap_gen: cb_remap_gen,
+                code_size: 0,
+                untracked_writes: 0,
+                code_handles: Vec::new(),
+                lookups: 0,
+                variants: Vec::new(),
+            });
+        if entry.mm_id != mm_id || entry.remap_gen != cb_remap_gen {
+            entry.mm_id = mm_id;
+            entry.remap_gen = cb_remap_gen;
+            entry.code_size = 0;
+            entry.code_handles.clear();
+            entry.lookups = 0;
+            entry.variants.clear();
+        } else if cs_code_len > entry.code_size {
+            entry.code_size = cs_code_len;
+            entry.code_handles.clear();
+            entry.lookups = 0;
+        }
+        if entry.code_size == 0 {
+            entry.code_size = cs_code_len;
+        }
+        let cs_ptr = Arc::as_ptr(cs);
+        let existing = entry
+            .variants
+            .iter_mut()
+            .find(|v| v.program.strong_count() > 0 && std::ptr::eq(v.program.as_ptr(), cs_ptr));
+        if let Some(v) = existing {
+            v.tbi = texture_buffer_index;
+            v.tex_cb_mask = tex_cb_mask;
+            v.img_cb_mask = img_cb_mask;
+            v.used_cb_mask = used_cb_mask;
+        } else {
+            entry.variants.retain(|v| v.program.strong_count() > 0);
+            if entry.variants.len() < CP_KNOWN_SHADER_MAX_VARIANTS {
+                entry.variants.push(CpKnownVariant {
+                    program: Arc::downgrade(cs),
+                    tbi: texture_buffer_index,
+                    tex_cb_mask,
+                    img_cb_mask,
+                    used_cb_mask,
+                });
+            }
+        }
+        if entry.code_handles.is_empty() && entry.code_size > 0 {
+            entry.lookups = entry.lookups.saturating_add(1);
+            if entry.lookups >= CP_KNOWN_SHADER_WATCH_THRESHOLD {
+                let range = memory_manager.get_physical_regions(shader_gpu_va, entry.code_size);
+                let mut handles = Vec::with_capacity(range.count());
+                let mut ok = range.count() > 0;
+                for i in 0..range.count() {
+                    let sub = range.get_sub_range(i);
+                    if sub.address() == PTE_UNMAPPED {
+                        ok = false;
+                        break;
+                    }
+                    if let Some(h) = memory_manager
+                        .physical()
+                        .begin_code_tracking(sub.address(), sub.size())
+                    {
+                        handles.push(h);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    let untracked = memory_manager.physical().untracked_write_generation();
+                    // One-time post-arm code verification eliminates any TOCTOU
+                    // window between `get_compute_shader` and `begin_code_tracking`
+                    // and drops any prior variant whose code was overwritten.
+                    entry.variants.retain(|v| {
+                        v.program.upgrade().is_some_and(|prog| {
+                            prog.shaders
+                                .first()
+                                .and_then(Option::as_ref)
+                                .and_then(|s| s.code.as_deref())
+                                .is_some_and(|code| {
+                                    use crate::shader::hash_table::DataAccessor as _;
+                                    code_accessor.get_span(0, code.len()).as_ref() == code
+                                })
+                        })
+                    });
+                    if !entry.variants.is_empty() {
+                        entry.untracked_writes = untracked;
+                        entry.code_handles = handles;
+                    }
+                }
+                entry.lookups = 0;
+            }
+        }
+        (tex_cb_mask, img_cb_mask)
+    }
+
     /// Executes a single Ampere `NVC7C0_QMDV03_00` descriptor: optional compute
     /// shader dispatch followed by Release0/Release1/Release2 semaphores.
     fn dispatch_single_qmd_v3(
@@ -737,7 +2682,8 @@ impl<R: Renderer + 'static> ComputeClass<R> {
         R::Program: 'static,
     {
         use core::mem::offset_of;
-        let read_u32 = |off: usize| self.state.field::<u32>(off);
+        deps.context.note_guest_barrier(GuestBarrier::Compute);
+        self.sync_rebind_generation(deps.buffer_manager);
         let shader_gpu_va = qmd.v3_program_address();
         let mut grid_w = qmd.v3_cta_raster_width();
         let mut grid_h = qmd.v3_cta_raster_height();
@@ -754,6 +2700,9 @@ impl<R: Renderer + 'static> ComputeClass<R> {
         }
 
         self.diag.start();
+        if invalidates_shader_data_cache(qmd) {
+            self.invalidate_shader_data_cache();
+        }
         let has_valid_indirect = indirect_grid_gpu_va.is_some()
             && shader_gpu_va != 0
             && deps.memory_manager.get_mapped_size(shader_gpu_va, 16) >= 16
@@ -763,9 +2712,8 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                     .read_bytes_into(shader_gpu_va, &mut hdr, false);
                 hdr.iter().any(|&b| b != 0)
             };
-        if shader_gpu_va != 0
-            && (has_valid_indirect || (grid_w > 0 && grid_h > 0 && grid_d > 0))
-            && deps.memory_manager.get_mapped_size(shader_gpu_va, 8) > 0
+        if (has_valid_indirect || (grid_w > 0 && grid_h > 0 && grid_d > 0))
+            && self.is_shader_va_mapped(deps.memory_manager, shader_gpu_va)
         {
             self.diag.dispatches += 1;
             let capabilities = deps.context.capabilities();
@@ -782,32 +2730,45 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                 raw_shared_memory_size.min(capabilities.maximum_compute_shared_memory_size)
             };
 
-            for index in 0..TOTAL_CP_UNIFORM_BUFFERS {
-                // QMDv3 defines 8 hardware constant buffer slots (`0..8`, words[32..48]);
-                // indices `>= 8` are not present in QMDv3 and must be cleared cleanly.
-                if index >= 8 || !qmd.v3_constant_buffer_valid(index) {
-                    deps.buffer_manager.set_compute_uniform_buffer(
-                        deps.buffer_cache,
-                        deps.memory_manager,
-                        index,
-                        0,
-                        0,
-                    );
-                    continue;
+            // QMDv3 defines 8 hardware constant buffer slots (`0..8`, words[32..48]);
+            // indices `>= 8` are not present in QMDv3 and must be cleared cleanly.
+            // Extract the 8 slot descriptors up front so verified known shaders can
+            // resolve first and bind only the CB slots they actually reference.
+            let cb_remap_gen = deps.memory_manager.remap_generation();
+            let mut qmd_cb_valid = 0u8;
+            let mut qmd_cb_va = [0u64; 8];
+            let mut qmd_cb_sz = [0u64; 8];
+            let mut qmd_cb_use_mask = 0u32;
+            for index in 0..8 {
+                if qmd.v3_constant_buffer_valid(index) {
+                    let va = qmd.v3_constant_buffer_addr(index);
+                    let sz = qmd.v3_constant_buffer_size(index);
+                    qmd_cb_valid |= 1u8 << index;
+                    qmd_cb_va[index] = va;
+                    qmd_cb_sz[index] = sz;
+                    if va != 0 && sz != 0 {
+                        qmd_cb_use_mask |= 1u32 << index;
+                    }
                 }
-                let gpu_va = qmd.v3_constant_buffer_addr(index);
-                let size = qmd.v3_constant_buffer_size(index);
-                deps.buffer_manager.set_compute_uniform_buffer(
-                    deps.buffer_cache,
-                    deps.memory_manager,
-                    index,
-                    gpu_va,
-                    size,
-                );
+            }
+            if (self.cp_ubo_bound_mask & !0xFF) != 0 {
+                for index in 8..TOTAL_CP_UNIFORM_BUFFERS {
+                    let bit = 1u32 << index;
+                    if (self.cp_ubo_bound_mask & bit) != 0 {
+                        self.cp_ubo_bound_mask &= !bit;
+                        self.diag.cb_slot_sets += 1;
+                        deps.buffer_manager.set_compute_uniform_buffer(
+                            deps.buffer_cache,
+                            deps.memory_manager,
+                            index,
+                            0,
+                            0,
+                        );
+                    }
+                }
             }
 
-            self.diag.end_stage(DispatchStage::ConstantBuffers);
-
+            let read_u32 = |off: usize| self.state.field::<u32>(off);
             let sampler_pool_gpu_va = (u64::from(
                 read_u32(offset_of!(ComputeClassState, set_tex_sampler_pool_a)) & 0x1_FFFF,
             ) << 32)
@@ -845,125 +2806,1217 @@ impl<R: Renderer + 'static> ComputeClass<R> {
             );
 
             let code_accessor = ShaderCodeAccessor::new_lazy(deps.memory_manager, shader_gpu_va);
-            let mut cs = {
-                let bm: &crate::memory::BufferManager = deps.buffer_manager;
-                let cb_use_mask =
-                    |_is_compute: bool, _stage: usize| bm.get_compute_uniform_buffer_use_mask();
-                deps.shader_cache.get_compute_shader(
-                    &code_accessor,
-                    &pool_state,
-                    &compute_state,
-                    shader_gpu_va,
-                    sampler_pool_maximum_id,
-                    capabilities,
-                    bm,
-                    deps.memory_manager,
-                    &cb_use_mask,
-                    true,
-                )
-            };
-            self.diag.end_stage(DispatchStage::Shader);
-
-            let pipeline = deps.context.renderer().pipeline();
-            deps.texture_manager.set_compute_sampler_pool(
-                sampler_pool_gpu_va,
-                sampler_pool_maximum_id,
-                qmd.v3_sampler_index(),
+            let known_hit = self.try_match_known_qmd_v3_shader(
+                deps.memory_manager,
+                shader_gpu_va,
+                &pool_state,
+                &compute_state,
+                texture_buffer_index,
+                qmd_cb_use_mask,
+                cb_remap_gen,
             );
-            deps.texture_manager
-                .set_compute_texture_pool(texture_pool_gpu_va, texture_pool_maximum_id);
-            deps.texture_manager
-                .set_compute_texture_buffer_index(texture_buffer_index);
+            let (mut cs, mut precomputed_cb_masks, did_eager_cb_bind) =
+                if let Some((tex_mask, img_mask, used_cb_mask)) = known_hit {
+                    self.diag.end_stage(DispatchStage::ConstantBuffers);
+                    let cs = {
+                        let bm: &crate::memory::BufferManager = deps.buffer_manager;
+                        let cb_use_mask = |_is_compute: bool, _stage: usize| qmd_cb_use_mask;
+                        deps.shader_cache.get_compute_shader(
+                            &code_accessor,
+                            &pool_state,
+                            &compute_state,
+                            shader_gpu_va,
+                            sampler_pool_maximum_id,
+                            capabilities,
+                            bm,
+                            deps.memory_manager,
+                            &cb_use_mask,
+                            true,
+                        )
+                    };
+                    self.diag.end_stage(DispatchStage::Shader);
+                    self.bind_qmd_v3_cb_mask(
+                        deps,
+                        &qmd_cb_va,
+                        &qmd_cb_sz,
+                        qmd_cb_valid,
+                        used_cb_mask,
+                        cb_remap_gen,
+                    );
+                    self.diag.end_stage(DispatchStage::ConstantBuffers);
+                    (cs, (tex_mask, img_mask), false)
+                } else {
+                    self.bind_qmd_v3_cb_mask(
+                        deps,
+                        &qmd_cb_va,
+                        &qmd_cb_sz,
+                        qmd_cb_valid,
+                        0xFF,
+                        cb_remap_gen,
+                    );
+                    self.diag.end_stage(DispatchStage::ConstantBuffers);
+                    let cs = {
+                        let bm: &crate::memory::BufferManager = deps.buffer_manager;
+                        let cb_use_mask = |_is_compute: bool, _stage: usize| {
+                            bm.get_compute_uniform_buffer_use_mask()
+                        };
+                        deps.shader_cache.get_compute_shader(
+                            &code_accessor,
+                            &pool_state,
+                            &compute_state,
+                            shader_gpu_va,
+                            sampler_pool_maximum_id,
+                            capabilities,
+                            bm,
+                            deps.memory_manager,
+                            &cb_use_mask,
+                            true,
+                        )
+                    };
+                    self.diag.end_stage(DispatchStage::Shader);
+                    let masks = self.record_known_qmd_v3_shader(
+                        deps.memory_manager,
+                        &code_accessor,
+                        shader_gpu_va,
+                        &cs,
+                        texture_buffer_index,
+                        cb_remap_gen,
+                    );
+                    (cs, masks, true)
+                };
 
+            let (backing_host, cpu_remap_gen) =
+                self.backing_host_and_remap(deps.memory_manager, deps.physical_memory);
+            self.cp_cbuf_page_cache.prepare_with_remap_gen(
+                deps.buffer_manager,
+                deps.memory_manager.id(),
+                cpu_remap_gen,
+                backing_host,
+            );
+            let pipeline = deps.context.renderer().pipeline();
+
+            let mut sb_snap_hit = false;
             if let Some(Some(stage0)) = cs.shaders.first() {
                 if let Some(ref info) = stage0.info {
-                    for sb in &info.s_buffers {
-                        let cb_slot = usize::from(sb.sb_cb_slot);
-                        if cb_slot >= TOTAL_CP_UNIFORM_BUFFERS {
-                            continue;
+                    if !info.s_buffers.is_empty() {
+                        let remap_gen = deps.memory_manager.remap_generation();
+                        let buf_gen = deps.buffer_cache.removal_generation();
+                        let cur_frame = deps.buffer_cache.frame_number();
+                        let sb_alignment = capabilities.storage_buffer_offset_alignment as u64;
+                        if self.cp_ssbo_cache_buf_gen != buf_gen {
+                            self.cp_ssbo_slot_cache =
+                                [CP_SSBO_SLOT_EMPTY; TOTAL_CP_STORAGE_BUFFERS];
+                            self.cp_ssbo_slot_size = [0; TOTAL_CP_STORAGE_BUFFERS];
+                            self.cp_ssbo_cache_buf_gen = buf_gen;
                         }
-                        let bounds = deps
-                            .buffer_manager
-                            .get_uniform_buffer_bounds(true, 0, cb_slot);
-                        let desc_off = u64::from(sb.sb_cb_offset) * 4;
-                        let Some(sb_desc) = read_compute_sb_descriptor_bounds(
-                            deps.memory_manager,
-                            bounds,
-                            desc_off,
-                        ) else {
-                            continue;
-                        };
-                        let sb_va = sb_desc.pack_address();
-                        // Ampere QMDv3 CB[0] carries either standard 16-byte NVN SSBO
-                        // descriptors `(va_lo, va_hi, size, 0)` (4-word aligned, zero
-                        // padding, non-zero size within the mapped region) OR packed
-                        // 8-byte raw CUDA/DLSS kernel pointers (where word +2 is a
-                        // tensor dim or next pointer and padding is non-zero / size is 0).
-                        // Honor exact NVN SSBO sizes so compute `signal_modified` never
-                        // falsely taints tens of megabytes of unrelated neighboring GPU
-                        // allocations (such as vertex/uniform buffers), and fall back to
-                        // the contiguous mapped span (up to 64 MiB) only for raw pointers.
-                        const AMPERE_MAX_UNKNOWN_STORAGE_SIZE: u64 = 64 * 1024 * 1024;
-                        let has_packed_neighbor = info.s_buffers.iter().any(|other| {
-                            other.sb_cb_slot == sb.sb_cb_slot
-                                && (other.sb_cb_offset == sb.sb_cb_offset + 2
-                                    || other.sb_cb_offset == sb.sb_cb_offset + 3)
-                        });
-                        let all_slot_4word_aligned = info
-                            .s_buffers
-                            .iter()
-                            .filter(|other| other.sb_cb_slot == sb.sb_cb_slot)
-                            .all(|other| (other.sb_cb_offset & 3) == 0);
-                        let raw_sz = u64::from(sb_desc.size as u32);
-                        let candidate_nvn_16b = !has_packed_neighbor
-                            && (cb_slot != 0 || all_slot_4word_aligned)
-                            && sb_desc.padding == 0
-                            && (4..=AMPERE_MAX_UNKNOWN_STORAGE_SIZE).contains(&raw_sz);
-                        let is_nvn_16b_ssbo = candidate_nvn_16b
-                            && self.mapped_sizes.get_mapped_size(
-                                deps.memory_manager,
-                                sb_va,
-                                raw_sz,
-                            ) >= raw_sz;
-                        // For unknown-size raw 8-byte pointers (`!is_nvn_16b_ssbo`),
-                        // stop at the end of the physically contiguous backing
-                        // pool so we never sweep an unrelated adjacent
-                        // `NVNmemoryPool` into a stitched 64 MiB MultiRangeBuffer
-                        // or falsely `signal_modified` CPU-shared memory.
-                        let size = if is_nvn_16b_ssbo {
-                            raw_sz
-                        } else {
-                            self.mapped_sizes.get_contiguous_mapped_size(
-                                deps.memory_manager,
-                                sb_va,
-                                AMPERE_MAX_UNKNOWN_STORAGE_SIZE,
-                            )
-                        };
-                        if crate::frame_dump::is_active() {
-                            eprintln!(
-                                "[cs-sb] sh={shader_gpu_va:#x} slot={} cb=({cb_slot},off={:#x}) va={sb_va:#x} raw_sz={:#x} pad={:#x} chosen={size:#x}",
-                                sb.slot,
-                                sb.sb_cb_offset,
-                                sb_desc.size as u32,
-                                sb_desc.padding as u32
+                        // Resolve all SSBO descriptors belonging to the primary
+                        // (and optional secondary) single-range CB slot directly
+                        // against `backing_host` + `CbufBackingTlb` (zero copy,
+                        // falling back to `physical().read()` only if cross-page
+                        // non-contiguous or `backing_host.is_none()`).
+                        let mut bulk_slot = usize::MAX;
+                        let mut bulk_min = u64::MAX;
+                        let mut bulk_end = 0u64;
+                        let mut bulk_src = SbBulkSource::None;
+                        let bulk_plan = &cs.compute_sb_bulk_plan;
+                        let mut bulk2_slot = usize::MAX;
+                        let mut bulk2_min = u64::MAX;
+                        let mut bulk2_end = 0u64;
+                        let mut bulk2_src = SbBulkSource::None;
+                        if bulk_plan.primary_cb != usize::MAX {
+                            let bounds = deps.buffer_manager.get_uniform_buffer_bounds(
+                                true,
+                                0,
+                                bulk_plan.primary_cb,
                             );
+                            if bounds.range.count() == 1 {
+                                let sub = bounds.range.get_sub_range(0);
+                                if sub.address() != PTE_UNMAPPED
+                                    && bulk_plan.primary_end <= sub.size()
+                                {
+                                    let len =
+                                        (bulk_plan.primary_end - bulk_plan.primary_min) as usize;
+                                    let pa = sub.address().wrapping_add(bulk_plan.primary_min);
+                                    if let Some(host_addr) =
+                                        self.cp_cbuf_page_cache.resolve_contiguous_span(
+                                            deps.memory_manager,
+                                            backing_host,
+                                            pa,
+                                            len,
+                                        )
+                                    {
+                                        bulk_src = SbBulkSource::Direct { host_addr, len };
+                                    } else {
+                                        deps.memory_manager
+                                            .physical()
+                                            .read(pa, &mut self.scratch_sb_bulk[..len]);
+                                        bulk_src = SbBulkSource::Scratch;
+                                    }
+                                    bulk_slot = bulk_plan.primary_cb;
+                                    bulk_min = bulk_plan.primary_min;
+                                    bulk_end = bulk_plan.primary_end;
+                                }
+                            }
                         }
-                        deps.buffer_manager.set_compute_storage_buffer(
-                            deps.buffer_cache,
-                            deps.memory_manager,
-                            capabilities,
-                            usize::from(sb.slot),
-                            sb_va,
-                            size,
-                            sb.flags,
-                        );
+                        if bulk_plan.secondary_cb != usize::MAX {
+                            let bounds = deps.buffer_manager.get_uniform_buffer_bounds(
+                                true,
+                                0,
+                                bulk_plan.secondary_cb,
+                            );
+                            if bounds.range.count() == 1 {
+                                let sub = bounds.range.get_sub_range(0);
+                                if sub.address() != PTE_UNMAPPED
+                                    && bulk_plan.secondary_end <= sub.size()
+                                {
+                                    let len = (bulk_plan.secondary_end - bulk_plan.secondary_min)
+                                        as usize;
+                                    let pa = sub.address().wrapping_add(bulk_plan.secondary_min);
+                                    if let Some(host_addr) =
+                                        self.cp_cbuf_page_cache.resolve_contiguous_span(
+                                            deps.memory_manager,
+                                            backing_host,
+                                            pa,
+                                            len,
+                                        )
+                                    {
+                                        bulk2_src = SbBulkSource::Direct { host_addr, len };
+                                    } else {
+                                        deps.memory_manager
+                                            .physical()
+                                            .read(pa, &mut self.scratch_sb_bulk2[..len]);
+                                        bulk2_src = SbBulkSource::Scratch;
+                                    }
+                                    bulk2_slot = bulk_plan.secondary_cb;
+                                    bulk2_min = bulk_plan.secondary_min;
+                                    bulk2_end = bulk_plan.secondary_end;
+                                }
+                            }
+                        }
+                        let frame_dump = crate::frame_dump::is_active();
+                        let desc_count = info.s_buffers.len();
+                        let use_desc_scratch = desc_count <= TOTAL_CP_STORAGE_BUFFERS;
+                        let direct_bulk_mode = use_desc_scratch
+                            && bulk_plan.all_in_bulk
+                            && bulk_plan.sources.len() == desc_count
+                            && (bulk_plan.primary_cb == usize::MAX
+                                || bulk_slot == bulk_plan.primary_cb)
+                            && (bulk_plan.secondary_cb == usize::MAX
+                                || bulk2_slot == bulk_plan.secondary_cb);
+                        let mut cur_valid_mask = 0u16;
+                        if direct_bulk_mode {
+                            // All descriptors already reside in `bulk_src` /
+                            // `bulk2_src`; defer copying into `scratch_sb_descs`
+                            // until `base_set_idx` way 0 misses so steady
+                            // non-ping-pong compute shaders run zero-copy and
+                            // zero-hash.
+                            cur_valid_mask = ((1u32 << desc_count) - 1) as u16;
+                        } else if use_desc_scratch {
+                            // Materialize every 16-byte SSBO descriptor (from any CB
+                            // slot, arbitrary offset, or multi-range CB) so 2-way
+                            // `sb_snap_table` and per-slot diffing cover 100% of
+                            // compute shaders, not only 2-CB contiguous layouts.
+                            let mut cached_cb: (usize, u64, u64) = (usize::MAX, PTE_UNMAPPED, 0);
+                            for (i, sb) in info.s_buffers.iter().enumerate() {
+                                let cb_slot = usize::from(sb.sb_cb_slot);
+                                if cb_slot >= TOTAL_CP_UNIFORM_BUFFERS {
+                                    continue;
+                                }
+                                let desc_off = u64::from(sb.sb_cb_offset) * 4;
+                                if cb_slot == bulk_slot
+                                    && desc_off >= bulk_min
+                                    && desc_off.saturating_add(16) <= bulk_end
+                                {
+                                    let rel = (desc_off - bulk_min) as usize;
+                                    match bulk_src {
+                                        SbBulkSource::Direct { host_addr, len } => {
+                                            debug_assert!(rel + 16 <= len);
+                                            // SAFETY: `host_addr..host_addr + len` is a
+                                            // validated contiguous backing span.
+                                            self.scratch_sb_descs[i] = unsafe {
+                                                read_16_from_compute_host_ptr(
+                                                    (host_addr as *const u8).add(rel),
+                                                )
+                                            };
+                                        }
+                                        SbBulkSource::Scratch => {
+                                            self.scratch_sb_descs[i].copy_from_slice(
+                                                &self.scratch_sb_bulk[rel..rel + 16],
+                                            );
+                                        }
+                                        SbBulkSource::None => {}
+                                    }
+                                    cur_valid_mask |= 1u16 << i;
+                                } else if cb_slot == bulk2_slot
+                                    && desc_off >= bulk2_min
+                                    && desc_off.saturating_add(16) <= bulk2_end
+                                {
+                                    let rel = (desc_off - bulk2_min) as usize;
+                                    match bulk2_src {
+                                        SbBulkSource::Direct { host_addr, len } => {
+                                            debug_assert!(rel + 16 <= len);
+                                            // SAFETY: `host_addr..host_addr + len` is a
+                                            // validated contiguous backing span.
+                                            self.scratch_sb_descs[i] = unsafe {
+                                                read_16_from_compute_host_ptr(
+                                                    (host_addr as *const u8).add(rel),
+                                                )
+                                            };
+                                        }
+                                        SbBulkSource::Scratch => {
+                                            self.scratch_sb_descs[i].copy_from_slice(
+                                                &self.scratch_sb_bulk2[rel..rel + 16],
+                                            );
+                                        }
+                                        SbBulkSource::None => {}
+                                    }
+                                    cur_valid_mask |= 1u16 << i;
+                                } else if cached_cb.0 == cb_slot {
+                                    if cached_cb.1 != PTE_UNMAPPED
+                                        && desc_off.saturating_add(16) <= cached_cb.2
+                                    {
+                                        let cpu_va = cached_cb.1.wrapping_add(desc_off);
+                                        if let Some(host_addr) =
+                                            self.cp_cbuf_page_cache.resolve_contiguous_span(
+                                                deps.memory_manager,
+                                                backing_host,
+                                                cpu_va,
+                                                16,
+                                            )
+                                        {
+                                            // SAFETY: validated 16-byte backing span.
+                                            self.scratch_sb_descs[i] = unsafe {
+                                                read_16_from_compute_host_ptr(
+                                                    host_addr as *const u8,
+                                                )
+                                            };
+                                        } else {
+                                            deps.memory_manager
+                                                .physical()
+                                                .read(cpu_va, &mut self.scratch_sb_descs[i]);
+                                        }
+                                        cur_valid_mask |= 1u16 << i;
+                                    }
+                                } else {
+                                    let bounds = deps
+                                        .buffer_manager
+                                        .get_uniform_buffer_bounds(true, 0, cb_slot);
+                                    if bounds.range.count() == 1 {
+                                        let sub = bounds.range.get_sub_range(0);
+                                        cached_cb = (cb_slot, sub.address(), sub.size());
+                                        if sub.address() != PTE_UNMAPPED
+                                            && desc_off.saturating_add(16) <= sub.size()
+                                        {
+                                            let cpu_va = sub.address().wrapping_add(desc_off);
+                                            if let Some(host_addr) =
+                                                self.cp_cbuf_page_cache.resolve_contiguous_span(
+                                                    deps.memory_manager,
+                                                    backing_host,
+                                                    cpu_va,
+                                                    16,
+                                                )
+                                            {
+                                                // SAFETY: validated 16-byte backing span.
+                                                self.scratch_sb_descs[i] = unsafe {
+                                                    read_16_from_compute_host_ptr(
+                                                        host_addr as *const u8,
+                                                    )
+                                                };
+                                            } else {
+                                                deps.memory_manager
+                                                    .physical()
+                                                    .read(cpu_va, &mut self.scratch_sb_descs[i]);
+                                            }
+                                            cur_valid_mask |= 1u16 << i;
+                                        }
+                                    } else if read_bounds_bytes(
+                                        deps.memory_manager,
+                                        bounds,
+                                        desc_off,
+                                        &mut self.scratch_sb_descs[i],
+                                    ) {
+                                        cur_valid_mask |= 1u16 << i;
+                                    }
+                                }
+                            }
+                        }
+                        let can_snap = !frame_dump && use_desc_scratch;
+                        let sb_stamp = SbSnapStamp {
+                            remap_gen,
+                            desc_count,
+                        };
+                        let cs_ptr = Arc::as_ptr(&cs);
+                        let base_set_idx = sb_snap_set_idx(cs_ptr as usize);
+                        let mut sb_snap_handled = false;
+                        let mut in_place_way = false;
+                        let mut diff_mask = 0u16;
+                        let mut base_matched_way = None;
+                        let mut quick_desc_hash = 0u64;
+                        let mut keyed_set_idx = base_set_idx;
+                        let mut exact_hit_set: Option<usize> = None;
+                        if can_snap {
+                            // Probe `base_set_idx` way 0 FIRST with zero-copy,
+                            // zero-hash inline comparison so steady non-ping-pong
+                            // compute shaders skip `scratch_sb_descs` materialization,
+                            // `sb_snap_quick_desc_hash`, and `keyed_set_idx` probing.
+                            let mut scratch_materialized = !direct_bulk_mode;
+                            let w0_exact = {
+                                let w0 = &self.sb_snap_table[base_set_idx][0];
+                                if !w0.has_wide_slot
+                                    && w0.stamp == sb_stamp
+                                    && w0.valid_mask == cur_valid_mask
+                                    && w0.program.as_ref().is_some_and(|prev| {
+                                        prev.strong_count() > 0
+                                            && std::ptr::eq(prev.as_ptr(), cs_ptr)
+                                    })
+                                {
+                                    if direct_bulk_mode {
+                                        let mut first_mismatch: Option<(usize, [u8; 16])> = None;
+                                        for (i, &src) in bulk_plan.sources.iter().enumerate() {
+                                            let cur = sb_bulk_desc_bytes(
+                                                src,
+                                                bulk_src,
+                                                bulk2_src,
+                                                &self.scratch_sb_bulk,
+                                                &self.scratch_sb_bulk2,
+                                                self.scratch_sb_descs[i],
+                                            );
+                                            if cur != w0.descs[i] {
+                                                first_mismatch = Some((i, cur));
+                                                break;
+                                            }
+                                        }
+                                        if let Some((first_diff, first_bytes)) = first_mismatch {
+                                            // Reuse the already-matched prefix from
+                                            // `w0.descs` and read the tail once so
+                                            // misses never double-read guest DRAM.
+                                            self.scratch_sb_descs[..first_diff]
+                                                .copy_from_slice(&w0.descs[..first_diff]);
+                                            self.scratch_sb_descs[first_diff] = first_bytes;
+                                            for (dst, &src) in self.scratch_sb_descs
+                                                [first_diff + 1..desc_count]
+                                                .iter_mut()
+                                                .zip(&bulk_plan.sources[first_diff + 1..desc_count])
+                                            {
+                                                *dst = sb_bulk_desc_bytes(
+                                                    src,
+                                                    bulk_src,
+                                                    bulk2_src,
+                                                    &self.scratch_sb_bulk,
+                                                    &self.scratch_sb_bulk2,
+                                                    *dst,
+                                                );
+                                            }
+                                            scratch_materialized = true;
+                                            false
+                                        } else {
+                                            true
+                                        }
+                                    } else {
+                                        self.scratch_sb_descs[..desc_count]
+                                            .iter()
+                                            .zip(&w0.descs[..desc_count])
+                                            .enumerate()
+                                            .all(|(i, (cur, prev))| {
+                                                (cur_valid_mask & (1u16 << i)) == 0 || cur == prev
+                                            })
+                                    }
+                                } else {
+                                    false
+                                }
+                            };
+                            if w0_exact {
+                                exact_hit_set = Some(base_set_idx);
+                            } else {
+                                if direct_bulk_mode && !scratch_materialized {
+                                    for (dst, &src) in self.scratch_sb_descs[..desc_count]
+                                        .iter_mut()
+                                        .zip(&bulk_plan.sources)
+                                    {
+                                        *dst = sb_bulk_desc_bytes(
+                                            src,
+                                            bulk_src,
+                                            bulk2_src,
+                                            &self.scratch_sb_bulk,
+                                            &self.scratch_sb_bulk2,
+                                            *dst,
+                                        );
+                                    }
+                                }
+                                quick_desc_hash = sb_snap_quick_desc_hash(
+                                    cur_valid_mask,
+                                    desc_count,
+                                    &self.scratch_sb_descs,
+                                );
+                                keyed_set_idx =
+                                    sb_snap_keyed_set_idx(cs_ptr as usize, quick_desc_hash);
+                                // Probe the `(cs_ptr, quick_desc_hash)` keyed 2-way set
+                                // so ping-pong (`A -> B -> A -> B`) variants hit exact
+                                // snapshots without overwriting way 0.
+                                let keyed_hit =
+                                    self.sb_snap_table[keyed_set_idx].iter().position(|w| {
+                                        !w.has_wide_slot
+                                            && w.stamp == sb_stamp
+                                            && w.desc_hash == quick_desc_hash
+                                            && w.valid_mask == cur_valid_mask
+                                            && w.program.as_ref().is_some_and(|prev| {
+                                                prev.strong_count() > 0
+                                                    && std::ptr::eq(prev.as_ptr(), cs_ptr)
+                                            })
+                                            && self.scratch_sb_descs[..desc_count]
+                                                .iter()
+                                                .zip(&w.descs[..desc_count])
+                                                .enumerate()
+                                                .all(|(i, (cur, prev))| {
+                                                    (cur_valid_mask & (1u16 << i)) == 0
+                                                        || cur == prev
+                                                })
+                                    });
+                                if let Some(way_idx) = keyed_hit {
+                                    promote_sb_snap_way(
+                                        &mut self.sb_snap_table[keyed_set_idx],
+                                        way_idx,
+                                    );
+                                    exact_hit_set = Some(keyed_set_idx);
+                                } else {
+                                    // Fall back to the `cs_ptr` base set for partial-diff
+                                    // reuse (or an exact hit on way 1 if the keyed set
+                                    // collided).
+                                    base_matched_way =
+                                        self.sb_snap_table[base_set_idx].iter().position(|w| {
+                                            w.stamp == sb_stamp
+                                                && w.program.as_ref().is_some_and(|prev| {
+                                                    prev.strong_count() > 0
+                                                        && std::ptr::eq(prev.as_ptr(), cs_ptr)
+                                                })
+                                        });
+                                    if let Some(way_idx) = base_matched_way {
+                                        let w = &self.sb_snap_table[base_set_idx][way_idx];
+                                        if w.has_wide_slot {
+                                            self.diag.sb_snap_miss[2] += 1;
+                                        } else if w.valid_mask != cur_valid_mask {
+                                            self.diag.sb_snap_miss[4] += 1;
+                                        } else {
+                                            for (i, (cur, prev)) in self.scratch_sb_descs
+                                                [..desc_count]
+                                                .iter()
+                                                .zip(&w.descs[..desc_count])
+                                                .enumerate()
+                                            {
+                                                let bit = 1u16 << i;
+                                                if (cur_valid_mask & bit) != 0 && cur != prev {
+                                                    diff_mask |= bit;
+                                                }
+                                            }
+                                            promote_sb_snap_way(
+                                                &mut self.sb_snap_table[base_set_idx],
+                                                way_idx,
+                                            );
+                                            if diff_mask == 0 {
+                                                exact_hit_set = Some(base_set_idx);
+                                            } else {
+                                                // Partial descriptor diff: reuse all unchanged
+                                                // slots via single-cycle `diff_mask` bit tests.
+                                                // Only update `base_set_idx[0]` in-place when
+                                                // `keyed_set_idx` is a distinct set; if
+                                                // `keyed_set_idx == base_set_idx`, keep way 0
+                                                // intact so both ping-pong variants coexist in
+                                                // the 2-way set.
+                                                self.diag.sb_snap_miss[5] += 1;
+                                                in_place_way = keyed_set_idx != base_set_idx;
+                                            }
+                                        }
+                                    } else {
+                                        self.diag.sb_snap_miss[1] += 1;
+                                    }
+                                }
+                            }
+                        } else if direct_bulk_mode {
+                            // `frame_dump` disables snapshots (`!can_snap`) while
+                            // `use_desc_scratch` remains true, so materialize
+                            // `scratch_sb_descs` for the slow loop below.
+                            for (dst, &src) in self.scratch_sb_descs[..desc_count]
+                                .iter_mut()
+                                .zip(&bulk_plan.sources)
+                            {
+                                *dst = sb_bulk_desc_bytes(
+                                    src,
+                                    bulk_src,
+                                    bulk2_src,
+                                    &self.scratch_sb_bulk,
+                                    &self.scratch_sb_bulk2,
+                                    *dst,
+                                );
+                            }
+                        } else if !use_desc_scratch {
+                            self.diag.sb_snap_miss[0] += 1;
+                        }
+                        if let Some(hit_set_idx) = exact_hit_set {
+                            let has_dup_slot = self.sb_snap_table[hit_set_idx][0].has_dup_slot;
+                            let all_bound = !has_dup_slot
+                                && info.s_buffers.iter().enumerate().all(|(i, sb)| {
+                                    if (cur_valid_mask & (1u16 << i)) == 0 {
+                                        return true;
+                                    }
+                                    let slot = usize::from(sb.slot);
+                                    let s = self.sb_snap_table[hit_set_idx][0].slots[i];
+                                    slot < TOTAL_CP_STORAGE_BUFFERS
+                                        && self.cp_ssbo_slot_cache[slot]
+                                            == (
+                                                s.sb_va,
+                                                u64::from(s.explicit_raw_sz),
+                                                remap_gen,
+                                                sb.flags,
+                                            )
+                                });
+                            if all_bound {
+                                sb_snap_hit = true;
+                                sb_snap_handled = true;
+                                self.diag.sb_snap_hits += 1;
+                            } else {
+                                self.diag.sb_snap_miss[3] += 1;
+                                for (i, sb) in info.s_buffers.iter().enumerate() {
+                                    if (cur_valid_mask & (1u16 << i)) == 0 {
+                                        continue;
+                                    }
+                                    let s = self.sb_snap_table[hit_set_idx][0].slots[i];
+                                    let slot = usize::from(sb.slot);
+                                    let slot_key = (
+                                        s.sb_va,
+                                        u64::from(s.explicit_raw_sz),
+                                        remap_gen,
+                                        sb.flags,
+                                    );
+                                    if !has_dup_slot
+                                        && slot < TOTAL_CP_STORAGE_BUFFERS
+                                        && self.cp_ssbo_slot_cache[slot] == slot_key
+                                    {
+                                        self.diag.sb_slot_hits += 1;
+                                        continue;
+                                    }
+                                    self.bind_resolved_compute_sb_slot(
+                                        deps,
+                                        capabilities,
+                                        slot,
+                                        s,
+                                        sb.flags,
+                                        sb_alignment,
+                                        remap_gen,
+                                        cur_frame,
+                                    );
+                                }
+                                sb_snap_handled = true;
+                            }
+                        }
+                        if !sb_snap_handled {
+                            let partial_way = if in_place_way {
+                                None
+                            } else if diff_mask == 0 {
+                                base_matched_way.filter(|&idx| {
+                                    !self.sb_snap_table[base_set_idx][idx].has_wide_slot
+                                })
+                            } else {
+                                // `base_matched_way` was promoted to way 0 above.
+                                Some(0usize)
+                            };
+                            let partial_has_dup = if in_place_way {
+                                self.sb_snap_table[base_set_idx][0].has_dup_slot
+                            } else {
+                                partial_way.is_some_and(|idx| {
+                                    self.sb_snap_table[base_set_idx][idx].has_dup_slot
+                                })
+                            };
+                            // Hoist single-range CB `(pa, size)` across `info.s_buffers`
+                            // when `desc_count > TOTAL_CP_STORAGE_BUFFERS`.
+                            let mut cached_cb: (usize, u64, u64) = (usize::MAX, PTE_UNMAPPED, 0);
+                            for (i, (sb, &can_be_nvn_16b)) in info
+                                .s_buffers
+                                .iter()
+                                .zip(&cs.compute_ssbo_candidate_nvn_16b)
+                                .enumerate()
+                            {
+                                let cb_slot = usize::from(sb.sb_cb_slot);
+                                if cb_slot >= TOTAL_CP_UNIFORM_BUFFERS {
+                                    continue;
+                                }
+                                let slot = usize::from(sb.slot);
+                                let sb_desc = if use_desc_scratch {
+                                    let desc_bit = 1u16 << i;
+                                    if (cur_valid_mask & desc_bit) == 0 {
+                                        continue;
+                                    }
+                                    if in_place_way && (diff_mask & desc_bit) == 0 {
+                                        let s = self.sb_snap_table[base_set_idx][0].slots[i];
+                                        self.scratch_sb_slots[i] = s;
+                                        let slot_key = (
+                                            s.sb_va,
+                                            u64::from(s.explicit_raw_sz),
+                                            remap_gen,
+                                            sb.flags,
+                                        );
+                                        if !partial_has_dup
+                                            && slot < TOTAL_CP_STORAGE_BUFFERS
+                                            && self.cp_ssbo_slot_cache[slot] == slot_key
+                                        {
+                                            self.diag.sb_slot_hits += 1;
+                                            continue;
+                                        }
+                                        self.bind_resolved_compute_sb_slot(
+                                            deps,
+                                            capabilities,
+                                            slot,
+                                            s,
+                                            sb.flags,
+                                            sb_alignment,
+                                            remap_gen,
+                                            cur_frame,
+                                        );
+                                        continue;
+                                    }
+                                    let cur_desc_bytes = self.scratch_sb_descs[i];
+                                    if !in_place_way {
+                                        if let Some(w_idx) = partial_way {
+                                            let w = &self.sb_snap_table[base_set_idx][w_idx];
+                                            if (w.valid_mask & desc_bit) != 0
+                                                && cur_desc_bytes == w.descs[i]
+                                            {
+                                                let s = w.slots[i];
+                                                self.scratch_sb_slots[i] = s;
+                                                let slot_key = (
+                                                    s.sb_va,
+                                                    u64::from(s.explicit_raw_sz),
+                                                    remap_gen,
+                                                    sb.flags,
+                                                );
+                                                if !partial_has_dup
+                                                    && slot < TOTAL_CP_STORAGE_BUFFERS
+                                                    && self.cp_ssbo_slot_cache[slot] == slot_key
+                                                {
+                                                    self.diag.sb_slot_hits += 1;
+                                                    continue;
+                                                }
+                                                self.bind_resolved_compute_sb_slot(
+                                                    deps,
+                                                    capabilities,
+                                                    slot,
+                                                    s,
+                                                    sb.flags,
+                                                    sb_alignment,
+                                                    remap_gen,
+                                                    cur_frame,
+                                                );
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    decode_sb_descriptor_le(&cur_desc_bytes)
+                                } else {
+                                    let desc_off = u64::from(sb.sb_cb_offset) * 4;
+                                    if cb_slot == bulk_slot
+                                        && desc_off >= bulk_min
+                                        && desc_off.saturating_add(16) <= bulk_end
+                                    {
+                                        let rel = (desc_off - bulk_min) as usize;
+                                        match bulk_src {
+                                            SbBulkSource::Direct { host_addr, len } => {
+                                                debug_assert!(rel + 16 <= len);
+                                                // SAFETY: validated contiguous backing span.
+                                                let bytes = unsafe {
+                                                    read_16_from_compute_host_ptr(
+                                                        (host_addr as *const u8).add(rel),
+                                                    )
+                                                };
+                                                decode_sb_descriptor_le(&bytes)
+                                            }
+                                            SbBulkSource::Scratch | SbBulkSource::None => {
+                                                decode_sb_descriptor_le(
+                                                    &self.scratch_sb_bulk[rel..],
+                                                )
+                                            }
+                                        }
+                                    } else if cb_slot == bulk2_slot
+                                        && desc_off >= bulk2_min
+                                        && desc_off.saturating_add(16) <= bulk2_end
+                                    {
+                                        let rel = (desc_off - bulk2_min) as usize;
+                                        match bulk2_src {
+                                            SbBulkSource::Direct { host_addr, len } => {
+                                                debug_assert!(rel + 16 <= len);
+                                                // SAFETY: validated contiguous backing span.
+                                                let bytes = unsafe {
+                                                    read_16_from_compute_host_ptr(
+                                                        (host_addr as *const u8).add(rel),
+                                                    )
+                                                };
+                                                decode_sb_descriptor_le(&bytes)
+                                            }
+                                            SbBulkSource::Scratch | SbBulkSource::None => {
+                                                decode_sb_descriptor_le(
+                                                    &self.scratch_sb_bulk2[rel..],
+                                                )
+                                            }
+                                        }
+                                    } else if cached_cb.0 == cb_slot {
+                                        if cached_cb.1 == PTE_UNMAPPED
+                                            || desc_off.saturating_add(16) > cached_cb.2
+                                        {
+                                            continue;
+                                        }
+                                        let cpu_va = cached_cb.1.wrapping_add(desc_off);
+                                        if let Some(host_addr) =
+                                            self.cp_cbuf_page_cache.resolve_contiguous_span(
+                                                deps.memory_manager,
+                                                backing_host,
+                                                cpu_va,
+                                                16,
+                                            )
+                                        {
+                                            // SAFETY: validated 16-byte backing span.
+                                            let bytes = unsafe {
+                                                read_16_from_compute_host_ptr(
+                                                    host_addr as *const u8,
+                                                )
+                                            };
+                                            decode_sb_descriptor_le(&bytes)
+                                        } else {
+                                            read_compute_sb_descriptor_phys(
+                                                deps.memory_manager,
+                                                cpu_va,
+                                            )
+                                        }
+                                    } else {
+                                        let bounds = deps
+                                            .buffer_manager
+                                            .get_uniform_buffer_bounds(true, 0, cb_slot);
+                                        if bounds.range.count() == 1 {
+                                            let sub = bounds.range.get_sub_range(0);
+                                            cached_cb = (cb_slot, sub.address(), sub.size());
+                                            if sub.address() == PTE_UNMAPPED
+                                                || desc_off.saturating_add(16) > sub.size()
+                                            {
+                                                continue;
+                                            }
+                                            let cpu_va = sub.address().wrapping_add(desc_off);
+                                            if let Some(host_addr) =
+                                                self.cp_cbuf_page_cache.resolve_contiguous_span(
+                                                    deps.memory_manager,
+                                                    backing_host,
+                                                    cpu_va,
+                                                    16,
+                                                )
+                                            {
+                                                // SAFETY: validated 16-byte backing span.
+                                                let bytes = unsafe {
+                                                    read_16_from_compute_host_ptr(
+                                                        host_addr as *const u8,
+                                                    )
+                                                };
+                                                decode_sb_descriptor_le(&bytes)
+                                            } else {
+                                                read_compute_sb_descriptor_phys(
+                                                    deps.memory_manager,
+                                                    cpu_va,
+                                                )
+                                            }
+                                        } else {
+                                            let Some(desc) = read_compute_sb_descriptor_bounds(
+                                                deps.memory_manager,
+                                                bounds,
+                                                desc_off,
+                                            ) else {
+                                                continue;
+                                            };
+                                            desc
+                                        }
+                                    }
+                                };
+                                let sb_va = sb_desc.pack_address();
+                                // Ampere QMDv3 CB[0] carries either standard 16-byte NVN SSBO
+                                // descriptors `(va_lo, va_hi, size, 0)` (4-word aligned, zero
+                                // padding, non-zero size within the mapped region) OR packed
+                                // 8-byte raw CUDA/DLSS kernel pointers (where word +2 is a
+                                // tensor dim or next pointer and padding is non-zero / size is 0).
+                                // Honor exact NVN SSBO sizes so compute `signal_modified` never
+                                // falsely taints tens of megabytes of unrelated neighboring GPU
+                                // allocations (such as vertex/uniform buffers), and fall back to
+                                // the contiguous mapped span (up to 64 MiB) only for raw pointers.
+                                const AMPERE_MAX_UNKNOWN_STORAGE_SIZE: u64 = 64 * 1024 * 1024;
+                                let raw_sz = u64::from(sb_desc.size as u32);
+                                let candidate_nvn_16b = can_be_nvn_16b
+                                    && sb_desc.padding == 0
+                                    && (4..=AMPERE_MAX_UNKNOWN_STORAGE_SIZE).contains(&raw_sz);
+                                let explicit_raw_sz = if candidate_nvn_16b { raw_sz } else { 0 };
+                                let slot_key = (sb_va, explicit_raw_sz, remap_gen, sb.flags);
+                                if !frame_dump
+                                    && slot < TOTAL_CP_STORAGE_BUFFERS
+                                    && self.cp_ssbo_slot_cache[slot] == slot_key
+                                {
+                                    self.diag.sb_slot_hits += 1;
+                                    if use_desc_scratch {
+                                        let new_slot = SbSnapSlot {
+                                            sb_va,
+                                            chosen_size: self.cp_ssbo_slot_size[slot] as u32,
+                                            explicit_raw_sz: explicit_raw_sz as u32,
+                                        };
+                                        self.scratch_sb_slots[i] = new_slot;
+                                        if in_place_way {
+                                            let w = &mut self.sb_snap_table[base_set_idx][0];
+                                            w.descs[i] = self.scratch_sb_descs[i];
+                                            w.slots[i] = new_slot;
+                                        }
+                                    }
+                                    continue;
+                                }
+                                let nc_idx = cp_sb_noncontig_idx(sb_va, raw_sz);
+                                let known_noncontig = candidate_nvn_16b && sb_va != 0 && {
+                                    let nc = self.cp_sb_noncontig[nc_idx];
+                                    nc.va == sb_va
+                                        && nc.size == raw_sz
+                                        && nc.remap_gen == remap_gen
+                                        && nc.buf_gen == self.cp_ssbo_cache_buf_gen
+                                        && nc.misses >= 2
+                                };
+                                // Probe the enclosing compute SSBO pool before
+                                // mapped-size checks: a hit proves `[sb_va, sb_va + raw_sz)`
+                                // is mapped, contiguous, and backed by a live `Buffer`,
+                                // skipping both `cp_mapped_hash` and translation.
+                                if candidate_nvn_16b && sb_va != 0 && !known_noncontig {
+                                    if let Some((aligned_pa, aligned_size, _)) =
+                                        deps.buffer_manager.try_lookup_compute_sb_pool_with_frame(
+                                            deps.memory_manager,
+                                            sb_alignment,
+                                            sb_va,
+                                            raw_sz,
+                                            remap_gen,
+                                            self.cp_ssbo_cache_buf_gen,
+                                            cur_frame,
+                                        )
+                                    {
+                                        self.diag.sb_pool_hits += 1;
+                                        if frame_dump {
+                                            eprintln!(
+                                                "[cs-sb] sh={shader_gpu_va:#x} slot={} cb=({cb_slot},off={:#x}) va={sb_va:#x} raw_sz={:#x} pad={:#x} chosen={raw_sz:#x}",
+                                                sb.slot,
+                                                sb.sb_cb_offset,
+                                                sb_desc.size as u32,
+                                                sb_desc.padding as u32
+                                            );
+                                        }
+                                        deps.buffer_manager.set_compute_storage_buffer_resolved(
+                                            capabilities,
+                                            slot,
+                                            sb_va,
+                                            raw_sz,
+                                            aligned_pa,
+                                            aligned_size,
+                                            sb.flags,
+                                            remap_gen,
+                                            self.cp_ssbo_cache_buf_gen,
+                                        );
+                                        if slot < TOTAL_CP_STORAGE_BUFFERS {
+                                            self.cp_ssbo_slot_cache[slot] = slot_key;
+                                            self.cp_ssbo_slot_size[slot] = raw_sz;
+                                        }
+                                        if use_desc_scratch {
+                                            let new_slot = SbSnapSlot {
+                                                sb_va,
+                                                chosen_size: raw_sz as u32,
+                                                explicit_raw_sz: explicit_raw_sz as u32,
+                                            };
+                                            self.scratch_sb_slots[i] = new_slot;
+                                            if in_place_way {
+                                                let w = &mut self.sb_snap_table[base_set_idx][0];
+                                                w.descs[i] = self.scratch_sb_descs[i];
+                                                w.slots[i] = new_slot;
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                }
+                                let is_nvn_16b_ssbo = if known_noncontig {
+                                    self.diag.sb_span_hits += 1;
+                                    true
+                                } else if candidate_nvn_16b && sb_va != 0 {
+                                    if lookup_mapped_hash(
+                                        &mut self.cp_mapped_hash,
+                                        sb_va,
+                                        raw_sz,
+                                        remap_gen,
+                                    ) {
+                                        self.diag.sb_span_hits += 1;
+                                        true
+                                    } else {
+                                        let page_va = sb_va & !0xFFF;
+                                        let need = (sb_va - page_va).saturating_add(raw_sz);
+                                        let probe = need.max(CP_MAPPED_FORWARD_PROBE);
+                                        let mapped_len =
+                                            deps.memory_manager.get_mapped_size(page_va, probe);
+                                        if mapped_len >= need {
+                                            record_mapped_hash(
+                                                &mut self.cp_mapped_hash,
+                                                page_va,
+                                                mapped_len,
+                                                remap_gen,
+                                            );
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                } else {
+                                    false
+                                };
+                                // For unknown-size raw 8-byte pointers (`!is_nvn_16b_ssbo`),
+                                // stop at the end of the physically contiguous backing
+                                // pool so we never sweep an unrelated adjacent
+                                // `NVNmemoryPool` into a stitched 64 MiB MultiRangeBuffer
+                                // or falsely `signal_modified` CPU-shared memory.
+                                let size = if is_nvn_16b_ssbo {
+                                    raw_sz
+                                } else {
+                                    let cached_span = if sb_va != 0 {
+                                        lookup_contig_span(
+                                            &mut self.cp_contig_spans,
+                                            sb_va,
+                                            remap_gen,
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    if let Some((rem, _)) =
+                                        cached_span.filter(|&(rem, exact_end)| {
+                                            exact_end || rem >= AMPERE_MAX_UNKNOWN_STORAGE_SIZE
+                                        })
+                                    {
+                                        self.diag.sb_span_hits += 1;
+                                        rem.min(AMPERE_MAX_UNKNOWN_STORAGE_SIZE)
+                                    } else {
+                                        let len = self.mapped_sizes.get_contiguous_mapped_size(
+                                            deps.memory_manager,
+                                            sb_va,
+                                            AMPERE_MAX_UNKNOWN_STORAGE_SIZE,
+                                        );
+                                        record_contig_span(
+                                            &mut self.cp_contig_spans,
+                                            sb_va,
+                                            len,
+                                            len < AMPERE_MAX_UNKNOWN_STORAGE_SIZE,
+                                            remap_gen,
+                                        );
+                                        len
+                                    }
+                                };
+                                if use_desc_scratch {
+                                    let new_slot = SbSnapSlot {
+                                        sb_va,
+                                        chosen_size: size as u32,
+                                        explicit_raw_sz: explicit_raw_sz as u32,
+                                    };
+                                    self.scratch_sb_slots[i] = new_slot;
+                                    if in_place_way {
+                                        let w = &mut self.sb_snap_table[base_set_idx][0];
+                                        w.descs[i] = self.scratch_sb_descs[i];
+                                        w.slots[i] = new_slot;
+                                    }
+                                }
+                                if !is_nvn_16b_ssbo && sb_va != 0 && size > 0 {
+                                    if let Some((aligned_pa, aligned_size, _)) =
+                                        deps.buffer_manager.try_lookup_compute_sb_pool_with_frame(
+                                            deps.memory_manager,
+                                            sb_alignment,
+                                            sb_va,
+                                            size,
+                                            remap_gen,
+                                            self.cp_ssbo_cache_buf_gen,
+                                            cur_frame,
+                                        )
+                                    {
+                                        self.diag.sb_pool_hits += 1;
+                                        if frame_dump {
+                                            eprintln!(
+                                                "[cs-sb] sh={shader_gpu_va:#x} slot={} cb=({cb_slot},off={:#x}) va={sb_va:#x} raw_sz={:#x} pad={:#x} chosen={size:#x}",
+                                                sb.slot,
+                                                sb.sb_cb_offset,
+                                                sb_desc.size as u32,
+                                                sb_desc.padding as u32
+                                            );
+                                        }
+                                        deps.buffer_manager.set_compute_storage_buffer_resolved(
+                                            capabilities,
+                                            slot,
+                                            sb_va,
+                                            size,
+                                            aligned_pa,
+                                            aligned_size,
+                                            sb.flags,
+                                            remap_gen,
+                                            self.cp_ssbo_cache_buf_gen,
+                                        );
+                                        if slot < TOTAL_CP_STORAGE_BUFFERS {
+                                            self.cp_ssbo_slot_cache[slot] = slot_key;
+                                            self.cp_ssbo_slot_size[slot] = size;
+                                        }
+                                        continue;
+                                    }
+                                }
+                                if is_nvn_16b_ssbo {
+                                    self.diag.sb_slow_16b += 1;
+                                } else {
+                                    self.diag.sb_slow_raw += 1;
+                                }
+                                if frame_dump {
+                                    eprintln!(
+                                        "[cs-sb] sh={shader_gpu_va:#x} slot={} cb=({cb_slot},off={:#x}) va={sb_va:#x} raw_sz={:#x} pad={:#x} chosen={size:#x}",
+                                        sb.slot,
+                                        sb.sb_cb_offset,
+                                        sb_desc.size as u32,
+                                        sb_desc.padding as u32
+                                    );
+                                }
+                                let is_multi_range =
+                                    deps.buffer_manager.set_compute_storage_buffer(
+                                        deps.buffer_cache,
+                                        deps.memory_manager,
+                                        capabilities,
+                                        slot,
+                                        sb_va,
+                                        size,
+                                        sb.flags,
+                                    );
+                                let post_buf_gen = deps.buffer_cache.removal_generation();
+                                if post_buf_gen != self.cp_ssbo_cache_buf_gen {
+                                    self.cp_ssbo_slot_cache =
+                                        [CP_SSBO_SLOT_EMPTY; TOTAL_CP_STORAGE_BUFFERS];
+                                    self.cp_ssbo_slot_size = [0; TOTAL_CP_STORAGE_BUFFERS];
+                                    self.cp_ssbo_cache_buf_gen = post_buf_gen;
+                                }
+                                if is_nvn_16b_ssbo
+                                    && is_multi_range
+                                    && sb_va != 0
+                                    && !known_noncontig
+                                {
+                                    let e = &mut self.cp_sb_noncontig[nc_idx];
+                                    if e.va == sb_va
+                                        && e.size == raw_sz
+                                        && e.remap_gen == remap_gen
+                                        && e.buf_gen == post_buf_gen
+                                    {
+                                        e.misses = e.misses.saturating_add(1).min(2);
+                                    } else {
+                                        *e = NonContigSbEntry {
+                                            va: sb_va,
+                                            size: raw_sz,
+                                            remap_gen,
+                                            buf_gen: post_buf_gen,
+                                            misses: 1,
+                                        };
+                                    }
+                                }
+                                if slot < TOTAL_CP_STORAGE_BUFFERS {
+                                    self.cp_ssbo_slot_cache[slot] = slot_key;
+                                    self.cp_ssbo_slot_size[slot] = size;
+                                }
+                            }
+                            if can_snap {
+                                let (has_dup_slot, has_wide_slot) = if in_place_way {
+                                    let base = &mut self.sb_snap_table[base_set_idx][0];
+                                    base.desc_hash = quick_desc_hash;
+                                    (base.has_dup_slot, base.has_wide_slot)
+                                } else {
+                                    let mut slot_mask = 0u16;
+                                    let mut has_dup = false;
+                                    let mut has_wide = false;
+                                    for (i, sb) in info.s_buffers.iter().enumerate() {
+                                        if (cur_valid_mask & (1u16 << i)) == 0 {
+                                            continue;
+                                        }
+                                        let s = usize::from(sb.slot);
+                                        if s < TOTAL_CP_STORAGE_BUFFERS {
+                                            let bit = 1u16 << s;
+                                            if (slot_mask & bit) != 0 {
+                                                has_dup = true;
+                                            }
+                                            slot_mask |= bit;
+                                        } else {
+                                            has_wide = true;
+                                        }
+                                    }
+                                    (has_dup, has_wide)
+                                };
+                                // Always record the exact `(cs_ptr, quick_desc_hash)`
+                                // snapshot into `keyed_set_idx` so ping-pong variants
+                                // retain both `A` and `B` without overwriting way 0.
+                                let keyed_existing =
+                                    self.sb_snap_table[keyed_set_idx].iter().position(|w| {
+                                        w.stamp == sb_stamp
+                                            && w.desc_hash == quick_desc_hash
+                                            && w.program.as_ref().is_some_and(|prev| {
+                                                prev.strong_count() > 0
+                                                    && std::ptr::eq(prev.as_ptr(), cs_ptr)
+                                            })
+                                    });
+                                promote_sb_snap_way(
+                                    &mut self.sb_snap_table[keyed_set_idx],
+                                    keyed_existing.unwrap_or(SB_SNAP_WAYS - 1),
+                                );
+                                let w = &mut self.sb_snap_table[keyed_set_idx][0];
+                                if keyed_existing.is_none() {
+                                    w.program = Some(Arc::downgrade(&cs));
+                                }
+                                w.stamp = sb_stamp;
+                                w.desc_hash = quick_desc_hash;
+                                w.valid_mask = cur_valid_mask;
+                                w.has_dup_slot = has_dup_slot;
+                                w.has_wide_slot = has_wide_slot;
+                                w.descs[..desc_count]
+                                    .copy_from_slice(&self.scratch_sb_descs[..desc_count]);
+                                w.slots[..desc_count]
+                                    .copy_from_slice(&self.scratch_sb_slots[..desc_count]);
+                                // Seed `base_set_idx` way 0 on cold miss when
+                                // distinct from `keyed_set_idx` so steady
+                                // follow-ups hit `base_set_idx[0]` zero-copy &
+                                // zero-hash (skipping redundant double
+                                // `Arc::downgrade` when `keyed_set_idx == base_set_idx`).
+                                if !in_place_way && keyed_set_idx != base_set_idx {
+                                    promote_sb_snap_way(
+                                        &mut self.sb_snap_table[base_set_idx],
+                                        base_matched_way.unwrap_or(SB_SNAP_WAYS - 1),
+                                    );
+                                    let bw = &mut self.sb_snap_table[base_set_idx][0];
+                                    if base_matched_way.is_none() {
+                                        bw.program = Some(Arc::downgrade(&cs));
+                                    }
+                                    bw.stamp = sb_stamp;
+                                    bw.desc_hash = quick_desc_hash;
+                                    bw.valid_mask = cur_valid_mask;
+                                    bw.has_dup_slot = has_dup_slot;
+                                    bw.has_wide_slot = has_wide_slot;
+                                    bw.descs[..desc_count]
+                                        .copy_from_slice(&self.scratch_sb_descs[..desc_count]);
+                                    bw.slots[..desc_count]
+                                        .copy_from_slice(&self.scratch_sb_slots[..desc_count]);
+                                }
+                            }
+                        }
                     }
                 }
             }
 
-            if deps.buffer_manager.has_unaligned_storage_buffers()
-                != compute_state.has_unaligned_storage_buffer
+            if !sb_snap_hit
+                && deps.buffer_manager.has_unaligned_storage_buffers()
+                    != compute_state.has_unaligned_storage_buffer
             {
+                self.diag.sb_refetches += 1;
+                if !did_eager_cb_bind {
+                    self.bind_qmd_v3_cb_mask(
+                        deps,
+                        &qmd_cb_va,
+                        &qmd_cb_sz,
+                        qmd_cb_valid,
+                        0xFF,
+                        cb_remap_gen,
+                    );
+                }
                 compute_state = GpuChannelComputeState::new(
                     qmd.v3_cta_thread_dimension0().max(1),
                     qmd.v3_cta_thread_dimension1().max(1),
@@ -987,60 +4040,116 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                     &cb_use_mask,
                     true,
                 );
+                precomputed_cb_masks = self.record_known_qmd_v3_shader(
+                    deps.memory_manager,
+                    &code_accessor,
+                    shader_gpu_va,
+                    &cs,
+                    texture_buffer_index,
+                    cb_remap_gen,
+                );
             }
 
             self.diag.end_stage(DispatchStage::StorageBuffers);
 
             deps.buffer_manager
-                .set_compute_buffer_bindings(&cs.bindings);
-            deps.texture_manager.set_compute_bindings(&cs.bindings);
-            {
-                let bm: &crate::memory::BufferManager = deps.buffer_manager;
-                let mm = deps.memory_manager;
-                let reader = ComputeCbufReader {
-                    buffer_manager: bm,
-                    memory_manager: mm,
-                };
-                let _ = deps.texture_manager.commit_compute_bindings(
-                    deps.context.renderer(),
-                    reader,
-                    mm,
-                    deps.physical_memory,
-                    deps.texture_pool_cache,
-                    deps.sampler_pool_cache,
-                    deps.texture_cache,
-                    Some(deps.buffer_cache),
-                    &cs.specialization_state,
-                    Some(deps.support_buffer_updater),
+                .set_compute_program_buffer_bindings_with_sizes(
+                    &cs,
+                    cs.host_program.ubo_used_sizes(),
                 );
-            }
-            self.diag.end_stage(DispatchStage::Textures);
-            let has_writable_ssbo = cs
-                .shaders
+            let has_tex_or_img = cs
+                .bindings
+                .texture_bindings
                 .first()
-                .and_then(|s| s.as_ref())
-                .and_then(|s| s.info.as_ref())
-                .is_some_and(|info| {
-                    info.s_buffers.iter().any(|sb| {
-                        sb.flags
-                            .contains(ryujinx_graphics_shader::enums::BufferUsageFlags::WRITE)
-                    })
-                });
+                .is_some_and(|v| !v.is_empty())
+                || cs
+                    .bindings
+                    .image_bindings
+                    .first()
+                    .is_some_and(|v| !v.is_empty());
             static NO_DLSS_HLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             static HMMA_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let allow_replace =
                 !*NO_DLSS_HLE.get_or_init(|| std::env::var_os("RYUJINX_NO_DLSS_HLE").is_some());
-            let trace =
-                *HMMA_TRACE.get_or_init(|| std::env::var_os("RYUJINX_HMMA_TRACE").is_some());
-            let dst_empty = deps
-                .texture_manager
-                .compute()
-                .last_written_images()
-                .is_empty();
+            let defer_store_blacklist =
+                allow_replace && (cs.uses_hmma || self.pending_hmma_tensor_chain.len() >= 2);
+            if has_tex_or_img {
+                let samp_key = (
+                    sampler_pool_gpu_va,
+                    sampler_pool_maximum_id,
+                    qmd.v3_sampler_index(),
+                );
+                if self.last_cp_sampler_pool != Some(samp_key) {
+                    self.last_cp_sampler_pool = Some(samp_key);
+                    deps.texture_manager.set_compute_sampler_pool(
+                        sampler_pool_gpu_va,
+                        sampler_pool_maximum_id,
+                        samp_key.2,
+                    );
+                }
+                let tex_key = (texture_pool_gpu_va, texture_pool_maximum_id);
+                if self.last_cp_texture_pool != Some(tex_key) {
+                    self.last_cp_texture_pool = Some(tex_key);
+                    deps.texture_manager
+                        .set_compute_texture_pool(texture_pool_gpu_va, texture_pool_maximum_id);
+                }
+                let tbi_changed = self.last_cp_tbi != Some(texture_buffer_index);
+                if tbi_changed {
+                    self.last_cp_tbi = Some(texture_buffer_index);
+                    deps.texture_manager
+                        .set_compute_texture_buffer_index(texture_buffer_index);
+                }
+                let mgr_has_bindings = deps.texture_manager.compute().binding_count(0) > 0
+                    || deps.texture_manager.compute().image_binding_count(0) > 0;
+                let same_tex_prog = mgr_has_bindings
+                    && self.last_cp_tex_program.as_ref().is_some_and(|prev| {
+                        prev.strong_count() > 0 && std::ptr::eq(prev.as_ptr(), Arc::as_ptr(&cs))
+                    });
+                if !same_tex_prog {
+                    self.last_cp_tex_program = Some(Arc::downgrade(&cs));
+                    let (tex_arc, img_arc) = self.get_or_cache_compute_bindings(&cs);
+                    deps.texture_manager
+                        .set_compute_bindings_arc(tex_arc, img_arc);
+                }
+                if !same_tex_prog || tbi_changed {
+                    self.last_cp_tex_cb_mask = precomputed_cb_masks.0;
+                    self.last_cp_img_cb_mask = precomputed_cb_masks.1;
+                }
+                // Images that a shader stores to cannot stay scaled, unless the upscaler
+                // HLE below replaces the shader. That is only known after the commit.
+                if defer_store_blacklist {
+                    deps.texture_manager.set_defer_compute_store_blacklist(true);
+                }
+                deps.texture_manager
+                    .set_compute_image_track_mode(self.compute_image_track_mode(cs.uses_hmma));
+                commit_compute_textures(
+                    deps,
+                    &cs,
+                    self.last_cp_tex_cb_mask,
+                    self.last_cp_img_cb_mask,
+                    backing_host,
+                    &mut self.cp_cbuf_page_cache,
+                );
+                if defer_store_blacklist {
+                    deps.texture_manager
+                        .set_defer_compute_store_blacklist(false);
+                }
+            }
+            self.diag.end_stage(DispatchStage::Textures);
+            let has_writable_ssbo = cs.compute_has_writable_ssbo;
             let mut hmma_accelerated = false;
             if cs.uses_hmma {
+                self.has_seen_hmma_shader = true;
+                let trace =
+                    *HMMA_TRACE.get_or_init(|| std::env::var_os("RYUJINX_HMMA_TRACE").is_some());
+                let dst_empty = !has_tex_or_img
+                    || deps
+                        .texture_manager
+                        .compute()
+                        .last_written_images()
+                        .is_empty();
                 if allow_replace && has_writable_ssbo && dst_empty {
-                    if self.pending_hmma_chain_src_color.is_none() {
+                    if self.pending_hmma_chain_src_color.is_none() && has_tex_or_img {
                         self.pending_hmma_chain_src_color =
                             deps.texture_manager.best_compute_color_input();
                     }
@@ -1054,6 +4163,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                     if self.confirmed_hmma_tensor_shaders.contains(&shader_gpu_va)
                         || self.pending_hmma_chain_src_color.is_some()
                         || self.last_non_hmma_color_input.is_some()
+                        || deps.texture_manager.has_last_gfx_color_rt()
                     {
                         hmma_accelerated = true;
                     }
@@ -1071,7 +4181,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                             true,
                         );
                     }
-                } else {
+                } else if has_tex_or_img {
                     let in_hmma_chain = self.pending_hmma_tensor_chain.len() >= 2;
                     hmma_accelerated = deps.texture_manager.try_accelerate_hmma_upscaler(
                         shader_gpu_va,
@@ -1095,46 +4205,86 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                         self.pending_hmma_tensor_chain.clear();
                         self.pending_hmma_chain_src_color = None;
                     }
-                }
-            } else if allow_replace && self.pending_hmma_tensor_chain.len() >= 2 && !dst_empty {
-                // Multi-pass Switch 2 DLSS UNet chains often finish with a
-                // non-HMMA reconstruction compute shader (FP16/FP32 vector ops)
-                // that combines the skipped HMMA SSBO tensors with the low-res
-                // color/depth/motion inputs to produce the upscaled display
-                // image (e.g. Fast Fusion 540p -> 1080p). Accelerate it cleanly
-                // with our native GPU linear upscaler instead of running it on
-                // uninitialized SSBOs.
-                hmma_accelerated = deps.texture_manager.try_accelerate_hmma_upscaler(
-                    shader_gpu_va,
-                    (grid_w, grid_h, grid_d),
-                    cs.uses_global_bda,
-                    has_writable_ssbo,
-                    true,
-                    cs.hmma_srgb_to_linear,
-                    self.pending_hmma_chain_src_color.as_ref(),
-                    self.last_non_hmma_color_input.as_ref(),
-                    allow_replace,
-                    trace,
-                );
-                if hmma_accelerated {
-                    for va in self.pending_hmma_tensor_chain.drain(..) {
-                        self.confirmed_hmma_tensor_shaders.insert(va);
-                    }
-                    self.pending_hmma_chain_src_color = None;
-                    self.last_non_hmma_color_input = None;
                 } else {
                     self.pending_hmma_tensor_chain.clear();
                     self.pending_hmma_chain_src_color = None;
-                    self.last_non_hmma_color_input =
-                        deps.texture_manager.best_compute_color_input();
                 }
-            } else {
-                self.pending_hmma_tensor_chain.clear();
-                self.pending_hmma_chain_src_color = None;
-                self.last_non_hmma_color_input = deps.texture_manager.best_compute_color_input();
+            } else if self.has_seen_hmma_shader {
+                let dst_empty = !has_tex_or_img
+                    || deps
+                        .texture_manager
+                        .compute()
+                        .last_written_images()
+                        .is_empty();
+                if allow_replace && self.pending_hmma_tensor_chain.len() >= 2 && !dst_empty {
+                    let trace = *HMMA_TRACE
+                        .get_or_init(|| std::env::var_os("RYUJINX_HMMA_TRACE").is_some());
+                    // Multi-pass Switch 2 DLSS UNet chains often finish with a
+                    // non-HMMA reconstruction compute shader (FP16/FP32 vector ops)
+                    // that combines the skipped HMMA SSBO tensors with the low-res
+                    // color/depth/motion inputs to produce the upscaled display
+                    // image (e.g. Fast Fusion 540p -> 1080p). Accelerate it cleanly
+                    // with our native GPU linear upscaler instead of running it on
+                    // uninitialized SSBOs.
+                    hmma_accelerated = deps.texture_manager.try_accelerate_hmma_upscaler(
+                        shader_gpu_va,
+                        (grid_w, grid_h, grid_d),
+                        cs.uses_global_bda,
+                        has_writable_ssbo,
+                        true,
+                        cs.hmma_srgb_to_linear,
+                        self.pending_hmma_chain_src_color.as_ref(),
+                        self.last_non_hmma_color_input.as_ref(),
+                        allow_replace,
+                        trace,
+                    );
+                    if hmma_accelerated {
+                        for va in self.pending_hmma_tensor_chain.drain(..) {
+                            self.confirmed_hmma_tensor_shaders.insert(va);
+                        }
+                        self.pending_hmma_chain_src_color = None;
+                        self.last_non_hmma_color_input = None;
+                    } else {
+                        self.pending_hmma_tensor_chain.clear();
+                        self.pending_hmma_chain_src_color = None;
+                        self.last_non_hmma_color_input = if allow_replace && has_tex_or_img {
+                            deps.texture_manager.best_compute_color_input()
+                        } else {
+                            None
+                        };
+                    }
+                } else {
+                    self.pending_hmma_tensor_chain.clear();
+                    self.pending_hmma_chain_src_color = None;
+                    self.last_non_hmma_color_input = if allow_replace && has_tex_or_img {
+                        deps.texture_manager.best_compute_color_input()
+                    } else {
+                        None
+                    };
+                }
+            }
+            if has_tex_or_img && defer_store_blacklist {
+                if hmma_accelerated {
+                    deps.texture_manager
+                        .discard_deferred_compute_store_blacklists();
+                } else if deps
+                    .texture_manager
+                    .flush_deferred_compute_store_blacklists()
+                {
+                    // The commit bound host textures that were just replaced.
+                    commit_compute_textures(
+                        deps,
+                        &cs,
+                        self.last_cp_tex_cb_mask,
+                        self.last_cp_img_cb_mask,
+                        backing_host,
+                        &mut self.cp_cbuf_page_cache,
+                    );
+                }
             }
             self.diag.end_stage(DispatchStage::Upscaler);
             let mut indirect_range: Option<ryujinx_graphics_gal::BufferRange> = None;
+            let mut is_grid_empty = false;
             if !hmma_accelerated {
                 if let Some(ind_va) = indirect_grid_gpu_va {
                     let mr = deps.buffer_cache.translate_and_create_multi_buffers(
@@ -1160,25 +4310,127 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                         grid_d = i32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
                     }
                 }
+                // With an indirect range, the grid of the QMD is a mere placeholder that
+                // tends to be empty: only the GPU knows the actual one.
+                is_grid_empty = indirect_range.is_none() && is_empty_grid(grid_w, grid_h, grid_d);
                 if let Some(host_program) = cs.host_program.as_any().downcast_ref::<R::Program>() {
                     pipeline.set_program(host_program);
                 }
                 self.diag.end_stage(DispatchStage::Dispatch);
-                if cs.uses_global_bda && deps.context.capabilities().supports_buffer_device_address
+                if cs.uses_global_bda
+                    && !is_grid_empty
+                    && deps.context.capabilities().supports_buffer_device_address
                 {
-                    let current = deps.context.sequence_number();
+                    let diag_bda = self.diag.last.is_some();
+                    let t_prep = diag_bda.then(std::time::Instant::now);
                     let sequence = deps
                         .guest_writes
-                        .prepare_bda_sync(current, deps.buffer_cache);
+                        .prepare_bda_sync(deps.context, deps.buffer_cache);
+                    if let Some(t0) = t_prep {
+                        self.diag.bda_prep_ns +=
+                            u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    }
                     self.diag.bda_dispatches += 1;
-                    self.diag.bda_searches += u64::from(sequence == current);
-                    deps.support_buffer_updater.sync_bda_page_table(
-                        deps.context.renderer(),
-                        deps.buffer_cache,
-                        deps.texture_cache,
-                        deps.memory_manager,
-                        sequence,
-                    );
+                    self.diag.bda_write_dispatches += u64::from(cs.uses_global_bda_write);
+                    let search_due = deps.buffer_cache.is_bda_search_due(sequence);
+                    self.diag.bda_searches += u64::from(search_due);
+                    let bda_key = BdaSyncKey::capture(deps);
+                    let cur_unoverlaid_gen =
+                        crate::memory::bda_page_table::bda_unoverlaid_gen_for_mm(
+                            deps.memory_manager.id(),
+                        );
+                    let write_overlay_ok = !cs.uses_global_bda_write
+                        || (self.last_bda_writes_raw
+                            && self.last_bda_unoverlaid_gen == cur_unoverlaid_gen);
+                    let page_table_clean = self.last_bda_l1_addr != 0
+                        && self.last_bda_sync_key == Some(bda_key)
+                        && write_overlay_ok;
+                    if page_table_clean {
+                        self.diag.bda_key_hits += 1;
+                        if self.bda_l1_needs_rebind
+                            || deps.support_buffer_updater.bda_page_table_address()
+                                != self.last_bda_l1_addr
+                        {
+                            deps.support_buffer_updater
+                                .set_bda_page_table_address(self.last_bda_l1_addr);
+                            self.bda_l1_needs_rebind = false;
+                            self.diag.bda_l1_rebinds += 1;
+                        }
+                        // Page table and `SupportBuffer` L1 address are already up
+                        // to date for this channel; only run CPU->GPU BDA buffer
+                        // synchronization if tracked/inline writes are pending.
+                        if deps.buffer_cache.has_pending_bda_sync(sequence) {
+                            let t_buf = diag_bda.then(std::time::Instant::now);
+                            deps.buffer_cache.synchronize_bda_buffers(sequence);
+                            if let Some(t0) = t_buf {
+                                self.diag.bda_buf_ns +=
+                                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                            }
+                        }
+                    } else {
+                        self.diag.bda_key_misses += 1;
+                        let miss_idx = if write_overlay_ok {
+                            self.last_bda_sync_key.map_or(1, |prev| {
+                                [
+                                    (prev.cache_id == bda_key.cache_id, 1usize),
+                                    (prev.remap_gen == bda_key.remap_gen, 2),
+                                    (prev.backing_gen == bda_key.backing_gen, 3),
+                                    (prev.eviction_gen == bda_key.eviction_gen, 4),
+                                    (prev.buf_gen == bda_key.buf_gen, 5),
+                                    (prev.delta_cursor == bda_key.delta_cursor, 6),
+                                    (prev.divergence_gen == bda_key.divergence_gen, 7),
+                                    (prev.tex_gen_bucket == bda_key.tex_gen_bucket, 8),
+                                    (prev.bda_evict_gen == bda_key.bda_evict_gen, 9),
+                                ]
+                                .into_iter()
+                                .find_map(|(same, idx)| (!same).then_some(idx))
+                                .unwrap_or(10)
+                            })
+                        } else {
+                            0
+                        };
+                        self.diag.bda_miss_reasons[miss_idx] += 1;
+                        let t_pt = diag_bda.then(std::time::Instant::now);
+                        deps.support_buffer_updater.sync_bda_page_table(
+                            deps.context.renderer(),
+                            deps.buffer_cache,
+                            deps.texture_cache,
+                            deps.memory_manager,
+                            sequence,
+                            cs.uses_global_bda_write,
+                        );
+                        if let Some(t0) = t_pt {
+                            let total_ns =
+                                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                            let buf_ns = crate::memory::bda_page_table::take_last_sync_buf_ns()
+                                .min(total_ns);
+                            let pt_ns = total_ns - buf_ns;
+                            self.diag.bda_pt_ns += pt_ns;
+                            self.diag.bda_buf_ns += buf_ns;
+                            self.diag.bda_miss_ns[miss_idx] += pt_ns;
+                        }
+                        let l1_addr = deps.support_buffer_updater.bda_page_table_address();
+                        self.last_bda_l1_addr = l1_addr;
+                        self.bda_l1_needs_rebind = false;
+                        if l1_addr == 0 {
+                            self.last_bda_sync_key = None;
+                            self.last_bda_writes_raw = false;
+                        } else {
+                            self.last_bda_sync_key = Some(BdaSyncKey::capture(deps));
+                            let after_unoverlaid_gen =
+                                crate::memory::bda_page_table::bda_unoverlaid_gen_for_mm(
+                                    deps.memory_manager.id(),
+                                );
+                            if cs.uses_global_bda_write {
+                                self.last_bda_writes_raw = true;
+                                self.last_bda_unoverlaid_gen = after_unoverlaid_gen;
+                            } else if !(self.last_bda_writes_raw
+                                && self.last_bda_unoverlaid_gen == after_unoverlaid_gen)
+                            {
+                                self.last_bda_writes_raw = false;
+                            }
+                        }
+                    }
                 }
                 self.diag.end_stage(DispatchStage::BdaTable);
                 if shared_memory_size > capabilities.maximum_compute_shared_memory_size
@@ -1206,6 +4458,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                     deps.context.renderer(),
                     deps.buffer_cache,
                     deps.support_buffer_updater,
+                    has_writable_ssbo || cs.uses_global_bda_write,
                 );
                 self.diag.end_stage(DispatchStage::Buffers);
             }
@@ -1280,7 +4533,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                     }
                 }
             }
-            if !hmma_accelerated {
+            if !hmma_accelerated && !is_grid_empty {
                 if let Some(ind_range) = indirect_range {
                     pipeline.dispatch_compute_indirect(ind_range);
                 } else {
@@ -1300,6 +4553,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                         }
                     }
                     deps.context.bump_bda_write_epoch();
+                    semaphore_updater::note_polled_results();
                 } else if has_writable_ssbo {
                     deps.context.bump_gpu_write_epoch();
                 }
@@ -1313,7 +4567,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
 
         for idx in 0..3 {
             if let Some(rel) = qmd.v3_release(idx) {
-                release_qmd_v3_semaphore(deps.context, deps.memory_manager, deps.guest_writes, rel);
+                self.release_qmd_v3_semaphore_cached(deps, rel);
             }
         }
         self.diag.end_stage(DispatchStage::Release);
@@ -1325,14 +4579,17 @@ impl<R: Renderer + 'static> ComputeClass<R> {
         R::Program: 'static,
     {
         use core::mem::offset_of;
-        let read_u32 = |off: usize| self.state.field::<u32>(off);
-
-        let prog_hi =
-            u64::from(read_u32(offset_of!(ComputeClassState, set_program_region_a)) & 0x1_FFFF);
-        let prog_lo = u64::from(read_u32(offset_of!(
-            ComputeClassState,
-            set_program_region_b
-        )));
+        deps.context.note_guest_barrier(GuestBarrier::Compute);
+        self.sync_rebind_generation(deps.buffer_manager);
+        let prog_hi = u64::from(
+            self.state
+                .field::<u32>(offset_of!(ComputeClassState, set_program_region_a))
+                & 0x1_FFFF,
+        );
+        let prog_lo = u64::from(
+            self.state
+                .field::<u32>(offset_of!(ComputeClassState, set_program_region_b)),
+        );
         let program_region = (prog_hi << 32) | prog_lo;
         let shader_gpu_va = program_region.wrapping_add(u64::from(qmd.program_offset() as u32));
 
@@ -1349,6 +4606,20 @@ impl<R: Renderer + 'static> ComputeClass<R> {
             );
         }
 
+        if invalidates_shader_data_cache(qmd) {
+            self.invalidate_shader_data_cache();
+        }
+
+        if is_empty_grid(
+            qmd.cta_raster_width(),
+            qmd.cta_raster_height(),
+            qmd.cta_raster_depth(),
+        ) {
+            // There is nothing to run, but the QMD completes all the same.
+            release_qmd_semaphores(qmd, deps);
+            return;
+        }
+
         let capabilities = deps.context.capabilities();
         let local_memory_size = qmd
             .shader_local_memory_low_size()
@@ -1363,31 +4634,17 @@ impl<R: Renderer + 'static> ComputeClass<R> {
             raw_shared_memory_size.min(capabilities.maximum_compute_shared_memory_size)
         };
 
-        for index in 0..TOTAL_CP_UNIFORM_BUFFERS {
-            if !qmd.constant_buffer_valid(index) {
-                // Explicitly unbind disabled CB slots so stale bindings from a
-                // prior dispatch cannot bleed into the new compute kernel.
-                deps.buffer_manager.set_compute_uniform_buffer(
-                    deps.buffer_cache,
-                    deps.memory_manager,
-                    index,
-                    0,
-                    0,
-                );
-                continue;
-            }
-            let gpu_va = u64::from(qmd.constant_buffer_addr_lower(index) as u32)
-                | (u64::from(qmd.constant_buffer_addr_upper(index) as u32) << 32);
-            let size = u64::from(qmd.constant_buffer_size(index) as u32);
-            deps.buffer_manager.set_compute_uniform_buffer(
-                deps.buffer_cache,
-                deps.memory_manager,
-                index,
-                gpu_va,
-                size,
-            );
-        }
+        self.cp_ubo_slot_cache = [CP_UBO_SLOT_EMPTY; 8];
+        self.cp_ubo_cache_buf_gen = u64::MAX;
+        bind_constant_buffers(&mut self.cp_ubo_bound_mask, deps, |index| {
+            qmd.constant_buffer_valid(index).then(|| {
+                let gpu_va = u64::from(qmd.constant_buffer_addr_lower(index) as u32)
+                    | (u64::from(qmd.constant_buffer_addr_upper(index) as u32) << 32);
+                (gpu_va, u64::from(qmd.constant_buffer_size(index) as u32))
+            })
+        });
 
+        let read_u32 = |off: usize| self.state.field::<u32>(off);
         let sampler_pool_gpu_va =
             (u64::from(read_u32(offset_of!(ComputeClassState, set_tex_sampler_pool_a)) & 0x1_FFFF)
                 << 32)
@@ -1427,7 +4684,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
             deps.buffer_manager.has_unaligned_storage_buffers(),
         );
 
-        if deps.memory_manager.get_mapped_size(shader_gpu_va, 8) == 0 {
+        if !self.is_shader_va_mapped(deps.memory_manager, shader_gpu_va) {
             return;
         }
         let code_accessor = ShaderCodeAccessor::new_lazy(deps.memory_manager, shader_gpu_va);
@@ -1456,49 +4713,45 @@ impl<R: Renderer + 'static> ComputeClass<R> {
             pipeline.set_program(host_program);
         }
 
-        deps.texture_manager.set_compute_sampler_pool(
-            sampler_pool_gpu_va,
-            sampler_pool_maximum_id,
-            qmd.sampler_index(),
-        );
-        deps.texture_manager
-            .set_compute_texture_pool(texture_pool_gpu_va, texture_pool_maximum_id);
-        deps.texture_manager
-            .set_compute_texture_buffer_index(texture_buffer_index);
-
         if let Some(Some(stage0)) = cs.shaders.first() {
             if let Some(ref info) = stage0.info {
-                for sb in &info.s_buffers {
-                    let bounds = deps.buffer_manager.get_uniform_buffer_bounds(
-                        true,
-                        0,
-                        usize::from(sb.sb_cb_slot),
-                    );
-                    let desc_off = u64::from(sb.sb_cb_offset) * 4;
-                    let Some(sb_desc) =
-                        read_compute_sb_descriptor_bounds(deps.memory_manager, bounds, desc_off)
-                    else {
-                        continue;
-                    };
-                    let sb_va = sb_desc.pack_address();
-                    let size = if usize::from(sb.sb_cb_slot) == DRIVER_RESERVED_UNIFORM_BUFFER {
-                        u64::from(sb_desc.size as u32)
-                    } else {
-                        self.mapped_sizes.get_mapped_size(
+                if !info.s_buffers.is_empty() {
+                    self.cp_ssbo_cache_buf_gen = u64::MAX;
+                    self.clear_sb_snap_ways();
+                    for sb in &info.s_buffers {
+                        let bounds = deps.buffer_manager.get_uniform_buffer_bounds(
+                            true,
+                            0,
+                            usize::from(sb.sb_cb_slot),
+                        );
+                        let desc_off = u64::from(sb.sb_cb_offset) * 4;
+                        let Some(sb_desc) = read_compute_sb_descriptor_bounds(
                             deps.memory_manager,
+                            bounds,
+                            desc_off,
+                        ) else {
+                            continue;
+                        };
+                        let sb_va = sb_desc.pack_address();
+                        let size = if usize::from(sb.sb_cb_slot) == DRIVER_RESERVED_UNIFORM_BUFFER {
+                            u64::from(sb_desc.size as u32)
+                        } else {
+                            self.mapped_sizes.get_mapped_size(
+                                deps.memory_manager,
+                                sb_va,
+                                MAX_UNKNOWN_STORAGE_SIZE,
+                            )
+                        };
+                        deps.buffer_manager.set_compute_storage_buffer(
+                            deps.buffer_cache,
+                            deps.memory_manager,
+                            capabilities,
+                            usize::from(sb.slot),
                             sb_va,
-                            MAX_UNKNOWN_STORAGE_SIZE,
-                        )
-                    };
-                    deps.buffer_manager.set_compute_storage_buffer(
-                        deps.buffer_cache,
-                        deps.memory_manager,
-                        capabilities,
-                        usize::from(sb.slot),
-                        sb_va,
-                        size,
-                        sb.flags,
-                    );
+                            size,
+                            sb.flags,
+                        );
+                    }
                 }
             }
         }
@@ -1535,41 +4788,135 @@ impl<R: Renderer + 'static> ComputeClass<R> {
         }
 
         deps.buffer_manager
-            .set_compute_buffer_bindings(&cs.bindings);
-        deps.texture_manager.set_compute_bindings(&cs.bindings);
-
-        {
-            let bm: &crate::memory::BufferManager = deps.buffer_manager;
-            let mm = deps.memory_manager;
-            let reader = ComputeCbufReader {
-                buffer_manager: bm,
-                memory_manager: mm,
-            };
-            let _ = deps.texture_manager.commit_compute_bindings(
-                deps.context.renderer(),
-                reader,
-                mm,
-                deps.physical_memory,
-                deps.texture_pool_cache,
-                deps.sampler_pool_cache,
-                deps.texture_cache,
-                Some(deps.buffer_cache),
-                &cs.specialization_state,
-                Some(deps.support_buffer_updater),
+            .set_compute_program_buffer_bindings_with_sizes(&cs, cs.host_program.ubo_used_sizes());
+        let has_tex_or_img = cs
+            .bindings
+            .texture_bindings
+            .first()
+            .is_some_and(|v| !v.is_empty())
+            || cs
+                .bindings
+                .image_bindings
+                .first()
+                .is_some_and(|v| !v.is_empty());
+        if has_tex_or_img {
+            let samp_key = (
+                sampler_pool_gpu_va,
+                sampler_pool_maximum_id,
+                qmd.sampler_index(),
+            );
+            if self.last_cp_sampler_pool != Some(samp_key) {
+                self.last_cp_sampler_pool = Some(samp_key);
+                deps.texture_manager.set_compute_sampler_pool(
+                    sampler_pool_gpu_va,
+                    sampler_pool_maximum_id,
+                    samp_key.2,
+                );
+            }
+            let tex_key = (texture_pool_gpu_va, texture_pool_maximum_id);
+            if self.last_cp_texture_pool != Some(tex_key) {
+                self.last_cp_texture_pool = Some(tex_key);
+                deps.texture_manager
+                    .set_compute_texture_pool(texture_pool_gpu_va, texture_pool_maximum_id);
+            }
+            let tbi_changed = self.last_cp_tbi != Some(texture_buffer_index);
+            if tbi_changed {
+                self.last_cp_tbi = Some(texture_buffer_index);
+                deps.texture_manager
+                    .set_compute_texture_buffer_index(texture_buffer_index);
+            }
+            let mgr_has_bindings = deps.texture_manager.compute().binding_count(0) > 0
+                || deps.texture_manager.compute().image_binding_count(0) > 0;
+            let same_tex_prog = mgr_has_bindings
+                && self.last_cp_tex_program.as_ref().is_some_and(|prev| {
+                    prev.strong_count() > 0 && std::ptr::eq(prev.as_ptr(), Arc::as_ptr(&cs))
+                });
+            if !same_tex_prog {
+                self.last_cp_tex_program = Some(Arc::downgrade(&cs));
+                let (tex_arc, img_arc) = self.get_or_cache_compute_bindings(&cs);
+                deps.texture_manager
+                    .set_compute_bindings_arc(tex_arc, img_arc);
+            }
+            if !same_tex_prog || tbi_changed {
+                let (tex_mask, img_mask) =
+                    compute_tex_and_img_cb_slot_masks(&cs, texture_buffer_index);
+                self.last_cp_tex_cb_mask = tex_mask;
+                self.last_cp_img_cb_mask = img_mask;
+            }
+            let (backing_host, cpu_remap_gen) =
+                self.backing_host_and_remap(deps.memory_manager, deps.physical_memory);
+            self.cp_cbuf_page_cache.prepare_with_remap_gen(
+                deps.buffer_manager,
+                deps.memory_manager.id(),
+                cpu_remap_gen,
+                backing_host,
+            );
+            deps.texture_manager
+                .set_compute_image_track_mode(self.compute_image_track_mode(false));
+            commit_compute_textures(
+                deps,
+                &cs,
+                self.last_cp_tex_cb_mask,
+                self.last_cp_img_cb_mask,
+                backing_host,
+                &mut self.cp_cbuf_page_cache,
             );
         }
 
         if cs.uses_global_bda && deps.context.capabilities().supports_buffer_device_address {
             let sequence = deps
                 .guest_writes
-                .prepare_bda_sync(deps.context.sequence_number(), deps.buffer_cache);
-            deps.support_buffer_updater.sync_bda_page_table(
-                deps.context.renderer(),
-                deps.buffer_cache,
-                deps.texture_cache,
-                deps.memory_manager,
-                sequence,
-            );
+                .prepare_bda_sync(deps.context, deps.buffer_cache);
+            let bda_key = BdaSyncKey::capture(deps);
+            let cur_unoverlaid_gen =
+                crate::memory::bda_page_table::bda_unoverlaid_gen_for_mm(deps.memory_manager.id());
+            let write_overlay_ok = !cs.uses_global_bda_write
+                || (self.last_bda_writes_raw && self.last_bda_unoverlaid_gen == cur_unoverlaid_gen);
+            let page_table_clean = self.last_bda_l1_addr != 0
+                && self.last_bda_sync_key == Some(bda_key)
+                && write_overlay_ok;
+            if page_table_clean {
+                if self.bda_l1_needs_rebind
+                    || deps.support_buffer_updater.bda_page_table_address() != self.last_bda_l1_addr
+                {
+                    deps.support_buffer_updater
+                        .set_bda_page_table_address(self.last_bda_l1_addr);
+                    self.bda_l1_needs_rebind = false;
+                }
+                if deps.buffer_cache.has_pending_bda_sync(sequence) {
+                    deps.buffer_cache.synchronize_bda_buffers(sequence);
+                }
+            } else {
+                deps.support_buffer_updater.sync_bda_page_table(
+                    deps.context.renderer(),
+                    deps.buffer_cache,
+                    deps.texture_cache,
+                    deps.memory_manager,
+                    sequence,
+                    cs.uses_global_bda_write,
+                );
+                let l1_addr = deps.support_buffer_updater.bda_page_table_address();
+                self.last_bda_l1_addr = l1_addr;
+                self.bda_l1_needs_rebind = false;
+                if l1_addr == 0 {
+                    self.last_bda_sync_key = None;
+                    self.last_bda_writes_raw = false;
+                } else {
+                    self.last_bda_sync_key = Some(BdaSyncKey::capture(deps));
+                    let after_unoverlaid_gen =
+                        crate::memory::bda_page_table::bda_unoverlaid_gen_for_mm(
+                            deps.memory_manager.id(),
+                        );
+                    if cs.uses_global_bda_write {
+                        self.last_bda_writes_raw = true;
+                        self.last_bda_unoverlaid_gen = after_unoverlaid_gen;
+                    } else if !(self.last_bda_writes_raw
+                        && self.last_bda_unoverlaid_gen == after_unoverlaid_gen)
+                    {
+                        self.last_bda_writes_raw = false;
+                    }
+                }
+            }
         }
         if shared_memory_size > capabilities.maximum_compute_shared_memory_size
             && capabilities.supports_buffer_device_address
@@ -1584,26 +4931,17 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                 stride,
             );
         }
+        let has_writable_ssbo = cs.compute_has_writable_ssbo;
         deps.buffer_manager.commit_compute_bindings(
             deps.context.renderer(),
             deps.buffer_cache,
             deps.support_buffer_updater,
+            has_writable_ssbo || cs.uses_global_bda_write,
         );
 
         if crate::frame_dump::is_active() {
             deps.texture_manager.frame_dump_flush_gfx();
         }
-        let has_writable_ssbo = cs
-            .shaders
-            .first()
-            .and_then(|s| s.as_ref())
-            .and_then(|s| s.info.as_ref())
-            .is_some_and(|info| {
-                info.s_buffers.iter().any(|sb| {
-                    sb.flags
-                        .contains(ryujinx_graphics_shader::enums::BufferUsageFlags::WRITE)
-                })
-            });
         pipeline.dispatch_compute(
             qmd.cta_raster_width(),
             qmd.cta_raster_height(),
@@ -1624,6 +4962,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                 }
             }
             deps.context.bump_bda_write_epoch();
+            semaphore_updater::note_polled_results();
         } else if has_writable_ssbo {
             deps.context.bump_gpu_write_epoch();
         }
@@ -1639,60 +4978,1249 @@ impl<R: Renderer + 'static> ComputeClass<R> {
             );
         }
 
-        // Emit QMD completion semaphores (Release0 / Release1) after compute dispatch.
-        if qmd.semaphore_release_enable0() {
-            let addr = u64::from(qmd.release0_address_lower() as u32)
-                | (u64::from((qmd.release0_address_upper() as u32) & 0x1_FFFF) << 32);
-            release_qmd_semaphore(
-                deps.context,
-                deps.memory_manager,
-                addr,
-                qmd.release0_payload(),
-                qmd.release0_structure_size(),
-                qmd.release0_reduction_enable(),
-                qmd.release0_reduction_op(),
-                qmd.release0_reduction_format(),
-            );
-        }
-        if qmd.semaphore_release_enable1() {
-            let addr = u64::from(qmd.release1_address_lower() as u32)
-                | (u64::from((qmd.release1_address_upper() as u32) & 0x1_FFFF) << 32);
-            release_qmd_semaphore(
-                deps.context,
-                deps.memory_manager,
-                addr,
-                qmd.release1_payload(),
-                qmd.release1_structure_size(),
-                qmd.release1_reduction_enable(),
-                qmd.release1_reduction_op(),
-                qmd.release1_reduction_format(),
-            );
-        }
+        release_qmd_semaphores(qmd, deps);
     }
 }
 
-/// Bulk constant-buffer reader for compute texture/image binding commits.
+/// Whether a dispatch of `width * height * depth` workgroups has none at all.
+const fn is_empty_grid(width: i32, height: i32, depth: i32) -> bool {
+    width <= 0 || height <= 0 || depth <= 0
+}
+
+/// Emits the completion semaphores (Release0 / Release1) of a Maxwell QMD.
+fn release_qmd_semaphores<R: Renderer>(qmd: &ComputeQmd, deps: &StateUpdaterDeps<'_, R>) {
+    if qmd.semaphore_release_enable0() {
+        let addr = u64::from(qmd.release0_address_lower() as u32)
+            | (u64::from((qmd.release0_address_upper() as u32) & 0x1_FFFF) << 32);
+        release_qmd_semaphore(
+            deps.context,
+            deps.memory_manager,
+            deps.guest_writes,
+            addr,
+            qmd.release0_payload(),
+            qmd.release0_structure_size(),
+            qmd.release0_reduction_enable(),
+            qmd.release0_reduction_op(),
+            qmd.release0_reduction_format(),
+        );
+    }
+    if qmd.semaphore_release_enable1() {
+        let addr = u64::from(qmd.release1_address_lower() as u32)
+            | (u64::from((qmd.release1_address_upper() as u32) & 0x1_FFFF) << 32);
+        release_qmd_semaphore(
+            deps.context,
+            deps.memory_manager,
+            deps.guest_writes,
+            addr,
+            qmd.release1_payload(),
+            qmd.release1_structure_size(),
+            qmd.release1_reduction_enable(),
+            qmd.release1_reduction_op(),
+            qmd.release1_reduction_format(),
+        );
+    }
+}
+
+/// Assigns the constant buffers of a QMD. `get` returns the address and size of
+/// each slot that the QMD has a valid buffer for.
+///
+/// Disabled slots are unbound, so that stale bindings from a prior dispatch
+/// cannot bleed into the new compute kernel. `bound_mask` keeps track of those
+/// that are left to unbind.
+fn bind_constant_buffers<R: Renderer>(
+    bound_mask: &mut u32,
+    deps: &mut StateUpdaterDeps<'_, R>,
+    get: impl Fn(usize) -> Option<(u64, u64)>,
+) {
+    for index in 0..TOTAL_CP_UNIFORM_BUFFERS {
+        let bit = 1u32 << index;
+        let (gpu_va, size) = if let Some(range) = get(index) {
+            *bound_mask |= bit;
+            range
+        } else if *bound_mask & bit != 0 {
+            *bound_mask &= !bit;
+            (0, 0)
+        } else {
+            continue;
+        };
+        deps.buffer_manager.set_compute_uniform_buffer(
+            deps.buffer_cache,
+            deps.memory_manager,
+            index,
+            gpu_va,
+            size,
+        );
+    }
+}
+
+/// Combines two CB slot masks while preserving the `u32::MAX` fallback sentinel.
+#[inline]
+const fn union_cb_slot_mask(a: u32, b: u32) -> u32 {
+    if a == u32::MAX || b == u32::MAX {
+        u32::MAX
+    } else {
+        a | b
+    }
+}
+
+/// Collects the bitmask of compute constant-buffer slots referenced by
+/// single-slot non-sampler-only `bindings` (`array_length <= 1 && !is_sampler_only`,
+/// matching graphics' `compute_graphics_tex_cb_slot_masks`), or `u32::MAX` if
+/// any handle falls outside `0..TOTAL_CP_UNIFORM_BUFFERS` or lacks computed-handle
+/// metadata.
+fn collect_bindings_cb_slot_mask(
+    bindings: &[crate::image::TextureBindingInfo],
+    stage_info: Option<&ryujinx_graphics_shader::program::ShaderProgramInfo>,
+    texture_buffer_index: i32,
+) -> u32 {
+    collect_bindings_cb_slot_mask_filtered(bindings, stage_info, texture_buffer_index, true)
+}
+
+/// Inner helper collecting CB slots for either single non-sampler-only bindings
+/// (`singles_only == true`) or bindless array / sampler-only bindings
+/// (`singles_only == false`) so `used_cb_mask` still binds CBs needed by arrays.
+fn collect_bindings_cb_slot_mask_filtered(
+    bindings: &[crate::image::TextureBindingInfo],
+    stage_info: Option<&ryujinx_graphics_shader::program::ShaderProgramInfo>,
+    texture_buffer_index: i32,
+    singles_only: bool,
+) -> u32 {
+    let mut mask = 0u32;
+    for info in bindings {
+        let is_extra = info.array_length > 1 || info.is_sampler_only;
+        if singles_only == is_extra {
+            continue;
+        }
+        let (tex_off, _, handle_type) = texture_handle::unpack_offsets(info.handle);
+        match handle_type {
+            TextureHandleType::Direct => {}
+            TextureHandleType::Computed => {
+                let Some(expr) = stage_info.and_then(|si| si.handle_expr(tex_off)) else {
+                    return u32::MAX;
+                };
+                for slot in expr.cbuf_slots() {
+                    if usize::from(slot) < TOTAL_CP_UNIFORM_BUFFERS {
+                        mask |= 1u32 << slot;
+                    } else {
+                        return u32::MAX;
+                    }
+                }
+            }
+            TextureHandleType::CombinedSampler
+            | TextureHandleType::SeparateConstantSamplerHandle => {
+                let (tex_slot, _) =
+                    texture_handle::unpack_slots(info.cbuf_slot, texture_buffer_index);
+                if let Ok(slot) = usize::try_from(tex_slot) {
+                    if slot < TOTAL_CP_UNIFORM_BUFFERS {
+                        mask |= 1u32 << slot;
+                    } else {
+                        return u32::MAX;
+                    }
+                }
+            }
+            TextureHandleType::SeparateSamplerHandle | TextureHandleType::SeparateSamplerId => {
+                let slots: [i32; 2] =
+                    texture_handle::unpack_slots(info.cbuf_slot, texture_buffer_index).into();
+                for raw_slot in slots {
+                    if let Ok(slot) = usize::try_from(raw_slot) {
+                        if slot < TOTAL_CP_UNIFORM_BUFFERS {
+                            mask |= 1u32 << slot;
+                        } else {
+                            return u32::MAX;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    mask
+}
+
+/// Collects CB slots referenced by bindless arrays (`array_length > 1`) or
+/// `is_sampler_only` bindings so lazy `QMDv3` CB binding still binds them
+/// without polluting single-slot settled CB stamps.
+fn compute_extra_tex_and_img_cb_slot_mask(
+    program: &CachedShaderProgram,
+    texture_buffer_index: i32,
+) -> u32 {
+    let stage_info = program
+        .shaders
+        .first()
+        .and_then(Option::as_ref)
+        .and_then(|stage| stage.info.as_ref());
+    let tex_extra = program.bindings.texture_bindings.first().map_or(0, |v| {
+        collect_bindings_cb_slot_mask_filtered(v, stage_info, texture_buffer_index, false)
+    });
+    let img_extra = program.bindings.image_bindings.first().map_or(0, |v| {
+        collect_bindings_cb_slot_mask_filtered(v, stage_info, texture_buffer_index, false)
+    });
+    union_cb_slot_mask(tex_extra, img_extra)
+}
+
+/// Collects separate `(tex_cb_mask, img_cb_mask)` bitmasks of compute
+/// constant-buffer slots referenced by `program`'s texture/sampler handles and
+/// storage-image handles respectively (`u32::MAX` falls back to the global UBO
+/// generation for that kind).
+fn compute_tex_and_img_cb_slot_masks(
+    program: &CachedShaderProgram,
+    texture_buffer_index: i32,
+) -> (u32, u32) {
+    let stage_info = program
+        .shaders
+        .first()
+        .and_then(Option::as_ref)
+        .and_then(|stage| stage.info.as_ref());
+    let tex_mask = program.bindings.texture_bindings.first().map_or(0, |v| {
+        collect_bindings_cb_slot_mask(v, stage_info, texture_buffer_index)
+    });
+    let img_mask = program.bindings.image_bindings.first().map_or(0, |v| {
+        collect_bindings_cb_slot_mask(v, stage_info, texture_buffer_index)
+    });
+    (tex_mask, img_mask)
+}
+
+/// Computes the 8-bit bitmask of `QMDv3` constant buffer slots (`0..8`)
+/// referenced by `program` across its UBO bindings, storage-buffer descriptors,
+/// and texture/image handles.
+///
+/// Conservatively returns `0xFF` when either handle mask is `u32::MAX` or stage
+/// metadata is missing so no shader can ever read an unbound CB slot.
+fn compute_qmd_v3_used_cb_mask(
+    program: &CachedShaderProgram,
+    tex_cb_mask: u32,
+    img_cb_mask: u32,
+) -> u8 {
+    if tex_cb_mask == u32::MAX || img_cb_mask == u32::MAX {
+        return 0xFF;
+    }
+    let Some(Some(stage0)) = program.shaders.first() else {
+        return 0xFF;
+    };
+    let Some(ref info) = stage0.info else {
+        return 0xFF;
+    };
+    let mut mask = ((tex_cb_mask | img_cb_mask) & 0xFF) as u8;
+    if let Some(ubo_bindings) = program.bindings.constant_buffer_bindings.first() {
+        for desc in ubo_bindings {
+            let slot = usize::from(desc.slot);
+            if slot < 8 {
+                mask |= 1u8 << slot;
+            }
+        }
+    }
+    for sb in &info.s_buffers {
+        let slot = usize::from(sb.sb_cb_slot);
+        if slot < 8 {
+            mask |= 1u8 << slot;
+        }
+    }
+    mask
+}
+
+/// Commits the texture and image bindings of the compute shader about to run.
+///
+/// Callers must have already synchronized `page_cache` via
+/// [`PersistentComputeCbufPageCache::prepare_with_remap_gen`] for the current
+/// dispatch.
+#[allow(clippy::too_many_arguments)]
+fn commit_compute_textures<R: Renderer + 'static>(
+    deps: &mut StateUpdaterDeps<'_, R>,
+    program: &CachedShaderProgram,
+    tex_cb_slot_mask: u32,
+    img_cb_slot_mask: u32,
+    backing_host: Option<(usize, usize)>,
+    page_cache: &mut PersistentComputeCbufPageCache,
+) {
+    let reader = ComputeCbufReader::new_with_cache(
+        deps.buffer_manager,
+        deps.memory_manager,
+        &program.shaders,
+        tex_cb_slot_mask,
+        img_cb_slot_mask,
+        backing_host,
+        page_cache,
+    );
+    let _ = deps.texture_manager.commit_compute_bindings(
+        deps.context.renderer(),
+        reader,
+        deps.memory_manager,
+        deps.physical_memory,
+        deps.texture_pool_cache,
+        deps.sampler_pool_cache,
+        deps.texture_cache,
+        Some(deps.buffer_cache),
+        &program.specialization_state,
+        Some(deps.support_buffer_updater),
+    );
+}
+
+/// Guest page size used for direct linear-DRAM constant-buffer reads.
+const COMPUTE_CBUF_PAGE_SIZE: u64 = 4096;
+/// Number of persistent host-mapped 4 KiB page slots cached across compute
+/// dispatches in [`PersistentComputeCbufPageCache`].
+const COMPUTE_CBUF_PERSISTENT_SLOTS: usize = 8;
+/// Sentinel `cbuf_slot` tag for an empty [`PersistentComputeCbufPage`] entry.
+const EMPTY_COMPUTE_CBUF_TAG: u16 = u16::MAX;
+/// Backing-host query state: not yet queried from `PhysicalMemoryOps`.
+#[cfg(test)]
+const COMPUTE_BACKING_UNQUERIED: u8 = 0;
+/// Backing-host query state: linear DRAM backing view is available.
+const COMPUTE_BACKING_AVAILABLE: u8 = 1;
+/// Backing-host query state: no linear DRAM backing view; fall back to `read`.
+const COMPUTE_BACKING_UNAVAILABLE: u8 = 2;
+
+/// Single 4 KiB host-mapped page window for one compute constant buffer slot,
+/// stamped with `BufferManager::compute_uniform_slot_generation(slot)` so it
+/// stays valid across repeated compute dispatches until that slot rebinds or
+/// guest CPU memory remaps.
+#[derive(Clone, Copy)]
+struct PersistentComputeCbufPage {
+    /// Compute constant buffer slot index (`0..TOTAL_CP_UNIFORM_BUFFERS`), or
+    /// [`EMPTY_COMPUTE_CBUF_TAG`].
+    tag: u16,
+    /// Maximum byte delta (`slice_len - 4`) readable as a 4-byte word from
+    /// `host_addr`. Only populated when `slice_len >= 4`.
+    max_delta: u32,
+    /// `BufferManager::compute_uniform_slot_generation(slot)` at resolution time.
+    slot_gen: u64,
+    /// Constant-buffer byte offset corresponding to `host_addr`.
+    cbuf_min_off: u64,
+    /// Host address into the unprotected RW linear DRAM backing view.
+    host_addr: usize,
+}
+
+impl PersistentComputeCbufPage {
+    const EMPTY: Self = Self {
+        tag: EMPTY_COMPUTE_CBUF_TAG,
+        max_delta: 0,
+        slot_gen: 0,
+        cbuf_min_off: 0,
+        host_addr: 0,
+    };
+}
+
+/// Number of 2-way sets in [`PersistentComputeCbufPageCache::tlb`]
+/// (`64 sets x 2 ways = 128` entries, `2 KiB`; both ways fit in one 32-byte
+/// half-cache-line to prevent direct-mapped thrashing between SSBO descriptor
+/// reads and texture/image handle reads).
+const COMPUTE_CBUF_BACKING_TLB_SETS: usize = 64;
+const COMPUTE_CBUF_BACKING_TLB_WAYS: usize = 2;
+
+const _: () = assert!(COMPUTE_CBUF_BACKING_TLB_SETS == 64);
+const _: () = assert!(COMPUTE_CBUF_BACKING_TLB_WAYS == 2);
+
+#[inline]
+const fn compute_cbuf_backing_tlb_set(cpu_va_page: u64) -> usize {
+    (((cpu_va_page >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58) as usize
+}
+
+/// Page-keyed `(cpu_va_page -> page_host_addr)` TLB entry valid for
+/// [`PersistentComputeCbufPageCache::cpu_remap_gen`].
+#[derive(Clone, Copy)]
+struct ComputeCbufBackingTlbEntry {
+    cpu_va_page: u64,
+    page_host_addr: usize,
+}
+
+impl ComputeCbufBackingTlbEntry {
+    const EMPTY: Self = Self {
+        cpu_va_page: u64::MAX,
+        page_host_addr: 0,
+    };
+}
+
+/// Persistent 8-slot host-mapped 4 KiB page cache + 128-entry 2-way
+/// `CbufBackingTlb` (`2 KiB`) owned by [`ComputeClass`] and borrowed into
+/// [`ComputeCbufReader`] (and `QMDv3` SSBO descriptor reads) per dispatch,
+/// keyed by `(compute_uniform_slot_generation(slot), cpu_remap_gen)`.
+struct PersistentComputeCbufPageCache {
+    mm_id: u64,
+    bm_ptr: usize,
+    backing_base: usize,
+    backing_size: usize,
+    cpu_remap_gen: u64,
+    entries: [PersistentComputeCbufPage; COMPUTE_CBUF_PERSISTENT_SLOTS],
+    tlb: [[ComputeCbufBackingTlbEntry; COMPUTE_CBUF_BACKING_TLB_WAYS];
+        COMPUTE_CBUF_BACKING_TLB_SETS],
+    next_evict: u8,
+}
+
+impl PersistentComputeCbufPageCache {
+    const fn new() -> Self {
+        Self {
+            mm_id: 0,
+            bm_ptr: 0,
+            backing_base: 0,
+            backing_size: 0,
+            cpu_remap_gen: 0,
+            entries: [PersistentComputeCbufPage::EMPTY; COMPUTE_CBUF_PERSISTENT_SLOTS],
+            tlb: [[ComputeCbufBackingTlbEntry::EMPTY; COMPUTE_CBUF_BACKING_TLB_WAYS];
+                COMPUTE_CBUF_BACKING_TLB_SETS],
+            next_evict: 0,
+        }
+    }
+
+    /// Synchronizes this persistent cache against the current channel, buffer
+    /// manager, backing view, and pre-fetched `cpu_remap_gen`.
+    ///
+    /// Backends returning `cur_cpu_remap_gen == 0` clear the cache at the start
+    /// of each dispatch (allowing intra-dispatch reuse without stale
+    /// cross-dispatch pointers).
+    #[inline]
+    fn prepare_with_remap_gen(
+        &mut self,
+        buffer_manager: &crate::memory::BufferManager,
+        mm_id: u64,
+        cur_cpu_remap_gen: u64,
+        backing_host: Option<(usize, usize)>,
+    ) {
+        let bm_ptr = std::ptr::from_ref(buffer_manager) as usize;
+        let (backing_base, backing_size) = backing_host.unwrap_or((0, 0));
+        if cur_cpu_remap_gen == 0
+            || self.cpu_remap_gen != cur_cpu_remap_gen
+            || self.mm_id != mm_id
+            || self.bm_ptr != bm_ptr
+            || self.backing_base != backing_base
+            || self.backing_size != backing_size
+        {
+            self.entries = [PersistentComputeCbufPage::EMPTY; COMPUTE_CBUF_PERSISTENT_SLOTS];
+            self.tlb
+                .fill([ComputeCbufBackingTlbEntry::EMPTY; COMPUTE_CBUF_BACKING_TLB_WAYS]);
+            self.next_evict = 0;
+            self.mm_id = mm_id;
+            self.bm_ptr = bm_ptr;
+            self.backing_base = backing_base;
+            self.backing_size = backing_size;
+            self.cpu_remap_gen = cur_cpu_remap_gen;
+        }
+    }
+
+    /// Looks up or translates a 4 KiB CPU-VA page into a linear DRAM backing
+    /// host base pointer, caching the mapping in `self.tlb` for the current
+    /// `(mm_id, cpu_remap_gen, backing_host)`.
+    #[inline]
+    fn resolve_page_host_addr(
+        &mut self,
+        memory_manager: &crate::memory::MemoryManager,
+        cpu_va_page: u64,
+        backing_base: usize,
+        backing_size: usize,
+    ) -> Option<usize> {
+        let set = compute_cbuf_backing_tlb_set(cpu_va_page);
+        let ways = &mut self.tlb[set];
+        if ways[0].cpu_va_page == cpu_va_page && ways[0].page_host_addr != 0 {
+            return Some(ways[0].page_host_addr);
+        }
+        if ways[1].cpu_va_page == cpu_va_page && ways[1].page_host_addr != 0 {
+            let hit = ways[1];
+            ways.swap(1, 0);
+            return Some(hit.page_host_addr);
+        }
+        let page_pa = memory_manager
+            .physical()
+            .translate_to_backing_pa(cpu_va_page)
+            .filter(|&pa| {
+                (pa & (COMPUTE_CBUF_PAGE_SIZE - 1)) == 0
+                    && usize::try_from(pa)
+                        .ok()
+                        .and_then(|p| p.checked_add(COMPUTE_CBUF_PAGE_SIZE as usize))
+                        .is_some_and(|end| end <= backing_size)
+            })?;
+        let page_host_addr = backing_base.wrapping_add(page_pa as usize);
+        let ways = &mut self.tlb[set];
+        ways[1] = ways[0];
+        ways[0] = ComputeCbufBackingTlbEntry {
+            cpu_va_page,
+            page_host_addr,
+        };
+        Some(page_host_addr)
+    }
+
+    /// Resolves `[cpu_va, cpu_va + len)` to a direct contiguous host address
+    /// inside `backing_host` using `self.tlb`, returning `Some(host_addr)` when
+    /// all covered 4 KiB pages are contiguous in linear DRAM (or `None` if
+    /// `backing_host` is unavailable or multi-page non-contiguous).
+    #[inline]
+    fn resolve_contiguous_span(
+        &mut self,
+        memory_manager: &crate::memory::MemoryManager,
+        backing_host: Option<(usize, usize)>,
+        cpu_va: u64,
+        len: usize,
+    ) -> Option<usize> {
+        let (backing_base, backing_size) = backing_host?;
+        if len == 0 {
+            return None;
+        }
+        let end_va = cpu_va.checked_add(len as u64)?;
+        let first_va_page = cpu_va & !(COMPUTE_CBUF_PAGE_SIZE - 1);
+        let last_va_page = (end_va - 1) & !(COMPUTE_CBUF_PAGE_SIZE - 1);
+        let start_page_off = (cpu_va & (COMPUTE_CBUF_PAGE_SIZE - 1)) as usize;
+        if first_va_page == last_va_page {
+            let page_host_addr = self.resolve_page_host_addr(
+                memory_manager,
+                first_va_page,
+                backing_base,
+                backing_size,
+            )?;
+            return Some(page_host_addr.wrapping_add(start_page_off));
+        }
+        let num_pages = ((last_va_page - first_va_page) >> 12) + 1;
+        if num_pages > 16 {
+            return None;
+        }
+        let first_page_host_addr =
+            self.resolve_page_host_addr(memory_manager, first_va_page, backing_base, backing_size)?;
+        for p in 1..num_pages {
+            let page_host_addr = self.resolve_page_host_addr(
+                memory_manager,
+                first_va_page + p * COMPUTE_CBUF_PAGE_SIZE,
+                backing_base,
+                backing_size,
+            )?;
+            let expected = first_page_host_addr
+                .checked_add((p as usize) * (COMPUTE_CBUF_PAGE_SIZE as usize))?;
+            if page_host_addr != expected {
+                return None;
+            }
+        }
+        let host_addr = first_page_host_addr.checked_add(start_page_off)?;
+        let rel = host_addr.checked_sub(backing_base)?;
+        if rel.checked_add(len).is_none_or(|e| e > backing_size) {
+            return None;
+        }
+        Some(host_addr)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn prepare(
+        &mut self,
+        buffer_manager: &crate::memory::BufferManager,
+        memory_manager: &crate::memory::MemoryManager,
+        backing_host: Option<(usize, usize)>,
+    ) {
+        self.prepare_with_remap_gen(
+            buffer_manager,
+            memory_manager.id(),
+            memory_manager.physical().cpu_remap_generation(),
+            backing_host,
+        );
+    }
+}
+
+/// Reads a little-endian `i32` from a validated pointer into live guest DRAM.
+///
+/// # Safety
+///
+/// `ptr..ptr.add(4)` must lie inside a committed, unprotected linear DRAM
+/// backing page valid for the duration of the call.
+#[inline]
+unsafe fn read_le_i32_from_compute_host_ptr(ptr: *const u8) -> i32 {
+    if (ptr as usize) & 3 == 0 {
+        // SAFETY: `ptr` is 4-byte aligned and valid for a 4-byte read. A
+        // relaxed atomic load compiles to a single 1-cycle load instruction
+        // while staying data-race-free against concurrent guest CPU writes.
+        #[allow(clippy::cast_ptr_alignment)]
+        let atom = unsafe { &*ptr.cast::<std::sync::atomic::AtomicU32>() };
+        u32::from_le(atom.load(std::sync::atomic::Ordering::Relaxed)) as i32
+    } else {
+        let mut bytes = [0u8; 4];
+        for (i, dst) in bytes.iter_mut().enumerate() {
+            // SAFETY: `ptr.add(i)` is within the validated 4-byte span.
+            let atom = unsafe { &*ptr.add(i).cast::<std::sync::atomic::AtomicU8>() };
+            *dst = atom.load(std::sync::atomic::Ordering::Relaxed);
+        }
+        i32::from_le_bytes(bytes)
+    }
+}
+
+/// Bulk constant-buffer reader for compute texture/image binding commits,
+/// borrowing an 8-slot persistent host-mapped 4 KiB DRAM page cache across
+/// dispatches so repeated word reads become 1-cycle L1 loads with zero
+/// `translate_to_backing_pa` calls.
 struct ComputeCbufReader<'a> {
     buffer_manager: &'a crate::memory::BufferManager,
     memory_manager: &'a crate::memory::MemoryManager,
+    /// The only stage of the program, for handles that it computes.
+    shaders: &'a [Option<CachedShaderStage>],
+    /// Bitmask of compute CB slots read by this program's texture/sampler handles
+    /// (`u32::MAX` falls back to the global compute uniform buffer generation).
+    tex_cb_slot_mask: u32,
+    /// Bitmask of compute CB slots read by this program's storage-image handles
+    /// (`u32::MAX` falls back to the global compute uniform buffer generation).
+    img_cb_slot_mask: u32,
+    /// 8-slot host-page cache borrowed from `ComputeClass::cp_cbuf_page_cache`.
+    cached_pages: &'a [std::cell::Cell<PersistentComputeCbufPage>],
+    /// 128-entry 2-way page-keyed `(cpu_va_page -> page_host_addr)` TLB borrowed
+    /// from `ComputeClass::cp_cbuf_page_cache`.
+    backing_tlb:
+        &'a [std::cell::Cell<[ComputeCbufBackingTlbEntry; COMPUTE_CBUF_BACKING_TLB_WAYS]>],
+    /// Round-robin eviction cursor (`0..8`).
+    next_evict: &'a std::cell::Cell<u8>,
+    /// Lazy query state for `memory_manager.physical().backing_host_info()`.
+    backing_state: std::cell::Cell<u8>,
+    /// Cached linear DRAM backing `(base_ptr, size)` when `backing_state == AVAILABLE`.
+    backing_base: std::cell::Cell<usize>,
+    backing_size: std::cell::Cell<usize>,
 }
 
-impl crate::image::texture_bindings_manager::CbufWordReader for ComputeCbufReader<'_> {
+impl<'a> ComputeCbufReader<'a> {
+    #[cfg(test)]
     #[inline]
-    fn read_word(&self, _stage_index: usize, cbuf_slot: i32, word_offset: i32) -> i32 {
-        if cbuf_slot < 0 || (cbuf_slot as usize) >= TOTAL_CP_UNIFORM_BUFFERS {
-            return 0;
+    fn new(
+        buffer_manager: &'a crate::memory::BufferManager,
+        memory_manager: &'a crate::memory::MemoryManager,
+        shaders: &'a [Option<CachedShaderStage>],
+        cb_slot_mask: u32,
+        page_cache: &'a mut PersistentComputeCbufPageCache,
+    ) -> Self {
+        let backing_host = memory_manager
+            .physical()
+            .backing_host_info()
+            .filter(|&(base, size)| base != 0 && size >= COMPUTE_CBUF_PAGE_SIZE as usize);
+        page_cache.prepare(buffer_manager, memory_manager, backing_host);
+        let (state, base, size) = match backing_host {
+            Some((base, size)) => (COMPUTE_BACKING_AVAILABLE, base, size),
+            None => (COMPUTE_BACKING_UNQUERIED, 0, 0),
+        };
+        Self {
+            buffer_manager,
+            memory_manager,
+            shaders,
+            tex_cb_slot_mask: cb_slot_mask,
+            img_cb_slot_mask: cb_slot_mask,
+            cached_pages: std::cell::Cell::from_mut(page_cache.entries.as_mut_slice())
+                .as_slice_of_cells(),
+            backing_tlb: std::cell::Cell::from_mut(page_cache.tlb.as_mut_slice())
+                .as_slice_of_cells(),
+            next_evict: std::cell::Cell::from_mut(&mut page_cache.next_evict),
+            backing_state: std::cell::Cell::new(state),
+            backing_base: std::cell::Cell::new(base),
+            backing_size: std::cell::Cell::new(size),
         }
+    }
+
+    #[inline]
+    fn new_with_cache(
+        buffer_manager: &'a crate::memory::BufferManager,
+        memory_manager: &'a crate::memory::MemoryManager,
+        shaders: &'a [Option<CachedShaderStage>],
+        tex_cb_slot_mask: u32,
+        img_cb_slot_mask: u32,
+        backing_host: Option<(usize, usize)>,
+        page_cache: &'a mut PersistentComputeCbufPageCache,
+    ) -> Self {
+        let (state, base, size) = match backing_host {
+            Some((base, size)) => (COMPUTE_BACKING_AVAILABLE, base, size),
+            None => (COMPUTE_BACKING_UNAVAILABLE, 0, 0),
+        };
+        Self {
+            buffer_manager,
+            memory_manager,
+            shaders,
+            tex_cb_slot_mask,
+            img_cb_slot_mask,
+            cached_pages: std::cell::Cell::from_mut(page_cache.entries.as_mut_slice())
+                .as_slice_of_cells(),
+            backing_tlb: std::cell::Cell::from_mut(page_cache.tlb.as_mut_slice())
+                .as_slice_of_cells(),
+            next_evict: std::cell::Cell::from_mut(&mut page_cache.next_evict),
+            backing_state: std::cell::Cell::new(state),
+            backing_base: std::cell::Cell::new(base),
+            backing_size: std::cell::Cell::new(size),
+        }
+    }
+
+    #[inline]
+    fn lookup_page_tlb(&self, cpu_va_page: u64) -> usize {
+        let set = compute_cbuf_backing_tlb_set(cpu_va_page);
+        let ways = self.backing_tlb[set].get();
+        if ways[0].cpu_va_page == cpu_va_page {
+            ways[0].page_host_addr
+        } else if ways[1].cpu_va_page == cpu_va_page {
+            self.backing_tlb[set].set([ways[1], ways[0]]);
+            ways[1].page_host_addr
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn insert_page_tlb(&self, cpu_va_page: u64, page_host_addr: usize) {
+        let set = compute_cbuf_backing_tlb_set(cpu_va_page);
+        let ways = self.backing_tlb[set].get();
+        let entry = ComputeCbufBackingTlbEntry {
+            cpu_va_page,
+            page_host_addr,
+        };
+        if ways[0].cpu_va_page == cpu_va_page {
+            self.backing_tlb[set].set([entry, ways[1]]);
+        } else {
+            self.backing_tlb[set].set([entry, ways[0]]);
+        }
+    }
+
+    #[inline]
+    fn backing_host(&self) -> Option<(usize, usize)> {
+        match self.backing_state.get() {
+            COMPUTE_BACKING_AVAILABLE => Some((self.backing_base.get(), self.backing_size.get())),
+            COMPUTE_BACKING_UNAVAILABLE => None,
+            _ => self.init_backing_host(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_backing_host(&self) -> Option<(usize, usize)> {
+        if let Some((base, size)) = self
+            .memory_manager
+            .physical()
+            .backing_host_info()
+            .filter(|&(base, size)| base != 0 && size >= COMPUTE_CBUF_PAGE_SIZE as usize)
+        {
+            self.backing_base.set(base);
+            self.backing_size.set(size);
+            self.backing_state.set(COMPUTE_BACKING_AVAILABLE);
+            Some((base, size))
+        } else {
+            self.backing_state.set(COMPUTE_BACKING_UNAVAILABLE);
+            None
+        }
+    }
+
+    #[inline]
+    fn lookup_cached_page(
+        &self,
+        tag: u16,
+        slot_gen: u64,
+        byte_off: u64,
+    ) -> Option<PersistentComputeCbufPage> {
+        for slot in self.cached_pages {
+            let page = slot.get();
+            if page.tag == tag
+                && page.slot_gen == slot_gen
+                && byte_off >= page.cbuf_min_off
+                && (byte_off - page.cbuf_min_off) <= u64::from(page.max_delta)
+            {
+                return Some(page);
+            }
+        }
+        None
+    }
+
+    fn resolve_and_cache_page(
+        &self,
+        tag: u16,
+        slot_gen: u64,
+        bounds: &crate::memory::BufferBounds,
+        byte_off: u64,
+        backing_base: usize,
+        backing_size: usize,
+    ) -> Option<PersistentComputeCbufPage> {
+        let mut rem = byte_off;
+        for i in 0..bounds.range.count() {
+            let sub = bounds.range.get_sub_range(i);
+            if rem < sub.size() {
+                let sub_addr = sub.address();
+                if sub_addr == PTE_UNMAPPED {
+                    return None;
+                }
+                let cpu_va = sub_addr.wrapping_add(rem);
+                let page_off = cpu_va & (COMPUTE_CBUF_PAGE_SIZE - 1);
+                let sub_cbuf_start = byte_off - rem;
+                let sub_cbuf_end = sub_cbuf_start.saturating_add(sub.size());
+
+                // Intersect the single 4 KiB CPU-VA page containing `cpu_va`
+                // with `[sub_cbuf_start, sub_cbuf_end)` so every byte in the
+                // cached window is guaranteed contiguous in the backing view.
+                let back = rem.min(page_off);
+                let cbuf_min_off = byte_off - back;
+                let cpu_va_at_min = cpu_va.wrapping_sub(back);
+                let start_page_off = cpu_va_at_min & (COMPUTE_CBUF_PAGE_SIZE - 1);
+                let page_rem = COMPUTE_CBUF_PAGE_SIZE - start_page_off;
+                let cbuf_max_off = cbuf_min_off.saturating_add(page_rem).min(sub_cbuf_end);
+
+                let slice_len = cbuf_max_off - cbuf_min_off;
+                if !(4..=COMPUTE_CBUF_PAGE_SIZE).contains(&slice_len)
+                    || (byte_off - cbuf_min_off) > slice_len - 4
+                {
+                    return None;
+                }
+
+                let va_page = cpu_va_at_min & !(COMPUTE_CBUF_PAGE_SIZE - 1);
+                let host_addr = {
+                    let tlb_addr = self.lookup_page_tlb(va_page);
+                    if tlb_addr != 0 {
+                        tlb_addr.wrapping_add(start_page_off as usize)
+                    } else if let Some(page_pa) = self
+                        .memory_manager
+                        .physical()
+                        .translate_to_backing_pa(va_page)
+                        .filter(|&pa| {
+                            (pa & (COMPUTE_CBUF_PAGE_SIZE - 1)) == 0
+                                && usize::try_from(pa)
+                                    .ok()
+                                    .and_then(|p| p.checked_add(COMPUTE_CBUF_PAGE_SIZE as usize))
+                                    .is_some_and(|end| end <= backing_size)
+                        })
+                    {
+                        let page_host_addr = backing_base.wrapping_add(page_pa as usize);
+                        self.insert_page_tlb(va_page, page_host_addr);
+                        page_host_addr.wrapping_add(start_page_off as usize)
+                    } else {
+                        let backing_pa = self
+                            .memory_manager
+                            .physical()
+                            .translate_to_backing_pa(cpu_va_at_min)?;
+                        let backing_page_off = backing_pa & (COMPUTE_CBUF_PAGE_SIZE - 1);
+                        if backing_page_off + slice_len > COMPUTE_CBUF_PAGE_SIZE {
+                            return None;
+                        }
+                        let backing_pa_usize = usize::try_from(backing_pa).ok()?;
+                        let slice_len_usize = slice_len as usize;
+                        let backing_end = backing_pa_usize.checked_add(slice_len_usize)?;
+                        if backing_end > backing_size {
+                            return None;
+                        }
+                        backing_base.wrapping_add(backing_pa_usize)
+                    }
+                };
+                let entry = PersistentComputeCbufPage {
+                    tag,
+                    max_delta: (slice_len - 4) as u32,
+                    slot_gen,
+                    cbuf_min_off,
+                    host_addr,
+                };
+                // Prefer overwriting an empty slot or a stale entry from the
+                // same CB slot before advancing round-robin eviction.
+                let mut evict =
+                    (self.next_evict.get() as usize) & (COMPUTE_CBUF_PERSISTENT_SLOTS - 1);
+                let mut reused_slot = false;
+                for (slot_idx, cell) in self.cached_pages.iter().enumerate() {
+                    let prev = cell.get();
+                    if prev.tag == EMPTY_COMPUTE_CBUF_TAG
+                        || (prev.tag == tag && prev.slot_gen != slot_gen)
+                    {
+                        evict = slot_idx;
+                        reused_slot = true;
+                        break;
+                    }
+                }
+                self.cached_pages[evict].set(entry);
+                if !reused_slot {
+                    self.next_evict
+                        .set(((evict + 1) & (COMPUTE_CBUF_PERSISTENT_SLOTS - 1)) as u8);
+                }
+                return Some(entry);
+            }
+            rem -= sub.size();
+        }
+        None
+    }
+
+    #[inline(never)]
+    fn read_word_slow(&self, cbuf_slot: usize, tag: u16, slot_gen: u64, byte_off: u64) -> i32 {
         let bounds = self
             .buffer_manager
-            .get_uniform_buffer_bounds(true, 0, cbuf_slot as usize);
-        let byte_off = u64::from(word_offset as u32) * 4;
+            .get_uniform_buffer_bounds(true, 0, cbuf_slot);
+        if let Some((backing_base, backing_size)) = self.backing_host() {
+            if let Some(entry) = self.resolve_and_cache_page(
+                tag,
+                slot_gen,
+                bounds,
+                byte_off,
+                backing_base,
+                backing_size,
+            ) {
+                let delta = (byte_off - entry.cbuf_min_off) as usize;
+                // SAFETY: `resolve_and_cache_page` validated `delta <= max_delta`
+                // within the committed 4 KiB DRAM backing page.
+                return unsafe {
+                    read_le_i32_from_compute_host_ptr((entry.host_addr as *const u8).add(delta))
+                };
+            }
+        }
         let mut bytes = [0u8; 4];
         if read_bounds_bytes(self.memory_manager, bounds, byte_off, &mut bytes) {
             i32::from_le_bytes(bytes)
         } else {
             0
         }
+    }
+    /// Resolves a multi-page contiguous linear-DRAM [`CbufHostWindow`] covering
+    /// `[min_word, max_word]` of compute constant-buffer `cbuf_slot`.
+    fn single_cb_multi_page_host_window(
+        &self,
+        cbuf_slot: usize,
+        min_word: i32,
+        max_word: i32,
+        min_off: u64,
+        max_off: u64,
+    ) -> Option<CbufHostWindow<'_>> {
+        const MAX_MULTI_PAGE_WINDOW_PAGES: u64 = 16;
+
+        let max_end = max_off.checked_add(4)?;
+        let span_bytes = max_end.checked_sub(min_off)?;
+        if span_bytes == 0 || span_bytes > MAX_MULTI_PAGE_WINDOW_PAGES * COMPUTE_CBUF_PAGE_SIZE {
+            return None;
+        }
+        let (backing_base, backing_size) = self.backing_host()?;
+        let bounds = self
+            .buffer_manager
+            .get_uniform_buffer_bounds(true, 0, cbuf_slot);
+
+        let mut sub_cbuf_start = 0u64;
+        let mut cpu_va_start = None;
+        for i in 0..bounds.range.count() {
+            let sub = bounds.range.get_sub_range(i);
+            let sub_cbuf_end = sub_cbuf_start.saturating_add(sub.size());
+            if min_off >= sub_cbuf_start && max_end <= sub_cbuf_end {
+                let sub_addr = sub.address();
+                if sub_addr == PTE_UNMAPPED {
+                    return None;
+                }
+                cpu_va_start = sub_addr.checked_add(min_off - sub_cbuf_start);
+                break;
+            }
+            sub_cbuf_start = sub_cbuf_end;
+        }
+        let cpu_va_start = cpu_va_start?;
+        let cpu_va_end = cpu_va_start.checked_add(span_bytes)?;
+        let first_va_page = cpu_va_start & !(COMPUTE_CBUF_PAGE_SIZE - 1);
+        let last_va_page = (cpu_va_end - 1) & !(COMPUTE_CBUF_PAGE_SIZE - 1);
+        let num_pages = ((last_va_page - first_va_page) >> 12) + 1;
+        if !(2..=MAX_MULTI_PAGE_WINDOW_PAGES).contains(&num_pages) {
+            return None;
+        }
+
+        let mut first_page_host_addr = 0usize;
+        for p in 0..num_pages {
+            let va_page = first_va_page + p * COMPUTE_CBUF_PAGE_SIZE;
+            let page_host_addr = {
+                let tlb_addr = self.lookup_page_tlb(va_page);
+                if tlb_addr == 0 {
+                    let page_pa = self
+                        .memory_manager
+                        .physical()
+                        .translate_to_backing_pa(va_page)
+                        .filter(|&pa| {
+                            (pa & (COMPUTE_CBUF_PAGE_SIZE - 1)) == 0
+                                && usize::try_from(pa)
+                                    .ok()
+                                    .and_then(|off| {
+                                        off.checked_add(COMPUTE_CBUF_PAGE_SIZE as usize)
+                                    })
+                                    .is_some_and(|end| end <= backing_size)
+                        })?;
+                    let addr = backing_base.wrapping_add(page_pa as usize);
+                    self.insert_page_tlb(va_page, addr);
+                    addr
+                } else {
+                    tlb_addr
+                }
+            };
+            if p == 0 {
+                first_page_host_addr = page_host_addr;
+            } else {
+                let expected = first_page_host_addr
+                    .checked_add((p as usize) * (COMPUTE_CBUF_PAGE_SIZE as usize))?;
+                if page_host_addr != expected {
+                    return None;
+                }
+            }
+        }
+
+        let start_page_off = (cpu_va_start & (COMPUTE_CBUF_PAGE_SIZE - 1)) as usize;
+        let host_addr = first_page_host_addr.checked_add(start_page_off)?;
+        if (host_addr & 3) != 0 || (min_off & 3) != 0 {
+            return None;
+        }
+        let span_usize = usize::try_from(span_bytes).ok()?;
+        let rel_backing = host_addr.checked_sub(backing_base)?;
+        if rel_backing
+            .checked_add(span_usize)
+            .is_none_or(|e| e > backing_size)
+        {
+            return None;
+        }
+        let word_count = span_usize >> 2;
+        if max_word.wrapping_sub(min_word) as usize >= word_count {
+            return None;
+        }
+        // SAFETY: `host_addr` is 4-byte aligned and `[host_addr, host_addr + word_count * 4)`
+        // spans `num_pages` verified consecutive committed 4 KiB pages of the
+        // unprotected linear DRAM backing view outliving `&self`.
+        #[allow(clippy::cast_ptr_alignment)]
+        let slice = unsafe {
+            std::slice::from_raw_parts(
+                (host_addr as *const u8).cast::<std::sync::atomic::AtomicU32>(),
+                word_count,
+            )
+        };
+        Some(CbufHostWindow::Dram(slice, min_word))
+    }
+
+    #[inline]
+    fn stamp_for_mask(&self, mask: u32) -> (u64, u64) {
+        let ubo_stamp = if mask == u32::MAX {
+            self.buffer_manager.compute_uniform_buffer_generation()
+        } else {
+            self.buffer_manager.compute_ubo_slots_signature(mask)
+        };
+        // There is no root table for compute.
+        (ubo_stamp, 0)
+    }
+
+    fn collect_handle_ubos_for_mask(
+        &self,
+        mut mask: u32,
+        buffer_cache: &crate::memory::BufferCache,
+        out_bufs: &mut Vec<(std::sync::Weak<crate::memory::buffer::Buffer>, u64)>,
+    ) -> Option<u64> {
+        use ryujinx_memory::range::AddressRange as _;
+
+        out_bufs.clear();
+        if mask == u32::MAX {
+            return None;
+        }
+        if mask == 0 {
+            return Some(0);
+        }
+        let use_mask = self.buffer_manager.get_compute_uniform_buffer_use_mask();
+        let mut bloom = 0u64;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if slot >= TOTAL_CP_UNIFORM_BUFFERS {
+                return None;
+            }
+            if (use_mask & (1u32 << slot)) == 0 {
+                continue;
+            }
+            let bounds = self.buffer_manager.get_uniform_buffer_bounds(true, 0, slot);
+            for i in 0..bounds.range.count() {
+                let sub = bounds.range.get_sub_range(i);
+                let sub_addr = sub.address();
+                if sub_addr == PTE_UNMAPPED || sub.size() == 0 {
+                    continue;
+                }
+                let buf = buffer_cache.find_buffer_arc(sub_addr, sub.size())?;
+                if buf.address() > sub_addr || buf.end_address() < sub.end_address() {
+                    return None;
+                }
+                buf.mark_bound_kind(crate::memory::buffer::BOUND_KIND_UBO);
+                let uid = buf.uid();
+                bloom |= 1u64 << (uid & 63);
+                let ptr = std::sync::Arc::as_ptr(&buf);
+                if !out_bufs.iter().any(|(w, _)| std::ptr::eq(w.as_ptr(), ptr)) {
+                    out_bufs.push((std::sync::Arc::downgrade(&buf), buf.force_dirty_gen()));
+                }
+            }
+        }
+        Some(bloom)
+    }
+}
+
+impl crate::image::texture_bindings_manager::CbufWordReader for ComputeCbufReader<'_> {
+    fn word_address(&self, _stage_index: usize, cbuf_slot: i32, word_offset: i32) -> Option<u64> {
+        let slot = usize::try_from(cbuf_slot)
+            .ok()
+            .filter(|&slot| slot < TOTAL_CP_UNIFORM_BUFFERS)?;
+        let bounds = self.buffer_manager.get_uniform_buffer_bounds(true, 0, slot);
+        let mut offset = u64::from(word_offset as u32) * 4;
+        for i in 0..bounds.range.count() {
+            let sub = bounds.range.get_sub_range(i);
+            if offset < sub.size() {
+                return (sub.address() != PTE_UNMAPPED).then(|| sub.address() + offset);
+            }
+            offset -= sub.size();
+        }
+        None
+    }
+
+    fn handle_expr(&self, stage_index: usize, index: i32) -> Option<&HandleExpr> {
+        let stage = self.shaders.get(stage_index)?.as_ref()?;
+        stage.info.as_ref()?.handle_expr(index)
+    }
+
+    fn bindings_stamp(&self) -> Option<(u64, u64)> {
+        Some(self.stamp_for_mask(union_cb_slot_mask(
+            self.tex_cb_slot_mask,
+            self.img_cb_slot_mask,
+        )))
+    }
+
+    fn bindings_stamp_for_stage(&self, _stage_index: usize) -> Option<(u64, u64)> {
+        Some(self.stamp_for_mask(self.tex_cb_slot_mask))
+    }
+
+    fn bindings_stamp_for_image_stage(&self, _stage_index: usize) -> Option<(u64, u64)> {
+        Some(self.stamp_for_mask(self.img_cb_slot_mask))
+    }
+
+    fn collect_handle_ubos(
+        &self,
+        _stage_index: usize,
+        buffer_cache: &crate::memory::BufferCache,
+        out_bufs: &mut Vec<(std::sync::Weak<crate::memory::buffer::Buffer>, u64)>,
+    ) -> Option<u64> {
+        self.collect_handle_ubos_for_mask(self.tex_cb_slot_mask, buffer_cache, out_bufs)
+    }
+
+    fn collect_image_handle_ubos(
+        &self,
+        _stage_index: usize,
+        buffer_cache: &crate::memory::BufferCache,
+        out_bufs: &mut Vec<(std::sync::Weak<crate::memory::buffer::Buffer>, u64)>,
+    ) -> Option<u64> {
+        self.collect_handle_ubos_for_mask(self.img_cb_slot_mask, buffer_cache, out_bufs)
+    }
+
+    #[inline]
+    fn cb_slot_generation(&self, _stage_index: usize, cbuf_slot: i32) -> Option<u64> {
+        if cbuf_slot < 0 || (cbuf_slot as usize) >= TOTAL_CP_UNIFORM_BUFFERS {
+            return None;
+        }
+        Some(
+            self.buffer_manager
+                .compute_uniform_slot_generation(cbuf_slot as usize),
+        )
+    }
+
+    #[inline]
+    fn single_cb_host_window(
+        &self,
+        _stage_index: usize,
+        cbuf_slot: i32,
+        min_word: i32,
+        max_word: i32,
+    ) -> Option<CbufHostWindow<'_>> {
+        if min_word < 0
+            || max_word < min_word
+            || cbuf_slot < 0
+            || (cbuf_slot as usize) >= TOTAL_CP_UNIFORM_BUFFERS
+        {
+            return None;
+        }
+        let slot = cbuf_slot as usize;
+        let tag = cbuf_slot as u16;
+        let slot_gen = self.buffer_manager.compute_uniform_slot_generation(slot);
+        let min_off = u64::from(min_word as u32) * 4;
+        let max_off = u64::from(max_word as u32) * 4;
+        let page = self
+            .lookup_cached_page(tag, slot_gen, min_off)
+            .or_else(|| {
+                let (backing_base, backing_size) = self.backing_host()?;
+                let bounds = self.buffer_manager.get_uniform_buffer_bounds(true, 0, slot);
+                self.resolve_and_cache_page(
+                    tag,
+                    slot_gen,
+                    bounds,
+                    min_off,
+                    backing_base,
+                    backing_size,
+                )
+            })?;
+        if min_off < page.cbuf_min_off
+            || max_off < page.cbuf_min_off
+            || (page.host_addr & 3) != 0
+            || (page.cbuf_min_off & 3) != 0
+        {
+            return None;
+        }
+        if (max_off - page.cbuf_min_off) > u64::from(page.max_delta) {
+            return self
+                .single_cb_multi_page_host_window(slot, min_word, max_word, min_off, max_off);
+        }
+        let base_word = i32::try_from(page.cbuf_min_off >> 2).ok()?;
+        let word_count = ((u64::from(page.max_delta) + 4) >> 2) as usize;
+        if max_word.wrapping_sub(base_word) as usize >= word_count {
+            return None;
+        }
+        // SAFETY: `page.host_addr` is 4-byte aligned and points to `word_count`
+        // consecutive 32-bit words within a single committed 4 KiB page of the
+        // unprotected linear DRAM backing view outliving `&self`.
+        #[allow(clippy::cast_ptr_alignment)]
+        let slice = unsafe {
+            std::slice::from_raw_parts(
+                (page.host_addr as *const u8).cast::<std::sync::atomic::AtomicU32>(),
+                word_count,
+            )
+        };
+        Some(CbufHostWindow::Dram(slice, base_word))
+    }
+
+    #[inline]
+    fn single_cb_host_window_at(
+        &self,
+        _stage_index: usize,
+        cbuf_slot: i32,
+        word_off: usize,
+    ) -> Option<CbufHostWindow<'_>> {
+        if cbuf_slot < 0 || (cbuf_slot as usize) >= TOTAL_CP_UNIFORM_BUFFERS {
+            return None;
+        }
+        let slot = cbuf_slot as usize;
+        let tag = cbuf_slot as u16;
+        let slot_gen = self.buffer_manager.compute_uniform_slot_generation(slot);
+        let byte_off = u64::try_from(word_off).ok()?.checked_mul(4)?;
+        let page = self
+            .lookup_cached_page(tag, slot_gen, byte_off)
+            .or_else(|| {
+                let (backing_base, backing_size) = self.backing_host()?;
+                let bounds = self.buffer_manager.get_uniform_buffer_bounds(true, 0, slot);
+                self.resolve_and_cache_page(
+                    tag,
+                    slot_gen,
+                    bounds,
+                    byte_off,
+                    backing_base,
+                    backing_size,
+                )
+            })?;
+        if byte_off < page.cbuf_min_off || (page.host_addr & 3) != 0 || (page.cbuf_min_off & 3) != 0
+        {
+            return None;
+        }
+        let base_word = i32::try_from(page.cbuf_min_off >> 2).ok()?;
+        let base_word_usize = usize::try_from(base_word).ok()?;
+        let word_count = ((u64::from(page.max_delta) + 4) >> 2) as usize;
+        if word_off.checked_sub(base_word_usize)? >= word_count {
+            return None;
+        }
+        // SAFETY: `page.host_addr` is 4-byte aligned and points to `word_count`
+        // consecutive 32-bit words within a single committed 4 KiB page of the
+        // unprotected linear DRAM backing view outliving `&self`.
+        #[allow(clippy::cast_ptr_alignment)]
+        let slice = unsafe {
+            std::slice::from_raw_parts(
+                (page.host_addr as *const u8).cast::<std::sync::atomic::AtomicU32>(),
+                word_count,
+            )
+        };
+        Some(CbufHostWindow::Dram(slice, base_word))
+    }
+
+    #[inline]
+    fn read_word(&self, _stage_index: usize, cbuf_slot: i32, word_offset: i32) -> i32 {
+        if cbuf_slot < 0 || (cbuf_slot as usize) >= TOTAL_CP_UNIFORM_BUFFERS {
+            return 0;
+        }
+        let slot = cbuf_slot as usize;
+        let tag = cbuf_slot as u16;
+        let slot_gen = self.buffer_manager.compute_uniform_slot_generation(slot);
+        let byte_off = u64::from(word_offset as u32) * 4;
+        if let Some(page) = self.lookup_cached_page(tag, slot_gen, byte_off) {
+            let delta = (byte_off - page.cbuf_min_off) as usize;
+            // SAFETY: `delta <= max_delta = slice_len - 4`, so `host_addr + delta .. + 4`
+            // lies within the validated committed 4 KiB DRAM backing page.
+            return unsafe {
+                read_le_i32_from_compute_host_ptr((page.host_addr as *const u8).add(delta))
+            };
+        }
+        self.read_word_slow(slot, tag, slot_gen, byte_off)
     }
 
     fn read_words_strided(
@@ -1720,6 +6248,71 @@ impl crate::image::texture_bindings_manager::CbufWordReader for ComputeCbufReade
             }
             return;
         }
+        let slot = cbuf_slot as usize;
+        let bounds = self.buffer_manager.get_uniform_buffer_bounds(true, 0, slot);
+        if let Some((backing_base, backing_size)) = self.backing_host() {
+            let tag = cbuf_slot as u16;
+            let slot_gen = self.buffer_manager.compute_uniform_slot_generation(slot);
+            let total_size = bounds.range.total_size();
+            let byte_step = (word_stride as u64) * 4;
+            let mut byte_off = (start_word as u64) * 4;
+            let len = out.len();
+            let mut i = 0usize;
+            while i < len {
+                if byte_off >= total_size {
+                    out[i..].fill(0);
+                    break;
+                }
+                let page = self
+                    .lookup_cached_page(tag, slot_gen, byte_off)
+                    .or_else(|| {
+                        self.resolve_and_cache_page(
+                            tag,
+                            slot_gen,
+                            bounds,
+                            byte_off,
+                            backing_base,
+                            backing_size,
+                        )
+                    });
+                if let Some(page) = page {
+                    let mut delta = byte_off - page.cbuf_min_off;
+                    let max_delta = u64::from(page.max_delta);
+                    while i < len && delta <= max_delta {
+                        // SAFETY: `delta <= max_delta = slice_len - 4`, so
+                        // `host_addr + delta .. + 4` lies within the validated
+                        // committed 4 KiB DRAM backing page.
+                        out[i] = unsafe {
+                            read_le_i32_from_compute_host_ptr(
+                                (page.host_addr as *const u8).add(delta as usize),
+                            )
+                        };
+                        i += 1;
+                        delta += byte_step;
+                        let Some(next) = byte_off.checked_add(byte_step) else {
+                            out[i..].fill(0);
+                            return;
+                        };
+                        byte_off = next;
+                    }
+                } else {
+                    let mut bytes = [0u8; 4];
+                    out[i] = if read_bounds_bytes(self.memory_manager, bounds, byte_off, &mut bytes)
+                    {
+                        i32::from_le_bytes(bytes)
+                    } else {
+                        0
+                    };
+                    i += 1;
+                    let Some(next) = byte_off.checked_add(byte_step) else {
+                        out[i..].fill(0);
+                        break;
+                    };
+                    byte_off = next;
+                }
+            }
+            return;
+        }
         let stride_u = word_stride as usize;
         let span_words = (out.len() - 1).saturating_mul(stride_u).saturating_add(1);
         let span_bytes = span_words.saturating_mul(4);
@@ -1733,9 +6326,6 @@ impl crate::image::texture_bindings_manager::CbufWordReader for ComputeCbufReade
             }
             return;
         }
-        let bounds = self
-            .buffer_manager
-            .get_uniform_buffer_bounds(true, 0, cbuf_slot as usize);
         let byte_off = (start_word as u64) * 4;
         thread_local! {
             static CP_CBUF_BULK_SCRATCH: std::cell::RefCell<Vec<u8>> =
@@ -1823,6 +6413,7 @@ fn read_compute_sb_descriptor_bounds(
 fn release_qmd_semaphore<R: Renderer>(
     context: &crate::gpu_context::GpuContext<R>,
     memory_manager: &crate::memory::MemoryManager,
+    guest_writes: &GuestWriteJournal,
     address: u64,
     payload: i32,
     structure_size: super::compute_qmd_enums::StructureSize,
@@ -1832,9 +6423,8 @@ fn release_qmd_semaphore<R: Renderer>(
 ) {
     use super::compute_qmd_enums::{ReductionFormat, ReductionOp, StructureSize};
     if let Some(sp_id) = crate::synchronization::try_decode_syncpt_shim(address) {
-        context.advance_sequence();
-        context.create_host_sync_if_needed(crate::synchronization::HostSyncFlags::STRICT_SYNCPOINT);
-        context.synchronization().increment_syncpoint(sp_id);
+        context.create_host_sync_if_needed(semaphore_updater::syncpoint_sync_flags());
+        guest_writes.increment_syncpoint(context.synchronization(), sp_id);
         return;
     }
     if address == 0 || !memory_manager.is_mapped(address) {
@@ -1890,11 +6480,26 @@ fn release_qmd_semaphore<R: Renderer>(
     } else {
         memory_manager.write_tracked_resource(address, &final_val.to_le_bytes());
     }
-    context.advance_sequence();
+    // No structure is larger than 16 bytes.
+    let released = u64::from(final_val as u32);
+    guest_writes.record_semaphore_release(memory_manager, address, 16, released);
+}
+
+/// Returns whether `[va, va + 16)` overlaps a TIC/TSC descriptor pool at
+/// `pool_base` with inclusive maximum index `max_id` (32 bytes per entry).
+#[inline]
+const fn addr_in_descriptor_pool(va: u64, pool_base: u64, max_id: i32) -> bool {
+    if pool_base == 0 || max_id < 0 {
+        return false;
+    }
+    let byte_len = (max_id as u64 + 1).saturating_mul(32);
+    let pool_end = pool_base.saturating_add(byte_len);
+    va < pool_end && va.saturating_add(16) > pool_base
 }
 
 /// Writes an Ampere `NVC7C0_QMDV03_00` completion semaphore (Release0/1/2),
 /// handling syncpoint shims, 32/64-bit payloads, reductions, and timestamps.
+#[cfg(test)]
 fn release_qmd_v3_semaphore<R: Renderer>(
     context: &crate::gpu_context::GpuContext<R>,
     memory_manager: &crate::memory::MemoryManager,
@@ -1902,19 +6507,43 @@ fn release_qmd_v3_semaphore<R: Renderer>(
     rel: super::compute_qmd::QmdV3Release,
 ) {
     if let Some(sp_id) = crate::synchronization::try_decode_syncpt_shim(rel.address) {
-        context.advance_sequence();
-        context.create_host_sync_if_needed(crate::synchronization::HostSyncFlags::STRICT_SYNCPOINT);
-        context.synchronization().increment_syncpoint(sp_id);
+        context.create_host_sync_if_needed(semaphore_updater::syncpoint_sync_flags());
+        guest_writes.increment_syncpoint(context.synchronization(), sp_id);
         return;
     }
     if rel.address == 0 || !memory_manager.is_mapped(rel.address) {
         return;
     }
+    memory_manager.mark_report_page(rel.address);
+    release_qmd_v3_semaphore_write(context, memory_manager, guest_writes, rel, None);
+}
+
+/// Shared implementation for `QMDv3` semaphore payload evaluation and writeback.
+/// When `fast_untracked_pa` is `Some(pa)`, the caller has verified that the
+/// target page does not overlap any GPU buffer or active descriptor pool and
+/// does not straddle a 4 KiB page boundary, so the write bypasses resource
+/// tracking. Otherwise `write_tracked_resource` notifies overlapping buffers,
+/// pools, and textures via precise tracking without advancing the global
+/// sequence counter.
+fn release_qmd_v3_semaphore_write<R: Renderer>(
+    context: &crate::gpu_context::GpuContext<R>,
+    memory_manager: &crate::memory::MemoryManager,
+    guest_writes: &GuestWriteJournal,
+    rel: super::compute_qmd::QmdV3Release,
+    fast_untracked_pa: Option<u64>,
+) {
+    let write_sem = |data: &[u8]| {
+        if let Some(pa) = fast_untracked_pa {
+            memory_manager.physical().write_untracked(pa, data);
+        } else {
+            memory_manager.write_tracked_resource(rel.address, data);
+        }
+    };
     let signed = rel.reduction_format == 1;
-    if rel.payload64 {
+    let released = if rel.payload64 {
         let payload = u64::from(rel.payload_lo) | (u64::from(rel.payload_hi) << 32);
         let final_val = if rel.reduction_enable {
-            // SAFETY: `rel.address` was verified mapped above.
+            // SAFETY: `rel.address` was verified mapped by the caller.
             let mem: u64 = unsafe { memory_manager.read_val(rel.address, false) };
             match rel.reduction_op {
                 0 => mem.wrapping_add(payload),
@@ -1957,14 +6586,15 @@ fn release_qmd_v3_semaphore<R: Renderer>(
             let mut buf = [0u8; 16];
             buf[0..8].copy_from_slice(&final_val.to_le_bytes());
             buf[8..16].copy_from_slice(&context.get_timestamp().to_le_bytes());
-            memory_manager.write_tracked_resource(rel.address, &buf);
+            write_sem(&buf);
         } else {
-            memory_manager.write_tracked_resource(rel.address, &final_val.to_le_bytes());
+            write_sem(&final_val.to_le_bytes());
         }
+        final_val
     } else {
         let payload = rel.payload_lo;
         let final_val = if rel.reduction_enable {
-            // SAFETY: `rel.address` was verified mapped above.
+            // SAFETY: `rel.address` was verified mapped by the caller.
             let mem: u32 = unsafe { memory_manager.read_val(rel.address, false) };
             match rel.reduction_op {
                 0 => mem.wrapping_add(payload),
@@ -2008,46 +6638,58 @@ fn release_qmd_v3_semaphore<R: Renderer>(
                 let mut buf = [0u8; 16];
                 buf[0..4].copy_from_slice(&final_val.to_le_bytes());
                 buf[8..16].copy_from_slice(&context.get_timestamp().to_le_bytes());
-                memory_manager.write_tracked_resource(rel.address, &buf);
+                write_sem(&buf);
             }
             2 => {
                 let mut buf = [0u8; 8];
                 buf[0..4].copy_from_slice(&final_val.to_le_bytes());
                 buf[4..8].copy_from_slice(&rel.payload_hi.to_le_bytes());
-                memory_manager.write_tracked_resource(rel.address, &buf);
+                write_sem(&buf);
             }
             _ => {
-                memory_manager.write_tracked_resource(rel.address, &final_val.to_le_bytes());
+                write_sem(&final_val.to_le_bytes());
             }
         }
-    }
+        u64::from(final_val)
+    };
     // No structure is larger than 16 bytes.
-    guest_writes.record_gpu_va(memory_manager, rel.address, 16);
-    guest_writes.advance_sequence(context);
+    guest_writes.record_semaphore_release(memory_manager, rel.address, 16, released);
 }
 
-/// Reads a storage-buffer descriptor from physical memory.
-#[allow(dead_code)]
-fn read_compute_sb_descriptor(
+/// Decodes a little-endian 16-byte [`SbDescriptor`] from `bytes[..16]`.
+#[inline]
+const fn decode_sb_descriptor_le(bytes: &[u8]) -> SbDescriptor {
+    let w0 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let w1 = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let w2 = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let w3 = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    SbDescriptor {
+        address_low: w0,
+        address_high: w1,
+        size: w2 as i32,
+        padding: w3 as i32,
+    }
+}
+
+/// Reads a storage-buffer descriptor directly from a contiguous physical address.
+#[inline]
+fn read_compute_sb_descriptor_phys(
     memory_manager: &crate::memory::MemoryManager,
     address: u64,
 ) -> SbDescriptor {
     let mut bytes = [0u8; core::mem::size_of::<SbDescriptor>()];
     memory_manager.physical().read(address, &mut bytes);
-    let word = |idx: usize| -> u32 {
-        let start = idx * 4;
-        u32::from_le_bytes([
-            bytes[start],
-            bytes[start + 1],
-            bytes[start + 2],
-            bytes[start + 3],
-        ])
-    };
-    SbDescriptor {
-        address_low: word(0),
-        address_high: word(1),
-        size: word(2) as i32,
-        padding: word(3) as i32,
+    decode_sb_descriptor_le(&bytes)
+}
+
+/// Whether `qmd` invalidates the shader data cache ahead of its dispatch.
+const fn invalidates_shader_data_cache(qmd: &ComputeQmd) -> bool {
+    if qmd.is_qmd_v3() {
+        // `NVC7C0_QMDV03_00_INVALIDATE_SHADER_DATA_CACHE` is bit 189, in the word
+        // that holds the dependent QMD pointer (bits 191..160) in older versions.
+        qmd.dependent_qmd_pointer() & (1 << (189 - 160)) != 0
+    } else {
+        qmd.invalidate_shader_data_cache()
     }
 }
 
@@ -2057,6 +6699,7 @@ mod tests {
     use crate::engine::gpfifo::gpfifo_device::GPFifoDevice;
     use crate::engine::test_utils::MockRenderer;
     use crate::graphics_config::GraphicsConfig;
+    use crate::image::texture_bindings_manager::tests::bind_recording::RecordingRenderer;
     use crate::memory::memory_manager::PhysicalMemoryOps;
     use crate::memory::{MemoryManager, PteKind};
     use parking_lot::Mutex;
@@ -2100,8 +6743,14 @@ mod tests {
     }
 
     fn make_engine() -> (ComputeClass<MockRenderer>, Arc<MemoryManager>) {
+        make_engine_with(MockRenderer)
+    }
+
+    fn make_engine_with<R: Renderer + 'static>(
+        renderer: R,
+    ) -> (ComputeClass<R>, Arc<MemoryManager>) {
         let ctx = Arc::new(GpuContext::new(
-            MockRenderer,
+            renderer,
             GraphicsConfig::default(),
             DirtyHacks::default(),
         ));
@@ -2114,6 +6763,126 @@ mod tests {
         (ComputeClass::new(ctx, channel), mm)
     }
 
+    #[test]
+    fn computed_texture_handles_use_the_dispatched_program() {
+        use crate::image::texture_bindings_manager::CbufWordReader;
+        use crate::memory::buffer::tests_support::make_test_deps;
+        use crate::memory::{BufferCache, BufferManager};
+        use ryujinx_graphics_shader::descriptors::TextureDescriptor;
+        use ryujinx_graphics_shader::enums::{
+            SamplerType, TextureFormat, TextureHandleType, TextureUsageFlags,
+        };
+        use ryujinx_graphics_shader::program::ShaderProgramInfo;
+        use ryujinx_graphics_shader::texture_handle::pack_offsets;
+        use ryujinx_graphics_shader::translation::handle_expr::HandleNode;
+
+        let (renderer, phys, context) = make_test_deps(0x10000);
+        let memory_manager = MemoryManager::new(Box::new(Arc::clone(&phys)));
+        memory_manager.map(0x4000, 0x1000, 0x1000, PteKind::Pitch);
+        let mut buffer_cache = BufferCache::new(renderer, Arc::clone(&phys), context);
+        let mut buffer_manager = BufferManager::new();
+        buffer_manager.set_compute_uniform_buffer(
+            &mut buffer_cache,
+            &memory_manager,
+            4,
+            0x1000,
+            0x100,
+        );
+        phys.write_untracked(0x4084, &0x1234_u32.to_le_bytes());
+
+        let expr = HandleExpr::new(vec![HandleNode::Cbuf {
+            slot: 4,
+            offset: 0x21,
+        }])
+        .unwrap();
+        let texture = TextureDescriptor {
+            handle_expr: Some(Arc::new(expr.clone())),
+            ..TextureDescriptor::new(
+                2,
+                0,
+                SamplerType::TEXTURE_2D,
+                TextureFormat::Unknown,
+                0,
+                pack_offsets(0, 0, TextureHandleType::Computed),
+                1,
+                false,
+                TextureUsageFlags::empty(),
+            )
+        };
+        let info = ShaderProgramInfo {
+            textures: vec![texture],
+            ..ShaderProgramInfo::default()
+        };
+        let shaders = [Some(CachedShaderStage::new(Some(info), None, None))];
+        let mut page_cache = PersistentComputeCbufPageCache::new();
+        let reader = ComputeCbufReader::new(
+            &buffer_manager,
+            &memory_manager,
+            &shaders,
+            u32::MAX,
+            &mut page_cache,
+        );
+
+        assert_eq!(reader.handle_expr(0, 0), Some(&expr));
+        assert_eq!(reader.handle_expr(0, 1), None);
+        assert_eq!(reader.handle_expr(1, 0), None);
+
+        assert_eq!(reader.read_word(0, 4, 0x21), 0x1234);
+        assert_eq!(reader.word_address(0, 4, 0x21), Some(0x4084));
+        assert_eq!(reader.word_address(0, 4, 0x3f), Some(0x40fc));
+        for (slot, word) in [(4, 0x40), (4, -1), (3, 0), (-1, 0), (17, 0)] {
+            assert_eq!(reader.word_address(0, slot, word), None);
+        }
+    }
+
+    #[test]
+    fn stamp_of_the_constant_buffers_advances_when_another_one_is_bound() {
+        use crate::image::texture_bindings_manager::CbufWordReader;
+        use crate::memory::buffer::tests_support::make_test_deps;
+        use crate::memory::{BufferCache, BufferManager};
+
+        let (renderer, phys, context) = make_test_deps(0x10000);
+        let memory_manager = MemoryManager::new(Box::new(Arc::clone(&phys)));
+        memory_manager.map(0x4000, 0x1000, 0x2000, PteKind::Pitch);
+        let mut buffer_cache = BufferCache::new(renderer, Arc::clone(&phys), context);
+        let mut buffer_manager = BufferManager::new();
+        let mut bind = |slot, gpu_va, size| {
+            buffer_manager.set_compute_uniform_buffer(
+                &mut buffer_cache,
+                &memory_manager,
+                slot,
+                gpu_va,
+                size,
+            );
+            let mut page_cache = PersistentComputeCbufPageCache::new();
+            let reader = ComputeCbufReader::new(
+                &buffer_manager,
+                &memory_manager,
+                &[],
+                u32::MAX,
+                &mut page_cache,
+            );
+            let stamp = reader.bindings_stamp();
+            let generation = buffer_manager.compute_uniform_buffer_generation();
+            assert_eq!(stamp, Some((generation, 0)));
+            stamp
+        };
+
+        let mut stamps = Vec::new();
+        for (slot, gpu_va, size) in [
+            (2, 0x1000, 0x100),
+            (2, 0x2000, 0x100),
+            (2, 0x2000, 0x200),
+            (3, 0x1000, 0x100),
+            (2, 0, 0),
+        ] {
+            let stamp = bind(slot, gpu_va, size);
+            assert!(!stamps.contains(&stamp));
+            assert_eq!(bind(slot, gpu_va, size), stamp);
+            stamps.push(stamp);
+        }
+    }
+
     fn off(byte_offset: usize) -> i32 {
         i32::try_from(byte_offset).expect("register offset fits i32")
     }
@@ -2124,6 +6893,288 @@ mod tests {
         let offset = off(core::mem::offset_of!(ComputeClassState, send_pcas_a));
         assert_eq!(engine.write(offset, 0x1234), ComputeClassAction::None);
         assert_eq!(engine.read(offset), 0x1234);
+    }
+
+    /// `WaitForIdle` always invalidates the shader data cache of the host, while
+    /// `InvalidateShaderCaches` and `InvalidateShaderCachesNoWfi` only do so for
+    /// the data and constant caches.
+    #[test]
+    fn shader_cache_invalidate_writes_reach_the_pipeline() {
+        let (mut engine, _mm) = make_engine_with(RecordingRenderer::new());
+        let ctx = Arc::clone(&engine.context);
+
+        assert_eq!(engine.write(0x0110, 0), ComputeClassAction::None);
+        assert_eq!(ctx.renderer().take_data_cache_invalidates(), 1);
+
+        for offset in [0x021c, 0x1698] {
+            for (argument, invalidates) in [
+                // The data cache, the constant cache, and all caches.
+                (1 << 4, 1),
+                (1 << 12, 1),
+                (0x1011, 1),
+                // Nothing, the instruction cache, locks, and flushing.
+                (0, 0),
+                (1, 0),
+                (1 << 1, 0),
+                (1 << 2, 0),
+            ] {
+                assert_eq!(engine.write(offset, argument), ComputeClassAction::None);
+                assert_eq!(engine.read(offset), argument);
+                assert_eq!(
+                    ctx.renderer().take_data_cache_invalidates(),
+                    invalidates,
+                    "offset={offset:#x} argument={argument:#x}",
+                );
+            }
+        }
+    }
+
+    /// The bit that invalidates the shader data cache is at a different place in
+    /// `QMDv3`, where the old place has another meaning, and the other way around.
+    #[test]
+    fn qmd_shader_data_cache_invalidate_depends_on_the_version() {
+        const BIT_189: (usize, i32) = (5, 1 << 29);
+        const BIT_253: (usize, i32) = (7, 1 << 29);
+        for (major_version, (word, bit), expected) in [
+            (1, BIT_189, false),
+            (1, BIT_253, true),
+            (3, BIT_189, true),
+            (3, BIT_253, false),
+        ] {
+            let mut words = [0; 64];
+            words[18] = major_version << 4;
+            assert!(!invalidates_shader_data_cache(&ComputeQmd::from_words(
+                words
+            )));
+            words[word] |= bit;
+            assert_eq!(
+                invalidates_shader_data_cache(&ComputeQmd::from_words(words)),
+                expected,
+                "version={major_version} word={word}",
+            );
+        }
+    }
+
+    /// A scheduled QMD invalidates the shader data cache if it asks for that,
+    /// even if it has no program.
+    #[test]
+    fn scheduled_qmd_invalidates_the_shader_data_cache() {
+        use crate::image::sampler_pool_cache::SamplerPoolCache;
+        use crate::image::texture_cache::TextureCache;
+        use crate::image::texture_manager::TextureManager;
+        use crate::image::texture_pool_cache::TexturePoolCache;
+        use crate::memory::buffer::tests_support::make_test_deps;
+        use crate::memory::support_buffer_updater::SupportBufferUpdater;
+        use crate::memory::{BufferCache, BufferManager};
+        use crate::shader::ShaderCache;
+
+        const QMD_VA: u64 = 0x2000;
+
+        let ctx = Arc::new(GpuContext::new(
+            RecordingRenderer::new(),
+            GraphicsConfig::default(),
+            DirtyHacks::default(),
+        ));
+        ctx.set_gpu_thread();
+        let (buffer_renderer, phys, buffer_ctx) = make_test_deps(0x10000);
+        let mm = Arc::new(MemoryManager::new(Box::new(Arc::clone(&phys))));
+        mm.map(0x4000, QMD_VA, 0x1000, PteKind::Pitch);
+        let channel = Arc::new(GpuChannel::new(Arc::new(GPFifoDevice::new())));
+        channel.bind_memory(Arc::clone(&mm));
+        let mut engine = ComputeClass::new(Arc::clone(&ctx), channel);
+        engine.write(
+            off(core::mem::offset_of!(ComputeClassState, send_pcas_a)),
+            (QMD_VA >> 8) as i32,
+        );
+
+        let guest_writes = GuestWriteJournal::default();
+        let mut deps = StateUpdaterDeps {
+            context: &ctx,
+            memory_manager: &mm,
+            physical_memory: &phys,
+            buffer_manager: &mut BufferManager::new(),
+            buffer_cache: &mut BufferCache::new(buffer_renderer, Arc::clone(&phys), buffer_ctx),
+            texture_manager: &mut TextureManager::new(),
+            texture_cache: &mut TextureCache::new(Arc::clone(&ctx), Arc::clone(&phys)),
+            texture_pool_cache: &mut TexturePoolCache::new(Arc::clone(&ctx)),
+            sampler_pool_cache: &mut SamplerPoolCache::new(Arc::clone(&ctx)),
+            shader_cache: &mut ShaderCache::new(
+                Arc::clone(&ctx),
+                Arc::new(RecordingRenderer::new()),
+            ),
+            support_buffer_updater: &mut SupportBufferUpdater::new(),
+            guest_writes: &guest_writes,
+        };
+        for (invalidate, expected) in [(0, 0), (1 << 29, 1)] {
+            let mut words = [0; 64];
+            words[5] = invalidate;
+            words[18] = 3 << 4;
+            phys.write_untracked(0x4000, &ComputeQmd::from_words(words).to_le_bytes());
+            engine.dispatch_pcas2(2, &mut deps);
+            assert_eq!(ctx.renderer().take_data_cache_invalidates(), expected);
+        }
+    }
+
+    /// What the semaphores of a QMD do is no reason for another channel that waits for
+    /// them to search all buffers for guest writes again.
+    #[test]
+    fn qmd_v3_syncpoint_shim_release_preserves_guest_write_journal() {
+        use super::super::compute_qmd::QmdV3Release;
+        use super::super::compute_qmd_enums::{ReductionFormat, ReductionOp, StructureSize};
+        use crate::memory::BufferCache;
+        use crate::memory::buffer::tests_support::make_test_deps;
+        use crate::synchronization::SYNCPT_SHIM_BASE;
+
+        const ID: u32 = 5;
+        const SHIM: u64 = SYNCPT_SHIM_BASE + ID as u64 * 0x1000;
+        const VA: u64 = 0x2000;
+        const PA: u64 = 0x4000;
+
+        let ctx = GpuContext::new(
+            MockRenderer,
+            GraphicsConfig::default(),
+            DirtyHacks::default(),
+        );
+        let (renderer, phys, buffer_ctx) = make_test_deps(0x10000);
+        let release_v3 = |mm: &MemoryManager, journal: &GuestWriteJournal, address| {
+            let release = QmdV3Release {
+                address,
+                payload_lo: 7,
+                payload_hi: 0,
+                reduction_op: 0,
+                reduction_format: 0,
+                reduction_enable: false,
+                payload64: false,
+                structure_size: 1,
+            };
+            release_qmd_v3_semaphore(&ctx, mm, journal, release);
+        };
+        let release_v1 = |mm: &MemoryManager, journal: &GuestWriteJournal, address| {
+            release_qmd_semaphore(
+                &ctx,
+                mm,
+                journal,
+                address,
+                7,
+                StructureSize::OneWord,
+                false,
+                ReductionOp::RedAdd,
+                ReductionFormat::Unsigned32,
+            );
+        };
+        let releases: [&dyn Fn(&MemoryManager, &GuestWriteJournal, u64); 2] =
+            [&release_v3, &release_v1];
+        for release in releases {
+            let mm = MemoryManager::new(Box::new(Arc::clone(&phys)));
+            mm.map(PA, VA, 0x1000, PteKind::Pitch);
+            let cache = BufferCache::new(renderer.clone(), Arc::clone(&phys), buffer_ctx.clone());
+            let journal = GuestWriteJournal::default();
+            let sync = ctx.synchronization();
+            // Whatever there was before the first wait could have been anyone.
+            journal.increment_syncpoint(sync, ID);
+            journal.note_syncpoint_wait(sync, ID);
+            let searched = journal.prepare_bda_sync(&ctx, &cache);
+            let is_covered = || {
+                journal.advance_sequence(&ctx);
+                journal.prepare_bda_sync(&ctx, &cache) == searched
+            };
+
+            let before = sync.get_syncpoint_value(ID);
+            let seq_before = ctx.sequence_number();
+            release(&mm, &journal, SHIM);
+            assert_eq!(ctx.sequence_number(), seq_before);
+            assert_eq!(sync.get_syncpoint_value(ID), before + 1);
+            journal.note_syncpoint_wait(sync, ID);
+            assert!(is_covered(), "syncpoint");
+
+            assert!(!mm.is_report_page(PA));
+            let seq_before = ctx.sequence_number();
+            release(&mm, &journal, VA);
+            assert_eq!(ctx.sequence_number(), seq_before);
+            assert_eq!(mm.get_span(VA, 4, false), [7, 0, 0, 0]);
+            assert!(mm.is_report_page(PA));
+            journal.note_semaphore_acquire(&mm, VA, 7);
+            assert!(is_covered(), "semaphore");
+
+            // Whereas this is the CPU.
+            sync.increment_syncpoint(ID);
+            journal.note_syncpoint_wait(sync, ID);
+            assert!(!is_covered());
+        }
+    }
+
+    /// Same for `SET_REPORT_SEMAPHORE_D`, whatever it writes.
+    #[test]
+    fn legacy_report_semaphore_release_preserves_guest_write_journal() {
+        use crate::image::sampler_pool_cache::SamplerPoolCache;
+        use crate::image::texture_cache::TextureCache;
+        use crate::image::texture_manager::TextureManager;
+        use crate::image::texture_pool_cache::TexturePoolCache;
+        use crate::memory::buffer::tests_support::make_test_deps;
+        use crate::memory::support_buffer_updater::SupportBufferUpdater;
+        use crate::memory::{BufferCache, BufferManager};
+        use crate::shader::ShaderCache;
+
+        const VA: u64 = 0x2000;
+        const ONE_WORD: i32 = 1 << 28;
+        const ADD: i32 = 1 << 3;
+
+        let ctx = Arc::new(GpuContext::new(
+            MockRenderer,
+            GraphicsConfig::default(),
+            DirtyHacks::default(),
+        ));
+        ctx.set_gpu_thread();
+        let (buffer_renderer, phys, buffer_ctx) = make_test_deps(0x10000);
+        let mm = Arc::new(MemoryManager::new(Box::new(Arc::clone(&phys))));
+        mm.map(0x4000, VA, 0x1000, PteKind::Pitch);
+        let channel = Arc::new(GpuChannel::new(Arc::new(GPFifoDevice::new())));
+        channel.bind_memory(Arc::clone(&mm));
+        let mut engine = ComputeClass::new(Arc::clone(&ctx), channel);
+        engine.write(0x1b04, VA as i32);
+        engine.write(0x1b08, 7);
+
+        let journal = GuestWriteJournal::default();
+        let mut deps = StateUpdaterDeps {
+            context: &ctx,
+            memory_manager: &mm,
+            physical_memory: &phys,
+            buffer_manager: &mut BufferManager::new(),
+            buffer_cache: &mut BufferCache::new(buffer_renderer, Arc::clone(&phys), buffer_ctx),
+            texture_manager: &mut TextureManager::new(),
+            texture_cache: &mut TextureCache::new(Arc::clone(&ctx), Arc::clone(&phys)),
+            texture_pool_cache: &mut TexturePoolCache::new(Arc::clone(&ctx)),
+            sampler_pool_cache: &mut SamplerPoolCache::new(Arc::clone(&ctx)),
+            shader_cache: &mut ShaderCache::new(Arc::clone(&ctx), Arc::new(MockRenderer)),
+            support_buffer_updater: &mut SupportBufferUpdater::new(),
+            guest_writes: &journal,
+        };
+        let searched = journal.prepare_bda_sync(&ctx, deps.buffer_cache);
+        // Four words, one word, and what was there before added to either.
+        for (argument, value) in [(0, 7), (ONE_WORD, 7), (ONE_WORD | ADD, 14), (ADD, 21)] {
+            assert_eq!(
+                engine.write(0x1b0c, argument),
+                ComputeClassAction::ReportLegacySemaphore(argument)
+            );
+            let seq_before = ctx.sequence_number();
+            engine.report_legacy_semaphore(argument, &mut deps);
+            assert_eq!(ctx.sequence_number(), seq_before);
+            assert_eq!(mm.get_span(VA, 4, false), [value as u8, 0, 0, 0]);
+            journal.note_semaphore_acquire(&mm, VA, value);
+            journal.advance_sequence(&ctx);
+            assert_eq!(
+                journal.prepare_bda_sync(&ctx, deps.buffer_cache),
+                searched,
+                "{argument:#x}"
+            );
+        }
+
+        // Whereas this is the CPU.
+        mm.write(VA, &[22]);
+        journal.note_semaphore_acquire(&mm, VA, 22);
+        journal.advance_sequence(&ctx);
+        let current = ctx.sequence_number();
+        assert_eq!(journal.prepare_bda_sync(&ctx, deps.buffer_cache), current);
     }
 
     #[test]
@@ -2200,5 +7251,628 @@ mod tests {
         );
 
         assert_eq!(mm.get_span(dst_va, 4, false), vec![0x0A, 0x0B, 0x0C, 0x0D]);
+    }
+
+    #[test]
+    fn compute_cbuf_reader_caches_four_host_backing_pages_and_matches_fallback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::image::texture_bindings_manager::CbufWordReader;
+        use crate::memory::buffer::tests_support::make_test_deps;
+        use crate::memory::{BufferCache, BufferManager};
+
+        struct LinearBackedPhys {
+            backing: Vec<u8>,
+            page_map: HashMap<u64, u64>,
+            expose_backing: bool,
+            read_calls: Arc<AtomicUsize>,
+            translate_calls: Arc<AtomicUsize>,
+        }
+
+        impl PhysicalMemoryOps for LinearBackedPhys {
+            fn read(&self, pa: u64, data: &mut [u8]) {
+                self.read_calls.fetch_add(1, Ordering::Relaxed);
+                let mut off = 0usize;
+                while off < data.len() {
+                    let cur = pa.wrapping_add(off as u64);
+                    let page_off = (cur & (COMPUTE_CBUF_PAGE_SIZE - 1)) as usize;
+                    let chunk =
+                        ((COMPUTE_CBUF_PAGE_SIZE as usize) - page_off).min(data.len() - off);
+                    if let Some(&bp) = self.page_map.get(&(cur / COMPUTE_CBUF_PAGE_SIZE)) {
+                        let base = (bp as usize) * (COMPUTE_CBUF_PAGE_SIZE as usize) + page_off;
+                        data[off..off + chunk].copy_from_slice(&self.backing[base..base + chunk]);
+                    } else {
+                        data[off..off + chunk].fill(0);
+                    }
+                    off += chunk;
+                }
+            }
+            fn read_tracked(&self, pa: u64, data: &mut [u8]) {
+                self.read(pa, data);
+            }
+            fn get_span(&self, pa: u64, size: usize, _tracked: bool) -> Vec<u8> {
+                let mut out = vec![0u8; size];
+                self.read(pa, &mut out);
+                out
+            }
+            fn write(&self, _pa: u64, _data: &[u8]) {}
+            fn write_tracked_resource(&self, _pa: u64, _data: &[u8]) {}
+            fn write_untracked(&self, _pa: u64, _data: &[u8]) {}
+            fn write_with_redundancy_check(&self, _pa: u64, _data: &[u8]) -> bool {
+                false
+            }
+            fn is_mapped(&self, pa: u64) -> bool {
+                self.page_map.contains_key(&(pa / COMPUTE_CBUF_PAGE_SIZE))
+            }
+            fn backing_host_info(&self) -> Option<(usize, usize)> {
+                self.expose_backing
+                    .then_some((self.backing.as_ptr() as usize, self.backing.len()))
+            }
+            fn translate_to_backing_pa(&self, pa: u64) -> Option<u64> {
+                self.translate_calls.fetch_add(1, Ordering::Relaxed);
+                let bp = *self.page_map.get(&(pa / COMPUTE_CBUF_PAGE_SIZE))?;
+                Some(bp * COMPUTE_CBUF_PAGE_SIZE + (pa & (COMPUTE_CBUF_PAGE_SIZE - 1)))
+            }
+        }
+
+        // Map 5 distinct 4 KiB pages into non-adjacent backing frames so CB slots
+        // 0..=3 each reside on their own page and CB 3 spans two pages (0x2000 B).
+        let mut backing = vec![0u8; 8 * COMPUTE_CBUF_PAGE_SIZE as usize];
+        let mut page_map = HashMap::new();
+        for (idx, (cpu_page, back_page)) in [(1u64, 5u64), (2, 1), (3, 6), (4, 2), (5, 7)]
+            .into_iter()
+            .enumerate()
+        {
+            page_map.insert(cpu_page, back_page);
+            let base = (back_page as usize) * (COMPUTE_CBUF_PAGE_SIZE as usize);
+            for w in 0..(COMPUTE_CBUF_PAGE_SIZE as usize / 4) {
+                let val = (((idx as i32) + 1) << 20) | (w as i32);
+                backing[base + w * 4..base + w * 4 + 4].copy_from_slice(&val.to_le_bytes());
+            }
+        }
+
+        for expose_backing in [true, false] {
+            let (renderer, dummy_phys, context) = make_test_deps(0x10000);
+            let read_calls = Arc::new(AtomicUsize::new(0));
+            let translate_calls = Arc::new(AtomicUsize::new(0));
+            let phys = LinearBackedPhys {
+                backing: backing.clone(),
+                page_map: page_map.clone(),
+                expose_backing,
+                read_calls: Arc::clone(&read_calls),
+                translate_calls: Arc::clone(&translate_calls),
+            };
+            let memory_manager = MemoryManager::new(Box::new(phys));
+            for i in 0..5u64 {
+                memory_manager.map(
+                    (i + 1) * COMPUTE_CBUF_PAGE_SIZE,
+                    (i + 1) * COMPUTE_CBUF_PAGE_SIZE,
+                    COMPUTE_CBUF_PAGE_SIZE,
+                    PteKind::Pitch,
+                );
+            }
+            let mut buffer_cache = BufferCache::new(renderer, dummy_phys, context);
+            let mut buffer_manager = BufferManager::new();
+            buffer_manager.set_compute_uniform_buffer(
+                &mut buffer_cache,
+                &memory_manager,
+                0,
+                COMPUTE_CBUF_PAGE_SIZE,
+                COMPUTE_CBUF_PAGE_SIZE,
+            );
+            buffer_manager.set_compute_uniform_buffer(
+                &mut buffer_cache,
+                &memory_manager,
+                1,
+                2 * COMPUTE_CBUF_PAGE_SIZE,
+                COMPUTE_CBUF_PAGE_SIZE,
+            );
+            buffer_manager.set_compute_uniform_buffer(
+                &mut buffer_cache,
+                &memory_manager,
+                2,
+                3 * COMPUTE_CBUF_PAGE_SIZE,
+                COMPUTE_CBUF_PAGE_SIZE,
+            );
+            buffer_manager.set_compute_uniform_buffer(
+                &mut buffer_cache,
+                &memory_manager,
+                3,
+                4 * COMPUTE_CBUF_PAGE_SIZE,
+                2 * COMPUTE_CBUF_PAGE_SIZE,
+            );
+
+            let mut page_cache = PersistentComputeCbufPageCache::new();
+            let reader = ComputeCbufReader::new(
+                &buffer_manager,
+                &memory_manager,
+                &[],
+                u32::MAX,
+                &mut page_cache,
+            );
+            // Warm all 4 CB slots in the 8-slot page cache.
+            for slot in 0..4i32 {
+                assert_eq!(reader.read_word(0, slot, 7), ((slot + 1) << 20) | 7);
+            }
+            let translates_after_warm = translate_calls.load(Ordering::Relaxed);
+            // Repeated reads across all 4 slots must hit the 4-way cache with
+            // zero additional page translations and zero `physical().read()` calls.
+            for rep in 0..8i32 {
+                for slot in 0..4i32 {
+                    let word = 10 + rep * 17;
+                    assert_eq!(reader.read_word(0, slot, word), ((slot + 1) << 20) | word);
+                }
+            }
+            if expose_backing {
+                assert_eq!(translates_after_warm, 4);
+                assert_eq!(translate_calls.load(Ordering::Relaxed), 4);
+                assert_eq!(read_calls.load(Ordering::Relaxed), 0);
+            }
+
+            // Strided read crossing a 4 KiB page boundary inside CB slot 3.
+            let mut strided = [0i32; 4];
+            reader.read_words_strided(0, 3, 1022, 2, &mut strided);
+            assert_eq!(
+                strided,
+                [
+                    (4 << 20) | 0x3FE,
+                    (5 << 20),
+                    (5 << 20) | 0x2,
+                    (5 << 20) | 0x4
+                ]
+            );
+            // Out-of-bounds slot and offset return 0 cleanly.
+            assert_eq!(reader.read_word(0, -1, 0), 0);
+            assert_eq!(reader.read_word(0, 0, 2048), 0);
+            if expose_backing {
+                assert_eq!(read_calls.load(Ordering::Relaxed), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn compute_tex_and_img_cb_masks_split_and_feed_used_cb_mask() {
+        use crate::image::texture_bindings_manager::CbufWordReader;
+        use crate::memory::buffer::tests_support::make_test_deps;
+        use crate::memory::{BufferCache, BufferManager};
+        use crate::shader::{GpuChannelComputeState, ShaderSpecializationState};
+        use ryujinx_graphics_gal::{Program, ProgramLinkStatus};
+        use ryujinx_graphics_shader::descriptors::{BufferDescriptor, TextureDescriptor};
+        use ryujinx_graphics_shader::enums::{
+            SamplerType, TextureFormat, TextureHandleType, TextureUsageFlags,
+        };
+        use ryujinx_graphics_shader::program::ShaderProgramInfo;
+        use ryujinx_graphics_shader::texture_handle::{pack_offsets, pack_slots};
+
+        struct DummyProg;
+        impl Program for DummyProg {
+            fn check_program_link(&self, _blocking: bool) -> ProgramLinkStatus {
+                ProgramLinkStatus::Success
+            }
+            fn get_binary(&self) -> Vec<u8> {
+                Vec::new()
+            }
+            fn as_any(&self) -> &dyn core::any::Any {
+                self
+            }
+        }
+
+        // Texture handle in CB 2, storage-image handle in CB 4, UBO in CB 0, SSBO desc in CB 1.
+        let tex = TextureDescriptor::new(
+            0,
+            0,
+            SamplerType::TEXTURE_2D,
+            TextureFormat::Unknown,
+            pack_slots(2, 2),
+            pack_offsets(0, 0, TextureHandleType::CombinedSampler),
+            1,
+            false,
+            TextureUsageFlags::empty(),
+        );
+        let img = TextureDescriptor::new(
+            1,
+            0,
+            SamplerType::TEXTURE_2D,
+            TextureFormat::Unknown,
+            pack_slots(4, 4),
+            pack_offsets(4, 0, TextureHandleType::CombinedSampler),
+            1,
+            false,
+            TextureUsageFlags::IMAGE_STORE,
+        );
+        let info = ShaderProgramInfo {
+            c_buffers: vec![BufferDescriptor::new(0, 0, 0)],
+            s_buffers: vec![BufferDescriptor::with_storage(
+                0,
+                0,
+                0,
+                1,
+                8,
+                BufferUsageFlags::empty(),
+            )],
+            textures: vec![tex],
+            images: vec![img],
+            ..ShaderProgramInfo::default()
+        };
+        let stage = CachedShaderStage::new(Some(info), None, None);
+        let spec = ShaderSpecializationState::new_compute(&GpuChannelComputeState::default());
+        let prog = CachedShaderProgram::new(Arc::new(DummyProg), spec, vec![Some(stage)]);
+
+        let (tex_mask, img_mask) = compute_tex_and_img_cb_slot_masks(&prog, 2);
+        assert_eq!(tex_mask, 1u32 << 2);
+        assert_eq!(img_mask, 1u32 << 4);
+        assert_eq!(
+            compute_qmd_v3_used_cb_mask(&prog, tex_mask, img_mask),
+            (1u8 << 0) | (1u8 << 1) | (1u8 << 2) | (1u8 << 4)
+        );
+        assert_eq!(compute_qmd_v3_used_cb_mask(&prog, u32::MAX, img_mask), 0xFF);
+        assert_eq!(compute_qmd_v3_used_cb_mask(&prog, tex_mask, u32::MAX), 0xFF);
+
+        // Verify ComputeCbufReader isolates texture vs image stamps across CB 2 and CB 4 updates.
+        let (renderer, phys, context) = make_test_deps(0x10000);
+        let mm = MemoryManager::new(Box::new(Arc::clone(&phys)));
+        mm.map(0x4000, 0x1000, 0x4000, PteKind::Pitch);
+        let mut bc = BufferCache::new(renderer, phys, context);
+        let mut bm = BufferManager::new();
+        bm.set_compute_uniform_buffer(&mut bc, &mm, 2, 0x1000, 0x100);
+        bm.set_compute_uniform_buffer(&mut bc, &mm, 4, 0x2000, 0x100);
+        let mut page_cache = PersistentComputeCbufPageCache::new();
+        let r0 = ComputeCbufReader::new_with_cache(
+            &bm,
+            &mm,
+            &prog.shaders,
+            tex_mask,
+            img_mask,
+            None,
+            &mut page_cache,
+        );
+        let tex_s0 = r0.bindings_stamp_for_stage(0);
+        let img_s0 = r0.bindings_stamp_for_image_stage(0);
+
+        // Mutating CB 4 (image handle CB) changes ONLY the image stamp, not the texture stamp.
+        bm.set_compute_uniform_buffer(&mut bc, &mm, 4, 0x3000, 0x100);
+        let r1 = ComputeCbufReader::new_with_cache(
+            &bm,
+            &mm,
+            &prog.shaders,
+            tex_mask,
+            img_mask,
+            None,
+            &mut page_cache,
+        );
+        assert_eq!(r1.bindings_stamp_for_stage(0), tex_s0);
+        assert_ne!(r1.bindings_stamp_for_image_stage(0), img_s0);
+    }
+
+    #[test]
+    fn sb_snap_two_way_lru_retains_two_shaders_and_evicts_lru() {
+        let mut ways = [10u32, 20];
+        // Hit on way 1 promotes 20 to MRU: [20, 10].
+        promote_sb_snap_way(&mut ways, 1);
+        assert_eq!(ways, [20, 10]);
+        // Miss rotates LRU victim (10 at index 1) into slot 0 for overwrite: [10, 20].
+        promote_sb_snap_way(&mut ways, SB_SNAP_WAYS - 1);
+        ways[0] = 30;
+        assert_eq!(ways, [30, 20]);
+    }
+
+    #[test]
+    fn persistent_compute_cbuf_page_cache_reuses_across_dispatches_and_invalidates_on_slot_or_cpu_remap()
+     {
+        use crate::image::texture_bindings_manager::CbufWordReader;
+        use crate::memory::buffer::tests_support::make_test_deps;
+        use crate::memory::{BufferCache, BufferManager};
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        struct RemappableState {
+            backing: Vec<u8>,
+            page_map: parking_lot::RwLock<HashMap<u64, u64>>,
+            cpu_remap_gen: AtomicU64,
+            translate_calls: AtomicUsize,
+        }
+
+        struct RemappableBackedPhys(Arc<RemappableState>);
+
+        impl PhysicalMemoryOps for RemappableBackedPhys {
+            fn read(&self, pa: u64, data: &mut [u8]) {
+                let map = self.0.page_map.read();
+                let mut off = 0usize;
+                while off < data.len() {
+                    let cur = pa + off as u64;
+                    let page_off = (cur & (COMPUTE_CBUF_PAGE_SIZE - 1)) as usize;
+                    let chunk =
+                        ((COMPUTE_CBUF_PAGE_SIZE as usize) - page_off).min(data.len() - off);
+                    if let Some(&bp) = map.get(&(cur / COMPUTE_CBUF_PAGE_SIZE)) {
+                        let base = (bp as usize) * (COMPUTE_CBUF_PAGE_SIZE as usize) + page_off;
+                        data[off..off + chunk].copy_from_slice(&self.0.backing[base..base + chunk]);
+                    } else {
+                        data[off..off + chunk].fill(0);
+                    }
+                    off += chunk;
+                }
+            }
+            fn read_tracked(&self, pa: u64, data: &mut [u8]) {
+                self.read(pa, data);
+            }
+            fn get_span(&self, pa: u64, size: usize, _tracked: bool) -> Vec<u8> {
+                let mut out = vec![0u8; size];
+                self.read(pa, &mut out);
+                out
+            }
+            fn write(&self, _pa: u64, _data: &[u8]) {}
+            fn write_tracked_resource(&self, _pa: u64, _data: &[u8]) {}
+            fn write_untracked(&self, _pa: u64, _data: &[u8]) {}
+            fn write_with_redundancy_check(&self, _pa: u64, _data: &[u8]) -> bool {
+                false
+            }
+            fn is_mapped(&self, pa: u64) -> bool {
+                self.0
+                    .page_map
+                    .read()
+                    .contains_key(&(pa / COMPUTE_CBUF_PAGE_SIZE))
+            }
+            fn backing_host_info(&self) -> Option<(usize, usize)> {
+                Some((self.0.backing.as_ptr() as usize, self.0.backing.len()))
+            }
+            fn cpu_remap_generation(&self) -> u64 {
+                self.0.cpu_remap_gen.load(Ordering::Acquire)
+            }
+            fn translate_to_backing_pa(&self, pa: u64) -> Option<u64> {
+                self.0.translate_calls.fetch_add(1, Ordering::Relaxed);
+                let bp = *self.0.page_map.read().get(&(pa / COMPUTE_CBUF_PAGE_SIZE))?;
+                Some(bp * COMPUTE_CBUF_PAGE_SIZE + (pa & (COMPUTE_CBUF_PAGE_SIZE - 1)))
+            }
+        }
+
+        let mut backing = vec![0u8; 8 * COMPUTE_CBUF_PAGE_SIZE as usize];
+        for bp in 0..8usize {
+            let base = bp * (COMPUTE_CBUF_PAGE_SIZE as usize);
+            for w in 0..(COMPUTE_CBUF_PAGE_SIZE as usize / 4) {
+                let val = (((bp as i32) + 1) << 20) | (w as i32);
+                backing[base + w * 4..base + w * 4 + 4].copy_from_slice(&val.to_le_bytes());
+            }
+        }
+        let mut init_map = HashMap::new();
+        init_map.insert(1, 0);
+        init_map.insert(2, 1);
+        init_map.insert(3, 2);
+        init_map.insert(4, 3);
+        init_map.insert(5, 4);
+
+        let (renderer, dummy_phys, context) = make_test_deps(0x10000);
+        let state = Arc::new(RemappableState {
+            backing,
+            page_map: parking_lot::RwLock::new(init_map),
+            cpu_remap_gen: AtomicU64::new(1),
+            translate_calls: AtomicUsize::new(0),
+        });
+        let backing_host = Some((state.backing.as_ptr() as usize, state.backing.len()));
+        let mm = MemoryManager::new(Box::new(RemappableBackedPhys(Arc::clone(&state))));
+        for p in 1..=5u64 {
+            mm.map(
+                p * COMPUTE_CBUF_PAGE_SIZE,
+                p * COMPUTE_CBUF_PAGE_SIZE,
+                COMPUTE_CBUF_PAGE_SIZE,
+                PteKind::Pitch,
+            );
+        }
+        let mut bc = BufferCache::new(renderer, dummy_phys, context);
+        let mut bm = BufferManager::new();
+        for slot in 0..4usize {
+            bm.set_compute_uniform_buffer(
+                &mut bc,
+                &mm,
+                slot,
+                ((slot as u64) + 1) * COMPUTE_CBUF_PAGE_SIZE,
+                COMPUTE_CBUF_PAGE_SIZE,
+            );
+        }
+
+        let mut page_cache = PersistentComputeCbufPageCache::new();
+
+        // Dispatch 1: warms 4 slots -> 4 `translate_to_backing_pa` calls.
+        page_cache.prepare(&bm, &mm, backing_host);
+        {
+            let reader = ComputeCbufReader::new_with_cache(
+                &bm,
+                &mm,
+                &[],
+                u32::MAX,
+                u32::MAX,
+                backing_host,
+                &mut page_cache,
+            );
+            for slot in 0..4i32 {
+                assert_eq!(reader.read_word(0, slot, 5), ((slot + 1) << 20) | 5);
+            }
+        }
+        assert_eq!(state.translate_calls.load(Ordering::Relaxed), 4);
+
+        // Dispatch 2: brand new `ComputeCbufReader` reusing `page_cache` -> 0 new translates!
+        page_cache.prepare(&bm, &mm, backing_host);
+        {
+            let reader = ComputeCbufReader::new_with_cache(
+                &bm,
+                &mm,
+                &[],
+                u32::MAX,
+                u32::MAX,
+                backing_host,
+                &mut page_cache,
+            );
+            for slot in 0..4i32 {
+                assert_eq!(reader.read_word(0, slot, 19), ((slot + 1) << 20) | 0x13);
+            }
+        }
+        assert_eq!(
+            state.translate_calls.load(Ordering::Relaxed),
+            4,
+            "persistent ComputeCbufReader cache must avoid repeat translate_to_backing_pa across dispatches"
+        );
+
+        // Rebind CB slot 2 -> bumps `compute_uniform_slot_generation(2)`:
+        // ONLY slot 2 re-translates (1 call); slots 0, 1, 3 stay cached!
+        bm.set_compute_uniform_buffer(
+            &mut bc,
+            &mm,
+            2,
+            5 * COMPUTE_CBUF_PAGE_SIZE,
+            COMPUTE_CBUF_PAGE_SIZE,
+        );
+        page_cache.prepare(&bm, &mm, backing_host);
+        {
+            let reader = ComputeCbufReader::new_with_cache(
+                &bm,
+                &mm,
+                &[],
+                u32::MAX,
+                u32::MAX,
+                backing_host,
+                &mut page_cache,
+            );
+            assert_eq!(reader.read_word(0, 0, 3), (1 << 20) | 3);
+            assert_eq!(reader.read_word(0, 1, 3), (2 << 20) | 3);
+            assert_eq!(reader.read_word(0, 2, 3), (5 << 20) | 3);
+            assert_eq!(reader.read_word(0, 3, 3), (4 << 20) | 3);
+        }
+        assert_eq!(
+            state.translate_calls.load(Ordering::Relaxed),
+            5,
+            "rebinding slot 2 must invalidate only slot 2"
+        );
+
+        // Remapping CPU page 1 -> backing frame 7 and bumping `cpu_remap_gen`
+        // must invalidate the persistent cache and observe frame 7 immediately.
+        state.page_map.write().insert(1, 7);
+        state.cpu_remap_gen.store(2, Ordering::Release);
+        page_cache.prepare(&bm, &mm, backing_host);
+        {
+            let reader = ComputeCbufReader::new_with_cache(
+                &bm,
+                &mm,
+                &[],
+                u32::MAX,
+                u32::MAX,
+                backing_host,
+                &mut page_cache,
+            );
+            assert_eq!(reader.read_word(0, 0, 9), (8 << 20) | 9);
+        }
+        assert_eq!(state.translate_calls.load(Ordering::Relaxed), 6);
+    }
+
+    #[test]
+    fn sb_snap_keyed_set_ping_pong_retains_both_variants_with_two_ways() {
+        const { assert!(SB_SNAP_WAYS == 2) };
+
+        let prog_ptr = 0x0000_7FF0_1234_5600usize;
+        let mut descs_a = [[0u8; 16]; TOTAL_CP_STORAGE_BUFFERS];
+        let mut descs_b = [[0u8; 16]; TOTAL_CP_STORAGE_BUFFERS];
+        descs_a[0] = [
+            0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0, 0, 0, 0,
+        ];
+        descs_a[1] = [
+            0x00, 0x20, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0, 0, 0, 0,
+        ];
+        descs_b[0] = descs_a[1];
+        descs_b[1] = descs_a[0];
+
+        let hash_a = sb_snap_quick_desc_hash(0b11, 2, &descs_a);
+        let hash_b = sb_snap_quick_desc_hash(0b11, 2, &descs_b);
+        assert_ne!(hash_a, 0);
+        assert_ne!(hash_b, 0);
+        assert_ne!(hash_a, hash_b);
+
+        let mut table: Vec<[SbSnapWay; SB_SNAP_WAYS]> = (0..SB_SNAP_SETS)
+            .map(|_| std::array::from_fn(|_| SbSnapWay::empty()))
+            .collect();
+        let set_a = sb_snap_keyed_set_idx(prog_ptr, hash_a);
+        let set_b = sb_snap_keyed_set_idx(prog_ptr, hash_b);
+        let stamp = SbSnapStamp {
+            remap_gen: 1,
+            desc_count: 2,
+        };
+
+        // Insert variant A then variant B (whether they land in distinct sets or
+        // collide in the same 2-way set, both must survive ping-pong `A -> B -> A -> B`).
+        promote_sb_snap_way(&mut table[set_a], SB_SNAP_WAYS - 1);
+        table[set_a][0].stamp = stamp;
+        table[set_a][0].desc_hash = hash_a;
+        table[set_a][0].valid_mask = 0b11;
+        table[set_a][0].descs[..2].copy_from_slice(&descs_a[..2]);
+
+        promote_sb_snap_way(&mut table[set_b], SB_SNAP_WAYS - 1);
+        table[set_b][0].stamp = stamp;
+        table[set_b][0].desc_hash = hash_b;
+        table[set_b][0].valid_mask = 0b11;
+        table[set_b][0].descs[..2].copy_from_slice(&descs_b[..2]);
+
+        for _ in 0..4 {
+            let hit_a = table[set_a]
+                .iter()
+                .position(|w| {
+                    w.stamp == stamp && w.desc_hash == hash_a && w.descs[..2] == descs_a[..2]
+                })
+                .expect("variant A must remain resident on ping-pong");
+            promote_sb_snap_way(&mut table[set_a], hit_a);
+
+            let hit_b = table[set_b]
+                .iter()
+                .position(|w| {
+                    w.stamp == stamp && w.desc_hash == hash_b && w.descs[..2] == descs_b[..2]
+                })
+                .expect("variant B must remain resident on ping-pong");
+            promote_sb_snap_way(&mut table[set_b], hit_b);
+        }
+    }
+
+    #[test]
+    fn collect_bindings_cb_slot_mask_excludes_arrays_and_sampler_only() {
+        use crate::image::{FormatInfo, TextureBindingInfo};
+        use ryujinx_graphics_gal::Target;
+        use ryujinx_graphics_shader::enums::TextureUsageFlags;
+
+        // Single texture on CB 1, bindless array on CB 3, sampler-only on CB 5.
+        let bindings = [
+            TextureBindingInfo::new(
+                Target::Texture2D,
+                FormatInfo::INVALID,
+                0,
+                0,
+                1,
+                1,
+                4,
+                TextureUsageFlags::empty(),
+            ),
+            TextureBindingInfo::new(
+                Target::Texture2D,
+                FormatInfo::INVALID,
+                0,
+                1,
+                16,
+                3,
+                8,
+                TextureUsageFlags::empty(),
+            ),
+            TextureBindingInfo::new_sampler_only(
+                Target::Texture2D,
+                0,
+                2,
+                1,
+                5,
+                12,
+                TextureUsageFlags::empty(),
+            ),
+        ];
+        assert_eq!(
+            collect_bindings_cb_slot_mask(&bindings, None, 0),
+            1u32 << 1,
+            "single-slot CB mask must exclude array_length > 1 and is_sampler_only"
+        );
+        assert_eq!(
+            collect_bindings_cb_slot_mask_filtered(&bindings, None, 0, false),
+            (1u32 << 3) | (1u32 << 5),
+            "extra CB mask must retain array and sampler-only slots for QMDv3 lazy CB binding"
+        );
     }
 }

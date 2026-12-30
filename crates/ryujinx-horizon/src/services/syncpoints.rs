@@ -14,9 +14,9 @@
 
 use std::sync::Arc;
 
-/// Called with a syncpoint id right after that syncpoint's counter advanced,
+/// Called with `(id, value)` right after that syncpoint's counter advanced,
 /// before the waiters it releases are woken.
-pub type IncrementObserver = Arc<dyn Fn(usize) + Send + Sync>;
+pub type IncrementObserver = Arc<dyn Fn(usize, u32) + Send + Sync>;
 
 /// The number of hardware syncpoints exposed by the GPU.
 pub const MAX_SYNCPOINTS: usize = 192;

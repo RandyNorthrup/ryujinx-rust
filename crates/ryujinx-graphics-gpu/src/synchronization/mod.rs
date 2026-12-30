@@ -14,7 +14,7 @@ pub use sync_action_handler::SyncActionHandler;
 pub use synchronization_manager::{
     MAX_HARDWARE_SYNCPOINTS, SynchronizationManager, SyncpointObserver,
 };
-pub use syncpoint::Syncpoint;
+pub use syncpoint::{IncrementRun, Syncpoint, SyncpointOrigin};
 pub use syncpoint_waiter_handle::SyncpointWaiterHandle;
 
 /// Base GPU virtual address of the Tegra Orin / Switch 2 user-mode syncpoint

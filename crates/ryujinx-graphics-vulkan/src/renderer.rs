@@ -14,10 +14,14 @@
 #![allow(clippy::wildcard_imports)] // The GAL Renderer trait references many types.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 
+use ash::vk;
 use ryujinx_graphics_gal::*;
 
 use crate::buffer::BufferRegistry;
+use crate::cb_pool::ReadbackWatchSignal;
 use crate::device::VulkanDevice;
 use crate::pipeline::VulkanPipeline;
 use crate::resources::{VulkanCounterEvent, VulkanImageArray, VulkanTextureArray, VulkanWindow};
@@ -29,6 +33,25 @@ pub struct VulkanRenderer {
     pipeline: VulkanPipeline,
     window: Arc<VulkanWindow>,
     buffers: Arc<BufferRegistry>,
+    readback_watch: Arc<ReadbackWatchSignal>,
+    readback_watcher_started: AtomicBool,
+    readback_watcher: parking_lot::Mutex<Option<JoinHandle<()>>>,
+}
+
+/// Create a program, and compile it right away if the game needs it for the first time
+/// rather than while its shader cache is loaded. Programs that use `HMMA` are left out:
+/// they take some drivers 20 s each, and most of them are replaced and never run.
+fn create_program(
+    device: &Arc<VulkanDevice>,
+    shaders: &[ShaderSource],
+    info: &ShaderInfo,
+) -> VulkanProgram {
+    let program = VulkanProgram::new_with_info(Arc::clone(device), shaders, Some(info))
+        .expect("create program");
+    if !info.from_cache && !info.uses_hmma {
+        program.compile_for_first_dispatch();
+    }
+    program
 }
 
 impl VulkanRenderer {
@@ -52,14 +75,65 @@ impl VulkanRenderer {
     }
 
     fn from_device(device: VulkanDevice) -> Self {
+        let caps = device.dynamic_state_caps();
+        tracing::info!(
+            device = device.device_name(),
+            dynamic_rendering = device.dynamic_rendering_supported(),
+            dr_unused_attachments = device.dynamic_rendering_unused_attachments_supported(),
+            gpl = device.graphics_pipeline_library_supported(),
+            vids = caps.vids,
+            eds1 = caps.eds1,
+            eds2 = caps.eds2,
+            eds2_logic_op = caps.eds2_logic_op,
+            eds2_patch_cp = caps.eds2_patch_control_points,
+            eds3_bits = format_args!("{:#05x}", caps.eds3.bits()),
+            dyn_topo_unrestricted = caps.dynamic_topology_unrestricted,
+            persistent_optimal_layouts = crate::texture::PERSISTENT_OPTIMAL_LAYOUTS_ACTIVE,
+            "Vulkan backend initialized"
+        );
         let device = Arc::new(device);
         let buffers = Arc::new(BufferRegistry::default());
         buffers.attach_device(&device);
+        let readback_watch = device.recorder().readback_watch_signal();
         Self {
             pipeline: VulkanPipeline::new(Arc::clone(&device), Arc::clone(&buffers)),
             window: Arc::new(VulkanWindow::new(Arc::clone(&device))),
             buffers,
+            readback_watch,
+            readback_watcher_started: AtomicBool::new(false),
+            readback_watcher: parking_lot::Mutex::new(None),
             device,
+        }
+    }
+
+    /// Start the thread that retires readback snapshots as soon as the GPU is done
+    /// with them, unless it is already running. Without a timeline semaphore to
+    /// wait on, the command recorder polls for them instead.
+    fn ensure_readback_watcher(&self) {
+        if self.device.timeline_semaphore() == vk::Semaphore::null()
+            || self.readback_watcher_started.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let device = Arc::downgrade(&self.device);
+        let signal = Arc::clone(&self.readback_watch);
+        match std::thread::Builder::new()
+            .name("vk-readback-watch".to_owned())
+            .spawn(move || crate::cb_pool::watch_retired_readbacks(&device, &signal))
+        {
+            Ok(watcher) => *self.readback_watcher.lock() = Some(watcher),
+            // Snapshots still retire at the next frame or guest sync wait.
+            Err(err) => tracing::warn!(?err, "failed to start the readback watcher"),
+        }
+    }
+
+    /// Stop the readback watcher and wait for it to exit. Its waits on the GPU
+    /// time out after 50 ms, so this returns promptly even if the GPU hangs.
+    fn join_readback_watcher(&self) {
+        self.readback_watch.stop();
+        let watcher = self.readback_watcher.lock().take();
+        if let Some(watcher) = watcher {
+            let _ = watcher.join();
         }
     }
 
@@ -67,6 +141,11 @@ impl VulkanRenderer {
     #[must_use]
     pub const fn device(&self) -> &Arc<VulkanDevice> {
         &self.device
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffers(&self) -> &BufferRegistry {
+        &self.buffers
     }
 
     /// Shared handle to the presentation window (used by the windowing host to
@@ -112,6 +191,24 @@ impl VulkanRenderer {
         self.device.extended_dynamic_state2_supported()
     }
 
+    /// Returns whether Vulkan 1.3 / `VK_KHR_dynamic_rendering` is active.
+    #[must_use]
+    pub fn dynamic_rendering_supported(&self) -> bool {
+        self.device.dynamic_rendering_supported()
+    }
+
+    /// Returns whether `VK_EXT_vertex_input_dynamic_state` (VIDS) is active.
+    #[must_use]
+    pub fn vertex_input_dynamic_state_supported(&self) -> bool {
+        self.device.vertex_input_dynamic_state_supported()
+    }
+
+    /// Returns the enabled `VK_EXT_extended_dynamic_state3` feature bitmask.
+    #[must_use]
+    pub fn eds3_features_bits(&self) -> u32 {
+        self.device.eds3_features().bits()
+    }
+
     /// Returns whether `VK_EXT_memory_budget` live VRAM telemetry is active.
     #[must_use]
     pub fn memory_budget_supported(&self) -> bool {
@@ -127,21 +224,33 @@ impl VulkanRenderer {
         &self,
     ) -> ryujinx_graphics_gal::multithreading::DirectBackendHooks {
         let dev_wait = Arc::clone(&self.device);
+        let dev_waiter = Arc::clone(&self.device);
         let dev_cur = Arc::clone(&self.device);
         let dev_bg = Arc::clone(&self.device);
         let dev_vram = Arc::clone(&self.device);
         let dev_spill = Arc::clone(&self.device);
+        let dev_free = Arc::clone(&self.device);
         let dev_fg_pso = Arc::clone(&self.device);
+        let dev_counters = Arc::clone(&self.device);
+        let dev_claim = Arc::clone(&self.device);
+        let dev_gen = Arc::clone(&self.device);
         let dev_flush = Arc::clone(&self.device);
         let dev_shutdown = Arc::clone(&self.device);
         let dev_finish = Arc::clone(&self.device);
+        let readback_watch = Arc::clone(&self.readback_watch);
+        let readback_poll = Arc::clone(&self.readback_watch);
         let bufs_read = Arc::clone(&self.buffers);
         let bufs_bda = Arc::clone(&self.buffers);
+        let bufs_stream = Arc::clone(&self.buffers);
         ryujinx_graphics_gal::multithreading::DirectBackendHooks {
             wait_sync: Arc::new(move |id| {
                 dev_wait.wait_sync(id);
+                let _ = crate::cb_pool::poll_retired_readbacks(&dev_wait, &readback_poll);
             }),
-            get_current_sync: Arc::new(move || dev_cur.highest_retired_sync_fast()),
+            note_guest_sync_waiter: Arc::new(move |delta| {
+                dev_waiter.note_guest_sync_waiter(delta);
+            }),
+            get_current_sync: Arc::new(move || dev_cur.current_sync_fast()),
             background_action: Arc::new(move |action, always_bg| {
                 if always_bg || dev_bg.async_pipeline_compile() {
                     dev_bg.spawn_background(action);
@@ -154,12 +263,24 @@ impl VulkanRenderer {
                 let size = usize::try_from(size).unwrap_or(0);
                 bufs_read.get_data_synced(handle, offset, size)
             }),
-            get_buffer_device_address: Arc::new(move |handle| bufs_bda.get_device_address(handle)),
+            get_buffer_device_address: Arc::new(move |handle| {
+                bufs_bda.try_get_device_address(handle)
+            }),
+            get_stream_buffer_mapped_ptr: Arc::new(move |handle| {
+                bufs_stream.get_stream_mapped_ptr(handle)
+            }),
             vram_usage_mib: Arc::new(move || dev_vram.vram_usage_mib()),
             vram_spill_bytes: Arc::new(move || dev_spill.vram_spill_bytes()),
+            vram_suballocator_free_bytes: Arc::new(move || dev_free.vram_suballocator_free_bytes()),
             is_foreground_pso_compiling: Arc::new(move || dev_fg_pso.is_foreground_pso_compiling()),
+            has_ready_counters: Arc::new(move || dev_counters.has_ready_counters()),
+            try_claim_counter_update: Arc::new(move || dev_claim.try_claim_counter_update()),
+            resolved_counter_generation: Arc::new(move || dev_gen.resolved_counter_generation()),
             flush_caches: Arc::new(move || dev_flush.save_pipeline_cache_in_background()),
-            begin_shutdown: Arc::new(move || dev_shutdown.begin_shutdown()),
+            begin_shutdown: Arc::new(move || {
+                dev_shutdown.begin_shutdown();
+                readback_watch.stop();
+            }),
             finish_caches: Arc::new(move || dev_finish.finish_pipeline_cache()),
         }
     }
@@ -179,6 +300,10 @@ impl VulkanRenderer {
     ) -> ryujinx_graphics_gal::multithreading::DirectResourceHooks<Self> {
         let tex_device = Arc::clone(&self.device);
         let tex_registry = Arc::clone(&self.buffers);
+        let hinted_device = Arc::clone(&self.device);
+        let hinted_registry = Arc::clone(&self.buffers);
+        let caps_device = Arc::clone(&self.device);
+        let caps_registry = Arc::clone(&self.buffers);
         let sparse_device = Arc::clone(&self.device);
         let sparse_registry = Arc::clone(&self.buffers);
         let sampler_device = Arc::clone(&self.device);
@@ -194,6 +319,19 @@ impl VulkanRenderer {
                     .expect("create texture");
                 texture.with_buffer_registry(Arc::clone(&tex_registry))
             }),
+            create_sampled_texture: Arc::new(move |info| {
+                let device = Arc::clone(&hinted_device);
+                let texture = VulkanTexture::from_create_info_with_hint(device, &info, true)
+                    .expect("create sampled texture");
+                texture.with_buffer_registry(Arc::clone(&hinted_registry))
+            }),
+            create_texture_with_caps: Arc::new(move |info, is_sampled, caps| {
+                let device = Arc::clone(&caps_device);
+                let texture =
+                    VulkanTexture::from_create_info_with_caps(device, &info, is_sampled, caps)
+                        .expect("create texture with caps");
+                texture.with_buffer_registry(Arc::clone(&caps_registry))
+            }),
             create_texture_sparse: Arc::new(move |info| {
                 let texture =
                     VulkanTexture::from_create_info_sparse(Arc::clone(&sparse_device), &info)
@@ -204,8 +342,7 @@ impl VulkanRenderer {
                 VulkanSampler::new(Arc::clone(&sampler_device), &info).expect("create sampler")
             }),
             create_program: Arc::new(move |shaders, info| {
-                VulkanProgram::new_with_info(Arc::clone(&shader_device), shaders, Some(&info))
-                    .expect("create program")
+                create_program(&shader_device, shaders, &info)
             }),
             load_program_binary: Arc::new(move |program_binary, _has_frag, info| {
                 let sources = crate::program::deserialize_program_binary(program_binary);
@@ -250,6 +387,10 @@ impl BackendRenderer for VulkanRenderer {
         &self.pipeline
     }
 
+    fn pipeline_mut(&mut self) -> Option<&mut Self::Pipeline> {
+        Some(&mut self.pipeline)
+    }
+
     fn window(&self) -> &Self::Window {
         &self.window
     }
@@ -271,8 +412,7 @@ impl BackendRenderer for VulkanRenderer {
     // -- Resource creation (functional) --
 
     fn create_program(&self, shaders: &[ShaderSource], info: ShaderInfo) -> Self::Program {
-        VulkanProgram::new_with_info(Arc::clone(&self.device), shaders, Some(&info))
-            .expect("create program")
+        create_program(&self.device, shaders, &info)
     }
 
     fn create_sampler(&self, info: SamplerCreateInfo) -> Self::Sampler {
@@ -282,6 +422,25 @@ impl BackendRenderer for VulkanRenderer {
     fn create_texture(&self, info: TextureCreateInfo) -> Self::Texture {
         let texture = VulkanTexture::from_create_info(Arc::clone(&self.device), &info)
             .expect("create texture");
+        texture.with_buffer_registry(Arc::clone(&self.buffers))
+    }
+
+    fn create_sampled_texture(&self, info: TextureCreateInfo) -> Self::Texture {
+        let device = Arc::clone(&self.device);
+        let texture = VulkanTexture::from_create_info_with_hint(device, &info, true)
+            .expect("create sampled texture");
+        texture.with_buffer_registry(Arc::clone(&self.buffers))
+    }
+
+    fn create_texture_with_caps(
+        &self,
+        info: TextureCreateInfo,
+        is_sampled: bool,
+        caps: TextureHostCaps,
+    ) -> Self::Texture {
+        let device = Arc::clone(&self.device);
+        let texture = VulkanTexture::from_create_info_with_caps(device, &info, is_sampled, caps)
+            .expect("create texture with caps");
         texture.with_buffer_registry(Arc::clone(&self.buffers))
     }
 
@@ -328,7 +487,7 @@ impl BackendRenderer for VulkanRenderer {
     }
 
     fn get_current_sync(&self) -> u64 {
-        self.device.recorder().current_sync()
+        self.device.current_sync_fast()
     }
 
     // -- Sync / lifecycle hooks --
@@ -342,12 +501,90 @@ impl BackendRenderer for VulkanRenderer {
     fn update_counters(&self) {
         self.pipeline.update_counters();
     }
-    fn pre_frame(&self) {}
+    fn has_ready_counters(&self) -> bool {
+        self.device.has_ready_counters()
+    }
+    fn resolved_counter_generation(&self) -> u64 {
+        self.device.resolved_counter_generation()
+    }
+    fn pre_frame(&self) {
+        let _ = crate::cb_pool::poll_retired_readbacks(&self.device, &self.readback_watch);
+    }
+    fn strict_flush_idle_timeout(&self) -> Option<std::time::Duration> {
+        // Polled between batches, so it must not take the recorder lock.
+        if self.device.strict_flush_pending_fast()
+            || (self.device.waiting_sync_threads_fast() > 0
+                && (self.device.active_slot_has_work_fast()
+                    || self.device.active_slot_has_readbacks_fast()))
+        {
+            Some(std::time::Duration::from_micros(300))
+        } else if self.device.active_slot_has_readbacks_fast() {
+            Some(crate::cb_pool::READBACK_IDLE_FLUSH_INTERVAL)
+        } else if self.device.idle_kick_eligible_fast() {
+            Some(std::time::Duration::from_millis(2))
+        } else {
+            None
+        }
+    }
+    fn flush_overdue_strict_sync(&self) {
+        self.device
+            .recorder()
+            .flush_deferred_readback_or_strict(&self.device);
+    }
     fn reset_counter(&self, counter_type: CounterType) {
         self.pipeline.reset_counter(counter_type);
     }
     fn wait_sync(&self, id: u64) {
         self.device.wait_sync(id);
+        let _ = crate::cb_pool::poll_retired_readbacks(&self.device, &self.readback_watch);
+    }
+    fn note_guest_sync_waiter(&self, delta: i32) {
+        self.device.note_guest_sync_waiter(delta);
+    }
+    fn snapshot_buffer_for_readback(
+        &self,
+        handle: BufferHandle,
+        offset: usize,
+        size: usize,
+        sync_id: u64,
+        on_retire: Box<dyn FnOnce(&[u8]) + Send>,
+    ) -> bool {
+        if self.device.is_shutting_down()
+            || handle == BufferHandle::NULL
+            || size > crate::cb_pool::READBACK_MAX_SNAPSHOT_BYTES
+        {
+            return false;
+        }
+        if size == 0 {
+            // The caller reads the buffer itself once `sync_id` is done, and only wants
+            // what was recorded for it to be submitted as early as a snapshot.
+            self.device
+                .recorder()
+                .note_direct_readback(&self.device, sync_id);
+            return false;
+        }
+        let Some((vk_buf, buf_size)) = self.buffers.vk_buffer_and_size(handle) else {
+            return false;
+        };
+        if offset.checked_add(size).is_none_or(|end| end > buf_size) {
+            return false;
+        }
+        let tracked = self.device.recorder().snapshot_buffer_for_readback_tracked(
+            &self.device,
+            vk_buf,
+            offset,
+            size,
+            sync_id,
+            on_retire,
+        );
+        if let Some((copy_sub_id, retired)) = tracked {
+            self.ensure_readback_watcher();
+            self.buffers
+                .mark_ranges_used(&[(handle, offset, size)], copy_sub_id, retired);
+            true
+        } else {
+            false
+        }
     }
     fn set_interrupt_action(&self, _action: Box<Self::InterruptAction>) {}
 
@@ -356,15 +593,19 @@ impl BackendRenderer for VulkanRenderer {
     }
 
     fn flush_caches(&self) {
-        self.device.save_pipeline_cache();
+        if !self.device.finish_startup_lookup() {
+            self.device.save_pipeline_cache();
+        }
     }
 
     fn begin_shutdown(&self) {
         self.device.begin_shutdown();
+        self.readback_watch.stop();
     }
 
     fn shutdown(&self) {
         self.device.begin_shutdown();
+        self.join_readback_watcher();
         self.device.finish_pipeline_cache();
     }
 
@@ -381,6 +622,10 @@ impl BackendRenderer for VulkanRenderer {
 
     fn vram_spill_bytes(&self) -> u64 {
         self.device.vram_spill_bytes()
+    }
+
+    fn vram_suballocator_free_bytes(&self) -> u64 {
+        self.device.vram_suballocator_free_bytes()
     }
 
     fn is_foreground_pso_compiling(&self) -> bool {
@@ -429,11 +674,59 @@ impl BackendRenderer for VulkanRenderer {
             return;
         }
         let offset = usize::try_from(offset).unwrap_or(0);
-        self.buffers.set_data(buffer, offset, data);
+        self.buffers
+            .set_data_with_device(Some(&self.device), buffer, offset, data);
+    }
+
+    fn set_buffer_data_engine(&self, buffer: BufferHandle, offset: i32, data: &[u8]) {
+        if self.device.is_shutting_down() {
+            return;
+        }
+        let offset = usize::try_from(offset).unwrap_or(0);
+        self.buffers
+            .set_data_engine(Some(&self.device), buffer, offset, data);
+    }
+
+    fn set_buffer_data_cpu_sync(&self, buffer: BufferHandle, offset: i32, data: &[u8]) {
+        if self.device.is_shutting_down() {
+            return;
+        }
+        let offset = usize::try_from(offset).unwrap_or(0);
+        self.buffers
+            .set_data_cpu_sync(Some(&self.device), buffer, offset, data);
+    }
+
+    fn set_buffer_data_batch_cpu_sync(&self, buffer: BufferHandle, spans: &[(i32, &[u8])]) {
+        if self.device.is_shutting_down() {
+            return;
+        }
+        self.buffers
+            .set_data_batch_cpu_sync(Some(&self.device), buffer, spans);
+    }
+
+    fn set_buffer_data_ubo_inline(&self, buffer: BufferHandle, offset: i32, data: &[u8]) {
+        if self.device.is_shutting_down() {
+            return;
+        }
+        let offset = usize::try_from(offset).unwrap_or(0);
+        self.buffers
+            .set_data_ubo_inline(Some(&self.device), buffer, offset, data);
+    }
+
+    fn all_buffers_are_host_visible(&self) -> bool {
+        self.device.all_buffers_are_host_visible()
+    }
+
+    fn host_buffers_are_cached(&self) -> bool {
+        self.device.host_buffers_are_cached()
     }
 
     fn get_buffer_device_address(&self, buffer: BufferHandle) -> u64 {
         self.buffers.get_device_address(buffer)
+    }
+
+    fn get_stream_buffer_mapped_ptr(&self, buffer: BufferHandle) -> Option<(usize, usize, bool)> {
+        self.buffers.get_stream_mapped_ptr(buffer)
     }
 
     fn create_buffer_from_host_memory(&self, host_ptr: usize, size: i32) -> BufferHandle {
@@ -467,6 +760,7 @@ impl BackendRenderer for VulkanRenderer {
 
 impl Drop for VulkanRenderer {
     fn drop(&mut self) {
+        self.join_readback_watcher();
         // Nothing is dispatched anymore, so do not start further compute compiles while
         // the remaining resources are released.
         self.device.compute_prewarm().cancel();
@@ -482,6 +776,72 @@ mod tests {
         BackendRenderer, DepthStencilMode, Format, SwizzleComponent, Target, Texture as _,
         TextureCreateInfo,
     };
+
+    #[test]
+    fn new_compute_programs_are_compiled_without_a_dispatch() {
+        use ryujinx_graphics_gal::{
+            Program as _, ResourceDescriptor, ResourceDescriptorCollection, ResourceLayout,
+            ResourceStages, ResourceType, ShaderInfo, ShaderSource, ShaderStage, TargetLanguage,
+        };
+        let Ok(renderer) = VulkanRenderer::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let bytes: Vec<u8> = crate::shaders::FILL_COMP_SPV
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        let sources = [ShaderSource {
+            code: None,
+            binary_code: Some(bytes),
+            stage: ShaderStage::Compute,
+            language: TargetLanguage::Spirv,
+        }];
+        let info = |from_cache| ShaderInfo {
+            fragment_output_map: 0,
+            resource_layout: ResourceLayout {
+                sets: vec![ResourceDescriptorCollection {
+                    descriptors: vec![ResourceDescriptor {
+                        binding: 0,
+                        count: 1,
+                        resource_type: ResourceType::StorageBuffer,
+                        stages: ResourceStages::COMPUTE,
+                    }],
+                }],
+                set_usages: Vec::new(),
+            },
+            pipeline_state: None,
+            from_cache,
+            uses_hmma: false,
+        };
+        let compiled = || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while renderer.device.compute_prewarm().has_active_workers() {
+                assert!(std::time::Instant::now() < deadline, "workers finish");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            renderer.device.pipeline_stats().0
+        };
+
+        // The loader decides itself what to do with programs of the disk cache.
+        let cached = renderer.create_program(&sources, info(true));
+        let restored = renderer.load_program_binary(&cached.get_binary(), false, info(true));
+        // These are most likely replaced instead of dispatched.
+        let hmma_info = ShaderInfo {
+            uses_hmma: true,
+            ..info(false)
+        };
+        let hmma = renderer.create_program(&sources, hmma_info);
+        assert_eq!(compiled(), 0);
+
+        let new = renderer.create_program(&sources, info(false));
+        assert_eq!(compiled(), 1);
+        // The threaded renderer creates its programs through these instead.
+        let hooks = renderer.direct_resource_hooks();
+        let direct = (hooks.create_program)(&sources, info(false));
+        assert_eq!(compiled(), 2);
+        drop((cached, restored, hmma, new, direct, hooks));
+    }
 
     #[test]
     fn renderer_creates_a_real_texture() {

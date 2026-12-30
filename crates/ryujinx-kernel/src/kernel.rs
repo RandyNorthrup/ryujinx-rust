@@ -18,21 +18,27 @@
     clippy::cast_possible_wrap
 )]
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::any::Any;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use parking_lot::Mutex as PlMutex;
+
 use crate::memory::{
-    KCodeMemory, KMemoryManager, KMemoryPermission, KMemoryRegionManager, KPageList, KSharedMemory,
-    KTransferMemory, MemoryAttribute, MemoryState, PAGE_SIZE, PageTableBackend,
+    KCodeMemory, KMemoryManager, KMemoryPermission, KMemoryRegionManager, KPageList, KPageTable,
+    KSharedMemory, KTransferMemory, MemoryAttribute, MemoryState, PAGE_SIZE, PageTableBackend,
 };
+use crate::process::process::ProcessMemoryAccounting;
 use crate::process::{
     KObjectId, KProcess, KProcessCapabilities, ProcessState, SELF_PROCESS_HANDLE,
     SELF_THREAD_HANDLE,
 };
+use crate::threading::fast_collections::{FastIntMap, FastIntSet, InlineWaiters};
 use crate::threading::wait_result::WaitKind;
 use crate::threading::{
-    ArbitrationType, KAddressArbiter, KEvent, KScheduler, KThread, PRIORITIES_COUNT, ThreadId,
-    ThreadSchedState, WaitResultSlot,
+    ArbitrationType, KAddressArbiter, KEvent, KScheduler, KThread, PRIORITIES_COUNT, SyncTable,
+    ThreadId, ThreadSchedState, WaitResultSlot,
 };
 
 /// `svcCreateThread` cpuid sentinel meaning "use the process's default core"
@@ -370,15 +376,482 @@ impl std::fmt::Debug for SignalHook {
     }
 }
 
+/// Lock-decoupled handle to a process's page table, shared physical memory
+/// pool, and atomic memory accounting.
+///
+/// Allows pure memory-management SVCs (`0x01..0x06`, `0x2A..0x2D`, `0x5A`,
+/// `0x5B`, `0x5F`, `0x80`, `0x90`, `0x91`) to perform `BTreeMap` updates and
+/// host `mmap`/`munmap`/`mprotect` syscalls without ever contending on the
+/// global [`KernelContext`] scheduler lock.
+#[derive(Debug)]
+pub struct ProcessMemoryHandle {
+    page_table: KPageTable,
+    memory_manager: Arc<PlMutex<KMemoryManager>>,
+    accounting: Arc<ProcessMemoryAccounting>,
+}
+
+impl Clone for ProcessMemoryHandle {
+    fn clone(&self) -> Self {
+        Self {
+            page_table: self.page_table.shared_clone(),
+            memory_manager: Arc::clone(&self.memory_manager),
+            accounting: Arc::clone(&self.accounting),
+        }
+    }
+}
+
+impl ProcessMemoryHandle {
+    /// Returns `true` if `number` is a pure memory-management SVC that can run
+    /// directly through [`Self::handle_memory_svc`] without touching
+    /// [`KernelContext`], `ServerManager`, `space`, or `exit`.
+    #[inline]
+    #[must_use]
+    pub const fn is_decoupled_memory_svc(number: u32) -> bool {
+        matches!(
+            number,
+            svc::SET_HEAP_SIZE
+                | svc::SET_MEMORY_PERMISSION
+                | svc::SET_MEMORY_ATTRIBUTE
+                | svc::MAP_MEMORY
+                | svc::UNMAP_MEMORY
+                | svc::QUERY_MEMORY
+                | svc::MAP_PHYSICAL_MEMORY_UNSAFE
+                | svc::UNMAP_PHYSICAL_MEMORY_UNSAFE
+                | svc::MAP_PHYSICAL_MEMORY
+                | svc::UNMAP_PHYSICAL_MEMORY
+                | svc::FLUSH_ENTIRE_DATA_CACHE
+                | svc::FLUSH_DATA_CACHE
+                | svc::FLUSH_PROCESS_DATA_CACHE
+                | svc::SET_GPU_MEMORY_ATTRIBUTE
+                | svc::MAP_INSECURE_MEMORY
+                | svc::UNMAP_INSECURE_MEMORY
+        )
+    }
+
+    /// Grows or shrinks the process heap to `new_size` (`svcSetHeapSize`),
+    /// strictly obeying lock order `page_table -> memory_manager`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an HOS kernel result code (`INVALID_SIZE`, `OUT_OF_MEMORY`, or a
+    /// page-table backend error).
+    pub fn set_heap_size(&self, new_size: u64) -> Result<u64, ryujinx_horizon_common::Result> {
+        use ryujinx_horizon_common::kernel_result;
+
+        if (new_size & (PAGE_SIZE - 1)) != 0 || new_size >= (1u64 << 34) {
+            return Err(kernel_result::INVALID_SIZE);
+        }
+
+        let layout = self.page_table.layout();
+        let heap_base = layout.heap_region_start;
+        let heap_capacity = layout
+            .heap_region_end
+            .saturating_sub(layout.heap_region_start);
+        if new_size > heap_capacity {
+            return Err(kernel_result::OUT_OF_MEMORY);
+        }
+
+        let res = self.page_table.update_heap_locked(
+            heap_base,
+            &self.accounting.heap_size,
+            new_size,
+            |pages| {
+                self.memory_manager
+                    .lock()
+                    .region_mut(0)
+                    .ok_or(kernel_result::OUT_OF_MEMORY)?
+                    .allocate_pages(pages)
+                    .map_err(|_| kernel_result::OUT_OF_MEMORY)
+            },
+        );
+        match res {
+            Ok(Some(freed)) => {
+                if !freed.is_empty() {
+                    let mut mm = self.memory_manager.lock();
+                    for node in freed.nodes() {
+                        mm.decrement_pages_reference_count(node.address, node.pages_count);
+                    }
+                    drop(mm);
+                }
+                Ok(heap_base)
+            }
+            Ok(None) => Ok(heap_base),
+            Err((err, Some(allocated))) => {
+                let mut mm = self.memory_manager.lock();
+                for node in allocated.nodes() {
+                    mm.decrement_pages_reference_count(node.address, node.pages_count);
+                }
+                drop(mm);
+                Err(err)
+            }
+            Err((err, None)) => Err(err),
+        }
+    }
+
+    /// Validates arguments for `svcMapPhysicalMemory` / `svcUnmapPhysicalMemory`
+    /// and their unsafe/insecure variants.
+    fn validate_physical_memory_args(
+        &self,
+        address: u64,
+        size: u64,
+        require_system_resource: bool,
+    ) -> Result<(), ryujinx_horizon_common::Result> {
+        use ryujinx_horizon_common::kernel_result;
+        if address % PAGE_SIZE != 0 {
+            return Err(kernel_result::INVALID_ADDRESS);
+        }
+        if size == 0 || size % PAGE_SIZE != 0 {
+            return Err(kernel_result::INVALID_SIZE);
+        }
+        let Some(end_addr) = address.checked_add(size) else {
+            return Err(kernel_result::INVALID_MEM_RANGE);
+        };
+        if require_system_resource
+            && self.accounting.system_resource_size.load(Ordering::Acquire) == 0
+        {
+            return Err(kernel_result::INVALID_STATE);
+        }
+        let layout = self.page_table.layout();
+        let inside_addr_space =
+            address >= layout.addr_space_start && end_addr <= layout.addr_space_end;
+        let inside_alias_region =
+            address >= layout.alias_region_start && end_addr <= layout.alias_region_end;
+        if !inside_addr_space || !inside_alias_region {
+            return Err(kernel_result::INVALID_MEM_RANGE);
+        }
+        Ok(())
+    }
+
+    /// Single-pass `svcMapPhysicalMemory` (`0x2C`, `0x2A`, `0x90`), strictly
+    /// obeying lock order `page_table -> memory_manager`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an HOS kernel result code on validation, OOM, or backend failure.
+    pub fn map_physical_memory(
+        &self,
+        address: u64,
+        size: u64,
+        require_system_resource: bool,
+    ) -> Result<(), ryujinx_horizon_common::Result> {
+        use ryujinx_horizon_common::kernel_result;
+        self.validate_physical_memory_args(address, size, require_system_resource)?;
+        let mut pt = self.page_table.shared_clone();
+        match pt.map_physical_memory_fused(address, size, |pages| {
+            self.memory_manager
+                .lock()
+                .region_mut(0)
+                .ok_or(kernel_result::OUT_OF_MEMORY)?
+                .allocate_pages(pages)
+                .map_err(|_| kernel_result::OUT_OF_MEMORY)
+        }) {
+            Ok(mapped_pages) => {
+                if mapped_pages > 0 {
+                    self.accounting
+                        .physical_memory_size
+                        .fetch_add(mapped_pages.saturating_mul(PAGE_SIZE), Ordering::AcqRel);
+                }
+                Ok(())
+            }
+            Err((err, Some(allocated))) => {
+                let mut mm = self.memory_manager.lock();
+                for node in allocated.nodes() {
+                    mm.decrement_pages_reference_count(node.address, node.pages_count);
+                }
+                drop(mm);
+                Err(err)
+            }
+            Err((err, None)) => Err(err),
+        }
+    }
+
+    /// Single-pass `svcUnmapPhysicalMemory` (`0x2D`, `0x2B`, `0x91`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an HOS kernel result code on validation or backend failure.
+    pub fn unmap_physical_memory(
+        &self,
+        address: u64,
+        size: u64,
+        require_system_resource: bool,
+    ) -> Result<(), ryujinx_horizon_common::Result> {
+        self.validate_physical_memory_args(address, size, require_system_resource)?;
+        let mut pt = self.page_table.shared_clone();
+        let (freed, unmapped_pages) = pt.unmap_physical_memory_with_count(address, size)?;
+        if unmapped_pages > 0 {
+            let delta = unmapped_pages.saturating_mul(PAGE_SIZE);
+            let mut cur = self.accounting.physical_memory_size.load(Ordering::Acquire);
+            loop {
+                let next = cur.saturating_sub(delta);
+                match self.accounting.physical_memory_size.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => cur = observed,
+                }
+            }
+        }
+        if !freed.is_empty() {
+            let mut mm = self.memory_manager.lock();
+            for node in freed.nodes() {
+                mm.decrement_pages_reference_count(node.address, node.pages_count);
+            }
+            drop(mm);
+        }
+        Ok(())
+    }
+
+    /// Writes `MemoryInfo` for the address in `X2` to `X0` (`svcQueryMemory`).
+    pub fn query_memory_svc(&self, guest: &mut impl GuestContext) {
+        static SVC_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let info_ptr = guest.read_register(0);
+        let address = guest.read_register(2);
+        let info = self.page_table.query_memory(address);
+
+        if *SVC_TRACE.get_or_init(|| std::env::var_os("RYUJINX_SVC_TRACE").is_some()) {
+            eprintln!(
+                "[querymem] addr={address:#x} -> base={:#x} size={:#x} state={} perm={:#x}",
+                info.address,
+                info.size,
+                info.state.index(),
+                info.permission.bits(),
+            );
+        }
+        let mut buf = [0u8; 0x28];
+        buf[0..8].copy_from_slice(&info.address.to_le_bytes());
+        buf[8..16].copy_from_slice(&info.size.to_le_bytes());
+        buf[16..20].copy_from_slice(&u32::from(info.state.index()).to_le_bytes());
+        buf[20..24].copy_from_slice(&u32::from(info.attribute.bits()).to_le_bytes());
+        buf[24..28].copy_from_slice(&info.permission.bits().to_le_bytes());
+        buf[28..32].copy_from_slice(&(info.ipc_ref_count as u32).to_le_bytes());
+        buf[32..36].copy_from_slice(&(info.device_ref_count as u32).to_le_bytes());
+        guest.write_memory(info_ptr, &buf);
+        guest.write_register(0, 0);
+        guest.write_register(1, 0);
+    }
+
+    /// Services a 64-bit decoupled memory-management SVC without acquiring
+    /// [`KernelContext`]. Returns `true` if `number` was handled.
+    #[allow(clippy::too_many_lines)]
+    pub fn handle_memory_svc(&self, number: u32, guest: &mut impl GuestContext) -> bool {
+        match number {
+            svc::SET_HEAP_SIZE => {
+                let size = guest.read_register(1);
+                match self.set_heap_size(size) {
+                    Ok(base) => {
+                        guest.write_register(0, 0);
+                        guest.write_register(1, base);
+                    }
+                    Err(err) => {
+                        guest.write_register(0, result_code_x0(err));
+                        guest.write_register(1, 0);
+                    }
+                }
+                true
+            }
+            svc::SET_MEMORY_PERMISSION => {
+                let address = guest.read_register(0);
+                let size = guest.read_register(1);
+                let permission =
+                    KMemoryPermission::from_bits_truncate(guest.read_register(2) as u32);
+                let mut pt = self.page_table.shared_clone();
+                let res = pt.set_memory_permission(address, size, permission);
+                guest.write_register(0, res.err().map_or(0, result_code_x0));
+                true
+            }
+            svc::SET_MEMORY_ATTRIBUTE => {
+                let address = guest.read_register(0);
+                let size = guest.read_register(1);
+                let mask = MemoryAttribute::from_bits_truncate(guest.read_register(2) as u8);
+                let value = MemoryAttribute::from_bits_truncate(guest.read_register(3) as u8);
+                let mut pt = self.page_table.shared_clone();
+                let res = pt.set_memory_attribute(address, size, mask, value);
+                guest.write_register(0, res.err().map_or(0, result_code_x0));
+                true
+            }
+            svc::SET_GPU_MEMORY_ATTRIBUTE => {
+                let address = guest.read_register(0);
+                let size = guest.read_register(1);
+                if (address & (PAGE_SIZE - 1)) != 0 {
+                    guest.write_register(
+                        0,
+                        result_code_x0(ryujinx_horizon_common::kernel_result::INVALID_ADDRESS),
+                    );
+                } else if size == 0 || (size & (PAGE_SIZE - 1)) != 0 {
+                    guest.write_register(
+                        0,
+                        result_code_x0(ryujinx_horizon_common::kernel_result::INVALID_SIZE),
+                    );
+                } else {
+                    guest.write_register(0, 0);
+                }
+                true
+            }
+            svc::MAP_MEMORY => {
+                let dst = guest.read_register(0);
+                let src = guest.read_register(1);
+                let size = guest.read_register(2);
+                let mut pt = self.page_table.shared_clone();
+                let res = pt.map_memory(dst, src, size);
+                guest.write_register(0, res.err().map_or(0, result_code_x0));
+                true
+            }
+            svc::UNMAP_MEMORY => {
+                let dst = guest.read_register(0);
+                let src = guest.read_register(1);
+                let size = guest.read_register(2);
+                let mut pt = self.page_table.shared_clone();
+                let res = pt.unmap_memory(dst, src, size);
+                guest.write_register(0, res.err().map_or(0, result_code_x0));
+                true
+            }
+            svc::QUERY_MEMORY => {
+                self.query_memory_svc(guest);
+                true
+            }
+            svc::MAP_PHYSICAL_MEMORY => {
+                let address = guest.read_register(0);
+                let size = guest.read_register(1);
+                let code = match self.map_physical_memory(address, size, true) {
+                    Ok(()) => 0,
+                    Err(rc) => u64::from(rc.error_code() as u32),
+                };
+                guest.write_register(0, code);
+                true
+            }
+            svc::UNMAP_PHYSICAL_MEMORY => {
+                let address = guest.read_register(0);
+                let size = guest.read_register(1);
+                let code = match self.unmap_physical_memory(address, size, true) {
+                    Ok(()) => 0,
+                    Err(rc) => u64::from(rc.error_code() as u32),
+                };
+                guest.write_register(0, code);
+                true
+            }
+            svc::MAP_PHYSICAL_MEMORY_UNSAFE | svc::MAP_INSECURE_MEMORY => {
+                let address = guest.read_register(0);
+                let size = guest.read_register(1);
+                let code = match self.map_physical_memory(address, size, false) {
+                    Ok(()) => 0,
+                    Err(rc) => u64::from(rc.error_code() as u32),
+                };
+                guest.write_register(0, code);
+                true
+            }
+            svc::UNMAP_PHYSICAL_MEMORY_UNSAFE | svc::UNMAP_INSECURE_MEMORY => {
+                let address = guest.read_register(0);
+                let size = guest.read_register(1);
+                let code = match self.unmap_physical_memory(address, size, false) {
+                    Ok(()) => 0,
+                    Err(rc) => u64::from(rc.error_code() as u32),
+                };
+                guest.write_register(0, code);
+                true
+            }
+            svc::FLUSH_ENTIRE_DATA_CACHE
+            | svc::FLUSH_DATA_CACHE
+            | svc::FLUSH_PROCESS_DATA_CACHE => {
+                guest.write_register(0, 0);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Services a 32-bit (`AArch32`) decoupled memory-management SVC without
+    /// acquiring [`KernelContext`]. Returns `true` if `number` was handled.
+    pub fn handle_memory_svc_32(&self, number: u32, guest: &mut impl GuestContext) -> bool {
+        if !Self::is_decoupled_memory_svc(number) {
+            return false;
+        }
+        let unpacked = unpack_a32_svc_regs(number, guest);
+        let mut adapter = A32SvcAdapter {
+            inner: guest,
+            regs: unpacked,
+        };
+        let handled = self.handle_memory_svc(number, &mut adapter);
+        if handled {
+            pack_a32_svc_regs(number, &adapter.regs, adapter.inner);
+        }
+        handled
+    }
+}
+
+/// Direct-indexed thread table for `tid < 4096` (O(1) array indexing with zero
+/// hashing) backed by a [`FastIntMap`] overflow table for higher [`ThreadId`]s.
+#[derive(Debug, Default)]
+struct ThreadTable {
+    direct: Vec<Option<KThread>>,
+    overflow: FastIntMap<ThreadId, KThread>,
+}
+
+impl ThreadTable {
+    const DIRECT_LIMIT: usize = 4096;
+
+    /// Drop-in compatible with `HashMap::get(&tid)`.
+    #[inline]
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    fn get(&self, tid: &ThreadId) -> Option<&KThread> {
+        let idx = *tid as usize;
+        if idx < self.direct.len() {
+            self.direct[idx].as_ref()
+        } else if idx < Self::DIRECT_LIMIT {
+            None
+        } else {
+            self.overflow.get(tid)
+        }
+    }
+
+    /// Drop-in compatible with `HashMap::get_mut(&tid)`.
+    #[inline]
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    fn get_mut(&mut self, tid: &ThreadId) -> Option<&mut KThread> {
+        let idx = *tid as usize;
+        if idx < self.direct.len() {
+            self.direct[idx].as_mut()
+        } else if idx < Self::DIRECT_LIMIT {
+            None
+        } else {
+            self.overflow.get_mut(tid)
+        }
+    }
+
+    fn insert(&mut self, tid: ThreadId, thread: KThread) -> Option<KThread> {
+        let idx = tid as usize;
+        if idx < Self::DIRECT_LIMIT {
+            if idx >= self.direct.len() {
+                self.direct.resize_with(idx + 1, || None);
+            }
+            self.direct[idx].replace(thread)
+        } else {
+            self.overflow.insert(tid, thread)
+        }
+    }
+
+    fn values(&self) -> impl Iterator<Item = &KThread> {
+        self.direct
+            .iter()
+            .filter_map(Option::as_ref)
+            .chain(self.overflow.values())
+    }
+}
+
 /// Owns all kernel objects and dispatches SVCs.
 #[derive(Debug)]
 pub struct KernelContext {
     /// The CPU scheduler.
     pub scheduler: KScheduler,
     /// Physical memory pools (heap/process pages are allocated from here).
-    memory_manager: KMemoryManager,
-    processes: HashMap<u64, KProcess>,
-    threads: HashMap<ThreadId, KThread>,
+    /// Shared behind `Arc<PlMutex<_>>` so decoupled memory SVCs can allocate/free
+    /// physical pages without taking the global kernel lock.
+    memory_manager: Arc<PlMutex<KMemoryManager>>,
+    processes: FastIntMap<u64, KProcess>,
+    threads: ThreadTable,
     events: HashMap<u64, KEvent>,
     /// Externally-owned (HLE service) events, shared with the service host via
     /// `Arc<Mutex<…>>` so a signal on either side is observed by the other. An IPC
@@ -409,49 +882,49 @@ pub struct KernelContext {
     /// Configured unsafe physical memory limit (`svcSetUnsafeLimit`).
     unsafe_memory_limit: u64,
     arbiter: KAddressArbiter,
-    /// Address-keyed mutexes for `svcArbitrateLock`/`svcArbitrateUnlock`.
-    mutex_locks: HashMap<u64, MutexLock>,
+    /// 64-shard address-keyed mutex/condvar table for the host-thread executor.
+    sync_table: Arc<SyncTable>,
+    /// Address-keyed mutexes for direct `handle_svc` / preemptive engine paths.
+    mutex_locks: FastIntMap<u64, MutexLock>,
     /// The userspace mutex tag each thread last presented (its thread handle, as
     /// written into a lock word). Recorded on `svcArbitrateLock` /
     /// `svcWaitProcessWideKeyAtomic` so the kernel can write the correct owner
     /// tag into a lock word when handing a mutex to the next waiter.
-    user_mutex_tags: HashMap<ThreadId, u32>,
+    user_mutex_tags: FastIntMap<ThreadId, u32>,
     /// Each condition-variable waiter's mutex lock-word address (C#
     /// `KThread.MutexAddress`), recorded on `svcWaitProcessWideKeyAtomic`. On
     /// `svcSignalProcessWideKey` the kernel re-acquires this mutex for the woken
     /// thread (`TryAcquireMutex`): the woken thread must come back owning it, so
     /// the next userspace lock-word ownership check passes.
-    condvar_mutex_address: HashMap<ThreadId, u64>,
-    /// Threads parked on a condition variable whose pending wait result is
-    /// `TimedOut` -- the default per `KAddressArbiter.WaitProcessWideKeyAtomic`
-    /// (`ObjSyncResult = TimedOut`). A `SignalProcessWideKey` that wakes a thread
-    /// removes it here (its result becomes `Success`); a timeout wake leaves it
-    /// (the result stays `TimedOut`). The CPU runtime reads it via
-    /// [`take_condvar_result`](Self::take_condvar_result) once the thread wakes.
-    condvar_timed_out: HashSet<ThreadId>,
+    condvar_mutex_address: FastIntMap<ThreadId, u64>,
+    /// Threads parked on a timed condition variable whose pending wait result is
+    /// `TimedOut` -- inserted ONLY when `timeout > 0`. A `SignalProcessWideKey`
+    /// that wakes a thread removes it here (its result becomes `Success`); a
+    /// timeout wake leaves it (the result stays `TimedOut`).
+    condvar_timed_out: FastIntSet<ThreadId>,
     /// Threads woken from `try_acquire_mutex` because the lock-word owner handle
     /// was invalid; reported as `INVALID_HANDLE` via [`take_condvar_result`].
-    condvar_invalid_handle: HashSet<ThreadId>,
+    condvar_invalid_handle: FastIntSet<ThreadId>,
     /// Threads parked on an address arbiter (`svcWaitForAddress`) whose pending
     /// wait result is `TimedOut` -- the default per `KAddressArbiter`
     /// (`ObjSyncResult = TimedOut`). A `svcSignalToAddress` that wakes a thread
     /// removes it here (its result becomes `Success`); a timeout wake leaves it.
     /// The CPU runtime reads it via [`take_arbiter_result`](Self::take_arbiter_result).
-    arbiter_timed_out: HashSet<ThreadId>,
+    arbiter_timed_out: FastIntSet<ThreadId>,
     /// In-flight blocking `svcWaitSynchronization`s: the parked thread mapped to
     /// its ordered wait-target list and (once a signal completes the wait) the
     /// index to report. Mirrors C# `KThread.WaitSyncObjects`/`ObjSyncResult`;
     /// the CPU runtime finalises `X0`/`X1` on wake via
     /// [`take_sync_result`](Self::take_sync_result).
-    sync_waits: HashMap<ThreadId, SyncWait>,
+    sync_waits: FastIntMap<ThreadId, SyncWait>,
     /// Threads blocked off-core inside `svcSendSyncRequest` waiting on an HLE
     /// service event (e.g. Switch 2 `GsvSyncptSession` failing-fence wait).
     /// Separate from `sync_waits` so `svcCancelSynchronization` does not
     /// interfere with an internal IPC wait and waking leaves `X0` intact.
-    ipc_event_waits: HashMap<ThreadId, Arc<Mutex<crate::threading::event::KReadableEvent>>>,
+    ipc_event_waits: FastIntMap<ThreadId, Arc<Mutex<crate::threading::event::KReadableEvent>>>,
     /// Threads blocked in a positive-duration `svcSleepThread(ns)` awaiting
     /// wakeup from the kernel timer (`KTimeManager`).
-    sleeping_threads: HashSet<ThreadId>,
+    sleeping_threads: FastIntSet<ThreadId>,
     /// Strings emitted via `svcOutputDebugString`.
     pub debug_output: Vec<String>,
     next_pid: u64,
@@ -463,13 +936,25 @@ pub struct KernelContext {
     /// Monotonic context-switch tick incremented whenever a core's selected
     /// thread changes (used for `KThread.last_scheduled_time` in load-balancing).
     sched_clock: u64,
-    /// Set whenever any thread's runnable/priority/core/pin state changes and
-    /// cleared by [`Self::select_scheduled_threads`], so non-scheduling SVCs
-    /// skip redundant multi-core rescheduling scans in O(1).
-    sched_dirty: bool,
+    /// Bitmask of virtual cores whose scheduled queue or pinning state changed
+    /// since the last [`Self::select_scheduled_threads`] call. Non-scheduling
+    /// SVCs skip rescheduling when `0`; scheduling SVCs touch only dirty cores.
+    sched_dirty_cores: u8,
+    /// Bitmask of virtual cores that currently have no selected runnable thread
+    /// (`scheduler.current(core).is_none()`). When `0`, Pass 2 idle-core
+    /// affinity load balancing is skipped in O(1).
+    idle_cores_mask: u8,
     /// Number of runnable threads, i.e. those currently enqueued in the
     /// scheduler (scheduled or only suggested).
     runnable_threads: usize,
+    /// Number of threads currently preemption-pinned via `try_pin_thread`.
+    /// When `0`, scheduler selection skips all per-core `pinned_threads`
+    /// lookups in O(1).
+    pinned_thread_count: usize,
+    /// Number of live (non-terminated) threads whose dynamic `priority < 2`.
+    /// When `0`, `scheduler_yield_hints` computes `yield_to_any_noop` without
+    /// any `self.threads.get` lookups.
+    low_prio_thread_count: usize,
     /// Configured application physical memory pool size in bytes (`4/6/8/12 GiB`
     /// DRAM arrangement).
     application_pool_size: u64,
@@ -605,8 +1090,86 @@ struct MutexLock {
     /// `svcArbitrateLock` / `TryAcquireMutex` path (when `MUTEX_HAS_LISTENERS_MASK`
     /// is set in guest memory), driving Horizon mutex priority inheritance.
     pi_owner: Option<ThreadId>,
-    /// Threads blocked waiting to acquire, in enqueue order.
-    waiters: VecDeque<ThreadId>,
+    /// Threads blocked waiting to acquire, in enqueue order (zero alloc for `<= 4`).
+    waiters: InlineWaiters<ThreadId>,
+}
+
+/// Lock-free cooperative-yield hints computed after [`KernelContext::select_scheduled_threads`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchedulerYieldHints {
+    /// `true` iff core `c` has `>= 2` runnable threads at its selected thread's
+    /// priority (`svcSleepThread(0)` must rotate).
+    pub same_prio: [bool; crate::constants::MAX_CPU_CORES_COUNT],
+    /// `true` iff any runnable thread is not currently selected on a virtual core.
+    pub has_unselected: bool,
+    /// `true` iff `!has_unselected` and `selected[c]` would immediately return
+    /// to core `c` under `svcSleepThread(-2)`.
+    pub yield_to_any_noop: [bool; crate::constants::MAX_CPU_CORES_COUNT],
+    /// `true` iff core `c` has a same-priority sibling OR an unselected
+    /// runnable thread eligible to migrate to core `c` with
+    /// `prio <= selected_prio[c]` (`svcSleepThread(-1)` may rotate or pull work).
+    pub eligible_yield_neg1: [bool; crate::constants::MAX_CPU_CORES_COUNT],
+}
+
+/// Snapshot of a thread's scheduling metadata passed into
+/// [`KernelContext::enqueue_thread_in_scheduler_known`] to avoid redundant
+/// `self.threads.get` hash lookups on wake paths.
+#[derive(Clone, Copy)]
+struct EnqueueThreadInfo {
+    prio: usize,
+    core: usize,
+    valid: bool,
+    mask: u64,
+}
+
+impl EnqueueThreadInfo {
+    const fn from_thread(t: &KThread) -> Self {
+        Self {
+            prio: t.priority,
+            core: t.active_core,
+            valid: t.active_core_valid,
+            mask: t.affinity_mask,
+        }
+    }
+}
+
+/// Checks whether `thread`'s current `active_core` already has scheduled work
+/// and, if so, redirects `thread.active_core` directly onto an idle allowed
+/// core in `thread.affinity_mask` (avoiding both a duplicate `threads.get_mut`
+/// lookup and Pass-2 migration churn).
+fn redirect_thread_to_idle_core(
+    scheduler: &KScheduler,
+    processes: &FastIntMap<u64, KProcess>,
+    pinned_thread_count: usize,
+    thread: &mut KThread,
+) {
+    let cores = scheduler.cores().min(64);
+    if thread.is_pinned
+        || thread.priority < 2
+        || !thread.active_core_valid
+        || thread.active_core >= cores
+        || thread.affinity_mask.count_ones() <= 1
+        || !scheduler.queue().has_scheduled(thread.active_core)
+    {
+        return;
+    }
+    let mut rem = thread.affinity_mask & !(1u64 << thread.active_core);
+    while rem != 0 {
+        let c2 = rem.trailing_zeros() as usize;
+        if c2 >= cores {
+            break;
+        }
+        rem &= rem - 1;
+        let pinned_on_c2 = pinned_thread_count > 0
+            && processes
+                .get(&thread.owner_process_id)
+                .and_then(|p| p.pinned_threads.get(c2).copied().flatten())
+                .is_some();
+        if !scheduler.queue().has_scheduled(c2) && !pinned_on_c2 {
+            thread.active_core = c2;
+            return;
+        }
+    }
 }
 
 /// Physical base of the single application memory pool. A `memfd`-backed,
@@ -668,11 +1231,18 @@ impl KernelContext {
     pub fn with_dram_gib(cores: usize, dram_gib: u32) -> Self {
         let application_pool_size = dram_pool_size_bytes(dram_gib);
         let pool = KMemoryRegionManager::new(APPLICATION_POOL_BASE, application_pool_size);
+        let arbiter = KAddressArbiter::new();
+        let sync_table = Arc::new(SyncTable::new(
+            arbiter.condvar_bucket_counts(),
+            arbiter.arbiter_bucket_counts(),
+        ));
+        let active_cores = cores.min(crate::constants::MAX_CPU_CORES_COUNT);
+        let all_cores_mask = ((1u16 << active_cores) - 1) as u8;
         Self {
             scheduler: KScheduler::new(cores),
-            memory_manager: KMemoryManager::new(vec![pool]),
-            processes: HashMap::new(),
-            threads: HashMap::new(),
+            memory_manager: Arc::new(PlMutex::new(KMemoryManager::new(vec![pool]))),
+            processes: FastIntMap::default(),
+            threads: ThreadTable::default(),
             events: HashMap::new(),
             service_events: HashMap::new(),
             event_signal_hook: None,
@@ -683,24 +1253,28 @@ impl KernelContext {
             transfer_memories: HashMap::new(),
             code_memories: HashMap::new(),
             unsafe_memory_limit: application_pool_size,
-            arbiter: KAddressArbiter::new(),
-            mutex_locks: HashMap::new(),
-            user_mutex_tags: HashMap::new(),
-            condvar_mutex_address: HashMap::new(),
-            condvar_timed_out: HashSet::new(),
-            condvar_invalid_handle: HashSet::new(),
-            arbiter_timed_out: HashSet::new(),
-            sync_waits: HashMap::new(),
-            ipc_event_waits: HashMap::new(),
-            sleeping_threads: HashSet::new(),
+            arbiter,
+            sync_table,
+            mutex_locks: FastIntMap::default(),
+            user_mutex_tags: FastIntMap::default(),
+            condvar_mutex_address: FastIntMap::default(),
+            condvar_timed_out: FastIntSet::default(),
+            condvar_invalid_handle: FastIntSet::default(),
+            arbiter_timed_out: FastIntSet::default(),
+            sync_waits: FastIntMap::default(),
+            ipc_event_waits: FastIntMap::default(),
+            sleeping_threads: FastIntSet::default(),
             debug_output: Vec::new(),
             next_pid: 1,
             next_tid: 1,
             next_object_id: 1,
             system_tick: 0,
             sched_clock: 0,
-            sched_dirty: true,
+            sched_dirty_cores: all_cores_mask,
+            idle_cores_mask: all_cores_mask,
             runnable_threads: 0,
+            pinned_thread_count: 0,
+            low_prio_thread_count: 0,
             application_pool_size,
             shared_memory_free: vec![(SHARED_MEMORY_POOL_BASE, SHARED_MEMORY_POOL_SIZE)],
             shared_memory_mappings: HashMap::new(),
@@ -775,6 +1349,26 @@ impl KernelContext {
         self.arbiter.condvar_bucket_counts()
     }
 
+    /// Returns the shared 64-shard synchronization table for `0x1A..0x1D` and
+    /// `0x34..0x35`.
+    #[must_use]
+    pub fn sync_table(&self) -> Arc<SyncTable> {
+        Arc::clone(&self.sync_table)
+    }
+
+    /// Returns a lock-decoupled memory-management handle for process `pid`
+    /// (allowing `0x01..0x06`, `0x2A..0x2D`, `0x90..0x91` to execute without
+    /// acquiring the global kernel lock).
+    #[must_use]
+    pub fn process_memory_handle(&self, pid: u64) -> Option<ProcessMemoryHandle> {
+        let process = self.processes.get(&pid)?;
+        Some(ProcessMemoryHandle {
+            page_table: process.page_table.shared_clone(),
+            memory_manager: Arc::clone(&self.memory_manager),
+            accounting: Arc::clone(&process.memory_accounting),
+        })
+    }
+
     /// Attaches the mailbox `tid`'s wakers publish its wait results to, so the
     /// woken host thread need not re-enter the kernel for them. Without one,
     /// results stay queued for [`take_condvar_result`](Self::take_condvar_result)
@@ -784,6 +1378,52 @@ impl KernelContext {
             slot.begin(thread.wait_generation);
             thread.wait_result_slot = Some(slot);
         }
+    }
+
+    /// Attaches an opaque host-runtime state object to `tid` so scheduler
+    /// reconciliation reads per-thread wake/preemption handles with zero extra
+    /// locks while holding [`KernelContext`].
+    pub fn attach_thread_host_data(&mut self, tid: ThreadId, data: Arc<dyn Any + Send + Sync>) {
+        if let Some(thread) = self.threads.get_mut(&tid) {
+            thread.host_data = Some(data);
+        }
+    }
+
+    /// Detaches any host-runtime state object attached to `tid`.
+    pub fn clear_thread_host_data(&mut self, tid: ThreadId) {
+        if let Some(thread) = self.threads.get_mut(&tid) {
+            thread.host_data = None;
+        }
+    }
+
+    /// Returns the host-runtime state object attached to `tid`, if any.
+    #[must_use]
+    pub fn thread_host_data(&self, tid: ThreadId) -> Option<&(dyn Any + Send + Sync)> {
+        self.threads.get(&tid).and_then(|t| t.host_data.as_deref())
+    }
+
+    /// Returns the shared `Arc` handle to the host-runtime state object attached
+    /// to `tid`, if any.
+    #[must_use]
+    pub fn thread_host_data_arc(&self, tid: ThreadId) -> Option<&Arc<dyn Any + Send + Sync>> {
+        self.threads.get(&tid).and_then(|t| t.host_data.as_ref())
+    }
+
+    /// Attaches a lock-free `base_priority` mirror for `tid` (used by the
+    /// executor's zero-lock no-op `svcSetThreadPriority` fast path).
+    pub fn attach_cached_base_prio(&mut self, tid: ThreadId, slot: Arc<AtomicU8>) {
+        if let Some(thread) = self.threads.get_mut(&tid) {
+            thread.cached_base_prio = Some(slot);
+            thread.sync_cached_base_prio();
+        }
+    }
+
+    /// Returns `pid`'s immutable allowed thread priorities bitmask (`0` = all).
+    #[must_use]
+    pub fn process_allowed_thread_prios_mask(&self, pid: u64) -> u64 {
+        self.processes
+            .get(&pid)
+            .map_or(0, |p| p.capabilities.allowed_thread_prios_mask)
     }
 
     /// Packs `pid`'s immutable SVC capability bits `0..128` into a `u128` mask
@@ -807,25 +1447,55 @@ impl KernelContext {
     #[inline]
     #[must_use]
     pub const fn is_sched_dirty(&self) -> bool {
-        self.sched_dirty
+        self.sched_dirty_cores != 0
+    }
+
+    /// Bitmask of virtual cores whose scheduler queue or pinning state changed
+    /// since the last selection pass (`0` when clean).
+    #[inline]
+    #[must_use]
+    pub const fn sched_dirty_cores(&self) -> u8 {
+        self.sched_dirty_cores
+    }
+
+    #[inline]
+    const fn all_cores_mask(&self) -> u8 {
+        let cores = self.scheduler.cores();
+        let clamped = if cores < crate::constants::MAX_CPU_CORES_COUNT {
+            cores
+        } else {
+            crate::constants::MAX_CPU_CORES_COUNT
+        };
+        ((1u16 << clamped) - 1) as u8
+    }
+
+    #[inline]
+    const fn mark_core_dirty(&mut self, core: usize) {
+        if core < crate::constants::MAX_CPU_CORES_COUNT {
+            self.sched_dirty_cores |= 1u8 << core;
+        }
+    }
+
+    #[inline]
+    const fn mark_all_cores_dirty(&mut self) {
+        self.sched_dirty_cores |= self.all_cores_mask();
     }
 
     /// Computes lock-free cooperative-yield hints after [`Self::select_scheduled_threads`]:
-    /// - `core_has_same_prio_sibling[c]`: `true` iff core `c` has `>= 2` runnable
-    ///   threads at its selected thread's priority (`svcSleepThread(0)` must rotate).
-    /// - `has_unselected_runnable`: `true` iff any runnable thread is not currently
-    ///   selected on a virtual core (`svcSleepThread(-1/-2)` may migrate/yield).
-    /// - `core_can_yield_to_any_noop[c]`: `true` iff `!has_unselected_runnable` and
-    ///   `selected[c]` would immediately return to core `c` under `svcSleepThread(-2)`.
+    /// - `same_prio[c]`: `true` iff core `c` has `>= 2` runnable threads at its
+    ///   selected thread's priority (`svcSleepThread(0)` must rotate).
+    /// - `has_unselected`: `true` iff any runnable thread is not currently
+    ///   selected on a virtual core.
+    /// - `yield_to_any_noop[c]`: `true` iff `!has_unselected` and `selected[c]`
+    ///   would immediately return to core `c` under `svcSleepThread(-2)`.
+    /// - `eligible_yield_neg1[c]`: `true` iff core `c` has a same-priority
+    ///   sibling OR an unselected unpinned suggested thread eligible for core `c`
+    ///   with `prio <= selected_prio[c]` (`svcSleepThread(-1)` may rotate or pull).
     #[must_use]
     pub fn scheduler_yield_hints(
         &self,
         selected: &[Option<ThreadId>; crate::constants::MAX_CPU_CORES_COUNT],
-    ) -> (
-        [bool; crate::constants::MAX_CPU_CORES_COUNT],
-        bool,
-        [bool; crate::constants::MAX_CPU_CORES_COUNT],
-    ) {
+    ) -> SchedulerYieldHints {
         let cores = self
             .scheduler
             .cores()
@@ -843,7 +1513,18 @@ impl KernelContext {
         let selected_count = selected[..cores].iter().flatten().count();
         let has_unselected = any_core_multiple || self.runnable_threads > selected_count;
         let mut yield_to_any_noop = [false; crate::constants::MAX_CPU_CORES_COUNT];
-        if !has_unselected {
+        let mut eligible_yield_neg1 = same_prio;
+        if has_unselected {
+            self.fill_eligible_yield_neg1(cores, selected, &mut eligible_yield_neg1);
+        } else if self.low_prio_thread_count == 0 {
+            for (slot, sel) in yield_to_any_noop
+                .iter_mut()
+                .zip(selected.iter())
+                .take(cores)
+            {
+                *slot = sel.is_some();
+            }
+        } else {
             for c in 0..cores {
                 yield_to_any_noop[c] = selected[c].is_some_and(|tid| {
                     self.threads
@@ -852,7 +1533,83 @@ impl KernelContext {
                 });
             }
         }
-        (same_prio, has_unselected, yield_to_any_noop)
+        SchedulerYieldHints {
+            same_prio,
+            has_unselected,
+            yield_to_any_noop,
+            eligible_yield_neg1,
+        }
+    }
+
+    /// Populates `eligible_yield_neg1[c]` for cores that do not already have a
+    /// same-priority sibling when at least one runnable thread is unselected.
+    fn fill_eligible_yield_neg1(
+        &self,
+        cores: usize,
+        selected: &[Option<ThreadId>; crate::constants::MAX_CPU_CORES_COUNT],
+        eligible_yield_neg1: &mut [bool; crate::constants::MAX_CPU_CORES_COUNT],
+    ) {
+        let mut sel_prio = [0usize; crate::constants::MAX_CPU_CORES_COUNT];
+        let mut need_mask: u8 = 0;
+        let mut max_needed_prio: usize = 0;
+        for c in 0..cores {
+            if eligible_yield_neg1[c] {
+                continue;
+            }
+            let Some(tid) = selected[c] else {
+                continue;
+            };
+            let p = self
+                .threads
+                .get(&tid)
+                .map_or(PRIORITIES_COUNT - 1, |t| t.priority);
+            sel_prio[c] = p;
+            need_mask |= 1u8 << c;
+            max_needed_prio = max_needed_prio.max(p);
+        }
+        if need_mask == 0 {
+            return;
+        }
+        self.scheduler.queue().for_each_suggested_up_to_prio(
+            max_needed_prio,
+            |prio, s, core_mask| {
+                let mut cand_cores = (core_mask as u8) & need_mask;
+                if cand_cores == 0 {
+                    return true;
+                }
+                let Some(st) = self.threads.get(&s) else {
+                    return true;
+                };
+                if st.is_pinned {
+                    return true;
+                }
+                if st.active_core_valid {
+                    let sel = self.scheduler.current(st.active_core);
+                    if sel == Some(s) {
+                        return true;
+                    }
+                    if self.low_prio_thread_count > 0 {
+                        let sc_prio = sel
+                            .and_then(|f| self.threads.get(&f))
+                            .map_or(PRIORITIES_COUNT, |f| f.priority);
+                        if sc_prio < 2 {
+                            return true;
+                        }
+                    }
+                }
+                while cand_cores != 0 {
+                    let c = cand_cores.trailing_zeros() as usize;
+                    cand_cores &= cand_cores - 1;
+                    if prio <= sel_prio[c]
+                        && !self.core_has_pinned_for_process(st.owner_process_id, c)
+                    {
+                        eligible_yield_neg1[c] = true;
+                        need_mask &= !(1u8 << c);
+                    }
+                }
+                need_mask != 0
+            },
+        );
     }
 
     /// Configured application physical memory pool size in bytes.
@@ -864,8 +1621,9 @@ impl KernelContext {
     /// Registers a callback invoked with `(physical_address, pages_count)`
     /// whenever physical pages reach zero kernel references and are returned to
     /// the free pool.
+    #[allow(clippy::needless_pass_by_ref_mut)]
     pub fn set_physical_page_free_hook(&mut self, hook: &Arc<dyn Fn(u64, u64) + Send + Sync>) {
-        self.memory_manager.set_on_free_pages(hook);
+        self.memory_manager.lock().set_on_free_pages(hook);
     }
 
     /// Current monotonic 19.2 MHz Switch system tick (`CNTFREQ_EL0`).
@@ -925,15 +1683,17 @@ impl KernelContext {
                     }
                     KObjectId::SharedMemory(id) => {
                         if let Some(shmem) = self.shared_memories.remove(&id) {
+                            let mut mm = self.memory_manager.lock();
                             for node in shmem.page_list().nodes() {
-                                self.memory_manager.decrement_pages_reference_count(
-                                    node.address,
-                                    node.pages_count,
-                                );
+                                mm.decrement_pages_reference_count(node.address, node.pages_count);
                             }
+                            drop(mm);
                         }
                     }
-                    KObjectId::Thread(_) | KObjectId::Process(_) => {}
+                    KObjectId::Thread(_) => {
+                        self.sync_table.unregister_thread_handle(handle);
+                    }
+                    KObjectId::Process(_) => {}
                 }
             }
         }
@@ -999,7 +1759,7 @@ impl KernelContext {
         if thread.owner_process_id != pid {
             return Err(kernel_result::INVALID_HANDLE);
         }
-        let mut enqueue_target = false;
+        let mut enqueue_info: Option<EnqueueThreadInfo> = None;
         let mut dequeue_info: Option<(usize, usize, bool, u64)> = None;
         if !thread.terminated {
             if pause {
@@ -1029,14 +1789,20 @@ impl KernelContext {
                     thread.sched_state.bits() & !ThreadSchedState::THREAD_PAUSE_FLAG,
                 );
                 if !was_runnable && thread.is_runnable() {
-                    enqueue_target = true;
+                    redirect_thread_to_idle_core(
+                        &self.scheduler,
+                        &self.processes,
+                        self.pinned_thread_count,
+                        thread,
+                    );
+                    enqueue_info = Some(EnqueueThreadInfo::from_thread(thread));
                 }
             }
         }
         if let Some((prio, core, valid, mask)) = dequeue_info {
             self.dequeue_thread_from_scheduler(target, prio, core, valid, mask);
-        } else if enqueue_target {
-            self.enqueue_thread_in_scheduler(target, false);
+        } else if let Some(info) = enqueue_info {
+            self.enqueue_thread_in_scheduler_known(target, info, false, true);
         }
         Ok(target)
     }
@@ -1080,6 +1846,9 @@ impl KernelContext {
     /// event the HLE never drives".
     #[must_use]
     pub fn describe_thread_wait(&self, tid: ThreadId) -> Option<String> {
+        if let Some(desc) = self.sync_table.describe_wait(tid) {
+            return Some(desc);
+        }
         if let Some(addr) = self.arbiter.condvar_wait_address(tid) {
             let mutex = self
                 .condvar_mutex_address
@@ -1091,11 +1860,7 @@ impl KernelContext {
         if let Some(addr) = self.arbiter.arbiter_wait_address(tid) {
             return Some(format!("arbiter-wait address={addr:#x}"));
         }
-        if let Some((addr, _)) = self
-            .mutex_locks
-            .iter()
-            .find(|(_, m)| m.waiters.contains(&tid))
-        {
+        if let Some(addr) = self.threads.get(&tid).and_then(|t| t.waiting_mutex) {
             return Some(format!("mutex-lock waiter on lock_word={addr:#x}"));
         }
         if let Some((id, kind)) = self
@@ -1226,11 +1991,14 @@ impl KernelContext {
         pid: u64,
         tid: ThreadId,
     ) -> Result<i32, ryujinx_horizon_common::Result> {
-        self.processes
+        let handle = self
+            .processes
             .get_mut(&pid)
             .ok_or(ryujinx_horizon_common::kernel_result::INVALID_HANDLE)?
             .handle_table
-            .generate_handle(KObjectId::Thread(tid))
+            .generate_handle(KObjectId::Thread(tid))?;
+        self.sync_table.register_thread_handle(handle, tid);
+        Ok(handle)
     }
 
     /// Maps `pages` identity-backed pages at `va` into process `pid`'s page table
@@ -1372,7 +2140,10 @@ impl KernelContext {
     /// (a process that declares none keeps the default `0`).
     pub fn set_process_system_resource_size(&mut self, pid: u64, size: u64) {
         if let Some(process) = self.processes.get_mut(&pid) {
-            process.system_resource_size = size;
+            process
+                .memory_accounting
+                .system_resource_size
+                .store(size, Ordering::Release);
         }
     }
 
@@ -1543,13 +2314,29 @@ impl KernelContext {
         if let Some(process) = self.processes.get_mut(&pid) {
             process.add_thread(tid);
         }
+        if priority < 2 {
+            self.low_prio_thread_count += 1;
+        }
         self.threads.insert(tid, thread);
+        self.sync_table
+            .sync_thread_priority(tid, priority, priority, false);
         tid
+    }
+
+    #[inline]
+    const fn adjust_low_prio_count(&mut self, old_prio: usize, new_prio: usize) {
+        let was_low = old_prio < 2;
+        let is_low = new_prio < 2;
+        if !was_low && is_low {
+            self.low_prio_thread_count += 1;
+        } else if was_low && !is_low {
+            self.low_prio_thread_count = self.low_prio_thread_count.saturating_sub(1);
+        }
     }
 
     /// Makes a registered thread runnable (schedules it).
     pub fn start_thread(&mut self, tid: ThreadId) {
-        let should_enqueue = {
+        let enqueue_info = {
             let Some(thread) = self.threads.get_mut(&tid) else {
                 return;
             };
@@ -1560,10 +2347,20 @@ impl KernelContext {
             let high = thread.sched_state.high();
             thread.sched_state =
                 ThreadSchedState::from_bits(high | ThreadSchedState::RUNNING.low());
-            !was_runnable && thread.is_runnable()
+            if !was_runnable && thread.is_runnable() {
+                redirect_thread_to_idle_core(
+                    &self.scheduler,
+                    &self.processes,
+                    self.pinned_thread_count,
+                    thread,
+                );
+                Some(EnqueueThreadInfo::from_thread(thread))
+            } else {
+                None
+            }
         };
-        if should_enqueue {
-            self.enqueue_thread_in_scheduler(tid, false);
+        if let Some(info) = enqueue_info {
+            self.enqueue_thread_in_scheduler_known(tid, info, false, true);
         }
     }
 
@@ -1577,35 +2374,83 @@ impl KernelContext {
     /// Insert `tid` into its `active_core` scheduled queue (if valid) and into
     /// the suggested queues of all other cores allowed by its `affinity_mask`.
     fn enqueue_thread_in_scheduler(&mut self, tid: ThreadId, prepend: bool) {
-        let Some((prio, core, valid, mask)) = self.threads.get(&tid).map(|t| {
-            (
-                t.priority,
-                t.active_core,
-                t.active_core_valid,
-                t.affinity_mask,
-            )
+        let Some(info) = self.threads.get_mut(&tid).map(|thread| {
+            if !prepend {
+                redirect_thread_to_idle_core(
+                    &self.scheduler,
+                    &self.processes,
+                    self.pinned_thread_count,
+                    thread,
+                );
+            }
+            EnqueueThreadInfo::from_thread(thread)
         }) else {
             return;
         };
-        self.sched_dirty = true;
+        self.enqueue_thread_in_scheduler_known(tid, info, prepend, false);
+    }
+
+    /// Insert `tid` using pre-fetched scheduling metadata `info`.
+    ///
+    /// When `fresh` is `true`, the caller guarantees `tid` is transitioning
+    /// from a non-runnable state and is not present in any priority queue,
+    /// bypassing linear duplicate scans via `schedule_fresh` / `suggest_fresh`.
+    fn enqueue_thread_in_scheduler_known(
+        &mut self,
+        tid: ThreadId,
+        info: EnqueueThreadInfo,
+        prepend: bool,
+        fresh: bool,
+    ) {
         self.runnable_threads += 1;
-        let cores = self.scheduler.cores();
-        if valid && core < cores {
+        let cores = self.scheduler.cores().min(64);
+        let cores_mask = if cores >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << cores) - 1
+        };
+        let has_scheduled_before =
+            info.valid && info.core < cores && self.scheduler.queue().has_scheduled(info.core);
+        if info.valid && info.core < cores {
+            self.mark_core_dirty(info.core);
             if prepend {
-                self.scheduler.queue_mut().schedule_prepend(prio, core, tid);
+                self.scheduler
+                    .queue_mut()
+                    .schedule_prepend(info.prio, info.core, tid);
+            } else if fresh {
+                self.scheduler
+                    .queue_mut()
+                    .schedule_fresh(info.prio, info.core, tid);
             } else {
-                self.scheduler.make_runnable(tid, prio, core);
+                self.scheduler.make_runnable(tid, info.prio, info.core);
             }
+        } else {
+            self.mark_all_cores_dirty();
         }
-        for c in 0..cores {
-            if (!valid || c != core) && ((mask >> c) & 1) != 0 {
-                self.scheduler.queue_mut().suggest(prio, c, tid);
+        if self.idle_cores_mask != 0 && has_scheduled_before {
+            self.sched_dirty_cores |= self.idle_cores_mask;
+        }
+        let exclude = if info.valid && info.core < cores {
+            1u64 << info.core
+        } else {
+            0
+        };
+        let suggest_mask = (info.mask & cores_mask) & !exclude;
+        if suggest_mask != 0 {
+            if fresh {
+                self.scheduler
+                    .queue_mut()
+                    .suggest_mask_fresh(info.prio, suggest_mask, tid);
+            } else {
+                self.scheduler
+                    .queue_mut()
+                    .suggest_mask(info.prio, suggest_mask, tid);
             }
         }
     }
 
-    /// Remove `tid` from its scheduled queue (if valid) and all suggested queues
-    /// described by `(prio, core, valid, mask)`.
+    /// Remove `tid` from its scheduled queue (if valid) and the global
+    /// suggested queue described by `(prio, core, valid, mask)`.
     fn dequeue_thread_from_scheduler(
         &mut self,
         tid: ThreadId,
@@ -1614,16 +2459,26 @@ impl KernelContext {
         valid: bool,
         mask: u64,
     ) {
-        self.sched_dirty = true;
         self.runnable_threads = self.runnable_threads.saturating_sub(1);
-        let cores = self.scheduler.cores();
+        let cores = self.scheduler.cores().min(64);
         if valid && core < cores {
+            self.mark_core_dirty(core);
             self.scheduler.make_unrunnable(tid, prio, core);
+        } else {
+            self.mark_all_cores_dirty();
         }
-        for c in 0..cores {
-            if (!valid || c != core) && ((mask >> c) & 1) != 0 {
-                self.scheduler.queue_mut().unsuggest(prio, c, tid);
-            }
+        let cores_mask = if cores >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << cores) - 1
+        };
+        let exclude = if valid && core < cores {
+            1u64 << core
+        } else {
+            0
+        };
+        if ((mask & cores_mask) & !exclude) != 0 {
+            self.scheduler.queue_mut().unsuggest_all(prio, tid);
         }
     }
 
@@ -1645,7 +2500,14 @@ impl KernelContext {
         if src == dst_core {
             return;
         }
-        self.sched_dirty = true;
+        if let Some(s) = src {
+            self.mark_core_dirty(s);
+        }
+        if let Some(d) = dst_core {
+            self.mark_core_dirty(d);
+        } else {
+            self.mark_all_cores_dirty();
+        }
         if let Some(thread) = self.threads.get_mut(&tid) {
             if let Some(d) = dst_core {
                 thread.active_core = d;
@@ -1654,35 +2516,56 @@ impl KernelContext {
                 thread.active_core_valid = false;
             }
         }
+        let cores = self.scheduler.cores().min(64);
+        let remove_mask = dst_core.filter(|&d| d < cores).map_or(0, |d| 1u64 << d);
+        let add_mask = src
+            .filter(|&s| s < cores && ((mask >> s) & 1) != 0)
+            .map_or(0, |s| 1u64 << s);
         if let Some(s) = src {
             self.scheduler.make_unrunnable(tid, prio, s);
         }
+        if remove_mask != 0 || add_mask != 0 {
+            self.scheduler
+                .queue_mut()
+                .update_suggested_cores(prio, tid, add_mask, remove_mask);
+        }
         if let Some(d) = dst_core {
-            self.scheduler.queue_mut().unsuggest(prio, d, tid);
             self.scheduler.make_runnable(tid, prio, d);
         }
-        if let Some(s) = src {
-            if ((mask >> s) & 1) != 0 {
-                self.scheduler.queue_mut().suggest(prio, s, tid);
-            }
-        }
+    }
+
+    /// Recomputes dynamic priority for `tid` and any upstream mutex owners
+    /// after an external sharded waiter removal (e.g. thread retirement).
+    pub fn recompute_priority_inheritance(&mut self, tid: ThreadId) {
+        self.update_priority_inheritance(tid, None);
+    }
+
+    pub(crate) fn update_priority_inheritance_pub(
+        &mut self,
+        start_tid: ThreadId,
+        prepend_tid: Option<ThreadId>,
+    ) {
+        self.update_priority_inheritance(start_tid, prepend_tid);
     }
 
     /// Recompute dynamic priority for `start_tid` and any upstream mutex owners
     /// it blocks on (Horizon OS mutex priority inheritance, mirroring C#
-    /// `KThread.UpdatePriorityInheritance`).
+    /// `KThread.UpdatePriorityInheritance`) in O(deg) using per-thread
+    /// `held_contended_mutexes` and [`SyncTable`] held-waiter lists.
     fn update_priority_inheritance(&mut self, start_tid: ThreadId, prepend_tid: Option<ThreadId>) {
         let mut current = Some(start_tid);
         for _ in 0..64 {
             let Some(tid) = current else {
                 break;
             };
-            let Some((base_prio, old_prio, runnable, core, valid, mask)) =
+            let Some((base_prio, old_prio, is_pinned, runnable, terminated, core, valid, mask)) =
                 self.threads.get(&tid).map(|t| {
                     (
                         t.base_priority,
                         t.priority,
+                        t.is_pinned,
                         t.is_runnable(),
+                        t.terminated,
                         t.active_core,
                         t.active_core_valid,
                         t.affinity_mask,
@@ -1692,19 +2575,28 @@ impl KernelContext {
                 break;
             };
             let mut highest = base_prio;
-            if !self.mutex_locks.is_empty() {
-                for lock in self.mutex_locks.values() {
-                    if lock.pi_owner == Some(tid) {
-                        for &waiter in &lock.waiters {
-                            if let Some(wp) = self.threads.get(&waiter).map(|w| w.priority) {
-                                if wp < highest {
-                                    highest = wp;
+            if let Some(thread) = self.threads.get(&tid) {
+                if !thread.held_contended_mutexes.is_empty() {
+                    for addr in thread.held_contended_mutexes.iter() {
+                        if let Some(lock) = self.mutex_locks.get(&addr) {
+                            for &waiter in lock.waiters.iter() {
+                                if let Some(wp) = self.threads.get(&waiter).map(|w| w.priority) {
+                                    if wp < highest {
+                                        highest = wp;
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
+            self.sync_table.for_each_held_waiter(tid, |waiter| {
+                if let Some(wp) = self.threads.get(&waiter).map(|w| w.priority) {
+                    if wp < highest {
+                        highest = wp;
+                    }
+                }
+            });
             if highest == old_prio {
                 break;
             }
@@ -1714,20 +2606,29 @@ impl KernelContext {
             if let Some(thread) = self.threads.get_mut(&tid) {
                 thread.priority = highest;
             }
+            if !terminated {
+                self.adjust_low_prio_count(old_prio, highest);
+            }
+            self.sync_table
+                .sync_thread_priority(tid, highest, base_prio, is_pinned);
             if runnable {
                 self.enqueue_thread_in_scheduler(tid, prepend_tid == Some(tid));
             }
-            // A runnable thread cannot be blocked in any mutex waiter queue,
-            // and an empty mutex map has no upstream PI owner to propagate to.
-            if runnable || self.mutex_locks.is_empty() {
+            // A runnable thread cannot be blocked in any mutex waiter queue.
+            if runnable {
                 break;
             }
-            // Propagate transitively if `tid` is itself waiting on a mutex owned by another thread.
+            // Propagate transitively in O(1) if `tid` is itself waiting on a mutex.
             current = self
-                .mutex_locks
-                .values()
-                .find(|lock| lock.waiters.contains(&tid))
-                .and_then(|lock| lock.pi_owner)
+                .sync_table
+                .waiting_owner(tid)
+                .or_else(|| {
+                    self.threads
+                        .get(&tid)
+                        .and_then(|t| t.waiting_mutex)
+                        .and_then(|addr| self.mutex_locks.get(&addr))
+                        .and_then(|lock| lock.pi_owner)
+                })
                 .filter(|&owner| owner != tid);
         }
     }
@@ -1735,9 +2636,11 @@ impl KernelContext {
     /// `true` if `tid` is currently preemption-pinned on any core of `pid`.
     #[must_use]
     pub fn is_thread_pinned(&self, pid: u64, tid: ThreadId) -> bool {
-        self.threads
-            .get(&tid)
-            .is_some_and(|t| t.is_pinned && t.owner_process_id == pid)
+        self.pinned_thread_count > 0
+            && self
+                .threads
+                .get(&tid)
+                .is_some_and(|t| t.is_pinned && t.owner_process_id == pid)
             && self
                 .processes
                 .get(&pid)
@@ -1787,7 +2690,12 @@ impl KernelContext {
         if let Some(process) = self.processes.get_mut(&pid) {
             process.pinned_threads[core] = Some(tid);
         }
-        self.sched_dirty = true;
+        self.pinned_thread_count += 1;
+        self.mark_core_dirty(core);
+        if old_valid {
+            self.mark_core_dirty(old_core);
+        }
+        let mut new_prio = old_prio;
         if let Some(thread) = self.threads.get_mut(&tid) {
             thread.is_pinned = true;
             thread.pinned_core = Some(core);
@@ -1802,7 +2710,12 @@ impl KernelContext {
             if thread.base_priority < thread.priority {
                 thread.priority = thread.base_priority;
             }
+            new_prio = thread.priority;
+            thread.sync_cached_base_prio();
+            self.sync_table
+                .sync_thread_priority(tid, thread.priority, thread.base_priority, true);
         }
+        self.adjust_low_prio_count(old_prio, new_prio);
         if was_runnable {
             self.enqueue_thread_in_scheduler(tid, true);
         }
@@ -1853,11 +2766,14 @@ impl KernelContext {
                 }
             }
         }
-        self.sched_dirty = true;
+        self.pinned_thread_count = self.pinned_thread_count.saturating_sub(1);
+        self.mark_all_cores_dirty();
         if was_runnable {
             self.dequeue_thread_from_scheduler(tid, old_prio, old_core, old_valid, old_mask);
         }
+        let mut adjust_low_prio = false;
         if let Some(thread) = self.threads.get_mut(&tid) {
+            adjust_low_prio = !thread.terminated;
             thread.is_pinned = false;
             thread.pinned_core = None;
             thread.preferred_core = saved_pref_core;
@@ -1874,6 +2790,12 @@ impl KernelContext {
                 }
                 thread.active_core_valid = true;
             }
+            thread.sync_cached_base_prio();
+            self.sync_table
+                .sync_thread_priority(tid, thread.priority, thread.base_priority, false);
+        }
+        if adjust_low_prio {
+            self.adjust_low_prio_count(old_prio, saved_base_prio);
         }
         if was_runnable {
             self.enqueue_thread_in_scheduler(tid, false);
@@ -1883,10 +2805,12 @@ impl KernelContext {
     }
 
     fn core_has_pinned_for_process(&self, pid: u64, core: usize) -> bool {
-        self.processes
-            .get(&pid)
-            .and_then(|p| p.pinned_threads.get(core).copied().flatten())
-            .is_some()
+        self.pinned_thread_count > 0
+            && self
+                .processes
+                .get(&pid)
+                .and_then(|p| p.pinned_threads.get(core).copied().flatten())
+                .is_some()
     }
 
     /// Returns another runnable thread scheduled on the same active virtual core
@@ -1917,33 +2841,59 @@ impl KernelContext {
     pub fn select_scheduled_threads(
         &mut self,
     ) -> [Option<ThreadId>; crate::constants::MAX_CPU_CORES_COUNT] {
-        self.sched_dirty = false;
+        self.select_scheduled_threads_dirty().0
+    }
+
+    /// Like [`Self::select_scheduled_threads`], also returning the bitmask of
+    /// virtual cores evaluated during this selection pass (skipping clean busy
+    /// cores in O(1)).
+    pub fn select_scheduled_threads_dirty(
+        &mut self,
+    ) -> (
+        [Option<ThreadId>; crate::constants::MAX_CPU_CORES_COUNT],
+        u8,
+    ) {
         let cores = self
             .scheduler
             .cores()
             .min(crate::constants::MAX_CPU_CORES_COUNT);
-        // Pass 1: select highest-priority scheduled thread per core, respecting
-        // per-core Horizon preemption pinning (`KScheduler.cs:75-91`).
-        for core in 0..cores {
+        let cores_mask = self.all_cores_mask();
+        let dirty = self.sched_dirty_cores & cores_mask;
+        self.sched_dirty_cores = 0;
+        let mut touched_mask = dirty;
+
+        // Pass 1: select highest-priority scheduled thread ONLY on dirty cores,
+        // respecting per-core Horizon preemption pinning (`KScheduler.cs:75-91`).
+        let mut pass1_mask = dirty;
+        while pass1_mask != 0 {
+            let core = pass1_mask.trailing_zeros() as usize;
+            pass1_mask &= pass1_mask - 1;
             let prev = self.scheduler.current(core);
             let mut next = self.scheduler.select(core);
-            if let Some(sel_tid) = next {
-                if let Some(pid) = self.threads.get(&sel_tid).map(|t| t.owner_process_id) {
-                    if let Some(pinned_tid) = self
-                        .processes
-                        .get(&pid)
-                        .and_then(|p| p.pinned_threads.get(core).copied().flatten())
-                    {
-                        if pinned_tid != sel_tid {
-                            let pinned_runnable = self
-                                .threads
-                                .get(&pinned_tid)
-                                .is_some_and(KThread::is_runnable);
-                            next = pinned_runnable.then_some(pinned_tid);
-                            self.scheduler.set_current(core, next);
+            if self.pinned_thread_count > 0 {
+                if let Some(sel_tid) = next {
+                    if let Some(pid) = self.threads.get(&sel_tid).map(|t| t.owner_process_id) {
+                        if let Some(pinned_tid) = self
+                            .processes
+                            .get(&pid)
+                            .and_then(|p| p.pinned_threads.get(core).copied().flatten())
+                        {
+                            if pinned_tid != sel_tid {
+                                let pinned_runnable = self
+                                    .threads
+                                    .get(&pinned_tid)
+                                    .is_some_and(KThread::is_runnable);
+                                next = pinned_runnable.then_some(pinned_tid);
+                                self.scheduler.set_current(core, next);
+                            }
                         }
                     }
                 }
+            }
+            if next.is_some() {
+                self.idle_cores_mask &= !(1u8 << core);
+            } else {
+                self.idle_cores_mask |= 1u8 << core;
             }
             if prev != next {
                 self.sched_clock = self.sched_clock.wrapping_add(1);
@@ -1954,8 +2904,26 @@ impl KernelContext {
                 }
             }
         }
-        // Pass 2: idle-core affinity load balancing (mirrors `KScheduler.cs:93-157`).
-        for core in 0..cores {
+
+        // Pass 2: idle-core affinity load balancing (skipped in O(1) when all
+        // active cores are busy).
+        if (self.idle_cores_mask & cores_mask) != 0 {
+            self.load_balance_idle_cores(cores_mask, &mut touched_mask);
+            self.sched_dirty_cores = 0;
+        }
+
+        let selected =
+            std::array::from_fn(|c| (c < cores).then(|| self.scheduler.current(c)).flatten());
+        (selected, touched_mask & cores_mask)
+    }
+
+    /// Pass 2 of Horizon OS multi-core selection: migrate eligible suggested
+    /// threads onto idle cores (`self.idle_cores_mask & cores_mask`).
+    fn load_balance_idle_cores(&mut self, cores_mask: u8, touched_mask: &mut u8) {
+        let mut idle_mask = self.idle_cores_mask & cores_mask;
+        while idle_mask != 0 {
+            let core = idle_mask.trailing_zeros() as usize;
+            idle_mask &= idle_mask - 1;
             if self.scheduler.queue().has_scheduled(core)
                 || !self.scheduler.queue().has_suggested(core)
             {
@@ -1997,8 +2965,20 @@ impl KernelContext {
                     .get(&dst_tid)
                     .is_some_and(|t| t.priority >= 2 && !t.is_pinned)
                 {
+                    let src_core = self
+                        .threads
+                        .get(&dst_tid)
+                        .and_then(|t| t.active_core_valid.then_some(t.active_core));
                     self.transfer_thread_to_core(dst_tid, Some(core));
-                    self.scheduler.select(core);
+                    if self.scheduler.select(core).is_some() {
+                        self.idle_cores_mask &= !(1u8 << core);
+                    }
+                    *touched_mask |= 1u8 << core;
+                    if let Some(sc) = src_core {
+                        if sc < crate::constants::MAX_CPU_CORES_COUNT {
+                            *touched_mask |= 1u8 << sc;
+                        }
+                    }
                 }
                 continue;
             }
@@ -2015,14 +2995,19 @@ impl KernelContext {
                         if can_migrate {
                             self.transfer_thread_to_core(orig, Some(core));
                             self.scheduler.set_current(src_core, Some(second));
-                            self.scheduler.select(core);
+                            if self.scheduler.select(core).is_some() {
+                                self.idle_cores_mask &= !(1u8 << core);
+                            }
+                            *touched_mask |= 1u8 << core;
+                            if src_core < crate::constants::MAX_CPU_CORES_COUNT {
+                                *touched_mask |= 1u8 << src_core;
+                            }
                             break;
                         }
                     }
                 }
             }
         }
-        std::array::from_fn(|c| (c < cores).then(|| self.scheduler.current(c)).flatten())
     }
 
     /// Perform the Horizon OS 10 ms preemption timer rotation across all cores
@@ -2030,7 +3015,7 @@ impl KernelContext {
     /// system core `cores - 1`), mirroring C# `KScheduler.PreemptionThreadLoop`
     /// and `RotateScheduledQueue`.
     pub fn rotate_preemption_queues(&mut self) {
-        self.sched_dirty = true;
+        self.mark_all_cores_dirty();
         let cores = self.scheduler.cores();
         for core in 0..cores {
             let prio = if core + 1 == cores { 63 } else { 59 };
@@ -2043,12 +3028,13 @@ impl KernelContext {
             let find_candidate = |k: &Self,
                                   predicate: &dyn Fn(usize) -> bool|
              -> Option<ThreadId> {
-                for s in k.scheduler.queue().suggested_threads(core) {
+                let mut found = None;
+                k.scheduler.queue().for_each_suggested(core, |s| {
                     let Some(st) = k.threads.get(&s) else {
-                        continue;
+                        return true;
                     };
                     if st.is_pinned || k.core_has_pinned_for_process(st.owner_process_id, core) {
-                        continue;
+                        return true;
                     }
                     if st.active_core_valid {
                         let first = k.scheduler.queue().highest_scheduled(st.active_core);
@@ -2056,7 +3042,7 @@ impl KernelContext {
                             .and_then(|f| k.threads.get(&f))
                             .map_or(PRIORITIES_COUNT, |f| f.priority);
                         if first == Some(s) || first_prio < 2 {
-                            continue;
+                            return true;
                         }
                     }
                     if (next == selected
@@ -2064,10 +3050,12 @@ impl KernelContext {
                         || next_last_time >= st.last_scheduled_time)
                         && predicate(st.priority)
                     {
-                        return Some(s);
+                        found = Some(s);
+                        return false;
                     }
-                }
-                None
+                    true
+                });
+                found
             };
             if let Some(dst) = find_candidate(self, &|p| p == prio) {
                 self.transfer_thread_to_core(dst, Some(core));
@@ -2148,7 +3136,11 @@ impl KernelContext {
         if !runnable || !valid {
             return;
         }
-        self.sched_dirty = true;
+        if timeout == 0 || timeout == -1 {
+            self.mark_core_dirty(core);
+        } else {
+            self.mark_all_cores_dirty();
+        }
         match timeout {
             0 => {
                 // YieldWithoutLoadBalancing: rotate `current_tid` to back of its priority queue.
@@ -2423,8 +3415,12 @@ impl KernelContext {
                 }
                 let mut base_changed = false;
                 if let Some(thread) = self.threads.get_mut(&target) {
+                    let mut saved_changed = false;
                     if thread.is_pinned {
-                        thread.pinned_saved_base_priority = prio;
+                        if thread.pinned_saved_base_priority != prio {
+                            thread.pinned_saved_base_priority = prio;
+                            saved_changed = true;
+                        }
                         if prio < thread.base_priority {
                             thread.base_priority = prio;
                             base_changed = true;
@@ -2432,6 +3428,15 @@ impl KernelContext {
                     } else if thread.base_priority != prio {
                         thread.base_priority = prio;
                         base_changed = true;
+                    }
+                    if base_changed || saved_changed {
+                        thread.sync_cached_base_prio();
+                        self.sync_table.sync_thread_priority(
+                            target,
+                            thread.priority,
+                            thread.base_priority,
+                            thread.is_pinned,
+                        );
                     }
                 }
                 if base_changed {
@@ -2995,49 +4000,6 @@ impl KernelContext {
         guest: &mut impl GuestContext,
         current_tid: ThreadId,
     ) -> Result<(), SvcError> {
-        struct A32SvcAdapter<'a, G: GuestContext> {
-            inner: &'a mut G,
-            regs: [u64; 8],
-        }
-
-        impl<G: GuestContext> GuestContext for A32SvcAdapter<'_, G> {
-            fn read_register(&self, index: usize) -> u64 {
-                self.regs.get(index).copied().unwrap_or(0)
-            }
-            fn write_register(&mut self, index: usize, value: u64) {
-                if let Some(slot) = self.regs.get_mut(index) {
-                    *slot = value;
-                }
-            }
-            fn read_memory(&self, address: u64, len: usize) -> Vec<u8> {
-                self.inner.read_memory(address, len)
-            }
-            fn write_memory(&mut self, address: u64, data: &[u8]) {
-                self.inner.write_memory(address, data);
-            }
-            fn read_memory_into(&self, address: u64, buf: &mut [u8]) {
-                self.inner.read_memory_into(address, buf);
-            }
-            fn atomic_load_u32(&self, address: u64) -> Option<u32> {
-                self.inner.atomic_load_u32(address)
-            }
-            fn atomic_load_u64(&self, address: u64) -> Option<u64> {
-                self.inner.atomic_load_u64(address)
-            }
-            fn atomic_store_u32(&mut self, address: u64, value: u32) -> bool {
-                self.inner.atomic_store_u32(address, value)
-            }
-            fn atomic_compare_exchange_u32(
-                &mut self,
-                address: u64,
-                current: u32,
-                new: u32,
-            ) -> Option<Result<u32, u32>> {
-                self.inner
-                    .atomic_compare_exchange_u32(address, current, new)
-            }
-        }
-
         let unpacked = unpack_a32_svc_regs(number, guest);
         let mut adapter = A32SvcAdapter {
             inner: guest,
@@ -3053,265 +4015,50 @@ impl KernelContext {
     // --- SVC implementations ---
 
     /// Grows or shrinks the process heap to `new_size`, allocating/freeing pages
-    /// and (un)mapping them as `Heap`. Returns the heap base address, or an HOS
-    /// kernel [`ryujinx_horizon_common::Result`] written to `x0` on failure
-    /// (matching C# `Syscall.SetHeapSize` + `KPageTableBase.SetHeapSize`, so
-    /// games probing maximum available heap via binary search receive
-    /// `OutOfMemory` instead of aborting).
+    /// and (un)mapping them as `Heap`.
     fn set_heap_size(
-        &mut self,
+        &self,
         pid: u64,
         new_size: u64,
     ) -> Result<u64, ryujinx_horizon_common::Result> {
-        use ryujinx_horizon_common::kernel_result;
-
-        if (new_size & (PAGE_SIZE - 1)) != 0 || new_size >= (1u64 << 34) {
-            return Err(kernel_result::INVALID_SIZE);
-        }
-
-        let (heap_base, heap_capacity, current) = {
-            let process = self
-                .processes
-                .get(&pid)
-                .ok_or(kernel_result::INVALID_STATE)?;
-            let layout = process.page_table.layout();
-            (
-                layout.heap_region_start,
-                layout
-                    .heap_region_end
-                    .saturating_sub(layout.heap_region_start),
-                process.heap_size,
-            )
-        };
-
-        if new_size > heap_capacity {
-            return Err(kernel_result::OUT_OF_MEMORY);
-        }
-
-        if new_size > current {
-            let pages = (new_size - current) / PAGE_SIZE;
-            let list = self
-                .memory_manager
-                .region_mut(0)
-                .ok_or(kernel_result::OUT_OF_MEMORY)?
-                .allocate_pages(pages)
-                .map_err(|_| kernel_result::OUT_OF_MEMORY)?;
-            let map_res = self
-                .processes
-                .get_mut(&pid)
-                .ok_or(kernel_result::INVALID_STATE)?
-                .page_table
-                .map_pages(
-                    heap_base + current,
-                    &list,
-                    MemoryState::HEAP,
-                    KMemoryPermission::READ_AND_WRITE,
-                );
-            if let Err(err) = map_res {
-                for node in list.nodes() {
-                    self.memory_manager
-                        .decrement_pages_reference_count(node.address, node.pages_count);
-                }
-                return Err(err);
-            }
-        } else if new_size < current {
-            let pages = (current - new_size) / PAGE_SIZE;
-            let freed = self
-                .processes
-                .get_mut(&pid)
-                .ok_or(kernel_result::INVALID_STATE)?
-                .page_table
-                .unmap_pages(heap_base + new_size, pages, MemoryState::HEAP)?;
-            // Return the freed physical pages to the pool (a real backend recovers
-            // them; the bookkeeping-only backend yields an empty list).
-            for node in freed.nodes() {
-                self.memory_manager
-                    .decrement_pages_reference_count(node.address, node.pages_count);
-            }
-        }
-
-        self.processes
-            .get_mut(&pid)
-            .ok_or(kernel_result::INVALID_STATE)?
-            .heap_size = new_size;
-        Ok(heap_base)
+        let mem = self
+            .process_memory_handle(pid)
+            .ok_or(ryujinx_horizon_common::kernel_result::INVALID_STATE)?;
+        mem.set_heap_size(new_size)
     }
 
-    /// `svcMapPhysicalMemory` (SVC 0x2c): maps fresh anonymous physical pages
-    /// into the unmapped portions of the process's alias region as `Heap`,
-    /// allocating the pages from the application memory pool. Mirrors C#
-    /// `Syscall.MapPhysicalMemory`: returns exact HOS kernel `Result` codes
-    /// (such as `OutOfMemory` when a game probes available physical memory in
-    /// a loop) in `x0` rather than aborting the process.
+    /// `svcMapPhysicalMemory` (SVC 0x2c) and its unsafe/insecure variants.
     fn map_physical_memory_inner(
-        &mut self,
-        pid: u64,
-        address: u64,
-        size: u64,
-        require_system_resource: bool,
-    ) -> Result<(), ryujinx_horizon_common::Result> {
-        use ryujinx_horizon_common::kernel_result;
-        self.validate_physical_memory_args(pid, address, size, require_system_resource)?;
-
-        let unmapped_pages = self
-            .processes
-            .get(&pid)
-            .ok_or(kernel_result::INVALID_STATE)?
-            .page_table
-            .unmapped_pages_in(address, size);
-        // Already fully backed: nothing to allocate or map (C# returns success
-        // when `mappedSize == size`).
-        if unmapped_pages == 0 {
-            return Ok(());
-        }
-
-        let list = self
-            .memory_manager
-            .region_mut(0)
-            .ok_or(kernel_result::OUT_OF_MEMORY)?
-            .allocate_pages(unmapped_pages)
-            .map_err(|_| kernel_result::OUT_OF_MEMORY)?;
-
-        let result = self
-            .processes
-            .get_mut(&pid)
-            .ok_or(kernel_result::INVALID_STATE)?
-            .page_table
-            .map_physical_memory(address, size, &list);
-        if let Err(err) = result {
-            // Mapping failed: return the freshly-allocated pages to the pool.
-            for node in list.nodes() {
-                self.memory_manager
-                    .decrement_pages_reference_count(node.address, node.pages_count);
-            }
-            return Err(err);
-        }
-        if let Some(process) = self.processes.get_mut(&pid) {
-            process.physical_memory_size = process
-                .physical_memory_size
-                .saturating_add(unmapped_pages.saturating_mul(PAGE_SIZE));
-        }
-        Ok(())
-    }
-
-    /// `svcUnmapPhysicalMemory` (SVC 0x2d): unmaps the `Heap` pages previously
-    /// placed in the alias region by [`map_physical_memory`](Self::map_physical_memory),
-    /// returning their physical pages to the pool. Mirrors C#
-    /// `Syscall.UnmapPhysicalMemory`.
-    fn unmap_physical_memory_inner(
-        &mut self,
-        pid: u64,
-        address: u64,
-        size: u64,
-        require_system_resource: bool,
-    ) -> Result<(), ryujinx_horizon_common::Result> {
-        use ryujinx_horizon_common::kernel_result;
-        self.validate_physical_memory_args(pid, address, size, require_system_resource)?;
-
-        let mapped_pages = {
-            let process = self
-                .processes
-                .get(&pid)
-                .ok_or(kernel_result::INVALID_STATE)?;
-            (size / PAGE_SIZE).saturating_sub(process.page_table.unmapped_pages_in(address, size))
-        };
-
-        let freed = self
-            .processes
-            .get_mut(&pid)
-            .ok_or(kernel_result::INVALID_STATE)?
-            .page_table
-            .unmap_physical_memory(address, size)?;
-        if let Some(process) = self.processes.get_mut(&pid) {
-            process.physical_memory_size = process
-                .physical_memory_size
-                .saturating_sub(mapped_pages.saturating_mul(PAGE_SIZE));
-        }
-        for node in freed.nodes() {
-            self.memory_manager
-                .decrement_pages_reference_count(node.address, node.pages_count);
-        }
-        Ok(())
-    }
-
-    /// Shared argument validation for the physical-memory SVCs (0x2c/0x2d):
-    /// page-aligned non-zero range, no end-address overflow, a non-zero personal
-    /// mm heap, and full containment in the alias region. Mirrors the exact
-    /// HOS `Result` codes in C# `Syscall.MapPhysicalMemory`/`UnmapPhysicalMemory`.
-    fn validate_physical_memory_args(
         &self,
         pid: u64,
         address: u64,
         size: u64,
         require_system_resource: bool,
     ) -> Result<(), ryujinx_horizon_common::Result> {
-        use ryujinx_horizon_common::kernel_result;
-        if address % PAGE_SIZE != 0 {
-            return Err(kernel_result::INVALID_ADDRESS);
-        }
-        if size == 0 || size % PAGE_SIZE != 0 {
-            return Err(kernel_result::INVALID_SIZE);
-        }
-        // `address + size <= address` (overflow or zero size) is out of range.
-        let Some(end_addr) = address.checked_add(size) else {
-            return Err(kernel_result::INVALID_MEM_RANGE);
-        };
+        let mem = self
+            .process_memory_handle(pid)
+            .ok_or(ryujinx_horizon_common::kernel_result::INVALID_STATE)?;
+        mem.map_physical_memory(address, size, require_system_resource)
+    }
 
-        let process = self
-            .processes
-            .get(&pid)
-            .ok_or(kernel_result::INVALID_STATE)?;
-        // `svcMapPhysicalMemory` / `svcUnmapPhysicalMemory` (0x2C/0x2D) require
-        // a non-zero personal mm heap; the unsafe/insecure variants (0x2A/0x2B,
-        // 0x90/0x91) do not.
-        if require_system_resource && process.system_resource_size == 0 {
-            return Err(kernel_result::INVALID_STATE);
-        }
-
-        let layout = process.page_table.layout();
-        let inside_addr_space =
-            address >= layout.addr_space_start && end_addr <= layout.addr_space_end;
-        let inside_alias_region =
-            address >= layout.alias_region_start && end_addr <= layout.alias_region_end;
-        if !inside_addr_space || !inside_alias_region {
-            return Err(kernel_result::INVALID_MEM_RANGE);
-        }
-        Ok(())
+    /// `svcUnmapPhysicalMemory` (SVC 0x2d) and its unsafe/insecure variants.
+    fn unmap_physical_memory_inner(
+        &self,
+        pid: u64,
+        address: u64,
+        size: u64,
+        require_system_resource: bool,
+    ) -> Result<(), ryujinx_horizon_common::Result> {
+        let mem = self
+            .process_memory_handle(pid)
+            .ok_or(ryujinx_horizon_common::kernel_result::INVALID_STATE)?;
+        mem.unmap_physical_memory(address, size, require_system_resource)
     }
 
     /// Writes the `MemoryInfo` for the queried address into guest memory.
     fn svc_query_memory(&self, guest: &mut impl GuestContext, pid: u64) -> Result<(), SvcError> {
-        static SVC_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let info_ptr = guest.read_register(0);
-        let address = guest.read_register(2);
-        let info = self
-            .processes
-            .get(&pid)
-            .ok_or(SvcError::NoContext)?
-            .page_table
-            .query_memory(address);
-
-        if *SVC_TRACE.get_or_init(|| std::env::var_os("RYUJINX_SVC_TRACE").is_some()) {
-            eprintln!(
-                "[querymem] addr={:#x} -> base={:#x} size={:#x} state={} perm={:#x}",
-                address,
-                info.address,
-                info.size,
-                info.state.index(),
-                info.permission.bits(),
-            );
-        }
-        let mut buf = [0u8; 0x28];
-        buf[0..8].copy_from_slice(&info.address.to_le_bytes());
-        buf[8..16].copy_from_slice(&info.size.to_le_bytes());
-        buf[16..20].copy_from_slice(&u32::from(info.state.index()).to_le_bytes());
-        buf[20..24].copy_from_slice(&u32::from(info.attribute.bits()).to_le_bytes());
-        buf[24..28].copy_from_slice(&info.permission.bits().to_le_bytes());
-        buf[28..32].copy_from_slice(&(info.ipc_ref_count as u32).to_le_bytes());
-        buf[32..36].copy_from_slice(&(info.device_ref_count as u32).to_le_bytes());
-        guest.write_memory(info_ptr, &buf);
-        guest.write_register(0, 0);
-        guest.write_register(1, 0); // page info
+        let mem = self.process_memory_handle(pid).ok_or(SvcError::NoContext)?;
+        mem.query_memory_svc(guest);
         Ok(())
     }
 
@@ -3376,6 +4123,7 @@ impl KernelContext {
             guest.write_register(1, 0);
             return Ok(());
         };
+        self.sync_table.register_thread_handle(handle, tid);
         guest.write_register(0, 0);
         guest.write_register(1, handle as u64);
         Ok(())
@@ -3809,6 +4557,7 @@ impl KernelContext {
         let aligned_size = pages.saturating_mul(PAGE_SIZE);
         let list = self
             .memory_manager
+            .lock()
             .region_mut(0)
             .ok_or(kernel_result::OUT_OF_MEMORY)?
             .allocate_pages(pages)
@@ -3831,10 +4580,11 @@ impl KernelContext {
             Ok(va)
         })();
         if map_res.is_err() {
+            let mut mm = self.memory_manager.lock();
             for node in list.nodes() {
-                self.memory_manager
-                    .decrement_pages_reference_count(node.address, node.pages_count);
+                mm.decrement_pages_reference_count(node.address, node.pages_count);
             }
+            drop(mm);
         }
         map_res
     }
@@ -3967,6 +4717,7 @@ impl KernelContext {
         let pages = size / PAGE_SIZE;
         let Ok(page_list) = self
             .memory_manager
+            .lock()
             .region_mut(0)
             .ok_or(kernel_result::OUT_OF_MEMORY)
             .and_then(|r| r.allocate_pages(pages))
@@ -3985,10 +4736,11 @@ impl KernelContext {
             .handle_table
             .generate_handle(KObjectId::SharedMemory(id))
         else {
+            let mut mm = self.memory_manager.lock();
             for node in page_list.nodes() {
-                self.memory_manager
-                    .decrement_pages_reference_count(node.address, node.pages_count);
+                mm.decrement_pages_reference_count(node.address, node.pages_count);
             }
+            drop(mm);
             guest.write_register(0, result_code_x0(kernel_result::HANDLE_TABLE_FULL));
             guest.write_register(1, 0);
             return Ok(());
@@ -4191,7 +4943,7 @@ impl KernelContext {
             (svc::GET_RESOURCE_LIMIT_LIMIT_VALUE, 3) => Ok(128),
             (svc::GET_RESOURCE_LIMIT_LIMIT_VALUE, 4) => Ok(894),
             (svc::GET_RESOURCE_LIMIT_CURRENT_VALUE | svc::GET_RESOURCE_LIMIT_PEAK_VALUE, 0) => {
-                Ok(process.image_and_stack_size + process.heap_size)
+                Ok(process.image_and_stack_size + process.heap_size())
             }
             (svc::GET_RESOURCE_LIMIT_CURRENT_VALUE | svc::GET_RESOURCE_LIMIT_PEAK_VALUE, 1) => {
                 Ok(process.thread_ids.len() as u64)
@@ -4447,44 +5199,80 @@ impl KernelContext {
     ///
     /// Returns `true` if at least one waiting thread was woken.
     pub fn reconcile_sync_waits(&mut self) -> bool {
+        if self.sync_waits.is_empty() && self.ipc_event_waits.is_empty() {
+            return false;
+        }
         let mut woke_any = false;
         if !self.sync_waits.is_empty() {
-            let ready: Vec<(ThreadId, WaitTarget)> = self
-                .sync_waits
-                .iter()
-                .filter(|(_, wait)| wait.signaled_index.is_none())
-                .filter_map(|(tid, wait)| {
-                    wait.targets
-                        .as_slice()
-                        .iter()
-                        .find(|t| self.target_is_signaled(**t))
-                        .map(|t| (*tid, *t))
-                })
-                .collect();
-            if !ready.is_empty() {
-                for (tid, target) in &ready {
-                    self.complete_sync_wait(*tid, *target);
+            let mut stack_buf = [(0 as ThreadId, WaitTarget::Thread(0)); 16];
+            let mut stack_len = 0usize;
+            let mut overflow: Vec<(ThreadId, WaitTarget)> = Vec::new();
+            for (&tid, wait) in &self.sync_waits {
+                if wait.signaled_index.is_some() {
+                    continue;
                 }
-                self.wake_threads(&ready.iter().map(|(tid, _)| *tid).collect::<Vec<_>>());
+                if let Some(&target) = wait
+                    .targets
+                    .as_slice()
+                    .iter()
+                    .find(|t| self.target_is_signaled(**t))
+                {
+                    if stack_len < stack_buf.len() {
+                        stack_buf[stack_len] = (tid, target);
+                        stack_len += 1;
+                    } else {
+                        overflow.push((tid, target));
+                    }
+                }
+            }
+            if stack_len > 0 {
+                let mut wake_tids = [0 as ThreadId; 16];
+                for i in 0..stack_len {
+                    let (tid, target) = stack_buf[i];
+                    self.complete_sync_wait(tid, target);
+                    wake_tids[i] = tid;
+                }
+                self.wake_threads(&wake_tids[..stack_len]);
+                if !overflow.is_empty() {
+                    let mut overflow_tids = Vec::with_capacity(overflow.len());
+                    for &(tid, target) in &overflow {
+                        self.complete_sync_wait(tid, target);
+                        overflow_tids.push(tid);
+                    }
+                    self.wake_threads(&overflow_tids);
+                }
                 woke_any = true;
             }
         }
         if !self.ipc_event_waits.is_empty() {
-            let ready_ipc: Vec<ThreadId> = self
-                .ipc_event_waits
-                .iter()
-                .filter(|(_, ev)| {
-                    ev.lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .is_signaled()
-                })
-                .map(|(tid, _)| *tid)
-                .collect();
-            if !ready_ipc.is_empty() {
-                for &tid in &ready_ipc {
+            let mut stack_buf = [0 as ThreadId; 16];
+            let mut stack_len = 0usize;
+            let mut overflow: Vec<ThreadId> = Vec::new();
+            for (&tid, ev) in &self.ipc_event_waits {
+                if ev
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_signaled()
+                {
+                    if stack_len < stack_buf.len() {
+                        stack_buf[stack_len] = tid;
+                        stack_len += 1;
+                    } else {
+                        overflow.push(tid);
+                    }
+                }
+            }
+            if stack_len > 0 {
+                for &tid in &stack_buf[..stack_len] {
                     self.end_ipc_event_wait(tid);
                 }
-                self.wake_threads(&ready_ipc);
+                self.wake_threads(&stack_buf[..stack_len]);
+                if !overflow.is_empty() {
+                    for &tid in &overflow {
+                        self.end_ipc_event_wait(tid);
+                    }
+                    self.wake_threads(&overflow);
+                }
                 woke_any = true;
             }
         }
@@ -4553,9 +5341,9 @@ impl KernelContext {
                         .min(self.application_pool_size);
                     let used_memory = process
                         .image_and_stack_size
-                        .saturating_add(process.heap_size)
-                        .saturating_add(process.physical_memory_size);
-                    let system_resource = process.system_resource_size;
+                        .saturating_add(process.heap_size())
+                        .saturating_add(process.physical_memory_size());
+                    let system_resource = process.system_resource_size();
                     match info_id {
                         info::CORE_MASK => Ok(process.capabilities.allowed_cpu_cores_mask),
                         info::PRIORITY_MASK => Ok(process.capabilities.allowed_thread_prios_mask),
@@ -4761,7 +5549,7 @@ impl KernelContext {
 
     fn wake_threads(&mut self, threads: &[ThreadId]) {
         for &tid in threads {
-            let should_enqueue = {
+            let enqueue_info = {
                 let Some(thread) = self.threads.get_mut(&tid) else {
                     continue;
                 };
@@ -4774,19 +5562,137 @@ impl KernelContext {
                 {
                     continue;
                 }
+                let next_gen = self.sync_table.advance_wake_gen(tid);
                 let was_runnable = thread.is_runnable();
                 let high = thread.sched_state.high();
                 thread.sched_state =
                     ThreadSchedState::from_bits(high | ThreadSchedState::RUNNING.low());
-                thread.wait_generation = thread.wait_generation.wrapping_add(1);
+                thread.wait_generation = next_gen;
                 thread.wait_has_timeout = false;
-                !was_runnable && thread.is_runnable()
+                if !was_runnable && thread.is_runnable() {
+                    redirect_thread_to_idle_core(
+                        &self.scheduler,
+                        &self.processes,
+                        self.pinned_thread_count,
+                        thread,
+                    );
+                    Some(EnqueueThreadInfo::from_thread(thread))
+                } else {
+                    None
+                }
             };
-            if should_enqueue {
-                self.enqueue_thread_in_scheduler(tid, false);
+            if let Some(info) = enqueue_info {
+                self.enqueue_thread_in_scheduler_known(tid, info, false, true);
             }
             self.publish_wait_result(tid);
         }
+    }
+
+    #[cfg(test)]
+    fn wake_sharded_waiter(&mut self, tid: ThreadId, condvar_result: u32) {
+        let should_wake = self.threads.get(&tid).is_some_and(|t| {
+            !t.terminated && t.sched_state.low() != ThreadSchedState::RUNNING.low()
+        });
+        if !should_wake {
+            return;
+        }
+        let next_gen = self.sync_table.advance_wake_gen(tid);
+        self.wake_sharded_waiter_with_gen(tid, condvar_result, next_gen);
+    }
+
+    /// Wakes a thread parked in a sharded `0x1A`/`0x1C`/`0x34` wait, using the
+    /// `wake_gen` that [`SyncTable`] already advanced while holding the owning
+    /// `SyncShard` before dropping it, and publishes `wait_result` (`0`,
+    /// `TIMED_OUT`, or `INVALID_HANDLE`) directly to its [`WaitResultSlot`]
+    /// (and fallback result sets if unattached).
+    ///
+    /// Ignores stale wakes whose `wake_gen <= thread.wait_generation` (for
+    /// example, a delayed wake from an earlier `0x1C`/`0x34` wait that already
+    /// observed the advanced `wake_gen` and moved on to a newer wait).
+    pub(crate) fn wake_sharded_waiter_with_gen(
+        &mut self,
+        tid: ThreadId,
+        wait_result: u32,
+        wake_gen: u64,
+    ) {
+        let (enqueue_info, kind, slot) = {
+            let Some(thread) = self.threads.get_mut(&tid) else {
+                return;
+            };
+            if thread.terminated
+                || thread.sched_state.low() == ThreadSchedState::RUNNING.low()
+                || wake_gen <= thread.wait_generation
+            {
+                return;
+            }
+            let was_runnable = thread.is_runnable();
+            let high = thread.sched_state.high();
+            thread.sched_state =
+                ThreadSchedState::from_bits(high | ThreadSchedState::RUNNING.low());
+            thread.wait_generation = wake_gen;
+            thread.wait_has_timeout = false;
+            let kind = std::mem::take(&mut thread.wait_kind);
+            let slot = thread.wait_result_slot.clone();
+            let enqueue_info = if !was_runnable && thread.is_runnable() {
+                redirect_thread_to_idle_core(
+                    &self.scheduler,
+                    &self.processes,
+                    self.pinned_thread_count,
+                    thread,
+                );
+                Some(EnqueueThreadInfo::from_thread(thread))
+            } else {
+                None
+            };
+            (enqueue_info, kind, slot)
+        };
+        if let Some(info) = enqueue_info {
+            self.enqueue_thread_in_scheduler_known(tid, info, false, true);
+        }
+        if let Some(slot) = slot {
+            let completion = match kind {
+                WaitKind::CondVar | WaitKind::Arbiter => Some((wait_result, 0)),
+                WaitKind::Plain | WaitKind::Sync => None,
+            };
+            slot.finish(wake_gen, completion);
+        } else if kind == WaitKind::CondVar {
+            if wait_result == timed_out_code() {
+                self.condvar_timed_out.insert(tid);
+            } else if wait_result == invalid_handle_code() {
+                self.condvar_invalid_handle.insert(tid);
+            } else {
+                self.condvar_timed_out.remove(&tid);
+                self.condvar_invalid_handle.remove(&tid);
+            }
+        } else if kind == WaitKind::Arbiter {
+            if wait_result == timed_out_code() {
+                self.arbiter_timed_out.insert(tid);
+            } else {
+                self.arbiter_timed_out.remove(&tid);
+            }
+        }
+    }
+
+    /// Completes a sharded `0x1C`/`0x34` timeout for `(tid, generation)` after
+    /// [`SyncTable`] has already removed `tid` from its shard queue and
+    /// advanced its `wake_gen` to `wake_gen`.
+    pub(crate) fn complete_sharded_timeout_with_gen(
+        &mut self,
+        tid: ThreadId,
+        generation: u64,
+        wake_gen: u64,
+    ) -> bool {
+        let matches = self.threads.get(&tid).is_some_and(|t| {
+            !t.is_runnable()
+                && !t.terminated
+                && t.wait_has_timeout
+                && t.wait_generation == generation
+        });
+        if !matches {
+            return false;
+        }
+        self.wake_sharded_waiter_with_gen(tid, timed_out_code(), wake_gen);
+        true
     }
 
     /// Stores the just-woken `tid`'s wait result in its attached
@@ -4825,11 +5731,14 @@ impl KernelContext {
                 lock.owner = Some(tid);
                 true
             } else {
-                lock.waiters.push_back(tid);
+                lock.waiters.push(tid);
                 false
             }
         };
         if !acquired {
+            if let Some(thread) = self.threads.get_mut(&tid) {
+                thread.waiting_mutex = Some(address);
+            }
             self.block_thread(tid);
         }
         acquired
@@ -4851,6 +5760,9 @@ impl KernelContext {
             }
         };
         if let Some(next) = next {
+            if let Some(thread) = self.threads.get_mut(&next) {
+                thread.waiting_mutex = None;
+            }
             self.wake_threads(&[next]);
         }
         next
@@ -4870,11 +5782,30 @@ impl KernelContext {
         tid: ThreadId,
         owner_tid: Option<ThreadId>,
     ) {
-        let lock = self.mutex_locks.entry(address).or_default();
-        if owner_tid.is_some() {
-            lock.pi_owner = owner_tid;
+        let old_pi_owner = {
+            let lock = self.mutex_locks.entry(address).or_default();
+            let old = lock.pi_owner;
+            if owner_tid.is_some() {
+                lock.pi_owner = owner_tid;
+            }
+            lock.waiters.push(tid);
+            old
+        };
+        if let Some(thread) = self.threads.get_mut(&tid) {
+            thread.waiting_mutex = Some(address);
         }
-        lock.waiters.push_back(tid);
+        if let Some(owner) = owner_tid {
+            if let Some(old) = old_pi_owner {
+                if old != owner {
+                    if let Some(t) = self.threads.get_mut(&old) {
+                        t.held_contended_mutexes.remove(address);
+                    }
+                }
+            }
+            if let Some(t) = self.threads.get_mut(&owner) {
+                t.held_contended_mutexes.insert(address);
+            }
+        }
         self.block_thread(tid);
         if let Some(owner) = owner_tid {
             // Fast O(1) guard: priority inheritance can only lower `owner`'s
@@ -4945,25 +5876,42 @@ impl KernelContext {
     }
 
     /// Remove `tid` from whichever address-keyed mutex waiter queue holds it,
-    /// returning whether it was present. Mirrors C# `KThread.RemoveMutexWaiter`.
+    /// returning whether it was present in O(1) via `KThread::waiting_mutex`.
+    /// Mirrors C# `KThread.RemoveMutexWaiter`.
     fn remove_mutex_waiter(&mut self, tid: ThreadId) -> bool {
+        let Some(address) = self
+            .threads
+            .get_mut(&tid)
+            .and_then(|t| t.waiting_mutex.take())
+        else {
+            return false;
+        };
         let mut removed = false;
-        let mut affected_owners: Vec<ThreadId> = Vec::new();
-        self.mutex_locks.retain(|_, lock| {
+        let mut affected_owner = None;
+        let mut remove_from_owner_held = false;
+        let mut remove_entry = false;
+        if let Some(lock) = self.mutex_locks.get_mut(&address) {
             let before = lock.waiters.len();
             lock.waiters.retain(|&t| t != tid);
             if lock.waiters.len() != before {
                 removed = true;
-                if let Some(owner) = lock.pi_owner {
-                    affected_owners.push(owner);
-                }
+                affected_owner = lock.pi_owner;
                 if lock.waiters.is_empty() {
                     lock.pi_owner = None;
+                    remove_from_owner_held = true;
+                    remove_entry = lock.owner.is_none();
                 }
             }
-            lock.owner.is_some() || !lock.waiters.is_empty()
-        });
-        for owner in affected_owners {
+        }
+        if remove_entry {
+            self.mutex_locks.remove(&address);
+        }
+        if let Some(owner) = affected_owner {
+            if remove_from_owner_held {
+                if let Some(t) = self.threads.get_mut(&owner) {
+                    t.held_contended_mutexes.remove(address);
+                }
+            }
             self.update_priority_inheritance(owner, None);
         }
         removed
@@ -4971,7 +5919,8 @@ impl KernelContext {
 
     /// Remove and return `(old_pi_owner, highest_prio_waiter, more_waiters,
     /// min_remaining_prio)` for `address` in a single map lookup with zero heap
-    /// allocations, updating `pi_owner` and pruning empty entries in place.
+    /// allocations, updating `pi_owner`, `held_contended_mutexes`, and
+    /// `waiting_mutex` in place.
     fn take_highest_priority_waiter(
         &mut self,
         address: u64,
@@ -4986,6 +5935,11 @@ impl KernelContext {
             } else {
                 lock.pi_owner = None;
             }
+            if let Some(old) = old_pi_owner {
+                if let Some(t) = self.threads.get_mut(&old) {
+                    t.held_contended_mutexes.remove(address);
+                }
+            }
             return (old_pi_owner, None, false, usize::MAX);
         }
         let best = if lock.waiters.len() == 1 {
@@ -4994,7 +5948,7 @@ impl KernelContext {
             let mut best_idx = 0usize;
             let mut best_prio = self
                 .threads
-                .get(&lock.waiters[0])
+                .get(&lock.waiters.get(0))
                 .map_or(usize::MAX, |t| t.priority);
             for (i, &wtid) in lock.waiters.iter().enumerate().skip(1) {
                 let p = self.threads.get(&wtid).map_or(usize::MAX, |t| t.priority);
@@ -5003,7 +5957,7 @@ impl KernelContext {
                     best_idx = i;
                 }
             }
-            lock.waiters.remove(best_idx).expect("valid best_idx")
+            lock.waiters.remove(best_idx)
         };
         let more_waiters = !lock.waiters.is_empty();
         let min_remaining_prio = if more_waiters {
@@ -5020,6 +5974,21 @@ impl KernelContext {
             }
             usize::MAX
         };
+        if let Some(t) = self.threads.get_mut(&best) {
+            t.waiting_mutex = None;
+        }
+        if let Some(old) = old_pi_owner {
+            if !more_waiters || old != best {
+                if let Some(t) = self.threads.get_mut(&old) {
+                    t.held_contended_mutexes.remove(address);
+                }
+            }
+        }
+        if more_waiters {
+            if let Some(t) = self.threads.get_mut(&best) {
+                t.held_contended_mutexes.insert(address);
+            }
+        }
         (old_pi_owner, Some(best), more_waiters, min_remaining_prio)
     }
 
@@ -5042,16 +6011,15 @@ impl KernelContext {
     ) -> u32 {
         self.user_mutex_tags.insert(tid, tag);
         let mutex_value = self.release_user_mutex(mutex, Some(tid));
-        // Default result is `TimedOut`; a later signal (or mutex handoff) clears it to `Success`.
-        self.condvar_timed_out.insert(tid);
-        // A zero timeout releases the mutex and publishes the condvar word but does
-        // NOT block or leave `tid` registered in `_condVarThreads` (C#
-        // `KAddressArbiter.WaitProcessWideKeyAtomic` skips `Reschedule(Paused)` and
-        // immediately removes `currentThread` before returning `TimedOut`). A
-        // non-zero timeout registers `tid` and parks it until signalled or timed out.
+        // Only finite positive timeouts can time out: infinite (`< 0`) and
+        // non-blocking zero (`0`) waits never time out and must not insert into
+        // `condvar_timed_out` (avoiding both HashSet churn and leaks on `0`).
+        if timeout > 0 {
+            self.condvar_timed_out.insert(tid);
+        }
+        // A zero timeout releases the mutex and returns `TimedOut` immediately
+        // without blocking or registering `tid` in `_condVarThreads`.
         if timeout != 0 {
-            // Record the mutex to re-acquire on wake (`TryAcquireMutex`), mirroring
-            // `currentThread.MutexAddress = mutexAddress` in C#.
             self.condvar_mutex_address.insert(tid, mutex);
             let prio = self.threads.get(&tid).map_or(0, |t| t.priority);
             self.arbiter.wait_condvar(cond_var, tid, prio);
@@ -5184,10 +6152,32 @@ impl KernelContext {
                         // Mutex is held: `HAS_LISTENERS` is atomically set on the live
                         // owner tag; keep `tid` parked until `svcArbitrateUnlock`
                         // hands off ownership (or `TimeUp` cancels the wait).
-                        let lock = self.mutex_locks.entry(address).or_default();
-                        lock.pi_owner = Some(owner);
-                        lock.waiters.push_back(tid);
-                        self.update_priority_inheritance(owner, current_tid);
+                        let old_pi_owner = {
+                            let lock = self.mutex_locks.entry(address).or_default();
+                            let old = lock.pi_owner;
+                            lock.pi_owner = Some(owner);
+                            lock.waiters.push(tid);
+                            old
+                        };
+                        if let Some(t) = self.threads.get_mut(&tid) {
+                            t.waiting_mutex = Some(address);
+                        }
+                        if let Some(old) = old_pi_owner {
+                            if old != owner {
+                                if let Some(t) = self.threads.get_mut(&old) {
+                                    t.held_contended_mutexes.remove(address);
+                                }
+                            }
+                        }
+                        if let Some(t) = self.threads.get_mut(&owner) {
+                            t.held_contended_mutexes.insert(address);
+                        }
+                        // Fast O(1) PI guard matching `arbitrate_lock_wait_with_owner`.
+                        let waiter_prio = self.threads.get(&tid).map_or(usize::MAX, |t| t.priority);
+                        let owner_prio = self.threads.get(&owner).map_or(0, |t| t.priority);
+                        if waiter_prio < owner_prio {
+                            self.update_priority_inheritance(owner, current_tid);
+                        }
                     } else {
                         // Mutex was free: `tid` now owns it and resumes with `Success`.
                         self.condvar_timed_out.remove(&tid);
@@ -5561,6 +6551,36 @@ impl KernelContext {
 
     /// Deschedules `tid` until its wait of the given `kind` ends.
     fn block_thread_for(&mut self, tid: ThreadId, has_timeout: bool, kind: WaitKind) {
+        let generation = self.sync_table.advance_wake_gen(tid);
+        self.block_thread_for_gen(tid, has_timeout, kind, generation);
+    }
+
+    /// Deschedules `tid` for a sharded wait tagged with monotonic `generation`
+    /// only if no concurrent sharded wake or timeout has already advanced
+    /// `sync_table.current_wake_gen(tid)` past `generation` after the shard
+    /// lock was released. Returns `true` iff `tid` was blocked.
+    pub(crate) fn block_sharded_waiter_for_gen(
+        &mut self,
+        tid: ThreadId,
+        has_timeout: bool,
+        kind: WaitKind,
+        generation: u64,
+    ) -> bool {
+        if self.sync_table.current_wake_gen(tid) != generation {
+            return false;
+        }
+        self.block_thread_for_gen(tid, has_timeout, kind, generation);
+        true
+    }
+
+    /// Deschedules `tid` for a wait already tagged with monotonic `generation`.
+    pub(crate) fn block_thread_for_gen(
+        &mut self,
+        tid: ThreadId,
+        has_timeout: bool,
+        kind: WaitKind,
+        generation: u64,
+    ) {
         let info = {
             let Some(thread) = self.threads.get_mut(&tid) else {
                 return;
@@ -5568,7 +6588,7 @@ impl KernelContext {
             let was_runnable = thread.is_runnable();
             let high = thread.sched_state.high();
             thread.sched_state = ThreadSchedState::from_bits(high | ThreadSchedState::PAUSED.low());
-            thread.wait_generation = thread.wait_generation.wrapping_add(1);
+            thread.wait_generation = generation;
             thread.wait_has_timeout = has_timeout;
             thread.wait_kind = kind;
             if let Some(slot) = &thread.wait_result_slot {
@@ -5594,7 +6614,11 @@ impl KernelContext {
         {
             self.unpin_thread(owner_pid, tid);
         }
+        let mut dec_low_prio = false;
         let info = self.threads.get_mut(&tid).and_then(|thread| {
+            if !thread.terminated && thread.priority < 2 {
+                dec_low_prio = true;
+            }
             let was_runnable = thread.is_runnable();
             thread.terminated = true;
             thread.sched_state = ThreadSchedState::TERMINATION_PENDING;
@@ -5605,10 +6629,14 @@ impl KernelContext {
                 thread.affinity_mask,
             ))
         });
+        if dec_low_prio {
+            self.low_prio_thread_count = self.low_prio_thread_count.saturating_sub(1);
+        }
         if let Some((prio, core, valid, mask)) = info {
             self.dequeue_thread_from_scheduler(tid, prio, core, valid, mask);
         }
         self.end_ipc_event_wait(tid);
+        self.remove_mutex_waiter(tid);
         self.arbiter.remove_arbiter_waiter(tid);
         self.arbiter.remove_condvar_waiter(tid);
         // A dead waiter left on an event would keep waking the coordinator.
@@ -5640,6 +6668,52 @@ impl KernelContext {
         if let Some(process) = self.processes.get_mut(&pid) {
             process.state = ProcessState::Exited;
         }
+    }
+}
+
+/// Adapter translating 32-bit `AArch32` register layout into the canonical
+/// 64-bit register view shared by [`KernelContext::handle_svc_32`] and
+/// [`ProcessMemoryHandle::handle_memory_svc_32`].
+struct A32SvcAdapter<'a, G: GuestContext> {
+    inner: &'a mut G,
+    regs: [u64; 8],
+}
+
+impl<G: GuestContext> GuestContext for A32SvcAdapter<'_, G> {
+    fn read_register(&self, index: usize) -> u64 {
+        self.regs.get(index).copied().unwrap_or(0)
+    }
+    fn write_register(&mut self, index: usize, value: u64) {
+        if let Some(slot) = self.regs.get_mut(index) {
+            *slot = value;
+        }
+    }
+    fn read_memory(&self, address: u64, len: usize) -> Vec<u8> {
+        self.inner.read_memory(address, len)
+    }
+    fn write_memory(&mut self, address: u64, data: &[u8]) {
+        self.inner.write_memory(address, data);
+    }
+    fn read_memory_into(&self, address: u64, buf: &mut [u8]) {
+        self.inner.read_memory_into(address, buf);
+    }
+    fn atomic_load_u32(&self, address: u64) -> Option<u32> {
+        self.inner.atomic_load_u32(address)
+    }
+    fn atomic_load_u64(&self, address: u64) -> Option<u64> {
+        self.inner.atomic_load_u64(address)
+    }
+    fn atomic_store_u32(&mut self, address: u64, value: u32) -> bool {
+        self.inner.atomic_store_u32(address, value)
+    }
+    fn atomic_compare_exchange_u32(
+        &mut self,
+        address: u64,
+        current: u32,
+        new: u32,
+    ) -> Option<Result<u32, u32>> {
+        self.inner
+            .atomic_compare_exchange_u32(address, current, new)
     }
 }
 
@@ -6757,8 +7831,8 @@ mod tests {
         );
     }
 
-    /// A zero timeout publishes the condvar state but does not park the thread
-    /// (`if (timeout != 0) Reschedule(Paused)`); its result is `TimedOut`.
+    /// A zero timeout releases the mutex without parking the thread or leaking
+    /// into `condvar_timed_out`; the SVC reports `TimedOut` directly in `X0`.
     #[test]
     fn condvar_zero_timeout_does_not_park() {
         let (mut kernel, pid, _other) = kernel_with_thread();
@@ -6770,11 +7844,20 @@ mod tests {
             kernel.thread(waiter).unwrap().is_runnable(),
             "zero timeout does not park"
         );
-        assert_ne!(
-            kernel.take_condvar_result(waiter),
-            0,
-            "zero timeout returns TimedOut"
+        assert!(
+            !kernel.condvar_timed_out.contains(&waiter),
+            "zero timeout must not leak into condvar_timed_out"
         );
+        let mut guest = MockGuest::new();
+        guest.write_register(0, 0x1000);
+        guest.write_register(1, 0x1004);
+        guest.write_register(2, 0x2000_0001);
+        guest.write_register(3, 0);
+        kernel
+            .handle_svc(svc::WAIT_PROCESS_WIDE_KEY_ATOMIC, &mut guest, waiter)
+            .unwrap();
+        assert_eq!(guest.read_register(0), u64::from(timed_out_code()));
+        assert!(!kernel.condvar_timed_out.contains(&waiter));
     }
 
     // --- svcWaitForAddress / svcSignalToAddress (KAddressArbiter) -------------
@@ -8106,7 +9189,8 @@ mod tests {
             .handle_svc(svc::WAIT_PROCESS_WIDE_KEY_ATOMIC, &mut guest, waiter)
             .unwrap();
         assert!(kernel.thread(waiter).unwrap().is_runnable());
-        assert_eq!(kernel.take_condvar_result(waiter), timed_out_code());
+        assert_eq!(guest.read_register(0), u64::from(timed_out_code()));
+        assert!(!kernel.condvar_timed_out.contains(&waiter));
         assert_eq!(kernel.arbiter.condvar_waiter_count(condvar_addr), 0);
     }
 
@@ -8734,34 +9818,59 @@ mod tests {
         assert!(kernel.is_sched_dirty());
         let sel = kernel.select_scheduled_threads();
         assert!(!kernel.is_sched_dirty());
-        let (same_prio, has_unselected, yield_any) = kernel.scheduler_yield_hints(&sel);
-        assert!(!same_prio[0]);
-        assert!(!has_unselected);
-        assert!(yield_any[0]);
+        let hints = kernel.scheduler_yield_hints(&sel);
+        assert!(!hints.same_prio[0]);
+        assert!(!hints.has_unselected);
+        assert!(hints.yield_to_any_noop[0]);
+        assert!(!hints.eligible_yield_neg1[0]);
 
         // Starting a lower-priority sibling on core 0 marks `has_unselected`,
-        // while `same_prio[0]` remains false (only 1 thread at prio 30).
+        // while `same_prio[0]` and `eligible_yield_neg1[0]` remain false
+        // (prio 40 > selected prio 30, and only 1 thread at prio 30).
         kernel.start_thread(t1);
         assert!(kernel.is_sched_dirty());
         let sel2 = kernel.select_scheduled_threads();
-        let (same_prio2, has_unselected2, yield_any2) = kernel.scheduler_yield_hints(&sel2);
-        assert!(!same_prio2[0]);
-        assert!(has_unselected2);
-        assert!(!yield_any2[0]);
+        let hints2 = kernel.scheduler_yield_hints(&sel2);
+        assert!(!hints2.same_prio[0]);
+        assert!(hints2.has_unselected);
+        assert!(!hints2.yield_to_any_noop[0]);
+        assert!(!hints2.eligible_yield_neg1[0]);
 
         // A runnable thread detached from every core (`YieldToAnyThread`) still
         // counts as unselected, and blocking or exiting removes it again.
         kernel.sleep_thread_timed(t1);
         let sel3 = kernel.select_scheduled_threads();
-        assert!(!kernel.scheduler_yield_hints(&sel3).1);
+        assert!(!kernel.scheduler_yield_hints(&sel3).has_unselected);
         kernel.condvar_timeout(t1);
         kernel.transfer_thread_to_core(t1, None);
         let sel4 = kernel.select_scheduled_threads();
         assert_eq!(sel4[0], Some(t0));
-        assert!(kernel.scheduler_yield_hints(&sel4).1);
+        assert!(kernel.scheduler_yield_hints(&sel4).has_unselected);
+        assert!(!kernel.scheduler_yield_hints(&sel4).eligible_yield_neg1[0]);
+
+        // An unselected thread with `prio <= selected_prio[0]` eligible for
+        // core 0 sets `eligible_yield_neg1[0]`, and `svcSleepThread(-1)` only
+        // dirties core 0 (and migrated source core if any), not all cores.
+        let t_hi_other = kernel.create_thread(pid, "t_hi_other", 0x1000, 0, 0xA000, 20, 1);
+        let t_mid_other = kernel.create_thread(pid, "t_mid_other", 0x1000, 0, 0xB000, 30, 1);
+        kernel.threads.get_mut(&t_mid_other).unwrap().affinity_mask = 0b0011;
+        kernel.start_thread(t_hi_other);
+        kernel.start_thread(t_mid_other);
+        let sel_neg1 = kernel.select_scheduled_threads();
+        assert_eq!(sel_neg1[0], Some(t0));
+        assert_eq!(sel_neg1[1], Some(t_hi_other));
+        assert!(kernel.scheduler_yield_hints(&sel_neg1).eligible_yield_neg1[0]);
+        assert!(!kernel.scheduler_yield_hints(&sel_neg1).eligible_yield_neg1[1]);
+        // `svcSleepThread(-1)` on core 1 (no eligible peer for prio 20) dirties ONLY core 1.
+        kernel.yield_thread_with_mode(t_hi_other, -1);
+        assert_eq!(kernel.sched_dirty_cores(), 1u8 << 1);
+        let _ = kernel.select_scheduled_threads();
+        kernel.terminate_thread_by_id(t_mid_other);
+        kernel.terminate_thread_by_id(t_hi_other);
+
         kernel.terminate_thread_by_id(t1);
         let sel5 = kernel.select_scheduled_threads();
-        assert!(!kernel.scheduler_yield_hints(&sel5).1);
+        assert!(!kernel.scheduler_yield_hints(&sel5).has_unselected);
         let t1 = kernel.create_thread(pid, "t1b", 0x1000, 0, 0x9000, 40, 0);
         kernel.start_thread(t1);
 
@@ -8803,5 +9912,1305 @@ mod tests {
             .unwrap();
         assert_eq!(guest.read_register(0), 0);
         assert_eq!(buckets[b].load(Ordering::SeqCst), 0);
+    }
+
+    struct CountingSyncHooks<'a> {
+        kernel: &'a mut KernelContext,
+        calls: usize,
+    }
+
+    impl crate::threading::sync_shards::KernelSyncHooks for CountingSyncHooks<'_> {
+        fn with_kernel(&mut self, f: impl FnOnce(&mut KernelContext)) {
+            self.calls += 1;
+            f(self.kernel);
+        }
+    }
+
+    #[test]
+    fn sharded_sync_held_mutex_bypass_and_timeout() {
+        use crate::threading::sync_shards::CondVarWaitRequest;
+        use crate::threading::wait_result::WaitResultSlot;
+
+        let mut kernel = KernelContext::new(4);
+        let pid = kernel.create_process(1, "sharded_cv", all_svcs()).unwrap();
+        let owner = kernel.create_thread(pid, "owner", 0, 0, 0, 40, 0);
+        let waiter = kernel.create_thread(pid, "waiter", 0, 0, 0, 44, 0);
+        kernel.start_thread(owner);
+        kernel.start_thread(waiter);
+
+        let owner_tag = u32::from_ne_bytes(
+            kernel
+                .generate_thread_handle(pid, owner)
+                .unwrap()
+                .to_ne_bytes(),
+        );
+        let waiter_tag = u32::from_ne_bytes(
+            kernel
+                .generate_thread_handle(pid, waiter)
+                .unwrap()
+                .to_ne_bytes(),
+        );
+
+        let slot = std::sync::Arc::new(WaitResultSlot::new());
+        kernel.attach_wait_result_slot(waiter, std::sync::Arc::clone(&slot));
+
+        let sync_table = kernel.sync_table();
+        let mut guest = MockGuest::new();
+        let mutex_addr = 0x1100u64;
+        let cond_addr = 0x1140u64;
+
+        // 1. Waiter blocks in `0x1C` with finite timeout; mutex becomes free (0).
+        guest.write_memory(mutex_addr, &waiter_tag.to_le_bytes());
+        let mut hooks = CountingSyncHooks {
+            kernel: &mut kernel,
+            calls: 0,
+        };
+        let out = sync_table.condvar_wait(
+            &mut guest,
+            &mut hooks,
+            waiter,
+            CondVarWaitRequest {
+                mutex: mutex_addr,
+                cond_var: cond_addr,
+                tag: waiter_tag,
+                timeout: 5_000_000,
+            },
+        );
+        assert!(out.blocked);
+        assert_eq!(read_lock_word(&guest, mutex_addr), 0);
+        assert_eq!(read_lock_word(&guest, cond_addr), 1);
+        assert!(!hooks.kernel.thread(waiter).unwrap().is_runnable());
+
+        // 2. Owner holds mutex in userspace and calls `0x1D`: because
+        // `waiter` (prio 44) >= `owner` (prio 40), `0x1D` takes the
+        // ticket-safe held-mutex scheduler bypass with ZERO kernel locks.
+        guest.write_memory(mutex_addr, &owner_tag.to_le_bytes());
+        hooks.calls = 0;
+        sync_table.condvar_signal(&mut guest, &mut hooks, owner, cond_addr, 1);
+        assert_eq!(
+            hooks.calls, 0,
+            "0x1D held-mutex transfer with waiter_prio >= owner_prio must bypass kernel.lock()"
+        );
+        assert_eq!(
+            read_lock_word(&guest, mutex_addr),
+            owner_tag | MUTEX_HAS_LISTENERS_MASK
+        );
+        assert!(!hooks.kernel.thread(waiter).unwrap().is_runnable());
+
+        // 3. Timeout fires while `waiter` is parked on the held mutex:
+        // removes it from the mutex shard and wakes it with `TIMED_OUT`.
+        let timed = sync_table.try_timeout_for_generation(&mut hooks, waiter, out.wait_gen);
+        assert_eq!(timed, Some(true));
+        assert!(hooks.kernel.thread(waiter).unwrap().is_runnable());
+        assert_eq!(slot.take(), Some((timed_out_code(), 0)));
+    }
+
+    #[test]
+    fn sharded_sync_pi_boost_restore_and_uncontended_unlock() {
+        let mut kernel = KernelContext::new(4);
+        let pid = kernel.create_process(1, "sharded_pi", all_svcs()).unwrap();
+        let owner = kernel.create_thread(pid, "owner", 0, 0, 0, 40, 0);
+        let high_waiter = kernel.create_thread(pid, "waiter_high", 0, 0, 0, 20, 0);
+        kernel.start_thread(owner);
+        kernel.start_thread(high_waiter);
+
+        let owner_tag = u32::from_ne_bytes(
+            kernel
+                .generate_thread_handle(pid, owner)
+                .unwrap()
+                .to_ne_bytes(),
+        );
+        let high_tag = u32::from_ne_bytes(
+            kernel
+                .generate_thread_handle(pid, high_waiter)
+                .unwrap()
+                .to_ne_bytes(),
+        );
+
+        let sync_table = kernel.sync_table();
+        let mut guest = MockGuest::new();
+        let mutex_addr = 0x1100u64;
+        let mut hooks = CountingSyncHooks {
+            kernel: &mut kernel,
+            calls: 0,
+        };
+
+        // High-priority waiter (prio 20) contends on mutex held by `owner` (prio 40):
+        // PI boosts `owner` to 20, and `0x1B` unlock hands off mutex and restores `owner` to 40.
+        guest.write_memory(
+            mutex_addr,
+            &(owner_tag | MUTEX_HAS_LISTENERS_MASK).to_le_bytes(),
+        );
+        let blocked = sync_table.arbitrate_lock(
+            &guest,
+            &mut hooks,
+            high_waiter,
+            owner_tag,
+            mutex_addr,
+            high_tag,
+        );
+        assert!(blocked);
+        assert_eq!(hooks.kernel.thread(owner).unwrap().priority, 20);
+
+        sync_table.arbitrate_unlock(&mut guest, &mut hooks, owner, mutex_addr);
+        assert_eq!(read_lock_word(&guest, mutex_addr), high_tag);
+        assert!(hooks.kernel.thread(high_waiter).unwrap().is_runnable());
+        assert_eq!(hooks.kernel.thread(owner).unwrap().priority, 40);
+
+        // Uncontended `0x1B` with zero waiters bypasses `kernel.lock()`.
+        hooks.calls = 0;
+        sync_table.arbitrate_unlock(&mut guest, &mut hooks, high_waiter, mutex_addr);
+        assert_eq!(hooks.calls, 0);
+        assert_eq!(read_lock_word(&guest, mutex_addr), 0);
+    }
+
+    struct RacingWakeHooks<'a> {
+        kernel: &'a mut KernelContext,
+        target: super::ThreadId,
+        injected: bool,
+    }
+
+    impl crate::threading::sync_shards::KernelSyncHooks for RacingWakeHooks<'_> {
+        fn with_kernel(&mut self, f: impl FnOnce(&mut KernelContext)) {
+            if !self.injected {
+                self.injected = true;
+                // Simulate redundant wakes racing between `advance_wake_gen`
+                // inside `condvar_wait` and `block_thread_for_gen` while
+                // `target` is still `RUNNING`.
+                self.kernel.wake_threads(&[self.target]);
+                self.kernel.wake_sharded_waiter(self.target, 0);
+            }
+            f(self.kernel);
+        }
+    }
+
+    #[test]
+    fn redundant_wake_on_running_thread_does_not_strand_sharded_timeout() {
+        use crate::threading::sync_shards::CondVarWaitRequest;
+        use crate::threading::wait_result::WaitResultSlot;
+
+        let mut kernel = KernelContext::new(4);
+        let pid = kernel
+            .create_process(1, "wake_gen_race", all_svcs())
+            .unwrap();
+        let waiter = kernel.create_thread(pid, "waiter", 0, 0, 0, 44, 0);
+        kernel.start_thread(waiter);
+
+        let waiter_tag = u32::from_ne_bytes(
+            kernel
+                .generate_thread_handle(pid, waiter)
+                .unwrap()
+                .to_ne_bytes(),
+        );
+        let slot = std::sync::Arc::new(WaitResultSlot::new());
+        kernel.attach_wait_result_slot(waiter, std::sync::Arc::clone(&slot));
+
+        let sync_table = kernel.sync_table();
+        let mut guest = MockGuest::new();
+        let mutex_addr = 0x1100u64;
+        let cond_addr = 0x1140u64;
+        guest.write_memory(mutex_addr, &waiter_tag.to_le_bytes());
+
+        let mut hooks = RacingWakeHooks {
+            kernel: &mut kernel,
+            target: waiter,
+            injected: false,
+        };
+        let out = sync_table.condvar_wait(
+            &mut guest,
+            &mut hooks,
+            waiter,
+            CondVarWaitRequest {
+                mutex: mutex_addr,
+                cond_var: cond_addr,
+                tag: waiter_tag,
+                timeout: 5_000_000,
+            },
+        );
+        assert!(hooks.injected);
+        assert!(out.blocked);
+        assert!(!hooks.kernel.thread(waiter).unwrap().is_runnable());
+
+        let timed = sync_table.try_timeout_for_generation(&mut hooks, waiter, out.wait_gen);
+        assert_eq!(timed, Some(true));
+        assert!(hooks.kernel.thread(waiter).unwrap().is_runnable());
+        assert_eq!(slot.take(), Some((timed_out_code(), 0)));
+    }
+
+    #[test]
+    fn sharded_sync_pi_owner_transfer_deboosts_old_owner() {
+        let mut kernel = KernelContext::new(4);
+        let pid = kernel.create_process(1, "pi_transfer", all_svcs()).unwrap();
+        let first_owner = kernel.create_thread(pid, "first_owner", 0, 0, 0, 40, 0);
+        let second_owner = kernel.create_thread(pid, "second_owner", 0, 0, 0, 40, 0);
+        let high_waiter = kernel.create_thread(pid, "high", 0, 0, 0, 20, 0);
+        let low_waiter = kernel.create_thread(pid, "low", 0, 0, 0, 44, 0);
+        kernel.start_thread(first_owner);
+        kernel.start_thread(second_owner);
+        kernel.start_thread(high_waiter);
+        kernel.start_thread(low_waiter);
+
+        let first_tag = u32::from_ne_bytes(
+            kernel
+                .generate_thread_handle(pid, first_owner)
+                .unwrap()
+                .to_ne_bytes(),
+        );
+        let second_tag = u32::from_ne_bytes(
+            kernel
+                .generate_thread_handle(pid, second_owner)
+                .unwrap()
+                .to_ne_bytes(),
+        );
+        let high_tag = u32::from_ne_bytes(
+            kernel
+                .generate_thread_handle(pid, high_waiter)
+                .unwrap()
+                .to_ne_bytes(),
+        );
+        let low_tag = u32::from_ne_bytes(
+            kernel
+                .generate_thread_handle(pid, low_waiter)
+                .unwrap()
+                .to_ne_bytes(),
+        );
+
+        let sync_table = kernel.sync_table();
+        let mut guest = MockGuest::new();
+        let mutex_addr = 0x1100u64;
+        let mut hooks = CountingSyncHooks {
+            kernel: &mut kernel,
+            calls: 0,
+        };
+
+        // Boost `first_owner` from 40 to 20 via `high_waiter`.
+        guest.write_memory(
+            mutex_addr,
+            &(first_tag | MUTEX_HAS_LISTENERS_MASK).to_le_bytes(),
+        );
+        assert!(sync_table.arbitrate_lock(
+            &guest,
+            &mut hooks,
+            high_waiter,
+            first_tag,
+            mutex_addr,
+            high_tag,
+        ));
+        assert_eq!(hooks.kernel.thread(first_owner).unwrap().priority, 20);
+
+        // Lock word changes to `second_owner`; when `low_waiter` contends, PI
+        // ownership transfers away from `first_owner` and de-boosts it to 40.
+        guest.write_memory(
+            mutex_addr,
+            &(second_tag | MUTEX_HAS_LISTENERS_MASK).to_le_bytes(),
+        );
+        assert!(sync_table.arbitrate_lock(
+            &guest, &mut hooks, low_waiter, second_tag, mutex_addr, low_tag,
+        ));
+        assert_eq!(hooks.kernel.thread(first_owner).unwrap().priority, 40);
+    }
+
+    #[test]
+    fn decoupled_process_memory_handle_maps_and_unmaps_without_kernel_lock() {
+        let mut kernel = KernelContext::new(4);
+        let pid = kernel
+            .create_process(1, "mem_decoupled", all_svcs())
+            .unwrap();
+        kernel.set_process_system_resource_size(pid, 0x10_0000);
+        let handle = kernel.process_memory_handle(pid).unwrap();
+        let alias = kernel
+            .process(pid)
+            .unwrap()
+            .page_table
+            .layout()
+            .alias_region_start;
+
+        // Run 0x2C (MapPhysicalMemory), 0x06 (QueryMemory), and 0x2D (UnmapPhysicalMemory)
+        // strictly through the decoupled handle without borrowing `kernel`.
+        let mut guest = MockGuest::new();
+        guest.write_register(0, alias);
+        guest.write_register(1, 4 * crate::memory::PAGE_SIZE);
+        assert!(handle.handle_memory_svc(svc::MAP_PHYSICAL_MEMORY, &mut guest));
+        assert_eq!(guest.read_register(0), 0);
+        assert_eq!(
+            kernel.process(pid).unwrap().physical_memory_size(),
+            4 * crate::memory::PAGE_SIZE
+        );
+
+        // QueryMemory reflects the Heap mapping (output buffer inside MockGuest's 0x1000..0x2000).
+        guest.write_register(0, 0x1200);
+        guest.write_register(2, alias);
+        assert!(handle.handle_memory_svc(svc::QUERY_MEMORY, &mut guest));
+        assert_eq!(guest.read_register(0), 0);
+        let info_bytes = guest.read_memory(0x1200, 0x28);
+        let state_idx = u32::from_le_bytes(info_bytes[16..20].try_into().unwrap());
+        assert_eq!(state_idx, u32::from(MemoryState::HEAP.index()));
+
+        // UnmapPhysicalMemory clears accounting back to 0.
+        guest.write_register(0, alias);
+        guest.write_register(1, 4 * crate::memory::PAGE_SIZE);
+        assert!(handle.handle_memory_svc(svc::UNMAP_PHYSICAL_MEMORY, &mut guest));
+        assert_eq!(guest.read_register(0), 0);
+        assert_eq!(kernel.process(pid).unwrap().physical_memory_size(), 0);
+    }
+
+    #[test]
+    fn direct_idle_core_wake_and_scheduler_counters_stay_exact() {
+        let mut kernel = KernelContext::new(4);
+        let mut caps = KProcessCapabilities::default();
+        caps.svc_access_mask.fill(0xFF);
+        caps.allowed_thread_prios_mask = u64::MAX;
+        let pid = kernel.create_process(1, "sched_fast", caps).unwrap();
+
+        let busy = kernel.create_thread(pid, "busy", 0x1000, 0, 0x8000, 40, 0);
+        let multi = kernel.create_thread(pid, "multi", 0x1000, 0, 0x9000, 44, 0);
+        kernel.threads.get_mut(&multi).unwrap().affinity_mask = 0b0111;
+        kernel.start_thread(busy);
+        assert_eq!(kernel.select_scheduled_threads()[0], Some(busy));
+
+        // Waking `multi` while core 0 has `busy` selected places `multi`
+        // directly onto idle core 1 without Pass-2 migration.
+        kernel.start_thread(multi);
+        assert_eq!(kernel.thread(multi).unwrap().active_core, 1);
+        let sel = kernel.select_scheduled_threads();
+        assert_eq!(sel[0], Some(busy));
+        assert_eq!(sel[1], Some(multi));
+        assert_eq!(kernel.pinned_thread_count, 0);
+        assert_eq!(kernel.low_prio_thread_count, 0);
+        let yield_any = kernel.scheduler_yield_hints(&sel).yield_to_any_noop;
+        assert_eq!(&yield_any[..4], &[true, true, false, false]);
+
+        // Low priority (< 2) toggles `low_prio_thread_count` and disables
+        // `yield_to_any_noop` for that core.
+        let low_p = kernel.create_thread(pid, "low_p", 0x1000, 0, 0xA000, 1, 2);
+        assert_eq!(kernel.low_prio_thread_count, 1);
+        kernel.start_thread(low_p);
+        let sel2 = kernel.select_scheduled_threads();
+        assert_eq!(sel2[2], Some(low_p));
+        let yield_any2 = kernel.scheduler_yield_hints(&sel2).yield_to_any_noop;
+        assert!(yield_any2[0] && yield_any2[1] && !yield_any2[2]);
+
+        // Pinning `multi` on core 1 boosts its priority to 0 (allowed_mask = u64::MAX),
+        // updating both `pinned_thread_count` and `low_prio_thread_count`. When
+        // `multi` sleeps, core 1 has no scheduled thread yet remains pinned, so
+        // waking `multi2` (mask `0b1011`, core 0 busy) must skip pinned core 1
+        // and place directly onto idle core 3.
+        assert!(kernel.try_pin_thread(pid, 1, multi));
+        assert_eq!(kernel.pinned_thread_count, 1);
+        assert_eq!(kernel.low_prio_thread_count, 2);
+        kernel.sleep_thread_timed(multi);
+        let multi2 = kernel.create_thread(pid, "multi2", 0x1000, 0, 0xB000, 44, 0);
+        kernel.threads.get_mut(&multi2).unwrap().affinity_mask = 0b1011;
+        kernel.start_thread(multi2);
+        assert_eq!(kernel.thread(multi2).unwrap().active_core, 3);
+
+        assert!(kernel.unpin_thread(pid, multi));
+        assert_eq!(kernel.pinned_thread_count, 0);
+        assert_eq!(kernel.low_prio_thread_count, 1);
+
+        // Terminating `low_p` twice must decrement `low_prio_thread_count` only once.
+        kernel.terminate_thread_by_id(low_p);
+        assert_eq!(kernel.low_prio_thread_count, 0);
+        kernel.terminate_thread_by_id(low_p);
+        assert_eq!(kernel.low_prio_thread_count, 0);
+    }
+
+    #[test]
+    fn sharded_unlock_and_free_signal_block_racing_timeout_after_shard_drop() {
+        use crate::threading::sync_shards::{CondVarWaitRequest, KernelSyncHooks, SyncTable};
+        use crate::threading::wait_result::WaitResultSlot;
+
+        struct PanicSyncHooks;
+        impl KernelSyncHooks for PanicSyncHooks {
+            fn with_kernel(&mut self, _f: impl FnOnce(&mut KernelContext)) {
+                panic!("racing timeout must return Some(false) lock-free without KernelContext");
+            }
+        }
+
+        struct RacingTimeoutHooks<'a> {
+            kernel: &'a mut KernelContext,
+            sync_table: &'a SyncTable,
+            tid: super::ThreadId,
+            wait_gen: u64,
+            checked: bool,
+        }
+        impl KernelSyncHooks for RacingTimeoutHooks<'_> {
+            fn with_kernel(&mut self, f: impl FnOnce(&mut KernelContext)) {
+                if !self.checked {
+                    self.checked = true;
+                    let mut panic_hooks = PanicSyncHooks;
+                    assert_eq!(
+                        self.sync_table.try_timeout_for_generation(
+                            &mut panic_hooks,
+                            self.tid,
+                            self.wait_gen,
+                        ),
+                        Some(false),
+                        "racing timeout after shard drop must see advanced wake_gen"
+                    );
+                }
+                f(self.kernel);
+            }
+        }
+
+        let mut kernel = KernelContext::new(4);
+        let pid = kernel.create_process(1, "race_drop", all_svcs()).unwrap();
+        let owner = kernel.create_thread(pid, "owner", 0, 0, 0, 40, 0);
+        let waiter = kernel.create_thread(pid, "waiter", 0, 0, 0, 44, 1);
+        kernel.start_thread(owner);
+        kernel.start_thread(waiter);
+        let owner_tag = u32::from_ne_bytes(
+            kernel
+                .generate_thread_handle(pid, owner)
+                .unwrap()
+                .to_ne_bytes(),
+        );
+        let waiter_tag = u32::from_ne_bytes(
+            kernel
+                .generate_thread_handle(pid, waiter)
+                .unwrap()
+                .to_ne_bytes(),
+        );
+        let slot = std::sync::Arc::new(WaitResultSlot::new());
+        kernel.attach_wait_result_slot(waiter, std::sync::Arc::clone(&slot));
+
+        let sync_table = kernel.sync_table();
+        let mut guest = MockGuest::new();
+        let mutex_addr = 0x1100u64;
+        let cond_addr = 0x1140u64;
+
+        // Case 1: `0x1C` -> `0x1D` (held mutex) -> `0x1B` unlock drops shard
+        // before `with_kernel`; racing timeout in that window gets `Some(false)`.
+        guest.write_memory(mutex_addr, &waiter_tag.to_le_bytes());
+        let mut counting = CountingSyncHooks {
+            kernel: &mut kernel,
+            calls: 0,
+        };
+        let out1 = sync_table.condvar_wait(
+            &mut guest,
+            &mut counting,
+            waiter,
+            CondVarWaitRequest {
+                mutex: mutex_addr,
+                cond_var: cond_addr,
+                tag: waiter_tag,
+                timeout: 5_000_000,
+            },
+        );
+        guest.write_memory(mutex_addr, &owner_tag.to_le_bytes());
+        sync_table.condvar_signal(&mut guest, &mut counting, owner, cond_addr, 1);
+
+        let mut racing = RacingTimeoutHooks {
+            kernel: &mut kernel,
+            sync_table: &sync_table,
+            tid: waiter,
+            wait_gen: out1.wait_gen,
+            checked: false,
+        };
+        sync_table.arbitrate_unlock(&mut guest, &mut racing, owner, mutex_addr);
+        assert!(racing.checked);
+        assert!(kernel.thread(waiter).unwrap().is_runnable());
+        assert_eq!(slot.take(), Some((0, 0)));
+
+        // Case 2: `0x1C` -> `0x1D` (free mutex `0`) drops shard before
+        // `with_kernel`; racing timeout in that window also gets `Some(false)`.
+        guest.write_memory(mutex_addr, &waiter_tag.to_le_bytes());
+        let mut counting = CountingSyncHooks {
+            kernel: &mut kernel,
+            calls: 0,
+        };
+        let out2 = sync_table.condvar_wait(
+            &mut guest,
+            &mut counting,
+            waiter,
+            CondVarWaitRequest {
+                mutex: mutex_addr,
+                cond_var: cond_addr,
+                tag: waiter_tag,
+                timeout: 5_000_000,
+            },
+        );
+        assert_eq!(read_lock_word(&guest, mutex_addr), 0);
+
+        let mut racing2 = RacingTimeoutHooks {
+            kernel: &mut kernel,
+            sync_table: &sync_table,
+            tid: waiter,
+            wait_gen: out2.wait_gen,
+            checked: false,
+        };
+        sync_table.condvar_signal(&mut guest, &mut racing2, owner, cond_addr, 1);
+        assert!(racing2.checked);
+        assert!(kernel.thread(waiter).unwrap().is_runnable());
+        assert_eq!(slot.take(), Some((0, 0)));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn sharded_condvar_wait_shard_drop_races_with_signal_unlock_and_inline_pi() {
+        use crate::threading::sync_shards::{CondVarWaitRequest, KernelSyncHooks};
+        use crate::threading::wait_result::WaitResultSlot;
+
+        struct InjectRaceHooks<'a, F: FnMut(&mut KernelContext)> {
+            kernel: &'a mut KernelContext,
+            injected: bool,
+            on_before_kernel: F,
+        }
+        impl<F: FnMut(&mut KernelContext)> KernelSyncHooks for InjectRaceHooks<'_, F> {
+            fn with_kernel(&mut self, f: impl FnOnce(&mut KernelContext)) {
+                if !self.injected {
+                    self.injected = true;
+                    (self.on_before_kernel)(self.kernel);
+                }
+                f(self.kernel);
+            }
+        }
+
+        let mut kernel = KernelContext::new(4);
+        let pid = kernel
+            .create_process(1, "cv_drop_race", all_svcs())
+            .unwrap();
+        let owner = kernel.create_thread(pid, "owner", 0, 0, 0, 40, 0);
+        let waiter = kernel.create_thread(pid, "waiter", 0, 0, 0, 44, 1);
+        let high = kernel.create_thread(pid, "high", 0, 0, 0, 20, 2);
+        let higher = kernel.create_thread(pid, "higher", 0, 0, 0, 10, 3);
+        kernel.start_thread(owner);
+        kernel.start_thread(waiter);
+        kernel.start_thread(high);
+        kernel.start_thread(higher);
+
+        let tag_of = |k: &mut KernelContext, tid| {
+            u32::from_ne_bytes(k.generate_thread_handle(pid, tid).unwrap().to_ne_bytes())
+        };
+        let owner_tag = tag_of(&mut kernel, owner);
+        let waiter_tag = tag_of(&mut kernel, waiter);
+        let high_tag = tag_of(&mut kernel, high);
+        let higher_tag = tag_of(&mut kernel, higher);
+
+        let slot = std::sync::Arc::new(WaitResultSlot::new());
+        kernel.attach_wait_result_slot(waiter, std::sync::Arc::clone(&slot));
+
+        let sync_table = kernel.sync_table();
+        let mut guest = MockGuest::new();
+        let mutex_addr = 0x1100u64;
+        let cond_addr = 0x1140u64;
+
+        // Case 1: `0x1C` drops `shard_b` before `with_kernel`, while `waiter`'s
+        // mutex unlock must also wake `high`; a racing `0x1D` + `0x1B` completes
+        // before `0x1C` enters `KernelContext`. Verify `0x1C` returns unblocked
+        // with `result_x0 == 0` AND `high` is still woken cleanly.
+        guest.write_memory(
+            mutex_addr,
+            &(waiter_tag | MUTEX_HAS_LISTENERS_MASK).to_le_bytes(),
+        );
+        let mut counting = CountingSyncHooks {
+            kernel: &mut kernel,
+            calls: 0,
+        };
+        assert!(sync_table.arbitrate_lock(
+            &guest,
+            &mut counting,
+            high,
+            waiter_tag,
+            mutex_addr,
+            high_tag,
+        ));
+        assert!(!kernel.thread(high).unwrap().is_runnable());
+
+        let sync_for_race = std::sync::Arc::clone(&sync_table);
+        let mut race_guest = MockGuest::new();
+        let mut race_hooks = InjectRaceHooks {
+            kernel: &mut kernel,
+            injected: false,
+            on_before_kernel: |k| {
+                // `0x1C` already handed `mutex_addr` to `high` and dropped both
+                // shards; simulate `0x1D` moving `waiter` onto `mutex_addr` and
+                // `0x1B` unlocking it to wake `waiter` before `0x1C` locks kernel.
+                race_guest.write_memory(mutex_addr, &high_tag.to_le_bytes());
+                let mut h = CountingSyncHooks {
+                    kernel: k,
+                    calls: 0,
+                };
+                sync_for_race.condvar_signal(&mut race_guest, &mut h, owner, cond_addr, 1);
+                sync_for_race.arbitrate_unlock(&mut race_guest, &mut h, high, mutex_addr);
+            },
+        };
+        let out = sync_table.condvar_wait(
+            &mut guest,
+            &mut race_hooks,
+            waiter,
+            CondVarWaitRequest {
+                mutex: mutex_addr,
+                cond_var: cond_addr,
+                tag: waiter_tag,
+                timeout: 5_000_000,
+            },
+        );
+        assert!(race_hooks.injected);
+        assert!(
+            !out.blocked,
+            "racing 0x1D+0x1B must prevent 0x1C from blocking"
+        );
+        assert_eq!(out.result_x0, 0);
+        assert!(kernel.thread(waiter).unwrap().is_runnable());
+        assert!(kernel.thread(high).unwrap().is_runnable());
+        assert_eq!(read_lock_word(&race_guest, mutex_addr), waiter_tag);
+
+        // Case 2: Stale delayed `wake_sharded_waiter_with_gen` from Wait #1 must
+        // NOT spuriously wake a newer Wait #2 with a higher `wait_gen`.
+        let stale_wake_gen = sync_table.current_wake_gen(waiter);
+        guest.write_memory(mutex_addr, &waiter_tag.to_le_bytes());
+        let mut counting = CountingSyncHooks {
+            kernel: &mut kernel,
+            calls: 0,
+        };
+        let out2 = sync_table.condvar_wait(
+            &mut guest,
+            &mut counting,
+            waiter,
+            CondVarWaitRequest {
+                mutex: mutex_addr,
+                cond_var: cond_addr,
+                tag: waiter_tag,
+                timeout: 5_000_000,
+            },
+        );
+        assert!(out2.blocked);
+        assert!(out2.wait_gen > stale_wake_gen);
+        kernel.wake_sharded_waiter_with_gen(waiter, 0, stale_wake_gen);
+        assert!(
+            !kernel.thread(waiter).unwrap().is_runnable(),
+            "stale wake_gen must not wake a newer wait"
+        );
+        // Clean up Wait #2 via signal.
+        let mut counting = CountingSyncHooks {
+            kernel: &mut kernel,
+            calls: 0,
+        };
+        sync_table.condvar_signal(&mut guest, &mut counting, owner, cond_addr, 1);
+        assert!(kernel.thread(waiter).unwrap().is_runnable());
+        assert_eq!(slot.take(), Some((0, 0)));
+
+        // Case 3: Inline 1-slot `HeldWaiter` fast path + overflow PI recomputation.
+        let pi_mutex = 0x1200u64;
+        guest.write_memory(
+            pi_mutex,
+            &(owner_tag | MUTEX_HAS_LISTENERS_MASK).to_le_bytes(),
+        );
+        let mut counting = CountingSyncHooks {
+            kernel: &mut kernel,
+            calls: 0,
+        };
+        // 1st waiter (`high`, prio 20) lands in lock-free inline slot.
+        assert!(sync_table.arbitrate_lock(
+            &guest,
+            &mut counting,
+            high,
+            owner_tag,
+            pi_mutex,
+            high_tag,
+        ));
+        assert_eq!(counting.kernel.thread(owner).unwrap().priority, 20);
+        // 2nd waiter (`higher`, prio 10) spills to overflow and boosts owner to 10.
+        assert!(sync_table.arbitrate_lock(
+            &guest,
+            &mut counting,
+            higher,
+            owner_tag,
+            pi_mutex,
+            higher_tag,
+        ));
+        assert_eq!(counting.kernel.thread(owner).unwrap().priority, 10);
+        // Removing `higher` from overflow must recompute PI from `high` in the
+        // lock-free inline slot (20), NOT drop all the way to base priority 40.
+        assert_eq!(sync_table.remove_thread_waiter(higher), Some(owner));
+        counting.kernel.recompute_priority_inheritance(owner);
+        assert_eq!(counting.kernel.thread(owner).unwrap().priority, 20);
+        // Unlocking wakes `high` from the inline slot and restores `owner` to 40.
+        sync_table.arbitrate_unlock(&mut guest, &mut counting, owner, pi_mutex);
+        assert_eq!(kernel.thread(owner).unwrap().priority, 40);
+        assert!(kernel.thread(high).unwrap().is_runnable());
+    }
+
+    #[test]
+    fn direct_indexed_thread_table_and_dirty_core_selection() {
+        let mut table = super::ThreadTable::default();
+        for &tid in &[1u32, 42, 4095, 4096, 100_000] {
+            let t =
+                crate::threading::KThread::new(tid, 1, format!("t{tid}"), 0x1000, 0, 0x8000, 32, 0);
+            assert!(table.insert(tid, t).is_none());
+        }
+        assert!(table.get(&0).is_none());
+        assert!(table.get(&4094).is_none());
+        assert!(table.get(&4097).is_none());
+        for &tid in &[1u32, 42, 4095, 4096, 100_000] {
+            assert_eq!(table.get(&tid).unwrap().id, tid);
+            table.get_mut(&tid).unwrap().priority = 20;
+            assert_eq!(table.get(&tid).unwrap().priority, 20);
+        }
+        assert_eq!(table.values().count(), 5);
+
+        // Verify dirty-core fast path skips clean busy cores while still
+        // load-balancing onto idle cores when a second thread wakes on core 0.
+        let mut kernel = KernelContext::new(4);
+        let mut caps = KProcessCapabilities::default();
+        caps.svc_access_mask.fill(0xFF);
+        let pid = kernel.create_process(1, "dirty", caps).unwrap();
+        let t0 = kernel.create_thread(pid, "t0", 0x1000, 0, 0x8000, 30, 0);
+        let t1 = kernel.create_thread(pid, "t1", 0x1000, 0, 0x9000, 30, 1);
+        let t2 = kernel.create_thread(pid, "t2", 0x1000, 0, 0xA000, 30, 2);
+        let t3 = kernel.create_thread(pid, "t3", 0x1000, 0, 0xB000, 30, 3);
+        for tid in [t0, t1, t2, t3] {
+            kernel.start_thread(tid);
+        }
+        let (sel, _) = kernel.select_scheduled_threads_dirty();
+        assert_eq!(&sel[..4], &[Some(t0), Some(t1), Some(t2), Some(t3)]);
+        assert_eq!(kernel.sched_dirty_cores(), 0);
+        assert_eq!(kernel.idle_cores_mask, 0);
+
+        // Blocking ONLY `t2` on core 2 dirties ONLY bit 2 (`0b0100`).
+        kernel.sleep_thread_timed(t2);
+        assert_eq!(kernel.sched_dirty_cores(), 1u8 << 2);
+        let (sel2, touched2) = kernel.select_scheduled_threads_dirty();
+        assert_eq!(touched2, 1u8 << 2);
+        assert_eq!(&sel2[..4], &[Some(t0), Some(t1), None, Some(t3)]);
+        assert_eq!(kernel.idle_cores_mask, 1u8 << 2);
+
+        // Starting a multi-core-affinity sibling `t4` on core 0 while core 2 is
+        // idle must trigger Pass 2 load-balancing onto idle core 2.
+        let t4 = kernel.create_thread(pid, "t4", 0x1000, 0, 0xC000, 30, 0);
+        kernel.threads.get_mut(&t4).unwrap().affinity_mask = 0b1111;
+        kernel.start_thread(t4);
+        let (sel3, _) = kernel.select_scheduled_threads_dirty();
+        assert_eq!(sel3[0], Some(t0));
+        assert_eq!(sel3[2], Some(t4));
+        assert_eq!(kernel.idle_cores_mask, 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn sharded_arbiter_wait_all_types_and_signal_modes() {
+        use std::sync::atomic::Ordering;
+
+        use crate::threading::address_arbiter::arbiter_bucket_index;
+        use crate::threading::sync_shards::ArbiterWaitRequest;
+        use crate::threading::wait_result::WaitResultSlot;
+
+        let mut kernel = KernelContext::new(4);
+        let pid = kernel.create_process(1, "sharded_arb", all_svcs()).unwrap();
+        let low = kernel.create_thread(pid, "low", 0, 0, 0, 44, 0);
+        let high = kernel.create_thread(pid, "high", 0, 0, 0, 20, 1);
+        let tie = kernel.create_thread(pid, "tie", 0, 0, 0, 44, 2);
+        kernel.start_thread(low);
+        kernel.start_thread(high);
+        kernel.start_thread(tie);
+
+        let slot_low = std::sync::Arc::new(WaitResultSlot::new());
+        let slot_high = std::sync::Arc::new(WaitResultSlot::new());
+        kernel.attach_wait_result_slot(low, std::sync::Arc::clone(&slot_low));
+        kernel.attach_wait_result_slot(high, std::sync::Arc::clone(&slot_high));
+        // `tie` deliberately has no attached `WaitResultSlot` to exercise the
+        // `arbiter_timed_out` fallback path too.
+
+        let sync_table = kernel.sync_table();
+        let buckets = kernel.arbiter_bucket_counts();
+        let mut guest = MockGuest::new();
+        let addr = 0x1100u64;
+        let bucket = arbiter_bucket_index(addr);
+
+        let mut hooks = CountingSyncHooks {
+            kernel: &mut kernel,
+            calls: 0,
+        };
+
+        // 1. `WaitIfLessThan` (`0`): `*addr = 3 < 5` blocks; priority order wakes `high` first.
+        guest.write_memory(addr, &3i32.to_le_bytes());
+        let o_low = sync_table.arbiter_wait(
+            &mut guest,
+            &mut hooks,
+            low,
+            ArbiterWaitRequest {
+                address: addr,
+                arb_type: 0,
+                raw_value: 5,
+                timeout: 5_000_000,
+            },
+        );
+        let o_high = sync_table.arbiter_wait(
+            &mut guest,
+            &mut hooks,
+            high,
+            ArbiterWaitRequest {
+                address: addr,
+                arb_type: 0,
+                raw_value: 5,
+                timeout: -1,
+            },
+        );
+        let o_tie = sync_table.arbiter_wait(
+            &mut guest,
+            &mut hooks,
+            tie,
+            ArbiterWaitRequest {
+                address: addr,
+                arb_type: 0,
+                raw_value: 5,
+                timeout: 5_000_000,
+            },
+        );
+        assert!(o_low.blocked && o_high.blocked && o_tie.blocked);
+        assert_eq!(buckets[bucket].load(Ordering::Acquire), 3);
+
+        // `Signal` (`0`) with count=1 wakes highest priority (`high`).
+        assert_eq!(
+            sync_table.arbiter_signal(&mut guest, &mut hooks, addr, 0, 0, 1),
+            0
+        );
+        assert!(hooks.kernel.thread(high).unwrap().is_runnable());
+        assert!(!hooks.kernel.thread(low).unwrap().is_runnable());
+        assert!(!hooks.kernel.thread(tie).unwrap().is_runnable());
+        assert_eq!(slot_high.take(), Some((0, 0)));
+        assert_eq!(buckets[bucket].load(Ordering::Acquire), 2);
+
+        // `SignalAndModifyIfEqual` (`2`) with `waiting=2 > count=1`: addend=0, wakes FIFO `low`.
+        assert_eq!(
+            sync_table.arbiter_signal(&mut guest, &mut hooks, addr, 2, 3, 1),
+            0
+        );
+        assert_eq!(read_lock_word(&guest, addr), 3);
+        assert!(hooks.kernel.thread(low).unwrap().is_runnable());
+        assert!(!hooks.kernel.thread(tie).unwrap().is_runnable());
+        assert_eq!(slot_low.take(), Some((0, 0)));
+        assert_eq!(buckets[bucket].load(Ordering::Acquire), 1);
+
+        // `SignalAndModifyIfEqual` (`2`) with `waiting=1 <= count=1`: addend=-1, wakes `tie`.
+        assert_eq!(
+            sync_table.arbiter_signal(&mut guest, &mut hooks, addr, 2, 3, 1),
+            0
+        );
+        assert_eq!(read_lock_word(&guest, addr), 2);
+        assert!(hooks.kernel.thread(tie).unwrap().is_runnable());
+        assert_eq!(hooks.kernel.take_arbiter_result(tie), 0);
+        assert_eq!(buckets[bucket].load(Ordering::Acquire), 0);
+
+        // `SignalAndModifyIfEqual` (`2`) with `waiting=0`: addend=+1 and 0 kernel calls.
+        hooks.calls = 0;
+        assert_eq!(
+            sync_table.arbiter_signal(&mut guest, &mut hooks, addr, 2, 2, 1),
+            0
+        );
+        assert_eq!(hooks.calls, 0);
+        assert_eq!(read_lock_word(&guest, addr), 3);
+
+        // 2. `DecrementAndWaitIfLessThan` (`1`): `*addr = 3 < 5` decrements to `2` and blocks;
+        //    `timeout == 0` with `*addr = 2 < 5` decrements to `1` and returns `TIMED_OUT`
+        //    with zero kernel calls.
+        let o_dec = sync_table.arbiter_wait(
+            &mut guest,
+            &mut hooks,
+            low,
+            ArbiterWaitRequest {
+                address: addr,
+                arb_type: 1,
+                raw_value: 5,
+                timeout: -1,
+            },
+        );
+        assert!(o_dec.blocked);
+        assert_eq!(read_lock_word(&guest, addr), 2);
+        hooks.calls = 0;
+        let o_zero = sync_table.arbiter_wait(
+            &mut guest,
+            &mut hooks,
+            high,
+            ArbiterWaitRequest {
+                address: addr,
+                arb_type: 1,
+                raw_value: 5,
+                timeout: 0,
+            },
+        );
+        assert!(!o_zero.blocked);
+        assert_eq!(o_zero.result_x0, u64::from(timed_out_code()));
+        assert_eq!(hooks.calls, 0);
+        assert_eq!(read_lock_word(&guest, addr), 1);
+
+        // `SignalAndModifyIfEqual` (`2`) with `waiting=1` and `count <= 0`: addend=-2 (`1 + -2 = -1`).
+        assert_eq!(
+            sync_table.arbiter_signal(&mut guest, &mut hooks, addr, 2, 1, -1),
+            0
+        );
+        assert_eq!(
+            i32::from_ne_bytes(read_lock_word(&guest, addr).to_ne_bytes()),
+            -1
+        );
+        assert!(hooks.kernel.thread(low).unwrap().is_runnable());
+        assert_eq!(buckets[bucket].load(Ordering::Acquire), 0);
+
+        // 3. `WaitIfEqual` (`2`) + `SignalAndIncrementIfEqual` (`1`): mismatch returns
+        //    `INVALID_STATE` with 0 kernel calls; match increments and wakes.
+        guest.write_memory(addr, &42i32.to_le_bytes());
+        let o_eq = sync_table.arbiter_wait(
+            &mut guest,
+            &mut hooks,
+            low,
+            ArbiterWaitRequest {
+                address: addr,
+                arb_type: 2,
+                raw_value: 42,
+                timeout: -1,
+            },
+        );
+        assert!(o_eq.blocked);
+        hooks.calls = 0;
+        assert_eq!(
+            sync_table.arbiter_signal(&mut guest, &mut hooks, addr, 1, 99, 1),
+            invalid_state_x0()
+        );
+        assert_eq!(hooks.calls, 0);
+        assert_eq!(
+            sync_table.arbiter_signal(&mut guest, &mut hooks, addr, 1, 42, 1),
+            0
+        );
+        assert_eq!(read_lock_word(&guest, addr), 43);
+        assert!(hooks.kernel.thread(low).unwrap().is_runnable());
+        assert_eq!(buckets[bucket].load(Ordering::Acquire), 0);
+
+        // 4. `WaitIfEqual64` (`3`): compares full 64-bit word.
+        let addr64 = 0x1180u64;
+        let val64 = 0x1234_5678_9ABC_DEF0u64;
+        guest.write_memory(addr64, &val64.to_le_bytes());
+        let o_64_mismatch = sync_table.arbiter_wait(
+            &mut guest,
+            &mut hooks,
+            high,
+            ArbiterWaitRequest {
+                address: addr64,
+                arb_type: 3,
+                raw_value: val64 ^ (1u64 << 40),
+                timeout: -1,
+            },
+        );
+        assert!(!o_64_mismatch.blocked);
+        assert_eq!(o_64_mismatch.result_x0, invalid_state_x0());
+        let o_64 = sync_table.arbiter_wait(
+            &mut guest,
+            &mut hooks,
+            high,
+            ArbiterWaitRequest {
+                address: addr64,
+                arb_type: 3,
+                raw_value: val64,
+                timeout: -1,
+            },
+        );
+        assert!(o_64.blocked);
+        assert_eq!(
+            sync_table.arbiter_signal(&mut guest, &mut hooks, addr64, 0, 0, 1),
+            0
+        );
+        assert!(hooks.kernel.thread(high).unwrap().is_runnable());
+        assert_eq!(
+            buckets[arbiter_bucket_index(addr64)].load(Ordering::Acquire),
+            0
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn sharded_arbiter_timeout_retirement_and_racing_signal() {
+        use std::sync::atomic::Ordering;
+
+        use crate::threading::address_arbiter::arbiter_bucket_index;
+        use crate::threading::sync_shards::{ArbiterWaitRequest, KernelSyncHooks};
+        use crate::threading::wait_result::WaitResultSlot;
+
+        struct RaceSignalHooks<'a, F: FnMut(&mut KernelContext)> {
+            kernel: &'a mut KernelContext,
+            injected: bool,
+            on_before_kernel: F,
+        }
+        impl<F: FnMut(&mut KernelContext)> KernelSyncHooks for RaceSignalHooks<'_, F> {
+            fn with_kernel(&mut self, f: impl FnOnce(&mut KernelContext)) {
+                if !self.injected {
+                    self.injected = true;
+                    (self.on_before_kernel)(self.kernel);
+                }
+                f(self.kernel);
+            }
+        }
+
+        let mut kernel = KernelContext::new(4);
+        let pid = kernel.create_process(1, "arb_life", all_svcs()).unwrap();
+        let waiter = kernel.create_thread(pid, "waiter", 0, 0, 0, 44, 0);
+        let unattached = kernel.create_thread(pid, "unattached", 0, 0, 0, 44, 1);
+        kernel.start_thread(waiter);
+        kernel.start_thread(unattached);
+
+        let slot = std::sync::Arc::new(WaitResultSlot::new());
+        kernel.attach_wait_result_slot(waiter, std::sync::Arc::clone(&slot));
+
+        let sync_table = kernel.sync_table();
+        let buckets = kernel.arbiter_bucket_counts();
+        let mut guest = MockGuest::new();
+        let addr = 0x1140u64;
+        let bucket = arbiter_bucket_index(addr);
+        guest.write_memory(addr, &7i32.to_le_bytes());
+
+        // Case 1: Timed wait -> `describe_thread_wait` -> `try_timeout_for_generation`
+        // wakes with `TIMED_OUT`, decrements bucket, and rejects stale timeout.
+        let mut hooks = CountingSyncHooks {
+            kernel: &mut kernel,
+            calls: 0,
+        };
+        let out = sync_table.arbiter_wait(
+            &mut guest,
+            &mut hooks,
+            waiter,
+            ArbiterWaitRequest {
+                address: addr,
+                arb_type: 2,
+                raw_value: 7,
+                timeout: 1_000_000,
+            },
+        );
+        assert!(out.blocked);
+        assert_eq!(buckets[bucket].load(Ordering::Acquire), 1);
+        assert_eq!(
+            hooks.kernel.describe_thread_wait(waiter).as_deref(),
+            Some("sharded_arbiter(0x1140)")
+        );
+        assert_eq!(
+            sync_table.try_timeout_for_generation(&mut hooks, waiter, out.wait_gen),
+            Some(true)
+        );
+        assert!(hooks.kernel.thread(waiter).unwrap().is_runnable());
+        assert_eq!(slot.take(), Some((timed_out_code(), 0)));
+        assert_eq!(buckets[bucket].load(Ordering::Acquire), 0);
+        assert_eq!(
+            sync_table.try_timeout_for_generation(&mut hooks, waiter, out.wait_gen),
+            Some(false)
+        );
+
+        // Case 1b: Timeout fallback when `WaitResultSlot` is not attached sets `arbiter_timed_out`.
+        let out_un = sync_table.arbiter_wait(
+            &mut guest,
+            &mut hooks,
+            unattached,
+            ArbiterWaitRequest {
+                address: addr,
+                arb_type: 2,
+                raw_value: 7,
+                timeout: 1_000_000,
+            },
+        );
+        assert!(out_un.blocked);
+        assert_eq!(
+            sync_table.try_timeout_for_generation(&mut hooks, unattached, out_un.wait_gen),
+            Some(true)
+        );
+        assert_eq!(
+            hooks.kernel.take_arbiter_result(unattached),
+            timed_out_code()
+        );
+        assert_eq!(buckets[bucket].load(Ordering::Acquire), 0);
+
+        // Case 2: Thread retirement (`remove_thread_waiter`) removes arbiter waiter and decrements bucket.
+        let out_ret = sync_table.arbiter_wait(
+            &mut guest,
+            &mut hooks,
+            waiter,
+            ArbiterWaitRequest {
+                address: addr,
+                arb_type: 2,
+                raw_value: 7,
+                timeout: -1,
+            },
+        );
+        assert!(out_ret.blocked);
+        assert_eq!(buckets[bucket].load(Ordering::Acquire), 1);
+        assert_eq!(sync_table.remove_thread_waiter(waiter), None);
+        assert_eq!(buckets[bucket].load(Ordering::Acquire), 0);
+        hooks.kernel.wake_threads(&[waiter]);
+
+        // Case 3: Racing `arbiter_signal` during shard-drop window before `block_sharded_waiter_for_gen`
+        // proves shard was dropped and leaves waiter unblocked with `result_x0 == 0`.
+        let sync_for_race = std::sync::Arc::clone(&sync_table);
+        let mut sig_guest = MockGuest::new();
+        let mut race_hooks = RaceSignalHooks {
+            kernel: &mut kernel,
+            injected: false,
+            on_before_kernel: |k| {
+                let mut h = CountingSyncHooks {
+                    kernel: k,
+                    calls: 0,
+                };
+                assert_eq!(
+                    sync_for_race.arbiter_signal(&mut sig_guest, &mut h, addr, 0, 0, 1),
+                    0
+                );
+            },
+        };
+        let raced = sync_table.arbiter_wait(
+            &mut guest,
+            &mut race_hooks,
+            waiter,
+            ArbiterWaitRequest {
+                address: addr,
+                arb_type: 2,
+                raw_value: 7,
+                timeout: 5_000_000,
+            },
+        );
+        assert!(race_hooks.injected);
+        assert!(!raced.blocked);
+        assert_eq!(raced.result_x0, 0);
+        assert!(kernel.thread(waiter).unwrap().is_runnable());
+        assert_eq!(buckets[bucket].load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn sharded_arbitrate_lock_preserves_pi_atomicity_across_priority_races() {
+        use crate::threading::sync_shards::KernelSyncHooks;
+
+        struct RacingPrioHooks<'a, F: FnMut(&mut KernelContext)> {
+            kernel: &'a mut KernelContext,
+            injected: bool,
+            on_before_kernel: F,
+        }
+        impl<F: FnMut(&mut KernelContext)> KernelSyncHooks for RacingPrioHooks<'_, F> {
+            fn with_kernel(&mut self, f: impl FnOnce(&mut KernelContext)) {
+                if !self.injected {
+                    self.injected = true;
+                    (self.on_before_kernel)(self.kernel);
+                }
+                f(self.kernel);
+            }
+        }
+
+        let mut kernel = KernelContext::new(4);
+        let pid = kernel
+            .create_process(1, "lock_pi_race", all_svcs())
+            .unwrap();
+        let owner = kernel.create_thread(pid, "owner", 0, 0, 0, 40, 0);
+        // `waiter` starts with lower urgency (`44 >= 40`), so mirrored
+        // `slot.priority` indicates no PI before `arbitrate_lock` locks kernel.
+        let waiter = kernel.create_thread(pid, "waiter", 0, 0, 0, 44, 1);
+        kernel.start_thread(owner);
+        kernel.start_thread(waiter);
+
+        let owner_tag = u32::from_ne_bytes(
+            kernel
+                .generate_thread_handle(pid, owner)
+                .unwrap()
+                .to_ne_bytes(),
+        );
+        let waiter_tag = u32::from_ne_bytes(
+            kernel
+                .generate_thread_handle(pid, waiter)
+                .unwrap()
+                .to_ne_bytes(),
+        );
+        let sync_table = kernel.sync_table();
+        let mut guest = MockGuest::new();
+        let mutex_addr = 0x1100u64;
+
+        // Case 1 (Window A): concurrent `svcSetThreadPriority(waiter, 20)` runs
+        // under `KernelContext` while `waiter` is already registered on
+        // `mutex_addr` yet still runnable (`update_priority_inheritance` stops
+        // at `waiter.is_runnable() == true`). Keeping `SyncShard` held and
+        // checking live kernel priorities inside `arbitrate_lock` must still
+        // boost `owner` to `20` before any unlock can observe it.
+        guest.write_memory(
+            mutex_addr,
+            &(owner_tag | MUTEX_HAS_LISTENERS_MASK).to_le_bytes(),
+        );
+        let mut waiter_boost_hooks = RacingPrioHooks {
+            kernel: &mut kernel,
+            injected: false,
+            on_before_kernel: |k| {
+                let mut svc_guest = MockGuest::new();
+                svc_guest.write_register(0, u64::from(waiter_tag));
+                svc_guest.write_register(1, 20);
+                k.handle_svc(svc::SET_THREAD_PRIORITY, &mut svc_guest, owner)
+                    .unwrap();
+                assert_eq!(svc_guest.read_register(0), 0);
+                // Confirm `update_priority_inheritance` stopped while `waiter`
+                // was still runnable so `arbitrate_lock` must close the race.
+                assert_eq!(k.thread(owner).unwrap().priority, 40);
+            },
+        };
+        let blocked_after_boost = sync_table.arbitrate_lock(
+            &guest,
+            &mut waiter_boost_hooks,
+            waiter,
+            owner_tag,
+            mutex_addr,
+            waiter_tag,
+        );
+        assert!(waiter_boost_hooks.injected);
+        assert!(blocked_after_boost);
+        assert!(!kernel.thread(waiter).unwrap().is_runnable());
+        assert_eq!(kernel.thread(owner).unwrap().priority, 20);
+
+        let mut hooks = CountingSyncHooks {
+            kernel: &mut kernel,
+            calls: 0,
+        };
+        sync_table.arbitrate_unlock(&mut guest, &mut hooks, owner, mutex_addr);
+        assert!(kernel.thread(waiter).unwrap().is_runnable());
+        assert_eq!(kernel.thread(owner).unwrap().priority, 40);
+        assert_eq!(read_lock_word(&guest, mutex_addr), waiter_tag);
+
+        // Case 2 (Window B): reset `waiter` to `44` (`>= owner`'s `40`), then
+        // race `svcSetThreadPriority(owner, 52)` before `arbitrate_lock` enters
+        // `KernelContext`. `owner` must inherit `waiter`'s `44` and return to
+        // `52` on `arbitrate_unlock`.
+        let mut reset_guest = MockGuest::new();
+        reset_guest.write_register(0, u64::from(waiter_tag));
+        reset_guest.write_register(1, 44);
+        kernel
+            .handle_svc(svc::SET_THREAD_PRIORITY, &mut reset_guest, owner)
+            .unwrap();
+        assert_eq!(reset_guest.read_register(0), 0);
+
+        guest.write_memory(
+            mutex_addr,
+            &(owner_tag | MUTEX_HAS_LISTENERS_MASK).to_le_bytes(),
+        );
+        let mut owner_demote_hooks = RacingPrioHooks {
+            kernel: &mut kernel,
+            injected: false,
+            on_before_kernel: |k| {
+                let mut svc_guest = MockGuest::new();
+                svc_guest.write_register(0, u64::from(owner_tag));
+                svc_guest.write_register(1, 52);
+                k.handle_svc(svc::SET_THREAD_PRIORITY, &mut svc_guest, waiter)
+                    .unwrap();
+                assert_eq!(svc_guest.read_register(0), 0);
+            },
+        };
+        let blocked_after_demote = sync_table.arbitrate_lock(
+            &guest,
+            &mut owner_demote_hooks,
+            waiter,
+            owner_tag,
+            mutex_addr,
+            waiter_tag,
+        );
+        assert!(owner_demote_hooks.injected);
+        assert!(blocked_after_demote);
+        assert!(!kernel.thread(waiter).unwrap().is_runnable());
+        assert_eq!(kernel.thread(owner).unwrap().priority, 44);
+
+        let mut unlock_hooks = CountingSyncHooks {
+            kernel: &mut kernel,
+            calls: 0,
+        };
+        sync_table.arbitrate_unlock(&mut guest, &mut unlock_hooks, owner, mutex_addr);
+        assert!(kernel.thread(waiter).unwrap().is_runnable());
+        assert_eq!(kernel.thread(owner).unwrap().priority, 52);
+        assert_eq!(read_lock_word(&guest, mutex_addr), waiter_tag);
     }
 }

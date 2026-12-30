@@ -8,6 +8,7 @@ use crate::enums::{
     AlphaTestOp, AttributeType, InputTopology, ShaderStage, TargetLanguage, TessPatchType,
     TessSpacing,
 };
+use crate::translation::handle_expr::HandleExpr;
 
 /// Snapshot of GPU graphics pipeline state that affects shader compilation.
 #[derive(Debug, Clone)]
@@ -168,4 +169,16 @@ pub struct ShaderProgramInfo {
     pub uses_global_bda_write: bool,
     /// Whether this stage uses Ampere Tensor-Core matrix instructions (`HMMA` / `IMMA`).
     pub uses_hmma: bool,
+}
+
+impl ShaderProgramInfo {
+    /// How the handles with type `TextureHandleType::Computed` and texture offset
+    /// `index` are computed.
+    #[must_use]
+    pub fn handle_expr(&self, index: i32) -> Option<&HandleExpr> {
+        self.textures
+            .iter()
+            .find(|texture| texture.handle_expr_index() == Some(index))
+            .and_then(|texture| texture.handle_expr.as_deref())
+    }
 }

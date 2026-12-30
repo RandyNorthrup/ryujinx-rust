@@ -22,7 +22,7 @@ use crate::translation::ArmEmitterContext;
 
 use super::inst_emit_helper::{get_flag, get_int_a32, set_int_a32};
 use super::inst_emit_memory_ex_helper::{
-    emit_clear_exclusive, emit_load_exclusive, emit_store_exclusive,
+    emit_clear_exclusive, emit_compiler_barrier, emit_load_exclusive, emit_store_exclusive,
 };
 
 // =========================================================================
@@ -78,7 +78,16 @@ pub const fn emit_csdb_32(_ctx: &mut ArmEmitterContext) {
 }
 
 pub fn emit_dmb_32(ctx: &mut ArmEmitterContext) {
-    emit_barrier(ctx);
+    // The option field is in the same place in the A32 and T32 encodings, and its
+    // low bits mean the same as `CRm<1:0>` of the A64 `DMB`: `01` is `*LD`, `10` is
+    // `*ST`. Neither orders Store-Load, the one pair x86-64 TSO does not.
+    let option = ctx.curr_op.expect("no current opcode").raw_op_code() & 0xF;
+    let load_or_store_only = matches!(option & 0b11, 0b01 | 0b10);
+    if cfg!(target_arch = "x86_64") && load_or_store_only {
+        emit_compiler_barrier(ctx);
+    } else {
+        emit_barrier(ctx);
+    }
 }
 
 pub fn emit_dsb_32(ctx: &mut ArmEmitterContext) {
@@ -234,8 +243,14 @@ fn emit_ex_load(ctx: &mut ArmEmitterContext, size: i32, acc_type: AccessType) {
         set_int_a32(ctx, rt as i32, value);
     }
 
+    // x86-64 loads have Acquire semantics in hardware, and `STL*` ends with a full
+    // barrier, so only Cranelift must be kept from moving accesses across this load.
     if acc_type.is_ordered() {
-        emit_barrier(ctx);
+        if cfg!(target_arch = "x86_64") {
+            emit_compiler_barrier(ctx);
+        } else {
+            emit_barrier(ctx);
+        }
     }
 }
 
@@ -332,4 +347,164 @@ fn emit_ex_store(ctx: &mut ArmEmitterContext, size: i32, acc_type: AccessType) {
 
 fn emit_barrier(ctx: &mut ArmEmitterContext) {
     ctx.ctx.memory_barrier();
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::decoders::OpCodeTableArm32;
+    use crate::intermediate_repr::Instruction;
+    use crate::state::Aarch32Mode;
+    use crate::translation::{ArmEmitterContext, CurrOp, emit_a32_instruction};
+
+    const FULL_BARRIER: Instruction = Instruction::MemoryBarrier;
+    /// What a barrier that never orders Store-Load is emitted as.
+    const LIGHT_BARRIER: Instruction = if cfg!(target_arch = "x86_64") {
+        Instruction::CompilerBarrier
+    } else {
+        FULL_BARRIER
+    };
+
+    /// `DMB` with the given option field, in the A32 encoding.
+    const fn dmb(option: u32) -> u32 {
+        0xF57F_F050 | option
+    }
+
+    /// `DSB` with the given option field, in the A32 encoding.
+    const fn dsb(option: u32) -> u32 {
+        0xF57F_F040 | option
+    }
+
+    /// `DMB` with the given option field, in the T32 encoding.
+    const fn dmb_t32(option: u32) -> u32 {
+        0xF3BF_8F50 | option
+    }
+
+    /// `DSB` with the given option field, in the T32 encoding.
+    const fn dsb_t32(option: u32) -> u32 {
+        0xF3BF_8F40 | option
+    }
+
+    /// The barriers among the IR operations emitted for the instruction `word`. A
+    /// T32 one has its first halfword in the upper half.
+    fn ir_barriers_for(table: &OpCodeTableArm32, word: u32, is_thumb: bool) -> Vec<Instruction> {
+        let (inst, emitter) = if is_thumb {
+            table.decode_thumb_with_emitter(0, word.rotate_left(16))
+        } else {
+            table.decode_a32_with_emitter(0, word)
+        };
+        let mut ctx = ArmEmitterContext::new(0, true, false, Aarch32Mode::User, false);
+        ctx.curr_op = Some(CurrOp::from_a32_inst(inst));
+        emit_a32_instruction(&mut ctx, emitter);
+
+        let cfg = ctx.ctx.into_control_flow_graph();
+        let mut barriers = Vec::new();
+        for block_id in cfg.iter_blocks() {
+            let mut op_id = cfg.block(block_id).operations_first;
+            while !op_id.is_none() {
+                let op = cfg.operation(op_id);
+                if matches!(
+                    op.instruction,
+                    Instruction::CompilerBarrier | Instruction::MemoryBarrier
+                ) {
+                    barriers.push(op.instruction);
+                }
+                op_id = op.list_next;
+            }
+        }
+        barriers
+    }
+
+    #[test]
+    fn only_store_load_barriers_are_full_barriers() {
+        let table = OpCodeTableArm32::new();
+        for option in 0..16 {
+            let expected = match option & 0b11 {
+                0b01 | 0b10 => LIGHT_BARRIER,
+                _ => FULL_BARRIER,
+            };
+            for (word, is_thumb) in [(dmb(option), false), (dmb_t32(option), true)] {
+                assert_eq!(
+                    ir_barriers_for(&table, word, is_thumb),
+                    [expected],
+                    "{word:#010x}"
+                );
+            }
+            // A `DSB` stays a full barrier whatever access types it names.
+            for (word, is_thumb) in [(dsb(option), false), (dsb_t32(option), true)] {
+                assert_eq!(
+                    ir_barriers_for(&table, word, is_thumb),
+                    [FULL_BARRIER],
+                    "{word:#010x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ordered_loads_need_no_full_barrier_but_ordered_stores_do() {
+        let table = OpCodeTableArm32::new();
+        for (word, is_thumb, name) in [
+            (0xE190_1C9F, false, "LDA R1, [R0]"),
+            (0xE1D0_1C9F, false, "LDAB R1, [R0]"),
+            (0xE1F0_1C9F, false, "LDAH R1, [R0]"),
+            (0xE190_1E9F, false, "LDAEX R1, [R0]"),
+            (0xE1D0_1E9F, false, "LDAEXB R1, [R0]"),
+            (0xE1F0_1E9F, false, "LDAEXH R1, [R0]"),
+            (0xE1B0_2E9F, false, "LDAEXD R2, R3, [R0]"),
+            (0xE8D0_1FAF, true, "LDA.W R1, [R0]"),
+            (0xE8D0_1FEF, true, "LDAEX.W R1, [R0]"),
+            (0xE8D0_23FF, true, "LDAEXD.W R2, R3, [R0]"),
+        ] {
+            assert_eq!(
+                ir_barriers_for(&table, word, is_thumb),
+                [LIGHT_BARRIER],
+                "{name}"
+            );
+        }
+
+        assert_eq!(
+            ir_barriers_for(&table, 0xE190_1F9F, false),
+            [],
+            "LDREX R1, [R0]"
+        );
+        // The barrier behind `STL` is what orders a later `LDA` after it.
+        assert_eq!(
+            ir_barriers_for(&table, 0xE180_FC91, false),
+            [FULL_BARRIER, FULL_BARRIER],
+            "STL R1, [R0]"
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn only_store_load_barriers_emit_mfence() {
+        const BX_LR: u32 = 0xE12F_FF1E;
+        const MFENCE: [u8; 3] = [0x0F, 0xAE, 0xF0];
+
+        let translator = crate::translation::Translator::new();
+        for (name, inst, expected) in [
+            ("LDA", 0xE190_1C9F, 0),
+            ("LDAEX", 0xE190_1E9F, 0),
+            ("LDAEXD", 0xE1B0_2E9F, 0),
+            ("DMB ISHLD", dmb(9), 0),
+            ("DMB ISHST", dmb(10), 0),
+            ("DMB ISH", dmb(11), 1),
+            ("DSB SY", dsb(15), 1),
+        ] {
+            for high_cq in [false, true] {
+                let code = [inst, BX_LR];
+                let func = translator
+                    .translate_a32_function(0, false, high_cq, |addr| {
+                        code.get(usize::try_from(addr / 4).ok()?).copied()
+                    })
+                    .expect("translation succeeds");
+                let count = func
+                    .code_bytes()
+                    .windows(MFENCE.len())
+                    .filter(|bytes| *bytes == MFENCE)
+                    .count();
+                assert_eq!(count, expected, "{name} high_cq={high_cq}");
+            }
+        }
+    }
 }

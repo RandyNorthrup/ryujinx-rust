@@ -12,18 +12,20 @@
 //!
 //! Ported from `Ryujinx.Graphics.Gpu/Shader/ShaderCache.cs`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 
 use tracing::warn;
 
 use ryujinx_graphics_gal::{
-    Capabilities, Program, ProgramLinkStatus, ProgramPipelineState, Renderer, ShaderSource,
-    ShaderStage, TargetApi, TargetLanguage,
+    Capabilities, Program, ProgramLinkStatus, ProgramPipelineState, Renderer, ShaderInfo,
+    ShaderSource, ShaderStage, TargetApi, TargetLanguage,
 };
 use ryujinx_graphics_shader::enums;
 use ryujinx_graphics_shader::gpu_accessor::GpuAccessor as GpuAccessorTrait;
@@ -32,10 +34,14 @@ use ryujinx_graphics_shader::translation::target::TranslationFlags;
 use ryujinx_graphics_shader::translation::translation_options::TranslationOptions;
 use ryujinx_graphics_shader::translation::translator;
 use ryujinx_graphics_shader::translation::translator_context::TranslatorContext;
+use ryujinx_memory::range::AddressRange;
 
+use crate::constants::{AMPERE_ROOT_TABLE_BYTES, TOTAL_GP_UNIFORM_BUFFERS};
 use crate::gpu_context::GpuContext;
 use crate::memory::memory_manager::PTE_UNMAPPED;
-use crate::memory::{BufferManager, MemoryManager};
+use crate::memory::{
+    BufferManager, MemoryManager, PAGE_MASK, PAGE_SIZE, PhysicalMemoryOps, PteKind,
+};
 use crate::shader::disk_cache::{
     BackgroundDiskCacheWriter, DiskCacheHostStorage, ParallelDiskCacheLoader, pack_shader_binaries,
 };
@@ -68,12 +74,33 @@ pub struct AmpereMeshKey {
     pub mesh_init_shader: u32,
 }
 
-/// Default translation flags (skip AST expression propagation; SPIR-V backend
-/// drivers optimize SSA natively and dead opcode `format!` was removed).
-const DEFAULT_FLAGS: TranslationFlags = TranslationFlags::DEBUG_MODE;
+/// Default translation flags, also used to translate the guest code in the disk
+/// cache.
+///
+/// Debug mode only skips the expression propagation of `ast_optimizer`. That has
+/// to stay off, because it moves loads past the stores that follow them. See
+/// `default_flags_keep_loads_before_later_stores`. Drivers optimize the SPIR-V
+/// natively anyway.
+pub(super) const DEFAULT_FLAGS: TranslationFlags = TranslationFlags::DEBUG_MODE;
+
+/// Number of programs that may wait for the end of the frame to be passed on to
+/// the disk cache writer.
+const MAX_PROGRAMS_TO_SAVE: usize = 64;
 
 /// Number of shader stages (Vertex, `TessControl`, `TessEval`, Geometry, Fragment).
 const SHADER_STAGES: usize = 5;
+
+/// Number of graphics programs that may wait for an async translation thread.
+const ASYNC_GRAPHICS_QUEUE_CAPACITY: usize = 256;
+
+/// How long shutdown waits for the programs that are being compiled right then.
+const ASYNC_GRAPHICS_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Number of programs at the same addresses from which on new ones are compiled
+/// synchronously. State that keeps changing, such as an animated alpha test
+/// reference, needs a new program every frame. Nothing would ever be drawn if
+/// those draws were skipped.
+const MAX_ASYNC_GRAPHICS_VARIANTS: usize = 8;
 
 // ---------------------------------------------------------------------------
 // Inner types
@@ -91,8 +118,563 @@ struct ProgramToSave {
     binary_code: Option<Vec<u8>>,
 }
 
+impl ProgramToSave {
+    /// Copies what has to be saved of `program`, which was compiled from `sources`.
+    fn new(program: &CachedShaderProgram, sources: &[ShaderSource], api: TargetApi) -> Self {
+        let shaders = program
+            .shaders
+            .iter()
+            .map(|s| {
+                s.as_ref().map(|stage| {
+                    CachedShaderStage::new(
+                        stage.info.clone(),
+                        stage.code.clone(),
+                        stage.cb1_data.clone(),
+                    )
+                })
+            })
+            .collect();
+
+        Self {
+            shaders,
+            specialization_state: program.specialization_state.clone(),
+            host_program: Arc::clone(&program.host_program),
+            binary_code: (api == TargetApi::Vulkan).then(|| pack_shader_binaries(sources)),
+        }
+    }
+}
+
 /// State change callback type for shader cache loading progress.
 pub type StateChangeCallback = dyn Fn(ShaderCacheState, i32, i32) + Send + Sync;
+
+/// Fast hasher for the small keys of the shader lookup tables, which guests
+/// cannot use to do more than slow themselves down.
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl FxHasher {
+    const MULTIPLIER: u64 = 0x517c_c1b7_2722_0a95;
+
+    const fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::MULTIPLIER);
+    }
+}
+
+impl Hasher for FxHasher {
+    fn finish(&self) -> u64 {
+        // The multiplications only carry upwards, so the low bits, which pick the
+        // bucket, would not depend on the high bits of the keys.
+        self.0 ^ (self.0 >> 32)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.add(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.add(u64::from(value));
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.add(u64::from(value));
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.add(value);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.add(value as u64);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Graphics translation
+// ---------------------------------------------------------------------------
+
+/// Everything besides guest memory that the translation of a graphics program
+/// depends on.
+struct GraphicsTranslation {
+    capabilities: Capabilities,
+    pool_state: GpuChannelPoolState,
+    graphics_state: GpuChannelGraphicsState,
+    addresses: ShaderAddresses,
+    sampler_pool_maximum_id: i32,
+    pipeline: Option<ProgramPipelineState>,
+    transform_feedback_descriptors: Option<Vec<TransformFeedbackDescriptor>>,
+    /// Copy of the uniform buffer bindings.
+    buffer_manager: Arc<BufferManager>,
+    is_ampere: bool,
+    ampere_root_table: Option<Arc<[u8; AMPERE_ROOT_TABLE_BYTES]>>,
+}
+
+/// A graphics program that was decoded but not translated.
+struct DecodedGraphics {
+    /// Vertex A, followed by the stages.
+    translator_contexts: Vec<Option<TranslatorContext>>,
+    accessor_state: GpuAccessorState,
+    specialization_state: Arc<Mutex<ShaderSpecializationState>>,
+}
+
+/// A graphics program that only lacks its host program.
+struct TranslatedGraphics {
+    sources: Vec<ShaderSource>,
+    info: ShaderInfo,
+    vertex_as_compute: Option<ShaderAsCompute>,
+    geometry_as_compute: Option<ShaderAsCompute>,
+    specialization_state: ShaderSpecializationState,
+    shaders: Vec<Option<CachedShaderStage>>,
+}
+
+/// Compiles `sources` and completes the program they belong to.
+fn create_graphics_program<R: Renderer>(
+    renderer: &R,
+    translated: TranslatedGraphics,
+) -> (Arc<CachedShaderProgram>, Vec<ShaderSource>)
+where
+    R::Program: 'static,
+{
+    let TranslatedGraphics {
+        sources,
+        info,
+        vertex_as_compute,
+        geometry_as_compute,
+        specialization_state,
+        shaders,
+    } = translated;
+    let host_program = Arc::new(renderer.create_program(&sources, info)) as Arc<dyn Program>;
+    let program = Arc::new(CachedShaderProgram::with_compute_variants(
+        host_program,
+        vertex_as_compute,
+        geometry_as_compute,
+        specialization_state,
+        shaders,
+    ));
+    (program, sources)
+}
+
+// ---------------------------------------------------------------------------
+// Async graphics translation
+// ---------------------------------------------------------------------------
+
+/// A graphics program that is translated while the draws that need it are skipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct AsyncGraphicsKey {
+    addresses: ShaderAddresses,
+    /// Hash of the state that programs are specialized for.
+    spec_hash: u64,
+}
+
+/// Work for an async translation thread.
+struct AsyncGraphicsJob {
+    key: AsyncGraphicsKey,
+    input: GraphicsTranslation,
+    memory: GraphicsMemorySnapshot,
+}
+
+/// Outcome of an [`AsyncGraphicsJob`].
+struct AsyncGraphicsResult {
+    key: AsyncGraphicsKey,
+    /// `None` if the program has to be compiled synchronously after all.
+    program: Option<AsyncGraphicsProgram>,
+}
+
+/// A program that was compiled by an async translation thread.
+struct AsyncGraphicsProgram {
+    program: Arc<CachedShaderProgram>,
+    /// `None` if it does not belong into the disk cache.
+    to_save: Option<ProgramToSave>,
+}
+
+/// Guest memory that the translation of a graphics program can depend on.
+///
+/// The guest goes on while the program is being translated. It may reuse the
+/// constant buffers that the texture handles come from, for example. Programs
+/// are never checked against the textures they were translated for, so one that
+/// was translated with the wrong ones would stay in use.
+#[derive(Default)]
+struct GraphicsMemorySnapshot {
+    /// Copied memory by its start address, which is the real one for constant
+    /// buffers and made up for what is read through GPU virtual addresses.
+    regions: Vec<(u64, Arc<Vec<u8>>)>,
+    /// `(address, GPU VA, size)` of the pages in `regions`.
+    mappings: Vec<(u64, u64, u64)>,
+    /// `(GPU VA, size)` of pages that were not copied.
+    missing: Vec<(u64, u64)>,
+}
+
+impl GraphicsMemorySnapshot {
+    /// Code copied per stage. The size of a shader is only known once it was decoded.
+    const CODE_WINDOW: u64 = 128 * 1024;
+    /// Range around the code windows where a read means that the window was too small.
+    const CODE_GUARD: u64 = 1024 * 1024;
+    /// Limit for all constant buffers together.
+    const MAX_CONSTANT_BUFFER_BYTES: u64 = 4 * 1024 * 1024;
+    const MAX_TEXTURE_POOL_BYTES: u64 = 4 * 1024 * 1024;
+    /// End of the GPU virtual address space.
+    const VA_END: u64 = 1 << 40;
+    /// First made up address, beyond all guest memory.
+    const FIRST_VIRTUAL_REGION: u64 = 1 << 52;
+    /// Where the pages in `missing` are mapped. Nothing is ever copied there.
+    const MISSING_REGION: u64 = 1 << 53;
+
+    /// Copies the memory that translating `input` is expected to read, or returns
+    /// `None` if there is no code.
+    ///
+    /// `texture_pool` is the pool copied last. It rarely changes, so programs that
+    /// are waiting at the same time share it.
+    fn capture(
+        input: &GraphicsTranslation,
+        memory_manager: &MemoryManager,
+        texture_pool: &mut Option<Arc<Vec<u8>>>,
+    ) -> Option<Self> {
+        let mut snapshot = Self::default();
+
+        // Stages are often close to each other.
+        let mut windows: Vec<(u64, u64)> = input
+            .addresses
+            .as_array()
+            .into_iter()
+            .filter(|&address| address != 0)
+            .map(|address| {
+                let start = address & !PAGE_MASK;
+                (start, (start + Self::CODE_WINDOW).min(Self::VA_END))
+            })
+            .filter(|&(start, end)| start < end)
+            .collect();
+        windows.sort_unstable();
+        windows.dedup_by(|next, previous| {
+            let overlaps = next.0 <= previous.1;
+            if overlaps {
+                previous.1 = previous.1.max(next.1);
+            }
+            overlaps
+        });
+        for (start, end) in windows {
+            let before = start.saturating_sub(Self::CODE_GUARD);
+            let after = (end + Self::CODE_GUARD).min(Self::VA_END);
+            snapshot.missing.push((before, start - before));
+            snapshot.missing.push((end, after - end));
+            // Like the translator, make sure that code the GPU wrote is up to date.
+            let code = snapshot.map_copy(memory_manager, start, end, true);
+            if code.is_empty() {
+                return None;
+            }
+            snapshot.add_virtual_region(Arc::new(code));
+        }
+
+        let pool_va = input.pool_state.texture_pool_gpu_va;
+        let pool_entries = u64::try_from(input.pool_state.texture_pool_maximum_id).map(|id| id + 1);
+        if let (Ok(entries), true) = (pool_entries, pool_va != 0 && pool_va < Self::VA_END) {
+            let start = pool_va & !PAGE_MASK;
+            let end = ((pool_va + entries * 32 + PAGE_MASK) & !PAGE_MASK).min(Self::VA_END);
+            let copy_end = end.min(start + Self::MAX_TEXTURE_POOL_BYTES);
+            snapshot.missing.push((copy_end, end - copy_end));
+            let data = snapshot.map_copy(memory_manager, start, copy_end, false);
+            let data = match texture_pool {
+                Some(last) if **last == data => Arc::clone(last),
+                _ => Arc::clone(texture_pool.insert(Arc::new(data))),
+            };
+            snapshot.add_virtual_region(data);
+        }
+
+        snapshot.copy_constant_buffers(&input.buffer_manager, memory_manager);
+        snapshot
+            .regions
+            .sort_unstable_by_key(|&(address, _)| address);
+        Some(snapshot)
+    }
+
+    /// Address of the next region that is read through GPU virtual addresses.
+    fn next_virtual_region(&self) -> u64 {
+        // The gap keeps reads across two regions from being merged into one.
+        self.regions
+            .last()
+            .map_or(Self::FIRST_VIRTUAL_REGION, |(address, data)| {
+                address + data.len() as u64 + PAGE_SIZE
+            })
+    }
+
+    fn add_virtual_region(&mut self, data: Arc<Vec<u8>>) {
+        self.regions.push((self.next_virtual_region(), data));
+    }
+
+    /// Copies the mapped pages of `start..end` and maps them to where they end up
+    /// if the copy becomes the next region.
+    fn map_copy(
+        &mut self,
+        memory_manager: &MemoryManager,
+        start: u64,
+        end: u64,
+        tracked: bool,
+    ) -> Vec<u8> {
+        let region = self.next_virtual_region();
+        let is_readable = |page: u64| {
+            let address = memory_manager.translate(page);
+            address != PTE_UNMAPPED && memory_manager.physical().is_mapped(address)
+        };
+        let mut data = Vec::new();
+        let mut page = start;
+        while page < end {
+            let run_start = page;
+            while page < end && is_readable(page) {
+                page += PAGE_SIZE;
+            }
+            if page > run_start {
+                let size = page - run_start;
+                self.mappings
+                    .push((region + data.len() as u64, run_start, size));
+                data.extend(memory_manager.get_span(run_start, size as usize, tracked));
+            } else {
+                if memory_manager.is_mapped(page) {
+                    self.missing.push((page, PAGE_SIZE));
+                }
+                page += PAGE_SIZE;
+            }
+        }
+        data
+    }
+
+    /// Copies all bound graphics constant buffers, which are read through their
+    /// physical addresses.
+    fn copy_constant_buffers(
+        &mut self,
+        buffer_manager: &BufferManager,
+        memory_manager: &MemoryManager,
+    ) {
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for stage in 0..SHADER_STAGES {
+            for index in 0..TOTAL_GP_UNIFORM_BUFFERS {
+                let range = &buffer_manager
+                    .get_uniform_buffer_bounds(false, stage, index)
+                    .range;
+                for i in 0..range.count() {
+                    let sub_range = range.get_sub_range(i);
+                    if sub_range.address() != PTE_UNMAPPED && sub_range.size() != 0 {
+                        let start = sub_range.address();
+                        ranges.push((start, start.saturating_add(sub_range.size())));
+                    }
+                }
+            }
+        }
+        ranges.sort_unstable();
+        ranges.dedup_by(|next, previous| {
+            let overlaps = next.0 <= previous.1;
+            if overlaps {
+                previous.1 = previous.1.max(next.1);
+            }
+            overlaps
+        });
+
+        let physical = memory_manager.physical();
+        let mut budget = Self::MAX_CONSTANT_BUFFER_BYTES;
+        for (start, end) in ranges {
+            let mut address = start;
+            while address < end && budget != 0 {
+                let run_start = address;
+                let run_end = end.min(run_start.saturating_add(budget));
+                while address < run_end && physical.is_mapped(address) {
+                    address = ((address & !PAGE_MASK) + PAGE_SIZE).min(run_end);
+                }
+                if address > run_start {
+                    let mut data = vec![0u8; (address - run_start) as usize];
+                    physical.read(run_start, &mut data);
+                    budget -= data.len() as u64;
+                    self.regions.push((run_start, Arc::new(data)));
+                } else {
+                    address = (address & !PAGE_MASK) + PAGE_SIZE;
+                }
+            }
+        }
+    }
+
+    /// Creates a memory manager for the copied memory. The returned flag is set
+    /// once anything else is read through it.
+    fn into_memory_manager(self) -> (Arc<MemoryManager>, Arc<AtomicBool>) {
+        let incomplete = Arc::new(AtomicBool::new(false));
+        let memory_manager = MemoryManager::new(Box::new(SnapshotMemory {
+            regions: self.regions,
+            incomplete: Arc::clone(&incomplete),
+        }));
+        for (va, size) in self.missing {
+            memory_manager.map(Self::MISSING_REGION + va, va, size, PteKind::Pitch);
+        }
+        for (address, va, size) in self.mappings {
+            memory_manager.map(address, va, size, PteKind::Pitch);
+        }
+        (Arc::new(memory_manager), incomplete)
+    }
+}
+
+/// The memory behind the memory manager of a [`GraphicsMemorySnapshot`].
+struct SnapshotMemory {
+    /// Copied memory, sorted by address.
+    regions: Vec<(u64, Arc<Vec<u8>>)>,
+    /// Set when anything else is read.
+    incomplete: Arc<AtomicBool>,
+}
+
+impl SnapshotMemory {
+    fn find(&self, address: u64, size: usize) -> Option<&[u8]> {
+        let index = self
+            .regions
+            .partition_point(|&(start, _)| start <= address)
+            .checked_sub(1)?;
+        let (start, data) = &self.regions[index];
+        let offset = usize::try_from(address - start).ok()?;
+        data.get(offset..offset.checked_add(size)?)
+    }
+}
+
+impl PhysicalMemoryOps for SnapshotMemory {
+    fn read(&self, pa: u64, data: &mut [u8]) {
+        if let Some(copy) = self.find(pa, data.len()) {
+            data.copy_from_slice(copy);
+        } else {
+            self.incomplete.store(true, Ordering::Relaxed);
+            data.fill(0);
+        }
+    }
+
+    fn read_tracked(&self, pa: u64, data: &mut [u8]) {
+        self.read(pa, data);
+    }
+
+    fn get_span(&self, pa: u64, size: usize, _tracked: bool) -> Vec<u8> {
+        let mut data = vec![0u8; size];
+        self.read(pa, &mut data);
+        data
+    }
+
+    fn write(&self, _pa: u64, _data: &[u8]) {}
+
+    fn write_tracked_resource(&self, _pa: u64, _data: &[u8]) {}
+
+    fn write_untracked(&self, _pa: u64, _data: &[u8]) {}
+
+    fn write_with_redundancy_check(&self, _pa: u64, _data: &[u8]) -> bool {
+        false
+    }
+
+    fn is_mapped(&self, pa: u64) -> bool {
+        let is_mapped = self.find(pa, 1).is_some();
+        if !is_mapped {
+            self.incomplete.store(true, Ordering::Relaxed);
+        }
+        is_mapped
+    }
+}
+
+/// Low-priority threads that translate and compile graphics programs.
+struct AsyncGraphicsPool {
+    /// `None` once the pool is stopping.
+    jobs: Option<mpsc::SyncSender<AsyncGraphicsJob>>,
+    cancel: Arc<AtomicBool>,
+    /// Number of threads that did not exit yet.
+    running: Arc<(Mutex<usize>, Condvar)>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl AsyncGraphicsPool {
+    /// Starts the threads, which pass every job to `run` together with the flag
+    /// telling that the result is not needed anymore.
+    ///
+    /// Returns `None` if there is no thread to do so.
+    fn new(run: impl Fn(AsyncGraphicsJob, &AtomicBool) + Send + Sync + 'static) -> Option<Self> {
+        struct RunningGuard(Arc<(Mutex<usize>, Condvar)>);
+        impl Drop for RunningGuard {
+            fn drop(&mut self) {
+                let (running, exited) = &*self.0;
+                *running.lock() -= 1;
+                exited.notify_all();
+            }
+        }
+
+        let cpus = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+        let (jobs, queue) = mpsc::sync_channel::<AsyncGraphicsJob>(ASYNC_GRAPHICS_QUEUE_CAPACITY);
+        let queue = Arc::new(Mutex::new(queue));
+        let run = Arc::new(run);
+        let mut pool = Self {
+            jobs: Some(jobs),
+            cancel: Arc::new(AtomicBool::new(false)),
+            running: Arc::new((Mutex::new(0), Condvar::new())),
+            workers: Vec::new(),
+        };
+        for index in 0..(cpus / 4).clamp(1, 4) {
+            let queue = Arc::clone(&queue);
+            let run = Arc::clone(&run);
+            let cancel = Arc::clone(&pool.cancel);
+            *pool.running.0.lock() += 1;
+            let running = RunningGuard(Arc::clone(&pool.running));
+            let worker = std::thread::Builder::new()
+                .name(format!("GPU.AsyncGraphics.{index}"))
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || {
+                    let _running = running;
+                    // Dropped before `_running`, as it may own the renderer.
+                    let run = run;
+                    ryujinx_common::system_interop::lower_current_thread_priority();
+                    loop {
+                        let job = queue.lock().recv();
+                        let Ok(job) = job else {
+                            break;
+                        };
+                        if cancel.load(Ordering::Acquire) {
+                            break;
+                        }
+                        run(job, &cancel);
+                    }
+                });
+            match worker {
+                Ok(worker) => pool.workers.push(worker),
+                Err(error) => warn!("Failed to start an async shader translation thread: {error}"),
+            }
+        }
+        (!pool.workers.is_empty()).then_some(pool)
+    }
+
+    /// Queues `job`, or returns it if the queue is full.
+    #[allow(clippy::result_large_err)]
+    fn submit(&self, job: AsyncGraphicsJob) -> Result<(), AsyncGraphicsJob> {
+        let Some(jobs) = &self.jobs else {
+            return Err(job);
+        };
+        jobs.try_send(job).map_err(|error| match error {
+            mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job) => job,
+        })
+    }
+}
+
+impl Drop for AsyncGraphicsPool {
+    /// Drops the jobs that were not started and waits for the others, which can
+    /// only be canceled between translating and compiling.
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        self.jobs = None;
+
+        let deadline = Instant::now() + ASYNC_GRAPHICS_STOP_TIMEOUT;
+        let (running, exited) = &*self.running;
+        let mut running = running.lock();
+        while *running != 0 {
+            if exited.wait_until(&mut running, deadline).timed_out() {
+                break;
+            }
+        }
+        let still_running = *running;
+        drop(running);
+        if still_running != 0 {
+            warn!("{still_running} async shader translation threads did not stop in time.");
+            return;
+        }
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // ShaderCache
@@ -125,7 +707,8 @@ pub struct ShaderCache<R: Renderer> {
     cp_programs: HashMap<u64, ComputeVariants>,
     /// Graphics shader programs keyed by shader addresses (multi-variant to
     /// prevent specialization ping-pong across pipeline/attribute/texture permutations).
-    gp_programs: HashMap<ShaderAddresses, Vec<Arc<CachedShaderProgram>>>,
+    gp_programs:
+        HashMap<ShaderAddresses, Vec<Arc<CachedShaderProgram>>, BuildHasherDefault<FxHasher>>,
     /// Ampere Task+Mesh shader programs keyed by stage VAs and mesh config registers.
     mesh_programs: HashMap<AmpereMeshKey, Vec<Arc<CachedShaderProgram>>>,
     /// Queue of programs awaiting disk cache save.
@@ -140,13 +723,26 @@ pub struct ShaderCache<R: Renderer> {
     disk_cache_host_storage: DiskCacheHostStorage,
     /// Background disk cache writer (None if caching disabled).
     cache_writer: Option<BackgroundDiskCacheWriter>,
-    /// Low-priority thread handing the compute pipelines left over after the
+    /// Low-priority thread handing the pipelines left over after the
     /// synchronous startup pre-warm deadline to the backend, which compiles them
     /// in the background and makes way for `gal-render`'s own compiles. Stopped
     /// with a bounded wait on shutdown.
     bg_prewarm_cancel: Arc<AtomicBool>,
     bg_prewarm_done: Arc<(Mutex<bool>, Condvar)>,
     bg_prewarm_worker: Option<std::thread::JoinHandle<()>>,
+    /// Async translation threads, started when they are needed for the first time.
+    async_pool: Option<AsyncGraphicsPool>,
+    /// Graphics programs that `async_pool` is working on.
+    async_in_flight: HashSet<AsyncGraphicsKey>,
+    /// Graphics programs that `async_pool` is done with. Those without a program
+    /// have to be compiled synchronously.
+    async_finished: HashMap<AsyncGraphicsKey, Option<Arc<CachedShaderProgram>>>,
+    /// Whether `async_ready` has anything in it.
+    async_ready_flag: Arc<AtomicBool>,
+    /// Results that were not added to the cache yet.
+    async_ready: Arc<Mutex<Vec<AsyncGraphicsResult>>>,
+    /// Texture pool of the program that was passed to `async_pool` last.
+    async_texture_pool: Option<Arc<Vec<u8>>>,
     /// Callback fired on shader cache state changes.
     state_change_callback: Option<Arc<StateChangeCallback>>,
 }
@@ -181,7 +777,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             renderer,
             dumper,
             cp_programs: HashMap::new(),
-            gp_programs: HashMap::new(),
+            gp_programs: HashMap::default(),
             mesh_programs: HashMap::new(),
             programs_to_save_queue: VecDeque::new(),
             compute_shader_cache: Arc::new(Mutex::new(ComputeShaderCacheHashTable::new())),
@@ -192,6 +788,12 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             bg_prewarm_cancel: Arc::new(AtomicBool::new(false)),
             bg_prewarm_done: Arc::new((Mutex::new(true), Condvar::new())),
             bg_prewarm_worker: None,
+            async_pool: None,
+            async_in_flight: HashSet::new(),
+            async_finished: HashMap::new(),
+            async_ready_flag: Arc::new(AtomicBool::new(false)),
+            async_ready: Arc::new(Mutex::new(Vec::new())),
+            async_texture_pool: None,
             state_change_callback: None,
         }
     }
@@ -220,7 +822,15 @@ impl<R: Renderer + 'static> ShaderCache<R> {
     /// Processes the queue of shaders that must save their binaries to the disk cache.
     ///
     /// Checks if binaries for previously compiled shaders are ready and saves them.
+    /// Programs that were translated asynchronously are added to the cache before that.
     pub fn process_shader_cache_queue(&mut self) {
+        self.absorb_async_graphics();
+        self.save_compiled_programs();
+    }
+
+    /// Passes the programs at the front of the queue on to the disk cache writer,
+    /// up to the first one that is still compiling.
+    fn save_compiled_programs(&mut self) {
         while let Some(program_to_save) = self.programs_to_save_queue.front() {
             let result = program_to_save.host_program.check_program_link(false);
 
@@ -284,51 +894,48 @@ impl<R: Renderer + 'static> ShaderCache<R> {
                 is_ampere,
             );
 
-            let remaining_prewarm = loader.load_shaders();
+            let leftovers = loader.load_shaders();
+            let (compute_count, graphics_count) = leftovers.remaining();
 
-            if let Some((progs, next_idx)) = remaining_prewarm {
+            if compute_count + graphics_count > 0 {
                 self.stop_background_prewarm();
                 self.bg_prewarm_cancel.store(false, Ordering::Release);
-                let total = progs.len();
-                let start_done = next_idx.load(Ordering::Relaxed);
-                let remaining = total.saturating_sub(start_done);
-                if remaining > 0 {
-                    tracing::info!(
-                        "Continuing async compute pipeline pre-warm for {remaining} remaining shaders."
-                    );
-                    let progs = Arc::clone(&progs);
-                    let next_idx = Arc::clone(&next_idx);
-                    let cancel = Arc::clone(&self.bg_prewarm_cancel);
-                    let done_signal = Arc::new((Mutex::new(false), Condvar::new()));
-                    let worker_done = Arc::clone(&done_signal);
-                    if let Ok(h) = std::thread::Builder::new()
-                        .name("GPU.CompPrewarmBg".to_string())
-                        .stack_size(8 * 1024 * 1024)
-                        .spawn(move || {
-                            struct DoneGuard(Arc<(Mutex<bool>, Condvar)>);
-                            impl Drop for DoneGuard {
-                                fn drop(&mut self) {
-                                    let (lock, cvar) = &*self.0;
-                                    *lock.lock() = true;
-                                    cvar.notify_all();
-                                }
+                tracing::info!(
+                    "Continuing async pipeline pre-warm for {compute_count} compute and {graphics_count} graphics shaders."
+                );
+                let cancel = Arc::clone(&self.bg_prewarm_cancel);
+                let done_signal = Arc::new((Mutex::new(false), Condvar::new()));
+                let worker_done = Arc::clone(&done_signal);
+                let finish_vulkan = self.context.capabilities().api == TargetApi::Vulkan;
+                let finish_renderer = finish_vulkan.then(|| Arc::clone(&self.renderer));
+                if let Ok(h) = std::thread::Builder::new()
+                    .name("GPU.CompPrewarmBg".to_string())
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn(move || {
+                        struct DoneGuard(Arc<(Mutex<bool>, Condvar)>);
+                        impl Drop for DoneGuard {
+                            fn drop(&mut self) {
+                                let (lock, cvar) = &*self.0;
+                                *lock.lock() = true;
+                                cvar.notify_all();
                             }
-                            let _done_guard = DoneGuard(worker_done);
-                            ryujinx_common::system_interop::lower_current_thread_priority();
+                        }
+                        let _done_guard = DoneGuard(worker_done);
+                        ryujinx_common::system_interop::lower_current_thread_priority();
 
-                            // This only queues them; the backend paces the compiles.
-                            while !cancel.load(Ordering::Acquire) {
-                                let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                                if i >= progs.len() {
-                                    break;
-                                }
-                                progs[i].prewarm_compute_pipeline_background();
-                            }
-                        })
-                    {
-                        self.bg_prewarm_done = done_signal;
-                        self.bg_prewarm_worker = Some(h);
-                    }
+                        // This only queues them; the backend paces the compiles.
+                        leftovers.enqueue(&cancel);
+                        if let Some(renderer) =
+                            finish_renderer.filter(|_| !cancel.load(Ordering::Acquire))
+                        {
+                            renderer.flush_caches();
+                        }
+                    })
+                {
+                    self.bg_prewarm_done = done_signal;
+                    self.bg_prewarm_worker = Some(h);
+                } else if finish_vulkan {
+                    self.renderer.flush_caches();
                 }
             }
 
@@ -702,7 +1309,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             cache.add(Arc::clone(&cp_shader));
         }
 
-        self.enqueue_program_to_save(&cp_shader, Arc::clone(&host_program), &shader_sources);
+        self.enqueue_program_to_save(&cp_shader, &shader_sources);
         Self::insert_unique_variant(
             &mut self.cp_programs.entry(gpu_va).or_default().programs,
             Arc::clone(&cp_shader),
@@ -768,6 +1375,21 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         Some(Arc::clone(&variants[0]))
     }
 
+    /// Whether translated shaders are dumped as GLSL, which only the regular path
+    /// of [`Self::get_graphics_shader`] does.
+    #[must_use]
+    pub fn is_dumping_glsl() -> bool {
+        Self::dump_glsl_targets().is_some()
+    }
+
+    /// Hashes `value` with the fast hasher of the lookup tables.
+    #[must_use]
+    pub fn fast_hash(value: &impl Hash) -> u64 {
+        let mut hasher = FxHasher::default();
+        value.hash(&mut hasher);
+        hasher.finish()
+    }
+
     /// Gets a graphics shader program from the cache.
     ///
     /// This includes all specified shader stages. Automatically translates,
@@ -786,7 +1408,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         memory_manager: &Arc<MemoryManager>,
         cb_use_mask_provider: &dyn Fn(bool, usize) -> u32,
         is_ampere: bool,
-        ampere_root_table: Option<Arc<[u8; crate::constants::AMPERE_ROOT_TABLE_BYTES]>>,
+        ampere_root_table: Option<Arc<[u8; AMPERE_ROOT_TABLE_BYTES]>>,
     ) -> Arc<CachedShaderProgram> {
         Self::maybe_dump_glsl_graphics(
             capabilities,
@@ -799,8 +1421,272 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             is_ampere,
             &ampere_root_table,
         );
-        let may_convert = Self::may_convert_vtg_to_compute(capabilities);
+        if let Some(program) = self.find_graphics_shader(
+            capabilities,
+            pool_state,
+            graphics_state,
+            addresses,
+            memory_manager,
+            cb_use_mask_provider,
+        ) {
+            return program;
+        }
 
+        // Not cached -- translate and compile all stages.
+        let input = GraphicsTranslation {
+            capabilities: capabilities.clone(),
+            pool_state: *pool_state,
+            graphics_state: *graphics_state,
+            addresses,
+            sampler_pool_maximum_id,
+            pipeline,
+            transform_feedback_descriptors,
+            buffer_manager: Arc::new(buffer_manager.clone_uniform_binding_state()),
+            is_ampere,
+            ampere_root_table,
+        };
+        self.compile_graphics_shader(input, memory_manager)
+    }
+
+    /// Gets a graphics shader program from the cache, or returns `None` while it
+    /// is being translated and compiled on another thread.
+    ///
+    /// `spec_hash` has to cover all of the state that programs are specialized
+    /// for. Programs that cannot be compiled on another thread are compiled right
+    /// away, like [`Self::get_graphics_shader`] does. Transform feedback is not
+    /// supported.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_get_graphics_shader_async(
+        &mut self,
+        capabilities: &Capabilities,
+        pool_state: &GpuChannelPoolState,
+        graphics_state: &GpuChannelGraphicsState,
+        addresses: ShaderAddresses,
+        spec_hash: u64,
+        sampler_pool_maximum_id: i32,
+        pipeline: Option<ProgramPipelineState>,
+        buffer_manager: &BufferManager,
+        memory_manager: &Arc<MemoryManager>,
+        cb_use_mask_provider: &dyn Fn(bool, usize) -> u32,
+        is_ampere: bool,
+        ampere_root_table: Option<Arc<[u8; AMPERE_ROOT_TABLE_BYTES]>>,
+    ) -> Option<Arc<CachedShaderProgram>> {
+        self.absorb_async_graphics();
+
+        // Every draw comes here until the program is there. Looking it up in the
+        // cache would hash the guest code each time.
+        let key = AsyncGraphicsKey {
+            addresses,
+            spec_hash,
+        };
+        if self.async_in_flight.contains(&key) {
+            return None;
+        }
+
+        if let Some(program) = self.find_graphics_shader(
+            capabilities,
+            pool_state,
+            graphics_state,
+            addresses,
+            memory_manager,
+            cb_use_mask_provider,
+        ) {
+            return Some(program);
+        }
+
+        let finished = self.async_finished.get(&key);
+        if let Some(Some(program)) = finished {
+            // This is the program for this state even if the lookup disagrees.
+            // Compiling it again would not change that.
+            return Some(Arc::clone(program));
+        }
+        let failed = finished.is_some();
+
+        let input = GraphicsTranslation {
+            capabilities: capabilities.clone(),
+            pool_state: *pool_state,
+            graphics_state: *graphics_state,
+            addresses,
+            sampler_pool_maximum_id,
+            pipeline,
+            transform_feedback_descriptors: None,
+            buffer_manager: Arc::new(buffer_manager.clone_uniform_binding_state()),
+            is_ampere,
+            ampere_root_table,
+        };
+        let variants = self.gp_programs.get(&addresses).map_or(0, Vec::len);
+        let input = if failed || variants >= MAX_ASYNC_GRAPHICS_VARIANTS {
+            input
+        } else {
+            match self.queue_async_graphics(key, input, memory_manager) {
+                Ok(()) => return None,
+                Err(input) => input,
+            }
+        };
+        Some(self.compile_graphics_shader(input, memory_manager))
+    }
+
+    /// Passes `input` to the async translation threads, or returns it if they
+    /// cannot take it.
+    #[allow(clippy::result_large_err)]
+    fn queue_async_graphics(
+        &mut self,
+        key: AsyncGraphicsKey,
+        input: GraphicsTranslation,
+        memory_manager: &MemoryManager,
+    ) -> Result<(), GraphicsTranslation> {
+        if self.async_pool.is_none() {
+            self.async_pool = self.start_async_graphics_pool();
+        }
+        let Some(pool) = &self.async_pool else {
+            return Err(input);
+        };
+        let Some(memory) =
+            GraphicsMemorySnapshot::capture(&input, memory_manager, &mut self.async_texture_pool)
+        else {
+            return Err(input);
+        };
+        pool.submit(AsyncGraphicsJob { key, input, memory })
+            .map_err(|job| job.input)?;
+        self.async_in_flight.insert(key);
+        Ok(())
+    }
+
+    /// Starts the async translation threads.
+    fn start_async_graphics_pool(&self) -> Option<AsyncGraphicsPool> {
+        let renderer = Arc::clone(&self.renderer);
+        let ready = Arc::clone(&self.async_ready);
+        let ready_flag = Arc::clone(&self.async_ready_flag);
+        let save = self.disk_cache_host_storage.cache_enabled();
+        AsyncGraphicsPool::new(move |job, cancel| {
+            let key = job.key;
+            // Whatever happens, the key must not stay in flight. Release builds
+            // abort on panics, as they would if the GPU thread translated this.
+            let program = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Self::run_async_graphics_job(&*renderer, job, save, cancel)
+            }))
+            .unwrap_or_default();
+            let mut ready = ready.lock();
+            ready.push(AsyncGraphicsResult { key, program });
+            ready_flag.store(true, Ordering::Release);
+        })
+    }
+
+    /// Translates and compiles the program of `job`, including the parts of the
+    /// host pipeline that do not depend on more state.
+    ///
+    /// Returns `None` if it read memory that was not copied, or if it was canceled.
+    fn run_async_graphics_job(
+        renderer: &R,
+        job: AsyncGraphicsJob,
+        save: bool,
+        cancel: &AtomicBool,
+    ) -> Option<AsyncGraphicsProgram> {
+        let AsyncGraphicsJob { input, memory, .. } = job;
+        let (memory_manager, incomplete) = memory.into_memory_manager();
+        let must_stop = || incomplete.load(Ordering::Relaxed) || cancel.load(Ordering::Acquire);
+
+        let decoded = Self::decode_graphics(&input, &memory_manager);
+        // The translator panics if the code ends in the middle.
+        if must_stop() {
+            return None;
+        }
+        let translated = Self::translate_graphics(renderer, &input, &memory_manager, decoded);
+        if must_stop() {
+            return None;
+        }
+
+        let (program, sources) = create_graphics_program(renderer, translated);
+        if !cancel.load(Ordering::Acquire) {
+            let samples = input
+                .pipeline
+                .map_or(1, |pipeline| pipeline.samples_count.max(1) as u32);
+            program.host_program.prewarm_graphics_pipeline(samples);
+        }
+        // Don't cache shaders that have been converted to compute.
+        let to_save = (save && program.vertex_as_compute.is_none())
+            .then(|| ProgramToSave::new(&program, &sources, input.capabilities.api));
+        Some(AsyncGraphicsProgram { program, to_save })
+    }
+
+    /// Adds the graphics programs that were compiled on other threads since the
+    /// last call to the cache.
+    pub fn absorb_async_graphics(&mut self) {
+        if !self.async_ready_flag.load(Ordering::Acquire) {
+            return;
+        }
+        let results = {
+            let mut ready = self.async_ready.lock();
+            self.async_ready_flag.store(false, Ordering::Release);
+            std::mem::take(&mut *ready)
+        };
+        for AsyncGraphicsResult { key, program } in results {
+            self.async_in_flight.remove(&key);
+            let program = program.map(|compiled| self.add_async_graphics(key.addresses, compiled));
+            self.async_finished.insert(key, program);
+        }
+    }
+
+    /// Adds a program that was compiled on another thread to the cache, unless
+    /// there is an equal one by now. Returns the one to use.
+    ///
+    /// State that turns out not to matter for a program can have it compiled more
+    /// than once, and so can small draws, which do not wait for it.
+    fn add_async_graphics(
+        &mut self,
+        addresses: ShaderAddresses,
+        compiled: AsyncGraphicsProgram,
+    ) -> Arc<CachedShaderProgram> {
+        let AsyncGraphicsProgram { program, to_save } = compiled;
+        let accessors: [Option<ShaderCodeAccessor<'_>>; 6] = std::array::from_fn(|index| {
+            let stage = program.shaders.get(index)?.as_ref()?;
+            Some(ShaderCodeAccessor::from_bytes(stage.code.clone()?))
+        });
+        let spec = &program.specialization_state;
+        let capabilities = self.context.capabilities();
+        let existing = {
+            let mut cache = self.graphics_shader_cache.lock();
+            let (existing, _) = cache.try_find(
+                capabilities,
+                // Programs do not depend on it.
+                &GpuChannelPoolState::new(0, 0, 0),
+                &spec.graphics_state,
+                &std::array::from_fn(|index| accessors[index].as_ref()),
+                Self::may_convert_vtg_to_compute(capabilities),
+                &|_, stage| spec.constant_buffer_use[stage],
+            );
+            if existing.is_none() {
+                cache.add(Arc::clone(&program));
+            }
+            existing
+        };
+
+        let program = if let Some(existing) = existing {
+            existing
+        } else {
+            if let Some(to_save) = to_save {
+                self.queue_program_to_save(to_save);
+            }
+            program
+        };
+        Self::insert_unique_variant(
+            self.gp_programs.entry(addresses).or_default(),
+            Arc::clone(&program),
+        );
+        program
+    }
+
+    /// Looks for a graphics program that matches the guest code at `addresses`
+    /// and the current state.
+    fn find_graphics_shader(
+        &mut self,
+        capabilities: &Capabilities,
+        pool_state: &GpuChannelPoolState,
+        graphics_state: &GpuChannelGraphicsState,
+        addresses: ShaderAddresses,
+        memory_manager: &MemoryManager,
+        cb_use_mask_provider: &dyn Fn(bool, usize) -> u32,
+    ) -> Option<Arc<CachedShaderProgram>> {
         // Fast path: programs already used at these addresses.
         if let Some(program) = self.find_graphics_variant(
             capabilities,
@@ -809,48 +1695,108 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             &addresses,
             cb_use_mask_provider,
         ) {
-            return program;
+            return Some(program);
         }
 
-        // Lazy guest code accessors, one per non-zero stage address: only the
-        // exact byte prefixes queried by the partitioned hash table are read
-        // from guest memory (mirrors C# `ShaderCodeAccessor`).
-        let addresses_for_code = addresses.as_array();
-        let owned_accessors: [Option<ShaderCodeAccessor<'_>>; 6] = std::array::from_fn(|index| {
-            let address = addresses_for_code[index];
-            if address == 0 {
-                return None;
-            }
-            Some(ShaderCodeAccessor::new_lazy(memory_manager, address))
-        });
+        let owned_accessors = Self::graphics_code_accessors(&addresses, memory_manager);
         let code_accessors: [Option<&ShaderCodeAccessor<'_>>; 6] =
             std::array::from_fn(|index| owned_accessors[index].as_ref());
 
         // Check hash table cache.
-        {
-            let cache = self.graphics_shader_cache.lock();
-            let (found, _cached_guest_code) = cache.try_find(
-                capabilities,
-                pool_state,
-                graphics_state,
-                &code_accessors,
-                may_convert,
-                cb_use_mask_provider,
+        let (found, _cached_guest_code) = self.graphics_shader_cache.lock().try_find(
+            capabilities,
+            pool_state,
+            graphics_state,
+            &code_accessors,
+            Self::may_convert_vtg_to_compute(capabilities),
+            cb_use_mask_provider,
+        );
+        let program = found?;
+        Self::insert_unique_variant(
+            self.gp_programs.entry(addresses).or_default(),
+            Arc::clone(&program),
+        );
+        Some(program)
+    }
+
+    /// Lazy guest code accessors, one per non-zero stage address: only the
+    /// exact byte prefixes queried by the partitioned hash table are read
+    /// from guest memory (mirrors C# `ShaderCodeAccessor`).
+    fn graphics_code_accessors<'a>(
+        addresses: &ShaderAddresses,
+        memory_manager: &'a MemoryManager,
+    ) -> [Option<ShaderCodeAccessor<'a>>; 6] {
+        addresses.as_array().map(|address| {
+            (address != 0).then(|| ShaderCodeAccessor::new_lazy(memory_manager, address))
+        })
+    }
+
+    /// Translates, compiles and adds a graphics program that is not cached.
+    fn compile_graphics_shader(
+        &mut self,
+        input: GraphicsTranslation,
+        memory_manager: &Arc<MemoryManager>,
+    ) -> Arc<CachedShaderProgram> {
+        let prof = ryujinx_common::performance_counter::perf_prof::enabled();
+        let addresses = input.addresses;
+
+        let t_trans = prof.then(Instant::now);
+        let decoded = Self::decode_graphics(&input, memory_manager);
+        let translated =
+            Self::translate_graphics(self.context.renderer(), &input, memory_manager, decoded);
+        if let Some(t0) = t_trans {
+            ryujinx_common::performance_counter::perf_prof::record_shader_translate(
+                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
             );
-            if let Some(program) = found {
-                Self::insert_unique_variant(
-                    self.gp_programs.entry(addresses).or_default(),
-                    Arc::clone(&program),
-                );
-                return program;
-            }
         }
 
-        // Not cached -- translate and compile all stages.
-        let buffer_manager = Arc::new(buffer_manager.clone_uniform_binding_state());
-        let prof = ryujinx_common::performance_counter::perf_prof::enabled();
-        let t_trans = prof.then(std::time::Instant::now);
-        let tf_enabled = transform_feedback_descriptors.is_some();
+        let t_prog = prof.then(Instant::now);
+        let (gp_shader, shader_sources) =
+            create_graphics_program(self.context.renderer(), translated);
+        if let Some(t0) = t_prog {
+            ryujinx_common::performance_counter::perf_prof::record_shader_create_prog(
+                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+        }
+
+        {
+            let mut cache = self.graphics_shader_cache.lock();
+            cache.add(Arc::clone(&gp_shader));
+        }
+
+        // Don't cache shaders that have been converted to compute.
+        if gp_shader.vertex_as_compute.is_none() {
+            self.enqueue_program_to_save(&gp_shader, &shader_sources);
+        }
+
+        Self::insert_unique_variant(
+            self.gp_programs.entry(addresses).or_default(),
+            Arc::clone(&gp_shader),
+        );
+
+        gp_shader
+    }
+
+    /// Decodes all stages of a graphics program.
+    ///
+    /// Besides `input`, this only depends on the memory behind `memory_manager`,
+    /// so it can run on any thread.
+    fn decode_graphics(
+        input: &GraphicsTranslation,
+        memory_manager: &Arc<MemoryManager>,
+    ) -> DecodedGraphics {
+        let GraphicsTranslation {
+            ref capabilities,
+            ref pool_state,
+            ref graphics_state,
+            addresses,
+            sampler_pool_maximum_id,
+            pipeline,
+            ref transform_feedback_descriptors,
+            ref buffer_manager,
+            is_ampere,
+            ref ampere_root_table,
+        } = *input;
         let spec_state_arc = Arc::new(Mutex::new(ShaderSpecializationState::new_graphics(
             graphics_state,
             pipeline,
@@ -863,9 +1809,11 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             GpuChannelComputeState::default(),
             *graphics_state,
             Some(Arc::clone(&spec_state_arc)),
-            transform_feedback_descriptors,
+            transform_feedback_descriptors.clone(),
         );
-        shared_accessor_state.ampere_root_table = ampere_root_table;
+        shared_accessor_state
+            .ampere_root_table
+            .clone_from(ampere_root_table);
 
         let api = capabilities.api;
         let addresses_array = addresses.as_array();
@@ -891,7 +1839,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
 
                 let gpu_accessor = GpuAccessor::new_graphics(
                     capabilities.clone(),
-                    Arc::clone(&buffer_manager),
+                    Arc::clone(buffer_manager),
                     Arc::clone(memory_manager),
                     shared_accessor_state.clone(),
                     stage_index as i32,
@@ -910,7 +1858,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
                 if stage_index == 0 && addresses.vertex_a != 0 {
                     let va_gpu_accessor = GpuAccessor::new_graphics(
                         capabilities.clone(),
-                        Arc::clone(&buffer_manager),
+                        Arc::clone(buffer_manager),
                         Arc::clone(memory_manager),
                         shared_accessor_state.clone(),
                         0,
@@ -929,6 +1877,42 @@ impl<R: Renderer + 'static> ShaderCache<R> {
                 translator_contexts[stage_index + 1] = Some(current_stage);
             }
         }
+
+        DecodedGraphics {
+            translator_contexts,
+            accessor_state: shared_accessor_state,
+            specialization_state: spec_state_arc,
+        }
+    }
+
+    /// Translates a graphics program that was decoded with the same `input` and
+    /// `memory_manager`.
+    ///
+    /// Like decoding, this can run on any thread. `renderer` is needed to compile
+    /// stages that were converted to compute.
+    fn translate_graphics(
+        renderer: &R,
+        input: &GraphicsTranslation,
+        memory_manager: &MemoryManager,
+        decoded: DecodedGraphics,
+    ) -> TranslatedGraphics {
+        let GraphicsTranslation {
+            ref capabilities,
+            addresses,
+            pipeline,
+            ref transform_feedback_descriptors,
+            ref buffer_manager,
+            ..
+        } = *input;
+        let DecodedGraphics {
+            mut translator_contexts,
+            accessor_state: shared_accessor_state,
+            specialization_state: spec_state_arc,
+        } = decoded;
+        let owned_accessors = Self::graphics_code_accessors(&addresses, memory_manager);
+        let code_accessors: [Option<&ShaderCodeAccessor<'_>>; 6] =
+            std::array::from_fn(|index| owned_accessors[index].as_ref());
+        let tf_enabled = transform_feedback_descriptors.is_some();
 
         let has_geometry_shader = translator_contexts[4].is_some();
         let vertex_has_store = translator_contexts[1].as_ref().is_some_and(
@@ -1056,11 +2040,9 @@ impl<R: Renderer + 'static> ShaderCache<R> {
                         tf_enabled,
                         false,
                     );
-                    let as_compute_host = Arc::new(
-                        self.context
-                            .renderer()
-                            .create_program(&[source], as_compute_info),
-                    ) as Arc<dyn Program>;
+                    let as_compute_host =
+                        Arc::new(renderer.create_program(&[source], as_compute_info))
+                            as Arc<dyn Program>;
 
                     let sac =
                         ShaderAsCompute::new(as_compute_host, program.info.clone(), reservations);
@@ -1108,49 +2090,14 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             .expect("graphics spec state still shared")
             .into_inner();
 
-        let info = info_builder.build(pipeline, false);
-        if let Some(t0) = t_trans {
-            ryujinx_common::performance_counter::perf_prof::record_shader_translate(
-                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            );
-        }
-
-        let t_prog = prof.then(std::time::Instant::now);
-        let host_program = Arc::new(
-            self.context
-                .renderer()
-                .create_program(&shader_sources, info),
-        ) as Arc<dyn Program>;
-        if let Some(t0) = t_prog {
-            ryujinx_common::performance_counter::perf_prof::record_shader_create_prog(
-                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            );
-        }
-
-        let gp_shader = Arc::new(CachedShaderProgram::with_compute_variants(
-            Arc::clone(&host_program),
+        TranslatedGraphics {
+            sources: shader_sources,
+            info: info_builder.build(pipeline, false),
             vertex_as_compute,
             geometry_as_compute,
-            spec_state,
+            specialization_state: spec_state,
             shaders,
-        ));
-
-        {
-            let mut cache = self.graphics_shader_cache.lock();
-            cache.add(Arc::clone(&gp_shader));
         }
-
-        // Don't cache shaders that have been converted to compute.
-        if gp_shader.vertex_as_compute.is_none() {
-            self.enqueue_program_to_save(&gp_shader, Arc::clone(&host_program), &shader_sources);
-        }
-
-        Self::insert_unique_variant(
-            self.gp_programs.entry(addresses).or_default(),
-            Arc::clone(&gp_shader),
-        );
-
-        gp_shader
     }
 
     // -----------------------------------------------------------------------
@@ -1695,43 +2642,20 @@ impl<R: Renderer + 'static> ShaderCache<R> {
     // -----------------------------------------------------------------------
 
     /// Enqueues a program for background saving to disk cache.
-    fn enqueue_program_to_save(
-        &mut self,
-        program: &CachedShaderProgram,
-        host_program: Arc<dyn Program>,
-        sources: &[ShaderSource],
-    ) {
+    fn enqueue_program_to_save(&mut self, program: &CachedShaderProgram, sources: &[ShaderSource]) {
         if self.disk_cache_host_storage.cache_enabled() {
-            let binary_code = if self.context.capabilities().api == TargetApi::Vulkan {
-                Some(pack_shader_binaries(sources))
-            } else {
-                None
-            };
+            let api = self.context.capabilities().api;
+            self.queue_program_to_save(ProgramToSave::new(program, sources, api));
+        }
+    }
 
-            // Clone the saveable data from the program.
-            let shaders: Vec<Option<CachedShaderStage>> = program
-                .shaders
-                .iter()
-                .map(|s| {
-                    s.as_ref().map(|stage| {
-                        CachedShaderStage::new(
-                            stage.info.clone(),
-                            stage.code.clone(),
-                            stage.cb1_data.clone(),
-                        )
-                    })
-                })
-                .collect();
-
-            self.programs_to_save_queue.push_back(ProgramToSave {
-                shaders,
-                specialization_state: program.specialization_state.clone(),
-                host_program,
-                binary_code,
-            });
-            // Persist completed programs incrementally so long pre-Frame-1 shader
-            // warmups (e.g. Unity titles) stream to disk instead of waiting for present().
-            self.process_shader_cache_queue();
+    fn queue_program_to_save(&mut self, program: ProgramToSave) {
+        self.programs_to_save_queue.push_back(program);
+        // Normally left to present(), which does not hold up any draws. Long
+        // pre-Frame-1 shader warmups (e.g. Unity titles) still have to stream
+        // to disk before that.
+        if self.programs_to_save_queue.len() >= MAX_PROGRAMS_TO_SAVE {
+            self.save_compiled_programs();
         }
     }
 
@@ -1858,6 +2782,13 @@ impl<R: Renderer> ShaderCache<R> {
 impl<R: Renderer> Drop for ShaderCache<R> {
     fn drop(&mut self) {
         self.stop_background_prewarm();
+        self.async_pool = None;
+        let compiled = std::mem::take(&mut *self.async_ready.lock());
+        self.programs_to_save_queue.extend(
+            compiled
+                .into_iter()
+                .filter_map(|result| result.program?.to_save),
+        );
         // Flush any remaining compiled programs to the background writer before
         // shutting it down so newly translated shaders survive short runs too.
         while let Some(program_to_save) = self.programs_to_save_queue.pop_front() {
@@ -2061,9 +2992,18 @@ mod tests {
     struct MockImageArray;
     struct MockTextureArray;
 
+    thread_local! {
+        /// Sample counts that programs were prewarmed for on this thread.
+        static PREWARMED: std::cell::RefCell<Vec<u32>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
     impl ryujinx_graphics_gal::Program for MockProgram {
         fn check_program_link(&self, _blocking: bool) -> ProgramLinkStatus {
             ProgramLinkStatus::Success
+        }
+        fn prewarm_graphics_pipeline(&self, samples: u32) {
+            PREWARMED.with_borrow_mut(|prewarmed| prewarmed.push(samples));
         }
         fn get_binary(&self) -> Vec<u8> {
             Vec::new()
@@ -2509,6 +3449,655 @@ mod tests {
             opts.target_language,
             ryujinx_graphics_shader::translation::target::TargetLanguage::Spirv
         );
+    }
+
+    #[test]
+    fn default_flags_keep_loads_before_later_stores() {
+        use ryujinx_graphics_shader::descriptors::SetBindingPair;
+
+        struct CodeAccessor(Vec<u64>);
+
+        impl GpuAccessorTrait for CodeAccessor {
+            fn get_code(&self, address: u64, _minimum_size: i32) -> &[u64] {
+                &self.0[address as usize / 8..]
+            }
+            fn create_constant_buffer_binding(&self, index: i32) -> SetBindingPair {
+                SetBindingPair::new(0, index + 1)
+            }
+            fn create_image_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+                SetBindingPair::new(3, 0)
+            }
+            fn create_storage_buffer_binding(&self, index: i32) -> SetBindingPair {
+                SetBindingPair::new(1, index)
+            }
+            fn create_texture_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+                SetBindingPair::new(2, 0)
+            }
+            fn query_sampler_array_length_from_pool(&self) -> i32 {
+                1
+            }
+            fn query_texture_array_length_from_buffer(&self, _slot: i32) -> i32 {
+                1
+            }
+            fn query_texture_array_length_from_pool(&self) -> i32 {
+                1
+            }
+        }
+
+        // Swaps two words of shared memory.
+        const SCHEDULING: u64 = 0x001f_c400_fe20_07f6;
+        const EXIT: u64 = 0xe300_0000_0007_000f;
+        let load = |register: u64, offset: u64| 0xef4c_0000_0007_ff00 | (offset << 20) | register;
+        let store = |register: u64, offset: u64| 0xef5c_0000_0007_ff00 | (offset << 20) | register;
+        let code = vec![
+            SCHEDULING,
+            load(0, 0),
+            load(1, 4),
+            store(1, 0),
+            SCHEDULING,
+            store(0, 4),
+            EXIT,
+            EXIT,
+        ];
+
+        let options = ShaderCache::<MockRenderer>::create_translation_options(
+            TargetApi::OpenGl,
+            DEFAULT_FLAGS | TranslationFlags::COMPUTE,
+        );
+        let mut context = translator::create_context(0, Box::new(CodeAccessor(code)), options);
+        let glsl = context.translate(false).code.unwrap();
+
+        let position = |pattern: &str| {
+            glsl.find(pattern)
+                .unwrap_or_else(|| panic!("no `{pattern}` in:\n{glsl}"))
+        };
+        let first_store = position("shared_memory[0] =");
+        assert!(position("(shared_memory[0])") < first_store, "{glsl}");
+        assert!(position("(shared_memory[1])") < first_store, "{glsl}");
+    }
+
+    // -----------------------------------------------------------------------
+    // Saving
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn programs_are_saved_at_the_end_of_the_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::graphics_config::GraphicsConfig {
+            enable_shader_cache: true,
+            title_id: Some("0100000000000000".to_string()),
+            cache_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let ctx = Arc::new(GpuContext::new(
+            MockRenderer,
+            config,
+            ryujinx_common::configuration::DirtyHacks::default(),
+        ));
+        ctx.set_gpu_thread();
+        let renderer = ctx.renderer_arc();
+        let mut cache = ShaderCache::new(ctx, renderer);
+
+        let program = CachedShaderProgram::new(
+            Arc::new(MockProgram),
+            ShaderSpecializationState::new_compute(&GpuChannelComputeState::default()),
+            vec![Some(CachedShaderStage::new(None, None, None))],
+        );
+
+        // These finished compiling, but only the frame end looks at that.
+        for queued in 1..MAX_PROGRAMS_TO_SAVE {
+            cache.enqueue_program_to_save(&program, &[]);
+            assert_eq!(cache.programs_to_save_queue.len(), queued);
+        }
+        cache.process_shader_cache_queue();
+        assert!(cache.programs_to_save_queue.is_empty());
+
+        // Without frames, they are not held back forever.
+        for _ in 0..MAX_PROGRAMS_TO_SAVE {
+            cache.enqueue_program_to_save(&program, &[]);
+        }
+        assert!(cache.programs_to_save_queue.is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // Lookup hash
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn fast_hash_spreads_nearby_addresses() {
+        let hash = |vertex_b, fragment| {
+            ShaderCache::<MockRenderer>::fast_hash(&ShaderAddresses {
+                vertex_b,
+                fragment,
+                ..ShaderAddresses::default()
+            })
+        };
+        assert_eq!(hash(0x1000, 0x2000), hash(0x1000, 0x2000));
+        assert_ne!(hash(0x1000, 0x2000), hash(0x2000, 0x1000));
+
+        // Shaders are aligned, so the low bits of all addresses are the same. The
+        // hash map picks the bucket with those of the hash.
+        let buckets: HashSet<u64> = (0..256)
+            .map(|index| hash(0x5_0000_0000 + index * 0x100, 0x5_0100_0000) & 0xFF)
+            .collect();
+        assert!(buckets.len() > 128, "only {} buckets", buckets.len());
+    }
+
+    // -----------------------------------------------------------------------
+    // Async graphics translation
+    // -----------------------------------------------------------------------
+
+    const CODE_PA: u64 = 0x1_0000;
+    const CODE_VA: u64 = 0x100_0000;
+    const POOL_PA: u64 = 0x2_0000;
+    const POOL_VA: u64 = 0x200_0000;
+    const UNIFORM_PA: u64 = 0x3_0000;
+    const UNIFORM_VA: u64 = 0x300_0000;
+
+    /// A shader cache together with guest memory that has a vertex shader, a
+    /// texture pool, and a constant buffer.
+    struct AsyncFixture {
+        cache: ShaderCache<MockRenderer>,
+        physical: Arc<crate::memory::PhysicalMemory>,
+        memory_manager: Arc<MemoryManager>,
+        buffer_manager: BufferManager,
+        _cache_dir: tempfile::TempDir,
+    }
+
+    impl AsyncFixture {
+        const ADDRESSES: ShaderAddresses = ShaderAddresses {
+            vertex_a: 0,
+            vertex_b: CODE_VA,
+            tess_control: 0,
+            tess_evaluation: 0,
+            geometry: 0,
+            fragment: 0,
+        };
+
+        fn new() -> Self {
+            let cache_dir = tempfile::tempdir().unwrap();
+            let config = crate::graphics_config::GraphicsConfig {
+                enable_shader_cache: true,
+                title_id: Some("0100000000000000".to_string()),
+                cache_dir: Some(cache_dir.path().to_path_buf()),
+                ..Default::default()
+            };
+            let ctx = Arc::new(GpuContext::new(
+                MockRenderer,
+                config,
+                ryujinx_common::configuration::DirtyHacks::default(),
+            ));
+            ctx.set_gpu_thread();
+            let renderer = ctx.renderer_arc();
+
+            let (buffer_renderer, physical, buffer_ctx) =
+                crate::memory::buffer::tests_support::make_test_deps(0x10_0000);
+            let memory_manager = Arc::new(MemoryManager::new(Box::new(Arc::clone(&physical))));
+            memory_manager.map(CODE_PA, CODE_VA, PAGE_SIZE, PteKind::Pitch);
+            memory_manager.map(POOL_PA, POOL_VA, PAGE_SIZE, PteKind::Pitch);
+            memory_manager.map(UNIFORM_PA, UNIFORM_VA, PAGE_SIZE, PteKind::Pitch);
+            physical.write_untracked(CODE_PA, &Self::code());
+            physical.write_untracked(POOL_PA, &[0x11; 0x40]);
+            physical.write_untracked(UNIFORM_PA, &[0x22; 0x100]);
+
+            let mut buffer_cache =
+                crate::memory::BufferCache::new(buffer_renderer, Arc::clone(&physical), buffer_ctx);
+            let mut buffer_manager = BufferManager::new();
+            buffer_manager.set_graphics_uniform_buffer(
+                &mut buffer_cache,
+                &memory_manager,
+                0,
+                3,
+                UNIFORM_VA,
+                0x100,
+            );
+
+            Self {
+                cache: ShaderCache::new(ctx, renderer),
+                physical,
+                memory_manager,
+                buffer_manager,
+                _cache_dir: cache_dir,
+            }
+        }
+
+        /// A vertex shader that does nothing.
+        fn code() -> Vec<u8> {
+            const SCHEDULING: u64 = 0x001f_c400_fe20_07f6;
+            const EXIT: u64 = 0xe300_0000_0007_000f;
+
+            let mut code = [0u64; 14];
+            code[0] = 1 | (1 << 10); // Header
+            code[10..].copy_from_slice(&[SCHEDULING, EXIT, EXIT, EXIT]);
+            code.map(u64::to_le_bytes).concat()
+        }
+
+        fn pool_state() -> GpuChannelPoolState {
+            GpuChannelPoolState::new(POOL_VA, 1, 0)
+        }
+
+        fn input(&self, addresses: ShaderAddresses) -> GraphicsTranslation {
+            GraphicsTranslation {
+                capabilities: default_capabilities(),
+                pool_state: Self::pool_state(),
+                graphics_state: GpuChannelGraphicsState::default(),
+                addresses,
+                sampler_pool_maximum_id: 0,
+                pipeline: None,
+                transform_feedback_descriptors: None,
+                buffer_manager: Arc::new(self.buffer_manager.clone_uniform_binding_state()),
+                is_ampere: false,
+                ampere_root_table: None,
+            }
+        }
+
+        fn job(&self) -> AsyncGraphicsJob {
+            let input = self.input(Self::ADDRESSES);
+            let memory =
+                GraphicsMemorySnapshot::capture(&input, &self.memory_manager, &mut None).unwrap();
+            AsyncGraphicsJob {
+                key: Self::key(0),
+                input,
+                memory,
+            }
+        }
+
+        fn key(spec_hash: u64) -> AsyncGraphicsKey {
+            AsyncGraphicsKey {
+                addresses: Self::ADDRESSES,
+                spec_hash,
+            }
+        }
+
+        /// What a draw does that may be skipped.
+        fn try_get(
+            &mut self,
+            graphics_state: &GpuChannelGraphicsState,
+            addresses: ShaderAddresses,
+            spec_hash: u64,
+        ) -> Option<Arc<CachedShaderProgram>> {
+            self.cache.try_get_graphics_shader_async(
+                &default_capabilities(),
+                &Self::pool_state(),
+                graphics_state,
+                addresses,
+                spec_hash,
+                0,
+                None,
+                &self.buffer_manager,
+                &self.memory_manager,
+                &|_, _| 0,
+                false,
+                None,
+            )
+        }
+
+        /// Repeats the draw until it is not skipped anymore.
+        fn wait_for_program(
+            &mut self,
+            graphics_state: &GpuChannelGraphicsState,
+            spec_hash: u64,
+        ) -> Arc<CachedShaderProgram> {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let program = self.try_get(graphics_state, Self::ADDRESSES, spec_hash);
+                if let Some(program) = program {
+                    return program;
+                }
+                assert_eq!(self.cache.async_in_flight.len(), 1);
+                assert!(Instant::now() < deadline, "never compiled");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        /// Adds programs for the same code but other state.
+        fn add_other_variants(&mut self, count: usize) {
+            let state = GpuChannelGraphicsState {
+                depth_mode: true,
+                ..GpuChannelGraphicsState::default()
+            };
+            let variants = self.cache.gp_programs.entry(Self::ADDRESSES).or_default();
+            variants.extend((0..count).map(|_| {
+                Arc::new(CachedShaderProgram::new(
+                    Arc::new(MockProgram),
+                    ShaderSpecializationState::new_graphics(&state, None, None),
+                    (0..=SHADER_STAGES).map(|_| None).collect(),
+                ))
+            }));
+        }
+    }
+
+    /// Programs are translated for what the draw had, whatever the guest does with
+    /// the memory after it.
+    #[test]
+    fn async_translation_reads_the_memory_as_of_the_draw() {
+        let fx = AsyncFixture::new();
+        let AsyncGraphicsJob { memory, .. } = fx.job();
+        fx.physical.write_untracked(CODE_PA, &[0xFF; 0x1000]);
+        fx.physical.write_untracked(POOL_PA, &[0xFF; 0x1000]);
+        fx.physical.write_untracked(UNIFORM_PA, &[0xFF; 0x1000]);
+
+        let (copy, incomplete) = memory.into_memory_manager();
+        let code = AsyncFixture::code();
+        assert_eq!(copy.get_span(CODE_VA, code.len(), true), code);
+        assert_eq!(copy.get_span(POOL_VA, 0x40, false), [0x11; 0x40]);
+        // Constant buffers are read through their physical addresses.
+        let uniform_address = fx.buffer_manager.get_graphics_uniform_buffer_address(0, 3);
+        assert_eq!(uniform_address, UNIFORM_PA);
+        let mut uniforms = [0u8; 0x100];
+        copy.physical().read(uniform_address, &mut uniforms);
+        assert_eq!(uniforms, [0x22; 0x100]);
+        // The guest has nothing there either.
+        assert!(!copy.is_mapped(CODE_VA + PAGE_SIZE));
+        assert!(!incomplete.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn async_translation_notices_memory_that_was_not_copied() {
+        let fx = AsyncFixture::new();
+        let is_noticed = |read: &dyn Fn(&MemoryManager)| {
+            let (copy, incomplete) = fx.job().memory.into_memory_manager();
+            read(&copy);
+            incomplete.load(Ordering::Relaxed)
+        };
+
+        assert!(!is_noticed(&|_| {}));
+        // Code beyond the copied window.
+        assert!(is_noticed(&|copy| {
+            let _ = copy.get_span(CODE_VA + GraphicsMemorySnapshot::CODE_WINDOW, 8, true);
+        }));
+        assert!(is_noticed(&|copy| {
+            let _ = copy.get_span(CODE_VA - 8, 8, true);
+        }));
+        // Memory after the bound part of the constant buffer.
+        assert!(is_noticed(&|copy| {
+            copy.physical().read(UNIFORM_PA + 0xF8, &mut [0; 0x10]);
+        }));
+        // Memory that nothing should need.
+        assert!(is_noticed(&|copy| {
+            copy.physical().read(0, &mut [0; 8]);
+        }));
+    }
+
+    #[test]
+    fn async_translation_needs_code() {
+        let fx = AsyncFixture::new();
+        let input = fx.input(ShaderAddresses {
+            fragment: 0x4000_0000,
+            ..AsyncFixture::ADDRESSES
+        });
+        let memory = GraphicsMemorySnapshot::capture(&input, &fx.memory_manager, &mut None);
+        assert!(memory.is_none());
+    }
+
+    #[test]
+    fn waiting_async_translations_share_the_texture_pool() {
+        let fx = AsyncFixture::new();
+        let input = fx.input(AsyncFixture::ADDRESSES);
+        let mut texture_pool = None;
+        let mut capture = || {
+            GraphicsMemorySnapshot::capture(&input, &fx.memory_manager, &mut texture_pool).unwrap();
+            Arc::clone(texture_pool.as_ref().unwrap())
+        };
+
+        let first = capture();
+        assert!(Arc::ptr_eq(&first, &capture()));
+        fx.physical.write_untracked(POOL_PA, &[0x33; 0x20]);
+        let changed = capture();
+        assert!(!Arc::ptr_eq(&first, &changed));
+        assert_eq!(first[..0x20], [0x11; 0x20]);
+        assert_eq!(changed[..0x20], [0x33; 0x20]);
+    }
+
+    #[test]
+    fn async_pool_runs_every_job() {
+        let fx = AsyncFixture::new();
+        let (done, finished) = mpsc::channel();
+        let pool = AsyncGraphicsPool::new(move |job, _| {
+            let _ = done.send(job.key.spec_hash);
+        })
+        .unwrap();
+        for spec_hash in 0..20 {
+            let job = AsyncGraphicsJob {
+                key: AsyncFixture::key(spec_hash),
+                ..fx.job()
+            };
+            assert!(pool.submit(job).is_ok());
+        }
+
+        let mut keys: Vec<u64> = (0..20)
+            .map(|_| finished.recv_timeout(Duration::from_secs(60)).unwrap())
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, Vec::from_iter(0..20));
+    }
+
+    #[test]
+    fn async_pool_refuses_jobs_once_full_and_drops_them_when_stopped() {
+        use std::sync::atomic::AtomicUsize;
+
+        let fx = AsyncFixture::new();
+        // Number of started and finished jobs.
+        let counts = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+        let worker_counts = Arc::clone(&counts);
+        let pool = AsyncGraphicsPool::new(move |_, cancel| {
+            worker_counts.0.fetch_add(1, Ordering::Relaxed);
+            while !cancel.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            worker_counts.1.fetch_add(1, Ordering::Relaxed);
+        })
+        .unwrap();
+        let threads = pool.workers.len();
+        assert!((1..=4).contains(&threads));
+
+        let mut accepted = 0;
+        let refused = loop {
+            let job = AsyncGraphicsJob {
+                key: AsyncFixture::key(accepted as u64),
+                input: fx.input(AsyncFixture::ADDRESSES),
+                memory: GraphicsMemorySnapshot::default(),
+            };
+            match pool.submit(job) {
+                Ok(()) => accepted += 1,
+                Err(job) => break job,
+            }
+            assert!(accepted <= ASYNC_GRAPHICS_QUEUE_CAPACITY + threads);
+        };
+        assert!(accepted >= ASYNC_GRAPHICS_QUEUE_CAPACITY);
+        assert_eq!(refused.key, AsyncFixture::key(accepted as u64));
+
+        drop(pool);
+        let started = counts.0.load(Ordering::Relaxed);
+        assert!(started <= threads);
+        assert_eq!(counts.1.load(Ordering::Relaxed), started);
+        // The threads are gone, and what they owned with them.
+        assert_eq!(Arc::strong_count(&counts), 1);
+    }
+
+    #[test]
+    fn async_programs_are_prewarmed_before_they_are_published() {
+        let renderer = MockRenderer;
+        let fx = AsyncFixture::new();
+        let cancel = AtomicBool::new(false);
+        let run = |job, save| {
+            PREWARMED.take();
+            ShaderCache::<MockRenderer>::run_async_graphics_job(&renderer, job, save, &cancel)
+        };
+
+        let compiled = run(fx.job(), true).unwrap();
+        assert_eq!(PREWARMED.take(), [1]);
+        let stage = compiled.program.shaders[1].as_ref().unwrap();
+        assert!(AsyncFixture::code().starts_with(stage.code.as_ref().unwrap()));
+        assert!(compiled.to_save.is_some());
+
+        let mut job = fx.job();
+        job.input.pipeline = Some(ProgramPipelineState {
+            samples_count: 4,
+            ..crate::engine::threed::state_updater::default_pipeline_state()
+        });
+        let compiled = run(job, false).unwrap();
+        assert_eq!(PREWARMED.take(), [4]);
+        assert!(compiled.to_save.is_none());
+
+        // Translated with memory that is not what the guest had.
+        let mut job = fx.job();
+        job.memory.regions.clear();
+        assert!(run(job, true).is_none());
+        assert_eq!(PREWARMED.take(), [] as [u32; 0]);
+
+        cancel.store(true, Ordering::Release);
+        assert!(run(fx.job(), true).is_none());
+        assert_eq!(PREWARMED.take(), [] as [u32; 0]);
+    }
+
+    /// Translating the part that was copied would panic, which ends the process in
+    /// release builds.
+    #[test]
+    fn programs_that_are_too_large_to_copy_are_not_translated_in_the_background() {
+        const NOP: u64 = 0x50b0_0000_0007_0f00;
+        const LARGE_CODE_PA: u64 = 0x4_0000;
+        const COPIED_BYTES: usize = GraphicsMemorySnapshot::CODE_WINDOW as usize;
+
+        let mut fx = AsyncFixture::new();
+        // Insert enough instructions to end after what is copied.
+        let mut code = AsyncFixture::code();
+        let end = code.split_off(0x50);
+        let nops = [&end[..8], &NOP.to_le_bytes().repeat(3)].concat();
+        code.extend(nops.repeat(COPIED_BYTES / nops.len() + 1));
+        code.extend(end);
+        fx.physical.write_untracked(LARGE_CODE_PA, &code);
+        let size = (code.len() as u64 + PAGE_MASK) & !PAGE_MASK;
+        fx.memory_manager
+            .map(LARGE_CODE_PA, CODE_VA, size, PteKind::Pitch);
+
+        let compiled = ShaderCache::<MockRenderer>::run_async_graphics_job(
+            &MockRenderer,
+            fx.job(),
+            true,
+            &AtomicBool::new(false),
+        );
+        assert!(compiled.is_none());
+
+        // The GPU thread takes over.
+        let state = GpuChannelGraphicsState::default();
+        assert!(fx.try_get(&state, AsyncFixture::ADDRESSES, 1).is_none());
+        let program = fx.wait_for_program(&state, 1);
+        let stage = program.shaders[1].as_ref().unwrap();
+        assert!(stage.code.as_ref().unwrap().len() > COPIED_BYTES);
+    }
+
+    #[test]
+    fn async_program_is_used_once_it_was_compiled() {
+        let mut fx = AsyncFixture::new();
+        let state = GpuChannelGraphicsState::default();
+
+        // Draws are skipped, but only the first one queues the program.
+        assert!(fx.try_get(&state, AsyncFixture::ADDRESSES, 1).is_none());
+        assert_eq!(
+            fx.cache.async_in_flight,
+            HashSet::from([AsyncFixture::key(1)])
+        );
+        let program = fx.wait_for_program(&state, 1);
+        assert!(fx.cache.async_in_flight.is_empty());
+        assert_eq!(fx.cache.programs_to_save_queue.len(), 1);
+
+        // Every way to look it up leads to the same program.
+        let used = fx.cache.find_used_graphics_shader(
+            &default_capabilities(),
+            &AsyncFixture::pool_state(),
+            &state,
+            &AsyncFixture::ADDRESSES,
+            &|_, _| 0,
+        );
+        assert!(used.is_some_and(|used| Arc::ptr_eq(&used, &program)));
+        let synchronous = fx.cache.get_graphics_shader(
+            &default_capabilities(),
+            &AsyncFixture::pool_state(),
+            &state,
+            AsyncFixture::ADDRESSES,
+            0,
+            None,
+            None,
+            &fx.buffer_manager,
+            &fx.memory_manager,
+            &|_, _| 0,
+            false,
+            None,
+        );
+        assert!(Arc::ptr_eq(&synchronous, &program));
+
+        // Including the same code at another address.
+        let other_va = CODE_VA + 0x40_0000;
+        fx.memory_manager
+            .map(CODE_PA, other_va, PAGE_SIZE, PteKind::Pitch);
+        let moved = ShaderAddresses {
+            vertex_b: other_va,
+            ..AsyncFixture::ADDRESSES
+        };
+        let same = fx.try_get(&state, moved, 1);
+        assert!(same.is_some_and(|same| Arc::ptr_eq(&same, &program)));
+        assert!(fx.cache.async_in_flight.is_empty());
+        assert_eq!(fx.cache.programs_to_save_queue.len(), 1);
+    }
+
+    /// A small draw may have compiled the program in the meantime.
+    #[test]
+    fn async_program_is_dropped_if_there_is_one_already() {
+        let mut fx = AsyncFixture::new();
+        let compile = |fx: &AsyncFixture| {
+            ShaderCache::<MockRenderer>::run_async_graphics_job(
+                &MockRenderer,
+                fx.job(),
+                true,
+                &AtomicBool::new(false),
+            )
+            .unwrap()
+        };
+
+        let first = compile(&fx);
+        let expected = Arc::clone(&first.program);
+        let first = fx.cache.add_async_graphics(AsyncFixture::ADDRESSES, first);
+        assert!(Arc::ptr_eq(&first, &expected));
+        let second = compile(&fx);
+        let second = fx.cache.add_async_graphics(AsyncFixture::ADDRESSES, second);
+        assert!(Arc::ptr_eq(&second, &expected));
+
+        assert_eq!(fx.cache.gp_programs[&AsyncFixture::ADDRESSES].len(), 1);
+        assert_eq!(fx.cache.programs_to_save_queue.len(), 1);
+    }
+
+    #[test]
+    fn programs_that_failed_in_the_background_are_compiled_right_away() {
+        let mut fx = AsyncFixture::new();
+        let state = GpuChannelGraphicsState::default();
+        fx.cache.async_in_flight.insert(AsyncFixture::key(1));
+        fx.cache.async_ready.lock().push(AsyncGraphicsResult {
+            key: AsyncFixture::key(1),
+            program: None,
+        });
+
+        // Not seen before the flag is set.
+        assert!(fx.try_get(&state, AsyncFixture::ADDRESSES, 1).is_none());
+        fx.cache.async_ready_flag.store(true, Ordering::Release);
+        assert!(fx.try_get(&state, AsyncFixture::ADDRESSES, 1).is_some());
+        assert!(fx.cache.async_in_flight.is_empty());
+        assert!(fx.cache.async_pool.is_none());
+    }
+
+    /// Otherwise, draws whose state changes every frame would never be visible.
+    #[test]
+    fn programs_with_many_variants_are_compiled_right_away() {
+        let state = GpuChannelGraphicsState::default();
+
+        let mut fx = AsyncFixture::new();
+        fx.add_other_variants(MAX_ASYNC_GRAPHICS_VARIANTS - 1);
+        assert!(fx.try_get(&state, AsyncFixture::ADDRESSES, 1).is_none());
+
+        let mut fx = AsyncFixture::new();
+        fx.add_other_variants(MAX_ASYNC_GRAPHICS_VARIANTS);
+        assert!(fx.try_get(&state, AsyncFixture::ADDRESSES, 1).is_some());
+        assert!(fx.cache.async_in_flight.is_empty());
     }
 
     // -----------------------------------------------------------------------

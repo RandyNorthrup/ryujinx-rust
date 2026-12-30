@@ -216,9 +216,13 @@ pub fn exit(context: &mut EmitterContext) {
 // =======================================================================
 
 pub fn kil(context: &mut EmitterContext) {
-    let _op = unsafe { context.get_op::<InstKil>() };
+    let op = unsafe { context.get_op::<InstKil>() };
 
-    context.discard();
+    if op.pred() as i32 == register_consts::PREDICATE_TRUE_INDEX && !op.pred_inv() {
+        context.discard();
+    } else {
+        context.discard_conditional();
+    }
 }
 
 // =======================================================================

@@ -297,3 +297,8 @@ harness = false
 [[bench]]
 name = "shader_compile"
 harness = false
+
+# Same as in the release workflow. Fat LTO takes much longer to link. To use it anyway, set
+# CARGO_PROFILE_RELEASE_LTO=fat and CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1.
+[profile.release]
+lto = "thin"

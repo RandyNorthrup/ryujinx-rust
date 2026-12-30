@@ -937,8 +937,10 @@ pub fn a_kill(context: &mut EmitterContext) {
         let skip = label();
         let cond = a_pred(context, op, 87, 90, false);
         context.branch_if_false(skip, cond);
-        context.discard();
+        context.discard_conditional();
         context.mark_label(skip);
+    } else if op.pred() != register_consts::PREDICATE_TRUE_INDEX {
+        context.discard_conditional();
     } else {
         context.discard();
     }

@@ -244,6 +244,8 @@ pub struct VirtualRomFsExtent {
     pub extent_size: u64,
     /// Compression codec for this file's backing extent.
     pub codec: NupCodec,
+    /// SHA-256 hash of the uncompressed file bytes (all zeros if unavailable).
+    pub sha256: [u8; 32],
 }
 
 /// Synthesized virtual Nintendo `RomFS` layout backed on demand by a `.nup`.
@@ -855,6 +857,7 @@ impl Nup {
             extent_offset: u64,
             extent_size: u64,
             codec: NupCodec,
+            sha256: [u8; 32],
         }
 
         let mut merged_dirs = vec![MergedDir::default()];
@@ -987,6 +990,7 @@ impl Nup {
                     extent_offset: f.extent_offset,
                     extent_size: f.extent_size,
                     codec: f.codec,
+                    sha256: f.sha256,
                 });
             }
 
@@ -1075,6 +1079,7 @@ impl Nup {
                     extent_offset: f.extent_offset,
                     extent_size: f.extent_size,
                     codec: f.codec,
+                    sha256: f.sha256,
                 });
             }
         }
@@ -1127,6 +1132,7 @@ impl Nup {
             extent_offset: u64,
             extent_size: u64,
             codec: NupCodec,
+            sha256: [u8; 32],
         }
 
         if romfs_dir == NUP_NO_DIR {
@@ -1247,6 +1253,7 @@ impl Nup {
                             extent_offset: f.extent_offset,
                             extent_size: f.extent_size,
                             codec: f.codec,
+                            sha256: f.sha256,
                         });
                     }
                 }
@@ -1348,6 +1355,7 @@ impl Nup {
                     extent_offset: f.extent_offset,
                     extent_size: f.extent_size,
                     codec: f.codec,
+                    sha256: f.sha256,
                 });
             }
         }

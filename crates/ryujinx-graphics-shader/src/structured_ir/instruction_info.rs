@@ -144,6 +144,7 @@ static INFO_TABLE: std::sync::LazyLock<Vec<InstInfo>> = std::sync::LazyLock::new
     add!(I::SHUFFLE_UP, T::FP32, T::FP32, T::U32);
     add!(I::SHUFFLE_XOR, T::FP32, T::FP32, T::U32);
     add!(I::SHUFFLE_QUAD_BROADCAST, T::FP32, T::FP32, T::U32);
+    add!(I::SHUFFLE_QUAD_SWAP, T::FP32, T::FP32, T::U32);
     add!(I::SINE, T::S32, T::S32);
     add!(I::SQUARE_ROOT, T::S32, T::S32);
     add!(I::STORE, T::VOID);
@@ -155,6 +156,9 @@ static INFO_TABLE: std::sync::LazyLock<Vec<InstInfo>> = std::sync::LazyLock::new
     add!(I::TRUNCATE, T::S32, T::S32);
     add!(I::UNPACK_DOUBLE_2X32, T::U32, T::FP64);
     add!(I::UNPACK_HALF_2X16, T::FP32, T::U32);
+    add!(I::HALF2_ADD, T::U32, T::U32, T::U32, T::U32);
+    add!(I::HALF2_MUL, T::U32, T::U32, T::U32, T::U32);
+    add!(I::HALF2_FMA, T::U32, T::U32, T::U32, T::U32, T::U32);
     add!(I::VECTOR_EXTRACT, T::S32, T::VECTOR4, T::S32);
     add!(I::VOTE_ALL, T::BOOL, T::BOOL);
     add!(I::VOTE_ALL_EQUAL, T::BOOL, T::BOOL);

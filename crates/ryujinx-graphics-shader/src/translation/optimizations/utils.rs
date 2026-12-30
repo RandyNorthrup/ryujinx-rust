@@ -9,6 +9,7 @@
 use crate::ir::{
     BasicBlock, Instruction, IoVariable, IrNode, Operand, OperandType, Operation, PhiNode,
 };
+use crate::translation::optimizations::def_index::{DefLookup, ScannedDefs};
 
 /// Returns `true` if `node` is an input load (`Load` + `StorageKind::Input`).
 #[must_use]
@@ -130,14 +131,25 @@ pub fn find_last_operation(
     phi_nodes: &[PhiNode],
     recurse: bool,
 ) -> Operand {
-    find_last_operation_inner(source, blocks, current_block_index, phi_nodes, recurse, 0)
+    let defs = ScannedDefs { blocks, phi_nodes };
+    find_last_operation_indexed(source, &defs, current_block_index, recurse)
 }
 
-fn find_last_operation_inner(
+/// Same as [`find_last_operation`], but finds definitions through `defs`
+/// instead of scanning all blocks.
+pub(crate) fn find_last_operation_indexed<D: DefLookup>(
     source: Operand,
-    blocks: &[BasicBlock],
+    defs: &D,
     current_block_index: usize,
-    phi_nodes: &[PhiNode],
+    recurse: bool,
+) -> Operand {
+    find_last_operation_inner(source, defs, current_block_index, recurse, 0)
+}
+
+fn find_last_operation_inner<D: DefLookup>(
+    source: Operand,
+    defs: &D,
+    current_block_index: usize,
     recurse: bool,
     depth: usize,
 ) -> Operand {
@@ -147,20 +159,19 @@ fn find_last_operation_inner(
 
     // 1. Resolve `PhiNode` definitions via matching branch conditions or
     //    single-defined-arm elimination.
-    if let Some(phi) = find_phi_for_operand(source, phi_nodes) {
+    if let Some(phi) = defs.phi(source) {
         let mut undef_count = 0usize;
 
         for i in (0..phi.sources_count()).rev() {
             let phi_block = phi.block(i);
             let phi_source = *phi.source(i);
 
-            if block_conditions_match(blocks, current_block_index, phi_block) {
+            if block_conditions_match(defs, current_block_index, phi_block) {
                 return if recurse {
                     find_last_operation_inner(
                         phi_source,
-                        blocks,
+                        defs,
                         current_block_index,
-                        phi_nodes,
                         true,
                         depth + 1,
                     )
@@ -169,15 +180,11 @@ fn find_last_operation_inner(
                 };
             }
 
-            if recurse
-                && (find_phi_for_operand(phi_source, phi_nodes).is_some()
-                    || is_copy_or_select(blocks, phi_source))
-            {
+            if recurse && (defs.phi(phi_source).is_some() || is_copy_or_select(defs, phi_source)) {
                 let matched = find_last_operation_inner(
                     phi_source,
-                    blocks,
+                    defs,
                     current_block_index,
-                    phi_nodes,
                     false,
                     depth + 1,
                 );
@@ -196,9 +203,8 @@ fn find_last_operation_inner(
                 if phi_source.op_type != OperandType::Undefined {
                     return find_last_operation_inner(
                         phi_source,
-                        blocks,
+                        defs,
                         current_block_index,
-                        phi_nodes,
                         recurse,
                         depth + 1,
                     );
@@ -211,16 +217,15 @@ fn find_last_operation_inner(
 
     // 2. Resolve `COPY` and branchless `CONDITIONAL_SELECT` definitions
     //    (emitted by predicated if-conversion and deferred Ampere commits).
-    let Some(op) = find_def_op_in_blocks(blocks, source) else {
+    let Some(op) = defs.operation(source) else {
         return source;
     };
 
     if op.inst == Instruction::COPY && op.sources_count() == 1 {
         return find_last_operation_inner(
             *op.source(0),
-            blocks,
+            defs,
             current_block_index,
-            phi_nodes,
             recurse,
             depth + 1,
         );
@@ -240,27 +245,20 @@ fn find_last_operation_inner(
             {
                 Some(t_val)
             } else {
-                dominating_condition_truth(blocks, current_block_index, sel_cond)
+                dominating_condition_truth(defs, current_block_index, sel_cond)
                     .map(|is_true| if is_true { t_val } else { f_val })
             };
 
         if let Some(arm) = chosen {
-            return find_last_operation_inner(
-                arm,
-                blocks,
-                current_block_index,
-                phi_nodes,
-                recurse,
-                depth + 1,
-            );
+            return find_last_operation_inner(arm, defs, current_block_index, recurse, depth + 1);
         }
     }
 
     source
 }
 
-fn is_copy_or_select(blocks: &[BasicBlock], operand: Operand) -> bool {
-    find_def_op_in_blocks(blocks, operand).is_some_and(|op| {
+fn is_copy_or_select<D: DefLookup>(defs: &D, operand: Operand) -> bool {
+    defs.operation(operand).is_some_and(|op| {
         (op.inst == Instruction::COPY && op.sources_count() == 1)
             || (op.inst.opcode() == Instruction::CONDITIONAL_SELECT.opcode()
                 && op.sources_count() >= 3)
@@ -270,11 +268,12 @@ fn is_copy_or_select(blocks: &[BasicBlock], operand: Operand) -> bool {
 /// Walks single-predecessor (and simple 1-level diamond) dominators of
 /// `current_block_index` to determine whether `sel_cond` is statically known
 /// to be `true` or `false` on entry to `current_block_index`.
-fn dominating_condition_truth(
-    blocks: &[BasicBlock],
+fn dominating_condition_truth<D: DefLookup>(
+    defs: &D,
     current_block_index: usize,
     sel_cond: Operand,
 ) -> Option<bool> {
+    let blocks = defs.blocks();
     let mut cur = current_block_index;
     for _ in 0..16 {
         let preds = &blocks[cur].predecessors;
@@ -295,7 +294,7 @@ fn dominating_condition_truth(
                     };
                     if let Some(truth) = branch_truth {
                         if let Some(matched) =
-                            match_condition_truth(*op.source(0), truth, sel_cond, blocks, 0)
+                            match_condition_truth(*op.source(0), truth, sel_cond, defs, 0)
                         {
                             return Some(matched);
                         }
@@ -319,9 +318,9 @@ fn dominating_condition_truth(
 }
 
 /// Unwraps `COPY` chains on a condition operand.
-fn unwrap_copy(mut operand: Operand, blocks: &[BasicBlock]) -> Operand {
+fn unwrap_copy<D: DefLookup>(mut operand: Operand, defs: &D) -> Operand {
     for _ in 0..8 {
-        if let Some(op) = find_def_op_in_blocks(blocks, operand) {
+        if let Some(op) = defs.operation(operand) {
             if op.inst == Instruction::COPY && op.sources_count() == 1 {
                 operand = *op.source(0);
                 continue;
@@ -334,30 +333,30 @@ fn unwrap_copy(mut operand: Operand, blocks: &[BasicBlock]) -> Operand {
 
 /// Determines if knowing `branch_cond == branch_truth` proves `sel_cond` is
 /// `true` or `false`.
-fn match_condition_truth(
+fn match_condition_truth<D: DefLookup>(
     branch_cond: Operand,
     branch_truth: bool,
     sel_cond: Operand,
-    blocks: &[BasicBlock],
+    defs: &D,
     depth: usize,
 ) -> Option<bool> {
     if depth >= 6 {
         return None;
     }
-    let branch_cond = unwrap_copy(branch_cond, blocks);
-    let sel_cond = unwrap_copy(sel_cond, blocks);
+    let branch_cond = unwrap_copy(branch_cond, defs);
+    let sel_cond = unwrap_copy(sel_cond, defs);
 
-    if is_same_condition(branch_cond, sel_cond, blocks) {
+    if is_same_condition(branch_cond, sel_cond, defs) {
         return Some(branch_truth);
     }
 
-    if let Some(sel_op) = find_def_op_in_blocks(blocks, sel_cond) {
+    if let Some(sel_op) = defs.operation(sel_cond) {
         if sel_op.inst == Instruction::LOGICAL_NOT && sel_op.sources_count() == 1 {
             if let Some(m) = match_condition_truth(
                 branch_cond,
                 branch_truth,
                 *sel_op.source(0),
-                blocks,
+                defs,
                 depth + 1,
             ) {
                 return Some(!m);
@@ -365,41 +364,41 @@ fn match_condition_truth(
         }
     }
 
-    if let Some(br_op) = find_def_op_in_blocks(blocks, branch_cond) {
+    if let Some(br_op) = defs.operation(branch_cond) {
         if br_op.inst == Instruction::LOGICAL_NOT && br_op.sources_count() == 1 {
             return match_condition_truth(
                 *br_op.source(0),
                 !branch_truth,
                 sel_cond,
-                blocks,
+                defs,
                 depth + 1,
             );
         }
         if branch_truth && br_op.inst == Instruction::LOGICAL_AND && br_op.sources_count() >= 2 {
             if let Some(m) =
-                match_condition_truth(*br_op.source(0), true, sel_cond, blocks, depth + 1)
+                match_condition_truth(*br_op.source(0), true, sel_cond, defs, depth + 1)
             {
                 return Some(m);
             }
             if let Some(m) =
-                match_condition_truth(*br_op.source(1), true, sel_cond, blocks, depth + 1)
+                match_condition_truth(*br_op.source(1), true, sel_cond, defs, depth + 1)
             {
                 return Some(m);
             }
         }
         if !branch_truth && br_op.inst == Instruction::LOGICAL_OR && br_op.sources_count() >= 2 {
             if let Some(m) =
-                match_condition_truth(*br_op.source(0), false, sel_cond, blocks, depth + 1)
+                match_condition_truth(*br_op.source(0), false, sel_cond, defs, depth + 1)
             {
                 return Some(m);
             }
             if let Some(m) =
-                match_condition_truth(*br_op.source(1), false, sel_cond, blocks, depth + 1)
+                match_condition_truth(*br_op.source(1), false, sel_cond, defs, depth + 1)
             {
                 return Some(m);
             }
         }
-        if let Some(sel_op) = find_def_op_in_blocks(blocks, sel_cond) {
+        if let Some(sel_op) = defs.operation(sel_cond) {
             let is_int_cmp = !br_op.inst.intersects(Instruction::FP32 | Instruction::FP64)
                 && !sel_op
                     .inst
@@ -418,21 +417,14 @@ fn match_condition_truth(
     None
 }
 
-/// Finds a phi node whose destination matches the given operand.
-fn find_phi_for_operand(operand: Operand, phi_nodes: &[PhiNode]) -> Option<&PhiNode> {
-    if operand.op_type != OperandType::LocalVariable {
-        return None;
-    }
-    phi_nodes.iter().find(|phi| {
-        phi.dest
-            .as_ref()
-            .is_some_and(|d| d.op_type == OperandType::LocalVariable && d.value == operand.value)
-    })
-}
-
 /// Returns `true` if the branch conditions for `current` and `query` blocks
 /// match (same conditional instruction and same condition operand).
-fn block_conditions_match(blocks: &[BasicBlock], current_index: usize, query_index: usize) -> bool {
+fn block_conditions_match<D: DefLookup>(
+    defs: &D,
+    current_index: usize,
+    query_index: usize,
+) -> bool {
+    let blocks = defs.blocks();
     let Some(current_branch) = find_branch_source(blocks, current_index) else {
         return false;
     };
@@ -448,41 +440,19 @@ fn block_conditions_match(blocks: &[BasicBlock], current_index: usize, query_ind
         return false;
     }
 
-    is_same_condition(*current_branch.source(0), *query_branch.source(0), blocks)
-}
-
-/// Finds the defining [`Operation`] of a `LocalVariable` operand anywhere in
-/// `blocks`.
-fn find_def_op_in_blocks(blocks: &[BasicBlock], operand: Operand) -> Option<&Operation> {
-    if operand.op_type != OperandType::LocalVariable {
-        return None;
-    }
-    for block in blocks {
-        for node in &block.operations {
-            if let Some(op) = node.as_operation() {
-                if op.dest().is_some_and(|d| {
-                    d.op_type == OperandType::LocalVariable && d.value == operand.value
-                }) {
-                    return Some(op);
-                }
-            }
-        }
-    }
-    None
+    is_same_condition(*current_branch.source(0), *query_branch.source(0), defs)
 }
 
 /// Returns `true` if two condition operands are equivalent (mirrors C#
 /// `Utils.IsSameCondition`).
-fn is_same_condition(current: Operand, query: Operand, blocks: &[BasicBlock]) -> bool {
-    let current = unwrap_copy(current, blocks);
-    let query = unwrap_copy(query, blocks);
+fn is_same_condition<D: DefLookup>(current: Operand, query: Operand, defs: &D) -> bool {
+    let current = unwrap_copy(current, defs);
+    let query = unwrap_copy(query, defs);
     if is_same_operand(current, query) {
         return true;
     }
-    let (Some(current_op), Some(query_op)) = (
-        find_def_op_in_blocks(blocks, current),
-        find_def_op_in_blocks(blocks, query),
-    ) else {
+    let (Some(current_op), Some(query_op)) = (defs.operation(current), defs.operation(query))
+    else {
         return false;
     };
     current_op.inst == query_op.inst && are_all_sources_equal(current_op, query_op)

@@ -18,16 +18,55 @@
 //! calls), matching the rest of the crate.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+// -- Render-target `TextureManager` sub-timers (`RYUJINX_DIAG_STATS=1`) --
+static RT_TM_SET_CNT: AtomicU64 = AtomicU64::new(0);
+static RT_TM_SET_NS: AtomicU64 = AtomicU64::new(0);
+static RT_TM_SCALE_CNT: AtomicU64 = AtomicU64::new(0);
+static RT_TM_SCALE_NS: AtomicU64 = AtomicU64::new(0);
+static RT_TM_BIND_CNT: AtomicU64 = AtomicU64::new(0);
+static RT_TM_BIND_NS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn rt_tm_diag_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RYUJINX_DIAG_STATS").is_some())
+}
+
+/// Print `TextureManager` render-target bind breakdown (`RYUJINX_DIAG_STATS=1`).
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn dump_rt_tm_diag() {
+    let sets = RT_TM_SET_CNT.swap(0, Ordering::Relaxed);
+    let set_ns = RT_TM_SET_NS.swap(0, Ordering::Relaxed);
+    let scales = RT_TM_SCALE_CNT.swap(0, Ordering::Relaxed);
+    let scale_ns = RT_TM_SCALE_NS.swap(0, Ordering::Relaxed);
+    let binds = RT_TM_BIND_CNT.swap(0, Ordering::Relaxed);
+    let bind_ns = RT_TM_BIND_NS.swap(0, Ordering::Relaxed);
+    let (nm_fast, nm_slow, nm_copy, nm_lin, nm_sync, nm_mod, nm_fmt) =
+        super::texture::take_note_modifying_diag();
+    if sets + scales + binds + nm_fast + nm_slow == 0 {
+        return;
+    }
+    eprintln!(
+        "[diag-rt-tm] set_rt={sets}({:.1}ms, nm_fast={nm_fast} nm_slow={nm_slow}[cp={nm_copy} lin={nm_lin} sy={nm_sync} md={nm_mod} fm={nm_fmt}]) scale={scales}({:.1}ms) host_bind={binds}({:.1}ms)",
+        set_ns as f64 / 1e6,
+        scale_ns as f64 / 1e6,
+        bind_ns as f64 / 1e6,
+    );
+}
 
 use ryujinx_graphics_gal::{Pipeline, Renderer};
 
 use super::TextureScaleMode;
 use super::sampler::Sampler;
 use super::sampler_pool_cache::SamplerPoolCache;
-use super::texture::Texture;
+use super::texture::{ImageBindScope, Texture};
 use super::texture_binding_info::TextureBindingInfo;
-use super::texture_bindings_manager::{BindingsCommit, CbufWordReader, TextureBindingsManager};
+use super::texture_bindings_manager::{
+    BindingsCommit, CbufWordReader, ComputeImageTrackMode, SharedGraphicsBindings,
+    TextureBindingsManager,
+};
 use super::texture_cache::TextureCache;
 use super::texture_pool_cache::TexturePoolCache;
 use crate::constants::TOTAL_RENDER_TARGETS;
@@ -43,6 +82,25 @@ use crate::shader::{CachedShaderBindings, ShaderSpecializationState};
 /// since host textures are owned by their cache texture in this port and are
 /// not reference-comparable.
 type HostTextureId = (usize, i32);
+
+/// Whether `fmt` is an uncompressed color render-target/display format eligible
+/// as a Switch 2 `HMMA` upscaler color input or output.
+#[inline]
+pub(crate) const fn is_hmma_color_fmt(fmt: ryujinx_graphics_gal::Format) -> bool {
+    use ryujinx_graphics_gal::Format;
+    matches!(
+        fmt,
+        Format::R8G8B8A8Unorm
+            | Format::R8G8B8A8Srgb
+            | Format::B8G8R8A8Unorm
+            | Format::B8G8R8A8Srgb
+            | Format::R16G16B16A16Float
+            | Format::R16G16B16A16Unorm
+            | Format::R10G10B10A2Unorm
+            | Format::R11G11B10Float
+            | Format::R32G32B32A32Float
+    )
+}
 
 /// Result of [`TextureManager::commit_graphics_bindings`]. Mirrors the C#
 /// `CommitGraphicsBindings` return value plus its `out bool scaleMismatch`
@@ -81,6 +139,10 @@ pub struct TextureManager<R: Renderer + 'static> {
     /// Whether the bound depth-stencil target has been signalled as a
     /// modifying binding (C# `_rtDsBound`).
     rt_ds_bound: bool,
+    /// Bitmask of color slots with `rt_colors[i].is_some()`.
+    rt_active_color_mask: u8,
+    /// Bitmask of color slots with `rt_host_colors[i].is_some()`.
+    rt_host_color_mask: u8,
     /// Global texture invalidation generation up to which the host attachments
     /// are known to match all of the state above, if they do.
     rt_settled_gen: Option<u64>,
@@ -104,6 +166,13 @@ pub struct TextureManager<R: Renderer + 'static> {
     /// used to disambiguate live scene color from temporal history in Switch 2
     /// multi-pass `HMMA` DLSS/DLAA pipelines.
     last_gfx_color_rt: Option<Arc<Texture<R>>>,
+    /// Deferred linear-readback host-sync representative queued across batched
+    /// multi-RT unbinds and flushed once by [`Self::flush_pending_rt_unbind_sync`].
+    pending_rt_unbind_sync: Option<Arc<Texture<R>>>,
+    /// Linear textures bound as targets whose readback is yet to be queued. The host sync
+    /// for the targets they replace comes first, as it would only copy what was in them
+    /// before the first draw.
+    pending_rt_bind_readbacks: Vec<Arc<Texture<R>>>,
 }
 
 impl<R: Renderer + 'static> Default for TextureManager<R> {
@@ -127,6 +196,8 @@ impl<R: Renderer + 'static> TextureManager<R> {
             rt_depth_stencil: None,
             rt_host_ds: None,
             rt_ds_bound: false,
+            rt_active_color_mask: 0,
+            rt_host_color_mask: 0,
             rt_settled_gen: None,
             clip_region_width: 0,
             clip_region_height: 0,
@@ -137,6 +208,8 @@ impl<R: Renderer + 'static> TextureManager<R> {
             dump_gfx_shaders: Vec::new(),
             dump_gfx_state: String::new(),
             last_gfx_color_rt: None,
+            pending_rt_unbind_sync: None,
+            pending_rt_bind_readbacks: Vec::new(),
         }
     }
 
@@ -311,20 +384,8 @@ impl<R: Renderer + 'static> TextureManager<R> {
     }
 
     #[inline]
-    fn is_hmma_color_fmt(fmt: ryujinx_graphics_gal::Format) -> bool {
-        use ryujinx_graphics_gal::Format;
-        matches!(
-            fmt,
-            Format::R8G8B8A8Unorm
-                | Format::R8G8B8A8Srgb
-                | Format::B8G8R8A8Unorm
-                | Format::B8G8R8A8Srgb
-                | Format::R16G16B16A16Float
-                | Format::R16G16B16A16Unorm
-                | Format::R10G10B10A2Unorm
-                | Format::R11G11B10Float
-                | Format::R32G32B32A32Float
-        )
+    const fn is_hmma_color_fmt(fmt: ryujinx_graphics_gal::Format) -> bool {
+        is_hmma_color_fmt(fmt)
     }
 
     /// Returns `true` when two texture handles refer to the same guest 2D
@@ -343,15 +404,48 @@ impl<R: Renderer + 'static> TextureManager<R> {
             && ai.height == bi.height
     }
 
+    /// Controls whether compute image commits record `last_written_images` and
+    /// `last_read_images` (disabled when neither `HMMA` upscaler HLE nor
+    /// `RYUJINX_FRAME_DUMP` needs them).
+    #[inline]
+    pub const fn set_track_compute_images(&mut self, enabled: bool) {
+        self.compute.set_track_compute_images(enabled);
+    }
+
+    /// Selects fine-grained compute storage-image tracking mode (`None`,
+    /// `ColorInputsOnly` matching [`Self::best_compute_color_input`], or `All`).
+    #[inline]
+    pub const fn set_compute_image_track_mode(&mut self, mode: ComputeImageTrackMode) {
+        self.compute.set_compute_image_track_mode(mode);
+    }
+
+    /// Whether a display/scene 2D color render target has been recorded by a
+    /// prior 3D draw on this manager (used as a zero-allocation fallback check
+    /// when a Switch 2 `HMMA` tensor chain starts before `last_non_hmma_color_input`
+    /// has been populated).
+    #[inline]
+    #[must_use]
+    pub const fn has_last_gfx_color_rt(&self) -> bool {
+        self.last_gfx_color_rt.is_some()
+    }
+
     /// Returns the best 2D display-sized (`>= 480x270`) color texture bound as a
     /// read-only input on the last compute commit (excluding any `IMAGE_STORE`
     /// output images), preferring the most recently drawn 3D color render target.
     #[must_use]
     pub fn best_compute_color_input(&self) -> Option<Arc<Texture<R>>> {
         use ryujinx_graphics_gal::Target;
-        let dst_imgs = self.compute.last_written_images();
         let ro_imgs = self.compute.last_read_images();
-        let cs_texs = self.compute.bound_single_textures(0);
+        let has_tex = self.compute.binding_count(0) > 0;
+        if !has_tex && ro_imgs.is_empty() {
+            return None;
+        }
+        let dst_imgs = self.compute.last_written_images();
+        let cs_texs = if has_tex {
+            self.compute.bound_single_textures(0)
+        } else {
+            Vec::new()
+        };
         let mut best: Option<(bool, i64, &Arc<Texture<R>>)> = None;
         for cand in cs_texs.iter().chain(ro_imgs.iter()) {
             if dst_imgs.iter().any(|d| Self::same_texture_surface(cand, d)) {
@@ -603,7 +697,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
         let eff_scale = src.context().effective_res_scale();
         let mut any_blitted = false;
         for dst in &upscale_dsts {
-            if eff_scale > 1.0
+            if (eff_scale - 1.0).abs() > f32::EPSILON
                 && matches!(
                     dst.scale_mode(),
                     TextureScaleMode::Eligible | TextureScaleMode::Scaled
@@ -629,6 +723,10 @@ impl<R: Renderer + 'static> TextureManager<R> {
                     _ => None,
                 }
             };
+            if apply_srgb_to_linear {
+                // That blit is a dispatch.
+                dst.ensure_host_capabilities(true, false);
+            }
             let blitted = src.with_host_texture(|src_host| {
                 let Some(src_host) = src_host else {
                     return false;
@@ -679,7 +777,9 @@ impl<R: Renderer + 'static> TextureManager<R> {
 
     #[inline]
     fn check_reload_pools(&mut self) {
-        if self.reload_pools_flag.swap(false, Ordering::AcqRel) {
+        if self.reload_pools_flag.load(Ordering::Relaxed)
+            && self.reload_pools_flag.swap(false, Ordering::AcqRel)
+        {
             self.reload_pools();
         }
     }
@@ -703,19 +803,32 @@ impl<R: Renderer + 'static> TextureManager<R> {
         );
     }
 
+    /// Sets the texture and image bindings for the compute pipeline from shared
+    /// `Arc` slices using `Arc::ptr_eq` fast paths with zero heap allocations
+    /// or slice copies.
+    pub fn set_compute_bindings_arc(
+        &mut self,
+        textures: &Arc<[TextureBindingInfo]>,
+        images: &Arc<[TextureBindingInfo]>,
+    ) {
+        self.compute.set_texture_bindings_arc(0, textures);
+        self.compute.set_image_bindings_arc(0, images);
+    }
+
     /// Sets the texture and image bindings for the graphics pipeline. Mirrors
     /// C# `TextureManager.SetGraphicsBindings`.
     pub fn set_graphics_bindings(&mut self, bindings: &CachedShaderBindings) {
-        // Graphics cached bindings are indexed 0..4 (vertex..fragment); the
-        // binding manager reserves stage 0 for compute, so shift by one.
-        for (stage_index, stage_bindings) in bindings.texture_bindings.iter().enumerate() {
-            self.graphics
-                .set_texture_bindings_slice(stage_index + 1, stage_bindings);
-        }
-        for (stage_index, stage_bindings) in bindings.image_bindings.iter().enumerate() {
-            self.graphics
-                .set_image_bindings_slice(stage_index + 1, stage_bindings);
-        }
+        self.graphics.set_graphics_bindings_from_slices(
+            &bindings.texture_bindings,
+            &bindings.image_bindings,
+        );
+    }
+
+    /// Sets the texture and image bindings for the graphics pipeline from a
+    /// pre-built [`Arc<SharedGraphicsBindings>`] using `Arc::ptr_eq` fast paths
+    /// and zero-copy `Arc::clone` swaps.
+    pub fn set_graphics_bindings_arc(&mut self, bindings: &Arc<SharedGraphicsBindings>) {
+        self.graphics.set_graphics_bindings_arc(bindings);
     }
 
     /// Set the texture bindings for a graphics shader `stage` (1 = vertex ..
@@ -808,10 +921,13 @@ impl<R: Renderer + 'static> TextureManager<R> {
     /// C# `TextureManager.ScaleNeedsUpdated`.
     fn scale_needs_updated(texture: Option<&Arc<Texture<R>>>, res_scale: f32) -> bool {
         texture.is_some_and(|texture| {
-            !matches!(
-                texture.scale_mode(),
-                TextureScaleMode::Blacklisted | TextureScaleMode::Undesired
-            ) && texture.scale_factor() != res_scale
+            // Check lock-free atomic `scale_factor()` before acquiring `state.read()`
+            // for `scale_mode()`.
+            texture.scale_factor() != res_scale
+                && !matches!(
+                    texture.scale_mode(),
+                    TextureScaleMode::Blacklisted | TextureScaleMode::Undesired
+                )
         })
     }
 
@@ -833,6 +949,35 @@ impl<R: Renderer + 'static> TextureManager<R> {
         color: Option<Arc<Texture<R>>>,
         res_scale: f32,
     ) -> bool {
+        let needs_scale = self.set_render_target_color_deferred(index, color, res_scale);
+        self.flush_pending_rt_unbind_sync();
+        needs_scale
+    }
+
+    /// Like [`Self::set_render_target_color`], but defers any forced
+    /// linear-readback host sync triggered by unbinding the previous color
+    /// target until [`Self::flush_pending_rt_unbind_sync`] is called so
+    /// multi-RT passes emit at most one forced host sync.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index` is out of bounds (matches the C# array access).
+    pub fn set_render_target_color_deferred(
+        &mut self,
+        index: usize,
+        color: Option<Arc<Texture<R>>>,
+        res_scale: f32,
+    ) -> bool {
+        self.set_render_target_color_deferred_impl(index, color, res_scale, false)
+    }
+
+    fn set_render_target_color_deferred_impl(
+        &mut self,
+        index: usize,
+        color: Option<Arc<Texture<R>>>,
+        res_scale: f32,
+        already_synced: bool,
+    ) -> bool {
         let has_value = color.is_some();
         let changes_scale = (has_value != self.rt_colors[index].is_some())
             || color
@@ -846,38 +991,123 @@ impl<R: Renderer + 'static> TextureManager<R> {
         };
 
         if !same_texture {
-            self.rt_settled_gen = None;
-            if self.dump_gfx_draws > 0 {
-                self.frame_dump_flush_gfx();
-            }
-            if self.rt_colors_bound[index] {
-                if let Some(current) = &self.rt_colors[index] {
-                    current.signal_modifying(false);
-                }
-            } else {
-                self.rt_colors_bound[index] = true;
-            }
-
-            if let Some(color) = &color {
-                color.synchronize_memory();
-                color.signal_modifying(true);
-                if index == 0 {
-                    let ci = color.info();
-                    if ci.target == ryujinx_graphics_gal::Target::Texture2D
-                        && !ci.format_info.is_compressed()
-                        && Self::is_hmma_color_fmt(ci.format_info.format)
-                        && ci.width >= 480
-                        && ci.height >= 270
-                    {
-                        self.last_gfx_color_rt = Some(Arc::clone(color));
-                    }
-                }
-            }
-
-            self.rt_colors[index] = color.clone();
+            self.replace_render_target_color_slot(index, color, already_synced);
         }
 
-        changes_scale || Self::scale_needs_updated(color.as_ref(), res_scale)
+        changes_scale || Self::scale_needs_updated(self.rt_colors[index].as_ref(), res_scale)
+    }
+
+    fn replace_render_target_color_slot(
+        &mut self,
+        index: usize,
+        color: Option<Arc<Texture<R>>>,
+        already_synced: bool,
+    ) {
+        let t_set = rt_tm_diag_enabled().then(std::time::Instant::now);
+        self.rt_settled_gen = None;
+        if self.dump_gfx_draws > 0 {
+            self.frame_dump_flush_gfx();
+        }
+        if self.rt_colors_bound[index] {
+            if let Some(current) = &self.rt_colors[index] {
+                if current.signal_modifying_deferred(false) && self.pending_rt_unbind_sync.is_none()
+                {
+                    self.pending_rt_unbind_sync = Some(Arc::clone(current));
+                }
+            }
+        } else {
+            self.rt_colors_bound[index] = true;
+        }
+
+        if let Some(color) = &color {
+            if !already_synced {
+                color.synchronize_memory();
+            }
+            if color.bind_modifying_deferred() {
+                self.pending_rt_bind_readbacks.push(Arc::clone(color));
+            }
+            if index == 0
+                && color.is_hmma_color_candidate()
+                && self
+                    .last_gfx_color_rt
+                    .as_ref()
+                    .is_none_or(|prev| !Arc::ptr_eq(prev, color))
+            {
+                self.last_gfx_color_rt = Some(Arc::clone(color));
+            }
+        }
+
+        if color.is_some() {
+            self.rt_active_color_mask |= 1u8 << index;
+        } else {
+            self.rt_active_color_mask &= !(1u8 << index);
+        }
+        self.rt_colors[index] = color;
+        if let Some(t0) = t_set {
+            RT_TM_SET_CNT.fetch_add(1, Ordering::Relaxed);
+            RT_TM_SET_NS.fetch_add(
+                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    /// Borrowed counterpart of [`Self::set_render_target_color`] that avoids
+    /// cloning the `Arc` when the slot already holds the same texture.
+    pub fn set_render_target_color_ref(
+        &mut self,
+        index: usize,
+        color: Option<&Arc<Texture<R>>>,
+        res_scale: f32,
+    ) -> bool {
+        let needs_scale = self.set_render_target_color_ref_deferred(index, color, res_scale);
+        self.flush_pending_rt_unbind_sync();
+        needs_scale
+    }
+
+    /// Borrowed counterpart of [`Self::set_render_target_color_deferred`].
+    pub fn set_render_target_color_ref_deferred(
+        &mut self,
+        index: usize,
+        color: Option<&Arc<Texture<R>>>,
+        res_scale: f32,
+    ) -> bool {
+        self.set_render_target_color_ref_deferred_impl(index, color, res_scale, false)
+    }
+
+    /// Like [`Self::set_render_target_color_ref_deferred`], when the caller has
+    /// already synchronized `color` (avoiding a redundant `synchronize_memory()`
+    /// call on pass switches).
+    pub fn set_render_target_color_ref_deferred_presynced(
+        &mut self,
+        index: usize,
+        color: Option<&Arc<Texture<R>>>,
+        res_scale: f32,
+    ) -> bool {
+        self.set_render_target_color_ref_deferred_impl(index, color, res_scale, true)
+    }
+
+    fn set_render_target_color_ref_deferred_impl(
+        &mut self,
+        index: usize,
+        color: Option<&Arc<Texture<R>>>,
+        res_scale: f32,
+        already_synced: bool,
+    ) -> bool {
+        let same_texture = match (self.rt_colors[index].as_ref(), color) {
+            (Some(current), Some(new)) => Arc::ptr_eq(current, new),
+            (None, None) => true,
+            _ => false,
+        };
+        if same_texture {
+            let changes_scale =
+                color.is_some_and(|color| self.render_target_scale != color.scale_factor());
+            return changes_scale || Self::scale_needs_updated(color, res_scale);
+        }
+        let changes_scale = (color.is_some() != self.rt_colors[index].is_some())
+            || color.is_some_and(|c| self.render_target_scale != c.scale_factor());
+        self.replace_render_target_color_slot(index, color.map(Arc::clone), already_synced);
+        changes_scale || Self::scale_needs_updated(self.rt_colors[index].as_ref(), res_scale)
     }
 
     /// Sets the render target depth-stencil buffer. Mirrors C#
@@ -893,6 +1123,28 @@ impl<R: Renderer + 'static> TextureManager<R> {
         depth_stencil: Option<Arc<Texture<R>>>,
         res_scale: f32,
     ) -> bool {
+        let needs_scale = self.set_render_target_depth_stencil_deferred(depth_stencil, res_scale);
+        self.flush_pending_rt_unbind_sync();
+        needs_scale
+    }
+
+    /// Like [`Self::set_render_target_depth_stencil`], but defers any forced
+    /// linear-readback host sync triggered by unbinding the previous target
+    /// until [`Self::flush_pending_rt_unbind_sync`] is called.
+    pub fn set_render_target_depth_stencil_deferred(
+        &mut self,
+        depth_stencil: Option<Arc<Texture<R>>>,
+        res_scale: f32,
+    ) -> bool {
+        self.set_render_target_depth_stencil_deferred_impl(depth_stencil, res_scale, false)
+    }
+
+    fn set_render_target_depth_stencil_deferred_impl(
+        &mut self,
+        depth_stencil: Option<Arc<Texture<R>>>,
+        res_scale: f32,
+        already_synced: bool,
+    ) -> bool {
         let has_value = depth_stencil.is_some();
         let changes_scale = (has_value != self.rt_depth_stencil.is_some())
             || depth_stencil
@@ -906,27 +1158,125 @@ impl<R: Renderer + 'static> TextureManager<R> {
         };
 
         if !same_texture {
-            self.rt_settled_gen = None;
-            if self.dump_gfx_draws > 0 {
-                self.frame_dump_flush_gfx();
-            }
-            if self.rt_ds_bound {
-                if let Some(current) = &self.rt_depth_stencil {
-                    current.signal_modifying(false);
-                }
-            } else {
-                self.rt_ds_bound = true;
-            }
-
-            if let Some(depth_stencil) = &depth_stencil {
-                depth_stencil.synchronize_memory();
-                depth_stencil.signal_modifying(true);
-            }
-
-            self.rt_depth_stencil = depth_stencil.clone();
+            self.replace_render_target_depth_stencil_slot(depth_stencil, already_synced);
         }
 
-        changes_scale || Self::scale_needs_updated(depth_stencil.as_ref(), res_scale)
+        changes_scale || Self::scale_needs_updated(self.rt_depth_stencil.as_ref(), res_scale)
+    }
+
+    fn replace_render_target_depth_stencil_slot(
+        &mut self,
+        depth_stencil: Option<Arc<Texture<R>>>,
+        already_synced: bool,
+    ) {
+        let t_set = rt_tm_diag_enabled().then(std::time::Instant::now);
+        self.rt_settled_gen = None;
+        if self.dump_gfx_draws > 0 {
+            self.frame_dump_flush_gfx();
+        }
+        if self.rt_ds_bound {
+            if let Some(current) = &self.rt_depth_stencil {
+                if current.signal_modifying_deferred(false) && self.pending_rt_unbind_sync.is_none()
+                {
+                    self.pending_rt_unbind_sync = Some(Arc::clone(current));
+                }
+            }
+        } else {
+            self.rt_ds_bound = true;
+        }
+
+        if let Some(depth_stencil) = &depth_stencil {
+            if !already_synced {
+                depth_stencil.synchronize_memory();
+            }
+            if depth_stencil.bind_modifying_deferred() {
+                self.pending_rt_bind_readbacks
+                    .push(Arc::clone(depth_stencil));
+            }
+        }
+
+        self.rt_depth_stencil = depth_stencil;
+        if let Some(t0) = t_set {
+            RT_TM_SET_CNT.fetch_add(1, Ordering::Relaxed);
+            RT_TM_SET_NS.fetch_add(
+                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    /// Borrowed counterpart of [`Self::set_render_target_depth_stencil`] that
+    /// avoids cloning the `Arc` when the slot already holds the same texture.
+    pub fn set_render_target_depth_stencil_ref(
+        &mut self,
+        depth_stencil: Option<&Arc<Texture<R>>>,
+        res_scale: f32,
+    ) -> bool {
+        let needs_scale =
+            self.set_render_target_depth_stencil_ref_deferred(depth_stencil, res_scale);
+        self.flush_pending_rt_unbind_sync();
+        needs_scale
+    }
+
+    /// Borrowed counterpart of [`Self::set_render_target_depth_stencil_deferred`].
+    pub fn set_render_target_depth_stencil_ref_deferred(
+        &mut self,
+        depth_stencil: Option<&Arc<Texture<R>>>,
+        res_scale: f32,
+    ) -> bool {
+        self.set_render_target_depth_stencil_ref_deferred_impl(depth_stencil, res_scale, false)
+    }
+
+    /// Like [`Self::set_render_target_depth_stencil_ref_deferred`], when the
+    /// caller has already synchronized `depth_stencil` (avoiding a redundant
+    /// `synchronize_memory()` call on pass switches).
+    pub fn set_render_target_depth_stencil_ref_deferred_presynced(
+        &mut self,
+        depth_stencil: Option<&Arc<Texture<R>>>,
+        res_scale: f32,
+    ) -> bool {
+        self.set_render_target_depth_stencil_ref_deferred_impl(depth_stencil, res_scale, true)
+    }
+
+    fn set_render_target_depth_stencil_ref_deferred_impl(
+        &mut self,
+        depth_stencil: Option<&Arc<Texture<R>>>,
+        res_scale: f32,
+        already_synced: bool,
+    ) -> bool {
+        let same_texture = match (self.rt_depth_stencil.as_ref(), depth_stencil) {
+            (Some(current), Some(new)) => Arc::ptr_eq(current, new),
+            (None, None) => true,
+            _ => false,
+        };
+        if same_texture {
+            let changes_scale =
+                depth_stencil.is_some_and(|ds| self.render_target_scale != ds.scale_factor());
+            return changes_scale || Self::scale_needs_updated(depth_stencil, res_scale);
+        }
+        let changes_scale = (depth_stencil.is_some() != self.rt_depth_stencil.is_some())
+            || depth_stencil.is_some_and(|ds| self.render_target_scale != ds.scale_factor());
+        self.replace_render_target_depth_stencil_slot(
+            depth_stencil.map(Arc::clone),
+            already_synced,
+        );
+        changes_scale || Self::scale_needs_updated(self.rt_depth_stencil.as_ref(), res_scale)
+    }
+
+    /// Issues a single forced host sync if any preceding deferred render-target
+    /// unbinds requested a linear-readback host sync. The next one then reads back
+    /// the targets that were bound instead.
+    pub fn flush_pending_rt_unbind_sync(&mut self) {
+        if let Some(tex) = self.pending_rt_unbind_sync.take() {
+            tex.force_linear_readback_host_sync();
+        }
+        self.schedule_bound_rt_readbacks();
+    }
+
+    fn schedule_bound_rt_readbacks(&mut self) {
+        for tex in self.pending_rt_bind_readbacks.drain(..) {
+            tex.schedule_bound_linear_readback();
+        }
     }
 
     /// Sets the host clip region, which should be the intersection of all
@@ -982,6 +1332,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
     /// * `single_use` - If not `None`, it indicates that only the given
     ///   indexed target will be used (C# passes `-1` for "all").
     pub fn update_render_target_scale(&mut self, single_use: Option<usize>, res_scale: f32) {
+        let t_scale = rt_tm_diag_enabled().then(std::time::Instant::now);
         // Make sure all scales for render targets are at the highest they
         // should be. Blacklisted targets should propagate their scale to the
         // other targets.
@@ -1026,8 +1377,11 @@ impl<R: Renderer + 'static> TextureManager<R> {
                 // others do not need to be checked for mismatching scale.
                 consider_target(self.rt_colors[index].as_ref());
             } else {
-                for color in &self.rt_colors {
-                    consider_target(color.as_ref());
+                let mut mask = self.rt_active_color_mask;
+                while mask != 0 {
+                    let index = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    consider_target(self.rt_colors[index].as_ref());
                 }
             }
 
@@ -1043,8 +1397,13 @@ impl<R: Renderer + 'static> TextureManager<R> {
         if mismatch {
             if blacklisted {
                 // Propagate the blacklisted state to the other textures.
-                for color in self.rt_colors.iter().flatten() {
-                    color.blacklist_scale();
+                let mut mask = self.rt_active_color_mask;
+                while mask != 0 {
+                    let index = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    if let Some(color) = &self.rt_colors[index] {
+                        color.blacklist_scale();
+                    }
                 }
 
                 if let Some(depth_stencil) = &self.rt_depth_stencil {
@@ -1052,8 +1411,13 @@ impl<R: Renderer + 'static> TextureManager<R> {
                 }
             } else {
                 // Set the scale of the other textures.
-                for color in self.rt_colors.iter().flatten() {
-                    color.set_scale(target_scale);
+                let mut mask = self.rt_active_color_mask;
+                while mask != 0 {
+                    let index = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    if let Some(color) = &self.rt_colors[index] {
+                        color.set_scale(target_scale);
+                    }
                 }
 
                 if let Some(depth_stencil) = &self.rt_depth_stencil {
@@ -1063,6 +1427,13 @@ impl<R: Renderer + 'static> TextureManager<R> {
         }
 
         self.render_target_scale = target_scale;
+        if let Some(t0) = t_scale {
+            RT_TM_SCALE_CNT.fetch_add(1, Ordering::Relaxed);
+            RT_TM_SCALE_NS.fetch_add(
+                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1124,6 +1495,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
         texture_pool_cache.tick();
         sampler_pool_cache.tick();
 
+        let _scope = ImageBindScope::enter();
         self.compute.commit_bindings(
             renderer,
             read_cbuf_word,
@@ -1136,6 +1508,26 @@ impl<R: Renderer + 'static> TextureManager<R> {
             spec_state,
             support_buffer_updater,
         )
+    }
+
+    /// Sets whether compute commits defer blacklisting textures from resolution
+    /// scaling. See [`TextureBindingsManager::set_defer_store_blacklist`].
+    pub fn set_defer_compute_store_blacklist(&mut self, defer: bool) {
+        self.compute.set_defer_store_blacklist(defer);
+    }
+
+    /// Blacklists the textures that compute commits deferred. Returns whether the
+    /// compute bindings have to be committed again. See
+    /// [`TextureBindingsManager::flush_deferred_store_blacklists`].
+    #[must_use]
+    pub fn flush_deferred_compute_store_blacklists(&mut self) -> bool {
+        self.compute.flush_deferred_store_blacklists()
+    }
+
+    /// Forgets the textures that compute commits deferred. See
+    /// [`TextureBindingsManager::discard_deferred_store_blacklists`].
+    pub fn discard_deferred_compute_store_blacklists(&mut self) {
+        self.compute.discard_deferred_store_blacklists();
     }
 
     /// Commits bindings on the graphics pipeline. Mirrors C#
@@ -1166,6 +1558,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
         texture_pool_cache.tick();
         sampler_pool_cache.tick();
 
+        let scope = ImageBindScope::enter();
         let commit = self.graphics.commit_bindings(
             renderer,
             read_cbuf_word,
@@ -1178,6 +1571,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
             spec_state,
             support_buffer_updater,
         );
+        drop(scope);
 
         let scale_mismatch = self.update_render_targets(renderer.pipeline());
 
@@ -1256,7 +1650,10 @@ impl<R: Renderer + 'static> TextureManager<R> {
             }
         }
 
-        for index in 0..TOTAL_RENDER_TARGETS {
+        let mut color_mask = self.rt_active_color_mask | self.rt_host_color_mask;
+        while color_mask != 0 {
+            let index = color_mask.trailing_zeros() as usize;
+            color_mask &= color_mask - 1;
             let texture = self.rt_colors[index].as_ref();
             let host_id = texture.and_then(Self::host_texture_id);
             all_present &= texture.is_none() || host_id.is_some();
@@ -1271,6 +1668,11 @@ impl<R: Renderer + 'static> TextureManager<R> {
 
             if self.rt_host_colors[index] != host_id {
                 self.rt_host_colors[index] = host_id;
+                if host_id.is_some() {
+                    self.rt_host_color_mask |= 1u8 << index;
+                } else {
+                    self.rt_host_color_mask &= !(1u8 << index);
+                }
                 any_changed = true;
 
                 if let Some(texture) = texture {
@@ -1297,6 +1699,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
     pub fn update_render_target_depth_stencil(&mut self, pipeline: &R::Pipeline) {
         self.rt_settled_gen = None;
         self.rt_host_colors = [None; TOTAL_RENDER_TARGETS];
+        self.rt_host_color_mask = 0;
         self.rt_host_ds = self
             .rt_depth_stencil
             .as_ref()
@@ -1310,17 +1713,21 @@ impl<R: Renderer + 'static> TextureManager<R> {
     /// sparse `None` slots so MRT attachment indices stay aligned with fragment
     /// shader `layout(location = N)` outputs, blend states, and color masks.
     fn bind_host_render_targets(&self, pipeline: &R::Pipeline) {
-        let mut color_guards: Vec<Option<_>> = Vec::with_capacity(TOTAL_RENDER_TARGETS);
-        for (index, texture) in self.rt_colors.iter().enumerate() {
-            let guard = if self.rt_host_colors[index].is_some() {
-                texture.as_ref().and_then(|t| t.host_texture_guard())
-            } else {
-                None
-            };
-            color_guards.push(guard);
-        }
-        while color_guards.last().is_some_and(Option::is_none) {
-            color_guards.pop();
+        let t_bind = rt_tm_diag_enabled().then(std::time::Instant::now);
+        let mut color_guards: [Option<_>; TOTAL_RENDER_TARGETS] =
+            [const { None }; TOTAL_RENDER_TARGETS];
+        let mut mask = self.rt_host_color_mask;
+        let mut color_len = 0usize;
+        while mask != 0 {
+            let index = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(guard) = self.rt_colors[index]
+                .as_ref()
+                .and_then(|t| t.host_texture_guard())
+            {
+                color_guards[index] = Some(guard);
+                color_len = index + 1;
+            }
         }
 
         let ds_guard = if self.rt_host_ds.is_some() {
@@ -1331,9 +1738,21 @@ impl<R: Renderer + 'static> TextureManager<R> {
             None
         };
 
-        let colors: Vec<Option<&R::Texture>> =
-            color_guards.iter().map(|guard| guard.as_deref()).collect();
-        pipeline.set_render_targets(&colors, ds_guard.as_deref());
+        let mut colors: [Option<&R::Texture>; TOTAL_RENDER_TARGETS] = [None; TOTAL_RENDER_TARGETS];
+        for (dst, guard) in colors[..color_len]
+            .iter_mut()
+            .zip(&color_guards[..color_len])
+        {
+            *dst = guard.as_deref();
+        }
+        pipeline.set_render_targets(&colors[..color_len], ds_guard.as_deref());
+        if let Some(t0) = t_bind {
+            RT_TM_BIND_CNT.fetch_add(1, Ordering::Relaxed);
+            RT_TM_BIND_NS.fetch_add(
+                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+        }
     }
 
     /// Marks all currently bound render target textures as modified, and also
@@ -1341,20 +1760,33 @@ impl<R: Renderer + 'static> TextureManager<R> {
     /// `TextureManager.RefreshModifiedTextures`.
     pub fn refresh_modified_textures(&mut self) {
         self.rt_settled_gen = None;
+        self.schedule_bound_rt_readbacks();
+        let mut sync_texture: Option<Arc<Texture<R>>> = self.pending_rt_unbind_sync.take();
         if let Some(ds_texture) = &self.rt_depth_stencil {
             if self.rt_ds_bound {
-                ds_texture.signal_modifying(false);
+                if ds_texture.signal_modifying_deferred(false) && sync_texture.is_none() {
+                    sync_texture = Some(Arc::clone(ds_texture));
+                }
                 self.rt_ds_bound = false;
             }
         }
 
-        for index in 0..TOTAL_RENDER_TARGETS {
+        let mut mask = self.rt_active_color_mask;
+        while mask != 0 {
+            let index = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
             if let Some(texture) = &self.rt_colors[index] {
                 if self.rt_colors_bound[index] {
-                    texture.signal_modifying(false);
+                    if texture.signal_modifying_deferred(false) && sync_texture.is_none() {
+                        sync_texture = Some(Arc::clone(texture));
+                    }
                     self.rt_colors_bound[index] = false;
                 }
             }
+        }
+
+        if let Some(tex) = sync_texture {
+            tex.force_linear_readback_host_sync();
         }
     }
 
@@ -1383,11 +1815,12 @@ impl<R: Renderer + 'static> TextureManager<R> {
     /// next shader bind -- is the pre-existing analogue of the C# bindings
     /// rebind.)
     pub fn rebind(&mut self) {
-        self.graphics.clear();
-        self.compute.clear();
+        self.graphics.clear_for_rebind();
+        self.compute.clear_for_rebind();
 
         self.rt_settled_gen = None;
         self.rt_host_colors = [None; TOTAL_RENDER_TARGETS];
+        self.rt_host_color_mask = 0;
         self.rt_host_ds = None;
     }
 
@@ -1399,6 +1832,8 @@ impl<R: Renderer + 'static> TextureManager<R> {
     /// host-disposed here.)
     pub fn dispose(&mut self) {
         self.rt_settled_gen = None;
+        self.rt_active_color_mask = 0;
+        self.rt_host_color_mask = 0;
         for index in 0..TOTAL_RENDER_TARGETS {
             if self.rt_colors_bound[index] {
                 if let Some(texture) = &self.rt_colors[index] {
@@ -1419,6 +1854,8 @@ impl<R: Renderer + 'static> TextureManager<R> {
 
         self.rt_depth_stencil = None;
         self.last_gfx_color_rt = None;
+        self.pending_rt_unbind_sync = None;
+        self.pending_rt_bind_readbacks.clear();
     }
 }
 
@@ -1441,6 +1878,7 @@ mod tests {
     use crate::image::{FormatInfo, TextureInfo, TextureScaleMode};
     use crate::memory::PhysicalMemory;
     use crate::memory::physical_memory::tests::make_test_physical_memory;
+    use crate::synchronization::HostSyncFlags;
     use ryujinx_graphics_gal::{DepthStencilMode, Format, SwizzleComponent, Target};
     use ryujinx_graphics_shader::enums::TextureUsageFlags;
     use ryujinx_graphics_texture::size_info::SizeInfo;
@@ -1618,6 +2056,148 @@ mod tests {
         assert!(mgr.get_any_render_target().is_none());
     }
 
+    /// The upscaler HLE scales a 4K output down even though the shader it replaces
+    /// stores to it. The output goes back to native resolution once that shader runs.
+    #[test]
+    fn hmma_upscaler_downscales_its_output_unless_the_shader_runs() {
+        use crate::image::sampler_pool_cache::SamplerPoolCache;
+        use crate::image::texture_cache::TextureCache;
+        use crate::image::texture_pool_cache::TexturePoolCache;
+        use crate::memory::{MemoryManager, PteKind};
+        use crate::shader::{GpuChannelGraphicsState, ShaderSpecializationState};
+        use ryujinx_graphics_gal::Texture as _;
+
+        const VA_BASE: u64 = 0x10000;
+        const MEM_SIZE: u64 = 0x220_0000;
+        const OUTPUT_VA: u64 = VA_BASE + 0x10000;
+
+        let ctx = Arc::new(make_test_gpu_context());
+        ctx.set_gpu_thread();
+        ctx.set_effective_res_scale(0.75);
+        let pm = Arc::new(make_test_physical_memory(MEM_SIZE as usize));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&pm)));
+        mm.map(0, VA_BASE, MEM_SIZE, PteKind::Pitch);
+
+        // The output is a block-linear 3840x2160 RGBA8 texture in pool slot 1.
+        let words: [u32; 8] = [
+            0x0002_4908,
+            OUTPUT_VA as u32,
+            3 << 21,
+            4 << 3,
+            0x0eff | (1 << 23),
+            2159,
+            0,
+            0,
+        ];
+        for (i, word) in (0u64..).zip(words) {
+            mm.write(VA_BASE + 0x20 + i * 4, &word.to_le_bytes());
+        }
+
+        let mut source_info = make_info(1920, 1080);
+        source_info.gpu_address = 0x1000;
+        let source_size = 1920 * 1080 * 4;
+        let source = Texture::new(
+            Arc::clone(&ctx),
+            Arc::clone(&pm),
+            source_info,
+            SizeInfo::new_linear(source_size),
+            MultiRange::single(0x1000, source_size as u64),
+            TextureScaleMode::Undesired,
+        );
+        source.create_default_host_texture();
+
+        let mut mgr = TextureManager::<GpuMockRenderer>::new();
+        mgr.compute.set_image_bindings(
+            0,
+            vec![TextureBindingInfo::new(
+                Target::Texture2D,
+                FormatInfo::INVALID,
+                0,
+                0,
+                1,
+                2,
+                1,
+                TextureUsageFlags::IMAGE_STORE,
+            )],
+        );
+        mgr.set_compute_texture_pool(VA_BASE, 3);
+        mgr.set_compute_sampler_pool(0, 0, SamplerIndex::Independently);
+
+        let mut texture_pools = TexturePoolCache::new(Arc::clone(&ctx));
+        let mut sampler_pools = SamplerPoolCache::new(Arc::clone(&ctx));
+        let mut textures = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+        let spec = ShaderSpecializationState::new_graphics(
+            &GpuChannelGraphicsState::default(),
+            None,
+            None,
+        );
+        let mut commit = |mgr: &mut TextureManager<GpuMockRenderer>| {
+            ctx.advance_sequence();
+            let commit = mgr.commit_compute_bindings(
+                ctx.renderer(),
+                |_, _, word| word,
+                &mm,
+                &pm,
+                &mut texture_pools,
+                &mut sampler_pools,
+                &mut textures,
+                None,
+                &spec,
+                None,
+            );
+            assert_eq!(commit.bound, 1);
+        };
+        let accelerate = |mgr: &TextureManager<GpuMockRenderer>| {
+            mgr.try_accelerate_hmma_upscaler(
+                0x1000,
+                (240, 135, 1),
+                false,
+                false,
+                true,
+                false,
+                Some(&source),
+                None,
+                true,
+                false,
+            )
+        };
+        let host_size = |texture: &Texture<GpuMockRenderer>| {
+            texture.with_host_texture(|host| host.map(|h| (h.width(), h.height())))
+        };
+
+        // The HLE replaces the shader, repeatedly.
+        for _ in 0..2 {
+            mgr.set_defer_compute_store_blacklist(true);
+            commit(&mut mgr);
+            mgr.set_defer_compute_store_blacklist(false);
+            assert!(accelerate(&mgr));
+            mgr.discard_deferred_compute_store_blacklists();
+            assert!(!mgr.flush_deferred_compute_store_blacklists());
+
+            let output = &mgr.compute().last_written_images()[0];
+            assert_eq!((output.info().width, output.info().height), (3840, 2160));
+            assert_eq!(output.scale_mode(), TextureScaleMode::Scaled);
+            assert_eq!(output.scale_factor(), 0.75);
+            assert_eq!(host_size(output), Some((2880, 1620)));
+        }
+        assert_eq!(source.scale_factor(), 1.0);
+
+        // The shader itself runs.
+        mgr.set_defer_compute_store_blacklist(true);
+        commit(&mut mgr);
+        mgr.set_defer_compute_store_blacklist(false);
+        assert!(mgr.flush_deferred_compute_store_blacklists());
+        commit(&mut mgr);
+        let output = &mgr.compute().last_written_images()[0];
+        assert_eq!(output.scale_mode(), TextureScaleMode::Blacklisted);
+        assert_eq!(output.scale_factor(), 1.0);
+        assert_eq!(host_size(output), Some((3840, 2160)));
+
+        // A blacklisted output is never scaled again.
+        assert!(accelerate(&mgr));
+        assert_eq!(output.scale_factor(), 1.0);
+    }
+
     #[test]
     fn set_clip_region_stores_dimensions() {
         let mut mgr = TextureManager::<MockRenderer>::new();
@@ -1765,6 +2345,94 @@ mod tests {
         mgr.refresh_modified_textures();
         mgr.dispose();
         assert_eq!(color2.reference_count(), 1, "unbound target not released");
+    }
+
+    /// A linear render target at `addr` that counts as read often by the CPU.
+    fn make_linear_rt(
+        ctx: &Arc<GpuContext<GpuMockRenderer>>,
+        pm: &Arc<PhysicalMemory>,
+        addr: u64,
+    ) -> Arc<Texture<GpuMockRenderer>> {
+        let mut info = make_info(16, 16);
+        info.gpu_address = addr;
+        info.is_linear = true;
+        info.stride = 16 * 4;
+        let size = 16 * 16 * 4;
+        let tex = Texture::new(
+            Arc::clone(ctx),
+            Arc::clone(pm),
+            info,
+            SizeInfo::new_linear(size),
+            MultiRange::single(addr, size as u64),
+            TextureScaleMode::Undesired,
+        );
+        tex.create_default_host_texture();
+        tex.initialize_group(false, false);
+        tex
+    }
+
+    /// The sync for a linear render target being replaced must not include the new one,
+    /// which nothing was drawn to yet.
+    #[test]
+    fn linear_rt_switch_syncs_the_old_target_before_queuing_the_new_one() {
+        let (ctx, pm) = make_env();
+        ctx.set_gpu_thread();
+        let old = make_linear_rt(&ctx, &pm, 0x1000);
+        let new = make_linear_rt(&ctx, &pm, 0x2000);
+
+        let mut mgr = TextureManager::<GpuMockRenderer>::new();
+        mgr.set_render_target_color(0, Some(Arc::clone(&old)), 1.0);
+        assert!(old.is_linear_readback_queued());
+        let before = ctx.sync_number();
+
+        mgr.set_render_target_color_deferred(0, Some(Arc::clone(&new)), 1.0);
+        assert!(!new.is_linear_readback_queued());
+        mgr.flush_pending_rt_unbind_sync();
+        assert_eq!(ctx.sync_number(), before + 1);
+        assert!(!old.is_linear_readback_queued());
+        assert!(new.is_linear_readback_queued());
+
+        // A syncpoint in the middle of the pass still includes it.
+        ctx.create_host_sync_if_needed(HostSyncFlags::SYNCPOINT);
+        assert_eq!(ctx.sync_number(), before + 2);
+        assert!(!new.is_linear_readback_queued());
+
+        // The refresh ahead of a syncpoint does not leave anything behind either.
+        mgr.set_render_target_color_deferred(0, Some(Arc::clone(&old)), 1.0);
+        assert_eq!(mgr.pending_rt_bind_readbacks.len(), 1);
+        mgr.refresh_modified_textures();
+        assert!(mgr.pending_rt_bind_readbacks.is_empty());
+        assert_eq!(ctx.sync_number(), before + 3);
+        assert!(!old.is_linear_readback_queued());
+        assert!(!new.is_linear_readback_queued());
+    }
+
+    /// Unbinding multiple read-often linear render targets in a single
+    /// render-target update emits at most one forced host sync.
+    #[test]
+    fn deferred_multi_rt_unbind_coalesces_linear_readback_host_sync() {
+        let (ctx, pm) = make_env();
+        ctx.set_gpu_thread();
+        let rt0 = make_linear_rt(&ctx, &pm, 0x1000);
+        let rt1 = make_linear_rt(&ctx, &pm, 0x2000);
+        let rt2 = make_linear_rt(&ctx, &pm, 0x3000);
+
+        let mut mgr = TextureManager::<GpuMockRenderer>::new();
+        mgr.set_render_target_color(0, Some(Arc::clone(&rt0)), 1.0);
+        mgr.set_render_target_color(1, Some(Arc::clone(&rt1)), 1.0);
+        mgr.set_render_target_color(2, Some(Arc::clone(&rt2)), 1.0);
+        let before = ctx.sync_number();
+
+        mgr.set_render_target_color_deferred(0, None, 1.0);
+        mgr.set_render_target_color_deferred(1, None, 1.0);
+        mgr.set_render_target_color_deferred(2, None, 1.0);
+        assert_eq!(ctx.sync_number(), before, "sync deferred across slots");
+        mgr.flush_pending_rt_unbind_sync();
+        assert_eq!(
+            ctx.sync_number(),
+            before + 1,
+            "all 3 linear RT unbinds coalesce into 1 forced host sync"
+        );
     }
 
     /// `set_graphics_bindings` maps the cached per-stage tables onto the
@@ -1924,5 +2592,68 @@ mod tests {
             !TextureManager::<GpuMockRenderer>::same_texture_surface(&rt, &history),
             "distinct full-res history buffer must not match low-res render target"
         );
+    }
+
+    #[test]
+    fn set_graphics_and_compute_bindings_arc_install_shared_tables() {
+        use super::SharedGraphicsBindings;
+        use crate::shader::CachedShaderBindings;
+
+        let mut mgr = TextureManager::<MockRenderer>::new();
+        let cached_a = CachedShaderBindings {
+            texture_bindings: vec![
+                vec![binding(0x10)],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![binding(0x20), binding(0x30)],
+            ],
+            image_bindings: vec![
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![binding(0x40)],
+            ],
+            constant_buffer_bindings: vec![Vec::new(); 5],
+            storage_buffer_bindings: vec![Vec::new(); 5],
+            texture_counts: vec![0; 5],
+            max_texture_binding: 1,
+            max_image_binding: 1,
+        };
+        let cached_b = CachedShaderBindings {
+            texture_bindings: vec![
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![binding(0x50)],
+            ],
+            image_bindings: vec![Vec::new(); 5],
+            constant_buffer_bindings: vec![Vec::new(); 5],
+            storage_buffer_bindings: vec![Vec::new(); 5],
+            texture_counts: vec![0; 5],
+            max_texture_binding: 0,
+            max_image_binding: -1,
+        };
+
+        let shared_a = Arc::new(SharedGraphicsBindings::from_cached(&cached_a));
+        let shared_b = Arc::new(SharedGraphicsBindings::from_cached(&cached_b));
+
+        mgr.set_graphics_bindings_arc(&shared_a);
+        assert_eq!(mgr.graphics().binding_count(1), 1);
+        assert_eq!(mgr.graphics().binding_count(5), 2);
+        assert_eq!(mgr.graphics().image_binding_count(5), 1);
+
+        mgr.set_graphics_bindings_arc(&shared_b);
+        assert_eq!(mgr.graphics().binding_count(1), 0);
+        assert_eq!(mgr.graphics().binding_count(5), 1);
+        assert_eq!(mgr.graphics().image_binding_count(5), 0);
+
+        let compute_tex: Arc<[TextureBindingInfo]> = Arc::from([binding(0x60)]);
+        let compute_img: Arc<[TextureBindingInfo]> = Arc::from([binding(0x70), binding(0x80)]);
+        mgr.set_compute_bindings_arc(&compute_tex, &compute_img);
+        assert_eq!(mgr.compute().binding_count(0), 1);
+        assert_eq!(mgr.compute().image_binding_count(0), 2);
     }
 }

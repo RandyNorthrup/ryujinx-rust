@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 ryujinx-common = { workspace = true }
 ryujinx-horizon-common = { workspace = true }
+parking_lot = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 bitflags = { workspace = true }

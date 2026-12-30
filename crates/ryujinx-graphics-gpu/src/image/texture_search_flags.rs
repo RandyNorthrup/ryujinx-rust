@@ -19,5 +19,7 @@ bitflags::bitflags! {
         const NO_CREATE = 1 << 5;
         /// Discard existing data.
         const DISCARD_DATA = 1 << 6;
+        /// The texture is for a direct-from-pool bindless table.
+        const FOR_DIRECT_BINDLESS = 1 << 7;
     }
 }

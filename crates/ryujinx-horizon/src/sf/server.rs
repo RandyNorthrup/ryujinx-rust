@@ -12,15 +12,18 @@
 //! Mirrors C# `Ryujinx.Horizon.Sm` (`ServiceManager`) + `ServerManager`.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Instant;
+
+use parking_lot::{Mutex as PlMutex, MutexGuard as PlMutexGuard, RwLock as PlRwLock};
 
 use super::cmif::CmifInHeader;
 use super::event::ServiceEvent;
 use super::hipc::{HipcMessage, HipcStaticDescriptor};
 use super::memory::ServiceMemory;
 use super::service::{
-    DispatchError, IpcService, RequestMemory, ServiceContext, ServiceReply, dispatch_parsed,
-    encode_reply, encode_reply_parts,
+    ConcurrentIpcService, DispatchError, IpcService, RequestMemory, ServiceContext, ServiceReply,
+    dispatch_parsed, dispatch_parsed_concurrent, encode_reply, encode_reply_parts,
 };
 
 /// Factory producing an independent per-session [`IpcService`] instance for
@@ -58,7 +61,25 @@ impl TickHooks {
     }
 }
 
-/// A reference-counted slot storing a live [`IpcService`] or [`Domain`].
+/// Per-service lock cell enabling concurrent IPC dispatch across independent
+/// Horizon services (`audren:u`, `fsp-srv`, `hwopus`, `nvdrv`/`gsv`, `vi`), and
+/// lock-free parallel dispatch on stateless/immutable services (`IStorage`).
+#[derive(Clone)]
+enum ServiceCell {
+    Locked(Arc<PlMutex<Box<dyn IpcService>>>),
+    Concurrent(Arc<dyn ConcurrentIpcService>),
+}
+
+impl ServiceCell {
+    fn new(service: Box<dyn IpcService>) -> Self {
+        service.as_concurrent().map_or_else(
+            || Self::Locked(Arc::new(PlMutex::new(service))),
+            Self::Concurrent,
+        )
+    }
+}
+
+/// A reference-counted slot storing a live [`ServiceCell`] or [`Domain`].
 ///
 /// Used so `CloneCurrentObject`, `ConvertCurrentObjectToDomain`, and
 /// `CopyFromCurrentDomain` can share an object across multiple session handles
@@ -71,34 +92,232 @@ struct RefSlot<T> {
 /// What a client session handle points to inside [`ServerManager`].
 #[derive(Clone, Copy)]
 enum SessionRef {
-    /// A singleton registered named service in [`ServerManager::services`].
+    /// A singleton registered named service in [`ServerRegistry::services`].
     Named(u64),
-    /// A refcounted service or sub-object slot in [`ServerManager::object_slots`].
+    /// A refcounted service or sub-object slot in [`ServerRegistry::object_slots`].
     Object(u64),
-    /// A refcounted domain slot in [`ServerManager::domain_slots`].
+    /// A refcounted domain slot in [`ServerRegistry::domain_slots`].
     Domain(u64),
 }
 
-/// Resolves the input-object `handles` to the registered sub-objects they refer
-/// to (unknown or non-object handles are skipped).
-fn resolve_objects<'a>(
-    sessions: &HashMap<u32, SessionRef>,
-    object_slots: &'a HashMap<u64, RefSlot<Box<dyn IpcService>>>,
-    handles: &[u32],
-) -> Vec<&'a dyn IpcService> {
-    handles
-        .iter()
-        .filter_map(|h| match sessions.get(h) {
-            Some(SessionRef::Object(slot_id)) => {
-                object_slots.get(slot_id).map(|slot| slot.value.as_ref())
+/// Per-`(service_type_name, command_id)` call count and active dispatch
+/// duration (ns), populated only when `RYUJINX_CPU_PROF` is enabled.
+type IpcProfMap = HashMap<(&'static str, u32), (u64, u64)>;
+static IPC_PROF_TABLE: OnceLock<PlMutex<IpcProfMap>> = OnceLock::new();
+
+#[inline]
+fn ipc_prof_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RYUJINX_CPU_PROF").is_some())
+}
+
+fn record_ipc_prof(service_type: &'static str, command_id: u32, elapsed_ns: u64) {
+    let table = IPC_PROF_TABLE.get_or_init(|| PlMutex::new(HashMap::new()));
+    let mut map = table.lock();
+    let entry = map.entry((service_type, command_id)).or_insert((0, 0));
+    entry.0 += 1;
+    entry.1 = entry.1.saturating_add(elapsed_ns);
+    drop(map);
+}
+
+/// Returns `(service_type_name, command_id, count, active_ns)` entries
+/// recorded under `RYUJINX_CPU_PROF`, sorted by descending `active_ns`.
+///
+/// Returns an empty vector with zero profiling overhead when `RYUJINX_CPU_PROF`
+/// is not set.
+#[must_use]
+pub fn ipc_prof_snapshot() -> Vec<(&'static str, u32, u64, u64)> {
+    let Some(table) = IPC_PROF_TABLE.get() else {
+        return Vec::new();
+    };
+    let mut entries: Vec<(&'static str, u32, u64, u64)> = {
+        let map = table.lock();
+        map.iter()
+            .map(|(&(svc, cmd), &(cnt, ns))| (svc, cmd, cnt, ns))
+            .collect()
+    };
+    entries.sort_unstable_by_key(|e| std::cmp::Reverse(e.3));
+    entries
+}
+
+/// Dispatch `message` against `target` (and optional `in_objects`) while locking
+/// only the involved [`ServiceCell`]s in canonical ascending `Arc::as_ptr` order
+/// to guarantee deadlock freedom and zero cross-service serialization.
+fn dispatch_service_cells(
+    target: &ServiceCell,
+    in_objects: &[ServiceCell],
+    message: &HipcMessage,
+    memory: Option<&dyn RequestMemory>,
+) -> Result<(u16, ServiceReply, Pending), ServerError> {
+    let prof_t0 = ipc_prof_enabled().then(Instant::now);
+    let prof_cmd = if prof_t0.is_some() {
+        if message.kind >= TIPC_COMMAND_BASE {
+            u32::from(message.kind - TIPC_COMMAND_BASE)
+        } else {
+            CmifInHeader::parse(&message.raw_data).map_or(u32::MAX, |h| h.command_id)
+        }
+    } else {
+        0
+    };
+    if in_objects.is_empty() {
+        let (service_type, result) = match target {
+            ServiceCell::Concurrent(service) => {
+                let service_type = if prof_t0.is_some() {
+                    service.as_service().service_type_name()
+                } else {
+                    ""
+                };
+                let result = dispatch_parsed_concurrent(service.as_ref(), message, &[], memory)
+                    .map(|(kind, reply)| (kind, reply, Pending::default()));
+                (service_type, result)
             }
-            _ => None,
-        })
-        .collect()
+            ServiceCell::Locked(cell) => {
+                let mut guard = cell.lock();
+                let service: &mut dyn IpcService = guard.as_mut();
+                let service_type = if prof_t0.is_some() {
+                    service.service_type_name()
+                } else {
+                    ""
+                };
+                let dispatched = dispatch_parsed(service, message, &[], memory);
+                let result =
+                    dispatched.map(|(kind, reply)| (kind, reply, Pending::take_from(service)));
+                drop(guard);
+                (service_type, result)
+            }
+        };
+        if let Some(t0) = prof_t0 {
+            let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            record_ipc_prof(service_type, prof_cmd, ns);
+        }
+        return result.map_err(ServerError::from);
+    }
+
+    let (service_type, result) =
+        dispatch_with_in_objects(target, in_objects, message, memory, prof_t0.is_some());
+    if let Some(t0) = prof_t0 {
+        let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        record_ipc_prof(service_type, prof_cmd, ns);
+    }
+    result.map_err(ServerError::from)
+}
+
+/// Multi-object dispatch helper acquiring locked [`ServiceCell`]s in canonical
+/// ascending pointer order while passing [`ServiceCell::Concurrent`] services
+/// directly without locking.
+fn dispatch_with_in_objects(
+    target: &ServiceCell,
+    in_objects: &[ServiceCell],
+    message: &HipcMessage,
+    memory: Option<&dyn RequestMemory>,
+    want_type_name: bool,
+) -> (
+    &'static str,
+    Result<(u16, ServiceReply, Pending), DispatchError>,
+) {
+    type LockedCellRef<'a> = &'a Arc<PlMutex<Box<dyn IpcService>>>;
+    enum InObjectSlot<'a> {
+        Locked(usize),
+        Concurrent(&'a dyn ConcurrentIpcService),
+    }
+
+    let target_locked_ptr = match target {
+        ServiceCell::Locked(cell) => Some(Arc::as_ptr(cell).addr()),
+        ServiceCell::Concurrent(_) => None,
+    };
+    // Skip any input object aliasing a locked `target` (matches removing
+    // `target`'s slot before resolving input handles and avoids self-deadlock).
+    let mut in_slots: Vec<InObjectSlot<'_>> = Vec::with_capacity(in_objects.len());
+    let mut lock_set: Vec<(usize, LockedCellRef<'_>)> = Vec::with_capacity(in_objects.len() + 1);
+    if let ServiceCell::Locked(cell) = target {
+        lock_set.push((Arc::as_ptr(cell).addr(), cell));
+    }
+    for obj in in_objects {
+        match obj {
+            ServiceCell::Locked(cell) => {
+                let ptr = Arc::as_ptr(cell).addr();
+                if target_locked_ptr == Some(ptr) {
+                    continue;
+                }
+                in_slots.push(InObjectSlot::Locked(ptr));
+                if !lock_set.iter().any(|&(p, _)| p == ptr) {
+                    lock_set.push((ptr, cell));
+                }
+            }
+            ServiceCell::Concurrent(svc) => {
+                in_slots.push(InObjectSlot::Concurrent(svc.as_ref()));
+            }
+        }
+    }
+    lock_set.sort_unstable_by_key(|&(ptr, _)| ptr);
+
+    let mut guards: Vec<(usize, PlMutexGuard<'_, Box<dyn IpcService>>)> =
+        Vec::with_capacity(lock_set.len());
+    for (ptr, cell) in lock_set {
+        guards.push((ptr, cell.lock()));
+    }
+
+    match target {
+        ServiceCell::Concurrent(svc) => {
+            let service_type = if want_type_name {
+                svc.as_service().service_type_name()
+            } else {
+                ""
+            };
+            let in_refs: Vec<&dyn IpcService> = in_slots
+                .iter()
+                .filter_map(|slot| match slot {
+                    InObjectSlot::Locked(ptr) => guards
+                        .iter()
+                        .find(|(p, _)| *p == *ptr)
+                        .map(|(_, g)| g.as_ref()),
+                    InObjectSlot::Concurrent(s) => Some(s.as_service()),
+                })
+                .collect();
+            let result = dispatch_parsed_concurrent(svc.as_ref(), message, &in_refs, memory)
+                .map(|(kind, reply)| (kind, reply, Pending::default()));
+            drop(in_refs);
+            drop(guards);
+            (service_type, result)
+        }
+        ServiceCell::Locked(_) => {
+            let target_ptr = target_locked_ptr.expect("locked target pointer");
+            let target_pos = guards
+                .iter()
+                .position(|&(ptr, _)| ptr == target_ptr)
+                .expect("target included in lock set");
+            let (before, rest) = guards.split_at_mut(target_pos);
+            let (target_entry, after) = rest.split_first_mut().expect("target entry");
+            let target_service: &mut dyn IpcService = target_entry.1.as_mut();
+            let service_type = if want_type_name {
+                target_service.service_type_name()
+            } else {
+                ""
+            };
+            let in_refs: Vec<&dyn IpcService> = in_slots
+                .iter()
+                .filter_map(|slot| match slot {
+                    InObjectSlot::Locked(ptr) => before
+                        .iter()
+                        .chain(after.iter())
+                        .find(|(p, _)| *p == *ptr)
+                        .map(|(_, g)| g.as_ref()),
+                    InObjectSlot::Concurrent(s) => Some(s.as_service()),
+                })
+                .collect();
+            let dispatched = dispatch_parsed(target_service, message, &in_refs, memory);
+            let result =
+                dispatched.map(|(kind, reply)| (kind, reply, Pending::take_from(target_service)));
+            drop(in_refs);
+            drop(guards);
+            (service_type, result)
+        }
+    }
 }
 
 /// The sub-objects / events / memory regions a command produced, drained from
 /// the dispatched service for the [`ServerManager`] to register and hand back.
+#[derive(Default)]
 struct Pending {
     objects: Vec<Box<dyn IpcService>>,
     sessions: Vec<Box<dyn IpcService>>,
@@ -118,6 +337,15 @@ impl Pending {
             move_events: service.take_pending_move_events(),
             memories: service.take_pending_memories(),
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.objects.is_empty()
+            && self.sessions.is_empty()
+            && self.copy_sessions.is_empty()
+            && self.events.is_empty()
+            && self.move_events.is_empty()
+            && self.memories.is_empty()
     }
 }
 
@@ -293,19 +521,23 @@ mod sm_cmd {
     pub const GET_SERVICE_HANDLE: u32 = 1;
 }
 
-/// Hosts the registered HLE services and routes HIPC requests to them.
-#[derive(Default)]
-pub struct ServerManager {
+/// Interior lookup tables guarded by [`ServerManager::registry`].
+///
+/// Hot IPC dispatch takes only a brief `read()` lock (~20 ns) to clone the
+/// target [`ServiceCell`], then drops the registry lock before acquiring the
+/// target service's own mutex. `write()` is taken only when handles, sessions,
+/// domains, events, or shared memories are created or torn down.
+struct ServerRegistry {
     /// Registered singleton services, keyed by their packed 8-byte name.
-    services: HashMap<u64, Box<dyn IpcService>>,
+    services: HashMap<u64, ServiceCell>,
     /// Registered per-session service factories, keyed by packed 8-byte name.
     /// Each `sm.GetServiceHandle` creates a fresh independent service object.
-    factories: HashMap<u64, ServiceFactory>,
+    factories: HashMap<u64, Arc<PlMutex<ServiceFactory>>>,
     /// Live session handles -> target (singleton service, refcounted object, or domain).
     sessions: HashMap<u32, SessionRef>,
     /// Refcounted per-session service objects and sub-objects (shared across
     /// standalone handles, clones, and domains).
-    object_slots: HashMap<u64, RefSlot<Box<dyn IpcService>>>,
+    object_slots: HashMap<u64, RefSlot<ServiceCell>>,
     /// Refcounted domains (shared across cloned domain handles).
     domain_slots: HashMap<u64, RefSlot<Domain>>,
     /// Waitable events returned to callers (e.g. buffer-release / applet
@@ -318,12 +550,302 @@ pub struct ServerManager {
     /// IPC `Close` (`type = 2`) message and are awaiting the guest's matching
     /// `svcCloseHandle` call to release the kernel handle itself.
     closed_by_ipc: HashSet<u32>,
+    next_handle: u32,
+    next_slot_id: u64,
+}
+
+impl ServerRegistry {
+    fn new() -> Self {
+        Self {
+            services: HashMap::new(),
+            factories: HashMap::new(),
+            sessions: HashMap::new(),
+            object_slots: HashMap::new(),
+            domain_slots: HashMap::new(),
+            events: HashMap::new(),
+            memories: HashMap::new(),
+            closed_by_ipc: HashSet::new(),
+            // Handles start above the reserved `sm` port.
+            next_handle: SM_HANDLE + 1,
+            next_slot_id: 1,
+        }
+    }
+
+    fn alloc_object_slot(&mut self, object: Box<dyn IpcService>) -> u64 {
+        let id = self.next_slot_id;
+        self.next_slot_id += 1;
+        self.object_slots.insert(
+            id,
+            RefSlot {
+                value: ServiceCell::new(object),
+                refs: 1,
+            },
+        );
+        id
+    }
+
+    fn retain_object_slot(&mut self, slot_id: u64) {
+        if let Some(slot) = self.object_slots.get_mut(&slot_id) {
+            slot.refs += 1;
+        }
+    }
+
+    fn release_object_slot(&mut self, slot_id: u64) -> Option<ServiceCell> {
+        let drop_slot = match self.object_slots.get_mut(&slot_id) {
+            Some(slot) if slot.refs > 1 => {
+                slot.refs -= 1;
+                false
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if drop_slot {
+            self.object_slots.remove(&slot_id).map(|slot| slot.value)
+        } else {
+            None
+        }
+    }
+
+    fn alloc_domain_slot(&mut self, domain: Domain) -> u64 {
+        let id = self.next_slot_id;
+        self.next_slot_id += 1;
+        self.domain_slots.insert(
+            id,
+            RefSlot {
+                value: domain,
+                refs: 1,
+            },
+        );
+        id
+    }
+
+    fn retain_domain_slot(&mut self, slot_id: u64) {
+        if let Some(slot) = self.domain_slots.get_mut(&slot_id) {
+            slot.refs += 1;
+        }
+    }
+
+    fn release_domain_slot(&mut self, slot_id: u64) -> Vec<ServiceCell> {
+        let drop_slot = match self.domain_slots.get_mut(&slot_id) {
+            Some(slot) if slot.refs > 1 => {
+                slot.refs -= 1;
+                false
+            }
+            Some(_) => true,
+            None => false,
+        };
+        let mut released = Vec::new();
+        if drop_slot {
+            if let Some(slot) = self.domain_slots.remove(&slot_id) {
+                for obj in slot.value.objects.into_values() {
+                    if let DomainObject::Object(obj_id) = obj {
+                        if let Some(cell) = self.release_object_slot(obj_id) {
+                            released.push(cell);
+                        }
+                    }
+                }
+            }
+        }
+        released
+    }
+
+    /// Allocates a fresh HLE handle guaranteed disjoint from `KHandleTable`
+    /// kernel handles (`0x0000_8000..=0x3FFF_83FF`) and pseudo-handles
+    /// (`0xFFFF_8000`/`0xFFFF_8001`).
+    ///
+    /// Allocates `2..=0x7FFF` first, then jumps straight to
+    /// `0x4000_0000..=0x7FFF_FFFE` (bit 30 set, bit 31 clear), wrapping safely
+    /// while skipping any still-live session/event/memory handle.
+    fn alloc_handle(&mut self) -> u32 {
+        const KERNEL_RANGE_START: u32 = 0x8000;
+        const HIGH_START: u32 = 0x4000_0000;
+        const HIGH_END: u32 = 0x7FFF_FFFE;
+        loop {
+            let mut candidate = self.next_handle;
+            if (KERNEL_RANGE_START..HIGH_START).contains(&candidate)
+                || candidate > HIGH_END
+                || candidate <= SM_HANDLE
+            {
+                candidate = HIGH_START;
+            }
+            self.next_handle = if candidate == HIGH_END {
+                HIGH_START
+            } else {
+                candidate + 1
+            };
+            if !self.sessions.contains_key(&candidate)
+                && !self.events.contains_key(&candidate)
+                && !self.memories.contains_key(&candidate)
+            {
+                return candidate;
+            }
+        }
+    }
+
+    fn register_event(&mut self, event: ServiceEvent) -> u32 {
+        let handle = self.alloc_handle();
+        self.events.insert(handle, event);
+        handle
+    }
+
+    fn register_memory(&mut self, memory: ServiceMemory) -> u32 {
+        let handle = self.alloc_handle();
+        self.memories.insert(handle, memory);
+        handle
+    }
+
+    fn register_object(&mut self, object: Box<dyn IpcService>) -> u32 {
+        let slot_id = self.alloc_object_slot(object);
+        let handle = self.alloc_handle();
+        self.sessions.insert(handle, SessionRef::Object(slot_id));
+        handle
+    }
+
+    fn close_session(&mut self, handle: u32) -> (bool, Vec<ServiceCell>) {
+        let Some(session) = self.sessions.remove(&handle) else {
+            return (false, Vec::new());
+        };
+        let released = match session {
+            SessionRef::Named(_) => Vec::new(),
+            SessionRef::Object(slot_id) => self.release_object_slot(slot_id).into_iter().collect(),
+            SessionRef::Domain(domain_id) => self.release_domain_slot(domain_id),
+        };
+        (true, released)
+    }
+
+    fn resolve_in_objects(&self, handles: &[u32]) -> Vec<ServiceCell> {
+        if handles.is_empty() {
+            return Vec::new();
+        }
+        handles
+            .iter()
+            .filter_map(|h| match self.sessions.get(h) {
+                Some(SessionRef::Object(slot_id)) => self
+                    .object_slots
+                    .get(slot_id)
+                    .map(|slot| slot.value.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn resolve_domain_in_objects(&self, domain: &Domain, ids: &[i32]) -> Vec<ServiceCell> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        ids.iter()
+            .filter_map(|id| match domain.objects.get(id) {
+                Some(DomainObject::Object(slot_id)) => self
+                    .object_slots
+                    .get(slot_id)
+                    .map(|slot| slot.value.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn register_pending_handles(
+        &mut self,
+        pending: Pending,
+        move_handles: &mut Vec<u32>,
+        copy_handles: &mut Vec<u32>,
+    ) {
+        for object in pending.objects.into_iter().chain(pending.sessions) {
+            move_handles.push(self.register_object(object));
+        }
+        for session in pending.copy_sessions {
+            copy_handles.push(self.register_object(session));
+        }
+        for event in pending.events {
+            copy_handles.push(self.register_event(event));
+        }
+        for event in pending.move_events {
+            move_handles.push(self.register_event(event));
+        }
+        for memory in pending.memories {
+            copy_handles.push(self.register_memory(memory));
+        }
+    }
+
+    fn register_pending_domain(
+        &mut self,
+        domain_id: u64,
+        pending: Pending,
+        move_handles: &mut Vec<u32>,
+        copy_handles: &mut Vec<u32>,
+    ) -> (Vec<i32>, Vec<Box<dyn IpcService>>) {
+        let mut out_ids = Vec::with_capacity(pending.objects.len());
+        let mut orphaned = Vec::new();
+        if !pending.objects.is_empty() {
+            if self.domain_slots.contains_key(&domain_id) {
+                let mut slot_ids = Vec::with_capacity(pending.objects.len());
+                for object in pending.objects {
+                    slot_ids.push(self.alloc_object_slot(object));
+                }
+                if let Some(domain_slot) = self.domain_slots.get_mut(&domain_id) {
+                    for slot_id in slot_ids {
+                        out_ids.push(domain_slot.value.register(DomainObject::Object(slot_id)));
+                    }
+                }
+            } else {
+                orphaned = pending.objects;
+            }
+        }
+        for session in pending.sessions {
+            move_handles.push(self.register_object(session));
+        }
+        for event in pending.move_events {
+            move_handles.push(self.register_event(event));
+        }
+        for session in pending.copy_sessions {
+            copy_handles.push(self.register_object(session));
+        }
+        for event in pending.events {
+            copy_handles.push(self.register_event(event));
+        }
+        for memory in pending.memories {
+            copy_handles.push(self.register_memory(memory));
+        }
+        (out_ids, orphaned)
+    }
+}
+
+/// Target resolved under a brief `registry.read()` lock so dispatch runs with
+/// only the target service's mutex held.
+enum ResolvedTarget {
+    Direct {
+        target: ServiceCell,
+        in_objects: Vec<ServiceCell>,
+    },
+    DomainClose {
+        domain_id: u64,
+        object_id: i32,
+    },
+    DomainSend {
+        domain_id: u64,
+        data_end: usize,
+        target: ServiceCell,
+        in_objects: Vec<ServiceCell>,
+    },
+}
+
+/// Hosts the registered HLE services and routes HIPC requests to them.
+///
+/// Interior-mutable with fine-grained per-service locking so independent
+/// services (`audren:u`, `fsp-srv`, `hwopus`, `nvdrv`/`gsv`, `vi`) execute
+/// concurrently across all guest cores without a global IPC bottleneck.
+pub struct ServerManager {
+    registry: PlRwLock<ServerRegistry>,
     /// Host-side per-tick hooks (the C# frontend's `AppHost.UpdateFrame` work:
     /// input polling into the hid shared memory). The executor runs
     /// [`Self::tick_hooks`] periodically while the guest runs.
     tick_hooks: TickHooks,
-    next_handle: u32,
-    next_slot_id: u64,
+}
+
+impl Default for ServerManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// The outcome of servicing one request.
@@ -386,90 +908,8 @@ impl ServerManager {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            services: HashMap::new(),
-            factories: HashMap::new(),
-            sessions: HashMap::new(),
-            object_slots: HashMap::new(),
-            domain_slots: HashMap::new(),
-            events: HashMap::new(),
-            memories: HashMap::new(),
-            closed_by_ipc: HashSet::new(),
+            registry: PlRwLock::new(ServerRegistry::new()),
             tick_hooks: TickHooks::default(),
-            // Handles start above the reserved `sm` port.
-            next_handle: SM_HANDLE + 1,
-            next_slot_id: 1,
-        }
-    }
-
-    fn alloc_object_slot(&mut self, object: Box<dyn IpcService>) -> u64 {
-        let id = self.next_slot_id;
-        self.next_slot_id += 1;
-        self.object_slots.insert(
-            id,
-            RefSlot {
-                value: object,
-                refs: 1,
-            },
-        );
-        id
-    }
-
-    fn retain_object_slot(&mut self, slot_id: u64) {
-        if let Some(slot) = self.object_slots.get_mut(&slot_id) {
-            slot.refs += 1;
-        }
-    }
-
-    fn release_object_slot(&mut self, slot_id: u64) {
-        let drop_slot = match self.object_slots.get_mut(&slot_id) {
-            Some(slot) if slot.refs > 1 => {
-                slot.refs -= 1;
-                false
-            }
-            Some(_) => true,
-            None => false,
-        };
-        if drop_slot {
-            self.object_slots.remove(&slot_id);
-        }
-    }
-
-    fn alloc_domain_slot(&mut self, domain: Domain) -> u64 {
-        let id = self.next_slot_id;
-        self.next_slot_id += 1;
-        self.domain_slots.insert(
-            id,
-            RefSlot {
-                value: domain,
-                refs: 1,
-            },
-        );
-        id
-    }
-
-    fn retain_domain_slot(&mut self, slot_id: u64) {
-        if let Some(slot) = self.domain_slots.get_mut(&slot_id) {
-            slot.refs += 1;
-        }
-    }
-
-    fn release_domain_slot(&mut self, slot_id: u64) {
-        let drop_slot = match self.domain_slots.get_mut(&slot_id) {
-            Some(slot) if slot.refs > 1 => {
-                slot.refs -= 1;
-                false
-            }
-            Some(_) => true,
-            None => false,
-        };
-        if drop_slot {
-            if let Some(slot) = self.domain_slots.remove(&slot_id) {
-                for obj in slot.value.objects.into_values() {
-                    if let DomainObject::Object(obj_id) = obj {
-                        self.release_object_slot(obj_id);
-                    }
-                }
-            }
         }
     }
 
@@ -492,52 +932,13 @@ impl ServerManager {
         self.tick_hooks.run();
     }
 
-    /// Allocates a fresh HLE handle guaranteed disjoint from `KHandleTable`
-    /// kernel handles (`0x0000_8000..=0x3FFF_83FF`) and pseudo-handles
-    /// (`0xFFFF_8000`/`0xFFFF_8001`).
-    ///
-    /// Allocates `2..=0x7FFF` first, then jumps straight to
-    /// `0x4000_0000..=0x7FFF_FFFE` (bit 30 set, bit 31 clear), wrapping safely
-    /// while skipping any still-live session/event/memory handle.
-    fn alloc_handle(&mut self) -> u32 {
-        const KERNEL_RANGE_START: u32 = 0x8000;
-        const HIGH_START: u32 = 0x4000_0000;
-        const HIGH_END: u32 = 0x7FFF_FFFE;
-        loop {
-            let mut candidate = self.next_handle;
-            if (KERNEL_RANGE_START..HIGH_START).contains(&candidate)
-                || candidate > HIGH_END
-                || candidate <= SM_HANDLE
-            {
-                candidate = HIGH_START;
-            }
-            self.next_handle = if candidate == HIGH_END {
-                HIGH_START
-            } else {
-                candidate + 1
-            };
-            if !self.sessions.contains_key(&candidate)
-                && !self.events.contains_key(&candidate)
-                && !self.memories.contains_key(&candidate)
-            {
-                return candidate;
-            }
-        }
-    }
-
-    /// Register a waitable event under a fresh handle, returning the handle.
-    fn register_event(&mut self, event: ServiceEvent) -> u32 {
-        let handle = self.alloc_handle();
-        self.events.insert(handle, event);
-        handle
-    }
-
     /// Whether the event registered under `handle` is currently signalled
     /// (`None` if the handle is not a known event). The HLE analogue of a guest
     /// polling / waiting on the event through `svcWaitSynchronization`.
     #[must_use]
     pub fn event_is_signaled(&self, handle: u32) -> Option<bool> {
-        self.events.get(&handle).map(ServiceEvent::is_signaled)
+        let event = self.registry.read().events.get(&handle).cloned()?;
+        Some(event.is_signaled())
     }
 
     /// The shared readable half of the service event registered under `handle`,
@@ -550,7 +951,9 @@ impl ServerManager {
         handle: u32,
     ) -> Option<std::sync::Arc<std::sync::Mutex<ryujinx_kernel::threading::event::KReadableEvent>>>
     {
-        self.events
+        self.registry
+            .read()
+            .events
             .get(&handle)
             .map(super::event::ServiceEvent::readable)
     }
@@ -558,18 +961,11 @@ impl ServerManager {
     /// Clears the event registered under `handle`, returning whether it existed.
     #[must_use]
     pub fn clear_event(&self, handle: u32) -> bool {
-        let Some(event) = self.events.get(&handle) else {
+        let Some(event) = self.registry.read().events.get(&handle).cloned() else {
             return false;
         };
         event.clear();
         true
-    }
-
-    /// Register a memory region under a fresh handle, returning the handle.
-    fn register_memory(&mut self, memory: ServiceMemory) -> u32 {
-        let handle = self.alloc_handle();
-        self.memories.insert(handle, memory);
-        handle
     }
 
     /// The current bytes of the memory region registered under `handle` (`None`
@@ -577,19 +973,23 @@ impl ServerManager {
     /// and reading the region.
     #[must_use]
     pub fn read_memory(&self, handle: u32) -> Option<Vec<u8>> {
-        self.memories.get(&handle).map(ServiceMemory::read)
+        let mem = self.registry.read().memories.get(&handle).cloned()?;
+        Some(mem.read())
     }
 
     /// Clones the [`ServiceMemory`] handle registered under `handle`, if any.
     #[must_use]
     pub fn memory(&self, handle: u32) -> Option<ServiceMemory> {
-        self.memories.get(&handle).cloned()
+        self.registry.read().memories.get(&handle).cloned()
     }
 
     /// Register singleton `service` under `name` (an up-to-8-character Switch
     /// service name, e.g. `"echo"`).
     pub fn register_service(&mut self, name: &str, service: Box<dyn IpcService>) {
-        self.services.insert(service_name(name), service);
+        self.registry
+            .get_mut()
+            .services
+            .insert(service_name(name), ServiceCell::new(service));
     }
 
     /// Register a per-session factory under `name`. Each `sm.GetServiceHandle`
@@ -597,14 +997,17 @@ impl ServerManager {
     /// opened session (used for stateful-per-session services like `nvdrv:*`
     /// and `fsp-srv`).
     pub fn register_service_factory(&mut self, name: &str, factory: ServiceFactory) {
-        self.factories.insert(service_name(name), factory);
+        self.registry
+            .get_mut()
+            .factories
+            .insert(service_name(name), Arc::new(PlMutex::new(factory)));
     }
 
     /// `true` if a handle refers to a live session (a named service, sub-object,
     /// or domain).
     #[must_use]
     pub fn has_handle(&self, handle: u32) -> bool {
-        self.sessions.contains_key(&handle)
+        self.registry.read().sessions.contains_key(&handle)
     }
 
     /// Resolve a named IPC port to a session handle -- the guest's
@@ -617,28 +1020,34 @@ impl ServerManager {
     }
 
     /// Assign a fresh session handle to the service named `name`, if registered.
-    fn assign_handle(&mut self, name: u64) -> Option<u32> {
-        if let Some(factory) = self.factories.get(&name) {
-            let service = factory();
-            let slot_id = self.alloc_object_slot(service);
-            let handle = self.alloc_handle();
-            self.sessions.insert(handle, SessionRef::Object(slot_id));
+    fn assign_handle_shared(&self, name: u64) -> Option<u32> {
+        let factory = {
+            let reg = self.registry.read();
+            if let Some(factory) = reg.factories.get(&name) {
+                Some(Arc::clone(factory))
+            } else if reg.services.contains_key(&name) {
+                None
+            } else {
+                return None;
+            }
+        };
+        if let Some(factory) = factory {
+            let service = (factory.lock())();
+            let mut reg = self.registry.write();
+            let slot_id = reg.alloc_object_slot(service);
+            let handle = reg.alloc_handle();
+            reg.sessions.insert(handle, SessionRef::Object(slot_id));
+            drop(reg);
             return Some(handle);
         }
-        if !self.services.contains_key(&name) {
+        let mut reg = self.registry.write();
+        if !reg.services.contains_key(&name) {
             return None;
         }
-        let handle = self.alloc_handle();
-        self.sessions.insert(handle, SessionRef::Named(name));
+        let handle = reg.alloc_handle();
+        reg.sessions.insert(handle, SessionRef::Named(name));
+        drop(reg);
         Some(handle)
-    }
-
-    /// Register a sub-object under a fresh session handle, returning the handle.
-    fn register_object(&mut self, object: Box<dyn IpcService>) -> u32 {
-        let slot_id = self.alloc_object_slot(object);
-        let handle = self.alloc_handle();
-        self.sessions.insert(handle, SessionRef::Object(slot_id));
-        handle
     }
 
     /// Process a HIPC request sent to `handle`, returning the HIPC reply.
@@ -650,8 +1059,21 @@ impl ServerManager {
     ///
     /// Returns [`DispatchError`] if the request packet is malformed, or
     /// [`ServerError`] if the handle/service is unknown.
+    #[allow(clippy::needless_pass_by_ref_mut)]
     pub fn process(&mut self, handle: u32, request: &[u8]) -> Result<Vec<u8>, ServerError> {
-        self.process_collecting(handle, request).map(|r| r.reply)
+        self.process_shared(handle, request)
+    }
+
+    /// Shared-reference counterpart of [`process`](Self::process), enabling
+    /// concurrent IPC calls across independent services from multiple threads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] for an unknown handle/service or a malformed
+    /// request, as [`process`](Self::process).
+    pub fn process_shared(&self, handle: u32, request: &[u8]) -> Result<Vec<u8>, ServerError> {
+        self.process_with_send_buffers_shared(handle, request, Vec::new(), None)
+            .map(|r| r.reply)
     }
 
     /// Service a request, returning the encoded HIPC reply **and** any
@@ -663,12 +1085,13 @@ impl ServerManager {
     ///
     /// Returns [`ServerError`] for an unknown handle/service or a malformed
     /// request, as [`process`](Self::process).
+    #[allow(clippy::needless_pass_by_ref_mut)]
     pub fn process_collecting(
         &mut self,
         handle: u32,
         request: &[u8],
     ) -> Result<ProcessReply, ServerError> {
-        self.process_with_send_buffers(handle, request, Vec::new(), None)
+        self.process_with_send_buffers_shared(handle, request, Vec::new(), None)
     }
 
     /// Like [`process_collecting`](Self::process_collecting), but with the request's
@@ -682,6 +1105,7 @@ impl ServerManager {
     ///
     /// Returns [`ServerError`] for an unknown handle/service or a malformed
     /// request, as [`process`](Self::process).
+    #[allow(clippy::needless_pass_by_ref_mut)]
     pub fn process_with_send_buffers(
         &mut self,
         handle: u32,
@@ -689,11 +1113,26 @@ impl ServerManager {
         send_data: Vec<Vec<u8>>,
         memory: Option<&dyn RequestMemory>,
     ) -> Result<ProcessReply, ServerError> {
-        // The resolved send-buffer contents ride on the message so the service
-        // can read them.
+        self.process_with_send_buffers_shared(handle, request, send_data, memory)
+    }
+
+    /// Shared-reference counterpart of
+    /// [`process_with_send_buffers`](Self::process_with_send_buffers).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] for an unknown handle/service or a malformed
+    /// request, as [`process`](Self::process).
+    pub fn process_with_send_buffers_shared(
+        &self,
+        handle: u32,
+        request: &[u8],
+        send_data: Vec<Vec<u8>>,
+        memory: Option<&dyn RequestMemory>,
+    ) -> Result<ProcessReply, ServerError> {
         let mut message = HipcMessage::parse(request).map_err(DispatchError::from)?;
         message.send_data = send_data;
-        self.process_message(handle, &mut message, memory)
+        self.process_message_shared(handle, &mut message, memory)
     }
 
     /// Like [`process_with_send_buffers`](Self::process_with_send_buffers), for a
@@ -708,14 +1147,38 @@ impl ServerManager {
     ///
     /// Returns [`ServerError`] for an unknown handle/service or a malformed
     /// request, as [`process`](Self::process).
+    #[allow(clippy::needless_pass_by_ref_mut)]
     pub fn process_message(
         &mut self,
         handle: u32,
         message: &mut HipcMessage,
         memory: Option<&dyn RequestMemory>,
     ) -> Result<ProcessReply, ServerError> {
+        self.process_message_shared(handle, message, memory)
+    }
+
+    /// Concurrent fine-grained IPC dispatcher using interior-mutable registry
+    /// and per-service mutexes.
+    ///
+    /// Takes `registry.read()` only long enough (~20 ns) to resolve and clone
+    /// the target `ServiceCell` (plus any rare `in_objects`), drops
+    /// `registry.read()`, locks only the target service's mutex to run
+    /// `dispatch_parsed` + `Pending::take_from`, and acquires `registry.write()`
+    /// only if `Pending` produced new objects/events/memories to register.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] for an unknown handle/service or a malformed
+    /// request, as [`process`](Self::process).
+    #[allow(clippy::too_many_lines)]
+    pub fn process_message_shared(
+        &self,
+        handle: u32,
+        message: &mut HipcMessage,
+        memory: Option<&dyn RequestMemory>,
+    ) -> Result<ProcessReply, ServerError> {
         if handle == SM_HANDLE {
-            return Ok(ProcessReply::reply_only(self.process_sm(message)?));
+            return Ok(ProcessReply::reply_only(self.process_sm_shared(message)?));
         }
 
         // A Close (CommandType.Close, type 2) tears down this session handle and
@@ -723,26 +1186,29 @@ impl ServerManager {
         // Refcounted objects/domains stay alive while any clone or domain copy
         // still references them and are dropped when the last handle closes.
         if message.kind == HIPC_CLOSE_COMMAND {
-            if self.close_session(handle) {
-                self.closed_by_ipc.insert(handle);
-            }
+            let released = {
+                let mut reg = self.registry.write();
+                let (closed, released) = reg.close_session(handle);
+                if closed {
+                    reg.closed_by_ipc.insert(handle);
+                }
+                released
+            };
+            drop(released);
             return Ok(ProcessReply::reply_only(encode_reply(
                 message.kind,
                 &ServiceReply::ok(vec![]),
             )));
         }
 
-        let session_ref = self
-            .sessions
-            .get(&handle)
-            .copied()
-            .ok_or(ServerError::UnknownHandle)?;
-
         // A framework Control request (session management) is serviced by the
         // manager itself, not the target service.
         if is_control_request(message.kind) {
+            if !self.has_handle(handle) {
+                return Err(ServerError::UnknownHandle);
+            }
             return Ok(ProcessReply::reply_only(
-                self.process_control(handle, message),
+                self.process_control_shared(handle, message),
             ));
         }
 
@@ -750,121 +1216,260 @@ impl ServerManager {
         // reply to carry matching `X` descriptors (see [`reply_pointer_statics`]).
         let reply_statics = reply_pointer_statics(message);
 
-        // A domain session multiplexes several objects over the handle: the
-        // request carries a domain header selecting which object to dispatch to.
-        if let SessionRef::Domain(domain_id) = session_ref {
-            return self.process_domain_request(domain_id, message, reply_statics, memory);
-        }
-
-        // Dispatch to the singleton named service or the refcounted object the
-        // handle refers to, collecting the reply plus any sub-objects / events /
-        // shared memories the command created.
-        let (kind, reply, pending) = match session_ref {
-            SessionRef::Named(name) => {
-                // Singleton named service and object_slots are disjoint maps.
-                let in_objects =
-                    resolve_objects(&self.sessions, &self.object_slots, &message.move_handles);
-                let service = self
-                    .services
-                    .get_mut(&name)
-                    .ok_or(ServerError::UnknownService)?;
-                let (kind, reply) =
-                    dispatch_parsed(service.as_mut(), message, &in_objects, memory)?;
-                (kind, reply, Pending::take_from(service.as_mut()))
+        let resolved = {
+            let reg = self.registry.read();
+            let session_ref = *reg
+                .sessions
+                .get(&handle)
+                .ok_or(ServerError::UnknownHandle)?;
+            match session_ref {
+                SessionRef::Named(name) => {
+                    let target = reg
+                        .services
+                        .get(&name)
+                        .cloned()
+                        .ok_or(ServerError::UnknownService)?;
+                    let in_objects = reg.resolve_in_objects(&message.move_handles);
+                    ResolvedTarget::Direct { target, in_objects }
+                }
+                SessionRef::Object(slot_id) => {
+                    let target = reg
+                        .object_slots
+                        .get(&slot_id)
+                        .map(|slot| slot.value.clone())
+                        .ok_or(ServerError::UnknownHandle)?;
+                    let in_objects = reg.resolve_in_objects(&message.move_handles);
+                    ResolvedTarget::Direct { target, in_objects }
+                }
+                SessionRef::Domain(domain_id) => {
+                    let Some(header) = DomainInHeader::parse(&message.raw_data) else {
+                        return Ok(domain_status_reply(
+                            message.kind,
+                            ResultModule::SF_INVALID_HEADER_SIZE,
+                            reply_statics,
+                        ));
+                    };
+                    let domain_slot = reg
+                        .domain_slots
+                        .get(&domain_id)
+                        .ok_or(ServerError::UnknownHandle)?;
+                    match header.request_type {
+                        domain_request::CLOSE => ResolvedTarget::DomainClose {
+                            domain_id,
+                            object_id: header.object_id,
+                        },
+                        domain_request::SEND_MESSAGE => {
+                            let data_end = DOMAIN_HEADER_SIZE + header.data_size;
+                            let Some(id_bytes) = message
+                                .raw_data
+                                .get(data_end..data_end + header.in_object_count * 4)
+                            else {
+                                return Ok(domain_status_reply(
+                                    message.kind,
+                                    ResultModule::SF_INVALID_HEADER_SIZE,
+                                    reply_statics,
+                                ));
+                            };
+                            let Some(target_obj) =
+                                domain_slot.value.objects.get(&header.object_id).copied()
+                            else {
+                                return Ok(domain_status_reply(
+                                    message.kind,
+                                    ResultModule::SF_TARGET_NOT_FOUND,
+                                    reply_statics,
+                                ));
+                            };
+                            let target = match target_obj {
+                                DomainObject::Named(name) => reg
+                                    .services
+                                    .get(&name)
+                                    .cloned()
+                                    .ok_or(ServerError::UnknownService)?,
+                                DomainObject::Object(slot_id) => reg
+                                    .object_slots
+                                    .get(&slot_id)
+                                    .map(|slot| slot.value.clone())
+                                    .ok_or(ServerError::UnknownHandle)?,
+                            };
+                            let in_objects = if header.in_object_count == 0 {
+                                Vec::new()
+                            } else {
+                                let in_ids: Vec<i32> = id_bytes
+                                    .chunks_exact(4)
+                                    .map(|id| i32::from_le_bytes([id[0], id[1], id[2], id[3]]))
+                                    .collect();
+                                reg.resolve_domain_in_objects(&domain_slot.value, &in_ids)
+                            };
+                            ResolvedTarget::DomainSend {
+                                domain_id,
+                                data_end,
+                                target,
+                                in_objects,
+                            }
+                        }
+                        _ => {
+                            return Ok(domain_status_reply(
+                                message.kind,
+                                ResultModule::SF_INVALID_IN_HEADER,
+                                reply_statics,
+                            ));
+                        }
+                    }
+                }
             }
-            SessionRef::Object(slot_id) => {
-                // Temporarily remove the target slot so input objects (also in
-                // object_slots) resolve without aliasing.
-                let mut slot = self
-                    .object_slots
-                    .remove(&slot_id)
-                    .ok_or(ServerError::UnknownHandle)?;
-                let in_objects =
-                    resolve_objects(&self.sessions, &self.object_slots, &message.move_handles);
-                let dispatched = dispatch_parsed(slot.value.as_mut(), message, &in_objects, memory);
-                drop(in_objects);
-                let result = dispatched
-                    .map(|(kind, reply)| (kind, reply, Pending::take_from(slot.value.as_mut())));
-                self.object_slots.insert(slot_id, slot);
-                result?
-            }
-            SessionRef::Domain(_) => unreachable!("handled above"),
         };
 
-        // Register each new sub-object/session (move handle), copied session,
-        // and event / memory region (copy handles), handing the assigned
-        // handles to the caller.
-        let mut move_handles = reply.move_handles;
-        let mut copy_handles = reply.copy_handles;
-        for object in pending.objects.into_iter().chain(pending.sessions) {
-            move_handles.push(self.register_object(object));
+        match resolved {
+            ResolvedTarget::Direct { target, in_objects } => {
+                let (kind, reply, pending) =
+                    dispatch_service_cells(&target, &in_objects, message, memory)?;
+                let mut move_handles = reply.move_handles;
+                let mut copy_handles = reply.copy_handles;
+                if !pending.is_empty() {
+                    self.registry.write().register_pending_handles(
+                        pending,
+                        &mut move_handles,
+                        &mut copy_handles,
+                    );
+                }
+                let defer_timeout = reply.defer_timeout.map(|timeout| TimeoutReply {
+                    reply: encode_reply_parts(
+                        kind,
+                        reply.result,
+                        &timeout.output,
+                        Vec::new(),
+                        Vec::new(),
+                        reply_statics.clone(),
+                    ),
+                    recv_data: timeout.recv_data,
+                });
+                Ok(ProcessReply {
+                    reply: encode_reply_parts(
+                        kind,
+                        reply.result,
+                        &reply.output,
+                        copy_handles,
+                        move_handles,
+                        reply_statics,
+                    ),
+                    recv_data: reply.recv_data,
+                    inline_recv_data: reply.inline_recv_data,
+                    guest_writes: reply.guest_writes,
+                    defer_sleep_ns: reply.defer_sleep_ns,
+                    defer_wait_event: reply.defer_wait_event,
+                    defer_timeout,
+                })
+            }
+            ResolvedTarget::DomainClose {
+                domain_id,
+                object_id,
+            } => {
+                let released = {
+                    let mut reg = self.registry.write();
+                    let removed = reg
+                        .domain_slots
+                        .get_mut(&domain_id)
+                        .ok_or(ServerError::UnknownHandle)?
+                        .value
+                        .objects
+                        .remove(&object_id);
+                    if let Some(DomainObject::Object(obj_id)) = removed {
+                        reg.release_object_slot(obj_id)
+                    } else {
+                        None
+                    }
+                };
+                drop(released);
+                Ok(domain_status_reply(message.kind, 0, reply_statics))
+            }
+            ResolvedTarget::DomainSend {
+                domain_id,
+                data_end,
+                target,
+                in_objects,
+            } => {
+                let kind = message.kind;
+                // Strip the domain framing to leave the inner CMIF message, which
+                // keeps ALL the outer message's buffer descriptors and contents,
+                // pid, AND copy/move handles (domain commands accept transfer
+                // memory / event handles too, e.g. nvdrv::Initialize over a domain).
+                message.raw_data.truncate(data_end);
+                message.raw_data.drain(..DOMAIN_HEADER_SIZE);
+                message.kind = 4;
+                let dispatched = dispatch_service_cells(&target, &in_objects, message, memory);
+                message.kind = kind;
+                let (_, reply, pending) = dispatched?;
+
+                let mut move_handles = reply.move_handles;
+                let mut copy_handles = reply.copy_handles;
+                let (out_ids, orphaned) = if pending.is_empty() {
+                    (Vec::new(), Vec::new())
+                } else {
+                    self.registry.write().register_pending_domain(
+                        domain_id,
+                        pending,
+                        &mut move_handles,
+                        &mut copy_handles,
+                    )
+                };
+                drop(orphaned);
+
+                let defer_timeout = reply.defer_timeout.map(|timeout| TimeoutReply {
+                    reply: domain_reply(
+                        kind,
+                        reply.result,
+                        &timeout.output,
+                        &[],
+                        Vec::new(),
+                        Vec::new(),
+                        reply_statics.clone(),
+                    ),
+                    recv_data: timeout.recv_data,
+                });
+                Ok(ProcessReply {
+                    reply: domain_reply(
+                        kind,
+                        reply.result,
+                        &reply.output,
+                        &out_ids,
+                        copy_handles,
+                        move_handles,
+                        reply_statics,
+                    ),
+                    recv_data: reply.recv_data,
+                    inline_recv_data: reply.inline_recv_data,
+                    guest_writes: reply.guest_writes,
+                    defer_sleep_ns: reply.defer_sleep_ns,
+                    defer_wait_event: reply.defer_wait_event,
+                    defer_timeout,
+                })
+            }
         }
-        for session in pending.copy_sessions {
-            copy_handles.push(self.register_object(session));
-        }
-        for event in pending.events {
-            copy_handles.push(self.register_event(event));
-        }
-        for event in pending.move_events {
-            move_handles.push(self.register_event(event));
-        }
-        for memory in pending.memories {
-            copy_handles.push(self.register_memory(memory));
-        }
-        let defer_timeout = reply.defer_timeout.map(|timeout| TimeoutReply {
-            reply: encode_reply_parts(
-                kind,
-                reply.result,
-                &timeout.output,
-                Vec::new(),
-                Vec::new(),
-                reply_statics.clone(),
-            ),
-            recv_data: timeout.recv_data,
-        });
-        Ok(ProcessReply {
-            reply: encode_reply_parts(
-                kind,
-                reply.result,
-                &reply.output,
-                copy_handles,
-                move_handles,
-                reply_statics,
-            ),
-            recv_data: reply.recv_data,
-            inline_recv_data: reply.inline_recv_data,
-            guest_writes: reply.guest_writes,
-            defer_sleep_ns: reply.defer_sleep_ns,
-            defer_wait_event: reply.defer_wait_event,
-            defer_timeout,
-        })
     }
 
     /// Closes a session handle (the guest's `CloseSession` or `svcCloseHandle`).
+    #[allow(clippy::needless_pass_by_ref_mut)]
     pub fn close_object(&mut self, handle: u32) {
-        self.close_session(handle);
+        let released = self.registry.write().close_session(handle).1;
+        drop(released);
     }
 
     /// Closes a session handle if present (returns `true` if a live session or
     /// a handle previously torn down via IPC `Close` was released, or if the
     /// reserved `sm:` handle was closed).
-    pub fn close_session_handle(&mut self, handle: u32) -> bool {
-        handle == SM_HANDLE || self.close_session(handle) || self.closed_by_ipc.remove(&handle)
-    }
-
-    /// Tear down whichever session a handle names -- a named-service session, a
-    /// refcounted object/sub-object, or a domain -- decrementing reference counts
-    /// and freeing the underlying object only when its last reference closes.
-    fn close_session(&mut self, handle: u32) -> bool {
-        let Some(session) = self.sessions.remove(&handle) else {
-            return false;
-        };
-        match session {
-            SessionRef::Named(_) => {}
-            SessionRef::Object(slot_id) => self.release_object_slot(slot_id),
-            SessionRef::Domain(domain_id) => self.release_domain_slot(domain_id),
+    pub fn close_session_handle(&self, handle: u32) -> bool {
+        if handle == SM_HANDLE {
+            return true;
         }
-        true
+        let (closed, released) = {
+            let mut reg = self.registry.write();
+            let (closed_live, released) = reg.close_session(handle);
+            let closed = closed_live || reg.closed_by_ipc.remove(&handle);
+            drop(reg);
+            (closed, released)
+        };
+        drop(released);
+        closed
     }
 
     /// Handle a request to the `sm` port itself.
@@ -873,15 +1478,15 @@ impl ServerManager {
     /// the HIPC message type minus [`TIPC_COMMAND_BASE`] and there is no CMIF
     /// (`SFCI`) header, the request args follow the headers directly. Older callers
     /// (and the in-tree tests) use CMIF (type 4). Detect by the message type.
-    fn process_sm(&mut self, msg: &HipcMessage) -> Result<Vec<u8>, ServerError> {
+    fn process_sm_shared(&self, msg: &HipcMessage) -> Result<Vec<u8>, ServerError> {
         if msg.kind == HIPC_CLOSE_COMMAND {
             return Ok(encode_reply(msg.kind, &ServiceReply::ok(vec![])));
         }
         if is_control_request(msg.kind) {
-            return Ok(self.process_control(SM_HANDLE, msg));
+            return Ok(self.process_control_shared(SM_HANDLE, msg));
         }
         if msg.kind >= TIPC_COMMAND_BASE {
-            return Ok(self.process_sm_tipc(msg));
+            return Ok(self.process_sm_tipc_shared(msg));
         }
 
         let header = CmifInHeader::parse(&msg.raw_data).map_err(DispatchError::from)?;
@@ -889,7 +1494,7 @@ impl ServerManager {
 
         let reply = match header.command_id {
             sm_cmd::REGISTER_CLIENT => ServiceReply::ok(vec![]),
-            sm_cmd::GET_SERVICE_HANDLE => self.sm_get_service(input),
+            sm_cmd::GET_SERVICE_HANDLE => self.sm_get_service_shared(input),
             _ => ServiceReply::err(ResultModule::SM_UNKNOWN_COMMAND),
         };
 
@@ -905,12 +1510,12 @@ impl ServerManager {
 
     /// Resolve a `GetServiceHandle` for the 8-byte service name in `input`,
     /// returning the session handle as a move handle (or an `sm` error).
-    fn sm_get_service(&mut self, input: &[u8]) -> ServiceReply {
+    fn sm_get_service_shared(&self, input: &[u8]) -> ServiceReply {
         if input.len() < 8 {
             return ServiceReply::err(ResultModule::SM_INVALID_CLIENT);
         }
         let name = u64::from_le_bytes(input[0..8].try_into().expect("8 bytes"));
-        let handle = self.assign_handle(name);
+        let handle = self.assign_handle_shared(name);
         sm_trace(name, handle);
         handle.map_or_else(
             || ServiceReply::err(ResultModule::SM_NOT_REGISTERED),
@@ -926,12 +1531,12 @@ impl ServerManager {
     /// is `msg.kind - TIPC_COMMAND_BASE`; the response is a HIPC message of type 0
     /// whose data begins with the result code, with any session handle returned as
     /// a move handle.
-    fn process_sm_tipc(&mut self, msg: &HipcMessage) -> Vec<u8> {
+    fn process_sm_tipc_shared(&self, msg: &HipcMessage) -> Vec<u8> {
         let reply = match u32::from(msg.kind - TIPC_COMMAND_BASE) {
             // RegisterClient/Initialize: the client just registers (its pid arrives
             // via the special header); acknowledge with success.
             sm_cmd::REGISTER_CLIENT => ServiceReply::ok(vec![]),
-            sm_cmd::GET_SERVICE_HANDLE => self.sm_get_service(&msg.raw_data),
+            sm_cmd::GET_SERVICE_HANDLE => self.sm_get_service_shared(&msg.raw_data),
             _ => ServiceReply::err(ResultModule::SM_UNKNOWN_COMMAND),
         };
 
@@ -956,7 +1561,7 @@ impl ServerManager {
     /// `UnknownCommandType` until a booted guest needs them. The reply echoes the
     /// request's `kind` so the CMIF response stays 16-byte aligned, as the client
     /// expects for the request it sent.
-    fn process_control(&mut self, handle: u32, message: &HipcMessage) -> Vec<u8> {
+    fn process_control_shared(&self, handle: u32, message: &HipcMessage) -> Vec<u8> {
         let Ok(header) = CmifInHeader::parse(&message.raw_data) else {
             return encode_reply(
                 message.kind,
@@ -970,15 +1575,15 @@ impl ServerManager {
                 &ServiceReply::ok(POINTER_BUFFER_SIZE.to_le_bytes().to_vec()),
             ),
             control_cmd::CONVERT_CURRENT_OBJECT_TO_DOMAIN => {
-                self.convert_to_domain(handle, message.kind)
+                self.convert_to_domain_shared(handle, message.kind)
             }
             control_cmd::COPY_FROM_CURRENT_DOMAIN => {
-                self.copy_from_domain(handle, message.kind, input)
+                self.copy_from_domain_shared(handle, message.kind, input)
             }
             // CloneCurrentObject / ...Ex duplicate the session into a fresh
             // handle sharing the same underlying object/domain via refcounting.
             control_cmd::CLONE_CURRENT_OBJECT | control_cmd::CLONE_CURRENT_OBJECT_EX => {
-                self.clone_session(handle, message.kind)
+                self.clone_session_shared(handle, message.kind)
             }
             _ => encode_reply(
                 message.kind,
@@ -991,7 +1596,7 @@ impl ServerManager {
     /// `object_id` from a domain session and return a fresh standalone session
     /// handle to the same refcounted object as a move handle. Mirrors C#
     /// `HipcManager.CopyFromCurrentDomain`.
-    fn copy_from_domain(&mut self, handle: u32, kind: u16, input: &[u8]) -> Vec<u8> {
+    fn copy_from_domain_shared(&self, handle: u32, kind: u16, input: &[u8]) -> Vec<u8> {
         if input.len() < 4 {
             return encode_reply(
                 kind,
@@ -999,31 +1604,35 @@ impl ServerManager {
             );
         }
         let object_id = i32::from_le_bytes(input[0..4].try_into().expect("4 bytes"));
-        let Some(SessionRef::Domain(domain_id)) = self.sessions.get(&handle).copied() else {
-            return encode_reply(
-                kind,
-                &ServiceReply::err(ResultModule::HIPC_TARGET_NOT_DOMAIN),
-            );
+        let new_handle = {
+            let mut reg = self.registry.write();
+            let Some(SessionRef::Domain(domain_id)) = reg.sessions.get(&handle).copied() else {
+                return encode_reply(
+                    kind,
+                    &ServiceReply::err(ResultModule::HIPC_TARGET_NOT_DOMAIN),
+                );
+            };
+            let target = reg
+                .domain_slots
+                .get(&domain_id)
+                .and_then(|slot| slot.value.objects.get(&object_id).copied());
+            let Some(target) = target else {
+                return encode_reply(
+                    kind,
+                    &ServiceReply::err(ResultModule::HIPC_DOMAIN_OBJECT_NOT_FOUND),
+                );
+            };
+            let new_ref = match target {
+                DomainObject::Named(name) => SessionRef::Named(name),
+                DomainObject::Object(slot_id) => {
+                    reg.retain_object_slot(slot_id);
+                    SessionRef::Object(slot_id)
+                }
+            };
+            let new_handle = reg.alloc_handle();
+            reg.sessions.insert(new_handle, new_ref);
+            new_handle
         };
-        let target = self
-            .domain_slots
-            .get(&domain_id)
-            .and_then(|slot| slot.value.objects.get(&object_id).copied());
-        let Some(target) = target else {
-            return encode_reply(
-                kind,
-                &ServiceReply::err(ResultModule::HIPC_DOMAIN_OBJECT_NOT_FOUND),
-            );
-        };
-        let new_ref = match target {
-            DomainObject::Named(name) => SessionRef::Named(name),
-            DomainObject::Object(slot_id) => {
-                self.retain_object_slot(slot_id);
-                SessionRef::Object(slot_id)
-            }
-        };
-        let new_handle = self.alloc_handle();
-        self.sessions.insert(new_handle, new_ref);
         encode_reply(
             kind,
             &ServiceReply {
@@ -1039,20 +1648,24 @@ impl ServerManager {
     /// *move* handle in the reply), incrementing its reference count so closing
     /// either handle never dangles the other. Mirrors C#
     /// `HipcManager.CloneCurrentObject`.
-    fn clone_session(&mut self, handle: u32, kind: u16) -> Vec<u8> {
-        let Some(session_ref) = self.sessions.get(&handle).copied() else {
-            return encode_reply(
-                kind,
-                &ServiceReply::err(ResultModule::HIPC_DOMAIN_OBJECT_NOT_FOUND),
-            );
+    fn clone_session_shared(&self, handle: u32, kind: u16) -> Vec<u8> {
+        let clone_handle = {
+            let mut reg = self.registry.write();
+            let Some(session_ref) = reg.sessions.get(&handle).copied() else {
+                return encode_reply(
+                    kind,
+                    &ServiceReply::err(ResultModule::HIPC_DOMAIN_OBJECT_NOT_FOUND),
+                );
+            };
+            match session_ref {
+                SessionRef::Named(_) => {}
+                SessionRef::Object(slot_id) => reg.retain_object_slot(slot_id),
+                SessionRef::Domain(domain_id) => reg.retain_domain_slot(domain_id),
+            }
+            let clone_handle = reg.alloc_handle();
+            reg.sessions.insert(clone_handle, session_ref);
+            clone_handle
         };
-        match session_ref {
-            SessionRef::Named(_) => {}
-            SessionRef::Object(slot_id) => self.retain_object_slot(slot_id),
-            SessionRef::Domain(domain_id) => self.retain_domain_slot(domain_id),
-        }
-        let clone_handle = self.alloc_handle();
-        self.sessions.insert(clone_handle, session_ref);
         encode_reply(
             kind,
             &ServiceReply {
@@ -1066,247 +1679,34 @@ impl ServerManager {
     /// Service `ConvertCurrentObjectToDomain`: promote the session at `handle` to
     /// a domain whose object id 1 is the object the handle currently refers to
     /// (a named service or a refcounted object slot), and return that id.
-    fn convert_to_domain(&mut self, handle: u32, kind: u16) -> Vec<u8> {
-        let Some(current) = self.sessions.get(&handle).copied() else {
-            return encode_reply(
-                kind,
-                &ServiceReply::err(ResultModule::HIPC_UNKNOWN_COMMAND_TYPE),
-            );
-        };
-        let domain_obj = match current {
-            SessionRef::Named(name) => DomainObject::Named(name),
-            SessionRef::Object(slot_id) => DomainObject::Object(slot_id),
-            // Already a domain: nothing to convert.
-            SessionRef::Domain(_) => {
+    fn convert_to_domain_shared(&self, handle: u32, kind: u16) -> Vec<u8> {
+        {
+            let mut reg = self.registry.write();
+            let Some(current) = reg.sessions.get(&handle).copied() else {
                 return encode_reply(
                     kind,
                     &ServiceReply::err(ResultModule::HIPC_UNKNOWN_COMMAND_TYPE),
                 );
-            }
-        };
-        // Ownership of `handle`'s reference to `slot_id` transfers directly into
-        // the new domain's object id 1 (refcount stays balanced).
-        let domain_id = self.alloc_domain_slot(Domain::new(domain_obj));
-        self.sessions.insert(handle, SessionRef::Domain(domain_id));
+            };
+            let domain_obj = match current {
+                SessionRef::Named(name) => DomainObject::Named(name),
+                SessionRef::Object(slot_id) => DomainObject::Object(slot_id),
+                // Already a domain: nothing to convert.
+                SessionRef::Domain(_) => {
+                    return encode_reply(
+                        kind,
+                        &ServiceReply::err(ResultModule::HIPC_UNKNOWN_COMMAND_TYPE),
+                    );
+                }
+            };
+            // Ownership of `handle`'s reference to `slot_id` transfers directly into
+            // the new domain's object id 1 (refcount stays balanced).
+            let domain_id = reg.alloc_domain_slot(Domain::new(domain_obj));
+            reg.sessions.insert(handle, SessionRef::Domain(domain_id));
+        }
         // The reserved object id (always 1) is the reply's i32 output.
         encode_reply(kind, &ServiceReply::ok(1i32.to_le_bytes().to_vec()))
     }
-
-    /// Dispatch a request to a domain session: parse the domain header, route the
-    /// inner message to the addressed object (or release it), and frame the reply
-    /// with the domain out header, any out-object ids the command produced, and
-    /// the `X` descriptors in `statics`.
-    fn process_domain_request(
-        &mut self,
-        domain_id: u64,
-        message: &mut HipcMessage,
-        statics: Vec<HipcStaticDescriptor>,
-        memory: Option<&dyn RequestMemory>,
-    ) -> Result<ProcessReply, ServerError> {
-        let Some(header) = DomainInHeader::parse(&message.raw_data) else {
-            return Ok(domain_status_reply(
-                message.kind,
-                ResultModule::SF_INVALID_HEADER_SIZE,
-                statics,
-            ));
-        };
-
-        // Take the domain slot out so its objects do not alias `self` while a
-        // request is being dispatched.
-        let mut slot = self
-            .domain_slots
-            .remove(&domain_id)
-            .ok_or(ServerError::UnknownHandle)?;
-
-        let reply = match header.request_type {
-            domain_request::CLOSE => {
-                if let Some(DomainObject::Object(obj_id)) =
-                    slot.value.objects.remove(&header.object_id)
-                {
-                    self.release_object_slot(obj_id);
-                }
-                Ok(domain_status_reply(message.kind, 0, statics))
-            }
-            domain_request::SEND_MESSAGE => {
-                self.dispatch_domain_message(&mut slot.value, &header, message, statics, memory)
-            }
-            _ => Ok(domain_status_reply(
-                message.kind,
-                ResultModule::SF_INVALID_IN_HEADER,
-                statics,
-            )),
-        };
-
-        self.domain_slots.insert(domain_id, slot);
-        reply
-    }
-
-    /// Dispatch a domain `SendMessage`: route the inner CMIF message to the object
-    /// `header` addresses in `domain`, registering any out sub-objects as new
-    /// domain objects (their ids go in the reply) and events/memory as copy
-    /// handles.
-    fn dispatch_domain_message(
-        &mut self,
-        domain: &mut Domain,
-        header: &DomainInHeader,
-        message: &mut HipcMessage,
-        statics: Vec<HipcStaticDescriptor>,
-        memory: Option<&dyn RequestMemory>,
-    ) -> Result<ProcessReply, ServerError> {
-        let kind = message.kind;
-        // The in-object ids (each an i32) follow the inner message.
-        let data_end = DOMAIN_HEADER_SIZE + header.data_size;
-        let Some(id_bytes) = message
-            .raw_data
-            .get(data_end..data_end + header.in_object_count * 4)
-        else {
-            return Ok(domain_status_reply(
-                kind,
-                ResultModule::SF_INVALID_HEADER_SIZE,
-                statics,
-            ));
-        };
-        let in_ids: Vec<i32> = id_bytes
-            .chunks_exact(4)
-            .map(|id| i32::from_le_bytes([id[0], id[1], id[2], id[3]]))
-            .collect();
-
-        let Some(target) = domain.objects.get(&header.object_id).copied() else {
-            return Ok(domain_status_reply(
-                kind,
-                ResultModule::SF_TARGET_NOT_FOUND,
-                statics,
-            ));
-        };
-
-        // Strip the domain framing to leave the inner CMIF message, which keeps
-        // ALL the outer message's buffer descriptors and contents, pid, AND
-        // copy/move handles (domain commands accept transfer memory / event
-        // handles too, e.g. nvdrv::Initialize over a domain).
-        message.raw_data.truncate(data_end);
-        message.raw_data.drain(..DOMAIN_HEADER_SIZE);
-        message.kind = 4;
-        let dispatched = self.dispatch_domain_object(domain, target, &in_ids, message, memory);
-        message.kind = kind;
-        let (reply, pending) = dispatched?;
-
-        // Out sub-objects become new refcounted domain objects (ids returned in
-        // the reply); standalone sessions (e.g. Switch 2 `GetGraphicsSupervisor`)
-        // ride out as moved session handles; events and memory regions ride out
-        // as copy handles.
-        let out_ids: Vec<i32> = pending
-            .objects
-            .into_iter()
-            .map(|o| {
-                let slot_id = self.alloc_object_slot(o);
-                domain.register(DomainObject::Object(slot_id))
-            })
-            .collect();
-        let mut move_handles = reply.move_handles;
-        for session in pending.sessions {
-            move_handles.push(self.register_object(session));
-        }
-        for event in pending.move_events {
-            move_handles.push(self.register_event(event));
-        }
-        let mut copy_handles = reply.copy_handles;
-        for session in pending.copy_sessions {
-            copy_handles.push(self.register_object(session));
-        }
-        for event in pending.events {
-            copy_handles.push(self.register_event(event));
-        }
-        for memory in pending.memories {
-            copy_handles.push(self.register_memory(memory));
-        }
-
-        let defer_timeout = reply.defer_timeout.map(|timeout| TimeoutReply {
-            reply: domain_reply(
-                kind,
-                reply.result,
-                &timeout.output,
-                &[],
-                Vec::new(),
-                Vec::new(),
-                statics.clone(),
-            ),
-            recv_data: timeout.recv_data,
-        });
-        Ok(ProcessReply {
-            reply: domain_reply(
-                kind,
-                reply.result,
-                &reply.output,
-                &out_ids,
-                copy_handles,
-                move_handles,
-                statics,
-            ),
-            recv_data: reply.recv_data,
-            inline_recv_data: reply.inline_recv_data,
-            guest_writes: reply.guest_writes,
-            defer_sleep_ns: reply.defer_sleep_ns,
-            defer_wait_event: reply.defer_wait_event,
-            defer_timeout,
-        })
-    }
-
-    /// Run the unwrapped `message` on the domain object `target`, collecting the
-    /// reply and whatever the command created.
-    fn dispatch_domain_object(
-        &mut self,
-        domain: &Domain,
-        target: DomainObject,
-        in_ids: &[i32],
-        message: &HipcMessage,
-        memory: Option<&dyn RequestMemory>,
-    ) -> Result<(ServiceReply, Pending), ServerError> {
-        match target {
-            DomainObject::Named(name) => {
-                let in_objects =
-                    resolve_domain_objects(&domain.objects, &self.object_slots, in_ids);
-                let service = self
-                    .services
-                    .get_mut(&name)
-                    .ok_or(ServerError::UnknownService)?;
-                let (_, reply) = dispatch_parsed(service.as_mut(), message, &in_objects, memory)?;
-                Ok((reply, Pending::take_from(service.as_mut())))
-            }
-            DomainObject::Object(slot_id) => {
-                // Temporarily remove the target slot from `object_slots` so input
-                // objects (other slots in `object_slots`) resolve without aliasing.
-                let mut obj_slot = self
-                    .object_slots
-                    .remove(&slot_id)
-                    .ok_or(ServerError::UnknownHandle)?;
-                let in_objects =
-                    resolve_domain_objects(&domain.objects, &self.object_slots, in_ids);
-                let dispatched =
-                    dispatch_parsed(obj_slot.value.as_mut(), message, &in_objects, memory);
-                drop(in_objects);
-                let result = dispatched
-                    .map(|(_, reply)| (reply, Pending::take_from(obj_slot.value.as_mut())));
-                self.object_slots.insert(slot_id, obj_slot);
-                result.map_err(ServerError::from)
-            }
-        }
-    }
-}
-
-/// Resolve domain in-object ids to the services they refer to.
-fn resolve_domain_objects<'a>(
-    objects: &HashMap<i32, DomainObject>,
-    object_slots: &'a HashMap<u64, RefSlot<Box<dyn IpcService>>>,
-    ids: &[i32],
-) -> Vec<&'a dyn IpcService> {
-    ids.iter()
-        .filter_map(|id| match objects.get(id) {
-            Some(DomainObject::Object(slot_id)) => {
-                object_slots.get(slot_id).map(|slot| slot.value.as_ref())
-            }
-            _ => None,
-        })
-        .collect()
 }
 
 /// The `X` (send-static) descriptors a reply must carry for a request whose
@@ -1794,7 +2194,10 @@ mod tests {
     #[test]
     fn control_clone_of_a_sub_object_handle_shares_the_object() {
         let mut server = ServerManager::new();
-        let object_handle = server.register_object(Box::new(FnService(echo)));
+        let object_handle = server
+            .registry
+            .get_mut()
+            .register_object(Box::new(FnService(echo)));
 
         // Clone (command 4): success, with a distinct handle.
         let reply = server
@@ -2488,15 +2891,145 @@ mod tests {
     #[test]
     fn alloc_handle_skips_kernel_handle_table_range() {
         let mut server = ServerManager::new();
-        server.next_handle = 0x7FFE;
-        assert_eq!(server.alloc_handle(), 0x7FFE);
-        assert_eq!(server.alloc_handle(), 0x7FFF);
+        let reg = server.registry.get_mut();
+        reg.next_handle = 0x7FFE;
+        assert_eq!(reg.alloc_handle(), 0x7FFE);
+        assert_eq!(reg.alloc_handle(), 0x7FFF);
         // Must skip 0x8000..0x4000_0000 (KHandleTable range, including main thread 0x8000).
-        assert_eq!(server.alloc_handle(), 0x4000_0000);
-        assert_eq!(server.alloc_handle(), 0x4000_0001);
+        assert_eq!(reg.alloc_handle(), 0x4000_0000);
+        assert_eq!(reg.alloc_handle(), 0x4000_0001);
         // Wraps cleanly at 0x7FFF_FFFE without entering kernel/pseudo-handle ranges.
-        server.next_handle = 0x7FFF_FFFE;
-        assert_eq!(server.alloc_handle(), 0x7FFF_FFFE);
-        assert_eq!(server.alloc_handle(), 0x4000_0000);
+        reg.next_handle = 0x7FFF_FFFE;
+        assert_eq!(reg.alloc_handle(), 0x7FFF_FFFE);
+        assert_eq!(reg.alloc_handle(), 0x4000_0000);
+    }
+
+    /// Fine-grained per-service locking proof: two independent services wait on
+    /// a shared `Barrier(2)` inside `dispatch()`. If `ServerManager` serialized
+    /// IPC calls behind one global lock, this test would deadlock; with
+    /// per-service mutexes, both threads enter `dispatch()` concurrently, pass
+    /// the barrier together, and return valid replies.
+    #[test]
+    fn two_different_services_execute_concurrently_without_blocking() {
+        use std::sync::{Arc, Barrier};
+
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+
+        let mut server = ServerManager::new();
+        server.register_service(
+            "svc_a",
+            Box::new(FnService(move |ctx: &ServiceContext| {
+                b1.wait();
+                let x = u32::from_le_bytes(ctx.input[0..4].try_into().unwrap());
+                ServiceReply::ok((x + 10).to_le_bytes().to_vec())
+            })),
+        );
+        server.register_service(
+            "svc_b",
+            Box::new(FnService(move |ctx: &ServiceContext| {
+                b2.wait();
+                let x = u32::from_le_bytes(ctx.input[0..4].try_into().unwrap());
+                ServiceReply::ok((x + 20).to_le_bytes().to_vec())
+            })),
+        );
+
+        let ha = open(&mut server, "svc_a");
+        let hb = open(&mut server, "svc_b");
+        let server = Arc::new(server);
+
+        let sa = Arc::clone(&server);
+        let sb = Arc::clone(&server);
+        let ta = std::thread::spawn(move || {
+            let reply = sa
+                .process_shared(ha, &req(1, &5u32.to_le_bytes()))
+                .expect("svc_a reply");
+            let msg = HipcMessage::parse(&reply).unwrap();
+            assert_eq!(CmifOutHeader::parse(&msg.raw_data).unwrap().result, 0);
+            u32::from_le_bytes(msg.raw_data[16..20].try_into().unwrap())
+        });
+        let tb = std::thread::spawn(move || {
+            let reply = sb
+                .process_shared(hb, &req(1, &7u32.to_le_bytes()))
+                .expect("svc_b reply");
+            let msg = HipcMessage::parse(&reply).unwrap();
+            assert_eq!(CmifOutHeader::parse(&msg.raw_data).unwrap().result, 0);
+            u32::from_le_bytes(msg.raw_data[16..20].try_into().unwrap())
+        });
+
+        assert_eq!(ta.join().expect("svc_a thread"), 15);
+        assert_eq!(tb.join().expect("svc_b thread"), 27);
+    }
+
+    /// Cross-locking `in_objects` concurrently in opposite directions (`A(B)` on
+    /// thread 1, `B(A)` on thread 2) must never deadlock because
+    /// `dispatch_service_cells` acquires mutexes in canonical `Arc::as_ptr` order.
+    #[test]
+    fn concurrent_cross_in_objects_locks_deadlock_free() {
+        use std::sync::Arc;
+
+        struct TaggedObj(u32);
+        impl crate::sf::service::IpcService for TaggedObj {
+            fn dispatch(&mut self, _ctx: &ServiceContext) -> ServiceReply {
+                ServiceReply::ok(self.0.to_le_bytes().to_vec())
+            }
+            fn dispatch_with_in_objects(
+                &mut self,
+                _ctx: &ServiceContext,
+                in_objects: &[&dyn crate::sf::service::IpcService],
+            ) -> ServiceReply {
+                let other = in_objects
+                    .first()
+                    .and_then(|o| o.as_any())
+                    .and_then(|a| a.downcast_ref::<Self>())
+                    .map_or(0, |o| o.0);
+                ServiceReply::ok((self.0 + other).to_le_bytes().to_vec())
+            }
+            fn as_any(&self) -> Option<&dyn std::any::Any> {
+                Some(self)
+            }
+        }
+
+        let mut server = ServerManager::new();
+        server.register_service_factory("obj_a", Box::new(|| Box::new(TaggedObj(100))));
+        server.register_service_factory("obj_b", Box::new(|| Box::new(TaggedObj(200))));
+        let ha = open(&mut server, "obj_a");
+        let hb = open(&mut server, "obj_b");
+        let server = Arc::new(server);
+
+        let sa = Arc::clone(&server);
+        let sb = Arc::clone(&server);
+        let ta = std::thread::spawn(move || {
+            for _ in 0..200 {
+                let mut msg = HipcMessage {
+                    kind: 4,
+                    raw_data: cmif::build_request(1, &[]),
+                    move_handles: vec![hb],
+                    ..HipcMessage::default()
+                };
+                let out = sa.process_message_shared(ha, &mut msg, None).unwrap();
+                let parsed = HipcMessage::parse(&out.reply).unwrap();
+                let sum = u32::from_le_bytes(parsed.raw_data[16..20].try_into().unwrap());
+                assert_eq!(sum, 300);
+            }
+        });
+        let tb = std::thread::spawn(move || {
+            for _ in 0..200 {
+                let mut msg = HipcMessage {
+                    kind: 4,
+                    raw_data: cmif::build_request(1, &[]),
+                    move_handles: vec![ha],
+                    ..HipcMessage::default()
+                };
+                let out = sb.process_message_shared(hb, &mut msg, None).unwrap();
+                let parsed = HipcMessage::parse(&out.reply).unwrap();
+                let sum = u32::from_le_bytes(parsed.raw_data[16..20].try_into().unwrap());
+                assert_eq!(sum, 300);
+            }
+        });
+
+        ta.join().expect("thread A");
+        tb.join().expect("thread B");
     }
 }

@@ -27,9 +27,10 @@ use crate::ir::{Instruction, IoVariable, OperandType, StorageKind, TextureFlags}
 use crate::structured_ir::ast_node::{AstBlockType, AstNodeData, AstTextureOperationData, NodeId};
 use crate::structured_ir::definitions::IoDefinition;
 use crate::translation::aggregate_type::AggregateType;
+use crate::translation::emitter_context::Half2Flags;
 
 use super::bda::{self, BdaGlobalKind};
-use super::context::CodeGenContext;
+use super::context::{CodeGenContext, FloatRange};
 use super::io_map;
 use super::operation_result::OperationResult;
 use super::types::SamplerDeclaration;
@@ -66,6 +67,9 @@ pub fn generate(context: &mut CodeGenContext<'_>, node: NodeId) -> OperationResu
         } => {
             if inst.opcode() == Instruction::BARRIER.opcode() {
                 return gen_barrier(context, node);
+            }
+            if inst.opcode() == Instruction::SUBGROUP_BARRIER.opcode() {
+                return gen_subgroup_barrier(context, node);
             }
             dispatch(
                 context,
@@ -235,7 +239,7 @@ fn dispatch(
     } else if op == Instruction::BARRIER.opcode() {
         gen_barrier(ctx, NodeId::INVALID)
     } else if op == Instruction::SUBGROUP_BARRIER.opcode() {
-        gen_subgroup_barrier(ctx)
+        gen_subgroup_barrier(ctx, NodeId::INVALID)
     } else if op == Instruction::BIT_COUNT.opcode() {
         gen_unary_s32(ctx, sources, Module::bit_count)
     } else if op == Instruction::BITFIELD_EXTRACT_S32.opcode() {
@@ -393,7 +397,9 @@ fn dispatch(
     } else if op == Instruction::DDY.opcode() {
         gen_unary_fp32(ctx, sources, Module::d_pdy)
     } else if op == Instruction::DISCARD.opcode() {
-        ctx.module.kill().expect("kill");
+        gen_discard(ctx)
+    } else if op == Instruction::DEMOTE.opcode() {
+        ctx.module.demote_to_helper_invocation().expect("demote");
         OperationResult::INVALID
     } else if op == Instruction::DIVIDE.opcode() {
         gen_binary(
@@ -413,14 +419,18 @@ fn dispatch(
     } else if op == Instruction::EXPONENT_B2.opcode() {
         gen_unary_fp(ctx, inst, sources, Module::glsl_exp2)
     } else if op == Instruction::FSI_BEGIN.opcode() {
-        if ctx.host_capabilities.supports_fragment_shader_interlock {
+        if ctx.definitions.stage == crate::enums::ShaderStage::Fragment
+            && ctx.host_capabilities.supports_fragment_shader_interlock
+        {
             ctx.module
                 .begin_invocation_interlock_ext()
                 .expect("fsi_begin");
         }
         OperationResult::INVALID
     } else if op == Instruction::FSI_END.opcode() {
-        if ctx.host_capabilities.supports_fragment_shader_interlock {
+        if ctx.definitions.stage == crate::enums::ShaderStage::Fragment
+            && ctx.host_capabilities.supports_fragment_shader_interlock
+        {
             ctx.module.end_invocation_interlock_ext().expect("fsi_end");
         }
         OperationResult::INVALID
@@ -449,9 +459,29 @@ fn dispatch(
         gen_unary_fp(ctx, inst, sources, Module::glsl_floor)
     } else if op == Instruction::FUSED_MULTIPLY_ADD.opcode() {
         // `GLSL.std.450 Fma` is already a single-rounding fused multiply-add;
-        // skipping redundant `NoContraction` lets Intel IGC / AMD ACO / NVIDIA
-        // fold `.sat`/sign modifiers and schedule FMA freely without precision loss.
-        gen_ternary_fp_unconstrained(ctx, inst, sources, Module::glsl_fma)
+        // when `reduced_precision` is true, skipping `NoContraction` lets host
+        // compilers fold `.sat`/sign modifiers and schedule FMA freely. When
+        // full precision is required (e.g. compute-emulated mesh/geometry
+        // stages), keep `NoContraction` so drivers cannot split or reassociate
+        // FMA differently between Z-prepass and color pass.
+        if ctx.host_capabilities.reduced_precision {
+            gen_ternary_fp_unconstrained(ctx, inst, sources, Module::glsl_fma)
+        } else {
+            gen_ternary_fp(ctx, inst, sources, false, Module::glsl_fma)
+        }
+    } else if op == Instruction::HALF2_ADD.opcode() {
+        gen_half2(ctx, sources, force_precise, |module, ty, v| {
+            module.f_add(ty, v[0], v[1])
+        })
+    } else if op == Instruction::HALF2_MUL.opcode() {
+        gen_half2(ctx, sources, force_precise, |module, ty, v| {
+            module.f_mul(ty, v[0], v[1])
+        })
+    } else if op == Instruction::HALF2_FMA.opcode() {
+        // `NoContraction` follows the same rule as for `FUSED_MULTIPLY_ADD`.
+        gen_half2(ctx, sources, false, |module, ty, v| {
+            module.glsl_fma(ty, v[0], v[1], v[2])
+        })
     } else if op == Instruction::GROUP_MEMORY_BARRIER.opcode() {
         let u32_ty = ctx.type_u32();
         let scope = ctx
@@ -558,6 +588,8 @@ fn dispatch(
         gen_shuffle(ctx, sources, Module::group_non_uniform_shuffle_xor)
     } else if op == Instruction::SHUFFLE_QUAD_BROADCAST.opcode() {
         gen_shuffle(ctx, sources, Module::group_non_uniform_quad_broadcast)
+    } else if op == Instruction::SHUFFLE_QUAD_SWAP.opcode() {
+        gen_shuffle(ctx, sources, Module::group_non_uniform_quad_swap)
     } else if op == Instruction::SINE.opcode() {
         gen_unary_fp(ctx, inst, sources, Module::glsl_sin)
     } else if op == Instruction::SQUARE_ROOT.opcode() {
@@ -948,7 +980,6 @@ fn gen_ternary(
     }
 }
 
-#[allow(dead_code)]
 fn gen_ternary_fp(
     ctx: &mut CodeGenContext<'_>,
     inst: Instruction,
@@ -1117,8 +1148,47 @@ fn gen_barrier(ctx: &mut CodeGenContext<'_>, node: NodeId) -> OperationResult {
     OperationResult::INVALID
 }
 
-fn gen_subgroup_barrier(ctx: &mut CodeGenContext<'_>) -> OperationResult {
+fn gen_subgroup_barrier(ctx: &mut CodeGenContext<'_>, node: NodeId) -> OperationResult {
     let u32_ty = ctx.type_u32();
+    // On hosts without divergent barrier support (Intel and pre-Volta NVIDIA
+    // lock-step warps), a divergent `OpControlBarrier` can deadlock. Fall back
+    // to a memory-only fence unless the barrier is proven uniform in `main`.
+    if !ctx.host_capabilities.supports_shader_barrier_divergence
+        && (!ctx.is_main_function || !ctx.uniform_barriers.contains(&node))
+    {
+        if ctx.definitions.stage != crate::enums::ShaderStage::TessellationControl {
+            if ctx.shared_mem_bda_stride_bytes > 0 {
+                let dev = ctx
+                    .module
+                    .constant_bit32(u32_ty, spirv::Scope::Device as u32);
+                let sem = ctx.module.constant_bit32(
+                    u32_ty,
+                    (spirv::MemorySemantics::WORKGROUP_MEMORY
+                        | spirv::MemorySemantics::UNIFORM_MEMORY
+                        | spirv::MemorySemantics::ACQUIRE_RELEASE)
+                        .bits(),
+                );
+                ctx.module
+                    .memory_barrier(dev, sem)
+                    .expect("subgroup_memory_barrier");
+            } else {
+                let wg = ctx
+                    .module
+                    .constant_bit32(u32_ty, spirv::Scope::Workgroup as u32);
+                let sem = ctx.module.constant_bit32(
+                    u32_ty,
+                    (spirv::MemorySemantics::WORKGROUP_MEMORY
+                        | spirv::MemorySemantics::ACQUIRE_RELEASE)
+                        .bits(),
+                );
+                ctx.module
+                    .memory_barrier(wg, sem)
+                    .expect("subgroup_memory_barrier");
+            }
+        }
+        return OperationResult::INVALID;
+    }
+
     let sg = ctx
         .module
         .constant_bit32(u32_ty, spirv::Scope::Subgroup as u32);
@@ -1370,6 +1440,166 @@ fn gen_pack_half2x16(ctx: &mut CodeGenContext<'_>, sources: &[NodeId]) -> Operat
     )
 }
 
+/// Emits arithmetic on packed FP16 pairs, as `vec2<f16>` if the host has it and as
+/// `vec2<f32>` otherwise.
+///
+/// The sources are the packed operands, followed by the constant [`Half2Flags`].
+fn gen_half2(
+    ctx: &mut CodeGenContext<'_>,
+    sources: &[NodeId],
+    force_precise: bool,
+    emit: impl FnOnce(&mut Module, Word, &[Word]) -> Result<Word, spv_generator::dr::Error>,
+) -> OperationResult {
+    let (&flags, operands) = sources.split_last().expect("half2 flags");
+    let flags = Half2Flags::from_bits(ctx.arena.operand(flags).value as u32);
+    let native = ctx.host_capabilities.supports_shader_float16;
+    let float_ty = if native {
+        ctx.module.type_float(16)
+    } else {
+        ctx.type_fp32()
+    };
+    let vec2_ty = ctx.module.type_vector(float_ty, 2);
+    let u32_ty = ctx.type_u32();
+
+    let mut values = Vec::with_capacity(operands.len());
+    for (index, &operand) in operands.iter().enumerate() {
+        let mut raw = ctx.get_u32(operand);
+        let mut v = if native {
+            let v = ctx.module.bitcast(vec2_ty, raw).expect("bitcast");
+            if flags.flush() {
+                gen_half2_flush_native(ctx, v, raw)
+            } else {
+                v
+            }
+        } else {
+            if flags.flush() {
+                raw = gen_half2_flush_bits(ctx, raw);
+            }
+            ctx.module
+                .glsl_unpack_half2x16(vec2_ty, raw)
+                .expect("unpack")
+        };
+        let lanes = flags.lanes(index);
+        if lanes != Half2Flags::PACKED {
+            v = ctx
+                .module
+                .vector_shuffle(vec2_ty, v, v, lanes)
+                .expect("shuffle");
+        }
+        if flags.absolute(index) {
+            v = ctx.module.glsl_f_abs(vec2_ty, v).expect("f_abs");
+        }
+        if flags.negate(index) {
+            v = ctx.module.f_negate(vec2_ty, v).expect("f_negate");
+        }
+        values.push(v);
+    }
+
+    let mut r = emit(&mut ctx.module, vec2_ty, &values).expect("half2");
+    maybe_no_contraction(ctx, r, force_precise);
+
+    if flags.saturate() {
+        // `NMax` before `NMin`, like `gen_clamp`, so that NaN becomes zero.
+        let one_bits = if native { 0x3c00 } else { 1.0f32.to_bits() };
+        let zero = ctx.module.constant_bit32(float_ty, 0);
+        let zeros = ctx.module.constant_composite(vec2_ty, [zero, zero]);
+        let one = ctx.module.constant_bit32(float_ty, one_bits);
+        let ones = ctx.module.constant_composite(vec2_ty, [one, one]);
+        r = ctx.module.glsl_n_max(vec2_ty, r, zeros).expect("n_max");
+        r = ctx.module.glsl_n_min(vec2_ty, r, ones).expect("n_min");
+    }
+
+    let packed = if native {
+        let mut packed = ctx.module.bitcast(u32_ty, r).expect("bitcast");
+        if flags.flush() {
+            r = gen_half2_flush_native(ctx, r, packed);
+            packed = ctx.module.bitcast(u32_ty, r).expect("bitcast");
+        }
+        packed
+    } else {
+        let packed = ctx.module.glsl_pack_half2x16(u32_ty, r).expect("pack");
+        if flags.flush() {
+            gen_half2_flush_bits(ctx, packed)
+        } else {
+            packed
+        }
+    };
+    OperationResult::new(AggregateType::U32, packed)
+}
+
+/// Replaces the subnormal lanes of a `vec2<f16>`, which is `raw` as a word, with zeros of
+/// the same sign.
+///
+/// The comparison also holds on hosts that flush subnormals before they compare.
+fn gen_half2_flush_native(ctx: &mut CodeGenContext<'_>, value: Word, raw: Word) -> Word {
+    let u32_ty = ctx.type_u32();
+    let bool_ty = ctx.module.type_bool();
+    let bvec2_ty = ctx.module.type_vector(bool_ty, 2);
+    let f16_ty = ctx.module.type_float(16);
+    let vec2_ty = ctx.module.type_vector(f16_ty, 2);
+
+    let min_normal = ctx.module.constant_bit32(f16_ty, 0x0400);
+    let min_normals = ctx
+        .module
+        .constant_composite(vec2_ty, [min_normal, min_normal]);
+    let magnitude = ctx.module.glsl_f_abs(vec2_ty, value).expect("f_abs");
+    let subnormal = ctx
+        .module
+        .f_ord_less_than(bvec2_ty, magnitude, min_normals)
+        .expect("f_ord_less_than");
+
+    let sign_mask = ctx.module.constant_bit32(u32_ty, 0x8000_8000);
+    let signs = ctx.module.bitwise_and(u32_ty, raw, sign_mask).expect("and");
+    let zeros = ctx.module.bitcast(vec2_ty, signs).expect("bitcast");
+    ctx.module
+        .select(vec2_ty, subnormal, zeros, value)
+        .expect("select")
+}
+
+/// Replaces the subnormal halves of a packed pair with zeros of the same sign.
+fn gen_half2_flush_bits(ctx: &mut CodeGenContext<'_>, packed: Word) -> Word {
+    let u32_ty = ctx.type_u32();
+    let exponents = ctx.module.constant_bit32(u32_ty, 0x7c00_7c00);
+    let tops = ctx.module.constant_bit32(u32_ty, 0x8000_8000);
+    let not_mantissas = ctx.module.constant_bit32(u32_ty, 0xfc00_fc00);
+    let c_5 = ctx.module.constant_bit32(u32_ty, 5);
+    let c_15 = ctx.module.constant_bit32(u32_ty, 15);
+    let module = &mut ctx.module;
+
+    // The sum carries into the top bit of each half whose exponent is not zero, and never
+    // out of it. `(1 << 10) - 1` then makes the mantissa mask of those halves.
+    let exponent = module.bitwise_and(u32_ty, packed, exponents).expect("and");
+    let sum = module.i_add(u32_ty, exponent, exponents).expect("add");
+    let normal = module.bitwise_and(u32_ty, sum, tops).expect("and");
+    let bit_10 = module
+        .shift_right_logical(u32_ty, normal, c_5)
+        .expect("shr");
+    let bit_0 = module
+        .shift_right_logical(u32_ty, normal, c_15)
+        .expect("shr");
+    let mantissas = module.i_sub(u32_ty, bit_10, bit_0).expect("sub");
+    let keep = module
+        .bitwise_or(u32_ty, mantissas, not_mantissas)
+        .expect("or");
+    module.bitwise_and(u32_ty, packed, keep).expect("and")
+}
+
+/// Ends the invocation without writing its outputs.
+///
+/// `OpKill` leaves the derivatives of the rest of the quad undefined, so the main
+/// function demotes and returns when the host can. A helper function cannot: its
+/// caller would go on with values that the guest never computed.
+fn gen_discard(ctx: &mut CodeGenContext<'_>) -> OperationResult {
+    if ctx.uses_demote && ctx.is_main_function {
+        ctx.module.demote_to_helper_invocation().expect("demote");
+        ctx.may_have_returned = true;
+        ctx.module.ret().expect("ret");
+    } else {
+        ctx.module.kill().expect("kill");
+    }
+    OperationResult::INVALID
+}
+
 fn gen_return(
     ctx: &mut CodeGenContext<'_>,
     sources: &[NodeId],
@@ -1608,7 +1838,12 @@ fn gen_load_or_store(
     storage_kind: StorageKind,
     is_store: bool,
 ) -> OperationResult {
-    if storage_kind == StorageKind::SharedMemory && ctx.current_shared_mem_bda_base.is_some() {
+    if storage_kind == StorageKind::SharedMemory
+        && ctx.current_shared_mem_bda_base.is_some()
+        && ctx
+            .shared_mem_bda_layout
+            .contains_key(&ctx.arena.operand(sources[0]).value)
+    {
         let binding_id = ctx.arena.operand(sources[0]).value;
         let var_type = ctx.properties.shared_memories()[&binding_id].mem_type
             & AggregateType::ELEMENT_TYPE_MASK;
@@ -1668,6 +1903,20 @@ fn gen_load_or_store(
         }
     }
 
+    // `BuiltIn::HelperInvocation` keeps its initial value after a demote.
+    if ctx.uses_demote
+        && !is_store
+        && storage_kind == StorageKind::Input
+        && ctx.arena.operand(sources[0]).value == IoVariable::ThreadKill as i32
+    {
+        let bool_ty = ctx.module.type_bool();
+        let r = ctx
+            .module
+            .is_helper_invocation_ext(bool_ty)
+            .expect("is_helper_invocation_ext");
+        return OperationResult::new(AggregateType::BOOL, r);
+    }
+
     let (pointer, var_type) = get_storage_pointer(ctx, inst, sources, sources_count, storage_kind);
     if is_store {
         let val = ctx.get(var_type, sources[sources_count - 1]);
@@ -1698,7 +1947,12 @@ fn gen_atomic_mem(
     emit: AtomicFn,
 ) -> OperationResult {
     let _ = index;
-    if storage_kind == StorageKind::SharedMemory && ctx.current_shared_mem_bda_base.is_some() {
+    if storage_kind == StorageKind::SharedMemory
+        && ctx.current_shared_mem_bda_base.is_some()
+        && ctx
+            .shared_mem_bda_layout
+            .contains_key(&ctx.arena.operand(sources[0]).value)
+    {
         let binding_id = ctx.arena.operand(sources[0]).value;
         let var_type = ctx.properties.shared_memories()[&binding_id].mem_type
             & AggregateType::ELEMENT_TYPE_MASK;
@@ -1711,11 +1965,15 @@ fn gen_atomic_mem(
         let ptr = gen_shared_mem_bda_ptr(ctx, binding_id, word_idx);
         let value = ctx.get_u32(sources[sources_count - 1]);
         let u32_ty = ctx.type_u32();
-        let scope_wg = ctx
+        let scope_dev = ctx
             .module
-            .constant_bit32(u32_ty, spirv::Scope::Workgroup as u32);
-        let zero = ctx.module.constant_bit32(u32_ty, 0);
-        let raw = emit(&mut ctx.module, u32_ty, ptr, scope_wg, zero, value).expect("smem atomic");
+            .constant_bit32(u32_ty, spirv::Scope::Device as u32);
+        let sem = ctx.module.constant_bit32(
+            u32_ty,
+            (spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::UNIFORM_MEMORY)
+                .bits(),
+        );
+        let raw = emit(&mut ctx.module, u32_ty, ptr, scope_dev, sem, value).expect("smem atomic");
         let typed = ctx.bitcast_if_needed(var_type, AggregateType::U32, raw);
         return OperationResult::new(var_type, typed);
     }
@@ -1723,12 +1981,19 @@ fn gen_atomic_mem(
     let (ptr, var_type) = get_storage_pointer(ctx, inst, sources, sources_count, storage_kind);
     let value = ctx.get(var_type, sources[sources_count - 1]);
     let u32_ty = ctx.type_u32();
-    let one = ctx.module.constant_bit32(u32_ty, 1);
-    let zero = ctx.module.constant_bit32(u32_ty, 0);
+    let scope = if storage_kind == StorageKind::SharedMemory {
+        spirv::Scope::Workgroup as u32
+    } else {
+        spirv::Scope::Device as u32
+    };
+    let scope_id = ctx.module.constant_bit32(u32_ty, scope);
+    let zero = ctx
+        .module
+        .constant_bit32(u32_ty, spirv::MemorySemantics::NONE.bits());
     let rt = ctx.get_type(var_type, 1);
     OperationResult::new(
         var_type,
-        emit(&mut ctx.module, rt, ptr, one, zero, value).expect("atomic"),
+        emit(&mut ctx.module, rt, ptr, scope_id, zero, value).expect("atomic"),
     )
 }
 
@@ -1741,7 +2006,12 @@ fn gen_atomic_mem_cas(
     index: i32,
 ) -> OperationResult {
     let _ = index;
-    if storage_kind == StorageKind::SharedMemory && ctx.current_shared_mem_bda_base.is_some() {
+    if storage_kind == StorageKind::SharedMemory
+        && ctx.current_shared_mem_bda_base.is_some()
+        && ctx
+            .shared_mem_bda_layout
+            .contains_key(&ctx.arena.operand(sources[0]).value)
+    {
         let binding_id = ctx.arena.operand(sources[0]).value;
         let var_type = ctx.properties.shared_memories()[&binding_id].mem_type
             & AggregateType::ELEMENT_TYPE_MASK;
@@ -1755,13 +2025,23 @@ fn gen_atomic_mem_cas(
         let value0 = ctx.get_u32(sources[sources_count - 2]);
         let value1 = ctx.get_u32(sources[sources_count - 1]);
         let u32_ty = ctx.type_u32();
-        let scope_wg = ctx
+        let scope_dev = ctx
             .module
-            .constant_bit32(u32_ty, spirv::Scope::Workgroup as u32);
-        let zero = ctx.module.constant_bit32(u32_ty, 0);
+            .constant_bit32(u32_ty, spirv::Scope::Device as u32);
+        let eq_sem = ctx.module.constant_bit32(
+            u32_ty,
+            (spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::UNIFORM_MEMORY)
+                .bits(),
+        );
+        // `VUID-StandaloneSpirv-UnequalMemorySemantics-10875` forbids `Release`
+        // or `AcquireRelease` on the unequal path of `OpAtomicCompareExchange`.
+        let neq_sem = ctx.module.constant_bit32(
+            u32_ty,
+            (spirv::MemorySemantics::ACQUIRE | spirv::MemorySemantics::UNIFORM_MEMORY).bits(),
+        );
         let raw = ctx
             .module
-            .atomic_compare_exchange(u32_ty, ptr, scope_wg, zero, zero, value1, value0)
+            .atomic_compare_exchange(u32_ty, ptr, scope_dev, eq_sem, neq_sem, value1, value0)
             .expect("smem cas");
         let typed = ctx.bitcast_if_needed(var_type, AggregateType::U32, raw);
         return OperationResult::new(var_type, typed);
@@ -1771,12 +2051,19 @@ fn gen_atomic_mem_cas(
     let value0 = ctx.get(var_type, sources[sources_count - 2]);
     let value1 = ctx.get(var_type, sources[sources_count - 1]);
     let u32_ty = ctx.type_u32();
-    let one = ctx.module.constant_bit32(u32_ty, 1);
-    let zero = ctx.module.constant_bit32(u32_ty, 0);
+    let scope = if storage_kind == StorageKind::SharedMemory {
+        spirv::Scope::Workgroup as u32
+    } else {
+        spirv::Scope::Device as u32
+    };
+    let scope_id = ctx.module.constant_bit32(u32_ty, scope);
+    let zero = ctx
+        .module
+        .constant_bit32(u32_ty, spirv::MemorySemantics::NONE.bits());
     let rt = ctx.get_type(var_type, 1);
     let r = ctx
         .module
-        .atomic_compare_exchange(rt, ptr, one, zero, zero, value1, value0)
+        .atomic_compare_exchange(rt, ptr, scope_id, zero, zero, value1, value0)
         .expect("cas");
     OperationResult::new(var_type, r)
 }
@@ -2430,6 +2717,178 @@ fn gen_image_store(
     OperationResult::INVALID
 }
 
+/// Maximum magnitude considered [`FloatRange::Bounded`] (`2^32`), chosen so
+/// a single `+`, `-`, `*`, or `fma` of bounded operands (`<= 2^64 + 2^32`)
+/// cannot overflow `f32::MAX` (`~3.4e38`) to `±Inf` or produce `NaN`.
+const FINITE_BOUNDED_LIMIT: f32 = 4_294_967_296.0;
+
+/// Returns `Some(range)` when `node` evaluated as FP32 is provably finite
+/// (never `NaN` or `±Inf`). Conservative: returns `None` for arbitrary inputs,
+/// buffer/texture loads, divisions, non-SSA locals, and function calls.
+#[allow(clippy::too_many_lines)]
+pub fn fp32_finite_bound(ctx: &CodeGenContext<'_>, node: NodeId) -> Option<FloatRange> {
+    match ctx.arena.get(node) {
+        AstNodeData::Operand(o) => match o.op_type {
+            OperandType::Constant => {
+                let f = f32::from_bits(o.value as u32);
+                if !f.is_finite() {
+                    None
+                } else if f.abs() <= FINITE_BOUNDED_LIMIT {
+                    Some(FloatRange::Bounded)
+                } else {
+                    Some(FloatRange::Finite)
+                }
+            }
+            OperandType::Undefined => Some(FloatRange::Bounded),
+            OperandType::LocalVariable => ctx.get_finite_fp32_ssa_local(node),
+            _ => None,
+        },
+        AstNodeData::Operation {
+            inst,
+            storage_kind,
+            sources,
+            sources_count,
+            ..
+        } => {
+            let opc = inst.opcode();
+            let srcs = &sources[..(*sources_count).min(sources.len())];
+
+            if opc == Instruction::CONVERT_S32_TO_FP32.opcode()
+                || opc == Instruction::CONVERT_U32_TO_FP32.opcode()
+            {
+                return Some(FloatRange::Bounded);
+            }
+
+            if opc == Instruction::LOAD.opcode() && *storage_kind == StorageKind::Input {
+                // `gl_FragCoord.x` / `.y` are hardware pixel centers in `[0.5, maxFbSize]`.
+                // User-defined fragment inputs can carry NaN from vertex shaders and are rejected.
+                if srcs.len() >= 2 {
+                    let var_is_frag_coord = matches!(
+                        ctx.arena.get(srcs[0]),
+                        AstNodeData::Operand(o)
+                            if o.op_type == OperandType::Constant
+                                && o.value == IoVariable::FragmentCoord as i32
+                    );
+                    let comp_is_xy = matches!(
+                        ctx.arena.get(srcs[1]),
+                        AstNodeData::Operand(o)
+                            if o.op_type == OperandType::Constant && (o.value == 0 || o.value == 1)
+                    );
+                    if var_is_frag_coord && comp_is_xy {
+                        return Some(FloatRange::Bounded);
+                    }
+                }
+                return None;
+            }
+
+            if !inst.contains(Instruction::FP32) {
+                return None;
+            }
+
+            if opc == Instruction::CLAMP.opcode() && srcs.len() >= 3 {
+                // `gen_clamp` emits `NMin(NMax(a, lo), hi)`, which turns NaN and
+                // ±Inf into finite values whenever both bounds are finite.
+                let lo = fp32_finite_bound(ctx, srcs[1])?;
+                let hi = fp32_finite_bound(ctx, srcs[2])?;
+                return Some(lo.min(hi));
+            }
+
+            if (opc == Instruction::ABSOLUTE.opcode()
+                || opc == Instruction::NEGATE.opcode()
+                || opc == Instruction::FLOOR.opcode()
+                || opc == Instruction::CEILING.opcode()
+                || opc == Instruction::ROUND.opcode()
+                || opc == Instruction::TRUNCATE.opcode())
+                && !srcs.is_empty()
+            {
+                return fp32_finite_bound(ctx, srcs[0]);
+            }
+
+            if (opc == Instruction::SINE.opcode() || opc == Instruction::COSINE.opcode())
+                && !srcs.is_empty()
+            {
+                let _ = fp32_finite_bound(ctx, srcs[0])?;
+                return Some(FloatRange::Bounded);
+            }
+
+            if (opc == Instruction::MINIMUM.opcode() || opc == Instruction::MAXIMUM.opcode())
+                && srcs.len() >= 2
+            {
+                if let (Some(a), Some(b)) = (
+                    fp32_finite_bound(ctx, srcs[0]),
+                    fp32_finite_bound(ctx, srcs[1]),
+                ) {
+                    return Some(a.min(b));
+                }
+                // Recognize `NMin(NMax(x, lo), hi)` and `NMax(NMin(x, hi), lo)`.
+                let other_opc = if opc == Instruction::MINIMUM.opcode() {
+                    Instruction::MAXIMUM.opcode()
+                } else {
+                    Instruction::MINIMUM.opcode()
+                };
+                for (outer_bound_idx, inner_idx) in [(1usize, 0usize), (0usize, 1usize)] {
+                    if let Some(outer_b) = fp32_finite_bound(ctx, srcs[outer_bound_idx]) {
+                        if let AstNodeData::Operation {
+                            inst: inner_inst,
+                            sources: inner_srcs,
+                            sources_count: inner_cnt,
+                            ..
+                        } = ctx.arena.get(srcs[inner_idx])
+                        {
+                            if inner_inst.contains(Instruction::FP32)
+                                && inner_inst.opcode() == other_opc
+                            {
+                                let isrcs = &inner_srcs[..(*inner_cnt).min(inner_srcs.len())];
+                                if isrcs.len() >= 2 {
+                                    if let Some(inner_b) = fp32_finite_bound(ctx, isrcs[0])
+                                        .or_else(|| fp32_finite_bound(ctx, isrcs[1]))
+                                    {
+                                        return Some(outer_b.min(inner_b));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return None;
+            }
+
+            if opc == Instruction::CONDITIONAL_SELECT.opcode() && srcs.len() >= 3 {
+                let t = fp32_finite_bound(ctx, srcs[1])?;
+                let f = fp32_finite_bound(ctx, srcs[2])?;
+                return Some(t.min(f));
+            }
+
+            if (opc == Instruction::ADD.opcode()
+                || opc == Instruction::SUBTRACT.opcode()
+                || opc == Instruction::MULTIPLY.opcode())
+                && srcs.len() >= 2
+            {
+                let a = fp32_finite_bound(ctx, srcs[0])?;
+                let b = fp32_finite_bound(ctx, srcs[1])?;
+                if a == FloatRange::Bounded && b == FloatRange::Bounded {
+                    return Some(FloatRange::Finite);
+                }
+                return None;
+            }
+
+            if opc == Instruction::FUSED_MULTIPLY_ADD.opcode() && srcs.len() >= 3 {
+                let a = fp32_finite_bound(ctx, srcs[0])?;
+                let b = fp32_finite_bound(ctx, srcs[1])?;
+                let c = fp32_finite_bound(ctx, srcs[2])?;
+                if a == FloatRange::Bounded && b == FloatRange::Bounded && c == FloatRange::Bounded
+                {
+                    return Some(FloatRange::Finite);
+                }
+                return None;
+            }
+
+            None
+        }
+        _ => None,
+    }
+}
+
 fn gen_lod(
     ctx: &mut CodeGenContext<'_>,
     sources: &[NodeId],
@@ -2446,6 +2905,7 @@ fn gen_lod(
 
     let p_coords = assemble_fp_coords(ctx, sources, &mut si, p_count);
 
+    ctx.require_capability(spirv::Capability::ImageQuery);
     let result_type = ctx.module.type_vector(fp32_ty, 2);
     let packed = ctx
         .module
@@ -2496,7 +2956,10 @@ fn gen_texture_sample(
     let fp32_ty = ctx.type_fp32();
     let s32_ty = ctx.type_s32();
 
-    // Assemble coordinate vector
+    // Assemble coordinate vector and track provably-finite FP32 components so
+    // we can skip redundant `OpIsNan` + `OpSelect` UV guards.
+    let mut non_finite_count: usize = 0;
+    let mut single_non_finite_idx: usize = 0;
     let mut p_coords = if p_count > 1 {
         let mut elems = Vec::with_capacity(p_count);
         for i in 0..p_count {
@@ -2506,15 +2969,31 @@ fn gen_texture_sample(
                 if int_coords {
                     elems.push(arr_idx);
                 } else {
+                    // `OpConvertSToF` from 32-bit int is always finite in `[-2^31, 2^31]`.
                     elems.push(ctx.module.convert_s_to_f(fp32_ty, arr_idx).expect("conv"));
                 }
             } else if int_coords {
                 elems.push(ctx.get(AggregateType::S32, sources[si]));
                 si += 1;
             } else {
-                elems.push(ctx.get(AggregateType::FP32, sources[si]));
+                let coord_node = sources[si];
                 si += 1;
+                if fp32_finite_bound(ctx, coord_node).is_none() {
+                    non_finite_count += 1;
+                    single_non_finite_idx = i;
+                }
+                elems.push(ctx.get(AggregateType::FP32, coord_node));
             }
+        }
+        if !int_coords && non_finite_count == 1 {
+            let zero_scalar = ctx.module.constant_bit32(fp32_ty, 0_f32.to_bits());
+            let bool_ty = ctx.module.type_bool();
+            let raw = elems[single_non_finite_idx];
+            let is_nan = ctx.module.is_nan(bool_ty, raw).expect("is_nan");
+            elems[single_non_finite_idx] = ctx
+                .module
+                .select(fp32_ty, is_nan, zero_scalar, raw)
+                .expect("select");
         }
         let coord_elem_ty = if int_coords { s32_ty } else { fp32_ty };
         let vec_type = ctx.module.type_vector(coord_elem_ty, p_count as u32);
@@ -2526,14 +3005,21 @@ fn gen_texture_sample(
         si += 1;
         v
     } else {
-        let v = ctx.get(AggregateType::FP32, sources[si]);
+        let coord_node = sources[si];
         si += 1;
-        v
+        if fp32_finite_bound(ctx, coord_node).is_none() {
+            non_finite_count = 1;
+        }
+        ctx.get(AggregateType::FP32, coord_node)
     };
 
     // Sanitize NaN floating-point texture coordinates to 0.0 (mirrors Ryubing
     // 1.4.8 `Instructions.cs:1244-1259`, preventing undefined sampler NaN behavior).
-    if !int_coords {
+    // Skip when all components are provably finite; when `p_count > 1` and only
+    // a single lane may be NaN, that scalar lane was already sanitized above.
+    let needs_vec_nan_guard =
+        !int_coords && ((p_count == 1 && non_finite_count > 0) || non_finite_count >= 2);
+    if needs_vec_nan_guard {
         let nf_type = if p_count > 1 {
             ctx.module.type_vector(fp32_ty, p_count as u32)
         } else {
@@ -2596,18 +3082,24 @@ fn gen_texture_sample(
     }
 
     // Offsets
-    let (offsets, offsets_are_const): (Option<Vec<Word>>, bool) = if has_offset {
-        let (v, is_const) = assemble_int_offset_vector(ctx, sources, &mut si, coords_count);
-        (Some(vec![v]), is_const)
-    } else if has_offsets {
-        let (o0, c0) = assemble_int_offset_vector(ctx, sources, &mut si, coords_count);
-        let (o1, c1) = assemble_int_offset_vector(ctx, sources, &mut si, coords_count);
-        let (o2, c2) = assemble_int_offset_vector(ctx, sources, &mut si, coords_count);
-        let (o3, c3) = assemble_int_offset_vector(ctx, sources, &mut si, coords_count);
-        (Some(vec![o0, o1, o2, o3]), c0 && c1 && c2 && c3)
-    } else {
-        (None, true)
-    };
+    let (offsets, offsets_are_const, offsets_in_base_range): (Option<Vec<Word>>, bool, bool) =
+        if has_offset {
+            let (v, is_const, in_base) =
+                assemble_int_offset_vector(ctx, sources, &mut si, coords_count);
+            (Some(vec![v]), is_const, in_base)
+        } else if has_offsets {
+            let (o0, c0, b0) = assemble_int_offset_vector(ctx, sources, &mut si, coords_count);
+            let (o1, c1, b1) = assemble_int_offset_vector(ctx, sources, &mut si, coords_count);
+            let (o2, c2, b2) = assemble_int_offset_vector(ctx, sources, &mut si, coords_count);
+            let (o3, c3, b3) = assemble_int_offset_vector(ctx, sources, &mut si, coords_count);
+            (
+                Some(vec![o0, o1, o2, o3]),
+                c0 && c1 && c2 && c3,
+                b0 && b1 && b2 && b3,
+            )
+        } else {
+            (None, true, true)
+        };
 
     // LOD bias
     if has_lod_bias {
@@ -2664,14 +3156,19 @@ fn gen_texture_sample(
         if let Some(ref off) = offsets {
             if offsets_are_const {
                 operands_mask |= spirv::ImageOperands::CONST_OFFSET;
+                if is_gather && !offsets_in_base_range {
+                    ctx.require_capability(spirv::Capability::ImageGatherExtended);
+                }
             } else {
                 operands_mask |= spirv::ImageOperands::OFFSET;
+                ctx.require_capability(spirv::Capability::ImageGatherExtended);
             }
             operands_list.push(Operand::IdRef(off[0]));
         }
     } else if has_offsets {
         if let Some(ref off) = offsets {
             operands_mask |= spirv::ImageOperands::CONST_OFFSETS;
+            ctx.require_capability(spirv::Capability::ImageGatherExtended);
             let u32_ty = ctx.type_u32();
             let iv2 = ctx.module.type_vector(s32_ty, 2);
             let four = ctx.module.constant_bit32(u32_ty, 4);
@@ -2817,6 +3314,7 @@ fn gen_texture_query_samples(
             mark_non_uniform(ctx, image);
         }
     }
+    ctx.require_capability(spirv::Capability::ImageQuery);
     let s32_ty = ctx.type_s32();
     let r = ctx
         .module
@@ -2833,9 +3331,66 @@ fn gen_texture_query_size(
     index: i32,
     tex_data: &AstTextureOperationData,
 ) -> OperationResult {
-    let mut si: usize = 0;
     let pair = SetBindingPair::new(tex_data.set, tex_data.binding);
     let declaration = ctx.samplers[&pair];
+    let sampler_type = ctx.samplers_types[&pair];
+    let has_lod = !sampler_type.is_multisample()
+        && sampler_type.base_type() != crate::enums::SamplerType::TEXTURE_BUFFER.bits();
+
+    let base = crate::enums::SamplerType::from_bits(sampler_type.base_type());
+    let dimensions = if base.bits() == crate::enums::SamplerType::TEXTURE_CUBE.bits() {
+        2
+    } else {
+        sampler_type.dimensions() as i32
+    };
+    let dim_count = dimensions + i32::from(sampler_type.is_array());
+    let s32_ty = ctx.type_s32();
+
+    // Reuse dominating `OpImageQuerySize`/`OpImageQuerySizeLod` vector results
+    // across coordinate axes (`.x`, `.y`, `.z`) for the same texture & LOD.
+    let cache_key = if index == 3 {
+        None
+    } else {
+        let is_separate_indexed = tex_data.sampler_binding >= 0
+            && ctx.samplers[&SetBindingPair::new(tex_data.sampler_set, tex_data.sampler_binding)]
+                .is_indexed;
+        let idx_node = if declaration.is_indexed {
+            Some(sources[0])
+        } else {
+            None
+        };
+        let lod_si = usize::from(declaration.is_indexed) + usize::from(is_separate_indexed);
+        let lod_node = if has_lod { Some(sources[lod_si]) } else { None };
+        let is_cheap = |n: NodeId| match ctx.arena.get(n) {
+            AstNodeData::Operand(o) => {
+                o.op_type == OperandType::Constant
+                    || (o.op_type == OperandType::LocalVariable && ctx.is_ssa_local(n))
+            }
+            _ => false,
+        };
+        if idx_node.is_none_or(is_cheap) && lod_node.is_none_or(is_cheap) {
+            let idx_word = idx_node.map(|n| ctx.get(AggregateType::S32, n));
+            let lod_word = lod_node.map(|n| ctx.get_s32(n));
+            Some((pair, idx_word, lod_word))
+        } else {
+            None
+        }
+    };
+
+    if let Some(key) = cache_key {
+        if let Some(cached) = ctx.get_cached_tex_size(key) {
+            let final_result = if dim_count == 1 {
+                cached
+            } else {
+                ctx.module
+                    .composite_extract(s32_ty, cached, [index as u32])
+                    .expect("extract")
+            };
+            return OperationResult::new(AggregateType::S32, final_result);
+        }
+    }
+
+    let mut si: usize = 0;
     let (mut image, non_uniform_image) =
         load_sampled_image(ctx, tex_data, declaration, sources, &mut si);
     if tex_data.sampler_binding >= 0 || !declaration.is_plain_image {
@@ -2848,9 +3403,10 @@ fn gen_texture_query_size(
         }
     }
 
+    ctx.require_capability(spirv::Capability::ImageQuery);
+
     // index == 3 => query levels count
     if index == 3 {
-        let s32_ty = ctx.type_s32();
         let r = ctx
             .module
             .image_query_levels(s32_ty, image)
@@ -2858,20 +3414,6 @@ fn gen_texture_query_size(
         return OperationResult::new(AggregateType::S32, r);
     }
 
-    let sampler_pair = SetBindingPair::new(tex_data.set, tex_data.binding);
-    let sampler_type = ctx.samplers_types[&sampler_pair];
-    let has_lod = !sampler_type.is_multisample()
-        && sampler_type.base_type() != crate::enums::SamplerType::TEXTURE_BUFFER.bits();
-
-    let base = crate::enums::SamplerType::from_bits(sampler_type.base_type());
-    let dimensions = if base.bits() == crate::enums::SamplerType::TEXTURE_CUBE.bits() {
-        2
-    } else {
-        sampler_type.dimensions() as i32
-    };
-    let dim_count = dimensions + i32::from(sampler_type.is_array());
-
-    let s32_ty = ctx.type_s32();
     let result_type = if dim_count == 1 {
         s32_ty
     } else {
@@ -2888,6 +3430,10 @@ fn gen_texture_query_size(
             .image_query_size(result_type, image)
             .expect("size")
     };
+
+    if let Some(key) = cache_key {
+        ctx.cache_tex_size(key, result);
+    }
 
     let final_result = if dim_count == 1 {
         result
@@ -3046,17 +3592,23 @@ fn assemble_int_offset_vector(
     sources: &[NodeId],
     si: &mut usize,
     count: usize,
-) -> (Word, bool) {
+) -> (Word, bool, bool) {
     if count > 1 {
         let mut elems = Vec::with_capacity(count);
         let mut all_const = true;
+        let mut in_base_range = true;
         for _ in 0..count {
             let src = sources[*si];
-            if !matches!(
-                ctx.arena.get(src),
-                AstNodeData::Operand(op) if op.op_type == OperandType::Constant
-            ) {
-                all_const = false;
+            match ctx.arena.get(src) {
+                AstNodeData::Operand(op) if op.op_type == OperandType::Constant => {
+                    if !(-8..=7).contains(&op.value) {
+                        in_base_range = false;
+                    }
+                }
+                _ => {
+                    all_const = false;
+                    in_base_range = false;
+                }
             }
             elems.push(ctx.get(AggregateType::S32, src));
             *si += 1;
@@ -3070,16 +3622,18 @@ fn assemble_int_offset_vector(
                 .composite_construct(vec_type, &elems)
                 .expect("cc_offset")
         };
-        (word, all_const)
+        (word, all_const, in_base_range)
     } else {
         let src = sources[*si];
-        let is_const = matches!(
-            ctx.arena.get(src),
-            AstNodeData::Operand(op) if op.op_type == OperandType::Constant
-        );
+        let (is_const, in_base_range) = match ctx.arena.get(src) {
+            AstNodeData::Operand(op) if op.op_type == OperandType::Constant => {
+                (true, (-8..=7).contains(&op.value))
+            }
+            _ => (false, false),
+        };
         let v = ctx.get(AggregateType::S32, src);
         *si += 1;
-        (v, is_const)
+        (v, is_const, in_base_range)
     }
 }
 

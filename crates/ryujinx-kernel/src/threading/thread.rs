@@ -5,7 +5,9 @@
 //! fields the scheduler needs; the full guest register context is added with CPU
 //! integration in Phase 6.
 
+use std::any::Any;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use super::ThreadId;
 use super::thread_context::KThreadContext;
@@ -14,6 +16,65 @@ use super::wait_result::{WaitKind, WaitResultSlot};
 
 /// Lowest (numerically highest) valid priority.
 pub const LOWEST_PRIORITY: usize = 63;
+
+/// Inline capacity for [`HeldMutexSet`]: threads rarely own more than 4
+/// simultaneously contended mutexes.
+const INLINE_HELD_MUTEXES: usize = 4;
+
+/// Compact per-thread set of contended mutex guest addresses currently owned by
+/// a thread, making `update_priority_inheritance` O(deg) instead of scanning
+/// every kernel mutex.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HeldMutexSet {
+    inline: [u64; INLINE_HELD_MUTEXES],
+    inline_len: u8,
+    overflow: Vec<u64>,
+}
+
+impl HeldMutexSet {
+    pub(crate) fn insert(&mut self, addr: u64) {
+        let len = usize::from(self.inline_len);
+        if self.inline[..len].contains(&addr) || self.overflow.contains(&addr) {
+            return;
+        }
+        if len < INLINE_HELD_MUTEXES {
+            self.inline[len] = addr;
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(addr);
+        }
+    }
+
+    pub(crate) fn remove(&mut self, addr: u64) {
+        let len = usize::from(self.inline_len);
+        if let Some(pos) = self.inline[..len].iter().position(|&a| a == addr) {
+            let last = len - 1;
+            self.inline[pos] = self.inline[last];
+            if let Some(promoted) = self.overflow.pop() {
+                self.inline[last] = promoted;
+            } else {
+                self.inline_len -= 1;
+            }
+            return;
+        }
+        if let Some(pos) = self.overflow.iter().position(|&a| a == addr) {
+            self.overflow.swap_remove(pos);
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.inline_len == 0
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = u64> + '_ {
+        let len = usize::from(self.inline_len);
+        self.inline[..len]
+            .iter()
+            .copied()
+            .chain(self.overflow.iter().copied())
+    }
+}
 
 /// A schedulable thread.
 #[allow(clippy::struct_excessive_bools)]
@@ -81,6 +142,17 @@ pub struct KThread {
     pub(crate) wait_kind: WaitKind,
     /// Host-side mailbox its waker publishes the wait result to, if attached.
     pub(crate) wait_result_slot: Option<Arc<WaitResultSlot>>,
+    /// Contended mutex guest addresses currently owned by this thread (PI).
+    pub(crate) held_contended_mutexes: HeldMutexSet,
+    /// Mutex guest address this thread is currently blocked waiting on, if any.
+    pub(crate) waiting_mutex: Option<u64>,
+    /// Opaque host-runtime thread state attached by the executor so scheduler
+    /// reconciliation reads per-thread wake/preemption handles with zero extra
+    /// locks while holding `KernelContext`.
+    pub(crate) host_data: Option<Arc<dyn Any + Send + Sync>>,
+    /// Lock-free mirror of `base_priority` (`u8::MAX` while pinned) enabling the
+    /// executor's zero-lock no-op `svcSetThreadPriority(SELF, same_prio)` path.
+    pub(crate) cached_base_prio: Option<Arc<AtomicU8>>,
 }
 
 impl KThread {
@@ -127,6 +199,10 @@ impl KThread {
             pinned_saved_affinity_mask: 1u64 << preferred_core,
             wait_kind: WaitKind::Plain,
             wait_result_slot: None,
+            held_contended_mutexes: HeldMutexSet::default(),
+            waiting_mutex: None,
+            host_data: None,
+            cached_base_prio: None,
         }
     }
 
@@ -134,5 +210,18 @@ impl KThread {
     #[must_use]
     pub const fn is_runnable(&self) -> bool {
         self.sched_state.is_runnable()
+    }
+
+    /// Publishes `base_priority` (or `u8::MAX` while preemption-pinned) to the
+    /// attached lock-free cache, if any.
+    pub(crate) fn sync_cached_base_prio(&self) {
+        if let Some(ref slot) = self.cached_base_prio {
+            let val = if self.is_pinned {
+                u8::MAX
+            } else {
+                u8::try_from(self.base_priority).unwrap_or(u8::MAX)
+            };
+            slot.store(val, Ordering::Release);
+        }
     }
 }

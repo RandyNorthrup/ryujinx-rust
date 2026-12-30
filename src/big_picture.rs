@@ -297,6 +297,10 @@ pub enum BigPictureCommand {
     ToggleJoycon2Mouse,
     /// Toggle Dark / Light Switch 2 theme.
     ToggleTheme,
+    /// Check for updates, install an available verified update, or open the release page.
+    UpdateAction,
+    /// Toggle automatic startup update checks (`check_updates_on_startup`).
+    ToggleAutoCheckUpdates,
     /// Rescan configured game library directories.
     RefreshLibrary,
     /// Refresh connected host gamepads.
@@ -308,7 +312,28 @@ pub enum BigPictureCommand {
 /// Number of selectable rows inside the Game Options overlay.
 const GAME_OPTIONS_COUNT: usize = 9;
 /// Number of selectable rows inside the Quick Settings overlay.
-const QUICK_SETTINGS_COUNT: usize = 10;
+const QUICK_SETTINGS_COUNT: usize = 12;
+
+/// Live update status summary displayed inside Big Picture Mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BigPictureUpdateInfo {
+    /// Concise status indicator (`"Up to date"`, `"Checking..."`, `"Update v0.6.0 available!"`, `"Installing..."`).
+    pub status_indicator: String,
+    /// Controller-navigable row label in Quick Settings (`"Check for Updates"`, `"Install Update vX.Y.Z & Restart"`, or `"Open Release Page"`).
+    pub action_label: String,
+    /// Optional short badge displayed in the Switch 2 HOME top status bar when an update is ready or installing.
+    pub top_badge: Option<String>,
+}
+
+impl Default for BigPictureUpdateInfo {
+    fn default() -> Self {
+        Self {
+            status_indicator: "Up to date".to_owned(),
+            action_label: "Check for Updates".to_owned(),
+            top_badge: None,
+        }
+    }
+}
 
 /// Interactive state machine for Switch 2 Big Picture Mode.
 #[derive(Debug, Clone)]
@@ -742,7 +767,9 @@ impl BigPictureState {
                 5 => Some(BigPictureCommand::ToggleAutoPerfTune),
                 6 => Some(BigPictureCommand::ToggleJoycon2Mouse),
                 7 => Some(BigPictureCommand::ToggleTheme),
-                8 => Some(BigPictureCommand::RefreshLibrary),
+                8 => Some(BigPictureCommand::UpdateAction),
+                9 => Some(BigPictureCommand::ToggleAutoCheckUpdates),
+                10 => Some(BigPictureCommand::RefreshLibrary),
                 _ => {
                     self.overlay = BigPictureOverlay::None;
                     None
@@ -958,6 +985,8 @@ pub struct BigPictureViewProps<'a, M> {
     pub brand_logo: &'a image::Handle,
     /// Connected host gamepad display names.
     pub connected_gamepads: &'a [String],
+    /// Live application update status and Quick Settings action label.
+    pub update_info: BigPictureUpdateInfo,
     /// Status footer message from the shell.
     pub status: &'a str,
     /// Message constructor when clicking a carousel card at filtered index `usize`.
@@ -1000,7 +1029,7 @@ pub fn view_big_picture<'a, M: Clone + 'a>(props: &BigPictureViewProps<'a, M>) -
     };
 
     // 1. Switch 2 Top Status Bar
-    let top_bar = row![
+    let mut top_bar = row![
         row![
             container(image(props.brand_logo.clone()).width(40).height(40))
                 .padding(4)
@@ -1018,8 +1047,9 @@ pub fn view_big_picture<'a, M: Clone + 'a>(props: &BigPictureViewProps<'a, M>) -
                     .size(16)
                     .color(pal.text_primary),
                 text(format!(
-                    "SwitchEmu v{}  •  {} ({} titles)",
+                    "SwitchEmu v{}  •  {}  •  {} ({} titles)",
                     env!("CARGO_PKG_VERSION"),
+                    props.update_info.status_indicator,
                     props.state.filter.label(),
                     filtered.len()
                 ))
@@ -1031,25 +1061,31 @@ pub fn view_big_picture<'a, M: Clone + 'a>(props: &BigPictureViewProps<'a, M>) -
         .spacing(12)
         .align_y(Alignment::Center),
         container(row![]).width(Length::Fill),
-        status_pill(mode_label, pal.cyan_accent, pal),
-        status_pill(pad_label, pal.coral_accent, pal),
-        status_pill(time_str, pal.text_primary, pal),
-        button(text("Desktop (F11)").size(12).color(pal.text_primary))
-            .padding([6, 12])
-            .style(move |_, _| button::Style {
-                background: Some(Background::Color(pal.surface_elevated)),
-                text_color: pal.text_primary,
-                border: Border {
-                    color: pal.border,
-                    width: 1.0,
-                    radius: 16.0.into(),
-                },
-                ..button::Style::default()
-            })
-            .on_press((props.on_nav)(NavAction::ToggleDesktop)),
     ]
     .spacing(10)
     .align_y(Alignment::Center);
+    if let Some(ref badge) = props.update_info.top_badge {
+        top_bar = top_bar.push(status_pill(badge.clone(), pal.coral_accent, pal));
+    }
+    let top_bar = top_bar
+        .push(status_pill(mode_label, pal.cyan_accent, pal))
+        .push(status_pill(pad_label, pal.coral_accent, pal))
+        .push(status_pill(time_str, pal.text_primary, pal))
+        .push(
+            button(text("Desktop (F11)").size(12).color(pal.text_primary))
+                .padding([6, 12])
+                .style(move |_, _| button::Style {
+                    background: Some(Background::Color(pal.surface_elevated)),
+                    text_color: pal.text_primary,
+                    border: Border {
+                        color: pal.border,
+                        width: 1.0,
+                        radius: 16.0.into(),
+                    },
+                    ..button::Style::default()
+                })
+                .on_press((props.on_nav)(NavAction::ToggleDesktop)),
+        );
 
     // 2. Center Body: Active Modal Overlay OR Switch 2 Hero Carousel
     let center: Element<'a, M> = match props.state.overlay {
@@ -1603,13 +1639,26 @@ fn render_quick_settings_overlay<'a, M: Clone + 'a>(
                 "Switch 2 Light"
             }
         ),
+        props.update_info.action_label.clone(),
+        format!(
+            "Auto-Check Updates on Startup: {}",
+            if props.config.check_updates_on_startup {
+                "ON"
+            } else {
+                "OFF"
+            }
+        ),
         "Rescan Game Library".to_owned(),
         "Close Quick Settings".to_owned(),
     ];
 
     render_overlay_card(
         "Quick Settings",
-        "All changes save immediately to Config.json",
+        &format!(
+            "SwitchEmu v{}  •  {}  •  All changes save to Config.json",
+            env!("CARGO_PKG_VERSION"),
+            props.update_info.status_indicator
+        ),
         &rows,
         props.state.overlay_index,
         props.on_overlay_row,
@@ -1708,11 +1757,12 @@ fn render_overlay_card<'a, M: Clone + 'a>(
     on_row: fn(usize) -> M,
     pal: Switch2Palette,
 ) -> Element<'a, M> {
+    let row_pad_v: u16 = if rows.len() > 10 { 7 } else { 10 };
     let mut list = column![
         text(title.to_owned()).size(22).color(pal.text_primary),
         text(subtitle.to_owned()).size(12).color(pal.text_muted),
     ]
-    .spacing(8);
+    .spacing(if rows.len() > 10 { 6 } else { 8 });
 
     for (i, label) in rows.iter().enumerate() {
         let is_sel = i == focused_idx;
@@ -1726,7 +1776,7 @@ fn render_overlay_card<'a, M: Clone + 'a>(
                 pal.text_primary
             }))
             .width(Length::Fill)
-            .padding([10, 16])
+            .padding([row_pad_v, 16])
             .style(move |_, _| button::Style {
                 background: Some(Background::Color(bg)),
                 text_color: pal.text_primary,
@@ -1915,6 +1965,18 @@ mod tests {
         assert_eq!(
             st.handle_nav(NavAction::Confirm, &games, &favs),
             Some(BigPictureCommand::ToggleDocked)
+        );
+
+        // Quick Settings rows 8 and 9 expose UpdateAction and ToggleAutoCheckUpdates.
+        st.overlay_index = 8;
+        assert_eq!(
+            st.handle_nav(NavAction::Confirm, &games, &favs),
+            Some(BigPictureCommand::UpdateAction)
+        );
+        st.overlay_index = 9;
+        assert_eq!(
+            st.handle_nav(NavAction::Confirm, &games, &favs),
+            Some(BigPictureCommand::ToggleAutoCheckUpdates)
         );
 
         // Star on GitHub dock item opens the repository directly with no popup/overlay.

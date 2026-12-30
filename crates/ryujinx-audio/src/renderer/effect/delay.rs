@@ -10,6 +10,7 @@
 //! [`delay_line`](super::delay_line).
 
 use super::delay_line::DelayLine;
+use crate::renderer::dsp::math::madd;
 
 /// The renderer scales delay I/O by this factor internally (matches the Switch).
 const INTERNAL_GAIN: f32 = 64.0;
@@ -147,9 +148,11 @@ impl DelayEffect {
     /// One-channel low-pass-and-store: filters `pre_feedback` into the delay line
     /// of channel `ch`. Mirrors C# `DelayState.UpdateLowPassFilter` per channel.
     fn low_pass_store(&mut self, ch: usize, pre_feedback: f32) {
-        let low_pass = self
-            .low_pass_feedback_gain
-            .mul_add(self.low_pass_z[ch], pre_feedback * self.low_pass_base_gain);
+        let low_pass = madd(
+            self.low_pass_feedback_gain,
+            self.low_pass_z[ch],
+            pre_feedback * self.low_pass_base_gain,
+        );
         self.low_pass_z[ch] = low_pass;
         self.lines[ch].update(low_pass);
     }
@@ -197,27 +200,30 @@ impl DelayEffect {
             ];
             // Quad (FL, FR, RL, RR): adjacent pair cross-coupling matching Switch DelayCommand.
             let pre = [
-                input[0].mul_add(
+                madd(
+                    input[0],
                     in_gain,
-                    base.mul_add(delayed[0], cross * (delayed[1] + delayed[2])),
+                    madd(base, delayed[0], cross * (delayed[1] + delayed[2])),
                 ),
-                input[1].mul_add(
+                madd(
+                    input[1],
                     in_gain,
-                    base.mul_add(delayed[1], cross * (delayed[0] + delayed[3])),
+                    madd(base, delayed[1], cross * (delayed[0] + delayed[3])),
                 ),
-                input[2].mul_add(
+                madd(
+                    input[2],
                     in_gain,
-                    base.mul_add(delayed[2], cross * (delayed[0] + delayed[3])),
+                    madd(base, delayed[2], cross * (delayed[0] + delayed[3])),
                 ),
-                input[3].mul_add(
+                madd(
+                    input[3],
                     in_gain,
-                    base.mul_add(delayed[3], cross * (delayed[1] + delayed[2])),
+                    madd(base, delayed[3], cross * (delayed[1] + delayed[2])),
                 ),
             ];
             for ch in 0..4 {
                 self.low_pass_store(ch, pre[ch]);
-                channels[ch][i] =
-                    input[ch].mul_add(dry_gain, delayed[ch] * out_gain) / INTERNAL_GAIN;
+                channels[ch][i] = madd(input[ch], dry_gain, delayed[ch] * out_gain) / INTERNAL_GAIN;
             }
         }
     }
@@ -246,31 +252,35 @@ impl DelayEffect {
                 (4, 5, 2, 3)
             };
             let mut pre = [0.0f32; 6];
-            pre[0] = input[0].mul_add(
+            pre[0] = madd(
+                input[0],
                 in_gain,
-                base.mul_add(delayed[0], cross * (delayed[fc] + delayed[rl])),
+                madd(base, delayed[0], cross * (delayed[fc] + delayed[rl])),
             );
-            pre[1] = input[1].mul_add(
+            pre[1] = madd(
+                input[1],
                 in_gain,
-                base.mul_add(delayed[1], cross * (delayed[fc] + delayed[rr])),
+                madd(base, delayed[1], cross * (delayed[fc] + delayed[rr])),
             );
-            pre[fc] = input[fc].mul_add(
+            pre[fc] = madd(
+                input[fc],
                 in_gain,
-                base.mul_add(delayed[fc], cross * (delayed[0] + delayed[1])),
+                madd(base, delayed[fc], cross * (delayed[0] + delayed[1])),
             );
-            pre[lfe] = input[lfe].mul_add(in_gain, raw_fb * delayed[lfe]);
-            pre[rl] = input[rl].mul_add(
+            pre[lfe] = madd(input[lfe], in_gain, raw_fb * delayed[lfe]);
+            pre[rl] = madd(
+                input[rl],
                 in_gain,
-                base.mul_add(delayed[rl], cross * (delayed[0] + delayed[rr])),
+                madd(base, delayed[rl], cross * (delayed[0] + delayed[rr])),
             );
-            pre[rr] = input[rr].mul_add(
+            pre[rr] = madd(
+                input[rr],
                 in_gain,
-                base.mul_add(delayed[rr], cross * (delayed[1] + delayed[rl])),
+                madd(base, delayed[rr], cross * (delayed[1] + delayed[rl])),
             );
             for ch in 0..6 {
                 self.low_pass_store(ch, pre[ch]);
-                channels[ch][i] =
-                    input[ch].mul_add(dry_gain, delayed[ch] * out_gain) / INTERNAL_GAIN;
+                channels[ch][i] = madd(input[ch], dry_gain, delayed[ch] * out_gain) / INTERNAL_GAIN;
             }
         }
     }
@@ -286,9 +296,9 @@ impl DelayEffect {
             let input = *sample * INTERNAL_GAIN;
             let delayed = self.lines[0].read();
             // Mono: raw feedback gain, no cross-channel mixing.
-            let pre_feedback = input.mul_add(in_gain, delayed * feedback);
+            let pre_feedback = madd(input, in_gain, delayed * feedback);
             self.low_pass_store(0, pre_feedback);
-            *sample = input.mul_add(dry_gain, delayed * out_gain) / INTERNAL_GAIN;
+            *sample = madd(input, dry_gain, delayed * out_gain) / INTERNAL_GAIN;
         }
     }
 
@@ -305,13 +315,21 @@ impl DelayEffect {
             let delayed = [self.lines[0].read(), self.lines[1].read()];
 
             // Stereo: a 2x2 feedback matrix (base on the diagonal, cross off).
-            let pre_l = input[0].mul_add(in_gain, base.mul_add(delayed[0], cross * delayed[1]));
-            let pre_r = input[1].mul_add(in_gain, base.mul_add(delayed[1], cross * delayed[0]));
+            let pre_l = madd(
+                input[0],
+                in_gain,
+                madd(base, delayed[0], cross * delayed[1]),
+            );
+            let pre_r = madd(
+                input[1],
+                in_gain,
+                madd(base, delayed[1], cross * delayed[0]),
+            );
             self.low_pass_store(0, pre_l);
             self.low_pass_store(1, pre_r);
 
-            *l = input[0].mul_add(dry_gain, delayed[0] * out_gain) / INTERNAL_GAIN;
-            *r = input[1].mul_add(dry_gain, delayed[1] * out_gain) / INTERNAL_GAIN;
+            *l = madd(input[0], dry_gain, delayed[0] * out_gain) / INTERNAL_GAIN;
+            *r = madd(input[1], dry_gain, delayed[1] * out_gain) / INTERNAL_GAIN;
         }
     }
 }

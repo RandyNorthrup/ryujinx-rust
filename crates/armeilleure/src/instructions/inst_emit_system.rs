@@ -56,12 +56,11 @@ pub fn emit_mrs(ctx: &mut ArmEmitterContext) {
         0b11_011_1101_0000_011 => emit_get_tpidrro_el0(ctx),
         0b11_011_1101_0000_101 => emit_get_tpidr2_el0(ctx),
         0b11_011_1110_0000_000 => {
-            // CNTFRQ_EL0
+            // CNTFRQ_EL0 -- fast readonly field load from NativeContext (zero extern C call).
             #[allow(clippy::cast_possible_wrap)]
-            let fn_addr = ctx
+            let result = ctx
                 .ctx
-                .const_i64(native_interface::get_cntfrq_el0 as *const () as usize as i64);
-            let result = ctx.ctx.call(fn_addr, OperandType::I64, &[]);
+                .load_context_readonly(OperandType::I64, NativeContext::cntfrq_offset() as i64);
             set_int_or_zr(ctx, rt as i32, result);
         }
         0b11_011_1110_0000_001 => {

@@ -490,6 +490,9 @@ impl<R: Renderer + 'static> TwodClass<R> {
             && dst_x2 == dst_info.width
             && dst_y2 == dst_info.height
             && (scale - dst_scale).abs() <= f32::EPSILON;
+        if use_bitwise_copy_to {
+            src_texture.prepare_host_copy_to(&dst_texture);
+        }
         src_texture.with_host_texture(|src_host| {
             if let Some(src_host) = src_host {
                 dst_texture.with_host_texture(|dst_host| {

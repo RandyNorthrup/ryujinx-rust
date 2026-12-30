@@ -20,7 +20,7 @@ use crate::decoders::block::Block;
 use crate::decoders::decoded_program::FunctionType;
 use crate::decoders::inst_op::InstOp;
 use crate::descriptors::SetBindingPair;
-use crate::enums::{SamplerType, TextureFormat};
+use crate::enums::{SamplerType, TargetLanguage, TextureFormat};
 use crate::gpu_accessor::GpuAccessor;
 use crate::ir::texture_flags::TextureFlags;
 use crate::ir::{
@@ -40,6 +40,101 @@ use crate::translation::translation_options::TranslationOptions;
 pub const IR_FALSE: i32 = 0;
 /// Boolean true in the IR (all bits set).
 pub const IR_TRUE: i32 = -1;
+
+// ---------------------------------------------------------------------------
+// Packed half modifiers
+// ---------------------------------------------------------------------------
+
+/// Modifiers of a `HALF2_ADD`, `HALF2_MUL` or `HALF2_FMA`, which has them as its last
+/// source.
+///
+/// Operand `i` has the four bits from `4 * i`: the halves that its low and high lanes
+/// read, the absolute value and the negation. The modifiers of the result follow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Half2Flags(u32);
+
+impl Half2Flags {
+    /// Lanes of an operand that is used as it is.
+    pub const PACKED: [u32; 2] = [0, 1];
+
+    const OPERAND_BITS: usize = 4;
+    const ABSOLUTE: u32 = 1 << 2;
+    const NEGATE: u32 = 1 << 3;
+    const SATURATE: u32 = 1 << 12;
+    const FLUSH: u32 = 1 << 13;
+
+    /// Decodes the flags source of an operation.
+    #[must_use]
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    /// The flags source of an operation.
+    #[must_use]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Sets the modifiers of an operand. The negation comes after the absolute value.
+    #[must_use]
+    pub const fn with_operand(self, index: usize, lanes: [u32; 2], abs: bool, neg: bool) -> Self {
+        let mut bits = (lanes[0] & 1) | ((lanes[1] & 1) << 1);
+        if abs {
+            bits |= Self::ABSOLUTE;
+        }
+        if neg {
+            bits |= Self::NEGATE;
+        }
+        Self(self.0 | (bits << (index * Self::OPERAND_BITS)))
+    }
+
+    /// Sets whether the result is clamped to `0.0..=1.0`, with NaN as zero.
+    #[must_use]
+    pub const fn with_saturate(self, saturate: bool) -> Self {
+        Self(self.0 | if saturate { Self::SATURATE } else { 0 })
+    }
+
+    /// Sets whether subnormal operands and results become zeros of the same sign.
+    #[must_use]
+    pub const fn with_flush(self, flush: bool) -> Self {
+        Self(self.0 | if flush { Self::FLUSH } else { 0 })
+    }
+
+    /// The half that each lane of an operand reads.
+    #[must_use]
+    pub const fn lanes(self, index: usize) -> [u32; 2] {
+        let bits = self.operand(index);
+        [bits & 1, (bits >> 1) & 1]
+    }
+
+    /// Whether the absolute value of an operand is used.
+    #[must_use]
+    pub const fn absolute(self, index: usize) -> bool {
+        self.operand(index) & Self::ABSOLUTE != 0
+    }
+
+    /// Whether an operand is negated.
+    #[must_use]
+    pub const fn negate(self, index: usize) -> bool {
+        self.operand(index) & Self::NEGATE != 0
+    }
+
+    /// Whether the result is clamped to `0.0..=1.0`.
+    #[must_use]
+    pub const fn saturate(self) -> bool {
+        self.0 & Self::SATURATE != 0
+    }
+
+    /// Whether subnormal operands and results become zeros of the same sign.
+    #[must_use]
+    pub const fn flush(self) -> bool {
+        self.0 & Self::FLUSH != 0
+    }
+
+    const fn operand(self, index: usize) -> u32 {
+        self.0 >> (index * Self::OPERAND_BITS)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Operand factory helpers (equivalent to C# OperandHelper)
@@ -238,6 +333,14 @@ impl EmitterContext {
         self.gpu_accessor
             .as_deref()
             .expect("GpuAccessor not set on EmitterContext")
+    }
+
+    /// Whether the host has native FP16 arithmetic (`false` if accessor is unset).
+    #[must_use]
+    pub fn supports_shader_float16(&self) -> bool {
+        self.gpu_accessor
+            .as_ref()
+            .is_some_and(|g| g.query_host_supports_shader_float16())
     }
 
     /// Logs a message through the GPU accessor (no-op if accessor is unset).
@@ -681,6 +784,24 @@ impl EmitterContext {
     /// Discard fragment.
     pub fn discard(&mut self) -> Option<Operand> {
         self.add(Instruction::DISCARD, None, &[])
+    }
+
+    /// Discard fragment on a path that other fragments of the quad may skip.
+    ///
+    /// Demotes to a helper invocation when the host can, so the derivatives and
+    /// implicit LODs of the rest of the quad stay defined. The demoted fragment
+    /// then runs the code that follows, which must be valid for it to execute.
+    pub fn discard_conditional(&mut self) -> Option<Operand> {
+        let can_demote = self.options.target_language == TargetLanguage::Spirv
+            && self
+                .gpu_accessor
+                .as_deref()
+                .is_some_and(GpuAccessor::query_host_supports_demote_to_helper_invocation);
+        if can_demote {
+            self.add(Instruction::DEMOTE, None, &[])
+        } else {
+            self.discard()
+        }
     }
 
     // -- Geometry -----------------------------------------------------------
@@ -1277,6 +1398,30 @@ impl EmitterContext {
     pub fn pack_half_2x16(&mut self, a: Operand, b: Operand) -> Operand {
         let d = local();
         self.add(Instruction::PACK_HALF_2X16, Some(d), &[a, b]);
+        d
+    }
+
+    /// Adds two packed FP16 pairs.
+    pub fn half2_add(&mut self, a: Operand, b: Operand, flags: Half2Flags) -> Operand {
+        let d = local();
+        let flags = const_val(flags.bits() as i32);
+        self.add(Instruction::HALF2_ADD, Some(d), &[a, b, flags]);
+        d
+    }
+
+    /// Multiplies two packed FP16 pairs.
+    pub fn half2_mul(&mut self, a: Operand, b: Operand, flags: Half2Flags) -> Operand {
+        let d = local();
+        let flags = const_val(flags.bits() as i32);
+        self.add(Instruction::HALF2_MUL, Some(d), &[a, b, flags]);
+        d
+    }
+
+    /// Fused multiply-add of three packed FP16 pairs.
+    pub fn half2_fma(&mut self, a: Operand, b: Operand, c: Operand, flags: Half2Flags) -> Operand {
+        let d = local();
+        let flags = const_val(flags.bits() as i32);
+        self.add(Instruction::HALF2_FMA, Some(d), &[a, b, c, flags]);
         d
     }
 
@@ -1924,7 +2069,7 @@ impl EmitterContext {
                     let alpha_pass_label = label();
 
                     self.branch_if_true(alpha_pass_label, alpha_pass);
-                    self.discard();
+                    self.discard_conditional();
                     self.mark_label(alpha_pass_label);
                 }
             }
@@ -2216,7 +2361,7 @@ impl EmitterContext {
 
         let end_label = label();
         self.branch_if_true(end_label, opaque);
-        self.discard();
+        self.discard_conditional();
         self.mark_label(end_label);
     }
 
@@ -2461,5 +2606,103 @@ impl EmitterContext {
             sources.to_vec(),
         );
         self.operations.push(IrNode::TextureOp(Box::new(op)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decoders::inst_name::InstName;
+    use crate::decoders::inst_props::InstProps;
+    use crate::instructions::{ampere, inst_emit_flow_control};
+
+    struct DemoteAccessor;
+
+    impl GpuAccessor for DemoteAccessor {
+        fn get_code(&self, _address: u64, _minimum_size: i32) -> &[u64] {
+            &[]
+        }
+
+        fn create_constant_buffer_binding(&self, index: i32) -> SetBindingPair {
+            SetBindingPair::new(0, index)
+        }
+
+        fn create_image_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+            SetBindingPair::new(0, 0)
+        }
+
+        fn create_storage_buffer_binding(&self, index: i32) -> SetBindingPair {
+            SetBindingPair::new(0, index)
+        }
+
+        fn create_texture_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+            SetBindingPair::new(0, 0)
+        }
+
+        fn query_sampler_array_length_from_pool(&self) -> i32 {
+            0
+        }
+
+        fn query_texture_array_length_from_buffer(&self, _slot: i32) -> i32 {
+            0
+        }
+
+        fn query_texture_array_length_from_pool(&self) -> i32 {
+            0
+        }
+
+        fn query_host_supports_demote_to_helper_invocation(&self) -> bool {
+            true
+        }
+    }
+
+    /// The `DISCARD` and `DEMOTE` operations that `emit` adds for `op`.
+    fn discards(
+        op: InstOp,
+        language: TargetLanguage,
+        emit: fn(&mut EmitterContext),
+    ) -> Vec<Instruction> {
+        let mut context = EmitterContext::new();
+        context.set_gpu_accessor(Arc::new(DemoteAccessor));
+        context.options.target_language = language;
+        context.curr_op = op;
+        emit(&mut context);
+        context
+            .get_operations()
+            .iter()
+            .filter_map(|node| node.as_operation().map(|op| op.inst))
+            .filter(|&inst| inst == Instruction::DISCARD || inst == Instruction::DEMOTE)
+            .collect()
+    }
+
+    #[test]
+    fn only_conditional_kills_demote() {
+        const PT: u64 = 7;
+        let ampere_kill =
+            |guard: u64, source: u64| ampere::get_op(0, 0x95b | (guard << 12), source << 23);
+        let maxwell_kil = |guard: u64, inverted: bool| {
+            let raw = (0xe330_u64 << 48) | (u64::from(inverted) << 19) | (guard << 16) | 0xf;
+            InstOp::new(0, raw, InstName::Kil, InstProps::NONE)
+        };
+        let demote = vec![Instruction::DEMOTE];
+        let discard = vec![Instruction::DISCARD];
+
+        let spirv = TargetLanguage::Spirv;
+        assert_eq!(
+            discards(ampere_kill(PT, PT), spirv, ampere::a_kill),
+            discard
+        );
+        assert_eq!(discards(ampere_kill(0, PT), spirv, ampere::a_kill), demote);
+        assert_eq!(discards(ampere_kill(PT, 2), spirv, ampere::a_kill), demote);
+
+        let kil = inst_emit_flow_control::kil;
+        assert_eq!(discards(maxwell_kil(PT, false), spirv, kil), discard);
+        assert_eq!(discards(maxwell_kil(0, false), spirv, kil), demote);
+        assert_eq!(discards(maxwell_kil(0, true), spirv, kil), demote);
+
+        // GLSL has no instruction to demote with.
+        let glsl = TargetLanguage::Glsl;
+        assert_eq!(discards(ampere_kill(0, PT), glsl, ampere::a_kill), discard);
+        assert_eq!(discards(maxwell_kil(0, false), glsl, kil), discard);
     }
 }

@@ -8,20 +8,190 @@
 //! and transform feedback offsets.
 
 use crate::engine::types::SbDescriptor;
-use crate::memory::bda_page_table::BdaPageTable;
+use crate::memory::bda_page_table::BdaPageTables;
 use crate::memory::buffer_cache::BufferCache;
 use crate::memory::buffer_updater::{BufferUpdater, get_element_mut};
 use crate::memory::memory_manager::MemoryManager;
 use ryujinx_graphics_gal::enums::BufferAccess;
-use ryujinx_graphics_gal::{BufferHandle, Renderer};
+use ryujinx_graphics_gal::{BufferAssignment, BufferHandle, Pipeline, Renderer};
 use ryujinx_graphics_shader::constants::{
     FIELD_SIZE, RENDER_SCALE_MAX_COUNT, SupportBuffer, Vector4,
 };
 use std::mem;
 use std::sync::Arc;
 
+/// Number of 4-byte (1-word) generation counters covering the 2048-byte
+/// Ampere hardware root table (`c[24..31]`, 512 32-bit words).
+pub const ROOT_TABLE_GEN_WORDS: usize = crate::constants::AMPERE_ROOT_TABLE_BYTES / 4;
+
+/// 512-bit bitmask covering every 4-byte word of the 2048-byte Ampere hardware
+/// root table (`c[24..31]`).
+pub type RtWordMask = [u64; ROOT_TABLE_GEN_WORDS / 64];
+
+/// Empty [`RtWordMask`] selecting zero root-table words.
+pub const RT_WORDS_NONE: RtWordMask = [0; ROOT_TABLE_GEN_WORDS / 64];
+
+/// Full [`RtWordMask`] selecting all 512 root-table words.
+pub const RT_WORDS_ALL: RtWordMask = [u64::MAX; ROOT_TABLE_GEN_WORDS / 64];
+
+/// Returns an [`RtWordMask`] selecting the single 4-byte root-table word `word`,
+/// or [`RT_WORDS_ALL`] if `word` is out of bounds.
+#[inline]
+#[must_use]
+pub const fn rt_word_bit(word: usize) -> RtWordMask {
+    if word < ROOT_TABLE_GEN_WORDS {
+        let mut mask = RT_WORDS_NONE;
+        mask[word >> 6] = 1u64 << (word & 63);
+        mask
+    } else {
+        RT_WORDS_ALL
+    }
+}
+
+/// Returns an [`RtWordMask`] selecting the half-open 4-byte word range
+/// `[start_word, start_word + word_count)`, or [`RT_WORDS_ALL`] on empty or
+/// out-of-bounds ranges.
+#[inline]
+#[must_use]
+pub const fn rt_word_range(start_word: usize, word_count: usize) -> RtWordMask {
+    let Some(end_word) = start_word.checked_add(word_count) else {
+        return RT_WORDS_ALL;
+    };
+    if word_count == 0 || end_word > ROOT_TABLE_GEN_WORDS {
+        return RT_WORDS_ALL;
+    }
+    let mut mask = RT_WORDS_NONE;
+    let mut word = start_word;
+    while word < end_word {
+        mask[word >> 6] |= 1u64 << (word & 63);
+        word += 1;
+    }
+    mask
+}
+
+/// Bitwise OR of two [`RtWordMask`]s.
+#[inline]
+#[must_use]
+pub const fn rt_word_or(a: RtWordMask, b: RtWordMask) -> RtWordMask {
+    [
+        a[0] | b[0],
+        a[1] | b[1],
+        a[2] | b[2],
+        a[3] | b[3],
+        a[4] | b[4],
+        a[5] | b[5],
+        a[6] | b[6],
+        a[7] | b[7],
+    ]
+}
+
+/// Returns `true` when `mask` selects zero root-table words.
+#[inline]
+#[must_use]
+pub const fn rt_word_is_zero(mask: RtWordMask) -> bool {
+    (mask[0] | mask[1] | mask[2] | mask[3] | mask[4] | mask[5] | mask[6] | mask[7]) == 0
+}
+
+/// Returns `true` when `mask` selects all 512 root-table words.
+#[inline]
+#[must_use]
+pub const fn rt_word_is_all(mask: RtWordMask) -> bool {
+    (mask[0] & mask[1] & mask[2] & mask[3] & mask[4] & mask[5] & mask[6] & mask[7]) == u64::MAX
+}
+
+/// Folds the per-4-byte root-table word generations selected by `rt_mask` into
+/// one compact `u64` stamp.
+#[inline]
+#[must_use]
+#[allow(clippy::cast_lossless)]
+pub const fn fold_rt_word_stamp(
+    rt_mask: RtWordMask,
+    root_table_gen: u64,
+    word_gens: Option<&[u32; ROOT_TABLE_GEN_WORDS]>,
+) -> u64 {
+    if rt_word_is_zero(rt_mask) {
+        return 0;
+    }
+    if rt_word_is_all(rt_mask) {
+        return root_table_gen;
+    }
+    let Some(word_gens) = word_gens else {
+        return root_table_gen;
+    };
+    let mut h = 0x517C_C1B7_2722_0A95u64;
+    let mut total_bits = 0u32;
+    let mut single_word = 0usize;
+    let mut lane = 0usize;
+    while lane < 8 {
+        let mut m = rt_mask[lane];
+        if m != 0 {
+            total_bits += m.count_ones();
+            let base = lane << 6;
+            if total_bits == 1 {
+                single_word = base | (m.trailing_zeros() as usize);
+            }
+            while m != 0 {
+                let w = base | (m.trailing_zeros() as usize);
+                m &= m - 1;
+                h = (h
+                    ^ (word_gens[w] as u64)
+                        .wrapping_add((w as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+                .wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                h ^= h >> 27;
+            }
+        }
+        lane += 1;
+    }
+    if total_bits == 1 {
+        return word_gens[single_word] as u64;
+    }
+    h
+}
+
+/// Folds the per-4-byte root-table word generations at the pre-extracted sorted
+/// `word_indices` (`< ROOT_TABLE_GEN_WORDS`, or sentinel `u16::MAX` for all
+/// words) into one compact `u64` stamp matching [`fold_rt_word_stamp`].
+#[inline]
+#[must_use]
+pub fn fold_rt_word_indices(
+    word_indices: &[u16],
+    root_table_gen: u64,
+    word_gens: &[u32; ROOT_TABLE_GEN_WORDS],
+) -> u64 {
+    match word_indices {
+        [] => 0,
+        &[w] => {
+            let idx = usize::from(w);
+            if idx < ROOT_TABLE_GEN_WORDS {
+                u64::from(word_gens[idx])
+            } else {
+                root_table_gen
+            }
+        }
+        _ => {
+            let mut h = 0x517C_C1B7_2722_0A95u64;
+            for &w in word_indices {
+                let idx = usize::from(w);
+                if idx >= ROOT_TABLE_GEN_WORDS {
+                    return root_table_gen;
+                }
+                h = (h ^ u64::from(word_gens[idx])
+                    .wrapping_add((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+                .wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                h ^= h >> 27;
+            }
+            h
+        }
+    }
+}
+
 /// Size of one `i32` in bytes.
 const SIZEOF_INT: i32 = mem::size_of::<i32>() as i32;
+
+/// Number of live address-space BDA page tables retained before
+/// `BdaPageTables::make_room` can evict an active table (matches
+/// `bda_page_table::MAX_ADDRESS_SPACES`).
+const MAX_TRACKED_BDA_ADDRESS_SPACES: usize = 8;
 
 /// Support buffer data updater.
 ///
@@ -30,13 +200,38 @@ const SIZEOF_INT: i32 = mem::size_of::<i32>() as i32;
 pub struct SupportBufferUpdater {
     updater: BufferUpdater,
     data: SupportBuffer,
-    bda_page_table: BdaPageTable,
+    /// This is shared by all channels, whose address spaces may differ.
+    bda_page_tables: BdaPageTables,
+    /// Distinct [`MemoryManager::id`]s currently known to have a live BDA page
+    /// table without eviction risk.
+    bda_known_mm_ids: [u64; MAX_TRACKED_BDA_ADDRESS_SPACES],
+    /// Number of valid entries in `bda_known_mm_ids`.
+    bda_known_mm_count: u8,
+    /// Monotonic generation bumped whenever `bda_page_tables` is disposed or
+    /// sees more than [`MAX_TRACKED_BDA_ADDRESS_SPACES`] distinct address spaces
+    /// (allowing `BdaPageTables::make_room` to evict a live table).
+    bda_evict_gen: u64,
     /// Streaming ring uploader for the Ampere (`NVC797`) hardware root table
     /// (`c[24..31]`, 8 x 256-byte push-constant blocks).
     root_table_updater: BufferUpdater,
     /// CPU mirror of the 8 Ampere hardware root tables (`2048` bytes), shared
     /// with its snapshots until the next write.
     root_table_data: Arc<[u8; crate::constants::AMPERE_ROOT_TABLE_BYTES]>,
+    /// What the root table was when it was last uploaded, if `is_root_table_uploaded`.
+    /// Words that were changed back since then do not have to be uploaded.
+    root_table_uploaded: Box<[u8; crate::constants::AMPERE_ROOT_TABLE_BYTES]>,
+    /// Whether the host has `root_table_uploaded` bound.
+    is_root_table_uploaded: bool,
+    /// Advances whenever a word of `root_table_data` changes.
+    root_table_generation: u64,
+    /// Per-4-byte (1-word) generations covering `root_table_data` so per-draw
+    /// push-constant updates to one word (e.g. a matrix or uniform scalar) do
+    /// not invalidate Tier-1 settled texture/image handles or SSBO pointers
+    /// stored in neighboring words — even within the same 16-byte chunk.
+    ///
+    /// Narrowed to `u32` (2 KiB total, 32 cache lines) with wrapping-safe
+    /// non-zero increments after initialization.
+    root_table_word_gens: [u32; ROOT_TABLE_GEN_WORDS],
     /// Selected Ampere root table index (`0..8`) from `NVC797_SET_ROOT_TABLE_SELECTOR`.
     root_table_index: usize,
     /// Current byte offset (`0..256`) within `root_table_index`, auto-incremented by
@@ -44,6 +239,11 @@ pub struct SupportBufferUpdater {
     root_table_offset: usize,
     /// Whether this channel has activated the Ampere root table (`is_ampere` or root-table writes).
     root_table_active: bool,
+    /// Monotonic 256-byte-aligned high-water byte offset written into
+    /// `root_table_data` across the session (capped at `AMPERE_ROOT_TABLE_BYTES`),
+    /// allowing `commit` to upload only `0..root_table_high_water` while
+    /// preserving the zero-tail invariant across wrapped ring slots.
+    root_table_high_water: usize,
     /// Uniform buffer binding of the root table, resolved from the (immutable)
     /// host capabilities by the first upload.
     root_table_binding: Option<i32>,
@@ -80,12 +280,20 @@ impl SupportBufferUpdater {
                 bda_page_table_addr: Vector4::default(),
                 shared_mem_scratch_addr: Vector4::default(),
             },
-            bda_page_table: BdaPageTable::new(),
+            bda_page_tables: BdaPageTables::default(),
+            bda_known_mm_ids: [0; MAX_TRACKED_BDA_ADDRESS_SPACES],
+            bda_known_mm_count: 0,
+            bda_evict_gen: 0,
             root_table_updater: BufferUpdater::new(),
             root_table_data: Arc::new([0u8; crate::constants::AMPERE_ROOT_TABLE_BYTES]),
+            root_table_uploaded: Box::new([0u8; crate::constants::AMPERE_ROOT_TABLE_BYTES]),
+            is_root_table_uploaded: false,
+            root_table_generation: 0,
+            root_table_word_gens: [0; ROOT_TABLE_GEN_WORDS],
             root_table_index: 0,
             root_table_offset: 0,
             root_table_active: false,
+            root_table_high_water: 0,
             root_table_binding: None,
             shared_mem_scratch_handle: BufferHandle::NULL,
             shared_mem_scratch_bda: 0,
@@ -245,6 +453,23 @@ impl SupportBufferUpdater {
         }
     }
 
+    /// Returns the currently programmed 64-bit host `VkDeviceAddress` of the
+    /// BDA 2-level page-table L1 directory.
+    #[inline]
+    #[must_use]
+    pub fn bda_page_table_address(&self) -> u64 {
+        (u64::from(self.data.bda_page_table_addr.y) << 32)
+            | u64::from(self.data.bda_page_table_addr.x)
+    }
+
+    /// Generation bumped whenever an active address space's BDA page table may
+    /// have been evicted or disposed.
+    #[inline]
+    #[must_use]
+    pub const fn bda_evict_generation(&self) -> u64 {
+        self.bda_evict_gen
+    }
+
     /// Sets the 64-bit host `VkDeviceAddress` of the BDA 2-level page-table L1 directory.
     pub const fn set_bda_page_table_address(&mut self, addr: u64) {
         let lo = addr as u32;
@@ -292,16 +517,84 @@ impl SupportBufferUpdater {
     /// Handles `NVC797_LOAD_ROOT_TABLE` (`0x0508`): writes one 32-bit push-constant
     /// word to the selected Ampere root table and advances the byte offset by 4.
     pub fn load_root_table_word(&mut self, word: u32) {
+        self.load_root_table_words(&[word]);
+    }
+
+    /// Handles consecutive writes to `NVC797_LOAD_ROOT_TABLE`, like
+    /// [`Self::load_root_table_word`] for each of `words`. Those past the end of the
+    /// selected table are dropped.
+    ///
+    /// Games load whole tables of which most words stay the same, so only what differs
+    /// is written and marked dirty.
+    pub fn load_root_table_words(&mut self, words: &[u32]) {
+        const WORD_SIZE: usize = mem::size_of::<u32>();
+        const STRIDE: usize = crate::constants::AMPERE_ROOT_TABLE_STRIDE;
+
         self.ensure_root_table_initialized();
-        if self.root_table_offset + 4 <= crate::constants::AMPERE_ROOT_TABLE_STRIDE {
-            let base = self.root_table_index * crate::constants::AMPERE_ROOT_TABLE_STRIDE
-                + self.root_table_offset;
-            let bytes = word.to_le_bytes();
-            if self.root_table_data[base..base + 4] != bytes {
-                Arc::make_mut(&mut self.root_table_data)[base..base + 4].copy_from_slice(&bytes);
-                self.root_table_updater.mark_dirty(base as i32, 4);
+        let room = (STRIDE - self.root_table_offset) / WORD_SIZE;
+        let words = &words[..words.len().min(room)];
+        let base = self.root_table_index * STRIDE + self.root_table_offset;
+        self.root_table_offset += words.len() * WORD_SIZE;
+
+        let is_changed = |(known, word): (&[u8], &u32)| *known != word.to_le_bytes();
+        let mut known = self.root_table_data[base..base + words.len() * WORD_SIZE]
+            .chunks_exact(WORD_SIZE)
+            .zip(words);
+        let Some(first) = known.clone().position(is_changed) else {
+            return;
+        };
+        let end = known.rposition(is_changed).unwrap_or(first) + 1;
+
+        let start_offset = base + first * WORD_SIZE;
+        let end_offset = base + end * WORD_SIZE;
+        // Only copies the table if a snapshot of it is still in use.
+        let table = &mut Arc::make_mut(&mut self.root_table_data)[start_offset..end_offset];
+        let start_word = start_offset >> 2;
+        for (i, (bytes, word)) in table
+            .chunks_exact_mut(WORD_SIZE)
+            .zip(&words[first..end])
+            .enumerate()
+        {
+            let le = word.to_le_bytes();
+            if bytes != le {
+                bytes.copy_from_slice(&le);
+                let next = self.root_table_word_gens[start_word + i].wrapping_add(1);
+                self.root_table_word_gens[start_word + i] = if next == 0 { 1 } else { next };
             }
-            self.root_table_offset += 4;
+        }
+
+        let table_end = (self.root_table_index + 1) * STRIDE;
+        self.root_table_high_water = self.root_table_high_water.max(table_end);
+        self.root_table_generation += 1;
+        self.root_table_updater
+            .mark_dirty(start_offset as i32, (end_offset - start_offset) as i32);
+    }
+
+    /// Generation of the Ampere hardware root table. As long as it stays the same, so
+    /// does everything read from the table.
+    #[inline]
+    #[must_use]
+    pub const fn root_table_generation(&self) -> u64 {
+        self.root_table_generation
+    }
+
+    /// Per-4-byte (1-word) generations covering the Ampere hardware root
+    /// table (`c[24..31]`, 512 32-bit words across 2048 bytes).
+    #[inline]
+    #[must_use]
+    pub const fn root_table_word_generations(&self) -> &[u32; ROOT_TABLE_GEN_WORDS] {
+        &self.root_table_word_gens
+    }
+
+    /// Has the next [`Self::commit`] upload and bind everything again, for when the host
+    /// lost its buffers or their bindings.
+    pub const fn rebind(&mut self) {
+        self.updater
+            .mark_dirty(0, mem::size_of::<SupportBuffer>() as i32);
+        self.is_root_table_uploaded = false;
+        if self.root_table_active {
+            self.root_table_updater
+                .mark_dirty(0, crate::constants::AMPERE_ROOT_TABLE_BYTES as i32);
         }
     }
 
@@ -358,32 +651,121 @@ impl SupportBufferUpdater {
         }
     }
 
+    /// Whether either the main support buffer or the active Ampere root table
+    /// has pending dirty bytes waiting to be uploaded on the next commit.
+    #[inline]
+    #[must_use]
+    pub const fn has_pending_commit(&self) -> bool {
+        self.updater.is_dirty() || (self.root_table_active && self.root_table_updater.is_dirty())
+    }
+
     /// Submits all pending buffer updates to the GPU.
+    #[inline]
     pub fn commit<R: Renderer>(&mut self, renderer: &R) {
-        let bytes = unsafe {
-            std::slice::from_raw_parts(
-                (&raw const self.data).cast::<u8>(),
-                mem::size_of::<SupportBuffer>(),
-            )
-        };
-        self.updater
-            .commit(renderer, bytes, SupportBuffer::BINDING as i32);
-        if self.root_table_active && self.root_table_updater.is_dirty() {
-            // Querying the capabilities clones them, strings included.
-            let root_binding = *self.root_table_binding.get_or_insert_with(|| {
-                crate::constants::ampere_root_table_binding(
-                    renderer
-                        .get_capabilities()
-                        .maximum_uniform_buffers_per_stage,
-                )
-            });
-            self.root_table_updater
-                .commit(renderer, &self.root_table_data[..], root_binding);
+        if !self.has_pending_commit() {
+            return;
         }
+        if self.updater.is_dirty() {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    (&raw const self.data).cast::<u8>(),
+                    mem::size_of::<SupportBuffer>(),
+                )
+            };
+            self.updater
+                .commit(renderer, bytes, SupportBuffer::BINDING as i32);
+        }
+        if self.root_table_active && self.root_table_updater.is_dirty() {
+            self.commit_root_table(renderer);
+        }
+    }
+
+    /// Submits pending support-buffer and Ampere root-table updates to the GPU,
+    /// appending any resulting uniform-buffer [`BufferAssignment`]s to `out`
+    /// instead of calling [`Pipeline::set_uniform_buffers`] separately.
+    #[inline]
+    pub fn commit_graphics_returning_assignments<R: Renderer>(
+        &mut self,
+        renderer: &R,
+        out: &mut Vec<BufferAssignment>,
+    ) {
+        if !self.has_pending_commit() {
+            return;
+        }
+        if self.updater.is_dirty() {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    (&raw const self.data).cast::<u8>(),
+                    mem::size_of::<SupportBuffer>(),
+                )
+            };
+            if let Some(assign) = self.updater.commit_returning_assignment(
+                renderer,
+                bytes,
+                SupportBuffer::BINDING as i32,
+            ) {
+                out.push(assign);
+            }
+        }
+        if self.root_table_active && self.root_table_updater.is_dirty() {
+            if let Some(assign) = self.commit_root_table_returning_assignment(renderer) {
+                out.push(assign);
+            }
+        }
+    }
+
+    /// Uploads the Ampere root table, unless the host has all of its words already.
+    fn commit_root_table<R: Renderer>(&mut self, renderer: &R) {
+        if let Some(assign) = self.commit_root_table_returning_assignment(renderer) {
+            renderer.pipeline().set_uniform_buffers(&[assign]);
+        }
+    }
+
+    /// Uploads the Ampere root table if dirty and changed, returning the
+    /// uniform-buffer assignment to bind instead of calling the pipeline directly.
+    fn commit_root_table_returning_assignment<R: Renderer>(
+        &mut self,
+        renderer: &R,
+    ) -> Option<BufferAssignment> {
+        let dirty = self.root_table_updater.dirty_range()?;
+        if self.is_root_table_uploaded
+            && self.root_table_data[dirty.clone()] == self.root_table_uploaded[dirty.clone()]
+        {
+            self.root_table_updater.clear_dirty();
+            return None;
+        }
+
+        // Querying the capabilities clones them, strings included.
+        let root_binding = *self.root_table_binding.get_or_insert_with(|| {
+            crate::constants::ampere_root_table_binding(
+                renderer
+                    .get_capabilities()
+                    .maximum_uniform_buffers_per_stage,
+            )
+        });
+        let upload_len = self.root_table_high_water;
+        let assign = self.root_table_updater.commit_prefix_returning_assignment(
+            renderer,
+            &self.root_table_data[..upload_len],
+            crate::constants::AMPERE_ROOT_TABLE_BYTES,
+            root_binding,
+        );
+
+        // Everything outside of the dirty range is the same, unless this is the first time.
+        let changed = if self.is_root_table_uploaded {
+            dirty
+        } else {
+            0..crate::constants::AMPERE_ROOT_TABLE_BYTES
+        };
+        self.root_table_uploaded[changed.clone()].copy_from_slice(&self.root_table_data[changed]);
+        self.is_root_table_uploaded = true;
+        assign
     }
 
     /// Synchronizes the GPU-resident 2-level Host-BDA page table for shaders that
     /// dereference raw 64-bit guest pointers via `PhysicalStorageBuffer64`.
+    ///
+    /// `writes_raw` is whether the draw or dispatch this is for may write through them.
     pub fn sync_bda_page_table<R: Renderer>(
         &mut self,
         renderer: &R,
@@ -391,13 +773,27 @@ impl SupportBufferUpdater {
         texture_cache: &crate::image::texture_cache::TextureCache<R>,
         memory_manager: &MemoryManager,
         cur_seq: i32,
+        writes_raw: bool,
     ) {
-        let l1_bda = self.bda_page_table.sync(
+        let mm_id = memory_manager.id();
+        let known_count = usize::from(self.bda_known_mm_count);
+        if !self.bda_known_mm_ids[..known_count].contains(&mm_id) {
+            if known_count < self.bda_known_mm_ids.len() {
+                self.bda_known_mm_ids[known_count] = mm_id;
+                self.bda_known_mm_count += 1;
+            } else {
+                self.bda_evict_gen = self.bda_evict_gen.wrapping_add(1);
+                self.bda_known_mm_ids[0] = mm_id;
+                self.bda_known_mm_count = 1;
+            }
+        }
+        let l1_bda = self.bda_page_tables.sync(
             renderer,
             buffer_cache,
             memory_manager,
             cur_seq,
             texture_cache.large_block_linear_generation(),
+            writes_raw,
             || texture_cache.collect_large_block_linear_pa_ranges(),
         );
         self.set_bda_page_table_address(l1_bda);
@@ -470,8 +866,11 @@ impl SupportBufferUpdater {
             self.shared_mem_scratch_bda = 0;
             self.shared_mem_scratch_size = 0;
         }
-        self.bda_page_table.dispose(renderer);
+        self.bda_page_tables.dispose(renderer);
+        self.bda_known_mm_count = 0;
+        self.bda_evict_gen = self.bda_evict_gen.wrapping_add(1);
         self.root_table_updater.dispose(renderer);
+        self.is_root_table_uploaded = false;
         self.updater.dispose(renderer);
     }
 }
@@ -618,6 +1017,131 @@ mod tests {
         );
     }
 
+    /// Loads the words at once into `bulk` and one by one into `single`, and returns the
+    /// dirty range after having checked that both agree.
+    fn load_words(
+        bulk: &mut SupportBufferUpdater,
+        single: &mut SupportBufferUpdater,
+        selector: u32,
+        words: &[u32],
+    ) -> Option<std::ops::Range<usize>> {
+        bulk.set_root_table_selector(selector);
+        bulk.load_root_table_words(words);
+        single.set_root_table_selector(selector);
+        for &word in words {
+            single.load_root_table_word(word);
+        }
+        assert_eq!(bulk.root_table_copy(), single.root_table_copy());
+        assert_eq!(bulk.root_table_offset, single.root_table_offset);
+        assert_eq!(bulk.root_table_high_water, single.root_table_high_water);
+        let dirty = bulk.root_table_updater.dirty_range();
+        assert_eq!(dirty, single.root_table_updater.dirty_range());
+        dirty
+    }
+
+    #[test]
+    fn bulk_root_table_loads_only_mark_what_differs() {
+        const STRIDE: usize = crate::constants::AMPERE_ROOT_TABLE_STRIDE;
+
+        let mut bulk = SupportBufferUpdater::new();
+        let mut single = SupportBufferUpdater::new();
+        for updater in [&mut bulk, &mut single] {
+            updater.ensure_root_table_initialized();
+            updater.root_table_updater.clear_dirty();
+        }
+
+        // Table 2, starting at word 4.
+        let selector = 2 | (16 << 8);
+        let base = 2 * STRIDE + 16;
+        let mut words = [1, 2, 3, 4, 5, 6];
+        let mut load =
+            |selector, words: &[u32]| load_words(&mut bulk, &mut single, selector, words);
+        assert_eq!(load(selector, &words), Some(base..base + 24));
+        assert_eq!(load(selector, &[]), Some(base..base + 24));
+        for updater in [&mut bulk, &mut single] {
+            updater.root_table_updater.clear_dirty();
+        }
+
+        // All the same.
+        let generation = bulk.root_table_generation();
+        assert_eq!(load_words(&mut bulk, &mut single, selector, &words), None);
+        assert_eq!(bulk.root_table_generation(), generation);
+
+        // Some of them.
+        words[1] = 20;
+        words[3] = 40;
+        assert_eq!(
+            load_words(&mut bulk, &mut single, selector, &words),
+            Some(base + 4..base + 16)
+        );
+        assert_ne!(bulk.root_table_generation(), generation);
+        for updater in [&mut bulk, &mut single] {
+            updater.root_table_updater.clear_dirty();
+        }
+
+        // Whatever does not fit into the table is dropped, even if there is another one.
+        let end = 3 * STRIDE;
+        assert_eq!(
+            load_words(&mut bulk, &mut single, 2 | (248 << 8), &[7, 8, 9]),
+            Some(end - 8..end)
+        );
+        assert_eq!(bulk.read_root_table_word(end as i32 / 4), 0);
+    }
+
+    #[test]
+    fn root_table_is_only_uploaded_if_the_host_has_other_words() {
+        use crate::gpu_context::tests::{BufferCall, make_test_gpu_context, take_buffer_calls};
+
+        let context = make_test_gpu_context();
+        // Buffers do not get a handle otherwise.
+        context.renderer().set_exposing_addresses();
+        let uploads = |updater: &mut SupportBufferUpdater| {
+            let _ = take_buffer_calls();
+            updater.commit(context.renderer());
+            let calls = take_buffer_calls();
+            assert!(calls.iter().all(|&call| call == BufferCall::HostWrite));
+            calls.len()
+        };
+        let load = |updater: &mut SupportBufferUpdater, words: &[u32]| {
+            updater.set_root_table_selector(0);
+            updater.load_root_table_words(words);
+        };
+
+        let mut updater = SupportBufferUpdater::new();
+        load(&mut updater, &[1, 2, 3]);
+        // Creates all buffers.
+        assert_ne!(uploads(&mut updater), 0);
+        assert_eq!(uploads(&mut updater), 0);
+
+        load(&mut updater, &[1, 2, 3]);
+        assert!(!updater.root_table_updater.is_dirty());
+        assert_eq!(uploads(&mut updater), 0);
+        load(&mut updater, &[1, 20, 3]);
+        assert_eq!(uploads(&mut updater), 1);
+
+        // Changed back before any draw used it.
+        load(&mut updater, &[1, 2, 3]);
+        load(&mut updater, &[1, 20, 3]);
+        assert!(updater.root_table_updater.is_dirty());
+        assert_eq!(uploads(&mut updater), 0);
+        assert!(!updater.root_table_updater.is_dirty());
+        load(&mut updater, &[1, 2, 3]);
+        assert_eq!(uploads(&mut updater), 1);
+
+        // Both buffers, without any word having changed.
+        updater.rebind();
+        load(&mut updater, &[1, 2, 3]);
+        assert_eq!(uploads(&mut updater), 2);
+        assert_eq!(uploads(&mut updater), 0);
+
+        // New buffers get everything, no matter how little of it changes.
+        updater.dispose(context.renderer());
+        load(&mut updater, &[1, 2, 4]);
+        assert!(uploads(&mut updater) > 1);
+        assert!(updater.is_root_table_uploaded);
+        assert_eq!(*updater.root_table_uploaded, *updater.root_table_data);
+    }
+
     #[test]
     fn struct_size_expected() {
         // fragment_alpha_test(16) + fragment_is_bgra(8*16=128) + viewport_inverse(16)
@@ -654,5 +1178,234 @@ mod tests {
             SupportBuffer::BDA_PAGE_TABLE_ADDR_OFFSET,
             16 + 128 + 16 + 16 + 16 + 73 * 16 + 16 + 16
         );
+    }
+
+    #[test]
+    fn root_table_high_water_tracks_monotonic_aligned_prefix_and_caps_at_2048() {
+        let mut u = SupportBufferUpdater::new();
+        assert_eq!(u.root_table_high_water, 0);
+
+        // Activating with no non-zero writes keeps high-water at 0.
+        u.ensure_root_table_initialized();
+        assert_eq!(u.root_table_high_water, 0);
+
+        // Writing zero to a zeroed slot does not raise high-water.
+        u.set_root_table_selector(3);
+        u.load_root_table_word(0);
+        assert_eq!(u.root_table_high_water, 0);
+
+        // Writing table 0 word 0 raises high-water to 256.
+        u.set_root_table_selector(0);
+        u.load_root_table_word(0xDEAD_BEEF);
+        assert_eq!(u.root_table_high_water, 256);
+
+        // Writing table 2 word 1 raises high-water to 768 (3 * 256).
+        u.set_root_table_selector(2 | (4 << 8));
+        u.load_root_table_word(0x1234_5678);
+        assert_eq!(u.root_table_high_water, 768);
+
+        // Rewriting table 2 word 1 back to 0 keeps high-water monotonic at 768
+        // so wrapped ring slots always overwrite previously non-zero bytes.
+        u.set_root_table_selector(2 | (4 << 8));
+        u.load_root_table_word(0);
+        assert_eq!(u.root_table_high_water, 768);
+
+        // Writing table 7 last word caps at AMPERE_ROOT_TABLE_BYTES (2048).
+        u.set_root_table_selector(7 | (252 << 8));
+        u.load_root_table_word(0xCAFE_BABE);
+        assert_eq!(
+            u.root_table_high_water,
+            crate::constants::AMPERE_ROOT_TABLE_BYTES
+        );
+    }
+
+    #[test]
+    fn root_table_word_generations_isolate_4_byte_words() {
+        let mut u = SupportBufferUpdater::new();
+        assert_eq!(u.root_table_word_generations(), &[0; ROOT_TABLE_GEN_WORDS]);
+
+        // Write word 0 only: sibling words 1..4 inside the same 16-byte chunk stay 0.
+        u.set_root_table_selector(0);
+        u.load_root_table_word(0x1111_2222);
+        let g = *u.root_table_word_generations();
+        assert_eq!(g[0], 1);
+        assert_eq!(g[1], 0);
+        assert_eq!(g[2], 0);
+        assert_eq!(g[3], 0);
+        assert_eq!(g[32], 0);
+
+        // Rewriting the identical word must NOT bump any word generation.
+        u.set_root_table_selector(0);
+        u.load_root_table_word(0x1111_2222);
+        assert_eq!(u.root_table_word_generations(), &g);
+
+        // Write word 2 (byte offset 8, same 16-byte chunk as word 0) and word 32 (byte offset 128).
+        u.set_root_table_selector(8 << 8);
+        u.load_root_table_word(0x3333_4444);
+        u.set_root_table_selector(128 << 8);
+        u.load_root_table_word(0xABCD_EF01);
+        let g2 = *u.root_table_word_generations();
+        assert_eq!(g2[0], 1);
+        assert_eq!(g2[1], 0);
+        assert_eq!(g2[2], 1);
+        assert_eq!(g2[3], 0);
+        assert_eq!(g2[32], 1);
+
+        // `fold_rt_word_stamp` isolates word 2 from word 0 and word 3 updates.
+        let s_word2_before = fold_rt_word_stamp(
+            rt_word_bit(2),
+            u.root_table_generation(),
+            Some(u.root_table_word_generations()),
+        );
+        u.set_root_table_selector(12 << 8);
+        u.load_root_table_word(0x9999_8888);
+        assert_eq!(
+            fold_rt_word_stamp(
+                rt_word_bit(2),
+                u.root_table_generation(),
+                Some(u.root_table_word_generations()),
+            ),
+            s_word2_before
+        );
+        u.set_root_table_selector(8 << 8);
+        u.load_root_table_word(0x5555_6666);
+        assert_ne!(
+            fold_rt_word_stamp(
+                rt_word_bit(2),
+                u.root_table_generation(),
+                Some(u.root_table_word_generations()),
+            ),
+            s_word2_before
+        );
+
+        // Write table 7 last word (byte offset 2044 -> word 511 only).
+        u.set_root_table_selector(7 | (252 << 8));
+        u.load_root_table_word(0x5555);
+        assert_eq!(u.root_table_word_generations()[511], 1);
+        assert_eq!(u.root_table_word_generations()[510], 0);
+
+        // `fold_rt_word_indices` matches `fold_rt_word_stamp` identically for
+        // empty, single-word, multi-word, and all-word sentinel inputs.
+        assert_eq!(
+            fold_rt_word_indices(
+                &[],
+                u.root_table_generation(),
+                u.root_table_word_generations()
+            ),
+            fold_rt_word_stamp(
+                RT_WORDS_NONE,
+                u.root_table_generation(),
+                Some(u.root_table_word_generations()),
+            )
+        );
+        assert_eq!(
+            fold_rt_word_indices(
+                &[2],
+                u.root_table_generation(),
+                u.root_table_word_generations()
+            ),
+            fold_rt_word_stamp(
+                rt_word_bit(2),
+                u.root_table_generation(),
+                Some(u.root_table_word_generations()),
+            )
+        );
+        let multi_mask = rt_word_or(rt_word_range(0, 2), rt_word_bit(32));
+        assert_eq!(
+            fold_rt_word_indices(
+                &[0, 1, 32],
+                u.root_table_generation(),
+                u.root_table_word_generations(),
+            ),
+            fold_rt_word_stamp(
+                multi_mask,
+                u.root_table_generation(),
+                Some(u.root_table_word_generations()),
+            )
+        );
+        assert_eq!(
+            fold_rt_word_indices(
+                &[u16::MAX],
+                u.root_table_generation(),
+                u.root_table_word_generations(),
+            ),
+            u.root_table_generation()
+        );
+
+        // Wrapping `u32::MAX` skips `0` to `1` (never reverting to initial 0).
+        u.root_table_word_gens[0] = u32::MAX;
+        u.set_root_table_selector(0);
+        u.load_root_table_word(0xDEAD_C0DE);
+        assert_eq!(u.root_table_word_generations()[0], 1);
+    }
+
+    #[test]
+    fn load_root_table_words_skips_unchanged_intermediate_words() {
+        let mut u = SupportBufferUpdater::new();
+        // Seed all 64 words (256 bytes) of table 0.
+        let mut block = [0u32; 64];
+        for (i, w) in block.iter_mut().enumerate() {
+            *w = 0x1000 + i as u32;
+        }
+        u.set_root_table_selector(0);
+        u.load_root_table_words(&block);
+        let baseline = *u.root_table_word_generations();
+        assert_eq!(baseline[0..64], [1; 64]);
+
+        // Reload the full 64-word table modifying ONLY word 0 and word 48,
+        // leaving all intermediate words 1..48 and 49..64 identical.
+        block[0] = 0xAAAA_0001;
+        block[48] = 0xBBBB_0048;
+        u.set_root_table_selector(0);
+        u.load_root_table_words(&block);
+        let after = *u.root_table_word_generations();
+        assert_eq!(after[0], baseline[0] + 1, "changed word 0 must bump");
+        assert_eq!(
+            after[1..48],
+            baseline[1..48],
+            "unchanged intermediate words 1..48 must NOT bump"
+        );
+        assert_eq!(after[48], baseline[48] + 1, "changed word 48 must bump");
+        assert_eq!(
+            after[49..64],
+            baseline[49..64],
+            "unchanged trailing words 49..64 must NOT bump"
+        );
+        assert_eq!(u.read_root_table_word(0), 0xAAAA_0001u32 as i32);
+        assert_eq!(u.read_root_table_word(48), 0xBBBB_0048u32 as i32);
+        assert_eq!(u.read_root_table_word(20), 0x1000 + 20);
+    }
+
+    #[test]
+    fn commit_graphics_returning_assignments_fast_returns_when_clean() {
+        let renderer = crate::null_renderer::NullRenderer;
+        let mut u = SupportBufferUpdater::new();
+        assert!(u.has_pending_commit(), "initial render scales are dirty");
+
+        let mut out = Vec::new();
+        u.commit_graphics_returning_assignments(&renderer, &mut out);
+        assert_eq!(out.len(), 1, "first commit uploads support buffer");
+        assert!(
+            !u.has_pending_commit(),
+            "commit must clear pending dirty state"
+        );
+
+        // Clean fast-return leaves `out` untouched.
+        out.clear();
+        u.commit_graphics_returning_assignments(&renderer, &mut out);
+        assert_eq!(out.len(), 0, "clean commit must emit zero assignments");
+
+        // Dirtying the Ampere root table marks pending commit and emits only the root table.
+        u.set_root_table_selector(0);
+        u.load_root_table_word(0xCAFE_BABE);
+        assert!(u.has_pending_commit());
+        u.commit_graphics_returning_assignments(&renderer, &mut out);
+        assert_eq!(out.len(), 1, "dirty root table emits one assignment");
+        assert!(!u.has_pending_commit());
+
+        // Subsequent clean commit again fast-returns with zero assignments.
+        out.clear();
+        u.commit_graphics_returning_assignments(&renderer, &mut out);
+        assert_eq!(out.len(), 0);
     }
 }

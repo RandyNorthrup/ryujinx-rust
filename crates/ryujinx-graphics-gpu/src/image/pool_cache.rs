@@ -38,6 +38,10 @@ pub struct PoolCache<R: Renderer, T: IPool> {
     context: Arc<GpuContext<R>>,
     pools: Vec<T>,
     current_timestamp: u64,
+    /// Last `global_texture_invalidate_gen()` at which inactive cached pools
+    /// drained invalidated entries, so steady-state MRU hits skip scanning
+    /// inactive pools when no texture has been invalidated.
+    last_release_inv_gen: u64,
 }
 
 impl<R: Renderer + 'static, T: IPool> PoolCache<R, T> {
@@ -47,6 +51,7 @@ impl<R: Renderer + 'static, T: IPool> PoolCache<R, T> {
             context,
             pools: Vec::new(),
             current_timestamp: 0,
+            last_release_inv_gen: u64::MAX,
         }
     }
 
@@ -68,11 +73,69 @@ impl<R: Renderer + 'static, T: IPool> PoolCache<R, T> {
         self.pools.len()
     }
 
+    /// Returns `true` when the most-recently-used pool already matches
+    /// `address` and no aged pool requires eviction.
+    #[inline]
+    #[must_use]
+    pub fn is_mru_fast(&self, address: u64) -> bool {
+        let len = self.pools.len();
+        len > 0
+            && self.pools[len - 1].address() == address
+            && (len <= MAX_CAPACITY
+                || self.current_timestamp - self.pools[0].cache_timestamp() < MIN_DELTA_FOR_REMOVAL)
+    }
+
+    /// O(1) MRU-only lookup returning `Some(&mut T)` when the most-recently-used
+    /// pool already matches `address` and no eviction is pending (zero closures,
+    /// zero `dyn FnMut` dispatch).
+    #[inline]
+    pub fn get_mru_if_address(&mut self, address: u64) -> Option<&mut T> {
+        if self.is_mru_fast(address) {
+            let len = self.pools.len();
+            let last = len - 1;
+            if self.pools[last].cache_timestamp() != self.current_timestamp {
+                self.pools[last].set_cache_timestamp(self.current_timestamp);
+                if len > 1 {
+                    let inv_gen = super::texture::global_texture_invalidate_gen();
+                    if self.last_release_inv_gen != inv_gen {
+                        self.last_release_inv_gen = inv_gen;
+                        for pool in &mut self.pools[..last] {
+                            pool.release_invalidated();
+                        }
+                    }
+                }
+            }
+            return Some(&mut self.pools[last]);
+        }
+        None
+    }
+
     /// Find a pool by address, or create one via `create_pool`.
     ///
     /// `on_evict` is called when an old pool is evicted from the cache
     /// (corresponds to `bindingsArrayCache.RemoveAllWithPool`).
+    #[inline]
     pub fn find_or_create(
+        &mut self,
+        address: u64,
+        create_pool: impl FnOnce(&Arc<GpuContext<R>>) -> T,
+        on_evict: &mut dyn FnMut(&T),
+    ) -> &mut T {
+        // O(1) MRU fast path: skip scanning, timestamp writes, and inactive
+        // pool invalidation sweeps when the active pool is already MRU and no
+        // aged pool needs eviction.
+        if self.is_mru_fast(address) {
+            return self
+                .get_mru_if_address(address)
+                .expect("is_mru_fast guarantees MRU entry");
+        }
+
+        self.find_or_create_cold(address, create_pool, on_evict)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn find_or_create_cold(
         &mut self,
         address: u64,
         create_pool: impl FnOnce(&Arc<GpuContext<R>>) -> T,
@@ -91,6 +154,7 @@ impl<R: Renderer + 'static, T: IPool> PoolCache<R, T> {
 
         // A pool drops invalidated entries when it is used, which may never happen
         // again for the ones that are only cached.
+        self.last_release_inv_gen = super::texture::global_texture_invalidate_gen();
         for pool in &mut self.pools {
             if pool.address() != address {
                 pool.release_invalidated();
@@ -101,9 +165,14 @@ impl<R: Renderer + 'static, T: IPool> PoolCache<R, T> {
         if let Some(idx) = self.pools.iter().position(|p| p.address() == address) {
             self.pools[idx].set_cache_timestamp(self.current_timestamp);
             // Move to back (most-recently-used).
-            if idx != self.pools.len() - 1 {
-                let pool = self.pools.remove(idx);
-                self.pools.push(pool);
+            let last = self.pools.len() - 1;
+            if idx != last {
+                if idx + 1 == last {
+                    self.pools.swap(idx, last);
+                } else {
+                    let pool = self.pools.remove(idx);
+                    self.pools.push(pool);
+                }
             }
             return self.pools.last_mut().unwrap();
         }
@@ -121,6 +190,7 @@ impl<R: Renderer + 'static, T: IPool> PoolCache<R, T> {
             pool.dispose();
         }
         self.pools.clear();
+        self.last_release_inv_gen = u64::MAX;
     }
 }
 
@@ -327,5 +397,90 @@ mod tests {
             &mut |_| {},
         );
         assert!(created.get());
+    }
+
+    #[test]
+    fn mru_fast_path_skips_redundant_timestamp_writes_and_invalidated_sweeps() {
+        struct TrackingPool {
+            addr: u64,
+            ts: u64,
+            ts_writes: usize,
+            release_calls: usize,
+        }
+
+        impl IPool for TrackingPool {
+            fn address(&self) -> u64 {
+                self.addr
+            }
+            fn cache_timestamp(&self) -> u64 {
+                self.ts
+            }
+            fn set_cache_timestamp(&mut self, ts: u64) {
+                self.ts = ts;
+                self.ts_writes += 1;
+            }
+            fn dispose(&mut self) {}
+            fn release_invalidated(&mut self) {
+                self.release_calls += 1;
+            }
+        }
+
+        let mut cache: PoolCache<MockRenderer, TrackingPool> = PoolCache::new(make_ctx());
+        cache.tick();
+        let make = |addr: u64| {
+            move |_ctx: &Arc<GpuContext<MockRenderer>>| TrackingPool {
+                addr,
+                ts: 0,
+                ts_writes: 0,
+                release_calls: 0,
+            }
+        };
+
+        // Create pool A at tick 1 -> 1 timestamp write.
+        let a = cache.find_or_create(0x1000, make(0x1000), &mut |_| {});
+        assert_eq!(a.ts, 1);
+        assert_eq!(a.ts_writes, 1);
+
+        // Repeat lookup on the SAME tick -> MRU fast path skips timestamp write.
+        let a = cache.find_or_create(0x1000, |_| panic!("must hit MRU"), &mut |_| {});
+        assert_eq!(a.ts_writes, 1, "unchanged tick must not rewrite timestamp");
+
+        // Advance tick -> MRU fast path updates timestamp once without scanning.
+        cache.tick();
+        let a = cache.find_or_create(0x1000, |_| panic!("must hit MRU"), &mut |_| {});
+        assert_eq!(a.ts, 2);
+        assert_eq!(a.ts_writes, 2);
+
+        // Add pool B at tick 2 -> pool A releases invalidated once during B's insert.
+        let b = cache.find_or_create(0x2000, make(0x2000), &mut |_| {});
+        assert_eq!(b.ts, 2);
+        assert_eq!(b.ts_writes, 1);
+
+        // Repeated MRU hits on B across ticks without global invalidation skip
+        // sweeping inactive pool A.
+        cache.tick();
+        let b = cache.find_or_create(0x2000, |_| panic!("must hit MRU B"), &mut |_| {});
+        assert_eq!(b.ts, 3);
+        assert_eq!(b.ts_writes, 2);
+        let b = cache.find_or_create(0x2000, |_| panic!("must hit MRU B"), &mut |_| {});
+        assert_eq!(b.ts_writes, 2);
+
+        // Switching back to A verifies A was NOT redundantly swept on B's MRU hits.
+        let a = cache.find_or_create(0x1000, |_| panic!("A is cached"), &mut |_| {});
+        assert_eq!(
+            a.release_calls, 1,
+            "only the initial non-MRU switch swept A"
+        );
+
+        // When global_texture_invalidate_gen bumps, the next ticked MRU hit on A
+        // DOES sweep inactive pool B so stale VRAM references are still released.
+        super::super::texture::bump_global_texture_invalidate_gen();
+        cache.tick();
+        let _ = cache.find_or_create(0x1000, |_| panic!("must hit MRU A"), &mut |_| {});
+        let b = cache.find_or_create(0x2000, |_| panic!("B is cached"), &mut |_| {});
+        assert_eq!(
+            b.release_calls, 2,
+            "B swept once on switch to A and once after invalidate_gen bump"
+        );
     }
 }

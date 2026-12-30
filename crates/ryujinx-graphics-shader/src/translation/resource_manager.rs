@@ -16,7 +16,8 @@ use std::sync::Arc;
 use crate::constants::{CONSTANT_BUFFER_SIZE, SUPPORT_BUFFER_BINDING, SupportBuffer};
 use crate::descriptors::{BufferDescriptor, SetBindingPair, TextureDescriptor};
 use crate::enums::{
-    BufferUsageFlags, InputTopology, SamplerType, ShaderStage, TextureFormat, TextureUsageFlags,
+    BufferUsageFlags, InputTopology, SamplerType, ShaderStage, TextureFormat, TextureHandleType,
+    TextureUsageFlags,
 };
 use crate::gpu_accessor::GpuAccessor;
 use crate::ir::Instruction;
@@ -26,7 +27,9 @@ use crate::structured_ir::definitions::{
     TextureDefinition,
 };
 use crate::structured_ir::shader_properties::ShaderProperties;
+use crate::texture_handle;
 use crate::translation::aggregate_type::AggregateType;
+use crate::translation::handle_expr::HandleExpr;
 use crate::translation::resource_reservations::ResourceReservations;
 
 use ryujinx_common::utilities::bit_utils::div_round_up_i32;
@@ -36,6 +39,11 @@ const DEFAULT_LOCAL_MEMORY_SIZE: i32 = 128;
 
 /// Default shared memory size when the shader uses shared memory but size is 0.
 const DEFAULT_SHARED_MEMORY_SIZE: i32 = 4096;
+
+/// Most textures that are not in arrays a stage can have for another one with a computed
+/// handle to be added. Hosts only guarantee bindings for 32 of them, and unlike for the
+/// others there is an alternative for these.
+const MAX_TEXTURES_FOR_COMPUTED_HANDLE: usize = 24;
 
 /// Stage name prefixes for resource naming.
 const STAGE_PREFIXES: [&str; 6] = ["cp", "vp", "tcp", "tep", "gp", "fp"];
@@ -62,6 +70,7 @@ struct TextureMeta {
 }
 
 /// Manages shader resource bindings and usage tracking during translation.
+#[allow(clippy::struct_excessive_bools)]
 pub struct ResourceManager {
     gpu_accessor: Arc<dyn GpuAccessor>,
     stage: ShaderStage,
@@ -78,6 +87,13 @@ pub struct ResourceManager {
 
     used_textures: HashMap<TextureInfo, TextureMeta>,
     used_images: HashMap<TextureInfo, TextureMeta>,
+
+    /// Computed texture handles, with the type of the textures that use them.
+    handle_exprs: Vec<(Arc<HandleExpr>, SamplerType)>,
+    /// Whether texture handles may be computed before the draw.
+    computed_handles_allowed: bool,
+    /// Whether there might be writes to storage buffers that are not known of yet.
+    has_unknown_storage_writes: bool,
 
     /// Local memory identifier (or -1 if none).
     pub local_memory_id: i32,
@@ -130,6 +146,9 @@ impl ResourceManager {
             used_constant_buffer_bindings: HashSet::new(),
             used_textures: HashMap::new(),
             used_images: HashMap::new(),
+            handle_exprs: Vec::new(),
+            computed_handles_allowed: true,
+            has_unknown_storage_writes: false,
             local_memory_id: -1,
             shared_memory_id: -1,
             local_vertex_data_memory_id: 0,
@@ -351,6 +370,8 @@ impl ResourceManager {
 
         if write {
             self.sb_slot_written |= 1u32 << slot;
+            self.properties
+                .mark_storage_buffer_written(set_and_binding.binding);
         }
 
         Some(set_and_binding.binding)
@@ -373,6 +394,36 @@ impl ResourceManager {
         self.sb_slots_reverse.insert(slot, key);
 
         Some(slot)
+    }
+
+    /// Forbids textures with handles that are computed before the draw.
+    pub const fn disallow_computed_handles(&mut self) {
+        self.computed_handles_allowed = false;
+    }
+
+    /// Records that there might be writes to storage buffers in code that was not
+    /// processed yet.
+    pub const fn set_has_unknown_storage_writes(&mut self) {
+        self.has_unknown_storage_writes = true;
+    }
+
+    /// Tries to look up which constant buffer slot and word offset the descriptor of
+    /// a storage buffer is at, unless the shader might write to the storage buffer.
+    #[must_use]
+    pub fn try_get_read_only_storage_buffer_source(&self, binding: i32) -> Option<(i32, i32)> {
+        if self.has_unknown_storage_writes || self.uses_global_bda_write {
+            return None;
+        }
+        let slot = self
+            .sb_slot_to_binding
+            .iter()
+            .position(|pair| binding >= 0 && pair.binding == binding)?;
+        if self.sb_slot_written & (1u32 << slot) != 0 {
+            return None;
+        }
+        self.sb_slots_reverse
+            .get(&(slot as i32))
+            .map(|&key| unpack_sb_cb_info(key))
     }
 
     /// Tries to look up the constant buffer slot for a given binding.
@@ -428,9 +479,66 @@ impl ResourceManager {
             separate,
         );
 
-        self.gpu_accessor.register_texture(handle, cbuf_slot);
+        // There is no place that a computed handle could be read from now to find out
+        // which texture it is for.
+        if !is_computed_handle(handle) {
+            self.gpu_accessor.register_texture(handle, cbuf_slot);
+        }
 
         set_and_binding
+    }
+
+    /// Gets or creates the binding for a single texture and sampler whose combined
+    /// handle is computed before the draw.
+    ///
+    /// Also marks the constant buffers that are needed for the handle as used, as the
+    /// shader itself might not need them anymore.
+    ///
+    /// Returns `None` if the shader has to compute the handle itself.
+    pub fn try_get_computed_texture_binding(
+        &mut self,
+        inst: Instruction,
+        sampler_type: SamplerType,
+        flags: TextureFlags,
+        expr: HandleExpr,
+    ) -> Option<SetBindingPair> {
+        if !self.computed_handles_allowed {
+            return None;
+        }
+
+        // The type can't be corrected with the actual texture, so a handle that is used
+        // for several types needs one binding for each of them.
+        let existing = self
+            .handle_exprs
+            .iter()
+            .position(|(other, ty)| **other == expr && *ty == sampler_type);
+        let index = if let Some(index) = existing {
+            index
+        } else {
+            let textures = self.used_textures.keys();
+            if textures.filter(|info| info.array_length == 1).count()
+                >= MAX_TEXTURES_FOR_COMPUTED_HANDLE
+            {
+                return None;
+            }
+            for slot in expr.cbuf_slots() {
+                let binding = self.get_constant_buffer_binding(i32::from(slot));
+                self.set_used_constant_buffer_binding(binding);
+            }
+            self.handle_exprs.push((Arc::new(expr), sampler_type));
+            self.handle_exprs.len() - 1
+        };
+
+        Some(self.get_texture_or_image_binding(
+            inst,
+            sampler_type,
+            TextureFormat::Unknown,
+            flags,
+            0,
+            texture_handle::pack_offsets(index as i32, 0, TextureHandleType::Computed),
+            1,
+            false,
+        ))
     }
 
     #[allow(
@@ -672,13 +780,22 @@ impl ResourceManager {
             }
         }
 
+        descriptors.sort_unstable_by_key(|d| (d.set, d.binding, d.slot));
         descriptors
     }
 
     /// Returns texture descriptors.
     #[must_use]
     pub fn get_texture_descriptors(&self, include_arrays: bool) -> Vec<TextureDescriptor> {
-        get_descriptors(&self.used_textures, include_arrays)
+        let mut descriptors = get_descriptors(&self.used_textures, include_arrays);
+        if !self.handle_exprs.is_empty() {
+            for descriptor in &mut descriptors {
+                descriptor.handle_expr = descriptor
+                    .handle_expr_index()
+                    .map(|index| Arc::clone(&self.handle_exprs[index as usize].0));
+            }
+        }
+        descriptors
     }
 
     /// Returns image descriptors.
@@ -688,10 +805,12 @@ impl ResourceManager {
     }
 
     /// Tries to look up cbuf slot and handle for a texture binding.
+    ///
+    /// There are none for a computed handle.
     #[must_use]
     pub fn try_get_cbuf_slot_and_handle_for_texture(&self, binding: i32) -> Option<(i32, i32)> {
         for (&info, &meta) in &self.used_textures {
-            if meta.binding == binding {
+            if meta.binding == binding && !is_computed_handle(info.handle) {
                 return Some((info.cbuf_slot, info.handle));
             }
         }
@@ -836,6 +955,7 @@ fn get_descriptors(
         }
     }
 
+    descriptors.sort_unstable_by_key(|d| (d.array_length > 1, d.set, d.binding));
     descriptors
 }
 
@@ -844,6 +964,14 @@ fn find_descriptor_index(array: &[TextureDescriptor], binding: i32) -> i32 {
         .iter()
         .position(|x| x.binding == binding)
         .map_or(-1, |i| i as i32)
+}
+
+/// Whether a packed handle offset is for a handle that is computed before the draw.
+const fn is_computed_handle(handle: i32) -> bool {
+    matches!(
+        texture_handle::unpack_offsets(handle),
+        (_, _, TextureHandleType::Computed)
+    )
 }
 
 const fn pack_sb_cb_info(sb_cb_slot: i32, sb_cb_offset: i32) -> i32 {

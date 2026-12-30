@@ -12,9 +12,9 @@
 //! documentation (`UserSession`, `SyncptSession`, `DisplaySession`,
 //! `GpuSession`, `KUserWorkerSession`, `INvDrv2User`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use parking_lot::{Condvar, Mutex};
 use ryujinx_audio::integration::AudioMemoryManager;
@@ -58,6 +58,22 @@ struct SyncptShmBinding {
     ro_va: u64,
     doorbell: ServiceEvent,
     ack: ServiceEvent,
+}
+
+/// RAII seqlock guard keeping [`SyncptShmFastTable::sync_gen`] odd during a full SHM sync.
+struct SyncGenGuard<'a>(&'a AtomicU64);
+
+impl<'a> SyncGenGuard<'a> {
+    fn enter(sync_gen: &'a AtomicU64) -> Self {
+        sync_gen.fetch_add(1, Ordering::SeqCst);
+        Self(sync_gen)
+    }
+}
+
+impl Drop for SyncGenGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
 }
 
 /// Video codec requested by Switch 2 `GSV` `VideoDecoderSession`
@@ -125,15 +141,94 @@ pub trait GsvVideoDecoderBackend: Send {
 pub type GsvVideoDecoderFactory =
     Arc<dyn Fn(GsvVideoCodec) -> Option<Box<dyn GsvVideoDecoderBackend>> + Send + Sync>;
 
+/// Maximum number of Switch 2 syncpoint shared-memory tables served via the
+/// lock-free seqlock fast path before falling back to [`GsvBridge::syncpt_shms`].
+const FAST_SYNCPT_SHM_CAP: usize = 16;
+/// Sentinel stored in [`SyncptShmFastTable::fast_ro_count`] when more than
+/// [`FAST_SYNCPT_SHM_CAP`] SHMs are registered or a binding has an invalid VA.
+const FAST_SYNCPT_SHM_OVERFLOW: u8 = u8::MAX;
+
+/// Leaf syncpoint SHM publish table shared by [`Arc`] between [`GsvBridge`]
+/// and the syncpoint increment observer callback.
+///
+/// Holds no reference back to [`GsvBridge`] or `syncpoints` (zero reference
+/// cycles), eliminates per-increment `Weak::upgrade()` / `Arc::drop` atomics,
+/// and serves up to [`FAST_SYNCPT_SHM_CAP`] registered SHMs lock-free under
+/// the `sync_gen` seqlock.
+struct SyncptShmFastTable {
+    guest_memory: Arc<dyn AudioMemoryManager>,
+    /// Lock-free mirror of up to [`FAST_SYNCPT_SHM_CAP`] registered `ro_va` addresses.
+    fast_ro_vas: [AtomicU64; FAST_SYNCPT_SHM_CAP],
+    /// Count of active entries in `fast_ro_vas` (`0..=FAST_SYNCPT_SHM_CAP`), or
+    /// [`FAST_SYNCPT_SHM_OVERFLOW`] to fall back to `GsvBridge::syncpt_shms`.
+    fast_ro_count: AtomicU8,
+    /// Seqlock generation: odd while `sync_syncpt_shms` is writing snapshots.
+    sync_gen: AtomicU64,
+}
+
+impl SyncptShmFastTable {
+    const fn new(guest_memory: Arc<dyn AudioMemoryManager>) -> Self {
+        Self {
+            guest_memory,
+            fast_ro_vas: [const { AtomicU64::new(0) }; FAST_SYNCPT_SHM_CAP],
+            fast_ro_count: AtomicU8::new(0),
+            sync_gen: AtomicU64::new(0),
+        }
+    }
+
+    /// Lock-free seqlock fast path publishing `value` for syncpoint `id` to up
+    /// to [`FAST_SYNCPT_SHM_CAP`] registered SHMs.
+    ///
+    /// Returns `true` when fully handled (including out-of-range `id` or zero
+    /// registered SHMs) or `false` when the caller must fall back to the
+    /// bridge's locked path (concurrent full SHM sync, concurrent registration,
+    /// or `> 4` SHMs).
+    #[inline]
+    fn try_publish_fast(&self, id: usize, value: u32) -> bool {
+        if id >= MAX_SYNCPOINTS {
+            return true;
+        }
+        let count = self.fast_ro_count.load(Ordering::Acquire);
+        if count == 0 {
+            return true;
+        }
+        if count == FAST_SYNCPT_SHM_OVERFLOW {
+            return false;
+        }
+        let gen_before = self.sync_gen.load(Ordering::Acquire);
+        if gen_before & 1 != 0 {
+            return false;
+        }
+        let n = usize::from(count).min(FAST_SYNCPT_SHM_CAP);
+        let bytes = u64::from(value).to_le_bytes();
+        let offset = 0x40 + id as u64 * 8;
+        for slot in &self.fast_ro_vas[..n] {
+            let ro_va = slot.load(Ordering::Acquire);
+            if ro_va == 0 {
+                return false;
+            }
+            self.guest_memory.write(ro_va + offset, &bytes);
+        }
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.sync_gen.load(Ordering::Acquire) == gen_before
+    }
+}
+
 /// Shared bridge connecting Switch 2 `GSV` sessions to the host GPU backend,
 /// hardware syncpoints, live guest address space, and host video decoder.
 pub struct GsvBridge {
     as_registry: GsvAsRegistry,
     gpu: Option<Arc<dyn GpuChannelBackend>>,
     syncpoints: Option<Arc<dyn GpuSyncpoints>>,
-    guest_memory: Arc<dyn AudioMemoryManager>,
     video_decoder_factory: Option<GsvVideoDecoderFactory>,
     syncpt_shms: Mutex<Vec<SyncptShmBinding>>,
+    /// Leaf lock-free syncpoint SHM publish table (shared directly with the
+    /// increment observer callback with zero `Weak::upgrade()` overhead).
+    fast_table: Arc<SyncptShmFastTable>,
+    /// Ensures the syncpoint increment observer is registered at most once so
+    /// subsequent SHM registrations never downgrade the syncpoint manager from
+    /// its lock-free single-observer fast path (`OBSERVER_FAST`).
+    observer_registered: AtomicBool,
 }
 
 impl GsvBridge {
@@ -150,9 +245,10 @@ impl GsvBridge {
             as_registry: Arc::new(Mutex::new(HashMap::new())),
             gpu,
             syncpoints,
-            guest_memory,
             video_decoder_factory,
             syncpt_shms: Mutex::new(Vec::new()),
+            fast_table: Arc::new(SyncptShmFastTable::new(guest_memory)),
+            observer_registered: AtomicBool::new(false),
         })
     }
 
@@ -165,6 +261,10 @@ impl GsvBridge {
     /// Register a `UserSession::204` syncpoint shared-memory pair and attach a
     /// zero-latency guest-signal listener on `doorbell` so `svcSignalEvent`
     /// updates values and acknowledges immediately.
+    // `syncpt_shms` lock is intentionally held across the `fast_ro_vas` /
+    // `fast_ro_count` / `sync_gen` stores so concurrent registrations publish
+    // in lock order.
+    #[allow(clippy::significant_drop_tightening)]
     fn register_syncpt_shm(
         self: &Arc<Self>,
         rw_va: u64,
@@ -178,20 +278,82 @@ impl GsvBridge {
                 bridge.sync_syncpt_shms();
             }
         }));
-        self.syncpt_shms.lock().push(SyncptShmBinding {
-            rw_va,
-            ro_va: read_only_va,
-            doorbell,
-            ack,
-        });
+        {
+            let mut bindings = self.syncpt_shms.lock();
+            bindings.push(SyncptShmBinding {
+                rw_va,
+                ro_va: read_only_va,
+                doorbell,
+                ack,
+            });
+            let count = bindings.len();
+            let already_overflow =
+                self.fast_table.fast_ro_count.load(Ordering::Relaxed) == FAST_SYNCPT_SHM_OVERFLOW;
+            if !already_overflow
+                && count <= FAST_SYNCPT_SHM_CAP
+                && read_only_va != 0
+                && read_only_va != u64::MAX
+            {
+                let idx = count - 1;
+                self.fast_table.fast_ro_vas[idx].store(read_only_va, Ordering::Release);
+                let count_u8 = u8::try_from(count).unwrap_or(FAST_SYNCPT_SHM_OVERFLOW);
+                self.fast_table
+                    .fast_ro_count
+                    .store(count_u8, Ordering::Release);
+            } else {
+                self.fast_table
+                    .fast_ro_count
+                    .store(FAST_SYNCPT_SHM_OVERFLOW, Ordering::Release);
+            }
+            self.fast_table.sync_gen.fetch_add(2, Ordering::SeqCst);
+        }
         self.sync_syncpt_shms();
         if let Some(syncpoints) = &self.syncpoints {
-            let weak = Arc::downgrade(self);
-            syncpoints.set_increment_observer(Arc::new(move |id| {
-                if let Some(bridge) = weak.upgrade() {
-                    bridge.publish_syncpoint(id);
-                }
-            }));
+            if !self.observer_registered.swap(true, Ordering::AcqRel) {
+                let fast_table = Arc::clone(&self.fast_table);
+                let weak = Arc::downgrade(self);
+                syncpoints.set_increment_observer(Arc::new(move |id, value| {
+                    if fast_table.try_publish_fast(id, value) {
+                        return;
+                    }
+                    if let Some(bridge) = weak.upgrade() {
+                        bridge.publish_syncpoint_value_slow(id, value);
+                    }
+                }));
+            }
+        }
+    }
+
+    /// Publish `value` for syncpoint `id` into every registered shared-memory
+    /// value table without re-reading the syncpoint counter.
+    pub fn publish_syncpoint_value(&self, id: usize, value: u32) {
+        if self.fast_table.try_publish_fast(id, value) {
+            return;
+        }
+        self.publish_syncpoint_value_slow(id, value);
+    }
+
+    /// Locked fallback for [`Self::publish_syncpoint_value`] when a full SHM
+    /// sync or registration raced with the seqlock or more than
+    /// [`FAST_SYNCPT_SHM_CAP`] SHMs are registered.
+    fn publish_syncpoint_value_slow(&self, id: usize, value: u32) {
+        if id >= MAX_SYNCPOINTS {
+            return;
+        }
+        if self.fast_table.fast_ro_count.load(Ordering::Acquire) != FAST_SYNCPT_SHM_OVERFLOW {
+            // A full SHM sync ran concurrently or a new binding was added;
+            // re-read the latest counter under the lock so the table stays
+            // monotonic and every binding receives the update.
+            self.publish_syncpoint(id);
+            return;
+        }
+        let bytes = u64::from(value).to_le_bytes();
+        let offset = 0x40 + id as u64 * 8;
+        let bindings = self.syncpt_shms.lock();
+        for binding in &*bindings {
+            self.fast_table
+                .guest_memory
+                .write(binding.ro_va + offset, &bytes);
         }
     }
 
@@ -213,7 +375,8 @@ impl GsvBridge {
         };
         let bytes = u64::from(value).to_le_bytes();
         for binding in bindings.iter() {
-            self.guest_memory
+            self.fast_table
+                .guest_memory
                 .write(binding.ro_va + 0x40 + id as u64 * 8, &bytes);
         }
     }
@@ -230,6 +393,7 @@ impl GsvBridge {
         if bindings.is_empty() {
             return;
         }
+        let _sync_guard = SyncGenGuard::enter(&self.fast_table.sync_gen);
         // Snapshot all hardware syncpoint counters once for all registered SHMs.
         let mut values_bytes = [0u8; MAX_SYNCPOINTS * 8];
         if let Some(ref syncpoints) = self.syncpoints {
@@ -240,15 +404,21 @@ impl GsvBridge {
         }
         for binding in bindings.iter() {
             // Publish fresh 64-bit syncpoint counters at `ro_va + 0x40`.
-            self.guest_memory.write(binding.ro_va + 0x40, &values_bytes);
+            self.fast_table
+                .guest_memory
+                .write(binding.ro_va + 0x40, &values_bytes);
 
             let mut rw_req_group = [0u8; 8];
             let mut rw_req_bits = [0u8; 64];
             let mut ro_ack_bits = [0u8; 64];
-            self.guest_memory.read(binding.rw_va, &mut rw_req_group);
-            self.guest_memory
+            self.fast_table
+                .guest_memory
+                .read(binding.rw_va, &mut rw_req_group);
+            self.fast_table
+                .guest_memory
                 .read(binding.rw_va + 0x40, &mut rw_req_bits);
-            self.guest_memory
+            self.fast_table
+                .guest_memory
                 .read(binding.ro_va + 0x1080, &mut ro_ack_bits);
 
             let doorbell_rung = binding.doorbell.is_signaled();
@@ -282,9 +452,11 @@ impl GsvBridge {
                         "[gsv-syncpt-shm] doorbell={doorbell_rung} changed_slots={changed:?} sp1={sp1} sp2={sp2}"
                     );
                 }
-                self.guest_memory
+                self.fast_table
+                    .guest_memory
                     .write(binding.ro_va + 0x1040, &rw_req_group);
-                self.guest_memory
+                self.fast_table
+                    .guest_memory
                     .write(binding.ro_va + 0x1080, &rw_req_bits);
                 binding.doorbell.clear();
                 binding.ack.signal();
@@ -1322,7 +1494,7 @@ impl IpcService for GsvSyncptSession {
                                             "[gsv-syncpt-cb] fired id={id} thresh={thresh32}"
                                         );
                                     }
-                                    cb_bridge.sync_syncpt_shms();
+                                    cb_bridge.publish_syncpoint(id);
                                     cb_fired.store(true, Ordering::Release);
                                     cb_ev.signal();
                                 }),
@@ -1394,9 +1566,16 @@ pub struct GsvDisplaySession {
     displays: SharedDisplay,
     state: Arc<GsvSharedState>,
     events: HashMap<u32, ServiceEvent>,
+    /// Keys of `events` bound to the display `VSync` by `Display::261`. Those are
+    /// pulsed by the display manager only, never as release events.
+    vsync_event_keys: HashSet<u32>,
     /// Per-layer swapchain slot count (`Display::201` -> `layer_handle -> slot_count`).
     /// Drives the released-slot bitmask returned by `Display::212` and `Display::228`/`229`.
     layer_slots: HashMap<u64, u32>,
+    /// The refresh tick each layer's latest `Display::228`/`229` frame counted for
+    /// (see `DisplayManager::pace_direct_frame`). Kept per layer, so that a title
+    /// presenting several layers per refresh is not slowed down.
+    layer_last_tick: HashMap<u64, Option<u64>>,
     /// Per-slot presentation timestamps (`0..=7`) keyed by `Display::229`'s
     /// `recorder_id - 1` (`ctx.input[64..68]`) and queried via `Display::53`.
     timestamps: Arc<Mutex<HashMap<u32, DisplayTimestampRecord>>>,
@@ -1413,7 +1592,9 @@ impl GsvDisplaySession {
             displays,
             state,
             events: HashMap::new(),
+            vsync_event_keys: HashSet::new(),
             layer_slots: HashMap::new(),
+            layer_last_tick: HashMap::new(),
             timestamps: Arc::new(Mutex::new(HashMap::new())),
             timestamp_gen: 0,
             pending_events: Vec::new(),
@@ -1431,8 +1612,17 @@ impl GsvDisplaySession {
         (1u64 << slots) - 1
     }
 
-    fn signal_all_events(&self) {
-        for ev in self.events.values() {
+    /// The display/layer events that report released frames: all but those bound
+    /// to the display `VSync`.
+    fn release_events(&self) -> impl Iterator<Item = &ServiceEvent> {
+        self.events
+            .iter()
+            .filter(|(key, _)| !self.vsync_event_keys.contains(key))
+            .map(|(_, ev)| ev)
+    }
+
+    fn signal_release_events(&self) {
+        for ev in self.release_events() {
             ev.signal();
         }
     }
@@ -1477,7 +1667,8 @@ impl IpcService for GsvDisplaySession {
                 self.pending_move_events.push(ev);
                 ServiceReply::ok(vec![])
             }
-            // 32 Acquire display VSync event -> handle<move> Event driven at 60 Hz by VsyncCompositor.
+            // 32 Acquire display VSync event -> handle<move> Event driven at the native refresh
+            // rate by VsyncCompositor (and per completed frame while VSync is unbounded).
             32 => {
                 let ev = self.displays.lock().vsync_event();
                 ev.signal();
@@ -1490,21 +1681,23 @@ impl IpcService for GsvDisplaySession {
                     let num_slots = read_u32(ctx.input, 12).unwrap_or(3).clamp(1, 63);
                     self.layer_slots.insert(layer_handle, num_slots);
                 }
-                self.signal_all_events();
+                self.signal_release_events();
                 ServiceReply::ok(vec![])
             }
             // 202 UnregisterLayer(u64 layer_handle) -> ok.
             202 => {
                 if let Some(layer_handle) = read_u64(ctx.input, 0) {
                     self.layer_slots.remove(&layer_handle);
+                    self.layer_last_tick.remove(&layer_handle);
                 }
                 ServiceReply::ok(vec![])
             }
-            // 261 BindDisplayVsyncEvent(display_name[8], u32 event_slot) -> link slot to 60 Hz VSync.
+            // 261 BindDisplayVsyncEvent(display_name[8], u32 event_slot) -> link slot to display VSync.
             261 => {
                 let slot = read_u32(ctx.input, 8).unwrap_or(0);
                 let key = slot | (31 << 16);
-                if let Some(ev) = self.events.get(&key).cloned() {
+                let ev = self.events.entry(key).or_default().clone();
+                if self.vsync_event_keys.insert(key) {
                     self.displays.lock().register_vsync_listener(ev);
                 }
                 ServiceReply::ok(vec![])
@@ -1659,6 +1852,26 @@ impl IpcService for GsvDisplaySession {
                 };
                 let mask = self.slot_mask_for(layer_handle);
                 let img = self.state.native_images.lock().get(&image_handle).copied();
+                // Runs once the frame has been presented, or right away if it cannot be.
+                let complete_frame: Arc<dyn Fn() + Send + Sync> = {
+                    let timestamps = Arc::clone(&self.timestamps);
+                    let release_events: Vec<ServiceEvent> =
+                        self.release_events().cloned().collect();
+                    // Weak: the display manager owns the GPU backend, which holds
+                    // this callback until it presents the frame.
+                    let displays = Arc::downgrade(&self.displays);
+                    Arc::new(move || {
+                        if let Some((slot, generation)) = recorder_slot {
+                            Self::complete_timestamp_slot(&timestamps, slot, generation);
+                        }
+                        for ev in &release_events {
+                            ev.signal();
+                        }
+                        if let Some(displays) = displays.upgrade() {
+                            displays.lock().notify_direct_frame_complete();
+                        }
+                    })
+                };
                 if let Some(img) = img {
                     if let Some(gpu) = self.state.bridge.as_ref().and_then(|b| b.gpu.as_ref()) {
                         let crop_right = if crop_w > 0 && crop_w <= img.width {
@@ -1686,19 +1899,6 @@ impl IpcService for GsvDisplaySession {
                             flip_x: false,
                             flip_y: false,
                         };
-                        let release_events: Vec<ServiceEvent> =
-                            self.events.values().cloned().collect();
-                        let fallback_events = release_events.clone();
-                        let cb_timestamps = Arc::clone(&self.timestamps);
-                        let fallback_timestamps = Arc::clone(&self.timestamps);
-                        let release_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                            if let Some((slot, generation)) = recorder_slot {
-                                Self::complete_timestamp_slot(&cb_timestamps, slot, generation);
-                            }
-                            for ev in &release_events {
-                                ev.signal();
-                            }
-                        });
                         // Wake GPU thread to drain all prior queued pushbuffers
                         // before presenting this frame (do NOT call `interrupt()`,
                         // which would abort `dispatch_calls` mid-frame and present
@@ -1738,50 +1938,45 @@ impl IpcService for GsvDisplaySession {
                                 sp_id,
                                 thresh32,
                                 Box::new(move || {
-                                    if gpu_cb.enqueue_display_frame(frame_req, release_cb) {
+                                    if gpu_cb.enqueue_display_frame(
+                                        frame_req,
+                                        Arc::clone(&complete_frame),
+                                    ) {
                                         gpu_cb.signal_frame_ready();
                                         // Yield the GPU dispatch loop right after this
                                         // completed frame so `present()` reads the swapchain
                                         // buffer before subsequent queued frames overwrite it.
                                         gpu_cb.interrupt();
                                     } else {
-                                        if let Some((slot, generation)) = recorder_slot {
-                                            Self::complete_timestamp_slot(
-                                                &fallback_timestamps,
-                                                slot,
-                                                generation,
-                                            );
-                                        }
-                                        for ev in &fallback_events {
-                                            ev.signal();
-                                        }
+                                        complete_frame();
                                     }
                                 }),
                             );
-                        } else if gpu.enqueue_display_frame(frame_req, release_cb) {
+                        } else if gpu.enqueue_display_frame(frame_req, Arc::clone(&complete_frame))
+                        {
                             gpu.signal_frame_ready();
                             gpu.signal_new_entries();
                         } else {
-                            if let Some((slot, generation)) = recorder_slot {
-                                Self::complete_timestamp_slot(&self.timestamps, slot, generation);
-                            }
-                            self.signal_all_events();
+                            complete_frame();
                         }
                     } else {
-                        if let Some((slot, generation)) = recorder_slot {
-                            Self::complete_timestamp_slot(&self.timestamps, slot, generation);
-                        }
-                        self.signal_all_events();
+                        complete_frame();
                     }
                 } else {
-                    if let Some((slot, generation)) = recorder_slot {
-                        Self::complete_timestamp_slot(&self.timestamps, slot, generation);
-                    }
-                    self.signal_all_events();
+                    complete_frame();
                 }
                 let mut out = vec![0u8; 24];
                 out[0..8].copy_from_slice(&mask.to_le_bytes());
-                ServiceReply::ok(out)
+                let mut reply = ServiceReply::ok(out);
+                // The compositor never sees this frame, so hold the guest thread back
+                // here (off-core) if it is ahead of the refresh rate.
+                let last_tick = self.layer_last_tick.entry(layer_handle).or_insert(None);
+                let wait = self.displays.lock().pace_direct_frame(last_tick);
+                if let Some((ev, timeout_ns)) = wait {
+                    reply.defer_wait_event = Some(ev);
+                    reply.defer_sleep_ns = timeout_ns;
+                }
+                reply
             }
             // 107 / 108 -> 24 bytes (rep_w=7).
             107 | 108 => ServiceReply::ok(vec![0u8; 24]),
@@ -1926,11 +2121,28 @@ impl IpcService for GsvGpuSession {
 /// TIPC `KUserWorkerSession` (`nn::gpuk::impl::kuser::KUserWorkerSession`).
 pub struct GsvKUserWorkerSession {
     state: Arc<GsvSharedState>,
+    cached_as: Option<(u32, u64)>,
 }
 
 impl GsvKUserWorkerSession {
     const fn new(state: Arc<GsvSharedState>) -> Self {
-        Self { state }
+        Self {
+            state,
+            cached_as: None,
+        }
+    }
+
+    fn resolve_backend_as(&mut self, as_id: u32) -> Option<u64> {
+        if let Some((_, backend_as)) = self.cached_as.filter(|&(id, _)| id == as_id) {
+            return Some(backend_as);
+        }
+        let backend_as = self
+            .state
+            .bridge
+            .as_ref()
+            .and_then(|b| b.as_registry.lock().get(&as_id).copied())?;
+        self.cached_as = Some((as_id, backend_as));
+        Some(backend_as)
     }
 }
 
@@ -1993,8 +2205,8 @@ impl IpcService for GsvKUserWorkerSession {
                     let size = range_size(gpu_start, gpu_end);
                     let kind = ctx.input.get(52).copied().unwrap_or(0);
                     if size > 0 {
+                        let backend_as = self.resolve_backend_as(as_id);
                         if let Some(ref bridge) = self.state.bridge {
-                            let backend_as = bridge.as_registry.lock().get(&as_id).copied();
                             let mem_entry = self.state.gpu_mems.lock().get(&mem_handle).copied();
                             if let (Some(gpu), Some(backend_as), Some((cpu_base, _))) =
                                 (&bridge.gpu, backend_as, mem_entry)
@@ -2036,8 +2248,8 @@ impl IpcService for GsvKUserWorkerSession {
                 ) {
                     let size = range_size(gpu_start, gpu_end);
                     if size > 0 {
+                        let backend_as = self.resolve_backend_as(as_id);
                         if let Some(ref bridge) = self.state.bridge {
-                            let backend_as = bridge.as_registry.lock().get(&as_id).copied();
                             if let (Some(gpu), Some(backend_as)) = (&bridge.gpu, backend_as) {
                                 gpu.as_unmap(backend_as, gpu_start, size);
                             }
@@ -2069,11 +2281,7 @@ impl IpcService for GsvKUserWorkerSession {
                         let n = usize::try_from(count)
                             .unwrap_or(usize::MAX)
                             .min(bytes.len() / stride);
-                        let backend_as = self
-                            .state
-                            .bridge
-                            .as_ref()
-                            .and_then(|b| b.as_registry.lock().get(&as_id).copied());
+                        let backend_as = self.resolve_backend_as(as_id);
                         let gpu = self.state.bridge.as_ref().and_then(|b| b.gpu.as_ref());
                         for i in 0..n {
                             let rec = &bytes[i * stride..(i + 1) * stride];
@@ -2136,8 +2344,8 @@ impl IpcService for GsvKUserWorkerSession {
                 ) {
                     let size = range_size(gpu_start, gpu_end);
                     if size > 0 {
+                        let backend_as = self.resolve_backend_as(as_id);
                         if let Some(ref bridge) = self.state.bridge {
-                            let backend_as = bridge.as_registry.lock().get(&as_id).copied();
                             if let (Some(gpu), Some(backend_as)) = (&bridge.gpu, backend_as) {
                                 gpu.as_unmap(backend_as, gpu_start, size);
                             }
@@ -2258,7 +2466,7 @@ fn write_gsv_guest_memory(bridge: &GsvBridge, cpu_va: u64, data: &[u8]) {
     {
         return;
     }
-    bridge.guest_memory.write(cpu_va, data);
+    bridge.fast_table.guest_memory.write(cpu_va, data);
 }
 
 /// Fill a guest video surface with studio black (`Y = 16, UV = 128` for NV12,
@@ -3823,6 +4031,148 @@ mod tests {
     }
 
     #[test]
+    fn publish_syncpoint_value_uses_fast_single_binding_and_multi_fallback() {
+        struct FlatMemory(Mutex<Vec<u8>>);
+        impl AudioMemoryManager for FlatMemory {
+            fn read(&self, address: u64, dst: &mut [u8]) {
+                let start = usize::try_from(address).unwrap();
+                dst.copy_from_slice(&self.0.lock()[start..start + dst.len()]);
+            }
+            fn write(&self, address: u64, src: &[u8]) {
+                let start = usize::try_from(address).unwrap();
+                self.0.lock()[start..start + src.len()].copy_from_slice(src);
+            }
+        }
+        const RO_VA_1: u64 = 0x2000;
+        const RO_VA_2: u64 = 0x6000;
+
+        let syncpoints = Arc::new(LocalSyncpoints::new());
+        let memory = Arc::new(FlatMemory(Mutex::new(vec![0; 0x8000])));
+        let bridge = GsvBridge::new(
+            None,
+            Some(Arc::clone(&syncpoints) as Arc<dyn GpuSyncpoints>),
+            Arc::clone(&memory) as Arc<dyn AudioMemoryManager>,
+            None,
+        );
+        assert_eq!(bridge.fast_table.fast_ro_count.load(Ordering::Acquire), 0);
+        // No bindings yet: harmless no-op.
+        bridge.publish_syncpoint_value(3, 99);
+
+        let read_counter = |base: u64, id: u64| {
+            let mut bytes = [0u8; 8];
+            memory.read(base + 0x40 + id * 8, &mut bytes);
+            u64::from_le_bytes(bytes)
+        };
+
+        bridge.register_syncpt_shm(0, RO_VA_1, ServiceEvent::new(), ServiceEvent::new());
+        assert_eq!(bridge.fast_table.fast_ro_count.load(Ordering::Acquire), 1);
+        assert_eq!(
+            bridge.fast_table.fast_ro_vas[0].load(Ordering::Acquire),
+            RO_VA_1
+        );
+        bridge.publish_syncpoint_value(5, 42);
+        assert_eq!(read_counter(RO_VA_1, 5), 42);
+        assert_eq!(read_counter(RO_VA_1, 6), 0);
+
+        // Registering a second SHM stays on the lock-free `SyncptShmFastTable`
+        // (up to 4 SHMs) and updates both tables.
+        bridge.register_syncpt_shm(0, RO_VA_2, ServiceEvent::new(), ServiceEvent::new());
+        assert_eq!(bridge.fast_table.fast_ro_count.load(Ordering::Acquire), 2);
+        assert_eq!(
+            bridge.fast_table.fast_ro_vas[1].load(Ordering::Acquire),
+            RO_VA_2
+        );
+        bridge.publish_syncpoint_value(5, 77);
+        assert_eq!(read_counter(RO_VA_1, 5), 77);
+        assert_eq!(read_counter(RO_VA_2, 5), 77);
+        bridge.publish_syncpoint_value(MAX_SYNCPOINTS, 123);
+    }
+
+    #[test]
+    fn syncpt_shm_fast_table_handles_up_to_four_lock_free_overflow_and_no_cycle() {
+        struct FlatMemory(Mutex<Vec<u8>>);
+        impl AudioMemoryManager for FlatMemory {
+            fn read(&self, address: u64, dst: &mut [u8]) {
+                let start = usize::try_from(address).unwrap();
+                dst.copy_from_slice(&self.0.lock()[start..start + dst.len()]);
+            }
+            fn write(&self, address: u64, src: &[u8]) {
+                let start = usize::try_from(address).unwrap();
+                self.0.lock()[start..start + src.len()].copy_from_slice(src);
+            }
+        }
+        let ro_vas: [u64; FAST_SYNCPT_SHM_CAP + 1] =
+            std::array::from_fn(|i| 0x2000 + (i as u64) * 0x2000);
+
+        let syncpoints = Arc::new(LocalSyncpoints::new());
+        let memory = Arc::new(FlatMemory(Mutex::new(vec![
+            0;
+            (FAST_SYNCPT_SHM_CAP + 2)
+                * 0x2000
+        ])));
+        let bridge = GsvBridge::new(
+            None,
+            Some(Arc::clone(&syncpoints) as Arc<dyn GpuSyncpoints>),
+            Arc::clone(&memory) as Arc<dyn AudioMemoryManager>,
+            None,
+        );
+        let read_counter = |base: u64, id: u64| {
+            let mut bytes = [0u8; 8];
+            memory.read(base + 0x40 + id * 8, &mut bytes);
+            u64::from_le_bytes(bytes)
+        };
+
+        // Register `FAST_SYNCPT_SHM_CAP` (16) SHMs: all stay lock-free in `SyncptShmFastTable`.
+        for (idx, &va) in ro_vas[..FAST_SYNCPT_SHM_CAP].iter().enumerate() {
+            bridge.register_syncpt_shm(0, va, ServiceEvent::new(), ServiceEvent::new());
+            assert_eq!(
+                bridge.fast_table.fast_ro_count.load(Ordering::Acquire),
+                u8::try_from(idx + 1).unwrap()
+            );
+            assert_eq!(
+                bridge.fast_table.fast_ro_vas[idx].load(Ordering::Acquire),
+                va
+            );
+        }
+        assert!(bridge.fast_table.try_publish_fast(7, 111));
+        for &va in &ro_vas[..FAST_SYNCPT_SHM_CAP] {
+            assert_eq!(read_counter(va, 7), 111);
+        }
+
+        // Odd `sync_gen` forces `try_publish_fast` to return `false` so callers
+        // fall back cleanly under `syncpt_shms.lock()`.
+        {
+            let _guard = SyncGenGuard::enter(&bridge.fast_table.sync_gen);
+            assert!(!bridge.fast_table.try_publish_fast(7, 222));
+        }
+
+        // Registering one past `FAST_SYNCPT_SHM_CAP` overflows `fast_ro_count`
+        // to `u8::MAX`, routing publishes through the locked fallback covering
+        // all registered SHMs.
+        bridge.register_syncpt_shm(
+            0,
+            ro_vas[FAST_SYNCPT_SHM_CAP],
+            ServiceEvent::new(),
+            ServiceEvent::new(),
+        );
+        assert_eq!(
+            bridge.fast_table.fast_ro_count.load(Ordering::Acquire),
+            FAST_SYNCPT_SHM_OVERFLOW
+        );
+        assert!(!bridge.fast_table.try_publish_fast(7, 333));
+        bridge.publish_syncpoint_value(7, 333);
+        for &va in &ro_vas {
+            assert_eq!(read_counter(va, 7), 333);
+        }
+
+        // Zero reference cycles: dropping `bridge` while `syncpoints` still
+        // holds the increment observer releases `GsvBridge` completely.
+        let bridge_weak = Arc::downgrade(&bridge);
+        drop(bridge);
+        assert!(bridge_weak.upgrade().is_none());
+    }
+
+    #[test]
     fn syncpt_failing_fence_triggers_off_core_defer_wait_and_clears_on_fire() {
         let syncpoints = Arc::new(LocalSyncpoints::new());
         let bridge = GsvBridge::new(
@@ -3913,5 +4263,340 @@ mod tests {
         let tier_1080 = u64::from_le_bytes(rep_1080.output[..8].try_into().unwrap());
         assert_eq!(tier_1080, 2);
         assert_ne!((0x8bu64 >> (tier_1080 - 1)) & 1, 0);
+    }
+
+    /// Accepts display frames and holds on to their completion callbacks, like a
+    /// GPU thread that has not presented them yet.
+    #[derive(Default)]
+    struct PresentingGpu {
+        presents: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
+    }
+
+    impl std::fmt::Debug for PresentingGpu {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("PresentingGpu").finish_non_exhaustive()
+        }
+    }
+
+    impl GpuChannelBackend for PresentingGpu {
+        fn create_channel(&self) -> u64 {
+            0
+        }
+        fn destroy_channel(&self, _channel: u64) {}
+        fn create_address_space(&self) -> u64 {
+            0
+        }
+        fn as_map(&self, _as_id: u64, _cpu_va: u64, _gpu_va: u64, _size: u64, _kind: u8) {}
+        fn as_unmap(&self, _as_id: u64, _gpu_va: u64, _size: u64) {}
+        fn bind_channel(&self, _channel: u64, _as_id: u64) {}
+        fn push_entries(&self, _channel: u64, _entries: &[u64]) {}
+        fn push_host_command_buffer(&self, _channel: u64, _words: &[u32]) {}
+        fn signal_new_entries(&self) {}
+        fn interrupt(&self) {}
+        fn enqueue_display_frame(
+            &self,
+            _frame: DisplayFrameRequest,
+            release: Arc<dyn Fn() + Send + Sync>,
+        ) -> bool {
+            self.presents.lock().push(release);
+            true
+        }
+    }
+
+    /// `Display::229` input presenting native image `image_handle`.
+    fn present_input(image_handle: u32) -> Vec<u8> {
+        let mut input = vec![0u8; 80];
+        input[12..16].copy_from_slice(&image_handle.to_le_bytes());
+        input
+    }
+
+    /// `Display::261` input binding the `Display::31` event of `slot` to `VSync`.
+    fn bind_vsync_input(slot: u32) -> [u8; 12] {
+        let mut input = [0u8; 12];
+        input[8..].copy_from_slice(&slot.to_le_bytes());
+        input
+    }
+
+    /// The event handed out by `Display::11`, `31` or `32`.
+    fn acquire_event(session: &mut GsvDisplaySession, command_id: u32, slot: u32) -> ServiceEvent {
+        let request = HipcMessage::default();
+        let reply = session.dispatch(&syncpt_ctx(command_id, &slot.to_le_bytes(), &request));
+        assert_eq!(reply.result, 0);
+        session.take_pending_move_events().remove(0)
+    }
+
+    fn switch2_display(
+        mode: ryujinx_common::configuration::VSyncMode,
+    ) -> (
+        SharedDisplay,
+        Arc<crate::services::display::CompositorControl>,
+    ) {
+        use crate::services::display::{CompositorControl, DisplayManager, VsyncCompositor};
+        let displays: SharedDisplay = Arc::new(Mutex::new(DisplayManager::new()));
+        displays.lock().set_switch2(true);
+        let control = Arc::new(CompositorControl::with_native_refresh_hz(
+            mode,
+            VsyncCompositor::SWITCH2_MAX_REFRESH_HZ,
+            60,
+            2.0,
+        ));
+        (displays, control)
+    }
+
+    #[test]
+    fn display_229_pulses_vsync_on_completion_only_while_unbounded() {
+        use ryujinx_common::configuration::VSyncMode;
+
+        // No compositor thread here, so nothing else pulses VSync.
+        let (displays, control) = switch2_display(VSyncMode::Unbounded);
+        displays
+            .lock()
+            .set_compositor_control(Some(Arc::clone(&control)));
+        let gpu = Arc::new(PresentingGpu::default());
+        let bridge = GsvBridge::new(
+            Some(Arc::clone(&gpu) as Arc<dyn GpuChannelBackend>),
+            None,
+            Arc::new(DummyMemory),
+            None,
+        );
+        let state = GsvSharedState::new(Some(bridge));
+        state.native_images.lock().insert(
+            7,
+            GsvNativeImage {
+                cpu_va: 0x1000,
+                size: 0x1000,
+                width: 1920,
+                height: 1080,
+                gob_blocks_in_y: 16,
+                color_format: 0,
+            },
+        );
+        let mut session = GsvDisplaySession::new(Arc::clone(&displays), state);
+        let empty_req = HipcMessage::default();
+
+        // Two events linked to the display VSync, and two that report released frames.
+        let vsync_261 = acquire_event(&mut session, 31, 0);
+        session.dispatch(&syncpt_ctx(261, &bind_vsync_input(0), &empty_req));
+        let vsync_32 = acquire_event(&mut session, 32, 0);
+        let release_31 = acquire_event(&mut session, 31, 1);
+        let release_11 = acquire_event(&mut session, 11, 0);
+        let events = [vsync_261, vsync_32, release_31, release_11];
+        let signaled = || events.each_ref().map(ServiceEvent::is_signaled);
+        let frames_completed = || displays.lock().direct_frames_completed();
+
+        for (round, (mode, paused)) in (0u64..).zip([
+            (VSyncMode::Unbounded, false),
+            (VSyncMode::Switch, false),
+            (VSyncMode::Custom, false),
+            (VSyncMode::Unbounded, true),
+            (VSyncMode::Unbounded, false),
+        ]) {
+            control.set_vsync_mode(mode);
+            control.set_paused(paused);
+            let pulses_vsync = mode == VSyncMode::Unbounded && !paused;
+            let expected = [pulses_vsync, pulses_vsync, true, true];
+
+            events.iter().for_each(ServiceEvent::clear);
+            let reply = session.dispatch(&syncpt_ctx(229, &present_input(7), &empty_req));
+            assert_eq!(reply.result, 0);
+            assert_eq!(signaled(), [false; 4], "the frame is not presented yet");
+            assert_eq!(frames_completed(), round * 2);
+            let done = gpu.presents.lock().remove(0);
+            done();
+            assert_eq!(signaled(), expected, "229, {mode:?}, paused: {paused}");
+            assert_eq!(frames_completed(), round * 2 + 1);
+
+            // A frame that cannot be presented completes right away.
+            events.iter().for_each(ServiceEvent::clear);
+            let reply = session.dispatch(&syncpt_ctx(228, &present_input(99), &empty_req));
+            assert_eq!(reply.result, 0);
+            assert_eq!(signaled(), expected, "228, {mode:?}, paused: {paused}");
+            assert_eq!(frames_completed(), round * 2 + 2);
+        }
+    }
+
+    #[test]
+    fn display_261_is_idempotent_and_handles_bind_before_acquire() {
+        use ryujinx_common::configuration::VSyncMode;
+
+        let (displays, _) = switch2_display(VSyncMode::Switch);
+        let mut session = GsvDisplaySession::new(Arc::clone(&displays), GsvSharedState::new(None));
+        let empty_req = HipcMessage::default();
+        let listeners = || displays.lock().vsync_listener_count();
+
+        // Bound before `Display::31` hands the event out, and then twice more.
+        let bind = bind_vsync_input(2);
+        let reply = session.dispatch(&syncpt_ctx(261, &bind, &empty_req));
+        assert_eq!(reply.result, 0);
+        assert_eq!(listeners(), 1);
+        let vsync = acquire_event(&mut session, 31, 2);
+        for _ in 0..2 {
+            let reply = session.dispatch(&syncpt_ctx(261, &bind, &empty_req));
+            assert_eq!(reply.result, 0);
+        }
+        assert_eq!(listeners(), 1, "no duplicate listeners");
+        vsync.clear();
+        displays.lock().signal_all_vsync();
+        assert!(vsync.is_signaled(), "the acquired event follows VSync");
+
+        // `Display::201` signals the release events only.
+        let release = acquire_event(&mut session, 31, 3);
+        vsync.clear();
+        release.clear();
+        session.dispatch(&syncpt_ctx(201, &[0u8; 16], &empty_req));
+        assert!(!vsync.is_signaled(), "registering a layer is no VSync");
+        assert!(release.is_signaled());
+
+        // Another slot gets its own listener.
+        session.dispatch(&syncpt_ctx(261, &bind_vsync_input(3), &empty_req));
+        assert_eq!(listeners(), 2);
+        release.clear();
+        session.dispatch(&syncpt_ctx(201, &[0u8; 16], &empty_req));
+        assert!(!release.is_signaled(), "bound to VSync by now");
+    }
+
+    #[test]
+    fn unbounded_switch2_title_outruns_the_native_refresh_rate() {
+        use crate::services::display::VsyncCompositor;
+        use ryujinx_common::configuration::VSyncMode;
+        use std::time::{Duration, Instant};
+
+        const FRAMES: u32 = 60;
+        let (displays, control) = switch2_display(VSyncMode::Unbounded);
+        let compositor =
+            VsyncCompositor::start_for_displays_with_control(Arc::clone(&displays), control);
+        let mut session = GsvDisplaySession::new(Arc::clone(&displays), GsvSharedState::new(None));
+        let vsync = displays.lock().vsync_event();
+        let empty_req = HipcMessage::default();
+        let start = Instant::now();
+        for _ in 0..FRAMES {
+            vsync.clear();
+            session.dispatch(&syncpt_ctx(229, &present_input(1), &empty_req));
+            while !vsync.is_signaled() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "VSync never pulsed"
+                );
+                std::thread::yield_now();
+            }
+        }
+        let elapsed = start.elapsed();
+        drop(compositor);
+        // 60 frames take 1 s at 60 Hz and 500 ms at 120 Hz.
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "{FRAMES} frames took {elapsed:?}"
+        );
+    }
+
+    /// `Display::228`/`229` input presenting native image 7 on `layer_handle`.
+    fn layer_present_input(layer_handle: u64) -> Vec<u8> {
+        let mut input = present_input(7);
+        input[..8].copy_from_slice(&layer_handle.to_le_bytes());
+        input
+    }
+
+    #[test]
+    fn display_228_and_229_defer_the_reply_of_a_frame_ahead_of_vsync() {
+        use ryujinx_common::configuration::VSyncMode;
+
+        // No compositor thread here, so nothing else pulses VSync.
+        let (displays, control) = switch2_display(VSyncMode::Switch);
+        displays.lock().set_compositor_active(true);
+        displays
+            .lock()
+            .set_compositor_control(Some(Arc::clone(&control)));
+        let gpu = Arc::new(PresentingGpu::default());
+        let bridge = GsvBridge::new(
+            Some(Arc::clone(&gpu) as Arc<dyn GpuChannelBackend>),
+            None,
+            Arc::new(DummyMemory),
+            None,
+        );
+        let state = GsvSharedState::new(Some(bridge));
+        state.native_images.lock().insert(
+            7,
+            GsvNativeImage {
+                cpu_va: 0x1000,
+                size: 0x1000,
+                width: 1920,
+                height: 1080,
+                gob_blocks_in_y: 16,
+                color_format: 0,
+            },
+        );
+        let mut session = GsvDisplaySession::new(Arc::clone(&displays), state);
+        let empty_req = HipcMessage::default();
+        // Presents a frame and returns the event its reply waits for, if any.
+        let mut presented = 0;
+        let mut present = |session: &mut GsvDisplaySession, command_id, layer_handle| {
+            let input = layer_present_input(layer_handle);
+            let reply = session.dispatch(&syncpt_ctx(command_id, &input, &empty_req));
+            assert_eq!(reply.result, 0);
+            assert_eq!(reply.output.len(), 24);
+            assert_eq!(reply.output[..8], 7u64.to_le_bytes(), "released slots");
+            presented += 1;
+            assert_eq!(gpu.presents.lock().len(), presented, "enqueued first");
+            assert_eq!(reply.defer_sleep_ns > 0, reply.defer_wait_event.is_some());
+            assert!(reply.defer_timeout.is_none());
+            reply.defer_wait_event
+        };
+
+        assert!(present(&mut session, 229, 1).is_none(), "first frame");
+        assert!(present(&mut session, 228, 2).is_none(), "another layer");
+        for command_id in [228, 229] {
+            let waits = [1, 2]
+                .map(|layer| present(&mut session, command_id, layer).expect("ahead of VSync"));
+            assert!(waits.iter().all(|ev| !ev.is_signaled()));
+            displays.lock().signal_all_vsync();
+            assert!(waits.iter().all(ServiceEvent::is_signaled));
+        }
+        displays.lock().signal_all_vsync();
+        assert!(present(&mut session, 229, 1).is_none(), "late frame");
+
+        // Unregistering a layer forgets its last frame.
+        session.dispatch(&syncpt_ctx(202, &1u64.to_le_bytes(), &empty_req));
+        assert!(!session.layer_last_tick.contains_key(&1));
+        assert!(session.layer_last_tick.contains_key(&2));
+        assert!(present(&mut session, 229, 1).is_none());
+
+        control.set_vsync_mode(VSyncMode::Unbounded);
+        for _ in 0..3 {
+            assert!(present(&mut session, 228, 1).is_none(), "unbounded");
+            assert!(present(&mut session, 229, 1).is_none(), "unbounded");
+        }
+    }
+
+    #[test]
+    fn switch_vsync_caps_direct_frames_at_the_native_refresh_rate() {
+        use crate::services::display::VsyncCompositor;
+        use ryujinx_common::configuration::VSyncMode;
+        use std::time::{Duration, Instant};
+
+        const FRAMES: u32 = 32;
+        let (displays, control) = switch2_display(VSyncMode::Switch);
+        control.set_native_refresh_hz(VsyncCompositor::SWITCH2_DEFAULT_REFRESH_HZ);
+        let _compositor =
+            VsyncCompositor::start_for_displays_with_control(Arc::clone(&displays), control);
+        let mut session = GsvDisplaySession::new(displays, GsvSharedState::new(None));
+        let empty_req = HipcMessage::default();
+        let start = Instant::now();
+        for _ in 0..FRAMES {
+            // A title that never waits for VSync itself, parked like the kernel does.
+            let reply = session.dispatch(&syncpt_ctx(229, &layer_present_input(1), &empty_req));
+            if let Some(ev) = reply.defer_wait_event {
+                let parked = Instant::now();
+                let timeout = Duration::from_nanos(reply.defer_sleep_ns);
+                while !ev.is_signaled() && parked.elapsed() < timeout {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            }
+        }
+        // 32 frames span at least 30 intervals of 16.67 ms.
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(490),
+            "{FRAMES} frames took {elapsed:?}"
+        );
     }
 }

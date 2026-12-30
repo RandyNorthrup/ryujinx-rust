@@ -8,6 +8,7 @@
 //! the C# `NativeCtxStorage` layout.
 
 use std::mem::offset_of;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use super::fp_state::FpState;
 use super::fpsr::Fpsr;
@@ -27,7 +28,7 @@ struct NativeCtxStorage {
     fp_flags: [u32; RegisterConsts::FP_FLAGS_COUNT as usize],
     tpidr_el0: i64,
     tpidr_ro_el0: i64,
-    counter: i32,
+    counter: AtomicI32,
     _pad0: i32,
     dispatch_address: u64,
     exclusive_address: u64,
@@ -56,7 +57,17 @@ struct NativeCtxStorage {
     fast_table_len: u64,
     /// Pointer to the owning guest thread's `sched_flags: AtomicU32`, or `0`.
     sched_flags_ptr: u64,
+    /// Active ARM generic timer frequency (`CNTFRQ_EL0`) cached for fast
+    /// readonly JIT loads without an `extern "C"` call.
+    cntfrq: u64,
 }
+
+// `AtomicI32` must keep the exact 4-byte size and alignment of `i32` so JIT
+// field offsets in `NativeCtxStorage` remain bit-identical.
+const _: () = assert!(
+    std::mem::size_of::<AtomicI32>() == std::mem::size_of::<i32>()
+        && std::mem::align_of::<AtomicI32>() == std::mem::align_of::<i32>()
+);
 
 /// Manages the native CPU context memory.
 ///
@@ -68,10 +79,9 @@ pub struct NativeContext {
 
 impl NativeContext {
     /// Initial value of the synchronization counter: how many synchronization
-    /// points (loop back-edges / supervisor calls) JIT'd code passes between
-    /// `check_synchronization` host calls. C# `ExecutionContext.MinCountForCheck`
-    /// (`ARMeilleure/State/ExecutionContext.cs:8`).
-    pub const MIN_COUNT_FOR_CHECK: i32 = 4000;
+    /// points (loop back-edges / supervisor calls / chained calls) JIT'd code
+    /// passes between `check_synchronization` host calls.
+    pub const MIN_COUNT_FOR_CHECK: i32 = 16_000;
 
     /// Most native host frames of guest calls JIT'd code nests before it unwinds
     /// to the dispatcher instead. Frames are typically a few hundred bytes, so
@@ -101,8 +111,12 @@ impl NativeContext {
         // `ExecutionContext.cs:120-122`); this port folds that into the context
         // itself, since the executors here drive the `NativeContext` directly.
         storage.running = 1;
-        storage.counter = Self::MIN_COUNT_FOR_CHECK;
+        storage
+            .counter
+            .store(Self::MIN_COUNT_FOR_CHECK, Ordering::Relaxed);
         storage.host_fn_base = crate::instructions::native_interface::host_fn_anchor();
+        storage.cntfrq =
+            ryujinx_common::performance_counter::PerformanceCounter::system_tick_frequency();
         Self { storage }
     }
 
@@ -354,12 +368,21 @@ impl NativeContext {
     /// Read the counter.
     #[must_use]
     pub fn get_counter(&self) -> i32 {
-        self.storage().counter
+        self.storage().counter.load(Ordering::Relaxed)
     }
 
     /// Write the counter.
     pub fn set_counter(&self, value: i32) {
-        self.storage_mut().counter = value;
+        self.storage().counter.store(value, Ordering::Relaxed);
+    }
+
+    /// Raw pointer to the atomic synchronization counter inside this context.
+    ///
+    /// Valid for the lifetime of `self`; callers sharing this pointer across
+    /// threads must clear their copy before `self` is dropped.
+    #[must_use]
+    pub fn counter_ptr(&self) -> *const AtomicI32 {
+        &raw const self.storage.counter
     }
 
     /// Read the running flag.
@@ -470,6 +493,23 @@ impl NativeContext {
     #[must_use]
     pub const fn sched_flags_ptr_offset() -> usize {
         offset_of!(NativeCtxStorage, sched_flags_ptr)
+    }
+
+    /// Byte offset of cached `CNTFRQ_EL0` from context base.
+    #[must_use]
+    pub const fn cntfrq_offset() -> usize {
+        offset_of!(NativeCtxStorage, cntfrq)
+    }
+
+    /// Read the cached `CNTFRQ_EL0` frequency for this context.
+    #[must_use]
+    pub fn get_cntfrq(&self) -> u64 {
+        self.storage().cntfrq
+    }
+
+    /// Override the cached `CNTFRQ_EL0` frequency for this context.
+    pub fn set_cntfrq(&self, freq_hz: u64) {
+        self.storage_mut().cntfrq = freq_hz;
     }
 
     /// Configure the lock-free flat JIT dispatch table for native `BL`/`BLR`

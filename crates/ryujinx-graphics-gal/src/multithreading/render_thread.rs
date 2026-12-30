@@ -18,9 +18,37 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
-use crossbeam::channel::{Sender, bounded, unbounded};
+use crossbeam::channel::{RecvTimeoutError, Sender, TryRecvError, bounded, unbounded};
 use parking_lot::Mutex;
+
+/// Minimum wait used when backing off consecutive idle-flush timeouts so a
+/// backend returning `Duration::ZERO` while the GPU is busy cannot spin.
+const IDLE_FLUSH_BACKOFF_FLOOR: Duration = Duration::from_micros(250);
+
+/// Maximum wait reached while backing off consecutive idle-flush timeouts
+/// (unless the backend explicitly requested a longer timeout).
+const IDLE_FLUSH_BACKOFF_CAP: Duration = Duration::from_millis(4);
+
+/// Compute the wait duration for `rx.recv_timeout` on the render thread after
+/// `consecutive_timeouts` back-to-back idle timeouts without incoming work.
+///
+/// The first timeout honors `timeout` verbatim (e.g. `500 us` for immediate
+/// idle-bubble closure). If the backend kept the command buffer open because
+/// the GPU is still busy, subsequent waits back off exponentially up to
+/// `max(timeout, 4 ms)` so the render thread does not spin-loop.
+#[inline]
+fn idle_flush_wait_duration(timeout: Duration, consecutive_timeouts: u32) -> Duration {
+    if consecutive_timeouts == 0 {
+        return timeout;
+    }
+    let shift = consecutive_timeouts.min(4);
+    let scaled = timeout
+        .max(IDLE_FLUSH_BACKOFF_FLOOR)
+        .saturating_mul(1u32 << shift);
+    scaled.min(timeout.max(IDLE_FLUSH_BACKOFF_CAP))
+}
 
 /// A command shipped to the render thread: a closure run against the renderer.
 type Command<R> = Box<dyn FnOnce(&mut R) + Send>;
@@ -59,6 +87,142 @@ pub struct RenderThread<R: 'static> {
 }
 
 impl<R: 'static> RenderThread<R> {
+    /// Spawn the render thread for a [`BackendRenderer`](crate::traits::BackendRenderer),
+    /// polling [`BackendRenderer::strict_flush_idle_timeout`](crate::traits::BackendRenderer::strict_flush_idle_timeout)
+    /// when the queue goes empty so deferred strict/readback command buffers are
+    /// never stranded waiting for new commands.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the render thread cannot be spawned.
+    #[must_use]
+    pub fn new_backend<F>(factory: F) -> Self
+    where
+        R: crate::traits::BackendRenderer + 'static,
+        F: FnOnce() -> R + Send + 'static,
+    {
+        let (tx, rx) = unbounded::<RenderMsg<R>>();
+        let handle = std::thread::Builder::new()
+            .name("gal-render".to_owned())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let mut renderer = factory();
+                Self::run_backend_loop(&mut renderer, &rx);
+            })
+            .expect("spawn render thread");
+        Self {
+            sender: tx,
+            closed: AtomicBool::new(false),
+            handle: Mutex::new(Some(handle)),
+        }
+    }
+
+    /// Spawn the render thread taking ownership of an already-constructed `Send`
+    /// backend renderer `renderer` with idle strict-sync flushing.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the render thread cannot be spawned.
+    #[must_use]
+    pub fn from_existing_backend(renderer: R) -> Self
+    where
+        R: crate::traits::BackendRenderer + Send + 'static,
+    {
+        Self::new_backend(move || renderer)
+    }
+
+    /// Fallible counterpart of [`Self::new_backend`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the error produced by `factory` if renderer creation fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the OS refuses to spawn the render thread.
+    pub fn try_new_backend<F, E>(factory: F) -> Result<Self, E>
+    where
+        R: crate::traits::BackendRenderer + 'static,
+        F: FnOnce() -> Result<R, E> + Send + 'static,
+        E: Send + 'static,
+    {
+        let (tx, rx) = unbounded::<RenderMsg<R>>();
+        let (init_tx, init_rx) = bounded::<Result<(), E>>(1);
+        let handle = std::thread::Builder::new()
+            .name("gal-render".to_owned())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || match factory() {
+                Ok(mut renderer) => {
+                    let _ = init_tx.send(Ok(()));
+                    Self::run_backend_loop(&mut renderer, &rx);
+                }
+                Err(err) => {
+                    let _ = init_tx.send(Err(err));
+                }
+            })
+            .expect("spawn render thread");
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                sender: tx,
+                closed: AtomicBool::new(false),
+                handle: Mutex::new(Some(handle)),
+            }),
+            Ok(Err(err)) => {
+                let _ = handle.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = handle.join();
+                panic!("render thread exited before completing initialization");
+            }
+        }
+    }
+
+    fn run_backend_loop(renderer: &mut R, rx: &crossbeam::channel::Receiver<RenderMsg<R>>)
+    where
+        R: crate::traits::BackendRenderer,
+    {
+        let mut consecutive_idle_timeouts = 0u32;
+        loop {
+            let msg = match rx.try_recv() {
+                Ok(msg) => {
+                    consecutive_idle_timeouts = 0;
+                    msg
+                }
+                Err(TryRecvError::Empty) => {
+                    if let Some(timeout) = renderer.strict_flush_idle_timeout() {
+                        let wait = idle_flush_wait_duration(timeout, consecutive_idle_timeouts);
+                        match rx.recv_timeout(wait) {
+                            Ok(msg) => {
+                                consecutive_idle_timeouts = 0;
+                                msg
+                            }
+                            Err(RecvTimeoutError::Timeout) => {
+                                consecutive_idle_timeouts =
+                                    consecutive_idle_timeouts.saturating_add(1);
+                                renderer.flush_overdue_strict_sync();
+                                continue;
+                            }
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else {
+                        consecutive_idle_timeouts = 0;
+                        match rx.recv() {
+                            Ok(msg) => msg,
+                            Err(_) => break,
+                        }
+                    }
+                }
+                Err(TryRecvError::Disconnected) => break,
+            };
+            match msg {
+                RenderMsg::Batch(batch) => batch.run(renderer),
+                RenderMsg::Custom(command) => command(renderer),
+                RenderMsg::Shutdown => break,
+            }
+        }
+    }
+
     /// Spawn the render thread. `factory` runs **on the render thread** and
     /// constructs the renderer there (so `R` need not be `Send`).
     ///
@@ -322,5 +486,37 @@ mod tests {
             10,
             "queued commands drained before exit"
         );
+    }
+
+    #[test]
+    fn idle_flush_wait_duration_backs_off_without_spinning() {
+        use super::idle_flush_wait_duration;
+        use std::time::Duration;
+
+        let base = Duration::from_micros(500);
+        assert_eq!(
+            idle_flush_wait_duration(base, 0),
+            Duration::from_micros(500)
+        );
+        assert_eq!(idle_flush_wait_duration(base, 1), Duration::from_millis(1));
+        assert_eq!(idle_flush_wait_duration(base, 2), Duration::from_millis(2));
+        assert_eq!(idle_flush_wait_duration(base, 3), Duration::from_millis(4));
+        assert_eq!(idle_flush_wait_duration(base, 50), Duration::from_millis(4));
+
+        // Zero timeout on first tick is honored, then backed off so busy GPU never spins.
+        assert_eq!(idle_flush_wait_duration(Duration::ZERO, 0), Duration::ZERO);
+        assert_eq!(
+            idle_flush_wait_duration(Duration::ZERO, 1),
+            Duration::from_micros(500)
+        );
+        assert_eq!(
+            idle_flush_wait_duration(Duration::ZERO, 10),
+            Duration::from_millis(4)
+        );
+
+        // Explicit longer backend timeouts are never shortened or inflated.
+        let long = Duration::from_millis(10);
+        assert_eq!(idle_flush_wait_duration(long, 0), long);
+        assert_eq!(idle_flush_wait_duration(long, 5), long);
     }
 }

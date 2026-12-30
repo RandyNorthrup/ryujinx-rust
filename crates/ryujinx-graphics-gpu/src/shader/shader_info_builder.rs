@@ -30,6 +30,7 @@ use super::gpu_accessor_base::GpuAccessorBase;
 pub struct ShaderInfoBuilder {
     capabilities: Capabilities,
     fragment_output_map: i32,
+    uses_hmma: bool,
     reserved_constant_buffers: i32,
     reserved_storage_buffers: i32,
     reserved_textures: i32,
@@ -155,6 +156,7 @@ impl ShaderInfoBuilder {
         Self {
             capabilities,
             fragment_output_map: -1,
+            uses_hmma: false,
             reserved_constant_buffers: rrc.reserved_constant_buffers,
             reserved_storage_buffers: rrc.reserved_storage_buffers,
             reserved_textures: rrc.reserved_textures,
@@ -171,6 +173,7 @@ impl ShaderInfoBuilder {
         if info.stage == ShaderStage::Fragment {
             self.fragment_output_map = info.fragment_output_map;
         }
+        self.uses_hmma |= info.uses_hmma;
 
         let stage_index = GpuAccessorBase::get_stage_index(match info.stage {
             ShaderStage::TessellationControl => 1,
@@ -495,6 +498,7 @@ impl ShaderInfoBuilder {
             },
             pipeline_state: pipeline,
             from_cache,
+            uses_hmma: self.uses_hmma,
         }
     }
 
@@ -631,6 +635,23 @@ mod tests {
         let info = compute_info();
         let shader_info = ShaderInfoBuilder::build_for_compute(caps, &info, true);
         assert!(shader_info.from_cache);
+    }
+
+    #[test]
+    fn hmma_is_reported_if_any_stage_uses_it() {
+        for uses_hmma in [false, true] {
+            let info = ShaderProgramInfo {
+                uses_hmma,
+                ..compute_info()
+            };
+            let shader_info = ShaderInfoBuilder::build_for_compute(test_caps(), &info, false);
+            assert_eq!(shader_info.uses_hmma, uses_hmma);
+
+            let mut builder = ShaderInfoBuilder::new(test_caps(), false, false);
+            builder.add_stage_info(&info, false);
+            builder.add_stage_info(&fragment_info_with_output_map(0xF), false);
+            assert_eq!(builder.build(None, false).uses_hmma, uses_hmma);
+        }
     }
 
     #[test]

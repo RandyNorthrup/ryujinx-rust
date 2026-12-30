@@ -481,6 +481,38 @@ pub const fn vk_format_is_compressed(format: vk::Format) -> bool {
     bw > 1 || bh > 1
 }
 
+/// Returns the usual view formats (including `format` itself) for an
+/// uncompressed image when the guest does not reinterpret its texels.
+///
+/// GPUs only keep an image losslessly compressed while these all share an
+/// encoding, which makes restricting creation to this list worthwhile.
+/// Returns an empty slice for formats that are not usual for render targets.
+#[must_use]
+pub const fn vk_format_usual_view_formats(format: vk::Format) -> &'static [vk::Format] {
+    match format {
+        vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB => {
+            &[vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB]
+        }
+        vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB => {
+            &[vk::Format::B8G8R8A8_UNORM, vk::Format::B8G8R8A8_SRGB]
+        }
+        vk::Format::A8B8G8R8_UNORM_PACK32 | vk::Format::A8B8G8R8_SRGB_PACK32 => &[
+            vk::Format::A8B8G8R8_UNORM_PACK32,
+            vk::Format::A8B8G8R8_SRGB_PACK32,
+        ],
+        vk::Format::R16G16B16A16_SFLOAT => &[vk::Format::R16G16B16A16_SFLOAT],
+        vk::Format::R16G16_SFLOAT => &[vk::Format::R16G16_SFLOAT],
+        vk::Format::A2B10G10R10_UNORM_PACK32 => &[vk::Format::A2B10G10R10_UNORM_PACK32],
+        vk::Format::R32_SFLOAT => &[vk::Format::R32_SFLOAT],
+        vk::Format::R16_UNORM => &[vk::Format::R16_UNORM],
+        vk::Format::R8_UNORM => &[vk::Format::R8_UNORM],
+        vk::Format::R8G8_UNORM => &[vk::Format::R8G8_UNORM],
+        vk::Format::R8G8B8A8_SNORM => &[vk::Format::R8G8B8A8_SNORM],
+        vk::Format::B10G11R11_UFLOAT_PACK32 => &[vk::Format::B10G11R11_UFLOAT_PACK32],
+        _ => &[],
+    }
+}
+
 /// Whether `format` is an integer color format (Vulkan forbids `Filter::LINEAR` blits on these).
 #[must_use]
 pub const fn vk_format_is_integer(format: vk::Format) -> bool {
@@ -835,6 +867,42 @@ pub fn pack_depth_stencil_planes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usual_view_formats_are_the_format_or_its_srgb_twins() {
+        for (unorm, srgb) in [
+            (vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB),
+            (vk::Format::B8G8R8A8_UNORM, vk::Format::B8G8R8A8_SRGB),
+            (
+                vk::Format::A8B8G8R8_UNORM_PACK32,
+                vk::Format::A8B8G8R8_SRGB_PACK32,
+            ),
+        ] {
+            assert_eq!(vk_format_usual_view_formats(unorm), [unorm, srgb]);
+            assert_eq!(vk_format_usual_view_formats(srgb), [unorm, srgb]);
+        }
+        for format in [
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::Format::R16G16_SFLOAT,
+            vk::Format::A2B10G10R10_UNORM_PACK32,
+            vk::Format::R32_SFLOAT,
+            vk::Format::R16_UNORM,
+            vk::Format::R8_UNORM,
+            vk::Format::R8G8_UNORM,
+            vk::Format::R8G8B8A8_SNORM,
+            vk::Format::B10G11R11_UFLOAT_PACK32,
+        ] {
+            assert_eq!(vk_format_usual_view_formats(format), [format]);
+        }
+        for format in [
+            vk::Format::R32_UINT,
+            vk::Format::BC7_SRGB_BLOCK,
+            vk::Format::D32_SFLOAT,
+            vk::Format::UNDEFINED,
+        ] {
+            assert_eq!(vk_format_usual_view_formats(format), []);
+        }
+    }
 
     #[test]
     fn maps_common_color_depth_and_compressed_formats() {

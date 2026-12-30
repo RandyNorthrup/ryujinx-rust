@@ -8,6 +8,8 @@
 #![deny(unsafe_code)]
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,11 +22,14 @@ use ryujinx_audio::integration::{
     AudioError, AudioMemoryManager, Direction, HardwareDeviceDriver, HardwareDeviceSession,
     ResetEvent,
 };
+use ryujinx_common::utilities::utc_time::{utc_now_compact_stamp, utc_now_rfc3339};
 use ryujinx_graphics_vulkan::VulkanWindow;
 use ryujinx_hle::gpu_executor::GpuExecutorHandle;
 use ryujinx_horizon::services::hid::devices::TouchPoint;
+use ryujinx_horizon::services::hid::npad::NpadButton;
 use ryujinx_horizon::services::hid::npad_devices::MotionInput;
 use ryujinx_horizon::services::hid::service::HidState;
+use ryujinx_horizon::services::hid::shared_memory::NpadStyleTag;
 use ryujinx_input::{GamepadButtonInputId, GamepadStateSnapshot, MouseButton, StickInputId};
 use serde::Serialize;
 
@@ -540,6 +545,10 @@ impl InputScript {
     /// Parses a script specification string, preset (`@preset:<name>`), or
     /// `@<path>` file reference.
     ///
+    /// When `spec` starts with `@` (other than `@preset:`), the file at `<path>`
+    /// is read, blank lines and `# ...` comments are stripped, and non-empty
+    /// lines are joined with `;` before parsing.
+    ///
     /// # Errors
     ///
     /// Returns an error if a referenced file cannot be read or an event clause
@@ -553,19 +562,18 @@ impl InputScript {
             return Self::from_preset(preset.trim());
         }
         let body = if let Some(file_path) = trimmed.strip_prefix('@') {
-            std::fs::read_to_string(file_path)
-                .with_context(|| format!("read input script file {file_path}"))?
+            load_input_script_file(Path::new(file_path.trim()))?
         } else {
-            trimmed.to_owned()
+            strip_script_comments_and_join(trimmed)
         };
 
         let mut events = Vec::new();
-        for raw_line in body.split([';', '\n', '\r']) {
-            let line = raw_line.split('#').next().unwrap_or("").trim();
-            if line.is_empty() {
+        for clause in body.split(';') {
+            let trimmed_clause = clause.trim();
+            if trimmed_clause.is_empty() {
                 continue;
             }
-            events.push(parse_event_clause(line)?);
+            events.push(parse_event_clause(trimmed_clause)?);
         }
         Ok(Self {
             events,
@@ -921,6 +929,786 @@ fn parse_button(name: &str) -> Result<GamepadButtonInputId> {
     }
 }
 
+/// Environment variable pointing a spawned game window to an optional live
+/// recording control file written by the desktop GUI.
+pub const RECORD_CONTROL_ENV: &str = "SWITCHEMU_RECORD_CTL";
+
+/// Returns the default directory for recorded human input replay scripts
+/// (`<data_dir>/replays`).
+#[must_use]
+pub fn replays_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("replays")
+}
+
+/// Builds a default human-readable replay filename such as
+/// `0100152000022000_20261226_173000_replay.txt`.
+#[must_use]
+pub fn default_replay_filename(title_id: Option<u64>) -> String {
+    let stamp = utc_now_compact_stamp();
+    match title_id {
+        Some(tid) if tid != 0 => format!("{tid:016x}_{stamp}_replay.txt"),
+        _ => format!("input_{stamp}_replay.txt"),
+    }
+}
+
+/// Live recording control command exchanged between the desktop GUI and a
+/// running child game window via [`RECORD_CONTROL_ENV`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordControlCommand {
+    /// Start recording Player 1 controller input to the target file path.
+    Start(PathBuf),
+    /// Stop recording and atomically flush the active replay script to disk.
+    Stop,
+}
+
+/// Writes a [`RecordControlCommand`] atomically to `ctl_path`.
+///
+/// # Errors
+///
+/// Returns an error if the parent directory cannot be created or the control
+/// file cannot be written.
+pub fn write_record_control_command(ctl_path: &Path, cmd: &RecordControlCommand) -> Result<()> {
+    let payload = match cmd {
+        RecordControlCommand::Start(path) => format!("START\n{}\n", path.display()),
+        RecordControlCommand::Stop => "STOP\n".to_owned(),
+    };
+    write_string_atomic(ctl_path, &payload)
+}
+
+/// Polls and consumes a pending [`RecordControlCommand`] from `ctl_path`, if
+/// present.
+#[must_use]
+pub fn poll_record_control_command(ctl_path: &Path) -> Option<RecordControlCommand> {
+    let raw = std::fs::read_to_string(ctl_path).ok()?;
+    let _ = std::fs::remove_file(ctl_path);
+    let mut lines = raw.lines();
+    let verb = lines.next()?.trim();
+    if verb.eq_ignore_ascii_case("START") {
+        let path_str = lines.next()?.trim();
+        if !path_str.is_empty() {
+            return Some(RecordControlCommand::Start(PathBuf::from(path_str)));
+        }
+    } else if verb.eq_ignore_ascii_case("STOP") {
+        return Some(RecordControlCommand::Stop);
+    }
+    None
+}
+
+/// Reads an `@<path>` replay script file, strips optional UTF-8 BOM, blank
+/// lines, and `# ...` comments, and joins non-empty lines with `;`.
+fn load_input_script_file(path: &Path) -> Result<String> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("read input script file {}", path.display()))?;
+    Ok(strip_script_comments_and_join(&raw))
+}
+
+/// Strips optional leading UTF-8 BOM, `# ...` comments, and blank lines,
+/// joining remaining non-empty lines with `;`.
+fn strip_script_comments_and_join(raw: &str) -> String {
+    let cleaned = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let mut joined = String::new();
+    for line in cleaned.lines() {
+        let code = line.split('#').next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        if !joined.is_empty() {
+            joined.push(';');
+        }
+        joined.push_str(code);
+    }
+    joined
+}
+
+/// Mapping between Switch HID [`NpadButton`] flags and their canonical
+/// `InputScript` token names accepted by [`parse_button`].
+const RECORDABLE_BUTTONS: &[(NpadButton, &str)] = &[
+    (NpadButton::A, "A"),
+    (NpadButton::B, "B"),
+    (NpadButton::X, "X"),
+    (NpadButton::Y, "Y"),
+    (NpadButton::L, "L"),
+    (NpadButton::R, "R"),
+    (NpadButton::ZL, "ZL"),
+    (NpadButton::ZR, "ZR"),
+    (NpadButton::PLUS, "Plus"),
+    (NpadButton::MINUS, "Minus"),
+    (NpadButton::L_STICK, "LeftStick"),
+    (NpadButton::R_STICK, "RightStick"),
+    (NpadButton::DPAD_UP, "DPadUp"),
+    (NpadButton::DPAD_DOWN, "DPadDown"),
+    (NpadButton::DPAD_LEFT, "DPadLeft"),
+    (NpadButton::DPAD_RIGHT, "DPadRight"),
+    (NpadButton::SL_LEFT, "SL"),
+    (NpadButton::SR_LEFT, "SR"),
+    (NpadButton::SL_RIGHT, "SLR"),
+    (NpadButton::SR_RIGHT, "SRR"),
+    (NpadButton::C, "C"),
+    (NpadButton::GL, "GL"),
+    (NpadButton::GR, "GR"),
+];
+
+/// Inner deadzone for analog stick recording (axes `< 0.04` snap to `0.0`).
+const RECORDER_STICK_DEADZONE: f32 = 0.04;
+/// Minimum per-axis delta required before emitting a new analog stick span.
+const RECORDER_STICK_DELTA: f32 = 0.04;
+/// Large sudden stick deflection delta that triggers an immediate span split.
+const RECORDER_STICK_SNAP_DELTA: f32 = 0.25;
+/// Minimum cadence (ms) between smooth analog stick or motion spans (~30 Hz).
+const RECORDER_SMOOTH_CADENCE_MS: u64 = 33;
+/// Rest gravity vector for an upright idle Switch controller (`G`).
+const RECORDER_REST_ACCEL: [f32; 3] = [0.0, 0.0, -1.0];
+/// Minimum acceleration delta (`G`) to treat six-axis motion as active/changed.
+const RECORDER_MOTION_ACCEL_DELTA: f32 = 0.05;
+/// Minimum angular velocity (`rev/s`) to treat gyroscope motion as active/changed.
+const RECORDER_MOTION_GYRO_DELTA: f32 = 0.02;
+
+/// Point-in-time snapshot of Player 1's live controller state sampled right
+/// after HID input polling.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Player1Sample {
+    /// Pressed Switch controller buttons (`NpadButton` bitmask).
+    pub buttons: NpadButton,
+    /// Left analog stick normalized to `[-1.0, 1.0]`.
+    pub left_stick: (f32, f32),
+    /// Right analog stick normalized to `[-1.0, 1.0]`.
+    pub right_stick: (f32, f32),
+    /// Optional 6-axis motion sample `(accel_g, gyro_rev_per_sec)`.
+    pub motion: Option<([f32; 3], [f32; 3])>,
+}
+
+/// Converts a Switch `AnalogStickState` axis (`-32768..=32767`) back to
+/// normalized `[-1.0, 1.0]`.
+fn unscale_stick_axis(raw: i32) -> f32 {
+    #[allow(clippy::cast_precision_loss)]
+    let v = if raw < 0 {
+        raw as f32 / 32_768.0
+    } else {
+        raw as f32 / 32_767.0
+    };
+    v.clamp(-1.0, 1.0)
+}
+
+/// Reads Player 1's live polled state (physical gamepad, keyboard-as-P1,
+/// mouse-panning, and 6-axis gyro/DSU motion) from [`HidState`].
+#[must_use]
+pub fn sample_player1_from_hid(hid: &HidState) -> Player1Sample {
+    let slot = if !hid.npads.docked && !hid.shared_memory.npads[8].style_set.is_empty() {
+        8
+    } else {
+        0
+    };
+    let npad = &hid.shared_memory.npads[slot];
+    let common = npad.system_ext.latest();
+    let six = if npad.style_set.contains(NpadStyleTag::HANDHELD) {
+        npad.handheld_six_axis.latest()
+    } else if npad.style_set.contains(NpadStyleTag::JOY_DUAL) {
+        npad.joy_dual_six_axis.latest()
+    } else if npad.style_set.contains(NpadStyleTag::JOY_LEFT) {
+        npad.joy_left_six_axis.latest()
+    } else if npad.style_set.contains(NpadStyleTag::JOY_RIGHT) {
+        npad.joy_right_six_axis.latest()
+    } else {
+        npad.full_key_six_axis.latest()
+    };
+    let motion = if six.sampling_number > 0 {
+        Some((six.acceleration, six.angular_velocity))
+    } else {
+        None
+    };
+    Player1Sample {
+        buttons: common.buttons,
+        left_stick: (
+            unscale_stick_axis(common.analog_stick_l.x),
+            unscale_stick_axis(common.analog_stick_l.y),
+        ),
+        right_stick: (
+            unscale_stick_axis(common.analog_stick_r.x),
+            unscale_stick_axis(common.analog_stick_r.y),
+        ),
+        motion,
+    }
+}
+
+/// Summary returned when an [`InputScriptRecorder`] finishes and writes its
+/// replay file to disk.
+#[derive(Debug, Clone)]
+pub struct RecordedScriptSummary {
+    /// Destination path written atomically to disk.
+    pub path: PathBuf,
+    /// Total emitted input event spans.
+    pub event_count: usize,
+    /// Total recorded duration in milliseconds.
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveStickSpan {
+    start_ms: u64,
+    x: f32,
+    y: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveMotionSpan {
+    start_ms: u64,
+    accel: [f32; 3],
+    gyro: [f32; 3],
+}
+
+#[derive(Debug, Clone)]
+struct RecordedLine {
+    start_ms: u64,
+    seq: u64,
+    line: String,
+}
+
+/// Quantizes one analog stick axis with deadzone snapping and 3-decimal
+/// rounding, canonicalizing `-0.0` to `0.0`.
+fn quantize_stick_axis(raw: f32) -> f32 {
+    if !raw.is_finite() {
+        return 0.0;
+    }
+    let clamped = raw.clamp(-1.0, 1.0);
+    if clamped.abs() < RECORDER_STICK_DEADZONE {
+        return 0.0;
+    }
+    let q = (clamped * 1000.0).round() / 1000.0;
+    if q == 0.0 { 0.0 } else { q }
+}
+
+/// Quantizes a 3-element motion vector to 3 decimal places, replacing
+/// non-finite values with `0.0`.
+fn quantize_vec3(raw: [f32; 3], max_abs: f32) -> [f32; 3] {
+    let quant = |v: f32| -> f32 {
+        if !v.is_finite() {
+            return 0.0;
+        }
+        let q = (v.clamp(-max_abs, max_abs) * 1000.0).round() / 1000.0;
+        if q == 0.0 { 0.0 } else { q }
+    };
+    [quant(raw[0]), quant(raw[1]), quant(raw[2])]
+}
+
+/// Returns whether a `(accel_g, gyro_rev_per_sec)` sample represents active
+/// non-rest controller motion (ignoring both uninitialized zero vectors and
+/// the standard `(0, 0, -1)` stationary gravity rest vector).
+fn is_motion_active(accel: [f32; 3], gyro: [f32; 3]) -> bool {
+    let all_zero = accel.iter().all(|&v| v == 0.0) && gyro.iter().all(|&v| v == 0.0);
+    if all_zero {
+        return false;
+    }
+    let accel_moved =
+        (0..3).any(|i| (accel[i] - RECORDER_REST_ACCEL[i]).abs() > RECORDER_MOTION_ACCEL_DELTA);
+    let gyro_moved = gyro.iter().any(|&v| v.abs() > RECORDER_MOTION_GYRO_DELTA);
+    accel_moved || gyro_moved
+}
+
+/// Atomically writes `content` to `path` via a sibling `.tmp` file + rename.
+fn write_string_atomic(path: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create parent dir {}", parent.display()))?;
+        }
+    }
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_os);
+    {
+        let mut file = std::fs::File::create(&tmp_path)
+            .with_context(|| format!("create temp file {}", tmp_path.display()))?;
+        file.write_all(content.as_bytes())
+            .with_context(|| format!("write temp file {}", tmp_path.display()))?;
+        file.flush()
+            .with_context(|| format!("flush temp file {}", tmp_path.display()))?;
+    }
+    if let Err(first_err) = std::fs::rename(&tmp_path, path) {
+        // Fallback for filesystems where rename refuses to overwrite an
+        // existing destination.
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp_path, path).with_context(|| {
+                format!(
+                    "rename {} -> {} (initial error: {first_err})",
+                    tmp_path.display(),
+                    path.display()
+                )
+            })?;
+        } else {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(first_err)
+                .with_context(|| format!("rename {} -> {}", tmp_path.display(), path.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Real-time human controller input recorder that converts live Player 1
+/// gamepad, keyboard-mapped gamepad, and 6-axis motion samples into a compact,
+/// deterministic `InputScript` replay file.
+#[derive(Debug)]
+pub struct InputScriptRecorder {
+    output_path: PathBuf,
+    title_id: u64,
+    title_name: String,
+    recorded_at: String,
+    started_at: Instant,
+    last_elapsed_ms: u64,
+    held_buttons: [Option<u64>; RECORDABLE_BUTTONS.len()],
+    left_stick: Option<ActiveStickSpan>,
+    right_stick: Option<ActiveStickSpan>,
+    active_motion: Option<ActiveMotionSpan>,
+    events: Vec<RecordedLine>,
+    next_seq: u64,
+    finished: bool,
+    auto_flush_on_drop: bool,
+}
+
+impl InputScriptRecorder {
+    /// Creates a new recorder targeting `output_path` for `(title_id, title_name)`.
+    #[must_use]
+    pub fn new(output_path: PathBuf, title_id: u64, title_name: impl Into<String>) -> Self {
+        Self {
+            output_path,
+            title_id,
+            title_name: title_name.into(),
+            recorded_at: utc_now_rfc3339(),
+            started_at: Instant::now(),
+            last_elapsed_ms: 0,
+            held_buttons: [None; RECORDABLE_BUTTONS.len()],
+            left_stick: None,
+            right_stick: None,
+            active_motion: None,
+            events: Vec::new(),
+            next_seq: 0,
+            finished: false,
+            auto_flush_on_drop: false,
+        }
+    }
+
+    /// Enables best-effort automatic atomic flush if this recorder is dropped
+    /// before [`Self::finish_and_write`] is explicitly called.
+    pub const fn set_auto_flush_on_drop(&mut self, enabled: bool) {
+        self.auto_flush_on_drop = enabled;
+    }
+
+    /// Resets the wall-clock origin `t=0` (used to align `--record-input-script`
+    /// timestamps with guest CPU launch just like `--input-script`).
+    pub const fn reset_origin(&mut self, origin: Instant) {
+        self.started_at = origin;
+    }
+
+    /// Returns the destination file path.
+    #[cfg(test)]
+    #[must_use]
+    pub fn output_path(&self) -> &Path {
+        &self.output_path
+    }
+
+    /// Returns the number of completed event spans recorded so far.
+    #[cfg(test)]
+    #[must_use]
+    pub fn recorded_event_count(&self) -> usize {
+        self.events.len()
+    }
+
+    /// Returns milliseconds elapsed since this recorder's `t=0` origin.
+    #[must_use]
+    pub fn elapsed_now_ms(&self) -> u64 {
+        let now_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        now_ms.max(self.last_elapsed_ms)
+    }
+
+    /// Records one live Player 1 sample at the current wall-clock timestamp.
+    pub fn record_sample(&mut self, sample: Player1Sample) {
+        let elapsed_ms = self.elapsed_now_ms();
+        self.record_sample_at(elapsed_ms, sample);
+    }
+
+    /// Records one Player 1 sample at an explicit timestamp `elapsed_ms`
+    /// (monotonic non-decreasing).
+    pub fn record_sample_at(&mut self, elapsed_ms: u64, sample: Player1Sample) {
+        if self.finished {
+            return;
+        }
+        let t = elapsed_ms.max(self.last_elapsed_ms);
+        self.last_elapsed_ms = t;
+
+        // 1. Discrete button press/release transitions.
+        for (idx, &(flag, name)) in RECORDABLE_BUTTONS.iter().enumerate() {
+            let pressed = sample.buttons.contains(flag);
+            match (self.held_buttons[idx], pressed) {
+                (None, true) => {
+                    self.held_buttons[idx] = Some(t);
+                }
+                (Some(start_ms), false) => {
+                    let dur_ms = t.saturating_sub(start_ms).max(1);
+                    self.push_event(start_ms, format!("t{start_ms}+{dur_ms}:btn:{name}"));
+                    self.held_buttons[idx] = None;
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Left and right analog sticks (deadzone + debounce + smooth cadence).
+        self.update_stick(true, t, sample.left_stick);
+        self.update_stick(false, t, sample.right_stick);
+
+        // 3. Optional 6-axis IMU / gyro motion.
+        self.update_motion(t, sample.motion);
+    }
+
+    fn update_stick(&mut self, is_left: bool, t: u64, raw: (f32, f32)) {
+        let qx = quantize_stick_axis(raw.0);
+        let qy = quantize_stick_axis(raw.1);
+        let is_zero = qx == 0.0 && qy == 0.0;
+        let label = if is_left { "L" } else { "R" };
+        let current = if is_left {
+            self.left_stick
+        } else {
+            self.right_stick
+        };
+
+        let next = current.map_or_else(
+            || {
+                (!is_zero).then_some(ActiveStickSpan {
+                    start_ms: t,
+                    x: qx,
+                    y: qy,
+                })
+            },
+            |span| {
+                if is_zero {
+                    let dur_ms = t.saturating_sub(span.start_ms).max(1);
+                    self.push_event(
+                        span.start_ms,
+                        format!(
+                            "t{}+{dur_ms}:stick:{label}:{:.3},{:.3}",
+                            span.start_ms, span.x, span.y
+                        ),
+                    );
+                    None
+                } else {
+                    let dx = (qx - span.x).abs();
+                    let dy = (qy - span.y).abs();
+                    let age = t.saturating_sub(span.start_ms);
+                    let big_snap = t > span.start_ms
+                        && (dx > RECORDER_STICK_SNAP_DELTA || dy > RECORDER_STICK_SNAP_DELTA);
+                    let smooth_step = age >= RECORDER_SMOOTH_CADENCE_MS
+                        && (dx > RECORDER_STICK_DELTA || dy > RECORDER_STICK_DELTA);
+                    if big_snap || smooth_step {
+                        let dur_ms = age.max(1);
+                        self.push_event(
+                            span.start_ms,
+                            format!(
+                                "t{}+{dur_ms}:stick:{label}:{:.3},{:.3}",
+                                span.start_ms, span.x, span.y
+                            ),
+                        );
+                        Some(ActiveStickSpan {
+                            start_ms: t,
+                            x: qx,
+                            y: qy,
+                        })
+                    } else {
+                        Some(span)
+                    }
+                }
+            },
+        );
+
+        if is_left {
+            self.left_stick = next;
+        } else {
+            self.right_stick = next;
+        }
+    }
+
+    fn update_motion(&mut self, t: u64, raw_motion: Option<([f32; 3], [f32; 3])>) {
+        let active_sample = raw_motion.and_then(|(accel, gyro)| {
+            let qa = quantize_vec3(accel, 16.0);
+            let qg = quantize_vec3(gyro, 16.0);
+            is_motion_active(qa, qg).then_some((qa, qg))
+        });
+
+        match (self.active_motion, active_sample) {
+            (None, None) => {}
+            (None, Some((accel, gyro))) => {
+                self.active_motion = Some(ActiveMotionSpan {
+                    start_ms: t,
+                    accel,
+                    gyro,
+                });
+            }
+            (Some(span), None) => {
+                let dur_ms = t.saturating_sub(span.start_ms).max(1);
+                self.push_motion_span(span, dur_ms);
+                self.active_motion = None;
+            }
+            (Some(span), Some((accel, gyro))) => {
+                let age = t.saturating_sub(span.start_ms);
+                let accel_changed =
+                    (0..3).any(|i| (accel[i] - span.accel[i]).abs() > RECORDER_MOTION_ACCEL_DELTA);
+                let gyro_changed =
+                    (0..3).any(|i| (gyro[i] - span.gyro[i]).abs() > RECORDER_MOTION_GYRO_DELTA);
+                if age >= RECORDER_SMOOTH_CADENCE_MS && (accel_changed || gyro_changed) {
+                    let dur_ms = age.max(1);
+                    self.push_motion_span(span, dur_ms);
+                    self.active_motion = Some(ActiveMotionSpan {
+                        start_ms: t,
+                        accel,
+                        gyro,
+                    });
+                }
+            }
+        }
+    }
+
+    fn push_motion_span(&mut self, span: ActiveMotionSpan, dur_ms: u64) {
+        self.push_event(
+            span.start_ms,
+            format!(
+                "t{}+{dur_ms}:motion:{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}",
+                span.start_ms,
+                span.accel[0],
+                span.accel[1],
+                span.accel[2],
+                span.gyro[0],
+                span.gyro[1],
+                span.gyro[2],
+            ),
+        );
+    }
+
+    fn push_event(&mut self, start_ms: u64, line: String) {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.events.push(RecordedLine {
+            start_ms,
+            seq,
+            line,
+        });
+    }
+
+    /// Flushes all still-held buttons, analog sticks, and active motion spans
+    /// at `end_ms` and marks the recorder finished.
+    pub fn finish_at(&mut self, end_ms: u64) {
+        if self.finished {
+            return;
+        }
+        let end = end_ms.max(self.last_elapsed_ms);
+        self.last_elapsed_ms = end;
+
+        for (idx, &(_, name)) in RECORDABLE_BUTTONS.iter().enumerate() {
+            if let Some(start_ms) = self.held_buttons[idx].take() {
+                let dur_ms = end.saturating_sub(start_ms).max(1);
+                self.push_event(start_ms, format!("t{start_ms}+{dur_ms}:btn:{name}"));
+            }
+        }
+        if let Some(span) = self.left_stick.take() {
+            let dur_ms = end.saturating_sub(span.start_ms).max(1);
+            self.push_event(
+                span.start_ms,
+                format!(
+                    "t{}+{dur_ms}:stick:L:{:.3},{:.3}",
+                    span.start_ms, span.x, span.y
+                ),
+            );
+        }
+        if let Some(span) = self.right_stick.take() {
+            let dur_ms = end.saturating_sub(span.start_ms).max(1);
+            self.push_event(
+                span.start_ms,
+                format!(
+                    "t{}+{dur_ms}:stick:R:{:.3},{:.3}",
+                    span.start_ms, span.x, span.y
+                ),
+            );
+        }
+        if let Some(span) = self.active_motion.take() {
+            let dur_ms = end.saturating_sub(span.start_ms).max(1);
+            self.push_motion_span(span, dur_ms);
+        }
+
+        self.events.sort_by_key(|ev| (ev.start_ms, ev.seq));
+        self.finished = true;
+    }
+
+    /// Renders the complete replay script (header comments + chronologically
+    /// ordered event lines with pure LF line endings).
+    #[must_use]
+    pub fn render_script(&self) -> String {
+        let mut out =
+            String::with_capacity(self.events.len().saturating_mul(32).saturating_add(192));
+        let clean_title = self.title_name.replace(['\r', '\n'], " ");
+        let _ = writeln!(out, "# SwitchEmu Input Replay");
+        let _ = writeln!(out, "# title_id={:016x}", self.title_id);
+        if !clean_title.trim().is_empty() {
+            let _ = writeln!(out, "# title_name={}", clean_title.trim());
+        }
+        let _ = writeln!(out, "# recorded_at={}", self.recorded_at);
+        let _ = writeln!(out, "# duration_ms={}", self.last_elapsed_ms);
+        let _ = writeln!(out, "# events={}", self.events.len());
+        for ev in &self.events {
+            let _ = writeln!(out, "{}", ev.line);
+        }
+        out
+    }
+
+    /// Flushes all active inputs at `end_ms` and atomically writes the replay
+    /// script to [`Self::output_path`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if creating directories or writing/renaming the file fails.
+    pub fn finish_and_write_at(&mut self, end_ms: u64) -> Result<RecordedScriptSummary> {
+        self.finish_at(end_ms);
+        let content = self.render_script();
+        write_string_atomic(&self.output_path, &content)?;
+        Ok(RecordedScriptSummary {
+            path: self.output_path.clone(),
+            event_count: self.events.len(),
+            duration_ms: self.last_elapsed_ms,
+        })
+    }
+
+    /// Flushes all active inputs at the current wall-clock time and atomically
+    /// writes the replay script to [`Self::output_path`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if creating directories or writing/renaming the file fails.
+    pub fn finish_and_write(&mut self) -> Result<RecordedScriptSummary> {
+        let end_ms = self.elapsed_now_ms();
+        self.finish_and_write_at(end_ms)
+    }
+}
+
+impl Drop for InputScriptRecorder {
+    fn drop(&mut self) {
+        if !self.finished && self.auto_flush_on_drop {
+            let _ = self.finish_and_write();
+        }
+    }
+}
+
+/// Lock-light shared handle to an optional live [`InputScriptRecorder`].
+///
+/// Inactive ticks pay only a single relaxed atomic load (`is_recording()`).
+#[derive(Debug, Clone, Default)]
+pub struct SharedInputRecorder {
+    active: Arc<AtomicBool>,
+    inner: Arc<Mutex<Option<InputScriptRecorder>>>,
+}
+
+impl SharedInputRecorder {
+    /// Creates an inactive shared recorder handle.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` while live input recording is active.
+    #[must_use]
+    pub fn is_recording(&self) -> bool {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    /// Starts recording Player 1 input to `output_path`. If a previous
+    /// recording was still active, it is flushed cleanly first.
+    pub fn start(&self, output_path: PathBuf, title_id: u64, title_name: impl Into<String>) {
+        let mut rec = InputScriptRecorder::new(output_path, title_id, title_name);
+        rec.set_auto_flush_on_drop(true);
+        let prev = self.inner.lock().replace(rec);
+        self.active.store(true, Ordering::Release);
+        if let Some(mut old_rec) = prev {
+            if let Err(err) = old_rec.finish_and_write() {
+                tracing::warn!(error = %err, "failed to flush previous input recording");
+            }
+        }
+    }
+
+    /// Aligns the active recorder's `t=0` origin with `origin` (no-op if inactive).
+    pub fn reset_origin(&self, origin: Instant) {
+        if !self.is_recording() {
+            return;
+        }
+        if let Some(ref mut rec) = *self.inner.lock() {
+            rec.reset_origin(origin);
+        }
+    }
+
+    /// Returns the active destination path, if currently recording.
+    #[cfg(test)]
+    #[must_use]
+    pub fn active_path(&self) -> Option<PathBuf> {
+        if !self.is_recording() {
+            return None;
+        }
+        self.inner
+            .lock()
+            .as_ref()
+            .map(|rec| rec.output_path().to_path_buf())
+    }
+
+    /// Feeds an already-sampled [`Player1Sample`] to the active recorder.
+    /// Performs a single relaxed atomic check when inactive.
+    pub fn record_sample(&self, sample: Player1Sample) {
+        if !self.is_recording() {
+            return;
+        }
+        if let Some(ref mut rec) = *self.inner.lock() {
+            rec.record_sample(sample);
+        }
+    }
+
+    /// Samples Player 1's live polled state from `hid` and feeds it to the
+    /// active recorder. Performs a single relaxed atomic check when inactive.
+    #[cfg(test)]
+    pub fn record_hid_state(&self, hid: &HidState) {
+        if !self.is_recording() {
+            return;
+        }
+        let sample = sample_player1_from_hid(hid);
+        self.record_sample(sample);
+    }
+
+    /// Stops recording (if active), flushes all held inputs, and writes the
+    /// replay file atomically to disk. Safe to call multiple times.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing the replay file fails.
+    pub fn stop_and_flush(&self) -> Result<Option<RecordedScriptSummary>> {
+        self.active.store(false, Ordering::Release);
+        let taken = self.inner.lock().take();
+        match taken {
+            Some(mut rec) => Ok(Some(rec.finish_and_write()?)),
+            None => Ok(None),
+        }
+    }
+}
+
+/// Which thread samples live input for the recorder. Exactly one must: the window
+/// and the harness monitor each poll on their own schedule, so both together
+/// record every change twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputSampler {
+    /// The window event loop, right after it polls host input.
+    Window,
+    /// The harness monitor thread, for headless runs.
+    Monitor,
+}
+
+impl InputSampler {
+    /// The recorder that [`spawn_monitor`] has to feed, if any.
+    #[must_use]
+    pub fn monitor_recorder(self, recorder: &SharedInputRecorder) -> Option<SharedInputRecorder> {
+        (self == Self::Monitor).then(|| recorder.clone())
+    }
+}
+
 /// Configuration for automated multi-frame screenshots and input injection.
 #[derive(Debug, Clone, Default)]
 pub struct TestHarnessConfig {
@@ -936,6 +1724,8 @@ pub struct TestHarnessConfig {
     pub single_screenshot: Option<(u64, PathBuf)>,
     /// Optional scripted input timeline.
     pub input_script: Option<InputScript>,
+    /// Optional path to record Player 1's live controller inputs into a replay script.
+    pub record_input_script: Option<PathBuf>,
     /// Optional path to write the final JSON [`TestRunReport`].
     pub report_json: Option<PathBuf>,
     /// Optional start timestamp (ms since launch) for strict in-game stress
@@ -953,13 +1743,15 @@ pub struct TestHarnessConfig {
 }
 
 impl TestHarnessConfig {
-    /// Returns whether any monitor work (screenshots or scripted inputs) is active.
+    /// Returns whether any monitor work (screenshots, scripted inputs, or live
+    /// input recording) is active.
     #[must_use]
     pub fn is_active(&self) -> bool {
         self.screenshot_dir.is_some()
             || self.single_screenshot.is_some()
             || self.bench_start_ms.is_some()
             || self.bench_start_frame.is_some()
+            || self.record_input_script.is_some()
             || self
                 .input_script
                 .as_ref()
@@ -1243,18 +2035,23 @@ fn analyze_capture(
     )
 }
 
-/// Spawns the background harness monitor thread driving scripted inputs and
-/// scheduled screenshot captures until `done` is signalled.
+/// Spawns the background harness monitor thread driving scripted inputs, scheduled
+/// screenshot captures, and live input sampling for `input_recorder` (`None` if the
+/// window samples input itself) until `done` is signalled.
 #[allow(clippy::too_many_lines)]
 pub fn spawn_monitor(
     cfg: TestHarnessConfig,
     gpu: Arc<dyn GpuExecutorHandle>,
     vulkan_window: Option<Arc<VulkanWindow>>,
     hid_state: Arc<Mutex<HidState>>,
+    input_recorder: Option<SharedInputRecorder>,
     done: Arc<AtomicBool>,
     final_shot_req: Arc<AtomicBool>,
 ) -> Option<std::thread::JoinHandle<HarnessOutcome>> {
-    if !cfg.is_active() {
+    let is_recording = input_recorder
+        .as_ref()
+        .is_some_and(SharedInputRecorder::is_recording);
+    if !cfg.is_active() && !is_recording {
         return None;
     }
 
@@ -1294,8 +2091,12 @@ pub fn spawn_monitor(
                 }
             }
 
-            // 1. Apply scripted inputs while running.
+            // 1. Apply scripted inputs (or sample live human inputs for recording) while running.
             if !is_done {
+                if let Some(recorder) = input_recorder.as_ref().filter(|r| r.is_recording()) {
+                    let sample = sample_player1_from_hid(&hid_state.lock());
+                    recorder.record_sample(sample);
+                }
                 if let Some(ref script) = cfg.input_script {
                     let (snaps, touches, mouse, motions, active) =
                         script.evaluate_full(frame, elapsed_ms);
@@ -1485,8 +2286,88 @@ pub fn write_report_json(path: &Path, report: &TestRunReport) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{InputScript, compute_in_game_stats, parse_button};
-    use ryujinx_input::{GamepadButtonInputId, StickInputId};
+    use super::{
+        InputSampler, InputScript, InputScriptRecorder, Player1Sample, RecordControlCommand,
+        SharedInputRecorder, TestHarnessConfig, compute_in_game_stats, parse_button,
+        poll_record_control_command, spawn_monitor, write_record_control_command,
+    };
+    use ryujinx_horizon::services::hid::npad::NpadButton;
+    use ryujinx_horizon::services::hid::npad_devices::{MotionInput, controller_type};
+    use ryujinx_horizon::services::hid::service::HidState;
+    use ryujinx_input::{GamepadButtonInputId, Key, StickInputId};
+
+    /// Windowed sessions sample input in the window's event loop, so the monitor thread
+    /// must leave the recorder alone there, but is the only one to feed it headless.
+    #[test]
+    fn monitor_samples_input_only_for_headless_sessions() {
+        use parking_lot::Mutex;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let dir =
+            std::env::temp_dir().join(format!("switchemu_input_sampler_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let space = ryujinx_cpu::HostMappedAddressSpace::new(8);
+        let (gpu, _) = ryujinx_hle::gpu_executor::start_with_backend("null", space.memory_view());
+
+        for (sampler, expected_events) in [(InputSampler::Window, 0), (InputSampler::Monitor, 1)] {
+            let mut hid = HidState::new();
+            hid.npads.active = true;
+            hid.npads.configure(0, controller_type::PRO_CONTROLLER);
+            hid.keyboard_as_player1 = true;
+            hid.keyboard.set_pressed(Key::Z, true);
+            hid.tick_input();
+
+            let out_path = dir.join(format!("{sampler:?}.txt"));
+            let recorder = SharedInputRecorder::new();
+            recorder.start(out_path.clone(), 0, "Test");
+            // What `--record-input-script` sets, which keeps the monitor running either way.
+            let cfg = TestHarnessConfig {
+                record_input_script: Some(out_path),
+                ..TestHarnessConfig::default()
+            };
+            let hid = Arc::new(Mutex::new(hid));
+            let done = Arc::new(AtomicBool::new(false));
+            let monitor = spawn_monitor(
+                cfg,
+                Arc::clone(&gpu),
+                None,
+                Arc::clone(&hid),
+                sampler.monitor_recorder(&recorder),
+                Arc::clone(&done),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .expect("the harness is active");
+
+            // Wait for the held button to show up, or long enough that it would have.
+            let has_event = || {
+                recorder
+                    .inner
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|rec| rec.held_buttons.iter().any(Option::is_some))
+            };
+            let deadline = Instant::now()
+                + match sampler {
+                    InputSampler::Window => Duration::from_millis(200),
+                    InputSampler::Monitor => Duration::from_secs(10),
+                };
+            while !has_event() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            done.store(true, Ordering::Release);
+            monitor.join().expect("monitor thread");
+
+            let summary = recorder
+                .stop_and_flush()
+                .expect("write replay")
+                .expect("was recording");
+            assert_eq!(summary.event_count, expected_events, "{sampler:?}");
+        }
+        gpu.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn compute_in_game_stats_excludes_title_screen_frames() {
@@ -1578,5 +2459,318 @@ mod tests {
         let m = motions[0].expect("motion");
         assert_eq!(m.acceleration, [0.0, 0.0, -1.0]);
         assert_eq!(m.angular_velocity, [0.2, 0.0, -0.1]);
+    }
+
+    #[test]
+    fn recorder_buttons_sticks_motion_finish_and_at_file_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "switchemu_recorder_roundtrip_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out_path = dir.join("s2_starfox_replay.txt");
+
+        let mut rec =
+            InputScriptRecorder::new(out_path.clone(), 0x0400_1510_0B51_4001, "Star Fox Switch 2");
+
+        // Idle sample with sub-deadzone stick jitter & stationary rest gravity
+        // must produce zero events.
+        rec.record_sample_at(
+            100,
+            Player1Sample {
+                buttons: NpadButton::empty(),
+                left_stick: (0.02, -0.03),
+                right_stick: (-0.01, 0.039),
+                motion: Some(([0.0, 0.0, -1.0], [0.0, 0.0, 0.0])),
+            },
+        );
+        assert_eq!(rec.recorded_event_count(), 0);
+
+        // Press A at t=500, start left-stick steer (0.50, 0.80), and active gyro tilt.
+        rec.record_sample_at(
+            500,
+            Player1Sample {
+                buttons: NpadButton::A,
+                left_stick: (0.50, 0.80),
+                right_stick: (0.0, 0.0),
+                motion: Some(([0.25, -0.10, -0.95], [0.15, 0.0, -0.08])),
+            },
+        );
+        // Simultaneous ZR + DPadRight while A is still held; tiny stick jitter
+        // within <= 0.04 debounce must NOT split the stick span.
+        rec.record_sample_at(
+            560,
+            Player1Sample {
+                buttons: NpadButton::A | NpadButton::ZR | NpadButton::DPAD_RIGHT,
+                left_stick: (0.52, 0.78),
+                right_stick: (-0.75, 0.0),
+                motion: Some(([0.26, -0.10, -0.95], [0.15, 0.0, -0.08])),
+            },
+        );
+        // Release A at t=750, keep ZR + DPadRight held, sweep left stick to (0.90, 0.40)
+        // (> 33ms cadence + > 0.04 delta -> emits first stick span and starts second),
+        // return motion to stationary rest.
+        rec.record_sample_at(
+            750,
+            Player1Sample {
+                buttons: NpadButton::ZR | NpadButton::DPAD_RIGHT,
+                left_stick: (0.90, 0.40),
+                right_stick: (-0.75, 0.0),
+                motion: Some(([0.0, 0.0, -1.0], [0.0, 0.0, 0.0])),
+            },
+        );
+        // Release left stick back to deadzone at t=900; leave ZR, DPadRight, and
+        // right stick still held until finish at t=1100 to verify exit flushing!
+        rec.record_sample_at(
+            900,
+            Player1Sample {
+                buttons: NpadButton::ZR | NpadButton::DPAD_RIGHT | NpadButton::C,
+                left_stick: (0.01, -0.02),
+                right_stick: (-0.75, 0.0),
+                motion: Some(([0.0, 0.0, -1.0], [0.0, 0.0, 0.0])),
+            },
+        );
+
+        let summary = rec.finish_and_write_at(1100).expect("write replay file");
+        assert_eq!(summary.path, out_path);
+        assert_eq!(summary.duration_ms, 1100);
+        assert!(summary.event_count >= 7, "events={}", summary.event_count);
+
+        let text = std::fs::read_to_string(&out_path).expect("read written replay");
+        assert!(text.contains("# SwitchEmu Input Replay\n"));
+        assert!(text.contains("# title_id=040015100b514001\n"));
+        assert!(text.contains("# recorded_at="));
+        assert!(text.contains("t500+250:btn:A\n"));
+        assert!(text.contains("t560+540:btn:ZR\n"));
+        assert!(text.contains("t560+540:btn:DPadRight\n"));
+        assert!(text.contains("t900+200:btn:C\n"));
+        assert!(text.contains("t500+250:stick:L:0.500,0.800\n"));
+        assert!(text.contains("t750+150:stick:L:0.900,0.400\n"));
+        assert!(text.contains("t560+540:stick:R:-0.750,0.000\n"));
+        assert!(text.contains("t500+250:motion:0.250,-0.100,-0.950,0.150,0.000,-0.080\n"));
+
+        // Round-trip via `@<path>` through `InputScript::parse_spec`!
+        let parsed = InputScript::parse_spec(&format!("@{}", out_path.display()))
+            .expect("parse @<path> replay");
+        assert_eq!(parsed.events.len(), summary.event_count);
+
+        // Sample t=200: nothing active.
+        let (snaps_idle, _, _, motions_idle, active_idle) = parsed.evaluate_full(1, 200);
+        assert_eq!(active_idle, 0);
+        assert!(snaps_idle[0].is_none());
+        assert!(motions_idle[0].is_none());
+
+        // Sample t=600: A + ZR + DPadRight held, L=(0.5, 0.8), R=(-0.75, 0.0), motion active.
+        let (snaps_mid, _, _, motions_mid, active_mid) = parsed.evaluate_full(1, 600);
+        assert!(active_mid >= 5);
+        let p1 = snaps_mid[0].expect("p1 at t=600");
+        assert!(p1.is_pressed(GamepadButtonInputId::A));
+        assert!(p1.is_pressed(GamepadButtonInputId::RightTrigger));
+        assert!(p1.is_pressed(GamepadButtonInputId::DpadRight));
+        assert!(!p1.is_pressed(GamepadButtonInputId::Misc1));
+        assert_eq!(p1.stick(StickInputId::Left), (0.5, 0.8));
+        assert_eq!(p1.stick(StickInputId::Right), (-0.75, 0.0));
+        let m = motions_mid[0].expect("motion at t=600");
+        assert_eq!(m.acceleration, [0.25, -0.1, -0.95]);
+        assert_eq!(m.angular_velocity, [0.15, 0.0, -0.08]);
+
+        // Sample t=800: A released, ZR + DPadRight still held, L swept to (0.9, 0.4), motion off.
+        let (snaps_sweep, _, _, motions_sweep, _) = parsed.evaluate_full(1, 800);
+        let p1_sweep = snaps_sweep[0].expect("p1 at t=800");
+        assert!(!p1_sweep.is_pressed(GamepadButtonInputId::A));
+        assert!(p1_sweep.is_pressed(GamepadButtonInputId::RightTrigger));
+        assert!(p1_sweep.is_pressed(GamepadButtonInputId::DpadRight));
+        assert_eq!(p1_sweep.stick(StickInputId::Left), (0.9, 0.4));
+        assert_eq!(p1_sweep.stick(StickInputId::Right), (-0.75, 0.0));
+        assert!(motions_sweep[0].is_none());
+
+        // Sample t=950: left stick neutral, C + ZR + DPadRight + R stick flushed at finish.
+        let (snaps_end, _, _, _, _) = parsed.evaluate_full(1, 950);
+        let p1_end = snaps_end[0].expect("p1 at t=950");
+        assert!(p1_end.is_pressed(GamepadButtonInputId::Misc1));
+        assert!(p1_end.is_pressed(GamepadButtonInputId::RightTrigger));
+        assert_eq!(p1_end.stick(StickInputId::Left), (0.0, 0.0));
+        assert_eq!(p1_end.stick(StickInputId::Right), (-0.75, 0.0));
+
+        // Sample t=1200: past end of recording, everything released.
+        let (_, _, _, _, active_after) = parsed.evaluate_full(1, 1200);
+        assert_eq!(active_after, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_at_file_ignores_blank_lines_bom_and_semicolons_in_comments() {
+        let dir =
+            std::env::temp_dir().join(format!("switchemu_at_file_comments_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("commented.txt");
+        let content = "\u{feff}# SwitchEmu Input Replay; header with semicolon; ignored\n\
+                       \n\
+                       # title_id=0100152000022000\n\
+                       t100+200:btn:A # inline comment; ignored too\n\
+                       \r\n\
+                       t400+300:stick:L:0.000,1.000\n";
+        std::fs::write(&script_path, content).unwrap();
+
+        let parsed = InputScript::parse_spec(&format!("@{}", script_path.display()))
+            .expect("parse commented file");
+        assert_eq!(parsed.events.len(), 2);
+        let (snap1, _, act1) = parsed.evaluate(1, 150);
+        assert_eq!(act1, 1);
+        assert!(snap1.is_pressed(GamepadButtonInputId::A));
+        let (snap2, _, act2) = parsed.evaluate(1, 500);
+        assert_eq!(act2, 1);
+        assert_eq!(snap2.stick(StickInputId::Left), (0.0, 1.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_recorder_captures_live_hid_state_and_control_commands() {
+        let dir =
+            std::env::temp_dir().join(format!("switchemu_shared_recorder_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out_path = dir.join("live_hid.txt");
+        let ctl_path = dir.join("ctl.txt");
+
+        let start_cmd = RecordControlCommand::Start(out_path.clone());
+        write_record_control_command(&ctl_path, &start_cmd).expect("write start ctl");
+        assert_eq!(poll_record_control_command(&ctl_path), Some(start_cmd));
+        assert_eq!(poll_record_control_command(&ctl_path), None);
+
+        write_record_control_command(&ctl_path, &RecordControlCommand::Stop)
+            .expect("write stop ctl");
+        assert_eq!(
+            poll_record_control_command(&ctl_path),
+            Some(RecordControlCommand::Stop)
+        );
+
+        let mut hid = HidState::new();
+        hid.npads.active = true;
+        hid.npads.configure(0, controller_type::PRO_CONTROLLER);
+        hid.keyboard_as_player1 = true;
+
+        let recorder = SharedInputRecorder::new();
+        assert!(!recorder.is_recording());
+        recorder.start(out_path.clone(), 0x0100_1520_0002_2000, "Mario Odyssey");
+        assert!(recorder.is_recording());
+        assert_eq!(recorder.active_path().as_deref(), Some(out_path.as_path()));
+
+        // Press default keymap A (`Z`) + LeftStickUp (`W`) and inject live gyro motion.
+        hid.keyboard.set_pressed(Key::Z, true);
+        hid.keyboard.set_pressed(Key::W, true);
+        hid.motion[0] = Some(MotionInput {
+            acceleration: [0.3, 0.0, -0.95],
+            angular_velocity: [0.0, 0.25, 0.0],
+            ..MotionInput::default()
+        });
+        hid.tick_input();
+        recorder.record_hid_state(&hid);
+
+        let summary = recorder
+            .stop_and_flush()
+            .expect("flush shared recorder")
+            .expect("summary present");
+        assert!(!recorder.is_recording());
+        assert_eq!(summary.path, out_path);
+        assert_eq!(summary.event_count, 3); // A, LeftStick, Motion
+
+        // Calling stop_and_flush a second time is a safe no-op.
+        assert!(recorder.stop_and_flush().expect("second flush").is_none());
+
+        let replayed = InputScript::parse_spec(&format!("@{}", out_path.display()))
+            .expect("round-trip live hid replay");
+        let (snaps, _, _, motions, active) = replayed.evaluate_full(1, 0);
+        assert_eq!(active, 3);
+        let p1 = snaps[0].expect("p1");
+        assert!(p1.is_pressed(GamepadButtonInputId::A));
+        assert_eq!(p1.stick(StickInputId::Left), (0.0, 1.0));
+        let m = motions[0].expect("motion");
+        assert_eq!(m.acceleration, [0.3, 0.0, -0.95]);
+        assert_eq!(m.angular_velocity, [0.0, 0.25, 0.0]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recorder_debounces_smooth_stick_sweep_and_captures_fast_reversal() {
+        let dir =
+            std::env::temp_dir().join(format!("switchemu_stick_cadence_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out_path = dir.join("stick_sweep.txt");
+
+        let mut rec = InputScriptRecorder::new(out_path.clone(), 0x0100_0000_0000_0001, "Sweep");
+        // Rapid 8ms smooth ramp: 0.10 -> 0.16 -> 0.22 -> 0.28 -> 0.34 at t=100..133.
+        // Sub-33ms small steps must NOT emit spans until age >= 33ms.
+        rec.record_sample_at(
+            100,
+            Player1Sample {
+                left_stick: (0.10, 0.0),
+                ..Player1Sample::default()
+            },
+        );
+        rec.record_sample_at(
+            108,
+            Player1Sample {
+                left_stick: (0.16, 0.0),
+                ..Player1Sample::default()
+            },
+        );
+        rec.record_sample_at(
+            116,
+            Player1Sample {
+                left_stick: (0.22, 0.0),
+                ..Player1Sample::default()
+            },
+        );
+        rec.record_sample_at(
+            124,
+            Player1Sample {
+                left_stick: (0.28, 0.0),
+                ..Player1Sample::default()
+            },
+        );
+        assert_eq!(rec.recorded_event_count(), 0);
+
+        // At t=133 (age=33ms, dx=0.24 > 0.04) first span closes and 0.34 begins.
+        rec.record_sample_at(
+            133,
+            Player1Sample {
+                left_stick: (0.34, 0.0),
+                ..Player1Sample::default()
+            },
+        );
+        assert_eq!(rec.recorded_event_count(), 1);
+
+        // Fast snap reversal to -0.90 at t=149 (dx=1.24 > 0.25) closes immediately!
+        rec.record_sample_at(
+            149,
+            Player1Sample {
+                left_stick: (-0.90, 0.0),
+                ..Player1Sample::default()
+            },
+        );
+        assert_eq!(rec.recorded_event_count(), 2);
+
+        let summary = rec.finish_and_write_at(200).expect("write sweep");
+        assert_eq!(summary.event_count, 3);
+        let parsed = InputScript::parse_spec(&format!("@{}", out_path.display()))
+            .expect("parse sweep replay");
+        assert_eq!(
+            parsed.evaluate(1, 120).0.stick(StickInputId::Left),
+            (0.1, 0.0)
+        );
+        assert_eq!(
+            parsed.evaluate(1, 140).0.stick(StickInputId::Left),
+            (0.34, 0.0)
+        );
+        assert_eq!(
+            parsed.evaluate(1, 175).0.stick(StickInputId::Left),
+            (-0.9, 0.0)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

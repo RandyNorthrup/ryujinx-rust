@@ -56,8 +56,23 @@ impl<R: Renderer + 'static> TexturePoolCache<R> {
         )
     }
 
+    /// Returns `true` when the MRU texture pool already matches `address` and
+    /// requires no eviction.
+    #[inline]
+    #[must_use]
+    pub fn is_mru_fast(&self, address: u64) -> bool {
+        self.inner.is_mru_fast(address)
+    }
+
+    /// O(1) MRU-only borrow of the texture pool at `address` when already MRU.
+    #[inline]
+    pub fn get_mru_if_address(&mut self, address: u64) -> Option<&mut TexturePool<R>> {
+        self.inner.get_mru_if_address(address)
+    }
+
     /// Find or create the texture pool based at `address`, cloning
     /// `physical_memory` only on cache miss (zero atomic refcount traffic on hits).
+    #[inline]
     pub fn find_or_create_ref(
         &mut self,
         physical_memory: &Arc<PhysicalMemory>,

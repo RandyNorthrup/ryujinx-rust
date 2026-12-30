@@ -32,7 +32,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use ryujinx_common::configuration::DirtyHacks;
 use ryujinx_cpu::GuestMemoryView;
 use ryujinx_graphics_gal::multithreading::ThreadedRenderer;
@@ -43,6 +43,7 @@ use ryujinx_graphics_gpu::gpu_channel::GpuChannel;
 use ryujinx_graphics_gpu::gpu_context::GpuContext;
 use ryujinx_graphics_gpu::memory::{MemoryManager, PteKind};
 use ryujinx_graphics_gpu::null_renderer::NullRenderer;
+use ryujinx_graphics_gpu::synchronization::HostSyncFlags;
 pub use ryujinx_graphics_gpu::{GraphicsConfig, VramUsageMode};
 use ryujinx_graphics_opengl::GlRenderer;
 use ryujinx_graphics_vulkan::{VulkanRenderer, VulkanWindow};
@@ -93,6 +94,9 @@ pub trait GpuExecutorHandle: GpuChannelBackend + Send + Sync + std::fmt::Debug {
     fn frame_timestamps_us(&self) -> Vec<u64> {
         Vec::new()
     }
+    /// The resolution scale frames are currently rendered at, which automatic
+    /// tuning and Native 4K change while the title runs.
+    fn effective_res_scale(&self) -> f32;
     /// Stop the GPU thread and wait for it to exit.
     fn stop(&self);
 }
@@ -117,8 +121,11 @@ pub struct HardwareAutoTuneRecommendation {
     pub cpu_threads: usize,
     /// Recommended VRAM texture-cache eviction policy.
     pub vram_usage_mode: VramUsageMode,
-    /// Recommended base internal resolution scale (`0.75`, `1.0`, `1.5`, or `2.0`).
+    /// Recommended initial internal resolution scale (`0.75`, `1.0`, `1.5`, or `2.0`).
     pub res_scale: f32,
+    /// Highest internal resolution scale dynamic tuning may rise to when there is
+    /// headroom. Never below native, even if the initial scale is.
+    pub res_scale_ceiling: f32,
     /// Whether automatic Native 4K scaling is recommended for this GPU.
     pub target_4k: bool,
     /// Recommended ASTC texture recompression setting.
@@ -203,6 +210,7 @@ pub fn recommend_hardware_auto_tune(
         cpu_threads: cpu_threads.max(1),
         vram_usage_mode,
         res_scale,
+        res_scale_ceiling: res_scale.max(1.0),
         target_4k,
         enable_texture_recompression: recomp,
         enable_async_shader_compile: gpl_supported,
@@ -213,7 +221,9 @@ pub fn recommend_hardware_auto_tune(
 /// Applies hardware auto-tuned defaults onto `config` when enabled.
 ///
 /// Respects explicit `target_4k` while adapting VRAM eviction, ASTC
-/// recompression, async GPL compilation, and safe initial resolution scale.
+/// recompression, async GPL compilation, and the resolution scale ceiling.
+/// `config.res_scale` is what dynamic tuning may rise to, so it can be higher than
+/// the recommended scale to start at.
 pub fn apply_hardware_auto_tune(
     config: &mut GraphicsConfig,
     gpu_name: &str,
@@ -232,9 +242,18 @@ pub fn apply_hardware_auto_tune(
     config.enable_texture_recompression = rec.enable_texture_recompression;
     config.enable_async_shader_compile &= rec.enable_async_shader_compile;
     if !config.target_4k && !rec.target_4k {
-        config.res_scale = config.res_scale.min(rec.res_scale);
+        config.res_scale = config.res_scale.min(rec.res_scale_ceiling);
     }
     rec
+}
+
+/// The scale a title starts at, given the auto-tuned `config` and the
+/// recommendation applied to it. `None` leaves it at `config.res_scale`.
+fn initial_auto_tune_scale(
+    config: &GraphicsConfig,
+    rec: &HardwareAutoTuneRecommendation,
+) -> Option<f32> {
+    (!config.target_4k && !rec.target_4k).then(|| config.res_scale.min(rec.res_scale))
 }
 
 /// Probes the host Vulkan GPU & CPU to produce an immediate [`HardwareAutoTuneRecommendation`]
@@ -253,29 +272,13 @@ pub fn probe_hardware_auto_tune(target_fps: u32) -> HardwareAutoTuneRecommendati
     )
 }
 
-/// Size from which `vulkan_pso.bin` is rebuilt when the shader codegen changes.
-const MAX_CARRIED_PIPELINE_CACHE_BYTES: u64 = 512 * 1024 * 1024;
-
-/// Drop the title's `vulkan_pso.bin` if the shader codegen changed since it was
-/// written and it has grown too large to keep carrying entries that are no
-/// longer used.
-///
-/// Its contents never have to be dropped for correctness: a `VkPipelineCache`
-/// only returns pipelines created from the same SPIR-V and state, so all shaders
-/// the new codegen translates to the same SPIR-V still hit. Drivers never evict
-/// the others, though.
+/// Drop the pipeline cache files of a title that have grown too large, if the shader codegen
+/// changed since they were last looked through.
 fn prune_pipeline_cache(shader_dir: &std::path::Path) {
-    let pso_path = shader_dir.join("vulkan_pso.bin");
-    let ver_path = shader_dir.join("vulkan_pso.ver");
-    let codegen_version = ryujinx_graphics_gpu::shader::disk_cache::CODEGEN_VERSION.to_le_bytes();
-    if std::fs::read(&ver_path).is_ok_and(|b| b.as_slice() == codegen_version) {
-        return;
-    }
-    if std::fs::metadata(&pso_path).is_ok_and(|m| m.len() > MAX_CARRIED_PIPELINE_CACHE_BYTES) {
-        let _ = std::fs::remove_file(&pso_path);
-    }
-    let _ = std::fs::create_dir_all(shader_dir);
-    let _ = std::fs::write(&ver_path, codegen_version);
+    ryujinx_graphics_vulkan::prune_stale_pipeline_caches(
+        &shader_dir.join("vulkan_pso.bin"),
+        ryujinx_graphics_gpu::shader::disk_cache::CODEGEN_VERSION,
+    );
 }
 
 /// Build the GPU stack over `view` using a pre-initialized [`VulkanRenderer`]
@@ -289,18 +292,21 @@ pub fn start_with_prepared_vulkan(
     match renderer {
         Ok(renderer) => {
             let gpl = renderer.graphics_pipeline_library_supported();
+            let mut initial_scale = None;
             if config.auto_performance_tune {
                 let hw = renderer.get_hardware_info();
                 let (_, budget_mib) = renderer.vram_usage_mib();
                 let rec = apply_hardware_auto_tune(&mut config, &hw.gpu_model, budget_mib, gpl);
+                initial_scale = initial_auto_tune_scale(&config, &rec);
                 eprintln!(
-                    "[auto-tune] hardware profile: {} ({} MiB VRAM, GPL={}, {} CPU threads) -> tier={}, vram_mode={:?}, res_scale={:.2}x, target_fps={}Hz",
+                    "[auto-tune] hardware profile: {} ({} MiB VRAM, GPL={}, {} CPU threads) -> tier={}, vram_mode={:?}, res_scale={:.2}x (up to {:.2}x), target_fps={}Hz",
                     rec.gpu_name,
                     rec.vram_budget_mib,
                     rec.gpl_supported,
                     rec.cpu_threads,
                     rec.tier_label,
                     config.vram_usage_mode,
+                    initial_scale.unwrap_or(config.res_scale),
                     config.res_scale,
                     config.auto_target_fps,
                 );
@@ -338,9 +344,9 @@ pub fn start_with_prepared_vulkan(
                     Some(hooks),
                     Some(res_hooks),
                 );
-                GpuExecutor::start_with_config(threaded, view, config)
+                GpuExecutor::start_with_config_at_scale(threaded, view, config, initial_scale)
             } else {
-                GpuExecutor::start_with_config(renderer, view, config)
+                GpuExecutor::start_with_config_at_scale(renderer, view, config, initial_scale)
             };
             (exec, Some(win))
         }
@@ -425,8 +431,8 @@ pub struct GpuExecutor<R: Renderer + 'static> {
     context: Arc<GpuContext<R>>,
     device: Arc<GPFifoDevice>,
     host1x: Host1xExecutor,
-    channels: Mutex<HashMap<u64, ChannelSlot<R>>>,
-    address_spaces: Mutex<HashMap<u64, Arc<MemoryManager>>>,
+    channels: RwLock<HashMap<u64, ChannelSlot<R>>>,
+    address_spaces: RwLock<HashMap<u64, Arc<MemoryManager>>>,
     next_id: AtomicU64,
     presented_frames: Arc<AtomicU64>,
     frame_timestamps_us: Arc<Mutex<Vec<u64>>>,
@@ -438,8 +444,8 @@ pub struct GpuExecutor<R: Renderer + 'static> {
 impl<R: Renderer + 'static> std::fmt::Debug for GpuExecutor<R> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GpuExecutor")
-            .field("channels", &self.channels.lock().len())
-            .field("address_spaces", &self.address_spaces.lock().len())
+            .field("channels", &self.channels.read().len())
+            .field("address_spaces", &self.address_spaces.read().len())
             .field(
                 "presented_frames",
                 &self.presented_frames.load(Ordering::Relaxed),
@@ -467,13 +473,27 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
     ///
     /// Panics if the GPU thread cannot be spawned.
     #[must_use]
-    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
     pub fn start_with_config(
         renderer: R,
         view: GuestMemoryView,
         config: GraphicsConfig,
     ) -> Arc<Self> {
+        Self::start_with_config_at_scale(renderer, view, config, None)
+    }
+
+    /// Like [`Self::start_with_config`], but render at `initial_scale` rather than
+    /// at `config.res_scale` until dynamic tuning decides otherwise.
+    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+    fn start_with_config_at_scale(
+        renderer: R,
+        view: GuestMemoryView,
+        config: GraphicsConfig,
+        initial_scale: Option<f32>,
+    ) -> Arc<Self> {
         let context = Arc::new(GpuContext::new(renderer, config, DirtyHacks::default()));
+        if let Some(scale) = initial_scale {
+            context.set_effective_res_scale(scale);
+        }
         context.register_process(GUEST_PID, Box::new(GuestCpuMemory::new(view.clone())));
         let host1x = Host1xExecutor::new_with_physical_memory(
             view,
@@ -547,6 +567,15 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
                                 }
                             });
                     }
+                    // Every channel with work left is waiting for something. What
+                    // provides it may still sit in the renderer's command batch.
+                    let on_blocked = || {
+                        // GPU writes only reach guest memory after a host sync.
+                        context.create_host_sync_if_needed(HostSyncFlags::NONE);
+                        // Queued like any other command, so flush last.
+                        context.renderer().update_counters();
+                        context.renderer().flush_commands();
+                    };
                     let gpu_start = std::time::Instant::now();
                     let mut local_timestamps_us: Vec<u64> = Vec::with_capacity(4096);
                     let mut win_start_snap: Option<(
@@ -577,12 +606,15 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
                                 gpu_stage.store(2, Ordering::Relaxed);
                             }
                             let t_disp = prof.then(std::time::Instant::now);
-                            let progressed =
-                                device.dispatch_calls(&|| context.run_deferred_actions());
+                            let progressed = device.dispatch_calls_with_blocked_hook(
+                                &|| context.run_deferred_actions(),
+                                &on_blocked,
+                            );
                             if prof {
                                 gpu_stage.store(3, Ordering::Relaxed);
                             }
-                            // Polling a blocked channel issues no commands.
+                            // Polling a blocked channel issues no commands, other
+                            // than those that `on_blocked` flushes by itself.
                             if progressed {
                                 context.renderer().flush_commands();
                             }
@@ -702,8 +734,8 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
             context,
             device,
             host1x,
-            channels: Mutex::new(HashMap::new()),
-            address_spaces: Mutex::new(HashMap::new()),
+            channels: RwLock::new(HashMap::new()),
+            address_spaces: RwLock::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             presented_frames,
             frame_timestamps_us,
@@ -739,6 +771,9 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
     /// join and disposal finish rather than returning early into process exit.
     pub fn stop(&self) {
         self.running.store(false, Ordering::Release);
+        // Abort any in-progress disk shader cache load / startup pre-warm pass
+        // before shutting down the renderer or waiting on `GPU.MainThread`.
+        self.context.cancel_shader_cache();
         // Signal the host renderer to stop compiling PSOs and skip queued
         // draws/dispatches immediately so `GPU.MainThread` and `gal-render`
         // never stall exit on unpresented frames (e.g. Kirby compute bursts).
@@ -755,8 +790,8 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
         // Release channel processors held in GPFifoDevice queues + channel map so
         // every channel drops cleanly and flushes diagnostics / shader caches.
         self.device.clear_on_stop();
-        self.channels.lock().clear();
-        self.address_spaces.lock().clear();
+        self.channels.write().clear();
+        self.address_spaces.write().clear();
         self.context.dispose();
     }
 
@@ -778,6 +813,10 @@ impl<R: Renderer + 'static> GpuExecutorHandle for GpuExecutor<R> {
         self.frame_timestamps_us.lock().clone()
     }
 
+    fn effective_res_scale(&self) -> f32 {
+        self.context.effective_res_scale()
+    }
+
     fn stop(&self) {
         Self::stop(self);
     }
@@ -793,7 +832,7 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
     fn create_channel(&self) -> u64 {
         let id = self.mint_id();
         let channel = Arc::new(GpuChannel::new(Arc::clone(&self.device)));
-        self.channels.lock().insert(
+        self.channels.write().insert(
             id,
             ChannelSlot {
                 channel,
@@ -804,18 +843,18 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
     }
 
     fn destroy_channel(&self, channel: u64) {
-        self.channels.lock().remove(&channel);
+        self.channels.write().remove(&channel);
     }
 
     fn create_address_space(&self) -> u64 {
         let id = self.mint_id();
         let manager = Arc::new(self.context.create_memory_manager(GUEST_PID, 0));
-        self.address_spaces.lock().insert(id, manager);
+        self.address_spaces.write().insert(id, manager);
         id
     }
 
     fn as_map(&self, as_id: u64, cpu_va: u64, gpu_va: u64, size: u64, kind: u8) {
-        let Some(manager) = self.address_spaces.lock().get(&as_id).cloned() else {
+        let Some(manager) = self.address_spaces.read().get(&as_id).cloned() else {
             eprintln!("[gpu-exec] as_map on unknown address space {as_id}");
             return;
         };
@@ -823,7 +862,7 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
     }
 
     fn as_unmap(&self, as_id: u64, gpu_va: u64, size: u64) {
-        let Some(manager) = self.address_spaces.lock().get(&as_id).cloned() else {
+        let Some(manager) = self.address_spaces.read().get(&as_id).cloned() else {
             eprintln!("[gpu-exec] as_unmap on unknown address space {as_id}");
             return;
         };
@@ -831,7 +870,7 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
     }
 
     fn bind_channel(&self, channel: u64, as_id: u64) {
-        let Some(manager) = self.address_spaces.lock().get(&as_id).cloned() else {
+        let Some(manager) = self.address_spaces.read().get(&as_id).cloned() else {
             eprintln!("[gpu-exec] bind_channel to unknown address space {as_id}");
             return;
         };
@@ -844,7 +883,7 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
         // holding the table lock.
         let gpu_channel = self
             .channels
-            .lock()
+            .read()
             .get(&channel)
             .map(|s| Arc::clone(&s.channel));
         let Some(gpu_channel) = gpu_channel else {
@@ -854,7 +893,7 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
         let processor =
             ChannelProcessorContext::new(Arc::clone(&self.context), gpu_channel, manager, physical);
         processor.initialize_state();
-        if let Some(slot) = self.channels.lock().get_mut(&channel) {
+        if let Some(slot) = self.channels.write().get_mut(&channel) {
             slot.processor = Some(processor);
         }
     }
@@ -863,7 +902,7 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
         static GPU_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let processor = self
             .channels
-            .lock()
+            .read()
             .get(&channel)
             .and_then(|s| s.processor.clone());
         let Some(processor) = processor else {
@@ -889,23 +928,52 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
     fn push_host_command_buffer(&self, channel: u64, words: &[u32]) {
         let processor = self
             .channels
-            .lock()
+            .read()
             .get(&channel)
             .and_then(|s| s.processor.clone());
         let Some(processor) = processor else {
             eprintln!("[gpu-exec] host command buffer on unbound channel {channel}; dropped");
             return;
         };
-        let words: Vec<i32> = words
-            .iter()
-            .map(|&w| i32::from_ne_bytes(w.to_ne_bytes()))
-            .collect();
         self.device
-            .push_host_command_buffer(processor as Arc<dyn FifoProcessor>, words);
+            .push_host_command_buffer_u32(processor as Arc<dyn FifoProcessor>, words);
     }
 
     fn signal_new_entries(&self) {
         self.device.signal_new_entries();
+    }
+
+    fn submit_gpfifo_batch(
+        &self,
+        channel: u64,
+        wait_words: Option<&[u32]>,
+        entries: &[u64],
+        increment_words: Option<&[u32]>,
+    ) {
+        static GPU_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let processor = self
+            .channels
+            .read()
+            .get(&channel)
+            .and_then(|s| s.processor.clone());
+        let Some(processor) = processor else {
+            eprintln!(
+                "[gpu-exec] submit_gpfifo_batch on unbound channel {channel}; submission dropped"
+            );
+            return;
+        };
+        if *GPU_TRACE.get_or_init(|| std::env::var_os("RYUJINX_GPU_TRACE").is_some()) {
+            let mm = processor.memory_manager();
+            for &raw in entries {
+                let va = (raw & 0xFFFF_FFFC) | (((raw >> 32) & 0xFF) << 32);
+                let words = (raw >> 42) & 0x1F_FFFF;
+                let mapped = mm.is_mapped(va);
+                eprintln!("[gpu-trace] entry va={va:#x} words={words} mapped={mapped}");
+            }
+        }
+        let processor: Arc<dyn FifoProcessor> = processor;
+        self.device
+            .submit_gpfifo_batch(&processor, wait_words, entries, increment_words);
     }
 
     fn interrupt(&self) {
@@ -1041,6 +1109,65 @@ fn log_gpu_perf_spike(
         snap.tier1_cnt - last.tier1_cnt,
         (snap.tier1_ns - last.tier1_ns) as f64 / 1e6,
     );
+    eprintln!(
+        "[prof-spike-fe] f#{frame} | sub0={}({:.1}ms) macro={:.1}ms ubo={:.1}ms comp={:.1}ms 2d={:.1}ms dma={:.1}ms[2d={}({:.1}ms)] | groups={:.1}ms ctex={:.1}ms cbuf={:.1}ms | vk_bset={}({:.1}ms,gpu={}) rpe_mir={}",
+        snap.gpu_sub0_cnt - last.gpu_sub0_cnt,
+        (snap.gpu_sub0_ns - last.gpu_sub0_ns) as f64 / 1e6,
+        (snap.gpu_macro_ns - last.gpu_macro_ns) as f64 / 1e6,
+        (snap.gpu_ubo_ns - last.gpu_ubo_ns) as f64 / 1e6,
+        (snap.gpu_sub1_ns - last.gpu_sub1_ns) as f64 / 1e6,
+        (snap.gpu_sub3_ns - last.gpu_sub3_ns) as f64 / 1e6,
+        (snap.gpu_sub4_ns - last.gpu_sub4_ns) as f64 / 1e6,
+        snap.dma_2d_cnt - last.dma_2d_cnt,
+        (snap.dma_2d_ns - last.dma_2d_ns) as f64 / 1e6,
+        (snap.gpu_state_groups_ns - last.gpu_state_groups_ns) as f64 / 1e6,
+        (snap.gpu_commit_tex_ns - last.gpu_commit_tex_ns) as f64 / 1e6,
+        (snap.gpu_commit_buf_ns - last.gpu_commit_buf_ns) as f64 / 1e6,
+        snap.vk_buf_set_cnt - last.vk_buf_set_cnt,
+        (snap.vk_buf_set_ns - last.vk_buf_set_ns) as f64 / 1e6,
+        snap.vk_buf_set_gpu_cnt - last.vk_buf_set_gpu_cnt,
+        snap.vk_rpe_mirror - last.vk_rpe_mirror,
+    );
+    eprintln!(
+        "[prof-spike-macro] f#{frame} | sub1={:.1}ms bda={:.1}ms ssbo={:.1}ms post={:.1}ms draw={:.1}ms invk={}({:.1}ms)",
+        (snap.gpu_m_sub1_ns - last.gpu_m_sub1_ns) as f64 / 1e6,
+        (snap.gpu_m_bda_ns - last.gpu_m_bda_ns) as f64 / 1e6,
+        (snap.gpu_m_ssbo_ns - last.gpu_m_ssbo_ns) as f64 / 1e6,
+        (snap.gpu_m_post_ns - last.gpu_m_post_ns) as f64 / 1e6,
+        (snap.gpu_m_draw_ns - last.gpu_m_draw_ns) as f64 / 1e6,
+        snap.gal_m_invk_cnt - last.gal_m_invk_cnt,
+        (snap.gal_m_invk_ns - last.gal_m_invk_ns) as f64 / 1e6,
+    );
+}
+
+/// Emit per-callsite `BatchStream::invoke_tagged` summary when non-zero.
+#[allow(clippy::cast_precision_loss)]
+fn log_gal_invk_breakdown(
+    tag: &str,
+    total_cnt: u64,
+    total_ns: u64,
+    site_cnt: &[u64; ryujinx_common::performance_counter::perf_prof::GAL_INVK_SITE_COUNT],
+    site_ns: &[u64; ryujinx_common::performance_counter::perf_prof::GAL_INVK_SITE_COUNT],
+) {
+    if total_cnt == 0 {
+        return;
+    }
+    let mut parts = Vec::new();
+    for (i, &name) in ryujinx_common::performance_counter::perf_prof::GAL_INVK_SITE_NAMES
+        .iter()
+        .enumerate()
+    {
+        let cnt = site_cnt[i];
+        if cnt > 0 {
+            let ms = site_ns[i] as f64 / 1e6;
+            parts.push(format!("{name}={cnt}({ms:.1}ms)"));
+        }
+    }
+    eprintln!(
+        "{tag} total={total_cnt}({:.1}ms) | {}",
+        total_ns as f64 / 1e6,
+        parts.join(" "),
+    );
 }
 
 /// Emit end-of-run GPU/Vulkan profiler summary when `RYUJINX_PERF_PROFILE=1` is set.
@@ -1099,7 +1226,7 @@ fn log_gpu_perf_summary(presented: u64) {
         s.vk_buf_set_gpu_cnt,
     );
     eprintln!(
-        "[prof-vk-gpu] gpu_busy={:.1}ms({:.2}/f) | rp_beg={}({:.1}/f) fclr={} rpe[rt={} buf={} cond={} comp={} bat={} mir={} qry={} tup={} bcp={} fls={} oth={}] | bar[all={} tex={} buf={}] clr[c={} ds={}] comp={} xfer={} | wait[ring={:.1} uab={:.1} sub={:.1} flsh={:.1} sync={:.1} buf={:.1} qry={:.1}]ms",
+        "[prof-vk-gpu] gpu_busy={:.1}ms({:.2}/f) | rp_beg={}({:.1}/f) fclr={} rpe[rt={} buf={} cond={} comp={} bat={} mir={} qry={} tup={} bcp={} fls={} lay={} oth={}] | bar[all={} tex={} buf={}] clr[c={} ds={}] comp={} xfer={} | wait[ring={:.1} uab={:.1} sub={:.1} flsh={:.1} sync={:.1} buf={:.1} qry={:.1}]ms",
         s.vk_gpu_busy_ns as f64 / 1e6,
         s.vk_gpu_busy_ns as f64 / 1e6 / frames,
         s.vk_rp_begins,
@@ -1115,6 +1242,7 @@ fn log_gpu_perf_summary(presented: u64) {
         s.vk_rpe_tex_up,
         s.vk_rpe_buf_cp,
         s.vk_rpe_flush,
+        s.vk_rpe_lay,
         s.vk_rpe_other,
         s.vk_barriers_all,
         s.vk_barriers_tex,
@@ -1130,6 +1258,13 @@ fn log_gpu_perf_summary(presented: u64) {
         s.vk_wait_sync_ns as f64 / 1e6,
         s.vk_wait_buf_ns as f64 / 1e6,
         s.vk_wait_qry_ns as f64 / 1e6,
+    );
+    log_gal_invk_breakdown(
+        "[diag-invk]",
+        s.gal_m_invk_cnt,
+        s.gal_m_invk_ns,
+        &s.gal_invk_site_cnt,
+        &s.gal_invk_site_ns,
     );
 }
 
@@ -1239,11 +1374,12 @@ fn log_gpu_perf_window(
     let d_rtu = s.vk_rpe_tex_up.saturating_sub(start.vk_rpe_tex_up);
     let d_rbc = s.vk_rpe_buf_cp.saturating_sub(start.vk_rpe_buf_cp);
     let d_rfl = s.vk_rpe_flush.saturating_sub(start.vk_rpe_flush);
+    let d_rlay = s.vk_rpe_lay.saturating_sub(start.vk_rpe_lay);
     let d_ro = s.vk_rpe_other.saturating_sub(start.vk_rpe_other);
     let d_fclr = s.vk_rp_fast_clears.saturating_sub(start.vk_rp_fast_clears);
     let _ = d_rp_e;
     eprintln!(
-        "[prof-vk-gpu-win] gpu_busy={:.1}ms({:.2}/f) | rp_beg={d_rp_b}({:.1}/f) fclr={d_fclr} rpe[rt={d_rt} buf={d_rb} cond={d_rc} comp={d_rp} bat={d_ra} mir={d_rm} qry={d_rq} tup={d_rtu} bcp={d_rbc} fls={d_rfl} oth={d_ro}] | bar[all={d_ba} tex={d_bt} buf={d_bb}] clr[c={d_cc} ds={d_cds}] comp={d_comp} xfer={d_xfer} | wait[ring={:.1} uab={:.1} sub={:.1} flsh={:.1} sync={:.1} buf={:.1} qry={:.1}]ms",
+        "[prof-vk-gpu-win] gpu_busy={:.1}ms({:.2}/f) | rp_beg={d_rp_b}({:.1}/f) fclr={d_fclr} rpe[rt={d_rt} buf={d_rb} cond={d_rc} comp={d_rp} bat={d_ra} mir={d_rm} qry={d_rq} tup={d_rtu} bcp={d_rbc} fls={d_rfl} lay={d_rlay} oth={d_ro}] | bar[all={d_ba} tex={d_bt} buf={d_bb}] clr[c={d_cc} ds={d_cds}] comp={d_comp} xfer={d_xfer} | wait[ring={:.1} uab={:.1} sub={:.1} flsh={:.1} sync={:.1} buf={:.1} qry={:.1}]ms",
         d_gpu_busy as f64 / 1e6,
         d_gpu_busy as f64 / 1e6 / frames,
         d_rp_b as f64 / frames,
@@ -1255,11 +1391,24 @@ fn log_gpu_perf_window(
         d_wb as f64 / 1e6,
         d_wq as f64 / 1e6,
     );
+    let d_invk_cnt = s.gal_m_invk_cnt.saturating_sub(start.gal_m_invk_cnt);
+    let d_invk_ns = s.gal_m_invk_ns.saturating_sub(start.gal_m_invk_ns);
+    let d_site_cnt =
+        std::array::from_fn(|i| s.gal_invk_site_cnt[i].saturating_sub(start.gal_invk_site_cnt[i]));
+    let d_site_ns =
+        std::array::from_fn(|i| s.gal_invk_site_ns[i].saturating_sub(start.gal_invk_site_ns[i]));
+    log_gal_invk_breakdown(
+        "[diag-invk-win]",
+        d_invk_cnt,
+        d_invk_ns,
+        &d_site_cnt,
+        &d_site_ns,
+    );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{GpuChannelBackend, GpuExecutor};
+    use super::{GpuChannelBackend, GpuExecutor, GpuExecutorHandle};
     use ryujinx_cpu::HostMappedAddressSpace;
     use ryujinx_graphics_gal::BackendRenderer;
     use ryujinx_horizon::services::gpu_backend::DisplayFrameRequest;
@@ -1267,23 +1416,68 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    #[test]
-    fn pipeline_cache_survives_a_codegen_change() {
-        let dir = std::env::temp_dir().join(format!("switchemu_pso_test_{}", std::process::id()));
+    // The limits depend on the RAM of the host, so nothing here lies in between.
+    const SMALL_SHARD_BYTES: u64 = 12 * 1024 * 1024;
+    const BLOATED_SHARD_BYTES: u64 = 32 * 1024 * 1024 + 1;
+
+    /// Prune the pipeline caches of a title that has `files` and a `version`. Returns the
+    /// names of the files that are left besides the version, and the new version.
+    fn prune_files(name: &str, files: &[(&str, u64)], version: &[u8]) -> (Vec<String>, Vec<u8>) {
+        let name = format!("switchemu_pso_{name}_{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
         std::fs::create_dir_all(&dir).expect("create test dir");
-        std::fs::write(dir.join("vulkan_pso.bin"), [1u8, 2, 3]).expect("write cache");
-        std::fs::write(dir.join("vulkan_pso.ver"), 0u32.to_le_bytes()).expect("write version");
+        for (file, bytes) in files {
+            let file = std::fs::File::create(dir.join(file)).expect("create cache");
+            file.set_len(*bytes).expect("sparse file");
+        }
+        std::fs::write(dir.join("vulkan_pso.ver"), version).expect("write version");
 
         super::prune_pipeline_cache(&dir);
 
-        let cache = std::fs::read(dir.join("vulkan_pso.bin"));
-        let version = std::fs::read(dir.join("vulkan_pso.ver"));
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .expect("test dir")
+            .map(|entry| entry.expect("entry").file_name().to_string_lossy().into())
+            .filter(|name| name != "vulkan_pso.ver")
+            .collect();
+        left.sort_unstable();
+        let version = std::fs::read(dir.join("vulkan_pso.ver")).expect("version was updated");
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(cache.expect("cache was kept"), [1, 2, 3]);
-        assert_eq!(
-            version.expect("version was updated"),
-            ryujinx_graphics_gpu::shader::disk_cache::CODEGEN_VERSION.to_le_bytes()
-        );
+        (left, version)
+    }
+
+    #[test]
+    fn prune_pipeline_cache_keeps_small_files_after_a_codegen_change() {
+        let codegen_version = ryujinx_graphics_gpu::shader::disk_cache::CODEGEN_VERSION;
+        let old = 0u32.to_le_bytes();
+        let (left, version) = prune_files("legacy", &[("vulkan_pso.bin", 3)], &old);
+        assert_eq!(left, ["vulkan_pso.bin"]);
+        assert_eq!(version.len(), 8);
+        assert_eq!(version[..4], codegen_version.to_le_bytes());
+
+        let shards = [
+            ("vulkan_pso.00.bin", SMALL_SHARD_BYTES),
+            ("vulkan_pso.base.bin", 3),
+        ];
+        let (left, _) = prune_files("small", &shards, &old);
+        assert_eq!(left, ["vulkan_pso.00.bin", "vulkan_pso.base.bin"]);
+    }
+
+    #[test]
+    fn prune_pipeline_cache_migrates_a_short_version_once() {
+        let codegen_version = ryujinx_graphics_gpu::shader::disk_cache::CODEGEN_VERSION;
+        let shards = [
+            ("vulkan_pso.00.bin", SMALL_SHARD_BYTES),
+            ("vulkan_pso.31.bin", BLOATED_SHARD_BYTES),
+        ];
+        let short = codegen_version.to_le_bytes();
+        let (left, version) = prune_files("migration", &shards, &short);
+        assert_eq!(left, ["vulkan_pso.00.bin"]);
+        assert_eq!(version.len(), 8);
+
+        // The next launch leaves everything alone.
+        let (left, same) = prune_files("next_launch", &shards, &version);
+        assert_eq!(left, ["vulkan_pso.00.bin", "vulkan_pso.31.bin"]);
+        assert_eq!(same, version);
     }
 
     /// End-to-end fence loop: an ioctl-shaped submit (map guest memory into
@@ -1330,6 +1524,75 @@ mod tests {
             std::thread::yield_now();
         }
 
+        gpu.stop();
+    }
+
+    /// A channel that waits for something the GPU wrote gets to see it: that takes
+    /// a host sync, which no other channel is there to ask for.
+    #[test]
+    fn blocked_channel_has_pending_gpu_writes_synced() {
+        /// Stands in for a buffer that the GPU wrote the semaphore to.
+        struct PendingWrite {
+            view: ryujinx_cpu::GuestMemoryView,
+            address: u64,
+            synced_while_blocked: Arc<AtomicBool>,
+        }
+
+        impl ryujinx_graphics_gpu::synchronization::SyncActionHandler for PendingWrite {
+            fn sync_pre_action(&mut self, _syncpoint: bool) -> bool {
+                false
+            }
+            fn sync_action(&mut self, syncpoint: bool) -> bool {
+                self.view.write(self.address, &7u32.to_le_bytes());
+                // Once past the semaphore, the channel syncs for its syncpoint.
+                self.synced_while_blocked
+                    .store(!syncpoint, Ordering::SeqCst);
+                true
+            }
+        }
+
+        const SEMAPHORE_VA: u32 = 0x10_0000;
+
+        let mut space = HostMappedAddressSpace::new(8);
+        let base = space.guest_base();
+        space
+            .map_heap(base, 4, KMemoryPermission::READ_AND_WRITE)
+            .expect("map heap");
+
+        let gpu = GpuExecutor::start_with(super::NullRenderer, space.memory_view());
+        let syncpoints = gpu.syncpoints();
+        let channel = gpu.create_channel();
+        let as_id = gpu.create_address_space();
+        gpu.as_map(as_id, base, u64::from(SEMAPHORE_VA), 0x1000, 0);
+        gpu.bind_channel(channel, as_id);
+
+        let synced_while_blocked = Arc::new(AtomicBool::new(false));
+        let pending = PendingWrite {
+            view: space.memory_view(),
+            address: base,
+            synced_while_blocked: Arc::clone(&synced_while_blocked),
+        };
+        gpu.context().register_sync_action(Box::new(pending), false);
+
+        // Ampere acquire of the value 7, then an increment of syncpoint 9.
+        let before = syncpoints.read(9).expect("syncpoint 9 readable");
+        let acquire = [0x2005_0017, SEMAPHORE_VA, 0, 7, 0, 0];
+        let increment = [0x2001_001C, 0, 0x2001_001D, (9 << 8) | 1];
+        gpu.push_host_command_buffer(channel, &[&acquire[..], &increment[..]].concat());
+        gpu.signal_new_entries();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while syncpoints.read(9) == Some(before) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the channel stayed blocked"
+            );
+            std::thread::yield_now();
+        }
+        assert!(
+            synced_while_blocked.load(Ordering::SeqCst),
+            "the channel was forced past the semaphore"
+        );
         gpu.stop();
     }
 
@@ -1502,6 +1765,10 @@ mod tests {
         t1.join().expect("first stop thread");
         t2.join().expect("second stop thread");
         assert!(gpu.thread.lock().is_none());
+        assert!(
+            gpu.context().shader_cache_cancel().load(Ordering::Acquire),
+            "GpuExecutor::stop must cancel in-progress shader cache loading"
+        );
     }
 
     #[test]
@@ -1537,5 +1804,89 @@ mod tests {
             super::recommend_hardware_auto_tune("NVIDIA GeForce RTX 4090", 24000, true, 24, 120);
         assert_eq!(high.vram_usage_mode, super::VramUsageMode::HighEnd);
         assert!(high.target_4k);
+    }
+
+    #[test]
+    fn auto_tuned_scale_recovers_to_native_at_120_hz() {
+        for (gpu_name, vram_mib, integrated) in [
+            ("Intel(R) Iris(R) Xe Graphics", 3900, true),
+            ("NVIDIA GeForce GTX 1650", 3457, false),
+        ] {
+            let mut config = super::GraphicsConfig {
+                auto_performance_tune: true,
+                auto_target_fps: 120,
+                ..super::GraphicsConfig::default()
+            };
+            let rec = super::apply_hardware_auto_tune(&mut config, gpu_name, vram_mib, true);
+            let mut scale =
+                super::initial_auto_tune_scale(&config, &rec).expect("not rendering at 4K");
+            assert!((scale - 0.75).abs() < 1e-4, "{gpu_name} starts at {scale}");
+
+            // The title turns out to be light enough for 120 FPS, with VRAM to spare.
+            let mut controller = ryujinx_graphics_gpu::gpu_context::AutoPerfController::new();
+            controller.set_integrated_gpu(integrated);
+            for _ in 0..600 {
+                if let Some(next) = controller.on_frame_sample(
+                    1000.0 / 120.0,
+                    config.auto_target_fps,
+                    config.res_scale,
+                    scale,
+                    1000,
+                    vram_mib,
+                    0,
+                    false,
+                ) {
+                    scale = next;
+                }
+            }
+            assert!((scale - 1.0).abs() < 1e-4, "{gpu_name} settled at {scale}");
+        }
+    }
+
+    #[test]
+    fn auto_tune_does_not_exceed_the_configured_scale() {
+        for (user_scale, initial) in [(0.5, 0.5), (0.75, 0.75), (0.9, 0.75), (2.0, 0.75)] {
+            let mut config = super::GraphicsConfig {
+                res_scale: user_scale,
+                auto_target_fps: 120,
+                ..super::GraphicsConfig::default()
+            };
+            let rec =
+                super::apply_hardware_auto_tune(&mut config, "NVIDIA GeForce GTX 1650", 3457, true);
+            assert!((config.res_scale - user_scale.min(1.0)).abs() < 1e-4);
+            let start = super::initial_auto_tune_scale(&config, &rec).expect("not at 4K");
+            assert!((start - initial).abs() < 1e-4, "{user_scale} -> {start}");
+        }
+
+        // 4K picks its own scale once the title's resolution is known.
+        let mut config = super::GraphicsConfig {
+            target_4k: true,
+            ..super::GraphicsConfig::default()
+        };
+        let rec =
+            super::apply_hardware_auto_tune(&mut config, "NVIDIA GeForce GTX 1650", 3457, true);
+        assert!(super::initial_auto_tune_scale(&config, &rec).is_none());
+    }
+
+    #[test]
+    fn handle_reports_the_scale_in_effect() {
+        let space = HostMappedAddressSpace::new(8);
+        let start = |initial_scale| {
+            GpuExecutor::start_with_config_at_scale(
+                super::NullRenderer,
+                space.memory_view(),
+                super::GraphicsConfig::default(),
+                initial_scale,
+            )
+        };
+        let gpu = start(None);
+        assert!((gpu.effective_res_scale() - 1.0).abs() < 1e-4);
+        gpu.stop();
+
+        let gpu = start(Some(0.75));
+        assert!((gpu.effective_res_scale() - 0.75).abs() < 1e-4);
+        gpu.context.set_effective_res_scale(1.0);
+        assert!((gpu.effective_res_scale() - 1.0).abs() < 1e-4);
+        gpu.stop();
     }
 }

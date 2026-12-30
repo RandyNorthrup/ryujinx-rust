@@ -10,8 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
 
+use super::InlineBuf;
 use super::MemoryTracking;
 use super::flags::RegionFlags;
+use super::flush_batched_reprotects;
 use super::region_handle::RegionHandle;
 use super::signals::{PreciseRegionSignal, RegionSignal};
 
@@ -84,8 +86,7 @@ impl SmartMultiRegionHandle {
     /// Wire a freshly created handle's parent write notification to the
     /// shared dirty flag. Mirrors C# `handle.Parent = this`.
     fn wire_parent(&self, handle: &RegionHandle) {
-        let dirty = Arc::clone(&self.dirty);
-        handle.set_parent_dirty_signal(Box::new(move || dirty.store(true, Ordering::Release)));
+        handle.set_parent_dirty_flag(Arc::clone(&self.dirty));
     }
 
     /// Convert a handle count to a byte size. Mirrors C# `HandlesToBytes`.
@@ -110,13 +111,27 @@ impl SmartMultiRegionHandle {
     /// Mirrors C# `RegisterAction(RegionSignal)`.
     pub fn register_action(&self, action: RegionSignal) {
         let action: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::from(action);
-        let handles = self.handles.lock();
-        for handle in handles.iter().flatten() {
-            let (handle_address, handle_size) = (handle.address(), handle.size());
-            let shared = Arc::clone(&action);
-            handle.register_action(Box::new(move |_address, _size| {
-                shared(handle_address, handle_size);
-            }));
+        let mut newly_armed = InlineBuf::<Arc<RegionHandle>, 16>::new();
+        {
+            let handles = self.handles.lock();
+            for handle in handles.iter().flatten() {
+                let (handle_address, handle_size) = (handle.address(), handle.size());
+                let shared = Arc::clone(&action);
+                let wrapped: Arc<dyn Fn(u64, u64) + Send + Sync> =
+                    Arc::new(move |_address, _size| shared(handle_address, handle_size));
+                if handle.set_pre_action_shared_flag(wrapped) {
+                    newly_armed.push(Arc::clone(handle));
+                }
+            }
+        }
+        if let Some(first) = newly_armed.iter().next() {
+            let tracking = first.tracking();
+            let mut pending = Vec::with_capacity(newly_armed.len() * 2);
+            let _lock = tracking.tracking_lock.lock();
+            for handle in newly_armed.iter() {
+                handle.update_regions_protection_for_arm_deferred(&mut pending);
+            }
+            flush_batched_reprotects(tracking, &mut pending);
         }
     }
 

@@ -25,7 +25,7 @@ mod register_type;
 pub use basic_block::{BasicBlock, BasicBlockId, PhiOperation, PhiOperationMut};
 pub use basic_block_frequency::BasicBlockFrequency;
 pub use comparison::Comparison;
-pub use instruction::Instruction;
+pub use instruction::{AtomicRmwOp, Instruction};
 pub use intrinsic::Intrinsic;
 pub use multiplier::Multiplier;
 pub use operand::{

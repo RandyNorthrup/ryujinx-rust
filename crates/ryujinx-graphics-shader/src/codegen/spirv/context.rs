@@ -16,7 +16,7 @@ use spv_generator::{Module, Word};
 use crate::codegen::parameters::CodeGenParameters;
 use crate::descriptors::SetBindingPair;
 use crate::enums::SamplerType;
-use crate::ir::Instruction;
+use crate::ir::{Instruction, OperandType};
 use crate::structured_ir::ast_node::{AstArena, AstBlockType, AstNodeData, NodeId};
 use crate::structured_ir::definitions::IoDefinition;
 use crate::structured_ir::shader_properties::ShaderProperties;
@@ -28,12 +28,65 @@ use crate::translation::host_capabilities::HostCapabilities;
 use crate::translation::shader_definitions::ShaderDefinitions;
 use crate::translation::target::TargetApi;
 
-use super::bda::{self, BdaHelper, BdaPage};
+use super::bda::{self, BdaGlobalKind, BdaHelper, BdaPage};
 use super::types::{ImageDeclaration, SamplerDeclaration};
 
 // -----------------------------------------------------------------------
 // Block label state
 // -----------------------------------------------------------------------
+
+/// Returns `true` if any function in `info` executes global/SSBO/image atomics,
+/// sub-word BDA CAS stores, or memory barriers.
+fn scan_uses_atomics_or_membar(info: &StructuredProgramInfo, arena: &AstArena) -> bool {
+    let mut stack: Vec<NodeId> = Vec::new();
+    for func in &info.functions {
+        if func.name.starts_with("BdaGlobalAtomic")
+            || func.name == "BdaGlobalStore8"
+            || func.name == "BdaGlobalStore16"
+        {
+            return true;
+        }
+        stack.push(func.main_block);
+        while let Some(node) = stack.pop() {
+            match arena.get(node) {
+                AstNodeData::Block { condition, .. } => {
+                    if let Some(cond) = *condition {
+                        stack.push(cond);
+                    }
+                    stack.extend(arena.block_children(node));
+                }
+                AstNodeData::Assignment { source, .. } => {
+                    stack.push(*source);
+                }
+                AstNodeData::Operation {
+                    inst,
+                    sources,
+                    sources_count,
+                    ..
+                }
+                | AstNodeData::TextureOperation {
+                    inst,
+                    sources,
+                    sources_count,
+                    ..
+                } => {
+                    let opc = inst.opcode();
+                    if inst.is_atomic()
+                        || opc == Instruction::IMAGE_ATOMIC.opcode()
+                        || opc == Instruction::MEMORY_BARRIER.opcode()
+                        || opc == Instruction::GROUP_MEMORY_BARRIER.opcode()
+                    {
+                        return true;
+                    }
+                    let limit = (*sources_count).min(sources.len());
+                    stack.extend_from_slice(&sources[..limit]);
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
 
 /// Manages pre-allocated labels for a single AST block.
 struct BlockState {
@@ -90,6 +143,31 @@ pub struct HmmaBatchScratch {
 
 /// Cache key `(sources_count, c0, c1, c2, c3)` for constant-index UBO loads.
 pub type CbLoadKey = (u8, i32, i32, i32, i32);
+
+/// Cache key `(set_binding, opt_index_word, opt_lod_word)` for coalesced
+/// `OpImageQuerySize` / `OpImageQuerySizeLod` results within a dominating scope.
+pub type TexSizeCacheKey = (SetBindingPair, Option<Word>, Option<Word>);
+
+/// Proven finiteness guarantee for an FP32 SSA value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatRange {
+    /// Provably finite (never NaN or ±Inf), but magnitude may approach `f32::MAX`.
+    Finite,
+    /// Provably finite with `|x| <= 2^32`, so a single `+`, `-`, `*`, or `fma`
+    /// of bounded operands cannot overflow to ±Inf or produce NaN.
+    Bounded,
+}
+
+impl FloatRange {
+    /// Combines two range guarantees by taking the weaker (more conservative) one.
+    #[must_use]
+    pub const fn min(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Bounded, Self::Bounded) => Self::Bounded,
+            _ => Self::Finite,
+        }
+    }
+}
 
 /// Single block-scoped map of constant-index UBO loads.
 type CbLoadScope = HashMap<CbLoadKey, (Word, AggregateType)>;
@@ -166,9 +244,13 @@ pub struct CodeGenContext<'a> {
     cb_load_scopes: Vec<CbLoadScope>,
     /// Block-scoped cache of `(origin_word, target_type) -> bitcast_word`.
     bitcast_scopes: Vec<HashMap<(Word, AggregateType), Word>>,
+    /// Block-scoped cache of coalesced `OpImageQuerySize`/`OpImageQuerySizeLod` results.
+    tex_size_scopes: Vec<HashMap<TexSizeCacheKey, Word>>,
     /// SSA locals that hold the same value in every invocation of the draw or
     /// dispatch (only tracked when `tracks_uniform_locals` is set).
     uniform_ssa_locals: HashSet<NodeId>,
+    /// Single-def SSA locals whose 32-bit float value is provably finite.
+    finite_fp32_ssa_locals: HashMap<NodeId, FloatRange>,
     /// `OpIAdd` result -> `(base, constant offset)`, used to spot global memory
     /// addresses that are likely to share a guest page.
     address_offsets: HashMap<Word, (Word, i32)>,
@@ -177,6 +259,8 @@ pub struct CodeGenContext<'a> {
     address_sums: HashMap<(Word, Word), (Word, i32)>,
     /// Block-scoped guest pages already walked, keyed by address base.
     bda_page_scopes: Vec<Vec<(Word, BdaPage)>>,
+    /// Per-function SSA `u64` host address of the BDA level-1 page table.
+    pub bda_l1_ptr: Option<Word>,
     /// Argument index -> SPIR-V parameter variable `Word`.
     func_args: HashMap<usize, Word>,
     /// Function index -> (`StructuredFunction`, SPIR-V function ID).
@@ -202,21 +286,55 @@ pub struct CodeGenContext<'a> {
     pub was_non_uniform_access_declared: bool,
     /// `*ArrayDynamicIndexing` capabilities already added to this module.
     pub dynamic_indexing_caps: Vec<spv_generator::spirv::Capability>,
+    /// On-demand capabilities already emitted via [`Self::require_capability`].
+    emitted_capabilities: Vec<spv_generator::spirv::Capability>,
     /// Whether the shader indexes descriptor arrays, making it worthwhile to
     /// track which SSA locals are dynamically uniform.
     pub tracks_uniform_locals: bool,
     /// Whether the shader writes memory that a storage-buffer load may alias.
     pub writes_buffers: bool,
+    /// Storage buffer bindings written (`STORE` or atomic) in the shader AST.
+    pub written_storage_buffers: HashSet<i32>,
+    /// Conservatively set if a storage-buffer write had a non-constant binding.
+    pub all_storage_buffers_written: bool,
+    /// Whether the shader writes or executes atomics through BDA global memory.
+    pub uses_global_bda_write: bool,
+    /// Storage image `(set, binding)` pairs written (`IMAGE_STORE` or `IMAGE_ATOMIC`).
+    pub written_images: HashSet<SetBindingPair>,
+    /// Storage image `(set, binding)` pairs read (`IMAGE_LOAD` or `IMAGE_ATOMIC`).
+    pub read_images: HashSet<SetBindingPair>,
+    /// Whether the shader emits fragment shader interlock instructions.
+    pub uses_interlock: bool,
+    /// Whether the shader demotes fragments to helper invocations.
+    pub uses_demote: bool,
     /// Whether the shader accesses global memory through the BDA page table.
     pub uses_global_bda: bool,
     /// Global memory helper functions requested so far and their SPIR-V ids.
     pub bda_helpers: Vec<(BdaHelper, Word)>,
+    /// Calls of [`BdaHelper::Walk`] emitted so far in the whole module.
+    pub bda_walk_calls: u32,
+    /// Calls of [`BdaHelper::Access`] emitted so far, without sub-word stores.
+    pub bda_access_calls: u32,
+    /// Calls of [`BdaHelper::DirectAccess`] emitted so far, without sub-word stores.
+    pub bda_direct_access_calls: u32,
+    /// Sub-word stores emitted so far, through either access helper.
+    pub bda_subword_store_calls: u32,
+    /// Whether the shader executes any global/SSBO/image atomic, sub-word BDA
+    /// CAS store, or memory barrier, requiring `Coherent` on written SSBOs and
+    /// BDA memory structs so pre-Volta L1 caches never serve stale values in
+    /// guest spin-waits.
+    pub uses_atomics_or_membar: bool,
     /// Lazily-declared `Block` struct holding a single `u32`, shared by the BDA
     /// and spilled shared-memory pointer types.
     word_block_struct: Option<Word>,
+    /// Whether `word_block_struct` member 0 has already been decorated `Coherent`.
+    word_block_coherent: bool,
     /// Lazily-declared `(u64_block_ptr, u64_field_ptr, u32_block_ptr, u32_field_ptr)`
     /// `PhysicalStorageBuffer` pointer types for BDA page-table global memory helpers.
     pub bda_pointer_types: Option<(Word, Word, Word, Word)>,
+    /// Lazily-declared `(words, block_ptr, field_ptr)` `PhysicalStorageBuffer` pointer
+    /// types for `uvec2` and `uvec4` global memory accesses.
+    bda_vector_pointer_types: Vec<(u32, Word, Word)>,
     /// Lazily-declared `(u32_block_ptr, u32_field_ptr)` `Coherent` `PhysicalStorageBuffer`
     /// pointer types for spilled compute shared memory.
     pub smem_bda_pointer_types: Option<(Word, Word)>,
@@ -241,6 +359,7 @@ impl<'a> CodeGenContext<'a> {
         parameters: &'a CodeGenParameters<'a>,
     ) -> Self {
         let module = Module::new(1, 3);
+        let uses_atomics_or_membar = scan_uses_atomics_or_membar(info, arena);
         Self {
             module,
             info,
@@ -269,10 +388,13 @@ impl<'a> CodeGenContext<'a> {
             logical_not_origins: HashMap::new(),
             cb_load_scopes: Vec::new(),
             bitcast_scopes: Vec::new(),
+            tex_size_scopes: Vec::new(),
             uniform_ssa_locals: HashSet::new(),
+            finite_fp32_ssa_locals: HashMap::new(),
             address_offsets: HashMap::new(),
             address_sums: HashMap::new(),
             bda_page_scopes: Vec::new(),
+            bda_l1_ptr: None,
             func_args: HashMap::new(),
             functions: HashMap::new(),
             block_labels: HashMap::new(),
@@ -283,12 +405,27 @@ impl<'a> CodeGenContext<'a> {
             uniform_barriers: std::collections::HashSet::new(),
             was_non_uniform_access_declared: false,
             dynamic_indexing_caps: Vec::new(),
+            emitted_capabilities: Vec::new(),
             tracks_uniform_locals: false,
             writes_buffers: false,
+            written_storage_buffers: HashSet::new(),
+            all_storage_buffers_written: false,
+            uses_global_bda_write: false,
+            written_images: HashSet::new(),
+            read_images: HashSet::new(),
+            uses_interlock: false,
+            uses_demote: false,
             uses_global_bda: false,
             bda_helpers: Vec::new(),
+            bda_walk_calls: 0,
+            bda_access_calls: 0,
+            bda_direct_access_calls: 0,
+            bda_subword_store_calls: 0,
+            uses_atomics_or_membar,
             word_block_struct: None,
+            word_block_coherent: false,
             bda_pointer_types: None,
+            bda_vector_pointer_types: Vec::new(),
             smem_bda_pointer_types: None,
             hmma_batch_scratch: None,
             shared_mem_bda_layout: HashMap::new(),
@@ -317,6 +454,21 @@ impl<'a> CodeGenContext<'a> {
         );
         self.word_block_struct = Some(ty);
         ty
+    }
+
+    /// Decorates `word_block_struct` member 0 with `Decoration::Coherent` at most
+    /// once across both global BDA and spilled shared-memory BDA pointer users.
+    fn ensure_word_block_coherent(&mut self, u32_struct: Word) {
+        if self.word_block_coherent {
+            return;
+        }
+        self.module.member_decorate(
+            u32_struct,
+            0,
+            spv_generator::spirv::Decoration::Coherent,
+            [],
+        );
+        self.word_block_coherent = true;
     }
 
     /// Lazily creates and caches the `Block`-decorated `PhysicalStorageBuffer`
@@ -348,6 +500,9 @@ impl<'a> CodeGenContext<'a> {
 
         let u32_ty = self.type_u32();
         let u32_struct = self.ensure_word_block_struct();
+        if self.uses_atomics_or_membar {
+            self.ensure_word_block_coherent(u32_struct);
+        }
         let u32_block_ptr = self.module.type_pointer(
             None,
             spv_generator::spirv::StorageClass::PhysicalStorageBuffer,
@@ -364,6 +519,55 @@ impl<'a> CodeGenContext<'a> {
         types
     }
 
+    /// Lazily creates and caches the `Block`-decorated `PhysicalStorageBuffer`
+    /// pointer types `(block_ptr, field_ptr)` for a vector of `words` `u32`s.
+    pub fn ensure_bda_vector_pointer_types(&mut self, words: u32) -> (Word, Word) {
+        if let Some(&(_, block_ptr, field_ptr)) = self
+            .bda_vector_pointer_types
+            .iter()
+            .find(|types| types.0 == words)
+        {
+            return (block_ptr, field_ptr);
+        }
+        let u32_ty = self.type_u32();
+        let vec_ty = self.module.type_vector(u32_ty, words);
+        // Ids only grow, so a smaller one is the identical struct of a constant buffer
+        // with a single `uvec4`, which already carries the same decorations.
+        let first_new_id = self.module.id();
+        let vec_struct = self.module.type_struct([vec_ty]);
+        if vec_struct > first_new_id {
+            self.module
+                .decorate(vec_struct, spv_generator::spirv::Decoration::Block, []);
+            self.module.member_decorate(
+                vec_struct,
+                0,
+                spv_generator::spirv::Decoration::Offset,
+                [spv_generator::Operand::LiteralBit32(0)],
+            );
+            if self.uses_atomics_or_membar {
+                self.module.member_decorate(
+                    vec_struct,
+                    0,
+                    spv_generator::spirv::Decoration::Coherent,
+                    [],
+                );
+            }
+        }
+        let block_ptr = self.module.type_pointer(
+            None,
+            spv_generator::spirv::StorageClass::PhysicalStorageBuffer,
+            vec_struct,
+        );
+        let field_ptr = self.module.type_pointer(
+            None,
+            spv_generator::spirv::StorageClass::PhysicalStorageBuffer,
+            vec_ty,
+        );
+        self.bda_vector_pointer_types
+            .push((words, block_ptr, field_ptr));
+        (block_ptr, field_ptr)
+    }
+
     /// Lazily creates and caches `Coherent` `Block`-decorated `PhysicalStorageBuffer`
     /// pointer types `(u32_block_ptr, u32_field_ptr)` for spilled compute shared memory.
     pub fn ensure_smem_bda_pointer_types(&mut self) -> (Word, Word) {
@@ -372,12 +576,7 @@ impl<'a> CodeGenContext<'a> {
         }
         let u32_ty = self.type_u32();
         let u32_struct = self.ensure_word_block_struct();
-        self.module.member_decorate(
-            u32_struct,
-            0,
-            spv_generator::spirv::Decoration::Coherent,
-            [],
-        );
+        self.ensure_word_block_coherent(u32_struct);
         let u32_block_ptr = self.module.type_pointer(
             None,
             spv_generator::spirv::StorageClass::PhysicalStorageBuffer,
@@ -406,25 +605,77 @@ impl<'a> CodeGenContext<'a> {
         self.logical_not_origins.clear();
         self.cb_load_scopes.clear();
         self.bitcast_scopes.clear();
+        self.tex_size_scopes.clear();
         self.uniform_ssa_locals.clear();
+        self.finite_fp32_ssa_locals.clear();
         self.address_offsets.clear();
         self.address_sums.clear();
         self.bda_page_scopes.clear();
+        self.bda_l1_ptr = None;
         self.func_args.clear();
     }
 
     /// Push a new dominating value-reuse scope for an AST block.
+    ///
+    /// The outermost scope opens in the function's entry block, which makes it the
+    /// place to load what every global memory access of the function needs.
     pub fn push_value_scope(&mut self) {
+        let is_function_entry = self.bda_page_scopes.is_empty();
         self.cb_load_scopes.push(HashMap::new());
         self.bitcast_scopes.push(HashMap::new());
+        self.tex_size_scopes.push(HashMap::new());
         self.bda_page_scopes.push(Vec::new());
+        if is_function_entry && self.uses_global_bda {
+            let main_block = self.current_function.as_ref().map(|f| f.main_block);
+            if main_block.is_some_and(|block| self.calls_global_bda(block)) {
+                self.get_or_load_bda_l1();
+            }
+        }
     }
 
     /// Pop the current dominating value-reuse scope upon leaving an AST block.
     pub fn pop_value_scope(&mut self) {
         self.cb_load_scopes.pop();
         self.bitcast_scopes.pop();
+        self.tex_size_scopes.pop();
         self.bda_page_scopes.pop();
+    }
+
+    /// Emit a SPIR-V capability at most once in the module header.
+    pub fn require_capability(&mut self, cap: spv_generator::spirv::Capability) {
+        if !self.emitted_capabilities.contains(&cap) {
+            self.emitted_capabilities.push(cap);
+            self.module.add_capability(cap);
+        }
+    }
+
+    /// Look up a cached dominating `OpImageQuerySize`/`OpImageQuerySizeLod` result.
+    #[must_use]
+    pub fn get_cached_tex_size(&self, key: TexSizeCacheKey) -> Option<Word> {
+        for scope in self.tex_size_scopes.iter().rev() {
+            if let Some(&val) = scope.get(&key) {
+                return Some(val);
+            }
+        }
+        None
+    }
+
+    /// Cache an `OpImageQuerySize`/`OpImageQuerySizeLod` result in the current scope.
+    pub fn cache_tex_size(&mut self, key: TexSizeCacheKey, value: Word) {
+        if let Some(scope) = self.tex_size_scopes.last_mut() {
+            scope.insert(key, value);
+        }
+    }
+
+    /// Record that SSA local `local_id` holds a provably finite FP32 value.
+    pub fn mark_finite_fp32_ssa_local(&mut self, local_id: NodeId, range: FloatRange) {
+        self.finite_fp32_ssa_locals.insert(local_id, range);
+    }
+
+    /// Returns the proven FP32 finiteness guarantee for SSA local `local_id`, if any.
+    #[must_use]
+    pub fn get_finite_fp32_ssa_local(&self, local_id: NodeId) -> Option<FloatRange> {
+        self.finite_fp32_ssa_locals.get(&local_id).copied()
     }
 
     /// Look up a cached constant-index constant-buffer load in the dominating scope chain.
@@ -484,19 +735,24 @@ impl<'a> CodeGenContext<'a> {
             .unwrap_or((value, 0))
     }
 
-    /// Look up a dominating page walk whose address is less than one page away
-    /// from `base + offset`.
+    /// Look up a dominating page walk of the address `(base + offset, addr_hi)`, or
+    /// failing that, one whose address is less than one page away.
     #[must_use]
-    pub fn get_cached_bda_page(&self, base: Word, offset: i32) -> Option<BdaPage> {
-        self.bda_page_scopes
-            .iter()
-            .rev()
-            .flat_map(|scope| scope.iter().rev())
-            .find(|(page_base, page)| {
-                *page_base == base
-                    && page.offset.wrapping_sub(offset).unsigned_abs() < bda::PAGE_SIZE
+    pub fn get_cached_bda_page(&self, base: Word, offset: i32, addr_hi: Word) -> Option<BdaPage> {
+        let pages = || {
+            self.bda_page_scopes
+                .iter()
+                .rev()
+                .flat_map(|scope| scope.iter().rev())
+                .filter(|(page_base, _)| *page_base == base)
+                .map(|&(_, page)| page)
+        };
+        pages()
+            .find(|page| page.offset == offset && page.addr_hi == addr_hi)
+            .or_else(|| {
+                pages()
+                    .find(|page| page.offset.wrapping_sub(offset).unsigned_abs() < bda::PAGE_SIZE)
             })
-            .map(|&(_, page)| page)
     }
 
     /// Cache a page walk in the current dominating scope.
@@ -504,6 +760,75 @@ impl<'a> CodeGenContext<'a> {
         if let Some(scope) = self.bda_page_scopes.last_mut() {
             scope.push((base, page));
         }
+    }
+
+    /// Get the host address of the BDA level-1 page table, loading it on first use.
+    ///
+    /// Functions with global memory accesses do so on entry, see
+    /// [`Self::push_value_scope`].
+    pub fn get_or_load_bda_l1(&mut self) -> Word {
+        if let Some(l1_bda) = self.bda_l1_ptr {
+            return l1_bda;
+        }
+        let l1_bda = bda::load_l1_table(self);
+        // A load in a nested block does not dominate the rest of the function.
+        if self.bda_page_scopes.len() <= 1 {
+            self.bda_l1_ptr = Some(l1_bda);
+        }
+        l1_bda
+    }
+
+    /// Whether the AST below `node` calls a `BdaGlobal*` helper.
+    fn calls_global_bda(&self, node: NodeId) -> bool {
+        if node == NodeId::INVALID {
+            return false;
+        }
+        match self.arena.get(node) {
+            AstNodeData::Block { condition, .. } => {
+                condition.is_some_and(|c| self.calls_global_bda(c))
+                    || self
+                        .arena
+                        .iter_block_children(node)
+                        .any(|child| self.calls_global_bda(child))
+            }
+            AstNodeData::Assignment { source, .. } => self.calls_global_bda(*source),
+            AstNodeData::Operation {
+                inst,
+                sources,
+                sources_count,
+                ..
+            } => {
+                (inst.opcode() == Instruction::CALL.opcode()
+                    && sources
+                        .first()
+                        .is_some_and(|&callee| self.is_global_bda_function(callee)))
+                    || sources
+                        .iter()
+                        .take(*sources_count)
+                        .any(|&source| self.calls_global_bda(source))
+            }
+            AstNodeData::TextureOperation {
+                sources,
+                sources_count,
+                ..
+            } => sources
+                .iter()
+                .take(*sources_count)
+                .any(|&source| self.calls_global_bda(source)),
+            _ => false,
+        }
+    }
+
+    /// Whether `callee`, the first source of a `CALL`, names a `BdaGlobal*` helper.
+    fn is_global_bda_function(&self, callee: NodeId) -> bool {
+        let AstNodeData::Operand(operand) = self.arena.get(callee) else {
+            return false;
+        };
+        operand.op_type == OperandType::Constant
+            && usize::try_from(operand.value)
+                .ok()
+                .and_then(|index| self.functions.get(&index))
+                .is_some_and(|(function, _)| BdaGlobalKind::from_name(&function.name).is_some())
     }
 
     /// Get the SPIR-V id of a global memory helper, requesting its body on first use.
@@ -647,6 +972,7 @@ impl<'a> CodeGenContext<'a> {
         interface.extend(self.outputs.values());
         interface.extend(self.inputs_per_patch.values());
         interface.extend(self.outputs_per_patch.values());
+        interface.sort_unstable();
         interface
     }
 
@@ -859,6 +1185,7 @@ impl<'a> CodeGenContext<'a> {
 
     /// SPIR-V 64-bit floating-point type.
     pub fn type_fp64(&mut self) -> Word {
+        self.require_capability(spv_generator::spirv::Capability::Float64);
         self.module.type_float(64)
     }
 

@@ -15,12 +15,23 @@ pub trait SyncActionHandler {
         true
     }
 
-    /// Whether this pending sync action backs a resource previously read back
-    /// by the CPU (`external_flush`), so flushing the active GPU command buffer
-    /// asynchronously at sync creation lets the GPU finish the readback write
-    /// in parallel with subsequent frame recording instead of stalling the CPU
-    /// behind an entire frame of unrelated graphics draws.
+    /// Whether this pending sync action backs a CPU-readback resource.
+    ///
+    /// Flushing the active GPU command buffer asynchronously at sync creation
+    /// lets the GPU finish `external_flush` readbacks in parallel with later
+    /// frame recording instead of stalling the CPU behind unrelated draws.
     fn prefers_strict_sync(&self) -> bool {
         false
+    }
+
+    /// Upgrade and hand over the backing [`crate::memory::Buffer`] if live.
+    ///
+    /// Lets `GpuContext::create_host_sync_if_needed` coalesce all buffer
+    /// post-sync reprotects into one shared `ReprotectBatch`. Returning
+    /// `Some(buf)` runs `buf` in the batched buffer post-sync pass and removes
+    /// this action; returning `None` falls back to [`Self::sync_action`]
+    /// (which also cleans up dropped weak buffer handles).
+    fn take_buffer_for_batch(&mut self) -> Option<std::sync::Arc<crate::memory::Buffer>> {
+        None
     }
 }

@@ -11,6 +11,7 @@
 mod adpcm;
 mod biquad;
 mod ema;
+pub(crate) mod math;
 mod resampler;
 mod sample;
 mod upsampler;
@@ -22,8 +23,9 @@ pub use adpcm::{
 pub use biquad::{BiquadFilter, BiquadState};
 pub use ema::ExponentialMovingAverage;
 pub use resampler::{
-    resample_default_quality, resample_high_quality, resample_low_quality,
-    resample_low_quality_with_offset, resample_polyphase, resample_polyphase_with_offset,
+    ResamplePlan, advance_resampler, prepare_polyphase_tables, resample_default_quality,
+    resample_high_quality, resample_low_quality, resample_low_quality_with_offset,
+    resample_polyphase, resample_polyphase_with_offset,
 };
 pub use sample::{
     decode_pcm16, f32_to_pcm16, pcm16_to_f32, samples_to_f32, samples_to_pcm16, saturate_to_i16,

@@ -4,13 +4,16 @@
 //! GPU image management -- textures, samplers, pools, format mapping.
 
 pub mod auto_delete_cache;
+mod eviction_history;
 mod format_info;
 pub mod format_table;
 /// Bounded host-RAM cache of CPU-decoded ASTC payloads.
 pub(crate) mod host_data_cache;
 pub(crate) mod lru_list;
+mod partial_upload;
 pub mod pool;
 pub mod pool_cache;
+mod read_buffer;
 mod reduction_filter;
 pub mod sampler;
 mod sampler_descriptor;

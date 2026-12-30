@@ -39,6 +39,16 @@ pub enum StorageKind {
     GlobalMemoryU8 = 14,
     /// Global memory, unsigned 16-bit.
     GlobalMemoryU16 = 15,
+    /// Global memory, one 32-bit word of a naturally aligned 64-bit access.
+    ///
+    /// [`Operation::index`](super::Operation::index) is the number of the word. The
+    /// kind promises that the address of word 0 is a multiple of 8, which allows
+    /// the words to be accessed at once. The global-to-storage pass replaces it.
+    GlobalMemory64 = 16,
+    /// Global memory, one 32-bit word of a naturally aligned 128-bit access.
+    ///
+    /// Like [`Self::GlobalMemory64`], with word 0 at a multiple of 16.
+    GlobalMemory128 = 17,
 }
 
 impl StorageKind {

@@ -491,6 +491,19 @@ pub struct TextureCreateInfo {
     pub swizzle_a: SwizzleComponent,
 }
 
+/// What a texture has to support right from its creation, where a backend would
+/// otherwise leave it out to keep the framebuffer compression of the hardware.
+///
+/// See [`crate::Texture::has_storage_usage`] and
+/// [`crate::Texture::has_unrestricted_views`] for what a texture ended up with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct TextureHostCaps {
+    /// It can be bound as a storage image.
+    pub force_storage_usage: bool,
+    /// Its views can have any format with texels of the same size.
+    pub force_unrestricted_mutable: bool,
+}
+
 impl TextureCreateInfo {
     /// Whether this format is block-compressed.
     #[must_use]
@@ -781,6 +794,9 @@ pub struct Capabilities {
     pub supports_shader_ballot: bool,
     pub supports_shader_barrier_divergence: bool,
     pub supports_shader_float16: bool,
+    pub supports_demote_to_helper_invocation: bool,
+    /// Whether fragment shaders can use subgroup quad operations.
+    pub supports_subgroup_quad: bool,
     pub supports_shader_float64: bool,
     pub supports_shader_non_uniform_indexing: bool,
     pub supports_texture_gather_offsets: bool,

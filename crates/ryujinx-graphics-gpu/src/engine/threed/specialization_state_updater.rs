@@ -68,18 +68,20 @@ impl<R: Renderer + 'static> SpecializationStateUpdater<R> {
         }
     }
 
+    /// Returns whether the specialization state changed since the last shader bind
+    /// or `has_changed()` check without clearing the flag.
+    #[inline]
+    #[must_use]
+    pub const fn is_changed(&self) -> bool {
+        self.changed
+    }
+
     /// Sets the active shader, clearing dirty state and recording
     /// if certain specializations are noteworthy.
-    pub fn set_shader(&mut self, gs: &CachedShaderProgram) {
-        self.uses_draw_parameters = gs
-            .shaders
-            .get(1)
-            .and_then(|s| s.as_ref())
-            .and_then(|s| s.info.as_ref())
-            .is_some_and(|info| info.uses_draw_parameters);
-
-        self.uses_topology = gs.specialization_state.is_primitive_topology_queried();
-
+    #[inline]
+    pub const fn set_shader(&mut self, gs: &CachedShaderProgram) {
+        self.uses_draw_parameters = gs.switch_summary.vs_uses_draw_parameters;
+        self.uses_topology = gs.switch_summary.is_primitive_topology_queried;
         self.changed = false;
     }
 

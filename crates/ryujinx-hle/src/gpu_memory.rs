@@ -51,6 +51,9 @@ const PAGE_SIZE: u64 = 0x1000;
 const PAGE_BITS: u32 = 12;
 /// [`PAGE_SIZE`] as a `usize` (for APIs taking host sizes).
 const PAGE_USIZE: usize = 0x1000;
+/// Alignment and maximum size of the precise events of [`signal_overwrite`].
+/// Buffers handle the full extent of an event once per page of it.
+const OVERWRITE_EVENT_SIZE: u64 = 0x1_0000;
 
 /// Two-level sparse atomic page-protection table mirroring C#
 /// `Ryujinx.Cpu.ManagedPageFlags`.
@@ -259,12 +262,13 @@ impl TrackableMemory for ViewTrackable {
             self.guest_flags.set_protection(va, size, permission);
             if ryujinx_common::performance_counter::perf_prof::enabled() {
                 let t0 = std::time::Instant::now();
-                self.view.reprotect(va, size, permission);
-                REPROTECT_GUEST_CALLS.fetch_add(1, Ordering::Relaxed);
-                REPROTECT_GUEST_NS.fetch_add(
-                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(0),
-                    Ordering::Relaxed,
-                );
+                if self.view.reprotect(va, size, permission) {
+                    REPROTECT_GUEST_CALLS.fetch_add(1, Ordering::Relaxed);
+                    REPROTECT_GUEST_NS.fetch_add(
+                        u64::try_from(t0.elapsed().as_nanos()).unwrap_or(0),
+                        Ordering::Relaxed,
+                    );
+                }
             } else {
                 self.view.reprotect(va, size, permission);
             }
@@ -283,7 +287,7 @@ struct GuestWritableBlock {
 
 impl WritableBlock for GuestWritableBlock {
     fn write(&self, va: u64, data: &[u8]) {
-        signal(&self.inner, va, data.len() as u64, true, false, None);
+        signal_overwrite(&self.inner, va, data.len() as u64);
         self.inner.view.write_backing(va, data);
         // Re-signal if the async GPU thread reprotected this range mid-copy.
         signal(&self.inner, va, data.len() as u64, true, false, None);
@@ -297,9 +301,11 @@ impl WritableBlock for GuestWritableBlock {
 /// Raise a tracking event (C# `MemoryManagerHostMapped.SignalMemoryTracking`).
 fn signal(inner: &Inner, va: u64, size: u64, write: bool, precise: bool, exempt_id: Option<i32>) {
     if precise {
-        let _ = inner
-            .tracking
-            .virtual_memory_event(va, size, write, true, exempt_id, false);
+        if inner.tracking.has_host_region(va, size) {
+            let _ = inner
+                .tracking
+                .virtual_memory_event(va, size, write, true, exempt_id, false);
+        }
         return;
     }
     // Check the lock-free software page-flag bitmaps first so reads/writes to
@@ -317,6 +323,79 @@ fn signal(inner: &Inner, va: u64, size: u64, write: bool, precise: bool, exempt_
     }
 }
 
+/// [`signal`] a write that is about to replace every byte of `[va, va + size)`.
+///
+/// Whatever the GPU wrote there is lost anyway, so buffers get to know the
+/// exact range first, and drop it instead of waiting for the GPU to flush it.
+/// GPU data next to the range is still flushed by the page-wide events that
+/// follow, before they lift the protection.
+///
+/// Must not be used once the bytes are copied: the GPU may have written to the
+/// range since, and that data is newer. Faults of guest code do not get here, as
+/// only the faulting address is known for them.
+fn signal_overwrite(inner: &Inner, va: u64, size: u64) {
+    let end = va.saturating_add(size);
+    let mut start = va;
+    while start < end {
+        let next = (start | (OVERWRITE_EVENT_SIZE - 1))
+            .saturating_add(1)
+            .min(end);
+        // Armed flush actions protect the pages from the guest as well.
+        if inner.guest_flags.needs_signal(start, next - start, true) {
+            let _ =
+                inner
+                    .tracking
+                    .virtual_memory_event(start, next - start, true, true, None, false);
+        }
+        start = next;
+    }
+    signal(inner, va, size, true, false, None);
+}
+
+/// [`SubPageConsult`](ryujinx_cpu::guest_fault::SubPageConsult) adapter over
+/// [`GuestCpuMemory`]'s [`Inner`] state.
+struct GuestSubPageConsult {
+    inner: Arc<Inner>,
+}
+
+impl ryujinx_cpu::guest_fault::SubPageConsult for GuestSubPageConsult {
+    #[inline]
+    fn is_read_protected(&self, guest_va: u64) -> bool {
+        self.inner.guest_flags.needs_signal(guest_va, 1, false)
+    }
+
+    fn emulate(
+        &self,
+        guest_va: u64,
+        is_write: bool,
+        buf: &mut [u8],
+    ) -> ryujinx_memory::tracking::SubPageEmulateOutcome {
+        let size = buf.len() as u64;
+        self.inner
+            .tracking
+            .try_emulate_subpage(guest_va, size, is_write, || {
+                let Some(last_byte) = size
+                    .checked_sub(1)
+                    .and_then(|off| guest_va.checked_add(off))
+                else {
+                    return false;
+                };
+                if !self.inner.view.is_mapped(guest_va)
+                    || ((last_byte >> PAGE_BITS) != (guest_va >> PAGE_BITS)
+                        && !self.inner.view.is_mapped(last_byte))
+                {
+                    return false;
+                }
+                if is_write {
+                    self.inner.view.write_backing(guest_va, buf);
+                } else {
+                    self.inner.view.read_backing(guest_va, buf);
+                }
+                true
+            })
+    }
+}
+
 /// The GPU's guest-memory backend over the live executor's address space.
 ///
 /// Mirrors the memory half of C# `Ryujinx.Cpu.Jit.MemoryManagerHostMapped` as
@@ -329,6 +408,8 @@ pub struct GuestCpuMemory {
     /// holds a `Weak` to this consultant, so dropping the backend unregisters
     /// its window automatically.
     _tracking_consult: Arc<ryujinx_cpu::guest_fault::TrackingConsult>,
+    /// Keeps the sub-page emulation consultant alive for this guest window.
+    _subpage_consult: Arc<dyn ryujinx_cpu::guest_fault::SubPageConsult>,
     /// Keeps the address-space mapping observer alive: `HostReservation` holds
     /// only a `Weak` reference, notifying `MemoryTracking::map`/`unmap` on
     /// guest map/unmap/reprotect so newly mapped OS pages never inherit stale
@@ -384,6 +465,15 @@ impl GuestCpuMemory {
             inner.view.reservation_size(),
             &consult,
         );
+        let subpage_consult: Arc<dyn ryujinx_cpu::guest_fault::SubPageConsult> =
+            Arc::new(GuestSubPageConsult {
+                inner: Arc::clone(&inner),
+            });
+        ryujinx_cpu::guest_fault::register_subpage_consult(
+            inner.view.native_memory_base(),
+            inner.view.reservation_size(),
+            &subpage_consult,
+        );
         let map_inner = Arc::clone(&inner);
         let mapping_observer: Arc<ryujinx_cpu::MappingObserver> =
             Arc::new(move |va, size, mapped| {
@@ -397,6 +487,7 @@ impl GuestCpuMemory {
         Self {
             inner,
             _tracking_consult: consult,
+            _subpage_consult: subpage_consult,
             _mapping_observer: mapping_observer,
         }
     }
@@ -412,7 +503,7 @@ impl CpuMemoryBackend for GuestCpuMemory {
     }
 
     fn write(&self, va: u64, data: &[u8]) {
-        signal(&self.inner, va, data.len() as u64, true, false, None);
+        signal_overwrite(&self.inner, va, data.len() as u64);
         self.inner.view.write_backing(va, data);
         // Re-signal if the async GPU thread reprotected this range mid-copy.
         signal(&self.inner, va, data.len() as u64, true, false, None);
@@ -547,16 +638,30 @@ impl CpuMemoryBackend for GuestCpuMemory {
         self.inner.view.translate_to_backing_pa(va)
     }
 
+    fn cpu_remap_generation(&self) -> u64 {
+        self.inner.view.cpu_remap_generation()
+    }
+
     fn commit_backing_range(&self, backing_offset: usize, len: usize) -> bool {
         self.inner.view.commit_backing_range(backing_offset, len)
+    }
+
+    fn has_host_tracked_page(&self, va: u64) -> bool {
+        self.inner
+            .tracking
+            .has_host_region(va & !(PAGE_SIZE - 1), PAGE_SIZE)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CpuMemoryBackend, GuestCpuMemory, PAGE_SIZE};
+    use super::{CpuMemoryBackend, GuestCpuMemory, OVERWRITE_EVENT_SIZE, PAGE_SIZE, PAGE_USIZE};
     use ryujinx_cpu::HostMappedAddressSpace;
     use ryujinx_kernel::memory::KMemoryPermission;
+    use ryujinx_memory::tracking::{RegionFlags, RegionHandle};
+    use std::ops::Range;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     fn mapped_backend(pages: u64) -> (GuestCpuMemory, u64) {
         let mut space = HostMappedAddressSpace::new(8);
@@ -565,6 +670,176 @@ mod tests {
             .map_heap(base, pages, KMemoryPermission::READ_AND_WRITE)
             .expect("map heap");
         (GuestCpuMemory::new(space.memory_view()), base)
+    }
+
+    const GPU_BYTE: u8 = 0xAA;
+    const CPU_BYTE: u8 = 0x55;
+
+    /// Stand-in for a buffer the GPU wrote to: precise writes drop its GPU data,
+    /// any other access to a page has to flush what is left on that page.
+    struct GpuWrites {
+        mem: Arc<GuestCpuMemory>,
+        base: u64,
+        /// Whether the newest data of a byte is still on the GPU.
+        pending: Mutex<Vec<bool>>,
+        /// Extents passed to the precise action.
+        precise: Mutex<Vec<(u64, u64)>>,
+        /// Flushes that found something to wait for.
+        flushes: AtomicUsize,
+    }
+
+    impl GpuWrites {
+        /// Tracks `pages` pages, with [`GPU_BYTE`] written to `written` by the GPU.
+        fn new(pages: u64, written: Range<usize>) -> (Arc<Self>, Vec<RegionHandle>) {
+            let (mem, base) = mapped_backend(pages);
+            let mut pending = vec![false; usize::try_from(pages).unwrap() * PAGE_USIZE];
+            pending[written].fill(true);
+            let gpu = Arc::new(Self {
+                mem: Arc::new(mem),
+                base,
+                pending: Mutex::new(pending),
+                precise: Mutex::default(),
+                flushes: AtomicUsize::new(0),
+            });
+            let handles = (0..pages)
+                .map(|page| {
+                    let address = base + page * PAGE_SIZE;
+                    let handle = gpu
+                        .mem
+                        .begin_tracking(address, PAGE_SIZE, 0, RegionFlags::NONE);
+                    handle.reprotect(false);
+                    let precise = Arc::clone(&gpu);
+                    handle.register_precise_action(Box::new(move |va, size, write| {
+                        assert!(write);
+                        precise.drop_range(va, size);
+                        true
+                    }));
+                    let flush = Arc::clone(&gpu);
+                    handle.register_action(Box::new(move |_, _| flush.flush_page(address)));
+                    handle
+                })
+                .collect();
+            (gpu, handles)
+        }
+
+        fn drop_range(&self, va: u64, size: u64) {
+            self.precise.lock().unwrap().push((va, size));
+            let start = usize::try_from(va - self.base).unwrap();
+            let end = start + usize::try_from(size).unwrap();
+            self.pending.lock().unwrap()[start..end].fill(false);
+        }
+
+        fn flush_page(&self, address: u64) {
+            let start = usize::try_from(address - self.base).unwrap();
+            let mut waited = false;
+            let mut pending = self.pending.lock().unwrap();
+            for (offset, pending) in pending[start..start + PAGE_USIZE].iter_mut().enumerate() {
+                if std::mem::take(pending) {
+                    self.mem
+                        .write_untracked(address + offset as u64, &[GPU_BYTE]);
+                    waited = true;
+                }
+            }
+            drop(pending);
+            if waited {
+                self.flushes.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        fn flushes(&self) -> usize {
+            self.flushes.load(Ordering::Relaxed)
+        }
+
+        fn bytes(&self, range: Range<usize>) -> Vec<u8> {
+            self.mem
+                .get_span(self.base + range.start as u64, range.len(), false)
+        }
+    }
+
+    #[test]
+    fn full_overwrite_of_gpu_data_does_not_flush() {
+        let (gpu, handles) = GpuWrites::new(1, 0x100..0x200);
+
+        gpu.mem.write(gpu.base + 0x100, &[CPU_BYTE; 0x100]);
+        assert_eq!(gpu.flushes(), 0, "nothing of the GPU data survives");
+        assert_eq!(gpu.bytes(0x100..0x200), [CPU_BYTE; 0x100]);
+        assert!(handles[0].dirty(), "the write still has to reach the GPU");
+        assert_eq!(
+            *gpu.precise.lock().unwrap(),
+            [(gpu.base + 0x100, 0x100)],
+            "the exact range is dropped, once, and not again after the copy"
+        );
+
+        // The page is not protected anymore, so there is nothing to tell.
+        gpu.mem.write(gpu.base + 0x100, &[CPU_BYTE; 0x100]);
+        assert_eq!(gpu.precise.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn partial_overwrite_flushes_the_gpu_data_next_to_it() {
+        let (gpu, handles) = GpuWrites::new(1, 0x100..0x400);
+
+        gpu.mem.write(gpu.base + 0x200, &[CPU_BYTE; 0x100]);
+        assert_eq!(gpu.flushes(), 1);
+        assert_eq!(gpu.bytes(0x100..0x200), [GPU_BYTE; 0x100]);
+        assert_eq!(gpu.bytes(0x200..0x300), [CPU_BYTE; 0x100]);
+        assert_eq!(gpu.bytes(0x300..0x400), [GPU_BYTE; 0x100]);
+        assert!(handles[0].dirty());
+    }
+
+    #[test]
+    fn writable_region_overwrites_gpu_data_without_a_flush() {
+        let (gpu, _handles) = GpuWrites::new(1, 0x100..0x200);
+
+        gpu.mem
+            .get_writable_region(gpu.base + 0x100, 0x100, true)
+            .data_mut()
+            .fill(CPU_BYTE);
+        assert_eq!(gpu.flushes(), 0);
+        assert_eq!(gpu.bytes(0x100..0x200), [CPU_BYTE; 0x100]);
+    }
+
+    #[test]
+    fn large_overwrite_is_signaled_in_aligned_parts() {
+        const PAGES: usize = 40;
+        let (gpu, _handles) = GpuWrites::new(PAGES as u64, 0..PAGES * PAGE_USIZE);
+
+        // Leaves the GPU data at both ends alone.
+        let range = 0x800..PAGES * PAGE_USIZE - 0x800;
+        gpu.mem
+            .write(gpu.base + range.start as u64, &vec![CPU_BYTE; range.len()]);
+        assert_eq!(gpu.flushes(), 2, "only the first and the last page");
+        assert_eq!(gpu.bytes(0..0x800), [GPU_BYTE; 0x800]);
+        assert!(gpu.bytes(range.clone()).iter().all(|&b| b == CPU_BYTE));
+        assert_eq!(gpu.bytes(range.end..range.end + 0x800), [GPU_BYTE; 0x800]);
+
+        let mut events = gpu.precise.lock().unwrap().clone();
+        events.dedup();
+        let mut next = gpu.base + range.start as u64;
+        for (va, size) in events {
+            assert_eq!(va, next, "no gaps");
+            assert_eq!(
+                va / OVERWRITE_EVENT_SIZE,
+                (va + size - 1) / OVERWRITE_EVENT_SIZE
+            );
+            next = va + size;
+        }
+        assert_eq!(next, gpu.base + range.end as u64);
+    }
+
+    #[test]
+    fn guest_store_flushes_the_whole_page() {
+        let (gpu, handles) = GpuWrites::new(1, 0x100..0x200);
+
+        // Faults, and only the address of the access is known then.
+        gpu.mem
+            .inner
+            .view
+            .write(gpu.base + 0x100, &[CPU_BYTE; 0x100]);
+        assert!(gpu.precise.lock().unwrap().is_empty());
+        assert_eq!(gpu.flushes(), 1);
+        assert_eq!(gpu.bytes(0x100..0x200), [CPU_BYTE; 0x100]);
+        assert!(handles[0].dirty());
     }
 
     #[test]
@@ -888,5 +1163,27 @@ mod tests {
         mem.inner.view.read(base, &mut guest_read);
         assert!(flushed.load(Ordering::Acquire));
         assert_eq!(guest_read, [0x42, 0x43, 0x44, 0x45]);
+    }
+
+    #[test]
+    fn has_host_tracked_page_checks_single_page_without_adjacent_spill() {
+        let (mem, base) = mapped_backend(3);
+        let page0 = base;
+        let page1 = base + PAGE_SIZE;
+        let page2 = base + 2 * PAGE_SIZE;
+
+        assert!(!mem.has_host_tracked_page(page0));
+        assert!(!mem.has_host_tracked_page(page1));
+
+        let handle = mem.begin_tracking(page1, PAGE_SIZE, 0, RegionFlags::NONE);
+        // Unaligned offset near the end of `page0` must NOT spill into tracked `page1`.
+        assert!(!mem.has_host_tracked_page(page0));
+        assert!(!mem.has_host_tracked_page(page0 + PAGE_SIZE - 8));
+        assert!(mem.has_host_tracked_page(page1));
+        assert!(mem.has_host_tracked_page(page1 + PAGE_SIZE - 8));
+        assert!(!mem.has_host_tracked_page(page2));
+
+        drop(handle);
+        assert!(!mem.has_host_tracked_page(page1));
     }
 }

@@ -33,29 +33,35 @@
 #![allow(unsafe_code)] // JIT execution + the synchronous supervisor-call handler.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize,
+    Ordering,
+};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use armeilleure::instructions::{
-    clear_break_handler, clear_cache_invalidation_handler, clear_supervisor_call_handler,
-    clear_synchronization_handler, clear_undefined_handler, set_break_handler,
-    set_cache_invalidation_handler, set_supervisor_call_handler, set_synchronization_handler,
-    set_undefined_handler,
+    clear_break_handler, clear_cache_invalidation_handler, clear_jit_resolve_handler,
+    clear_supervisor_call_handler, clear_synchronization_handler, clear_undefined_handler,
+    set_break_handler, set_cache_invalidation_handler, set_jit_resolve_handler,
+    set_supervisor_call_handler, set_synchronization_handler, set_undefined_handler,
 };
 use armeilleure::memory::MemoryManager;
 use armeilleure::state::{NativeContext, PState};
 use armeilleure::translation::{GuestFunction, TranslateError, TranslatedFunction, Translator};
 use parking_lot::{Condvar as PlCondvar, Mutex as KernelMutex, RwLock as PlRwLock};
+use ryujinx_common::performance_counter::PerformanceCounter;
 use ryujinx_cpu::{HostMappedAddressSpace, HostSharedMemoryView, NativeGuestContext};
 use ryujinx_horizon::sf::event::ServiceEvent;
 use ryujinx_horizon::sf::memory::{PublishCursor, ServiceMemory};
 use ryujinx_horizon::sf::server::{ServerManager, TickHooks};
-use ryujinx_kernel::kernel::{GuestContext, KernelContext};
+use ryujinx_kernel::kernel::{
+    GuestContext, KernelContext, ProcessMemoryHandle, SchedulerYieldHints,
+};
 use ryujinx_kernel::memory::{
     KMemoryPermission, MemoryState, PAGE_SIZE, program_address_space_layout_32,
     program_address_space_layout_64_deprecated_with_dram, program_address_space_layout_switch2,
@@ -63,8 +69,10 @@ use ryujinx_kernel::memory::{
 };
 use ryujinx_kernel::process::KProcessCapabilities;
 use ryujinx_kernel::threading::address_arbiter::{ARBITER_BUCKETS, try_signal_idle_condvar};
+use ryujinx_kernel::threading::sync_shards::ArbiterWaitRequest;
 use ryujinx_kernel::threading::{
-    KThread, KTimeManager, ThreadId, ThreadSchedState, WaitResultSlot,
+    CondVarWaitRequest, KThread, KTimeManager, KernelSyncHooks, SyncTable, ThreadId,
+    ThreadSchedState, WaitResultSlot,
 };
 
 use crate::ipc_bridge::{
@@ -73,6 +81,7 @@ use crate::ipc_bridge::{
     dispatch_send_sync_request_threaded,
 };
 use crate::loader::{ProgramImage, SegmentKind};
+use crate::storage_timing::{self, StorageTiming};
 
 /// `svcExitProcess`.
 pub const SVC_EXIT_PROCESS: u32 = 0x07;
@@ -627,7 +636,7 @@ enum JitInvalidatorSlot {
 /// host, the kernel and the servicing thread, the guest register file + address
 /// space, the IPC message-buffer address, and the run's exit state.
 struct SvcEnv<'a> {
-    server: &'a mut ServerManager,
+    server: &'a ServerManager,
     kernel: &'a mut KernelContext,
     tid: ThreadId,
     space: &'a mut HostMappedAddressSpace,
@@ -1199,26 +1208,116 @@ const L1_CACHE_SLOTS: usize = 16_384;
 const L1_CACHE_MASK: usize = L1_CACHE_SLOTS - 1;
 /// Sentinel empty key in [`L1CacheEntry`].
 const L1_EMPTY_KEY: u64 = u64::MAX;
-/// Number of executions of a Tier-0 function before requesting background Tier-1
-/// optimizing recompilation (`opt_level = "speed"` + full SSA register promotion).
-/// Sized so genuinely hot inner gameplay loops promote within a few frames while
-/// code that only runs at boot or in menus never does.
+/// Number of executions of a Tier-0 function within a single 5 s epoch before
+/// requesting background Tier-1 optimizing recompilation (`opt_level = "speed"`
+/// + full SSA register promotion) on roomy hosts (`host_threads > 8`).
 const TIER1_PROMOTE_HITS: u32 = 96;
+/// Like [`TIER1_PROMOTE_HITS`], in steady state on constrained hosts
+/// (`host_threads <= 8 && !cold_start`): a function must reach `>= 2048` calls
+/// within a single 5 s epoch (`~410 calls/sec`) to earn Tier-1 compilation.
+const TIER1_CONSTRAINED_PROMOTE_HITS: u32 = 2048;
+/// Like [`TIER1_PROMOTE_HITS`], during a cold start on roomy hosts (`> 8` threads).
+const TIER1_COLD_PROMOTE_HITS: u32 = 32;
+/// Like [`TIER1_CONSTRAINED_PROMOTE_HITS`], during a cold start on constrained
+/// hosts (`<= 8` threads): `>= 128` calls within a single 5 s epoch (`25.6 calls/sec`).
+const TIER1_CONSTRAINED_COLD_PROMOTE_HITS: u32 = 128;
+/// Duration of one Tier-0 hit-rate epoch (`5 s`, wrapped mod 16 in top 4 bits
+/// of [`FastJitTable::hits`]).
+const TIER1_HIT_EPOCH_NS: u64 = 5_000_000_000;
+/// Total Tier-1 background compile-time budget (`2.5 s`) for warm constrained
+/// sessions (`host_threads <= 8 && !is_cold_start()`). Cold starts and roomy
+/// hosts (`> 8` threads) remain unbudgeted.
+const TIER1_WARM_CONSTRAINED_BUDGET_NS: u64 = 2_500_000_000;
+/// Bit shift of the 4-bit epoch inside each `AtomicU16` hit counter.
+const TIER1_HIT_EPOCH_SHIFT: u32 = 12;
+/// Mask for the 4-bit wrapping epoch (`0..16`).
+const TIER1_HIT_EPOCH_MASK: u16 = 0xF;
+/// Mask for the 12-bit per-epoch call count (`0..=4095`).
+const TIER1_HIT_COUNT_MASK: u16 = 0x0FFF;
+/// Reserved per-epoch count (`4095`) marking a function as already queued or
+/// handled in `tier1_queued` during the current epoch, preventing repeat locks.
+const TIER1_EPOCH_QUEUED_COUNT: u16 = TIER1_HIT_COUNT_MASK;
 /// Past the threshold, how often a function still running Tier-0 code looks for
-/// its finished upgrade and repeats its promotion request (`hits & mask == 0`).
+/// its finished upgrade and repeats its promotion request (`hits & mask == 0`,
+/// every 64 hits).
 const TIER1_REFRESH_MASK: u32 = 0x3F;
-/// Hit count after which promotion is no longer requested: by then the optimizer
-/// has rejected the function rather than missed the request.
-const TIER1_REQUEST_LIMIT: u32 = 0xFFFF;
+/// Hit count after which promotion is no longer requested within an epoch
+/// (`4094`, leaving `4095` as the saturated / already-queued sentinel).
+const TIER1_REQUEST_LIMIT: u32 = 0x0FFE;
+/// Global 4-bit Tier-0 hit-rate epoch advancing every 10 s (`0..16` wrapping),
+/// read lock-free on the JIT dispatch hot path and refreshed from coordinator,
+/// checkpoint, and periodic guest block ticks.
+static TIER0_HIT_EPOCH: AtomicU16 = AtomicU16::new(0);
+
+#[inline]
+fn current_tier0_hit_epoch() -> u16 {
+    TIER0_HIT_EPOCH.load(Ordering::Relaxed)
+}
+
+fn refresh_tier0_hit_epoch() {
+    #[allow(clippy::cast_possible_truncation)]
+    let epoch =
+        ((monotonic_elapsed_ns() / TIER1_HIT_EPOCH_NS) & u64::from(TIER1_HIT_EPOCH_MASK)) as u16;
+    TIER0_HIT_EPOCH.store(epoch, Ordering::Relaxed);
+}
+/// Hosts with at most this many hardware threads have none left for background
+/// compiles while a game runs: six guest cores and the GPU thread need them all.
+const TIER1_CONSTRAINED_HOST_THREADS: usize = 8;
+/// Pending Tier-1 requests that count as a burst (boot, archive parsing, level
+/// loads) rather than the trickle of steady gameplay.
+const TIER1_DEEP_BACKLOG: usize = 32;
+/// How long after a warm boot a burst may still be compiled at full speed on
+/// constrained hosts: long enough for what the last session did not cache of the
+/// boot and first load, over before gameplay.
+const TIER1_WARM_BOOT_GRACE: Duration = Duration::from_secs(30);
+/// Longest a cold start lasts, however long the queue remains. Without a limit, a
+/// session that never becomes due for a checkpoint would never leave it.
+const TIER1_COLD_START_MAX: Duration = Duration::from_secs(120);
+/// Tier-1 functions in a PPTC cache that prove by themselves that an earlier
+/// session got through promoting the hot code. The share of Tier-1 code does not:
+/// only 8 to 32 % of the functions of a large game ever get hot.
+const PPTC_WARM_TIER1_FUNCTIONS: usize = 4096;
+/// Tier-1 functions that suffice in a smaller cache if they are at least
+/// [`PPTC_WARM_TIER1_MIN_PERCENT`] of it.
+const PPTC_WARM_TIER1_MIN_FUNCTIONS: usize = 2048;
+/// See [`PPTC_WARM_TIER1_MIN_FUNCTIONS`]. A session that was cut short leaves a
+/// cache far below this, as Tier-0 code is written long before it is promoted.
+const PPTC_WARM_TIER1_MIN_PERCENT: usize = 10;
+/// Minimum Tier-1 completions before a session without an on-disk PPTC store
+/// transitions out of cold-start catchup once its queue drains.
+const TIER1_COLD_MIN_COMPLETED_NO_PPTC: usize = 512;
+
+/// Whether a PPTC cache of `loaded` functions, `tier1_loaded` of them Tier-1, holds
+/// the hot code of its game, so that the session needs no cold-start catchup.
+const fn pptc_is_warm(loaded: usize, tier1_loaded: usize) -> bool {
+    tier1_loaded >= PPTC_WARM_TIER1_FUNCTIONS
+        || (tier1_loaded >= PPTC_WARM_TIER1_MIN_FUNCTIONS
+            && tier1_loaded.saturating_mul(100)
+                >= loaded.saturating_mul(PPTC_WARM_TIER1_MIN_PERCENT))
+}
+
+/// Tier-0 executions within a single 10 s epoch after which a function requests
+/// promotion.
+const fn tier1_promote_hits(host_threads: usize, cold_start: bool) -> u32 {
+    if host_threads <= TIER1_CONSTRAINED_HOST_THREADS {
+        if cold_start {
+            TIER1_CONSTRAINED_COLD_PROMOTE_HITS
+        } else {
+            TIER1_CONSTRAINED_PROMOTE_HITS
+        }
+    } else if cold_start {
+        TIER1_COLD_PROMOTE_HITS
+    } else {
+        TIER1_PROMOTE_HITS
+    }
+}
 
 /// Whether a Tier-0 function that has now run `hits` times should request
-/// promotion: at the threshold, then periodically in case the bounded queue was
-/// full or an invalidation discarded the compile.
-const fn tier1_request_due(hits: u32) -> bool {
-    hits == TIER1_PROMOTE_HITS
-        || (hits > TIER1_PROMOTE_HITS
-            && hits <= TIER1_REQUEST_LIMIT
-            && hits & TIER1_REFRESH_MASK == 0)
+/// promotion: at the threshold `promote_hits`, then periodically in case the
+/// bounded queue was full or an invalidation discarded the compile.
+const fn tier1_request_due(hits: u32, promote_hits: u32) -> bool {
+    hits == promote_hits
+        || (hits > promote_hits && hits <= TIER1_REQUEST_LIMIT && hits & TIER1_REFRESH_MASK == 0)
 }
 
 /// Maximum executable image size (1 GiB) backed by [`FastJitTable`].
@@ -1281,14 +1380,19 @@ impl FastJitTable {
         })
     }
 
-    /// Counts one Tier-0 execution of the function at `pc` and returns its new
-    /// count (`0` outside the table), saturating at `u16::MAX`.
-    ///
-    /// Guest cores share the counter without a read-modify-write: a lost update
-    /// only delays promotion, and because every store is its load plus one, no
-    /// count is ever skipped.
+    /// Counts one Tier-0 execution of `pc` in the current 10 s epoch, returning
+    /// its per-epoch count (`1..=4095`, or `0` outside the table).
     #[inline]
     fn record_tier0_hit(&self, pc: u64) -> u32 {
+        self.record_tier0_hit_at_epoch(pc, current_tier0_hit_epoch())
+    }
+
+    /// Epoch-decayed hit counter packing `(epoch_4bit << 12) | count_12bit`
+    /// into the existing `AtomicU16` slot. When the stored 4-bit epoch differs
+    /// from `cur_epoch`, the count resets to `1`, so cold functions invoked
+    /// slowly over minutes never accumulate past the promotion threshold.
+    #[inline]
+    fn record_tier0_hit_at_epoch(&self, pc: u64, cur_epoch: u16) -> u32 {
         let off = pc.wrapping_sub(self.image_base);
         #[allow(clippy::cast_possible_truncation)]
         let idx = (off >> 2) as usize;
@@ -1299,9 +1403,49 @@ impl FastJitTable {
         // `self._hits_mmap`, which is page-aligned, holds `self.len` counters,
         // and is alive for the lifetime of `&self`.
         let counter = unsafe { &*self.hits.add(idx) };
-        let hits = counter.load(Ordering::Relaxed).saturating_add(1);
-        counter.store(hits, Ordering::Relaxed);
-        u32::from(hits)
+        let epoch = cur_epoch & TIER1_HIT_EPOCH_MASK;
+        let raw = counter.load(Ordering::Relaxed);
+        let stored_epoch = raw >> TIER1_HIT_EPOCH_SHIFT;
+        let stored_count = raw & TIER1_HIT_COUNT_MASK;
+        if stored_epoch != epoch {
+            counter.store((epoch << TIER1_HIT_EPOCH_SHIFT) | 1, Ordering::Relaxed);
+            return 1;
+        }
+        if stored_count >= TIER1_HIT_COUNT_MASK {
+            return u32::from(TIER1_HIT_COUNT_MASK);
+        }
+        let next_count = stored_count + 1;
+        counter.store(
+            (epoch << TIER1_HIT_EPOCH_SHIFT) | next_count,
+            Ordering::Relaxed,
+        );
+        u32::from(next_count)
+    }
+
+    /// Marks `pc` as already queued/handled in `tier1_queued` for the current
+    /// epoch (`count = 4095`), avoiding repeated `tier1_queued` mutex locks
+    /// while the function continues running Tier-0 until its upgrade lands.
+    #[inline]
+    fn mark_tier1_queued(&self, pc: u64) {
+        self.mark_tier1_queued_at_epoch(pc, current_tier0_hit_epoch());
+    }
+
+    #[inline]
+    fn mark_tier1_queued_at_epoch(&self, pc: u64, cur_epoch: u16) {
+        let off = pc.wrapping_sub(self.image_base);
+        #[allow(clippy::cast_possible_truncation)]
+        let idx = (off >> 2) as usize;
+        if off >= self.image_size || idx >= self.len {
+            return;
+        }
+        let epoch = cur_epoch & TIER1_HIT_EPOCH_MASK;
+        // SAFETY: `idx < self.len` is checked above and `self.hits` is live.
+        unsafe {
+            (*self.hits.add(idx)).store(
+                (epoch << TIER1_HIT_EPOCH_SHIFT) | TIER1_EPOCH_QUEUED_COUNT,
+                Ordering::Relaxed,
+            );
+        }
     }
 
     #[inline]
@@ -1476,7 +1620,7 @@ impl ThreadContextSnapshot {
     }
 }
 
-/// Sentinel stored in `SchedNotify::selected_cores` when a virtual core is idle.
+/// Sentinel stored in `AlignedCoreNotify::selected` when a virtual core is idle.
 const NO_SELECTED_TID: u32 = u32::MAX;
 /// Sentinel stored in `ThreadActivityState::held_core` when the thread does not
 /// currently hold exclusive execution ownership of any virtual core.
@@ -1488,6 +1632,89 @@ const SCHED_FLAG_ACTIVITY_PAUSE: u8 = 1 << 1;
 /// `ThreadActivityState::sched_flags` bit 2: thread was migrated to a different
 /// virtual core and must release its old `CoreSlot` and acquire the new one.
 const SCHED_FLAG_MIGRATE: u8 = 1 << 2;
+/// `ThreadActivityState::park_state`: thread is actively running (not parked).
+const PARK_RUNNING: u8 = 0;
+/// `ThreadActivityState::park_state`: thread is micro-spinning before parking.
+const PARK_SPINNING: u8 = 1;
+/// `ThreadActivityState::park_state`: thread has published Dekker intent to
+/// enter `std::thread::park()` (waker MUST call `handle.unpark()`).
+const PARK_PARKED: u8 = 2;
+/// Host hardware concurrency relative to the guest's virtual core count,
+/// governing spin/handoff budgets so oversubscribed CPUs never burn slices
+/// spinning on host-preempted threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostContentionTier {
+    /// Host hardware threads do not exceed guest cores (`host_threads <= guest_cores`,
+    /// e.g. 4C/4T or 6C/6T running 6C Switch 2, leaving zero spare cores for
+    /// `GPU.MainThread`/`gal-render`/`vk-readback-ret`).
+    SeverelyOversubscribed,
+    /// Tightly matched host threads and guest cores (`guest_cores + 1..=guest_cores + 2`,
+    /// e.g. 8C running 6C Switch 2).
+    TightlyMatched,
+    /// Spare host hardware threads beyond guest cores (`host_threads > guest_cores + 2`,
+    /// e.g. 8C+ or 12C hosts).
+    Roomy,
+}
+
+/// Maximum `spin_loop` iterations before entering `std::thread::park()` per
+/// [`HostContentionTier`] when the previous park duration was below
+/// [`MICRO_SPIN_SHORT_PARK_THRESHOLD`].
+const MICRO_SPIN_ITERS_SEVERE: u32 = 0;
+const MICRO_SPIN_ITERS_TIGHT: u32 = 32;
+const MICRO_SPIN_ITERS_ROOMY: u32 = 128;
+
+/// Attempts to claim a selected but still occupied virtual core before parking
+/// on it, scaled by [`HostContentionTier`].
+const CORE_HANDOFF_SPINS_SEVERE: u32 = 16;
+const CORE_HANDOFF_SPINS_TIGHT: u32 = 64;
+const CORE_HANDOFF_SPINS_ROOMY: u32 = 256;
+
+/// Spin count after which we re-zero the outgoing `CoreSlot` owner's JIT
+/// synchronization counter so it exits at its next back-edge while we keep
+/// spinning for a lock-free handoff.
+const CORE_HANDOFF_ZERO_OWNER_AT_SPIN_SEVERE: u32 = 8;
+const CORE_HANDOFF_ZERO_OWNER_AT_SPIN_TIGHT: u32 = 16;
+const CORE_HANDOFF_ZERO_OWNER_AT_SPIN_ROOMY: u32 = 32;
+
+impl HostContentionTier {
+    const fn classify(host_threads: usize, guest_cores: usize) -> Self {
+        if host_threads <= guest_cores {
+            Self::SeverelyOversubscribed
+        } else if host_threads <= guest_cores + 2 {
+            Self::TightlyMatched
+        } else {
+            Self::Roomy
+        }
+    }
+
+    const fn core_handoff_spins(self) -> u32 {
+        match self {
+            Self::SeverelyOversubscribed => CORE_HANDOFF_SPINS_SEVERE,
+            Self::TightlyMatched => CORE_HANDOFF_SPINS_TIGHT,
+            Self::Roomy => CORE_HANDOFF_SPINS_ROOMY,
+        }
+    }
+
+    const fn core_handoff_zero_owner_at_spin(self) -> u32 {
+        match self {
+            Self::SeverelyOversubscribed => CORE_HANDOFF_ZERO_OWNER_AT_SPIN_SEVERE,
+            Self::TightlyMatched => CORE_HANDOFF_ZERO_OWNER_AT_SPIN_TIGHT,
+            Self::Roomy => CORE_HANDOFF_ZERO_OWNER_AT_SPIN_ROOMY,
+        }
+    }
+
+    const fn micro_spin_iters(self) -> u32 {
+        match self {
+            Self::SeverelyOversubscribed => MICRO_SPIN_ITERS_SEVERE,
+            Self::TightlyMatched => MICRO_SPIN_ITERS_TIGHT,
+            Self::Roomy => MICRO_SPIN_ITERS_ROOMY,
+        }
+    }
+}
+
+/// Park duration below which a thread enables adaptive micro-spinning on its
+/// next park (`250 us`), avoiding OS park/unpark syscalls on fast handoffs.
+const MICRO_SPIN_SHORT_PARK_THRESHOLD: Duration = Duration::from_micros(250);
 /// Horizon OS TLS byte offset of `UserDisableCount` (`u16`, non-zero disables
 /// user-mode preemption on the thread's current core).
 const TLS_USER_DISABLE_COUNT_OFFSET: u64 = 0x100;
@@ -1543,6 +1770,7 @@ const CORE_LENT_FLAG: u32 = 1 << 31;
 /// scheduler selects meanwhile claims the core at once, however long the service
 /// call takes, while with no such thread (the common case) the owner simply
 /// takes it back and resumes without going through the scheduler gate.
+#[repr(align(64))]
 struct CoreSlot {
     owner_tid: AtomicU32,
     waiters: AtomicU32,
@@ -1574,28 +1802,31 @@ impl CoreSlot {
     }
 
     /// Gives up `tid`'s ownership, leaving `successor` in its place, and wakes
-    /// any thread waiting to claim the core.
+    /// any thread waiting to claim the core. Returns `true` iff `tid` still
+    /// owned the slot and `notify_all()` was performed.
     #[inline]
-    fn hand_over(&self, tid: ThreadId, successor: u32) {
+    fn hand_over(&self, tid: ThreadId, successor: u32) -> bool {
         if self
             .owner_tid
             .compare_exchange(tid, successor, Ordering::SeqCst, Ordering::Relaxed)
             .is_ok()
         {
             self.notify_all();
+            return true;
         }
+        false
     }
 
     #[inline]
-    fn release(&self, tid: ThreadId) {
-        self.hand_over(tid, NO_SELECTED_TID);
+    fn release(&self, tid: ThreadId) -> bool {
+        self.hand_over(tid, NO_SELECTED_TID)
     }
 
     /// Lets any other thread claim the core until `tid` calls [`Self::reclaim`].
     /// `tid` must not execute guest code in between.
     #[inline]
     fn lend(&self, tid: ThreadId) {
-        self.hand_over(tid, tid | CORE_LENT_FLAG);
+        let _ = self.hand_over(tid, tid | CORE_LENT_FLAG);
     }
 
     /// Ends [`Self::lend`], returning whether `tid` still owns the core.
@@ -1619,45 +1850,105 @@ impl CoreSlot {
     }
 }
 
-/// Stack-allocated batch of host threads to `unpark()` AFTER dropping
-/// `kernel.lock()` and releasing the caller's `CoreSlot`.
+/// Stack-allocated batch of host threads to `unpark()` and `CoreSlot`s to
+/// notify AFTER dropping `kernel.lock()` and releasing the caller's `CoreSlot`.
+///
+/// Stores a single `Arc<ThreadActivityState>` per unpark (instead of cloning
+/// both `Thread` and `Arc<AtomicU8>`), halving atomic refcount churn and stack
+/// footprint.
 struct PendingUnparks {
-    handles: [Option<Thread>; MAX_GUEST_CORES],
+    entries: [Option<Arc<ThreadActivityState>>; MAX_GUEST_CORES],
     len: usize,
+    overflow: Vec<Arc<ThreadActivityState>>,
+    /// Bitmask of virtual cores (`1 << c`) whose `cores[c].selected` changed
+    /// while `core_slots[c].waiters != 0`.
+    core_notify_mask: u8,
 }
 
 impl PendingUnparks {
     const fn empty() -> Self {
         Self {
-            handles: [const { None }; MAX_GUEST_CORES],
+            entries: [const { None }; MAX_GUEST_CORES],
             len: 0,
+            overflow: Vec::new(),
+            core_notify_mask: 0,
         }
     }
 
-    fn push(&mut self, handle: Thread) {
+    fn push(&mut self, activity: Arc<ThreadActivityState>) {
         if self.len < MAX_GUEST_CORES {
-            self.handles[self.len] = Some(handle);
+            self.entries[self.len] = Some(activity);
             self.len += 1;
+        } else {
+            self.overflow.push(activity);
         }
     }
 
-    fn unpark_all(self) {
-        for handle in self.handles.into_iter().take(self.len).flatten() {
-            handle.unpark();
+    fn merge(&mut self, other: Self) {
+        self.core_notify_mask |= other.core_notify_mask;
+        for activity in other.entries.into_iter().take(other.len).flatten() {
+            self.push(activity);
+        }
+        for activity in other.overflow {
+            self.push(activity);
+        }
+    }
+
+    /// Clears a virtual core's pending `CoreSlot::notify_all()` bit when
+    /// [`release_held_core`] has already released and notified that core after
+    /// `reconcile_schedule_locked`.
+    #[inline]
+    const fn clear_core_notify(&mut self, core: usize) {
+        if core < MAX_GUEST_CORES {
+            self.core_notify_mask &= !(1u8 << core);
+        }
+    }
+
+    fn finish(self, notify: &SchedNotify) {
+        let mut mask = self.core_notify_mask;
+        while mask != 0 {
+            let c = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if c < MAX_GUEST_CORES {
+                notify.core_slots[c].notify_all();
+            }
+        }
+        for act in self.entries.into_iter().take(self.len).flatten() {
+            if act.park_state.load(Ordering::SeqCst) != PARK_PARKED {
+                continue;
+            }
+            if let Some(handle) = act.host_thread.get() {
+                handle.unpark();
+            }
+        }
+        for act in self.overflow {
+            if act.park_state.load(Ordering::SeqCst) != PARK_PARKED {
+                continue;
+            }
+            if let Some(handle) = act.host_thread.get() {
+                handle.unpark();
+            }
         }
     }
 }
 
 /// Per-thread scheduler selection, cooperative pause & register snapshot state
-/// (shared between the 4-core Horizon scheduler and `svcSetThreadActivity` /
+/// (shared between the Horizon scheduler and `svcSetThreadActivity` /
 /// `svcGetThreadContext3`).
 struct ThreadActivityState {
     /// Bitmask of [`SCHED_FLAG_NOT_SELECTED`] and [`SCHED_FLAG_ACTIVITY_PAUSE`].
     /// Checked with a single `Relaxed` load on the hot JIT dispatch loop.
     sched_flags: AtomicU8,
-    /// Virtual core index (`0..4`) currently exclusively held by this thread,
-    /// or [`NO_HELD_CORE`] when parked / in SVC / compiling.
+    /// Virtual core index (`0..MAX_GUEST_CORES`) currently exclusively held by
+    /// this thread, or [`NO_HELD_CORE`] when parked / in SVC / compiling.
     held_core: AtomicU8,
+    /// Dekker park handshake state (`PARK_RUNNING`, `PARK_SPINNING`, or
+    /// `PARK_PARKED`) read by [`PendingUnparks::finish`] so it skips OS
+    /// `handle.unpark()` syscalls when the target is running or micro-spinning.
+    park_state: AtomicU8,
+    /// `true` if this thread's previous `thread::park()` returned faster than
+    /// [`MICRO_SPIN_SHORT_PARK_THRESHOLD`], enabling adaptive micro-spinning.
+    last_park_short: AtomicBool,
     is_paused: AtomicBool,
     /// Set when this thread exits (`svcExitThread`, `svcExitProcess`, or host
     /// retirement), eliminating post-wake & pre-park `kernel.lock()` lookups.
@@ -1671,6 +1962,17 @@ struct ThreadActivityState {
     /// Consecutive cooperative yields that found nothing else to run. Only the
     /// owning thread touches it (see [`back_off_noop_yield`]).
     noop_yields: AtomicU32,
+    /// Lock-free mirror of `KThread::base_priority` (`u8::MAX` while pinned),
+    /// powering the zero-lock `svcSetThreadPriority(SELF, same_prio)` fast path.
+    cached_base_prio: Arc<AtomicU8>,
+    /// Embedded host-thread handle so `reconcile_schedule_locked` unparks
+    /// incoming threads without touching a separate `registry` lock/HashMap.
+    host_thread: OnceLock<Thread>,
+    /// Pointer to this thread's live `NativeCtxStorage::counter` (`AtomicI32`),
+    /// cleared under both `kernel.lock()` and `thread_activity.write()` before
+    /// `NativeContext` drops. Zeroed on preemption so outgoing threads exit JIT
+    /// code at their very next back-edge/chained call.
+    counter_ptr: AtomicPtr<AtomicI32>,
     /// Where the kernel publishes how this thread's last wait ended.
     wait_result: Arc<WaitResultSlot>,
     /// Guest TLS / IPC buffer address (`TPIDRRO_EL0`) for Horizon OS
@@ -1684,14 +1986,75 @@ impl ThreadActivityState {
         Self {
             sched_flags: AtomicU8::new(SCHED_FLAG_NOT_SELECTED),
             held_core: AtomicU8::new(NO_HELD_CORE),
+            park_state: AtomicU8::new(PARK_RUNNING),
+            last_park_short: AtomicBool::new(false),
             is_paused: AtomicBool::new(false),
             terminated: AtomicBool::new(false),
             has_blocked_once: AtomicBool::new(!is_worker),
             counted_unblocked: AtomicBool::new(is_worker),
             noop_yields: AtomicU32::new(0),
+            cached_base_prio: Arc::new(AtomicU8::new(u8::MAX)),
+            host_thread: OnceLock::new(),
+            counter_ptr: AtomicPtr::new(std::ptr::null_mut()),
             wait_result: Arc::new(WaitResultSlot::new()),
             ipc_buffer,
             snapshot: Mutex::new(ThreadContextSnapshot::default()),
+        }
+    }
+
+    fn attach_counter_ptr(&self, ptr: *const AtomicI32) {
+        self.counter_ptr.store(ptr.cast_mut(), Ordering::Release);
+    }
+
+    fn detach_counter_ptr(&self) {
+        self.counter_ptr
+            .store(std::ptr::null_mut(), Ordering::Release);
+    }
+
+    /// Zeroes this thread's live JIT synchronization counter (`Relaxed`) so it
+    /// yields at the next back-edge or chained call.
+    ///
+    /// Caller must hold either `kernel.lock()` or `thread_activity.read()` so
+    /// `retire_guest_thread` cannot drop the owning `NativeContext` concurrently.
+    #[inline]
+    fn zero_jit_counter(&self) {
+        let ptr = self.counter_ptr.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            // SAFETY: `retire_guest_thread` detaches `counter_ptr` under both
+            // `kernel.lock()` and `thread_activity.write()` before `ctx` drops.
+            unsafe { (*ptr).store(0, Ordering::Relaxed) };
+        }
+    }
+}
+
+/// Dense `ThreadId`-indexed table of active [`ThreadActivityState`] entries.
+type ThreadActivityTable = Arc<PlRwLock<Vec<Option<Arc<ThreadActivityState>>>>>;
+
+/// Cache-line-padded per-virtual-core scheduler notification state so updates
+/// to one core's selection or yield hints never false-share across guest cores.
+#[repr(align(64))]
+struct AlignedCoreNotify {
+    /// Currently selected guest `ThreadId` on this virtual core, or [`NO_SELECTED_TID`].
+    selected: AtomicU32,
+    /// `true` iff this core has `>= 2` runnable threads at its selected thread's
+    /// priority (so `svcSleepThread(0)` must rotate under `kernel.lock()`).
+    has_same_prio_sibling: AtomicBool,
+    /// `true` iff this core has a same-priority sibling OR an unselected
+    /// runnable thread eligible for this core with `prio <= selected_prio`
+    /// (so `svcSleepThread(-1)` must enter `kernel.lock()`).
+    has_eligible_yield_neg1: AtomicBool,
+    /// `true` iff `!has_unselected_runnable` and `selected` would trivially
+    /// return to this core under `svcSleepThread(-2)`.
+    can_yield_to_any_noop: AtomicBool,
+}
+
+impl AlignedCoreNotify {
+    const fn new() -> Self {
+        Self {
+            selected: AtomicU32::new(NO_SELECTED_TID),
+            has_same_prio_sibling: AtomicBool::new(true),
+            has_eligible_yield_neg1: AtomicBool::new(true),
+            can_yield_to_any_noop: AtomicBool::new(false),
         }
     }
 }
@@ -1700,37 +2063,54 @@ impl ThreadActivityState {
 /// SVCs, `KTimeManager` timeouts, `tick_services`, and thread startup/exit.
 #[derive(Clone)]
 struct SchedNotify {
-    /// Currently selected guest `ThreadId` per virtual core `0..MAX_GUEST_CORES`, or [`NO_SELECTED_TID`].
-    selected_cores: Arc<[AtomicU32; MAX_GUEST_CORES]>,
-    /// Per-core hint: `true` iff the core has `>= 2` runnable threads at its
-    /// selected thread's priority (so `svcSleepThread(0)` must rotate under `kernel.lock()`).
-    core_has_same_prio_sibling: Arc<[AtomicBool; MAX_GUEST_CORES]>,
+    /// Cache-line-padded per-core selection and yield-hint slots (`0..MAX_GUEST_CORES`).
+    cores: Arc<[AlignedCoreNotify; MAX_GUEST_CORES]>,
     /// Global hint: `true` iff any runnable thread is currently unselected on all cores
-    /// (so `svcSleepThread(-1)` / `svcSleepThread(-2)` must enter `kernel.lock()`).
+    /// (tracks toggles so `can_yield_to_any_noop` only broadcasts when changed).
     has_unselected_runnable: Arc<AtomicBool>,
-    /// Per-core hint: `true` iff `!has_unselected_runnable` and `selected_cores[c]`
-    /// would trivially return to core `c` under `svcSleepThread(-2)`.
-    core_can_yield_to_any_noop: Arc<[AtomicBool; MAX_GUEST_CORES]>,
+    /// Cached bitmask of `cores[c].has_eligible_yield_neg1` updated under
+    /// `kernel.lock()` so clean unchanged cores never take cache-line writes.
+    eligible_yield_neg1_mask: Arc<AtomicU8>,
     /// Per-virtual-core mutual-exclusion gates ensuring zero concurrent guest
     /// execution overlap between two threads assigned to the same virtual core.
     core_slots: Arc<[CoreSlot; MAX_GUEST_CORES]>,
-    /// Per-thread scheduler & cooperative pause state (`RwLock` read-only on hot schedule paths).
-    thread_activity: Arc<PlRwLock<HashMap<ThreadId, Arc<ThreadActivityState>>>>,
-    /// Host-thread handles by guest thread id, for unparking (`RwLock` read-only on hot wakes).
-    registry: Arc<PlRwLock<HashMap<ThreadId, Thread>>>,
+    /// Dense `tid`-indexed per-thread activity table for out-of-kernel lookups
+    /// (`KTimeManager`, `svcSetThreadActivity`, `svcGetThreadContext3`, teardown).
+    thread_activity: ThreadActivityTable,
 }
 
 impl SchedNotify {
     fn new() -> Self {
         Self {
-            selected_cores: Arc::new(std::array::from_fn(|_| AtomicU32::new(NO_SELECTED_TID))),
-            core_has_same_prio_sibling: Arc::new(std::array::from_fn(|_| AtomicBool::new(true))),
+            cores: Arc::new(std::array::from_fn(|_| AlignedCoreNotify::new())),
             has_unselected_runnable: Arc::new(AtomicBool::new(true)),
-            core_can_yield_to_any_noop: Arc::new(std::array::from_fn(|_| AtomicBool::new(false))),
+            eligible_yield_neg1_mask: Arc::new(AtomicU8::new(u8::MAX)),
             core_slots: Arc::new(std::array::from_fn(|_| CoreSlot::new())),
-            thread_activity: Arc::new(PlRwLock::new(HashMap::new())),
-            registry: Arc::new(PlRwLock::new(HashMap::new())),
+            thread_activity: Arc::new(PlRwLock::new(Vec::with_capacity(128))),
         }
+    }
+
+    fn get_activity(&self, tid: ThreadId) -> Option<Arc<ThreadActivityState>> {
+        self.thread_activity
+            .read()
+            .get(tid as usize)
+            .and_then(Option::as_ref)
+            .cloned()
+    }
+
+    fn insert_activity(&self, tid: ThreadId, activity: Arc<ThreadActivityState>) {
+        let idx = tid as usize;
+        let mut table = self.thread_activity.write();
+        if table.len() <= idx {
+            table.resize_with(idx + 1, || None);
+        }
+        table[idx] = Some(activity);
+    }
+
+    fn remove_activity(&self, tid: ThreadId) -> Option<Arc<ThreadActivityState>> {
+        let idx = tid as usize;
+        let mut table = self.thread_activity.write();
+        table.get_mut(idx).and_then(Option::take)
     }
 
     fn is_selected(&self, tid: ThreadId) -> bool {
@@ -1738,8 +2118,17 @@ impl SchedNotify {
     }
 
     fn selected_core_of(&self, tid: ThreadId) -> Option<usize> {
-        for (c, slot) in self.selected_cores.iter().enumerate() {
-            if slot.load(Ordering::Acquire) == tid {
+        for (c, core) in self.cores.iter().enumerate() {
+            if core.selected.load(Ordering::Acquire) == tid {
+                return Some(c);
+            }
+        }
+        None
+    }
+
+    fn selected_core_of_seqcst(&self, tid: ThreadId) -> Option<usize> {
+        for (c, core) in self.cores.iter().enumerate() {
+            if core.selected.load(Ordering::SeqCst) == tid {
                 return Some(c);
             }
         }
@@ -1748,7 +2137,7 @@ impl SchedNotify {
 
     fn selected_snapshot(&self) -> [Option<ThreadId>; MAX_GUEST_CORES] {
         std::array::from_fn(|c| {
-            let v = self.selected_cores[c].load(Ordering::Acquire);
+            let v = self.cores[c].selected.load(Ordering::Acquire);
             (v != NO_SELECTED_TID).then_some(v)
         })
     }
@@ -1762,11 +2151,20 @@ impl SchedNotify {
 
 /// Release this thread's exclusive execution hold on its virtual core (if any),
 /// waking any newly-selected thread waiting to enter that core.
-fn release_held_core(notify: &SchedNotify, tid: ThreadId, activity: &ThreadActivityState) {
+///
+/// Returns `Some(core)` when this call released and notified `core_slots[core]`,
+/// allowing the caller to clear `core`'s duplicate bit in [`PendingUnparks`].
+fn release_held_core(
+    notify: &SchedNotify,
+    tid: ThreadId,
+    activity: &ThreadActivityState,
+) -> Option<usize> {
     let c = activity.held_core.swap(NO_HELD_CORE, Ordering::AcqRel);
-    if (c as usize) < MAX_GUEST_CORES {
-        notify.core_slots[c as usize].release(tid);
+    let core = usize::from(c);
+    if core < MAX_GUEST_CORES && notify.core_slots[core].release(tid) {
+        return Some(core);
     }
+    None
 }
 
 /// Lend this thread's virtual core (if any) for the duration of a host-side
@@ -1789,113 +2187,314 @@ fn reclaim_lent_core(notify: &SchedNotify, tid: ThreadId, activity: &ThreadActiv
     }
 }
 
-/// How many no-op guest yields in a row share one host yield.
-const NOOP_YIELDS_PER_HOST_YIELD: u32 = 16;
+/// Cached host logical CPU count (`available_parallelism`), queried once.
+fn host_thread_count() -> usize {
+    static HOST_THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *HOST_THREADS
+        .get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get))
+}
+
+/// Consecutive no-op yields before high-resolution sleep on severely
+/// oversubscribed hosts (`host_threads <= guest_cores`): `1..=7` yield
+/// immediately so GPU/render/readback threads are never starved, `8` sleeps
+/// `50 us` via [`sleep_noop_yield_backoff`] and resets.
+const NOOP_YIELD_SEVERE_YIELD_END: u32 = 7;
+/// Consecutive no-op yields that stay completely in userspace (`1..=8`) on
+/// non-oversubscribed hosts (`host_threads > guest_cores`).
+const NOOP_YIELD_SPIN_END: u32 = 8;
+/// Consecutive no-op yields that call `std::thread::yield_now()` (`9..=48`) on
+/// non-oversubscribed hosts.
+const NOOP_YIELD_YIELD_END: u32 = 48;
+/// Short high-resolution backoff sleep once consecutive no-op yields exceed
+/// the yield budget.
+const NOOP_YIELD_SLEEP: Duration = Duration::from_micros(50);
+
+/// Process-relative monotonic timestamp in nanoseconds (never `0`).
+fn monotonic_elapsed_ns() -> u64 {
+    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    u64::try_from(ORIGIN.get_or_init(Instant::now).elapsed().as_nanos())
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
+/// Escalation stage chosen for a no-op cooperative yield streak.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoopYieldAction {
+    /// Userspace pause/immediate return (only on hosts with spare cores).
+    Spin,
+    /// Cooperative host slice yield (`std::thread::yield_now()`).
+    Yield,
+    /// Brief `50 us` high-resolution sleep (resets streak to `0`).
+    Sleep,
+}
+
+/// Advance `activity`'s consecutive no-op yield streak without calling
+/// `Instant::now()` and return the backoff action to take for `tier`.
+fn advance_noop_yield_streak(
+    activity: &ThreadActivityState,
+    tier: HostContentionTier,
+) -> NoopYieldAction {
+    let streak = activity
+        .noop_yields
+        .load(Ordering::Relaxed)
+        .saturating_add(1);
+    if tier == HostContentionTier::SeverelyOversubscribed {
+        if streak <= NOOP_YIELD_SEVERE_YIELD_END {
+            activity.noop_yields.store(streak, Ordering::Relaxed);
+            NoopYieldAction::Yield
+        } else {
+            activity.noop_yields.store(0, Ordering::Relaxed);
+            NoopYieldAction::Sleep
+        }
+    } else if streak <= NOOP_YIELD_SPIN_END {
+        activity.noop_yields.store(streak, Ordering::Relaxed);
+        NoopYieldAction::Spin
+    } else if streak <= NOOP_YIELD_YIELD_END {
+        activity.noop_yields.store(streak, Ordering::Relaxed);
+        NoopYieldAction::Yield
+    } else {
+        activity.noop_yields.store(0, Ordering::Relaxed);
+        NoopYieldAction::Sleep
+    }
+}
+
+#[cfg(windows)]
+fn sleep_noop_yield_backoff(duration: Duration) {
+    thread_local! {
+        static NOOP_YIELD_TIMER: ryujinx_common::system_interop::HighResSleepTimer =
+            ryujinx_common::system_interop::HighResSleepTimer::new();
+    }
+    NOOP_YIELD_TIMER.with(|timer| timer.sleep(duration));
+}
+
+#[cfg(not(windows))]
+fn sleep_noop_yield_backoff(duration: Duration) {
+    thread::sleep(duration);
+}
 
 /// Back off after a `svcSleepThread(<= 0)` that left the caller running because
 /// no sibling could take its core.
 ///
-/// The guest is polling for something another core or a host thread produces.
-/// That usually lands within a few polls, so most of them only pause the CPU; a
-/// host yield (a full system call) every so often keeps a longer poll from
-/// starving the thread it waits for.
-fn back_off_noop_yield(activity: &ThreadActivityState) {
-    let yields = activity.noop_yields.load(Ordering::Relaxed).wrapping_add(1);
-    activity.noop_yields.store(yields, Ordering::Relaxed);
-    if yields % NOOP_YIELDS_PER_HOST_YIELD == 0 {
-        thread::yield_now();
-    } else {
-        std::hint::spin_loop();
+/// Uses a cheap streak counter (`noop_yields`) with zero per-call clock reads:
+/// - On severely oversubscribed hosts (`host_threads <= guest_cores`):
+///   `1..=7` immediately call `thread::yield_now()` so `GPU.MainThread`,
+///   `gal-render`, and `vk-readback-ret` are never starved; `8` runs a `50 us`
+///   high-resolution sleep (`HighResSleepTimer` on Windows, avoiding 1-2 ms
+///   `Sleep(1)` rounding; `thread::sleep` on Unix) and resets.
+/// - On hosts with spare cores (`host_threads > guest_cores`):
+///   `1..=8` return immediately, `9..=48` yield, and `>= 49` sleep `50 us`.
+///
+/// Returns the intentional yield/sleep backoff duration in nanoseconds when
+/// `prof_enabled` is `true` (so CPU profiling attributes it to `svc_park_ns`
+/// instead of active `CPU_PROF_SVC_NS`), or `0` otherwise.
+fn back_off_noop_yield(
+    activity: &ThreadActivityState,
+    tier: HostContentionTier,
+    prof_enabled: bool,
+) -> u64 {
+    match advance_noop_yield_streak(activity, tier) {
+        NoopYieldAction::Spin => 0,
+        NoopYieldAction::Yield => {
+            let t0 = prof_enabled.then(Instant::now);
+            thread::yield_now();
+            t0.map_or(0, |s| {
+                u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+            })
+        }
+        NoopYieldAction::Sleep => {
+            let t0 = prof_enabled.then(Instant::now);
+            sleep_noop_yield_backoff(NOOP_YIELD_SLEEP);
+            t0.map_or(0, |s| {
+                u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+            })
+        }
+    }
+}
+
+#[inline]
+fn store_bool_if_changed(slot: &AtomicBool, val: bool) {
+    if slot.load(Ordering::Relaxed) != val {
+        slot.store(val, Ordering::Release);
+    }
+}
+
+/// Publish cooperative-yield hints to `notify` while minimizing cross-core
+/// cache-line writes: `has_same_prio_sibling` and `can_yield_to_any_noop` only
+/// touch cores in `touched_mask` (broadcasting `can_yield_to_any_noop` to all
+/// cores only when `has_unselected` actually toggles), and
+/// `has_eligible_yield_neg1` only writes cores whose bit changed.
+fn publish_yield_hints(notify: &SchedNotify, hints: &SchedulerYieldHints, touched_mask: u8) {
+    let prev_has_unselected = notify.has_unselected_runnable.load(Ordering::Relaxed);
+    let unselected_toggled = prev_has_unselected != hints.has_unselected;
+    if unselected_toggled {
+        notify
+            .has_unselected_runnable
+            .store(hints.has_unselected, Ordering::Release);
+        for (core_notify, &noop) in notify.cores.iter().zip(hints.yield_to_any_noop.iter()) {
+            store_bool_if_changed(&core_notify.can_yield_to_any_noop, noop);
+        }
+    }
+    let mut new_neg1_mask: u8 = 0;
+    for (c, &elig) in hints.eligible_yield_neg1.iter().enumerate() {
+        if elig {
+            new_neg1_mask |= 1u8 << c;
+        }
+    }
+    let prev_neg1_mask = notify.eligible_yield_neg1_mask.load(Ordering::Relaxed);
+    let mut diff_neg1 = prev_neg1_mask ^ new_neg1_mask;
+    if diff_neg1 != 0 {
+        notify
+            .eligible_yield_neg1_mask
+            .store(new_neg1_mask, Ordering::Relaxed);
+        while diff_neg1 != 0 {
+            let c = diff_neg1.trailing_zeros() as usize;
+            diff_neg1 &= diff_neg1 - 1;
+            if c < MAX_GUEST_CORES {
+                notify.cores[c]
+                    .has_eligible_yield_neg1
+                    .store(hints.eligible_yield_neg1[c], Ordering::Release);
+            }
+        }
+    }
+    let mut tm = touched_mask;
+    while tm != 0 {
+        let c = tm.trailing_zeros() as usize;
+        tm &= tm - 1;
+        store_bool_if_changed(&notify.cores[c].has_same_prio_sibling, hints.same_prio[c]);
+        if !unselected_toggled {
+            store_bool_if_changed(
+                &notify.cores[c].can_yield_to_any_noop,
+                hints.yield_to_any_noop[c],
+            );
+        }
     }
 }
 
 /// Re-run the Horizon priority scheduler under an already-held `kernel` lock,
 /// publish any changed core selections and lock-free yield hints to `notify`,
-/// and return the stack-allocated list of host threads that must be unparked
-/// AFTER the caller drops `kernel.lock()` and releases any relinquished `CoreSlot`.
+/// zero outgoing threads' JIT counters for immediate preemption, and return the
+/// stack-allocated list of host threads + `CoreSlot` notifications to dispatch
+/// AFTER dropping `kernel.lock()` and releasing any relinquished `CoreSlot`.
+///
+/// Reads [`ThreadActivityState`] directly from `KThread::host_data` (avoiding
+/// both `PlRwLock<HashMap>` reads on the hot scheduling path).
 #[must_use]
 fn reconcile_schedule_locked(kernel: &mut KernelContext, notify: &SchedNotify) -> PendingUnparks {
-    if !kernel.is_sched_dirty() {
+    if kernel.sched_dirty_cores() == 0 {
         return PendingUnparks::empty();
     }
-    let selected = kernel.select_scheduled_threads();
-    let (same_prio, has_unselected, yield_to_any_noop) = kernel.scheduler_yield_hints(&selected);
-    notify
-        .has_unselected_runnable
-        .store(has_unselected, Ordering::Release);
-    for c in 0..MAX_GUEST_CORES {
-        notify.core_has_same_prio_sibling[c].store(same_prio[c], Ordering::Release);
-        notify.core_can_yield_to_any_noop[c].store(yield_to_any_noop[c], Ordering::Release);
-    }
+    let (selected, touched_mask) = kernel.select_scheduled_threads_dirty();
+    let hints = kernel.scheduler_yield_hints(&selected);
+    publish_yield_hints(notify, &hints, touched_mask);
     let mut prev_selected = [NO_SELECTED_TID; MAX_GUEST_CORES];
-    let mut any_changed = false;
-    for c in 0..MAX_GUEST_CORES {
-        let prev = notify.selected_cores[c].load(Ordering::Relaxed);
+    let mut changed_mask: u8 = 0;
+    let mut tm = touched_mask;
+    while tm != 0 {
+        let c = tm.trailing_zeros() as usize;
+        tm &= tm - 1;
+        let prev = notify.cores[c].selected.load(Ordering::Relaxed);
         let next = selected[c].unwrap_or(NO_SELECTED_TID);
         prev_selected[c] = prev;
         if prev != next {
-            notify.selected_cores[c].store(next, Ordering::Release);
-            any_changed = true;
+            notify.cores[c].selected.store(next, Ordering::Release);
+            changed_mask |= 1u8 << c;
         }
     }
-    if !any_changed {
+    if changed_mask == 0 {
         return PendingUnparks::empty();
     }
-    let mut unparks = PendingUnparks::empty();
-    let mut wake_tids = [NO_SELECTED_TID; MAX_GUEST_CORES];
-    let mut wake_len = 0usize;
-    {
-        let activity_map = notify.thread_activity.read();
-        // Mark threads that lost their core and are no longer selected on any core.
-        for &prev_tid in &prev_selected {
-            if prev_tid != NO_SELECTED_TID && !selected.contains(&Some(prev_tid)) {
-                if let Some(act) = activity_map.get(&prev_tid) {
-                    act.sched_flags
-                        .fetch_or(SCHED_FLAG_NOT_SELECTED, Ordering::Release);
-                }
-            }
-        }
-        // Record threads newly selected or moved onto a different core.
-        for (target_core, &sel) in selected.iter().enumerate() {
-            let Some(tid) = sel else {
-                continue;
-            };
-            if prev_selected[target_core] == tid {
-                continue;
-            }
-            if let Some(act) = activity_map.get(&tid) {
-                let held = act.held_core.load(Ordering::Acquire);
-                if usize::from(held) < MAX_GUEST_CORES && usize::from(held) != target_core {
-                    act.sched_flags
-                        .fetch_or(SCHED_FLAG_MIGRATE, Ordering::Release);
-                }
-                let prev = act
-                    .sched_flags
-                    .fetch_and(!SCHED_FLAG_NOT_SELECTED, Ordering::AcqRel);
-                if (prev & SCHED_FLAG_ACTIVITY_PAUSE) == 0
-                    && ((prev & SCHED_FLAG_NOT_SELECTED) != 0
-                        || act.is_paused.load(Ordering::Acquire))
-                    && wake_len < MAX_GUEST_CORES
-                {
-                    wake_tids[wake_len] = tid;
-                    wake_len += 1;
-                }
+    // Mark threads that lost their core and are no longer selected on any core,
+    // and zero their JIT sync counter so they yield at the very next back-edge.
+    let mut out_mask = changed_mask;
+    while out_mask != 0 {
+        let c = out_mask.trailing_zeros() as usize;
+        out_mask &= out_mask - 1;
+        let prev_tid = prev_selected[c];
+        if prev_tid != NO_SELECTED_TID && !selected.contains(&Some(prev_tid)) {
+            if let Some(act) = kernel
+                .thread_host_data(prev_tid)
+                .and_then(|d| d.downcast_ref::<ThreadActivityState>())
+            {
+                act.sched_flags
+                    .fetch_or(SCHED_FLAG_NOT_SELECTED, Ordering::Release);
+                act.zero_jit_counter();
             }
         }
     }
-    if wake_len > 0 {
-        let registry = notify.registry.read();
-        for &tid in &wake_tids[..wake_len] {
-            if let Some(handle) = registry.get(&tid) {
-                unparks.push(handle.clone());
-            }
+    // Update incoming threads' `sched_flags` BEFORE the single `SeqCst` fence
+    // so both `cores[c].selected` and `sched_flags` are visible to any thread
+    // whose `park_state.store(PARK_PARKED, SeqCst)` orders after the fence.
+    let mut candidates: [Option<(&Arc<dyn std::any::Any + Send + Sync>, &ThreadActivityState)>;
+        MAX_GUEST_CORES] = [None; MAX_GUEST_CORES];
+    let mut cand_len = 0usize;
+    let mut in_mask = changed_mask;
+    while in_mask != 0 {
+        let target_core = in_mask.trailing_zeros() as usize;
+        in_mask &= in_mask - 1;
+        let Some(tid) = selected[target_core] else {
+            continue;
+        };
+        let Some(host_data) = kernel.thread_host_data_arc(tid) else {
+            continue;
+        };
+        let Some(act) = host_data.downcast_ref::<ThreadActivityState>() else {
+            continue;
+        };
+        let held = act.held_core.load(Ordering::Acquire);
+        if usize::from(held) < MAX_GUEST_CORES && usize::from(held) != target_core {
+            act.sched_flags
+                .fetch_or(SCHED_FLAG_MIGRATE, Ordering::Release);
+            act.zero_jit_counter();
+        }
+        let prev = act
+            .sched_flags
+            .fetch_and(!SCHED_FLAG_NOT_SELECTED, Ordering::AcqRel);
+        if (prev & SCHED_FLAG_ACTIVITY_PAUSE) == 0 && act.host_thread.get().is_some() {
+            candidates[cand_len] = Some((host_data, act));
+            cand_len += 1;
+        }
+    }
+    // Single full `SeqCst` fence covering all changed `cores[c].selected`
+    // stores and incoming `sched_flags` clears, pairing with:
+    //  1. `acquire_occupied_core_slot`: `waiters.fetch_add(1, SeqCst)` -> `selected.load(SeqCst)`
+    //  2. `micro_spin_and_park`: `park_state.store(PARK_PARKED, SeqCst)` ->
+    //     `sched_flags` / `selected` loads (`SeqCst`)
+    std::sync::atomic::fence(Ordering::SeqCst);
+    let mut unparks = PendingUnparks::empty();
+    let mut cm = changed_mask;
+    while cm != 0 {
+        let c = cm.trailing_zeros() as usize;
+        cm &= cm - 1;
+        if notify.core_slots[c].waiters.load(Ordering::Acquire) != 0 {
+            unparks.core_notify_mask |= 1u8 << c;
+        }
+    }
+    for &(host_data, act) in candidates.iter().take(cand_len).flatten() {
+        // Fast skip BEFORE cloning `Arc`: if the thread is still `PARK_RUNNING`
+        // or `PARK_SPINNING` after our `SeqCst` fence, any later `PARK_PARKED`
+        // store will observe our `selected` + `sched_flags` writes.
+        if act.park_state.load(Ordering::Acquire) != PARK_PARKED {
+            continue;
+        }
+        if let Ok(act_arc) = Arc::clone(host_data).downcast::<ThreadActivityState>() {
+            unparks.push(act_arc);
         }
     }
     unparks
 }
 
-/// Shared L2 JIT function table (Tier-0 entries upgraded in-place to Tier-1).
-type JitL2Cache = Arc<RwLock<CompiledFunctions>>;
+/// Number of `parking_lot::RwLock` shards partitioning [`JitTables::l2`] so
+/// background Tier-1 publishes never stall unrelated guest cores.
+const JIT_L2_SHARDS: usize = 16;
+
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+const fn jit_l2_shard_index(pc: u64) -> usize {
+    ((pc >> 4) & (JIT_L2_SHARDS as u64 - 1)) as usize
+}
+
+/// Shared 16-shard L2 JIT function table (Tier-0 entries upgraded in-place to Tier-1).
+type JitL2Cache = Arc<[PlRwLock<CompiledFunctions>; JIT_L2_SHARDS]>;
 
 /// Compiled functions by `(pc, is_thumb)`.
 type CompiledFunctions = HashMap<(u64, bool), Arc<TranslatedFunction>>;
@@ -1955,6 +2554,165 @@ impl InvalidationLog {
     }
 }
 
+/// What the background Tier-1 compilers are up against right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tier1Phase {
+    /// The hot code is not optimized yet: catch up as fast as possible.
+    ColdStart,
+    /// The cache was warm and the game is booting.
+    WarmBoot,
+    /// The game runs and what is hot has been optimized, bar new code.
+    Steady,
+}
+
+/// Shared pacing state coordinating Tier-1 promotion thresholds, duty-cycle
+/// throttling, and cold-start catchup workers across guest threads and
+/// background Tier-1 compilers.
+struct Tier1Pacing {
+    host_threads: usize,
+    started: Instant,
+    /// `true` while the session catches up on hot code that no warm PPTC cache
+    /// provided. See [`maybe_finish_cold_start`](Self::maybe_finish_cold_start).
+    cold_start: AtomicBool,
+    /// [`tier1_promote_hits`] as of now, read whenever Tier-0 code is dispatched.
+    promote_hits: AtomicU32,
+    /// Number of Tier-1 promotion requests currently queued in the channel.
+    pending: AtomicUsize,
+    /// Total Tier-1 functions processed this session.
+    completed: AtomicUsize,
+    /// Cumulative Tier-1 compile time (ns) spent while `!is_cold_start()`.
+    warm_compile_ns: AtomicU64,
+}
+
+impl Tier1Pacing {
+    fn new(host_threads: usize, cold_start: bool) -> Self {
+        Self {
+            host_threads,
+            started: Instant::now(),
+            cold_start: AtomicBool::new(cold_start),
+            promote_hits: AtomicU32::new(tier1_promote_hits(host_threads, cold_start)),
+            pending: AtomicUsize::new(0),
+            completed: AtomicUsize::new(0),
+            warm_compile_ns: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn is_cold_start(&self) -> bool {
+        self.cold_start.load(Ordering::Relaxed)
+    }
+
+    /// Records a Tier-1 compile duration (ns) toward the warm constrained
+    /// budget when not in cold start.
+    #[inline]
+    fn record_compile_ns(&self, elapsed_ns: u64) {
+        if !self.is_cold_start() {
+            self.warm_compile_ns
+                .fetch_add(elapsed_ns, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a warm constrained host (`host_threads <= 8 && !is_cold_start()`)
+    /// has exhausted its background Tier-1 compile-time budget.
+    #[inline]
+    fn warm_budget_exhausted(&self) -> bool {
+        self.host_threads <= TIER1_CONSTRAINED_HOST_THREADS
+            && !self.is_cold_start()
+            && self.warm_compile_ns.load(Ordering::Relaxed) >= TIER1_WARM_CONSTRAINED_BUDGET_NS
+    }
+
+    fn set_cold_start(&self, cold: bool) {
+        self.cold_start.store(cold, Ordering::Release);
+        self.promote_hits.store(
+            tier1_promote_hits(self.host_threads, cold),
+            Ordering::Release,
+        );
+    }
+
+    /// Tier-0 executions after which a function currently requests promotion.
+    #[inline]
+    fn promote_hits(&self) -> u32 {
+        self.promote_hits.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn on_enqueued(&self) {
+        self.pending.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn on_dequeued(&self) {
+        let mut cur = self.pending.load(Ordering::Relaxed);
+        while cur > 0 {
+            match self.pending.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    #[inline]
+    fn pending_backlog(&self) -> usize {
+        self.pending.load(Ordering::Relaxed)
+    }
+
+    /// Time since the session started.
+    fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    /// Ends the cold start, `elapsed` into the session, once:
+    /// - PPTC is enabled, at least one background checkpoint has landed, and
+    ///   the pending backlog is below [`TIER1_DEEP_BACKLOG`]; or
+    /// - PPTC is disabled, at least [`TIER1_COLD_MIN_COMPLETED_NO_PPTC`]
+    ///   Tier-1 compiles have finished, and the queue has drained to zero; or
+    /// - it has lasted [`TIER1_COLD_START_MAX`].
+    fn maybe_finish_cold_start(&self, has_pptc: bool, checkpoints: u32, elapsed: Duration) {
+        if !self.is_cold_start() {
+            return;
+        }
+        let pending = self.pending_backlog();
+        let caught_up = if has_pptc {
+            checkpoints > 0 && pending < TIER1_DEEP_BACKLOG
+        } else {
+            self.completed.load(Ordering::Relaxed) >= TIER1_COLD_MIN_COMPLETED_NO_PPTC
+                && pending == 0
+        };
+        if caught_up || elapsed >= TIER1_COLD_START_MAX {
+            self.set_cold_start(false);
+        }
+    }
+
+    fn on_completed(&self) {
+        self.completed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The phase that the session is in, `elapsed` after it started.
+    fn phase(&self, elapsed: Duration) -> Tier1Phase {
+        if self.is_cold_start() {
+            Tier1Phase::ColdStart
+        } else if elapsed < TIER1_WARM_BOOT_GRACE {
+            Tier1Phase::WarmBoot
+        } else {
+            Tier1Phase::Steady
+        }
+    }
+
+    /// Whether Tier-1 workers may compile at full speed, `elapsed` into the session.
+    fn may_burst(&self, elapsed: Duration) -> bool {
+        tier1_may_burst(
+            self.host_threads,
+            self.phase(elapsed),
+            self.pending_backlog(),
+        )
+    }
+}
+
 /// The compiled-code lookup tables shared by all threads.
 ///
 /// Both tables change only under the `l2` lock, and every change made for a
@@ -1976,27 +2734,145 @@ struct JitTables {
     invalidated: Arc<Mutex<InvalidationLog>>,
     /// Deduplication set for pending/completed Tier-1 promotion requests.
     tier1_queued: Arc<Mutex<HashSet<(u64, bool)>>>,
+    /// Shared cold-start / backlog-aware Tier-1 pacing state.
+    tier1_pacing: Arc<Tier1Pacing>,
     /// On-disk cache that new static-image functions are recorded for.
     pptc: Option<Arc<PptcStore>>,
+}
+
+/// Maximum pending Tier-1 compilation requests held in [`Tier1Queue`].
+const TIER1_QUEUE_CAP: usize = 4096;
+
+struct Tier1QueueState {
+    heap: BinaryHeap<(u16, (u64, bool))>,
+    closed: bool,
+}
+
+enum Tier1Pop {
+    Item((u64, bool)),
+    Timeout,
+    Closed,
+}
+
+/// Bounded max-heap priority queue feeding background Tier-1 JIT workers,
+/// keyed by recent per-epoch Tier-0 hit count so the hottest functions always
+/// compile first.
+struct Tier1Queue {
+    state: Mutex<Tier1QueueState>,
+    cv: Condvar,
+}
+
+impl Tier1Queue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(Tier1QueueState {
+                heap: BinaryHeap::with_capacity(TIER1_QUEUE_CAP),
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn try_push(&self, priority: u16, key: (u64, bool)) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed || state.heap.len() >= TIER1_QUEUE_CAP {
+            drop(state);
+            return false;
+        }
+        state.heap.push((priority, key));
+        drop(state);
+        self.cv.notify_one();
+        true
+    }
+
+    #[allow(clippy::significant_drop_tightening)]
+    fn pop_timeout(&self, timeout: Duration) -> Tier1Pop {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, key)) = state.heap.pop() {
+            return Tier1Pop::Item(key);
+        }
+        if state.closed {
+            return Tier1Pop::Closed;
+        }
+        let (mut state, _) = self
+            .cv
+            .wait_timeout(state, timeout)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, key)) = state.heap.pop() {
+            return Tier1Pop::Item(key);
+        }
+        if state.closed {
+            Tier1Pop::Closed
+        } else {
+            Tier1Pop::Timeout
+        }
+    }
+
+    /// Marks the queue closed and wakes every waiting or paused Tier-1 worker.
+    fn close(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.closed = true;
+        drop(state);
+        self.cv.notify_all();
+    }
+
+    /// Pauses for up to `duration`, waking immediately if [`Self::close`] runs
+    /// during teardown so joining Tier-1 workers never stalls on steady-state pacing.
+    fn sleep_unless_closed(&self, duration: Duration) {
+        if duration.is_zero() {
+            return;
+        }
+        let deadline = Instant::now() + duration;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !state.closed {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next, wait_res) = self
+                .cv
+                .wait_timeout(state, rem)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = next;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        drop(state);
+    }
 }
 
 impl JitTables {
     fn new(fast: Option<Arc<FastJitTable>>, pptc: Option<Arc<PptcStore>>) -> Self {
         Self {
-            l2: Arc::new(RwLock::new(HashMap::with_capacity(8192))),
+            l2: Arc::new(std::array::from_fn(|_| {
+                PlRwLock::new(HashMap::with_capacity(512))
+            })),
             fast,
             epoch: Arc::new(AtomicU64::new(0)),
             invalidated: Arc::new(Mutex::new(InvalidationLog::default())),
             tier1_queued: Arc::new(Mutex::new(HashSet::with_capacity(8192))),
+            tier1_pacing: Arc::new(Tier1Pacing::new(host_thread_count(), true)),
             pptc,
         }
     }
 
     /// Copies `func`, the entry of `l2` for `key`, into the fast table.
     ///
-    /// Borrows the locked map so that this cannot be done after unlocking it: a
-    /// stale write would bring back an evicted function, or Tier-0 code that was
-    /// just upgraded and is not going to be promoted again.
+    /// Borrows the locked shard map so that this cannot be done after unlocking
+    /// it: a stale write would bring back an evicted function, or Tier-0 code
+    /// that was just upgraded and is not going to be promoted again.
     fn mirror(&self, l2: &CompiledFunctions, key: (u64, bool), func: &Arc<TranslatedFunction>) {
         debug_assert!(l2.get(&key).is_some_and(|entry| Arc::ptr_eq(entry, func)));
         let (pc, is_thumb) = key;
@@ -2009,13 +2885,18 @@ impl JitTables {
 
     /// Looks up a compiled function and makes sure the fast table has it too.
     fn find(&self, key: (u64, bool)) -> Option<Arc<TranslatedFunction>> {
-        let l2 = self.l2.read().expect("jit_l2");
+        let l2 = self.l2[jit_l2_shard_index(key.0)].read();
         let found = l2.get(&key).cloned();
         if let Some(ref func) = found {
             self.mirror(&l2, key, func);
         }
         drop(l2);
         found
+    }
+
+    /// Total compiled functions across all 16 L2 shards.
+    fn l2_len(&self) -> usize {
+        self.l2.iter().map(|shard| shard.read().len()).sum()
     }
 
     /// Makes `compiled` visible to all threads, unless its guest code changed since
@@ -2029,55 +2910,64 @@ impl JitTables {
         compiled: CompiledGuestCode,
         epoch_before: u64,
     ) -> Result<Arc<TranslatedFunction>, CompiledGuestCode> {
-        let mut l2 = self.l2.write().expect("jit_l2");
+        let mut l2 = self.l2[jit_l2_shard_index(key.0)].write();
         if self.epoch.load(Ordering::Acquire) != epoch_before {
             let span = guest_span(key.0, &compiled.func);
             let log = self.invalidated.lock().expect("jit invalidated");
             if log.overlaps_since(epoch_before, span) {
+                drop(log);
+                drop(l2);
                 return Err(compiled);
             }
         }
         let existing = l2.get(&key).filter(|_| !compiled.func.high_cq()).cloned();
-        let func = existing.unwrap_or_else(|| {
+        let (func, inserted_for_pptc) = if let Some(existing) = existing {
+            (existing, None)
+        } else {
             let func = Arc::new(compiled.func);
             l2.insert(key, Arc::clone(&func));
-            if let (Some(pptc), Some(guest_hash)) = (&self.pptc, compiled.guest_hash) {
-                pptc.record(key, &func, guest_hash);
-            }
-            func
-        });
+            let record = compiled.guest_hash.map(|h| (Arc::clone(&func), h));
+            (func, record)
+        };
         self.mirror(&l2, key, &func);
         drop(l2);
+        if let (Some(pptc), Some((func, guest_hash))) = (&self.pptc, inserted_for_pptc) {
+            pptc.record(key, &func, guest_hash);
+        }
         Ok(func)
     }
 
-    /// Evicts every compiled function whose guest code overlaps `[start, end)`.
+    /// Evicts every compiled function whose guest code overlaps `[start, end)`,
+    /// acquiring all 16 L2 shard write locks in ascending order so invalidation
+    /// stays strictly linearizable with single-shard [`publish`](Self::publish).
     fn invalidate(&self, start: u64, end: u64) {
         if start >= end {
             return;
         }
         let mut evicted_pcs: HashSet<u64> = HashSet::new();
-        let mut l2 = self.l2.write().expect("jit_l2");
+        let mut shards: [_; JIT_L2_SHARDS] = std::array::from_fn(|i| self.l2[i].write());
         let epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
         self.invalidated
             .lock()
             .expect("jit invalidated")
             .push(epoch, start, end);
-        l2.retain(|&(pc, _), func| {
-            let (from, to) = guest_span(pc, func);
-            let overlaps = from < end && to > start;
-            if overlaps {
-                evicted_pcs.insert(pc);
-            }
-            !overlaps
-        });
+        for l2 in &mut shards {
+            l2.retain(|&(pc, _), func| {
+                let (from, to) = guest_span(pc, func);
+                let overlaps = from < end && to > start;
+                if overlaps {
+                    evicted_pcs.insert(pc);
+                }
+                !overlaps
+            });
+        }
         if let Some(ref fast) = self.fast {
             fast.invalidate_range(start, end);
             for &pc in &evicted_pcs {
                 fast.invalidate_range(pc, pc.saturating_add(4));
             }
         }
-        drop(l2);
+        drop(shards);
         self.tier1_queued
             .lock()
             .expect("tier1_queued")
@@ -2172,9 +3062,9 @@ impl Drop for Tier0InflightGuard<'_> {
 }
 
 /// Shared state for a host-thread (`run_threaded`) execution: one OS thread per
-/// guest thread, with the service host, kernel, and address space behind locks
-/// (lock order: `server -> kernel -> space -> exit`; `server` is always taken
-/// first when both `server` and `kernel` are needed).
+/// guest thread, with fine-grained per-service IPC locking (`Arc<ServerManager>`),
+/// kernel, and address space locks (lock order:
+/// `service_cell -> kernel -> registry / space -> exit`; no global server lock).
 #[derive(Clone)]
 struct ThreadedShared {
     /// Eventual-fairness kernel mutex (`parking_lot::Mutex` prevents both
@@ -2183,8 +3073,16 @@ struct ThreadedShared {
     kernel: Arc<KernelMutex<KernelContext>>,
     /// Immutable process SVC capability bitmask (`0..128`) for lock-free SVC
     /// fast paths (`svcSleepThread`, `svcWaitForAddress`, `svcSignalToAddress`,
-    /// `svcArbitrateLock`, `svcGetSystemTick`).
+    /// `svcArbitrateLock`, `svcGetSystemTick`, `svcSetThreadPriority`).
     permitted_svcs: u128,
+    /// Immutable process allowed thread priorities bitmask (`0` = all) for
+    /// lock-free no-op `svcSetThreadPriority(SELF, same_prio)`.
+    allowed_thread_prios_mask: u64,
+    /// Lock-decoupled handle to this process's page table, physical memory
+    /// pool, and atomic memory accounting (for zero-`kernel.lock()` memory SVCs).
+    process_memory: Option<ProcessMemoryHandle>,
+    /// 64-shard address-keyed mutex & condition-variable table for `0x1A..0x1D`.
+    sync_table: Arc<SyncTable>,
     /// Shared Dekker-safe atomic waiter-count buckets for lock-free
     /// `svcSignalToAddress(Signal)` fast paths when zero waiters exist.
     arbiter_bucket_counts: Arc<[AtomicU32; ARBITER_BUCKETS]>,
@@ -2194,7 +3092,10 @@ struct ThreadedShared {
     /// Lock-free monotonic system tick floor shared by `svcGetSystemTick` so
     /// high-frequency timer queries never contend on `kernel`.
     monotonic_system_tick: Arc<AtomicU64>,
-    server: Arc<Mutex<ServerManager>>,
+    server: Arc<ServerManager>,
+    /// Host hardware concurrency tier relative to guest virtual cores (governs
+    /// oversubscription-aware spin and handoff budgets).
+    host_contention_tier: HostContentionTier,
     /// The service host's per-tick hooks, run without locking `server`.
     tick_hooks: TickHooks,
     space: Arc<Mutex<HostMappedAddressSpace>>,
@@ -2221,18 +3122,19 @@ struct ThreadedShared {
     /// Compiled-code lookup tables shared by guest threads, Tier-1 workers, and
     /// code invalidation.
     jit: JitTables,
-    /// Non-blocking queue feeding background Tier-1 optimizing compiler workers.
-    tier1_tx: mpsc::SyncSender<(u64, bool)>,
+    /// Bounded max-heap priority queue feeding background Tier-1 optimizing
+    /// compiler workers keyed by per-epoch hit count.
+    tier1_queue: Arc<Tier1Queue>,
     /// Per-PC in-flight Tier-0 compilation gates so concurrent guest cores
     /// hitting the same cold PC compile it once instead of racing and leaking
     /// duplicate `JitCache` allocations.
     tier0_inflight: Arc<Tier0InflightMap>,
+    /// When the storage medium would have delivered what the guest reads.
+    storage_timing: Arc<StorageTiming>,
     /// Scheduler core selection + per-thread activity/unpark notification.
     sched_notify: SchedNotify,
-    /// Cooperative pause & register snapshots per guest thread (`svcSetThreadActivity`).
-    thread_activity: Arc<PlRwLock<HashMap<ThreadId, Arc<ThreadActivityState>>>>,
-    /// Host-thread handles by guest thread id, for unparking.
-    registry: Arc<PlRwLock<HashMap<ThreadId, Thread>>>,
+    /// Dense `tid`-indexed cooperative pause & register snapshot table.
+    thread_activity: ThreadActivityTable,
     /// Guest thread ids already given a host thread (so each is spawned once).
     spawned: Arc<Mutex<HashSet<ThreadId>>>,
     /// Wakes a thread whose `svcWaitProcessWideKeyAtomic` finite timeout elapses
@@ -2335,20 +3237,54 @@ impl GuestContext for ViewOnlyGuest<'_> {
 /// [`ryujinx_cpu::GuestMemoryView`] so timer wakeups never contend on `space`.
 fn build_time_manager(
     kernel: &Arc<KernelMutex<KernelContext>>,
+    sync_table: &Arc<SyncTable>,
     memory_view: ryujinx_cpu::GuestMemoryView,
     sched_notify: &SchedNotify,
 ) -> Arc<KTimeManager> {
+    struct TimerSyncHooks<'a> {
+        kernel: &'a Arc<KernelMutex<KernelContext>>,
+        sched_notify: &'a SchedNotify,
+        unparks: PendingUnparks,
+    }
+
+    impl KernelSyncHooks for TimerSyncHooks<'_> {
+        fn with_kernel(&mut self, f: impl FnOnce(&mut KernelContext)) {
+            let mut kernel_guard = self.kernel.lock();
+            f(&mut kernel_guard);
+            let more = reconcile_schedule_locked(&mut kernel_guard, self.sched_notify);
+            self.unparks.merge(more);
+            drop(kernel_guard);
+        }
+    }
+
     let kernel = Arc::clone(kernel);
+    let sync_table = Arc::clone(sync_table);
     let sched_notify = sched_notify.clone();
     Arc::new(KTimeManager::new_with_generation(move |tid, generation| {
         // A thread woken early leaves its timer behind, so most firings are for
-        // waits that already ended; those need no kernel lock.
+        // waits that already ended; check `SyncTable`'s lock-free `wake_gen`
+        // BEFORE locking `thread_activity.read()` or cloning an `Arc`.
+        if sync_table.current_wake_gen(tid) != generation {
+            return;
+        }
         let already_ended = sched_notify
-            .thread_activity
-            .read()
-            .get(&tid)
+            .get_activity(tid)
             .is_some_and(|act| act.wait_result.generation() != generation);
         if already_ended {
+            return;
+        }
+        // Check sharded `0x1C`/`0x34` condvar / held-mutex / arbiter waits FIRST
+        // so lock order `SyncShard -> kernel.lock()` is strictly preserved.
+        let mut hooks = TimerSyncHooks {
+            kernel: &kernel,
+            sched_notify: &sched_notify,
+            unparks: PendingUnparks::empty(),
+        };
+        if sync_table
+            .try_timeout_for_generation(&mut hooks, tid, generation)
+            .is_some()
+        {
+            hooks.unparks.finish(&sched_notify);
             return;
         }
         let mut kernel_guard = kernel.lock();
@@ -2377,7 +3313,7 @@ fn build_time_manager(
             PendingUnparks::empty()
         };
         drop(kernel_guard);
-        unparks.unpark_all();
+        unparks.finish(&sched_notify);
     }))
 }
 
@@ -2426,13 +3362,18 @@ impl SysmoduleExecutor {
         let addr_space_size = space.address_space_size();
         let memory_view = space.memory_view();
         let permitted_svcs = kernel.process_permitted_svcs_mask(pid);
+        let allowed_thread_prios_mask = kernel.process_allowed_thread_prios_mask(pid);
+        let process_memory = kernel.process_memory_handle(pid);
+        let sync_table = kernel.sync_table();
         let arbiter_bucket_counts = kernel.arbiter_bucket_counts();
         let condvar_bucket_counts = kernel.condvar_bucket_counts();
         let kernel = Arc::new(KernelMutex::new(kernel));
         let monotonic_system_tick = Arc::new(AtomicU64::new(0));
         let space = Arc::new(Mutex::new(space));
         let sched_notify = SchedNotify::new();
-        let time_manager = build_time_manager(&kernel, memory_view.clone(), &sched_notify);
+        let time_manager =
+            build_time_manager(&kernel, &sync_table, memory_view.clone(), &sched_notify);
+        refresh_tier0_hit_epoch();
         let translator = Arc::new(Translator::new());
         let pptc = pptc_cache_path.map(|base| {
             let id = PptcIdentity {
@@ -2450,31 +3391,44 @@ impl SysmoduleExecutor {
         });
         let fast_table = FastJitTable::new(image_base, image_end).map(Arc::new);
         let jit = JitTables::new(fast_table, pptc);
-        let (pptc_loaded, pptc_status) = jit.pptc.as_ref().map_or((0, "disabled"), |store| {
-            store.load_and_report(&translator, &jit)
-        });
+        let (pptc_loaded, pptc_tier1_loaded, pptc_status) =
+            jit.pptc.as_ref().map_or((0, 0, "disabled"), |store| {
+                store.load_and_report(&translator, &jit)
+            });
+        let is_warm_pptc = pptc_is_warm(pptc_loaded, pptc_tier1_loaded);
+        jit.tier1_pacing.set_cold_start(!is_warm_pptc);
         let pptc_checkpointer = jit.pptc.as_ref().and_then(|store| {
             PptcCheckpointer::spawn(
                 Arc::clone(store),
                 Arc::clone(&translator),
                 Arc::clone(&stop),
-                PptcCheckpointPolicy::DEFAULT,
+                PptcCheckpointPolicy::for_session(pptc_loaded, is_warm_pptc),
             )
         });
-        let (tier1_tx, tier1_rx) = mpsc::sync_channel::<(u64, bool)>(16_384);
+        let tier1_queue = Arc::new(Tier1Queue::new());
         let dynamic_code_ranges: DynamicCodeRanges = Arc::new(std::sync::RwLock::new(Vec::new()));
         server.register_service(
             "jit:u",
             Box::new(crate::jit_service::JitService::new(memory_base)),
         );
+        let guest_cores = if title_id >= SWITCH2_TITLE_ID_BASE {
+            SWITCH2_GUEST_CORES
+        } else {
+            GUEST_CORES
+        };
+        let host_contention_tier = HostContentionTier::classify(host_thread_count(), guest_cores);
         let shared = ThreadedShared {
             kernel,
             permitted_svcs,
+            allowed_thread_prios_mask,
+            process_memory,
+            sync_table,
             arbiter_bucket_counts,
             condvar_bucket_counts,
             monotonic_system_tick,
             tick_hooks: server.tick_hooks(),
-            server: Arc::new(Mutex::new(server)),
+            server: Arc::new(server),
+            host_contention_tier,
             space,
             memory_view,
             has_used_thread_activity: Arc::new(AtomicBool::new(false)),
@@ -2484,10 +3438,10 @@ impl SysmoduleExecutor {
             pause,
             translator,
             jit,
-            tier1_tx,
+            tier1_queue,
             tier0_inflight: Arc::new(Mutex::new(HashMap::new())),
             thread_activity: Arc::clone(&sched_notify.thread_activity),
-            registry: Arc::clone(&sched_notify.registry),
+            storage_timing: Arc::new(StorageTiming::new(storage_timing::STORAGE_BYTES_PER_SECOND)),
             sched_notify,
             spawned: Arc::new(Mutex::new(HashSet::new())),
             time_manager,
@@ -2538,7 +3492,7 @@ impl SysmoduleExecutor {
             &shared.stop,
             is_64bit,
             &read,
-            tier1_rx,
+            &shared.tier1_queue,
         );
 
         // The main thread was already laid out by `load` (`threads[0]`).
@@ -2560,12 +3514,30 @@ impl SysmoduleExecutor {
         let coord_wake = Arc::new(CoordinatorWake::new());
         {
             let wake_hook = Arc::clone(&coord_wake);
+            let wake_kernel = Arc::clone(&shared.kernel);
+            let wake_sched = shared.sched_notify.clone();
             let mut kernel_guard = shared.kernel.lock();
-            kernel_guard.set_event_signal_hook(Arc::new(move || wake_hook.notify_event()));
+            // Zero-hop direct wakeup when `kernel` is uncontended (eliminates
+            // the GPU/VSync -> coordinator -> guest thread double context
+            // switch), falling back to `coord_wake.notify_event()` without
+            // blocking whenever `kernel` is already held.
+            kernel_guard.set_event_signal_hook(Arc::new(move || {
+                if let Some(mut kernel) = wake_kernel.try_lock() {
+                    let unparks = if kernel.reconcile_sync_waits() {
+                        reconcile_schedule_locked(&mut kernel, &wake_sched)
+                    } else {
+                        PendingUnparks::empty()
+                    };
+                    drop(kernel);
+                    unparks.finish(&wake_sched);
+                } else {
+                    wake_hook.notify_event();
+                }
+            }));
             kernel_guard.set_defer_guest_signals(true);
             let unparks = reconcile_schedule_locked(&mut kernel_guard, &shared.sched_notify);
             drop(kernel_guard);
-            unparks.unpark_all();
+            unparks.finish(&shared.sched_notify);
         }
 
         let mut handles: Vec<JoinHandle<()>> =
@@ -2588,13 +3560,21 @@ impl SysmoduleExecutor {
         if let Ok(mut slot) = external_jit_invalidator.lock() {
             *slot = JitInvalidatorSlot::Closed;
         }
-        shared.stop.store(true, Ordering::Release);
+        shared.stop.store(true, Ordering::SeqCst);
+        shared.tier1_queue.close();
         shared.sched_notify.notify_all_core_slots();
-        for handle in shared.registry.read().values() {
-            handle.unpark();
+        for act in shared.thread_activity.read().iter().flatten() {
+            if let Some(handle) = act.host_thread.get() {
+                handle.unpark();
+            }
         }
         for h in handles {
             let _ = h.join();
+        }
+        // Join background Tier-1 workers BEFORE saving PPTC so any in-flight
+        // Tier-1 compile finishes publishing and is never lost on teardown.
+        for w in tier1_workers {
+            let _ = w.join();
         }
         let reason = {
             let exit = shared.exit.lock().expect("exit");
@@ -2613,7 +3593,7 @@ impl SysmoduleExecutor {
         if ryujinx_common::performance_counter::perf_prof::enabled() {
             let s = ryujinx_common::performance_counter::perf_prof::snapshot();
             let blocks = shared.blocks.load(Ordering::Relaxed);
-            let l2_cnt = shared.jit.l2.read().map_or(0, |g| g.len());
+            let l2_cnt = shared.jit.l2_len();
             let jit_cnt =
                 ryujinx_common::performance_counter::PerformanceCounter::jit_compile_count() / 2;
             let jit_ms =
@@ -2626,7 +3606,7 @@ impl SysmoduleExecutor {
                 .as_ref()
                 .map_or(0, |store| store.checkpoints.load(Ordering::Relaxed));
             eprintln!(
-                "[prof-cpu-sum] blocks={blocks} l2_funcs={l2_cnt} jit_t0={jit_cnt}({jit_ms:.1}ms) jit_t1={}({:.1}ms) pptc_loaded={pptc_loaded} pptc_status={pptc_status} pptc_ckpts={checkpoints}",
+                "[prof-cpu-sum] blocks={blocks} l2_funcs={l2_cnt} jit_t0={jit_cnt}({jit_ms:.1}ms) jit_t1={}({:.1}ms) pptc_loaded={pptc_loaded}({pptc_tier1_loaded}t1) pptc_status={pptc_status} pptc_ckpts={checkpoints}",
                 s.tier1_cnt,
                 s.tier1_ns as f64 / 1e6,
             );
@@ -2640,11 +3620,7 @@ impl SysmoduleExecutor {
                 );
             }
         }
-        // Drop `shared` (closing `tier1_tx`) so Tier-1 workers exit promptly.
         drop(shared);
-        for w in tier1_workers {
-            let _ = w.join();
-        }
         (reason, final_space)
     }
 }
@@ -2664,10 +3640,19 @@ const PPTC_FLAG_THUMB: u8 = 1 << 0;
 /// Record flag: the function was compiled by Tier-1.
 const PPTC_FLAG_TIER1: u8 = 1 << 1;
 
-/// Least time between two background checkpoints of the PPTC cache.
+/// Least time between two background checkpoints of the PPTC cache during a
+/// cold session.
 const PPTC_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(45);
-/// New functions that make a checkpoint worth rewriting the cache for.
-const PPTC_CHECKPOINT_MIN_FUNCTIONS: usize = 8192;
+/// New functions that make a cold-session checkpoint worthwhile.
+const PPTC_CHECKPOINT_MIN_FUNCTIONS: usize = 512;
+/// Loaded-function count above which a session is already well cached on disk
+/// and uses the calmer warm checkpoint cadence.
+const PPTC_WARM_CHECKPOINT_LOADED: usize = 16_384;
+/// Least time between two background checkpoints once a warm cache is loaded.
+const PPTC_WARM_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(120);
+/// New functions required before checkpointing mid-run on a warm cache (exit
+/// [`PptcStore::save`] still persists everything unconditionally).
+const PPTC_WARM_CHECKPOINT_MIN_FUNCTIONS: usize = 2048;
 /// How often the checkpoint thread looks whether one is due.
 const PPTC_CHECKPOINT_POLL: Duration = Duration::from_secs(5);
 /// Records written between two looks at whether to abandon a checkpoint.
@@ -2818,6 +3803,24 @@ struct PptcRecord<'a> {
     code: &'a [u8],
 }
 
+impl<'a> PptcRecord<'a> {
+    const fn key(&self) -> (u64, bool) {
+        (self.pc, self.is_thumb)
+    }
+
+    fn from_unsaved((&(pc, is_thumb), unsaved): (&(u64, bool), &'a UnsavedFunction)) -> Self {
+        Self {
+            pc,
+            guest_start: unsaved.func.guest_start(),
+            guest_size: unsaved.func.guest_size(),
+            guest_hash: unsaved.guest_hash,
+            is_thumb,
+            high_cq: unsaved.func.high_cq(),
+            code: unsaved.func.code_bytes(),
+        }
+    }
+}
+
 /// Little-endian `u64` at `offset`, which must be in bounds.
 fn pptc_u64(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("8 bytes"))
@@ -2916,6 +3919,11 @@ type UnsavedFunctions = HashMap<(u64, bool), UnsavedFunction>;
 
 /// The on-disk PPTC cache of the running program.
 ///
+/// Consists of the cache file at `path` and, during a session or after a crash, a
+/// journal in the same format with what was compiled since. Checkpoints write only
+/// the journal: the cache of a large game exceeds a GiB, and rewriting it to add a
+/// few thousand functions takes seconds of memory and disk bandwidth from the game.
+///
 /// Dynamic NRO functions are never recorded, so NRO relocations across runs
 /// cannot poison the cache.
 struct PptcStore {
@@ -2923,6 +3931,9 @@ struct PptcStore {
     id: PptcIdentity,
     image: GuestImage,
     unsaved: Mutex<UnsavedFunctions>,
+    /// Lock-free mirror of `unsaved.len()` so the background checkpointer never
+    /// contends with guest JIT compilation threads when polling.
+    unsaved_count: AtomicUsize,
     /// Background checkpoints written this session.
     checkpoints: AtomicU32,
 }
@@ -2934,6 +3945,7 @@ impl PptcStore {
             id,
             image,
             unsaved: Mutex::new(HashMap::new()),
+            unsaved_count: AtomicUsize::new(0),
             checkpoints: AtomicU32::new(0),
         }
     }
@@ -2944,19 +3956,23 @@ impl PptcStore {
             return;
         }
         let func = Arc::clone(func);
-        let unsaved = UnsavedFunction { func, guest_hash };
-        self.unsaved
-            .lock()
-            .expect("pptc unsaved")
-            .insert(key, unsaved);
+        let unsaved_fn = UnsavedFunction { func, guest_hash };
+        let mut unsaved = self.unsaved.lock().expect("pptc unsaved");
+        unsaved.insert(key, unsaved_fn);
+        self.unsaved_count.store(unsaved.len(), Ordering::Release);
     }
 
     fn unsaved_len(&self) -> usize {
-        self.unsaved.lock().expect("pptc unsaved").len()
+        self.unsaved_count.load(Ordering::Acquire)
     }
 
-    fn map_file(&self) -> Result<memmap2::Mmap, PptcReject> {
-        let file = std::fs::File::open(&self.path).map_err(|error| {
+    /// Where checkpoints go until [`save`](Self::save) moves them to the cache file.
+    fn journal_path(&self) -> PathBuf {
+        self.path.with_extension("new.bin")
+    }
+
+    fn map_file(path: &Path) -> Result<memmap2::Mmap, PptcReject> {
+        let file = std::fs::File::open(path).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 PptcReject::Missing
             } else {
@@ -2970,19 +3986,34 @@ impl PptcStore {
 
     /// Loads the cached functions into `tables`, except those whose guest code is
     /// no longer what they were compiled from (e.g. an enabled `.text` cheat).
-    /// Returns how many were loaded and how many were left out.
+    /// Returns `(total_loaded, tier1_loaded, changed_code)`.
     fn load(
         &self,
         translator: &Translator,
         tables: &JitTables,
-    ) -> Result<(usize, usize), PptcReject> {
-        let mapped = self.map_file()?;
-        let mut records = parse_pptc(&mapped, self.id)?;
+    ) -> Result<(usize, usize, usize), PptcReject> {
+        let journal = Self::map_file(&self.journal_path()).ok();
+        let newer = journal
+            .as_deref()
+            .and_then(|bytes| parse_pptc(bytes, self.id).ok())
+            .unwrap_or_default();
+        let mapped = Self::map_file(&self.path);
+        let cached = mapped
+            .as_ref()
+            .map_or_else(|_| Ok(Vec::new()), |bytes| parse_pptc(bytes, self.id));
+        let mut records = match (mapped.as_ref().err(), cached) {
+            (None, Ok(cached)) => self.merge(cached, newer),
+            // The last session ended before it could move its journal here.
+            _ if !newer.is_empty() => newer,
+            (None, Err(reject)) => return Err(reject),
+            (Some(_), _) => return Err(mapped.err().unwrap_or(PptcReject::Missing)),
+        };
         let total = records.len();
         let mut scratch = Vec::new();
         records.retain(|record| {
             self.image.contains(record.pc) && self.is_current(record, &mut scratch)
         });
+        let tier1_loaded = records.iter().filter(|record| record.high_cq).count();
         let items: Vec<(&[u8], u64, bool)> = records
             .iter()
             .map(|record| (record.code, record.guest_size, record.high_cq))
@@ -2990,8 +4021,11 @@ impl PptcStore {
         // SAFETY: `build_fp` verified this file was produced by the exact same
         // binary and ISA, and the trailing XXH3 checksum its bit-exact integrity.
         let funcs = unsafe { translator.load_cached_functions_batch(&items) };
-        let mut l2 = tables.l2.write().expect("jit_l2");
-        l2.reserve(funcs.len());
+        let mut shards: [_; JIT_L2_SHARDS] = std::array::from_fn(|i| tables.l2[i].write());
+        let per_shard_est = funcs.len() / JIT_L2_SHARDS;
+        for shard in &mut shards {
+            shard.reserve(per_shard_est);
+        }
         for (record, func) in records.iter().zip(funcs) {
             // The batch loader does not know where the guest code starts, which an
             // invalidation needs to find functions by the code below their entry.
@@ -3004,11 +4038,12 @@ impl PptcStore {
                 record.high_cq,
             ));
             let key = (record.pc, record.is_thumb);
-            l2.insert(key, Arc::clone(&func));
-            tables.mirror(&l2, key, &func);
+            let shard = &mut shards[jit_l2_shard_index(record.pc)];
+            shard.insert(key, Arc::clone(&func));
+            tables.mirror(shard, key, &func);
         }
-        drop(l2);
-        Ok((records.len(), total - records.len()))
+        drop(shards);
+        Ok((records.len(), tier1_loaded, total - records.len()))
     }
 
     /// Whether guest memory still holds the code `record` was compiled from.
@@ -3019,18 +4054,24 @@ impl PptcStore {
     }
 
     /// [`load`](Self::load), logging the outcome and disposing of files that no
-    /// build can use again. Returns the number of loaded functions and the outcome
-    /// in one word (`loaded` or [`PptcReject::reason`]).
+    /// build can use again. Returns `(loaded, tier1_loaded, outcome)` where
+    /// `outcome` is `"loaded"` or [`PptcReject::reason`].
     fn load_and_report(
         &self,
         translator: &Translator,
         tables: &JitTables,
-    ) -> (usize, &'static str) {
+    ) -> (usize, usize, &'static str) {
         let path = self.path.display();
         let reject = match self.load(translator, tables) {
-            Ok((count, changed_code)) => {
-                tracing::info!(count, changed_code, %path, "loaded native PPTC JIT cache");
-                return (count, "loaded");
+            Ok((count, tier1_loaded, changed_code)) => {
+                tracing::info!(
+                    count,
+                    tier1_loaded,
+                    changed_code,
+                    %path,
+                    "loaded native PPTC JIT cache"
+                );
+                return (count, tier1_loaded, "loaded");
             }
             Err(reject) => reject,
         };
@@ -3065,7 +4106,7 @@ impl PptcStore {
             }
             PptcReject::Corrupt(detail) => self.quarantine(detail),
         }
-        (0, reason)
+        (0, 0, reason)
     }
 
     /// Moves a corrupted or truncated cache file aside (to `*.bin.corrupt.bak`, or
@@ -3085,22 +4126,63 @@ impl PptcStore {
         }
     }
 
-    /// Writes everything compiled since the last save to disk, on top of what the
-    /// file already has. Returns the number of functions now in the file, or
-    /// `None` if there was nothing to save.
+    /// Moves everything compiled since the session began into the cache file. Returns
+    /// the number of functions now in it, or `None` if there was nothing to save.
+    ///
+    /// Rewrites the whole file, so it is for when the game no longer runs. See
+    /// [`write_batch`](Self::write_batch) for what happens if it fails.
+    fn save(&self, abort: &dyn Fn() -> bool) -> std::io::Result<Option<usize>> {
+        let journal = self.journal_path();
+        let has_journal = journal.exists();
+        let count = self.write_batch(
+            &self.path,
+            &[&self.path, &journal],
+            has_journal,
+            false,
+            abort,
+        )?;
+        if has_journal {
+            // Harmless if it stays: everything in it is in the cache file as well.
+            let _ = std::fs::remove_file(&journal);
+        }
+        Ok(count)
+    }
+
+    /// Writes everything compiled since the last checkpoint to the journal, so that
+    /// it survives a crash. Returns the number of functions now in the journal, or
+    /// `None` if there was nothing to write.
+    fn checkpoint(&self, abort: &dyn Fn() -> bool) -> std::io::Result<Option<usize>> {
+        let journal = self.journal_path();
+        self.write_batch(&journal, &[&journal], false, true, abort)
+    }
+
+    /// Replaces the file at `target` by the functions in the files `bases`, oldest
+    /// first, and all unsaved ones. Without unsaved ones, does so only if `always`.
     ///
     /// Holds no lock while working, so guest threads never wait for it. The file
     /// is replaced atomically: if `abort` returns `true` or an error occurs, the
     /// previous one stays and the functions remain unsaved.
-    fn save(&self, abort: &dyn Fn() -> bool) -> std::io::Result<Option<usize>> {
-        let batch = std::mem::take(&mut *self.unsaved.lock().expect("pptc unsaved"));
-        if batch.is_empty() {
+    fn write_batch(
+        &self,
+        target: &Path,
+        bases: &[&Path],
+        always: bool,
+        yield_chunks: bool,
+        abort: &dyn Fn() -> bool,
+    ) -> std::io::Result<Option<usize>> {
+        let batch = {
+            let mut unsaved = self.unsaved.lock().expect("pptc unsaved");
+            let batch = std::mem::take(&mut *unsaved);
+            self.unsaved_count.store(unsaved.len(), Ordering::Release);
+            batch
+        };
+        if batch.is_empty() && !always {
             return Ok(None);
         }
-        let tmp = self.path.with_extension("bin.tmp");
+        let tmp = target.with_extension("tmp");
         let written = self
-            .write_merged(&tmp, &batch, abort)
-            .and_then(|count| std::fs::rename(&tmp, &self.path).map(|()| count));
+            .write_merged(&tmp, bases, &batch, yield_chunks, abort)
+            .and_then(|count| std::fs::rename(&tmp, target).map(|()| count));
         if written.is_err() {
             let _ = std::fs::remove_file(&tmp);
             let mut unsaved = self.unsaved.lock().expect("pptc unsaved");
@@ -3108,28 +4190,37 @@ impl PptcStore {
                 // Anything recorded meanwhile is newer.
                 unsaved.entry(key).or_insert(func);
             }
+            self.unsaved_count.store(unsaved.len(), Ordering::Release);
         }
         written.map(Some)
     }
 
-    /// Streams the current file merged with `batch` to `tmp`: caches reach a GiB,
+    /// Streams the files `bases` merged with `batch` to `tmp`: caches reach a GiB,
     /// too much to hold in memory next to a running game.
     fn write_merged(
         &self,
         tmp: &Path,
+        bases: &[&Path],
         batch: &UnsavedFunctions,
+        yield_chunks: bool,
         abort: &dyn Fn() -> bool,
     ) -> std::io::Result<usize> {
-        if let Some(parent) = self.path.parent() {
+        if let Some(parent) = tmp.parent() {
             std::fs::create_dir_all(parent)?;
         }
         // Unmapped again on return, as Windows cannot replace a mapped file.
-        let mapped = self.map_file().ok();
-        let on_disk = mapped
-            .as_deref()
-            .and_then(|bytes| parse_pptc(bytes, self.id).ok())
-            .unwrap_or_default();
-        let records = self.merge(on_disk, batch);
+        let mapped: Vec<memmap2::Mmap> = bases
+            .iter()
+            .filter_map(|path| Self::map_file(path).ok())
+            .collect();
+        let mut records = Vec::new();
+        for bytes in &mapped {
+            records = self.merge(records, parse_pptc(bytes, self.id).unwrap_or_default());
+        }
+        let records = self.merge(
+            records,
+            batch.iter().map(PptcRecord::from_unsaved).collect(),
+        );
         let count = u32::try_from(records.len()).map_err(std::io::Error::other)?;
 
         let mut file = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(tmp)?);
@@ -3143,8 +4234,13 @@ impl PptcStore {
         put(&self.id.build_fp.to_le_bytes())?;
         put(&count.to_le_bytes())?;
         for (index, record) in records.iter().enumerate() {
-            if index % PPTC_ABORT_CHECK_RECORDS == 0 && abort() {
-                return Err(std::io::ErrorKind::Interrupted.into());
+            if index % PPTC_ABORT_CHECK_RECORDS == 0 {
+                if abort() {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                if yield_chunks && index > 0 {
+                    thread::yield_now();
+                }
             }
             let mut flags = 0;
             if record.is_thumb {
@@ -3168,39 +4264,40 @@ impl PptcStore {
         Ok(records.len())
     }
 
-    /// The records of `on_disk` updated with the functions in `batch`, so shorter
-    /// sessions never shrink the cache. Tier-1 code on disk is not replaced by
-    /// Tier-0 code unless its guest code changed.
+    /// The records of `older` updated with those of `newer`, so shorter sessions
+    /// never shrink the cache. Tier-1 code is not replaced by Tier-0 code unless its
+    /// guest code changed.
     fn merge<'a>(
         &self,
-        mut on_disk: Vec<PptcRecord<'a>>,
-        batch: &'a UnsavedFunctions,
+        mut older: Vec<PptcRecord<'a>>,
+        newer: Vec<PptcRecord<'a>>,
     ) -> Vec<PptcRecord<'a>> {
+        if older.is_empty() || newer.is_empty() {
+            older.extend(newer);
+            return older;
+        }
+        let update: HashMap<(u64, bool), bool> = newer
+            .iter()
+            .map(|record| (record.key(), record.high_cq))
+            .collect();
         let mut scratch = Vec::new();
         let mut superior = HashSet::new();
-        on_disk.retain(|record| {
-            let key = (record.pc, record.is_thumb);
-            let Some(unsaved) = batch.get(&key) else {
+        older.retain(|record| {
+            let Some(&high_cq) = update.get(&record.key()) else {
                 return true;
             };
-            let keep =
-                record.high_cq && !unsaved.func.high_cq() && self.is_current(record, &mut scratch);
+            let keep = record.high_cq && !high_cq && self.is_current(record, &mut scratch);
             if keep {
-                superior.insert(key);
+                superior.insert(record.key());
             }
             keep
         });
-        let new = batch.iter().filter(|(key, _)| !superior.contains(*key));
-        on_disk.extend(new.map(|(&(pc, is_thumb), unsaved)| PptcRecord {
-            pc,
-            guest_start: unsaved.func.guest_start(),
-            guest_size: unsaved.func.guest_size(),
-            guest_hash: unsaved.guest_hash,
-            is_thumb,
-            high_cq: unsaved.func.high_cq(),
-            code: unsaved.func.code_bytes(),
-        }));
-        on_disk
+        older.extend(
+            newer
+                .into_iter()
+                .filter(|record| !superior.contains(&record.key())),
+        );
+        older
     }
 }
 
@@ -3219,6 +4316,23 @@ impl PptcCheckpointPolicy {
         min_functions: PPTC_CHECKPOINT_MIN_FUNCTIONS,
     };
 
+    const WARM: Self = Self {
+        poll: PPTC_CHECKPOINT_POLL,
+        interval: PPTC_WARM_CHECKPOINT_INTERVAL,
+        min_functions: PPTC_WARM_CHECKPOINT_MIN_FUNCTIONS,
+    };
+
+    /// Selects the checkpoint cadence for a session based on whether a warm
+    /// cache is already on disk, avoiding mid-run disk/hash spikes once the
+    /// title is warmed while keeping cold-cache crash recovery responsive.
+    const fn for_session(initial_loaded: usize, is_warm: bool) -> Self {
+        if is_warm || initial_loaded >= PPTC_WARM_CHECKPOINT_LOADED {
+            Self::WARM
+        } else {
+            Self::DEFAULT
+        }
+    }
+
     /// Whether to save now, `since_last` after the previous checkpoint and with
     /// `unsaved` functions compiled since.
     fn is_due(&self, since_last: Duration, unsaved: usize) -> bool {
@@ -3226,8 +4340,8 @@ impl PptcCheckpointPolicy {
     }
 }
 
-/// Low-priority thread that saves the PPTC cache during the run, so a crash or
-/// kill loses little of the compiled code.
+/// Low-priority thread that writes [checkpoints](PptcStore::checkpoint) during the
+/// run, so a crash or kill loses little of the compiled code.
 struct PptcCheckpointer {
     /// Dropped to end the thread.
     running: mpsc::Sender<()>,
@@ -3251,11 +4365,12 @@ impl PptcCheckpointer {
                 let _code_owner = translator;
                 let mut last = Instant::now();
                 while ended.recv_timeout(policy.poll) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    refresh_tier0_hit_epoch();
                     if !policy.is_due(last.elapsed(), store.unsaved_len()) {
                         continue;
                     }
                     let started = Instant::now();
-                    match store.save(&|| stop.load(Ordering::Relaxed)) {
+                    match store.checkpoint(&|| stop.load(Ordering::Relaxed)) {
                         Ok(count) => {
                             store.checkpoints.fetch_add(1, Ordering::Relaxed);
                             tracing::info!(
@@ -3289,48 +4404,110 @@ impl PptcCheckpointer {
 }
 
 /// Lowers the calling background Tier-1 JIT worker thread's OS scheduling
-/// priority so optimizing compiles never starve active guest cores or GPU work.
+/// priority (`SCHED_IDLE` -> `nice +19` fallback on Linux; `THREAD_PRIORITY_LOWEST`
+/// on Windows) so optimizing compiles never starve active guest cores or GPU work.
 fn lower_tier1_thread_priority() {
-    ryujinx_common::system_interop::lower_current_thread_priority();
-    #[cfg(windows)]
-    {
-        const THREAD_PRIORITY_LOWEST: i32 = -2;
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetCurrentThread() -> isize;
-            fn SetThreadPriority(thread: isize, priority: i32) -> i32;
-        }
-        // SAFETY: `GetCurrentThread` returns a pseudo-handle for the calling thread.
-        unsafe {
-            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-        }
-    }
+    ryujinx_common::system_interop::lower_tier1_thread_priority();
 }
 
 /// Foreground Tier-0 compiles running at once that make a Tier-1 worker step
 /// aside; one at a time leaves enough host cores for both.
 const TIER1_BUSY_TIER0_COMPILES: u32 = 2;
-/// Most 1 ms pauses a Tier-1 worker takes per function on their account.
-const TIER1_MAX_BUSY_PAUSES: u32 = 4;
+/// Most 1 ms pauses a Tier-1 worker takes per function in steady state.
+const TIER1_MAX_BUSY_PAUSES: u32 = 8;
+/// Reduced 1 ms pause cap while cold-starting or draining a deep Tier-1 backlog
+/// so Tier-1 catchup is not starved by steady cold-boot Tier-0 traffic.
+const TIER1_COLD_MAX_BUSY_PAUSES: u32 = 2;
 
-/// Spawn background Tier-1 optimizing JIT compiler workers sharing `rx`.
+/// Determine `(spawn_workers, steady_workers)` for the background Tier-1 pool.
+///
+/// In steady state (`!cold_start`), `<= 8`-thread hosts run 1 worker so Switch 2's
+/// 6 guest cores and GPU thread are never oversubscribed (`W7D`). During a cold
+/// PPTC start (`cold_start`, e.g. `missing` or `stale-build`), `6..=8`-thread
+/// hosts temporarily run 2 workers so hot worker/decompression loops promote
+/// before exhausting fixed guest pools; the extra catchup worker exits cleanly
+/// once cold-start finishes.
+const fn tier1_worker_counts(host_threads: usize, cold_start: bool) -> (usize, usize) {
+    let steady = if host_threads <= 8 {
+        1
+    } else if host_threads <= 16 {
+        2
+    } else {
+        3
+    };
+    let spawn = if cold_start && host_threads >= 6 && host_threads <= 8 {
+        2
+    } else {
+        steady
+    };
+    (spawn, steady)
+}
+
+/// Whether Tier-1 workers may compile at full speed instead of leaving the host's
+/// cores to the game.
+///
+/// A deep backlog alone is not a reason on constrained hosts: gameplay that keeps
+/// finding warm code can sustain one for minutes, and lifting the limit for it
+/// means that there is none.
+const fn tier1_may_burst(host_threads: usize, phase: Tier1Phase, pending_backlog: usize) -> bool {
+    match phase {
+        Tier1Phase::ColdStart => true,
+        Tier1Phase::WarmBoot | Tier1Phase::Steady => {
+            host_threads > TIER1_CONSTRAINED_HOST_THREADS && pending_backlog >= TIER1_DEEP_BACKLOG
+        }
+    }
+}
+
+/// Shortest and longest pause of a paced Tier-1 worker after a compile.
+const TIER1_PAUSE_MIN: Duration = Duration::from_millis(50);
+const TIER1_PAUSE_MAX: Duration = Duration::from_millis(2000);
+/// Duty-cycle multiplier on constrained warm hosts (`compile_time * 29`, ~3.3%
+/// of one core, leaving the host cores for active guest/GPU execution).
+const TIER1_PAUSE_MULTIPLIER: u32 = 29;
+
+/// How long a Tier-1 worker pauses after a compile that took `compile_time`, so
+/// that on constrained warm hosts it uses at most ~3.3% of one core.
+fn tier1_pause(host_threads: usize, may_burst: bool, compile_time: Duration) -> Duration {
+    if host_threads > TIER1_CONSTRAINED_HOST_THREADS || may_burst {
+        Duration::ZERO
+    } else {
+        compile_time
+            .saturating_mul(TIER1_PAUSE_MULTIPLIER)
+            .clamp(TIER1_PAUSE_MIN, TIER1_PAUSE_MAX)
+    }
+}
+
+/// Determine `(busy_tier0_threshold, max_busy_pauses)` for a Tier-1 worker
+/// stepping aside during concurrent foreground Tier-0 compiles.
+const fn tier1_busy_pause_policy(host_threads: usize, may_burst: bool) -> (u32, u32) {
+    if may_burst {
+        (TIER1_BUSY_TIER0_COMPILES, TIER1_COLD_MAX_BUSY_PAUSES)
+    } else if host_threads <= TIER1_CONSTRAINED_HOST_THREADS {
+        (1, TIER1_MAX_BUSY_PAUSES)
+    } else {
+        (TIER1_BUSY_TIER0_COMPILES, TIER1_MAX_BUSY_PAUSES)
+    }
+}
+
+/// Spawn background Tier-1 optimizing JIT compiler workers draining `queue`
+/// highest-hit-count-first.
 fn spawn_tier1_workers(
     translator: &Arc<Translator>,
     jit: &JitTables,
     stop: &Arc<AtomicBool>,
     is_64bit: bool,
     read: &(impl Fn(u64) -> Option<u32> + Clone + Send + 'static),
-    rx: mpsc::Receiver<(u64, bool)>,
+    queue: &Arc<Tier1Queue>,
 ) -> Vec<JoinHandle<()>> {
-    let rx = Arc::new(Mutex::new(rx));
-    // Cap at 3 low-priority background optimizing workers so foreground guest
-    // cores and integrated/discrete GPU drivers retain full boost TDP & L3 cache.
-    // Rounded so a 6-thread host (6 cores without SMT) already gets 2.
-    let worker_count =
-        std::thread::available_parallelism().map_or(1, |n| ((n.get() + 2) / 4).clamp(1, 3));
+    // Size background Tier-1 optimizing workers to avoid oversubscribing <= 8-thread
+    // hosts in steady state while allowing a temporary 2nd catchup worker on 6..=8
+    // thread hosts during cold PPTC starts (`stale-build` / `missing`).
+    let host_threads = jit.tier1_pacing.host_threads;
+    let (worker_count, steady_workers) =
+        tier1_worker_counts(host_threads, jit.tier1_pacing.is_cold_start());
     (0..worker_count)
         .filter_map(|idx| {
-            let rx = Arc::clone(&rx);
+            let queue = Arc::clone(queue);
             let translator = Arc::clone(translator);
             let jit = jit.clone();
             let stop = Arc::clone(stop);
@@ -3339,37 +4516,67 @@ fn spawn_tier1_workers(
                 .name(format!("JIT.Tier1.{idx}"))
                 .spawn(move || {
                     lower_tier1_thread_priority();
+                    let pacing = &jit.tier1_pacing;
                     loop {
                         if stop.load(Ordering::Acquire) {
                             break;
                         }
-                        let item = {
-                            let guard = rx.lock().expect("tier1_rx");
-                            guard.recv_timeout(Duration::from_millis(50))
-                        };
-                        let (pc, is_thumb) = match item {
-                            Ok(req) => req,
-                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        };
-                        if stop.load(Ordering::Acquire) {
+                        let checkpoints = jit
+                            .pptc
+                            .as_ref()
+                            .map_or(0, |store| store.checkpoints.load(Ordering::Relaxed));
+                        pacing.maybe_finish_cold_start(
+                            jit.pptc.is_some(),
+                            checkpoints,
+                            pacing.elapsed(),
+                        );
+                        if idx >= steady_workers && !pacing.is_cold_start() {
+                            tracing::debug!(
+                                worker = idx,
+                                "retiring cold-start catchup Tier-1 worker"
+                            );
                             break;
                         }
-                        // Step aside while several guest cores compile cold code at
-                        // once (boot, level loads), but only briefly: gameplay that
-                        // keeps finding new code must not hold back the optimizer.
-                        for _ in 0..TIER1_MAX_BUSY_PAUSES {
+                        if pacing.warm_budget_exhausted() {
+                            tracing::debug!(
+                                worker = idx,
+                                "retiring Tier-1 worker after warm budget exhausted"
+                            );
+                            break;
+                        }
+                        let (pc, is_thumb) = match queue.pop_timeout(Duration::from_millis(50)) {
+                            Tier1Pop::Item(req) => {
+                                pacing.on_dequeued();
+                                req
+                            }
+                            Tier1Pop::Timeout => continue,
+                            Tier1Pop::Closed => break,
+                        };
+                        if stop.load(Ordering::Acquire) || pacing.warm_budget_exhausted() {
+                            break;
+                        }
+                        // Step aside while foreground guest cores compile cold
+                        // code at once (boot, level loads), but only briefly:
+                        // gameplay that keeps finding new code must not hold
+                        // back the optimizer.
+                        let (busy_tier0_threshold, max_busy_pauses) = tier1_busy_pause_policy(
+                            host_threads,
+                            pacing.may_burst(pacing.elapsed()),
+                        );
+                        for _ in 0..max_busy_pauses {
                             if ryujinx_common::performance_counter::PerformanceCounter::active_jit_compiles()
-                                < TIER1_BUSY_TIER0_COMPILES
+                                < busy_tier0_threshold
                                 || stop.load(Ordering::Acquire)
                             {
                                 break;
                             }
                             thread::sleep(Duration::from_millis(1));
                         }
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
                         let epoch_before = jit.epoch.load(Ordering::Acquire);
-                        let t1_start = ryujinx_common::performance_counter::perf_prof::enabled()
-                            .then(std::time::Instant::now);
+                        let compile_start = Instant::now();
                         let translated =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 compile_guest_code(
@@ -3381,11 +4588,14 @@ fn spawn_tier1_workers(
                                     &read,
                                 )
                             }));
-                        if let Some(t0) = t1_start {
+                        let elapsed = compile_start.elapsed();
+                        let elapsed_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+                        if ryujinx_common::performance_counter::perf_prof::enabled() {
                             ryujinx_common::performance_counter::perf_prof::record_tier1(
-                                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                                elapsed_ns,
                             );
                         }
+                        pacing.record_compile_ns(elapsed_ns);
                         if let Ok(Ok(compiled)) = translated {
                             let key = (pc, is_thumb);
                             if jit.publish(key, compiled, epoch_before).is_err() {
@@ -3393,6 +4603,18 @@ fn spawn_tier1_workers(
                                 // function may not be affected, so let it ask again.
                                 jit.tier1_queued.lock().expect("tier1_queued").remove(&key);
                             }
+                        }
+                        pacing.on_completed();
+                        if pacing.warm_budget_exhausted() {
+                            break;
+                        }
+                        let pause = tier1_pause(
+                            host_threads,
+                            pacing.may_burst(pacing.elapsed()),
+                            elapsed,
+                        );
+                        if !pause.is_zero() && !stop.load(Ordering::Relaxed) {
+                            queue.sleep_unless_closed(pause);
                         }
                     }
                 })
@@ -3560,9 +4782,14 @@ fn run_coordinator(
         let guest_now_before =
             ryujinx_common::performance_counter::PerformanceCounter::guest_elapsed_nanoseconds();
         let next_deadline_ns = next_service_tick_ns.min(next_preemption_ns);
-        let wait_ns = next_deadline_ns
+        let mut wait_ns = next_deadline_ns
             .saturating_sub(guest_now_before)
-            .clamp(200_000, 2_000_000);
+            .clamp(200_000, 10_000_000);
+        if let Some(cap_dur) = cap {
+            let rem_ns = u64::try_from(cap_dur.saturating_sub(started.elapsed()).as_nanos())
+                .unwrap_or(u64::MAX);
+            wait_ns = wait_ns.min(rem_ns.max(200_000));
+        }
         match coord_wake.wait_next(Duration::from_nanos(wait_ns)) {
             CoordinatorWakeEvent::Spawn(tid) => {
                 if let Some(start) =
@@ -3578,17 +4805,21 @@ fn run_coordinator(
                     kernel.terminate_thread_by_id(tid);
                     let unparks = reconcile_schedule_locked(&mut kernel, &shared.sched_notify);
                     drop(kernel);
-                    unparks.unpark_all();
+                    unparks.finish(&shared.sched_notify);
                 }
             }
             CoordinatorWakeEvent::EventSignaled => {
                 let terminal = shared.exit.lock().expect("exit").is_terminal();
-                if shared.stop.load(Ordering::Acquire) || terminal {
+                if shared.stop.load(Ordering::Acquire)
+                    || terminal
+                    || handles.iter().all(JoinHandle::is_finished)
+                {
                     return false;
                 }
                 let guest_now_ns = ryujinx_common::performance_counter::PerformanceCounter::guest_elapsed_nanoseconds();
                 let run_service_hooks = guest_now_ns >= next_service_tick_ns;
                 if run_service_hooks {
+                    refresh_tier0_hit_epoch();
                     next_service_tick_ns = next_service_tick_ns.saturating_add(service_period_ns);
                     if guest_now_ns.saturating_sub(next_service_tick_ns) > service_period_ns * 4 {
                         next_service_tick_ns = guest_now_ns.saturating_add(service_period_ns);
@@ -3611,7 +4842,7 @@ fn run_coordinator(
                         PendingUnparks::empty()
                     };
                     drop(kernel);
-                    unparks.unpark_all();
+                    unparks.finish(&shared.sched_notify);
                 }
                 if cap.is_some_and(|c| started.elapsed() >= c) {
                     dump_threaded_state(shared);
@@ -3619,6 +4850,7 @@ fn run_coordinator(
                 }
             }
             CoordinatorWakeEvent::Timeout => {
+                refresh_tier0_hit_epoch();
                 let terminal = shared.exit.lock().expect("exit").is_terminal();
                 if shared.stop.load(Ordering::Acquire)
                     || terminal
@@ -3672,11 +4904,11 @@ fn dump_threaded_state(shared: &ThreadedShared) {
     let lines: Vec<String> = {
         let kernel = shared.kernel.lock();
         let pcs = shared.pcs.lock().expect("pcs");
-        let registry = shared.registry.read();
-        let mut tids: Vec<ThreadId> = registry.keys().copied().collect();
-        tids.sort_unstable();
-        let lines = tids
-            .into_iter()
+        let activity = shared.thread_activity.read();
+        let lines = activity
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| slot.as_ref().and_then(|_| ThreadId::try_from(idx).ok()))
             .map(|tid| {
                 let (runnable, terminated, prio, active_core, pref_core, affinity) =
                     kernel.thread(tid).map_or((false, false, 0, 0, 0, 0), |t| {
@@ -3702,7 +4934,7 @@ fn dump_threaded_state(shared: &ThreadedShared) {
                 )
             })
             .collect();
-        drop(registry);
+        drop(activity);
         drop(pcs);
         drop(kernel);
         lines
@@ -4275,8 +5507,10 @@ fn dispatch_should_break(
     false
 }
 
-/// Install the synchronous supervisor-call handler and loop-back-edge
-/// synchronization handler for this thread.
+/// Install the synchronous supervisor-call handler, loop-back-edge
+/// synchronization handler, and (in production fast mode) native call-chaining
+/// target resolver for this thread.
+#[allow(clippy::too_many_arguments)]
 fn install_supervisor_call_handler(
     ctx_ptr: *const NativeContext,
     tid: ThreadId,
@@ -4284,6 +5518,8 @@ fn install_supervisor_call_handler(
     activity: &Arc<ThreadActivityState>,
     shared: &ThreadedShared,
     coord_wake: &Arc<CoordinatorWake>,
+    read: &(impl Fn(u64) -> Option<u32> + Clone + 'static),
+    enable_jit_resolve: bool,
 ) {
     let handler_shared = shared.clone();
     let handler_wake = Arc::clone(coord_wake);
@@ -4307,6 +5543,9 @@ fn install_supervisor_call_handler(
     set_synchronization_handler(Box::new(move || {
         // SAFETY: `ctx` lives on the running thread for the whole `execute` call.
         let ctx = unsafe { &*ctx_ptr };
+        if sync_activity.noop_yields.load(Ordering::Relaxed) != 0 {
+            sync_activity.noop_yields.store(0, Ordering::Relaxed);
+        }
         if sync_shared.stop.load(Ordering::Relaxed) {
             release_held_core(&sync_shared.sched_notify, tid, &sync_activity);
             ctx.stop_running();
@@ -4318,6 +5557,77 @@ fn install_supervisor_call_handler(
             ctx.stop_running();
         }
     }));
+    if enable_jit_resolve && shared.is_64bit {
+        let resolve_shared = shared.clone();
+        let resolve_activity = Arc::clone(activity);
+        let resolve_read = read.clone();
+        let sentinel = return_sentinel(true);
+        set_jit_resolve_handler(Box::new(move |target| {
+            if resolve_shared.stop.load(Ordering::Relaxed)
+                || resolve_shared.pause.load(Ordering::Relaxed)
+                || resolve_activity.sched_flags.load(Ordering::Relaxed) != 0
+                || resolve_activity.held_core.load(Ordering::Relaxed) == NO_HELD_CORE
+                || target == 0
+                || target == sentinel
+                || (target & 3) != 0
+            {
+                return 0;
+            }
+            // SAFETY: `ctx` lives on the running thread for the whole `execute` call.
+            let ctx = unsafe { &*ctx_ptr };
+            if !ctx.get_running() {
+                return 0;
+            }
+            if let Some(ref ft) = resolve_shared.jit.fast {
+                if let Some((func, high_cq)) = ft.get(target) {
+                    if !high_cq {
+                        let hits = ft.record_tier0_hit(target);
+                        if tier1_request_due(hits, resolve_shared.jit.tier1_pacing.promote_hits()) {
+                            queue_tier1_promotion(&resolve_shared, target, false, hits);
+                        }
+                    }
+                    return func as usize as u64;
+                }
+            }
+            if let Some(found) = resolve_shared.jit.find((target, false)) {
+                if !found.high_cq() {
+                    if let Some(ref ft) = resolve_shared.jit.fast {
+                        let hits = ft.record_tier0_hit(target);
+                        if tier1_request_due(hits, resolve_shared.jit.tier1_pacing.promote_hits()) {
+                            queue_tier1_promotion(&resolve_shared, target, false, hits);
+                        }
+                    } else {
+                        queue_tier1_promotion(&resolve_shared, target, false, 1);
+                    }
+                }
+                return found.func() as usize as u64;
+            }
+            let Some(compiled) = compile_tier0_on_miss(
+                target,
+                false,
+                tid,
+                &resolve_activity,
+                &resolve_shared,
+                &resolve_read,
+            ) else {
+                return 0;
+            };
+            if (resolve_activity.held_core.load(Ordering::Relaxed) == NO_HELD_CORE
+                || resolve_activity.sched_flags.load(Ordering::Relaxed) != 0)
+                && (!wait_until_selected_or_stop(
+                    &resolve_activity,
+                    tid,
+                    target,
+                    ctx,
+                    &resolve_shared,
+                ) || !ctx.get_running()
+                    || resolve_shared.stop.load(Ordering::Relaxed))
+            {
+                return 0;
+            }
+            compiled.func() as usize as u64
+        }));
+    }
     let icache_jit = shared.jit.clone();
     set_cache_invalidation_handler(Box::new(move |addr, size| {
         icache_jit.invalidate(addr, addr.saturating_add(size));
@@ -4374,16 +5684,40 @@ fn open_block_trace(is_main: bool) -> Option<std::io::BufWriter<std::fs::File>> 
         })
 }
 
-/// Enqueue `(pc, is_thumb)` for background Tier-1 recompilation without
-/// permanently marking it queued if the bounded channel is temporarily full.
+/// Enqueue `(pc, is_thumb)` for background Tier-1 recompilation prioritized by
+/// its recent per-epoch hit count, marking the `FastJitTable` slot for the
+/// current epoch once queued (or already present) so `tier1_queued` is not
+/// re-locked repeatedly on subsequent Tier-0 calls in the same epoch.
 #[cold]
-fn queue_tier1_promotion(shared: &ThreadedShared, pc: u64, is_thumb: bool) {
-    let mut queued = shared.jit.tier1_queued.lock().expect("tier1_queued");
-    if queued.contains(&(pc, is_thumb)) {
+fn queue_tier1_promotion(shared: &ThreadedShared, pc: u64, is_thumb: bool, hits: u32) {
+    if shared.jit.tier1_pacing.warm_budget_exhausted() {
+        if !is_thumb {
+            if let Some(ref fast) = shared.jit.fast {
+                fast.mark_tier1_queued(pc);
+            }
+        }
         return;
     }
-    if shared.tier1_tx.try_send((pc, is_thumb)).is_ok() {
+    let mut queued = shared.jit.tier1_queued.lock().expect("tier1_queued");
+    if queued.contains(&(pc, is_thumb)) {
+        drop(queued);
+        if !is_thumb {
+            if let Some(ref fast) = shared.jit.fast {
+                fast.mark_tier1_queued(pc);
+            }
+        }
+        return;
+    }
+    let priority = u16::try_from(hits).unwrap_or(u16::MAX);
+    if shared.tier1_queue.try_push(priority, (pc, is_thumb)) {
         queued.insert((pc, is_thumb));
+        drop(queued);
+        if !is_thumb {
+            if let Some(ref fast) = shared.jit.fast {
+                fast.mark_tier1_queued(pc);
+            }
+        }
+        shared.jit.tier1_pacing.on_enqueued();
     }
 }
 
@@ -4414,8 +5748,9 @@ fn lookup_or_translate(
         if let Some(func) = slot.func {
             if !slot.high_cq {
                 slot.hits = slot.hits.wrapping_add(1);
-                if slot.hits > TIER1_PROMOTE_HITS && (slot.hits & TIER1_REFRESH_MASK) == 0 {
-                    if let Ok(l2) = shared.jit.l2.try_read() {
+                let promote_hits = shared.jit.tier1_pacing.promote_hits();
+                if slot.hits > promote_hits && (slot.hits & TIER1_REFRESH_MASK) == 0 {
+                    if let Some(l2) = shared.jit.l2[jit_l2_shard_index(pc)].try_read() {
                         if let Some(upgraded) = l2.get(&(pc, is_thumb)) {
                             if upgraded.high_cq() {
                                 slot.func = Some(upgraded.func());
@@ -4426,8 +5761,8 @@ fn lookup_or_translate(
                         }
                     }
                 }
-                if tier1_request_due(slot.hits) {
-                    queue_tier1_promotion(shared, pc, is_thumb);
+                if tier1_request_due(slot.hits, promote_hits) {
+                    queue_tier1_promotion(shared, pc, is_thumb, slot.hits);
                 }
             }
             return Some((func, slot.guest_size));
@@ -4452,9 +5787,26 @@ fn lookup_l2_or_compile(
     if let Some(found) = shared.jit.find((pc, is_thumb)) {
         return Some(slot.assign(key, &found));
     }
-    // 2. Release our virtual core during cold Tier-0 Cranelift compilation so
+    let func = compile_tier0_on_miss(pc, is_thumb, tid, activity, shared, read)?;
+    Some(slot.assign(key, &func))
+}
+
+/// Deduplicated cold Tier-0 compilation for `(pc, is_thumb)`: releases the
+/// thread's virtual core during Cranelift translation (when user preemption is
+/// enabled), waits if a sibling core is already compiling the same PC, and
+/// publishes the compiled block to L2 + `FastJitTable`.
+#[cold]
+fn compile_tier0_on_miss(
+    pc: u64,
+    is_thumb: bool,
+    tid: ThreadId,
+    activity: &ThreadActivityState,
+    shared: &ThreadedShared,
+    read: &impl Fn(u64) -> Option<u32>,
+) -> Option<Arc<TranslatedFunction>> {
+    // Release our virtual core during cold Tier-0 Cranelift compilation so
     // another thread preempting this core is never blocked by compilation, and
-    // we must re-acquire our virtual core before executing the compiled block.
+    // the caller must re-acquire its virtual core before executing the block.
     // Never release the core if Horizon user-mode preemption is disabled
     // (`TLS[0x100] != 0`), so a higher-priority sibling cannot preempt a
     // spinlock holder mid-compile.
@@ -4481,7 +5833,7 @@ fn lookup_l2_or_compile(
                 // Re-check L2 under coordination before claiming compilation.
                 if let Some(found) = shared.jit.find((pc, is_thumb)) {
                     drop(map);
-                    return Some(slot.assign(key, &found));
+                    return Some(found);
                 }
                 let gate = Arc::new((Mutex::new(false), Condvar::new()));
                 map.insert((pc, is_thumb), Arc::clone(&gate));
@@ -4509,12 +5861,11 @@ fn lookup_l2_or_compile(
         }
     };
 
-    let func = publish_tier0(&shared.jit, (pc, is_thumb), || {
+    publish_tier0(&shared.jit, (pc, is_thumb), || {
         let _jit_guard =
             ryujinx_common::performance_counter::PerformanceCounter::enter_jit_compile();
         translate_catching_panic(shared, pc, is_thumb, read)
-    })?;
-    Some(slot.assign(key, &func))
+    })
 }
 
 /// Park the host thread while deselected by the 4-core Horizon scheduler or
@@ -4613,8 +5964,11 @@ fn run_guest_fast_loop(
             f
         } else if let Some(ft) = fast_table {
             if let Some((f, high_cq)) = ft.get(pc) {
-                if !high_cq && tier1_request_due(ft.record_tier0_hit(pc)) {
-                    queue_tier1_promotion(shared, pc, false);
+                if !high_cq {
+                    let hits = ft.record_tier0_hit(pc);
+                    if tier1_request_due(hits, shared.jit.tier1_pacing.promote_hits()) {
+                        queue_tier1_promotion(shared, pc, false, hits);
+                    }
                 }
                 f
             } else {
@@ -4664,6 +6018,10 @@ fn run_guest_fast_loop(
         local_blocks = local_blocks.wrapping_add(1);
         if local_blocks.trailing_zeros() >= 12 {
             shared.blocks.fetch_add(4096, Ordering::Relaxed);
+            refresh_tier0_hit_epoch();
+            if activity.noop_yields.load(Ordering::Relaxed) != 0 {
+                activity.noop_yields.store(0, Ordering::Relaxed);
+            }
             // A worker that has already executed 4096 guest blocks is clearly
             // running (not starved on startup), so drop it from `unblocked_workers`
             // allowing steady-state `svcSendSyncRequest` to bypass `kernel.lock()`.
@@ -4699,6 +6057,7 @@ fn run_guest_host_thread(
     read: &(impl Fn(u64) -> Option<u32> + Clone + 'static),
     coord_wake: &Arc<CoordinatorWake>,
 ) {
+    ryujinx_common::system_interop::set_guest_core_priority();
     let ctx = NativeContext::new();
     ctx.set_memory_base(shared.memory_base);
     ryujinx_cpu::guest_fault::install(shared.memory_base, shared.addr_space_size);
@@ -4706,15 +6065,21 @@ fn run_guest_host_thread(
 
     let (tid, ipc_buffer, is_main) = (start.tid, start.ipc_buffer, start.is_main);
     let activity = Arc::new(ThreadActivityState::new(ipc_buffer, !is_main));
+    let _ = activity.host_thread.set(thread::current());
+    activity.attach_counter_ptr(ctx.counter_ptr());
     if !is_main {
         shared.unblocked_workers.fetch_add(1, Ordering::AcqRel);
     }
-    // Register in `thread_activity` and `registry` under `kernel.lock()` while
-    // reading `selected_cores`, so `reconcile_schedule_locked` can never race
-    // this thread's initial selection state.
+    // Register in `KThread::host_data` and dense `thread_activity` under
+    // `kernel.lock()` while reading `selected_cores`, so
+    // `reconcile_schedule_locked` can never race this thread's initial state.
     {
         let mut kernel = shared.kernel.lock();
         kernel.attach_wait_result_slot(tid, Arc::clone(&activity.wait_result));
+        kernel.attach_cached_base_prio(tid, Arc::clone(&activity.cached_base_prio));
+        let host_data: Arc<dyn std::any::Any + Send + Sync> =
+            Arc::clone(&activity) as Arc<dyn std::any::Any + Send + Sync>;
+        kernel.attach_thread_host_data(tid, host_data);
         let is_sel = shared.sched_notify.is_selected(tid);
         let act_paused = kernel.thread(tid).is_some_and(|t| t.activity_paused);
         let init_flags = if is_sel { 0 } else { SCHED_FLAG_NOT_SELECTED }
@@ -4725,14 +6090,10 @@ fn run_guest_host_thread(
             };
         activity.sched_flags.store(init_flags, Ordering::Release);
         shared
-            .thread_activity
-            .write()
-            .insert(tid, Arc::clone(&activity));
-        shared.registry.write().insert(tid, thread::current());
+            .sched_notify
+            .insert_activity(tid, Arc::clone(&activity));
         drop(kernel);
     }
-    let ctx_ptr: *const NativeContext = &raw const ctx;
-    install_supervisor_call_handler(ctx_ptr, tid, ipc_buffer, &activity, shared, coord_wake);
 
     let mut l1: Box<[L1CacheEntry; L1_CACHE_SLOTS]> = vec![L1CacheEntry::EMPTY; L1_CACHE_SLOTS]
         .into_boxed_slice()
@@ -4775,6 +6136,18 @@ fn run_guest_host_thread(
         || reg_tripwire.is_some()
         || shadow_active;
 
+    let ctx_ptr: *const NativeContext = &raw const ctx;
+    install_supervisor_call_handler(
+        ctx_ptr,
+        tid,
+        ipc_buffer,
+        &activity,
+        shared,
+        coord_wake,
+        read,
+        !has_diagnostics,
+    );
+
     if !has_diagnostics {
         run_guest_fast_loop(&mut l1, start, track_threads, &ctx, &activity, shared, read);
         release_held_core(&shared.sched_notify, tid, &activity);
@@ -4782,9 +6155,13 @@ fn run_guest_host_thread(
         clear_undefined_handler();
         clear_break_handler();
         clear_cache_invalidation_handler();
+        clear_jit_resolve_handler();
         clear_synchronization_handler();
         clear_supervisor_call_handler();
         retire_guest_thread(shared, tid);
+        if is_main || shared.stop.load(Ordering::Acquire) {
+            coord_wake.notify_event();
+        }
         return;
     }
 
@@ -4898,9 +6275,13 @@ fn run_guest_host_thread(
     clear_undefined_handler();
     clear_break_handler();
     clear_cache_invalidation_handler();
+    clear_jit_resolve_handler();
     clear_synchronization_handler();
     clear_supervisor_call_handler();
     retire_guest_thread(shared, tid);
+    if is_main || shared.stop.load(Ordering::Acquire) {
+        coord_wake.notify_event();
+    }
 }
 
 /// Ensure a retiring guest thread is terminated/unscheduled in the kernel,
@@ -4912,9 +6293,21 @@ fn retire_guest_thread(shared: &ThreadedShared, tid: ThreadId) {
         .lock()
         .expect("worker_resources")
         .remove(&tid);
+    // Clean any sharded `0x1A..0x1D` / `0x34` wait BEFORE locking `kernel` (strict lock order).
+    let affected_pi_owner = shared.sync_table.remove_thread_waiter(tid);
     let mut kernel = shared.kernel.lock();
+    if let Some(act) = kernel
+        .thread_host_data(tid)
+        .and_then(|d| d.downcast_ref::<ThreadActivityState>())
+    {
+        act.detach_counter_ptr();
+    }
+    kernel.clear_thread_host_data(tid);
     if kernel.thread(tid).is_some_and(|t| !t.terminated) {
         kernel.terminate_thread_by_id(tid);
+    }
+    if let Some(owner) = affected_pi_owner {
+        kernel.recompute_priority_inheritance(owner);
     }
     if let Some((tls_addr, tag_handle)) = worker_res {
         if tag_handle != 0 {
@@ -4925,15 +6318,16 @@ fn retire_guest_thread(shared: &ThreadedShared, tid: ThreadId) {
     }
     let unparks = reconcile_schedule_locked(&mut kernel, &shared.sched_notify);
     drop(kernel);
-    unparks.unpark_all();
-    let activity = shared.thread_activity.write().remove(&tid);
-    if let Some(act) = activity {
+    unparks.finish(&shared.sched_notify);
+    // Removing under `thread_activity.write()` also acts as a full barrier for
+    // any concurrent reader calling `zero_jit_counter` before `ctx` drops.
+    if let Some(act) = shared.sched_notify.remove_activity(tid) {
+        act.detach_counter_ptr();
         act.terminated.store(true, Ordering::Release);
         if act.counted_unblocked.swap(false, Ordering::AcqRel) {
             shared.unblocked_workers.fetch_sub(1, Ordering::AcqRel);
         }
     }
-    let _ = shared.registry.write().remove(&tid);
     let _ = shared.pcs.lock().expect("pcs").remove(&tid);
     let _ = shared.thread_regs.lock().expect("thread_regs").remove(&tid);
     let _ = shared
@@ -5202,6 +6596,19 @@ fn read_blocking_svc_timeout(svc: u32, ctx: &NativeContext, is_64bit: bool) -> i
     }
 }
 
+/// Nanosecond threshold (`2^60` ns, ~36.5 years) at or above which positive
+/// guest wait timeouts (e.g. `i64::MAX` sentinels) are effectively infinite and
+/// skip `KTimeManager` timer scheduling.
+const SENTINEL_INFINITE_TIMEOUT_NS: i64 = 1i64 << 60;
+
+/// Returns `true` iff `timeout` is a positive finite nanosecond timeout that
+/// should be registered with `KTimeManager` (excluding `<= 0` and sentinel
+/// values `>= 2^60` ns such as `i64::MAX`).
+#[inline]
+const fn is_finite_timeout(timeout: i64) -> bool {
+    timeout > 0 && timeout < SENTINEL_INFINITE_TIMEOUT_NS
+}
+
 fn cpu_prof_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("RYUJINX_CPU_PROF").is_some())
@@ -5209,12 +6616,15 @@ fn cpu_prof_enabled() -> bool {
 
 static CPU_PROF_SVC_CNT: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
 static CPU_PROF_SVC_NS: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
+static CPU_PROF_SVC_PARK_BY_SVC_NS: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
 static CPU_PROF_SVC_LOCK_NS: AtomicU64 = AtomicU64::new(0);
 static CPU_PROF_SVC_BODY_NS: AtomicU64 = AtomicU64::new(0);
 static CPU_PROF_SVC_PARK_NS: AtomicU64 = AtomicU64::new(0);
 static CPU_PROF_IPC_YIELD_SLEEP: AtomicU64 = AtomicU64::new(0);
 static CPU_PROF_JIT_EXEC_NS: AtomicU64 = AtomicU64::new(0);
 static CPU_PROF_CORE_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+static CPU_PROF_SCHED_PARK_NS: AtomicU64 = AtomicU64::new(0);
+static CPU_PROF_SLOT_HANDOFF_NS: AtomicU64 = AtomicU64::new(0);
 
 #[allow(clippy::cast_precision_loss)]
 fn dump_cpu_prof() {
@@ -5234,22 +6644,40 @@ fn dump_cpu_prof() {
     let park_ms = CPU_PROF_SVC_PARK_NS.load(Ordering::Relaxed) as f64 / 1e6;
     let jit_ms = CPU_PROF_JIT_EXEC_NS.load(Ordering::Relaxed) as f64 / 1e6;
     let cwait_ms = CPU_PROF_CORE_WAIT_NS.load(Ordering::Relaxed) as f64 / 1e6;
+    let sched_park_ms = CPU_PROF_SCHED_PARK_NS.load(Ordering::Relaxed) as f64 / 1e6;
+    let slot_handoff_ms = CPU_PROF_SLOT_HANDOFF_NS.load(Ordering::Relaxed) as f64 / 1e6;
     let ipc_ys = CPU_PROF_IPC_YIELD_SLEEP.load(Ordering::Relaxed);
     let (sem_y, sem_f) = ryujinx_graphics_gpu::engine::gpfifo::gpfifo_device::diag_sem_stats();
     eprintln!(
-        "[prof-cpu-detail] jit_exec={jit_ms:.1}ms core_wait={cwait_ms:.1}ms | svcs={total_svc}({:.1}ms: lock={lock_ms:.1}ms body={body_ms:.1}ms park={park_ms:.1}ms) ipc_yield_sleep={ipc_ys} | gpfifo_sem[yields={sem_y} force_steps={sem_f}]",
+        "[prof-cpu-detail] jit_exec={jit_ms:.1}ms core_wait={cwait_ms:.1}ms sched_park={sched_park_ms:.1}ms slot_handoff={slot_handoff_ms:.1}ms | svcs={total_svc}(active={:.1}ms: lock={lock_ms:.1}ms body={body_ms:.1}ms park={park_ms:.1}ms) ipc_yield_sleep={ipc_ys} | gpfifo_sem[yields={sem_y} force_steps={sem_f}]",
         total_svc_ns as f64 / 1e6,
     );
-    let mut top: Vec<(usize, u64, u64)> = (0..128)
+    let mut top: Vec<(usize, u64, u64, u64)> = (0..128)
         .filter_map(|i| {
             let c = CPU_PROF_SVC_CNT[i].load(Ordering::Relaxed);
-            (c > 0).then_some((i, c, CPU_PROF_SVC_NS[i].load(Ordering::Relaxed)))
+            (c > 0).then_some((
+                i,
+                c,
+                CPU_PROF_SVC_NS[i].load(Ordering::Relaxed),
+                CPU_PROF_SVC_PARK_BY_SVC_NS[i].load(Ordering::Relaxed),
+            ))
         })
         .collect();
     top.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
-    for &(svc, c, ns) in top.iter().take(12) {
+    for &(svc, c, ns, svc_park_ns) in top.iter().take(12) {
         eprintln!(
-            "[prof-cpu-svc]   svc={svc:#04x} count={c} total={:.1}ms avg={:.1}us",
+            "[prof-cpu-svc]   svc={svc:#04x} count={c} active={:.1}ms avg={:.1}us park={:.1}ms",
+            ns as f64 / 1e6,
+            ns as f64 / 1e3 / c.max(1) as f64,
+            svc_park_ns as f64 / 1e6,
+        );
+    }
+    let ipc_top = ryujinx_horizon::sf::server::ipc_prof_snapshot();
+    for &(svc_type, cmd, c, ns) in ipc_top.iter().take(12) {
+        let base = svc_type.split('<').next().unwrap_or(svc_type);
+        let short = base.rsplit("::").next().unwrap_or(base);
+        eprintln!(
+            "[prof-cpu-ipc]   svc={short} cmd={cmd} count={c} active={:.1}ms avg={:.1}us",
             ns as f64 / 1e6,
             ns as f64 / 1e3 / c.max(1) as f64,
         );
@@ -5329,6 +6757,48 @@ const fn is_in_kernel_wait(thread: &KThread) -> bool {
     thread.sched_state.low() == ThreadSchedState::PAUSED.low()
 }
 
+/// Lock-free no-op fast path for `svcSetThreadPriority` (`0x0D`) covering both
+/// `SELF_THREAD_HANDLE` and all real process thread handles. Re-validates the
+/// handle after reading `cached_base_priority` for linearizability against a
+/// concurrent `CloseHandle`.
+#[inline]
+fn try_fast_set_thread_priority(
+    shared: &ThreadedShared,
+    tid: ThreadId,
+    ctx: &NativeContext,
+) -> bool {
+    #[allow(clippy::cast_possible_truncation)]
+    let raw_handle = (ctx.get_x(0) & 0xFFFF_FFFF) as u32;
+    let handle = i32::from_ne_bytes(raw_handle.to_ne_bytes());
+    let new_prio = if shared.is_64bit {
+        ctx.get_x(1)
+    } else {
+        ctx.get_x(1) & 0xFFFF_FFFF
+    };
+    if new_prio >= ryujinx_kernel::threading::PRIORITIES_COUNT as u64 {
+        return false;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let prio_usize = new_prio as usize;
+    #[allow(clippy::cast_possible_truncation)]
+    let prio_u8 = new_prio as u8;
+    let allowed = shared.allowed_thread_prios_mask;
+    if allowed != 0 && ((allowed >> prio_usize) & 1) == 0 {
+        return false;
+    }
+    let is_self = handle == ryujinx_kernel::process::SELF_THREAD_HANDLE;
+    let target_tid = if is_self {
+        Some(tid)
+    } else {
+        shared.sync_table.resolve_thread_handle(raw_handle)
+    };
+    let Some(target_tid) = target_tid else {
+        return false;
+    };
+    shared.sync_table.cached_base_priority(target_tid) == Some(prio_u8)
+        && (is_self || shared.sync_table.resolve_thread_handle(raw_handle) == Some(target_tid))
+}
+
 /// Service one SVC on a host thread: run it through the full [`handle_svc`]
 /// machinery under the minimal required shared locks, spawn host threads for
 /// any newly-started guest threads, then reconcile host-thread park state with
@@ -5397,7 +6867,12 @@ fn service_threaded_svc(
     let is_sync_wait = svc == ryujinx_kernel::kernel::svc::WAIT_SYNCHRONIZATION;
     let is_readonly_nonblocking_svc = matches!(
         svc,
-        ryujinx_kernel::kernel::svc::GET_SYSTEM_TICK
+        ryujinx_kernel::kernel::svc::SET_HEAP_SIZE
+            | ryujinx_kernel::kernel::svc::SET_MEMORY_PERMISSION
+            | ryujinx_kernel::kernel::svc::SET_MEMORY_ATTRIBUTE
+            | ryujinx_kernel::kernel::svc::MAP_MEMORY
+            | ryujinx_kernel::kernel::svc::UNMAP_MEMORY
+            | ryujinx_kernel::kernel::svc::GET_SYSTEM_TICK
             | ryujinx_kernel::kernel::svc::GET_CURRENT_PROCESSOR_NUMBER
             | ryujinx_kernel::kernel::svc::GET_THREAD_ID
             | ryujinx_kernel::kernel::svc::GET_PROCESS_ID
@@ -5406,11 +6881,27 @@ fn service_threaded_svc(
             | ryujinx_kernel::kernel::svc::GET_THREAD_PRIORITY
             | ryujinx_kernel::kernel::svc::GET_THREAD_CORE_MASK
             | ryujinx_kernel::kernel::svc::OUTPUT_DEBUG_STRING
+            | ryujinx_kernel::kernel::svc::MAP_PHYSICAL_MEMORY_UNSAFE
+            | ryujinx_kernel::kernel::svc::UNMAP_PHYSICAL_MEMORY_UNSAFE
+            | ryujinx_kernel::kernel::svc::MAP_PHYSICAL_MEMORY
+            | ryujinx_kernel::kernel::svc::UNMAP_PHYSICAL_MEMORY
+            | ryujinx_kernel::kernel::svc::SET_UNSAFE_LIMIT
+            | ryujinx_kernel::kernel::svc::FLUSH_ENTIRE_DATA_CACHE
+            | ryujinx_kernel::kernel::svc::FLUSH_DATA_CACHE
+            | ryujinx_kernel::kernel::svc::FLUSH_PROCESS_DATA_CACHE
+            | ryujinx_kernel::kernel::svc::SET_GPU_MEMORY_ATTRIBUTE
+            | ryujinx_kernel::kernel::svc::MAP_INSECURE_MEMORY
+            | ryujinx_kernel::kernel::svc::UNMAP_INSECURE_MEMORY
     );
-    // High-frequency kernel-only SVCs that never touch `ServerManager` or `ExitState`.
+    // High-frequency kernel-only SVCs that never touch `ServerManager`, `space`, or `exit`.
     let is_kernel_only_regs_svc = matches!(
         svc,
-        ryujinx_kernel::kernel::svc::SLEEP_THREAD
+        ryujinx_kernel::kernel::svc::SET_HEAP_SIZE
+            | ryujinx_kernel::kernel::svc::SET_MEMORY_PERMISSION
+            | ryujinx_kernel::kernel::svc::SET_MEMORY_ATTRIBUTE
+            | ryujinx_kernel::kernel::svc::MAP_MEMORY
+            | ryujinx_kernel::kernel::svc::UNMAP_MEMORY
+            | ryujinx_kernel::kernel::svc::SLEEP_THREAD
             | ryujinx_kernel::kernel::svc::RESET_SIGNAL
             | ryujinx_kernel::kernel::svc::SIGNAL_EVENT
             | ryujinx_kernel::kernel::svc::CLEAR_EVENT
@@ -5422,7 +6913,18 @@ fn service_threaded_svc(
             | ryujinx_kernel::kernel::svc::SET_THREAD_PRIORITY
             | ryujinx_kernel::kernel::svc::GET_THREAD_CORE_MASK
             | ryujinx_kernel::kernel::svc::SET_THREAD_CORE_MASK
+            | ryujinx_kernel::kernel::svc::MAP_PHYSICAL_MEMORY_UNSAFE
+            | ryujinx_kernel::kernel::svc::UNMAP_PHYSICAL_MEMORY_UNSAFE
+            | ryujinx_kernel::kernel::svc::MAP_PHYSICAL_MEMORY
+            | ryujinx_kernel::kernel::svc::UNMAP_PHYSICAL_MEMORY
+            | ryujinx_kernel::kernel::svc::SET_UNSAFE_LIMIT
             | ryujinx_kernel::kernel::svc::SYNCHRONIZE_PREEMPTION_STATE
+            | ryujinx_kernel::kernel::svc::FLUSH_ENTIRE_DATA_CACHE
+            | ryujinx_kernel::kernel::svc::FLUSH_DATA_CACHE
+            | ryujinx_kernel::kernel::svc::FLUSH_PROCESS_DATA_CACHE
+            | ryujinx_kernel::kernel::svc::SET_GPU_MEMORY_ATTRIBUTE
+            | ryujinx_kernel::kernel::svc::MAP_INSECURE_MEMORY
+            | ryujinx_kernel::kernel::svc::UNMAP_INSECURE_MEMORY
     );
     let is_kernel_only_mem_svc = matches!(
         svc,
@@ -5468,27 +6970,46 @@ fn service_threaded_svc(
         let core_idx = usize::from(held_core);
         match svc {
             ryujinx_kernel::kernel::svc::SLEEP_THREAD if raw_wait_timeout <= 0 => {
-                let still_selected =
-                    shared.sched_notify.selected_cores[core_idx].load(Ordering::Acquire) == tid;
+                let still_selected = shared.sched_notify.cores[core_idx]
+                    .selected
+                    .load(Ordering::Acquire)
+                    == tid;
                 let is_noop = still_selected
                     && if raw_wait_timeout == 0 {
-                        !shared.sched_notify.core_has_same_prio_sibling[core_idx]
+                        !shared.sched_notify.cores[core_idx]
+                            .has_same_prio_sibling
                             .load(Ordering::Acquire)
                     } else if raw_wait_timeout == -1 {
-                        !shared
-                            .sched_notify
-                            .has_unselected_runnable
+                        !shared.sched_notify.cores[core_idx]
+                            .has_eligible_yield_neg1
                             .load(Ordering::Acquire)
                     } else {
-                        shared.sched_notify.core_can_yield_to_any_noop[core_idx]
+                        shared.sched_notify.cores[core_idx]
+                            .can_yield_to_any_noop
                             .load(Ordering::Acquire)
                     };
                 if is_noop {
                     if !shared.is_64bit {
                         zero_a32_tail_regs(ctx, false, 0);
                     }
-                    back_off_noop_yield(my_activity);
-                    record_fast_svc();
+                    let backoff_ns = back_off_noop_yield(
+                        my_activity,
+                        shared.host_contention_tier,
+                        t_svc_total.is_some(),
+                    );
+                    if let Some(t0) = t_svc_total {
+                        let idx = (svc as usize).min(127);
+                        let active_ns = u64::try_from(t0.elapsed().as_nanos())
+                            .unwrap_or(u64::MAX)
+                            .saturating_sub(backoff_ns);
+                        CPU_PROF_SVC_CNT[idx].fetch_add(1, Ordering::Relaxed);
+                        CPU_PROF_SVC_NS[idx].fetch_add(active_ns, Ordering::Relaxed);
+                        if backoff_ns > 0 {
+                            CPU_PROF_SVC_PARK_NS.fetch_add(backoff_ns, Ordering::Relaxed);
+                            CPU_PROF_SVC_PARK_BY_SVC_NS[idx]
+                                .fetch_add(backoff_ns, Ordering::Relaxed);
+                        }
+                    }
                     return;
                 }
             }
@@ -5576,26 +7097,69 @@ fn service_threaded_svc(
                 let address = mask_addr(ctx.get_x(0));
                 let sig_type = (ctx.get_x(1) & 0xFFFF_FFFF) as u32;
                 if address % 4 == 0 {
-                    if sig_type == 0 {
-                        // Dekker SeqCst check: userspace already stored the updated word
-                        // before entering `svcSignalToAddress(Signal)`, and every waiter in
-                        // `svc_wait_for_address` increments the bucket with `SeqCst` before
-                        // reading `*address`.
-                        std::sync::atomic::fence(Ordering::SeqCst);
-                        let bucket =
-                            ryujinx_kernel::threading::address_arbiter::arbiter_bucket_index(
-                                address,
-                            );
-                        if shared.arbiter_bucket_counts[bucket].load(Ordering::SeqCst) == 0 {
-                            ctx.set_x(0, 0);
-                            zero_a32_tail_regs(ctx, shared.is_64bit, 1);
-                            record_fast_svc();
-                            return;
+                    let bucket =
+                        ryujinx_kernel::threading::address_arbiter::arbiter_bucket_index(address);
+                    match sig_type {
+                        0 => {
+                            // Dekker SeqCst check: userspace already stored the updated word
+                            // before entering `svcSignalToAddress(Signal)`, and every waiter in
+                            // `svc_wait_for_address` increments the bucket with `SeqCst` before
+                            // reading `*address`.
+                            std::sync::atomic::fence(Ordering::SeqCst);
+                            if shared.arbiter_bucket_counts[bucket].load(Ordering::SeqCst) == 0 {
+                                ctx.set_x(0, 0);
+                                zero_a32_tail_regs(ctx, shared.is_64bit, 1);
+                                record_fast_svc();
+                                return;
+                            }
                         }
-                    } else if sig_type == 1 || sig_type == 2 {
-                        let expected = (ctx.get_x(2) & 0xFFFF_FFFF) as u32;
-                        if let Some(observed) = shared.memory_view.atomic_load_u32(address) {
-                            if observed != expected {
+                        1 => {
+                            // `SignalAndIncrementIfEqual`: Dekker-safe lock-free CAS when no
+                            // waiters are registered on `bucket`.
+                            let expected = (ctx.get_x(2) & 0xFFFF_FFFF) as u32;
+                            if shared.arbiter_bucket_counts[bucket].load(Ordering::Relaxed) == 0 {
+                                match shared.memory_view.atomic_compare_exchange_u32(
+                                    address,
+                                    expected,
+                                    expected.wrapping_add(1),
+                                ) {
+                                    Some(Ok(_)) => {
+                                        // Pairs with `begin_arbiter_wait_check`'s
+                                        // `fetch_add(SeqCst) + fence(SeqCst)`
+                                        // before reading `*address`.
+                                        std::sync::atomic::fence(Ordering::SeqCst);
+                                        if shared.arbiter_bucket_counts[bucket]
+                                            .load(Ordering::SeqCst)
+                                            == 0
+                                        {
+                                            ctx.set_x(0, 0);
+                                            zero_a32_tail_regs(ctx, shared.is_64bit, 1);
+                                            record_fast_svc();
+                                            return;
+                                        }
+                                        // A waiter arrived concurrently; the increment
+                                        // already succeeded, so fall through to
+                                        // `SyncTable` as `Signal` (`0`).
+                                        ctx.set_x(1, 0);
+                                    }
+                                    Some(Err(_)) => {
+                                        let code = u64::from(u32::from_ne_bytes(
+                                            ryujinx_horizon_common::kernel_result::INVALID_STATE
+                                                .error_code()
+                                                .to_ne_bytes(),
+                                        ));
+                                        ctx.set_x(0, code);
+                                        zero_a32_tail_regs(ctx, shared.is_64bit, 1);
+                                        record_fast_svc();
+                                        return;
+                                    }
+                                    None => {}
+                                }
+                            } else if shared
+                                .memory_view
+                                .atomic_load_u32(address)
+                                .is_some_and(|observed| observed != expected)
+                            {
                                 let code = u64::from(u32::from_ne_bytes(
                                     ryujinx_horizon_common::kernel_result::INVALID_STATE
                                         .error_code()
@@ -5607,6 +7171,25 @@ fn service_threaded_svc(
                                 return;
                             }
                         }
+                        2 => {
+                            let expected = (ctx.get_x(2) & 0xFFFF_FFFF) as u32;
+                            if shared
+                                .memory_view
+                                .atomic_load_u32(address)
+                                .is_some_and(|observed| observed != expected)
+                            {
+                                let code = u64::from(u32::from_ne_bytes(
+                                    ryujinx_horizon_common::kernel_result::INVALID_STATE
+                                        .error_code()
+                                        .to_ne_bytes(),
+                                ));
+                                ctx.set_x(0, code);
+                                zero_a32_tail_regs(ctx, shared.is_64bit, 1);
+                                record_fast_svc();
+                                return;
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -5646,8 +7229,73 @@ fn service_threaded_svc(
                     }
                 }
             }
+            ryujinx_kernel::kernel::svc::SET_THREAD_PRIORITY => {
+                if try_fast_set_thread_priority(shared, tid, ctx) {
+                    ctx.set_x(0, 0);
+                    zero_a32_tail_regs(ctx, shared.is_64bit, 1);
+                    record_fast_svc();
+                    return;
+                }
+            }
+            _ if ProcessMemoryHandle::is_decoupled_memory_svc(svc) => {
+                if let Some(ref mem) = shared.process_memory {
+                    let mut guest = ViewGuestContext {
+                        ctx,
+                        view: &shared.memory_view,
+                    };
+                    let handled = if shared.is_64bit {
+                        mem.handle_memory_svc(svc, &mut guest)
+                    } else {
+                        mem.handle_memory_svc_32(svc, &mut guest)
+                    };
+                    if handled {
+                        record_fast_svc();
+                        if my_activity.sched_flags.load(Ordering::Relaxed) != 0
+                            && !wait_until_selected_or_stop(
+                                my_activity,
+                                tid,
+                                ctx.get_x(30),
+                                ctx,
+                                shared,
+                            )
+                        {
+                            ctx.stop_running();
+                        }
+                        return;
+                    }
+                }
+            }
             _ => {}
         }
+    }
+    // 64-shard `SyncTable` path for `0x1A..0x1D` (`ARBITRATE_LOCK`,
+    // `ARBITRATE_UNLOCK`, `WAIT_PROCESS_WIDE_KEY_ATOMIC`,
+    // `SIGNAL_PROCESS_WIDE_KEY`) and `0x34..0x35` (`WAIT_FOR_ADDRESS`,
+    // `SIGNAL_TO_ADDRESS`), strictly obeying lock order
+    // `SyncShard[lo] -> SyncShard[hi] -> kernel.lock()`.
+    if matches!(
+        svc,
+        ryujinx_kernel::kernel::svc::ARBITRATE_LOCK
+            | ryujinx_kernel::kernel::svc::ARBITRATE_UNLOCK
+            | ryujinx_kernel::kernel::svc::WAIT_PROCESS_WIDE_KEY_ATOMIC
+            | ryujinx_kernel::kernel::svc::SIGNAL_PROCESS_WIDE_KEY
+            | ryujinx_kernel::kernel::svc::WAIT_FOR_ADDRESS
+            | ryujinx_kernel::kernel::svc::SIGNAL_TO_ADDRESS
+    ) {
+        service_sharded_sync_svc(
+            svc,
+            ctx,
+            tid,
+            ipc_buffer,
+            my_activity,
+            shared,
+            user_preemption_disabled,
+            svc_permitted_fast,
+            raw_wait_timeout,
+            held_core,
+            t_svc_total,
+        );
+        return;
     }
     if svc == ryujinx_kernel::kernel::svc::GET_CURRENT_PROCESSOR_NUMBER {
         // Mirror C# `Syscall.GetCurrentProcessorNumber` (`Horizon.CurrentThread.CurrentCore`):
@@ -5679,7 +7327,7 @@ fn service_threaded_svc(
                     (false, PendingUnparks::empty())
                 }
             };
-            unparks.unpark_all();
+            unparks.finish(&shared.sched_notify);
             if pinned {
                 shared.sched_notify.notify_all_core_slots();
             }
@@ -5690,12 +7338,38 @@ fn service_threaded_svc(
     }
     // Fast lock-decoupled path for `svcSendSyncRequest` / `WithUserBuffer`
     // (`audren`, `fs`, `nvdrv`, `vi`, `hid`): executes `ServerManager` dispatch
-    // over lock-free `GuestMemoryView` WITHOUT holding `shared.kernel.lock()` or
-    // `shared.space.lock()`, so all sibling Switch 2 cores run synchronization
-    // SVCs concurrently during multi-hundred-microsecond audio/FS/GPU IPCs.
-    if (svc == SVC_SEND_SYNC_REQUEST || svc == SVC_SEND_SYNC_REQUEST_WITH_USER_BUFFER)
-        && !user_preemption_disabled
-    {
+    // over lock-free `GuestMemoryView` with fine-grained per-service locking
+    // and WITHOUT holding `shared.kernel.lock()` or `shared.space.lock()`, so
+    // all Switch 2 cores run independent IPC services and synchronization SVCs
+    // concurrently.
+    if svc == SVC_SEND_SYNC_REQUEST || svc == SVC_SEND_SYNC_REQUEST_WITH_USER_BUFFER {
+        if user_preemption_disabled {
+            let (pinned, unparks) = {
+                let mut kernel = shared.kernel.lock();
+                let pin_core = if usize::from(held_core) < MAX_GUEST_CORES {
+                    usize::from(held_core)
+                } else {
+                    kernel.thread(tid).map_or(0, |t| t.active_core)
+                };
+                if kernel.try_pin_thread(shared.pid, pin_core, tid) {
+                    write_user_interrupt_flag(
+                        shared.memory_base,
+                        shared.addr_space_size,
+                        ipc_buffer,
+                        1,
+                    );
+                    let unparks = reconcile_schedule_locked(&mut kernel, &shared.sched_notify);
+                    drop(kernel);
+                    (true, unparks)
+                } else {
+                    (false, PendingUnparks::empty())
+                }
+            };
+            unparks.finish(&shared.sched_notify);
+            if pinned {
+                shared.sched_notify.notify_all_core_slots();
+            }
+        }
         let mask_addr = |v: u64| if shared.is_64bit { v } else { v & 0xFFFF_FFFF };
         let (ipc_addr, handle) = if svc == SVC_SEND_SYNC_REQUEST_WITH_USER_BUFFER {
             (
@@ -5708,20 +7382,25 @@ fn service_threaded_svc(
                 u32::try_from(ctx.get_x(0) & 0xFFFF_FFFF).unwrap_or(0),
             )
         };
-        // Lend our virtual core slot BEFORE entering `server.lock()` so
-        // multi-hundred-microsecond `audren`/`fs`/`nvdrv` IPCs never stall a
-        // higher-priority guest thread waiting to execute on this core, while
-        // an uncontended call keeps the core without rescheduling.
-        lend_held_core(&shared.sched_notify, tid, my_activity);
+        // Lend our virtual core slot BEFORE IPC dispatch (unless pinned by
+        // user-mode preemption disable) so multi-hundred-microsecond
+        // `audren`/`fs`/`nvdrv` IPCs never stall a higher-priority guest thread
+        // waiting to execute on this core, while an uncontended call keeps the
+        // core without rescheduling.
+        if !user_preemption_disabled {
+            lend_held_core(&shared.sched_notify, tid, my_activity);
+        }
+        // Drop what this host thread read other than for a request, as during startup.
+        let _ = storage_timing::take_read_bytes();
+        let requested_ns = PerformanceCounter::guest_elapsed_nanoseconds();
         let mut outcome = {
-            let mut server = shared.server.lock().expect("server");
             if terminate_chain_enabled() {
                 let space = shared.space.lock().expect("space");
                 maybe_dump_terminate_chain(ctx, &space, ipc_addr);
             }
             let invalidate = |s: u64, e: u64| shared.jit.invalidate(s, e);
             let outcome = dispatch_send_sync_request_threaded(
-                &mut server,
+                &shared.server,
                 &shared.kernel,
                 shared.pid,
                 &shared.memory_view,
@@ -5730,14 +7409,27 @@ fn service_threaded_svc(
                 Some(&shared.dynamic_code_ranges),
                 Some(&invalidate),
             );
-            drop(server);
             if outcome.result == 0xF601 && svc_trace_enabled() {
                 let space = shared.space.lock().expect("space");
                 dump_unrouted_request(ctx, &space, handle);
             }
             outcome
         };
-        reclaim_lent_core(&shared.sched_notify, tid, my_activity);
+        if !user_preemption_disabled {
+            reclaim_lent_core(&shared.sched_notify, tid, my_activity);
+        }
+        // A guest thread waits as long for its data as it would on a console. The
+        // host is done sooner, which is why games would otherwise stream faster than
+        // their worker threads were meant to keep up with.
+        if outcome.defer_wait_event.is_none() {
+            let answered_ns = PerformanceCounter::guest_elapsed_nanoseconds();
+            let delay = shared.storage_timing.reply_delay(
+                requested_ns,
+                answered_ns,
+                storage_timing::take_read_bytes(),
+            );
+            outcome.defer_sleep_ns = outcome.defer_sleep_ns.max(delay);
+        }
         ctx.set_x(0, u64::from(outcome.result));
         zero_a32_tail_regs(ctx, shared.is_64bit, 1);
 
@@ -5747,20 +7439,23 @@ fn service_threaded_svc(
         let mut ipc_wait_gen = 0u64;
         let mut raw_ipc_timeout = i64::try_from(outcome.defer_sleep_ns).unwrap_or(i64::MAX);
         let mut ipc_unparks = PendingUnparks::empty();
+        // Direct zero-hop wakeups in `event_signal_hook` (plus `run_coordinator`
+        // fallback when contended) deliver service-event signals without
+        // forcing every post-IPC core to contend on `kernel.lock()`.
         let need_kernel = outcome.defer_wait_event.is_some()
             || outcome.defer_sleep_ns > 0
-            || coord_wake.event_pending.load(Ordering::Acquire)
             || shared.unblocked_workers.load(Ordering::Acquire) > 0;
         if need_kernel {
             let t_lock = cpu_prof_enabled().then(Instant::now);
             let mut kernel = shared.kernel.lock();
-            if let Some(t0) = t_lock {
+            let t_body = t_lock.map(|t0| {
+                let now = Instant::now();
                 CPU_PROF_SVC_LOCK_NS.fetch_add(
-                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    u64::try_from(now.saturating_duration_since(t0).as_nanos()).unwrap_or(u64::MAX),
                     Ordering::Relaxed,
                 );
-            }
-            let t_body = cpu_prof_enabled().then(Instant::now);
+                now
+            });
             if let Some(wait_event) = outcome.defer_wait_event {
                 let timed = outcome.defer_sleep_ns > 0;
                 if kernel.wait_on_readable_event(tid, wait_event.readable(), timed) {
@@ -5779,10 +7474,9 @@ fn service_threaded_svc(
                 && shared.unblocked_workers.load(Ordering::Acquire) > 0
             {
                 if let Some(other_tid) = kernel.other_runnable_on_same_core(tid) {
-                    let other_never_blocked = shared
-                        .thread_activity
-                        .read()
-                        .get(&other_tid)
+                    let other_never_blocked = kernel
+                        .thread_host_data(other_tid)
+                        .and_then(|d| d.downcast_ref::<ThreadActivityState>())
                         .is_none_or(|a| !a.has_blocked_once.load(Ordering::Acquire));
                     if other_never_blocked {
                         CPU_PROF_IPC_YIELD_SLEEP.fetch_add(1, Ordering::Relaxed);
@@ -5797,7 +7491,7 @@ fn service_threaded_svc(
                 if my_activity.counted_unblocked.swap(false, Ordering::AcqRel) {
                     shared.unblocked_workers.fetch_sub(1, Ordering::AcqRel);
                 }
-                if !shared.stop.load(Ordering::Acquire) && raw_ipc_timeout > 0 {
+                if !shared.stop.load(Ordering::Acquire) && is_finite_timeout(raw_ipc_timeout) {
                     schedule_timeout = true;
                     ipc_wait_gen = kernel.current_wait_generation(tid);
                 }
@@ -5816,9 +7510,11 @@ fn service_threaded_svc(
         let deselected = my_activity.sched_flags.load(Ordering::Acquire) != 0;
         // Hand the core over BEFORE unparking whoever runs on it next.
         if blocked_after_ipc || deselected {
-            release_held_core(&shared.sched_notify, tid, my_activity);
+            if let Some(c) = release_held_core(&shared.sched_notify, tid, my_activity) {
+                ipc_unparks.clear_core_notify(c);
+            }
         }
-        ipc_unparks.unpark_all();
+        ipc_unparks.finish(&shared.sched_notify);
         if schedule_timeout {
             let ns = u64::try_from(raw_ipc_timeout).unwrap_or(u64::MAX);
             shared.time_manager.schedule_future_invocation_gen(
@@ -5827,6 +7523,7 @@ fn service_threaded_svc(
                 Duration::from_nanos(ns),
             );
         }
+        let mut svc_park_ns = 0u64;
         if !shared.stop.load(Ordering::Acquire)
             && (blocked_after_ipc
                 || deselected
@@ -5846,10 +7543,8 @@ fn service_threaded_svc(
             let _ = acquire_selected_core_or_park(shared, tid, my_activity);
             my_activity.is_paused.store(false, Ordering::Release);
             if let Some(t0) = t_park {
-                CPU_PROF_SVC_PARK_NS.fetch_add(
-                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                    Ordering::Relaxed,
-                );
+                svc_park_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                CPU_PROF_SVC_PARK_NS.fetch_add(svc_park_ns, Ordering::Relaxed);
             }
         }
         if shared.stop.load(Ordering::Acquire) || my_activity.terminated.load(Ordering::Acquire) {
@@ -5862,11 +7557,14 @@ fn service_threaded_svc(
         }
         if let Some(t0) = t_svc_total {
             let idx = (svc as usize).min(127);
+            let active_ns = u64::try_from(t0.elapsed().as_nanos())
+                .unwrap_or(u64::MAX)
+                .saturating_sub(svc_park_ns);
             CPU_PROF_SVC_CNT[idx].fetch_add(1, Ordering::Relaxed);
-            CPU_PROF_SVC_NS[idx].fetch_add(
-                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                Ordering::Relaxed,
-            );
+            CPU_PROF_SVC_NS[idx].fetch_add(active_ns, Ordering::Relaxed);
+            if svc_park_ns > 0 {
+                CPU_PROF_SVC_PARK_BY_SVC_NS[idx].fetch_add(svc_park_ns, Ordering::Relaxed);
+            }
         }
         return;
     }
@@ -5886,22 +7584,19 @@ fn service_threaded_svc(
     let mut newly_pinned_in_svc = false;
     let mut ipc_timeout_fixup = None;
     let new_threads: Vec<ThreadId>;
-    let pending_unparks: PendingUnparks;
+    let mut pending_unparks: PendingUnparks;
     let guest_signals;
     {
-        // Respect strict global lock order `server -> kernel -> space -> exit`:
-        // only rare SVCs falling through to `handle_svc` lock `server` first.
-        let mut server_guard = (!is_kernel_only_regs_svc && !is_kernel_only_mem_svc)
-            .then(|| shared.server.lock().expect("server"));
         let t_lock = cpu_prof_enabled().then(Instant::now);
         let mut kernel = shared.kernel.lock();
-        if let Some(t0) = t_lock {
+        let t_body = t_lock.map(|t0| {
+            let now = Instant::now();
             CPU_PROF_SVC_LOCK_NS.fetch_add(
-                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                u64::try_from(now.saturating_duration_since(t0).as_nanos()).unwrap_or(u64::MAX),
                 Ordering::Relaxed,
             );
-        }
-        let t_body = cpu_prof_enabled().then(Instant::now);
+            now
+        });
         // Mirror Horizon OS `SyscallHandler.SvcCall` (`SyscallHandler.cs:12-23`)
         // and `KThread.SynchronizePreemptionState` (`KThread.cs:1440-1452`).
         if svc == ryujinx_kernel::kernel::svc::SYNCHRONIZE_PREEMPTION_STATE {
@@ -5969,9 +7664,7 @@ fn service_threaded_svc(
             {
                 let invalidate = |s: u64, e: u64| shared.jit.invalidate(s, e);
                 let mut env = SvcEnv {
-                    server: server_guard
-                        .as_mut()
-                        .expect("server locked for general SVC"),
+                    server: &shared.server,
                     kernel: &mut kernel,
                     tid,
                     space: &mut space,
@@ -6000,8 +7693,9 @@ fn service_threaded_svc(
         blocked_after_svc =
             !terminated_after_svc && kernel.thread(tid).is_some_and(|t| !t.is_runnable());
         entered_wait = !terminated_after_svc && kernel.thread(tid).is_some_and(is_in_kernel_wait);
-        schedule_timeout =
-            entered_wait && !shared.stop.load(Ordering::Acquire) && raw_wait_timeout > 0;
+        schedule_timeout = entered_wait
+            && !shared.stop.load(Ordering::Acquire)
+            && is_finite_timeout(raw_wait_timeout);
         // Capture `wait_gen` under `kernel.lock()`, then register the timer
         // AFTER dropping `kernel.lock()`: even if a concurrent wake races
         // before timer insertion, `wake_threads` advances `wait_generation`
@@ -6029,7 +7723,6 @@ fn service_threaded_svc(
             if my_activity.counted_unblocked.swap(false, Ordering::AcqRel) {
                 shared.unblocked_workers.fetch_sub(1, Ordering::AcqRel);
             }
-            release_held_core(&shared.sched_notify, tid, my_activity);
         }
         pending_unparks = if !is_readonly_nonblocking_svc || newly_pinned_in_svc {
             reconcile_schedule_locked(&mut kernel, &shared.sched_notify)
@@ -6043,16 +7736,19 @@ fn service_threaded_svc(
             );
         }
         drop(kernel);
-        drop(server_guard);
     }
     let deselected = my_activity.sched_flags.load(Ordering::Acquire) != 0;
-    // Release our relinquished/migrated `CoreSlot` BEFORE unparking incoming
-    // threads so direct core handoffs (e.g. `svcSignalToAddress`, `svcArbitrateUnlock`,
-    // `svcSleepThread(0)`) succeed in 1 atomic CAS with zero `CoreSlot` sleep.
-    if deselected {
-        release_held_core(&shared.sched_notify, tid, my_activity);
+    // Release our relinquished/migrated `CoreSlot` strictly AFTER dropping
+    // `kernel.lock()` and BEFORE unparking incoming threads so direct core
+    // handoffs (e.g. `svcSignalToAddress`, `svcWaitForAddress`,
+    // `svcSleepThread(0)`) succeed without holding `kernel.lock()` across
+    // `CoreSlot` notify syscalls.
+    if blocked_after_svc || terminated_after_svc || deselected {
+        if let Some(c) = release_held_core(&shared.sched_notify, tid, my_activity) {
+            pending_unparks.clear_core_notify(c);
+        }
     }
-    pending_unparks.unpark_all();
+    pending_unparks.finish(&shared.sched_notify);
     // GSV doorbells copy syncpoint tables through guest memory, so they run with
     // neither the kernel nor the server locked.
     for doorbell in guest_signals {
@@ -6079,8 +7775,19 @@ fn service_threaded_svc(
     // If a cooperative guest yield (`svcSleepThread(<= 0)`) kept this thread
     // selected (no sibling runnable on its core), back off briefly so polling
     // loops waiting on host GPU/vsync stay polite.
+    let mut svc_park_ns = 0u64;
     if is_yield && !deselected {
-        back_off_noop_yield(my_activity);
+        let backoff_ns = back_off_noop_yield(
+            my_activity,
+            shared.host_contention_tier,
+            t_svc_total.is_some(),
+        );
+        if backoff_ns > 0 {
+            svc_park_ns = svc_park_ns.saturating_add(backoff_ns);
+            CPU_PROF_SVC_PARK_NS.fetch_add(backoff_ns, Ordering::Relaxed);
+        }
+    } else if deselected && my_activity.noop_yields.load(Ordering::Relaxed) != 0 {
+        my_activity.noop_yields.store(0, Ordering::Relaxed);
     }
 
     let needs_core_reacquire = !shared.stop.load(Ordering::Acquire)
@@ -6106,10 +7813,9 @@ fn service_threaded_svc(
         let _ = acquire_selected_core_or_park(shared, tid, my_activity);
         my_activity.is_paused.store(false, Ordering::Release);
         if let Some(t0) = t_park {
-            CPU_PROF_SVC_PARK_NS.fetch_add(
-                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                Ordering::Relaxed,
-            );
+            let park_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            svc_park_ns = svc_park_ns.saturating_add(park_ns);
+            CPU_PROF_SVC_PARK_NS.fetch_add(park_ns, Ordering::Relaxed);
         }
     }
     // If the run stopped while this thread was blocked/parked in an SVC (e.g.
@@ -6163,11 +7869,348 @@ fn service_threaded_svc(
     }
     if let Some(t0) = t_svc_total {
         let idx = (svc as usize).min(127);
+        let active_ns = u64::try_from(t0.elapsed().as_nanos())
+            .unwrap_or(u64::MAX)
+            .saturating_sub(svc_park_ns);
         CPU_PROF_SVC_CNT[idx].fetch_add(1, Ordering::Relaxed);
-        CPU_PROF_SVC_NS[idx].fetch_add(
-            u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
+        CPU_PROF_SVC_NS[idx].fetch_add(active_ns, Ordering::Relaxed);
+        if svc_park_ns > 0 {
+            CPU_PROF_SVC_PARK_BY_SVC_NS[idx].fetch_add(svc_park_ns, Ordering::Relaxed);
+        }
+    }
+}
+
+/// 64-shard `SyncTable` dispatcher for `svcArbitrateLock` (`0x1A`),
+/// `svcArbitrateUnlock` (`0x1B`), `svcWaitProcessWideKeyAtomic` (`0x1C`),
+/// `svcSignalProcessWideKey` (`0x1D`), `svcWaitForAddress` (`0x34`), and
+/// `svcSignalToAddress` (`0x35`).
+///
+/// Strictly enforces lock order `SyncShard[lo] -> SyncShard[hi] -> kernel.lock()`,
+/// bypassing `kernel.lock()` altogether on uncontended unlocks, stale-word locks,
+/// non-blocking arbiter checks, empty arbiter signals, and `0x1D` held-mutex
+/// transfers where `waiter_prio >= owner_prio`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn service_sharded_sync_svc(
+    svc: u32,
+    ctx: &NativeContext,
+    tid: ThreadId,
+    ipc_buffer: u64,
+    my_activity: &Arc<ThreadActivityState>,
+    shared: &ThreadedShared,
+    user_preemption_disabled: bool,
+    svc_permitted: bool,
+    raw_wait_timeout: i64,
+    held_core: u8,
+    t_svc_total: Option<Instant>,
+) {
+    struct ExecSyncHooks<'a> {
+        shared: &'a ThreadedShared,
+        tid: ThreadId,
+        activity: &'a ThreadActivityState,
+        unparks: PendingUnparks,
+        can_block: bool,
+        blocked: bool,
+    }
+
+    impl KernelSyncHooks for ExecSyncHooks<'_> {
+        fn with_kernel(&mut self, f: impl FnOnce(&mut KernelContext)) {
+            let t_lock = cpu_prof_enabled().then(Instant::now);
+            let mut kernel = self.shared.kernel.lock();
+            let t_body = t_lock.map(|t0| {
+                let now = Instant::now();
+                CPU_PROF_SVC_LOCK_NS.fetch_add(
+                    u64::try_from(now.saturating_duration_since(t0).as_nanos()).unwrap_or(u64::MAX),
+                    Ordering::Relaxed,
+                );
+                now
+            });
+            f(&mut kernel);
+            if self.can_block
+                && !self.blocked
+                && kernel.thread(self.tid).is_some_and(|t| !t.is_runnable())
+            {
+                self.blocked = true;
+                self.activity
+                    .has_blocked_once
+                    .store(true, Ordering::Release);
+                if self
+                    .activity
+                    .counted_unblocked
+                    .swap(false, Ordering::AcqRel)
+                {
+                    self.shared.unblocked_workers.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            let more = reconcile_schedule_locked(&mut kernel, &self.shared.sched_notify);
+            self.unparks.merge(more);
+            if let Some(t0) = t_body {
+                CPU_PROF_SVC_BODY_NS.fetch_add(
+                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    Ordering::Relaxed,
+                );
+            }
+            drop(kernel);
+        }
+    }
+
+    if !svc_permitted {
+        shared.exit.lock().expect("exit").svc_error = Some((
+            svc,
+            format!("{:?}", ryujinx_kernel::kernel::SvcError::NotPermitted(svc)),
+        ));
+        shared.stop.store(true, Ordering::Release);
+        shared.sched_notify.notify_all_core_slots();
+        release_held_core(&shared.sched_notify, tid, my_activity);
+        ctx.stop_running();
+        return;
+    }
+
+    // Pin BEFORE acquiring any `SyncShard` so lock order stays `SyncShard -> kernel`.
+    if user_preemption_disabled {
+        let (pinned, unparks) = {
+            let mut kernel = shared.kernel.lock();
+            let pin_core = if usize::from(held_core) < MAX_GUEST_CORES {
+                usize::from(held_core)
+            } else {
+                kernel.thread(tid).map_or(0, |t| t.active_core)
+            };
+            if kernel.try_pin_thread(shared.pid, pin_core, tid) {
+                write_user_interrupt_flag(
+                    shared.memory_base,
+                    shared.addr_space_size,
+                    ipc_buffer,
+                    1,
+                );
+                let unparks = reconcile_schedule_locked(&mut kernel, &shared.sched_notify);
+                drop(kernel);
+                (true, unparks)
+            } else {
+                (false, PendingUnparks::empty())
+            }
+        };
+        unparks.finish(&shared.sched_notify);
+        if pinned {
+            shared.sched_notify.notify_all_core_slots();
+        }
+    }
+
+    if SYNC_WATCH.get().is_some_and(|v| !v.is_empty()) {
+        let space = shared.space.lock().expect("space");
+        sync_watch(svc, ctx, tid, &space);
+    }
+
+    let mask_addr = |v: u64| if shared.is_64bit { v } else { v & 0xFFFF_FFFF };
+    let mut guest = ViewGuestContext {
+        ctx,
+        view: &shared.memory_view,
+    };
+    let can_block = matches!(
+        svc,
+        ryujinx_kernel::kernel::svc::ARBITRATE_LOCK
+            | ryujinx_kernel::kernel::svc::WAIT_PROCESS_WIDE_KEY_ATOMIC
+            | ryujinx_kernel::kernel::svc::WAIT_FOR_ADDRESS
+    );
+    let mut hooks = ExecSyncHooks {
+        shared,
+        tid,
+        activity: my_activity,
+        unparks: PendingUnparks::empty(),
+        can_block,
+        blocked: false,
+    };
+
+    let is_condvar_wait = svc == ryujinx_kernel::kernel::svc::WAIT_PROCESS_WIDE_KEY_ATOMIC;
+    let is_arbiter_wait = svc == ryujinx_kernel::kernel::svc::WAIT_FOR_ADDRESS;
+    let mut entered_wait = false;
+    let mut schedule_timeout = false;
+    let mut svc_wait_gen = 0u64;
+
+    match svc {
+        ryujinx_kernel::kernel::svc::ARBITRATE_LOCK => {
+            #[allow(clippy::cast_possible_truncation)]
+            let owner_handle = (ctx.get_x(0) & 0xFFFF_FFFF) as u32;
+            let address = mask_addr(ctx.get_x(1));
+            #[allow(clippy::cast_possible_truncation)]
+            let requester_tag = (ctx.get_x(2) & 0xFFFF_FFFF) as u32;
+            entered_wait = shared.sync_table.arbitrate_lock(
+                &guest,
+                &mut hooks,
+                tid,
+                owner_handle,
+                address,
+                requester_tag,
+            );
+            ctx.set_x(0, 0);
+            zero_a32_tail_regs(ctx, shared.is_64bit, 1);
+        }
+        ryujinx_kernel::kernel::svc::ARBITRATE_UNLOCK => {
+            let address = mask_addr(ctx.get_x(0));
+            shared
+                .sync_table
+                .arbitrate_unlock(&mut guest, &mut hooks, tid, address);
+            ctx.set_x(0, 0);
+            zero_a32_tail_regs(ctx, shared.is_64bit, 1);
+        }
+        ryujinx_kernel::kernel::svc::WAIT_PROCESS_WIDE_KEY_ATOMIC => {
+            let mutex = mask_addr(ctx.get_x(0));
+            let cond_var = mask_addr(ctx.get_x(1));
+            #[allow(clippy::cast_possible_truncation)]
+            let tag = (ctx.get_x(2) & 0xFFFF_FFFF) as u32;
+            let out = shared.sync_table.condvar_wait(
+                &mut guest,
+                &mut hooks,
+                tid,
+                CondVarWaitRequest {
+                    mutex,
+                    cond_var,
+                    tag,
+                    timeout: raw_wait_timeout,
+                },
+            );
+            ctx.set_x(0, out.result_x0);
+            zero_a32_tail_regs(ctx, shared.is_64bit, 1);
+            entered_wait = out.blocked;
+            schedule_timeout = out.blocked
+                && is_finite_timeout(raw_wait_timeout)
+                && !shared.stop.load(Ordering::Acquire);
+            svc_wait_gen = out.wait_gen;
+        }
+        ryujinx_kernel::kernel::svc::SIGNAL_PROCESS_WIDE_KEY => {
+            let address = mask_addr(ctx.get_x(0));
+            #[allow(clippy::cast_possible_truncation)]
+            let raw_count = (ctx.get_x(1) & 0xFFFF_FFFF) as u32;
+            let count = i32::from_ne_bytes(raw_count.to_ne_bytes());
+            shared
+                .sync_table
+                .condvar_signal(&mut guest, &mut hooks, tid, address, count);
+            ctx.set_x(0, 0);
+            zero_a32_tail_regs(ctx, shared.is_64bit, 1);
+        }
+        ryujinx_kernel::kernel::svc::WAIT_FOR_ADDRESS => {
+            let address = mask_addr(ctx.get_x(0));
+            #[allow(clippy::cast_possible_truncation)]
+            let arb_type = (ctx.get_x(1) & 0xFFFF_FFFF) as u32;
+            let raw_value = if shared.is_64bit {
+                ctx.get_x(2)
+            } else {
+                ctx.get_x(2) & 0xFFFF_FFFF
+            };
+            let out = shared.sync_table.arbiter_wait(
+                &mut guest,
+                &mut hooks,
+                tid,
+                ArbiterWaitRequest {
+                    address,
+                    arb_type,
+                    raw_value,
+                    timeout: raw_wait_timeout,
+                },
+            );
+            ctx.set_x(0, out.result_x0);
+            zero_a32_tail_regs(ctx, shared.is_64bit, 1);
+            entered_wait = out.blocked;
+            schedule_timeout = out.blocked
+                && is_finite_timeout(raw_wait_timeout)
+                && !shared.stop.load(Ordering::Acquire);
+            svc_wait_gen = out.wait_gen;
+        }
+        ryujinx_kernel::kernel::svc::SIGNAL_TO_ADDRESS => {
+            let address = mask_addr(ctx.get_x(0));
+            #[allow(clippy::cast_possible_truncation)]
+            let sig_type = (ctx.get_x(1) & 0xFFFF_FFFF) as u32;
+            #[allow(clippy::cast_possible_truncation)]
+            let raw_value = (ctx.get_x(2) & 0xFFFF_FFFF) as u32;
+            let value = i32::from_ne_bytes(raw_value.to_ne_bytes());
+            #[allow(clippy::cast_possible_truncation)]
+            let raw_count = (ctx.get_x(3) & 0xFFFF_FFFF) as u32;
+            let count = i32::from_ne_bytes(raw_count.to_ne_bytes());
+            let code = shared
+                .sync_table
+                .arbiter_signal(&mut guest, &mut hooks, address, sig_type, value, count);
+            ctx.set_x(0, code);
+            zero_a32_tail_regs(ctx, shared.is_64bit, 1);
+        }
+        _ => {}
+    }
+
+    let deselected = my_activity.sched_flags.load(Ordering::Acquire) != 0;
+    if hooks.blocked || deselected {
+        if let Some(c) = release_held_core(&shared.sched_notify, tid, my_activity) {
+            hooks.unparks.clear_core_notify(c);
+        }
+    }
+    hooks.unparks.finish(&shared.sched_notify);
+    if schedule_timeout && shared.sync_table.current_wake_gen(tid) == svc_wait_gen {
+        let ns = u64::try_from(raw_wait_timeout).unwrap_or(u64::MAX);
+        shared.time_manager.schedule_future_invocation_gen(
+            tid,
+            svc_wait_gen,
+            Duration::from_nanos(ns),
         );
+    }
+
+    let needs_core_reacquire = !shared.stop.load(Ordering::Acquire)
+        && (hooks.blocked
+            || deselected
+            || my_activity.held_core.load(Ordering::Relaxed) == NO_HELD_CORE);
+    let mut svc_park_ns = 0u64;
+    if needs_core_reacquire {
+        let t_park = cpu_prof_enabled().then(Instant::now);
+        if shared.has_used_thread_activity.load(Ordering::Relaxed) {
+            let return_pc = if shared.is_64bit {
+                ctx.get_x(30)
+            } else {
+                ctx.get_x(14) & 0xFFFF_FFFF
+            };
+            *my_activity.snapshot.lock().expect("activity snapshot") =
+                ThreadContextSnapshot::capture(ctx, return_pc, shared.is_64bit);
+        }
+        my_activity.is_paused.store(true, Ordering::Release);
+        let _ = acquire_selected_core_or_park(shared, tid, my_activity);
+        my_activity.is_paused.store(false, Ordering::Release);
+        if let Some(t0) = t_park {
+            svc_park_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            CPU_PROF_SVC_PARK_NS.fetch_add(svc_park_ns, Ordering::Relaxed);
+        }
+    }
+    if shared.stop.load(Ordering::Acquire) || my_activity.terminated.load(Ordering::Acquire) {
+        release_held_core(&shared.sched_notify, tid, my_activity);
+        ctx.stop_running();
+        return;
+    }
+    if entered_wait {
+        if is_arbiter_wait && !schedule_timeout {
+            // Infinite (or sentinel-infinite) `svcWaitForAddress` cannot time
+            // out; the only possible wake is `svcSignalToAddress` (`0`),
+            // avoiding `WaitResultSlot` / `kernel.lock()` traffic on wake.
+            ctx.set_x(0, 0);
+            zero_a32_tail_regs(ctx, shared.is_64bit, 1);
+        } else if is_arbiter_wait {
+            let (result, _) = my_activity.wait_result.take().unwrap_or_else(|| {
+                let mut kernel = shared.kernel.lock();
+                (kernel.take_arbiter_result(tid), 0)
+            });
+            ctx.set_x(0, u64::from(result));
+            zero_a32_tail_regs(ctx, shared.is_64bit, 1);
+        } else if is_condvar_wait {
+            let (result, _) = my_activity.wait_result.take().unwrap_or_else(|| {
+                let mut kernel = shared.kernel.lock();
+                (kernel.take_condvar_result(tid), 0)
+            });
+            ctx.set_x(0, u64::from(result));
+            zero_a32_tail_regs(ctx, shared.is_64bit, 1);
+        }
+    }
+    if let Some(t0) = t_svc_total {
+        let idx = (svc as usize).min(127);
+        let active_ns = u64::try_from(t0.elapsed().as_nanos())
+            .unwrap_or(u64::MAX)
+            .saturating_sub(svc_park_ns);
+        CPU_PROF_SVC_CNT[idx].fetch_add(1, Ordering::Relaxed);
+        CPU_PROF_SVC_NS[idx].fetch_add(active_ns, Ordering::Relaxed);
+        if svc_park_ns > 0 {
+            CPU_PROF_SVC_PARK_BY_SVC_NS[idx].fetch_add(svc_park_ns, Ordering::Relaxed);
+        }
     }
 }
 
@@ -6183,7 +8226,7 @@ fn handle_set_thread_activity_svc(ctx: &NativeContext, tid: ThreadId, shared: &T
     let handle = i32::from_ne_bytes(raw_handle.to_ne_bytes());
     let pause = (ctx.get_x(1) & 0xFFFF_FFFF) != 0;
 
-    let caller_act = shared.thread_activity.read().get(&tid).cloned();
+    let caller_act = shared.sched_notify.get_activity(tid);
     if let Some(ref act) = caller_act {
         release_held_core(&shared.sched_notify, tid, act);
     }
@@ -6211,11 +8254,12 @@ fn handle_set_thread_activity_svc(ctx: &NativeContext, tid: ThreadId, shared: &T
                 return;
             }
         };
-        let target_act = shared.thread_activity.read().get(&target_tid).cloned();
+        let target_act = shared.sched_notify.get_activity(target_tid);
         if let Some(ref act) = target_act {
             if pause {
                 act.sched_flags
                     .fetch_or(SCHED_FLAG_ACTIVITY_PAUSE, Ordering::Release);
+                act.zero_jit_counter();
             } else {
                 act.sched_flags
                     .fetch_and(!SCHED_FLAG_ACTIVITY_PAUSE, Ordering::Release);
@@ -6223,12 +8267,14 @@ fn handle_set_thread_activity_svc(ctx: &NativeContext, tid: ThreadId, shared: &T
         }
         let unparks = reconcile_schedule_locked(&mut kernel, &shared.sched_notify);
         let extra_unpark = if !pause && shared.sched_notify.is_selected(target_tid) {
-            shared.registry.read().get(&target_tid).cloned()
+            target_act
+                .as_ref()
+                .and_then(|act| act.host_thread.get().cloned())
         } else {
             None
         };
         drop(kernel);
-        unparks.unpark_all();
+        unparks.finish(&shared.sched_notify);
         if let Some(handle) = extra_unpark {
             handle.unpark();
         }
@@ -6286,7 +8332,7 @@ fn handle_get_thread_context3_svc(ctx: &NativeContext, tid: ThreadId, shared: &T
         }
     };
 
-    let bytes = shared.thread_activity.read().get(&target_tid).map_or_else(
+    let bytes = shared.sched_notify.get_activity(target_tid).map_or_else(
         || ThreadContextSnapshot::default().to_horizon_bytes(),
         |act| {
             act.snapshot
@@ -7031,7 +9077,7 @@ fn tick_services(shared: &ThreadedShared, run_service_hooks: bool, rotate_preemp
     let _ = kernel.reconcile_sync_waits();
     let unparks = reconcile_schedule_locked(&mut kernel, &shared.sched_notify);
     drop(kernel);
-    unparks.unpark_all();
+    unparks.finish(&shared.sched_notify);
 
     if run_service_hooks {
         let mut mappings = shared.shmem.lock().expect("shmem");
@@ -7080,16 +9126,192 @@ fn try_pin_held_core_if_preemption_disabled(
             (false, PendingUnparks::empty())
         }
     };
-    unparks.unpark_all();
+    unparks.finish(&shared.sched_notify);
     if pinned {
         shared.sched_notify.notify_all_core_slots();
     }
     pinned
 }
 
-/// Attempts to claim a selected but still occupied virtual core before parking
-/// on it.
-const CORE_HANDOFF_SPINS: u32 = 256;
+/// Cooperative host yields attempted after spinning and re-zeroing the outgoing
+/// owner's JIT counter so an OS-preempted owner can release `CoreSlot` without
+/// taking `wait_lock` / `cvar.wait_for`.
+const CORE_HANDOFF_YIELDS: u32 = 2;
+
+/// Re-zero the current `CoreSlot` owner's JIT synchronization counter so any
+/// thread that refilled its counter before observing preemption yields at its
+/// very next back-edge rather than running 16k iterations.
+fn zero_core_slot_owner_counter(shared: &ThreadedShared, slot: &CoreSlot, tid: ThreadId) {
+    let raw_owner = slot.owner_tid.load(Ordering::Acquire);
+    if raw_owner == NO_SELECTED_TID {
+        return;
+    }
+    let owner_tid = raw_owner & !CORE_LENT_FLAG;
+    if owner_tid == tid {
+        return;
+    }
+    let table = shared.thread_activity.read();
+    if let Some(Some(owner_act)) = table.get(owner_tid as usize) {
+        owner_act.zero_jit_counter();
+    }
+    drop(table);
+}
+
+/// Complete a contended `CoreSlot` handoff for `tid` on `core`: spin briefly,
+/// re-zero the outgoing owner's JIT counter early, yield twice so an
+/// OS-preempted owner can finish releasing, and fall back to `wait_lock` +
+/// `cvar.wait_for`. Returns `true` iff `tid` exclusively acquired `slot`.
+fn acquire_occupied_core_slot(
+    shared: &ThreadedShared,
+    tid: ThreadId,
+    activity: &ThreadActivityState,
+    core: usize,
+    slot: &CoreSlot,
+) -> bool {
+    let t_handoff = cpu_prof_enabled().then(Instant::now);
+    let still_wanted = |sel_ord: Ordering| {
+        !shared.stop.load(Ordering::Acquire)
+            && (activity.sched_flags.load(Ordering::Acquire) & !SCHED_FLAG_MIGRATE) == 0
+            && shared.sched_notify.cores[core].selected.load(sel_ord) == tid
+    };
+    let max_spins = shared.host_contention_tier.core_handoff_spins();
+    let zero_owner_at = shared
+        .host_contention_tier
+        .core_handoff_zero_owner_at_spin();
+    let mut acquired = false;
+    let mut zeroed_owner = false;
+    // Brief spin absorbs direct core handoffs without acquiring `wait_lock` or
+    // entering an OS condvar sleep; re-zero the outgoing owner's JIT counter
+    // early so it exits promptly at its next back-edge.
+    for spin in 0..max_spins {
+        if slot.try_acquire(tid) {
+            acquired = true;
+            break;
+        }
+        if !still_wanted(Ordering::Acquire) {
+            break;
+        }
+        if spin == zero_owner_at {
+            zero_core_slot_owner_counter(shared, slot, tid);
+            zeroed_owner = true;
+        }
+        std::hint::spin_loop();
+    }
+    if !acquired && still_wanted(Ordering::Acquire) {
+        if !zeroed_owner {
+            zero_core_slot_owner_counter(shared, slot, tid);
+        }
+        for _ in 0..CORE_HANDOFF_YIELDS {
+            if !still_wanted(Ordering::Acquire) {
+                break;
+            }
+            std::thread::yield_now();
+            if slot.try_acquire(tid) {
+                acquired = true;
+                break;
+            }
+        }
+    }
+    if !acquired && still_wanted(Ordering::Acquire) {
+        let mut guard = slot.wait_lock.lock();
+        slot.waiters.fetch_add(1, Ordering::SeqCst);
+        loop {
+            if slot.try_acquire(tid) {
+                acquired = true;
+                break;
+            }
+            if !still_wanted(Ordering::SeqCst) {
+                break;
+            }
+            slot.cvar.wait_for(&mut guard, Duration::from_millis(1));
+        }
+        slot.waiters.fetch_sub(1, Ordering::SeqCst);
+        drop(guard);
+    }
+    if let Some(t0) = t_handoff {
+        CPU_PROF_SLOT_HANDOFF_NS.fetch_add(
+            u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+    acquired
+}
+
+/// Adaptive micro-spin followed by a Dekker-guarded `thread::park()` when
+/// `tid` is not currently selected on any virtual core. Returns `false` if the
+/// run stopped or `tid` was terminated, or `true` to re-check core selection.
+fn micro_spin_and_park(
+    shared: &ThreadedShared,
+    tid: ThreadId,
+    activity: &ThreadActivityState,
+    flags: u8,
+) -> bool {
+    if activity.noop_yields.load(Ordering::Relaxed) != 0 {
+        activity.noop_yields.store(0, Ordering::Relaxed);
+    }
+    let spin_iters = shared.host_contention_tier.micro_spin_iters();
+    if spin_iters > 0
+        && (flags & SCHED_FLAG_ACTIVITY_PAUSE) == 0
+        && activity.last_park_short.load(Ordering::Relaxed)
+    {
+        activity.park_state.store(PARK_SPINNING, Ordering::Relaxed);
+        for _ in 0..spin_iters {
+            if shared.stop.load(Ordering::Acquire) || activity.terminated.load(Ordering::Acquire) {
+                activity.park_state.store(PARK_RUNNING, Ordering::Relaxed);
+                return false;
+            }
+            if (activity.sched_flags.load(Ordering::Acquire) & !SCHED_FLAG_MIGRATE) == 0
+                && shared.sched_notify.selected_core_of(tid).is_some()
+            {
+                activity.park_state.store(PARK_RUNNING, Ordering::Relaxed);
+                return true;
+            }
+            std::hint::spin_loop();
+        }
+    }
+    // Dekker barrier: publish `PARK_PARKED` (`SeqCst`) BEFORE re-checking
+    // `stop`, `terminated`, `sched_flags`, and `cores[*].selected` (`SeqCst`).
+    // Pairs with `reconcile_schedule_locked`'s `Release` stores +
+    // `fence(SeqCst)` + `park_state` check so zero wakeups can be lost.
+    activity.park_state.store(PARK_PARKED, Ordering::SeqCst);
+    if shared.stop.load(Ordering::SeqCst) {
+        activity.park_state.store(PARK_RUNNING, Ordering::Release);
+        return false;
+    }
+    let recheck_flags = activity.sched_flags.load(Ordering::SeqCst) & !SCHED_FLAG_MIGRATE;
+    if (recheck_flags & SCHED_FLAG_ACTIVITY_PAUSE) == 0
+        && activity.terminated.load(Ordering::SeqCst)
+    {
+        activity.park_state.store(PARK_RUNNING, Ordering::Release);
+        return false;
+    }
+    if recheck_flags == 0 && shared.sched_notify.selected_core_of_seqcst(tid).is_some() {
+        activity.park_state.store(PARK_RUNNING, Ordering::Release);
+        if spin_iters > 0 {
+            activity.last_park_short.store(true, Ordering::Relaxed);
+        }
+        return true;
+    }
+    let prof = cpu_prof_enabled();
+    let park_start = (spin_iters > 0 || prof).then(Instant::now);
+    thread::park();
+    activity.park_state.store(PARK_RUNNING, Ordering::Release);
+    if let Some(t0) = park_start {
+        let elapsed = t0.elapsed();
+        if spin_iters > 0 {
+            activity
+                .last_park_short
+                .store(elapsed < MICRO_SPIN_SHORT_PARK_THRESHOLD, Ordering::Relaxed);
+        }
+        if prof {
+            CPU_PROF_SCHED_PARK_NS.fetch_add(
+                u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+        }
+    }
+    true
+}
 
 /// Park this host thread until the 4-core Horizon scheduler selects `tid` (and
 /// it is not activity-paused), and claim exclusive execution ownership of its
@@ -7105,7 +9327,7 @@ fn acquire_selected_core_or_park(
             release_held_core(&shared.sched_notify, tid, activity);
             return false;
         }
-        // Clear pending migration notification before reading `selected_cores`
+        // Clear pending migration notification before reading `cores[*].selected`
         // so any subsequent migration re-arms `SCHED_FLAG_MIGRATE`.
         let flags = activity
             .sched_flags
@@ -7129,11 +9351,17 @@ fn acquire_selected_core_or_park(
             {
                 return false;
             }
-            thread::park();
+            if !micro_spin_and_park(shared, tid, activity, flags) {
+                return false;
+            }
             continue;
         };
         if usize::from(cur_held) == core {
-            if shared.sched_notify.selected_cores[core].load(Ordering::Acquire) == tid {
+            if shared.sched_notify.cores[core]
+                .selected
+                .load(Ordering::Acquire)
+                == tid
+            {
                 return true;
             }
             continue;
@@ -7147,59 +9375,22 @@ fn acquire_selected_core_or_park(
             release_held_core(&shared.sched_notify, tid, activity);
         }
         let slot = &shared.sched_notify.core_slots[core];
-        let mut acquired = slot.try_acquire(tid);
-        if !acquired {
-            // Brief spin absorbs direct core handoffs of up to about a
-            // microsecond without acquiring `wait_lock` or entering an OS condvar
-            // sleep.
-            for _ in 0..CORE_HANDOFF_SPINS {
-                if slot.try_acquire(tid) {
-                    acquired = true;
-                    break;
-                }
-                if shared.stop.load(Ordering::Acquire)
-                    || (activity.sched_flags.load(Ordering::Acquire) & !SCHED_FLAG_MIGRATE) != 0
-                    || shared.sched_notify.selected_cores[core].load(Ordering::Acquire) != tid
-                {
-                    break;
-                }
-                std::hint::spin_loop();
+        let acquired =
+            slot.try_acquire(tid) || acquire_occupied_core_slot(shared, tid, activity, core, slot);
+        if shared.stop.load(Ordering::Acquire) {
+            if acquired {
+                slot.release(tid);
             }
+            return false;
         }
         if !acquired {
-            let mut guard = slot.wait_lock.lock();
-            slot.waiters.fetch_add(1, Ordering::SeqCst);
-            while !slot.try_acquire(tid) {
-                if shared.stop.load(Ordering::Acquire)
-                    || (activity.sched_flags.load(Ordering::Acquire) & !SCHED_FLAG_MIGRATE) != 0
-                    || shared.sched_notify.selected_cores[core].load(Ordering::Acquire) != tid
-                {
-                    break;
-                }
-                slot.cvar.wait_for(&mut guard, Duration::from_millis(1));
-            }
-            slot.waiters.fetch_sub(1, Ordering::SeqCst);
-            drop(guard);
-            if shared.stop.load(Ordering::Acquire) {
-                if slot.owner_tid.load(Ordering::Acquire) == tid {
-                    slot.release(tid);
-                }
-                return false;
-            }
-            if slot.owner_tid.load(Ordering::Acquire) != tid {
-                continue;
-            }
-            if (activity.sched_flags.load(Ordering::Acquire) & !SCHED_FLAG_MIGRATE) != 0
-                || shared.sched_notify.selected_cores[core].load(Ordering::Acquire) != tid
-            {
-                slot.release(tid);
-                continue;
-            }
-        } else if shared.stop.load(Ordering::Acquire) {
-            slot.release(tid);
-            return false;
-        } else if (activity.sched_flags.load(Ordering::Acquire) & !SCHED_FLAG_MIGRATE) != 0
-            || shared.sched_notify.selected_cores[core].load(Ordering::Acquire) != tid
+            continue;
+        }
+        if (activity.sched_flags.load(Ordering::Acquire) & !SCHED_FLAG_MIGRATE) != 0
+            || shared.sched_notify.cores[core]
+                .selected
+                .load(Ordering::Acquire)
+                != tid
         {
             slot.release(tid);
             continue;
@@ -7296,7 +9487,9 @@ mod tests {
 
     use super::{CompiledGuestCode, ExitReason, JitTables, SysmoduleExecutor};
     use crate::loader::ProgramImage;
+    use armeilleure::instructions::{clear_synchronization_handler, set_synchronization_handler};
     use armeilleure::memory::MemoryManager;
+    use armeilleure::state::{NativeContext, PState};
     use armeilleure::translation::{TranslatedFunction, Translator};
     use ryujinx_horizon::sf::cmif::{self, CmifOutHeader};
     use ryujinx_horizon::sf::hipc::HipcMessage;
@@ -7418,6 +9611,114 @@ mod tests {
         assert_eq!(CmifOutHeader::parse(&msg.raw_data).unwrap().result, 0);
         let value = u32::from_le_bytes(msg.raw_data[16..20].try_into().unwrap());
         assert_eq!(value, 107, "echo(7) = 107 via guest svcSendSyncRequest");
+    }
+
+    /// A request that reads game data keeps the calling guest thread waiting for as
+    /// long as the console's storage would, although the host has answered long before.
+    #[test]
+    fn guest_waits_for_the_storage_medium() {
+        const READ_TIME: Duration = Duration::from_millis(200);
+        const CODE: [u32; 3] = [0xD400_0421, 0xD400_00E1, 0xD65F_03C0];
+        let nso = Nso::read(&build_nso(&CODE)).expect("nso");
+        let mut exec = SysmoduleExecutor::load(&ProgramImage::from_nso(&nso, 0));
+
+        let read_at = Arc::new(std::sync::Mutex::new(None));
+        let now = Arc::clone(&read_at);
+        let read = move |_: &ServiceContext| {
+            let bytes = u128::from(crate::storage_timing::STORAGE_BYTES_PER_SECOND)
+                * READ_TIME.as_nanos()
+                / 1_000_000_000;
+            crate::storage_timing::note_read(usize::try_from(bytes).unwrap());
+            *now.lock().unwrap() = Some(Instant::now());
+            ServiceReply::ok(Vec::new())
+        };
+        let mut server = ServerManager::new();
+        server.register_service("reader", Box::new(FnService(read)));
+        let get = hipc_request(1, &service_name("reader").to_le_bytes());
+        let sm_reply = server.process(SM_HANDLE, &get).expect("sm");
+        let handle = HipcMessage::parse(&sm_reply).unwrap().move_handles[0];
+        let ipc = exec.ipc_buffer();
+        for (address, byte) in (ipc..).zip(hipc_request(1, &[])) {
+            exec.space_mut().write_u8(address, byte);
+        }
+        exec.context().set_x(0, u64::from(handle));
+
+        assert_eq!(exec.run_threaded(server).0, ExitReason::ProcessExited(0));
+        let waited = read_at.lock().unwrap().expect("request served").elapsed();
+        // The medium may have read ahead by a fraction of a millisecond.
+        assert!(
+            waited + Duration::from_millis(1) >= READ_TIME,
+            "guest went on after {waited:?}"
+        );
+    }
+
+    /// Loops keep guest registers in host registers. Whichever way they end, the
+    /// context has to hold what the guest computed, including the condition flags
+    /// unless the context has stopped.
+    #[test]
+    fn loops_write_guest_registers_back_when_they_end() {
+        // 0x1000: SUBS X0, X0, #1
+        // 0x1004: ADD  X1, X1, X0, LSL #0
+        // 0x1008: B.NE 0x1000
+        // 0x100C: RET
+        const CODE: [u32; 4] = [0xF100_0400, 0x8B00_0021, 0x54FF_FFC1, 0xD65F_03C0];
+        let read = |address: u64| {
+            let index = usize::try_from(address.checked_sub(0x1000)? / 4).ok()?;
+            CODE.get(index).copied()
+        };
+        let flags = |ctx: &NativeContext| {
+            [PState::NFlag, PState::ZFlag, PState::CFlag, PState::VFlag]
+                .map(|flag| ctx.get_pstate_flag(flag))
+        };
+        for high_cq in [false, true] {
+            let translator = Translator::new();
+            let func = translator
+                .translate_function(0x1000, high_cq, read)
+                .expect("translate");
+            let enter = |ctx: &NativeContext| {
+                let mut pc = 0x1000;
+                while pc == 0x1000 {
+                    // SAFETY: `ctx` is live, and the code accesses no guest memory.
+                    pc = unsafe { func.execute(ctx.base_ptr()) };
+                }
+                pc
+            };
+
+            let ctx = NativeContext::new();
+            ctx.set_x(0, 100);
+            ctx.set_x(30, 0x4000);
+            ctx.set_pstate_flag(PState::NFlag, true);
+            assert_eq!(enter(&ctx), 0x4000);
+            assert_eq!((ctx.get_x(0), ctx.get_x(1)), (0, 4950));
+            assert_eq!(
+                flags(&ctx),
+                [false, true, true, false],
+                "flags of 1 - 1, high_cq={high_cq}"
+            );
+
+            // Stop in the middle of the loop, at its second synchronization point.
+            let ctx = NativeContext::new();
+            let start = u64::from(u32::MAX);
+            ctx.set_x(0, start);
+            let base = ctx.base_ptr() as usize;
+            let mut checks = 0;
+            set_synchronization_handler(Box::new(move || {
+                checks += 1;
+                if checks == 2 {
+                    let running = (base + NativeContext::running_offset()) as *mut i32;
+                    // SAFETY: the context outlives the call that runs this handler,
+                    // and its `running` flag is an aligned `i32`.
+                    unsafe { running.write(0) };
+                }
+            }));
+            let next = enter(&ctx);
+            clear_synchronization_handler();
+            assert_eq!(next, 0, "a stopped context leaves the loop");
+            let passes = start - ctx.get_x(0);
+            assert!(passes > 0, "the loop had made progress");
+            let sum = (1..=passes).map(|pass| start - pass).sum::<u64>();
+            assert_eq!(ctx.get_x(1), sum, "high_cq={high_cq}, {passes} passes");
+        }
     }
 
     /// The **threaded** executor runs a returning guest to the sentinel and reports
@@ -7945,27 +10246,236 @@ mod tests {
         // These two collided in the former 4096-entry direct-mapped table.
         let (a, b) = (0x0800_0000u64, 0x0800_4004u64);
         let mut requests = Vec::new();
-        for _ in 0..200 {
-            let hits = table.record_tier0_hit(a);
-            table.record_tier0_hit(b);
-            if tier1_request_due(hits) {
+        for _ in 0..1050 {
+            let hits = table.record_tier0_hit_at_epoch(a, 0);
+            table.record_tier0_hit_at_epoch(b, 0);
+            if tier1_request_due(hits, TIER1_PROMOTE_HITS) {
                 requests.push(hits);
             }
         }
-        assert_eq!(requests, vec![TIER1_PROMOTE_HITS, 128, 192]);
-        assert_eq!(table.record_tier0_hit(b), 201);
+        assert_eq!(
+            requests,
+            vec![
+                TIER1_PROMOTE_HITS,
+                128,
+                192,
+                256,
+                320,
+                384,
+                448,
+                512,
+                576,
+                640,
+                704,
+                768,
+                832,
+                896,
+                960,
+                1024
+            ]
+        );
+        assert_eq!(table.record_tier0_hit_at_epoch(b, 0), 1051);
         assert_eq!(table.record_tier0_hit(0x0900_0000), 0, "outside the image");
 
         // An invalidated function starts over and can be promoted again.
         table.invalidate_range(a, a + 4);
-        assert_eq!(table.record_tier0_hit(a), 1);
-        assert_eq!(table.record_tier0_hit(b), 202);
+        assert_eq!(table.record_tier0_hit_at_epoch(a, 0), 1);
+        assert_eq!(table.record_tier0_hit_at_epoch(b, 0), 1052);
 
-        // A function the optimizer rejects stops asking eventually.
-        for _ in 0..=u32::from(u16::MAX) {
-            table.record_tier0_hit(a);
+        // A function the optimizer rejects stops asking once saturated at 4095.
+        for _ in 0..=4096u32 {
+            table.record_tier0_hit_at_epoch(a, 0);
         }
-        assert!(!tier1_request_due(table.record_tier0_hit(a)));
+        let saturated = table.record_tier0_hit_at_epoch(a, 0);
+        assert_eq!(saturated, 4095);
+        assert!(!tier1_request_due(saturated, TIER1_PROMOTE_HITS));
+    }
+
+    /// Every cache that a full Switch 2 session leaves is warm, though only 8 to 32 %
+    /// of its functions are Tier-1; what an early crash leaves is not.
+    #[test]
+    fn pptc_warmth_does_not_depend_on_the_size_of_the_game() {
+        use super::pptc_is_warm;
+
+        // (functions, Tier-1 functions) that real games loaded on their second run.
+        let warm = [
+            (132_655, 36_374),
+            (95_386, 30_709),
+            (185_586, 44_732),
+            (564_108, 68_899),
+            (239_194, 42_763),
+            (294_887, 25_721),
+            (104_992, 22_581),
+            (176_377, 38_304),
+            (220_705, 50_476),
+        ];
+        for (loaded, tier1) in warm {
+            assert!(pptc_is_warm(loaded, tier1), "{tier1} of {loaded}");
+        }
+        assert!(pptc_is_warm(20_000, 2_100), "small game");
+
+        assert!(!pptc_is_warm(0, 0), "no cache");
+        assert!(!pptc_is_warm(64_034, 0), "Tier-0 only");
+        assert!(!pptc_is_warm(64_034, 3_000), "cut short");
+        assert!(!pptc_is_warm(4_000, 2_000), "next to nothing");
+    }
+
+    /// A cold start ends when it has caught up, and at the latest after a fixed time.
+    #[test]
+    fn tier1_cold_start_always_ends() {
+        use super::{
+            TIER1_COLD_MIN_COMPLETED_NO_PPTC, TIER1_COLD_START_MAX, TIER1_DEEP_BACKLOG, Tier1Pacing,
+        };
+        let early = Duration::from_secs(1);
+
+        // With a cache: once a checkpoint has landed and the backlog is small.
+        let pacing = Tier1Pacing::new(6, true);
+        for _ in 0..TIER1_DEEP_BACKLOG {
+            pacing.on_enqueued();
+        }
+        pacing.maybe_finish_cold_start(true, 0, early);
+        assert!(pacing.is_cold_start(), "no checkpoint yet");
+        pacing.maybe_finish_cold_start(true, 1, early);
+        assert!(pacing.is_cold_start(), "deep backlog");
+        pacing.on_dequeued();
+        assert_eq!(pacing.pending_backlog(), TIER1_DEEP_BACKLOG - 1);
+        pacing.maybe_finish_cold_start(true, 1, early);
+        assert!(!pacing.is_cold_start());
+
+        // Without one: once enough functions are done and the queue is empty.
+        let pacing = Tier1Pacing::new(6, true);
+        pacing.on_enqueued();
+        for _ in 0..TIER1_COLD_MIN_COMPLETED_NO_PPTC {
+            pacing.on_completed();
+        }
+        pacing.maybe_finish_cold_start(false, 0, early);
+        assert!(pacing.is_cold_start(), "queue not empty");
+        pacing.on_dequeued();
+        pacing.maybe_finish_cold_start(false, 0, early);
+        assert!(!pacing.is_cold_start());
+
+        // A session that compiles too little for a checkpoint, or never empties its
+        // queue, must not stay in it.
+        for has_pptc in [true, false] {
+            let pacing = Tier1Pacing::new(6, true);
+            for _ in 0..1000 {
+                pacing.on_enqueued();
+            }
+            pacing.maybe_finish_cold_start(has_pptc, 0, TIER1_COLD_START_MAX / 2);
+            assert!(pacing.is_cold_start());
+            pacing.maybe_finish_cold_start(has_pptc, 0, TIER1_COLD_START_MAX);
+            assert!(!pacing.is_cold_start());
+        }
+    }
+
+    /// On constrained hosts only a cold start may compile at full speed.
+    /// Warm sessions stay paced throughout boot and gameplay, however deep the
+    /// backlog grows.
+    #[test]
+    fn tier1_workers_are_paced_during_gameplay_on_constrained_hosts() {
+        use super::{
+            TIER1_BUSY_TIER0_COMPILES, TIER1_COLD_MAX_BUSY_PAUSES, TIER1_DEEP_BACKLOG,
+            TIER1_MAX_BUSY_PAUSES, TIER1_PAUSE_MAX, TIER1_PAUSE_MIN, TIER1_WARM_BOOT_GRACE,
+            Tier1Pacing, tier1_busy_pause_policy, tier1_pause, tier1_worker_counts,
+        };
+        let boot = Duration::from_secs(1);
+        let game = TIER1_WARM_BOOT_GRACE;
+
+        for host_threads in [4, 6, 8] {
+            let cold = Tier1Pacing::new(host_threads, true);
+            assert!(cold.may_burst(boot) && cold.may_burst(game));
+
+            let warm = Tier1Pacing::new(host_threads, false);
+            assert!(!warm.may_burst(boot), "nothing to catch up on");
+            for _ in 0..TIER1_DEEP_BACKLOG {
+                warm.on_enqueued();
+            }
+            assert!(
+                !warm.may_burst(boot),
+                "constrained warm hosts must not burst during WarmBoot"
+            );
+            assert!(!warm.may_burst(game));
+            for _ in 0..10_000 {
+                warm.on_enqueued();
+            }
+            assert!(!warm.may_burst(game), "however deep the backlog");
+        }
+        let roomy = Tier1Pacing::new(12, false);
+        assert!(!roomy.may_burst(game));
+        for _ in 0..TIER1_DEEP_BACKLOG {
+            roomy.on_enqueued();
+        }
+        assert!(roomy.may_burst(boot));
+        assert!(roomy.may_burst(game));
+
+        // Paced workers rest 29x as long as they worked: at most ~3.3% of one core.
+        let ms = Duration::from_millis;
+        assert_eq!(tier1_pause(6, false, ms(29)), ms(841));
+        assert_eq!(tier1_pause(6, false, ms(0)), TIER1_PAUSE_MIN);
+        assert_eq!(tier1_pause(6, false, ms(1)), TIER1_PAUSE_MIN);
+        assert_eq!(tier1_pause(6, false, ms(2)), ms(58));
+        assert_eq!(tier1_pause(6, false, ms(900)), TIER1_PAUSE_MAX);
+        assert_eq!(tier1_pause(6, true, ms(29)), ms(0));
+        assert_eq!(tier1_pause(12, false, ms(29)), ms(0));
+
+        let cautious = (1, TIER1_MAX_BUSY_PAUSES);
+        let hurried = (TIER1_BUSY_TIER0_COMPILES, TIER1_COLD_MAX_BUSY_PAUSES);
+        assert_eq!(tier1_busy_pause_policy(6, false), cautious);
+        assert_eq!(tier1_busy_pause_policy(6, true), hurried);
+
+        // Two catchup workers on 6 to 8 threads while cold, one in steady state.
+        assert_eq!(tier1_worker_counts(4, true), (1, 1));
+        assert_eq!(tier1_worker_counts(6, true), (2, 1));
+        assert_eq!(tier1_worker_counts(8, true), (2, 1));
+        assert_eq!(tier1_worker_counts(6, false), (1, 1));
+        assert_eq!(tier1_worker_counts(8, false), (1, 1));
+        assert_eq!(tier1_worker_counts(12, false), (2, 2));
+        assert_eq!(tier1_worker_counts(24, false), (3, 3));
+    }
+
+    /// The promotion threshold follows the phase, and functions that passed the old
+    /// one before a change still get their turn.
+    #[test]
+    fn tier1_promotion_threshold_follows_the_phase() {
+        use super::{
+            TIER1_COLD_PROMOTE_HITS, TIER1_CONSTRAINED_COLD_PROMOTE_HITS,
+            TIER1_CONSTRAINED_PROMOTE_HITS, Tier1Pacing, tier1_request_due,
+        };
+        let requests = |promote_hits: u32, max_hits: u32| -> Vec<u32> {
+            (1..=max_hits)
+                .filter(|&hits| tier1_request_due(hits, promote_hits))
+                .collect()
+        };
+        let constrained = Tier1Pacing::new(6, true);
+        assert_eq!(
+            constrained.promote_hits(),
+            TIER1_CONSTRAINED_COLD_PROMOTE_HITS
+        );
+        assert_eq!(
+            requests(constrained.promote_hits(), 384),
+            [128, 192, 256, 320, 384]
+        );
+        constrained.set_cold_start(false);
+        assert_eq!(constrained.promote_hits(), TIER1_CONSTRAINED_PROMOTE_HITS);
+        assert_eq!(
+            requests(
+                constrained.promote_hits(),
+                TIER1_CONSTRAINED_PROMOTE_HITS + 128
+            ),
+            [
+                TIER1_CONSTRAINED_PROMOTE_HITS,
+                TIER1_CONSTRAINED_PROMOTE_HITS + 64,
+                TIER1_CONSTRAINED_PROMOTE_HITS + 128,
+            ]
+        );
+
+        let roomy_cold = Tier1Pacing::new(16, true);
+        assert_eq!(roomy_cold.promote_hits(), TIER1_COLD_PROMOTE_HITS);
+        let roomy = Tier1Pacing::new(16, false);
+        assert_eq!(
+            requests(roomy.promote_hits(), 384),
+            [96, 128, 192, 256, 320, 384]
+        );
     }
 
     /// Regression test for Fix #46: `FastJitTable::invalidate_range` clears only
@@ -8061,6 +10571,11 @@ mod tests {
         }
 
         fn load(&self, tables: &JitTables) -> (usize, &'static str) {
+            let (count, _tier1, status) = store(tables).load_and_report(&self.translator, tables);
+            (count, status)
+        }
+
+        fn load_with_tier1(&self, tables: &JitTables) -> (usize, usize, &'static str) {
             store(tables).load_and_report(&self.translator, tables)
         }
 
@@ -8142,7 +10657,7 @@ mod tests {
         assert_eq!(save(&second), Some(3), "merged PPTC must keep all three");
 
         let reloaded = fixture.session();
-        assert_eq!(fixture.load(&reloaded), (3, "loaded"));
+        assert_eq!(fixture.load_with_tier1(&reloaded), (3, 1, "loaded"));
         let alpha_loaded = reloaded.find((alpha, false)).expect("alpha preserved");
         assert!(
             alpha_loaded.high_cq(),
@@ -8157,7 +10672,7 @@ mod tests {
         fixture.publish(&third, alpha, false);
         assert_eq!(save(&third), Some(3));
         let reloaded = fixture.session();
-        assert_eq!(fixture.load(&reloaded), (3, "loaded"));
+        assert_eq!(fixture.load_with_tier1(&reloaded), (3, 0, "loaded"));
         assert!(!reloaded.find((alpha, false)).expect("alpha").high_cq());
     }
 
@@ -8180,7 +10695,7 @@ mod tests {
                 Err(super::PptcReject::StaleFingerprint(stored)) => Some(stored),
                 _ => None,
             };
-            let (count, reason) = other.load_and_report(&fixture.translator, &tables);
+            let (count, _tier1, reason) = other.load_and_report(&fixture.translator, &tables);
             assert_eq!(
                 (count, detail),
                 (0, Some(written)),
@@ -8304,7 +10819,7 @@ mod tests {
             let compiled = fixture.compile(&tables, CODE_BASE, high_cq);
             tables.invalidate(CODE_BASE, CODE_BASE + 4);
             assert!(tables.publish(key, compiled, epoch_before).is_err());
-            assert!(tables.l2.read().unwrap().is_empty());
+            assert_eq!(tables.l2_len(), 0);
             assert_eq!(fast_entry(&tables, CODE_BASE), None);
             assert_eq!(store(&tables).unsaved_len(), 0);
         }
@@ -8383,12 +10898,74 @@ mod tests {
 
     #[test]
     fn pptc_checkpoint_waits_for_both_time_and_new_functions() {
-        let policy = super::PptcCheckpointPolicy::DEFAULT;
+        let default = super::PptcCheckpointPolicy::DEFAULT;
         let second = Duration::from_secs(1);
-        assert!(policy.is_due(45 * second, 8192));
-        assert!(policy.is_due(500 * second, 100_000));
-        assert!(!policy.is_due(44 * second, 100_000));
-        assert!(!policy.is_due(500 * second, 8191));
+        assert!(default.is_due(45 * second, 512));
+        assert!(default.is_due(500 * second, 100_000));
+        assert!(!default.is_due(44 * second, 100_000));
+        assert!(!default.is_due(500 * second, 511));
+
+        let warm = super::PptcCheckpointPolicy::WARM;
+        assert!(warm.is_due(120 * second, 2048));
+        assert!(warm.is_due(500 * second, 100_000));
+        assert!(!warm.is_due(119 * second, 100_000));
+        assert!(!warm.is_due(500 * second, 2047));
+    }
+
+    /// Consecutive no-op yields escalate cleanly without per-call clock reads:
+    /// severely oversubscribed hosts yield `1..=7` then sleep on `8`; roomy
+    /// hosts return `1..=8`, yield `9..=48`, and sleep on `49`.
+    #[test]
+    fn noop_yield_streak_escalates_and_resets_cleanly() {
+        use super::{
+            HostContentionTier, NOOP_YIELD_SEVERE_YIELD_END, NOOP_YIELD_SPIN_END,
+            NOOP_YIELD_YIELD_END, NoopYieldAction, ThreadActivityState, advance_noop_yield_streak,
+        };
+
+        let severe = ThreadActivityState::new(0, true);
+        for step in 1..=NOOP_YIELD_SEVERE_YIELD_END {
+            assert_eq!(
+                advance_noop_yield_streak(&severe, HostContentionTier::SeverelyOversubscribed),
+                NoopYieldAction::Yield,
+                "severe yield {step} must yield immediately"
+            );
+        }
+        assert_eq!(
+            advance_noop_yield_streak(&severe, HostContentionTier::SeverelyOversubscribed),
+            NoopYieldAction::Sleep,
+            "8th severe no-op yield must enter backoff sleep"
+        );
+        assert_eq!(severe.noop_yields.load(Ordering::Relaxed), 0);
+
+        let activity = ThreadActivityState::new(0, true);
+        for step in 1..=NOOP_YIELD_SPIN_END {
+            assert_eq!(
+                advance_noop_yield_streak(&activity, HostContentionTier::Roomy),
+                NoopYieldAction::Spin,
+                "yield {step} must stay in spin phase"
+            );
+        }
+        for step in (NOOP_YIELD_SPIN_END + 1)..=NOOP_YIELD_YIELD_END {
+            assert_eq!(
+                advance_noop_yield_streak(&activity, HostContentionTier::Roomy),
+                NoopYieldAction::Yield,
+                "yield {step} must stay in yield phase"
+            );
+        }
+        assert_eq!(
+            advance_noop_yield_streak(&activity, HostContentionTier::Roomy),
+            NoopYieldAction::Sleep,
+            "49th consecutive no-op yield must enter backoff sleep"
+        );
+        assert_eq!(
+            activity.noop_yields.load(Ordering::Relaxed),
+            0,
+            "sleep resets streak back to 0"
+        );
+        assert_eq!(
+            advance_noop_yield_streak(&activity, HostContentionTier::Roomy),
+            NoopYieldAction::Spin
+        );
     }
 
     /// Guest threads need the L2 lock to run new code, and a save takes seconds.
@@ -8398,7 +10975,7 @@ mod tests {
         let session = fixture.session();
         fixture.publish(&session, CODE_BASE, false);
         let (done, saved) = std::sync::mpsc::channel();
-        let l2 = session.l2.write().unwrap();
+        let l2 = session.l2[super::jit_l2_shard_index(CODE_BASE)].write();
         let session_copy = session.clone();
         let worker = std::thread::spawn(move || done.send(save(&session_copy)).unwrap());
         let count = saved.recv_timeout(Duration::from_secs(30));
@@ -8448,15 +11025,90 @@ mod tests {
         .expect("checkpoint thread");
         fixture.publish(&session, CODE_BASE, false);
         std::thread::sleep(Duration::from_millis(50));
-        assert!(!fixture.cache_path().exists(), "too few new functions");
+        let journal = store(&session).journal_path();
+        assert!(!journal.exists(), "too few new functions");
 
         fixture.publish(&session, CODE_BASE + 0x100, true);
         let checkpoints = || store(&session).checkpoints.load(Ordering::SeqCst);
         wait_until("a checkpoint", || checkpoints() == 1);
         assert_eq!(fixture.load(&fixture.session()), (2, "loaded"));
-        assert_eq!(save(&session), None, "nothing left for the exit save");
         checkpointer.finish();
         assert_eq!(checkpoints(), 1);
+        assert_eq!(save(&session), Some(2), "moved to the cache file");
+        assert!(!journal.exists());
+        assert_eq!(fixture.load(&fixture.session()), (2, "loaded"));
+        assert_eq!(save(&session), None, "nothing left to save");
+    }
+
+    /// A checkpoint must cost as much as what is new, not as much as the cache.
+    #[test]
+    fn pptc_checkpoints_leave_the_cache_file_alone() {
+        let fixture = JitFixture::new("pptc_journal");
+        let [alpha, beta, gamma, delta] = [0, 0x100, 0x200, 0x300].map(|at| CODE_BASE + at);
+        let checkpoint = |tables: &JitTables| {
+            let written = store(tables).checkpoint(&|| false);
+            written.expect("checkpoint")
+        };
+        let first = fixture.session();
+        fixture.publish(&first, alpha, true);
+        fixture.publish(&first, beta, false);
+        assert_eq!(save(&first), Some(2));
+        let cached = std::fs::read(fixture.cache_path()).unwrap();
+
+        // Only the journal grows, over several checkpoints.
+        let second = fixture.session();
+        assert_eq!(checkpoint(&second), None, "nothing new");
+        fixture.publish(&second, gamma, false);
+        assert_eq!(checkpoint(&second), Some(1));
+        fixture.publish(&second, alpha, false);
+        fixture.publish(&second, beta, true);
+        assert_eq!(checkpoint(&second), Some(3));
+        assert_eq!(std::fs::read(fixture.cache_path()).unwrap(), cached);
+
+        // The session crashes. The next one gets the best of both files.
+        let third = fixture.session();
+        assert_eq!(fixture.load_with_tier1(&third), (3, 2, "loaded"));
+        let tier1 = |tables: &JitTables, pc| tables.find((pc, false)).unwrap().high_cq();
+        assert!(tier1(&third, alpha), "not downgraded by the journal");
+        assert!(tier1(&third, beta), "upgraded by the journal");
+
+        // Its exit save moves everything over, the crashed session's functions too.
+        fixture.publish(&third, delta, false);
+        assert_eq!(save(&third), Some(4));
+        assert_eq!(std::fs::read_dir(&fixture.dir).unwrap().count(), 1);
+        assert_eq!(
+            fixture.load_with_tier1(&fixture.session()),
+            (4, 2, "loaded")
+        );
+    }
+
+    /// The journal of a crashed first session is all there is. One of another build
+    /// or a damaged one is of no use, but must not get in the way either.
+    #[test]
+    fn pptc_journal_is_used_only_if_it_is_valid() {
+        let mut fixture = JitFixture::new("pptc_journal_valid");
+        let session = fixture.session();
+        fixture.publish(&session, CODE_BASE, true);
+        let written = store(&session).checkpoint(&|| false).unwrap();
+        assert_eq!(written, Some(1));
+        assert!(!fixture.cache_path().exists());
+        assert_eq!(
+            fixture.load_with_tier1(&fixture.session()),
+            (1, 1, "loaded")
+        );
+        assert_eq!(save(&fixture.session()), Some(1), "without new functions");
+        assert!(fixture.cache_path().exists());
+
+        let journal = store(&session).journal_path();
+        std::fs::write(&journal, b"RYUPPTC7 but damaged").unwrap();
+        assert_eq!(fixture.load(&fixture.session()), (1, "loaded"));
+        assert_eq!(save(&fixture.session()), Some(1));
+        assert!(!journal.exists());
+
+        fixture.publish(&session, CODE_BASE + 0x100, false);
+        store(&session).checkpoint(&|| false).unwrap();
+        fixture.id.build_fp = 1;
+        assert_eq!(fixture.load(&fixture.session()), (0, "stale-build"));
     }
 
     fn wait_until(what: &str, condition: impl Fn() -> bool) {
@@ -8478,16 +11130,16 @@ mod tests {
         let tables = fixture.session();
         fixture.publish(&tables, CODE_BASE, false);
         let stop = Arc::new(AtomicBool::new(false));
-        let (requests, rx) = std::sync::mpsc::sync_channel(4);
+        let queue = Arc::new(super::Tier1Queue::new());
         let workers = super::spawn_tier1_workers(
             &fixture.translator,
             &tables,
             &stop,
             true,
             &fixture.reader(),
-            rx,
+            &queue,
         );
-        requests.send((CODE_BASE, false)).unwrap();
+        assert!(queue.try_push(512, (CODE_BASE, false)));
         wait_until("the Tier-1 upgrade", || {
             tables.find((CODE_BASE, false)).unwrap().high_cq()
         });
@@ -8497,27 +11149,37 @@ mod tests {
         // Other tests have workers as well, which may just be starting up.
         #[cfg(target_os = "linux")]
         wait_until("every Tier-1 worker to lower its priority", || {
-            let nices = thread_nices("JIT.Tier1.");
-            nices.len() >= workers.len() && nices.iter().all(|&nice| nice >= 10)
+            let sched = thread_sched_info("JIT.Tier1.");
+            sched.len() >= workers.len()
+                && sched
+                    .iter()
+                    .all(|&(policy, nice)| policy == 5 || nice >= 10)
         });
-        drop(requests);
+        queue.close();
         for worker in workers {
             worker.join().unwrap();
         }
     }
 
-    /// Nice values of this process's threads whose name starts with `prefix`.
+    /// `(policy, nice)` pairs of this process's threads whose name starts with `prefix`.
     #[cfg(target_os = "linux")]
-    fn thread_nices(prefix: &str) -> Vec<i32> {
+    fn thread_sched_info(prefix: &str) -> Vec<(u32, i32)> {
         let tasks = std::fs::read_dir("/proc/self/task").unwrap();
         tasks
             .filter_map(|task| {
-                // `tid (name) state ppid ..`: nice is field 19 and state field 3.
+                // `tid (name) state ppid ..`: state is field 3, nice is field 19
+                // (index 16), and scheduling policy is field 41 (index 38;
+                // `SCHED_IDLE == 5`).
                 let stat = std::fs::read_to_string(task.ok()?.path().join("stat")).ok()?;
                 let (head, fields) = stat.rsplit_once(") ")?;
                 let (_, name) = head.split_once('(')?;
-                let nice = fields.split(' ').nth(16)?.parse().ok()?;
-                name.starts_with(prefix).then_some(nice)
+                if !name.starts_with(prefix) {
+                    return None;
+                }
+                let parts: Vec<&str> = fields.split(' ').collect();
+                let nice = parts.get(16)?.parse().ok()?;
+                let policy = parts.get(38)?.parse().ok()?;
+                Some((policy, nice))
             })
             .collect()
     }
@@ -8562,5 +11224,416 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(files, 1, "one cache file and no temp file");
         assert_eq!(results, [7, 7, 9, 7].map(ExitReason::ProcessExited));
+    }
+
+    #[test]
+    fn pptc_tier1_warm_threshold_classifies_real_and_sparse_caches() {
+        assert!(!super::pptc_is_warm(0, 0));
+        assert!(!super::pptc_is_warm(60_000, 500));
+        assert!(!super::pptc_is_warm(60_000, 2_000));
+        assert!(!super::pptc_is_warm(20_481, 2_048));
+        assert!(!super::pptc_is_warm(100_000, 4_095));
+
+        assert!(super::pptc_is_warm(20_480, 2_048));
+        assert!(super::pptc_is_warm(100_000, 4_096));
+        // Real warm caches previously misclassified at the 25% threshold:
+        assert!(super::pptc_is_warm(140_501, 32_022)); // s1_botw (22.8%)
+        assert!(super::pptc_is_warm(236_773, 35_677)); // s1_totk (15.1%)
+        assert!(super::pptc_is_warm(104_992, 22_581)); // s2_hw   (21.5%)
+    }
+
+    /// Epoch-decayed `FastJitTable::hits`: cold calls trickling across epochs
+    /// never accumulate to promotion, whereas a hot burst in a single epoch
+    /// promotes and `mark_tier1_queued_at_epoch` pins the slot for that epoch.
+    #[test]
+    fn tier0_hits_decay_across_epochs_and_pin_once_queued() {
+        use super::{TIER1_CONSTRAINED_PROMOTE_HITS, tier1_request_due};
+
+        let table = super::FastJitTable::new(0x0800_0000, 0x0801_0000).expect("alloc fast table");
+        let cold_pc = 0x0800_0040u64;
+        let hot_pc = 0x0800_0080u64;
+
+        // 200 calls per 5 s epoch across all 16 wrapping epochs = 3200 total
+        // calls, yet never >= 2048 within a single epoch -> never promoted.
+        for epoch in 0..16u16 {
+            for step in 1..=200u32 {
+                let count = table.record_tier0_hit_at_epoch(cold_pc, epoch);
+                assert_eq!(count, step);
+                assert!(!tier1_request_due(count, TIER1_CONSTRAINED_PROMOTE_HITS));
+            }
+        }
+
+        // A hot burst reaching 2048 calls within one epoch triggers promotion.
+        let mut promoted_at = None;
+        for _ in 0..TIER1_CONSTRAINED_PROMOTE_HITS {
+            let count = table.record_tier0_hit_at_epoch(hot_pc, 3);
+            if tier1_request_due(count, TIER1_CONSTRAINED_PROMOTE_HITS) {
+                promoted_at = Some(count);
+            }
+        }
+        assert_eq!(promoted_at, Some(TIER1_CONSTRAINED_PROMOTE_HITS));
+
+        // Pinning the slot prevents repeated `tier1_queued` locks in epoch 3.
+        table.mark_tier1_queued_at_epoch(hot_pc, 3);
+        for _ in 0..128 {
+            let count = table.record_tier0_hit_at_epoch(hot_pc, 3);
+            assert_eq!(count, 4095);
+            assert!(!tier1_request_due(count, TIER1_CONSTRAINED_PROMOTE_HITS));
+        }
+
+        // Advancing to the next epoch resets the counter cleanly to 1.
+        assert_eq!(table.record_tier0_hit_at_epoch(hot_pc, 4), 1);
+    }
+
+    /// Cold starts and roomy hosts (`> 8` threads) remain unbudgeted, whereas
+    /// warm constrained hosts stop compiling once `warm_compile_ns` reaches
+    /// `TIER1_WARM_CONSTRAINED_BUDGET_NS`.
+    #[test]
+    fn tier1_warm_constrained_budget_leaves_cold_start_and_roomy_unbudgeted() {
+        use super::{
+            TIER1_COLD_PROMOTE_HITS, TIER1_CONSTRAINED_COLD_PROMOTE_HITS,
+            TIER1_CONSTRAINED_PROMOTE_HITS, TIER1_HIT_EPOCH_NS, TIER1_WARM_CONSTRAINED_BUDGET_NS,
+            Tier1Pacing,
+        };
+
+        assert_eq!(TIER1_HIT_EPOCH_NS, 5_000_000_000);
+        assert_eq!(TIER1_CONSTRAINED_PROMOTE_HITS, 2048);
+        assert_eq!(TIER1_CONSTRAINED_COLD_PROMOTE_HITS, 128);
+        assert_eq!(TIER1_COLD_PROMOTE_HITS, 32);
+
+        // Cold start on constrained host never counts against warm budget.
+        let cold = Tier1Pacing::new(6, true);
+        cold.record_compile_ns(TIER1_WARM_CONSTRAINED_BUDGET_NS * 4);
+        assert!(!cold.warm_budget_exhausted());
+        assert_eq!(cold.warm_compile_ns.load(Ordering::Relaxed), 0);
+
+        // Transitioning out of cold start starts with a fresh warm budget.
+        cold.set_cold_start(false);
+        assert!(!cold.warm_budget_exhausted());
+        cold.record_compile_ns(TIER1_WARM_CONSTRAINED_BUDGET_NS - 1);
+        assert!(!cold.warm_budget_exhausted());
+        cold.record_compile_ns(1);
+        assert!(cold.warm_budget_exhausted());
+
+        // Warm constrained host stops at exactly the budget.
+        let warm = Tier1Pacing::new(8, false);
+        assert!(!warm.warm_budget_exhausted());
+        warm.record_compile_ns(1_000_000_000);
+        assert!(!warm.warm_budget_exhausted());
+        warm.record_compile_ns(1_500_000_000);
+        assert!(warm.warm_budget_exhausted());
+
+        // Roomy warm host (> 8 threads) is never throttled by the constrained budget.
+        let roomy = Tier1Pacing::new(12, false);
+        roomy.record_compile_ns(TIER1_WARM_CONSTRAINED_BUDGET_NS * 10);
+        assert!(!roomy.warm_budget_exhausted());
+    }
+
+    /// `Tier1Queue` drains highest-hit-count PCs first, enforces its 4096-entry
+    /// cap, and wakes sleeping/waiting workers immediately on `close()`.
+    #[test]
+    fn tier1_queue_orders_by_priority_enforces_cap_and_wakes_on_close() {
+        use super::{TIER1_QUEUE_CAP, Tier1Pop, Tier1Queue};
+
+        let queue = Arc::new(Tier1Queue::new());
+        assert!(queue.try_push(100, (0x1000, false)));
+        assert!(queue.try_push(900, (0x2000, false)));
+        assert!(queue.try_push(512, (0x3000, false)));
+
+        assert!(matches!(
+            queue.pop_timeout(Duration::from_millis(1)),
+            Tier1Pop::Item((0x2000, false))
+        ));
+        assert!(matches!(
+            queue.pop_timeout(Duration::from_millis(1)),
+            Tier1Pop::Item((0x3000, false))
+        ));
+        assert!(matches!(
+            queue.pop_timeout(Duration::from_millis(1)),
+            Tier1Pop::Item((0x1000, false))
+        ));
+
+        for i in 0..TIER1_QUEUE_CAP {
+            assert!(queue.try_push(64, (0x1_0000 + (i as u64) * 4, false)));
+        }
+        assert!(
+            !queue.try_push(4000, (0x9_0000, false)),
+            "queue must reject pushes past cap"
+        );
+        for _ in 0..TIER1_QUEUE_CAP {
+            assert!(matches!(
+                queue.pop_timeout(Duration::from_millis(1)),
+                Tier1Pop::Item(_)
+            ));
+        }
+
+        let sleeper_q = Arc::clone(&queue);
+        let started = Instant::now();
+        let sleeper = std::thread::spawn(move || {
+            sleeper_q.sleep_unless_closed(Duration::from_secs(10));
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        queue.close();
+        sleeper.join().expect("sleeper woke on close");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "sleep_unless_closed must wake immediately on close"
+        );
+        assert!(matches!(
+            queue.pop_timeout(Duration::from_millis(1)),
+            Tier1Pop::Closed
+        ));
+    }
+
+    /// Scheduler handoff invariants: 64-byte aligned `CoreSlot`, 3-tier
+    /// contention spin budgets, and safe `AtomicI32` JIT counter preemption.
+    #[test]
+    fn core_slot_alignment_handoff_spins_and_counter_preemption() {
+        use super::HostContentionTier;
+
+        assert!(std::mem::align_of::<super::CoreSlot>() >= 64);
+        assert_eq!(
+            HostContentionTier::classify(4, 6),
+            HostContentionTier::SeverelyOversubscribed
+        );
+        assert_eq!(
+            HostContentionTier::classify(6, 6),
+            HostContentionTier::SeverelyOversubscribed
+        );
+        assert_eq!(
+            HostContentionTier::classify(7, 6),
+            HostContentionTier::TightlyMatched
+        );
+        assert_eq!(
+            HostContentionTier::classify(8, 6),
+            HostContentionTier::TightlyMatched
+        );
+        assert_eq!(
+            HostContentionTier::classify(9, 6),
+            HostContentionTier::Roomy
+        );
+        assert_eq!(
+            HostContentionTier::classify(12, 6),
+            HostContentionTier::Roomy
+        );
+
+        assert_eq!(
+            HostContentionTier::SeverelyOversubscribed.core_handoff_spins(),
+            16
+        );
+        assert_eq!(
+            HostContentionTier::SeverelyOversubscribed.core_handoff_zero_owner_at_spin(),
+            8
+        );
+        assert_eq!(
+            HostContentionTier::SeverelyOversubscribed.micro_spin_iters(),
+            0
+        );
+
+        assert_eq!(HostContentionTier::TightlyMatched.core_handoff_spins(), 64);
+        assert_eq!(
+            HostContentionTier::TightlyMatched.core_handoff_zero_owner_at_spin(),
+            16
+        );
+        assert_eq!(HostContentionTier::TightlyMatched.micro_spin_iters(), 32);
+
+        assert_eq!(HostContentionTier::Roomy.core_handoff_spins(), 256);
+        assert_eq!(
+            HostContentionTier::Roomy.core_handoff_zero_owner_at_spin(),
+            32
+        );
+        assert_eq!(HostContentionTier::Roomy.micro_spin_iters(), 128);
+
+        let ctx = NativeContext::new();
+        ctx.set_counter(16_000);
+        let activity = super::ThreadActivityState::new(0, true);
+        activity.attach_counter_ptr(ctx.counter_ptr());
+        activity.zero_jit_counter();
+        assert_eq!(ctx.get_counter(), 0);
+
+        ctx.set_counter(500);
+        activity.detach_counter_ptr();
+        activity.zero_jit_counter();
+        assert_eq!(ctx.get_counter(), 500, "detached pointer must be a no-op");
+
+        // Verify all 16 L2 shards are reachable across 16-byte-aligned PCs.
+        let shards: std::collections::HashSet<usize> = (0..16u64)
+            .map(|i| super::jit_l2_shard_index(CODE_BASE + i * 16))
+            .collect();
+        assert_eq!(shards.len(), super::JIT_L2_SHARDS);
+    }
+
+    /// Cache-line-padded `AlignedCoreNotify` and `park_state` unpark gate
+    /// skipping running/spinning threads while queuing parked threads.
+    #[test]
+    fn sched_notify_alignment_and_park_state_unpark_gate() {
+        use super::{
+            NO_SELECTED_TID, PARK_PARKED, PARK_RUNNING, PARK_SPINNING, SCHED_FLAG_NOT_SELECTED,
+            SchedNotify, ThreadActivityState, reconcile_schedule_locked,
+        };
+
+        assert!(std::mem::align_of::<super::AlignedCoreNotify>() >= 64);
+
+        let mut kernel = ryujinx_kernel::kernel::KernelContext::new(4);
+        let mut caps = ryujinx_kernel::process::KProcessCapabilities::default();
+        caps.svc_access_mask.fill(0xFF);
+        caps.allowed_thread_prios_mask = u64::MAX;
+        let pid = kernel.create_process(1, "park_gate", caps).unwrap();
+        let tid = kernel.create_thread(pid, "worker", 0x1000, 0, 0x8000, 44, 0);
+        let act = Arc::new(ThreadActivityState::new(0, true));
+        let _ = act.host_thread.set(std::thread::current());
+        kernel.attach_thread_host_data(
+            tid,
+            Arc::clone(&act) as Arc<dyn std::any::Any + Send + Sync>,
+        );
+        let notify = SchedNotify::new();
+
+        for state in [PARK_RUNNING, PARK_SPINNING, PARK_PARKED] {
+            act.park_state.store(state, Ordering::SeqCst);
+            act.sched_flags
+                .store(SCHED_FLAG_NOT_SELECTED, Ordering::SeqCst);
+            notify.cores[0]
+                .selected
+                .store(NO_SELECTED_TID, Ordering::SeqCst);
+            kernel.start_thread(tid);
+            let unparks = reconcile_schedule_locked(&mut kernel, &notify);
+            let expected = usize::from(state == PARK_PARKED);
+            assert_eq!(
+                unparks.len, expected,
+                "unexpected unparks for state {state}"
+            );
+            kernel.sleep_thread_timed(tid);
+            let _ = reconcile_schedule_locked(&mut kernel, &notify);
+        }
+    }
+
+    /// Concurrent Dekker micro-spin + `park_state` handshake stress test:
+    /// verifies zero lost wakeups across 500 concurrent park/wake rounds.
+    #[test]
+    fn dekker_micro_spin_park_unpark_never_loses_wakeup() {
+        use super::{
+            NO_SELECTED_TID, PARK_PARKED, PARK_RUNNING, PARK_SPINNING, PendingUnparks,
+            SCHED_FLAG_NOT_SELECTED, SchedNotify, ThreadActivityState,
+        };
+
+        const ROUNDS: u32 = 500;
+        const TID: u32 = 1;
+        let stress_notify = SchedNotify::new();
+        let sleeper_act = Arc::new(ThreadActivityState::new(0, true));
+        let round_ready = Arc::new(AtomicU32::new(0));
+        let round_done = Arc::new(AtomicU32::new(0));
+
+        let w_notify = stress_notify.clone();
+        let w_act = Arc::clone(&sleeper_act);
+        let w_ready = Arc::clone(&round_ready);
+        let w_done = Arc::clone(&round_done);
+        let sleeper = std::thread::spawn(move || {
+            let _ = w_act.host_thread.set(std::thread::current());
+            w_ready.store(1, Ordering::Release);
+            for r in 1..=ROUNDS {
+                while w_ready.load(Ordering::Acquire) < r + 1 {
+                    std::hint::spin_loop();
+                }
+                loop {
+                    w_act.park_state.store(PARK_SPINNING, Ordering::Relaxed);
+                    let mut woke = false;
+                    for _ in 0..super::MICRO_SPIN_ITERS_TIGHT {
+                        if w_act.sched_flags.load(Ordering::Acquire) == 0
+                            && w_notify.selected_core_of(TID).is_some()
+                        {
+                            woke = true;
+                            break;
+                        }
+                        std::hint::spin_loop();
+                    }
+                    if woke {
+                        w_act.park_state.store(PARK_RUNNING, Ordering::Relaxed);
+                        break;
+                    }
+                    w_act.park_state.store(PARK_PARKED, Ordering::SeqCst);
+                    if w_act.sched_flags.load(Ordering::SeqCst) == 0
+                        && w_notify.selected_core_of_seqcst(TID).is_some()
+                    {
+                        w_act.park_state.store(PARK_RUNNING, Ordering::Release);
+                        break;
+                    }
+                    std::thread::park();
+                    w_act.park_state.store(PARK_RUNNING, Ordering::Release);
+                    if w_act.sched_flags.load(Ordering::Acquire) == 0
+                        && w_notify.selected_core_of(TID).is_some()
+                    {
+                        break;
+                    }
+                }
+                w_done.store(r, Ordering::Release);
+            }
+        });
+
+        while round_ready.load(Ordering::Acquire) == 0 {
+            std::hint::spin_loop();
+        }
+        for r in 1..=ROUNDS {
+            stress_notify.cores[0]
+                .selected
+                .store(NO_SELECTED_TID, Ordering::SeqCst);
+            sleeper_act
+                .sched_flags
+                .store(SCHED_FLAG_NOT_SELECTED, Ordering::SeqCst);
+            round_ready.store(r + 1, Ordering::Release);
+            if r % 3 == 0 {
+                std::thread::yield_now();
+            }
+            stress_notify.cores[0]
+                .selected
+                .store(TID, Ordering::Release);
+            sleeper_act
+                .sched_flags
+                .fetch_and(!SCHED_FLAG_NOT_SELECTED, Ordering::AcqRel);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            let mut unparks = PendingUnparks::empty();
+            if sleeper_act.park_state.load(Ordering::Acquire) == PARK_PARKED {
+                unparks.push(Arc::clone(&sleeper_act));
+            }
+            unparks.finish(&stress_notify);
+            while round_done.load(Ordering::Acquire) < r {
+                std::hint::spin_loop();
+            }
+        }
+        sleeper.join().expect("Dekker stress sleeper finished");
+    }
+
+    /// `release_held_core` returns the released core so `PendingUnparks::clear_core_notify`
+    /// suppresses duplicate `CoreSlot::notify_all()` calls, and `is_finite_timeout`
+    /// excludes non-positive and sentinel-infinite (`>= 2^60` ns) timeouts.
+    #[test]
+    fn release_held_core_dedups_core_notify_and_filters_sentinel_timeouts() {
+        use super::{
+            PendingUnparks, SENTINEL_INFINITE_TIMEOUT_NS, SchedNotify, ThreadActivityState,
+            is_finite_timeout, release_held_core,
+        };
+
+        let notify = SchedNotify::new();
+        let act = ThreadActivityState::new(0, true);
+        assert!(notify.core_slots[2].try_acquire(7));
+        act.held_core.store(2, Ordering::Release);
+
+        let mut unparks = PendingUnparks::empty();
+        unparks.core_notify_mask = (1u8 << 1) | (1u8 << 2);
+        let released = release_held_core(&notify, 7, &act);
+        assert_eq!(released, Some(2));
+        if let Some(c) = released {
+            unparks.clear_core_notify(c);
+        }
+        assert_eq!(unparks.core_notify_mask, 1u8 << 1);
+        // Second release returns `None` since the thread no longer holds a core.
+        assert_eq!(release_held_core(&notify, 7, &act), None);
+
+        assert!(!is_finite_timeout(i64::MIN));
+        assert!(!is_finite_timeout(-1));
+        assert!(!is_finite_timeout(0));
+        assert!(is_finite_timeout(1));
+        assert!(is_finite_timeout(SENTINEL_INFINITE_TIMEOUT_NS - 1));
+        assert!(!is_finite_timeout(SENTINEL_INFINITE_TIMEOUT_NS));
+        assert!(!is_finite_timeout(i64::MAX));
     }
 }

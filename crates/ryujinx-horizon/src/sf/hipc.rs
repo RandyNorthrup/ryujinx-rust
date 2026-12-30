@@ -17,8 +17,13 @@
 //!
 //! Mirrors C# `Ryujinx.Horizon.Common` `IpcMessage`/HIPC handling.
 
+use core::fmt;
+use core::ops::{Deref, DerefMut};
+
 use byteorder::{ByteOrder, LittleEndian};
 
+/// Size of a thread's IPC buffer, which bounds every packet a guest exchanges.
+pub const HIPC_PACKET_SIZE: usize = 256;
 /// Bytes per word.
 const WORD: usize = 4;
 /// The CMIF raw data section is aligned to 16 bytes within the packet.
@@ -46,8 +51,185 @@ pub enum HipcError {
     Truncated,
 }
 
+/// A vector holding up to `N` elements in place, moving to the heap only when it
+/// outgrows them.
+#[derive(Clone)]
+pub struct InlineVec<T, const N: usize>(Storage<T, N>);
+
+#[derive(Clone)]
+enum Storage<T, const N: usize> {
+    /// The elements, and how many of them are in use.
+    Inline([T; N], usize),
+    Heap(Vec<T>),
+}
+
+impl<T: Copy + Default, const N: usize> InlineVec<T, N> {
+    /// An empty vector.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Storage::Inline([T::default(); N], 0))
+    }
+
+    /// Append `value`.
+    pub fn push(&mut self, value: T) {
+        self.extend_from_slice(&[value]);
+    }
+
+    /// Append every element of `values`.
+    pub fn extend_from_slice(&mut self, values: &[T]) {
+        match &mut self.0 {
+            Storage::Inline(items, len) => {
+                let end = *len + values.len();
+                if let Some(free) = items.get_mut(*len..end) {
+                    free.copy_from_slice(values);
+                    *len = end;
+                } else {
+                    let mut heap = Vec::with_capacity(end);
+                    heap.extend_from_slice(&items[..*len]);
+                    heap.extend_from_slice(values);
+                    self.0 = Storage::Heap(heap);
+                }
+            }
+            Storage::Heap(items) => items.extend_from_slice(values),
+        }
+    }
+}
+
+impl<T, const N: usize> InlineVec<T, N> {
+    /// Remove every element. A vector that moved to the heap keeps its allocation.
+    pub fn clear(&mut self) {
+        match &mut self.0 {
+            Storage::Inline(_, len) => *len = 0,
+            Storage::Heap(items) => items.clear(),
+        }
+    }
+
+    /// The elements as a slice.
+    #[must_use]
+    pub fn as_slice(&self) -> &[T] {
+        match &self.0 {
+            Storage::Inline(items, len) => &items[..*len],
+            Storage::Heap(items) => items,
+        }
+    }
+
+    /// The elements as a mutable slice.
+    #[must_use]
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        match &mut self.0 {
+            Storage::Inline(items, len) => &mut items[..*len],
+            Storage::Heap(items) => items,
+        }
+    }
+}
+
+impl<T: Copy + Default, const N: usize> Default for InlineVec<T, N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T, const N: usize> Deref for InlineVec<T, N> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T, const N: usize> DerefMut for InlineVec<T, N> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
+
+impl<T: fmt::Debug, const N: usize> fmt::Debug for InlineVec<T, N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
+
+impl<T: PartialEq, const N: usize> PartialEq for InlineVec<T, N> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: Eq, const N: usize> Eq for InlineVec<T, N> {}
+
+impl<T: PartialEq, const N: usize> PartialEq<Vec<T>> for InlineVec<T, N> {
+    fn eq(&self, other: &Vec<T>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: Copy + Default, const N: usize> From<Vec<T>> for InlineVec<T, N> {
+    fn from(items: Vec<T>) -> Self {
+        if items.len() > N {
+            return Self(Storage::Heap(items));
+        }
+        let mut inline = Self::new();
+        inline.extend_from_slice(&items);
+        inline
+    }
+}
+
+/// Owning iterator over an [`InlineVec`].
+#[derive(Debug, Clone)]
+pub struct InlineVecIntoIter<T, const N: usize> {
+    items: InlineVec<T, N>,
+    next: usize,
+}
+
+impl<T: Copy, const N: usize> Iterator for InlineVecIntoIter<T, N> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        let item = self.items.get(self.next).copied()?;
+        self.next += 1;
+        Some(item)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let left = self.items.len() - self.next;
+        (left, Some(left))
+    }
+}
+
+impl<T: Copy, const N: usize> ExactSizeIterator for InlineVecIntoIter<T, N> {}
+
+impl<T: Copy, const N: usize> IntoIterator for InlineVec<T, N> {
+    type Item = T;
+    type IntoIter = InlineVecIntoIter<T, N>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        InlineVecIntoIter {
+            items: self,
+            next: 0,
+        }
+    }
+}
+
+impl<'a, T, const N: usize> IntoIterator for &'a InlineVec<T, N> {
+    type Item = &'a T;
+    type IntoIter = core::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a, T, const N: usize> IntoIterator for &'a mut InlineVec<T, N> {
+    type Item = &'a mut T;
+    type IntoIter = core::slice::IterMut<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
 /// An `A`/`B`/`W` buffer descriptor (send / receive / exchange) -- 3 words.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HipcBufferDescriptor {
     /// Guest address of the buffer.
     pub address: u64,
@@ -156,7 +338,7 @@ pub struct HipcMessage {
     /// `C` receive-list (recv-pointer) descriptors.
     pub recv_list: Vec<HipcRecvListDescriptor>,
     /// `W` exchange-buffer descriptors.
-    pub exch_buffers: Vec<HipcBufferDescriptor>,
+    pub exch_buffers: InlineVec<HipcBufferDescriptor, 2>,
     /// Sender process id, if the send-PID flag was set.
     pub send_pid: Option<u64>,
     /// Copied (borrowed) handles.
@@ -191,8 +373,54 @@ impl Reader<'_> {
     fn u64(&mut self) -> Result<u64, HipcError> {
         Ok(u64::from(self.u32()?) | (u64::from(self.u32()?) << 32))
     }
+    fn buffer(&mut self) -> Result<HipcBufferDescriptor, HipcError> {
+        let (w0, w1, w2) = (self.u32()?, self.u32()?, self.u32()?);
+        Ok(HipcBufferDescriptor::decode(w0, w1, w2))
+    }
     const fn align_to(&mut self, align: usize) {
         self.pos = self.pos.next_multiple_of(align);
+    }
+}
+
+struct Writer<'a> {
+    out: &'a mut [u8],
+    pos: usize,
+}
+
+impl Writer<'_> {
+    fn bytes(&mut self, bytes: &[u8]) {
+        let end = self.pos + bytes.len();
+        self.out[self.pos..end].copy_from_slice(bytes);
+        self.pos = end;
+    }
+    fn u32(&mut self, value: u32) {
+        self.bytes(&value.to_le_bytes());
+    }
+    fn u64(&mut self, value: u64) {
+        self.bytes(&value.to_le_bytes());
+    }
+}
+
+/// Where the sections of an encoded packet go.
+struct PacketLayout {
+    /// Whether the packet carries the special header.
+    has_special: bool,
+    /// End of the headers and the `X`/`A`/`B`/`W` descriptors.
+    descriptors_end: usize,
+    /// Padding that aligns the raw data.
+    pad0: usize,
+    /// Declared raw size, which includes the padding around the raw data.
+    raw_words: usize,
+    /// Number of `C` descriptors behind the raw data.
+    recv_list_count: usize,
+}
+
+impl PacketLayout {
+    const fn recv_list_pos(&self) -> usize {
+        self.descriptors_end + self.raw_words * WORD
+    }
+    const fn packet_len(&self) -> usize {
+        self.recv_list_pos() + self.recv_list_count * 2 * WORD
     }
 }
 
@@ -202,8 +430,21 @@ impl HipcMessage {
     /// # Errors
     ///
     /// Returns [`HipcError::Truncated`] if the packet ends prematurely.
-    #[allow(clippy::cast_possible_truncation)]
     pub fn parse(data: &[u8]) -> Result<Self, HipcError> {
+        let mut msg = Self::default();
+        msg.parse_in_place(data)?;
+        Ok(msg)
+    }
+
+    /// Like [`parse`](Self::parse), but replaces the contents of `self`, reusing
+    /// what its fields already allocated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipcError::Truncated`] if the packet ends prematurely, leaving
+    /// `self` partially decoded.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn parse_in_place(&mut self, data: &[u8]) -> Result<(), HipcError> {
         let mut r = Reader { data, pos: 0 };
         let word0 = r.u32()?;
         let word1 = r.u32()?;
@@ -217,10 +458,17 @@ impl HipcMessage {
         let recv_list_flags = (word1 >> 10) & 0xF;
         let has_special = (word1 >> 31) & 1 == 1;
 
-        let mut msg = Self {
-            kind,
-            ..Self::default()
-        };
+        self.kind = kind;
+        self.send_statics.clear();
+        self.send_buffers.clear();
+        self.recv_buffers.clear();
+        self.recv_list.clear();
+        self.exch_buffers.clear();
+        self.send_pid = None;
+        self.copy_handles.clear();
+        self.move_handles.clear();
+        self.raw_data.clear();
+        self.send_data.clear();
 
         if has_special {
             let special = r.u32()?;
@@ -228,32 +476,29 @@ impl HipcMessage {
             let num_copy = (special >> 1) & 0xF;
             let num_move = (special >> 5) & 0xF;
             if send_pid {
-                msg.send_pid = Some(r.u64()?);
+                self.send_pid = Some(r.u64()?);
             }
             for _ in 0..num_copy {
-                msg.copy_handles.push(r.u32()?);
+                self.copy_handles.push(r.u32()?);
             }
             for _ in 0..num_move {
-                msg.move_handles.push(r.u32()?);
+                self.move_handles.push(r.u32()?);
             }
         }
 
         for _ in 0..num_x {
             let w0 = r.u32()?;
             let w1 = r.u32()?;
-            msg.send_statics.push(HipcStaticDescriptor::decode(w0, w1));
+            self.send_statics.push(HipcStaticDescriptor::decode(w0, w1));
         }
-        for (count, out) in [
-            (num_a, &mut msg.send_buffers),
-            (num_b, &mut msg.recv_buffers),
-            (num_w, &mut msg.exch_buffers),
-        ] {
-            for _ in 0..count {
-                let w0 = r.u32()?;
-                let w1 = r.u32()?;
-                let w2 = r.u32()?;
-                out.push(HipcBufferDescriptor::decode(w0, w1, w2));
-            }
+        for _ in 0..num_a {
+            self.send_buffers.push(r.buffer()?);
+        }
+        for _ in 0..num_b {
+            self.recv_buffers.push(r.buffer()?);
+        }
+        for _ in 0..num_w {
+            self.exch_buffers.push(r.buffer()?);
         }
 
         // The `C` receive list sits immediately after the raw-data section (its
@@ -271,7 +516,7 @@ impl HipcMessage {
             let Some(slice) = data.get(recv_list_pos + i * 8..recv_list_pos + i * 8 + 8) else {
                 break;
             };
-            msg.recv_list
+            self.recv_list
                 .push(HipcRecvListDescriptor::decode(LittleEndian::read_u64(
                     slice,
                 )));
@@ -291,8 +536,8 @@ impl HipcMessage {
             .data
             .get(r.pos..r.pos + raw_len)
             .ok_or(HipcError::Truncated)?;
-        msg.raw_data = raw.to_vec();
-        Ok(msg)
+        self.raw_data.extend_from_slice(raw);
+        Ok(())
     }
 
     /// Whether an encoded packet carries any copied or moved handle, read from
@@ -362,8 +607,30 @@ impl HipcMessage {
     ///
     /// [`parse`]: Self::parse
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
     pub fn encode(&self) -> Vec<u8> {
+        let layout = self.layout();
+        let mut out = vec![0; layout.packet_len()];
+        self.write_packet(&layout, &mut out);
+        out
+    }
+
+    /// Like [`encode`](Self::encode), but into the start of `out`, without
+    /// allocating. Returns the length of the packet.
+    ///
+    /// A length above `out.len()` means the packet did not fit and `out` is
+    /// untouched; only [`encode`](Self::encode) can produce it.
+    #[must_use]
+    pub fn encode_into(&self, out: &mut [u8; HIPC_PACKET_SIZE]) -> usize {
+        let layout = self.layout();
+        let len = layout.packet_len();
+        if let Some(packet) = out.get_mut(..len) {
+            packet.fill(0);
+            self.write_packet(&layout, packet);
+        }
+        len
+    }
+
+    fn layout(&self) -> PacketLayout {
         let has_special = self.send_pid.is_some()
             || !self.copy_handles.is_empty()
             || !self.move_handles.is_empty();
@@ -389,51 +656,52 @@ impl HipcMessage {
         } else {
             (0, 0)
         };
-        let raw_words = (raw_aligned + pad0 + pad1) / WORD;
-        // C# always declares one recv-list entry on CMIF messages (flags 2).
-        let recv_list_count = if cmif { self.recv_list.len().max(1) } else { 0 };
-        let recv_list_flags = match recv_list_count {
+        PacketLayout {
+            has_special,
+            descriptors_end,
+            pad0,
+            raw_words: (raw_aligned + pad0 + pad1) / WORD,
+            // C# always declares one recv-list entry on CMIF messages (flags 2).
+            recv_list_count: if cmif { self.recv_list.len().max(1) } else { 0 },
+        }
+    }
+
+    /// Writes the packet into `out`, which is zeroed and exactly as long as it.
+    #[allow(clippy::cast_possible_truncation)]
+    fn write_packet(&self, layout: &PacketLayout, out: &mut [u8]) {
+        let recv_list_flags = match layout.recv_list_count {
             0 => 0,
             1 => 2,
             n => n as u32 + 2,
         };
-
         let word0 = u32::from(self.kind)
             | ((self.send_statics.len() as u32 & 0xF) << 16)
             | ((self.send_buffers.len() as u32 & 0xF) << 20)
             | ((self.recv_buffers.len() as u32 & 0xF) << 24)
             | ((self.exch_buffers.len() as u32 & 0xF) << 28);
-        let word1 = (raw_words as u32 & 0x3FF)
+        let word1 = (layout.raw_words as u32 & 0x3FF)
             | ((recv_list_flags & 0xF) << 10)
-            | (u32::from(has_special) << 31);
+            | (u32::from(layout.has_special) << 31);
 
-        let mut out =
-            Vec::with_capacity(descriptors_end + raw_words * WORD + recv_list_count * 2 * WORD);
-        let push_u32 = |v: u32, out: &mut Vec<u8>| out.extend_from_slice(&v.to_le_bytes());
-        push_u32(word0, &mut out);
-        push_u32(word1, &mut out);
+        let mut w = Writer { out, pos: 0 };
+        w.u32(word0);
+        w.u32(word1);
 
-        if has_special {
+        if layout.has_special {
             let special = u32::from(self.send_pid.is_some())
                 | ((self.copy_handles.len() as u32 & 0xF) << 1)
                 | ((self.move_handles.len() as u32 & 0xF) << 5);
-            push_u32(special, &mut out);
+            w.u32(special);
             if let Some(pid) = self.send_pid {
-                push_u32(pid as u32, &mut out);
-                push_u32((pid >> 32) as u32, &mut out);
+                w.u64(pid);
             }
-            for &h in &self.copy_handles {
-                push_u32(h, &mut out);
-            }
-            for &h in &self.move_handles {
-                push_u32(h, &mut out);
+            for &h in self.copy_handles.iter().chain(&self.move_handles) {
+                w.u32(h);
             }
         }
 
-        for d in &self.send_statics {
-            for w in d.encode() {
-                push_u32(w, &mut out);
-            }
+        for word in self.send_statics.iter().flat_map(|d| d.encode()) {
+            w.u32(word);
         }
         for d in self
             .send_buffers
@@ -441,28 +709,27 @@ impl HipcMessage {
             .chain(&self.recv_buffers)
             .chain(&self.exch_buffers)
         {
-            for w in d.encode() {
-                push_u32(w, &mut out);
+            for word in d.encode() {
+                w.u32(word);
             }
         }
 
-        out.resize(out.len() + pad0, 0);
-        out.extend_from_slice(&self.raw_data);
-        out.resize(out.len() + (raw_aligned - self.raw_data.len()) + pad1, 0);
-        for i in 0..recv_list_count {
-            let packed = self
-                .recv_list
-                .get(i)
-                .map_or(0, |d| d.address | (d.size << 48));
-            out.extend_from_slice(&packed.to_le_bytes());
+        w.pos += layout.pad0;
+        w.bytes(&self.raw_data);
+        // A missing recv-list entry stays zero.
+        w.pos = layout.recv_list_pos();
+        for d in self.recv_list.iter().take(layout.recv_list_count) {
+            w.u64(d.address | (d.size << 48));
         }
-        out
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{HipcBufferDescriptor, HipcMessage, HipcRecvListDescriptor, HipcStaticDescriptor};
+    use super::{
+        HIPC_PACKET_SIZE, HipcBufferDescriptor, HipcMessage, HipcRecvListDescriptor,
+        HipcStaticDescriptor, InlineVec, Storage,
+    };
 
     #[test]
     fn buffer_descriptor_round_trips_high_bits() {
@@ -502,7 +769,7 @@ mod tests {
             }],
             recv_buffers: vec![],
             recv_list: vec![],
-            exch_buffers: vec![],
+            exch_buffers: InlineVec::new(),
             send_pid: Some(0x1234),
             copy_handles: vec![0xAAAA],
             move_handles: vec![0xBBBB, 0xCCCC],
@@ -537,6 +804,129 @@ mod tests {
             msg,
             "all other fields round-trip"
         );
+    }
+
+    #[test]
+    fn inline_vec_roundtrip_inline_and_heap_spill() {
+        let is_inline = |v: &InlineVec<u32, 4>| matches!(v.0, Storage::Inline(..));
+
+        let mut v = InlineVec::<u32, 4>::default();
+        assert!(v.is_empty() && is_inline(&v));
+        v.push(1);
+        v.extend_from_slice(&[2, 3, 4]);
+        assert!(is_inline(&v), "exactly N elements stay in place");
+        assert_eq!(v, vec![1, 2, 3, 4]);
+        let full = v.clone();
+
+        // One more moves everything to the heap, in order.
+        v.push(5);
+        assert!(!is_inline(&v));
+        assert_eq!(v.as_slice(), &[1, 2, 3, 4, 5]);
+        assert_eq!(v.len(), 5);
+        assert_ne!(v, full);
+        v[4] = 50;
+        for item in &mut v {
+            *item += 1;
+        }
+        assert_eq!(v.iter().sum::<u32>(), 2 + 3 + 4 + 5 + 51);
+        assert_eq!(format!("{v:?}"), "[2, 3, 4, 5, 51]");
+        assert_eq!(v.clone().into_iter().len(), 5);
+        assert_eq!(v.into_iter().collect::<Vec<_>>(), vec![2, 3, 4, 5, 51]);
+
+        // A slice too long for what is left spills as well.
+        let mut v = InlineVec::<u32, 4>::from(vec![7, 8, 9]);
+        assert!(is_inline(&v));
+        v.extend_from_slice(&[10, 11]);
+        assert_eq!(v, InlineVec::from(vec![7, 8, 9, 10, 11]));
+
+        // Equality ignores where the elements live, and clearing leaves nothing
+        // of the old contents behind.
+        v.clear();
+        assert_eq!(v, InlineVec::new());
+        let mut v = full;
+        v.clear();
+        v.push(6);
+        assert_eq!(v.into_iter().collect::<Vec<_>>(), vec![6]);
+    }
+
+    /// Decoding over a used message and encoding into a used buffer match a fresh
+    /// `parse`/`encode`, and the decode keeps every allocation.
+    #[test]
+    fn hipc_message_parse_and_encode_into_zero_alloc_roundtrip() {
+        let buffer = |address| HipcBufferDescriptor {
+            address,
+            size: 0x100,
+            mode: 1,
+        };
+        let msg = HipcMessage {
+            kind: 4,
+            send_statics: vec![HipcStaticDescriptor {
+                address: 0x8000_0000,
+                size: 0x40,
+                index: 1,
+            }],
+            send_buffers: vec![buffer(0x1000), buffer(0x2000)],
+            recv_buffers: vec![buffer(0x3000)],
+            recv_list: vec![HipcRecvListDescriptor {
+                address: 0x5000,
+                size: 0x18,
+            }],
+            exch_buffers: vec![buffer(0x6000), buffer(0x7000), buffer(0x8000)].into(),
+            send_pid: Some(0x1234_5678_9ABC),
+            copy_handles: vec![0xAAAA],
+            move_handles: vec![0xBBBB, 0xCCCC],
+            raw_data: super::super::cmif::build_request(0x2A, &[1, 2, 3, 4, 5]),
+            send_data: vec![],
+        };
+        let packet = msg.encode();
+        let mut out = [0xFF; HIPC_PACKET_SIZE];
+        assert_eq!(msg.encode_into(&mut out), packet.len());
+        assert_eq!(out[..packet.len()], packet);
+        assert!(out[packet.len()..].iter().all(|&b| b == 0xFF));
+
+        let mut reused = HipcMessage::parse(&out).expect("parse");
+        assert_eq!(reused.exch_buffers, msg.exch_buffers);
+        assert_eq!(reused.send_pid, msg.send_pid);
+        reused.send_data.push(vec![1]);
+        let allocations = |m: &HipcMessage| {
+            (
+                m.send_statics.as_ptr(),
+                m.send_buffers.as_ptr(),
+                m.recv_buffers.as_ptr(),
+                m.recv_list.as_ptr(),
+                m.copy_handles.as_ptr(),
+                m.move_handles.as_ptr(),
+                m.raw_data.as_ptr(),
+            )
+        };
+        let before = allocations(&reused);
+
+        // A smaller message leaves nothing of the larger one behind.
+        let small = HipcMessage {
+            kind: 17,
+            raw_data: vec![9; 8],
+            ..HipcMessage::default()
+        };
+        let len = small.encode_into(&mut out);
+        reused.parse_in_place(&out[..len]).expect("parse small");
+        assert_eq!(reused, small);
+        reused.parse_in_place(&packet).expect("parse again");
+        assert_eq!(reused, HipcMessage::parse(&packet).unwrap());
+        assert_eq!(allocations(&reused), before);
+
+        // The largest packet that fits, then one that does not.
+        let mut large = HipcMessage {
+            kind: 0,
+            raw_data: vec![7; HIPC_PACKET_SIZE - 8],
+            ..HipcMessage::default()
+        };
+        assert_eq!(large.encode_into(&mut out), HIPC_PACKET_SIZE);
+        assert_eq!(out[..], large.encode());
+        large.raw_data.push(7);
+        let untouched = out;
+        assert_eq!(large.encode_into(&mut out), HIPC_PACKET_SIZE + 4);
+        assert_eq!(out, untouched);
+        assert_eq!(large.encode().len(), HIPC_PACKET_SIZE + 4);
     }
 
     #[test]

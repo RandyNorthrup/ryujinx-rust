@@ -6,7 +6,7 @@
 #![allow(clippy::missing_const_for_fn)]
 
 use crate::descriptors::SetBindingPair;
-use crate::enums::{SamplerType, TextureFormat, TextureUsageFlags};
+use crate::enums::{BufferUsageFlags, SamplerType, TextureFormat, TextureUsageFlags};
 use crate::ir::{IoVariable, StorageKind};
 use crate::translation::aggregate_type::AggregateType;
 
@@ -160,6 +160,8 @@ pub struct BufferDefinition {
     pub name: String,
     /// Structure type.
     pub buffer_type: StructureType,
+    /// Usage flags (e.g. [`BufferUsageFlags::WRITE`] for written storage buffers).
+    pub flags: BufferUsageFlags,
 }
 
 impl BufferDefinition {
@@ -178,7 +180,15 @@ impl BufferDefinition {
             binding,
             name,
             buffer_type,
+            flags: BufferUsageFlags::NONE,
         }
+    }
+
+    /// Returns a copy with the given usage flags set.
+    #[must_use]
+    pub fn with_flags(mut self, flags: BufferUsageFlags) -> Self {
+        self.flags |= flags;
+        self
     }
 }
 

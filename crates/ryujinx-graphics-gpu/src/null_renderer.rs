@@ -221,6 +221,8 @@ fn null_capabilities() -> Capabilities {
         supports_shader_ballot: true,
         supports_shader_barrier_divergence: true,
         supports_shader_float16: false,
+        supports_demote_to_helper_invocation: false,
+        supports_subgroup_quad: false,
         supports_shader_float64: true,
         supports_shader_non_uniform_indexing: false,
         supports_texture_gather_offsets: true,

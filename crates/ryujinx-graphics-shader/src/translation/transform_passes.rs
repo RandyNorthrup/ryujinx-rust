@@ -84,8 +84,14 @@ pub fn run_pass(ctx: &mut TransformContext<'_>) {
 
     // ShufflePass: when shuffle operations present.
     if used_features.contains(FeatureFlags::SHUFFLE) {
+        let use_quad_ops = shuffle_pass::can_use_quad_ops(ctx.gpu_accessor, stage, target_language);
         for blk_index in 0..ctx.blocks.len() {
-            shuffle_pass::run_pass(ctx.hfm, ctx.gpu_accessor, &mut ctx.blocks[blk_index]);
+            shuffle_pass::run_pass(
+                ctx.hfm,
+                ctx.gpu_accessor,
+                &mut ctx.blocks[blk_index],
+                use_quad_ops,
+            );
         }
     }
 

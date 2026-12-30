@@ -8,6 +8,8 @@
 //! [`DecayDelay`] is the decaying all-pass-style line the reverb's
 //! feedback-delay network is built from (mirrors `Renderer/Dsp/Effect/DecayDelay`).
 
+use crate::renderer::dsp::math::madd;
+
 /// A sample rate in samples-per-millisecond (kHz) as `f32`.
 pub(crate) fn rate_khz(sample_rate_khz: u32) -> f32 {
     num_traits::cast::<u32, f32>(sample_rate_khz).unwrap_or(1.0)
@@ -187,9 +189,9 @@ impl DecayDelay {
     /// `return line.update(processed) + processed * decay`.
     pub fn update(&mut self, value: f32) -> f32 {
         let delayed = self.line.read();
-        let processed = self.decay_rate.mul_add(-delayed, value);
+        let processed = madd(self.decay_rate, -delayed, value);
         let out = self.line.update(processed);
-        self.decay_rate.mul_add(processed, out)
+        madd(self.decay_rate, processed, out)
     }
 }
 

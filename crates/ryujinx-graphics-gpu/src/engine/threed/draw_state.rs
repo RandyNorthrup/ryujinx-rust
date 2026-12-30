@@ -42,6 +42,9 @@ pub struct DrawState {
     pub ampere_mesh: Option<AmpereMeshProgram>,
     /// Passthrough vertex shader program.
     pub vertex_passthrough: Option<Arc<dyn Program>>,
+    /// True when the active graphics shader is compiling asynchronously and this
+    /// draw should be skipped until compilation completes.
+    pub shader_compiling: bool,
 }
 
 impl DrawState {
@@ -64,6 +67,7 @@ impl DrawState {
             geometry_as_compute: None,
             ampere_mesh: None,
             vertex_passthrough: None,
+            shader_compiling: false,
         }
     }
 }

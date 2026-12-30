@@ -16,13 +16,14 @@
 //! The structural operations -- Initialize, EvaluateRelevantHandles,
 //! RecalculateHandleRegions, view management -- are implemented.
 
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 
 use parking_lot::Mutex;
-use ryujinx_graphics_gal::{BufferHandle, Capabilities, Renderer, Target};
+use ryujinx_graphics_gal::{BufferHandle, Capabilities, Renderer, Target, TargetApi};
 use ryujinx_memory::range::{AddressRange, MultiRange};
-use ryujinx_memory::tracking::{RegionFlags, RegionHandle};
+use ryujinx_memory::tracking::{RegionFlags, RegionHandle, ReprotectBatch};
 
 use crate::gpu_context::GpuContext;
 use crate::image::texture_compatibility;
@@ -30,10 +31,65 @@ use crate::image::{TextureInfo, TextureViewCompatibility};
 use crate::memory::memory_manager::PTE_UNMAPPED;
 use crate::memory::{PhysicalMemory, ResourceKind};
 
+use super::texture::SYNC_FLAG_DIRTY;
 use super::texture_group_handle::TextureGroupHandle;
 
 /// Threshold of layers to force granular handles on array/3D textures.
 const GRANULAR_LAYER_THRESHOLD: i32 = 8;
+
+/// Size from which on the slices of a texture are tracked separately from the start,
+/// so that a write to one of them does not load the others again. Smaller textures are
+/// cheap to load, and their slices mostly share pages anyway.
+const PER_SLICE_TRACKING_MIN_SIZE: u64 = 64 * 1024;
+
+/// Most tracking handles that are created for the layers and levels of a texture just
+/// because it is large.
+const MAX_INITIAL_SLICE_HANDLES: i32 = 128;
+
+/// Slices of the storage texture that have to be loaded from guest memory, as covered by
+/// a single tracking handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DirtyTextureHandle {
+    pub(crate) base_layer: i32,
+    pub(crate) base_level: i32,
+    pub(crate) levels: i32,
+    /// Number of layers, or of depth slices at `base_level` for 3D textures.
+    pub(crate) layers: i32,
+    /// Byte offset of the first slice in the storage. Unlike
+    /// `TextureGroupHandle::offset`, this is exact past 2 GiB.
+    pub(crate) offset: u64,
+    /// Number of bytes from `offset` to the end of the last slice.
+    pub(crate) size: u64,
+}
+
+/// What has to be loaded from guest memory to synchronize a texture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TextureSyncPlan {
+    /// The host texture is up to date.
+    None,
+    /// All of the texture.
+    Full,
+    /// Only the slices of `handles`.
+    Partial {
+        handles: Vec<DirtyTextureHandle>,
+        /// Whether slices of the storage hold GPU data that guest memory does not have,
+        /// which loading all of the texture would overwrite.
+        any_gpu_modified: bool,
+    },
+}
+
+/// Whether single slices of a texture can be loaded from guest memory.
+///
+/// Depth slices may share GOB blocks, which are laid out differently for each mip level,
+/// so all of them have to be converted together. OpenGL host textures only take data for
+/// their first slice.
+pub(crate) fn can_load_slices(info: &TextureInfo, capabilities: &Capabilities) -> bool {
+    !info.is_linear
+        && info.target != Target::TextureBuffer
+        && info.samples() == 1
+        && info.gob_blocks_in_z <= 1
+        && capabilities.api != TargetApi::OpenGl
+}
 
 /// An overlapping texture group with a given view compatibility.
 pub(crate) struct TextureIncompatibleOverlap<R: Renderer> {
@@ -75,6 +131,8 @@ pub struct TextureGroup<R: Renderer> {
     layers: i32,
     /// Mip level count.
     levels: i32,
+    /// See [`can_load_slices`].
+    can_load_slices: bool,
 
     // -- Tracking data --
     /// Per-slice offsets (layer * level for 2D, or depth-aware for 3D).
@@ -100,11 +158,14 @@ pub struct TextureGroup<R: Renderer> {
     flush_buffer_invalid: Mutex<bool>,
 
     // -- Sequence --
-    modified_sequence: Mutex<i64>,
-    /// Lock-free summary flag set whenever any `RegionHandle` in this group is
-    /// dirtied by a CPU write or forced dirty, shared with the owning `Texture`
-    /// so `Texture::synchronize_memory` fast-paths clean textures in ~1 ns.
-    any_dirty: Arc<AtomicBool>,
+    modified_sequence: AtomicI64,
+    /// Fused lock-free sync flags shared with the owning [`Texture`] and its
+    /// child views; bit 0 (`SYNC_FLAG_DIRTY`) is set whenever any `RegionHandle`
+    /// in this group is dirtied by a CPU write or forced dirty so
+    /// `Texture::synchronize_memory` fast-paths clean textures in one atomic load.
+    sync_flags: Arc<AtomicU8>,
+    /// See [`Self::take_reload_request`].
+    reload_requested: AtomicBool,
     /// Shared flag from owning `Texture` indicating whether this storage is
     /// exposed in a direct-from-pool bindless table.
     in_direct_bindless: Arc<AtomicBool>,
@@ -132,12 +193,12 @@ impl<R: Renderer> TextureGroup<R> {
             storage_size,
             capabilities,
             incompatible_overlaps,
-            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicU8::new(SYNC_FLAG_DIRTY)),
             Arc::new(AtomicBool::new(false)),
         )
     }
 
-    /// Create a new texture group sharing `any_dirty` and `in_direct_bindless`
+    /// Create a new texture group sharing `sync_flags` and `in_direct_bindless`
     /// with its owning [`Texture`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_dirty_flag(
@@ -149,7 +210,7 @@ impl<R: Renderer> TextureGroup<R> {
         storage_size: u64,
         capabilities: &Capabilities,
         _incompatible_overlaps: Vec<TextureIncompatibleOverlap<R>>,
-        any_dirty: Arc<AtomicBool>,
+        sync_flags: Arc<AtomicU8>,
         in_direct_bindless: Arc<AtomicBool>,
     ) -> Self {
         let is_3d = storage_target == Target::Texture3D;
@@ -158,6 +219,7 @@ impl<R: Renderer> TextureGroup<R> {
         let levels = storage_info.levels;
         let flush_incompatible =
             texture_compatibility::is_format_host_incompatible(&storage_info, capabilities, false);
+        let can_load_slices = can_load_slices(&storage_info, capabilities);
 
         Self {
             context,
@@ -172,6 +234,7 @@ impl<R: Renderer> TextureGroup<R> {
             has_mip_views: false,
             layers,
             levels,
+            can_load_slices,
             all_offsets: Vec::new(),
             slice_sizes: Vec::new(),
             handles: Mutex::new(Vec::new()),
@@ -183,8 +246,9 @@ impl<R: Renderer> TextureGroup<R> {
             flush_buffer: Mutex::new(BufferHandle::NULL),
             flush_buffer_imported: false,
             flush_buffer_invalid: Mutex::new(false),
-            modified_sequence: Mutex::new(0),
-            any_dirty,
+            modified_sequence: AtomicI64::new(0),
+            sync_flags,
+            reload_requested: AtomicBool::new(true),
             in_direct_bindless,
         }
     }
@@ -206,7 +270,9 @@ impl<R: Renderer> TextureGroup<R> {
             self.has_layer_views = true;
             self.has_mip_views = true;
         } else {
-            let (lv, mv) = self.propagate_granularity(has_layer_views, has_mip_views);
+            let (by_layer, by_level) = self.initial_subdivision();
+            let (lv, mv) =
+                self.propagate_granularity(has_layer_views || by_layer, has_mip_views || by_level);
             self.has_layer_views = lv;
             self.has_mip_views = mv;
 
@@ -225,6 +291,21 @@ impl<R: Renderer> TextureGroup<R> {
         self.recalculate_handle_regions(false);
     }
 
+    /// Whether to track the layers and the mip levels of the storage separately even
+    /// though there are no views of them, as `(layers, levels)`.
+    fn initial_subdivision(&self) -> (bool, bool) {
+        if !self.can_load_slices || self.storage_size < PER_SLICE_TRACKING_MIN_SIZE {
+            return (false, false);
+        }
+        let has_levels = self.levels > 1;
+        if self.is_3d || self.layers <= 1 {
+            (false, has_levels)
+        } else {
+            let is_few = self.layers.saturating_mul(self.levels) <= MAX_INITIAL_SLICE_HANDLES;
+            (true, has_levels && is_few)
+        }
+    }
+
     // -- Shape queries --
 
     /// Whether this group has incompatible overlaps.
@@ -239,7 +320,7 @@ impl<R: Renderer> TextureGroup<R> {
 
     /// Modified sequence number.
     pub(crate) fn modified_sequence(&self) -> i64 {
-        *self.modified_sequence.lock()
+        self.modified_sequence.load(Ordering::Acquire)
     }
 
     // -- 3D level range --
@@ -338,6 +419,25 @@ impl<R: Renderer> TextureGroup<R> {
     /// first layer and first level.
     pub(crate) fn find_offset_by_layer_level(&self, first_layer: i32, first_level: i32) -> i32 {
         self.all_offsets[self.get_offset_index(first_layer, first_level) as usize]
+    }
+
+    /// Byte offset of a view relative to the storage, given its offset index.
+    ///
+    /// As opposed to `all_offsets`, which saturates, this is exact for array textures
+    /// larger than 2 GiB.
+    fn view_offset(&self, index: i32) -> u64 {
+        let offset = |index: i32| u64::try_from(self.all_offsets[index as usize]).unwrap_or(0);
+        if self.is_3d || index < self.levels {
+            return offset(index);
+        }
+        let (layer, level) = self.get_layer_level_for_view(index);
+        let layer_size = offset(self.levels) - offset(0);
+        u64::try_from(layer).unwrap_or(0) * layer_size + offset(level)
+    }
+
+    /// Byte size of a single slice at `level`.
+    fn slice_size(&self, level: i32) -> u64 {
+        u64::try_from(self.slice_sizes[level as usize]).unwrap_or(0)
     }
 
     // -- Granularity propagation --
@@ -473,14 +573,43 @@ impl<R: Renderer> TextureGroup<R> {
     // `Texture`/`GpuContext`/`PhysicalMemory` references and is layered on once
     // the group is made generic over the renderer.
 
+    /// Mark the texture as dirty and tell whoever keeps it synchronized. As opposed to
+    /// a write to guest memory, this asks for loading all of it.
+    fn signal_dirty(&self) {
+        self.reload_requested.store(true, Ordering::Release);
+        self.signal_written();
+    }
+
+    /// [`Self::signal_dirty`] without asking for loading all of the texture.
+    fn signal_written(&self) {
+        self.sync_flags.fetch_or(SYNC_FLAG_DIRTY, Ordering::Release);
+        super::texture::bump_texture_dirty_gens(
+            super::texture::dirty_bucket(&self.sync_flags),
+            self.in_direct_bindless.load(Ordering::Acquire),
+        );
+    }
+
+    /// Whether all of the texture has to be loaded again, no matter which parts of guest
+    /// memory were written to. Resets that.
+    pub(crate) fn take_reload_request(&self) -> bool {
+        self.reload_requested.swap(false, Ordering::AcqRel)
+    }
+
     /// Force every tracking handle in the group dirty (the storage must be
     /// fully re-read from guest memory). Mirrors C# `SignalAllDirty`.
     pub(crate) fn signal_all_dirty(&self) {
-        self.any_dirty.store(true, Ordering::Release);
-        super::texture::bump_global_texture_dirty_gen();
-        if self.in_direct_bindless.load(Ordering::Acquire) {
-            super::texture::bump_global_direct_bindless_dirty_gen();
-        }
+        self.signal_dirty();
+        self.force_handles_dirty();
+    }
+
+    /// [`Self::signal_all_dirty`] after a write to parts of guest memory that the
+    /// storage texture already took note of.
+    pub(crate) fn signal_parts_dirty(&self) {
+        self.signal_written();
+        self.force_handles_dirty();
+    }
+
+    fn force_handles_dirty(&self) {
         for group in self.handles.lock().iter() {
             for handle in group.handles() {
                 handle.force_dirty();
@@ -515,11 +644,7 @@ impl<R: Renderer> TextureGroup<R> {
                 }
             }
             if overlaps {
-                self.any_dirty.store(true, Ordering::Release);
-                super::texture::bump_global_texture_dirty_gen();
-                if self.in_direct_bindless.load(Ordering::Acquire) {
-                    super::texture::bump_global_direct_bindless_dirty_gen();
-                }
+                self.signal_dirty();
                 group.set_modified(false);
                 for handle in group.handles() {
                     handle.force_dirty();
@@ -537,26 +662,101 @@ impl<R: Renderer> TextureGroup<R> {
     }
 
     /// Register a CPU read-fault flush callback on every tracking handle in this group.
+    ///
+    /// Handles that are armed already keep the callback they have, so it must not
+    /// matter which one of those registered over time runs. What it is going to
+    /// flush has to be up to date before this is called.
     pub(crate) fn register_read_action_all(&self, action: &Arc<dyn Fn(u64, u64) + Send + Sync>) {
         let handles = self.handles.lock();
+        let mut batch = ReprotectBatch::new();
         for group in handles.iter() {
             for handle in group.handles() {
-                let cb = Arc::clone(action);
-                handle.register_action(Box::new(move |addr, sz| cb(addr, sz)));
+                if !Self::is_armed(handle) {
+                    handle.arm_action_batched(action, &mut batch);
+                }
+            }
+        }
+        batch.flush();
+    }
+
+    /// Whether the CPU cannot access the memory of `handle` without running its
+    /// flush callback first, and that is not running already.
+    ///
+    /// Unlike `RegionHandle::has_pre_action`, this is ordered with a concurrent
+    /// [`Self::clear_read_actions`]: if it returns `true`, the condition for clearing
+    /// the callback is only checked after everything that happened before this call.
+    fn is_armed(handle: &RegionHandle) -> bool {
+        let armed = Cell::new(false);
+        // The condition is only checked with a callback present, and never clears it.
+        handle.clear_pre_action_if_idle(&|| {
+            armed.set(true);
+            false
+        });
+        armed.get()
+    }
+
+    /// Remove the callback of [`Self::register_read_action_all`] from every handle
+    /// that is not running it, and make its memory accessible to the CPU again.
+    ///
+    /// `is_flushed` is checked for each of them, and has to tell whether guest memory
+    /// has everything the callback would write. It must neither block nor access
+    /// tracked memory.
+    pub(crate) fn clear_read_actions(&self, is_flushed: &dyn Fn() -> bool) {
+        let handles = self.handles.lock();
+        let mut batch = ReprotectBatch::new();
+        for group in handles.iter() {
+            for handle in group.handles() {
+                handle.clear_pre_action_if_idle_batched(is_flushed, &mut batch);
+            }
+        }
+        batch.flush();
+    }
+
+    /// Call `write` with the guest `(start, end)` of each tracking handle, as long as
+    /// the CPU cannot access that memory without a flush, and keep it that way
+    /// meanwhile. Returns whether `write` was called for, and accepted, all of them.
+    ///
+    /// Stops at the first handle that the CPU may have accessed since its callback was
+    /// registered, or whose GPU data was replaced or discarded.
+    ///
+    /// CPU accesses stall until `write` returns, even with the tracking lock held, so
+    /// it must neither block nor access tracked memory.
+    pub(crate) fn write_protected(&self, write: &dyn Fn(u64, u64) -> bool) -> bool {
+        self.handles.lock().iter().all(|group| {
+            group.handles().iter().all(|handle| {
+                if !group.modified() || handle.dirty() || handle.unmapped() {
+                    return false;
+                }
+                let written = Cell::new(false);
+                // As in `is_armed`, this never clears the callback.
+                handle.clear_pre_action_if_idle(&|| {
+                    written.set(write(handle.real_address(), handle.real_end_address()));
+                    false
+                });
+                written.get()
+            })
+        })
+    }
+
+    /// Reprotect the dirty CPU tracking handles of `group` into `batch`.
+    fn reprotect_dirty_batched<'a>(group: &'a TextureGroupHandle, batch: &mut ReprotectBatch<'a>) {
+        for handle in group.handles() {
+            if handle.dirty() {
+                handle.reprotect_batched(false, batch);
             }
         }
     }
 
     /// Reprotect all dirty CPU tracking handles in the group without uploading.
     pub(crate) fn reprotect_all(&self) {
-        self.any_dirty.store(false, Ordering::Release);
-        for group in self.handles.lock().iter() {
-            for handle in group.handles() {
-                if handle.dirty() {
-                    handle.reprotect(false);
-                }
-            }
+        self.sync_flags
+            .fetch_and(!SYNC_FLAG_DIRTY, Ordering::Release);
+        let handles = self.handles.lock();
+        let mut batch = ReprotectBatch::new();
+        for group in handles.iter() {
+            Self::reprotect_dirty_batched(group, &mut batch);
         }
+        batch.flush();
     }
 
     /// Whether any tracking handle relevant to the given view range is dirty.
@@ -578,6 +778,7 @@ impl<R: Renderer> TextureGroup<R> {
             levels,
             &|base, region_count, _split, _special| {
                 let handles = self.handles.lock();
+                let mut batch = ReprotectBatch::new();
                 for i in 0..region_count {
                     let Some(group) = handles.get((base + i) as usize) else {
                         continue;
@@ -585,12 +786,13 @@ impl<R: Renderer> TextureGroup<R> {
                     for handle in group.handles() {
                         if handle.dirty() {
                             if consume {
-                                handle.reprotect(false);
+                                handle.reprotect_batched(false, &mut batch);
                             }
                             dirty.set(true);
                         }
                     }
                 }
+                batch.flush();
                 true
             },
             false,
@@ -606,18 +808,20 @@ impl<R: Renderer> TextureGroup<R> {
         self.evaluate_all_handles(
             &|base, region_count, _split, _special| {
                 let handles = self.handles.lock();
+                let mut batch = ReprotectBatch::new();
                 for i in 0..region_count {
                     if let Some(group) = handles.get((base + i) as usize) {
                         for handle in group.handles() {
                             if handle.dirty() {
                                 if consume {
-                                    handle.reprotect(false);
+                                    handle.reprotect_batched(false, &mut batch);
                                 }
                                 dirty.set(true);
                             }
                         }
                     }
                 }
+                batch.flush();
                 true
             },
             false,
@@ -639,8 +843,23 @@ impl<R: Renderer> TextureGroup<R> {
         slices: i32,
         levels: i32,
     ) {
-        *self.modified_sequence.lock() = self.context.get_modified_sequence();
+        self.modified_sequence
+            .store(self.context.get_modified_sequence(), Ordering::Release);
         let sync_number = self.context.sync_number();
+        let is_full = !self.is_buffer
+            && first_layer == 0
+            && first_level == 0
+            && slices == self.layers
+            && levels == self.levels;
+        let check_dirty = if is_full {
+            (self
+                .sync_flags
+                .fetch_and(!SYNC_FLAG_DIRTY, Ordering::AcqRel)
+                & SYNC_FLAG_DIRTY)
+                != 0
+        } else {
+            (self.sync_flags.load(Ordering::Acquire) & SYNC_FLAG_DIRTY) != 0
+        };
         self.evaluate_relevant_handles(
             first_layer,
             first_level,
@@ -648,12 +867,11 @@ impl<R: Renderer> TextureGroup<R> {
             levels,
             &|base, region_count, _split, _special| {
                 let handles = self.handles.lock();
+                let mut batch = ReprotectBatch::new();
                 for i in 0..region_count {
                     if let Some(group) = handles.get((base + i) as usize) {
-                        for handle in group.handles() {
-                            if handle.dirty() {
-                                handle.reprotect(false);
-                            }
+                        if check_dirty {
+                            Self::reprotect_dirty_batched(group, &mut batch);
                         }
                         // SAFETY: each handle's dependency pointers are owned by
                         // this group and remain valid for the call.
@@ -662,6 +880,7 @@ impl<R: Renderer> TextureGroup<R> {
                         }
                     }
                 }
+                batch.flush();
                 true
             },
             false,
@@ -678,8 +897,23 @@ impl<R: Renderer> TextureGroup<R> {
         levels: i32,
         bound: bool,
     ) {
-        *self.modified_sequence.lock() = self.context.get_modified_sequence();
+        self.modified_sequence
+            .store(self.context.get_modified_sequence(), Ordering::Release);
         let sync_number = self.context.sync_number();
+        let is_full = !self.is_buffer
+            && first_layer == 0
+            && first_level == 0
+            && slices == self.layers
+            && levels == self.levels;
+        let check_dirty = if is_full {
+            (self
+                .sync_flags
+                .fetch_and(!SYNC_FLAG_DIRTY, Ordering::AcqRel)
+                & SYNC_FLAG_DIRTY)
+                != 0
+        } else {
+            (self.sync_flags.load(Ordering::Acquire) & SYNC_FLAG_DIRTY) != 0
+        };
         self.evaluate_relevant_handles(
             first_layer,
             first_level,
@@ -687,12 +921,11 @@ impl<R: Renderer> TextureGroup<R> {
             levels,
             &|base, region_count, _split, _special| {
                 let handles = self.handles.lock();
+                let mut batch = ReprotectBatch::new();
                 for i in 0..region_count {
                     if let Some(group) = handles.get((base + i) as usize) {
-                        for handle in group.handles() {
-                            if handle.dirty() {
-                                handle.reprotect(false);
-                            }
+                        if check_dirty {
+                            Self::reprotect_dirty_batched(group, &mut batch);
                         }
                         // SAFETY: as `signal_modified_range`.
                         unsafe {
@@ -700,10 +933,39 @@ impl<R: Renderer> TextureGroup<R> {
                         }
                     }
                 }
+                batch.flush();
                 true
             },
             false,
         );
+    }
+
+    /// Full-storage counterpart of [`Self::signal_modifying_range`] for root
+    /// storage textures, avoiding `Texture::info()` and slice-range dispatch.
+    pub(crate) fn signal_modifying_full(&self, bound: bool) {
+        self.modified_sequence
+            .store(self.context.get_modified_sequence(), Ordering::Release);
+        if self.is_buffer {
+            return;
+        }
+        let sync_number = self.context.sync_number();
+        let check_dirty = (self
+            .sync_flags
+            .fetch_and(!SYNC_FLAG_DIRTY, Ordering::AcqRel)
+            & SYNC_FLAG_DIRTY)
+            != 0;
+        let handles = self.handles.lock();
+        let mut batch = ReprotectBatch::new();
+        for group in handles.iter() {
+            if check_dirty {
+                Self::reprotect_dirty_batched(group, &mut batch);
+            }
+            // SAFETY: as `signal_modified_range`.
+            unsafe {
+                group.signal_modifying(bound, sync_number);
+            }
+        }
+        batch.flush();
     }
 
     /// Evaluate which tracking handles in a view range need their data reloaded
@@ -713,8 +975,8 @@ impl<R: Renderer> TextureGroup<R> {
     /// over a CPU dirty flag). Returns whether any handle needs loading.
     ///
     /// The actual host upload (`SynchronizeFull`/`SynchronizePartial` ->
-    /// `SetData`) and copy-dependency resolution are renderer-coupled and are
-    /// performed by the caller / remain TODO.
+    /// `SetData`) is renderer-coupled and performed by the caller. Copy-dependency
+    /// resolution remains TODO.
     pub(crate) fn synchronize_memory_range(
         &self,
         first_layer: i32,
@@ -722,16 +984,33 @@ impl<R: Renderer> TextureGroup<R> {
         slices: i32,
         levels: i32,
     ) -> bool {
+        self.synchronize_memory_range_plan(first_layer, first_level, slices, levels)
+            != TextureSyncPlan::None
+    }
+
+    /// [`Self::synchronize_memory_range`], telling which slices need loading.
+    pub(crate) fn synchronize_memory_range_plan(
+        &self,
+        first_layer: i32,
+        first_level: i32,
+        slices: i32,
+        levels: i32,
+    ) -> TextureSyncPlan {
         let is_full =
             first_layer == 0 && first_level == 0 && slices == self.layers && levels == self.levels;
         if is_full {
-            if !self.any_dirty.swap(false, Ordering::AcqRel) {
-                return false;
+            if (self
+                .sync_flags
+                .fetch_and(!SYNC_FLAG_DIRTY, Ordering::AcqRel)
+                & SYNC_FLAG_DIRTY)
+                == 0
+            {
+                return TextureSyncPlan::None;
             }
-        } else if !self.any_dirty.load(Ordering::Acquire) {
-            return false;
+        } else if (self.sync_flags.load(Ordering::Acquire) & SYNC_FLAG_DIRTY) == 0 {
+            return TextureSyncPlan::None;
         }
-        let any_load = std::cell::Cell::new(false);
+        let dirty = RefCell::new(Vec::new());
         self.evaluate_relevant_handles(
             first_layer,
             first_level,
@@ -770,14 +1049,59 @@ impl<R: Renderer> TextureGroup<R> {
                         *slot = needs;
                     }
                     if needs {
-                        any_load.set(true);
+                        dirty.borrow_mut().push(base + i);
                     }
                 }
                 true
             },
             false,
         );
-        any_load.get()
+        let mut dirty = dirty.into_inner();
+        if dirty.is_empty() {
+            return TextureSyncPlan::None;
+        }
+        dirty.sort_unstable();
+        dirty.dedup();
+
+        let (total_handles, any_gpu_modified) = {
+            let handles = self.handles.lock();
+            let any_gpu_modified = handles.iter().any(TextureGroupHandle::modified);
+            (handles.len(), any_gpu_modified)
+        };
+        if total_handles <= 1 || (dirty.len() == total_handles && !any_gpu_modified) {
+            return TextureSyncPlan::Full;
+        }
+        TextureSyncPlan::Partial {
+            handles: dirty
+                .into_iter()
+                .map(|index| self.get_dirty_handle(index))
+                .collect(),
+            any_gpu_modified,
+        }
+    }
+
+    /// Get the slices that a tracking handle covers.
+    fn get_dirty_handle(&self, handle_index: i32) -> DirtyTextureHandle {
+        let (base_layer, base_level, levels, layers, index) =
+            self.get_handle_information(handle_index);
+        let layers = if self.is_3d && !self.has_layer_views {
+            self.get_3d_level_range(base_level).1
+        } else {
+            layers
+        };
+        let last_level = base_level + levels - 1;
+        let last_index = self.get_offset_index(base_layer + layers - 1, last_level);
+        let offset = self.view_offset(index);
+        let end_offset = self.view_offset(last_index) + self.slice_size(last_level);
+
+        DirtyTextureHandle {
+            base_layer,
+            base_level,
+            levels,
+            layers,
+            offset,
+            size: end_offset - offset,
+        }
     }
 
     // -- Handle region management --
@@ -853,11 +1177,7 @@ impl<R: Renderer> TextureGroup<R> {
         // For now, just replace directly.
         *self.handles.lock() = new_handles;
         *self.load_needed.lock() = load_needed;
-        self.any_dirty.store(true, Ordering::Release);
-        super::texture::bump_global_texture_dirty_gen();
-        if self.in_direct_bindless.load(Ordering::Acquire) {
-            super::texture::bump_global_direct_bindless_dirty_gen();
-        }
+        self.signal_dirty();
     }
 
     /// Generate a `TextureGroupHandle` covering a specified range of views.
@@ -865,9 +1185,8 @@ impl<R: Renderer> TextureGroup<R> {
         let view_end = view_start + views - 1;
         let (_, last_level) = self.get_layer_level_for_view(view_end);
 
-        let offset = self.all_offsets[view_start as usize];
-        let end_offset =
-            self.all_offsets[view_end as usize] + self.slice_sizes[last_level as usize];
+        let offset = self.view_offset(view_start);
+        let end_offset = self.view_offset(view_end) + self.slice_size(last_level);
         let size = end_offset - offset;
 
         // Tracking handles spanning [offset, end_offset) across the storage's
@@ -878,16 +1197,16 @@ impl<R: Renderer> TextureGroup<R> {
         let (first_layer, first_level) = self.get_layer_level_for_view(view_start);
 
         let actual_size = if self.has_layer_views && self.has_mip_views {
-            self.slice_sizes[first_level as usize]
+            self.slice_size(first_level)
         } else {
             size
         };
 
-        let max_size = self.storage_size as i32 - offset;
+        let max_size = self.storage_size.saturating_sub(offset);
 
         TextureGroupHandle::new(
-            offset,
-            actual_size.min(max_size),
+            i32::try_from(offset).unwrap_or(i32::MAX),
+            i32::try_from(actual_size.min(max_size)).unwrap_or(i32::MAX),
             first_layer,
             first_level,
             view_start,
@@ -906,14 +1225,12 @@ impl<R: Renderer> TextureGroup<R> {
             ResourceKind::Texture,
             RegionFlags::NONE,
         );
-        let flag = Arc::clone(&self.any_dirty);
+        let flags = Arc::clone(&self.sync_flags);
         let db_flag = Arc::clone(&self.in_direct_bindless);
+        let bucket = super::texture::dirty_bucket(&flags);
         handle.register_dirty_event(Box::new(move || {
-            flag.store(true, Ordering::Release);
-            super::texture::bump_global_texture_dirty_gen();
-            if db_flag.load(Ordering::Acquire) {
-                super::texture::bump_global_direct_bindless_dirty_gen();
-            }
+            flags.fetch_or(SYNC_FLAG_DIRTY, Ordering::Release);
+            super::texture::bump_texture_dirty_gens(bucket, db_flag.load(Ordering::Acquire));
         }));
         handle
     }
@@ -921,28 +1238,30 @@ impl<R: Renderer> TextureGroup<R> {
     /// Build the tracking handles spanning the byte range `[offset, end_offset)`
     /// of the storage, walking each (possibly unmapped) sub-range and clamping
     /// the slice to it. Mirrors the region-handle loop in C# `GenerateHandles`.
-    fn generate_view_region_handles(&self, offset: i32, end_offset: i32) -> Vec<RegionHandle> {
+    fn generate_view_region_handles(&self, offset: u64, end_offset: u64) -> Vec<RegionHandle> {
         let mut result = Vec::new();
         let mut offset = offset;
         let mut end_offset = end_offset;
         let range = self.storage_range.lock();
         for i in 0..range.count() {
             let item = range.get_sub_range(i);
-            let sub_range_size = item.size() as i32;
-            let slice_start = offset.clamp(0, sub_range_size);
-            let slice_end = end_offset.clamp(0, sub_range_size);
+            let sub_range_size = item.size();
+            let slice_start = offset.min(sub_range_size);
+            let slice_end = end_offset.min(sub_range_size);
 
             if slice_start != slice_end && item.address() != PTE_UNMAPPED {
-                result.push(self.generate_region_handle(
-                    item.address() + slice_start as u64,
-                    (slice_end - slice_start) as u64,
-                ));
+                result.push(
+                    self.generate_region_handle(
+                        item.address() + slice_start,
+                        slice_end - slice_start,
+                    ),
+                );
             }
 
-            offset -= sub_range_size;
-            end_offset -= sub_range_size;
+            offset -= slice_start;
+            end_offset -= slice_end;
 
-            if end_offset <= 0 {
+            if end_offset == 0 {
                 break;
             }
         }
@@ -1005,6 +1324,9 @@ mod tests {
     use crate::image::FormatInfo;
     use crate::memory::physical_memory::tests::make_test_physical_memory;
     use ryujinx_graphics_gal::{DepthStencilMode, Format, SwizzleComponent};
+    use ryujinx_memory::MemoryPermission;
+    use ryujinx_memory::range::MemoryRange;
+    use std::sync::atomic::AtomicU64;
 
     fn make_info_2d(width: i32, height: i32, levels: i32, layers: i32) -> TextureInfo {
         TextureInfo {
@@ -1350,6 +1672,93 @@ mod tests {
     }
 
     #[test]
+    fn signal_modifying_range_skips_dirty_scan_when_clean_and_clears_when_dirty() {
+        let mut group = make_group_2d(1, 1);
+        group.initialize(vec![0], vec![64 * 64 * 4], false, false);
+
+        // Start clean: consume initial dirty bit and reprotect.
+        group.reprotect_all();
+        assert_eq!(
+            group.sync_flags.load(Ordering::Acquire) & SYNC_FLAG_DIRTY,
+            0
+        );
+        assert!(!group.check_dirty_range(0, 0, 1, 1, false));
+
+        // Force the underlying RegionHandle dirty *without* setting SYNC_FLAG_DIRTY
+        // to prove signal_modifying_range skips the per-handle dirty() RwLock scan
+        // when SYNC_FLAG_DIRTY == 0 while still advancing modified_sequence and
+        // marking the group handle modified.
+        {
+            let handles = group.handles.lock();
+            handles[0].handles()[0].force_dirty();
+        }
+        group.signal_modifying_range(0, 0, 1, 1, true);
+        let seq1 = group.modified_sequence();
+        assert!(
+            group.handles.lock()[0].modified(),
+            "group handle must still be marked modified on clean fast-path"
+        );
+        assert!(
+            group.handles.lock()[0].handles()[0].dirty(),
+            "per-handle dirty()/reprotect scan must be skipped when SYNC_FLAG_DIRTY == 0"
+        );
+        group.signal_modifying_range(0, 0, 1, 1, false);
+        assert!(
+            group.modified_sequence() > seq1,
+            "modified_sequence must advance across clean fast-path calls"
+        );
+        assert!(
+            group.handles.lock()[0].handles()[0].dirty(),
+            "unbind clean fast-path must also skip per-handle dirty() scan when SYNC_FLAG_DIRTY == 0"
+        );
+
+        // Now mark dirty properly via signal_all_dirty() (setting SYNC_FLAG_DIRTY)
+        // and preserve an unrelated high flag bit to verify only SYNC_FLAG_DIRTY clears.
+        const OTHER_BIT: u8 = 1 << 1;
+        group.sync_flags.fetch_or(OTHER_BIT, Ordering::Release);
+        group.signal_all_dirty();
+        assert_ne!(
+            group.sync_flags.load(Ordering::Acquire) & SYNC_FLAG_DIRTY,
+            0
+        );
+
+        group.signal_modifying_range(0, 0, 1, 1, false);
+        assert!(
+            !group.handles.lock()[0].handles()[0].dirty(),
+            "dirty handles must be reprotected when SYNC_FLAG_DIRTY != 0"
+        );
+        assert_eq!(
+            group.sync_flags.load(Ordering::Acquire),
+            OTHER_BIT,
+            "full-range signal_modifying_range must clear SYNC_FLAG_DIRTY without clobbering other bits"
+        );
+
+        // Partial-range signal_modifying_range on a subdivided 2-layer texture must
+        // reprotect only the targeted slice and keep SYNC_FLAG_DIRTY set for the other slice.
+        let mut multi = make_group_2d(2, 1);
+        let slice_bytes = 64 * 64 * 4;
+        multi.initialize(vec![0, slice_bytes], vec![slice_bytes], true, false);
+        multi.signal_all_dirty();
+        assert!(multi.handles.lock()[0].handles()[0].dirty());
+        assert!(multi.handles.lock()[1].handles()[0].dirty());
+
+        multi.signal_modifying_range(0, 0, 1, 1, true);
+        assert!(
+            !multi.handles.lock()[0].handles()[0].dirty(),
+            "targeted slice 0 must be reprotected"
+        );
+        assert!(
+            multi.handles.lock()[1].handles()[0].dirty(),
+            "untouched slice 1 must remain dirty"
+        );
+        assert_ne!(
+            multi.sync_flags.load(Ordering::Acquire) & SYNC_FLAG_DIRTY,
+            0,
+            "partial-range signal_modifying_range must keep SYNC_FLAG_DIRTY set"
+        );
+    }
+
+    #[test]
     fn synchronize_memory_range_flags_dirty_handles() {
         let mut group = make_group_2d(1, 1);
         group.initialize(vec![0], vec![64 * 64 * 4], false, false);
@@ -1393,6 +1802,192 @@ mod tests {
             !group.check_dirty_range(0, 0, 1, 1, false),
             "clean after consume (reprotect)"
         );
+    }
+
+    /// A group with two layers, of which the first is split across two ranges of guest
+    /// memory, resulting in the tracking handles of [`SPLIT_HANDLES`].
+    fn make_split_group() -> TextureGroup<MockRenderer> {
+        const LAYER_SIZE: i32 = 64 * 64 * 4;
+        let mut group = TextureGroup::new(
+            Arc::new(make_test_gpu_context()),
+            Arc::new(make_test_physical_memory(0x10000)),
+            make_info_2d(64, 64, 1, 2),
+            Target::Texture2DArray,
+            MultiRange::new(vec![
+                MemoryRange::new(0x9000, 0x1000),
+                MemoryRange::new(0x1000, 0x7000),
+            ]),
+            (LAYER_SIZE * 2) as u64,
+            &make_caps(),
+            Vec::new(),
+        );
+        group.initialize(vec![0, LAYER_SIZE], vec![LAYER_SIZE], true, false);
+        group
+    }
+
+    /// Guest `(start, end)` of the tracking handles of [`make_split_group`].
+    const SPLIT_HANDLES: [(u64, u64); 3] = [(0x9000, 0xA000), (0x1000, 0x4000), (0x4000, 0x8000)];
+
+    fn permissions(group: &TextureGroup<MockRenderer>) -> Vec<MemoryPermission> {
+        let handles = group.handles.lock();
+        let handles = handles.iter().flat_map(TextureGroupHandle::handles);
+        handles.map(RegionHandle::required_permission).collect()
+    }
+
+    /// Have the CPU write to the page at `address`.
+    fn cpu_write(group: &TextureGroup<MockRenderer>, address: u64) {
+        group.physical_memory.write_tracked_resource(address, &[1]);
+    }
+
+    /// An action for `register_read_action_all`, and the number of times it ran.
+    #[allow(clippy::type_complexity)]
+    fn make_read_action() -> (Arc<dyn Fn(u64, u64) + Send + Sync>, Arc<AtomicU64>) {
+        let count = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&count);
+        let action = move |_, _| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        };
+        (Arc::new(action), count)
+    }
+
+    #[test]
+    fn reprotect_all_only_write_protects_every_dirty_handle() {
+        let group = make_split_group();
+        group.reprotect_all();
+        assert_eq!(permissions(&group), [MemoryPermission::READ; 3]);
+        assert!(!group.check_dirty_all(false));
+
+        // Clean and armed handles stay the way they are.
+        let (action, _) = make_read_action();
+        group.register_read_action_all(&action);
+        cpu_write(&group, SPLIT_HANDLES[1].0);
+        assert_eq!(
+            permissions(&group),
+            [
+                MemoryPermission::NONE,
+                MemoryPermission::READ_WRITE,
+                MemoryPermission::NONE
+            ]
+        );
+        assert_ne!(
+            group.sync_flags.load(Ordering::Acquire) & SYNC_FLAG_DIRTY,
+            0
+        );
+        group.reprotect_all();
+        assert_eq!(
+            permissions(&group),
+            [
+                MemoryPermission::NONE,
+                MemoryPermission::READ,
+                MemoryPermission::NONE
+            ]
+        );
+        assert_eq!(
+            group.sync_flags.load(Ordering::Acquire) & SYNC_FLAG_DIRTY,
+            0
+        );
+        assert!(!group.check_dirty_all(false));
+    }
+
+    #[test]
+    fn signal_modified_range_reprotects_every_dirty_handle_of_its_layers() {
+        let group = make_split_group();
+        group.reprotect_all();
+        group.signal_all_dirty();
+        assert_eq!(permissions(&group), [MemoryPermission::READ_WRITE; 3]);
+
+        group.signal_modified_range(0, 0, 1, 1);
+        assert_eq!(
+            permissions(&group),
+            [
+                MemoryPermission::READ,
+                MemoryPermission::READ,
+                MemoryPermission::READ_WRITE
+            ]
+        );
+        assert!(group.check_dirty_all(false), "layer 1 still is");
+        group.signal_modifying_range(1, 0, 1, 1, true);
+        assert_eq!(permissions(&group), [MemoryPermission::READ; 3]);
+    }
+
+    #[test]
+    fn read_action_covers_every_handle_and_is_not_replaced() {
+        let group = make_split_group();
+        group.reprotect_all();
+        let (first, first_count) = make_read_action();
+        group.register_read_action_all(&first);
+        assert_eq!(permissions(&group), [MemoryPermission::NONE; 3]);
+
+        // Only the handle that was accessed takes the new action.
+        cpu_write(&group, SPLIT_HANDLES[2].0);
+        assert_eq!(first_count.load(Ordering::Relaxed), 1);
+        group.reprotect_all();
+        let (second, second_count) = make_read_action();
+        group.register_read_action_all(&second);
+        assert_eq!(permissions(&group), [MemoryPermission::NONE; 3]);
+        for (start, _) in SPLIT_HANDLES {
+            cpu_write(&group, start);
+        }
+        assert_eq!(first_count.load(Ordering::Relaxed), 3);
+        assert_eq!(second_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn clear_read_actions_lifts_the_protection_of_flushed_handles() {
+        let group = make_split_group();
+        group.reprotect_all();
+        let (action, count) = make_read_action();
+        group.register_read_action_all(&action);
+
+        group.clear_read_actions(&|| false);
+        assert_eq!(permissions(&group), [MemoryPermission::NONE; 3]);
+        group.clear_read_actions(&|| true);
+        assert_eq!(
+            permissions(&group),
+            [MemoryPermission::READ; 3],
+            "writes are still tracked"
+        );
+        for (start, _) in SPLIT_HANDLES {
+            cpu_write(&group, start);
+        }
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        assert_eq!(permissions(&group), [MemoryPermission::READ_WRITE; 3]);
+    }
+
+    #[test]
+    fn write_protected_stops_at_memory_the_cpu_may_have_accessed() {
+        let group = make_split_group();
+        group.reprotect_all();
+        let written = Mutex::new(Vec::new());
+        let write = |start, end| {
+            written.lock().push((start, end));
+            true
+        };
+        let (action, count) = make_read_action();
+        group.register_read_action_all(&action);
+        assert!(!group.write_protected(&write), "no data of the GPU");
+        assert!(written.lock().is_empty());
+
+        group.signal_modified_range(0, 0, 2, 1);
+        assert!(group.write_protected(&write));
+        assert_eq!(std::mem::take(&mut *written.lock()), SPLIT_HANDLES);
+        assert_eq!(permissions(&group), [MemoryPermission::NONE; 3]);
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+
+        assert!(!group.write_protected(&|start, end| {
+            written.lock().push((start, end));
+            false
+        }));
+        assert_eq!(std::mem::take(&mut *written.lock()), SPLIT_HANDLES[..1]);
+
+        cpu_write(&group, SPLIT_HANDLES[1].0);
+        assert!(!group.write_protected(&write));
+        assert_eq!(std::mem::take(&mut *written.lock()), SPLIT_HANDLES[..1]);
+
+        // Clean again, but the CPU may read it without a flush.
+        group.reprotect_all();
+        assert!(!group.write_protected(&write));
+        assert_eq!(*written.lock(), SPLIT_HANDLES[..1]);
     }
 
     #[test]
@@ -1476,5 +2071,215 @@ mod tests {
             group.synchronize_memory_range(0, 0, 4, 1),
             "sparse 3D texture with mapped tail slices must report needs_load=true on first sync"
         );
+    }
+
+    // -- Loading single slices --
+
+    fn make_vulkan_caps() -> Capabilities {
+        Capabilities {
+            api: TargetApi::Vulkan,
+            ..make_caps()
+        }
+    }
+
+    /// A group for a texture at `range`, without any views.
+    fn make_sized_group_at(
+        info: TextureInfo,
+        range: MultiRange,
+        capabilities: &Capabilities,
+    ) -> TextureGroup<MockRenderer> {
+        let size_info = info.calculate_size_info(0);
+        let mut group = TextureGroup::new(
+            Arc::new(make_test_gpu_context()),
+            Arc::new(make_test_physical_memory(0x20_0000)),
+            info,
+            info.target,
+            range,
+            size_info.total_size_u64,
+            capabilities,
+            Vec::new(),
+        );
+        group.initialize(size_info.all_offsets, size_info.slice_sizes, false, false);
+        group
+    }
+
+    fn make_sized_group(info: TextureInfo) -> TextureGroup<MockRenderer> {
+        let size = info.calculate_size_info(0).total_size_u64;
+        make_sized_group_at(info, MultiRange::single(0x1000, size), &make_vulkan_caps())
+    }
+
+    fn plan_all(group: &TextureGroup<MockRenderer>) -> TextureSyncPlan {
+        let slices = group.storage_info.get_slices();
+        group.synchronize_memory_range_plan(0, 0, slices, group.levels)
+    }
+
+    #[test]
+    fn large_textures_are_tracked_by_layer_and_level_without_views() {
+        let one_layer = TextureInfo {
+            target: Target::Texture2D,
+            ..make_info_2d(256, 256, 4, 1)
+        };
+        let shared_gobs = TextureInfo {
+            gob_blocks_in_z: 4,
+            ..make_info_3d(128, 128, 4, 2)
+        };
+        for (info, granularity, count) in [
+            (make_info_2d(256, 256, 2, 3), (true, true), 6),
+            (make_info_2d(256, 256, 1, 3), (true, false), 3),
+            (one_layer, (true, true), 4),
+            (make_info_2d(256, 256, 1, 1), (false, false), 1),
+            (make_info_3d(128, 128, 4, 3), (false, true), 3),
+            (make_info_3d(128, 128, 4, 1), (false, false), 1),
+            // Never loaded in parts.
+            (shared_gobs, (false, false), 1),
+            // 32 KiB.
+            (make_info_2d(64, 64, 1, 2), (false, false), 1),
+        ] {
+            let group = make_sized_group(info);
+            let views = (group.has_layer_views, group.has_mip_views);
+            assert_eq!(views, granularity, "{info:?}");
+            assert_eq!(group.handles.lock().len(), count, "{info:?}");
+        }
+
+        let info = make_info_2d(256, 256, 2, 3);
+        let range = MultiRange::single(0x1000, info.calculate_size_info(0).total_size_u64);
+        let group = make_sized_group_at(info, range, &make_caps());
+        assert_eq!(group.handles.lock().len(), 1, "OpenGL");
+
+        // Levels are given up on first if there are too many slices.
+        let mut group = make_sized_group(info);
+        (group.layers, group.levels) = (8, 16);
+        assert_eq!(group.initial_subdivision(), (true, true));
+        group.layers = 9;
+        assert_eq!(group.initial_subdivision(), (true, false));
+    }
+
+    #[test]
+    fn slices_that_depend_on_others_cannot_be_loaded() {
+        let base = make_info_2d(256, 256, 1, 2);
+        let caps = make_vulkan_caps();
+        assert!(can_load_slices(&base, &caps));
+        assert!(can_load_slices(&make_info_3d(64, 64, 4, 1), &caps));
+        assert!(!can_load_slices(&base, &make_caps()), "OpenGL");
+
+        let with = |change: fn(&mut TextureInfo)| {
+            let mut info = base;
+            change(&mut info);
+            info
+        };
+        for info in [
+            with(|info| info.is_linear = true),
+            with(|info| info.target = Target::TextureBuffer),
+            with(|info| info.samples_in_x = 2),
+            with(|info| info.gob_blocks_in_z = 2),
+        ] {
+            assert!(!can_load_slices(&info, &caps), "{info:?}");
+        }
+    }
+
+    #[test]
+    fn plan_only_has_the_slices_to_load() {
+        let info = make_info_2d(256, 256, 2, 3);
+        let size_info = info.calculate_size_info(0);
+        let slice = |base_layer, base_level| DirtyTextureHandle {
+            base_layer,
+            base_level,
+            levels: 1,
+            layers: 1,
+            offset: size_info.layer_level_offset_u64(base_layer, base_level),
+            size: size_info.slice_sizes[base_level as usize] as u64,
+        };
+        let partial = |handles: &[_], any_gpu_modified| TextureSyncPlan::Partial {
+            handles: handles.to_vec(),
+            any_gpu_modified,
+        };
+        let write = |group: &_, slice: DirtyTextureHandle| cpu_write(group, 0x1000 + slice.offset);
+
+        let group = make_sized_group(info);
+        assert_eq!(plan_all(&group), TextureSyncPlan::Full);
+        assert_eq!(plan_all(&group), TextureSyncPlan::None);
+        write(&group, slice(2, 1));
+        write(&group, slice(0, 0));
+        assert_eq!(
+            plan_all(&group),
+            partial(&[slice(0, 0), slice(2, 1)], false)
+        );
+        assert_eq!(plan_all(&group), TextureSyncPlan::None);
+
+        // Without the slices that the GPU wrote to, even if all others are dirty.
+        group.signal_modified_range(0, 0, 1, 2);
+        write(&group, slice(1, 0));
+        assert_eq!(plan_all(&group), partial(&[slice(1, 0)], true));
+        group.signal_all_dirty();
+        let others = [slice(1, 0), slice(1, 1), slice(2, 0), slice(2, 1)];
+        assert_eq!(plan_all(&group), partial(&others, true));
+
+        // There is nothing to choose from with a single handle.
+        let group = make_sized_group(make_info_2d(64, 64, 1, 2));
+        assert_eq!(plan_all(&group), TextureSyncPlan::Full);
+        cpu_write(&group, 0x1000);
+        assert_eq!(plan_all(&group), TextureSyncPlan::Full);
+        assert_eq!(plan_all(&group), TextureSyncPlan::None);
+    }
+
+    #[test]
+    fn plan_has_the_depth_slices_of_dirty_levels() {
+        let info = make_info_3d(128, 128, 4, 2);
+        let size_info = info.calculate_size_info(0);
+        let group = make_sized_group(info);
+        assert_eq!(plan_all(&group), TextureSyncPlan::Full);
+
+        let offset = size_info.layer_level_offset_u64(0, 1);
+        cpu_write(&group, 0x1000 + offset);
+        let expected = DirtyTextureHandle {
+            base_layer: 0,
+            base_level: 1,
+            levels: 1,
+            layers: 2,
+            offset,
+            size: 2 * size_info.slice_sizes[1] as u64,
+        };
+        let TextureSyncPlan::Partial { handles, .. } = plan_all(&group) else {
+            panic!("level 0 is not dirty");
+        };
+        assert_eq!(handles, [expected]);
+    }
+
+    #[test]
+    fn plan_has_exact_offsets_past_2_gib() {
+        let info = make_info_2d(16384, 16384, 2, 4);
+        let size_info = info.calculate_size_info(0);
+        let offset = size_info.layer_level_offset_u64(3, 1);
+        assert!(offset > 3 << 30);
+        // Only the start of the last slice is mapped.
+        let mapped_size = 0x1_0000;
+        let rest = size_info.total_size_u64 - offset - mapped_size;
+        let range = MultiRange::new(vec![
+            MemoryRange::new(PTE_UNMAPPED, offset),
+            MemoryRange::new(0x1000, mapped_size),
+            MemoryRange::new(PTE_UNMAPPED, rest),
+        ]);
+        let group = make_sized_group_at(info, range, &make_vulkan_caps());
+        let handles = group.handles.lock();
+        let is_mapped = |handle: &TextureGroupHandle| !handle.handles().is_empty();
+        assert_eq!(handles.len(), 8);
+        assert_eq!(handles.iter().position(is_mapped), Some(7));
+        drop(handles);
+
+        let expected = TextureSyncPlan::Partial {
+            handles: vec![DirtyTextureHandle {
+                base_layer: 3,
+                base_level: 1,
+                levels: 1,
+                layers: 1,
+                offset,
+                size: 256 << 20,
+            }],
+            any_gpu_modified: false,
+        };
+        assert_eq!(plan_all(&group), expected);
+        assert_eq!(plan_all(&group), TextureSyncPlan::None);
+        cpu_write(&group, 0x1000);
+        assert_eq!(plan_all(&group), expected);
     }
 }

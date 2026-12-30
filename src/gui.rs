@@ -25,6 +25,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -32,16 +33,18 @@ use iced::widget::{
     button, checkbox, column, container, image, pick_list, row, scrollable, slider, text,
     text_input,
 };
-use iced::{Alignment, Background, Border, Color, Element, Length, Subscription, Theme};
+use iced::{Alignment, Background, Border, Color, Element, Length, Subscription, Task, Theme};
 use ryujinx_common::configuration::{
     AntiAliasing, AspectRatio, GraphicsBackend, ScalingFilter, VSyncMode,
 };
+use ryujinx_common::utilities::utc_time::utc_now_compact_stamp;
 use ryujinx_input::GamepadDriver;
 use ryujinx_input::backends::gilrs::GilrsGamepadDriver;
 
 use crate::big_picture::{
-    BigPictureCommand, BigPictureOverlay, BigPictureState, BigPictureViewProps, DockItem,
-    GamepadNavigator, NavAction, map_iced_key_to_nav, view_big_picture,
+    BigPictureCommand, BigPictureOverlay, BigPictureState, BigPictureUpdateInfo,
+    BigPictureViewProps, DockItem, GamepadNavigator, NavAction, map_iced_key_to_nav,
+    view_big_picture,
 };
 use crate::compat_report::{
     COMPAT_PORTAL_URL, CompatibilityReport, CompatibilityTier, open_url_in_browser,
@@ -65,6 +68,14 @@ use crate::save_manager::{
     detect_external_emulators, find_external_title_save, import_keys_and_firmware,
     import_title_save_from_external, restore_title_save_from_zip, save_backups_dir, save_dir_stats,
     title_save_payload_dir,
+};
+use crate::test_harness::{
+    RECORD_CONTROL_ENV, RecordControlCommand, default_replay_filename, replays_dir,
+    write_record_control_command,
+};
+use crate::updater::{
+    AppVersion, AppliedUpdate, RELEASES_PAGE_URL, ReleaseUpdateInfo, UpdateCheckOutcome,
+    check_for_updates, download_and_apply_update, relaunch_updated_binary,
 };
 
 /// Embedded transparent `SwitchEmu` retro "SE" emblem PNG (256x256) used for
@@ -693,6 +704,52 @@ enum Message {
     BigPictureOverlayRow(usize),
     BigPictureGamepadTick,
     GlobalKeyEvent(iced::keyboard::Event),
+    // Human controller input recording & replay
+    ToggleInputRecording(Option<u64>),
+    PickReplayScript,
+    ClearReplayScript,
+    PollRunningGame,
+    // Application update checker & verified self-updater
+    CheckForUpdates,
+    InstallAvailableUpdate,
+    ToggleUpdateReleaseNotes,
+    DismissUpdateBanner,
+    OpenUpdateReleasePage,
+    ToggleCheckUpdatesOnStartup(bool),
+    PollUpdateTasks,
+}
+
+#[derive(Debug, Clone)]
+enum GuiUpdateState {
+    Idle,
+    Checking,
+    UpToDate {
+        latest: AppVersion,
+    },
+    Available(Box<ReleaseUpdateInfo>),
+    Installing {
+        info: Box<ReleaseUpdateInfo>,
+        stage: String,
+    },
+    Restarting {
+        new_version: AppVersion,
+    },
+    Failed {
+        info: Option<Box<ReleaseUpdateInfo>>,
+        message: String,
+    },
+}
+
+enum UpdateInstallEvent {
+    Stage(String),
+    Done(AppliedUpdate),
+    Failed(String),
+}
+
+struct RunningGameProcess {
+    child: std::process::Child,
+    title_id: Option<u64>,
+    control_file: PathBuf,
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -736,6 +793,18 @@ struct RyujinxGui {
     new_cheat_name: String,
     new_cheat_bid: String,
     new_cheat_code: String,
+    // Human controller input recording & deterministic replay state
+    record_input_path: Option<PathBuf>,
+    replay_input_path: Option<PathBuf>,
+    running_game: Option<RunningGameProcess>,
+    // Built-in update checker & verified self-updater state
+    relaunch_args: Vec<String>,
+    update_state: GuiUpdateState,
+    update_banner_dismissed: bool,
+    show_release_notes: bool,
+    silent_startup_check: bool,
+    update_check_rx: Option<mpsc::Receiver<std::result::Result<UpdateCheckOutcome, String>>>,
+    update_install_rx: Option<mpsc::Receiver<UpdateInstallEvent>>,
     status: String,
 }
 
@@ -747,6 +816,7 @@ impl RyujinxGui {
         cli_keys: Option<PathBuf>,
         cli_firmware: Option<PathBuf>,
         start_big_picture: bool,
+        relaunch_args: Vec<String>,
     ) -> Self {
         for dir in extra_rom_dirs {
             if !config.game_dirs.contains(dir) {
@@ -805,25 +875,371 @@ impl RyujinxGui {
             new_cheat_name: String::new(),
             new_cheat_bid: "DEFAULT".to_owned(),
             new_cheat_code: String::new(),
+            record_input_path: None,
+            replay_input_path: None,
+            running_game: None,
+            relaunch_args,
+            update_state: GuiUpdateState::Idle,
+            update_banner_dismissed: false,
+            show_release_notes: false,
+            silent_startup_check: false,
+            update_check_rx: None,
+            update_install_rx: None,
             status: "Ready".to_owned(),
         };
         gui.refresh_library();
         gui.refresh_gamepads();
         gui.external_emulators = detect_external_emulators(&gui.data_dir);
+        if gui.config.check_updates_on_startup {
+            gui.start_update_check(true);
+        }
         gui
     }
 
     fn subscription(&self) -> Subscription<Message> {
         if self.capturing_binding.is_some() {
-            iced::keyboard::listen().map(Message::KeyboardCaptured)
-        } else if self.big_picture_mode {
-            Subscription::batch([
-                iced::keyboard::listen().map(Message::GlobalKeyEvent),
+            return iced::keyboard::listen().map(Message::KeyboardCaptured);
+        }
+        let mut subs = vec![iced::keyboard::listen().map(Message::GlobalKeyEvent)];
+        if self.big_picture_mode {
+            subs.push(
                 iced::time::every(Duration::from_millis(50))
                     .map(|_| Message::BigPictureGamepadTick),
-            ])
-        } else {
-            iced::keyboard::listen().map(Message::GlobalKeyEvent)
+            );
+        }
+        if self.running_game.is_some() {
+            subs.push(
+                iced::time::every(Duration::from_millis(500)).map(|_| Message::PollRunningGame),
+            );
+        }
+        if self.update_check_rx.is_some() || self.update_install_rx.is_some() {
+            subs.push(
+                iced::time::every(Duration::from_millis(150)).map(|_| Message::PollUpdateTasks),
+            );
+        }
+        Subscription::batch(subs)
+    }
+
+    fn start_update_check(&mut self, silent: bool) {
+        if self.update_check_rx.is_some() || self.update_install_rx.is_some() {
+            return;
+        }
+        self.silent_startup_check = silent;
+        self.update_state = GuiUpdateState::Checking;
+        if !silent {
+            "Checking for SwitchEmu updates...".clone_into(&mut self.status);
+            self.big_picture.banner = Some(self.status.clone());
+        }
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("switchemu-update-check".to_owned())
+            .spawn(move || {
+                let res = check_for_updates().map_err(|err| format!("{err:#}"));
+                let _ = tx.send(res);
+            });
+        match spawned {
+            Ok(_) => self.update_check_rx = Some(rx),
+            Err(err) => {
+                if silent {
+                    self.update_state = GuiUpdateState::Idle;
+                } else {
+                    let msg = format!("Failed to start update check thread: {err}");
+                    self.update_state = GuiUpdateState::Failed {
+                        info: None,
+                        message: msg.clone(),
+                    };
+                    self.status = msg;
+                }
+            }
+        }
+    }
+
+    fn start_update_install(&mut self) {
+        if self.update_install_rx.is_some() {
+            return;
+        }
+        // Installing replaces the files the game process runs from, then restarts.
+        self.poll_running_game();
+        if self.running_game.is_some() {
+            let msg = "Close the running game before installing the update";
+            msg.clone_into(&mut self.status);
+            self.big_picture.banner = Some(msg.to_owned());
+            return;
+        }
+        let maybe_info = match &self.update_state {
+            GuiUpdateState::Available(info)
+            | GuiUpdateState::Failed {
+                info: Some(info), ..
+            } => Some((**info).clone()),
+            _ => None,
+        };
+        let Some(info) = maybe_info else {
+            return;
+        };
+        if !info.can_self_update() {
+            if let Some(reason) = info.self_update_block_reason() {
+                self.status.clone_from(&reason);
+                self.big_picture.banner = Some(reason);
+            }
+            return;
+        }
+        let target_ver = info.latest.clone();
+        self.update_banner_dismissed = false;
+        self.update_state = GuiUpdateState::Installing {
+            info: Box::new(info.clone()),
+            stage: "Preparing verified update...".to_owned(),
+        };
+        self.status = format!("Installing SwitchEmu v{target_ver}...");
+        self.big_picture.banner = Some(self.status.clone());
+
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("switchemu-self-update".to_owned())
+            .spawn(move || {
+                let res = download_and_apply_update(&info, |stage| {
+                    let _ = tx.send(UpdateInstallEvent::Stage(stage.to_string()));
+                });
+                match res {
+                    Ok(applied) => {
+                        let _ = tx.send(UpdateInstallEvent::Done(applied));
+                    }
+                    Err(err) => {
+                        let _ = tx.send(UpdateInstallEvent::Failed(format!("{err:#}")));
+                    }
+                }
+            });
+        match spawned {
+            Ok(_) => self.update_install_rx = Some(rx),
+            Err(err) => {
+                let msg = format!("Failed to start updater thread: {err}");
+                self.update_state = GuiUpdateState::Failed {
+                    info: None,
+                    message: msg.clone(),
+                };
+                self.status = msg;
+            }
+        }
+    }
+
+    fn poll_update_tasks(&mut self) -> Task<Message> {
+        if let Some(ref rx) = self.update_check_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.update_check_rx = None;
+                    match res {
+                        Ok(UpdateCheckOutcome::UpToDate { latest, .. }) => {
+                            self.update_state = GuiUpdateState::UpToDate { latest };
+                            if !self.silent_startup_check {
+                                let msg = format!(
+                                    "SwitchEmu v{} is up to date",
+                                    env!("CARGO_PKG_VERSION")
+                                );
+                                self.big_picture.banner = Some(msg.clone());
+                                self.status = msg;
+                            }
+                        }
+                        Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
+                            let msg = format!(
+                                "Update available: SwitchEmu v{} (current: v{})",
+                                info.latest, info.current
+                            );
+                            self.update_banner_dismissed = false;
+                            self.show_release_notes = false;
+                            self.update_state = GuiUpdateState::Available(Box::new(info));
+                            self.big_picture.banner = Some(msg.clone());
+                            if !self.silent_startup_check {
+                                self.status = msg;
+                            }
+                        }
+                        Err(err) => {
+                            if self.silent_startup_check {
+                                tracing::debug!("background startup update check failed: {err}");
+                                self.update_state = GuiUpdateState::Idle;
+                            } else {
+                                let msg = format!("Update check failed: {err}");
+                                self.update_state = GuiUpdateState::Failed {
+                                    info: None,
+                                    message: err,
+                                };
+                                self.big_picture.banner = Some(msg.clone());
+                                self.status = msg;
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.update_check_rx = None;
+                    if matches!(self.update_state, GuiUpdateState::Checking) {
+                        self.update_state = GuiUpdateState::Idle;
+                    }
+                }
+            }
+        }
+
+        let mut drained = Vec::new();
+        let mut disconnected = false;
+        if let Some(ref rx) = self.update_install_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => drained.push(ev),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.update_install_rx = None;
+        }
+
+        for ev in drained {
+            match ev {
+                UpdateInstallEvent::Stage(stage) => {
+                    if let GuiUpdateState::Installing {
+                        stage: ref mut current_stage,
+                        ..
+                    } = self.update_state
+                    {
+                        current_stage.clone_from(&stage);
+                    }
+                    self.big_picture.banner = Some(stage.clone());
+                    self.status = stage;
+                }
+                UpdateInstallEvent::Done(applied) => {
+                    self.update_install_rx = None;
+                    let _ = self.config.save(&self.data_dir);
+                    let mut forward_args = self.relaunch_args.clone();
+                    if self.big_picture_mode {
+                        forward_args.push("--big-picture".to_owned());
+                    }
+                    match relaunch_updated_binary(&applied.primary_exe, &forward_args) {
+                        Ok(()) => {
+                            self.status = format!(
+                                "Updated to SwitchEmu v{} — restarting...",
+                                applied.new_version
+                            );
+                            self.update_state = GuiUpdateState::Restarting {
+                                new_version: applied.new_version,
+                            };
+                            return iced::exit();
+                        }
+                        Err(err) => {
+                            let msg = format!(
+                                "Updated SwitchEmu to v{}, but relaunch failed ({err}). Please restart manually.",
+                                applied.new_version
+                            );
+                            self.update_state = GuiUpdateState::Failed {
+                                info: None,
+                                message: msg.clone(),
+                            };
+                            self.big_picture.banner = Some(msg.clone());
+                            self.status = msg;
+                        }
+                    }
+                }
+                UpdateInstallEvent::Failed(err) => {
+                    self.update_install_rx = None;
+                    let prev_info = match &self.update_state {
+                        GuiUpdateState::Installing { info, .. } => Some(info.clone()),
+                        _ => None,
+                    };
+                    let msg = format!("Self-update failed: {err}");
+                    self.update_state = GuiUpdateState::Failed {
+                        info: prev_info,
+                        message: err,
+                    };
+                    self.big_picture.banner = Some(msg.clone());
+                    self.status = msg;
+                }
+            }
+        }
+
+        Task::none()
+    }
+
+    fn update_status_readout(&self) -> String {
+        let cur = env!("CARGO_PKG_VERSION");
+        match &self.update_state {
+            GuiUpdateState::Idle => format!("v{cur} (not checked yet)"),
+            GuiUpdateState::Checking => format!("v{cur} — Checking for updates..."),
+            GuiUpdateState::UpToDate { latest } => {
+                format!("v{cur} — Up to date (latest: v{latest})")
+            }
+            GuiUpdateState::Available(info) => {
+                format!(
+                    "Update available: v{} (current: v{}, via {})",
+                    info.latest, info.current, info.source_label
+                )
+            }
+            GuiUpdateState::Installing { info, stage } => {
+                format!("Updating to v{}: {stage}", info.latest)
+            }
+            GuiUpdateState::Restarting { new_version } => {
+                format!("Updated to v{new_version} — restarting...")
+            }
+            GuiUpdateState::Failed { message, .. } => format!("v{cur} — Update error: {message}"),
+        }
+    }
+
+    fn big_picture_update_info(&self) -> BigPictureUpdateInfo {
+        match &self.update_state {
+            GuiUpdateState::Idle => BigPictureUpdateInfo {
+                status_indicator: "Up to date".to_owned(),
+                action_label: "Check for Updates".to_owned(),
+                top_badge: None,
+            },
+            GuiUpdateState::Checking => BigPictureUpdateInfo {
+                status_indicator: "Checking...".to_owned(),
+                action_label: "Checking for Updates...".to_owned(),
+                top_badge: None,
+            },
+            GuiUpdateState::UpToDate { .. } => BigPictureUpdateInfo {
+                status_indicator: "Up to date".to_owned(),
+                action_label: "Check for Updates (Up to date)".to_owned(),
+                top_badge: None,
+            },
+            GuiUpdateState::Available(info) => {
+                let action_label = if info.can_self_update() {
+                    format!("Install Update v{} & Restart", info.latest)
+                } else {
+                    format!("Open Release Page (v{} — Manual Install)", info.latest)
+                };
+                BigPictureUpdateInfo {
+                    status_indicator: format!("Update v{} available!", info.latest),
+                    action_label,
+                    top_badge: Some(format!("Update v{}", info.latest)),
+                }
+            }
+            GuiUpdateState::Installing { info, stage } => BigPictureUpdateInfo {
+                status_indicator: "Installing...".to_owned(),
+                action_label: format!("Installing v{}: {stage}", info.latest),
+                top_badge: Some("Updating...".to_owned()),
+            },
+            GuiUpdateState::Restarting { new_version } => BigPictureUpdateInfo {
+                status_indicator: format!("Restarting into v{new_version}..."),
+                action_label: format!("Restarting into v{new_version}..."),
+                top_badge: Some("Restarting...".to_owned()),
+            },
+            GuiUpdateState::Failed { info, .. } => {
+                let action_label = info.as_ref().map_or_else(
+                    || "Check for Updates (Retry)".to_owned(),
+                    |rel| {
+                        if rel.can_self_update() {
+                            format!("Retry Install v{} & Restart", rel.latest)
+                        } else {
+                            format!("Open Release Page (v{})", rel.latest)
+                        }
+                    },
+                );
+                BigPictureUpdateInfo {
+                    status_indicator: "Update check failed".to_owned(),
+                    action_label,
+                    top_badge: None,
+                }
+            }
         }
     }
 
@@ -953,7 +1369,27 @@ impl RyujinxGui {
         );
     }
 
+    fn poll_running_game(&mut self) {
+        let exited = self
+            .running_game
+            .as_mut()
+            .is_some_and(|g| matches!(g.child.try_wait(), Ok(Some(_)) | Err(_)));
+        if exited {
+            if let Some(game) = self.running_game.take() {
+                let _ = std::fs::remove_file(&game.control_file);
+            }
+            if let Some(rec_path) = self.record_input_path.take() {
+                if rec_path.is_file() {
+                    self.status = format!("Saved input replay to {}", rec_path.display());
+                } else {
+                    self.status = format!("Input recording ended ({})", rec_path.display());
+                }
+            }
+        }
+    }
+
     fn spawn_rom_process(&mut self, rom_path: &Path) {
+        self.poll_running_game();
         let exe = match std::env::current_exe() {
             Ok(p) => p,
             Err(err) => {
@@ -961,17 +1397,59 @@ impl RyujinxGui {
                 return;
             }
         };
+        let title_id = self
+            .games
+            .iter()
+            .find(|g| g.path == rom_path)
+            .map(|g| g.meta.title_id);
+        let rep_dir = replays_dir(&self.data_dir);
+        let _ = std::fs::create_dir_all(&rep_dir);
+        let ctl_path = rep_dir.join(format!(
+            ".rec_ctl_{}_{}.txt",
+            std::process::id(),
+            utc_now_compact_stamp()
+        ));
+        let _ = std::fs::remove_file(&ctl_path);
+
         let mut cmd = Command::new(exe);
-        cmd.arg(rom_path).arg("--root-data-dir").arg(&self.data_dir);
+        cmd.arg(rom_path)
+            .arg("--root-data-dir")
+            .arg(&self.data_dir)
+            .env(RECORD_CONTROL_ENV, &ctl_path);
         if let Some(ref k) = self.cli_keys {
             cmd.arg("--keys").arg(k);
         }
         if let Some(ref f) = self.cli_firmware {
             cmd.arg("--firmware").arg(f);
         }
+        if let Some(ref rec_path) = self.record_input_path {
+            cmd.arg("--record-input-script").arg(rec_path);
+        } else if let Some(ref replay_path) = self.replay_input_path {
+            cmd.arg("--input-script")
+                .arg(format!("@{}", replay_path.display()));
+        }
         match cmd.spawn() {
-            Ok(_) => {
-                self.status = format!("Launched {}", rom_path.display());
+            Ok(child) => {
+                self.running_game = Some(RunningGameProcess {
+                    child,
+                    title_id,
+                    control_file: ctl_path,
+                });
+                if let Some(ref rec_path) = self.record_input_path {
+                    self.status = format!(
+                        "Launched {} (recording input -> {})",
+                        rom_path.display(),
+                        rec_path.display()
+                    );
+                } else if let Some(ref replay_path) = self.replay_input_path {
+                    self.status = format!(
+                        "Launched {} (replaying {})",
+                        rom_path.display(),
+                        replay_path.display()
+                    );
+                } else {
+                    self.status = format!("Launched {}", rom_path.display());
+                }
             }
             Err(err) => {
                 self.status = format!("Launch failed: {err}");
@@ -994,7 +1472,7 @@ impl RyujinxGui {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn update(&mut self, msg: Message) {
+    fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
             Message::SelectTab(tab) => self.tab = tab,
             Message::SelectSettingsTab(st) => self.settings_tab = st,
@@ -1099,14 +1577,15 @@ impl RyujinxGui {
                     self.config.auto_target_fps,
                 );
                 self.config.vram_usage_mode = VramUsageModeConfig::from_gpu(rec.vram_usage_mode);
-                self.config.res_scale = sanitize_res_scale(rec.res_scale);
+                // The scale to rise to: dynamic tuning picks the initial one itself.
+                self.config.res_scale = sanitize_res_scale(rec.res_scale_ceiling);
                 self.config.target_4k = rec.target_4k;
                 self.config.enable_texture_recompression = rec.enable_texture_recompression;
                 self.config.enable_async_shader_compile = rec.enable_async_shader_compile;
                 self.config.auto_performance_tune = true;
                 let _ = self.config.save(&self.data_dir);
                 self.status = format!(
-                    "Auto-tuned for {} ({} MiB VRAM, {}) -> {:?} VRAM, {:.2}x scale, 4K={}, dynamic {} Hz",
+                    "Auto-tuned for {} ({} MiB VRAM, {}) -> {:?} VRAM, up to {:.2}x scale, 4K={}, dynamic {} Hz",
                     rec.gpu_name,
                     rec.vram_budget_mib,
                     rec.tier_label,
@@ -1829,7 +2308,7 @@ impl RyujinxGui {
                     .handle_nav(action, &self.games, &self.config.favorites);
                 self.refresh_big_picture_cheats();
                 if let Some(cmd) = cmd {
-                    self.execute_big_picture_cmd(cmd);
+                    return self.execute_big_picture_cmd(cmd);
                 }
             }
             Message::BigPictureClickCard(card_pos) => {
@@ -1840,7 +2319,7 @@ impl RyujinxGui {
                     .big_picture
                     .click_card(card_pos, &filtered, &self.games)
                 {
-                    self.execute_big_picture_cmd(cmd);
+                    return self.execute_big_picture_cmd(cmd);
                 }
             }
             Message::BigPictureClickDock(item) => {
@@ -1848,7 +2327,7 @@ impl RyujinxGui {
                     .big_picture
                     .filtered_indices(&self.games, &self.config.favorites);
                 if let Some(cmd) = self.big_picture.activate_dock_item(item, &filtered) {
-                    self.execute_big_picture_cmd(cmd);
+                    return self.execute_big_picture_cmd(cmd);
                 }
             }
             Message::BigPictureOverlayRow(row_idx) => {
@@ -1860,12 +2339,13 @@ impl RyujinxGui {
                 );
                 self.refresh_big_picture_cheats();
                 if let Some(cmd) = cmd {
-                    self.execute_big_picture_cmd(cmd);
+                    return self.execute_big_picture_cmd(cmd);
                 }
             }
             Message::BigPictureGamepadTick => {
                 if let Some(ref driver) = self.gamepad_driver {
                     let actions = self.gamepad_nav.poll(driver);
+                    let mut tasks = Vec::new();
                     for action in actions {
                         let cmd = self.big_picture.handle_nav(
                             action,
@@ -1874,8 +2354,11 @@ impl RyujinxGui {
                         );
                         self.refresh_big_picture_cheats();
                         if let Some(cmd) = cmd {
-                            self.execute_big_picture_cmd(cmd);
+                            tasks.push(self.execute_big_picture_cmd(cmd));
                         }
+                    }
+                    if !tasks.is_empty() {
+                        return Task::batch(tasks);
                     }
                 }
             }
@@ -1889,7 +2372,7 @@ impl RyujinxGui {
                                 &self.config.favorites,
                             );
                             if let Some(cmd) = cmd {
-                                self.execute_big_picture_cmd(cmd);
+                                return self.execute_big_picture_cmd(cmd);
                             }
                         }
                     } else if matches!(
@@ -1903,7 +2386,131 @@ impl RyujinxGui {
                     }
                 }
             }
+            Message::ToggleInputRecording(opt_tid) => {
+                self.poll_running_game();
+                if let Some(rec_path) = self.record_input_path.take() {
+                    if let Some(ref game) = self.running_game {
+                        match write_record_control_command(
+                            &game.control_file,
+                            &RecordControlCommand::Stop,
+                        ) {
+                            Ok(()) => {
+                                self.status =
+                                    format!("Stopped input recording -> {}", rec_path.display());
+                            }
+                            Err(err) => {
+                                self.status = format!("Failed to signal stop recording: {err}");
+                            }
+                        }
+                    } else {
+                        "Cancelled armed input recording".clone_into(&mut self.status);
+                    }
+                } else {
+                    let dir = replays_dir(&self.data_dir);
+                    let _ = std::fs::create_dir_all(&dir);
+                    let tid = opt_tid
+                        .or_else(|| self.running_game.as_ref().and_then(|g| g.title_id))
+                        .or_else(|| {
+                            self.selected_game
+                                .and_then(|i| self.games.get(i))
+                                .map(|g| g.meta.title_id)
+                        });
+                    let default_name = default_replay_filename(tid);
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_title("Save Recorded Input Replay")
+                        .set_directory(&dir)
+                        .set_file_name(&default_name)
+                        .add_filter("Input Replay Script", &["txt"])
+                        .save_file()
+                    {
+                        self.record_input_path = Some(path.clone());
+                        if let Some(ref game) = self.running_game {
+                            match write_record_control_command(
+                                &game.control_file,
+                                &RecordControlCommand::Start(path.clone()),
+                            ) {
+                                Ok(()) => {
+                                    self.status =
+                                        format!("Recording controller input -> {}", path.display());
+                                }
+                                Err(err) => {
+                                    self.record_input_path = None;
+                                    self.status = format!("Failed to start live recording: {err}");
+                                }
+                            }
+                        } else {
+                            self.status = format!(
+                                "Input recording armed -> {} (launch any game to start)",
+                                path.display()
+                            );
+                        }
+                    }
+                }
+            }
+            Message::PickReplayScript => {
+                let dir = replays_dir(&self.data_dir);
+                let _ = std::fs::create_dir_all(&dir);
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Select Input Replay Script")
+                    .set_directory(&dir)
+                    .add_filter("Input Replay Script", &["txt"])
+                    .pick_file()
+                {
+                    self.status = format!(
+                        "Loaded replay script: {} (will replay on next Launch)",
+                        path.display()
+                    );
+                    self.replay_input_path = Some(path);
+                }
+            }
+            Message::ClearReplayScript => {
+                self.replay_input_path = None;
+                "Cleared loaded input replay script".clone_into(&mut self.status);
+            }
+            Message::PollRunningGame => {
+                self.poll_running_game();
+            }
+            Message::CheckForUpdates => {
+                self.start_update_check(false);
+            }
+            Message::InstallAvailableUpdate => {
+                self.start_update_install();
+            }
+            Message::ToggleUpdateReleaseNotes => {
+                self.show_release_notes = !self.show_release_notes;
+            }
+            Message::DismissUpdateBanner => {
+                self.update_banner_dismissed = true;
+                self.show_release_notes = false;
+            }
+            Message::OpenUpdateReleasePage => {
+                let url = match &self.update_state {
+                    GuiUpdateState::Available(info)
+                    | GuiUpdateState::Installing { info, .. }
+                    | GuiUpdateState::Failed {
+                        info: Some(info), ..
+                    } => info.html_url.as_str(),
+                    _ => RELEASES_PAGE_URL,
+                };
+                match open_url_in_browser(url) {
+                    Ok(()) => self.status = format!("Opened release page: {url}"),
+                    Err(err) => self.status = format!("Release page: {url} ({err})"),
+                }
+            }
+            Message::ToggleCheckUpdatesOnStartup(enabled) => {
+                self.config.check_updates_on_startup = enabled;
+                let _ = self.config.save(&self.data_dir);
+                self.status = if enabled {
+                    "Startup update checks enabled".to_owned()
+                } else {
+                    "Startup update checks disabled".to_owned()
+                };
+            }
+            Message::PollUpdateTasks => {
+                return self.poll_update_tasks();
+            }
         }
+        Task::none()
     }
 
     fn verify_title_by_index(&mut self, idx: usize) {
@@ -2021,7 +2628,8 @@ impl RyujinxGui {
         }
     }
 
-    fn execute_big_picture_cmd(&mut self, cmd: BigPictureCommand) {
+    #[allow(clippy::too_many_lines)]
+    fn execute_big_picture_cmd(&mut self, cmd: BigPictureCommand) -> Task<Message> {
         match cmd {
             BigPictureCommand::LaunchRom(path) => {
                 let _ = self.config.save(&self.data_dir);
@@ -2092,10 +2700,10 @@ impl RyujinxGui {
                 ));
             }
             BigPictureCommand::ImportCheatArchive(fallback_tid) => {
-                self.update(Message::ImportCheatArchive(fallback_tid));
+                return self.update(Message::ImportCheatArchive(fallback_tid));
             }
             BigPictureCommand::DownloadCheatArchive => {
-                self.update(Message::DownloadCheatArchive);
+                return self.update(Message::DownloadCheatArchive);
             }
             BigPictureCommand::ToggleDocked => {
                 self.config.docked_mode = !self.config.docked_mode;
@@ -2154,6 +2762,40 @@ impl RyujinxGui {
                 self.config.dark_theme = !self.config.dark_theme;
                 let _ = self.config.save(&self.data_dir);
             }
+            BigPictureCommand::UpdateAction => match &self.update_state {
+                GuiUpdateState::Available(info)
+                | GuiUpdateState::Failed {
+                    info: Some(info), ..
+                } => {
+                    if info.can_self_update() {
+                        self.start_update_install();
+                    } else {
+                        let url = info.html_url.clone();
+                        let _ = open_url_in_browser(&url);
+                        self.big_picture.banner = Some(format!("Opened release page: {url}"));
+                    }
+                }
+                GuiUpdateState::Checking
+                | GuiUpdateState::Installing { .. }
+                | GuiUpdateState::Restarting { .. } => {}
+                GuiUpdateState::Idle
+                | GuiUpdateState::UpToDate { .. }
+                | GuiUpdateState::Failed { info: None, .. } => {
+                    self.start_update_check(false);
+                }
+            },
+            BigPictureCommand::ToggleAutoCheckUpdates => {
+                self.config.check_updates_on_startup = !self.config.check_updates_on_startup;
+                let _ = self.config.save(&self.data_dir);
+                self.big_picture.banner = Some(format!(
+                    "Auto-Check Updates on Startup: {}",
+                    if self.config.check_updates_on_startup {
+                        "ON"
+                    } else {
+                        "OFF"
+                    }
+                ));
+            }
             BigPictureCommand::RefreshLibrary => {
                 self.refresh_library();
                 self.big_picture.banner = Some(self.status.clone());
@@ -2172,6 +2814,7 @@ impl RyujinxGui {
                 "Returned to Desktop Mode".clone_into(&mut self.status);
             }
         }
+        Task::none()
     }
 
     fn nav_button<'a>(&self, label: String, target: Tab) -> Element<'a, Message> {
@@ -2180,6 +2823,165 @@ impl RyujinxGui {
             b.style(button::primary).into()
         } else {
             b.style(button::secondary).into()
+        }
+    }
+
+    fn view_update_banner(&self) -> Option<Element<'_, Message>> {
+        match &self.update_state {
+            GuiUpdateState::Available(info) if !self.update_banner_dismissed => {
+                let install_btn = if info.can_self_update() {
+                    button(text("Install Update & Restart").size(12))
+                        .style(button::primary)
+                        .on_press(Message::InstallAvailableUpdate)
+                } else {
+                    button(text("Install Update & Restart").size(12)).style(button::secondary)
+                };
+
+                let header = row![
+                    text(format!(
+                        "Update available: SwitchEmu v{} (current: v{}) — via {}",
+                        info.latest, info.current, info.source_label
+                    ))
+                    .size(13)
+                    .width(Length::Fill),
+                    install_btn,
+                    button(
+                        text(if self.show_release_notes {
+                            "Hide Release Notes"
+                        } else {
+                            "View Release Notes"
+                        })
+                        .size(12),
+                    )
+                    .style(button::secondary)
+                    .on_press(Message::ToggleUpdateReleaseNotes),
+                    button(text("Open on GitHub").size(12))
+                        .style(button::secondary)
+                        .on_press(Message::OpenUpdateReleasePage),
+                    button(text("Dismiss").size(12))
+                        .style(button::secondary)
+                        .on_press(Message::DismissUpdateBanner),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+
+                let mut banner_col = column![header].spacing(6);
+                if let Some(reason) = info.self_update_block_reason() {
+                    banner_col = banner_col.push(
+                        text(format!("In-place install unavailable: {reason}"))
+                            .size(12)
+                            .color(self.muted_text_color()),
+                    );
+                }
+                if self.show_release_notes {
+                    let notes_body = if info.release_notes.trim().is_empty() {
+                        format!(
+                            "No release notes published in API payload. Visit {} for details.",
+                            info.html_url
+                        )
+                    } else {
+                        info.release_notes.trim().to_owned()
+                    };
+                    let published_suffix = if info.published_at.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", info.published_at)
+                    };
+                    let notes_panel = container(
+                        column![
+                            text(format!("{}{published_suffix}", info.title)).size(13),
+                            scrollable(text(notes_body).size(12))
+                                .height(Length::Fixed(150.0))
+                                .width(Length::Fill),
+                        ]
+                        .spacing(4),
+                    )
+                    .padding(10)
+                    .width(Length::Fill)
+                    .style(Self::card_style);
+                    banner_col = banner_col.push(notes_panel);
+                }
+
+                Some(
+                    container(banner_col)
+                        .padding([8, 14])
+                        .width(Length::Fill)
+                        .style(Self::badge_style)
+                        .into(),
+                )
+            }
+            GuiUpdateState::Installing { info, stage } => Some(
+                container(
+                    row![
+                        text(format!(
+                            "Updating SwitchEmu v{} -> v{} — {stage}",
+                            info.current, info.latest
+                        ))
+                        .size(13)
+                        .width(Length::Fill),
+                        button(text("Installing...").size(12)).style(button::secondary),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .padding([8, 14])
+                .width(Length::Fill)
+                .style(Self::ok_badge_style)
+                .into(),
+            ),
+            GuiUpdateState::Restarting { new_version } => Some(
+                container(
+                    text(format!(
+                        "Updated SwitchEmu to v{new_version} (SHA-256 verified) — restarting..."
+                    ))
+                    .size(13),
+                )
+                .padding([8, 14])
+                .width(Length::Fill)
+                .style(Self::ok_badge_style)
+                .into(),
+            ),
+            GuiUpdateState::Failed {
+                info: Some(info),
+                message,
+            } if !self.update_banner_dismissed => {
+                let mut r = row![
+                    text(format!(
+                        "Update to SwitchEmu v{} failed: {message}",
+                        info.latest
+                    ))
+                    .size(13)
+                    .width(Length::Fill),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+                if info.can_self_update() {
+                    r = r.push(
+                        button(text("Retry Install").size(12))
+                            .style(button::primary)
+                            .on_press(Message::InstallAvailableUpdate),
+                    );
+                }
+                r = r
+                    .push(
+                        button(text("Open on GitHub").size(12))
+                            .style(button::secondary)
+                            .on_press(Message::OpenUpdateReleasePage),
+                    )
+                    .push(
+                        button(text("Dismiss").size(12))
+                            .style(button::secondary)
+                            .on_press(Message::DismissUpdateBanner),
+                    );
+                Some(
+                    container(r)
+                        .padding([8, 14])
+                        .width(Length::Fill)
+                        .style(Self::warn_badge_style)
+                        .into(),
+                )
+            }
+            _ => None,
         }
     }
 
@@ -2193,6 +2995,7 @@ impl RyujinxGui {
                 icons: &self.icons,
                 brand_logo: &self.brand_logo,
                 connected_gamepads: &self.connected_gamepads,
+                update_info: self.big_picture_update_info(),
                 status: &self.status,
                 on_click_card: Message::BigPictureClickCard,
                 on_click_dock: Message::BigPictureClickDock,
@@ -2318,23 +3121,45 @@ impl RyujinxGui {
         .padding([3, 8])
         .style(Self::badge_style);
 
-        let footer = row![
+        let mut footer = row![
             text(&self.status).size(13),
             container(row![]).width(Length::Fill),
-            text(format!(
-                "User: {} | Locale: {}{}",
-                self.config.active_profile,
-                self.locale.language_code(),
-                if self.locale.is_rtl() { " (RTL)" } else { "" }
-            ))
-            .size(12)
-            .color(self.muted_text_color()),
-            keys_pill,
-            fw_pill,
-            gfx_pill,
         ]
         .spacing(10)
         .align_y(Alignment::Center);
+        if let Some(ref rec_path) = self.record_input_path {
+            let label = short_filename(rec_path);
+            let badge_txt = if self.running_game.is_some() {
+                format!("REC: {label}")
+            } else {
+                format!("REC ARMED: {label}")
+            };
+            footer = footer.push(
+                container(text(badge_txt).size(12))
+                    .padding([3, 8])
+                    .style(Self::warn_badge_style),
+            );
+        } else if let Some(ref rep_path) = self.replay_input_path {
+            footer = footer.push(
+                container(text(format!("REPLAY: {}", short_filename(rep_path))).size(12))
+                    .padding([3, 8])
+                    .style(Self::ok_badge_style),
+            );
+        }
+        footer = footer
+            .push(
+                text(format!(
+                    "User: {} | Locale: {}{}",
+                    self.config.active_profile,
+                    self.locale.language_code(),
+                    if self.locale.is_rtl() { " (RTL)" } else { "" }
+                ))
+                .size(12)
+                .color(self.muted_text_color()),
+            )
+            .push(keys_pill)
+            .push(fw_pill)
+            .push(gfx_pill);
 
         let mut root_col = column![
             container(nav)
@@ -2343,6 +3168,10 @@ impl RyujinxGui {
                 .style(Self::bar_style),
         ]
         .spacing(0);
+
+        if let Some(update_banner) = self.view_update_banner() {
+            root_col = root_col.push(update_banner);
+        }
 
         if let Some((_, ref crash)) = self.pending_crash {
             let crash_banner = container(
@@ -2453,6 +3282,16 @@ impl RyujinxGui {
         .style(button::secondary)
         .on_press(Message::ToggleLibraryGrid);
 
+        let rec_btn = if self.record_input_path.is_some() {
+            button(text("Stop Input Recording").size(13))
+                .style(button::danger)
+                .on_press(Message::ToggleInputRecording(None))
+        } else {
+            button(text("Start Input Recording...").size(13))
+                .style(button::secondary)
+                .on_press(Message::ToggleInputRecording(None))
+        };
+
         let toolbar = row![
             text_input(
                 "Search titles by name, publisher, or Title ID...",
@@ -2467,6 +3306,7 @@ impl RyujinxGui {
             ),
             fav_btn,
             view_btn,
+            rec_btn,
             button(text("Add Folder").size(13))
                 .style(button::secondary)
                 .on_press(Message::AddGameDir),
@@ -2743,6 +3583,9 @@ impl RyujinxGui {
                     checkbox(self.config.enable_discord_rpc)
                         .label("Enable Discord Rich Presence while playing Switch titles")
                         .on_toggle(Message::ToggleDiscordRpc),
+                    checkbox(self.config.check_updates_on_startup)
+                        .label("Check for updates on startup (GitHub Releases with Forgejo fallback)")
+                        .on_toggle(Message::ToggleCheckUpdatesOnStartup),
                     dirs_col,
                     row![
                         button(text("Open Data Directory").size(13))
@@ -3481,12 +4324,72 @@ impl RyujinxGui {
         .width(Length::Fill)
         .style(Self::card_style);
 
+        let rec_status_text = match (&self.record_input_path, &self.running_game) {
+            (Some(p), Some(_)) => format!("Recording LIVE -> {}", p.display()),
+            (Some(p), None) => format!("Armed for next launch -> {}", p.display()),
+            (None, _) => {
+                "Idle -- record real controller play for deterministic headless replay (--input-script @<file>)."
+                    .to_owned()
+            }
+        };
+        let replay_status_text = self.replay_input_path.as_ref().map_or_else(
+            || "No replay script loaded (normal human controller input).".to_owned(),
+            |p| format!("Replay script armed for next launch -> {}", p.display()),
+        );
+        let input_rec_btn = if self.record_input_path.is_some() {
+            button(text("Stop Input Recording").size(13))
+                .style(button::danger)
+                .on_press(Message::ToggleInputRecording(None))
+        } else {
+            button(text("Start Input Recording...").size(13))
+                .style(button::primary)
+                .on_press(Message::ToggleInputRecording(None))
+        };
+        let mut replay_controls = row![
+            input_rec_btn,
+            button(text("Load Replay Script...").size(13))
+                .style(button::secondary)
+                .on_press(Message::PickReplayScript),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if self.replay_input_path.is_some() {
+            replay_controls = replay_controls.push(
+                button(text("Clear Replay").size(13))
+                    .style(button::danger)
+                    .on_press(Message::ClearReplayScript),
+            );
+        }
+        replay_controls = replay_controls.push(
+            button(text("Open Replays Folder").size(13))
+                .style(button::secondary)
+                .on_press(Message::OpenFolder(replays_dir(&self.data_dir))),
+        );
+        let recording_card = container(
+            column![
+                text("Human Controller Input Recording & Replay").size(17),
+                text(rec_status_text).size(13),
+                text(replay_status_text)
+                    .size(12)
+                    .color(self.muted_text_color()),
+                replay_controls,
+                text("Tip: Press Ctrl+Shift+R anytime inside a running game window to start/stop quick recording into replays/.")
+                    .size(12)
+                    .color(self.muted_text_color()),
+            ]
+            .spacing(8),
+        )
+        .padding(14)
+        .width(Length::Fill)
+        .style(Self::card_style);
+
         let content = column![
             slot_bar,
             container(pads_col)
                 .padding(14)
                 .width(Length::Fill)
                 .style(Self::card_style),
+            recording_card,
             motion_card,
             container(
                 column![
@@ -3584,6 +4487,15 @@ impl RyujinxGui {
                 button(text("Open Compat DB").size(12))
                     .style(button::secondary)
                     .on_press(Message::OpenCompatPortal),
+                if self.record_input_path.is_some() {
+                    button(text("Stop Input Recording").size(12))
+                        .style(button::danger)
+                        .on_press(Message::ToggleInputRecording(Some(tid)))
+                } else {
+                    button(text("Start Input Recording...").size(12))
+                        .style(button::secondary)
+                        .on_press(Message::ToggleInputRecording(Some(tid)))
+                },
             ]
             .spacing(8),
         ]
@@ -4422,6 +5334,45 @@ impl RyujinxGui {
             .width(Length::Fill)
             .style(Self::card_style);
 
+        let update_busy = matches!(
+            self.update_state,
+            GuiUpdateState::Checking
+                | GuiUpdateState::Installing { .. }
+                | GuiUpdateState::Restarting { .. }
+        );
+        let check_updates_about_btn = if update_busy {
+            button(text("Checking...").size(12)).style(button::secondary)
+        } else {
+            button(text("Check for Updates").size(12))
+                .style(button::primary)
+                .on_press(Message::CheckForUpdates)
+        };
+        let mut about_actions = row![
+            button(text("Join Discord Community").size(12))
+                .style(button::primary)
+                .on_press(Message::OpenExternalUrl(DISCORD_INVITE_URL)),
+            button(text("Report Bug / Crash Dump").size(12))
+                .style(button::danger)
+                .on_press(Message::OpenSupportForTitle(None)),
+            button(text("Compatibility DB").size(12))
+                .style(button::secondary)
+                .on_press(Message::OpenCompatPortal),
+            button(text("Star on GitHub").size(12))
+                .style(button::secondary)
+                .on_press(Message::OpenExternalUrl(GITHUB_REPO_URL)),
+            check_updates_about_btn,
+        ]
+        .spacing(8);
+        if let GuiUpdateState::Available(ref info) = self.update_state {
+            if info.can_self_update() {
+                about_actions = about_actions.push(
+                    button(text(format!("Install v{} & Restart", info.latest)).size(12))
+                        .style(button::primary)
+                        .on_press(Message::InstallAvailableUpdate),
+                );
+            }
+        }
+
         let about_card = container(
             row![
                 image(self.brand_logo.clone()).width(88).height(88),
@@ -4430,24 +5381,13 @@ impl RyujinxGui {
                     text("High-performance Nintendo Switch & Switch 2 (Ounce) emulator written in Rust -- ARMeilleure AArch64/AArch32 JIT with PPTC, Maxwell & Ampere (T239) GPU + SPIR-V/GLSL shader translator, Vulkan (GPL fast-link & persistent descriptors) & OpenGL GAL backends, Switch 2 Big Picture UI, Horizon HOS kernel/services, Atmosphère cheats/PCHTXT, Virtual Amiibo, Joy-Con 2 Optical Mouse, and native NSP/XCI/NSZ/NUP/NRO/BKTR loader.")
                         .size(13)
                         .color(self.muted_text_color()),
+                    text(format!("Updates: {}", self.update_status_readout()))
+                        .size(12)
+                        .color(self.muted_text_color()),
                     text(format!("Website: {WEBSITE_URL}  |  Compat DB: {COMPAT_PORTAL_URL}  |  Discord: {DISCORD_INVITE_URL}  |  License: MIT"))
                         .size(12)
                         .color(self.muted_text_color()),
-                    row![
-                        button(text("Join Discord Community").size(12))
-                            .style(button::primary)
-                            .on_press(Message::OpenExternalUrl(DISCORD_INVITE_URL)),
-                        button(text("Report Bug / Crash Dump").size(12))
-                            .style(button::danger)
-                            .on_press(Message::OpenSupportForTitle(None)),
-                        button(text("Compatibility DB").size(12))
-                            .style(button::secondary)
-                            .on_press(Message::OpenCompatPortal),
-                        button(text("Star on GitHub").size(12))
-                            .style(button::secondary)
-                            .on_press(Message::OpenExternalUrl(GITHUB_REPO_URL)),
-                    ]
-                    .spacing(8),
+                    about_actions,
                 ]
                 .spacing(6),
             ]
@@ -4501,6 +5441,20 @@ impl RyujinxGui {
 
     #[allow(clippy::too_many_lines)]
     fn view_support(&self) -> Element<'_, Message> {
+        let support_update_busy = matches!(
+            self.update_state,
+            GuiUpdateState::Checking
+                | GuiUpdateState::Installing { .. }
+                | GuiUpdateState::Restarting { .. }
+        );
+        let check_updates_support_btn = if support_update_busy {
+            button(text("Checking...").size(13)).style(button::secondary)
+        } else {
+            button(text("Check for Updates").size(13))
+                .style(button::secondary)
+                .on_press(Message::CheckForUpdates)
+        };
+
         let community_card = container(
             column![
                 text("SwitchEmu Community & Official Support").size(18),
@@ -4520,6 +5474,7 @@ impl RyujinxGui {
                     button(text("Star on GitHub").size(13))
                         .style(button::secondary)
                         .on_press(Message::OpenExternalUrl(GITHUB_REPO_URL)),
+                    check_updates_support_btn,
                     button(text("Documentation Wiki").size(13))
                         .style(button::secondary)
                         .on_press(Message::OpenExternalUrl(WIKI_URL)),
@@ -4528,9 +5483,12 @@ impl RyujinxGui {
                         .on_press(Message::OpenExternalUrl(WEBSITE_URL)),
                 ]
                 .spacing(8),
-                text(format!("Permanent Discord Invite: {DISCORD_INVITE_URL}"))
-                    .size(12)
-                    .color(self.muted_text_color()),
+                text(format!(
+                    "Application Updates: {}  |  Permanent Discord Invite: {DISCORD_INVITE_URL}",
+                    self.update_status_readout()
+                ))
+                .size(12)
+                .color(self.muted_text_color()),
             ]
             .spacing(8),
         )
@@ -4766,6 +5724,13 @@ fn iced_key_to_binding_name(key: &iced::keyboard::Key) -> Option<String> {
     }
 }
 
+fn short_filename(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
 fn format_scale(scale: f32) -> String {
     if (scale.fract()).abs() < 0.01 {
         format!("{scale:.0}x")
@@ -4803,6 +5768,7 @@ pub fn run_gui(
     cli_keys: Option<PathBuf>,
     cli_firmware: Option<PathBuf>,
     start_big_picture: bool,
+    relaunch_args: Vec<String>,
 ) -> Result<()> {
     iced::application(
         move || {
@@ -4813,6 +5779,7 @@ pub fn run_gui(
                 cli_keys.clone(),
                 cli_firmware.clone(),
                 start_big_picture,
+                relaunch_args.clone(),
             )
         },
         RyujinxGui::update,
@@ -4828,4 +5795,84 @@ pub fn run_gui(
     })
     .run()
     .map_err(|err| anyhow::anyhow!("iced GUI error: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::{Command, Stdio};
+
+    use super::{GuiUpdateState, RunningGameProcess, RyujinxGui};
+    use crate::config::EmulatorConfig;
+    use crate::updater::{AppVersion, InstallWritability, ReleaseAsset, ReleaseUpdateInfo};
+
+    /// An installable update whose downloads are refused before any network access.
+    fn refused_update() -> ReleaseUpdateInfo {
+        let asset = |name: &str| ReleaseAsset {
+            name: name.to_owned(),
+            download_url: format!("https://not-allowlisted.invalid/{name}"),
+            size: 0,
+        };
+        ReleaseUpdateInfo {
+            current: AppVersion::new(0, 5, 0),
+            latest: AppVersion::new(0, 6, 0),
+            tag_name: "v0.6.0".to_owned(),
+            title: String::new(),
+            release_notes: String::new(),
+            html_url: String::new(),
+            published_at: String::new(),
+            source_label: String::new(),
+            asset: Some(asset("update.zip")),
+            checksums_asset: Some(asset("SHA256SUMS.txt")),
+            writability: InstallWritability::Writable,
+        }
+    }
+
+    #[test]
+    fn updates_are_not_installed_while_a_game_is_running() {
+        let dir = std::env::temp_dir().join(format!("switchemu_gui_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let config = EmulatorConfig {
+            check_updates_on_startup: false,
+            ..EmulatorConfig::default()
+        };
+        let mut gui = RyujinxGui::new(dir.clone(), config, &[], None, None, false, Vec::new());
+        gui.update_state = GuiUpdateState::Available(Box::new(refused_update()));
+
+        // Stands in for the game: both run until their input ends.
+        let mut child = Command::new(if cfg!(windows) { "cmd" } else { "cat" })
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn child");
+        let stdin = child.stdin.take();
+        gui.running_game = Some(RunningGameProcess {
+            child,
+            title_id: None,
+            control_file: dir.join("control.txt"),
+        });
+
+        gui.start_update_install();
+        assert!(
+            gui.update_install_rx.is_none(),
+            "installing: {}",
+            gui.status
+        );
+        assert!(gui.status.contains("running game"), "{}", gui.status);
+        assert_eq!(gui.big_picture.banner.as_ref(), Some(&gui.status));
+        // It is still on offer once the game has exited.
+        assert!(matches!(gui.update_state, GuiUpdateState::Available(_)));
+
+        drop(stdin);
+        let game = gui.running_game.as_mut().expect("game is still running");
+        game.child.wait().expect("wait for child");
+        gui.start_update_install();
+        assert!(gui.running_game.is_none());
+        assert!(gui.update_install_rx.is_some(), "{}", gui.status);
+        assert!(matches!(
+            gui.update_state,
+            GuiUpdateState::Installing { .. }
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

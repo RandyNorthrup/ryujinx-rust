@@ -13,11 +13,17 @@
 use std::ffi::CString;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
+#[cfg(not(target_os = "macos"))]
 use glutin::api::egl::context::PossiblyCurrentContext;
+#[cfg(not(target_os = "macos"))]
 use glutin::api::egl::device::Device;
+#[cfg(not(target_os = "macos"))]
 use glutin::api::egl::display::Display;
+#[cfg(not(target_os = "macos"))]
 use glutin::config::{ConfigSurfaceTypes, ConfigTemplateBuilder};
+#[cfg(not(target_os = "macos"))]
 use glutin::context::{ContextApi, ContextAttributesBuilder, Version};
+#[cfg(not(target_os = "macos"))]
 use glutin::display::GlDisplay;
 
 /// Resolved `glPolygonOffsetClamp` entry point (`GL_ARB_polygon_offset_clamp`,
@@ -71,8 +77,10 @@ pub enum OpenGlError {
 /// OpenGL context with the GL function pointers loaded.
 pub struct GlContext {
     /// The current GL context (kept current for this context's lifetime).
+    #[cfg(not(target_os = "macos"))]
     _context: PossiblyCurrentContext,
     /// The EGL display (kept alive for the context's lifetime).
+    #[cfg(not(target_os = "macos"))]
     _display: Display,
     /// Human-readable renderer string (for diagnostics).
     renderer: String,
@@ -84,6 +92,19 @@ impl GlContext {
     /// # Errors
     ///
     /// [`OpenGlError`] if no EGL device is available or context creation fails.
+    #[cfg(target_os = "macos")]
+    pub fn new() -> Result<Self, OpenGlError> {
+        Err(OpenGlError::NoDevice(
+            "OpenGL 4.3+ headless EGL is unavailable on macOS; use Vulkan/MoltenVK".to_owned(),
+        ))
+    }
+
+    /// Bring up a headless OpenGL 4.3+ context.
+    ///
+    /// # Errors
+    ///
+    /// [`OpenGlError`] if no EGL device is available or context creation fails.
+    #[cfg(not(target_os = "macos"))]
     pub fn new() -> Result<Self, OpenGlError> {
         // Enumerate EGL devices (the surfaceless/device platform -> no window).
         let device = Device::query_devices()

@@ -9,6 +9,8 @@
 //! into a HIPC reply packet. Mirrors C# `Ryujinx.Horizon.Sf` `IServiceObject`
 //! dispatch.
 
+use std::sync::Arc;
+
 use super::cmif::{self, CmifInHeader};
 use super::hipc::{HipcError, HipcMessage, HipcStaticDescriptor};
 
@@ -34,6 +36,13 @@ pub struct ServiceContext<'a> {
 pub trait RequestMemory {
     /// Read `size` bytes at guest `address` (absent bytes read as 0).
     fn read(&self, address: u64, size: usize) -> Vec<u8>;
+
+    /// Write `data` directly into guest memory at `address` (returns `true` if
+    /// supported and written, or `false` if the caller must fall back to
+    /// [`ServiceReply::recv_data`] / [`ServiceReply::guest_writes`]).
+    fn write(&self, _address: u64, _data: &[u8]) -> bool {
+        false
+    }
 
     /// Resolve a guest `KTransferMemory` handle (`CopyHandle`) in the calling
     /// process to its `(guest_va, byte_size)` backing region, returning `None`
@@ -301,6 +310,34 @@ pub trait IpcService: Send {
     fn take_pending_memories(&mut self) -> Vec<super::memory::ServiceMemory> {
         Vec::new()
     }
+
+    /// Optionally returns a lock-free concurrent view of this service so
+    /// [`ServerManager`](super::server::ServerManager) can dispatch requests
+    /// across multiple guest threads without holding a per-object mutex
+    /// (e.g. read-only `IStorage` / `StorageObject`).
+    ///
+    /// Services opting into concurrent dispatch must not produce pending
+    /// sub-objects, sessions, events, or memory handles during dispatch.
+    fn as_concurrent(&self) -> Option<Arc<dyn ConcurrentIpcService>> {
+        None
+    }
+}
+
+/// An immutable, thread-safe IPC service whose commands execute concurrently
+/// across guest threads without holding a per-object mutex.
+pub trait ConcurrentIpcService: IpcService + Sync {
+    /// Returns this service as a shared `&dyn IpcService` (for input-object
+    /// resolution and diagnostic type-name queries on MSRV 1.85).
+    fn as_service(&self) -> &dyn IpcService;
+
+    /// Handle the command identified by `ctx.command_id` concurrently without
+    /// exclusive mutation.
+    fn dispatch_concurrent(
+        &self,
+        ctx: &ServiceContext,
+        in_objects: &[&dyn IpcService],
+        memory: Option<&dyn RequestMemory>,
+    ) -> ServiceReply;
 }
 
 /// Errors processing a HIPC request end-to-end.
@@ -406,6 +443,55 @@ pub fn dispatch_parsed(
     if reply.result == crate::services::UNKNOWN_COMMAND {
         tracing::warn!(
             service = service.service_type_name(),
+            protocol = if is_tipc { "tipc" } else { "cmif" },
+            command_id,
+            input_len = input.len(),
+            send_bufs = request.send_buffers.len(),
+            recv_bufs = request.recv_buffers.len(),
+            copy_handles = request.copy_handles.len(),
+            move_handles = request.move_handles.len(),
+            "unimplemented IPC command"
+        );
+    }
+    Ok((request.kind, reply))
+}
+
+/// Like [`dispatch_parsed`], but dispatches concurrently to an immutable
+/// [`ConcurrentIpcService`] without acquiring a per-service mutex.
+///
+/// # Errors
+///
+/// Returns [`DispatchError`] if a CMIF request's in-header is missing or malformed.
+pub fn dispatch_parsed_concurrent(
+    service: &dyn ConcurrentIpcService,
+    request: &HipcMessage,
+    in_objects: &[&dyn IpcService],
+    memory: Option<&dyn RequestMemory>,
+) -> Result<(u16, ServiceReply), DispatchError> {
+    let is_tipc = request.kind >= TIPC_COMMAND_BASE;
+    let (command_id, input) = if is_tipc {
+        (
+            u32::from(request.kind - TIPC_COMMAND_BASE),
+            request.raw_data.as_slice(),
+        )
+    } else {
+        let header = CmifInHeader::parse(&request.raw_data)?;
+        (
+            header.command_id,
+            &request.raw_data[cmif::CMIF_HEADER_SIZE..],
+        )
+    };
+    let reply = {
+        let ctx = ServiceContext {
+            command_id,
+            input,
+            request,
+        };
+        service.dispatch_concurrent(&ctx, in_objects, memory)
+    };
+    if reply.result == crate::services::UNKNOWN_COMMAND {
+        tracing::warn!(
+            service = service.as_service().service_type_name(),
             protocol = if is_tipc { "tipc" } else { "cmif" },
             command_id,
             input_len = input.len(),

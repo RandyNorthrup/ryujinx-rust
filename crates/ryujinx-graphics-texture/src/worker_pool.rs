@@ -35,10 +35,16 @@ struct PersistentPool {
 
 impl PersistentPool {
     fn new() -> Self {
-        let total_threads = std::thread::available_parallelism()
+        let n = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
-            .unwrap_or(1)
-            .clamp(1, 12);
+            .unwrap_or(1);
+        let total_threads = if n <= 6 {
+            n.min(2)
+        } else if n <= 8 {
+            3
+        } else {
+            (n / 2).clamp(2, 8)
+        };
         let worker_count = total_threads.saturating_sub(1);
 
         Self {
@@ -65,6 +71,7 @@ impl PersistentPool {
     }
 
     fn worker_loop(&'static self) {
+        ryujinx_common::system_interop::lower_current_thread_priority();
         let mut seen_gen = 0u64;
         loop {
             let (cur_gen, item_count, fn_ptr) = {

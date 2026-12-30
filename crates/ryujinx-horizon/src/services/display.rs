@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -38,7 +38,7 @@ pub struct CompositorControl {
     /// Encoded [`VSyncMode`]: `0 = Switch`, `1 = Unbounded`, `2 = Custom`.
     vsync_mode: AtomicU8,
     /// Native console refresh rate in Hz used when `vsync_mode == VSyncMode::Switch`
-    /// (`60` for Switch 1, up to `120` for Switch 2 `Ounce`).
+    /// (`60` by default, up to `120` for Switch 2 `Ounce`).
     native_refresh_hz: AtomicU32,
     /// Custom target refresh rate in Hz (`1..=1000`).
     custom_vsync_hz: AtomicU32,
@@ -68,7 +68,7 @@ impl CompositorControl {
     }
 
     /// Creates a new control block with an explicit native console refresh rate
-    /// (`60` Hz for Switch 1, `120` Hz for Switch 2 max refresh).
+    /// (`60` Hz by default, up to `120` Hz for Switch 2 max refresh).
     #[must_use]
     pub fn with_native_refresh_hz(
         vsync_mode: VSyncMode,
@@ -88,7 +88,7 @@ impl CompositorControl {
         }
     }
 
-    /// Returns the native console refresh rate in Hz (`60` for Switch 1, up to `120` for Switch 2).
+    /// Returns the native console refresh rate in Hz (`60` by default, up to `120` for Switch 2).
     #[must_use]
     pub fn native_refresh_hz(&self) -> u32 {
         self.native_refresh_hz
@@ -174,7 +174,7 @@ impl CompositorControl {
     }
 
     /// Returns the base unscaled guest-time frame interval in nanoseconds
-    /// (`16.666 ms` at 60 Hz Switch 1, `8.333 ms` at 120 Hz Switch 2, or
+    /// (`16.666 ms` at the default 60 Hz, `8.333 ms` at 120 Hz Switch 2, or
     /// `1e9 / custom_hz` for Custom).
     #[must_use]
     pub fn base_guest_interval_ns(&self) -> u64 {
@@ -221,14 +221,78 @@ impl CompositorControl {
     }
 }
 
-/// Drives `SurfaceFlinger` display composition and vsync at 60 Hz on a
+/// Decides which refresh ticks owe the guest a frame and which pulse `VSync`.
+///
+/// Refresh ticks stay on a fixed grid. A frame that misses its due tick is
+/// composed as soon as it arrives and still counts for that tick, so the next
+/// one is due `swap_interval` ticks after it: slow titles never wait for a tick
+/// they have already missed, while fast ones cannot exceed
+/// `refresh / swap_interval`.
+#[derive(Debug, Clone, Copy)]
+struct SwapCadence {
+    /// The most recent frame's `swap_interval` (`0` = unbounded).
+    swap_interval: i32,
+    /// Refresh ticks to skip before the next frame is due.
+    delay: i32,
+    /// Whether a late frame already delivered the next tick's `VSync` pulse.
+    pulsed_early: bool,
+}
+
+impl SwapCadence {
+    const fn new(swap_interval: i32) -> Self {
+        Self {
+            swap_interval,
+            delay: 0,
+            pulsed_early: false,
+        }
+    }
+
+    /// Advance one refresh tick, returning whether a frame is due on it.
+    const fn tick(&mut self) -> bool {
+        if self.delay <= 0 {
+            return true;
+        }
+        self.delay -= 1;
+        false
+    }
+
+    /// Record a frame composed for the current tick. Turbo Mode ignores the
+    /// skipped ticks.
+    fn on_composed(&mut self, swap_interval: i32, turbo: bool) {
+        self.swap_interval = swap_interval.max(0);
+        self.delay = if turbo {
+            0
+        } else {
+            (self.swap_interval - 1).max(0)
+        };
+    }
+
+    /// Record a frame composed after its tick, whose `VSync` pulse stands in for
+    /// the next tick's.
+    fn on_late_composed(&mut self, swap_interval: i32, turbo: bool) {
+        self.on_composed(swap_interval, turbo);
+        self.pulsed_early = true;
+    }
+
+    /// Whether the current tick pulses `VSync`. A tick whose pulse already went
+    /// out with a late frame stays silent unless it composes a frame itself, so
+    /// titles that count `VSync` pulses do not run fast.
+    const fn take_pulse(&mut self, composed: bool) -> bool {
+        let pulsed_early = self.pulsed_early;
+        self.pulsed_early = false;
+        composed || !pulsed_early
+    }
+}
+
+/// Drives `SurfaceFlinger` display composition and vsync at the console's
+/// native refresh rate (60 Hz by default, up to 120 Hz on Switch 2) on a
 /// dedicated thread.
 ///
 /// The analogue of C# `SurfaceFlinger.HandleComposition`, which composes at
 /// most one queued buffer per `swap_interval` `VSyncs` and pulses the one
-/// `Horizon.VsyncEvent` once per 60 Hz refresh. A guest blocked on
+/// `Horizon.VsyncEvent` once per refresh. A guest blocked on
 /// `GetDisplayVsyncEvent` or `IHOSBinderDriver`'s buffer-free event paces at
-/// the console's native refresh cadence (`60 Hz / swap_interval`) instead of
+/// the console's native refresh cadence (`refresh / swap_interval`) instead of
 /// spinning unboundedly. Dropping the compositor stops and joins the thread, so
 /// it lives exactly as long as the guest run it backs.
 pub struct VsyncCompositor {
@@ -241,12 +305,33 @@ pub struct VsyncCompositor {
 impl VsyncCompositor {
     /// Original Switch (`NX`) display refresh rate (60 Hz).
     pub const SWITCH1_REFRESH_HZ: u32 = 60;
+    /// Refresh rate (60 Hz) a Nintendo Switch 2 (`Ounce`) title starts at.
+    pub const SWITCH2_DEFAULT_REFRESH_HZ: u32 = 60;
     /// Nintendo Switch 2 (`Ounce`) maximum display refresh rate (120 Hz).
     pub const SWITCH2_MAX_REFRESH_HZ: u32 = 120;
-    /// The Switch 1 display refreshes at 60 Hz (16.666 ms per frame).
+    /// The default display refresh cadence at 60 Hz (16.666 ms per frame).
     const FRAME_INTERVAL_NS: u64 = 16_666_667;
     /// The Switch 2 display maximum refresh cadence at 120 Hz (8.333 ms per frame).
     pub const SWITCH2_FRAME_INTERVAL_NS: u64 = 8_333_333;
+    /// How long before a refresh tick to stop waiting for a late frame, so the
+    /// coarse `park_timeout` never overshoots the tick itself. A frame queued
+    /// after that is composed on the tick.
+    const LATE_FRAME_GUARD: Duration = Duration::from_millis(2);
+
+    /// The display refresh rate in Hz a Switch 2 or Switch 1 title starts at.
+    ///
+    /// Both are 60 Hz. `GSV` does not negotiate a display mode or present interval
+    /// yet, and a Switch 2 title locked to 60 FPS by counting `VSync` pulses would
+    /// run at twice its speed at [`Self::SWITCH2_MAX_REFRESH_HZ`]. Use
+    /// [`CompositorControl::set_native_refresh_hz`] to raise the rate live.
+    #[must_use]
+    pub const fn native_refresh_hz(switch2: bool) -> u32 {
+        if switch2 {
+            Self::SWITCH2_DEFAULT_REFRESH_HZ
+        } else {
+            Self::SWITCH1_REFRESH_HZ
+        }
+    }
 
     /// Wait until `next_vsync_wall` (one `wall_interval_ns` real-time display
     /// refresh tick, never stalled by background or sibling-thread JIT
@@ -258,13 +343,20 @@ impl VsyncCompositor {
         wall_interval_ns: u64,
         timer: &ryujinx_common::system_interop::HighResSleepTimer,
     ) {
+        static SPIN_MARGIN_US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let interval = Duration::from_nanos(wall_interval_ns.max(1_000_000));
         // Sleep via a high-resolution waitable timer for the bulk of the
-        // interval and briefly spin only for the final ~250 us (capped to 1/8
-        // of the frame interval) so host wake jitter never overshoots display
-        // deadlines AND 120/144 Hz pacing never burns a full CPU core spinning
-        // on 4-6 core hosts.
-        let spin_margin = Duration::from_micros(250).min(interval / 8);
+        // interval and briefly spin only for the final margin (50 us on <=6
+        // thread hosts, 250 us on larger hosts; capped to 1/8 of the frame
+        // interval) so host wake jitter never overshoots display deadlines AND
+        // 120/144 Hz pacing never burns a full CPU core spinning on 4-6 core
+        // hosts.
+        let max_spin_us = *SPIN_MARGIN_US.get_or_init(|| {
+            let host_threads =
+                std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+            if host_threads <= 6 { 50 } else { 250 }
+        });
+        let spin_margin = Duration::from_micros(max_spin_us).min(interval / 8);
         while !stop.load(Ordering::Acquire) {
             let now = std::time::Instant::now();
             let Some(remaining) = next_vsync_wall.checked_duration_since(now) else {
@@ -290,6 +382,44 @@ impl VsyncCompositor {
         {
             *next_vsync_wall = now + interval;
         }
+    }
+
+    /// Wait for a frame that missed its refresh tick and compose it as soon as
+    /// it is queued, returning its `swap_interval`. Gives up shortly before
+    /// `next_vsync_wall`, or right away if there is no layer to queue it on.
+    fn compose_late_frame(
+        stop: &AtomicBool,
+        displays: &SharedDisplay,
+        next_vsync_wall: std::time::Instant,
+        wall_interval_ns: u64,
+    ) -> Option<i32> {
+        let guard = Self::LATE_FRAME_GUARD.min(Duration::from_nanos(wall_interval_ns) / 4);
+        {
+            let mut d = displays.lock();
+            if d.layer_count() == 0 {
+                return None;
+            }
+            d.set_unpark_on_queue(true);
+        }
+        let composed = loop {
+            if stop.load(Ordering::Acquire) {
+                break None;
+            }
+            // Also covers a frame queued before `unpark_on_queue` was armed.
+            let composed = super::binder::compose_one_frame(displays);
+            if composed.is_some() {
+                break composed;
+            }
+            let park = next_vsync_wall
+                .saturating_duration_since(std::time::Instant::now())
+                .saturating_sub(guard);
+            if park.is_zero() {
+                break None;
+            }
+            thread::park_timeout(park);
+        };
+        displays.lock().set_unpark_on_queue(false);
+        composed
     }
 
     /// Start a thread that pulses `vsync` once per frame until the returned
@@ -336,9 +466,10 @@ impl VsyncCompositor {
     /// Maximum per-tick deferral while waiting for an early-boot cold-JIT burst.
     const BOOT_JIT_MAX_DEFER: Duration = Duration::from_millis(400);
 
-    /// Politely defer an early-boot `VSync` pulse (`boot_frames < 40`) while a
-    /// cold-JIT compile burst is active so sibling asset-loader threads stay
-    /// ahead of frame-counted boot state machines. Returns `true` if deferred.
+    /// Politely defer an early-boot `VSync` pulse (`boot_frames < 40`, counting
+    /// both composed and direct frames) while a cold-JIT compile burst is active
+    /// so sibling asset-loader threads stay ahead of frame-counted boot state
+    /// machines. Returns `true` if deferred.
     fn defer_boot_jit_burst(
         boot_frames: u64,
         stop_thread: &AtomicBool,
@@ -368,9 +499,10 @@ impl VsyncCompositor {
     }
 
     /// Start the `SurfaceFlinger` compositor thread bound to `displays`,
-    /// composing queued layer buffers in lockstep with 60 Hz `VSync` and each
-    /// buffer's `swap_interval` (`1` = 60 FPS, `2` = 30 FPS, `0` = unbounded)
-    /// while pulsing `displays`'s `VSync` event every refresh.
+    /// composing queued layer buffers in lockstep with the console's native
+    /// `VSync` and each buffer's `swap_interval` (on Switch 1: `1` = 60 FPS,
+    /// `2` = 30 FPS, `0` = unbounded) while pulsing `displays`'s `VSync` event
+    /// every refresh.
     ///
     /// Mirrors C# `SurfaceFlinger.HandleComposition` (`SurfaceFlinger.cs:342`).
     ///
@@ -401,9 +533,15 @@ impl VsyncCompositor {
         vsync_mode: VSyncMode,
         custom_vsync_hz: u32,
     ) -> Self {
+        let native_refresh_hz = Self::native_refresh_hz(displays.lock().switch2);
         Self::start_for_displays_with_control(
             displays,
-            Arc::new(CompositorControl::new(vsync_mode, custom_vsync_hz, 2.0)),
+            Arc::new(CompositorControl::with_native_refresh_hz(
+                vsync_mode,
+                native_refresh_hz,
+                custom_vsync_hz,
+                2.0,
+            )),
         )
     }
 
@@ -423,7 +561,12 @@ impl VsyncCompositor {
         let stop_thread = Arc::clone(&stop);
         let control_thread = Arc::clone(&control);
         let displays_thread = Arc::clone(&displays);
-        displays.lock().set_compositor_active(true);
+        let direct_frames = {
+            let mut d = displays.lock();
+            d.set_compositor_active(true);
+            d.set_compositor_control(Some(Arc::clone(&control)));
+            d.direct_frames_counter()
+        };
 
         let handle = thread::Builder::new()
             .name("vsync-compositor".to_owned())
@@ -436,9 +579,11 @@ impl VsyncCompositor {
                     .lock()
                     .set_compositor_thread(Some(thread::current()));
                 let (init_unbounded, init_wall_interval_ns) = control_thread.effective_pacing();
-                let mut swap_interval: i32 = i32::from(!init_unbounded);
-                let mut swap_interval_delay: i32 = 0;
+                let mut cadence = SwapCadence::new(i32::from(!init_unbounded));
+                // Counts frames composed from the binder only: a Switch 2 frame
+                // presented outside it must not start `in_boot_pacing` below.
                 let mut boot_frames: u64 = 0;
+                let mut last_direct_frames = direct_frames.load(Ordering::Acquire);
                 let mut next_vsync_wall =
                     std::time::Instant::now() + Duration::from_nanos(init_wall_interval_ns);
 
@@ -471,7 +616,7 @@ impl VsyncCompositor {
                     // and frames `>= 20` run at full Unbounded speed.
                     let in_boot_pacing = force_unbounded && boot_frames > 0 && boot_frames < 20;
                     if (force_unbounded && !in_boot_pacing)
-                        || (!force_unbounded && swap_interval == 0)
+                        || (!force_unbounded && cadence.swap_interval == 0)
                     {
                         // Host VSync Unbounded (frame 0 or steady state >= 20) or
                         // guest `swap_interval == 0`: keep `unpark_on_queue` armed
@@ -483,16 +628,17 @@ impl VsyncCompositor {
                         if let Some(next_si) = composed {
                             boot_frames = boot_frames.saturating_add(1);
                             if !force_unbounded {
-                                swap_interval = next_si.max(0);
-                                swap_interval_delay = (swap_interval - 1).max(0);
+                                cadence.on_composed(next_si, false);
                             } else if boot_frames < 20 {
-                                swap_interval = next_si.max(1);
-                                swap_interval_delay = (swap_interval - 1).max(0);
+                                cadence.on_composed(next_si.max(1), false);
                             }
-                            let _ =
-                                Self::defer_boot_jit_burst(boot_frames, &stop_thread, &sleep_timer);
+                            let _ = Self::defer_boot_jit_burst(
+                                boot_frames.saturating_add(direct_frames.load(Ordering::Acquire)),
+                                &stop_thread,
+                                &sleep_timer,
+                            );
                             displays_thread.lock().signal_all_vsync();
-                            if (!force_unbounded && swap_interval > 0)
+                            if (!force_unbounded && cadence.swap_interval > 0)
                                 || (force_unbounded && boot_frames < 20)
                             {
                                 displays_thread.lock().set_unpark_on_queue(false);
@@ -509,11 +655,24 @@ impl VsyncCompositor {
                             }
                             continue;
                         }
+                        // A Switch 2 frame presented outside the binder has just
+                        // pulsed VSync itself; the fallback below is only due
+                        // once a whole interval passes without another.
+                        let cur_direct = direct_frames.load(Ordering::Acquire);
+                        if cur_direct != last_direct_frames {
+                            last_direct_frames = cur_direct;
+                            next_vsync_wall =
+                                std::time::Instant::now() + Duration::from_nanos(wall_interval_ns);
+                        }
                         // No frame was queued yet (e.g. boot, loading screen, or
-                        // mid-frame CPU/GPU work): pace fallback VSync signals at
-                        // real-time 60 Hz cadence so games waiting on VSync never stall,
+                        // mid-frame CPU/GPU work): pace fallback VSync signals at the
+                        // real-time native cadence so games waiting on VSync never stall,
                         // while politely yielding during early-boot cold-JIT bursts.
-                        if Self::defer_boot_jit_burst(boot_frames, &stop_thread, &sleep_timer) {
+                        if Self::defer_boot_jit_burst(
+                            boot_frames.saturating_add(direct_frames.load(Ordering::Acquire)),
+                            &stop_thread,
+                            &sleep_timer,
+                        ) {
                             next_vsync_wall =
                                 std::time::Instant::now() + Duration::from_nanos(wall_interval_ns);
                         }
@@ -528,23 +687,20 @@ impl VsyncCompositor {
                         thread::park_timeout(wait.max(Duration::from_micros(250)));
                         continue;
                     }
-                    displays_thread.lock().set_unpark_on_queue(false);
+                    last_direct_frames = direct_frames.load(Ordering::Acquire);
+                    let mut d = displays_thread.lock();
+                    d.set_unpark_on_queue(false);
+                    let has_layers = d.layer_count() > 0;
+                    drop(d);
 
-                    let is_custom_vsync = control_thread.vsync_mode() == VSyncMode::Custom;
+                    let frame_due = cadence.tick();
                     let mut composed_this_tick = false;
-                    if swap_interval_delay <= 0 {
+                    if frame_due {
                         if let Some(next_si) = super::binder::compose_one_frame(&displays_thread) {
                             composed_this_tick = true;
                             boot_frames = boot_frames.saturating_add(1);
-                            swap_interval = next_si.max(0);
-                            swap_interval_delay = if turbo_active {
-                                0
-                            } else {
-                                (swap_interval - 1).max(0)
-                            };
+                            cadence.on_composed(next_si, turbo_active);
                         }
-                    } else {
-                        swap_interval_delay -= 1;
                     }
 
                     // Boot-only cold-JIT yield (first 40 frames) so sibling asset-loader
@@ -552,55 +708,50 @@ impl VsyncCompositor {
                     // machines (e.g. Pokémon Legends: Z-A `LanguageSelectText`); uses a
                     // 10 ms quiesce window so brief gaps between consecutive cold-JIT
                     // compiles do not leak premature VSync ticks. Zero cost on warm PPTC
-                    // or once past initial boot (`boot_frames >= 40`).
-                    if Self::defer_boot_jit_burst(boot_frames, &stop_thread, &sleep_timer) {
+                    // or once past initial boot (40 composed or direct frames).
+                    if Self::defer_boot_jit_burst(
+                        boot_frames.saturating_add(direct_frames.load(Ordering::Acquire)),
+                        &stop_thread,
+                        &sleep_timer,
+                    ) {
                         next_vsync_wall =
                             std::time::Instant::now() + Duration::from_nanos(wall_interval_ns);
                     }
 
-                    displays_thread.lock().signal_all_vsync();
-
-                    // Adaptive Custom VSync: when the game is currently running
-                    // slower than the target Custom refresh rate (e.g. heavy 4K
-                    // frames at 20-45 FPS under 120/144 Hz Custom VSync), arm
-                    // `unpark_on_queue` and park instead of spinning to the next
-                    // fixed tick so late frames present immediately upon
-                    // `QueueBuffer` without VSync quantization stalls, while
-                    // fast frames still cap cleanly at exact `custom_vsync_hz`.
-                    if is_custom_vsync && !composed_this_tick && swap_interval_delay <= 0 {
-                        displays_thread.lock().set_unpark_on_queue(true);
-                        let now = std::time::Instant::now();
-                        let wait = next_vsync_wall
-                            .saturating_duration_since(now)
-                            .min(Duration::from_nanos(wall_interval_ns.max(1_000_000)));
-                        if !wait.is_zero() {
-                            thread::park_timeout(wait);
-                        }
-                        displays_thread.lock().set_unpark_on_queue(false);
-                        let now_after = std::time::Instant::now();
-                        if now_after >= next_vsync_wall {
-                            next_vsync_wall = now_after + Duration::from_nanos(wall_interval_ns);
-                        } else if let Some(next_si) =
-                            super::binder::compose_one_frame(&displays_thread)
-                        {
-                            boot_frames = boot_frames.saturating_add(1);
-                            swap_interval = next_si.max(0);
-                            swap_interval_delay = if turbo_active {
-                                0
-                            } else {
-                                (swap_interval - 1).max(0)
-                            };
-                            displays_thread.lock().signal_all_vsync();
-                            next_vsync_wall = now_after + Duration::from_nanos(wall_interval_ns);
-                        }
-                    } else {
-                        Self::wait_next_vsync(
-                            &stop_thread,
-                            &mut next_vsync_wall,
-                            wall_interval_ns,
-                            &sleep_timer,
-                        );
+                    if cadence.take_pulse(composed_this_tick) {
+                        displays_thread.lock().signal_all_vsync();
                     }
+
+                    // Adaptive VSync (`Switch` and `Custom`): the frame due on
+                    // this tick is late, so compose it the moment it is queued
+                    // instead of on the next tick. Otherwise a title just below
+                    // its target drops to the next divisor (55 -> 30 FPS,
+                    // 28.5 -> 20 FPS). Ticks skipped by `swap_interval` do not
+                    // count as late, which keeps fast titles at exactly 60/30 Hz.
+                    // Without a layer (Switch 2 direct frames) none can be late.
+                    if has_layers && frame_due && !composed_this_tick && !force_unbounded {
+                        if let Some(next_si) = Self::compose_late_frame(
+                            &stop_thread,
+                            &displays_thread,
+                            next_vsync_wall,
+                            wall_interval_ns,
+                        ) {
+                            boot_frames = boot_frames.saturating_add(1);
+                            cadence.on_late_composed(next_si, turbo_active);
+                            let _ = Self::defer_boot_jit_burst(
+                                boot_frames.saturating_add(direct_frames.load(Ordering::Acquire)),
+                                &stop_thread,
+                                &sleep_timer,
+                            );
+                            displays_thread.lock().signal_all_vsync();
+                        }
+                    }
+                    Self::wait_next_vsync(
+                        &stop_thread,
+                        &mut next_vsync_wall,
+                        wall_interval_ns,
+                        &sleep_timer,
+                    );
                 }
 
                 PerformanceCounter::set_speed_multiplier(1.0);
@@ -628,7 +779,12 @@ impl Drop for VsyncCompositor {
         if let Some(displays) = self.displays.take() {
             let mut d = displays.lock();
             d.set_compositor_active(false);
+            d.set_compositor_control(None);
             d.set_compositor_thread(None);
+            // No tick follows to wake the guest threads still paced on one.
+            for ev in d.direct_pace_waiters.drain(..) {
+                ev.signal();
+            }
         }
     }
 }
@@ -701,9 +857,21 @@ pub struct DisplayManager {
     /// `Horizon.VsyncEvent` that `SurfaceFlinger` signals). The guest clears it
     /// after each wait, so a periodic signal paces its frame loop at ~60 Hz.
     vsync_event: ServiceEvent,
+    /// Live control block of the active [`VsyncCompositor`], if any.
+    compositor_control: Option<Arc<CompositorControl>>,
+    /// Number of frames presented outside the binder (Switch 2 `Display::228` /
+    /// `229`) that have finished, in any `VSync` mode. Shared with the compositor
+    /// thread, which reads it without locking the display manager.
+    direct_frames_completed: Arc<AtomicU64>,
     /// Additional vsync listeners registered by Switch 2 `GsvDisplaySession`
     /// (`Display::261`), pulsed in lockstep with `vsync_event`.
     vsync_listeners: Vec<ServiceEvent>,
+    /// Number of `VSync` pulses so far: the refresh grid that frames presented
+    /// outside the binder are paced on.
+    vsync_tick: u64,
+    /// One-shot events of the guest threads that wait for the next `VSync` pulse
+    /// after presenting a frame outside the binder.
+    direct_pace_waiters: Vec<ServiceEvent>,
     /// Shared buffer-free event handed out by `IHOSBinderDriver::GetNativeHandle`
     /// and signaled whenever `SurfaceFlinger` releases a buffer slot back to
     /// the producer (mirrors C# `BufferQueueCore.WaitBufferFreeEvent`).
@@ -715,7 +883,8 @@ pub struct DisplayManager {
     /// wake it promptly when `swap_interval == 0`.
     compositor_thread: Option<thread::Thread>,
     /// Whether `QueueBuffer` should immediately unpark `compositor_thread`
-    /// (`true` only while the compositor is waiting in `swap_interval == 0` mode).
+    /// (`true` only while the compositor is waiting for a frame rather than for
+    /// the next refresh tick).
     unpark_on_queue: bool,
     /// The GPU syncpoint surface the consumer's fence gating reads (C#
     /// `SurfaceFlinger` reaching `_device.Gpu.Synchronization` through the
@@ -781,6 +950,17 @@ impl DisplayManager {
         }
     }
 
+    /// Returns the display refresh rate reported to the guest in Hz: the active
+    /// compositor's native rate, or else the default one of the console generation
+    /// (see [`VsyncCompositor::native_refresh_hz`]).
+    #[must_use]
+    pub fn refresh_rate_hz(&self) -> u32 {
+        self.compositor_control.as_ref().map_or_else(
+            || VsyncCompositor::native_refresh_hz(self.switch2),
+            |control| control.native_refresh_hz(),
+        )
+    }
+
     /// Attach the live GPU to the compositor: the syncpoint surface fence
     /// gating waits on and the command backend it interrupts after scan-out.
     /// The C# analogue is `SurfaceFlinger` being constructed over the `Switch`
@@ -830,10 +1010,15 @@ impl DisplayManager {
         self.vsync_listeners.push(event);
     }
 
-    /// Signal the primary vsync event and all registered auxiliary vsync listeners.
-    pub fn signal_all_vsync(&self) {
+    /// Advance the refresh tick, then signal the primary vsync event, all registered
+    /// auxiliary vsync listeners and the guest threads paced on this tick.
+    pub fn signal_all_vsync(&mut self) {
+        self.vsync_tick = self.vsync_tick.saturating_add(1);
         self.vsync_event.signal();
         for ev in &self.vsync_listeners {
+            ev.signal();
+        }
+        for ev in self.direct_pace_waiters.drain(..) {
             ev.signal();
         }
     }
@@ -857,19 +1042,100 @@ impl DisplayManager {
         self.compositor_active = active;
     }
 
+    /// Store or clear the active [`VsyncCompositor`]'s live control block.
+    pub(crate) fn set_compositor_control(&mut self, control: Option<Arc<CompositorControl>>) {
+        self.compositor_control = control;
+    }
+
+    /// Report that a frame presented outside the binder (Switch 2 `Display::228`
+    /// / `229`) finished. The compositor never sees such a frame, so with `VSync`
+    /// unbounded its completion has to pulse `VSync` here: the compositor's own
+    /// fallback pulses would cap the guest at the native refresh rate. Frames count
+    /// towards the end of the boot-time JIT deferral in every `VSync` mode.
+    pub(crate) fn notify_direct_frame_complete(&mut self) {
+        self.direct_frames_completed.fetch_add(1, Ordering::AcqRel);
+        let unbounded = self
+            .compositor_control
+            .as_ref()
+            .is_some_and(|c| c.vsync_mode() == VSyncMode::Unbounded && !c.paused());
+        if !unbounded {
+            return;
+        }
+        self.signal_all_vsync();
+        if let Some(thread) = &self.compositor_thread {
+            thread.unpark();
+        }
+    }
+
+    /// Pace a frame presented outside the binder (Switch 2 `Display::228` / `229`)
+    /// to one per refresh tick. `last_tick` is the tick that the layer's previous
+    /// frame counted for, `None` before its first.
+    ///
+    /// Returns the event to park the presenting guest thread on and a timeout in
+    /// nanoseconds, in case the compositor stalls or is paused meanwhile. Returns
+    /// `None` if the thread may go on right away: nothing paces it (no compositor,
+    /// paused, or `VSync` unbounded), or a tick has passed since the previous frame.
+    /// The latter keeps a title just below the refresh rate from dropping to the
+    /// next divisor (55 -> 30 FPS).
+    pub(crate) fn pace_direct_frame(
+        &mut self,
+        last_tick: &mut Option<u64>,
+    ) -> Option<(ServiceEvent, u64)> {
+        if !self.compositor_active {
+            return None;
+        }
+        let control = self.compositor_control.as_ref()?;
+        if control.paused() {
+            return None;
+        }
+        let (unbounded, interval_ns) = control.effective_pacing();
+        if unbounded {
+            *last_tick = None;
+            return None;
+        }
+        let cur = self.vsync_tick;
+        if let Some(prev) = *last_tick {
+            if cur <= prev {
+                // The frame counts for the tick that ends the wait.
+                *last_tick = Some(cur.saturating_add(1));
+                let ev = ServiceEvent::new();
+                self.direct_pace_waiters.push(ev.clone());
+                return Some((ev, interval_ns.saturating_mul(4).max(100_000_000)));
+            }
+        }
+        *last_tick = Some(cur);
+        None
+    }
+
+    /// The live count of frames reported by [`Self::notify_direct_frame_complete`].
+    pub(crate) fn direct_frames_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.direct_frames_completed)
+    }
+
+    /// Number of frames reported by [`Self::notify_direct_frame_complete`].
+    #[cfg(test)]
+    pub(crate) fn direct_frames_completed(&self) -> u64 {
+        self.direct_frames_completed.load(Ordering::Acquire)
+    }
+
+    /// Number of listeners added by [`Self::register_vsync_listener`].
+    #[cfg(test)]
+    pub(crate) const fn vsync_listener_count(&self) -> usize {
+        self.vsync_listeners.len()
+    }
+
     /// Store or clear the active [`VsyncCompositor`] thread handle.
     pub(crate) fn set_compositor_thread(&mut self, thread: Option<thread::Thread>) {
         self.compositor_thread = thread;
     }
 
-    /// Enable or disable immediate unpark on `QueueBuffer` (only enabled when
-    /// the compositor is parked in `swap_interval == 0` unbounded mode).
+    /// Enable or disable immediate unpark on `QueueBuffer` (only enabled while
+    /// the compositor waits for a frame in unbounded mode or for a late one).
     pub(crate) const fn set_unpark_on_queue(&mut self, enable: bool) {
         self.unpark_on_queue = enable;
     }
 
-    /// Wake the active [`VsyncCompositor`] thread if it is parked in
-    /// `swap_interval == 0` unbounded mode.
+    /// Wake the active [`VsyncCompositor`] thread if it is waiting for a frame.
     pub(crate) fn notify_buffer_queued(&self) {
         if self.unpark_on_queue {
             if let Some(thread) = &self.compositor_thread {
@@ -1152,9 +1418,6 @@ const DOCKED_RESOLUTION: (u64, u64) = (1920, 1080);
 
 /// The resolution `vi` reports for a display in docked Switch 2 (`Ounce`) 4K TV mode.
 const DOCKED_RESOLUTION_S2: (u64, u64) = (3840, 2160);
-
-/// The refresh rate `GetDisplayMode` reports (Hz).
-const DISPLAY_REFRESH_RATE: f32 = 60.0;
 
 mod rc {
     use crate::services::result;
@@ -1632,10 +1895,14 @@ impl IpcService for SystemDisplayService {
             }
             // GetDisplayMode(display_id) -> (width u32, height u32, f32 refresh, u32 0).
             system_command::GET_DISPLAY_MODE => {
-                let (width, height) = self.displays.lock().resolution();
+                let ((width, height), refresh_hz) = {
+                    let displays = self.displays.lock();
+                    (displays.resolution(), displays.refresh_rate_hz())
+                };
+                let refresh_rate = f32::from(u16::try_from(refresh_hz).unwrap_or(u16::MAX));
                 let mut out = u32::try_from(width).unwrap_or(0).to_le_bytes().to_vec();
                 out.extend_from_slice(&u32::try_from(height).unwrap_or(0).to_le_bytes());
-                out.extend_from_slice(&DISPLAY_REFRESH_RATE.to_le_bytes());
+                out.extend_from_slice(&refresh_rate.to_le_bytes());
                 out.extend_from_slice(&0u32.to_le_bytes());
                 ServiceReply::ok(out)
             }
@@ -1697,15 +1964,20 @@ fn producer_parcel(binder_id: u64) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ApplicationDisplayService, DEFAULT_LAYER_SLOTS, DISPLAY_REFRESH_RATE, DisplayError,
-        DisplayManager, HANDHELD_RESOLUTION, ManagerDisplayService, SharedDisplay,
-        SystemDisplayService, ViPort, ViService, VsyncCompositor,
+        ApplicationDisplayService, DEFAULT_LAYER_SLOTS, DisplayError, DisplayManager,
+        HANDHELD_RESOLUTION, ManagerDisplayService, SharedDisplay, SystemDisplayService, ViPort,
+        ViService, VsyncCompositor,
     };
     use crate::sf::event::ServiceEvent;
     use crate::sf::hipc::HipcMessage;
     use crate::sf::service::{IpcService, ServiceContext};
-    use parking_lot::Mutex;
+    use parking_lot::{Mutex, RwLock};
     use std::sync::Arc;
+
+    /// Held exclusively while a test fakes a cold-JIT burst. Bursts are process-wide
+    /// and defer the pulses that tests of a running compositor wait for, so those
+    /// share the lock.
+    static JIT_BURST_LOCK: RwLock<()> = RwLock::new(());
 
     /// Poll `event` for up to ~250 ms, returning whether it became signalled.
     fn waits_until_signalled(event: &ServiceEvent) -> bool {
@@ -1993,7 +2265,7 @@ mod tests {
         );
         assert_eq!(
             &reply.output[8..12],
-            &DISPLAY_REFRESH_RATE.to_le_bytes(),
+            &60.0f32.to_le_bytes(),
             "60 Hz refresh"
         );
 
@@ -2277,6 +2549,7 @@ mod tests {
         use ryujinx_common::configuration::VSyncMode;
         use std::time::{Duration, Instant};
 
+        let _no_burst = JIT_BURST_LOCK.read();
         for (mode, hz) in [(VSyncMode::Unbounded, 60), (VSyncMode::Custom, 120)] {
             let displays = Arc::new(Mutex::new(DisplayManager::new()));
             let ev = displays.lock().vsync_event();
@@ -2331,6 +2604,563 @@ mod tests {
             s2_ctrl.effective_pacing(),
             (false, super::VsyncCompositor::SWITCH2_FRAME_INTERVAL_NS)
         );
+    }
+
+    #[test]
+    fn display_refresh_rate_defaults_to_60_hz_and_switches_live_to_120_hz() {
+        use ryujinx_common::configuration::VSyncMode;
+
+        let request = HipcMessage::default();
+        for switch2 in [false, true] {
+            assert_eq!(VsyncCompositor::native_refresh_hz(switch2), 60);
+            let displays: SharedDisplay = Arc::new(Mutex::new(DisplayManager::new()));
+            displays.lock().set_switch2(switch2);
+            // vi GetDisplayMode reports the same rate to the guest.
+            let assert_reported = |hz: u32, rate: f32| {
+                assert_eq!(displays.lock().refresh_rate_hz(), hz);
+                let reply =
+                    SystemDisplayService::new(Arc::clone(&displays)).dispatch(&ServiceContext {
+                        command_id: 3200,
+                        input: &0u64.to_le_bytes(),
+                        request: &request,
+                    });
+                let reported = f32::from_le_bytes(reply.output[8..12].try_into().unwrap());
+                assert!((reported - rate).abs() < f32::EPSILON, "{reported} Hz");
+            };
+            assert_reported(60, 60.0);
+
+            // A compositor started without an explicit rate paces at it too.
+            let compositor = VsyncCompositor::start_for_displays_with_mode(
+                Arc::clone(&displays),
+                VSyncMode::Switch,
+                90,
+            );
+            let control = compositor.control();
+            assert_eq!(control.native_refresh_hz(), 60);
+            assert_eq!(control.effective_pacing(), (false, 16_666_667));
+            assert_reported(60, 60.0);
+
+            control.set_native_refresh_hz(VsyncCompositor::SWITCH2_MAX_REFRESH_HZ);
+            assert_eq!(control.native_refresh_hz(), 120);
+            assert_eq!(control.effective_pacing(), (false, 8_333_333));
+            assert_reported(120, 120.0);
+            drop(compositor);
+            assert_reported(60, 60.0);
+        }
+    }
+
+    #[test]
+    fn direct_frames_cut_off_boot_jit_deferral_without_tripping_boot_pacing() {
+        use ryujinx_common::configuration::VSyncMode;
+        use ryujinx_common::performance_counter::PerformanceCounter;
+        use std::time::{Duration, Instant};
+
+        let _exclusive = JIT_BURST_LOCK.write();
+        let start = |mode, direct_frames: u64| {
+            let displays: SharedDisplay = Arc::new(Mutex::new(DisplayManager::new()));
+            displays.lock().set_switch2(true);
+            for _ in 0..direct_frames {
+                displays.lock().notify_direct_frame_complete();
+            }
+            assert_eq!(displays.lock().direct_frames_completed(), direct_frames);
+            displays.lock().vsync_event().clear();
+            let compositor =
+                VsyncCompositor::start_for_displays_with_mode(Arc::clone(&displays), mode, 60);
+            (displays, compositor)
+        };
+
+        // Whether `VSync` pulses three times within 300 ms of an endless cold-JIT
+        // burst, which defers each pulse by 400 ms during boot. `binder_frames` are
+        // queued first.
+        let keeps_pulsing = |mode, direct_frames, binder_frames: u32| {
+            let _burst = PerformanceCounter::enter_jit_compile();
+            let (displays, _compositor) = start(mode, direct_frames);
+            if binder_frames > 0 {
+                let layer = displays.lock().create_managed_layer();
+                std::thread::sleep(Duration::from_millis(25));
+                for _ in 0..binder_frames {
+                    // Out of step with the refresh ticks, so that some are late.
+                    std::thread::sleep(Duration::from_millis(7));
+                    queue_frame(&displays, layer, 1);
+                }
+            }
+            let vsync = displays.lock().vsync_event();
+            vsync.clear();
+            let mut pulses = 0;
+            let window = Instant::now();
+            while pulses < 3 && window.elapsed() < Duration::from_millis(300) {
+                std::thread::sleep(Duration::from_millis(1));
+                if vsync.is_signaled() {
+                    vsync.clear();
+                    pulses += 1;
+                }
+            }
+            pulses == 3
+        };
+        for mode in [VSyncMode::Switch, VSyncMode::Custom, VSyncMode::Unbounded] {
+            for direct_frames in [0, 39] {
+                assert!(
+                    !keeps_pulsing(mode, direct_frames, 0),
+                    "{mode:?} is not deferred after {direct_frames} direct frames"
+                );
+            }
+            for binder_frames in [0, 5] {
+                // A busy host may stall the compositor for a while too.
+                assert!(
+                    (0..4).any(|_| keeps_pulsing(mode, 40, binder_frames)),
+                    "{mode:?} is deferred with {binder_frames} binder frames"
+                );
+            }
+        }
+
+        // Boot pacing would disarm `unpark_on_queue` on every refresh tick.
+        for direct_frames in [1, 19] {
+            let (displays, _compositor) = start(VSyncMode::Unbounded, direct_frames);
+            let started = Instant::now();
+            while !displays.lock().unpark_on_queue {
+                assert!(started.elapsed() < Duration::from_secs(5), "never armed");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            for _ in 0..50 {
+                std::thread::sleep(Duration::from_millis(1));
+                assert!(displays.lock().unpark_on_queue, "{direct_frames} frames");
+            }
+        }
+    }
+
+    #[test]
+    fn direct_frames_postpone_the_unbounded_fallback_pulse() {
+        use ryujinx_common::configuration::VSyncMode;
+        use std::time::{Duration, Instant};
+
+        let _no_burst = JIT_BURST_LOCK.read();
+        let displays: SharedDisplay = Arc::new(Mutex::new(DisplayManager::new()));
+        let vsync = displays.lock().vsync_event();
+        // The fallback pulses 500 ms after the last frame.
+        let control =
+            super::CompositorControl::with_native_refresh_hz(VSyncMode::Unbounded, 2, 60, 2.0);
+        let _compositor = VsyncCompositor::start_for_displays_with_control(
+            Arc::clone(&displays),
+            Arc::new(control),
+        );
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(700) {
+            displays.lock().notify_direct_frame_complete();
+            assert!(vsync.is_signaled(), "each frame pulses VSync");
+            vsync.clear();
+            std::thread::sleep(Duration::from_millis(10));
+            assert!(!vsync.is_signaled(), "fallback pulse between two frames");
+        }
+        let last_frame = Instant::now();
+        while !vsync.is_signaled() {
+            assert!(last_frame.elapsed() < Duration::from_secs(5), "no fallback");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A display manager that believes a compositor is driving it, so that only the
+    /// test itself pulses `VSync`.
+    fn hand_driven_display(
+        mode: ryujinx_common::configuration::VSyncMode,
+        custom_vsync_hz: u32,
+    ) -> (DisplayManager, Arc<super::CompositorControl>) {
+        let control = Arc::new(super::CompositorControl::new(mode, custom_vsync_hz, 2.0));
+        let mut dm = DisplayManager::new();
+        dm.set_compositor_active(true);
+        dm.set_compositor_control(Some(Arc::clone(&control)));
+        (dm, control)
+    }
+
+    #[test]
+    fn direct_frames_are_paced_to_one_per_refresh_tick() {
+        use ryujinx_common::configuration::VSyncMode;
+
+        let (mut dm, _) = hand_driven_display(VSyncMode::Switch, 60);
+        let mut last_tick = None;
+        assert_eq!(dm.pace_direct_frame(&mut last_tick), None, "first frame");
+
+        // Every further frame of a fast title waits for the next tick.
+        for _ in 0..3 {
+            let (ev, timeout_ns) = dm
+                .pace_direct_frame(&mut last_tick)
+                .expect("second frame within a tick");
+            assert_eq!(timeout_ns, 100_000_000);
+            assert!(!ev.is_signaled());
+            dm.signal_all_vsync();
+            assert!(ev.is_signaled(), "the tick wakes the guest thread");
+            assert!(dm.direct_pace_waiters.is_empty(), "events are one-shot");
+        }
+
+        // A frame that took longer than a tick does not wait for another one.
+        for _ in 0..3 {
+            dm.signal_all_vsync();
+            assert_eq!(dm.pace_direct_frame(&mut last_tick), None, "late frame");
+        }
+        assert!(dm.pace_direct_frame(&mut last_tick).is_some());
+
+        // Waits that time out owe no more than the next tick either.
+        for _ in 0..3 {
+            assert!(dm.pace_direct_frame(&mut last_tick).is_some());
+        }
+        dm.signal_all_vsync();
+        dm.signal_all_vsync();
+        assert_eq!(dm.pace_direct_frame(&mut last_tick), None);
+
+        // The timeout outlasts slow refresh rates.
+        let (mut dm, _) = hand_driven_display(VSyncMode::Custom, 10);
+        let mut last_tick = None;
+        assert_eq!(dm.pace_direct_frame(&mut last_tick), None);
+        let (_, timeout_ns) = dm.pace_direct_frame(&mut last_tick).expect("paced");
+        assert_eq!(timeout_ns, 400_000_000);
+    }
+
+    #[test]
+    fn direct_frames_are_only_paced_by_a_running_bounded_compositor() {
+        use ryujinx_common::configuration::VSyncMode;
+
+        let assert_never_paced = |dm: &mut DisplayManager, why: &str| {
+            let mut last_tick = None;
+            for _ in 0..3 {
+                assert_eq!(dm.pace_direct_frame(&mut last_tick), None, "{why}");
+            }
+            assert!(dm.direct_pace_waiters.is_empty(), "{why}");
+        };
+        let (mut dm, control) = hand_driven_display(VSyncMode::Unbounded, 60);
+        assert_never_paced(&mut dm, "unbounded");
+        control.set_vsync_mode(VSyncMode::Switch);
+        control.set_paused(true);
+        assert_never_paced(&mut dm, "paused");
+        control.set_paused(false);
+        dm.set_compositor_active(false);
+        assert_never_paced(&mut dm, "no compositor");
+        dm.set_compositor_active(true);
+        dm.set_compositor_control(None);
+        assert_never_paced(&mut dm, "no control block");
+
+        // Leaving unbounded mode starts over instead of owing a tick.
+        dm.set_compositor_control(Some(Arc::clone(&control)));
+        let mut last_tick = None;
+        assert_eq!(dm.pace_direct_frame(&mut last_tick), None);
+        control.set_vsync_mode(VSyncMode::Unbounded);
+        assert_eq!(dm.pace_direct_frame(&mut last_tick), None);
+        control.set_vsync_mode(VSyncMode::Switch);
+        assert_eq!(dm.pace_direct_frame(&mut last_tick), None);
+        assert!(dm.pace_direct_frame(&mut last_tick).is_some());
+    }
+
+    #[test]
+    fn direct_frames_of_separate_layers_are_paced_independently() {
+        use ryujinx_common::configuration::VSyncMode;
+
+        let (mut dm, _) = hand_driven_display(VSyncMode::Switch, 60);
+        let (mut a, mut b) = (None, None);
+        assert_eq!(dm.pace_direct_frame(&mut a), None);
+        assert_eq!(dm.pace_direct_frame(&mut b), None, "same tick, other layer");
+        for _ in 0..3 {
+            // Both layers present once per tick, which wakes both.
+            let (ev_a, _) = dm.pace_direct_frame(&mut a).expect("a is ahead");
+            let (ev_b, _) = dm.pace_direct_frame(&mut b).expect("b is ahead");
+            assert_ne!(ev_a, ev_b);
+            dm.signal_all_vsync();
+            assert!(ev_a.is_signaled() && ev_b.is_signaled());
+        }
+    }
+
+    #[test]
+    fn dropping_the_compositor_wakes_paced_guest_threads() {
+        use ryujinx_common::configuration::VSyncMode;
+        use std::sync::atomic::AtomicBool;
+
+        let (dm, control) = hand_driven_display(VSyncMode::Switch, 60);
+        let displays: SharedDisplay = Arc::new(Mutex::new(dm));
+        // No thread, whose own pulses would wake them as well.
+        let compositor = VsyncCompositor {
+            stop: Arc::new(AtomicBool::new(false)),
+            control,
+            displays: Some(Arc::clone(&displays)),
+            handle: None,
+        };
+        let (mut a, mut b) = (None, None);
+        let parked = [&mut a, &mut b].map(|last_tick| {
+            let mut d = displays.lock();
+            assert_eq!(d.pace_direct_frame(last_tick), None);
+            d.pace_direct_frame(last_tick).expect("paced").0
+        });
+        assert!(parked.iter().all(|ev| !ev.is_signaled()));
+
+        drop(compositor);
+        assert!(parked.iter().all(ServiceEvent::is_signaled));
+        let mut d = displays.lock();
+        assert!(d.direct_pace_waiters.is_empty(), "events are one-shot");
+        assert_eq!(
+            d.pace_direct_frame(&mut a),
+            None,
+            "nobody is left to wake it"
+        );
+    }
+
+    #[test]
+    fn late_frames_are_only_awaited_when_there_is_a_layer() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let displays: SharedDisplay = Arc::new(Mutex::new(DisplayManager::new()));
+        let wait_for_late_frame = |interval_ns| {
+            let start = Instant::now();
+            let composed = VsyncCompositor::compose_late_frame(
+                &AtomicBool::new(false),
+                &displays,
+                start + Duration::from_nanos(interval_ns),
+                interval_ns,
+            );
+            assert_eq!(composed, None);
+            assert!(!displays.lock().unpark_on_queue);
+            start.elapsed()
+        };
+        let elapsed = wait_for_late_frame(5_000_000_000);
+        assert!(elapsed < Duration::from_secs(2), "no layer to wait for");
+
+        displays.lock().create_managed_layer();
+        let elapsed = wait_for_late_frame(50_000_000);
+        assert!(elapsed >= Duration::from_millis(45), "{elapsed:?}");
+    }
+
+    /// What makes a simulated title start its next frame.
+    #[derive(Clone, Copy)]
+    enum Pacing {
+        /// As soon as its previous frame is composed (blocked on a free buffer).
+        Buffer,
+        /// After this many `VSync` pulses since it queued its previous frame.
+        Vsync(u32),
+    }
+
+    /// Drives [`SwapCadence`] like the compositor thread does for `ticks` 60 Hz
+    /// refresh ticks, against a title that takes `work_us` per frame. Returns the
+    /// times at which frames were composed and the number of `VSync` pulses.
+    fn simulate_cadence(
+        swap_interval: i32,
+        work_us: u64,
+        pacing: Pacing,
+        ticks: u64,
+    ) -> (Vec<u64>, u64) {
+        struct Title {
+            pacing: Pacing,
+            work_us: u64,
+            ready_at: Option<u64>,
+            pulses_left: u32,
+        }
+        impl Title {
+            fn composed(&mut self, now: u64) {
+                self.ready_at = matches!(self.pacing, Pacing::Buffer).then(|| now + self.work_us);
+            }
+            fn pulsed(&mut self, now: u64) {
+                let Pacing::Vsync(pulses) = self.pacing else {
+                    return;
+                };
+                // Counts only the pulses that follow its queued frame.
+                if self.ready_at.is_some_and(|t| t > now) || self.pulses_left == 0 {
+                    return;
+                }
+                self.pulses_left -= 1;
+                if self.pulses_left == 0 {
+                    self.ready_at = Some(now + self.work_us);
+                    self.pulses_left = pulses;
+                }
+            }
+        }
+
+        let mut title = Title {
+            pacing,
+            work_us,
+            ready_at: Some(work_us),
+            pulses_left: match pacing {
+                Pacing::Buffer => 0,
+                Pacing::Vsync(n) => n,
+            },
+        };
+        let mut cadence = super::SwapCadence::new(1);
+        let mut composed_at = Vec::new();
+        let mut pulses = 0;
+        for tick in 1..=ticks {
+            let now = tick * TICK_US;
+            let due = cadence.tick();
+            let on_time = due && title.ready_at.is_some_and(|t| t <= now);
+            if on_time {
+                cadence.on_composed(swap_interval, false);
+                composed_at.push(now);
+                title.composed(now);
+            }
+            if cadence.take_pulse(on_time) {
+                pulses += 1;
+                title.pulsed(now);
+            }
+            if due && !on_time {
+                if let Some(late) = title.ready_at.filter(|&t| t < now + TICK_US) {
+                    cadence.on_late_composed(swap_interval, false);
+                    composed_at.push(late);
+                    title.composed(late);
+                    pulses += 1;
+                    title.pulsed(late);
+                }
+            }
+        }
+        (composed_at, pulses)
+    }
+
+    /// One 60 Hz refresh in the simulation's microsecond clock.
+    const TICK_US: u64 = 16_667;
+
+    /// Average frame rate over `composed_at`, in tenths of FPS.
+    fn fps_x10(composed_at: &[u64]) -> u64 {
+        let span = composed_at.last().unwrap() - composed_at[0];
+        (composed_at.len() as u64 - 1) * 10_000_000 / span
+    }
+
+    #[test]
+    fn titles_below_their_target_keep_their_own_frame_rate() {
+        // (swap_interval, frame time, expected FPS x10). Waiting for the next tick
+        // would give 30, 30, 20 and 15 FPS.
+        for (swap_interval, work_us, expected) in [
+            (1, 18_182, 550),
+            (1, 22_222, 450),
+            (2, 35_088, 285),
+            (2, 52_632, 190),
+        ] {
+            let (composed, _) = simulate_cadence(swap_interval, work_us, Pacing::Buffer, 600);
+            let fps = fps_x10(&composed);
+            assert!(
+                fps.abs_diff(expected) <= 2,
+                "swap_interval {swap_interval}, {work_us} us: {fps} vs {expected}"
+            );
+        }
+        // The same goes for a title that waits for VSync after queueing a frame.
+        let (composed, _) = simulate_cadence(1, 18_182, Pacing::Vsync(1), 600);
+        assert!(fps_x10(&composed).abs_diff(550) <= 2);
+    }
+
+    #[test]
+    fn titles_at_or_above_their_target_keep_exact_cadence() {
+        for work_us in [500, 4_000, 10_000, 16_000] {
+            for swap_interval in [1i32, 2, 3] {
+                let period = TICK_US * u64::from(swap_interval.unsigned_abs());
+                let (composed, pulses) =
+                    simulate_cadence(swap_interval, work_us, Pacing::Buffer, 600);
+                assert!(composed.len() > 100);
+                for pair in composed.windows(2) {
+                    assert_eq!(pair[1] - pair[0], period, "{work_us} us, {swap_interval}");
+                }
+                assert_eq!(pulses, 600, "one pulse per refresh");
+            }
+        }
+        // 25 ms frames are on time for a 30 FPS title, although a tick passes
+        // while it renders. Only its very first frame is late.
+        let (composed, _) = simulate_cadence(2, 25_000, Pacing::Buffer, 600);
+        assert!(composed[1..].windows(2).all(|p| p[1] - p[0] == 2 * TICK_US));
+    }
+
+    #[test]
+    fn late_frames_do_not_add_vsync_pulses() {
+        // A title that locks itself to 30 FPS by waiting for two pulses queues
+        // every other frame late. It must not run faster for that.
+        let (composed, pulses) = simulate_cadence(1, 10_000, Pacing::Vsync(2), 600);
+        assert!(fps_x10(&composed).abs_diff(300) <= 2);
+        assert!(pulses <= 601);
+
+        let (_, pulses) = simulate_cadence(1, 18_182, Pacing::Buffer, 600);
+        assert!(pulses <= 601, "{pulses} pulses in 600 refreshes");
+    }
+
+    /// Queues a frame on `layer` and tells the compositor, as `QueueBuffer` does.
+    fn queue_frame(displays: &SharedDisplay, layer: u64, swap_interval: i32) {
+        use crate::services::buffer_queue::QueueBufferMetadata;
+
+        let mut d = displays.lock();
+        let queue = d.layer_queue_mut(layer).expect("layer");
+        let slot = queue.dequeue().expect("free slot");
+        let meta = QueueBufferMetadata {
+            swap_interval,
+            ..QueueBufferMetadata::default()
+        };
+        queue.queue_with_metadata(slot, meta).expect("queue");
+        d.notify_buffer_queued();
+    }
+
+    /// Queues `frames` frames on a fresh layer composed by a running compositor,
+    /// `work` after the previous one was composed. Returns how long each waited in
+    /// the queue and the total time.
+    fn run_live_title(
+        mode: ryujinx_common::configuration::VSyncMode,
+        swap_interval: i32,
+        work: std::time::Duration,
+        frames: usize,
+    ) -> (Vec<std::time::Duration>, std::time::Duration) {
+        use std::time::{Duration, Instant};
+
+        let displays: SharedDisplay = Arc::new(Mutex::new(DisplayManager::new()));
+        let layer = displays.lock().create_managed_layer();
+        let compositor =
+            VsyncCompositor::start_for_displays_with_mode(Arc::clone(&displays), mode, 60);
+        let mut waits = Vec::with_capacity(frames);
+        let mut first_composed = None;
+        for _ in 0..=frames {
+            std::thread::sleep(work);
+            let queued_at = Instant::now();
+            queue_frame(&displays, layer, swap_interval);
+            while displays
+                .lock()
+                .layer_queue_mut(layer)
+                .is_some_and(|q| q.queued_count() > 0)
+            {
+                assert!(queued_at.elapsed() < Duration::from_secs(5), "frame stuck");
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            // The first frame only aligns the title with the refresh ticks.
+            if first_composed.is_some() {
+                waits.push(queued_at.elapsed());
+            } else {
+                first_composed = Some(Instant::now());
+            }
+        }
+        drop(compositor);
+        (waits, first_composed.expect("composed").elapsed())
+    }
+
+    #[test]
+    fn compositor_thread_wakes_for_late_frames_only() {
+        use ryujinx_common::configuration::VSyncMode;
+        use std::time::Duration;
+
+        let _no_burst = JIT_BURST_LOCK.read();
+        let (late, late_custom, fast_60, fast_30) = std::thread::scope(|s| {
+            let late =
+                s.spawn(|| run_live_title(VSyncMode::Switch, 1, Duration::from_millis(22), 15));
+            let late_custom =
+                s.spawn(|| run_live_title(VSyncMode::Custom, 1, Duration::from_millis(22), 15));
+            let fast_60 = s.spawn(|| run_live_title(VSyncMode::Switch, 1, Duration::ZERO, 20));
+            let fast_30 =
+                s.spawn(|| run_live_title(VSyncMode::Switch, 2, Duration::from_millis(20), 10));
+            (
+                late.join().unwrap(),
+                late_custom.join().unwrap(),
+                fast_60.join().unwrap(),
+                fast_30.join().unwrap(),
+            )
+        });
+
+        // A 22 ms frame misses its 16.7 ms tick; the next is another 11 ms away.
+        for (mut waits, _) in [late, late_custom] {
+            waits.sort_unstable();
+            let median = waits[waits.len() / 2];
+            assert!(
+                median < Duration::from_millis(6),
+                "late frame waited {median:?}"
+            );
+        }
+        // Fast titles cannot beat 60 / 30 Hz. The first interval may be short, if
+        // the frame before it was late.
+        let tick = Duration::from_nanos(VsyncCompositor::FRAME_INTERVAL_NS);
+        assert!(fast_60.1 >= tick * 18, "20 frames in {:?}", fast_60.1);
+        assert!(fast_30.1 >= tick * 17, "10 frames in {:?}", fast_30.1);
     }
 
     #[test]

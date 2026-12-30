@@ -11,11 +11,12 @@
 //! is that bridge; it ties Phase-6 execution (the JIT + guest address space) to
 //! the Phase-7 IPC framework ([`ryujinx_horizon::sf`]).
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::sync::{Arc, RwLock};
 
 use armeilleure::memory::MemoryManager;
-use ryujinx_horizon::sf::hipc::HipcMessage;
+use ryujinx_horizon::sf::hipc::{HipcError, HipcMessage};
 use ryujinx_horizon::sf::server::{ServerManager, TimeoutReply};
 use ryujinx_horizon::sf::service::RequestMemory;
 use ryujinx_kernel::kernel::KernelContext;
@@ -370,7 +371,7 @@ fn timeout_writes(
 /// Variant of [`dispatch_send_sync_request`] that also updates
 /// `dynamic_code_ranges` and invokes `invalidate_jit` when `ldr:ro` maps or
 /// unmaps an NRO module so the JIT instruction reader and caches stay coherent.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::needless_pass_by_ref_mut)]
 pub fn dispatch_send_sync_request_with_code_ranges<'a, M: MemoryManager>(
     server: &mut ServerManager,
     kernel: &mut KernelContext,
@@ -399,7 +400,7 @@ pub fn dispatch_send_sync_request_with_code_ranges<'a, M: MemoryManager>(
 /// by a blocking IPC service command (such as `bsd:u` `Poll`).
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_send_sync_request_ex<'a, M: MemoryManager>(
-    server: &mut ServerManager,
+    server: &ServerManager,
     kernel: &mut KernelContext,
     pid: u64,
     memory: &mut M,
@@ -445,7 +446,7 @@ pub fn dispatch_send_sync_request_ex<'a, M: MemoryManager>(
             dynamic_code_ranges,
             invalidate_jit,
         };
-        server.process_with_send_buffers(handle, &request, send_data, Some(&bridge_memory))
+        server.process_with_send_buffers_shared(handle, &request, send_data, Some(&bridge_memory))
     };
     let Ok(out) = dispatched else {
         if ipc_trace_enabled() {
@@ -472,7 +473,8 @@ pub fn dispatch_send_sync_request_ex<'a, M: MemoryManager>(
             }
         }
     }
-    let reply = bridge_event_handles(server, kernel, pid, &request, &out.reply);
+    let mut reply_buffer = [0u8; IPC_BUFFER_SIZE];
+    let reply = bridge_event_handles(server, kernel, pid, &request, &out.reply, &mut reply_buffer);
     memory.write_bytes(ipc_buffer_addr, &reply);
     ipc_trace(handle, &request, &reply);
     // Copy receive-buffer output into guest memory at the request's output-buffer
@@ -545,6 +547,11 @@ struct ThreadedBridgeMemory<'a> {
 impl RequestMemory for ThreadedBridgeMemory<'_> {
     fn read(&self, address: u64, size: usize) -> Vec<u8> {
         self.memory.read_vec(address, size)
+    }
+
+    fn write(&self, address: u64, data: &[u8]) -> bool {
+        self.memory.write(address, data);
+        true
     }
 
     fn map_nro(
@@ -730,16 +737,112 @@ impl RequestMemory for ThreadedBridgeMemory<'_> {
     }
 }
 
+/// Most send buffers a host thread keeps for reuse.
+const SEND_BUFFER_POOL_LEN: usize = 8;
+/// Largest send buffer worth keeping; anything bigger is freed after its request.
+const SEND_BUFFER_POOL_MAX_CAPACITY: usize = 64 * 1024;
+
+/// Allocations a host thread carries over from one request to the next.
+#[derive(Default)]
+struct RequestPool {
+    /// The last decoded request, kept for what its fields allocated.
+    message: HipcMessage,
+    /// Emptied send buffers.
+    send_buffers: Vec<Vec<u8>>,
+}
+
+thread_local! {
+    static REQUEST_POOL: RefCell<RequestPool> = RefCell::default();
+}
+
+impl RequestPool {
+    /// A zeroed buffer of `len` bytes, recycled if one is available.
+    fn take_send_buffer(&mut self, len: usize) -> Vec<u8> {
+        if len == 0 || len > SEND_BUFFER_POOL_MAX_CAPACITY {
+            return vec![0; len];
+        }
+        let mut buffer = self.send_buffers.pop().unwrap_or_default();
+        // `resize` alone may over-allocate past what the pool accepts back.
+        buffer.reserve_exact(len);
+        buffer.resize(len, 0);
+        buffer
+    }
+
+    fn recycle_send_buffer(&mut self, mut buffer: Vec<u8>) {
+        if (1..=SEND_BUFFER_POOL_MAX_CAPACITY).contains(&buffer.capacity())
+            && self.send_buffers.len() < SEND_BUFFER_POOL_LEN
+        {
+            buffer.clear();
+            self.send_buffers.push(buffer);
+        }
+    }
+}
+
+/// A decoded request whose allocations come from the thread's [`RequestPool`]
+/// and return to it on drop.
+struct PooledRequest {
+    message: HipcMessage,
+}
+
+impl PooledRequest {
+    fn parse(packet: &[u8]) -> Result<Self, HipcError> {
+        let mut request = Self {
+            message: REQUEST_POOL.with_borrow_mut(|pool| std::mem::take(&mut pool.message)),
+        };
+        request.message.parse_in_place(packet)?;
+        Ok(request)
+    }
+
+    /// Fills [`HipcMessage::send_data`] with the contents of the input buffers.
+    fn read_send_data(&mut self, memory: &ryujinx_cpu::GuestMemoryView) {
+        for i in 0..self.message.in_buffer_count() {
+            let (address, size) = self.message.in_buffer(i).unwrap_or((0, 0));
+            let len = usize::try_from(size).unwrap_or(0);
+            let mut buffer = REQUEST_POOL.with_borrow_mut(|pool| pool.take_send_buffer(len));
+            memory.read(address, &mut buffer);
+            self.message.send_data.push(buffer);
+        }
+    }
+}
+
+impl Drop for PooledRequest {
+    fn drop(&mut self) {
+        let mut message = std::mem::take(&mut self.message);
+        // Fails only while the thread is exiting, when there is nothing to keep.
+        let _ = REQUEST_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            for buffer in message.send_data.drain(..) {
+                pool.recycle_send_buffer(buffer);
+            }
+            pool.message = message;
+        });
+    }
+}
+
+/// Encodes `message` into `buffer`, or on the heap in the case that it is larger
+/// than the IPC buffer.
+fn encode_message<'a>(
+    message: &HipcMessage,
+    buffer: &'a mut [u8; IPC_BUFFER_SIZE],
+) -> Cow<'a, [u8]> {
+    let len = message.encode_into(buffer);
+    buffer
+        .get(..len)
+        .map_or_else(|| Cow::Owned(message.encode()), Cow::Borrowed)
+}
+
 /// Multi-core lock-decoupled `svcSendSyncRequest` dispatcher.
 ///
 /// Executes service commands (`audren`, `fs`, `nvdrv`, `vi`, `hid`) over
-/// lock-free [`ryujinx_cpu::GuestMemoryView`] without holding `kernel` or
-/// `space` locks (locking `kernel` briefly on demand only when an IPC reply
-/// hands back event handles or invokes `ldr:ro` / `jit:u` / `am` memory
-/// mapping).
+/// lock-free [`ryujinx_cpu::GuestMemoryView`] with fine-grained per-service
+/// locking (`ServerManager::process_message_shared`) and without holding
+/// `kernel` or `space` locks (locking `kernel` briefly on demand only when an
+/// IPC reply hands back event handles or invokes `ldr:ro` / `jit:u` / `am`
+/// memory mapping). Guest IPC buffer reads and writes happen outside the
+/// service lock.
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_send_sync_request_threaded<'a>(
-    server: &mut ServerManager,
+    server: &ServerManager,
     kernel: &parking_lot::Mutex<KernelContext>,
     pid: u64,
     memory: &ryujinx_cpu::GuestMemoryView,
@@ -751,18 +854,14 @@ pub fn dispatch_send_sync_request_threaded<'a>(
     let mut request = [0u8; IPC_BUFFER_SIZE];
     memory.read(ipc_buffer_addr, &mut request);
 
-    let Ok(mut message) = HipcMessage::parse(&request) else {
+    let Ok(mut pooled) = PooledRequest::parse(&request) else {
         if ipc_trace_enabled() {
             eprintln!("[ipc] h={handle:#x} -> MALFORMED (0xF601)");
         }
         return SendSyncRequestOutcome::unrouted();
     };
-    message.send_data = (0..message.in_buffer_count())
-        .map(|i| {
-            let (address, size) = message.in_buffer(i).unwrap_or((0, 0));
-            memory.read_vec(address, usize::try_from(size).unwrap_or(0))
-        })
-        .collect();
+    pooled.read_send_data(memory);
+    let message = &mut pooled.message;
     // Dispatching a domain request strips its domain header, so decode the
     // command for the trace beforehand.
     let traced_command = ipc_trace_enabled().then(|| cmif_in_command(&message.raw_data));
@@ -775,7 +874,7 @@ pub fn dispatch_send_sync_request_threaded<'a>(
             dynamic_code_ranges,
             invalidate_jit,
         };
-        server.process_message(handle, &mut message, Some(&bridge_memory))
+        server.process_message_shared(handle, message, Some(&bridge_memory))
     };
     let Ok(out) = dispatched else {
         if let Some((obj, cmd)) = traced_command {
@@ -787,31 +886,54 @@ pub fn dispatch_send_sync_request_threaded<'a>(
         return SendSyncRequestOutcome::unrouted();
     };
 
-    // Only replies carrying handles need decoding: any that names a service
-    // event is rewritten to a kernel handle.
-    let mut rewritten_reply: Option<Vec<u8>> = None;
+    // Only replies carrying handles need decoding: resolve service events
+    // outside `kernel.lock()`, then lock `kernel` solely to register them.
+    let mut reply_buffer = [0u8; IPC_BUFFER_SIZE];
+    let mut rewritten_reply: Option<Cow<'_, [u8]>> = None;
     if HipcMessage::packet_has_handles(&out.reply) {
-        if let Ok(m) = HipcMessage::parse(&out.reply) {
+        if let Ok(mut m) = HipcMessage::parse(&out.reply) {
             if let Some((obj, cmd)) = traced_command {
                 eprintln!(
                     "[ipc-handles] from h={handle:#x} obj={obj:?} cmd={cmd:#x}: move={:x?} copy={:x?}",
                     m.move_handles, m.copy_handles
                 );
             }
-            let has_service_event = m
+            let copy_len = m.copy_handles.len();
+            let resolved: Vec<(usize, _)> = m
                 .copy_handles
                 .iter()
                 .chain(m.move_handles.iter())
-                .any(|&h| server.event_readable(h).is_some());
-            if has_service_event {
-                let mut kernel_guard = kernel.lock();
-                rewritten_reply = Some(bridge_event_handles(
-                    server,
-                    &mut kernel_guard,
-                    pid,
-                    &request,
-                    &out.reply,
-                ));
+                .enumerate()
+                .filter_map(|(idx, &h)| server.event_readable(h).map(|ev| (idx, ev)))
+                .collect();
+            if !resolved.is_empty() {
+                let mut rewrote = false;
+                {
+                    let mut kernel_guard = kernel.lock();
+                    for (idx, readable) in resolved {
+                        let slot = if idx < copy_len {
+                            &mut m.copy_handles[idx]
+                        } else {
+                            &mut m.move_handles[idx - copy_len]
+                        };
+                        let sig = readable.lock().is_ok_and(|e| e.is_signaled());
+                        if let Ok(kernel_handle) =
+                            kernel_guard.register_service_event(pid, readable)
+                        {
+                            if let Some((obj, cmd)) = traced_command {
+                                eprintln!(
+                                    "[bridge] event from obj={obj:?} cmd={cmd:#x}: handle {:#x} -> kernel handle {kernel_handle:#x} signaled={sig}",
+                                    *slot
+                                );
+                            }
+                            *slot = u32::from_ne_bytes(kernel_handle.to_ne_bytes());
+                            rewrote = true;
+                        }
+                    }
+                }
+                if rewrote {
+                    rewritten_reply = Some(encode_message(&m, &mut reply_buffer));
+                }
             }
         }
     }
@@ -867,18 +989,19 @@ pub fn dispatch_send_sync_request_threaded<'a>(
 /// own handle space, which `svcWaitSynchronization` (a kernel SVC) cannot
 /// resolve. For each copy handle that names a service event, register the event's
 /// shared readable half in the guest process (`pid`)'s kernel handle table and
-/// replace the copy handle with that kernel handle. Returns the original bytes
-/// unchanged when the reply carries no such handle (the common case) or cannot be
-/// parsed.
-fn bridge_event_handles(
+/// replace the copy handle with that kernel handle, encoding the result into
+/// `buffer`. Returns the original bytes unchanged when the reply carries no such
+/// handle (the common case) or cannot be parsed.
+fn bridge_event_handles<'a>(
     server: &ServerManager,
     kernel: &mut KernelContext,
     pid: u64,
     request: &[u8],
-    reply: &[u8],
-) -> Vec<u8> {
+    reply: &'a [u8],
+    buffer: &'a mut [u8; IPC_BUFFER_SIZE],
+) -> Cow<'a, [u8]> {
     let Ok(mut message) = HipcMessage::parse(reply) else {
-        return reply.to_vec();
+        return Cow::Borrowed(reply);
     };
     let (obj, cmd) =
         HipcMessage::parse(request).map_or((None, 0xFFFF_FFFF), |m| cmif_in_command(&m.raw_data));
@@ -904,9 +1027,9 @@ fn bridge_event_handles(
         }
     }
     if rewrote {
-        message.encode()
+        encode_message(&message, buffer)
     } else {
-        reply.to_vec()
+        Cow::Borrowed(reply)
     }
 }
 
@@ -1000,14 +1123,18 @@ fn cmif_out_result(raw: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{IPC_BUFFER_SIZE, SVC_SEND_SYNC_REQUEST, dispatch_send_sync_request};
+    use super::{
+        IPC_BUFFER_SIZE, PooledRequest, REQUEST_POOL, RequestPool, SEND_BUFFER_POOL_LEN,
+        SEND_BUFFER_POOL_MAX_CAPACITY, SVC_SEND_SYNC_REQUEST, dispatch_send_sync_request,
+        dispatch_send_sync_request_threaded, encode_message,
+    };
     use armeilleure::instructions::{clear_supervisor_call_handler, set_supervisor_call_handler};
     use armeilleure::memory::MemoryManager;
     use armeilleure::state::NativeContext;
     use armeilleure::translation::Translator;
     use ryujinx_cpu::HostMappedAddressSpace;
     use ryujinx_horizon::sf::cmif::{self, CmifOutHeader};
-    use ryujinx_horizon::sf::hipc::HipcMessage;
+    use ryujinx_horizon::sf::hipc::{HipcBufferDescriptor, HipcMessage};
     use ryujinx_horizon::sf::server::{FnService, SM_HANDLE, ServerManager, service_name};
     use ryujinx_horizon::sf::service::{ServiceContext, ServiceReply};
     use ryujinx_kernel::memory::KMemoryPermission;
@@ -1029,6 +1156,124 @@ mod tests {
             ..HipcMessage::default()
         }
         .encode()
+    }
+
+    /// Encodes a request with one `A` buffer per `(address, size)`.
+    fn request_with_send_buffers(buffers: &[(u64, u64)]) -> Vec<u8> {
+        HipcMessage {
+            kind: 4,
+            send_buffers: buffers
+                .iter()
+                .map(|&(address, size)| HipcBufferDescriptor {
+                    address,
+                    size,
+                    mode: 0,
+                })
+                .collect(),
+            raw_data: cmif::build_request(1, &[]),
+            ..HipcMessage::default()
+        }
+        .encode()
+    }
+
+    #[test]
+    fn tls_send_data_pool_reuses_buffers_and_caps_oversized_allocations() {
+        // Tests may share a thread, so start from an empty pool.
+        REQUEST_POOL.set(RequestPool::default());
+        let pooled_capacities = || {
+            REQUEST_POOL.with_borrow(|pool| {
+                assert!(pool.send_buffers.iter().all(Vec::is_empty));
+                pool.send_buffers
+                    .iter()
+                    .map(Vec::capacity)
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        let mut space = HostMappedAddressSpace::new(64);
+        let base = space.guest_base();
+        space
+            .map_heap(base, 32, KMemoryPermission::READ_AND_WRITE)
+            .expect("map heap");
+        let memory = space.memory_view();
+        let (ipc_buffer, data) = (base, base + 0x1000);
+        memory.write(data, &[0xAB; 0x200]);
+        let unmapped = 0x1000;
+        assert!(!memory.is_mapped(unmapped));
+
+        let first = {
+            let mut request =
+                PooledRequest::parse(&request_with_send_buffers(&[(data, 0x200)])).expect("parse");
+            request.read_send_data(&memory);
+            assert_eq!(request.message.send_data, [vec![0xAB; 0x200]]);
+            request.message.send_data[0].as_ptr()
+        };
+        assert_eq!(pooled_capacities(), [0x200]);
+
+        // The next request gets the same buffer, without the old contents.
+        {
+            let mut request =
+                PooledRequest::parse(&request_with_send_buffers(&[(unmapped, 0x100)]))
+                    .expect("parse");
+            request.read_send_data(&memory);
+            assert_eq!(request.message.send_data, [vec![0; 0x100]]);
+            assert_eq!(request.message.send_data[0].as_ptr(), first);
+        }
+
+        // Buffers over the limit are served but not kept, and neither are empty ones.
+        let limit = SEND_BUFFER_POOL_MAX_CAPACITY;
+        {
+            let mut request = PooledRequest::parse(&request_with_send_buffers(&[
+                (data, limit as u64 + 1),
+                (0, 0),
+                (data, limit as u64),
+            ]))
+            .expect("parse");
+            request.read_send_data(&memory);
+            let lengths: Vec<_> = request.message.send_data.iter().map(Vec::len).collect();
+            assert_eq!(lengths, [limit + 1, 0, limit]);
+            assert_eq!(request.message.send_data[0][..0x200], [0xAB; 0x200]);
+        }
+        assert_eq!(pooled_capacities(), [limit]);
+
+        // A request dispatched to nowhere returns early and still recycles, up to
+        // the most buffers a thread keeps.
+        let packet = request_with_send_buffers(&[(data, 0x10); SEND_BUFFER_POOL_LEN + 3]);
+        assert!(packet.len() <= IPC_BUFFER_SIZE);
+        memory.write(ipc_buffer, &packet);
+        let outcome = dispatch_send_sync_request_threaded(
+            &ServerManager::new(),
+            &parking_lot::Mutex::new(ryujinx_kernel::kernel::KernelContext::new(1)),
+            0,
+            &memory,
+            ipc_buffer,
+            0xDEAD,
+            None,
+            None,
+        );
+        assert_eq!(outcome.result, 0xF601);
+        assert_eq!(pooled_capacities().len(), SEND_BUFFER_POOL_LEN);
+
+        // So does a packet that fails to decode.
+        assert!(PooledRequest::parse(&packet[..32]).is_err());
+        assert_eq!(pooled_capacities().len(), SEND_BUFFER_POOL_LEN);
+    }
+
+    #[test]
+    fn encode_message_uses_the_buffer_unless_the_packet_outgrows_it() {
+        let mut message = HipcMessage {
+            raw_data: vec![5; IPC_BUFFER_SIZE - 8],
+            ..HipcMessage::default()
+        };
+        let mut buffer = [0xFF; IPC_BUFFER_SIZE];
+        let encoded = encode_message(&message, &mut buffer);
+        assert!(matches!(encoded, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(*encoded, message.encode());
+
+        message.raw_data.push(5);
+        let encoded = encode_message(&message, &mut buffer);
+        assert_eq!(*encoded, message.encode());
+        assert!(encoded.len() > IPC_BUFFER_SIZE);
     }
 
     /// The M6<->M7 seam: a JIT'd guest executes `svcSendSyncRequest`; the handler

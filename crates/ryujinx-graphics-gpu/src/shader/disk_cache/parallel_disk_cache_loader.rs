@@ -7,11 +7,13 @@
 //! Host binary programs are validated in the main thread while guest code is
 //! translated in parallel on worker threads.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tracing::{error, info, warn};
@@ -27,6 +29,7 @@ use ryujinx_graphics_shader::translation::translator_context::TranslatorContext;
 use crate::shader::disk_cache::{
     DiskCacheGpuAccessor, DiskCacheHostStorage, DiskCacheLoadResult, GuestCodeAndCbData,
 };
+use crate::shader::shader_cache::DEFAULT_FLAGS;
 use crate::shader::{
     CachedShaderProgram, CachedShaderStage, ComputeShaderCacheHashTable, ResourceCounts,
     ShaderCacheHashTable, ShaderCacheState, ShaderInfoBuilder, ShaderSpecializationState,
@@ -35,14 +38,56 @@ use crate::shader::{
 use super::{pack_shader_binaries, unpack_shader_binaries};
 
 /// Number of worker threads for async guest shader translation.
-const THREAD_COUNT: usize = 8;
-
-/// Default translation flags used for all shader compilations (must match
-/// `shader_cache::DEFAULT_FLAGS`).
-const DEFAULT_FLAGS: TranslationFlags = TranslationFlags::DEBUG_MODE;
+fn translation_thread_count() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 8))
+}
 
 /// Constants for shader stages.
 const SHADER_STAGES: usize = 5;
+
+/// Time that loading may spend on pre-warming the pipelines of each kind
+/// (compute, graphics) before the rest is left to a background thread. Enough to look up
+/// the thousands of shaders of a large game that the driver's cache already has.
+const PREWARM_BUDGET: Duration = Duration::from_millis(10_000);
+
+/// Logical-core threshold at or below which startup pre-warming clamps its
+/// worker threads more tightly so gameplay/OS threads keep headroom.
+const PREWARM_LOW_CORE_THRESHOLD: usize = 6;
+
+/// Maximum VRAM budget (MiB) treated as a small (~4 GiB) GPU for early startup
+/// pre-warm cutoff.
+const PREWARM_LOW_VRAM_MAX_BUDGET_MIB: u64 = 4608;
+
+/// VRAM usage percentage at which startup pre-warming breaks out early on small
+/// GPUs so startup never saturates 4 GiB VRAM.
+const PREWARM_LOW_VRAM_STOP_PERCENT: u64 = 75;
+
+/// Number of compiled pipelines between VRAM pressure checks during startup
+/// pre-warming.
+const PREWARM_VRAM_CHECK_INTERVAL: usize = 32;
+
+/// Number of compute programs that are handed over to the backend at a time while the
+/// game runs, before it is the turn of as many graphics programs.
+const LEFTOVER_BATCH: usize = 16;
+
+/// Selects the number of startup pre-warm worker threads for `logical_cores`
+/// and `total_entries`.
+fn prewarm_worker_threads(logical_cores: usize, total_entries: usize) -> usize {
+    let workers = if logical_cores <= PREWARM_LOW_CORE_THRESHOLD {
+        (logical_cores / 2).clamp(1, 3)
+    } else {
+        (logical_cores / 2).clamp(2, 8)
+    };
+    workers.min(total_entries)
+}
+
+/// Returns `true` when startup pre-warming should stop early on a small
+/// (`<= 4608 MiB`) GPU to avoid saturating VRAM before gameplay begins.
+const fn should_stop_prewarm_for_vram(used_mib: u64, budget_mib: u64) -> bool {
+    budget_mib > 0
+        && budget_mib <= PREWARM_LOW_VRAM_MAX_BUDGET_MIB
+        && used_mib.saturating_mul(100) >= budget_mib.saturating_mul(PREWARM_LOW_VRAM_STOP_PERCENT)
+}
 
 // ---------------------------------------------------------------------------
 // Internal types
@@ -63,6 +108,10 @@ struct ProgramEntry<R: Renderer> {
     /// Whether this is from a host binary (vs. recompiled from guest).
     is_binary: bool,
 }
+
+/// A program that was loaded, the size of its host binary, and that binary if it cannot
+/// be taken from the program itself or is not in the host cache yet.
+type LoadedProgram = (Arc<CachedShaderProgram>, usize, Option<Vec<u8>>);
 
 /// Translated shader waiting for host compilation.
 struct ProgramCompilation {
@@ -90,6 +139,128 @@ struct AsyncProgramTranslation {
     is_compute: bool,
 }
 
+/// A program in a [`PrewarmQueue`].
+#[derive(Clone)]
+struct QueuedProgram {
+    /// Position among the programs of its kind in the disk cache, which lists them in
+    /// the order in which the game first used them.
+    program_index: usize,
+    /// Sample count to compile the pipeline for (always 1 for compute).
+    samples: u32,
+    program: Arc<dyn Program>,
+}
+
+/// Pipelines waiting to be pre-warmed, shared by the threads doing so.
+pub struct PrewarmQueue {
+    /// Programs in the order in which they are taken.
+    programs: Vec<QueuedProgram>,
+    /// Index of the next program that nobody took yet.
+    next: AtomicUsize,
+}
+
+impl PrewarmQueue {
+    /// Creates a queue out of `(SPIR-V size, samples, program)` entries, which have to
+    /// be in the order of the disk cache.
+    ///
+    /// Small programs compile fastest, so taking them first warms as many as
+    /// possible within the budget.
+    fn new(entries: Vec<(usize, u32, Arc<dyn Program>)>) -> Self {
+        let mut programs: Vec<_> = entries
+            .into_iter()
+            .enumerate()
+            .map(|(program_index, (size, samples, program))| {
+                let program = QueuedProgram {
+                    program_index,
+                    samples,
+                    program,
+                };
+                (size, program)
+            })
+            .collect();
+        programs.sort_by_key(|(size, _)| *size);
+        Self {
+            programs: programs.into_iter().map(|(_, program)| program).collect(),
+            next: AtomicUsize::new(0),
+        }
+    }
+
+    /// Creates a queue of the programs that nobody took, for compiling them while the
+    /// game runs. It will need those first that it needed first before.
+    fn leftovers(&self) -> Self {
+        let taken = self.programs.len() - self.remaining();
+        let mut programs = self.programs[taken..].to_vec();
+        programs.sort_by_key(|program| program.program_index);
+        Self {
+            programs,
+            next: AtomicUsize::new(0),
+        }
+    }
+
+    /// Takes the next program along with its sample count.
+    fn take_next(&self) -> Option<(&dyn Program, u32)> {
+        let index = self.next.fetch_add(1, Ordering::Relaxed);
+        self.programs
+            .get(index)
+            .map(|entry| (entry.program.as_ref(), entry.samples))
+    }
+
+    /// Passes up to `count` programs to `compile` one by one, until `cancel` is set.
+    fn drain(&self, count: usize, cancel: &AtomicBool, compile: impl Fn(&dyn Program, u32)) {
+        for _ in 0..count {
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
+            let Some((program, samples)) = self.take_next() else {
+                break;
+            };
+            compile(program, samples);
+        }
+    }
+
+    /// Number of programs that nobody took yet.
+    fn remaining(&self) -> usize {
+        self.programs
+            .len()
+            .saturating_sub(self.next.load(Ordering::Relaxed))
+    }
+}
+
+/// Programs that were not pre-warmed while loading, because [`PREWARM_BUDGET`] elapsed.
+#[derive(Default)]
+pub struct PrewarmLeftovers {
+    compute: Option<Arc<PrewarmQueue>>,
+    graphics: Option<Arc<PrewarmQueue>>,
+}
+
+impl PrewarmLeftovers {
+    /// Number of `(compute, graphics)` programs that nobody took yet.
+    #[must_use]
+    pub fn remaining(&self) -> (usize, usize) {
+        let count = |queue: &Option<Arc<PrewarmQueue>>| queue.as_ref().map_or(0, |q| q.remaining());
+        (count(&self.compute), count(&self.graphics))
+    }
+
+    /// Hands all programs over to the backend, until `cancel` is set.
+    ///
+    /// The backend only queues them here. Its workers pace the compiles, and they can
+    /// only bring forward what they know about, so this neither waits between programs
+    /// nor leaves one kind for last.
+    pub fn enqueue(&self, cancel: &AtomicBool) {
+        while !cancel.load(Ordering::Acquire) && self.remaining() != (0, 0) {
+            if let Some(queue) = &self.compute {
+                queue.drain(LEFTOVER_BATCH, cancel, |program, _| {
+                    program.prewarm_compute_pipeline_background();
+                });
+            }
+            if let Some(queue) = &self.graphics {
+                queue.drain(LEFTOVER_BATCH, cancel, |program, samples| {
+                    program.prewarm_graphics_pipeline_background(samples);
+                });
+            }
+        }
+    }
+}
+
 /// Callback type for state change notifications.
 pub type StateChangeCallback = dyn Fn(ShaderCacheState, i32, i32) + Send + Sync;
 
@@ -114,7 +285,7 @@ pub struct ParallelDiskCacheLoader<R: Renderer> {
     validation_queue: Vec<ProgramEntry<R>>,
     compilation_queue: Arc<Mutex<Vec<ProgramCompilation>>>,
     async_translation_sender: Option<SyncSender<AsyncProgramTranslation>>,
-    program_list: BTreeMap<usize, (Arc<CachedShaderProgram>, Vec<u8>)>,
+    program_list: BTreeMap<usize, LoadedProgram>,
 
     backend_parallel_compile_threads: usize,
     compiled_count: Arc<AtomicI32>,
@@ -139,7 +310,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
         cancelled: Arc<AtomicBool>,
         is_ampere: bool,
     ) -> Self {
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+        let threads = translation_thread_count();
 
         Self {
             capabilities,
@@ -172,23 +343,19 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
     ///
     /// This is the main entry point. It spawns worker threads for guest code
     /// translation and processes host binary validation on the calling thread.
-    /// Returns any remaining un-prewarmed compute programs `(programs, next_idx)`
-    /// if the 4-second synchronous startup prewarm budget elapsed before all
-    /// cached compute shaders were compiled.
-    pub fn load_shaders(
-        &mut self,
-    ) -> Option<(
-        Arc<Vec<Arc<dyn Program>>>,
-        Arc<std::sync::atomic::AtomicUsize>,
-    )> {
-        let (tx, rx) = mpsc::sync_channel::<AsyncProgramTranslation>(THREAD_COUNT);
+    /// Returns the programs that are left to pre-warm if `PREWARM_BUDGET` elapsed
+    /// before all of them were compiled.
+    pub fn load_shaders(&mut self) -> PrewarmLeftovers {
+        let thread_count = translation_thread_count();
+        let (tx, rx) = mpsc::sync_channel::<AsyncProgramTranslation>(thread_count);
         self.async_translation_sender = Some(tx);
         let rx = Arc::new(Mutex::new(rx));
 
         let program_count = self.host_storage.get_program_count() as i32;
         if program_count == 0 {
+            self.finish_prewarm();
             (self.state_change_callback)(ShaderCacheState::Loaded, 0, 0);
-            return None;
+            return PrewarmLeftovers::default();
         }
         self.compiled_count.store(0, Ordering::Relaxed);
         self.total_count = program_count;
@@ -197,9 +364,9 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
         info!("Loading {} shaders from the cache...", program_count);
 
         // Spawn worker threads.
-        let mut workers = Vec::with_capacity(THREAD_COUNT);
+        let mut workers = Vec::with_capacity(thread_count);
         let is_ampere = self.is_ampere;
-        for index in 0..THREAD_COUNT {
+        for index in 0..thread_count {
             let rx = rx.clone();
             let cancelled = self.cancelled.clone();
             let capabilities = self.capabilities.clone();
@@ -238,81 +405,156 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
             self.rebuild_cache();
         }
 
-        // Pre-warm cached non-HMMA compute `VkPipeline`s in parallel across
-        // worker threads (sorted smallest SPIR-V first) before gameplay begins.
-        // Already-cached binaries in `vulkan_pso.bin` hit in <0.5ms each even
-        // for >64 KiB shaders, while the 4s deadline keeps cold startup snappy
-        // and hands any remaining heavy compute shaders to background threads.
-        let mut remaining_prewarm: Option<(
-            Arc<Vec<Arc<dyn Program>>>,
-            Arc<std::sync::atomic::AtomicUsize>,
-        )> = None;
+        // Pre-warm the cached pipelines before gameplay begins. Those already in
+        // `vulkan_pso.bin` take 1 to 10 ms each even for 300 KiB shaders. If the driver
+        // can tell that one is missing, the backend queues it for its background
+        // workers. Otherwise it is compiled here. The budget keeps startup snappy either
+        // way.
+        let mut leftovers = PrewarmLeftovers::default();
         if self.active() && self.capabilities.api == TargetApi::Vulkan {
-            let mut compute_entries: Vec<(usize, Arc<dyn Program>)> = self
-                .program_list
-                .values()
-                .filter(|(prog, _)| prog.shaders.len() == 1 && !prog.uses_hmma)
-                .map(|(prog, host_bin)| (host_bin.len(), Arc::clone(&prog.host_program)))
-                .collect();
-            compute_entries.sort_unstable_by_key(|(len, _)| *len);
-            let compute_programs: Vec<Arc<dyn Program>> =
-                compute_entries.into_iter().map(|(_, p)| p).collect();
-            if !compute_programs.is_empty() {
-                let prewarm_t0 = std::time::Instant::now();
-                let total_comp = compute_programs.len();
-                let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                let progs = Arc::new(compute_programs);
-                let num_threads = std::thread::available_parallelism()
-                    .map_or(4, |n| (n.get() / 2).clamp(2, 8))
-                    .min(total_comp);
-                let deadline = prewarm_t0 + std::time::Duration::from_secs(4);
-                let warmed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                let mut prewarm_workers = Vec::with_capacity(num_threads);
-                for w in 0..num_threads {
-                    let progs = Arc::clone(&progs);
-                    let next_idx = Arc::clone(&next_idx);
-                    let cancelled = Arc::clone(&self.cancelled);
-                    let warmed = Arc::clone(&warmed);
-                    if let Ok(h) = thread::Builder::new()
-                        .name(format!("GPU.CompPrewarm.{w}"))
-                        .stack_size(8 * 1024 * 1024)
-                        .spawn(move || {
-                            while !cancelled.load(Ordering::Relaxed)
-                                && std::time::Instant::now() < deadline
-                            {
-                                let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                                if i >= progs.len() {
-                                    break;
-                                }
-                                progs[i].prewarm_compute_pipeline();
-                                warmed.fetch_add(1, Ordering::Relaxed);
-                            }
-                        })
-                    {
-                        prewarm_workers.push(h);
-                    }
-                }
-                for h in prewarm_workers {
-                    let _ = h.join();
-                }
-                let warmed_count = warmed.load(Ordering::Relaxed);
-                self.renderer.flush_caches();
-                info!(
-                    "Pre-warmed {}/{} compute pipelines across {} threads in {:.1}ms.",
-                    warmed_count,
-                    total_comp,
-                    num_threads,
-                    prewarm_t0.elapsed().as_secs_f64() * 1000.0
-                );
-                if self.active() && next_idx.load(Ordering::Relaxed) < total_comp {
-                    remaining_prewarm = Some((progs, next_idx));
-                }
+            let compute_entries = Self::compute_prewarm_entries(self.program_list.values());
+            let graphics_entries = Self::graphics_prewarm_entries(self.program_list.values());
+            leftovers.compute = self.prewarm("compute", compute_entries, |program, _| {
+                program.prewarm_compute_pipeline();
+            });
+            leftovers.graphics = self.prewarm("graphics", graphics_entries, |program, samples| {
+                program.prewarm_graphics_pipeline(samples);
+            });
+            // When leftover shaders remain to be queued asynchronously by
+            // `ShaderCache::initialize`, defer `finish_prewarm()` until after
+            // `leftovers.enqueue()` so `finish_startup_lookup()` sees the full
+            // graphics/compute prewarm queue.
+            if leftovers.remaining() == (0, 0) {
+                self.finish_prewarm();
             }
         }
 
         info!("Shader cache loaded.");
         (self.state_change_callback)(ShaderCacheState::Loaded, program_count, program_count);
-        remaining_prewarm
+        leftovers
+    }
+
+    // -------------------------------------------------------------------
+    // Pipeline pre-warming
+    // -------------------------------------------------------------------
+
+    /// Tells the backend that no more programs will be pre-warmed while loading. It
+    /// either saves what was compiled, or starts to compile what it found missing.
+    fn finish_prewarm(&self) {
+        if self.capabilities.api == TargetApi::Vulkan {
+            self.renderer.flush_caches();
+        }
+    }
+
+    /// Collects the non-HMMA compute programs to pre-warm.
+    fn compute_prewarm_entries<'a>(
+        programs: impl Iterator<Item = &'a LoadedProgram>,
+    ) -> Vec<(usize, u32, Arc<dyn Program>)> {
+        programs
+            .filter(|(prog, ..)| prog.shaders.len() == 1 && !prog.uses_hmma)
+            .map(|(prog, host_bin_len, _)| (*host_bin_len, 1, Arc::clone(&prog.host_program)))
+            .collect()
+    }
+
+    /// Collects the graphics programs to pre-warm. Programs that run their vertex
+    /// stage as compute have no graphics pipeline of the guest's own shaders.
+    fn graphics_prewarm_entries<'a>(
+        programs: impl Iterator<Item = &'a LoadedProgram>,
+    ) -> Vec<(usize, u32, Arc<dyn Program>)> {
+        programs
+            .filter(|(prog, ..)| prog.shaders.len() > 1 && prog.vertex_as_compute.is_none())
+            .map(|(prog, host_bin_len, _)| {
+                let samples = prog
+                    .specialization_state
+                    .pipeline_state
+                    .map_or(1, |p| p.samples_count.max(1) as u32);
+                (*host_bin_len, samples, Arc::clone(&prog.host_program))
+            })
+            .collect()
+    }
+
+    /// Runs `compile` for `entries` in parallel for up to [`PREWARM_BUDGET`].
+    ///
+    /// Returns what is left by then, in the order in which the game first used it.
+    fn prewarm(
+        &self,
+        kind: &str,
+        entries: Vec<(usize, u32, Arc<dyn Program>)>,
+        compile: fn(&dyn Program, u32),
+    ) -> Option<Arc<PrewarmQueue>> {
+        if entries.is_empty() || !self.active() {
+            return None;
+        }
+        let start = Instant::now();
+        let deadline = start + PREWARM_BUDGET;
+        let total = entries.len();
+        let queue = Arc::new(PrewarmQueue::new(entries));
+        let (initial_used_mib, initial_budget_mib) = self.renderer.vram_usage_mib();
+        if should_stop_prewarm_for_vram(initial_used_mib, initial_budget_mib) {
+            info!(
+                used_mib = initial_used_mib,
+                budget_mib = initial_budget_mib,
+                "Stopped startup {kind} pre-warm early (0/{total}) due to low VRAM headroom."
+            );
+            return Some(Arc::new(queue.leftovers()));
+        }
+        let warmed = Arc::new(AtomicUsize::new(0));
+        let vram_stopped = Arc::new(AtomicBool::new(false));
+        let logical_cores = thread::available_parallelism().map_or(8, std::num::NonZeroUsize::get);
+        let num_threads = prewarm_worker_threads(logical_cores, total);
+        let mut workers = Vec::with_capacity(num_threads);
+        for w in 0..num_threads {
+            let queue = Arc::clone(&queue);
+            let cancelled = Arc::clone(&self.cancelled);
+            let warmed = Arc::clone(&warmed);
+            let vram_stopped = Arc::clone(&vram_stopped);
+            let renderer = Arc::clone(&self.renderer);
+            if let Ok(h) = thread::Builder::new()
+                .name(format!("GPU.Prewarm.{w}"))
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || {
+                    while !cancelled.load(Ordering::Relaxed)
+                        && !vram_stopped.load(Ordering::Relaxed)
+                        && Instant::now() < deadline
+                    {
+                        let Some((program, samples)) = queue.take_next() else {
+                            break;
+                        };
+                        compile(program, samples);
+                        let done = warmed.fetch_add(1, Ordering::Relaxed) + 1;
+                        if done % PREWARM_VRAM_CHECK_INTERVAL == 0 {
+                            let (used_mib, budget_mib) = renderer.vram_usage_mib();
+                            if should_stop_prewarm_for_vram(used_mib, budget_mib) {
+                                vram_stopped.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                    }
+                })
+            {
+                workers.push(h);
+            }
+        }
+        for h in workers {
+            let _ = h.join();
+        }
+        if vram_stopped.load(Ordering::Relaxed) {
+            let (used_mib, budget_mib) = self.renderer.vram_usage_mib();
+            info!(
+                used_mib,
+                budget_mib,
+                "Stopped startup {kind} pre-warm early at {}/{total} pipelines across {num_threads} threads in {:.1}ms due to low VRAM headroom.",
+                warmed.load(Ordering::Relaxed),
+                start.elapsed().as_secs_f64() * 1000.0
+            );
+        } else {
+            info!(
+                "Pre-warm pass went through {}/{total} {kind} pipelines across {num_threads} threads in {:.1}ms.",
+                warmed.load(Ordering::Relaxed),
+                start.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        (self.active() && queue.remaining() > 0).then(|| Arc::new(queue.leftovers()))
     }
 
     // -------------------------------------------------------------------
@@ -530,9 +772,17 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
             let binary_code = entry
                 .binary_code
                 .unwrap_or_else(|| entry.host_program.get_binary());
+            let binary_len = binary_code.len();
 
-            self.program_list
-                .insert(entry.program_index, (entry.cached_program, binary_code));
+            // Vulkan programs hold on to their SPIR-V. Another copy of each would add up to
+            // hundreds of MiB while the pipelines are pre-warmed.
+            let is_kept = !entry.is_binary || self.capabilities.api != TargetApi::Vulkan;
+            let binary_code = is_kept.then_some(binary_code);
+
+            self.program_list.insert(
+                entry.program_index,
+                (entry.cached_program, binary_len, binary_code),
+            );
             self.signal_compiled();
         } else if entry.is_binary {
             // Host binary failed -- try recompiling from guest code.
@@ -667,10 +917,14 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
     // -------------------------------------------------------------------
 
     /// Rebuilds the shared and host cache files from successfully compiled programs.
+    /// Their binaries were only kept for this, so they are dropped afterwards.
     fn rebuild_cache(&mut self) {
         let result = self.rebuild_cache_inner();
         if let Err(e) = result {
             warn!("Error rebuilding shader cache: {e}");
+        }
+        for (_, _, binary_code) in self.program_list.values_mut() {
+            *binary_code = None;
         }
     }
 
@@ -688,15 +942,26 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
 
             let mut streams = self.host_storage.get_output_streams(&self.capabilities)?;
             let mut packaged = 0i32;
+            let mut has_host_code = true;
 
-            for (program, binary_code) in self.program_list.values() {
+            for (program, _, binary_code) in self.program_list.values() {
                 if !self.active() {
                     break;
                 }
 
+                let binary_code: Cow<'_, [u8]> = binary_code.as_ref().map_or_else(
+                    || Cow::Owned(program.host_program.get_binary()),
+                    |code| Cow::Borrowed(code.as_slice()),
+                );
+                // The host files list the programs without gaps. Behind one that has no
+                // binary, each program would get the code of the next one. They are left out
+                // instead, and compiled from guest code next time.
+                has_host_code &= !binary_code.is_empty();
+                let host_code: &[u8] = if has_host_code { &binary_code } else { &[] };
+
                 self.host_storage.add_shader(
                     program,
-                    binary_code,
+                    host_code,
                     &self.capabilities,
                     Some(&mut streams),
                 )?;
@@ -1254,5 +1519,672 @@ mod tests {
                 .is_some(),
             "disk-cached program must hold the real concrete R::Program, not a dummy placeholder",
         );
+    }
+
+    /// Program that records the graphics pipelines it was pre-warmed for.
+    struct PrewarmProgram {
+        id: u32,
+        log: Arc<Mutex<Vec<(u32, u32)>>>,
+    }
+
+    impl Program for PrewarmProgram {
+        fn check_program_link(&self, _blocking: bool) -> ProgramLinkStatus {
+            ProgramLinkStatus::Success
+        }
+        fn get_binary(&self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn prewarm_compute_pipeline(&self) {
+            self.log.lock().push((self.id, 0));
+        }
+        fn prewarm_graphics_pipeline(&self, samples: u32) {
+            self.log.lock().push((self.id, samples));
+        }
+        fn as_any(&self) -> &dyn core::any::Any {
+            self
+        }
+    }
+
+    /// Returns a program that logs its `id` and the sample count when it is pre-warmed,
+    /// which is 0 for compute pipelines.
+    fn cached_program(
+        log: &Arc<Mutex<Vec<(u32, u32)>>>,
+        id: u32,
+        stages: usize,
+        samples: Option<i32>,
+        size: usize,
+    ) -> LoadedProgram {
+        use crate::shader::GpuChannelGraphicsState;
+
+        let pipeline = samples.map(|samples_count| ryujinx_graphics_gal::ProgramPipelineState {
+            samples_count,
+            ..crate::engine::threed::state_updater::default_pipeline_state()
+        });
+        let spec = ShaderSpecializationState::new_graphics(
+            &GpuChannelGraphicsState::default(),
+            pipeline,
+            None,
+        );
+        let host = Arc::new(PrewarmProgram {
+            id,
+            log: Arc::clone(log),
+        });
+        let shaders = (0..stages).map(|_| None).collect();
+        (
+            Arc::new(CachedShaderProgram::new(host, spec, shaders)),
+            size,
+            None,
+        )
+    }
+
+    /// Program that can tell its host binary, like those of the Vulkan backend.
+    struct BinaryProgram(Vec<u8>);
+
+    impl Program for BinaryProgram {
+        fn check_program_link(&self, _blocking: bool) -> ProgramLinkStatus {
+            ProgramLinkStatus::Success
+        }
+        fn get_binary(&self) -> Vec<u8> {
+            self.0.clone()
+        }
+        fn as_any(&self) -> &dyn core::any::Any {
+            self
+        }
+    }
+
+    /// Returns a loader for the cache in `dir` that finished loading a compute program for
+    /// each of the `(is_binary, binary)` pairs.
+    fn loader_with_programs(
+        dir: &std::path::Path,
+        api: TargetApi,
+        programs: &[(bool, &[u8])],
+    ) -> ParallelDiskCacheLoader<crate::engine::test_utils::MockRenderer> {
+        use crate::engine::test_utils::{MockProgram, MockRenderer};
+        use crate::shader::GpuChannelComputeState;
+        use ryujinx_graphics_shader::program::ShaderProgramInfo;
+
+        let mut loader = ParallelDiskCacheLoader::new(
+            Arc::new(Capabilities {
+                api,
+                vendor_name: "NVIDIA".to_owned(),
+                ..Capabilities::default()
+            }),
+            Arc::new(MockRenderer),
+            Arc::new(Mutex::new(ShaderCacheHashTable::new())),
+            Arc::new(Mutex::new(ComputeShaderCacheHashTable::new())),
+            DiskCacheHostStorage::new(Some(dir.to_path_buf())),
+            Arc::new(|_, _, _| {}),
+            Arc::new(AtomicBool::new(false)),
+            false,
+        );
+        for (program_index, &(is_binary, binary)) in programs.iter().enumerate() {
+            let stage = CachedShaderStage::new(
+                Some(ShaderProgramInfo::default()),
+                Some(vec![program_index as u8 + 1; 8]),
+                Some(Vec::new()),
+            );
+            let cached_program = Arc::new(CachedShaderProgram::new(
+                Arc::new(BinaryProgram(binary.to_vec())),
+                ShaderSpecializationState::new_compute(&GpuChannelComputeState::default()),
+                vec![Some(stage)],
+            ));
+            let entry = ProgramEntry {
+                cached_program,
+                host_program: Arc::new(MockProgram),
+                binary_code: Some(binary.to_vec()),
+                program_index,
+                is_compute: true,
+                is_binary,
+            };
+            loader.process_compiled_program(entry, ProgramLinkStatus::Success, false);
+        }
+        loader
+    }
+
+    /// Reads the host code of all programs back from the cache files of `loader`.
+    fn stored_host_code(
+        loader: &mut ParallelDiskCacheLoader<crate::engine::test_utils::MockRenderer>,
+    ) -> Vec<Option<Vec<u8>>> {
+        let (_, entries) = loader.host_storage.load_shared_entries().unwrap();
+        let timestamp = loader.host_storage.get_shared_timestamp();
+        let (mut toc, mut data) = (None, None);
+        entries
+            .iter()
+            .map(|entry| {
+                loader
+                    .host_storage
+                    .read_host_code(
+                        &loader.capabilities,
+                        &entry.guest_shaders,
+                        entry.program_index,
+                        timestamp,
+                        &mut toc,
+                        &mut data,
+                    )
+                    .unwrap()
+                    .map(|host| host.host_code)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn binaries_are_dropped_once_the_host_cache_has_them() {
+        type Loader = ParallelDiskCacheLoader<crate::engine::test_utils::MockRenderer>;
+
+        let binaries: [&[u8]; 3] = [&[1; 8], &[2; 4], &[3; 12]];
+        let programs = [
+            (true, binaries[0]),
+            (false, binaries[1]),
+            (true, binaries[2]),
+        ];
+        let kept = |loader: &Loader| -> Vec<bool> {
+            let programs = loader.program_list.values();
+            programs.map(|(_, _, binary)| binary.is_some()).collect()
+        };
+        let sizes = |loader: &Loader| -> Vec<usize> {
+            let entries = Loader::compute_prewarm_entries(loader.program_list.values());
+            entries.into_iter().map(|(size, ..)| size).collect()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut loader = loader_with_programs(dir.path(), TargetApi::Vulkan, &programs);
+        assert!(loader.needs_host_regen);
+        assert_eq!(kept(&loader), [false, true, false]);
+        assert_eq!(sizes(&loader), [8, 4, 12]);
+
+        // The files get all of them, wherever they come from.
+        loader.rebuild_cache();
+        let stored = stored_host_code(&mut loader);
+        assert_eq!(stored, binaries.map(|binary| Some(binary.to_vec())));
+        assert_eq!(kept(&loader), [false; 3]);
+        assert_eq!(sizes(&loader), [8, 4, 12], "same pre-warm order");
+
+        // OpenGL drivers do not have to return the binary that a program was loaded from.
+        let dir = tempfile::tempdir().unwrap();
+        let loader = loader_with_programs(dir.path(), TargetApi::OpenGl, &programs);
+        assert_eq!(kept(&loader), [true; 3]);
+        assert_eq!(sizes(&loader), [8, 4, 12]);
+    }
+
+    #[test]
+    fn programs_never_get_the_host_code_of_another_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let programs: [(bool, &[u8]); 3] = [(true, &[1; 8]), (true, &[]), (false, &[3; 12])];
+        let mut loader = loader_with_programs(dir.path(), TargetApi::Vulkan, &programs);
+        loader.rebuild_cache();
+        assert_eq!(
+            stored_host_code(&mut loader),
+            [Some(vec![1; 8]), None, None]
+        );
+    }
+
+    #[test]
+    fn graphics_programs_are_prewarmed_smallest_first_for_their_samples() {
+        type Loader = ParallelDiskCacheLoader<crate::engine::test_utils::MockRenderer>;
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let programs = [
+            cached_program(&log, 1, SHADER_STAGES + 1, Some(4), 300),
+            cached_program(&log, 2, 1, None, 10),
+            cached_program(&log, 3, SHADER_STAGES + 1, None, 100),
+            cached_program(&log, 4, SHADER_STAGES + 1, Some(0), 200),
+        ];
+
+        assert_eq!(Loader::compute_prewarm_entries(programs.iter()).len(), 1);
+        let queue = PrewarmQueue::new(Loader::graphics_prewarm_entries(programs.iter()));
+        assert_eq!(queue.remaining(), 3);
+        while let Some((program, samples)) = queue.take_next() {
+            program.prewarm_graphics_pipeline(samples);
+        }
+        assert_eq!(queue.remaining(), 0);
+        assert_eq!(*log.lock(), [(3, 1), (4, 1), (1, 4)]);
+    }
+
+    #[test]
+    fn leftover_programs_are_handed_off_in_first_use_order() {
+        type Loader = ParallelDiskCacheLoader<crate::engine::test_utils::MockRenderer>;
+
+        // Programs 0..8 in the order of the disk cache, with a compute program in
+        // between that is no part of the graphics queue.
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sizes = [700, 100, 600, 0, 500, 200, 400, 300];
+        let programs: Vec<_> = (0u32..)
+            .zip(sizes)
+            .map(|(id, size)| {
+                let stages = if id == 3 { 1 } else { SHADER_STAGES + 1 };
+                cached_program(&log, id, stages, Some(1), size)
+            })
+            .collect();
+        let queue = PrewarmQueue::new(Loader::graphics_prewarm_entries(programs.iter()));
+        let run = |queue: &PrewarmQueue, count: usize| {
+            for _ in 0..count {
+                let (program, samples) = queue.take_next().expect("not empty");
+                program.prewarm_graphics_pipeline(samples);
+            }
+            let ids: Vec<u32> = log.lock().drain(..).map(|(id, _)| id).collect();
+            ids
+        };
+
+        assert_eq!(run(&queue, 3), [1, 5, 7], "smallest first while loading");
+        let leftovers = queue.leftovers();
+        assert_eq!(leftovers.remaining(), 4);
+        assert_eq!(
+            run(&leftovers, 4),
+            [0, 2, 4, 6],
+            "first used first afterwards"
+        );
+        assert!(leftovers.take_next().is_none());
+
+        // The threads try to take one more each once a queue is empty.
+        assert_eq!(run(&queue, 4), [6, 4, 2, 0]);
+        assert!(queue.take_next().is_none());
+        assert!(queue.take_next().is_none());
+        assert_eq!(queue.leftovers().remaining(), 0);
+    }
+
+    #[test]
+    fn leftover_compute_and_graphics_programs_take_turns() {
+        type Loader = ParallelDiskCacheLoader<crate::engine::test_utils::MockRenderer>;
+
+        // Compute programs count from 0 and graphics programs from 1000.
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let leftovers = |compute: u32, graphics: u32| {
+            let compute = (0..compute).map(|id| cached_program(&log, id, 1, None, 1));
+            let graphics = (1000..1000 + graphics)
+                .map(|id| cached_program(&log, id, SHADER_STAGES + 1, Some(4), 1));
+            let programs: Vec<_> = compute.chain(graphics).collect();
+            let queue = |entries: Vec<_>| {
+                (!entries.is_empty()).then(|| Arc::new(PrewarmQueue::new(entries)))
+            };
+            PrewarmLeftovers {
+                compute: queue(Loader::compute_prewarm_entries(programs.iter())),
+                graphics: queue(Loader::graphics_prewarm_entries(programs.iter())),
+            }
+        };
+        let compute = |ids: std::ops::Range<u32>| ids.map(|id| (id, 0));
+        let graphics = |ids: std::ops::Range<u32>| ids.map(|id| (1000 + id, 4));
+
+        let cancel = AtomicBool::new(false);
+        let both = leftovers(40, 20);
+        assert_eq!(both.remaining(), (40, 20));
+        both.enqueue(&cancel);
+        assert_eq!(both.remaining(), (0, 0));
+        let expected: Vec<_> = compute(0..16)
+            .chain(graphics(0..16))
+            .chain(compute(16..32))
+            .chain(graphics(16..20))
+            .chain(compute(32..40))
+            .collect();
+        assert_eq!(*log.lock(), expected);
+
+        // Either kind may be missing.
+        for (kinds, expected) in [
+            ((20, 0), compute(0..20).collect::<Vec<_>>()),
+            ((0, 20), graphics(0..20).collect()),
+            ((0, 0), Vec::new()),
+        ] {
+            log.lock().clear();
+            leftovers(kinds.0, kinds.1).enqueue(&cancel);
+            assert_eq!(*log.lock(), expected);
+        }
+
+        log.lock().clear();
+        cancel.store(true, Ordering::Release);
+        let canceled = leftovers(20, 20);
+        canceled.enqueue(&cancel);
+        assert_eq!(canceled.remaining(), (20, 20));
+        assert!(log.lock().is_empty());
+    }
+
+    #[test]
+    fn leftovers_stop_right_after_the_program_during_which_they_were_canceled() {
+        /// Program that sets the flag when it is pre-warmed.
+        struct CancelingProgram(Arc<AtomicBool>);
+
+        impl Program for CancelingProgram {
+            fn check_program_link(&self, _blocking: bool) -> ProgramLinkStatus {
+                ProgramLinkStatus::Success
+            }
+            fn get_binary(&self) -> Vec<u8> {
+                Vec::new()
+            }
+            fn prewarm_compute_pipeline(&self) {
+                self.0.store(true, Ordering::Release);
+            }
+            fn as_any(&self) -> &dyn core::any::Any {
+                self
+            }
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let queue = || {
+            let program = || Arc::new(CancelingProgram(Arc::clone(&cancel))) as Arc<dyn Program>;
+            let entries = (0..20).map(|size| (size, 1, program())).collect();
+            Some(Arc::new(PrewarmQueue::new(entries)))
+        };
+        let leftovers = PrewarmLeftovers {
+            compute: queue(),
+            graphics: queue(),
+        };
+        leftovers.enqueue(&cancel);
+        assert_eq!(leftovers.remaining(), (19, 20));
+    }
+
+    #[test]
+    fn prewarm_leaves_nothing_behind_within_its_budget() {
+        use crate::engine::test_utils::MockRenderer;
+
+        let mut loader = ParallelDiskCacheLoader::new(
+            Arc::new(Capabilities::default()),
+            Arc::new(MockRenderer),
+            Arc::new(Mutex::new(ShaderCacheHashTable::new())),
+            Arc::new(Mutex::new(ComputeShaderCacheHashTable::new())),
+            DiskCacheHostStorage::new(None),
+            Arc::new(|_, _, _| {}),
+            Arc::new(AtomicBool::new(false)),
+            false,
+        );
+        let log = Arc::new(Mutex::new(Vec::new()));
+        for id in 0..40 {
+            let entry = cached_program(&log, id, SHADER_STAGES + 1, Some(1), id as usize);
+            loader.program_list.insert(id as usize, entry);
+        }
+        let entries = ParallelDiskCacheLoader::<MockRenderer>::graphics_prewarm_entries(
+            loader.program_list.values(),
+        );
+        let compile: fn(&dyn Program, u32) = |p, samples| p.prewarm_graphics_pipeline(samples);
+        assert!(
+            loader
+                .prewarm("graphics", entries.clone(), compile)
+                .is_none()
+        );
+        assert_eq!(log.lock().len(), 40);
+
+        // Nothing is started or handed over once loading is canceled.
+        loader.cancelled.store(true, Ordering::Relaxed);
+        assert!(loader.prewarm("graphics", entries, compile).is_none());
+        assert_eq!(log.lock().len(), 40);
+    }
+
+    #[test]
+    fn low_core_prewarm_worker_threads_and_vram_cutoff_thresholds() {
+        // <= 6 logical cores clamp to (threads / 2).clamp(1, 3).
+        assert_eq!(prewarm_worker_threads(1, 100), 1);
+        assert_eq!(prewarm_worker_threads(2, 100), 1);
+        assert_eq!(prewarm_worker_threads(3, 100), 1);
+        assert_eq!(prewarm_worker_threads(4, 100), 2);
+        assert_eq!(prewarm_worker_threads(6, 100), 3);
+        assert_eq!(prewarm_worker_threads(6, 2), 2);
+        // > 6 logical cores keep the (threads / 2).clamp(2, 8) ceiling.
+        assert_eq!(prewarm_worker_threads(8, 100), 4);
+        assert_eq!(prewarm_worker_threads(12, 100), 6);
+        assert_eq!(prewarm_worker_threads(16, 100), 8);
+        assert_eq!(prewarm_worker_threads(32, 100), 8);
+
+        // Early VRAM stop applies only to small GPUs (budget <= 4608 MiB) at >= 75%.
+        assert!(!should_stop_prewarm_for_vram(0, 0));
+        assert!(!should_stop_prewarm_for_vram(3071, 4096));
+        assert!(should_stop_prewarm_for_vram(3072, 4096));
+        assert!(!should_stop_prewarm_for_vram(3455, 4608));
+        assert!(should_stop_prewarm_for_vram(3456, 4608));
+        assert!(!should_stop_prewarm_for_vram(3457, 4609));
+        assert!(!should_stop_prewarm_for_vram(7000, 8192));
+    }
+
+    #[test]
+    fn prewarm_breaks_early_when_small_vram_reaches_75_percent() {
+        use crate::engine::test_utils::MockRenderer;
+        use std::sync::atomic::AtomicU64;
+
+        struct VramMockRenderer {
+            inner: MockRenderer,
+            used_mib: Arc<AtomicU64>,
+            budget_mib: u64,
+        }
+
+        impl ryujinx_graphics_gal::BackendRenderer for VramMockRenderer {
+            type Pipeline = <MockRenderer as ryujinx_graphics_gal::BackendRenderer>::Pipeline;
+            type Window = <MockRenderer as ryujinx_graphics_gal::BackendRenderer>::Window;
+            type Texture = <MockRenderer as ryujinx_graphics_gal::BackendRenderer>::Texture;
+            type Program = <MockRenderer as ryujinx_graphics_gal::BackendRenderer>::Program;
+            type Sampler = <MockRenderer as ryujinx_graphics_gal::BackendRenderer>::Sampler;
+            type CounterEvent =
+                <MockRenderer as ryujinx_graphics_gal::BackendRenderer>::CounterEvent;
+            type ImageArray = <MockRenderer as ryujinx_graphics_gal::BackendRenderer>::ImageArray;
+            type TextureArray =
+                <MockRenderer as ryujinx_graphics_gal::BackendRenderer>::TextureArray;
+            type InterruptAction =
+                <MockRenderer as ryujinx_graphics_gal::BackendRenderer>::InterruptAction;
+
+            fn prefer_threading(&self) -> bool {
+                self.inner.prefer_threading()
+            }
+            fn pipeline(&self) -> &Self::Pipeline {
+                self.inner.pipeline()
+            }
+            fn window(&self) -> &Self::Window {
+                self.inner.window()
+            }
+            fn program_count(&self) -> u32 {
+                self.inner.program_count()
+            }
+            fn initialize(&mut self, log_level: ryujinx_graphics_gal::GraphicsDebugLevel) {
+                self.inner.initialize(log_level);
+            }
+            fn background_context_action(
+                &self,
+                action: Box<dyn FnOnce() + Send>,
+                always_background: bool,
+            ) {
+                self.inner
+                    .background_context_action(action, always_background);
+            }
+            fn create_buffer(
+                &self,
+                size: i32,
+                access: ryujinx_graphics_gal::BufferAccess,
+            ) -> ryujinx_graphics_gal::BufferHandle {
+                self.inner.create_buffer(size, access)
+            }
+            fn create_buffer_from_host(
+                &self,
+                pointer: *const u8,
+                size: i32,
+            ) -> ryujinx_graphics_gal::BufferHandle {
+                self.inner.create_buffer_from_host(pointer, size)
+            }
+            fn create_buffer_sparse(
+                &self,
+                storage_buffers: &[ryujinx_graphics_gal::BufferRange],
+            ) -> ryujinx_graphics_gal::BufferHandle {
+                self.inner.create_buffer_sparse(storage_buffers)
+            }
+            fn create_image_array(&self, size: i32, is_buffer: bool) -> Self::ImageArray {
+                self.inner.create_image_array(size, is_buffer)
+            }
+            fn create_program(&self, shaders: &[ShaderSource], info: ShaderInfo) -> Self::Program {
+                self.inner.create_program(shaders, info)
+            }
+            fn create_sampler(
+                &self,
+                info: ryujinx_graphics_gal::SamplerCreateInfo,
+            ) -> Self::Sampler {
+                self.inner.create_sampler(info)
+            }
+            fn create_texture(
+                &self,
+                info: ryujinx_graphics_gal::TextureCreateInfo,
+            ) -> Self::Texture {
+                self.inner.create_texture(info)
+            }
+            fn create_texture_array(&self, size: i32, is_buffer: bool) -> Self::TextureArray {
+                self.inner.create_texture_array(size, is_buffer)
+            }
+            fn prepare_host_mapping(&self, address: usize, size: u64) -> bool {
+                self.inner.prepare_host_mapping(address, size)
+            }
+            fn create_sync(&self, id: u64, strict: bool) {
+                self.inner.create_sync(id, strict);
+            }
+            fn delete_buffer(&self, buffer: ryujinx_graphics_gal::BufferHandle) {
+                self.inner.delete_buffer(buffer);
+            }
+            fn get_buffer_data(
+                &self,
+                buffer: ryujinx_graphics_gal::BufferHandle,
+                offset: i32,
+                size: i32,
+            ) -> Vec<u8> {
+                self.inner.get_buffer_data(buffer, offset, size)
+            }
+            fn get_capabilities(&self) -> Capabilities {
+                self.inner.get_capabilities()
+            }
+            fn get_current_sync(&self) -> u64 {
+                self.inner.get_current_sync()
+            }
+            fn get_hardware_info(&self) -> ryujinx_graphics_gal::HardwareInfo {
+                self.inner.get_hardware_info()
+            }
+            fn load_program_binary(
+                &self,
+                program_binary: &[u8],
+                has_fragment_shader: bool,
+                info: ShaderInfo,
+            ) -> Self::Program {
+                self.inner
+                    .load_program_binary(program_binary, has_fragment_shader, info)
+            }
+            fn set_buffer_data(
+                &self,
+                buffer: ryujinx_graphics_gal::BufferHandle,
+                offset: i32,
+                data: &[u8],
+            ) {
+                self.inner.set_buffer_data(buffer, offset, data);
+            }
+            fn update_counters(&self) {
+                self.inner.update_counters();
+            }
+            fn pre_frame(&self) {
+                self.inner.pre_frame();
+            }
+            fn report_counter(
+                &self,
+                counter_type: ryujinx_graphics_gal::CounterType,
+                divisor: f32,
+                host_reserved: bool,
+            ) -> Self::CounterEvent {
+                self.inner
+                    .report_counter(counter_type, divisor, host_reserved)
+            }
+            fn reset_counter(&self, counter_type: ryujinx_graphics_gal::CounterType) {
+                self.inner.reset_counter(counter_type);
+            }
+            fn wait_sync(&self, id: u64) {
+                self.inner.wait_sync(id);
+            }
+            fn set_interrupt_action(&self, action: Box<Self::InterruptAction>) {
+                self.inner.set_interrupt_action(action);
+            }
+            fn screenshot(&self) -> Option<ryujinx_graphics_gal::ScreenCaptureImageInfo> {
+                self.inner.screenshot()
+            }
+            fn vram_usage_mib(&self) -> (u64, u64) {
+                (self.used_mib.load(Ordering::Relaxed), self.budget_mib)
+            }
+        }
+
+        struct PressureProgram {
+            used_mib: Arc<AtomicU64>,
+            compiled: Arc<AtomicUsize>,
+        }
+
+        impl Program for PressureProgram {
+            fn check_program_link(&self, _blocking: bool) -> ProgramLinkStatus {
+                ProgramLinkStatus::Success
+            }
+            fn get_binary(&self) -> Vec<u8> {
+                Vec::new()
+            }
+            fn prewarm_compute_pipeline(&self) {
+                let n = self.compiled.fetch_add(1, Ordering::Relaxed) + 1;
+                if n >= 16 {
+                    // Cross 75% of 4096 MiB (3072 MiB) well before the 128th shader.
+                    self.used_mib.store(3200, Ordering::Relaxed);
+                }
+            }
+            fn as_any(&self) -> &dyn core::any::Any {
+                self
+            }
+        }
+
+        let used_mib = Arc::new(AtomicU64::new(1500));
+        let compiled = Arc::new(AtomicUsize::new(0));
+        let renderer = Arc::new(VramMockRenderer {
+            inner: MockRenderer,
+            used_mib: Arc::clone(&used_mib),
+            budget_mib: 4096,
+        });
+        let loader = ParallelDiskCacheLoader::new(
+            Arc::new(Capabilities::default()),
+            renderer,
+            Arc::new(Mutex::new(ShaderCacheHashTable::new())),
+            Arc::new(Mutex::new(ComputeShaderCacheHashTable::new())),
+            DiskCacheHostStorage::new(None),
+            Arc::new(|_, _, _| {}),
+            Arc::new(AtomicBool::new(false)),
+            false,
+        );
+        let entries: Vec<(usize, u32, Arc<dyn Program>)> = (0..128)
+            .map(|i| {
+                let p: Arc<dyn Program> = Arc::new(PressureProgram {
+                    used_mib: Arc::clone(&used_mib),
+                    compiled: Arc::clone(&compiled),
+                });
+                (i, 1, p)
+            })
+            .collect();
+        let compile: fn(&dyn Program, u32) = |p, _| p.prewarm_compute_pipeline();
+
+        let remaining = loader.prewarm("compute", entries.clone(), compile);
+        let done = compiled.load(Ordering::Relaxed);
+        assert!(
+            remaining.is_some(),
+            "prewarm must return remaining queue when breaking early on VRAM pressure"
+        );
+        assert!(
+            (32..128).contains(&done),
+            "expected early stop shortly after the 32-shader check boundary, got {done}/128"
+        );
+
+        // Once VRAM is already >= 75%, subsequent prewarm stops immediately at 0.
+        let before = compiled.load(Ordering::Relaxed);
+        let skipped = loader.prewarm("graphics", entries, compile);
+        assert_eq!(skipped.map(|q| q.remaining()), Some(128));
+        assert_eq!(compiled.load(Ordering::Relaxed), before);
+    }
+
+    #[test]
+    fn translation_thread_count_is_bounded_and_cancel_token_stops_loader() {
+        use crate::engine::test_utils::MockRenderer;
+
+        let threads = translation_thread_count();
+        assert!((1..=8).contains(&threads));
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let loader = ParallelDiskCacheLoader::new(
+            Arc::new(Capabilities::default()),
+            Arc::new(MockRenderer),
+            Arc::new(Mutex::new(ShaderCacheHashTable::new())),
+            Arc::new(Mutex::new(ComputeShaderCacheHashTable::new())),
+            DiskCacheHostStorage::new(None),
+            Arc::new(|_, _, _| {}),
+            Arc::clone(&cancel),
+            false,
+        );
+        assert!(loader.active());
+        cancel.store(true, Ordering::Release);
+        assert!(!loader.active());
     }
 }

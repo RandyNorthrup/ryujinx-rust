@@ -11,13 +11,14 @@
 
 use std::sync::Arc;
 
-use ryujinx_common::utilities::bit_utils::align_up;
+use ryujinx_common::utilities::bit_utils::{align_up, div_round_up_i32};
 use ryujinx_graphics_device::DeviceState;
-use ryujinx_graphics_gal::{Renderer, Texture as GalTexture};
+use ryujinx_graphics_gal::{Rectangle, Renderer, Texture as GalTexture};
 use ryujinx_graphics_texture::layout_converter;
 use ryujinx_graphics_texture::offset_calculator::OffsetCalculator;
+use ryujinx_graphics_texture::size_calculator::get_mip_gob_block_sizes;
 use ryujinx_graphics_texture::size_info::SizeInfo;
-use ryujinx_memory::range::AddressRange;
+use ryujinx_memory::range::{AddressRange, MultiRange};
 
 use super::DmaTexture;
 use super::dma_class_state::DmaClassState;
@@ -25,11 +26,15 @@ use super::dma_class_state_enums::{
     SetRemapComponentsComponentSize, SetRemapComponentsDst, SetRemapComponentsNumComponents,
 };
 use crate::constants::{GOB_ALIGNMENT, STRIDE_ALIGNMENT};
+use crate::engine::guest_write_journal::GuestWriteJournal;
 use crate::engine::types::MemoryLayout;
 use crate::gpu_channel::GpuChannel;
 use crate::gpu_context::GpuContext;
-use crate::image::texture_cache::TextureCache;
-use crate::memory::{BufferCache, PTE_UNMAPPED};
+use crate::image::TextureInfo;
+use crate::image::texture::Texture;
+use crate::image::texture_cache::{DmaSubrect, TextureCache};
+use crate::memory::buffer_cache::SPARSE_BUFFER_ALIGNMENT_SIZE;
+use crate::memory::{BufferCache, BufferStage, PTE_UNMAPPED};
 
 /// Register byte offset of `launch_dma` in `DmaClassState`.
 pub const LAUNCH_DMA_OFFSET: i32 = 0x300;
@@ -160,6 +165,8 @@ pub struct DmaClass<R: Renderer> {
     channel: Arc<GpuChannel>,
     /// Backing register state.
     state: DeviceState<DmaClassState>,
+    /// Where writes to guest memory are recorded.
+    guest_writes: Arc<GuestWriteJournal>,
 }
 
 impl<R: Renderer + 'static> DmaClass<R> {
@@ -169,7 +176,21 @@ impl<R: Renderer + 'static> DmaClass<R> {
             context,
             channel,
             state: DeviceState::new(),
+            guest_writes: Arc::default(),
         }
+    }
+
+    /// Records writes to guest memory in `guest_writes` from now on.
+    pub fn share_guest_writes(&mut self, guest_writes: Arc<GuestWriteJournal>) {
+        self.guest_writes = guest_writes;
+    }
+
+    /// Whether a `LaunchDma` argument has data to transfer, instead of only a
+    /// flush or semaphore release to perform.
+    #[inline]
+    #[must_use]
+    pub const fn has_data_transfer(argument: i32) -> bool {
+        (argument & 0x3) != 0
     }
 
     /// Reads a register value at the given byte offset.
@@ -205,12 +226,19 @@ impl<R: Renderer + 'static> DmaClass<R> {
     }
 
     /// Performs a buffer-to-buffer or buffer-to-texture copy, then releases semaphore.
+    ///
+    /// GPU-side copies are not recorded in the journal of guest writes: they, and
+    /// the guest memory they mirror their result to, leave no buffer behind that
+    /// would have to be uploaded.
     fn launch_dma_inner(
         &mut self,
         argument: i32,
         caches: Option<(&mut BufferCache, &mut TextureCache<R>)>,
     ) {
         self.dma_copy(argument, caches);
+        if Self::has_data_transfer(argument) && (argument & (1 << 8)) != 0 {
+            crate::memory::buffer::note_dma_write();
+        }
         self.release_semaphore(argument);
     }
 
@@ -231,15 +259,16 @@ impl<R: Renderer + 'static> DmaClass<R> {
             | u64::from(self.state.state().set_semaphore_b);
 
         if let Some(syncpt_id) = crate::synchronization::try_decode_syncpt_shim(address) {
-            self.context.advance_sequence();
             self.context.create_host_sync_if_needed(
                 crate::synchronization::HostSyncFlags::STRICT_SYNCPOINT,
             );
             self.context.renderer().update_counters();
-            mm.flush_counter_writebacks();
-            self.context
-                .synchronization()
-                .increment_syncpoint(syncpt_id);
+            let resolved_gen = self.context.renderer().resolved_counter_generation();
+            mm.flush_counter_writebacks_if_changed_with(resolved_gen, |gpu_va| {
+                self.guest_writes.record_gpu_va(&mm, gpu_va, 16);
+            });
+            self.guest_writes
+                .increment_syncpoint(self.context.synchronization(), syncpt_id);
             return;
         }
 
@@ -254,7 +283,7 @@ impl<R: Renderer + 'static> DmaClass<R> {
         let payload_lo = self.state.state().set_semaphore_payload;
         let payload_hi = self.state.state().reserved_24c[0];
 
-        if payload_is_64 {
+        let released = if payload_is_64 {
             let mut payload64 = (u64::from(payload_hi) << 32) | u64::from(payload_lo);
             if reduction_enable && mm.is_mapped(address) {
                 // SAFETY: Verified mapped 64-bit semaphore address.
@@ -304,6 +333,7 @@ impl<R: Renderer + 'static> DmaClass<R> {
                 mm.write_tracked_resource(address + 8, &timestamp.to_le_bytes());
                 mm.write_tracked_resource(address, &payload64.to_le_bytes());
             }
+            payload64
         } else {
             let mut payload32 = payload_lo;
             if reduction_enable && mm.is_mapped(address) {
@@ -355,15 +385,17 @@ impl<R: Renderer + 'static> DmaClass<R> {
                 mm.write_tracked_resource(address + 8, &timestamp.to_le_bytes());
                 mm.write_tracked_resource(address, &u64::from(payload32).to_le_bytes());
             }
-        }
-        self.context.advance_sequence();
+            u64::from(payload32)
+        };
+        self.guest_writes
+            .record_semaphore_release(&mm, address, 16, released);
     }
 
     /// Performs the main DMA copy operation.
     fn dma_copy(&self, argument: i32, caches: Option<(&mut BufferCache, &mut TextureCache<R>)>) {
         // `LAUNCH_DMA_DATA_TRANSFER_TYPE` (bits 1:0): `0 = NONE` performs only
         // flush / semaphore release without re-executing a stale copy.
-        if (argument & 0x3) == 0 {
+        if !Self::has_data_transfer(argument) {
             return;
         }
 
@@ -371,6 +403,10 @@ impl<R: Renderer + 'static> DmaClass<R> {
             Some(mm) => mm,
             None => return,
         };
+
+        if caches.is_none() {
+            self.guest_writes.invalidate();
+        }
 
         let copy_flags = CopyFlags::from_bits_truncate(argument as u32);
         let src_linear = copy_flags.contains(CopyFlags::SRC_LINEAR);
@@ -588,6 +624,118 @@ impl<R: Renderer + 'static> DmaClass<R> {
         let complete_dest =
             is_texture_copy_complete(&dst, dst_linear, dst_bpp, dst_stride, x_count, y_count);
 
+        let src_start_va = src_gpu_va.wrapping_add(src_base_offset as u64);
+        let dst_start_va = dst_gpu_va.wrapping_add(dst_base_offset as u64);
+
+        // Async GPU-side block-linear texture -> linear buffer readback fast
+        // path (e.g. 1x1 auto-exposure / luminance readbacks to a CPU-readable
+        // staging ring buffer): records a batched `vkCmdCopyImageToBuffer` into
+        // `BufferCache` and marks the destination range GPU-modified so guest
+        // CPU reads resolve lazily via `BufferSyncAction` / `external_flush`
+        // without stalling the GPU pipeline with `one_time_submit` +
+        // `vkWaitForFences`.
+        //
+        // Goes before the texture-to-texture path, which would create a linear texture
+        // for each readback, to copy it a second time from there. If there is such a
+        // texture already, it is the one to update though.
+        //
+        // The source may also be any other layer and level of a texture, as long as the
+        // copy reads all of that.
+        if !src_linear
+            && dst_linear
+            && is_identity_remap
+            && src_region_x == 0
+            && src_region_y == 0
+            && x_count > 0
+            && y_count > 0
+            && dst_stride >= 0
+        {
+            if let Some((ref mut buffer_cache, ref texture_cache)) = caches {
+                let whole_texture = if complete_source {
+                    texture_cache
+                        .find_texture_for_dma(
+                            mm, src_gpu_va, src_bpp, src_stride, src.height, x_count, y_count,
+                            false, src_gob_y, src_gob_z,
+                        )
+                        .filter(|source| source.height() == y_count)
+                        .map(|source| (source, 0, 0))
+                } else {
+                    None
+                };
+                let source_slice = whole_texture.or_else(|| {
+                    let surface = DmaSubrect {
+                        surface_width: src.width.saturating_mul(src_bpp),
+                        gob_blocks_in_y: src_gob_y,
+                        gob_blocks_in_z: src_gob_z,
+                        x: 0,
+                        y: 0,
+                        width: x_count.saturating_mul(src_bpp),
+                        height: y_count,
+                    };
+                    find_whole_slice(
+                        mm,
+                        slice_start_va(src_gpu_va, &src_calculator),
+                        &surface,
+                        src_size as u64,
+                        buffer_cache,
+                        texture_cache,
+                    )
+                });
+                if let Some((source, src_layer, src_level)) = source_slice {
+                    if source.is_gpu_modified() && source.supports_direct_buffer_copy() {
+                        let s_info = source.info();
+                        let tex_bpp = i32::from(s_info.format_info.bytes_per_pixel).max(1);
+                        let row_bytes = x_count.saturating_mul(src_bpp);
+                        let eff_stride = if y_count == 1 { row_bytes } else { dst_stride };
+                        let copy_bytes = if y_count == 1 {
+                            row_bytes as u64
+                        } else {
+                            (eff_stride as u64).saturating_mul(y_count as u64)
+                        };
+                        if eff_stride >= row_bytes
+                            && eff_stride % tex_bpp == 0
+                            && copy_bytes > 0
+                            && i32::try_from(copy_bytes).is_ok()
+                        {
+                            let dst_pa = mm.translate(dst_start_va);
+                            if dst_pa != PTE_UNMAPPED
+                                && !texture_cache.has_overlap_range(dst_pa, copy_bytes)
+                            {
+                                if let Some((dst_addr, dst_buf, dst_range)) = buffer_cache
+                                    .prepare_copy_dst_buffer_gpu_va(mm, dst_start_va, copy_bytes)
+                                {
+                                    if (dst_range.offset as u32) % (tex_bpp as u32) == 0 {
+                                        source.synchronize_memory();
+                                        let copied = source.with_host_texture(|src_host| {
+                                            if let Some(s) = src_host {
+                                                s.copy_to_buffer(
+                                                    dst_range, src_layer, src_level, eff_stride,
+                                                );
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        });
+                                        if copied {
+                                            dst_buf.signal_modified(
+                                                dst_addr,
+                                                copy_bytes,
+                                                crate::memory::BufferStage::Copy,
+                                            );
+                                            dst_buf.copy_to_dependant_virtual_buffers(
+                                                dst_addr, copy_bytes,
+                                            );
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // GPU-side texture-to-texture copy fast path (C# DmaClass.cs:294-332).
         if complete_source && complete_dest && !src_linear && is_identity_remap {
             if let Some((_, ref mut texture_cache)) = caches {
@@ -612,6 +760,7 @@ impl<R: Renderer + 'static> DmaClass<R> {
                             dst_gob_z,
                         ) {
                             source.propagate_scale(&target);
+                            source.prepare_host_copy_to(&target);
                             let copied = if (source.scale_factor() - target.scale_factor()).abs()
                                 <= f32::EPSILON
                             {
@@ -638,80 +787,51 @@ impl<R: Renderer + 'static> DmaClass<R> {
             }
         }
 
-        let src_start_va = src_gpu_va.wrapping_add(src_base_offset as u64);
-        let dst_start_va = dst_gpu_va.wrapping_add(dst_base_offset as u64);
+        // The texture level that the copy fills. Its data only has to be uploaded.
+        let row_bytes = x_count.saturating_mul(src_bpp);
+        // Linear rows may have any amount of padding, as they are read one by one.
+        let is_readable_source = complete_source
+            || (src_linear && x_count > 0 && y_count > 0 && src_stride >= row_bytes);
+        let upload = match &caches {
+            Some((_, texture_cache))
+                if is_readable_source
+                    && complete_dest
+                    && (!dst_linear || src_linear)
+                    && is_identity_remap =>
+            {
+                texture_cache
+                    .find_texture_for_dma_upload(
+                        mm, dst_gpu_va, dst_bpp, dst_stride, dst.height, x_count, y_count,
+                        dst_linear, dst_gob_y, dst_gob_z,
+                    )
+                    // Unlike this engine, the layout converter shrinks blocks that are
+                    // taller than the picture.
+                    .filter(|_| {
+                        src_linear
+                            || get_mip_gob_block_sizes(y_count, 1, 1, src_gob_y, src_gob_z, 0).0
+                                == src_gob_y
+                    })
+            }
+            _ => None,
+        };
 
-        // Async GPU-side block-linear texture -> linear buffer readback fast
-        // path (e.g. 1x1 auto-exposure / luminance readbacks to a CPU-readable
-        // staging ring buffer): records a batched `vkCmdCopyImageToBuffer` into
-        // `BufferCache` and marks the destination range GPU-modified so guest
-        // CPU reads resolve lazily via `BufferSyncAction` / `external_flush`
-        // without stalling the GPU pipeline with `one_time_submit` +
-        // `vkWaitForFences`.
-        if complete_source
-            && !src_linear
-            && dst_linear
-            && is_identity_remap
-            && x_count > 0
-            && y_count > 0
-            && dst_stride >= 0
-        {
-            if let Some((ref mut buffer_cache, ref texture_cache)) = caches {
-                if let Some(source) = texture_cache.find_texture_for_dma(
-                    mm, src_gpu_va, src_bpp, src_stride, src.height, x_count, y_count, false,
-                    src_gob_y, src_gob_z,
+        // GPU-side linear buffer -> block-linear texture copy. The data is in a host
+        // buffer already, and reading it back just to upload it would stall the GPU.
+        if src_linear && !dst_linear && src_stride >= row_bytes {
+            if let (Some((target, level)), Some((buffer_cache, texture_cache))) =
+                (&upload, &mut caches)
+            {
+                if copy_modified_buffer_to_texture(
+                    mm,
+                    src_start_va,
+                    src_size as u64,
+                    src_stride,
+                    target,
+                    *level,
+                    buffer_cache,
+                    texture_cache,
                 ) {
-                    if source.height() == y_count
-                        && source.is_gpu_modified()
-                        && source.supports_direct_buffer_copy()
-                    {
-                        let s_info = source.info();
-                        let tex_bpp = i32::from(s_info.format_info.bytes_per_pixel).max(1);
-                        let row_bytes = x_count.saturating_mul(src_bpp);
-                        let eff_stride = if y_count == 1 { row_bytes } else { dst_stride };
-                        let copy_bytes = if y_count == 1 {
-                            row_bytes as u64
-                        } else {
-                            (eff_stride as u64).saturating_mul(y_count as u64)
-                        };
-                        if eff_stride >= row_bytes
-                            && eff_stride % tex_bpp == 0
-                            && copy_bytes > 0
-                            && i32::try_from(copy_bytes).is_ok()
-                        {
-                            let dst_pa = mm.translate(dst_start_va);
-                            if dst_pa != PTE_UNMAPPED
-                                && !texture_cache.has_overlap_range(dst_pa, copy_bytes)
-                            {
-                                if let Some((dst_addr, dst_buf, dst_range)) = buffer_cache
-                                    .prepare_copy_dst_buffer_gpu_va(mm, dst_start_va, copy_bytes)
-                                {
-                                    if (dst_range.offset as u32) % (tex_bpp as u32) == 0 {
-                                        source.synchronize_memory();
-                                        let copied = source.with_host_texture(|src_host| {
-                                            if let Some(s) = src_host {
-                                                s.copy_to_buffer(dst_range, 0, 0, eff_stride);
-                                                true
-                                            } else {
-                                                false
-                                            }
-                                        });
-                                        if copied {
-                                            dst_buf.signal_modified(
-                                                dst_addr,
-                                                copy_bytes,
-                                                crate::memory::BufferStage::Copy,
-                                            );
-                                            dst_buf.copy_to_dependant_virtual_buffers(
-                                                dst_addr, copy_bytes,
-                                            );
-                                            return;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    return;
                 }
             }
         }
@@ -745,6 +865,36 @@ impl<R: Renderer + 'static> DmaClass<R> {
             }
         }
 
+        // Direct texture SetData fast path (C# DmaClass.cs:340-399).
+        let src_len = src_size as usize;
+        let tightly_packed_linear = upload.as_ref().is_some_and(|(target, level)| {
+            let t_info = target.info();
+            let (_, _, blocks_x, blocks_y) = level_size(&t_info, *level);
+            let target_row_bytes = blocks_x * i32::from(t_info.format_info.bytes_per_pixel);
+            src_linear
+                && target_row_bytes % layout_converter::HOST_STRIDE_ALIGNMENT == 0
+                && src_stride == target_row_bytes
+                && row_bytes == target_row_bytes
+                && y_count == blocks_y
+                && src_len == (target_row_bytes * blocks_y) as usize
+        });
+        // The bytes alone tell what such a texture will hold, so there is no need to
+        // upload, or even to copy the same ones again.
+        let whole_target = upload
+            .as_ref()
+            .map(|(target, _)| target)
+            .filter(|target| tightly_packed_linear && has_single_level_and_layer(&target.info()));
+        let is_repeated = whole_target.and_then(|target| {
+            mm.with_backing_slice(src_start_va, src_len, |words| {
+                target.is_repeated_upload(crate::memory::buffer::sample_words_128(words), || {
+                    crate::memory::buffer::hash_words_128(words)
+                })
+            })
+        });
+        if is_repeated == Some(true) {
+            return;
+        }
+
         // Read guest source bytes into a reusable pre-faulted thread-local
         // scratch buffer (up to 16 MiB) to avoid per-copy multi-MB heap
         // alloc/free + OS page-fault overhead on streaming textures & assets.
@@ -752,7 +902,6 @@ impl<R: Renderer + 'static> DmaClass<R> {
         // flushed all overlapping GPU buffers and textures (the only read-action
         // owners in the emulator), so passing `tracked = caches.is_none()` avoids
         // a redundant multi-MiB `MemoryTracking::signal_memory_tracking` walk.
-        let src_len = src_size as usize;
         let mut src_scratch = DmaScratch::take(&DMA_SRC_SCRATCH, src_len);
         mm.read_bytes_into(
             src_start_va,
@@ -761,82 +910,89 @@ impl<R: Renderer + 'static> DmaClass<R> {
         );
         let src_span = src_scratch.as_slice(src_len);
 
-        // Direct texture SetData fast path (C# DmaClass.cs:340-399).
-        if complete_source && complete_dest && (!dst_linear || src_linear) && is_identity_remap {
-            if let Some((_, ref texture_cache)) = caches {
-                if let Some(target) = texture_cache.find_texture_for_dma(
-                    mm, dst_gpu_va, dst_bpp, dst_stride, dst.height, x_count, y_count, dst_linear,
-                    dst_gob_y, dst_gob_z,
-                ) {
-                    let t_info = target.info();
-                    let target_row_bytes =
-                        t_info.width * i32::from(t_info.format_info.bytes_per_pixel);
-                    let tightly_packed_linear = src_linear
-                        && src_stride == target_row_bytes
-                        && x_count * src_bpp == target_row_bytes
-                        && y_count == t_info.height
-                        && src_span.len() == (target_row_bytes * t_info.height) as usize;
-                    if t_info.levels == 1 && t_info.get_layers() == 1 {
-                        target.reprotect_without_upload();
-                    } else {
-                        target.synchronize_memory();
-                    }
-                    let uploaded = if tightly_packed_linear {
-                        target.set_data_linear_slice(src_span)
-                    } else if src_linear {
-                        let data = layout_converter::convert_linear_strided_to_linear(
-                            t_info.width,
-                            t_info.height,
-                            1,
-                            1,
-                            x_count * src_bpp,
-                            src_stride,
-                            i32::from(t_info.format_info.bytes_per_pixel),
-                            src_span,
-                        );
-                        target.set_data_linear(data)
-                    } else {
-                        let size_info = SizeInfo::new_linear(target.size() as i32);
-                        let data =
-                            layout_converter::convert_block_linear_to_linear_multilevel_with_order(
-                                src.width,
-                                src.height,
-                                src.depth.max(1),
-                                1,
-                                1,
-                                1,
-                                1,
-                                1,
-                                src_bpp,
-                                src_gob_y,
-                                src_gob_z,
-                                1,
-                                &size_info,
-                                src_span,
-                                ampere_gob,
-                            );
-                        target.set_data_linear(data)
-                    };
-                    if uploaded {
-                        target.signal_modified();
-                    }
-                    if let Some(t0) = dma_diag_t0 {
-                        let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                        if ms > 2.0 {
-                            static DMA_SD_CNT: std::sync::atomic::AtomicU32 =
-                                std::sync::atomic::AtomicU32::new(0);
-                            if DMA_SD_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
-                                eprintln!(
-                                    "[diag-dma2d] path=set_data slow={ms:.1}ms fl_src=({fl_src_buf_ms:.1}b,{fl_src_tex_ms:.1}t) src={src_gpu_va:#x}(lin={src_linear},{}x{},r={src_region_x},{src_region_y},{src_region_z},gy={src_gob_y},gz={src_gob_z}) dst={dst_gpu_va:#x}(lin={dst_linear},{}x{},r={dst_region_x},{dst_region_y},{dst_region_z},gy={dst_gob_y},gz={dst_gob_z}) cnt=({x_count}x{y_count}) bpp=({src_bpp},{dst_bpp}) src_sz={src_size} dst_sz={dst_size}",
-                                    src.width, src.height, dst.width, dst.height,
-                                );
-                            }
-                        }
-                    }
+        if let Some((target, level)) = &upload {
+            let t_info = target.info();
+            // The guest may have written to its memory after the look at it, so
+            // only the copy tells what is uploaded.
+            let content = || crate::memory::buffer::hash_bytes_128(src_span);
+            if let Some(target) = whole_target.filter(|_| is_repeated.is_none()) {
+                let sample = crate::memory::buffer::sample_bytes_128(src_span);
+                if target.is_repeated_upload(sample, content) {
                     return;
                 }
             }
+            let content = whole_target
+                .filter(|target| target.wants_whole_upload_hash())
+                .map(|_| content());
+            prepare_upload(target);
+            let uploaded = if tightly_packed_linear && t_info.levels == 1 {
+                target.set_data_linear_slice(src_span)
+            } else {
+                let data = if src_linear {
+                    let (level_width, level_height, _, _) = level_size(&t_info, *level);
+                    layout_converter::convert_linear_strided_to_linear(
+                        level_width,
+                        level_height,
+                        i32::from(t_info.format_info.block_width),
+                        i32::from(t_info.format_info.block_height),
+                        row_bytes,
+                        src_stride,
+                        i32::from(t_info.format_info.bytes_per_pixel),
+                        src_span,
+                    )
+                } else {
+                    // The width of the source includes the padding up to the next GOB,
+                    // which the host texture does not have.
+                    let size_info = SizeInfo::new_linear(src_size);
+                    layout_converter::convert_block_linear_to_linear_multilevel_with_order(
+                        x_count,
+                        src.height,
+                        src.depth.max(1),
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        src_bpp,
+                        src_gob_y,
+                        src_gob_z,
+                        1,
+                        &size_info,
+                        src_span,
+                        ampere_gob,
+                    )
+                };
+                if t_info.levels == 1 {
+                    target.set_data_linear(data)
+                } else {
+                    target.set_data_linear_level(data, *level)
+                }
+            };
+            if uploaded {
+                target.signal_modified();
+                if let Some(content) = content {
+                    target.note_whole_upload(content);
+                }
+            }
+            if let Some(t0) = dma_diag_t0 {
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                if ms > 2.0 {
+                    static DMA_SD_CNT: std::sync::atomic::AtomicU32 =
+                        std::sync::atomic::AtomicU32::new(0);
+                    if DMA_SD_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                        eprintln!(
+                            "[diag-dma2d] path=set_data slow={ms:.1}ms fl_src=({fl_src_buf_ms:.1}b,{fl_src_tex_ms:.1}t) src={src_gpu_va:#x}(lin={src_linear},{}x{},r={src_region_x},{src_region_y},{src_region_z},gy={src_gob_y},gz={src_gob_z}) dst={dst_gpu_va:#x}(lin={dst_linear},{}x{},r={dst_region_x},{dst_region_y},{dst_region_z},gy={dst_gob_y},gz={dst_gob_z}) cnt=({x_count}x{y_count}) bpp=({src_bpp},{dst_bpp}) src_sz={src_size} dst_sz={dst_size}",
+                            src.width, src.height, dst.width, dst.height,
+                        );
+                    }
+                }
+            }
+            if uploaded {
+                return;
+            }
+        }
 
+        if complete_source && complete_dest && (!dst_linear || src_linear) && is_identity_remap {
             // Check if layouts match for direct copy.
             if src_calculator.layout_matches(&dst_calculator) {
                 mm.write(dst_start_va, src_span);
@@ -848,6 +1004,7 @@ impl<R: Renderer + 'static> DmaClass<R> {
                         src_size as u64,
                         buffer_cache,
                         texture_cache,
+                        &self.guest_writes,
                     );
                 }
                 return;
@@ -897,6 +1054,7 @@ impl<R: Renderer + 'static> DmaClass<R> {
                         dst_size as u64,
                         buffer_cache,
                         texture_cache,
+                        &self.guest_writes,
                     );
                 }
                 return;
@@ -909,12 +1067,26 @@ impl<R: Renderer + 'static> DmaClass<R> {
         // Computing the exact touched `[sub_min, sub_max)` avoids reading, writing, and
         // invalidating megabytes of untouched GOB rows (e.g. a 256 KiB band inside a
         // 4 MiB texture) and skips guest readback altogether when the slice is 100%
-        // overwritten.
+        // overwritten. Copies of whole surfaces without any padding do not even need that.
         let mut sub_dst_start_va = dst_start_va;
         let mut sub_dst_base_offset = dst_base_offset;
         let mut sub_dst_len = dst_size as usize;
-        let mut skip_dst_readback = false;
-        if !dst_linear && x_count > 0 && y_count > 0 && dst_size > 65_536 {
+        let written_bytes = (x_count.max(0) as usize)
+            .saturating_mul(dst_bpp as usize)
+            .saturating_mul(y_count.max(0) as usize);
+        // Otherwise, the bytes in between have to be kept.
+        let writes_whole_texels = if is_identity_remap {
+            matches!(src_bpp, 1 | 2 | 3 | 4 | 8 | 12 | 16)
+        } else {
+            writes_all_components(state, src_components, dst_components)
+        };
+        let mut skip_dst_readback = !dst_linear
+            && complete_dest
+            && is_identity_remap
+            && writes_whole_texels
+            && written_bytes > 0
+            && written_bytes == sub_dst_len;
+        if !skip_dst_readback && !dst_linear && written_bytes > 0 && dst_size > 16_384 {
             let mut probe = dst_calculator.clone();
             let mut min_rel = usize::MAX;
             let mut max_rel = 0usize;
@@ -943,25 +1115,89 @@ impl<R: Renderer + 'static> DmaClass<R> {
                 sub_dst_start_va = dst_start_va.wrapping_add(min_rel as u64);
                 sub_dst_base_offset = dst_base_offset + (min_rel as i32);
                 sub_dst_len = max_rel - min_rel;
-                let written_bytes = (x_count as usize)
-                    .saturating_mul(dst_bpp as usize)
-                    .saturating_mul(y_count as usize);
-                if written_bytes == sub_dst_len {
-                    skip_dst_readback = true;
-                }
+                skip_dst_readback = writes_whole_texels && written_bytes == sub_dst_len;
             }
         }
 
-        // Flush GPU-modified destination before partial read-modify-write.
+        // Upload only the texels that the copy replaces, if a texture has the destination.
+        // Invalidating it instead would load all of it from guest memory again, after
+        // reading back what the GPU drew around them.
+        let updated_target = match &caches {
+            Some((buffer_cache, texture_cache))
+                if src_linear
+                    && !dst_linear
+                    && !complete_dest
+                    && is_identity_remap
+                    && writes_whole_texels
+                    && x_count > 0
+                    && y_count > 0
+                    && src_stride >= row_bytes =>
+            {
+                let rect = DmaSubrect {
+                    surface_width: dst.width.saturating_mul(dst_bpp),
+                    gob_blocks_in_y: dst_gob_y,
+                    gob_blocks_in_z: dst_gob_z,
+                    x: dst_region_x.saturating_mul(dst_bpp),
+                    y: dst_region_y,
+                    width: row_bytes,
+                    height: y_count,
+                };
+                upload_subrect(
+                    mm,
+                    slice_start_va(dst_gpu_va, &dst_calculator),
+                    &rect,
+                    (sub_dst_start_va, sub_dst_len as u64),
+                    src_span,
+                    src_stride,
+                    buffer_cache,
+                    texture_cache,
+                )
+            }
+            _ => None,
+        };
+
+        // All of the data is in the texture then, as after the upload of a whole level above,
+        // and guest memory gets it with the next access or flush. The rows only have to be
+        // written there right away if the texture cannot be flushed.
+        if let (Some((target, _)), Some((buffer_cache, texture_cache))) = (
+            updated_target
+                .as_ref()
+                .filter(|(target, _)| target.is_restorable()),
+            &mut caches,
+        ) {
+            invalidate_gpu_va_buffers(
+                mm,
+                sub_dst_start_va,
+                sub_dst_len as u64,
+                buffer_cache,
+                texture_cache,
+                &self.guest_writes,
+            );
+            target.signal_modified();
+            // Textures that only a pool refers to are not evicted once they are modified, so
+            // have the deletion cache own this one too, which flushes it before that.
+            let storage = target.storage_texture();
+            if storage.cache_node().is_none() {
+                texture_cache.lift(&storage);
+            }
+            return;
+        }
+
+        // Flush GPU-modified destination before partial read-modify-write. There is
+        // nothing to flush for a texture that was updated above: it still has what the
+        // GPU drew around the rectangle, and guest memory gets that with the next flush.
         // When `complete_dest` overwrites the entire logical `[0..dst.width,
         // 0..dst.height]` 2D surface (with `skip_dst_readback == false` solely
         // due to dead GOB padding rows past `dst.height`), skip flushing
         // GPU-modified textures completely enclosed inside `[sub_dst_start_va,
         // sub_dst_start_va + sub_dst_len)` — e.g. transient depth/render
         // targets being recycled by a new full-surface DMA upload — while
-        // still flushing any larger texture that partially overlaps.
+        // still flushing any larger texture that partially overlaps. Buffers do
+        // not have to be read back either, only what the GPU wrote elsewhere in
+        // them is still needed.
         let full_surface_overwrite = complete_dest
             && is_identity_remap
+            && writes_whole_texels
             && !dst_linear
             && dst.depth <= 1
             && dst_region_x == 0
@@ -971,30 +1207,30 @@ impl<R: Renderer + 'static> DmaClass<R> {
             && y_count == dst.height;
         let mut fl_dst_buf_ms = 0.0f64;
         let mut fl_dst_tex_ms = 0.0f64;
-        if !skip_dst_readback {
-            if let Some((ref buffer_cache, ref texture_cache)) = caches {
-                let (b_ms, t_ms) = if full_surface_overwrite {
-                    flush_gpu_va_caches_partial_tex_timed(
-                        mm,
-                        sub_dst_start_va,
-                        sub_dst_len as u64,
-                        buffer_cache,
-                        texture_cache,
-                        dma_diag_t0.is_some(),
-                    )
-                } else {
-                    flush_gpu_va_caches_timed(
-                        mm,
-                        sub_dst_start_va,
-                        sub_dst_len as u64,
-                        buffer_cache,
-                        texture_cache,
-                        dma_diag_t0.is_some(),
-                    )
-                };
-                fl_dst_buf_ms = b_ms;
-                fl_dst_tex_ms = t_ms;
-            }
+        if let Some((buffer_cache, texture_cache)) =
+            caches.as_ref().filter(|_| updated_target.is_none())
+        {
+            let (b_ms, t_ms) = if skip_dst_readback || full_surface_overwrite {
+                discard_overwritten_caches_timed(
+                    mm,
+                    sub_dst_start_va,
+                    sub_dst_len as u64,
+                    buffer_cache,
+                    texture_cache,
+                    dma_diag_t0.is_some(),
+                )
+            } else {
+                flush_gpu_va_caches_timed(
+                    mm,
+                    sub_dst_start_va,
+                    sub_dst_len as u64,
+                    buffer_cache,
+                    texture_cache,
+                    dma_diag_t0.is_some(),
+                )
+            };
+            fl_dst_buf_ms = b_ms;
+            fl_dst_tex_ms = t_ms;
         }
 
         let mut dst_scratch = DmaScratch::take(&DMA_DST_SCRATCH, sub_dst_len);
@@ -1143,17 +1379,45 @@ impl<R: Renderer + 'static> DmaClass<R> {
             }
         }
 
-        mm.write_tracked_resource(sub_dst_start_va, dst_span);
+        if updated_target.is_some() {
+            // The texture must not count as changed by the guest, as it would be loaded
+            // from guest memory again.
+            mm.write_untracked(sub_dst_start_va, dst_span);
+        } else {
+            mm.write(sub_dst_start_va, dst_span);
+        }
         drop(dst_scratch);
         drop(src_scratch);
         if let Some((ref mut buffer_cache, ref texture_cache)) = caches {
-            invalidate_gpu_va_caches(
-                mm,
-                sub_dst_start_va,
-                sub_dst_len as u64,
-                buffer_cache,
-                texture_cache,
-            );
+            if let Some((target, was_gpu_modified)) = updated_target {
+                invalidate_gpu_va_buffers(
+                    mm,
+                    sub_dst_start_va,
+                    sub_dst_len as u64,
+                    buffer_cache,
+                    texture_cache,
+                    &self.guest_writes,
+                );
+                if was_gpu_modified {
+                    target.signal_modified();
+                } else {
+                    // Guest memory was just written via `mm.write_untracked` with the
+                    // exact same bytes uploaded to the host image, so host and guest
+                    // remain coherent. Calling `signal_modified()` here would mark
+                    // clean sampled textures as GPU-modified and pin them in VRAM
+                    // forever (since `FOR_SAMPLER` textures have no deletion-cache node).
+                    target.note_coherent_subrect_upload();
+                }
+            } else {
+                invalidate_gpu_va_caches(
+                    mm,
+                    sub_dst_start_va,
+                    sub_dst_len as u64,
+                    buffer_cache,
+                    texture_cache,
+                    &self.guest_writes,
+                );
+            }
         }
     }
 
@@ -1187,7 +1451,11 @@ impl<R: Renderer + 'static> DmaClass<R> {
             let clear_bytes = size * 4;
             if let Some((ref mut buffer_cache, ref texture_cache)) = caches {
                 buffer_cache.clear_buffer_gpu_va(mm, dst_gpu_va, clear_bytes, fill_value);
-                invalidate_texture_range_gpu_va(mm, dst_gpu_va, clear_bytes, texture_cache);
+                texture_cache.invalidate_sparse_va_range(dst_gpu_va, clear_bytes);
+                invalidate_texture_range(
+                    &translate_range(mm, dst_gpu_va, clear_bytes),
+                    texture_cache,
+                );
             } else {
                 let fill_bytes = fill_value.to_ne_bytes();
                 let mut buf = vec![0u8; clear_bytes as usize];
@@ -1211,11 +1479,34 @@ impl<R: Renderer + 'static> DmaClass<R> {
                 let t0 = ryujinx_common::performance_counter::perf_prof::enabled()
                     .then(std::time::Instant::now);
                 if let Some((ref buffer_cache, ref texture_cache)) = caches {
-                    flush_gpu_va_caches(mm, src_gpu_va, size, buffer_cache, texture_cache);
+                    // The first and last GOB are read whole.
+                    let gob_start = src_gpu_va & !0x1ff;
+                    let gob_end = src_gpu_va.saturating_add(size).saturating_add(0x1ff) & !0x1ff;
+                    flush_gpu_va_caches(
+                        mm,
+                        gob_start,
+                        gob_end - gob_start,
+                        buffer_cache,
+                        texture_cache,
+                    );
                 }
-                copy_gob_block_linear_to_linear(mm, src_gpu_va, dst_gpu_va, size, ampere_gob);
+                copy_gob_block_linear_to_linear(
+                    mm,
+                    src_gpu_va,
+                    dst_gpu_va,
+                    size,
+                    ampere_gob,
+                    caches.is_none(),
+                );
                 if let Some((ref mut buffer_cache, ref texture_cache)) = caches {
-                    invalidate_gpu_va_caches(mm, dst_gpu_va, size, buffer_cache, texture_cache);
+                    invalidate_gpu_va_caches(
+                        mm,
+                        dst_gpu_va,
+                        size,
+                        buffer_cache,
+                        texture_cache,
+                        &self.guest_writes,
+                    );
                 }
                 if let Some(t) = t0 {
                     ryujinx_common::performance_counter::perf_prof::record_dma_1d_gob(
@@ -1228,9 +1519,28 @@ impl<R: Renderer + 'static> DmaClass<R> {
                 if let Some((ref buffer_cache, ref texture_cache)) = caches {
                     flush_gpu_va_caches(mm, src_gpu_va, size, buffer_cache, texture_cache);
                 }
-                copy_gob_linear_to_block_linear(mm, src_gpu_va, dst_gpu_va, size, ampere_gob);
+                copy_gob_linear_to_block_linear(
+                    mm,
+                    src_gpu_va,
+                    dst_gpu_va,
+                    size,
+                    ampere_gob,
+                    caches.is_none(),
+                );
                 if let Some((ref mut buffer_cache, ref texture_cache)) = caches {
-                    invalidate_gpu_va_caches(mm, dst_gpu_va, size, buffer_cache, texture_cache);
+                    invalidate_gpu_va_caches(
+                        mm,
+                        dst_gpu_va,
+                        size,
+                        buffer_cache,
+                        texture_cache,
+                        &self.guest_writes,
+                    );
+                    // The first and last GOB are written whole.
+                    let gob_start = dst_gpu_va & !0x1ff;
+                    let gob_end = dst_gpu_va.saturating_add(size).saturating_add(0x1ff) & !0x1ff;
+                    self.guest_writes
+                        .record_gpu_va(mm, gob_start, gob_end - gob_start);
                 }
                 if let Some(t) = t0 {
                     ryujinx_common::performance_counter::perf_prof::record_dma_1d_gob(
@@ -1240,9 +1550,14 @@ impl<R: Renderer + 'static> DmaClass<R> {
             } else if let Some((ref mut buffer_cache, ref texture_cache)) = caches {
                 let t0 = ryujinx_common::performance_counter::perf_prof::enabled()
                     .then(std::time::Instant::now);
-                flush_texture_range_gpu_va(mm, src_gpu_va, size, texture_cache);
-                buffer_cache.copy_buffer_gpu_va(mm, src_gpu_va, dst_gpu_va, size);
-                invalidate_texture_range_gpu_va(mm, dst_gpu_va, size, texture_cache);
+                let src_range = translate_range(mm, src_gpu_va, size);
+                let dst_range = translate_range(mm, dst_gpu_va, size);
+                flush_texture_range(&src_range, texture_cache);
+                if src_gpu_va != 0 && dst_gpu_va != 0 {
+                    copy_buffer_ranges(buffer_cache, &src_range, &dst_range);
+                }
+                texture_cache.invalidate_sparse_va_range(dst_gpu_va, size);
+                invalidate_texture_range(&dst_range, texture_cache);
                 if let Some(t) = t0 {
                     ryujinx_common::performance_counter::perf_prof::record_dma_1d_copy(
                         u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -1303,10 +1618,226 @@ impl<R: Renderer + 'static> DmaClass<R> {
 // Free functions
 // ===========================================================================
 
-/// Flush GPU-modified buffers and *partially* overlapping textures for a fully
-/// overwritten destination GPU VA range, skipping textures completely enclosed
-/// inside the overwritten region.
-fn flush_gpu_va_caches_partial_tex_timed<R: Renderer>(
+/// Translates a GPU VA range, walking the page table only if it leaves the page.
+fn translate_range(mm: &crate::memory::MemoryManager, gpu_va: u64, size: u64) -> MultiRange {
+    if size != 0 && (gpu_va ^ gpu_va.wrapping_add(size - 1)) < 0x1000 {
+        MultiRange::single(mm.translate(gpu_va), size)
+    } else {
+        mm.get_physical_regions(gpu_va, size)
+    }
+}
+
+/// GPU-side copy between buffers at already translated ranges, otherwise the same
+/// as [`BufferCache::copy_buffer_gpu_va`].
+fn copy_buffer_ranges(buffer_cache: &mut BufferCache, src: &MultiRange, dst: &MultiRange) {
+    // All buffers have to exist before copying, as creating one can replace those
+    // that it overlaps.
+    for range in [src, dst] {
+        for i in 0..range.count() {
+            let sub = range.get_sub_range(i);
+            if sub.address() == PTE_UNMAPPED {
+                continue;
+            }
+            if range.count() == 1 {
+                buffer_cache.create_buffer(sub.address(), sub.size(), BufferStage::Copy);
+            } else {
+                buffer_cache.create_buffer_with_alignment(
+                    sub.address(),
+                    sub.size(),
+                    BufferStage::Copy,
+                    SPARSE_BUFFER_ALIGNMENT_SIZE,
+                );
+            }
+        }
+    }
+
+    let (mut src_index, mut src_offset) = (0, 0);
+    let (mut dst_index, mut dst_offset) = (0, 0);
+    while src_index < src.count() && dst_index < dst.count() {
+        let src_sub = src.get_sub_range(src_index);
+        let dst_sub = dst.get_sub_range(dst_index);
+        let size = (src_sub.size() - src_offset).min(dst_sub.size() - dst_offset);
+        if src_sub.address() != PTE_UNMAPPED && dst_sub.address() != PTE_UNMAPPED {
+            buffer_cache.copy_buffer(
+                src_sub.address() + src_offset,
+                dst_sub.address() + dst_offset,
+                size,
+            );
+        }
+
+        src_offset += size;
+        if src_offset == src_sub.size() {
+            src_index += 1;
+            src_offset = 0;
+        }
+        dst_offset += size;
+        if dst_offset == dst_sub.size() {
+            dst_index += 1;
+            dst_offset = 0;
+        }
+    }
+}
+
+/// GPU-side copy of linear data at a GPU VA to a level of `target`, if the data is in a
+/// host buffer that the GPU wrote to. Returns whether it was copied.
+fn copy_modified_buffer_to_texture<R: Renderer + 'static>(
+    mm: &crate::memory::MemoryManager,
+    src_va: u64,
+    size: u64,
+    stride: i32,
+    target: &Texture<R>,
+    level: i32,
+    buffer_cache: &mut BufferCache,
+    texture_cache: &TextureCache<R>,
+) -> bool {
+    let bytes_per_pixel = i32::from(target.info().format_info.bytes_per_pixel).max(1);
+    if size == 0 || stride % bytes_per_pixel != 0 || !target.supports_copy_from_buffer() {
+        return false;
+    }
+    let range = translate_range(mm, src_va, size);
+    if range.count() != 1 {
+        return false;
+    }
+    let address = range.get_sub_range(0).address();
+    // Guest memory has the latest data if the GPU did not write to the buffer, and a
+    // texture could have even newer data than that.
+    if address == PTE_UNMAPPED
+        || !buffer_cache.is_range_modified(address, size)
+        || texture_cache.has_overlap_range(address, size)
+    {
+        return false;
+    }
+    let Some((_, _, src)) = buffer_cache.prepare_copy_dst_buffer_gpu_va(mm, src_va, size) else {
+        return false;
+    };
+    if src.offset % bytes_per_pixel != 0 {
+        return false;
+    }
+    prepare_upload(target);
+    target.copy_from_buffer(src, 0, level, stride);
+    target.signal_modified();
+    true
+}
+
+/// GPU VA of the first texel of the slice that `calculator` is set to.
+fn slice_start_va(gpu_va: u64, calculator: &OffsetCalculator) -> u64 {
+    let mut calculator = calculator.clone();
+    calculator.set_y(0);
+    gpu_va.wrapping_add(calculator.get_offset(0) as u64)
+}
+
+/// Whether all of a GPU VA range, inside of the slice of `texture` that starts at
+/// `slice_va`, is memory of the texture, and nothing else can have newer data of it than
+/// guest memory.
+fn is_only_newer_copy<R: Renderer>(
+    mm: &crate::memory::MemoryManager,
+    texture: &Arc<Texture<R>>,
+    slice_va: u64,
+    (gpu_va, size): (u64, u64),
+    buffer_cache: &BufferCache,
+    texture_cache: &TextureCache<R>,
+) -> bool {
+    let range = translate_range(mm, gpu_va, size);
+    // Only the start of the slice was looked up, and the rest may be mapped elsewhere.
+    let texture_range = texture.range();
+    let offset = mm
+        .translate(slice_va)
+        .wrapping_sub(texture_range.base_address())
+        .wrapping_add(gpu_va.wrapping_sub(slice_va));
+    range == texture_range.slice(offset, size)
+        && (0..range.count()).all(|i| {
+            let sub = range.get_sub_range(i);
+            sub.address() != PTE_UNMAPPED
+                && !buffer_cache.is_range_modified(sub.address(), sub.size())
+                && !texture_cache.has_overlap_beside(texture, sub.address(), sub.size())
+        })
+}
+
+/// Find the texture with a layer and level that starts at `slice_va`, takes up `size`
+/// bytes, and is exactly as large as `surface`. Returns that layer and level along with it.
+fn find_whole_slice<R: Renderer>(
+    mm: &crate::memory::MemoryManager,
+    slice_va: u64,
+    surface: &DmaSubrect,
+    size: u64,
+    buffer_cache: &BufferCache,
+    texture_cache: &TextureCache<R>,
+) -> Option<(Arc<Texture<R>>, i32, i32)> {
+    let (source, layer, level) =
+        texture_cache.find_texture_for_dma_subrect(mm, slice_va, surface)?;
+    let info = source.info();
+    let (width, height, _, _) = level_size(&info, level);
+    let is_whole = layer < info.get_slices()
+        && level < info.levels
+        && surface.width == width * i32::from(info.format_info.bytes_per_pixel)
+        && surface.height == height
+        && is_only_newer_copy(
+            mm,
+            &source,
+            slice_va,
+            (slice_va, size),
+            buffer_cache,
+            texture_cache,
+        );
+    is_whole.then_some((source, layer, level))
+}
+
+/// Upload linear `rows`, which are `stride` bytes apart, to the part `rect` of the slice at
+/// `slice_va`, if a texture has that. Returns `(texture, was_gpu_modified)`. The caller has
+/// to signal the texture as modified, unless it writes the rows to guest memory as well and
+/// the texture had no other data that is missing there.
+///
+/// `written` is the GPU VA range, and its size, that the copy writes to.
+fn upload_subrect<R: Renderer>(
+    mm: &crate::memory::MemoryManager,
+    slice_va: u64,
+    rect: &DmaSubrect,
+    written: (u64, u64),
+    rows: &[u8],
+    stride: i32,
+    buffer_cache: &BufferCache,
+    texture_cache: &TextureCache<R>,
+) -> Option<(Arc<Texture<R>>, bool)> {
+    let (target, layer, level) = texture_cache.find_texture_for_dma_subrect(mm, slice_va, rect)?;
+    let was_gpu_modified = target.is_gpu_modified();
+    let bytes_per_pixel = i32::from(target.info().format_info.bytes_per_pixel).max(1);
+    // All of the texture counts as modified by the GPU afterwards, and would replace what a
+    // buffer has for the rest of it.
+    let is_in_buffer = target.range().ranges().iter().any(|sub| {
+        sub.address() != PTE_UNMAPPED && buffer_cache.is_range_modified(sub.address(), sub.size())
+    });
+    if rect.x % bytes_per_pixel != 0
+        || rect.width % bytes_per_pixel != 0
+        || is_in_buffer
+        || !is_only_newer_copy(mm, &target, slice_va, written, buffer_cache, texture_cache)
+    {
+        return None;
+    }
+
+    let row_bytes = rect.width as usize;
+    let mut data = Vec::with_capacity(row_bytes * rect.height as usize);
+    for row in rows.chunks(stride as usize).take(rect.height as usize) {
+        data.extend_from_slice(row.get(..row_bytes)?);
+    }
+
+    // The same goes for what the guest wrote.
+    target.synchronize_memory();
+    let region = Rectangle::new(
+        rect.x / bytes_per_pixel,
+        rect.y,
+        rect.width / bytes_per_pixel,
+        rect.height,
+    );
+    target
+        .set_data_linear_region(data, layer, level, region)
+        .then_some((target, was_gpu_modified))
+}
+
+/// Drop what the GPU wrote to buffers inside of a destination GPU VA range that is
+/// about to be fully overwritten, without reading it back. *Partially* overlapping
+/// textures are still flushed, as they are invalidated as a whole afterwards, while
+/// those that are completely enclosed inside the overwritten region are skipped.
+fn discard_overwritten_caches_timed<R: Renderer>(
     mm: &crate::memory::MemoryManager,
     gpu_va: u64,
     size: u64,
@@ -1319,12 +1850,21 @@ fn flush_gpu_va_caches_partial_tex_timed<R: Renderer>(
     }
     let mut buf_ns = 0u64;
     let mut tex_ns = 0u64;
-    let range = mm.get_physical_regions(gpu_va, size);
+    let range = translate_range(mm, gpu_va, size);
     for i in 0..range.count() {
         let sub = range.get_sub_range(i);
         if sub.address() != PTE_UNMAPPED {
             let t0 = timed.then(std::time::Instant::now);
-            buffer_cache.flush_range(sub.address(), sub.size());
+            let sub_end = sub.address().saturating_add(sub.size());
+            for buffer in buffer_cache.find_physical_buffer_overlaps(sub.address(), sub.size()) {
+                // Older writes through other mappings must not replace the new data later.
+                buffer.copy_from_dependant_virtual_buffers();
+                let start = sub.address().max(buffer.address());
+                let end = sub_end.min(buffer.end_address());
+                if start < end {
+                    buffer.clear_modified(start, end - start);
+                }
+            }
             if let Some(t) = t0 {
                 buf_ns = buf_ns.saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(0));
             }
@@ -1354,7 +1894,7 @@ fn flush_gpu_va_caches_timed<R: Renderer>(
     }
     let mut buf_ns = 0u64;
     let mut tex_ns = 0u64;
-    let range = mm.get_physical_regions(gpu_va, size);
+    let range = translate_range(mm, gpu_va, size);
     for i in 0..range.count() {
         let sub = range.get_sub_range(i);
         if sub.address() != PTE_UNMAPPED {
@@ -1385,17 +1925,8 @@ fn flush_gpu_va_caches<R: Renderer>(
     let _ = flush_gpu_va_caches_timed(mm, gpu_va, size, buffer_cache, texture_cache, false);
 }
 
-/// Flush only overlapping GPU-modified textures for a GPU VA range.
-fn flush_texture_range_gpu_va<R: Renderer>(
-    mm: &crate::memory::MemoryManager,
-    gpu_va: u64,
-    size: u64,
-    texture_cache: &TextureCache<R>,
-) {
-    if size == 0 {
-        return;
-    }
-    let range = mm.get_physical_regions(gpu_va, size);
+/// Flush only GPU-modified textures overlapping a translated range.
+fn flush_texture_range<R: Renderer>(range: &MultiRange, texture_cache: &TextureCache<R>) {
     for i in 0..range.count() {
         let sub = range.get_sub_range(i);
         if sub.address() != PTE_UNMAPPED {
@@ -1405,46 +1936,111 @@ fn flush_texture_range_gpu_va<R: Renderer>(
 }
 
 /// Invalidate cached buffers and textures overlapping a GPU VA range after a
-/// CPU-side DMA write into guest memory.
+/// CPU-side DMA write into guest memory, and record the write.
 fn invalidate_gpu_va_caches<R: Renderer>(
     mm: &crate::memory::MemoryManager,
     gpu_va: u64,
     size: u64,
     buffer_cache: &mut BufferCache,
     texture_cache: &TextureCache<R>,
+    guest_writes: &GuestWriteJournal,
 ) {
     if size == 0 {
         return;
     }
     texture_cache.invalidate_sparse_va_range(gpu_va, size);
-    let range = mm.get_physical_regions(gpu_va, size);
+    let range = translate_range(mm, gpu_va, size);
     for i in 0..range.count() {
         let sub = range.get_sub_range(i);
         if sub.address() != PTE_UNMAPPED {
             buffer_cache.force_dirty_range(sub.address(), sub.size());
             texture_cache.invalidate_overlapping_range(sub.address(), sub.size());
+            guest_writes.record(sub.address(), sub.size());
         }
     }
 }
 
-/// Invalidate only overlapping cached textures for a GPU VA range.
-fn invalidate_texture_range_gpu_va<R: Renderer>(
+/// Like [`invalidate_gpu_va_caches`], but leaves out the textures that overlap the range,
+/// for writes that those have got already.
+fn invalidate_gpu_va_buffers<R: Renderer>(
     mm: &crate::memory::MemoryManager,
     gpu_va: u64,
     size: u64,
+    buffer_cache: &mut BufferCache,
     texture_cache: &TextureCache<R>,
+    guest_writes: &GuestWriteJournal,
 ) {
     if size == 0 {
         return;
     }
+    // Sparse textures have their own copy of the data.
     texture_cache.invalidate_sparse_va_range(gpu_va, size);
-    let range = mm.get_physical_regions(gpu_va, size);
+    let range = translate_range(mm, gpu_va, size);
+    for i in 0..range.count() {
+        let sub = range.get_sub_range(i);
+        if sub.address() != PTE_UNMAPPED {
+            buffer_cache.force_dirty_range(sub.address(), sub.size());
+            guest_writes.record(sub.address(), sub.size());
+        }
+    }
+}
+
+/// Invalidate only cached textures overlapping a translated range.
+fn invalidate_texture_range<R: Renderer>(range: &MultiRange, texture_cache: &TextureCache<R>) {
     for i in 0..range.count() {
         let sub = range.get_sub_range(i);
         if sub.address() != PTE_UNMAPPED {
             texture_cache.invalidate_overlapping_range(sub.address(), sub.size());
         }
     }
+}
+
+/// Make `target` ready for an upload that replaces all of one of its levels.
+fn prepare_upload<R: Renderer>(target: &Texture<R>) {
+    if has_single_level_and_layer(&target.info()) {
+        target.reprotect_without_upload();
+    } else {
+        // The other levels have to be up to date too, as all of the texture counts as
+        // modified by the GPU afterwards.
+        target.synchronize_memory();
+    }
+}
+
+fn has_single_level_and_layer(info: &TextureInfo) -> bool {
+    info.levels == 1 && info.get_layers() == 1
+}
+
+/// Size of a level of a texture in pixels, and in blocks.
+fn level_size(info: &TextureInfo, level: i32) -> (i32, i32, i32, i32) {
+    let width = (info.width >> level).max(1);
+    let height = (info.height >> level).max(1);
+    (
+        width,
+        height,
+        div_round_up_i32(width, i32::from(info.format_info.block_width)),
+        div_round_up_i32(height, i32::from(info.format_info.block_height)),
+    )
+}
+
+/// Whether a copy with a component remap writes to all components of the destination.
+fn writes_all_components(state: &DmaClassState, src_components: i32, dst_components: i32) -> bool {
+    let components = [
+        state.set_remap_components_dst_x(),
+        state.set_remap_components_dst_y(),
+        state.set_remap_components_dst_z(),
+        state.set_remap_components_dst_w(),
+    ];
+    components[..dst_components as usize]
+        .iter()
+        .all(|component| match component {
+            SetRemapComponentsDst::SrcX
+            | SetRemapComponentsDst::ConstA
+            | SetRemapComponentsDst::ConstB => true,
+            SetRemapComponentsDst::SrcY => src_components > 1,
+            SetRemapComponentsDst::SrcZ => src_components > 2,
+            SetRemapComponentsDst::SrcW => src_components > 3,
+            SetRemapComponentsDst::NoWrite => false,
+        })
 }
 
 /// Determines if a buffer-to-texture region covers the entirety of a texture.
@@ -1780,12 +2376,15 @@ fn fill_typed<T: Copy>(
 /// `convert_gob_linear_to_block_linear_address` only permutes bits `4..=8`
 /// (within each 512-byte GOB), so we bulk-read the aligned source GOB range
 /// once, permute 16-byte chunks in memory, and perform a single `mm.write`.
+///
+/// The read only has to be `tracked` if the caller did not flush these GOBs before.
 fn copy_gob_block_linear_to_linear(
     mm: &crate::memory::MemoryManager,
     src_gpu_va: u64,
     dst_gpu_va: u64,
     size: u64,
     ampere_gob: bool,
+    tracked: bool,
 ) {
     if size == 0 {
         return;
@@ -1794,7 +2393,7 @@ fn copy_gob_block_linear_to_linear(
     let src_gob_end = (src_gpu_va.saturating_add(size).saturating_add(0x1ff)) & !0x1ff;
     let src_len = (src_gob_end - src_gob_start) as usize;
     let mut src_scratch = DmaScratch::take(&DMA_SRC_SCRATCH, src_len);
-    mm.read_bytes_into(src_gob_start, src_scratch.as_mut_slice(src_len), true);
+    mm.read_bytes_into(src_gob_start, src_scratch.as_mut_slice(src_len), tracked);
     let src_span = src_scratch.as_slice(src_len);
     // Every byte is overwritten below, as the source covers whole GOBs.
     let mut dst_scratch = DmaScratch::take(&DMA_DST_SCRATCH, size as usize);
@@ -1832,12 +2431,15 @@ fn copy_gob_block_linear_to_linear(
 ///
 /// Bulk-reads the linear source once, permutes within 512-byte GOBs in memory,
 /// and performs a single `mm.write` to the aligned destination GOB range.
+///
+/// The read only has to be `tracked` if the caller did not flush the source before.
 fn copy_gob_linear_to_block_linear(
     mm: &crate::memory::MemoryManager,
     src_gpu_va: u64,
     dst_gpu_va: u64,
     size: u64,
     ampere_gob: bool,
+    tracked: bool,
 ) {
     if size == 0 {
         return;
@@ -1846,7 +2448,7 @@ fn copy_gob_linear_to_block_linear(
     let dst_gob_end = (dst_gpu_va.saturating_add(size).saturating_add(0x1ff)) & !0x1ff;
     let dst_gob_len = (dst_gob_end - dst_gob_start) as usize;
     let mut src_scratch = DmaScratch::take(&DMA_SRC_SCRATCH, size as usize);
-    mm.read_bytes_into(src_gpu_va, src_scratch.as_mut_slice(size as usize), true);
+    mm.read_bytes_into(src_gpu_va, src_scratch.as_mut_slice(size as usize), tracked);
     let src_span = src_scratch.as_slice(size as usize);
     let mut dst_scratch = DmaScratch::take(&DMA_DST_SCRATCH, dst_gob_len);
     let dst_buf = dst_scratch.as_mut_slice(dst_gob_len);
@@ -2243,11 +2845,14 @@ mod tests {
         engine.state.state_mut().line_count = 1;
 
         // LaunchDma with DataTransferType=NonPipelined (2) | SrcLinear | DstLinear.
-        engine.dma_copy(2 | (1 << 7) | (1 << 8), None);
+        let generation = crate::memory::buffer::global_force_dirty_gen();
+        engine.write(LAUNCH_DMA_OFFSET, 2 | (1 << 7) | (1 << 8));
 
         // Verify data was copied.
         let result = mm.get_span(0x2000, 8, false);
         assert_eq!(&result, &[0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44]);
+        // There may be handles in it that were read before.
+        assert!(crate::memory::buffer::global_force_dirty_gen() > generation);
     }
 
     #[test]
@@ -2365,5 +2970,1465 @@ mod tests {
             !is_texture_copy_complete(&tex, false, 4, 0, 64, 64),
             "non-zero region_z slice copies must not overwrite slice 0"
         );
+    }
+
+    /// Repeated copies of a linear picture to a block-linear texture, as games do for
+    /// every frame of a video.
+    mod whole_uploads {
+        use super::*;
+        use crate::engine::gpfifo::gpfifo_device::GPFifoDevice;
+        use crate::gpu_context::tests::{MockRenderer, make_test_gpu_context};
+        use crate::image::texture_group::TextureGroup;
+        use crate::image::{FormatInfo, TextureInfo, TextureSearchFlags};
+        use crate::memory::buffer::tests::CountedMemory;
+        use crate::memory::buffer::tests_support::make_test_deps;
+        use crate::memory::physical_memory::tests::make_test_physical_memory;
+        use crate::memory::{PhysicalMemory, PteKind};
+        use ryujinx_graphics_gal::{Format, Target};
+        use ryujinx_memory::range::MultiRange;
+
+        const SRC: u64 = 0x1000;
+        const DST: u64 = 0x4000;
+        const WIDTH: u32 = 64;
+        const HEIGHT: u32 = 16;
+        const SIZE: usize = (WIDTH * HEIGHT) as usize;
+
+        struct Fixture {
+            engine: DmaClass<MockRenderer>,
+            phys: Arc<PhysicalMemory>,
+            buffers: BufferCache,
+            textures: TextureCache<MockRenderer>,
+            target: Arc<crate::image::texture::Texture<MockRenderer>>,
+        }
+
+        impl Fixture {
+            fn new() -> Self {
+                Self::with_memory(Arc::new(make_test_physical_memory(0x10000)))
+            }
+
+            fn with_memory(phys: Arc<PhysicalMemory>) -> Self {
+                let ctx = Arc::new(make_test_gpu_context());
+                ctx.set_gpu_thread();
+                let mm = crate::memory::MemoryManager::new(Box::new(Arc::clone(&phys)));
+                mm.map(0x1000, 0x1000, 0xF000, PteKind::Pitch);
+                let channel = Arc::new(GpuChannel::new(Arc::new(GPFifoDevice::new())));
+                channel.bind_memory(Arc::new(mm));
+
+                let (renderer, buffer_phys, buffer_ctx) = make_test_deps(0x10000);
+                let buffers = BufferCache::new(renderer, buffer_phys, buffer_ctx);
+                let mut textures = TextureCache::new(Arc::clone(&ctx), Arc::clone(&phys));
+                let info = TextureInfo {
+                    gpu_address: DST,
+                    width: WIDTH as i32,
+                    height: HEIGHT as i32,
+                    depth_or_layers: 1,
+                    levels: 1,
+                    samples_in_x: 1,
+                    samples_in_y: 1,
+                    gob_blocks_in_y: 1,
+                    gob_blocks_in_z: 1,
+                    gob_blocks_in_tile_x: 1,
+                    target: Target::Texture2D,
+                    format_info: FormatInfo::new(Format::R8Unorm, 1, 1, 1, 1),
+                    ..TextureInfo::default()
+                };
+                let target = textures
+                    .find_or_create_texture(
+                        DST,
+                        info,
+                        TextureSearchFlags::FOR_COPY | TextureSearchFlags::DISCARD_DATA,
+                        Some(MultiRange::single(DST, SIZE as u64)),
+                        0,
+                    )
+                    .expect("target");
+
+                let mut engine = DmaClass::new(ctx, channel);
+                let state = engine.state.state_mut();
+                state.offset_in_lower = SRC as u32;
+                state.offset_out_lower = DST as u32;
+                state.pitch_in = WIDTH;
+                state.line_length_in = WIDTH;
+                state.line_count = HEIGHT;
+                state.set_dst_width = WIDTH;
+                state.set_dst_height = HEIGHT;
+                state.set_dst_depth = 1;
+                Self {
+                    engine,
+                    phys,
+                    buffers,
+                    textures,
+                    target,
+                }
+            }
+
+            /// Copies a picture that only consists of `value`. Returns whether it was
+            /// uploaded.
+            fn copy(&mut self, value: u8) -> bool {
+                const MARKER: u8 = 0xEE;
+                self.phys.write_untracked(SRC, &[value; SIZE]);
+                let before = self.content();
+                self.set_content(MARKER);
+                self.engine.dma_copy(
+                    2 | (1 << 7) | (1 << 9),
+                    Some((&mut self.buffers, &mut self.textures)),
+                );
+                let uploaded = self.content() != MARKER;
+                if !uploaded {
+                    self.set_content(before);
+                }
+                assert_eq!(self.content(), value, "shows the right picture");
+                uploaded
+            }
+
+            fn content(&self) -> u8 {
+                self.target.with_host_texture(|host| {
+                    let data = host.expect("host").get_data();
+                    // Nothing was uploaded to a new texture yet.
+                    data.get(SIZE / 2).copied().unwrap_or(0)
+                })
+            }
+
+            fn set_content(&self, value: u8) {
+                self.target
+                    .with_host_texture(|host| host.expect("host").set_data(vec![value; SIZE]));
+            }
+        }
+
+        #[test]
+        fn the_same_picture_is_only_uploaded_once() {
+            let mut f = Fixture::new();
+            assert!(f.copy(1));
+            assert!(f.target.is_gpu_modified());
+            assert!(!f.copy(1));
+            assert!(!f.copy(1));
+            // Also if there were others in between.
+            assert!(f.copy(2));
+            assert!(f.copy(1));
+            assert!(!f.copy(1));
+        }
+
+        /// Copies the pictures one after the other, and returns which were uploaded.
+        fn copy_all(f: &mut Fixture, values: impl IntoIterator<Item = u8>) -> Vec<bool> {
+            values.into_iter().map(|value| f.copy(value)).collect()
+        }
+
+        /// Nothing of a picture is copied unless it is uploaded, and it is copied once if
+        /// it is.
+        #[test]
+        fn repeated_pictures_are_compared_in_place() {
+            use std::sync::atomic::Ordering::Relaxed;
+
+            let memory = CountedMemory::new(0x10000);
+            let mut f = Fixture::with_memory(Arc::clone(&memory.phys));
+            let mut copied = |value: u8| {
+                let before = memory.bytes_read.load(Relaxed);
+                let uploaded = f.copy(value);
+                let bytes = memory.bytes_read.load(Relaxed) - before;
+                assert_eq!(bytes, if uploaded { SIZE as u64 } else { 0 });
+                uploaded
+            };
+            assert!(copied(1));
+            assert!(!copied(1));
+            assert!(!copied(1));
+            assert!(copied(2));
+            assert!(!copied(2));
+
+            // Without direct access to guest memory, the copy is compared instead.
+            memory.has_backing.store(false, Relaxed);
+            let before = memory.bytes_read.load(Relaxed);
+            assert!(!f.copy(2));
+            assert!(memory.bytes_read.load(Relaxed) > before);
+            assert!(f.copy(3));
+            assert!(!f.copy(3));
+        }
+
+        /// A video that changes with every frame is not hashed for long, and one that
+        /// stays the same is still noticed after that.
+        #[test]
+        fn pictures_that_keep_changing_are_not_hashed() {
+            for has_backing in [false, true] {
+                let memory = CountedMemory::new(0x10000);
+                let flag = &memory.has_backing;
+                flag.store(has_backing, std::sync::atomic::Ordering::Relaxed);
+                let mut f = Fixture::with_memory(Arc::clone(&memory.phys));
+                assert_eq!(copy_all(&mut f, 0..10), [true; 10]);
+                assert!(f.target.wants_whole_upload_hash());
+                assert_eq!(copy_all(&mut f, 10..100), [true; 90]);
+                assert!(!f.target.wants_whole_upload_hash());
+
+                // The first repetition has to be uploaded, as nothing is known about the
+                // picture before it.
+                assert_eq!(copy_all(&mut f, [99; 4]), [true, false, false, false]);
+
+                // Showing each picture twice from then on costs nothing extra.
+                let twice = (100..150).flat_map(|value| [value; 2]);
+                let expected = [true, false].repeat(50);
+                assert_eq!(copy_all(&mut f, twice), expected);
+            }
+        }
+
+        /// Not even if a single byte is different.
+        #[test]
+        fn small_changes_are_not_mistaken_for_repetitions() {
+            let memory = CountedMemory::new(0x10000);
+            let mut f = Fixture::with_memory(Arc::clone(&memory.phys));
+            assert!(f.copy(1));
+            assert!(!f.copy(1));
+            for position in [0, 1, SIZE / 2 + 7, SIZE - 1] {
+                let mut picture = [1; SIZE];
+                picture[position] = 2;
+                f.phys.write_untracked(SRC, &picture);
+                f.engine.dma_copy(
+                    2 | (1 << 7) | (1 << 9),
+                    Some((&mut f.buffers, &mut f.textures)),
+                );
+                let shown = f.target.with_host_texture(|host| host.unwrap().get_data());
+                assert!(shown == picture, "byte {position}");
+            }
+        }
+
+        /// The picture without the padding is uploaded directly, which guest memory at the
+        /// destination does not get then.
+        #[test]
+        fn rows_with_padding_are_uploaded_too() {
+            for pitch in [WIDTH, WIDTH + 1, 128, 256] {
+                let mut f = Fixture::new();
+                let picture: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
+                f.phys
+                    .write_untracked(SRC, &vec![0xEE; (pitch * HEIGHT) as usize]);
+                for (y, row) in (0u64..).zip(picture.chunks_exact(WIDTH as usize)) {
+                    f.phys.write_untracked(SRC + y * u64::from(pitch), row);
+                }
+                f.engine.state.state_mut().pitch_in = pitch;
+
+                f.engine.dma_copy(
+                    2 | (1 << 7) | (1 << 9),
+                    Some((&mut f.buffers, &mut f.textures)),
+                );
+                let shown = f.target.with_host_texture(|host| host.unwrap().get_data());
+                assert!(shown == picture, "pitch {pitch}");
+                assert!(f.target.is_gpu_modified());
+                assert_eq!(f.phys.get_span(DST, SIZE, false), [0; SIZE]);
+            }
+        }
+
+        #[test]
+        fn a_target_that_was_written_since_is_uploaded_again() {
+            let mut f = Fixture::new();
+            assert!(f.copy(1));
+
+            // By a copy, or an image store.
+            f.set_content(9);
+            f.target.signal_modified();
+            assert!(f.copy(1));
+            // Is not signalled for other textures that are modified already.
+            f.set_content(9);
+            f.target.signal_modified_bindless();
+            assert!(f.copy(1));
+            assert!(!f.copy(1));
+
+            // Draws do not signal anything while it is a render target.
+            f.target.signal_modifying(true);
+            assert!(f.copy(1));
+            assert!(f.copy(1));
+            f.set_content(9);
+            f.target.signal_modifying(false);
+            assert!(f.copy(1));
+            assert!(!f.copy(1));
+        }
+
+        #[test]
+        fn a_target_that_the_guest_wrote_since_is_uploaded_again() {
+            let mut f = Fixture::new();
+            assert!(f.copy(1));
+            assert!(!f.copy(1));
+
+            // Whether the write was loaded in the meantime or not.
+            for load in [false, true] {
+                f.phys.write_untracked(DST, &[7; SIZE]);
+                f.target.with_group(TextureGroup::signal_all_dirty);
+                if load {
+                    f.target.synchronize_memory();
+                }
+                assert!(f.copy(1), "load={load}");
+                assert!(!f.copy(1), "load={load}");
+            }
+        }
+    }
+
+    #[test]
+    fn dma_block_linear_to_linear_uses_gpu_copy_for_mip_and_array_slice() {
+        use self::gpu_data::recording::DataCall;
+        use self::gpu_data::{DST, Fixture, HEIGHT, SRC, WIDTH, info, r8, take_calls};
+        use ryujinx_graphics_gal::Target;
+
+        const LAYERS: i32 = 2;
+        const LEVELS: i32 = 2;
+        for target in [Target::Texture2D, Target::Texture2DArray] {
+            let is_array = target == Target::Texture2DArray;
+            let texture_info = TextureInfo {
+                target,
+                levels: LEVELS,
+                depth_or_layers: if is_array { LAYERS } else { 1 },
+                ..info(SRC, WIDTH * 2, HEIGHT * 2, r8())
+            };
+            let size_info = texture_info.calculate_size_info(0);
+            assert!(SRC + size_info.total_size as u64 <= DST);
+
+            for layer in 0..texture_info.get_slices() {
+                for level in 0..LEVELS {
+                    let mut f = Fixture::new();
+                    let source = f.add_texture(texture_info);
+                    source.signal_modified();
+                    let slice = SRC
+                        + (layer * size_info.layer_size + size_info.get_mip_offset(level)) as u64;
+                    let (width, height) = ((WIDTH * 2) >> level, (HEIGHT * 2) >> level);
+                    let size = (width * height) as usize;
+
+                    f.copy_surface_to_rows(slice, width, height);
+                    let calls = take_calls(&source);
+                    let [DataCall::CopyToBuffer(range, from_layer, from_level, stride)] = calls[..]
+                    else {
+                        panic!("layer {layer}, level {level}: {calls:?}");
+                    };
+                    assert_eq!((from_layer, from_level, stride), (layer, level, width));
+                    let buffer = f
+                        .buffers
+                        .get_buffer(DST, size as u64, BufferStage::Copy, false);
+                    assert_eq!(range.handle, buffer.handle());
+                    assert_eq!(range.offset as u64, DST - buffer.address());
+                    assert_eq!(range.size as usize, size);
+                    // The guest gets the data with its first access.
+                    assert!(f.buffers.is_range_modified(DST, size as u64));
+                    assert_eq!(f.guest_data(DST, size), vec![0; size]);
+                }
+            }
+        }
+
+        // The layer may also be given separately from the address.
+        let mut f = Fixture::new();
+        let source = f.add_texture(TextureInfo {
+            target: Target::Texture2DArray,
+            depth_or_layers: LAYERS,
+            ..info(SRC, WIDTH, HEIGHT, r8())
+        });
+        source.signal_modified();
+        f.engine.state_mut().set_src_layer = 1;
+        f.copy_surface_to_rows(SRC, WIDTH, HEIGHT);
+        let calls = take_calls(&source);
+        assert!(
+            matches!(calls[..], [DataCall::CopyToBuffer(_, 1, 0, WIDTH)]),
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn dma_partial_linear_to_block_linear_only_uploads_the_subrect_if_there_is_a_texture() {
+        use self::gpu_data::recording::DataCall;
+        use self::gpu_data::{DST, Fixture, SRC, info, picture, take_calls};
+        use crate::image::FormatInfo;
+        use ryujinx_graphics_gal::{Format, Target};
+
+        const BPP: i32 = 4;
+        /// Bytes from one row of the source to the next, which leaves some padding.
+        const PITCH: i32 = 64;
+        /// What guest memory has around the rectangle.
+        const OLD: u8 = 0xEE;
+        let texture_info = TextureInfo {
+            target: Target::Texture2DArray,
+            depth_or_layers: 2,
+            levels: 2,
+            gob_blocks_in_y: 2,
+            ..info(
+                DST,
+                32,
+                32,
+                FormatInfo::new(Format::R8G8B8A8Unorm, 1, 1, BPP as u8, 4),
+            )
+        };
+        let size_info = texture_info.calculate_size_info(0);
+        let total_size = size_info.total_size as usize;
+        // In texels, with rows of several blocks.
+        let region = Rectangle::new(3, 5, 10, 11);
+        let rows = picture((PITCH * region.height) as usize);
+        let row_bytes = (region.width * BPP) as usize;
+        let tight_rows: Vec<u8> = rows
+            .chunks(PITCH as usize)
+            .flat_map(|row| &row[..row_bytes])
+            .copied()
+            .collect();
+
+        for (layer, level) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            let offset = layer * size_info.layer_size + size_info.get_mip_offset(level);
+            let rect = DmaSubrect {
+                surface_width: (32 >> level) * BPP,
+                gob_blocks_in_y: 2,
+                gob_blocks_in_z: 1,
+                x: region.x * BPP,
+                y: region.y,
+                width: region.width * BPP,
+                height: region.height,
+            };
+            let new_fixture = || {
+                let f = Fixture::new();
+                f.memory.phys.write_untracked(SRC, &rows);
+                f.memory.phys.write_untracked(DST, &vec![OLD; total_size]);
+                f
+            };
+            let mut expected = vec![OLD; total_size];
+            let mut calculator = OffsetCalculator::new_with_order(
+                rect.surface_width,
+                32 >> level,
+                0,
+                false,
+                rect.gob_blocks_in_y,
+                rect.gob_blocks_in_z,
+                1,
+                false,
+            );
+            for (y, row) in (rect.y..).zip(tight_rows.chunks(row_bytes)) {
+                calculator.set_y(y);
+                for (x, &byte) in (rect.x..).zip(row) {
+                    expected[(offset + calculator.get_offset(x)) as usize] = byte;
+                }
+            }
+
+            // Without a texture, only guest memory gets the rows.
+            let mut f = new_fixture();
+            f.copy_to_subrect(DST + offset as u64, 32 >> level, &rect, PITCH);
+            assert!(f.guest_data(DST, total_size) == expected);
+
+            // It does not matter whether the GPU drew to the texture before.
+            for is_drawn_to in [false, true] {
+                let mut f = new_fixture();
+                let target = f.add_texture(texture_info);
+                if is_drawn_to {
+                    target.signal_modified();
+                }
+
+                f.copy_to_subrect(DST + offset as u64, 32 >> level, &rect, PITCH);
+                assert_eq!(
+                    take_calls(&target),
+                    [DataCall::SetRegion(
+                        layer,
+                        level,
+                        region,
+                        tight_rows.clone()
+                    )]
+                );
+                // Guest memory gets the rows when the texture is flushed, which the deletion
+                // cache does before evicting it.
+                assert!(target.is_gpu_modified());
+                assert!(target.storage_texture().cache_node().is_some());
+                assert_eq!(f.buffer_reads(), 0);
+                assert!(f.guest_data(DST, total_size) == vec![OLD; total_size]);
+                // It has nothing that the texture would have to load.
+                target.synchronize_memory();
+                assert_eq!(take_calls(&target), []);
+            }
+        }
+    }
+
+    /// Copies where only the GPU has the latest data of the source or the destination.
+    mod gpu_data {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use ryujinx_common::configuration::DirtyHacks;
+        use ryujinx_graphics_gal::{BufferAccess, BufferHandle, BufferRange, Format, Target};
+
+        use self::recording::{DataCall, RecordingRenderer};
+        use super::*;
+        use crate::engine::gpfifo::gpfifo_device::GPFifoDevice;
+        use crate::graphics_config::GraphicsConfig;
+        use crate::image::{FormatInfo, TextureSearchFlags};
+        use crate::memory::PteKind;
+        use crate::memory::buffer::BufferRendererOps;
+        use crate::memory::buffer::tests::CountedMemory;
+        use crate::memory::buffer::tests_support::{MockContextOps, MockRendererOps};
+
+        /// Not at the start of a buffer, as those are aligned to pages.
+        pub(super) const SRC: u64 = 0x1400;
+        pub(super) const DST: u64 = 0x4400;
+        pub(super) const WIDTH: i32 = 64;
+        pub(super) const HEIGHT: i32 = 16;
+        const SIZE: usize = (WIDTH * HEIGHT) as usize;
+
+        /// Host buffers that count how often they are read back.
+        struct HostBuffers {
+            inner: MockRendererOps,
+            reads: AtomicU64,
+        }
+
+        impl BufferRendererOps for HostBuffers {
+            fn create_buffer(&self, size: i32, access: BufferAccess) -> BufferHandle {
+                self.inner.create_buffer(size, access)
+            }
+            fn create_buffer_sparse(&self, storages: &[BufferRange]) -> BufferHandle {
+                self.inner.create_buffer_sparse(storages)
+            }
+            fn delete_buffer(&self, buffer: BufferHandle) {
+                self.inner.delete_buffer(buffer);
+            }
+            fn set_buffer_data(&self, buffer: BufferHandle, offset: i32, data: &[u8]) {
+                self.inner.set_buffer_data(buffer, offset, data);
+            }
+            fn get_buffer_data(&self, buffer: BufferHandle, offset: i32, size: i32) -> Vec<u8> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                self.inner.get_buffer_data(buffer, offset, size)
+            }
+            fn copy_buffer(
+                &self,
+                src: BufferHandle,
+                dst: BufferHandle,
+                src_offset: i32,
+                dst_offset: i32,
+                size: i32,
+            ) {
+                self.inner
+                    .copy_buffer(src, dst, src_offset, dst_offset, size);
+            }
+            fn wait_sync(&self, sync_number: u64) {
+                self.inner.wait_sync(sync_number);
+            }
+            fn create_sync(&self, id: u64, strict: bool) {
+                self.inner.create_sync(id, strict);
+            }
+            fn background_context_action(&self, action: Box<dyn FnOnce() + Send>) {
+                self.inner.background_context_action(action);
+            }
+        }
+
+        /// Textures and buffers in the same guest memory, whose GPU addresses are the same
+        /// as the physical ones.
+        pub(super) struct Fixture {
+            pub(super) engine: DmaClass<RecordingRenderer>,
+            pub(super) memory: CountedMemory,
+            host_buffers: Arc<HostBuffers>,
+            pub(super) buffers: BufferCache,
+            textures: TextureCache<RecordingRenderer>,
+        }
+
+        impl Fixture {
+            pub(super) fn new() -> Self {
+                let memory = CountedMemory::new(0x10000);
+                let ctx = Arc::new(GpuContext::new(
+                    RecordingRenderer,
+                    GraphicsConfig::default(),
+                    DirtyHacks::default(),
+                ));
+                ctx.set_gpu_thread();
+                let mm = crate::memory::MemoryManager::new(Box::new(Arc::clone(&memory.phys)));
+                mm.map(0x1000, 0x1000, 0xF000, PteKind::Pitch);
+                let channel = Arc::new(GpuChannel::new(Arc::new(GPFifoDevice::new())));
+                channel.bind_memory(Arc::new(mm));
+
+                let host_buffers = Arc::new(HostBuffers {
+                    inner: MockRendererOps::new(),
+                    reads: AtomicU64::new(0),
+                });
+                let buffers = BufferCache::new(
+                    host_buffers.clone(),
+                    Arc::clone(&memory.phys),
+                    Arc::new(MockContextOps::new()),
+                );
+                let textures = TextureCache::new(Arc::clone(&ctx), Arc::clone(&memory.phys));
+                Self {
+                    engine: DmaClass::new(ctx, channel),
+                    memory,
+                    host_buffers,
+                    buffers,
+                    textures,
+                }
+            }
+
+            pub(super) fn add_texture(
+                &mut self,
+                info: TextureInfo,
+            ) -> Arc<Texture<RecordingRenderer>> {
+                let size = info.calculate_size_info(0).total_size as u64;
+                let texture = self
+                    .textures
+                    .find_or_create_texture(
+                        info.gpu_address,
+                        info,
+                        TextureSearchFlags::FOR_COPY | TextureSearchFlags::DISCARD_DATA,
+                        Some(MultiRange::single(info.gpu_address, size)),
+                        0,
+                    )
+                    .expect("texture");
+                // Everything that is uploaded from here on is because of a copy.
+                texture.synchronize_memory();
+                take_calls(&texture);
+                texture
+            }
+
+            /// Lets the GPU write `data` to a buffer, which guest memory does not get.
+            fn write_on_gpu(&mut self, address: u64, data: &[u8]) -> BufferRange {
+                let size = data.len() as u64;
+                self.buffers.create_buffer(address, size, BufferStage::Copy);
+                let buffer = self
+                    .buffers
+                    .get_buffer(address, size, BufferStage::Copy, true);
+                let offset = (address - buffer.address()) as i32;
+                self.host_buffers
+                    .set_buffer_data(buffer.handle(), offset, data);
+                BufferRange::new(buffer.handle(), offset, data.len() as i32)
+            }
+
+            pub(super) fn guest_data(&self, address: u64, size: usize) -> Vec<u8> {
+                self.memory.phys.get_span(address, size, false)
+            }
+
+            pub(super) fn buffer_reads(&self) -> u64 {
+                self.host_buffers.reads.load(Ordering::Relaxed)
+            }
+
+            /// Copies rows that are `pitch` bytes apart to a block-linear surface at `dst`
+            /// that they fill.
+            fn copy_to_surface(&mut self, dst: u64, row_bytes: i32, rows: i32, pitch: i32) {
+                let state = self.engine.state.state_mut();
+                state.offset_in_lower = SRC as u32;
+                state.offset_out_lower = dst as u32;
+                state.pitch_in = pitch as u32;
+                state.line_length_in = row_bytes as u32;
+                state.line_count = rows as u32;
+                state.set_dst_width = row_bytes as u32;
+                state.set_dst_height = rows as u32;
+                state.set_dst_depth = 1;
+                self.launch(CopyFlags::SRC_LINEAR);
+            }
+
+            /// Copies the block-linear surface at [`SRC`] to rows at [`DST`] that have no
+            /// padding.
+            fn copy_to_rows(&mut self) {
+                self.copy_surface_to_rows(SRC, WIDTH, HEIGHT);
+            }
+
+            /// Like [`Self::copy_to_rows`], but for a surface at `src` that has `rows` rows
+            /// of `row_bytes`.
+            pub(super) fn copy_surface_to_rows(&mut self, src: u64, row_bytes: i32, rows: i32) {
+                let state = self.engine.state.state_mut();
+                state.offset_in_lower = src as u32;
+                state.offset_out_lower = DST as u32;
+                state.pitch_out = row_bytes as u32;
+                state.line_length_in = row_bytes as u32;
+                state.line_count = rows as u32;
+                state.set_src_width = row_bytes as u32;
+                state.set_src_height = rows as u32;
+                state.set_src_depth = 1;
+                self.launch(CopyFlags::DST_LINEAR);
+            }
+
+            /// Copies rows that are `pitch` bytes apart to the part `rect` of a block-linear
+            /// surface at `dst` that has `rows` rows.
+            pub(super) fn copy_to_subrect(
+                &mut self,
+                dst: u64,
+                rows: i32,
+                rect: &DmaSubrect,
+                pitch: i32,
+            ) {
+                let state = self.engine.state.state_mut();
+                state.offset_in_lower = SRC as u32;
+                state.offset_out_lower = dst as u32;
+                state.pitch_in = pitch as u32;
+                state.line_length_in = rect.width as u32;
+                state.line_count = rect.height as u32;
+                state.set_dst_block_size =
+                    (rect.gob_blocks_in_y.ilog2() << 4) | (rect.gob_blocks_in_z.ilog2() << 8);
+                state.set_dst_width = rect.surface_width as u32;
+                state.set_dst_height = rows as u32;
+                state.set_dst_depth = 1;
+                state.set_dst_origin = rect.x as u32 | ((rect.y as u32) << 16);
+                self.launch(CopyFlags::SRC_LINEAR);
+            }
+
+            pub(super) fn launch(&mut self, flags: CopyFlags) {
+                let flags = flags | CopyFlags::MULTI_LINE_ENABLE;
+                self.engine.dma_copy(
+                    2 | flags.bits() as i32,
+                    Some((&mut self.buffers, &mut self.textures)),
+                );
+            }
+        }
+
+        pub(super) fn take_calls(texture: &Texture<RecordingRenderer>) -> Vec<DataCall> {
+            texture.with_host_texture(|host| host.expect("host").take_calls())
+        }
+
+        pub(super) fn info(
+            address: u64,
+            width: i32,
+            height: i32,
+            format_info: FormatInfo,
+        ) -> TextureInfo {
+            TextureInfo {
+                gpu_address: address,
+                width,
+                height,
+                depth_or_layers: 1,
+                levels: 1,
+                samples_in_x: 1,
+                samples_in_y: 1,
+                gob_blocks_in_y: 1,
+                gob_blocks_in_z: 1,
+                gob_blocks_in_tile_x: 1,
+                target: Target::Texture2D,
+                format_info,
+                ..TextureInfo::default()
+            }
+        }
+
+        pub(super) fn r8() -> FormatInfo {
+            FormatInfo::new(Format::R8Unorm, 1, 1, 1, 1)
+        }
+
+        pub(super) fn picture(size: usize) -> Vec<u8> {
+            (0..size).map(|i| (i % 251) as u8).collect()
+        }
+
+        #[test]
+        fn rows_that_the_gpu_wrote_are_not_read_back_to_upload_them() {
+            for pitch in [WIDTH, 128] {
+                let mut f = Fixture::new();
+                let target = f.add_texture(info(DST, WIDTH, HEIGHT, r8()));
+                // The last row has no padding.
+                let size = (pitch * (HEIGHT - 1) + WIDTH) as usize;
+                let src = f.write_on_gpu(SRC, &picture(size));
+
+                f.copy_to_surface(DST, WIDTH, HEIGHT, pitch);
+                assert_eq!(
+                    take_calls(&target),
+                    [DataCall::CopyFromBuffer(src, 0, pitch)]
+                );
+                assert!(target.is_gpu_modified());
+                assert_eq!(f.buffer_reads(), 0);
+                // It is still up to the first access of the guest to get the data.
+                assert!(f.buffers.is_range_modified(SRC, size as u64));
+                assert_eq!(f.guest_data(SRC, size), vec![0; size]);
+            }
+        }
+
+        /// The buffer may not have the data yet, unlike guest memory.
+        #[test]
+        fn rows_that_the_guest_wrote_are_uploaded_from_guest_memory() {
+            let mut f = Fixture::new();
+            let target = f.add_texture(info(DST, WIDTH, HEIGHT, r8()));
+            f.buffers.create_buffer(SRC, SIZE as u64, BufferStage::Copy);
+            f.memory.phys.write_untracked(SRC, &picture(SIZE));
+
+            f.copy_to_surface(DST, WIDTH, HEIGHT, WIDTH);
+            assert_eq!(take_calls(&target), [DataCall::Set(picture(SIZE))]);
+            assert!(target.is_gpu_modified());
+        }
+
+        #[test]
+        fn a_copy_that_fills_a_level_only_uploads_that() {
+            for on_gpu in [false, true] {
+                let mut f = Fixture::new();
+                let mut chain = info(DST, WIDTH * 2, HEIGHT * 2, r8());
+                chain.levels = 2;
+                let level = DST + chain.calculate_size_info(0).get_mip_offset(1) as u64;
+                let target = f.add_texture(chain);
+                let expected = if on_gpu {
+                    let src = f.write_on_gpu(SRC, &picture(SIZE));
+                    DataCall::CopyFromBuffer(src, 1, WIDTH)
+                } else {
+                    f.memory.phys.write_untracked(SRC, &picture(SIZE));
+                    DataCall::SetLevel(1, picture(SIZE))
+                };
+
+                f.copy_to_surface(level, WIDTH, HEIGHT, WIDTH);
+                assert_eq!(take_calls(&target).last(), Some(&expected));
+                assert!(target.is_gpu_modified());
+                assert_eq!(f.buffer_reads(), 0);
+            }
+        }
+
+        /// Those are copied as rows of blocks.
+        #[test]
+        fn compressed_textures_are_uploaded_too() {
+            const ROW_BYTES: i32 = 128;
+            const ROWS: i32 = 16;
+            let mut f = Fixture::new();
+            let bc1 = FormatInfo::new(Format::Bc1RgbaUnorm, 4, 4, 8, 4);
+            let target = f.add_texture(info(DST, 64, 64, bc1));
+            let blocks = picture((ROW_BYTES * ROWS) as usize);
+            f.memory.phys.write_untracked(SRC, &blocks);
+
+            f.copy_to_surface(DST, ROW_BYTES, ROWS, ROW_BYTES);
+            assert_eq!(take_calls(&target), [DataCall::Set(blocks)]);
+            assert!(target.is_gpu_modified());
+        }
+
+        #[test]
+        fn readbacks_go_to_a_buffer() {
+            let mut f = Fixture::new();
+            let source = f.add_texture(info(SRC, WIDTH, HEIGHT, r8()));
+            source.signal_modified();
+
+            f.copy_to_rows();
+            let calls = take_calls(&source);
+            let [DataCall::CopyToBuffer(range, 0, 0, WIDTH)] = calls[..] else {
+                panic!("{calls:?}");
+            };
+            let buffer = f
+                .buffers
+                .get_buffer(DST, SIZE as u64, BufferStage::Copy, false);
+            assert_eq!(range.handle, buffer.handle());
+            assert_eq!(range.offset as u64, DST - buffer.address());
+            assert_eq!(range.size as usize, SIZE);
+            assert!(f.buffers.is_range_modified(DST, SIZE as u64));
+            // Which would have to be read back separately.
+            assert!(!f.textures.has_overlap_range(DST, SIZE as u64));
+        }
+
+        /// The other rows may be needed by the next copy, so that is not a slice to copy.
+        #[test]
+        fn readbacks_of_a_part_get_the_data_from_the_texture() {
+            const ROWS: usize = 8;
+            let mut f = Fixture::new();
+            let source = f.add_texture(info(SRC, WIDTH, HEIGHT, r8()));
+            source.with_host_texture(|host| host.expect("host").set_data(picture(SIZE)));
+            source.signal_modified();
+            f.copy_to_rows();
+            assert_eq!(f.guest_data(DST, SIZE), vec![0; SIZE]);
+            f.buffers.flush_range(DST, SIZE as u64);
+            take_calls(&source);
+
+            f.engine.state.state_mut().line_count = ROWS as u32;
+            f.launch(CopyFlags::DST_LINEAR);
+            let calls = take_calls(&source);
+            assert!(
+                !calls
+                    .iter()
+                    .any(|call| matches!(call, DataCall::CopyToBuffer(..))),
+                "{calls:?}"
+            );
+            let size = ROWS * WIDTH as usize;
+            assert_eq!(f.guest_data(DST, size), picture(size));
+        }
+
+        #[test]
+        fn readbacks_update_the_linear_texture_that_is_there() {
+            let mut f = Fixture::new();
+            let source = f.add_texture(info(SRC, WIDTH, HEIGHT, r8()));
+            let target = f.add_texture(TextureInfo {
+                is_linear: true,
+                stride: WIDTH,
+                ..info(DST, WIDTH, HEIGHT, r8())
+            });
+            source.with_host_texture(|host| host.expect("host").set_data(picture(SIZE)));
+            source.signal_modified();
+            take_calls(&source);
+
+            f.copy_to_rows();
+            assert_eq!(take_calls(&source), []);
+            let shown = target.with_host_texture(|host| host.expect("host").get_data());
+            assert_eq!(shown, picture(SIZE));
+            assert!(target.is_gpu_modified());
+            assert!(!f.buffers.is_range_modified(DST, SIZE as u64));
+        }
+
+        /// The texture does not have that yet, and must not replace it with older data.
+        #[test]
+        fn a_part_is_not_uploaded_directly_if_a_buffer_has_the_rest() {
+            const TEXTURE: u64 = 0x4000;
+            /// What the GPU wrote to is tracked by page, so the rest is one of its own.
+            const REST: u64 = TEXTURE + 0x1000;
+            const LENGTH: i32 = 128;
+            const ROWS: i32 = 64;
+            let mut f = Fixture::new();
+            let target = f.add_texture(info(TEXTURE, LENGTH, ROWS, r8()));
+            f.write_on_gpu(REST, &[2; 0x1000]);
+            f.memory.phys.write_untracked(SRC, &[7; 0x1000]);
+
+            let rect = DmaSubrect {
+                surface_width: LENGTH,
+                gob_blocks_in_y: 1,
+                gob_blocks_in_z: 1,
+                x: 0,
+                y: 0,
+                width: LENGTH,
+                height: 8,
+            };
+            f.copy_to_subrect(TEXTURE, ROWS, &rect, LENGTH);
+            assert_eq!(take_calls(&target), []);
+            assert!(!target.is_gpu_modified());
+            assert_eq!(f.guest_data(TEXTURE, 1024), [7; 1024]);
+            assert!(f.buffers.is_range_modified(REST, 0x1000));
+        }
+
+        /// The start of the target is that of the texture, but the rest of it is not.
+        #[test]
+        fn a_part_that_is_mapped_elsewhere_is_not_uploaded_to_the_texture() {
+            const TEXTURE: u64 = 0x4000;
+            const ELSEWHERE: u64 = 0x9000;
+            /// Two pages.
+            const LENGTH: i32 = 128;
+            const ROWS: i32 = 64;
+            /// Where the GPU does not have anything else.
+            const VA: u64 = 0x4_0000;
+            let mut f = Fixture::new();
+            let target = f.add_texture(info(TEXTURE, LENGTH, ROWS, r8()));
+            f.memory.phys.write_untracked(SRC, &[7; 0x1000]);
+            let mm = f.engine.channel.memory_manager().expect("memory manager");
+            mm.map(TEXTURE, VA, 0x1000, PteKind::Pitch);
+            mm.map(ELSEWHERE, VA + 0x1000, 0x1000, PteKind::Pitch);
+
+            let rect = DmaSubrect {
+                surface_width: LENGTH,
+                gob_blocks_in_y: 1,
+                gob_blocks_in_z: 1,
+                x: 0,
+                y: ROWS / 2,
+                width: LENGTH,
+                height: 8,
+            };
+            f.copy_to_subrect(VA, ROWS, &rect, LENGTH);
+            assert_eq!(take_calls(&target), []);
+            assert_eq!(f.guest_data(ELSEWHERE, 1024), [7; 1024]);
+            assert_eq!(f.guest_data(TEXTURE + 0x1000, 1024), [0; 1024]);
+        }
+
+        /// Even if it is small.
+        #[test]
+        fn a_surface_that_is_overwritten_is_not_read() {
+            const OTHER: u64 = DST + 0x1000;
+            let mut f = Fixture::new();
+            f.buffers.create_buffer(DST, 0x1800, BufferStage::Copy);
+            f.write_on_gpu(DST, &[1; SIZE]);
+            f.write_on_gpu(OTHER, &[2; SIZE]);
+            f.memory.phys.write_untracked(SRC, &[7; SIZE]);
+
+            let before = f.memory.bytes_read.load(Ordering::Relaxed);
+            f.copy_to_surface(DST, WIDTH, HEIGHT, WIDTH);
+            let bytes_read = f.memory.bytes_read.load(Ordering::Relaxed) - before;
+            assert_eq!(bytes_read, SIZE as u64, "only the source");
+            assert_eq!(f.buffer_reads(), 0);
+            assert_eq!(f.guest_data(DST, SIZE), [7; SIZE]);
+            assert!(!f.buffers.is_range_modified(DST, SIZE as u64));
+            // What the GPU wrote elsewhere is not lost.
+            assert!(f.buffers.is_range_modified(OTHER, SIZE as u64));
+        }
+
+        #[test]
+        fn components_that_are_not_written_are_kept() {
+            const DST: u64 = 0x8000;
+            /// Large enough to look at the GOBs that are written to.
+            const LENGTH: usize = 128;
+            const TEXELS: usize = LENGTH * LENGTH;
+            // One component to the first one of two, and none to the second.
+            const COMPONENTS: u32 = (SetRemapComponentsDst::SrcX as u32)
+                | ((SetRemapComponentsDst::NoWrite as u32) << 4)
+                | (1 << 24);
+            let mut f = Fixture::new();
+            f.memory.phys.write_untracked(SRC, &vec![7; TEXELS]);
+            f.memory.phys.write_untracked(DST, &vec![5; TEXELS * 2]);
+
+            let state = f.engine.state.state_mut();
+            state.set_remap_components = COMPONENTS;
+            state.offset_in_lower = SRC as u32;
+            state.offset_out_lower = DST as u32;
+            state.pitch_in = LENGTH as u32;
+            state.line_length_in = LENGTH as u32;
+            state.line_count = LENGTH as u32;
+            state.set_dst_width = LENGTH as u32;
+            state.set_dst_height = LENGTH as u32;
+            state.set_dst_depth = 1;
+            f.launch(CopyFlags::SRC_LINEAR | CopyFlags::REMAP_ENABLE);
+            assert!(f.guest_data(DST, TEXELS * 2) == [7, 5].repeat(TEXELS));
+        }
+
+        /// A renderer that keeps track of how its textures get their data.
+        pub(super) mod recording {
+            use std::sync::{Arc, Mutex};
+
+            use ryujinx_graphics_gal::{
+                AdvancedBlendDescriptor, AntiAliasing, BackendRenderer, BlendDescriptor,
+                BufferAccess, BufferAssignment, BufferHandle, BufferRange, Capabilities, ColorF,
+                CompareOp, CounterType, DepthMode, DepthTestDescriptor, Extents2D, Extents2DF,
+                Face, FrontFace, GraphicsDebugLevel, HardwareInfo, ImageArray, ImageCrop,
+                IndexType, LogicalOp, MultisampleDescriptor, Origin, Pipeline, PolygonMode,
+                PolygonModeMask, PrimitiveTopology, Rectangle, SamplerCreateInfo, ScalingFilter,
+                ScreenCaptureImageInfo, ShaderInfo, ShaderSource, ShaderStage,
+                StencilTestDescriptor, Texture, TextureArray, TextureCreateInfo, VSyncMode,
+                VertexAttribDescriptor, VertexBufferDescriptor, Viewport, Window,
+            };
+
+            use crate::gpu_context::tests::{MockCounterEvent, MockProgram, MockSampler};
+
+            #[derive(Clone, Debug, PartialEq, Eq)]
+            pub enum DataCall {
+                Set(Vec<u8>),
+                /// Level and data.
+                SetLevel(i32, Vec<u8>),
+                /// Buffer, level and stride.
+                CopyFromBuffer(BufferRange, i32, i32),
+                /// Buffer, layer, level and stride.
+                CopyToBuffer(BufferRange, i32, i32, i32),
+                /// Layer, level, region and data.
+                SetRegion(i32, i32, Rectangle<i32>, Vec<u8>),
+            }
+
+            #[derive(Default)]
+            struct Contents {
+                data: Vec<u8>,
+                calls: Vec<DataCall>,
+            }
+
+            pub struct RecordingTexture {
+                width: i32,
+                height: i32,
+                /// Shared with the views.
+                contents: Arc<Mutex<Contents>>,
+            }
+
+            impl RecordingTexture {
+                /// The calls since the last time.
+                pub fn take_calls(&self) -> Vec<DataCall> {
+                    std::mem::take(&mut self.contents.lock().unwrap().calls)
+                }
+
+                fn record(&self, call: DataCall) {
+                    self.contents.lock().unwrap().calls.push(call);
+                }
+            }
+
+            impl Texture for RecordingTexture {
+                fn width(&self) -> i32 {
+                    self.width
+                }
+                fn height(&self) -> i32 {
+                    self.height
+                }
+                fn copy_to(&self, dest: &Self, _first_layer: i32, _first_level: i32) {
+                    let data = self.get_data();
+                    dest.contents.lock().unwrap().data = data;
+                }
+                fn copy_to_layer(
+                    &self,
+                    _dest: &Self,
+                    _src_layer: i32,
+                    _dst_layer: i32,
+                    _src_level: i32,
+                    _dst_level: i32,
+                ) {
+                }
+                fn copy_to_region(
+                    &self,
+                    _dest: &Self,
+                    _src_region: Extents2D,
+                    _dst_region: Extents2D,
+                    _linear_filter: bool,
+                ) {
+                }
+                fn copy_to_buffer(&self, range: BufferRange, layer: i32, level: i32, stride: i32) {
+                    self.record(DataCall::CopyToBuffer(range, layer, level, stride));
+                }
+                fn supports_copy_from_buffer(&self) -> bool {
+                    true
+                }
+                fn copy_from_buffer(
+                    &self,
+                    src: BufferRange,
+                    _layer: i32,
+                    level: i32,
+                    row_stride: i32,
+                ) {
+                    self.record(DataCall::CopyFromBuffer(src, level, row_stride));
+                }
+                fn create_view(
+                    &self,
+                    info: TextureCreateInfo,
+                    _first_layer: i32,
+                    _first_level: i32,
+                ) -> Self {
+                    Self {
+                        width: info.width,
+                        height: info.height,
+                        contents: Arc::clone(&self.contents),
+                    }
+                }
+                fn get_data(&self) -> Vec<u8> {
+                    self.contents.lock().unwrap().data.clone()
+                }
+                fn get_data_layer_level(&self, _layer: i32, _level: i32) -> Vec<u8> {
+                    self.get_data()
+                }
+                fn set_data(&self, data: Vec<u8>) {
+                    self.contents.lock().unwrap().data.clone_from(&data);
+                    self.record(DataCall::Set(data));
+                }
+                fn set_data_layer_level(&self, data: Vec<u8>, _layer: i32, level: i32) {
+                    self.record(DataCall::SetLevel(level, data));
+                }
+                fn set_data_region(
+                    &self,
+                    data: Vec<u8>,
+                    layer: i32,
+                    level: i32,
+                    region: Rectangle<i32>,
+                ) {
+                    self.record(DataCall::SetRegion(layer, level, region, data));
+                }
+                fn set_storage(&self, _buffer: BufferRange) {}
+                fn release(&self) {}
+            }
+
+            pub struct RecordingRenderer;
+            pub struct RecordingPipeline;
+            pub struct RecordingWindow;
+            pub struct RecordingImageArray;
+            pub struct RecordingTextureArray;
+
+            impl Pipeline for RecordingPipeline {
+                type Texture = RecordingTexture;
+                type Sampler = MockSampler;
+                type Program = MockProgram;
+                type CounterEvent = MockCounterEvent;
+                type ImageArray = RecordingImageArray;
+                type TextureArray = RecordingTextureArray;
+
+                fn barrier(&self) {}
+                fn begin_transform_feedback(&self, _topology: PrimitiveTopology) {}
+                fn clear_buffer(&self, _dest: BufferHandle, _offset: i32, _size: i32, _value: u32) {
+                }
+                fn clear_render_target_color(
+                    &self,
+                    _index: i32,
+                    _layer: i32,
+                    _layer_count: i32,
+                    _component_mask: u32,
+                    _color: ColorF,
+                ) {
+                }
+                fn clear_render_target_depth_stencil(
+                    &self,
+                    _layer: i32,
+                    _layer_count: i32,
+                    _depth_value: f32,
+                    _depth_mask: bool,
+                    _stencil_value: i32,
+                    _stencil_mask: i32,
+                ) {
+                }
+                fn command_buffer_barrier(&self) {}
+                fn copy_buffer(
+                    &self,
+                    _src: BufferHandle,
+                    _dst: BufferHandle,
+                    _src_offset: i32,
+                    _dst_offset: i32,
+                    _size: i32,
+                ) {
+                }
+                fn dispatch_compute(&self, _groups_x: i32, _groups_y: i32, _groups_z: i32) {}
+                fn draw(
+                    &self,
+                    _vertex_count: i32,
+                    _instance_count: i32,
+                    _first_vertex: i32,
+                    _first_instance: i32,
+                ) {
+                }
+                fn draw_indexed(
+                    &self,
+                    _index_count: i32,
+                    _instance_count: i32,
+                    _first_index: i32,
+                    _first_vertex: i32,
+                    _first_instance: i32,
+                ) {
+                }
+                fn draw_indexed_indirect(&self, _indirect_buffer: BufferRange) {}
+                fn draw_indexed_indirect_count(
+                    &self,
+                    _indirect_buffer: BufferRange,
+                    _parameter_buffer: BufferRange,
+                    _max_draw_count: i32,
+                    _stride: i32,
+                ) {
+                }
+                fn draw_indirect(&self, _indirect_buffer: BufferRange) {}
+                fn draw_indirect_count(
+                    &self,
+                    _indirect_buffer: BufferRange,
+                    _parameter_buffer: BufferRange,
+                    _max_draw_count: i32,
+                    _stride: i32,
+                ) {
+                }
+                fn draw_texture(
+                    &self,
+                    _texture: &Self::Texture,
+                    _sampler: &Self::Sampler,
+                    _src_region: Extents2DF,
+                    _dst_region: Extents2DF,
+                ) {
+                }
+                fn end_transform_feedback(&self) {}
+                fn set_alpha_test(&self, _enable: bool, _reference: f32, _op: CompareOp) {}
+                fn set_blend_state_advanced(&self, _blend: AdvancedBlendDescriptor) {}
+                fn set_blend_state(&self, _index: i32, _blend: BlendDescriptor) {}
+                fn set_depth_bias(
+                    &self,
+                    _enables: PolygonModeMask,
+                    _factor: f32,
+                    _units: f32,
+                    _clamp: f32,
+                ) {
+                }
+                fn set_depth_clamp(&self, _clamp: bool) {}
+                fn set_depth_mode(&self, _mode: DepthMode) {}
+                fn set_depth_test(&self, _depth_test: DepthTestDescriptor) {}
+                fn set_face_culling(&self, _enable: bool, _face: Face) {}
+                fn set_front_face(&self, _front_face: FrontFace) {}
+                fn set_index_buffer(&self, _buffer: BufferRange, _index_type: IndexType) {}
+                fn set_image(&self, _stage: ShaderStage, _binding: i32, _texture: &Self::Texture) {}
+                fn set_image_array(
+                    &self,
+                    _stage: ShaderStage,
+                    _binding: i32,
+                    _array: &Self::ImageArray,
+                ) {
+                }
+                fn set_image_array_separate(
+                    &self,
+                    _stage: ShaderStage,
+                    _set_index: i32,
+                    _array: &Self::ImageArray,
+                ) {
+                }
+                fn set_line_parameters(&self, _width: f32, _smooth: bool) {}
+                fn set_logic_op_state(&self, _enable: bool, _op: LogicalOp) {}
+                fn set_multisample_state(&self, _multisample: MultisampleDescriptor) {}
+                fn set_patch_parameters(
+                    &self,
+                    _vertices: i32,
+                    _outer_level: &[f32],
+                    _inner_level: &[f32],
+                ) {
+                }
+                fn set_point_parameters(
+                    &self,
+                    _size: f32,
+                    _is_program_point_size: bool,
+                    _enable_point_sprite: bool,
+                    _origin: Origin,
+                ) {
+                }
+                fn set_polygon_mode(&self, _front_mode: PolygonMode, _back_mode: PolygonMode) {}
+                fn set_primitive_restart(&self, _enable: bool, _index: i32) {}
+                fn set_primitive_topology(&self, _topology: PrimitiveTopology) {}
+                fn set_program(&self, _program: &Self::Program) {}
+                fn set_rasterizer_discard(&self, _discard: bool) {}
+                fn set_render_target_color_masks(&self, _component_mask: &[u32]) {}
+                fn set_render_targets(
+                    &self,
+                    _colors: &[Option<&Self::Texture>],
+                    _depth_stencil: Option<&Self::Texture>,
+                ) {
+                }
+                fn set_scissors(&self, _regions: &[Rectangle<i32>]) {}
+                fn set_stencil_test(&self, _stencil_test: StencilTestDescriptor) {}
+                fn set_storage_buffers(&self, _buffers: &[BufferAssignment]) {}
+                fn set_texture_and_sampler(
+                    &self,
+                    _stage: ShaderStage,
+                    _binding: i32,
+                    _texture: &Self::Texture,
+                    _sampler: Option<&Self::Sampler>,
+                ) {
+                }
+                fn set_texture_array(
+                    &self,
+                    _stage: ShaderStage,
+                    _binding: i32,
+                    _array: &Self::TextureArray,
+                ) {
+                }
+                fn set_texture_array_separate(
+                    &self,
+                    _stage: ShaderStage,
+                    _set_index: i32,
+                    _array: &Self::TextureArray,
+                ) {
+                }
+                fn set_transform_feedback_buffers(&self, _buffers: &[BufferRange]) {}
+                fn set_uniform_buffers(&self, _buffers: &[BufferAssignment]) {}
+                fn set_user_clip_distance(&self, _index: i32, _enable_clip: bool) {}
+                fn set_vertex_attribs(&self, _vertex_attribs: &[VertexAttribDescriptor]) {}
+                fn set_vertex_buffers(&self, _vertex_buffers: &[VertexBufferDescriptor]) {}
+                fn set_viewports(&self, _viewports: &[Viewport]) {}
+                fn texture_barrier(&self) {}
+                fn texture_barrier_tiled(&self) {}
+                fn try_host_conditional_rendering_value(
+                    &self,
+                    _value: &Self::CounterEvent,
+                    _compare: u64,
+                    _is_equal: bool,
+                ) -> bool {
+                    false
+                }
+                fn try_host_conditional_rendering_event(
+                    &self,
+                    _value: &Self::CounterEvent,
+                    _compare: &Self::CounterEvent,
+                    _is_equal: bool,
+                ) -> bool {
+                    false
+                }
+                fn end_host_conditional_rendering(&self) {}
+            }
+
+            impl Window for RecordingWindow {
+                type Texture = RecordingTexture;
+
+                fn present(
+                    &self,
+                    _texture: &Self::Texture,
+                    _crop: ImageCrop,
+                    _swap_buffers: Box<dyn FnOnce() + Send>,
+                ) {
+                }
+                fn set_size(&self, _width: i32, _height: i32) {}
+                fn change_vsync_mode(&self, _mode: VSyncMode) {}
+                fn set_anti_aliasing(&self, _anti_aliasing: AntiAliasing) {}
+                fn set_scaling_filter(&self, _filter_type: ScalingFilter) {}
+                fn set_scaling_filter_level(&self, _level: f32) {}
+                fn set_color_space_passthrough(&self, _enabled: bool) {}
+            }
+
+            impl ImageArray for RecordingImageArray {
+                type Texture = RecordingTexture;
+                fn set_images(&self, _index: i32, _images: &[&Self::Texture]) {}
+            }
+
+            impl TextureArray for RecordingTextureArray {
+                type Texture = RecordingTexture;
+                type Sampler = MockSampler;
+                fn set_samplers(&self, _index: i32, _samplers: &[&Self::Sampler]) {}
+                fn set_textures(&self, _index: i32, _textures: &[&Self::Texture]) {}
+            }
+
+            impl BackendRenderer for RecordingRenderer {
+                type Pipeline = RecordingPipeline;
+                type Window = RecordingWindow;
+                type Texture = RecordingTexture;
+                type Program = MockProgram;
+                type Sampler = MockSampler;
+                type CounterEvent = MockCounterEvent;
+                type ImageArray = RecordingImageArray;
+                type TextureArray = RecordingTextureArray;
+                type InterruptAction = dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync;
+
+                fn prefer_threading(&self) -> bool {
+                    false
+                }
+                fn pipeline(&self) -> &Self::Pipeline {
+                    &RecordingPipeline
+                }
+                fn window(&self) -> &Self::Window {
+                    &RecordingWindow
+                }
+                fn program_count(&self) -> u32 {
+                    0
+                }
+                fn initialize(&mut self, _log_level: GraphicsDebugLevel) {}
+                fn background_context_action(
+                    &self,
+                    _action: Box<dyn FnOnce() + Send>,
+                    _always_background: bool,
+                ) {
+                }
+                fn create_buffer(&self, _size: i32, _access: BufferAccess) -> BufferHandle {
+                    BufferHandle::from_raw(0)
+                }
+                fn create_buffer_from_host(&self, _pointer: *const u8, _size: i32) -> BufferHandle {
+                    BufferHandle::from_raw(0)
+                }
+                fn create_buffer_sparse(&self, _storage_buffers: &[BufferRange]) -> BufferHandle {
+                    BufferHandle::from_raw(0)
+                }
+                fn create_image_array(&self, _size: i32, _is_buffer: bool) -> Self::ImageArray {
+                    RecordingImageArray
+                }
+                fn create_program(
+                    &self,
+                    _shaders: &[ShaderSource],
+                    _info: ShaderInfo,
+                ) -> Self::Program {
+                    MockProgram
+                }
+                fn create_sampler(&self, _info: SamplerCreateInfo) -> Self::Sampler {
+                    MockSampler
+                }
+                fn create_texture(&self, info: TextureCreateInfo) -> Self::Texture {
+                    RecordingTexture {
+                        width: info.width,
+                        height: info.height,
+                        contents: Arc::default(),
+                    }
+                }
+                fn create_texture_array(&self, _size: i32, _is_buffer: bool) -> Self::TextureArray {
+                    RecordingTextureArray
+                }
+                fn prepare_host_mapping(&self, _address: usize, _size: u64) -> bool {
+                    true
+                }
+                fn create_sync(&self, _id: u64, _strict: bool) {}
+                fn delete_buffer(&self, _buffer: BufferHandle) {}
+                fn get_buffer_data(
+                    &self,
+                    _buffer: BufferHandle,
+                    _offset: i32,
+                    _size: i32,
+                ) -> Vec<u8> {
+                    Vec::new()
+                }
+                fn get_capabilities(&self) -> Capabilities {
+                    Capabilities {
+                        supports_bc123_compression: true,
+                        ..Capabilities::default()
+                    }
+                }
+                fn get_current_sync(&self) -> u64 {
+                    0
+                }
+                fn get_hardware_info(&self) -> HardwareInfo {
+                    HardwareInfo {
+                        gpu_vendor: String::new(),
+                        gpu_model: String::new(),
+                        gpu_driver: String::new(),
+                    }
+                }
+                fn load_program_binary(
+                    &self,
+                    _program_binary: &[u8],
+                    _has_fragment_shader: bool,
+                    _info: ShaderInfo,
+                ) -> Self::Program {
+                    MockProgram
+                }
+                fn set_buffer_data(&self, _buffer: BufferHandle, _offset: i32, _data: &[u8]) {}
+                fn update_counters(&self) {}
+                fn pre_frame(&self) {}
+                fn report_counter(
+                    &self,
+                    _counter_type: CounterType,
+                    _divisor: f32,
+                    _host_reserved: bool,
+                ) -> Self::CounterEvent {
+                    MockCounterEvent
+                }
+                fn reset_counter(&self, _counter_type: CounterType) {}
+                fn wait_sync(&self, _id: u64) {}
+                fn set_interrupt_action(&self, _action: Box<Self::InterruptAction>) {}
+                fn screenshot(&self) -> Option<ScreenCaptureImageInfo> {
+                    None
+                }
+            }
+        }
     }
 }

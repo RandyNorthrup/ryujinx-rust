@@ -22,7 +22,7 @@ use crate::decoders::operand_enums::{
     AtomOp, BoolOp, ByteSel, DstFmt, FComp, IComp, IDstFmt, ISrcFmt, IntegerRound, LsSize, PMode,
     RoundMode, RoundMode2, SReg, ShflMode, VoteMode,
 };
-use crate::enums::ShaderStage;
+use crate::enums::{ShaderStage, TargetLanguage};
 use crate::instructions::inst_emit_alu_helper::get_pred_logical_op;
 use crate::instructions::inst_emit_conversion::{emit_f2f, emit_f2i, emit_i2f};
 use crate::instructions::inst_emit_float_comparison::get_fp_comparison;
@@ -40,7 +40,7 @@ use crate::ir::{
     Instruction, IoVariable, Operand, OperandType, RegisterType, StorageKind, register_consts,
 };
 use crate::translation::emitter_context::{
-    EmitterContext, IR_FALSE, IR_TRUE, const_f, const_val, register,
+    EmitterContext, Half2Flags, IR_FALSE, IR_TRUE, const_f, const_val, register,
 };
 
 use super::{
@@ -1232,25 +1232,38 @@ pub(crate) fn a_half_lanes(
     ]
 }
 
+/// A source of a packed half instruction, with its modifiers and its swizzle.
+type HalfSrc = (ASrc, i32);
+
+/// Whether the source at bit 32 is `B`, and the one at bit 64 `C`.
+const fn a_half_b_in_32(x: AmpereOp) -> bool {
+    matches!(x.form(), 1 | 4 | 5 | 6)
+}
+
+/// Decodes `A` and the sources at bits 32 and 64. `HADD2` and `HMUL2` have no third one.
+fn a_half_slots(context: &EmitterContext, x: AmpereOp) -> (HalfSrc, HalfSrc, HalfSrc) {
+    let (a, b, c) = a_alu_srcs(context, x, false, false, false);
+    let (mut slot32, slot64) = if a_half_b_in_32(x) { (b, c) } else { (c, b) };
+    if !matches!(slot32.kind, AKind::Imm) {
+        slot32 = slot32.with_mods(x.bit(63), x.bit(62));
+    }
+    (
+        (a.with_mods(x.bit(72), x.bit(73)), x.bits(74, 76)),
+        (slot32, x.bits(60, 62)),
+        (slot64.with_mods(x.bit(84), x.bit(83)), x.bits(81, 83)),
+    )
+}
+
 fn a_half_srcs(
     context: &mut EmitterContext,
     x: AmpereOp,
 ) -> ([Operand; 2], [Operand; 2], [Operand; 2]) {
-    let (mut a, b, c) = a_alu_srcs(context, x, false, false, false);
-    a = a.with_mods(x.bit(72), x.bit(73));
-    let b_in_32 = matches!(x.form(), 1 | 4 | 5 | 6);
-    let mut slot32 = if b_in_32 { b } else { c };
-    let mut slot64 = if b_in_32 { c } else { b };
-    if !matches!(slot32.kind, AKind::Imm) {
-        slot32 = slot32.with_mods(x.bit(63), x.bit(62));
-    }
-    slot64 = slot64.with_mods(x.bit(84), x.bit(83));
+    let (a, slot32, slot64) = a_half_slots(context, x);
+    let ha = a_half_lanes(context, a.0, a.1, false);
+    let h32 = a_half_lanes(context, slot32.0, slot32.1, false);
+    let h64 = a_half_lanes(context, slot64.0, slot64.1, false);
 
-    let ha = a_half_lanes(context, a, x.bits(74, 76), false);
-    let h32 = a_half_lanes(context, slot32, x.bits(60, 62), false);
-    let h64 = a_half_lanes(context, slot64, x.bits(81, 83), false);
-
-    if b_in_32 {
+    if a_half_b_in_32(x) {
         (ha, h32, h64)
     } else {
         (ha, h64, h32)
@@ -1262,21 +1275,50 @@ pub(crate) fn a_half_second(
     x: AmpereOp,
     bf16: bool,
 ) -> ([Operand; 2], [Operand; 2]) {
-    let (mut a, b, c) = a_alu_srcs(context, x, false, false, false);
-    a = a.with_mods(x.bit(72), x.bit(73));
-    let mut slot32 = if matches!(x.form(), 1 | 4 | 5 | 6) {
-        b
-    } else {
-        c
-    };
-    if !matches!(slot32.kind, AKind::Imm) {
-        slot32 = slot32.with_mods(x.bit(63), x.bit(62));
+    let (a, slot32, _) = a_half_slots(context, x);
+    (
+        a_half_lanes(context, a.0, a.1, bf16),
+        a_half_lanes(context, slot32.0, slot32.1, bf16),
+    )
+}
+
+/// Whether the result goes through `max(x, 0.0)`, which `HADD2` does not have.
+const fn a_half_relu(x: AmpereOp) -> bool {
+    x.bit(79) && matches!(x.opcode() & 0x1ff, 0x031 | 0x032 | 0x035)
+}
+
+/// Returns the operands and the modifiers for a `HALF2` operation that does the same as
+/// the instruction, or `None` if only the emulation with FP32 lanes does.
+fn a_half_packed<const N: usize>(
+    context: &mut EmitterContext,
+    x: AmpereOp,
+    srcs: [HalfSrc; N],
+) -> Option<([Operand; N], Half2Flags)> {
+    // Bit 85 selects BF16 and bit 78 a single FP32 result.
+    if context.options.target_language != TargetLanguage::Spirv
+        || x.bit(85)
+        || x.bit(78)
+        || a_half_relu(x)
+    {
+        return None;
     }
 
-    (
-        a_half_lanes(context, a, x.bits(74, 76), bf16),
-        a_half_lanes(context, slot32, x.bits(60, 62), bf16),
-    )
+    let mut flags = Half2Flags::default()
+        .with_saturate(x.bit(77))
+        .with_flush(x.bit(80));
+    for (index, (src, swizzle)) in srcs.into_iter().enumerate() {
+        let lanes = if matches!(src.kind, AKind::Imm) || swizzle == 0 {
+            Half2Flags::PACKED
+        } else if swizzle == 1 {
+            // `.F32`
+            return None;
+        } else {
+            let half = u32::from(swizzle == 3);
+            [half, half]
+        };
+        flags = flags.with_operand(index, lanes, src.abs, src.neg);
+    }
+    Some((srcs.map(|(src, _)| a_get(context, src)), flags))
 }
 
 pub(crate) fn a_half_flush(context: &mut EmitterContext, v: [Operand; 2]) -> [Operand; 2] {
@@ -1317,7 +1359,7 @@ fn a_half_result(context: &mut EmitterContext, x: AmpereOp, mut lo: Operand, mut
         return;
     }
 
-    if x.bit(79) && matches!(x.opcode() & 0x1ff, 0x031 | 0x032 | 0x035) {
+    if a_half_relu(x) {
         let lo_nan = context.is_nan(lo, Instruction::FP32);
         let lo_max = context.fp_maximum(lo, const_f(0.0), Instruction::FP32);
         let lo_relu = context.conditional_select(lo_nan, lo, lo_max);
@@ -1366,6 +1408,13 @@ fn a_half_result(context: &mut EmitterContext, x: AmpereOp, mut lo: Operand, mut
 
 pub fn a_hadd2(context: &mut EmitterContext) {
     let x = AmpereOp::from_inst(&context.curr_op);
+    let (a, b, _) = a_half_slots(context, x);
+    if let Some(([a, b], flags)) = a_half_packed(context, x, [a, b]) {
+        let res = context.half2_add(a, b, flags);
+        a_set(context, x, res, false);
+        return;
+    }
+
     let raw = a_half_second(context, x, false);
     let (a, b) = a_half_ftz(context, x, raw);
     let r0 = context.fp_add(a[0], b[0], Instruction::FP32);
@@ -1375,6 +1424,13 @@ pub fn a_hadd2(context: &mut EmitterContext) {
 
 pub fn a_hmul2(context: &mut EmitterContext) {
     let x = AmpereOp::from_inst(&context.curr_op);
+    let (a, b, _) = a_half_slots(context, x);
+    if let Some(([a, b], flags)) = a_half_packed(context, x, [a, b]) {
+        let res = context.half2_mul(a, b, flags);
+        a_set(context, x, res, false);
+        return;
+    }
+
     let raw = a_half_second(context, x, false);
     let (a, b) = a_half_ftz(context, x, raw);
     let r0 = context.fp_multiply(a[0], b[0], Instruction::FP32);
@@ -1384,6 +1440,21 @@ pub fn a_hmul2(context: &mut EmitterContext) {
 
 pub fn a_hfma2(context: &mut EmitterContext) {
     let x = AmpereOp::from_inst(&context.curr_op);
+    // Bit 86 makes `B` the pair `[-b1, b0]`, which has no `HALF2` form.
+    if !x.bit(86) {
+        let (a, slot32, slot64) = a_half_slots(context, x);
+        let (b, c) = if a_half_b_in_32(x) {
+            (slot32, slot64)
+        } else {
+            (slot64, slot32)
+        };
+        if let Some(([a, b, c], flags)) = a_half_packed(context, x, [a, b, c]) {
+            let res = context.half2_fma(a, b, c, flags);
+            a_set(context, x, res, false);
+            return;
+        }
+    }
+
     let (mut a, mut b, mut c) = a_half_srcs(context, x);
     if x.bit(80) {
         a = a_half_flush(context, a);
@@ -2551,3 +2622,698 @@ pub fn a_shfl(context: &mut EmitterContext) {
 
 #[allow(dead_code)]
 fn _keep_lssize_import(_: LsSize) {}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::descriptors::SetBindingPair;
+    use crate::gpu_accessor::{GpuAccessor, NullGpuAccessor};
+    use crate::translation::target::TranslationFlags;
+    use crate::translation::translation_options::TranslationOptions;
+    use crate::translation::translator;
+
+    // Register forms (`R, R, R`), with `B` at bit 32 and `C` at bit 64.
+    const HADD2: u128 = 0x230;
+    const HMUL2: u128 = 0x232;
+    const HFMA2: u128 = 0x231;
+
+    const NEG_A: u128 = 1 << 72;
+    const ABS_A: u128 = 1 << 73;
+    const F32_A: u128 = 1 << 74;
+    const H0_A: u128 = 2 << 74;
+    const H1_A: u128 = 3 << 74;
+    const F32_B: u128 = 1 << 60;
+    const H0_B: u128 = 2 << 60;
+    const H1_B: u128 = 3 << 60;
+    const ABS_B: u128 = 1 << 62;
+    const NEG_B: u128 = 1 << 63;
+    const F32_C: u128 = 1 << 81;
+    const H0_C: u128 = 2 << 81;
+    const H1_C: u128 = 3 << 81;
+    const ABS_C: u128 = 1 << 83;
+    const NEG_C: u128 = 1 << 84;
+    const SAT: u128 = 1 << 77;
+    const F32_OUT: u128 = 1 << 78;
+    const FTZ: u128 = 1 << 80;
+    const BF16: u128 = 1 << 85;
+    const SWAP_B: u128 = 1 << 86;
+    /// `.RELU` with the predicate `PT`.
+    const RELU: u128 = (1 << 79) | (7 << 87);
+    /// `.RELU` with the predicate `!PT`. It takes the emulation without another effect.
+    const LEGACY: u128 = RELU | (1 << 90);
+
+    /// The guard `PT` and no write barrier, which would delay the result.
+    const ALWAYS: u128 = (7 << 12) | (7 << 110);
+
+    /// Modifiers of `A`, `B` and the result.
+    const MODIFIERS: [u128; 11] = [
+        0,
+        H0_A | H1_B,
+        H1_A | H0_B,
+        H1_A,
+        NEG_A | ABS_B,
+        ABS_A | NEG_A | NEG_B,
+        SAT,
+        SAT | NEG_A | H0_B,
+        FTZ,
+        FTZ | SAT | NEG_B,
+        FTZ | NEG_A | ABS_B | H1_A | H0_B,
+    ];
+    /// Modifiers of `C`.
+    const MODIFIERS_C: [u128; 4] = [0, H0_C | NEG_C, H1_C | ABS_C, ABS_C | NEG_C];
+
+    /// Halves with a different behavior: zeros, subnormals, the smallest and the largest
+    /// normal, values that round, infinities and NaN.
+    const HALVES: [u32; 14] = [
+        0x0000, 0x8000, 0x0001, 0x83ff, 0x0400, 0x8401, 0x1555, 0x3555, 0x3c00, 0xbe01, 0x7bff,
+        0x7c00, 0xfc00, 0x7e00,
+    ];
+    /// `1.0` in both halves.
+    const ONES: u32 = 0x3c00_3c00;
+
+    const OP_EXT_INST: u32 = 12;
+    const OP_CAPABILITY: u32 = 17;
+    const OP_VECTOR_SHUFFLE: u32 = 79;
+    const OP_BITCAST: u32 = 124;
+    const OP_F_NEGATE: u32 = 127;
+    const OP_F_ADD: u32 = 129;
+    const OP_F_MUL: u32 = 133;
+    const OP_SELECT: u32 = 169;
+    const CAPABILITY_FLOAT16: u32 = 9;
+
+    const GLSL_F_ABS: u32 = 4;
+    const GLSL_FMA: u32 = 50;
+    const GLSL_PACK_HALF: u32 = 58;
+    const GLSL_UNPACK_HALF: u32 = 62;
+    const GLSL_N_MIN: u32 = 79;
+    const GLSL_N_MAX: u32 = 80;
+
+    struct HalfAccessor {
+        code: Vec<u64>,
+        float16: bool,
+    }
+
+    impl GpuAccessor for HalfAccessor {
+        fn get_code(&self, address: u64, _minimum_size: i32) -> &[u64] {
+            self.code.get((address / 8) as usize..).unwrap_or(&[])
+        }
+
+        fn query_host_supports_shader_float16(&self) -> bool {
+            self.float16
+        }
+
+        fn create_constant_buffer_binding(&self, index: i32) -> SetBindingPair {
+            NullGpuAccessor.create_constant_buffer_binding(index)
+        }
+
+        fn create_image_binding(&self, count: i32, is_buffer: bool) -> SetBindingPair {
+            NullGpuAccessor.create_image_binding(count, is_buffer)
+        }
+
+        fn create_storage_buffer_binding(&self, index: i32) -> SetBindingPair {
+            NullGpuAccessor.create_storage_buffer_binding(index)
+        }
+
+        fn create_texture_binding(&self, count: i32, is_buffer: bool) -> SetBindingPair {
+            NullGpuAccessor.create_texture_binding(count, is_buffer)
+        }
+
+        fn query_sampler_array_length_from_pool(&self) -> i32 {
+            0
+        }
+
+        fn query_texture_array_length_from_buffer(&self, _slot: i32) -> i32 {
+            0
+        }
+
+        fn query_texture_array_length_from_pool(&self) -> i32 {
+            0
+        }
+    }
+
+    /// `R3 = inst(R0, R1, R2)`, which always executes.
+    const fn on_registers(inst: u128) -> u128 {
+        inst | ALWAYS | (3 << 16) | (1 << 32) | (2 << 64)
+    }
+
+    /// Compiles a compute shader that runs `inst` on the first three words of `c[1]` and
+    /// stores the result in shared memory.
+    fn compile(inst: u128, float16: bool) -> SpirvModule {
+        let mov = |rd: u128| 0xa02 | ALWAYS | (rd << 16) | ((rd * 4) << 38) | (1 << 54);
+        let sts = 0x388 | ALWAYS | (255 << 24) | (3 << 32) | (4 << 73);
+        let exit = 0x94d | ALWAYS | (7 << 87);
+        let insts: [u128; 6] = [mov(0), mov(1), mov(2), on_registers(inst), sts, exit];
+
+        let accessor = HalfAccessor {
+            code: insts
+                .iter()
+                .flat_map(|&inst| [inst as u64, (inst >> 64) as u64])
+                .collect(),
+            float16,
+        };
+        let options = TranslationOptions {
+            flags: TranslationFlags::COMPUTE | TranslationFlags::AMPERE,
+            ..Default::default()
+        };
+        let program = translator::create_context(0, Box::new(accessor), options).translate(false);
+        SpirvModule::new(&program.binary_code.expect("spirv"))
+    }
+
+    type Emitter = fn(&mut EmitterContext);
+
+    /// The IR instructions that an emitter adds for `inst`.
+    fn emitted(emitter: Emitter, inst: u128, target_language: TargetLanguage) -> Vec<Instruction> {
+        let inst = on_registers(inst);
+        let mut context = EmitterContext::new();
+        context.set_gpu_accessor(Arc::new(NullGpuAccessor));
+        context.options.target_language = target_language;
+        context.curr_op = super::super::get_op(0, inst as u64, (inst >> 64) as u64);
+        emitter(&mut context);
+        context
+            .get_operations()
+            .iter()
+            .filter_map(|node| node.as_operation().map(|op| op.inst))
+            .collect()
+    }
+
+    fn is_half2(inst: Instruction) -> bool {
+        matches!(
+            inst,
+            Instruction::HALF2_ADD | Instruction::HALF2_MUL | Instruction::HALF2_FMA
+        )
+    }
+
+    fn to_f64(width: u32, bits: u32) -> f64 {
+        if width == 32 {
+            return f64::from(f32::from_bits(bits));
+        }
+        let mantissa = f64::from(bits & 0x3ff);
+        let magnitude = match (bits >> 10) & 0x1f {
+            0 => mantissa * 2f64.powi(-24),
+            31 if mantissa == 0.0 => f64::INFINITY,
+            31 => f64::NAN,
+            exponent => (1024.0 + mantissa) * 2f64.powi(exponent as i32 - 25),
+        };
+        if bits & 0x8000 == 0 {
+            magnitude
+        } else {
+            -magnitude
+        }
+    }
+
+    /// Rounds to the nearest value of the width, or to the even one of two.
+    fn from_f64(width: u32, value: f64) -> u32 {
+        if width == 32 {
+            return (value as f32).to_bits();
+        }
+        let sign = u32::from(value.is_sign_negative()) << 15;
+        let magnitude = value.abs();
+        if value.is_nan() {
+            return 0x7e00;
+        }
+        if magnitude >= 65520.0 {
+            return sign | 0x7c00;
+        }
+        // The top bit of the mantissa of a normal adds one to the exponent field.
+        let exponent = ((magnitude.to_bits() >> 52) as i32 - 1023).max(-14);
+        let mantissa = (magnitude * 2f64.powi(10 - exponent)).round_ties_even() as u32;
+        sign | ((((exponent + 14) as u32) << 10) + mantissa)
+    }
+
+    /// Makes all NaNs of a packed pair the same, as their bits are not specified.
+    fn with_one_nan(packed: u32) -> u32 {
+        let lane = |half: u32| {
+            if half & 0x7fff > 0x7c00 { 0x7e00 } else { half }
+        };
+        lane(packed & 0xffff) | (lane(packed >> 16) << 16)
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Scalar {
+        Bool,
+        Int,
+        Float(u32),
+    }
+
+    impl Scalar {
+        fn width(self) -> u32 {
+            match self {
+                Self::Bool => panic!("bool has no width"),
+                Self::Int => 32,
+                Self::Float(width) => width,
+            }
+        }
+    }
+
+    /// The type of a value, with its number of lanes.
+    type Type = (Scalar, usize);
+
+    const F16X2: Type = (Scalar::Float(16), 2);
+    const F32X2: Type = (Scalar::Float(32), 2);
+
+    /// A value, with one word per lane.
+    #[derive(Debug, Clone)]
+    struct Value {
+        ty: Type,
+        lanes: Vec<u32>,
+    }
+
+    impl Value {
+        fn float(&self, lane: usize) -> f64 {
+            let Scalar::Float(width) = self.ty.0 else {
+                panic!("not a float: {self:?}");
+            };
+            to_f64(width, self.lanes[lane])
+        }
+
+        /// The bits of all lanes, the first one lowest.
+        fn bits(&self) -> u64 {
+            let width = self.ty.0.width();
+            self.lanes
+                .iter()
+                .rev()
+                .fold(0, |bits, &lane| (bits << width) | u64::from(lane))
+        }
+    }
+
+    /// A module whose straight-line code can run, to compare what it computes.
+    ///
+    /// It keeps subnormals and rounds to the nearest even.
+    struct SpirvModule {
+        /// Words of each instruction, with only the opcode in the first one.
+        insts: Vec<Vec<u32>>,
+        types: HashMap<u32, Type>,
+    }
+
+    impl SpirvModule {
+        fn new(spv: &[u8]) -> Self {
+            let words: Vec<u32> = spv
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let mut insts = Vec::new();
+            let mut types = HashMap::new();
+            let mut rest = &words[5..];
+            while let Some(&first) = rest.first() {
+                let (inst, next) = rest.split_at((first >> 16) as usize);
+                let mut inst = inst.to_vec();
+                inst[0] &= 0xffff;
+                match inst[..] {
+                    [20, id] => {
+                        types.insert(id, (Scalar::Bool, 1));
+                    }
+                    [21, id, 32, _] => {
+                        types.insert(id, (Scalar::Int, 1));
+                    }
+                    [22, id, width] => {
+                        types.insert(id, (Scalar::Float(width), 1));
+                    }
+                    [23, id, component, count] => {
+                        types.insert(id, (types[&component].0, count as usize));
+                    }
+                    _ => {}
+                }
+                insts.push(inst);
+                rest = next;
+            }
+            Self { insts, types }
+        }
+
+        /// Counts the instructions with an opcode and a result type.
+        fn count(&self, opcode: u32, ty: Type) -> usize {
+            self.insts
+                .iter()
+                .filter(|i| i[0] == opcode && self.types.get(&i[1]) == Some(&ty))
+                .count()
+        }
+
+        /// Counts the extended instructions with a number and a result type.
+        fn count_glsl(&self, number: u32, ty: Type) -> usize {
+            self.insts
+                .iter()
+                .filter(|i| i[0] == OP_EXT_INST && i[4] == number)
+                .filter(|i| self.types.get(&i[1]) == Some(&ty))
+                .count()
+        }
+
+        /// Counts `PackHalf2x16` and `UnpackHalf2x16`.
+        fn count_conversions(&self) -> usize {
+            self.count_glsl(GLSL_PACK_HALF, (Scalar::Int, 1))
+                + self.count_glsl(GLSL_UNPACK_HALF, F32X2)
+        }
+
+        fn declares_float16(&self) -> bool {
+            self.insts
+                .iter()
+                .any(|i| i[..] == [OP_CAPABILITY, CAPABILITY_FLOAT16])
+        }
+
+        fn has_float16_type(&self) -> bool {
+            self.types.values().any(|ty| ty.0 == Scalar::Float(16))
+        }
+
+        /// Runs the entry point and returns the word that it stores in shared memory.
+        fn run(&self, inputs: [u32; 3]) -> u32 {
+            let mut values: HashMap<u32, Value> = HashMap::new();
+            // The last index of each access chain, which is the input word for `c[1]`.
+            let mut pointers: HashMap<u32, usize> = HashMap::new();
+            let mut locals: HashMap<u32, Value> = HashMap::new();
+            let mut stored = None;
+
+            for inst in &self.insts {
+                match inst[..] {
+                    // Debug information, modes and types, then functions, variables,
+                    // decorations, labels and the return.
+                    [
+                        3 | 5 | 6 | 10 | 11 | 14..=33 | 54 | 56 | 59 | 71 | 72 | 248 | 253,
+                        ..,
+                    ] => {}
+                    // OpStore
+                    [62, pointer, value, ..] => {
+                        let value = values[&value].clone();
+                        if pointers.contains_key(&pointer) {
+                            assert_eq!(value.ty, (Scalar::Int, 1));
+                            assert!(stored.replace(value.lanes[0]).is_none());
+                        } else {
+                            locals.insert(pointer, value);
+                        }
+                    }
+                    // OpAccessChain
+                    [65, _, id, _, .., last] => {
+                        pointers.insert(id, values[&last].lanes[0] as usize);
+                    }
+                    // OpLoad
+                    [61, ty, id, pointer, ..] => {
+                        let value = locals.get(&pointer).cloned().unwrap_or_else(|| Value {
+                            ty: self.types[&ty],
+                            lanes: vec![inputs[pointers[&pointer]]],
+                        });
+                        assert_eq!(value.ty, self.types[&ty]);
+                        values.insert(id, value);
+                    }
+                    [opcode, ty, id, ref args @ ..] => {
+                        let ty = self.types[&ty];
+                        let lanes = evaluate(opcode, ty, args, &values);
+                        assert_eq!(lanes.len(), ty.1, "{inst:?}");
+                        values.insert(id, Value { ty, lanes });
+                    }
+                    _ => panic!("unexpected instruction {inst:?}"),
+                }
+            }
+            stored.expect("stored word")
+        }
+    }
+
+    /// Computes the lanes of a result.
+    fn evaluate(opcode: u32, ty: Type, args: &[u32], values: &HashMap<u32, Value>) -> Vec<u32> {
+        let operand = |arg: usize| &values[&args[arg]];
+        // An operand that must have the type of the result.
+        let same = |arg: usize| {
+            assert_eq!(operand(arg).ty, ty, "operand {arg} of opcode {opcode}");
+            operand(arg)
+        };
+        let int = |f: fn(u32, u32) -> u32| -> Vec<u32> {
+            let (a, b) = (same(0), same(1));
+            assert_eq!(ty.0, Scalar::Int);
+            (0..ty.1).map(|i| f(a.lanes[i], b.lanes[i])).collect()
+        };
+        // Arithmetic that rounds once, on the operands from `first`.
+        let float = |first: usize, f: fn(&[f64]) -> f64| -> Vec<u32> {
+            (0..ty.1)
+                .map(|lane| {
+                    let lane: Vec<f64> = (first..args.len()).map(|i| same(i).float(lane)).collect();
+                    from_f64(ty.0.width(), f(&lane))
+                })
+                .collect()
+        };
+        // Changes to the sign, which keep the other bits.
+        let sign = |arg: usize, f: fn(u32, u32) -> u32| -> Vec<u32> {
+            let top = 1 << (ty.0.width() - 1);
+            same(arg).lanes.iter().map(|&bits| f(bits, top)).collect()
+        };
+        let from_bits = |bits: u64| -> Vec<u32> {
+            let width = ty.0.width();
+            (0..ty.1)
+                .map(|lane| ((bits >> (lane as u32 * width)) & ((1 << width) - 1)) as u32)
+                .collect()
+        };
+
+        match opcode {
+            // OpConstantTrue, OpConstantFalse, OpConstant
+            41 => vec![1],
+            42 => vec![0],
+            43 => vec![args[0]],
+            // OpConstantComposite, OpCompositeConstruct
+            44 | 80 => (0..args.len()).map(|i| operand(i).lanes[0]).collect(),
+            OP_VECTOR_SHUFFLE => args[2..]
+                .iter()
+                .map(|&lane| same(0).lanes[lane as usize])
+                .collect(),
+            // OpCompositeExtract
+            81 => vec![operand(0).lanes[args[1] as usize]],
+            OP_BITCAST => from_bits(operand(0).bits()),
+            OP_F_NEGATE => sign(0, |bits, top| bits ^ top),
+            // OpIAdd, OpISub, OpShiftRightLogical, OpBitwiseOr, OpBitwiseAnd
+            128 => int(u32::wrapping_add),
+            130 => int(u32::wrapping_sub),
+            194 => int(|a, b| a >> b),
+            197 => int(|a, b| a | b),
+            199 => int(|a, b| a & b),
+            OP_F_ADD => float(0, |v| v[0] + v[1]),
+            OP_F_MUL => float(0, |v| v[0] * v[1]),
+            OP_SELECT => {
+                assert_eq!(operand(0).ty, (Scalar::Bool, ty.1));
+                (0..ty.1)
+                    .map(|i| same(if operand(0).lanes[i] == 0 { 2 } else { 1 }).lanes[i])
+                    .collect()
+            }
+            // OpIEqual
+            170 => vec![u32::from(operand(0).lanes == operand(1).lanes)],
+            // OpFOrdLessThan
+            184 => (0..ty.1)
+                .map(|i| u32::from(operand(0).float(i) < operand(1).float(i)))
+                .collect(),
+            OP_EXT_INST => match args[1] {
+                GLSL_F_ABS => sign(2, |bits, top| bits & !top),
+                GLSL_FMA => float(2, |v| v[0].mul_add(v[1], v[2])),
+                GLSL_PACK_HALF => {
+                    assert_eq!(operand(2).ty, F32X2);
+                    let half = |lane| from_f64(16, operand(2).float(lane));
+                    vec![half(0) | (half(1) << 16)]
+                }
+                GLSL_UNPACK_HALF => {
+                    let bits = operand(2).lanes[0];
+                    [bits & 0xffff, bits >> 16]
+                        .map(|half| from_f64(32, to_f64(16, half)))
+                        .to_vec()
+                }
+                GLSL_N_MIN => float(2, |v| v[0].min(v[1])),
+                GLSL_N_MAX => float(2, |v| v[0].max(v[1])),
+                number => panic!("unexpected extended instruction {number}"),
+            },
+            _ => panic!("unexpected opcode {opcode}"),
+        }
+    }
+
+    /// All instructions to test, with their number of operands.
+    fn instructions() -> Vec<(u128, usize)> {
+        let mut all = Vec::new();
+        for modifiers in MODIFIERS {
+            all.push((HADD2 | modifiers, 2));
+            all.push((HMUL2 | modifiers, 2));
+            all.extend(MODIFIERS_C.map(|c| (HFMA2 | modifiers | c, 3)));
+        }
+        all
+    }
+
+    /// Counts the arithmetic of an instruction on lanes of a type.
+    fn count_arithmetic(module: &SpirvModule, inst: u128, ty: Type) -> usize {
+        match inst & 0xfff {
+            HADD2 => module.count(OP_F_ADD, ty),
+            HMUL2 => module.count(OP_F_MUL, ty),
+            _ => module.count_glsl(GLSL_FMA, ty),
+        }
+    }
+
+    /// Checks the modifiers that both forms implement on a `vec2` of floats.
+    fn assert_modifiers(module: &SpirvModule, inst: u128, ty: Type, flushes: usize) {
+        let has = |bits: u128| usize::from(inst & bits == bits);
+        // `H0_H0` and `H1_H1` have the upper bit.
+        let swizzles = has(H0_A) + has(H0_B) + has(H0_C);
+        assert_eq!(module.count(OP_VECTOR_SHUFFLE, ty), swizzles, "{inst:#x}");
+        let absolutes = has(ABS_A) + has(ABS_B) + has(ABS_C);
+        assert_eq!(
+            module.count_glsl(GLSL_F_ABS, ty),
+            absolutes + flushes,
+            "{inst:#x}"
+        );
+        let negations = has(NEG_A) + has(NEG_B) + has(NEG_C);
+        assert_eq!(module.count(OP_F_NEGATE, ty), negations, "{inst:#x}");
+        assert_eq!(module.count_glsl(GLSL_N_MAX, ty), has(SAT), "{inst:#x}");
+        assert_eq!(module.count_glsl(GLSL_N_MIN, ty), has(SAT), "{inst:#x}");
+    }
+
+    #[test]
+    fn packed_half_uses_native_f16_vectors() {
+        for (inst, operands) in instructions() {
+            let module = compile(inst, true);
+            assert!(module.declares_float16(), "{inst:#x}");
+            assert_eq!(module.count_conversions(), 0, "{inst:#x}");
+            assert_eq!(count_arithmetic(&module, inst, F16X2), 1, "{inst:#x}");
+            assert_eq!(count_arithmetic(&module, inst, F32X2), 0, "{inst:#x}");
+
+            // `.FTZ` replaces the operands and the result.
+            let flushes = if inst & FTZ == 0 { 0 } else { operands + 1 };
+            assert_eq!(module.count(OP_SELECT, F16X2), flushes, "{inst:#x}");
+            assert_eq!(
+                module.count(OP_BITCAST, F16X2),
+                operands + flushes,
+                "{inst:#x}"
+            );
+            assert_modifiers(&module, inst, F16X2, flushes);
+        }
+    }
+
+    #[test]
+    fn packed_half_falls_back_to_f32_vectors() {
+        for (inst, operands) in instructions() {
+            let module = compile(inst, false);
+            assert!(!module.declares_float16(), "{inst:#x}");
+            assert!(!module.has_float16_type(), "{inst:#x}");
+            assert_eq!(module.count_conversions(), operands + 1, "{inst:#x}");
+            assert_eq!(count_arithmetic(&module, inst, F32X2), 1, "{inst:#x}");
+            assert_modifiers(&module, inst, F32X2, 0);
+        }
+    }
+
+    /// The emulated `HFMA2` that computes `a * 1.0 + b` for `HADD2`.
+    ///
+    /// The modifiers of `C` are 21 bits above those of `B`.
+    const fn hadd2_as_legacy_hfma2(modifiers: u128) -> u128 {
+        const SLOT_B: u128 = 0xf << 60;
+        HFMA2 | LEGACY | (modifiers & !SLOT_B) | ((modifiers & SLOT_B) << 21)
+    }
+
+    #[test]
+    fn hadd2_and_hmul2_match_the_emulation() {
+        for modifiers in MODIFIERS {
+            let add_legacy = compile(hadd2_as_legacy_hfma2(modifiers), true);
+            let mul_legacy = compile(HMUL2 | LEGACY | modifiers, true);
+            assert!(!add_legacy.declares_float16() && !mul_legacy.declares_float16());
+
+            for float16 in [true, false] {
+                let add = compile(HADD2 | modifiers, float16);
+                let mul = compile(HMUL2 | modifiers, float16);
+                for i in HALVES {
+                    for j in HALVES {
+                        let (a, b) = (i | (j << 16), j | (i << 16));
+                        assert_eq!(
+                            with_one_nan(add.run([a, b, 0])),
+                            with_one_nan(add_legacy.run([a, ONES, b])),
+                            "{a:#x} + {b:#x} with {modifiers:#x}, native {float16}"
+                        );
+                        assert_eq!(
+                            with_one_nan(mul.run([a, b, 0])),
+                            with_one_nan(mul_legacy.run([a, b, 0])),
+                            "{a:#x} * {b:#x} with {modifiers:#x}, native {float16}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hfma2_matches_the_emulation() {
+        for (index, modifiers) in MODIFIERS.into_iter().enumerate() {
+            let inst = HFMA2 | modifiers | MODIFIERS_C[index % MODIFIERS_C.len()];
+            let legacy = compile(inst | LEGACY, true);
+            assert!(!legacy.declares_float16());
+            let native = compile(inst, true);
+            let fallback = compile(inst, false);
+
+            for i in HALVES {
+                for j in HALVES {
+                    for k in HALVES {
+                        let inputs = [i | (j << 16), j | (k << 16), k | (i << 16)];
+                        let expected = with_one_nan(legacy.run(inputs));
+                        for module in [&native, &fallback] {
+                            assert_eq!(
+                                with_one_nan(module.run(inputs)),
+                                expected,
+                                "{inputs:x?} with {inst:#x}, native {}",
+                                module.declares_float16()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_half_flushes_subnormals_to_signed_zeros() {
+        // The smallest and the largest subnormal, and the smallest normals.
+        let subnormals = 0x83ff_0001;
+        let normals = 0x0400_8400;
+        for float16 in [true, false] {
+            // `a + -0.0` and `a * 1.0` keep the sign of a flushed operand.
+            let add = compile(HADD2 | FTZ, float16);
+            assert_eq!(add.run([subnormals, 0x8000_8000, 0]), 0x8000_0000);
+            assert_eq!(add.run([normals, 0x8000_8000, 0]), normals);
+            let mul = compile(HMUL2 | FTZ, float16);
+            assert_eq!(mul.run([subnormals, ONES, 0]), 0x8000_0000);
+            // `0.5` makes the normals subnormal, which only the flush of the result sees.
+            assert_eq!(mul.run([normals, 0x3800_3800, 0]), 0x0000_8000);
+
+            let kept = compile(HMUL2, float16);
+            assert_eq!(kept.run([subnormals, ONES, 0]), subnormals);
+            assert_eq!(kept.run([normals, 0x3800_3800, 0]), 0x0200_8200);
+        }
+    }
+
+    #[test]
+    fn uncovered_half_forms_take_the_emulation() {
+        let hadd2 = [BF16, F32_A, F32_B, F32_OUT, F32_OUT | SAT, F32_A | FTZ];
+        let hmul2 = [BF16, F32_A, F32_B, F32_OUT, RELU, LEGACY, RELU | FTZ];
+        let hfma2 = [BF16, F32_A, F32_B, F32_C, F32_OUT, RELU, LEGACY, SWAP_B];
+        let mut cases: Vec<(Emitter, u128)> = Vec::new();
+        cases.extend(hadd2.map(|m| (a_hadd2 as _, HADD2 | m)));
+        cases.extend(hmul2.map(|m| (a_hmul2 as _, HMUL2 | m)));
+        cases.extend(hfma2.map(|m| (a_hfma2 as _, HFMA2 | m)));
+
+        for (emitter, inst) in cases {
+            // GLSL always takes the emulation.
+            let legacy = emitted(emitter, inst, TargetLanguage::Glsl);
+            assert!(!legacy.iter().copied().any(is_half2), "{inst:#x}");
+            assert_eq!(emitted(emitter, inst, TargetLanguage::Spirv), legacy);
+
+            if inst & BF16 == 0 {
+                let module = compile(inst, true);
+                assert!(!module.declares_float16(), "{inst:#x}");
+                assert!(!module.has_float16_type(), "{inst:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn covered_half_forms_emit_one_operation() {
+        let cases: [(Emitter, u128, Instruction); 3] = [
+            (a_hadd2, HADD2 | FTZ, Instruction::HALF2_ADD),
+            (a_hmul2, HMUL2 | H1_A | SAT, Instruction::HALF2_MUL),
+            (a_hfma2, HFMA2 | FTZ | NEG_C, Instruction::HALF2_FMA),
+        ];
+        for (emitter, inst, expected) in cases {
+            let mut spirv = emitted(emitter, inst, TargetLanguage::Spirv);
+            spirv.retain(|&inst| inst != Instruction::COPY);
+            assert_eq!(spirv, [expected]);
+
+            // The GLSL backend does not implement the operations.
+            let glsl = emitted(emitter, inst, TargetLanguage::Glsl);
+            assert!(!glsl.iter().copied().any(is_half2));
+        }
+    }
+}

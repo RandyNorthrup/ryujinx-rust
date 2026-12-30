@@ -248,6 +248,9 @@ pub struct EmulatorConfig {
     /// Enable Discord Rich Presence while running games.
     #[serde(default)]
     pub enable_discord_rpc: bool,
+    /// Automatically check GitHub (with Forgejo fallback) for newer `SwitchEmu` releases on startup.
+    #[serde(default = "default_true")]
+    pub check_updates_on_startup: bool,
     /// Dark vs Light desktop theme (`true` = Dark, `false` = Light).
     pub dark_theme: bool,
     /// Library view layout (`true` = Grid cards, `false` = Detailed list).
@@ -364,6 +367,7 @@ impl Default for EmulatorConfig {
             dsu_port: default_dsu_port(),
             dsu_slot: 0,
             enable_discord_rpc: false,
+            check_updates_on_startup: true,
             dark_theme: true,
             library_grid_view: false,
             active_profile: "RyuPlayer".to_owned(),

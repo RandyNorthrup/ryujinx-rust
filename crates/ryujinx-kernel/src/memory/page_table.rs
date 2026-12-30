@@ -10,6 +10,9 @@
 //! kernel-side bookkeeping (region validation, the [`KMemoryBlockManager`] state
 //! map, queries) is testable in isolation and later bound to `ryujinx-memory`.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
 use ryujinx_horizon_common::{Result as ResultCode, kernel_result};
 
 use super::{
@@ -175,15 +178,28 @@ impl PageTableBackend for NullBackend {
     }
 }
 
-/// A per-process page table: address-space region layout, the memory block-state
-/// map, and a (boxed) physical-mapping backend.
+/// Synchronized inner state of a [`KPageTable`].
 #[derive(Debug)]
-pub struct KPageTable {
+struct KPageTableInner {
     layout: AddressSpaceLayout,
     block_manager: KMemoryBlockManager,
     backend: Box<dyn PageTableBackend>,
 }
 
+/// A per-process page table: address-space region layout, the memory block-state
+/// map, and a (boxed) physical-mapping backend.
+///
+/// The block map and physical backend live behind an `Arc<Mutex<_>>` so pure
+/// memory-management SVCs (`0x01..0x06`, `0x2A..0x2D`, `0x90..0x91`) can run
+/// host `mmap`/`munmap`/`mprotect` operations concurrently without holding the
+/// global kernel scheduler lock.
+#[derive(Debug)]
+pub struct KPageTable {
+    layout: AddressSpaceLayout,
+    inner: Arc<Mutex<KPageTableInner>>,
+}
+
+#[allow(clippy::needless_pass_by_ref_mut)]
 impl KPageTable {
     /// Creates a page table for the given address-space `layout`, backed by
     /// `backend`. The whole space starts unmapped.
@@ -193,9 +209,27 @@ impl KPageTable {
             KMemoryBlockManager::new(layout.addr_space_start, layout.addr_space_end);
         Self {
             layout,
-            block_manager,
-            backend,
+            inner: Arc::new(Mutex::new(KPageTableInner {
+                layout,
+                block_manager,
+                backend,
+            })),
         }
+    }
+
+    /// Returns a second handle referencing the same underlying page table and
+    /// backend lock, allowing decoupled memory SVCs to operate without locking
+    /// `KernelContext`.
+    #[must_use]
+    pub fn shared_clone(&self) -> Self {
+        Self {
+            layout: self.layout,
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    fn lock_inner(&self) -> MutexGuard<'_, KPageTableInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The address-space layout.
@@ -208,6 +242,442 @@ impl KPageTable {
     /// `Reserved` descriptor for the unreachable region past the address space.
     #[must_use]
     pub fn query_memory(&self, address: u64) -> KMemoryInfo {
+        self.lock_inner().query_memory(address)
+    }
+
+    /// Maps the pages of `page_list` at `address`, recording them with `state`
+    /// and `permission`. The range must be valid for `state` and unmapped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kernel_result::INVALID_MEM_STATE`] if the range is not valid for
+    /// the state or is not currently unmapped, or a backend error.
+    pub fn map_pages(
+        &mut self,
+        address: u64,
+        page_list: &KPageList,
+        state: MemoryState,
+        permission: KMemoryPermission,
+    ) -> Result<(), ResultCode> {
+        self.lock_inner()
+            .map_pages(address, page_list, state, permission)
+    }
+
+    /// Unmaps `pages_count` pages at `address`, which must currently all have
+    /// `state_expected`, returning the physical page runs that were backing the
+    /// range (so the caller can return them to the physical memory pool).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kernel_result::INVALID_MEM_STATE`] if the range is out of bounds
+    /// or does not have the expected state, or a backend error.
+    pub fn unmap_pages(
+        &mut self,
+        address: u64,
+        pages_count: u64,
+        state_expected: MemoryState,
+    ) -> Result<KPageList, ResultCode> {
+        self.lock_inner()
+            .unmap_pages(address, pages_count, state_expected)
+    }
+
+    /// `svcMapMemory`: aliases the `size` bytes at `src` to the unmapped `dst`,
+    /// so the same physical pages back both addresses.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kernel_result::INVALID_MEM_STATE`] if the ranges are not in the
+    /// required states, [`kernel_result::INVALID_MEM_RANGE`] if the backend
+    /// cannot recover `src`'s physical pages, or a backend error.
+    pub fn map_memory(&mut self, dst: u64, src: u64, size: u64) -> Result<(), ResultCode> {
+        self.lock_inner().map_memory(dst, src, size)
+    }
+
+    /// `svcCreateTransferMemory`: borrow the creator's `[address, size)` pages for
+    /// a transfer-memory object.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kernel_result::INVALID_MEM_STATE`] if the range is invalid,
+    /// [`kernel_result::INVALID_MEM_RANGE`] if its physical pages cannot be
+    /// recovered, or a backend error.
+    pub fn borrow_transfer_memory(
+        &mut self,
+        address: u64,
+        size: u64,
+        permission: KMemoryPermission,
+    ) -> Result<KPageList, ResultCode> {
+        self.lock_inner()
+            .borrow_transfer_memory(address, size, permission)
+    }
+
+    /// Restores a range previously borrowed by [`Self::borrow_transfer_memory`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kernel_result::INVALID_MEM_STATE`] if the range is not a
+    /// currently borrowed transfer-memory region, or a backend reprotect error.
+    pub fn unborrow_transfer_memory(&mut self, address: u64, size: u64) -> Result<(), ResultCode> {
+        self.lock_inner().unborrow_transfer_memory(address, size)
+    }
+
+    /// Returns `true` iff every page in `[address, address + size)` is a
+    /// `CODE_MEMORY_ALLOWED`, `READ_AND_WRITE`, attribute-free mapping eligible
+    /// for `svcCreateCodeMemory`.
+    #[must_use]
+    pub fn can_borrow_code_memory(&self, address: u64, size: u64) -> bool {
+        self.lock_inner().can_borrow_code_memory(address, size)
+    }
+
+    /// `svcCreateCodeMemory`: borrow the owner's `[address, size)` pages for a
+    /// `KCodeMemory` object.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kernel_result::INVALID_MEM_STATE`] if invalid,
+    /// [`kernel_result::INVALID_MEM_RANGE`] if its physical pages cannot be
+    /// recovered, or a backend error.
+    pub fn borrow_code_memory(&mut self, address: u64, size: u64) -> Result<KPageList, ResultCode> {
+        self.lock_inner().borrow_code_memory(address, size)
+    }
+
+    /// Restores a range previously borrowed by [`Self::borrow_code_memory`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kernel_result::INVALID_MEM_STATE`] if the range is not a
+    /// currently borrowed code-memory region, or a backend reprotect error.
+    pub fn unborrow_code_memory(&mut self, address: u64, size: u64) -> Result<(), ResultCode> {
+        self.lock_inner().unborrow_code_memory(address, size)
+    }
+
+    /// Returns `true` if `[address, address + size)` lies completely inside the
+    /// process user address space. Mirrors C# `KPageTableBase.InsideAddrSpace`.
+    #[must_use]
+    pub const fn inside_addr_space(&self, address: u64, size: u64) -> bool {
+        match address.checked_add(size) {
+            Some(end) if end > address => {
+                address >= self.layout.addr_space_start && end <= self.layout.addr_space_end
+            }
+            _ => false,
+        }
+    }
+
+    /// `svcUnmapMemory`: the inverse of [`map_memory`](Self::map_memory).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kernel_result::INVALID_MEM_STATE`] if the ranges are not in the
+    /// required states, [`kernel_result::INVALID_MEM_RANGE`] if `src` and `dst`
+    /// are not aliases of the same physical pages, or a backend error.
+    pub fn unmap_memory(&mut self, dst: u64, src: u64, size: u64) -> Result<(), ResultCode> {
+        self.lock_inner().unmap_memory(dst, src, size)
+    }
+
+    /// Finds an unmapped virtual address suitable for mapping `size` bytes of
+    /// module code (`MOD_CODE_STATIC`) with `guard_size` unmapped guard pages on
+    /// both sides.
+    #[must_use]
+    pub fn find_free_code_region(&self, size: u64, guard_size: u64) -> Option<u64> {
+        self.lock_inner().find_free_code_region(size, guard_size)
+    }
+
+    /// Finds an unmapped virtual address range of `pages` pages suitable for
+    /// [`MemoryState::THREAD_LOCAL`] inside the process's TLS/IO region.
+    #[must_use]
+    pub fn find_free_tls_region(&self, start_hint: u64, pages: u64, limit: u64) -> Option<u64> {
+        self.lock_inner()
+            .find_free_tls_region(start_hint, pages, limit)
+    }
+
+    /// `svcMapProcessCodeMemory`: aliases `size` bytes from `src` to unmapped `dst`
+    /// as `MOD_CODE_STATIC`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kernel_result::INVALID_MEM_STATE`] or
+    /// [`kernel_result::INVALID_MEM_RANGE`] when the ranges fail validation.
+    pub fn map_process_code_memory(
+        &mut self,
+        dst: u64,
+        src: u64,
+        size: u64,
+    ) -> Result<(), ResultCode> {
+        self.lock_inner().map_process_code_memory(dst, src, size)
+    }
+
+    /// `svcSetProcessMemoryPermission`: reprotects a mapped module-code range.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kernel_result::INVALID_MEM_STATE`] if unmapped or backend fails.
+    pub fn set_process_memory_permission(
+        &mut self,
+        address: u64,
+        size: u64,
+        permission: KMemoryPermission,
+    ) -> Result<(), ResultCode> {
+        self.lock_inner()
+            .set_process_memory_permission(address, size, permission)
+    }
+
+    /// `svcUnmapProcessCodeMemory`: unmaps `dst` and restores `src` to read-write.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kernel_result::INVALID_MEM_STATE`] if the ranges do not match.
+    pub fn unmap_process_code_memory(
+        &mut self,
+        dst: u64,
+        src: u64,
+        size: u64,
+    ) -> Result<(), ResultCode> {
+        self.lock_inner().unmap_process_code_memory(dst, src, size)
+    }
+
+    /// Changes the permission of `[address, address + pages*page)` to `permission`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kernel_result::INVALID_MEM_STATE`] if the state does not match,
+    /// or a backend error.
+    pub fn reprotect(
+        &mut self,
+        address: u64,
+        pages_count: u64,
+        state_expected: MemoryState,
+        permission: KMemoryPermission,
+    ) -> Result<(), ResultCode> {
+        self.lock_inner()
+            .reprotect(address, pages_count, state_expected, permission)
+    }
+
+    /// Sets the permission of `[address, address + size)` to `permission`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kernel_result::INVALID_MEM_STATE`] if the range is not fully
+    /// mapped, or a backend error.
+    pub fn set_memory_permission(
+        &mut self,
+        address: u64,
+        size: u64,
+        permission: KMemoryPermission,
+    ) -> Result<(), ResultCode> {
+        self.lock_inner()
+            .set_memory_permission(address, size, permission)
+    }
+
+    /// Applies `value` (masked by `mask`) to the attributes of
+    /// `[address, address + size)` (`svcSetMemoryAttribute`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kernel_result::INVALID_MEM_STATE`] if the range is not fully
+    /// mapped.
+    pub fn set_memory_attribute(
+        &mut self,
+        address: u64,
+        size: u64,
+        mask: MemoryAttribute,
+        value: MemoryAttribute,
+    ) -> Result<(), ResultCode> {
+        self.lock_inner()
+            .set_memory_attribute(address, size, mask, value)
+    }
+
+    /// Number of pages in `[address, address + size)` that are currently
+    /// unmapped.
+    #[must_use]
+    pub fn unmapped_pages_in(&self, address: u64, size: u64) -> u64 {
+        self.lock_inner().unmapped_pages_in(address, size)
+    }
+
+    /// `svcMapPhysicalMemory`: backs the currently-unmapped portions of the
+    /// alias-region range `[address, address + size)` with `page_list`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error if a sub-range cannot be mapped; any sub-ranges
+    /// mapped earlier in the call are rolled back before returning.
+    pub fn map_physical_memory(
+        &mut self,
+        address: u64,
+        size: u64,
+        page_list: &KPageList,
+    ) -> Result<(), ResultCode> {
+        self.lock_inner()
+            .map_physical_memory(address, size, page_list)
+    }
+
+    /// Single-pass fused `svcMapPhysicalMemory`: walks `[address, address + size)`
+    /// once over the `BTreeMap` to collect unmapped spans, calls `allocate` with
+    /// the total unmapped page count (skipping allocation if `0`), maps each
+    /// span, and returns the newly mapped page count.
+    ///
+    /// # Errors
+    ///
+    /// Returns `(err, allocated_pages)` if allocation or mapping fails (rolling
+    /// back any spans mapped earlier in the call so the caller can return
+    /// `allocated_pages` to the physical memory pool).
+    pub fn map_physical_memory_fused<F>(
+        &mut self,
+        address: u64,
+        size: u64,
+        allocate: F,
+    ) -> Result<u64, (ResultCode, Option<KPageList>)>
+    where
+        F: FnOnce(u64) -> Result<KPageList, ResultCode>,
+    {
+        self.lock_inner()
+            .map_physical_memory_fused(address, size, allocate)
+    }
+
+    /// `svcUnmapPhysicalMemory`: unmaps the `Heap` portions of
+    /// `[address, address + size)` and returns the freed physical page runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kernel_result::INVALID_MEM_STATE`] if a block in the range is
+    /// neither attribute-free `Heap` nor `Unmapped`, or a backend error.
+    pub fn unmap_physical_memory(
+        &mut self,
+        address: u64,
+        size: u64,
+    ) -> Result<KPageList, ResultCode> {
+        self.lock_inner().unmap_physical_memory(address, size)
+    }
+
+    /// Single-pass `svcUnmapPhysicalMemory`: validates and unmaps all `Heap`
+    /// portions of `[address, address + size)` in one `BTreeMap` walk, returning
+    /// `(freed_pages, unmapped_page_count)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kernel_result::INVALID_MEM_STATE`] if a block in the range is
+    /// neither attribute-free `Heap` nor `Unmapped`, or a backend error.
+    pub fn unmap_physical_memory_with_count(
+        &mut self,
+        address: u64,
+        size: u64,
+    ) -> Result<(KPageList, u64), ResultCode> {
+        self.lock_inner()
+            .unmap_physical_memory_with_count(address, size)
+    }
+
+    /// Runs `svcSetHeapSize` atomically under the page table lock while updating
+    /// `heap_size_atomic`, preserving the strict lock order
+    /// `page_table -> memory_manager`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any allocation, validation, or mapping error.
+    pub(crate) fn update_heap_locked<F>(
+        &self,
+        heap_base: u64,
+        heap_size_atomic: &AtomicU64,
+        new_size: u64,
+        alloc_pages: F,
+    ) -> Result<Option<KPageList>, (ResultCode, Option<KPageList>)>
+    where
+        F: FnOnce(u64) -> Result<KPageList, ResultCode>,
+    {
+        let mut inner = self.lock_inner();
+        let current = heap_size_atomic.load(Ordering::Acquire);
+        match new_size.cmp(&current) {
+            std::cmp::Ordering::Greater => {
+                let pages = (new_size - current) / PAGE_SIZE;
+                let list = alloc_pages(pages).map_err(|err| (err, None))?;
+                if let Err(err) = inner.map_pages(
+                    heap_base + current,
+                    &list,
+                    MemoryState::HEAP,
+                    KMemoryPermission::READ_AND_WRITE,
+                ) {
+                    drop(inner);
+                    return Err((err, Some(list)));
+                }
+                heap_size_atomic.store(new_size, Ordering::Release);
+                drop(inner);
+                Ok(None)
+            }
+            std::cmp::Ordering::Less => {
+                let pages = (current - new_size) / PAGE_SIZE;
+                let res = inner
+                    .unmap_pages(heap_base + new_size, pages, MemoryState::HEAP)
+                    .map_err(|err| (err, None));
+                if res.is_ok() {
+                    heap_size_atomic.store(new_size, Ordering::Release);
+                }
+                drop(inner);
+                res.map(Some)
+            }
+            std::cmp::Ordering::Equal => {
+                drop(inner);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Returns `true` if every block overlapping `[address, address + size)` is
+    /// currently unmapped.
+    #[must_use]
+    pub fn is_unmapped(&self, address: u64, size: u64) -> bool {
+        self.lock_inner().is_unmapped(address, size)
+    }
+
+    /// Returns `true` if `[address, address + size)` is a valid placement for a
+    /// region of `state`. Mirrors C# `CanContain`.
+    #[must_use]
+    pub const fn can_contain(&self, address: u64, size: u64, state: MemoryState) -> bool {
+        layout_can_contain(&self.layout, address, size, state)
+    }
+}
+
+const fn layout_can_contain(
+    layout: &AddressSpaceLayout,
+    address: u64,
+    size: u64,
+    state: MemoryState,
+) -> bool {
+    let Some((region_base, region_end)) = layout_region_bounds(layout, state) else {
+        return false;
+    };
+    let end_addr = address + size;
+
+    let inside_region = region_base <= address && end_addr > address && end_addr <= region_end;
+    let outside_heap = end_addr <= layout.heap_region_start || address >= layout.heap_region_end;
+    let outside_alias = end_addr <= layout.alias_region_start || address >= layout.alias_region_end;
+
+    match state.index() {
+        // Io, Normal, code variants, Stack, ThreadLocal, transfer, process.
+        0x1 | 0x2 | 0x3 | 0x4 | 0x6 | 0x8 | 0x9 | 0xB | 0xC | 0xD | 0xE | 0xF | 0x14 | 0x15 => {
+            inside_region && outside_heap && outside_alias
+        }
+        0x5 => inside_region && outside_alias, // Heap
+        0xA | 0x11 | 0x12 => inside_region && outside_heap, // IpcBuffer 0/1/3
+        0x13 => inside_region,                 // KernelStack
+        _ => false,
+    }
+}
+
+const fn layout_region_bounds(l: &AddressSpaceLayout, state: MemoryState) -> Option<(u64, u64)> {
+    let bounds = match state.index() {
+        0x1 | 0x2 | 0xC => (l.tls_io_region_start, l.tls_io_region_end), // Io/Normal/ThreadLocal
+        // Code variants, shared/transfer/process memory: the whole space.
+        0x3 | 0x4 | 0x6 | 0x8 | 0x9 | 0xD | 0xE | 0xF | 0x14 | 0x15 => {
+            (l.addr_space_start, l.addr_space_end)
+        }
+        0x5 => (l.heap_region_start, l.heap_region_end), // Heap
+        0xA | 0x11 | 0x12 => (l.alias_region_start, l.alias_region_end), // IpcBuffer 0/1/3
+        0xB => (l.stack_region_start, l.stack_region_end), // Stack
+        _ => return None,
+    };
+    Some(bounds)
+}
+
+impl KPageTableInner {
+    fn query_memory(&self, address: u64) -> KMemoryInfo {
         if address >= self.layout.addr_space_start && address < self.layout.addr_space_end {
             if let Some(block) = self.block_manager.find_block(address) {
                 return block.get_info();
@@ -232,7 +702,7 @@ impl KPageTable {
     ///
     /// Returns [`kernel_result::INVALID_MEM_STATE`] if the range is not valid for
     /// the state or is not currently unmapped, or a backend error.
-    pub fn map_pages(
+    fn map_pages(
         &mut self,
         address: u64,
         page_list: &KPageList,
@@ -268,7 +738,7 @@ impl KPageTable {
     ///
     /// Returns [`kernel_result::INVALID_MEM_STATE`] if the range is out of bounds
     /// or does not have the expected state, or a backend error.
-    pub fn unmap_pages(
+    fn unmap_pages(
         &mut self,
         address: u64,
         pages_count: u64,
@@ -314,7 +784,7 @@ impl KPageTable {
     /// required states, or [`kernel_result::INVALID_MEM_RANGE`] if the backend
     /// cannot recover `src`'s physical pages (e.g. a bookkeeping-only backend),
     /// or a backend error from the underlying mapping.
-    pub fn map_memory(&mut self, dst: u64, src: u64, size: u64) -> Result<(), ResultCode> {
+    fn map_memory(&mut self, dst: u64, src: u64, size: u64) -> Result<(), ResultCode> {
         let pages_count = size / PAGE_SIZE;
 
         let Some((src_state, _, _)) = self.check_range(
@@ -387,7 +857,7 @@ impl KPageTable {
     /// transfer-memory-allowed, read-write, attribute-free range, or
     /// [`kernel_result::INVALID_MEM_RANGE`] if its physical pages cannot be
     /// recovered, or a backend error.
-    pub fn borrow_transfer_memory(
+    fn borrow_transfer_memory(
         &mut self,
         address: u64,
         size: u64,
@@ -437,7 +907,7 @@ impl KPageTable {
     ///
     /// Returns [`kernel_result::INVALID_MEM_STATE`] if the range is not a
     /// currently borrowed transfer-memory region, or a backend reprotect error.
-    pub fn unborrow_transfer_memory(&mut self, address: u64, size: u64) -> Result<(), ResultCode> {
+    fn unborrow_transfer_memory(&mut self, address: u64, size: u64) -> Result<(), ResultCode> {
         let pages_count = size / PAGE_SIZE;
 
         let Some((state, _, _)) = self.check_range(
@@ -472,7 +942,7 @@ impl KPageTable {
     /// `CODE_MEMORY_ALLOWED`, `READ_AND_WRITE`, attribute-free mapping eligible
     /// for `svcCreateCodeMemory`.
     #[must_use]
-    pub fn can_borrow_code_memory(&self, address: u64, size: u64) -> bool {
+    fn can_borrow_code_memory(&self, address: u64, size: u64) -> bool {
         self.check_range(
             address,
             size,
@@ -499,7 +969,7 @@ impl KPageTable {
     /// Returns [`kernel_result::INVALID_MEM_STATE`] if the range is not a
     /// code-memory-allowed read-write region, [`kernel_result::INVALID_MEM_RANGE`]
     /// if its physical pages cannot be recovered, or a backend error.
-    pub fn borrow_code_memory(&mut self, address: u64, size: u64) -> Result<KPageList, ResultCode> {
+    fn borrow_code_memory(&mut self, address: u64, size: u64) -> Result<KPageList, ResultCode> {
         let pages_count = size / PAGE_SIZE;
 
         let Some((state, _, _)) = self.check_range(
@@ -543,7 +1013,7 @@ impl KPageTable {
     ///
     /// Returns [`kernel_result::INVALID_MEM_STATE`] if the range is not a
     /// currently borrowed code-memory region, or a backend reprotect error.
-    pub fn unborrow_code_memory(&mut self, address: u64, size: u64) -> Result<(), ResultCode> {
+    fn unborrow_code_memory(&mut self, address: u64, size: u64) -> Result<(), ResultCode> {
         let pages_count = size / PAGE_SIZE;
 
         let Some((state, _, _)) = self.check_range(
@@ -574,18 +1044,6 @@ impl KPageTable {
         Ok(())
     }
 
-    /// Returns `true` if `[address, address + size)` lies completely inside the
-    /// process user address space. Mirrors C# `KPageTableBase.InsideAddrSpace`.
-    #[must_use]
-    pub const fn inside_addr_space(&self, address: u64, size: u64) -> bool {
-        match address.checked_add(size) {
-            Some(end) if end > address => {
-                address >= self.layout.addr_space_start && end <= self.layout.addr_space_end
-            }
-            _ => false,
-        }
-    }
-
     /// `svcUnmapMemory`: the inverse of [`map_memory`](Self::map_memory). Unmaps
     /// the `Stack` alias at `dst` and restores read-write access to the borrowed
     /// `src`. The physical pages of `src` and `dst` must match (they are aliases).
@@ -596,7 +1054,7 @@ impl KPageTable {
     /// Returns [`kernel_result::INVALID_MEM_STATE`] if the ranges are not in the
     /// required states, [`kernel_result::INVALID_MEM_RANGE`] if `src` and `dst`
     /// are not aliases of the same physical pages, or a backend error.
-    pub fn unmap_memory(&mut self, dst: u64, src: u64, size: u64) -> Result<(), ResultCode> {
+    fn unmap_memory(&mut self, dst: u64, src: u64, size: u64) -> Result<(), ResultCode> {
         let pages_count = size / PAGE_SIZE;
 
         let Some((src_state, _, _)) = self.check_range(
@@ -675,7 +1133,7 @@ impl KPageTable {
     /// address spaces where code shares `[0x20_0000, 0x4000_0000)` with stack
     /// and TLS/IO.
     #[must_use]
-    pub fn find_free_code_region(&self, size: u64, guard_size: u64) -> Option<u64> {
+    fn find_free_code_region(&self, size: u64, guard_size: u64) -> Option<u64> {
         self.find_free_code_region_inner(size, guard_size, true)
             .or_else(|| self.find_free_code_region_inner(size, guard_size, false))
     }
@@ -760,7 +1218,7 @@ impl KPageTable {
     /// skipping any occupied pages guarantees worker-thread TLS allocation can
     /// never fail just because an earlier mapping sits at the linear bump cursor.
     #[must_use]
-    pub fn find_free_tls_region(&self, start_hint: u64, pages: u64, limit: u64) -> Option<u64> {
+    fn find_free_tls_region(&self, start_hint: u64, pages: u64, limit: u64) -> Option<u64> {
         let size = pages.checked_mul(PAGE_SIZE)?;
         if size == 0 {
             return None;
@@ -806,12 +1264,7 @@ impl KPageTable {
     ///
     /// Returns [`kernel_result::INVALID_MEM_STATE`] or
     /// [`kernel_result::INVALID_MEM_RANGE`] when the ranges fail validation.
-    pub fn map_process_code_memory(
-        &mut self,
-        dst: u64,
-        src: u64,
-        size: u64,
-    ) -> Result<(), ResultCode> {
+    fn map_process_code_memory(&mut self, dst: u64, src: u64, size: u64) -> Result<(), ResultCode> {
         let pages_count = size / PAGE_SIZE;
         let Some((src_state, _, _)) = self.check_range(
             src,
@@ -895,7 +1348,7 @@ impl KPageTable {
     /// # Errors
     ///
     /// Returns [`kernel_result::INVALID_MEM_STATE`] if unmapped or backend fails.
-    pub fn set_process_memory_permission(
+    fn set_process_memory_permission(
         &mut self,
         address: u64,
         size: u64,
@@ -930,7 +1383,7 @@ impl KPageTable {
     /// # Errors
     ///
     /// Returns [`kernel_result::INVALID_MEM_STATE`] if the ranges do not match.
-    pub fn unmap_process_code_memory(
+    fn unmap_process_code_memory(
         &mut self,
         dst: u64,
         src: u64,
@@ -994,7 +1447,7 @@ impl KPageTable {
     ///
     /// Returns [`kernel_result::INVALID_MEM_STATE`] if the state does not match,
     /// or a backend error.
-    pub fn reprotect(
+    fn reprotect(
         &mut self,
         address: u64,
         pages_count: u64,
@@ -1023,7 +1476,7 @@ impl KPageTable {
     ///
     /// Returns [`kernel_result::INVALID_MEM_STATE`] if the range is not fully
     /// mapped, or a backend error.
-    pub fn set_memory_permission(
+    fn set_memory_permission(
         &mut self,
         address: u64,
         size: u64,
@@ -1046,7 +1499,7 @@ impl KPageTable {
     ///
     /// Returns [`kernel_result::INVALID_MEM_STATE`] if the range is not fully
     /// mapped.
-    pub fn set_memory_attribute(
+    fn set_memory_attribute(
         &mut self,
         address: u64,
         size: u64,
@@ -1064,163 +1517,230 @@ impl KPageTable {
         Ok(())
     }
 
-    /// Number of pages in `[address, address + size)` that are currently
-    /// unmapped. Used to size the physical allocation for
-    /// [`map_physical_memory`](Self::map_physical_memory), mirroring the
-    /// `mappedSize` scan at the head of C# `KPageTableBase.MapPhysicalMemory`.
-    #[must_use]
-    pub fn unmapped_pages_in(&self, address: u64, size: u64) -> u64 {
+    fn unmapped_pages_in(&self, address: u64, size: u64) -> u64 {
         let end_addr = address + size;
-        let mut current = address;
-        let mut pages = 0;
-        while current < end_addr {
-            let info = self.query_memory(current);
-            let block_end = (info.address + info.size).min(end_addr);
-            if info.state == MemoryState::UNMAPPED {
-                pages += (block_end - current) / PAGE_SIZE;
-            }
-            current = block_end;
-        }
+        let mut pages = 0u64;
+        self.block_manager
+            .for_each_block_in(address, end_addr, |seg_start, seg_end, block| {
+                if block.state == MemoryState::UNMAPPED {
+                    pages += (seg_end - seg_start) / PAGE_SIZE;
+                }
+                true
+            });
         pages
     }
 
-    /// `svcMapPhysicalMemory`: backs the currently-unmapped portions of the
-    /// alias-region range `[address, address + size)` with the physical pages of
-    /// `page_list`, recording them as `Heap`/read-write. Portions that are
-    /// already mapped are left untouched (the C# 8-argument `InsertBlock` only
-    /// rewrites blocks whose old state is `Unmapped`). `page_list` must hold
-    /// exactly as many pages as [`unmapped_pages_in`](Self::unmapped_pages_in)
-    /// reports for the range. Mirrors C# `KPageTableBase.MapPhysicalMemory`.
-    ///
-    /// Argument and region validation (page alignment, address-space and
-    /// alias-region containment, the personal-mm-heap requirement) is the
-    /// caller's responsibility -- the same split the C# `Syscall` layer makes
-    /// before delegating to the page table.
-    ///
-    /// # Errors
-    ///
-    /// Returns a backend error if a sub-range cannot be mapped; any sub-ranges
-    /// mapped earlier in the call are rolled back before returning.
-    pub fn map_physical_memory(
+    fn map_physical_memory_fused<F>(
+        &mut self,
+        address: u64,
+        size: u64,
+        allocate: F,
+    ) -> Result<u64, (ResultCode, Option<KPageList>)>
+    where
+        F: FnOnce(u64) -> Result<KPageList, ResultCode>,
+    {
+        let end_addr = address + size;
+        let mut inline_spans = [(0u64, 0u64); 8];
+        let mut inline_len = 0usize;
+        let mut overflow_spans: Vec<(u64, u64)> = Vec::new();
+        let mut total_unmapped_pages = 0u64;
+
+        self.block_manager
+            .for_each_block_in(address, end_addr, |seg_start, seg_end, block| {
+                if block.state == MemoryState::UNMAPPED {
+                    let pages = (seg_end - seg_start) / PAGE_SIZE;
+                    total_unmapped_pages += pages;
+                    if inline_len < inline_spans.len() {
+                        inline_spans[inline_len] = (seg_start, pages);
+                        inline_len += 1;
+                    } else {
+                        overflow_spans.push((seg_start, pages));
+                    }
+                }
+                true
+            });
+
+        if total_unmapped_pages == 0 {
+            return Ok(0);
+        }
+
+        let page_list = allocate(total_unmapped_pages).map_err(|err| (err, None))?;
+        let mut cursor = PageListCursor::new(&page_list);
+        let all_spans = inline_spans[..inline_len]
+            .iter()
+            .copied()
+            .chain(overflow_spans.iter().copied());
+
+        for (mapped_count, (va, chunk_pages)) in all_spans.enumerate() {
+            let sub = cursor.take(chunk_pages);
+            if let Err(err) =
+                self.backend
+                    .map_fresh_pages(va, &sub, KMemoryPermission::READ_AND_WRITE)
+            {
+                for idx in (0..mapped_count).rev() {
+                    let (rva, rpages) = if idx < inline_len {
+                        inline_spans[idx]
+                    } else {
+                        overflow_spans[idx - inline_len]
+                    };
+                    let _ = self.backend.unmap(rva, rpages);
+                    self.block_manager.set_block_state(
+                        rva,
+                        rpages,
+                        KMemoryPermission::NONE,
+                        MemoryState::UNMAPPED,
+                        MemoryAttribute::NONE,
+                    );
+                }
+                return Err((err, Some(page_list)));
+            }
+            self.block_manager.set_block_state(
+                va,
+                chunk_pages,
+                KMemoryPermission::READ_AND_WRITE,
+                MemoryState::HEAP,
+                MemoryAttribute::NONE,
+            );
+        }
+        Ok(total_unmapped_pages)
+    }
+
+    fn map_physical_memory(
         &mut self,
         address: u64,
         size: u64,
         page_list: &KPageList,
     ) -> Result<(), ResultCode> {
         let end_addr = address + size;
-        let mut cursor = PageListCursor::new(page_list);
-        // (va, pages) of each sub-range mapped so far, for rollback on failure.
-        let mut mapped: Vec<(u64, u64)> = Vec::new();
-        let mut current = address;
-        while current < end_addr {
-            let info = self.query_memory(current);
-            let block_end = (info.address + info.size).min(end_addr);
-            if info.state == MemoryState::UNMAPPED {
-                let chunk_pages = (block_end - current) / PAGE_SIZE;
-                let sub = cursor.take(chunk_pages);
-                if let Err(err) =
-                    self.backend
-                        .map_fresh_pages(current, &sub, KMemoryPermission::READ_AND_WRITE)
-                {
-                    for (va, pages) in mapped.iter().rev() {
-                        let _ = self.backend.unmap(*va, *pages);
-                        self.block_manager.set_block_state(
-                            *va,
-                            *pages,
-                            KMemoryPermission::NONE,
-                            MemoryState::UNMAPPED,
-                            MemoryAttribute::NONE,
-                        );
+        let mut inline_spans = [(0u64, 0u64); 8];
+        let mut inline_len = 0usize;
+        let mut overflow_spans: Vec<(u64, u64)> = Vec::new();
+
+        self.block_manager
+            .for_each_block_in(address, end_addr, |seg_start, seg_end, block| {
+                if block.state == MemoryState::UNMAPPED {
+                    let pages = (seg_end - seg_start) / PAGE_SIZE;
+                    if inline_len < inline_spans.len() {
+                        inline_spans[inline_len] = (seg_start, pages);
+                        inline_len += 1;
+                    } else {
+                        overflow_spans.push((seg_start, pages));
                     }
-                    return Err(err);
                 }
-                self.block_manager.set_block_state(
-                    current,
-                    chunk_pages,
-                    KMemoryPermission::READ_AND_WRITE,
-                    MemoryState::HEAP,
-                    MemoryAttribute::NONE,
-                );
-                mapped.push((current, chunk_pages));
+                true
+            });
+
+        let mut cursor = PageListCursor::new(page_list);
+        let all_spans = inline_spans[..inline_len]
+            .iter()
+            .copied()
+            .chain(overflow_spans.iter().copied());
+        for (mapped_count, (va, chunk_pages)) in all_spans.enumerate() {
+            let sub = cursor.take(chunk_pages);
+            if let Err(err) =
+                self.backend
+                    .map_fresh_pages(va, &sub, KMemoryPermission::READ_AND_WRITE)
+            {
+                for idx in (0..mapped_count).rev() {
+                    let (rva, rpages) = if idx < inline_len {
+                        inline_spans[idx]
+                    } else {
+                        overflow_spans[idx - inline_len]
+                    };
+                    let _ = self.backend.unmap(rva, rpages);
+                    self.block_manager.set_block_state(
+                        rva,
+                        rpages,
+                        KMemoryPermission::NONE,
+                        MemoryState::UNMAPPED,
+                        MemoryAttribute::NONE,
+                    );
+                }
+                return Err(err);
             }
-            current = block_end;
+            self.block_manager.set_block_state(
+                va,
+                chunk_pages,
+                KMemoryPermission::READ_AND_WRITE,
+                MemoryState::HEAP,
+                MemoryAttribute::NONE,
+            );
         }
         Ok(())
     }
 
-    /// `svcUnmapPhysicalMemory`: the inverse of
-    /// [`map_physical_memory`](Self::map_physical_memory). Unmaps the `Heap`
-    /// portions of the alias-region range `[address, address + size)`, returning
-    /// the freed physical page runs so the caller can return them to the pool.
-    /// Already-unmapped portions are skipped; a `Heap` block carrying any
-    /// attribute, or a block in any other state, aborts the whole call. Mirrors
-    /// C# `KPageTableBase.UnmapPhysicalMemory`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`kernel_result::INVALID_MEM_STATE`] if a block in the range is
-    /// neither attribute-free `Heap` nor `Unmapped`, or a backend error.
-    pub fn unmap_physical_memory(
+    fn unmap_physical_memory(&mut self, address: u64, size: u64) -> Result<KPageList, ResultCode> {
+        self.unmap_physical_memory_with_count(address, size)
+            .map(|(freed, _)| freed)
+    }
+
+    fn unmap_physical_memory_with_count(
         &mut self,
         address: u64,
         size: u64,
-    ) -> Result<KPageList, ResultCode> {
+    ) -> Result<(KPageList, u64), ResultCode> {
         let end_addr = address + size;
+        let mut inline_spans = [(0u64, 0u64); 8];
+        let mut inline_len = 0usize;
+        let mut overflow_spans: Vec<(u64, u64)> = Vec::new();
+        let mut heap_pages = 0u64;
+        let mut invalid = false;
 
-        // First pass: validate the whole range and total the heap-mapped pages.
-        let mut current = address;
-        let mut heap_pages = 0;
-        while current < end_addr {
-            let info = self.query_memory(current);
-            let block_end = (info.address + info.size).min(end_addr);
-            if info.state == MemoryState::HEAP {
-                if info.attribute != MemoryAttribute::NONE {
-                    return Err(kernel_result::INVALID_MEM_STATE);
+        self.block_manager
+            .for_each_block_in(address, end_addr, |seg_start, seg_end, block| {
+                if block.state == MemoryState::HEAP {
+                    if block.attribute != MemoryAttribute::NONE {
+                        invalid = true;
+                        return false;
+                    }
+                    let pages = (seg_end - seg_start) / PAGE_SIZE;
+                    heap_pages += pages;
+                    if inline_len < inline_spans.len() {
+                        inline_spans[inline_len] = (seg_start, pages);
+                        inline_len += 1;
+                    } else {
+                        overflow_spans.push((seg_start, pages));
+                    }
+                } else if block.state != MemoryState::UNMAPPED {
+                    invalid = true;
+                    return false;
                 }
-                heap_pages += (block_end - current) / PAGE_SIZE;
-            } else if info.state != MemoryState::UNMAPPED {
-                return Err(kernel_result::INVALID_MEM_STATE);
-            }
-            current = block_end;
+                true
+            });
+
+        if invalid {
+            return Err(kernel_result::INVALID_MEM_STATE);
         }
 
         let mut freed = KPageList::new();
         if heap_pages == 0 {
-            return Ok(freed);
+            return Ok((freed, 0));
         }
 
-        // Second pass: unmap each heap sub-range and mark it unmapped.
-        let mut current = address;
-        while current < end_addr {
-            let info = self.query_memory(current);
-            let block_end = (info.address + info.size).min(end_addr);
-            if info.state == MemoryState::HEAP {
-                let chunk_pages = (block_end - current) / PAGE_SIZE;
-                for node in self
-                    .backend
-                    .get_physical_regions(current, chunk_pages)
-                    .nodes()
-                {
-                    freed.add_range(node.address, node.pages_count);
-                }
-                self.backend.unmap(current, chunk_pages)?;
-                self.block_manager.set_block_state(
-                    current,
-                    chunk_pages,
-                    KMemoryPermission::NONE,
-                    MemoryState::UNMAPPED,
-                    MemoryAttribute::NONE,
-                );
+        let all_spans = inline_spans[..inline_len]
+            .iter()
+            .copied()
+            .chain(overflow_spans.iter().copied());
+        for (va, chunk_pages) in all_spans {
+            for node in self.backend.get_physical_regions(va, chunk_pages).nodes() {
+                freed.add_range(node.address, node.pages_count);
             }
-            current = block_end;
+            self.backend.unmap(va, chunk_pages)?;
+            self.block_manager.set_block_state(
+                va,
+                chunk_pages,
+                KMemoryPermission::NONE,
+                MemoryState::UNMAPPED,
+                MemoryAttribute::NONE,
+            );
         }
-        Ok(freed)
+        Ok((freed, heap_pages))
     }
 
     /// Returns `true` if every block overlapping `[address, address + size)` is
     /// currently unmapped.
     #[must_use]
-    pub fn is_unmapped(&self, address: u64, size: u64) -> bool {
+    fn is_unmapped(&self, address: u64, size: u64) -> bool {
         self.range_has_state(address, size, MemoryState::UNMAPPED)
     }
 
@@ -1290,49 +1810,8 @@ impl KPageTable {
         true
     }
 
-    /// Returns `true` if `[address, address + size)` is a valid placement for a
-    /// region of `state`. Mirrors C# `CanContain`.
-    #[must_use]
-    pub const fn can_contain(&self, address: u64, size: u64, state: MemoryState) -> bool {
-        let Some((region_base, region_end)) = self.region_bounds(state) else {
-            return false;
-        };
-        let end_addr = address + size;
-
-        let inside_region = region_base <= address && end_addr > address && end_addr <= region_end;
-        let outside_heap =
-            end_addr <= self.layout.heap_region_start || address >= self.layout.heap_region_end;
-        let outside_alias =
-            end_addr <= self.layout.alias_region_start || address >= self.layout.alias_region_end;
-
-        match state.index() {
-            // Io, Normal, code variants, Stack, ThreadLocal, transfer, process.
-            0x1 | 0x2 | 0x3 | 0x4 | 0x6 | 0x8 | 0x9 | 0xB | 0xC | 0xD | 0xE | 0xF | 0x14 | 0x15 => {
-                inside_region && outside_heap && outside_alias
-            }
-            0x5 => inside_region && outside_alias, // Heap
-            0xA | 0x11 | 0x12 => inside_region && outside_heap, // IpcBuffer 0/1/3
-            0x13 => inside_region,                 // KernelStack
-            _ => false,
-        }
-    }
-
-    /// The `(base, end)` of the region a `state` must live in. Mirrors C#
-    /// `GetBaseAddress`/`GetSize`.
-    const fn region_bounds(&self, state: MemoryState) -> Option<(u64, u64)> {
-        let l = &self.layout;
-        let bounds = match state.index() {
-            0x1 | 0x2 | 0xC => (l.tls_io_region_start, l.tls_io_region_end), // Io/Normal/ThreadLocal
-            // Code variants, shared/transfer/process memory: the whole space.
-            0x3 | 0x4 | 0x6 | 0x8 | 0x9 | 0xD | 0xE | 0xF | 0x14 | 0x15 => {
-                (l.addr_space_start, l.addr_space_end)
-            }
-            0x5 => (l.heap_region_start, l.heap_region_end), // Heap
-            0xA | 0x11 | 0x12 => (l.alias_region_start, l.alias_region_end), // IpcBuffer 0/1/3
-            0xB => (l.stack_region_start, l.stack_region_end), // Stack
-            _ => return None,
-        };
-        Some(bounds)
+    const fn can_contain(&self, address: u64, size: u64, state: MemoryState) -> bool {
+        layout_can_contain(&self.layout, address, size, state)
     }
 }
 
@@ -1584,8 +2063,18 @@ mod tests {
         assert_eq!(dst.state, MemoryState::STACK);
         assert_eq!(dst.permission, KMemoryPermission::READ_AND_WRITE);
         // Both virtual ranges map the very same physical pages.
-        let src_phys = table.backend.get_physical_regions(heap_base, 3);
-        let dst_phys = table.backend.get_physical_regions(stack_base, 3);
+        let src_phys = table
+            .inner
+            .lock()
+            .unwrap()
+            .backend
+            .get_physical_regions(heap_base, 3);
+        let dst_phys = table
+            .inner
+            .lock()
+            .unwrap()
+            .backend
+            .get_physical_regions(stack_base, 3);
         assert_eq!(src_phys.pages_count(), 3);
         assert_eq!(src_phys, dst_phys);
 
@@ -1595,7 +2084,15 @@ mod tests {
         let restored = table.query_memory(heap_base);
         assert_eq!(restored.permission, KMemoryPermission::READ_AND_WRITE);
         assert!(!restored.attribute.contains(MemoryAttribute::BORROWED));
-        assert!(table.backend.get_physical_regions(stack_base, 3).is_empty());
+        assert!(
+            table
+                .inner
+                .lock()
+                .unwrap()
+                .backend
+                .get_physical_regions(stack_base, 3)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1763,5 +2260,50 @@ mod tests {
             .find_free_tls_region(tls_start + 0x4000, 1, tls_start + 0x4000)
             .expect("wrapped free TLS page");
         assert_eq!(wrapped, tls_start);
+    }
+
+    #[test]
+    fn map_physical_memory_fused_handles_gaps_and_shared_clone() {
+        let mut table = tracked_table();
+        let mut clone = table.shared_clone();
+        let alias = table.layout().alias_region_start;
+
+        // Pre-map the middle 2 pages at alias + 2..4.
+        let mut mid = KPageList::new();
+        mid.add_range(0x8000_0000, 2);
+        table
+            .map_physical_memory(alias + 2 * PAGE_SIZE, 2 * PAGE_SIZE, &mid)
+            .unwrap();
+
+        // Fused map over 6 pages via the shared clone only allocates the 4 unmapped gap pages.
+        let mut requested_pages = 0u64;
+        let mapped = clone
+            .map_physical_memory_fused(alias, 6 * PAGE_SIZE, |pages| {
+                requested_pages = pages;
+                let mut list = KPageList::new();
+                list.add_range(0x9000_0000, pages);
+                Ok(list)
+            })
+            .unwrap();
+        assert_eq!(requested_pages, 4);
+        assert_eq!(mapped, 4);
+        assert_eq!(table.unmapped_pages_in(alias, 6 * PAGE_SIZE), 0);
+        assert_eq!(table.query_memory(alias).state, MemoryState::HEAP);
+
+        // Mapping again allocates zero pages and skips the allocator closure.
+        let second = clone
+            .map_physical_memory_fused(alias, 6 * PAGE_SIZE, |_| {
+                panic!("allocator must not be called when range is already mapped")
+            })
+            .unwrap();
+        assert_eq!(second, 0);
+
+        // Single-pass unmap returns all 6 physical pages and marks range unmapped.
+        let (freed, count) = table
+            .unmap_physical_memory_with_count(alias, 6 * PAGE_SIZE)
+            .unwrap();
+        assert_eq!(count, 6);
+        assert_eq!(freed.pages_count(), 6);
+        assert_eq!(clone.query_memory(alias).state, MemoryState::UNMAPPED);
     }
 }
