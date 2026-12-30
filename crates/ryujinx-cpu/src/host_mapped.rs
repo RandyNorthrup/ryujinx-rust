@@ -2925,7 +2925,7 @@ impl HostReservation {
                     let (&cva, chunk) = chunks
                         .range_mut(..=cur_va)
                         .next_back()
-                        .filter(|(&cva, c)| cur_va < cva + c.size)
+                        .filter(|&(&cva, ref c)| cur_va < cva + c.size)
                         .expect("chunk materialized for cur_va");
                     let chunk_end = cva + chunk.size;
                     let pages_in_chunk = ((chunk_end - cur_va) / PAGE_SIZE).min(rem);
