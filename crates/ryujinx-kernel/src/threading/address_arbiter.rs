@@ -14,25 +14,37 @@
 //! address is the caller's side (the CPU/guest, wired in Phase 6); the wait
 //! methods take the current value and report whether the caller must write back.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use ryujinx_horizon_common::{Result as ResultCode, kernel_result};
 
 use super::ThreadId;
+use super::fast_collections::{FastIntMap, InlineWaiters};
 
 /// Number of lock-free waiter-count hint buckets for `svcSignalToAddress`
-/// (`Signal`) fast paths.
-pub const ARBITER_BUCKETS: usize = 256;
+/// (`Signal`) and `svcSignalProcessWideKey` idle fast paths.
+pub const ARBITER_BUCKETS: usize = 4096;
 
 /// Maps a 4-byte-aligned guest arbiter address to its lock-free waiter-count
 /// bucket in `0..ARBITER_BUCKETS`.
 #[inline]
 #[must_use]
-#[allow(clippy::cast_possible_truncation)] // Bit-masked to 8-bit bucket index in `0..ARBITER_BUCKETS`.
+#[allow(clippy::cast_possible_truncation)] // Bit-masked to 12-bit bucket index in `0..ARBITER_BUCKETS`.
 pub const fn arbiter_bucket_index(address: u64) -> usize {
-    (((address >> 2) ^ (address >> 10) ^ (address >> 18)) as usize) & (ARBITER_BUCKETS - 1)
+    (((address >> 2) ^ (address >> 14) ^ (address >> 26)) as usize) & (ARBITER_BUCKETS - 1)
+}
+
+/// Allocates a zeroed `[AtomicU32; ARBITER_BUCKETS]` directly on the heap to
+/// avoid placing 16 KiB temporary arrays on the stack.
+fn new_bucket_array() -> Arc<[AtomicU32; ARBITER_BUCKETS]> {
+    let boxed: Box<[AtomicU32; ARBITER_BUCKETS]> = (0..ARBITER_BUCKETS)
+        .map(|_| AtomicU32::new(0))
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("bucket count matches ARBITER_BUCKETS"));
+    Arc::from(boxed)
 }
 
 /// One lock-free `svcSignalProcessWideKey` whose "no waiters" clear of the guest
@@ -83,6 +95,27 @@ pub fn try_signal_idle_condvar(
     true
 }
 
+/// Counts a condvar waiter into `address`'s bucket and waits out any lock-free
+/// clear already in flight there, so the condvar word published next cannot be
+/// overwritten by [`try_signal_idle_condvar`].
+pub(crate) fn announce_condvar_waiter_in_buckets(
+    buckets: &[AtomicU32; ARBITER_BUCKETS],
+    address: u64,
+) {
+    let bucket = &buckets[arbiter_bucket_index(address)];
+    let mut state = bucket.fetch_add(1, Ordering::SeqCst);
+    let mut spins = 0u32;
+    while state >= CONDVAR_CLEAR_UNIT {
+        if spins < CONDVAR_CLEAR_SPINS {
+            spins += 1;
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+        state = bucket.load(Ordering::Acquire);
+    }
+}
+
 /// How `svcWaitForAddress` compares the guest value. Mirrors C#
 /// `ArbitrationType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,49 +130,56 @@ pub enum ArbitrationType {
     WaitIfEqual64 = 3,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Waiter {
     thread: ThreadId,
     priority: usize,
 }
 
-/// Tracks threads blocked on guest addresses (both arbiter and condition-variable
-/// waits), waking them in priority order with O(1) per-address bucket lookup and
-/// zero-allocation single-waiter wake.
+/// Tracks threads blocked on guest addresses (arbiter and condvar waits).
+///
+/// Wakes threads in priority order with O(1) per-address bucket lookup and
+/// zero-allocation inline waiter buffers (`<= 4` waiters).
 #[derive(Debug)]
 pub struct KAddressArbiter {
-    arbiter_waiters: HashMap<u64, Vec<Waiter>>,
-    arbiter_by_thread: HashMap<ThreadId, u64>,
+    arbiter_waiters: FastIntMap<u64, InlineWaiters<Waiter>>,
+    arbiter_by_thread: FastIntMap<ThreadId, u64>,
     arbiter_bucket_counts: Arc<[AtomicU32; ARBITER_BUCKETS]>,
-    condvar_waiters: HashMap<u64, Vec<Waiter>>,
-    condvar_by_thread: HashMap<ThreadId, u64>,
+    condvar_waiters: FastIntMap<u64, InlineWaiters<Waiter>>,
+    condvar_by_thread: FastIntMap<ThreadId, u64>,
     condvar_bucket_counts: Arc<[AtomicU32; ARBITER_BUCKETS]>,
 }
 
 impl Default for KAddressArbiter {
     fn default() -> Self {
         Self {
-            arbiter_waiters: HashMap::new(),
-            arbiter_by_thread: HashMap::new(),
-            arbiter_bucket_counts: Arc::new(std::array::from_fn(|_| AtomicU32::new(0))),
-            condvar_waiters: HashMap::new(),
-            condvar_by_thread: HashMap::new(),
-            condvar_bucket_counts: Arc::new(std::array::from_fn(|_| AtomicU32::new(0))),
+            arbiter_waiters: FastIntMap::default(),
+            arbiter_by_thread: FastIntMap::default(),
+            arbiter_bucket_counts: new_bucket_array(),
+            condvar_waiters: FastIntMap::default(),
+            condvar_by_thread: FastIntMap::default(),
+            condvar_bucket_counts: new_bucket_array(),
         }
     }
 }
 
 impl Clone for KAddressArbiter {
     fn clone(&self) -> Self {
-        let counts = Arc::new(std::array::from_fn(|i| {
-            AtomicU32::new(self.arbiter_bucket_counts[i].load(Ordering::Relaxed))
-        }));
+        let counts = new_bucket_array();
+        for i in 0..ARBITER_BUCKETS {
+            counts[i].store(
+                self.arbiter_bucket_counts[i].load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+        }
         // In-flight clears belong to the original's signalers, not the copy's.
-        let condvar_counts = Arc::new(std::array::from_fn(|i| {
-            AtomicU32::new(
+        let condvar_counts = new_bucket_array();
+        for i in 0..ARBITER_BUCKETS {
+            condvar_counts[i].store(
                 self.condvar_bucket_counts[i].load(Ordering::Relaxed) & CONDVAR_WAITER_MASK,
-            )
-        }));
+                Ordering::Relaxed,
+            );
+        }
         Self {
             arbiter_waiters: self.arbiter_waiters.clone(),
             arbiter_by_thread: self.arbiter_by_thread.clone(),
@@ -154,10 +194,10 @@ impl Clone for KAddressArbiter {
 /// Wakes up to `count` highest-priority waiters on `address` (`count <= 0`
 /// wakes all, matching Horizon OS / C# `KAddressArbiter`), invoking `on_wake`
 /// for each woken thread in priority order (FIFO within a priority) with zero
-/// heap allocations.
+/// heap allocations for `<= 4` waiters.
 fn wake_each(
-    buckets: &mut HashMap<u64, Vec<Waiter>>,
-    by_thread: &mut HashMap<ThreadId, u64>,
+    buckets: &mut FastIntMap<u64, InlineWaiters<Waiter>>,
+    by_thread: &mut FastIntMap<ThreadId, u64>,
     address: u64,
     count: i32,
     mut on_wake: impl FnMut(ThreadId),
@@ -172,7 +212,7 @@ fn wake_each(
     if count == 1 {
         // Fast path (99% of Switch futex/condvar wakes): single waiter, zero allocs.
         let mut best_idx = 0usize;
-        let mut best_prio = queue[0].priority;
+        let mut best_prio = queue.get(0).priority;
         for (i, w) in queue.iter().enumerate().skip(1) {
             if w.priority < best_prio {
                 best_prio = w.priority;
@@ -197,19 +237,18 @@ fn wake_each(
     }
     if take == queue.len() {
         let mut drained = buckets.remove(&address).unwrap_or_default();
-        if drained.len() > 1 {
-            // Stable sort preserves FIFO order within identical priorities.
-            drained.sort_by_key(|w| w.priority);
-        }
-        for w in drained {
-            by_thread.remove(&w.thread);
-            on_wake(w.thread);
-        }
+        drained.drain_sorted_by_key(
+            |w| w.priority,
+            |w| {
+                by_thread.remove(&w.thread);
+                on_wake(w.thread);
+            },
+        );
         return;
     }
     for _ in 0..take {
         let mut best_idx = 0usize;
-        let mut best_prio = queue[0].priority;
+        let mut best_prio = queue.get(0).priority;
         for (i, w) in queue.iter().enumerate().skip(1) {
             if w.priority < best_prio {
                 best_prio = w.priority;
@@ -226,8 +265,8 @@ fn wake_each(
 }
 
 fn remove_by_thread(
-    buckets: &mut HashMap<u64, Vec<Waiter>>,
-    by_thread: &mut HashMap<ThreadId, u64>,
+    buckets: &mut FastIntMap<u64, InlineWaiters<Waiter>>,
+    by_thread: &mut FastIntMap<ThreadId, u64>,
     thread: ThreadId,
 ) -> bool {
     let Some(address) = by_thread.remove(&thread) else {
@@ -387,7 +426,9 @@ impl KAddressArbiter {
     /// Number of threads waiting on an arbiter `address`.
     #[must_use]
     pub fn arbiter_waiter_count(&self, address: u64) -> usize {
-        self.arbiter_waiters.get(&address).map_or(0, Vec::len)
+        self.arbiter_waiters
+            .get(&address)
+            .map_or(0, InlineWaiters::len)
     }
 
     /// The arbiter address `thread` is waiting on, if any (diagnostics).
@@ -414,18 +455,7 @@ impl KAddressArbiter {
     /// publishes next cannot be overwritten. A clear is a handful of
     /// instructions; signalers arriving later see the count and back off.
     fn announce_condvar_waiter(&self, address: u64) {
-        let bucket = &self.condvar_bucket_counts[arbiter_bucket_index(address)];
-        let mut state = bucket.fetch_add(1, Ordering::SeqCst);
-        let mut spins = 0u32;
-        while state >= CONDVAR_CLEAR_UNIT {
-            if spins < CONDVAR_CLEAR_SPINS {
-                spins += 1;
-                std::hint::spin_loop();
-            } else {
-                std::thread::yield_now();
-            }
-            state = bucket.load(Ordering::Acquire);
-        }
+        announce_condvar_waiter_in_buckets(&self.condvar_bucket_counts, address);
     }
 
     /// Blocks `thread` on a condition-variable `address`
@@ -476,7 +506,9 @@ impl KAddressArbiter {
     /// Number of threads waiting on a condition-variable `address`.
     #[must_use]
     pub fn condvar_waiter_count(&self, address: u64) -> usize {
-        self.condvar_waiters.get(&address).map_or(0, Vec::len)
+        self.condvar_waiters
+            .get(&address)
+            .map_or(0, InlineWaiters::len)
     }
 
     /// Remove `thread` from the condition-variable waiter list (whatever address

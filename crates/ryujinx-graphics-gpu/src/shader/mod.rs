@@ -33,6 +33,9 @@ mod transform_feedback_descriptor;
 
 pub use cached_shader_bindings::CachedShaderBindings;
 pub use cached_shader_program::{AmpereMeshProgram, CachedShaderProgram};
+pub(crate) use cached_shader_program::{
+    COMPUTE_SB_BULK_CAP, COMPUTE_SB_BULK2_CAP, ComputeSbDescSource,
+};
 pub use cached_shader_stage::CachedShaderStage;
 pub use compute_shader_cache_hash_table::ComputeShaderCacheHashTable;
 pub use gpu_accessor::GpuAccessor;

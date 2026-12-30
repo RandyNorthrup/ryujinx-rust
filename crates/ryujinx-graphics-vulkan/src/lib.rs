@@ -19,11 +19,14 @@
 
 pub mod buffer;
 pub mod cb_pool;
+mod checkpoints;
+mod compile_gate;
 mod compute_prewarm;
 pub mod device;
 mod driver_cache;
 pub mod effects;
 pub mod format_table;
+mod graphics_prewarm;
 pub mod hud;
 pub mod memory;
 mod msaa_copy;
@@ -41,6 +44,7 @@ pub mod texture;
 
 pub use buffer::VulkanBuffer;
 pub use device::{VulkanDevice, VulkanError};
+pub use driver_cache::prune_stale_pipeline_caches;
 pub use hud::{HUD_HEIGHT, HUD_WIDTH, HudMetadata, HudOverlay};
 pub use pipeline::VulkanPipeline;
 pub use program::VulkanProgram;

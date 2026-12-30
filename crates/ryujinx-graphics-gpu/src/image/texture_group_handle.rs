@@ -29,8 +29,6 @@ pub(super) const FLUSH_BALANCE_MIN: i32 = -10;
 
 /// Mutable state accessed from both GPU and tracking-signal threads.
 struct HandleState {
-    /// Bind count (how many times this handle is currently bound).
-    bind_count: i32,
     /// The sync number last registered.
     registered_sync: u64,
     /// Buffer sync number.
@@ -75,6 +73,12 @@ pub struct TextureGroupHandle {
     modified: AtomicBool,
     /// Whether a tracking action is currently registered (0 or 1).
     action_registered: AtomicI32,
+    /// Lock-free mirror of [`HandleState::sync_action_registered`].
+    sync_action_registered_fast: AtomicBool,
+    /// Lock-free mirror of `!dependencies.is_empty()` so >99% of RTs skip `dependencies.lock()`.
+    has_dependencies: AtomicBool,
+    /// Bind count (how many times this handle is currently bound).
+    bind_count: AtomicI32,
     /// Balance of synced writes to flushes (determines flush buffer usage).
     flush_balance: AtomicI32,
 
@@ -130,9 +134,11 @@ impl TextureGroupHandle {
             handles,
             modified: AtomicBool::new(false),
             action_registered: AtomicI32::new(0),
+            sync_action_registered_fast: AtomicBool::new(false),
+            has_dependencies: AtomicBool::new(false),
+            bind_count: AtomicI32::new(0),
             flush_balance: AtomicI32::new(initial_flush_balance),
             state: Mutex::new(HandleState {
-                bind_count: 0,
                 registered_sync: 0,
                 registered_buffer_sync: u64::MAX,
                 registered_buffer_guest_sync: u64::MAX,
@@ -334,17 +340,20 @@ impl TextureGroupHandle {
     ///
     /// All dependency pointers must be valid.
     pub(crate) unsafe fn signal_modified(&self, sync_number: u64) {
-        self.set_modified(true);
+        if !self.modified.load(Ordering::Acquire) {
+            self.set_modified(true);
+        }
 
         // Notify copy dependencies.
-        let deps = self.dependencies.lock();
-        for dep in deps.iter() {
-            // SAFETY: Dependency pointers are valid per function contract.
-            unsafe {
-                dep.signal_modified();
+        if self.has_dependencies.load(Ordering::Acquire) {
+            let deps = self.dependencies.lock();
+            for dep in deps.iter() {
+                // SAFETY: Dependency pointers are valid per function contract.
+                unsafe {
+                    dep.signal_modified();
+                }
             }
         }
-        drop(deps);
 
         self.register_sync(sync_number);
     }
@@ -355,29 +364,58 @@ impl TextureGroupHandle {
     ///
     /// All dependency pointers must be valid.
     pub(crate) unsafe fn signal_modifying(&self, bound: bool, sync_number: u64) {
-        // SAFETY: Caller guarantees all dependency pointers are valid.
-        unsafe {
-            self.signal_modified(sync_number);
+        if !self.modified.load(Ordering::Acquire) {
+            self.set_modified(true);
         }
 
-        let mut state = self.state.lock();
+        if self.has_dependencies.load(Ordering::Acquire) {
+            let deps = self.dependencies.lock();
+            for dep in deps.iter() {
+                // SAFETY: Dependency pointers are valid per function contract.
+                unsafe {
+                    dep.signal_modified();
+                }
+            }
+        }
 
-        if !bound && state.sync_action_registered && self.next_sync_copies() {
+        self.register_sync(sync_number);
+
+        if bound {
+            self.bind_count.fetch_add(1, Ordering::AcqRel);
+        } else {
             // TODO: context.create_host_sync_if_needed(HostSyncFlags::FORCE)
-            // On unbind, textures that flush often should create sync immediately.
+            // when `sync_action_registered && self.next_sync_copies()`.
+            let mut cur = self.bind_count.load(Ordering::Acquire);
+            while cur > 0 {
+                match self.bind_count.compare_exchange_weak(
+                    cur,
+                    cur - 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(next) => cur = next,
+                }
+            }
         }
-
-        state.bind_count = 0i32.max(state.bind_count + if bound { 1 } else { -1 });
     }
 
     /// Register a sync action for this handle.
     fn register_sync(&self, sync_number: u64) {
+        if self.action_registered.load(Ordering::Acquire) != 0
+            && self.sync_action_registered_fast.load(Ordering::Acquire)
+        {
+            return;
+        }
+
         let mut state = self.state.lock();
 
         if !state.sync_action_registered {
             state.modified_sync = sync_number;
             // TODO: Register sync action with GpuContext when back-reference is available.
             state.sync_action_registered = true;
+            self.sync_action_registered_fast
+                .store(true, Ordering::Release);
         }
 
         if self.action_registered.swap(1, Ordering::AcqRel) == 0 {
@@ -462,6 +500,8 @@ impl TextureGroupHandle {
 
         state.registered_sync = state.modified_sync;
         state.sync_action_registered = false;
+        self.sync_action_registered_fast
+            .store(false, Ordering::Release);
 
         if self.action_registered.swap(1, Ordering::AcqRel) == 0 {
             // TODO: _group.RegisterAction(this)
@@ -491,7 +531,7 @@ impl TextureGroupHandle {
         copy_to_other: bool,
     ) {
         // Check if dependency already exists.
-        {
+        if self.has_dependencies.load(Ordering::Acquire) {
             let deps = self.dependencies.lock();
             for dep in deps.iter() {
                 // SAFETY: Dependency pointers valid per function contract.
@@ -513,8 +553,16 @@ impl TextureGroupHandle {
         dep.set_other(other_dep_ptr);
         other_dep.set_other(dep_ptr);
 
-        self.dependencies.lock().push(dep);
-        other.dependencies.lock().push(other_dep);
+        {
+            let mut deps = self.dependencies.lock();
+            deps.push(dep);
+            self.has_dependencies.store(true, Ordering::Release);
+        }
+        {
+            let mut deps = other.dependencies.lock();
+            deps.push(other_dep);
+            other.has_dependencies.store(true, Ordering::Release);
+        }
 
         // Recursively create dependencies for all existing deps.
         // Clone dep lists to avoid holding lock during recursive calls.
@@ -575,9 +623,11 @@ impl TextureGroupHandle {
 
     /// Remove a dependency from this handle's dependency list.
     pub(crate) fn remove_dependency(&self, dep: *const TextureDependency) {
-        self.dependencies
-            .lock()
-            .retain(|d| !std::ptr::eq(&raw const **d, dep));
+        let mut deps = self.dependencies.lock();
+        deps.retain(|d| !std::ptr::eq(&raw const **d, dep));
+        if deps.is_empty() {
+            self.has_dependencies.store(false, Ordering::Release);
+        }
     }
 
     /// Check if this handle has a dependency to a given texture group.
@@ -601,6 +651,9 @@ impl TextureGroupHandle {
     ///
     /// All dependency pointers must be valid.
     pub(crate) unsafe fn synchronize_dependents(&self, self_ptr: *const Self) {
+        if !self.has_dependencies.load(Ordering::Acquire) {
+            return;
+        }
         let deps = self.dependencies.lock();
         for dep in deps.iter() {
             // SAFETY: Dependency pointers are valid per function contract.
@@ -634,27 +687,34 @@ impl TextureGroupHandle {
 
         if with_copies {
             // Clone deps list before iterating to avoid lock issues.
-            let old_deps: Vec<*const TextureDependency> = old
-                .dependencies
-                .lock()
-                .iter()
-                .map(|d| &raw const **d)
-                .collect();
+            if old.has_dependencies.load(Ordering::Acquire) {
+                let old_deps: Vec<*const TextureDependency> = old
+                    .dependencies
+                    .lock()
+                    .iter()
+                    .map(|d| &raw const **d)
+                    .collect();
 
-            for dep_ptr in &old_deps {
-                // SAFETY: Dependency pointers valid per function contract.
-                let dep = unsafe { &**dep_ptr };
-                let other_dep = unsafe { &*dep.other() };
-                let other_handle = unsafe { &*other_dep.handle() };
+                for dep_ptr in &old_deps {
+                    // SAFETY: Dependency pointers valid per function contract.
+                    let dep = unsafe { &**dep_ptr };
+                    let other_dep = unsafe { &*dep.other() };
+                    let other_handle = unsafe { &*other_dep.handle() };
 
-                // SAFETY: Pointers valid per function contract.
-                unsafe {
-                    self.create_copy_dependency(self_ptr, other_handle, other_dep.handle(), false);
-                }
+                    // SAFETY: Pointers valid per function contract.
+                    unsafe {
+                        self.create_copy_dependency(
+                            self_ptr,
+                            other_handle,
+                            other_dep.handle(),
+                            false,
+                        );
+                    }
 
-                if let Some(copy_src) = other_handle.state.lock().deferred_copy {
-                    if std::ptr::eq(copy_src, old_ptr) {
-                        other_handle.state.lock().deferred_copy = Some(self_ptr);
+                    if let Some(copy_src) = other_handle.state.lock().deferred_copy {
+                        if std::ptr::eq(copy_src, old_ptr) {
+                            other_handle.state.lock().deferred_copy = Some(self_ptr);
+                        }
                     }
                 }
             }
@@ -671,7 +731,14 @@ impl TextureGroupHandle {
     /// All dependency pointers must be valid.
     pub(crate) unsafe fn dispose(&self) {
         // Remove all dependencies from their paired handles.
-        let deps = std::mem::take(&mut *self.dependencies.lock());
+        if !self.has_dependencies.load(Ordering::Acquire) {
+            return;
+        }
+        let deps = {
+            let mut guard = self.dependencies.lock();
+            self.has_dependencies.store(false, Ordering::Release);
+            std::mem::take(&mut *guard)
+        };
         for dep in &deps {
             // SAFETY: Dependency pointers valid per function contract.
             let other_dep = unsafe { &*dep.other() };

@@ -28,6 +28,7 @@ use crate::translation::feature_flags::FeatureFlags;
 use crate::translation::helper_function_manager::HelperFunctionManager;
 use crate::translation::host_capabilities::HostCapabilities;
 use crate::translation::io_usage::IoUsage;
+use crate::translation::optimizations::global_to_storage::has_global_memory_writes;
 use crate::translation::optimizations::optimizer;
 use crate::translation::register_usage;
 use crate::translation::resource_manager::ResourceManager;
@@ -378,6 +379,8 @@ impl TranslatorContext {
             .contains(FeatureFlags::LOCAL_MEMORY);
         resource_manager.set_current_local_memory(self.local_memory_size, uses_local);
         resource_manager.set_current_shared_memory(layout.total_smem_bytes, true);
+        // This runs as a compute shader, but with the constant buffers of a graphics stage.
+        resource_manager.disallow_computed_handles();
         let loop_var_id = resource_manager.add_private_u32("mesh_loop_idx");
 
         let compute_defs = ShaderDefinitions::compute(
@@ -613,6 +616,9 @@ impl TranslatorContext {
 
         if as_compute {
             used_features |= FeatureFlags::VTG_AS_COMPUTE;
+            // This runs as a compute shader, but with the constant buffers of a graphics
+            // stage.
+            resource_manager.disallow_computed_handles();
         }
 
         let func_count = functions.len();
@@ -633,6 +639,16 @@ impl TranslatorContext {
             }
             cfgs.push(cfg);
             frus.push(fru);
+        }
+
+        // Which storage buffers a function writes to is only known once that function was
+        // optimized, but the ones before it have to know if there might be any.
+        if cfgs
+            .iter()
+            .skip(1)
+            .any(|cfg| has_global_memory_writes(&cfg.blocks))
+        {
+            resource_manager.set_has_unknown_storage_writes();
         }
 
         // Build the FRU slice for fixup (needs non-Option version).
@@ -772,7 +788,7 @@ impl TranslatorContext {
         static PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let prof = *PROF.get_or_init(|| std::env::var_os("RYUJINX_SHADER_PROF").is_some());
         let t_struct = prof.then(std::time::Instant::now);
-        let (s_info, arena) = structured_program::make_structured_program(
+        let (mut s_info, mut arena) = structured_program::make_structured_program(
             funcs,
             attribute_usage,
             definitions.clone(),
@@ -813,8 +829,18 @@ impl TranslatorContext {
             uses_hmma,
         };
 
+        // Emulated geometry stages lowered to compute (Ampere Task/Mesh and
+        // VtgAsCompute) write clip-space `Position` into a storage buffer rather
+        // than a `BuiltIn::Position` output variable, so `Decoration::Invariant`
+        // cannot shield them from driver FMA contraction/reassociation. Keep
+        // `NoContraction` on their FP ops so Z-prepass and color-pass mesh
+        // shaders match bit-for-bit under `DepthCompareOp::Equal`.
+        let is_emulated_geometry_compute = definitions.stage == ShaderStage::Compute
+            && original_definitions.stage != ShaderStage::Compute;
+
         let host_caps = HostCapabilities {
-            reduced_precision: self.gpu_accessor.query_host_reduced_precision(),
+            reduced_precision: !is_emulated_geometry_compute
+                && self.gpu_accessor.query_host_reduced_precision(),
             supports_fragment_shader_interlock: self
                 .gpu_accessor
                 .query_host_supports_fragment_shader_interlock(),
@@ -829,6 +855,10 @@ impl TranslatorContext {
                 .gpu_accessor
                 .query_host_supports_shader_barrier_divergence(),
             supports_shader_float16: self.gpu_accessor.query_host_supports_shader_float16(),
+            supports_demote_to_helper_invocation: self
+                .gpu_accessor
+                .query_host_supports_demote_to_helper_invocation(),
+            supports_subgroup_quad: self.gpu_accessor.query_host_supports_subgroup_quad(),
             supports_buffer_device_address: self
                 .gpu_accessor
                 .query_host_supports_buffer_device_address(),
@@ -843,6 +873,21 @@ impl TranslatorContext {
                 .gpu_accessor
                 .query_host_maximum_compute_shared_memory_size(),
         };
+
+        if definitions.stage == ShaderStage::Compute
+            && !host_caps.supports_shader_barrier_divergence
+        {
+            crate::structured_ir::uniformity::demote_divergent_barriers(
+                &mut s_info,
+                &mut arena,
+                &mut resource_manager.properties,
+                [
+                    definitions.compute_local_size_x,
+                    definitions.compute_local_size_y,
+                    definitions.compute_local_size_z,
+                ],
+            );
+        }
 
         let parameters = CodeGenParameters {
             attribute_usage,
@@ -885,7 +930,11 @@ impl TranslatorContext {
     // -- Resource manager creation ----------------------------------------
 
     fn create_resource_manager(&self, vertex_as_compute: bool) -> ResourceManager {
-        let reservations = self.get_resource_reservations_internal();
+        let reservations = if vertex_as_compute {
+            self.get_resource_reservations()
+        } else {
+            self.get_resource_reservations_internal()
+        };
         let mut rm = ResourceManager::new(
             self.definitions.stage,
             Arc::clone(&self.gpu_accessor),
@@ -914,7 +963,8 @@ impl TranslatorContext {
                         binding,
                         format!("tfe_data{i}"),
                         tfe_struct.clone(),
-                    );
+                    )
+                    .with_flags(crate::enums::BufferUsageFlags::WRITE);
                     rm.properties.add_or_update_storage_buffer(buf);
                 }
             }
@@ -954,7 +1004,8 @@ impl TranslatorContext {
                     vertex_output_sb_binding,
                     "vertex_output".to_owned(),
                     vertex_output_struct.clone(),
-                );
+                )
+                .with_flags(crate::enums::BufferUsageFlags::WRITE);
                 rm.properties
                     .add_or_update_storage_buffer(vertex_output_buf);
 
@@ -1002,7 +1053,8 @@ impl TranslatorContext {
                         geo_vertex_binding,
                         "geometry_vb_output".to_owned(),
                         vertex_output_struct,
-                    );
+                    )
+                    .with_flags(crate::enums::BufferUsageFlags::WRITE);
                     rm.properties.add_or_update_storage_buffer(geo_vertex_buf);
 
                     // Geometry index output storage buffer.
@@ -1018,7 +1070,8 @@ impl TranslatorContext {
                         geo_index_binding,
                         "geometry_ib_output".to_owned(),
                         gib_struct,
-                    );
+                    )
+                    .with_flags(crate::enums::BufferUsageFlags::WRITE);
                     rm.properties.add_or_update_storage_buffer(geo_index_buf);
                 }
             }
@@ -1384,7 +1437,55 @@ pub(crate) const fn depth_output_register(omap_targets: i32) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::depth_output_register;
+    use std::collections::HashMap;
+
+    use super::{TranslatorContext, depth_output_register};
+    use crate::decoders::decoded_program::{DecodedFunction, DecodedProgram};
+    use crate::descriptors::SetBindingPair;
+    use crate::enums::{OutputTopology, ShaderStage};
+    use crate::gpu_accessor::GpuAccessor;
+    use crate::ir::{IoVariable, StorageKind};
+    use crate::program::GpuGraphicsState;
+    use crate::translation::attribute_usage::AttributeUsage;
+    use crate::translation::feature_flags::FeatureFlags;
+    use crate::translation::shader_definitions::ShaderDefinitions;
+    use crate::translation::translation_options::TranslationOptions;
+
+    struct TestGpuAccessor;
+
+    impl GpuAccessor for TestGpuAccessor {
+        fn get_code(&self, _address: u64, _minimum_size: i32) -> &[u64] {
+            &[]
+        }
+
+        fn create_constant_buffer_binding(&self, index: i32) -> SetBindingPair {
+            SetBindingPair::new(0, index)
+        }
+
+        fn create_image_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+            SetBindingPair::new(3, 0)
+        }
+
+        fn create_storage_buffer_binding(&self, index: i32) -> SetBindingPair {
+            SetBindingPair::new(1, index)
+        }
+
+        fn create_texture_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+            SetBindingPair::new(2, 0)
+        }
+
+        fn query_sampler_array_length_from_pool(&self) -> i32 {
+            1
+        }
+
+        fn query_texture_array_length_from_buffer(&self, _slot: i32) -> i32 {
+            1
+        }
+
+        fn query_texture_array_length_from_pool(&self) -> i32 {
+            1
+        }
+    }
 
     #[test]
     fn depth_output_register_counts_four_regs_per_active_render_target() {
@@ -1397,5 +1498,56 @@ mod tests {
         // TotK S2 far-terrain MRT (RT1=RGBA, RT3=RGBA, RT7=R -> 3 active RTs -> R13).
         assert_eq!(depth_output_register(0x1000_f0f0), 13);
         assert_eq!(depth_output_register(-1), 33);
+    }
+
+    #[test]
+    fn create_resource_manager_vertex_as_compute_populates_io_offsets() {
+        let mut attr_usage = AttributeUsage::new();
+        attr_usage.set_output_user_attribute(0);
+        let mut funcs = HashMap::new();
+        funcs.insert(0, DecodedFunction::new(0));
+        let program = DecodedProgram::new(0, funcs, attr_usage, FeatureFlags::NONE, 0, 0);
+        let definitions = ShaderDefinitions::graphics(
+            ShaderStage::Vertex,
+            GpuGraphicsState::default(),
+            false,
+            1,
+            OutputTopology::PointList,
+            0,
+        );
+        let ctx = TranslatorContext::new(
+            0,
+            0,
+            0,
+            definitions,
+            Box::new(TestGpuAccessor),
+            TranslationOptions::default(),
+            program,
+        );
+
+        let rm_vac = ctx.create_resource_manager(true);
+        let res_vac = rm_vac
+            .reservations
+            .as_ref()
+            .expect("vertex_as_compute reservations present");
+        assert!(
+            !res_vac.offsets().is_empty(),
+            "vertex_as_compute must populate I/O offset map"
+        );
+        assert!(res_vac.output_size_per_invocation > 0);
+        assert_eq!(res_vac.vertex_info_constant_buffer_binding, 1);
+        assert!(
+            res_vac
+                .try_get_offset_component(StorageKind::Output, IoVariable::Position, 0)
+                .is_some()
+        );
+        assert!(res_vac.try_get_offset(StorageKind::Output, 0, 0).is_some());
+
+        let rm_normal = ctx.create_resource_manager(false);
+        let res_normal = rm_normal
+            .reservations
+            .as_ref()
+            .expect("normal reservations present");
+        assert!(res_normal.offsets().is_empty());
     }
 }

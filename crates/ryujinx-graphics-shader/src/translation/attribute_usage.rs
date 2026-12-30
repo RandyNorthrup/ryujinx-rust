@@ -109,8 +109,14 @@ impl AttributeUsage {
         if !self.used_output_attributes_per_patch.is_empty() {
             let mut locations_map = HashMap::new();
             let mut free_mask = !self.used_output_attributes;
+            let mut per_patch_attrs: Vec<i32> = self
+                .used_output_attributes_per_patch
+                .iter()
+                .copied()
+                .collect();
+            per_patch_attrs.sort_unstable();
 
-            for &attr in &self.used_output_attributes_per_patch.clone() {
+            for attr in per_patch_attrs {
                 let location = free_mask.trailing_zeros();
                 if location == 32 {
                     break;

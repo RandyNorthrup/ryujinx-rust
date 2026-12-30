@@ -23,7 +23,7 @@ use ryujinx_memory::tracking::{
 };
 use ryujinx_memory::writable_region::WritableRegion;
 
-use super::memory_manager::PTE_UNMAPPED;
+use super::memory_manager::{PAGE_MASK, PTE_UNMAPPED};
 use super::resource_kind::ResourceKind;
 
 // ---------------------------------------------------------------------------
@@ -91,6 +91,14 @@ pub trait CpuMemoryBackend: Send + Sync {
     fn translate_to_backing_pa(&self, _va: u64) -> Option<u64> {
         None
     }
+    /// Monotonic generation incremented on every guest CPU VA -> linear DRAM
+    /// backing mapping mutation (`map`/`unmap`/`alias`).
+    ///
+    /// Returns `0` when the backend does not track CPU VA remaps; callers
+    /// caching host backing pointers must bypass caching when `0`.
+    fn cpu_remap_generation(&self) -> u64 {
+        0
+    }
     /// Ensures a linear DRAM backing slice is OS-committed for external GPU import.
     fn commit_backing_range(&self, _backing_offset: usize, _len: usize) -> bool {
         false
@@ -99,6 +107,13 @@ pub trait CpuMemoryBackend: Send + Sync {
     /// `[va, va + len)` is zero (bypassing intermediate copy buffers).
     fn is_range_zero(&self, _va: u64, _len: usize) -> Option<bool> {
         None
+    }
+    /// Lock-free check for whether any host tracking region overlaps the 4 KiB
+    /// page containing `va`.
+    ///
+    /// Defaults to `true` (conservative) when unsupported.
+    fn has_host_tracked_page(&self, _va: u64) -> bool {
+        true
     }
 }
 
@@ -353,6 +368,56 @@ impl PhysicalMemory {
     /// read tracking or allocating a temporary buffer.
     pub fn read_bytes(&self, address: u64, data: &mut [u8]) {
         self.cpu_memory.read(address, data);
+    }
+
+    /// Runs `f` on `size` bytes at `address` right where the host keeps them,
+    /// without copying them or triggering read tracking.
+    ///
+    /// The guest may write to them meanwhile, hence the atomic words: load them
+    /// with [`Ordering::Relaxed`], and expect the guest's little-endian order.
+    ///
+    /// Returns `None` without calling `f` if the backend has no linear backing,
+    /// or if the range is empty, partly unmapped, not contiguous in the backing
+    /// or not made of aligned words. [`Self::read_bytes`] handles all of those.
+    pub fn with_backing_slice<R>(
+        &self,
+        address: u64,
+        size: usize,
+        f: impl FnOnce(&[AtomicU64]) -> R,
+    ) -> Option<R> {
+        const WORD_SIZE: usize = std::mem::size_of::<AtomicU64>();
+
+        let (base, backing_size) = self.cpu_memory.backing_host_info()?;
+        if base == 0 || size == 0 || size % WORD_SIZE != 0 {
+            return None;
+        }
+
+        let last = address.checked_add(size as u64 - 1)?;
+        let backing_start = self.cpu_memory.translate_to_backing_pa(address)?;
+        let mut page_end = address | PAGE_MASK;
+        while page_end < last {
+            let page = page_end + 1;
+            let expected = backing_start.checked_add(page - address)?;
+            if self.cpu_memory.translate_to_backing_pa(page)? != expected {
+                return None;
+            }
+            page_end = page | PAGE_MASK;
+        }
+
+        let offset = usize::try_from(backing_start).ok()?;
+        if offset.checked_add(size)? > backing_size {
+            return None;
+        }
+        let words = (base + offset) as *const AtomicU64;
+        if !words.is_aligned() {
+            return None;
+        }
+        // SAFETY: `words` is aligned, and all `size` bytes from it on belong to
+        // mapped guest pages, which are committed in the backing view. That view
+        // is unprotected and lives as long as `self.cpu_memory`. Any bit pattern
+        // is valid, and atomics may be written to by others.
+        let words = unsafe { std::slice::from_raw_parts(words, size / WORD_SIZE) };
+        Some(f(words))
     }
 
     /// Reads a `Copy` struct from physical memory without triggering read
@@ -707,6 +772,22 @@ impl PhysicalMemory {
     pub fn is_mapped(&self, address: u64) -> bool {
         self.cpu_memory.is_mapped(address)
     }
+
+    /// Lock-free check for whether any host tracking region overlaps the 4 KiB
+    /// page containing `pa`.
+    #[inline]
+    #[must_use]
+    pub fn has_host_tracked_page_fast(&self, pa: u64) -> bool {
+        self.cpu_memory.has_host_tracked_page(pa)
+    }
+
+    /// Monotonic generation incremented on every guest CPU VA -> DRAM backing
+    /// mapping mutation (`0` when the backend does not track CPU VA remaps).
+    #[inline]
+    #[must_use]
+    pub fn cpu_remap_generation(&self) -> u64 {
+        self.cpu_memory.cpu_remap_generation()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -742,6 +823,12 @@ impl super::memory_manager::PhysicalMemoryOps for PhysicalMemory {
         self.write_tracked_resource(pa, data);
     }
 
+    fn signal_tracked_resource_write(&self, pa: u64, size: u64) -> bool {
+        self.cpu_memory
+            .signal_memory_tracking(pa, size, true, true, None);
+        true
+    }
+
     fn write_untracked(&self, pa: u64, data: &[u8]) {
         self.write_untracked(pa, data);
     }
@@ -773,6 +860,18 @@ impl super::memory_manager::PhysicalMemoryOps for PhysicalMemory {
 
     fn commit_backing_range(&self, backing_offset: usize, len: usize) -> bool {
         self.cpu_memory.commit_backing_range(backing_offset, len)
+    }
+
+    fn with_backing_words(&self, pa: u64, size: usize, f: &mut dyn FnMut(&[AtomicU64])) -> bool {
+        self.with_backing_slice(pa, size, f).is_some()
+    }
+
+    fn has_host_tracked_page(&self, pa: u64) -> bool {
+        self.has_host_tracked_page_fast(pa)
+    }
+
+    fn cpu_remap_generation(&self) -> u64 {
+        self.cpu_memory.cpu_remap_generation()
     }
 }
 
@@ -864,6 +963,8 @@ pub(crate) mod tests {
         data: Mutex<Vec<u8>>,
         tracking_signals: Mutex<Vec<(u64, u64, bool, bool)>>,
         tracking: ryujinx_memory::tracking::MemoryTracking,
+        /// Linear backing, and the page in it of each guest page.
+        backing: Option<(Vec<AtomicU64>, Vec<Option<u64>>)>,
     }
 
     /// Noop memory for `MemoryTracking` construction.
@@ -894,6 +995,7 @@ pub(crate) mod tests {
                 data: Mutex::new(vec![0u8; size]),
                 tracking_signals: Mutex::new(Vec::new()),
                 tracking,
+                backing: None,
             }
         }
     }
@@ -990,6 +1092,15 @@ pub(crate) mod tests {
         ) -> SmartMultiRegionHandle {
             self.tracking
                 .begin_smart_granular_tracking(address, size, granularity, id)
+        }
+        fn backing_host_info(&self) -> Option<(usize, usize)> {
+            let (words, _) = self.backing.as_ref()?;
+            Some((words.as_ptr() as usize, words.len() * 8))
+        }
+        fn translate_to_backing_pa(&self, va: u64) -> Option<u64> {
+            let (_, pages) = self.backing.as_ref()?;
+            let page = (*pages.get((va >> 12) as usize)?)?;
+            Some((page << 12) | (va & PAGE_MASK))
         }
     }
 
@@ -1232,5 +1343,50 @@ pub(crate) mod tests {
         // Non-zero byte at very first byte must short-circuit.
         pm.write(0x1000, &[0x80]);
         assert!(!pm.is_range_all_zero_multi(&range));
+    }
+
+    #[test]
+    fn backing_slices_cover_only_aligned_contiguous_mapped_ranges() {
+        // Each word of the backing holds its own index.
+        let words = (0..4 * 0x200).map(AtomicU64::new).collect();
+        // The last guest page translates to past the end of the backing.
+        let pages = vec![Some(2), Some(3), Some(0), None, Some(1), Some(4)];
+        let pm = PhysicalMemory::new(Box::new(MockCpuMemory {
+            backing: Some((words, pages)),
+            ..MockCpuMemory::new(0x6000)
+        }));
+        let read = |address, size| {
+            pm.with_backing_slice(address, size, |words| {
+                let load = |word: &AtomicU64| word.load(Ordering::Relaxed);
+                (load(&words[0]), load(&words[words.len() - 1]), words.len())
+            })
+        };
+
+        assert_eq!(read(0, 8), Some((0x400, 0x400, 1)));
+        assert_eq!(read(0x4000, 0x1000), Some((0x200, 0x3FF, 0x200)));
+        // Two guest pages that are neighbors in the backing as well.
+        assert_eq!(read(0xFF8, 0x10), Some((0x5FF, 0x600, 2)));
+        assert_eq!(read(0, 0x2000), Some((0x400, 0x7FF, 0x400)));
+
+        // Neighbors only for the guest.
+        assert_eq!(read(0x1FF8, 0x10), None);
+        assert_eq!(read(0, 0x3000), None);
+        // Unmapped from the start, or further on.
+        assert_eq!(read(0x3000, 8), None);
+        assert_eq!(read(0x2FF8, 0x10), None);
+        // Not made of whole, aligned words.
+        assert_eq!(read(0, 0), None);
+        assert_eq!(read(0, 12), None);
+        assert_eq!(read(4, 8), None);
+        // Out of range.
+        assert_eq!(read(0x5000, 8), None);
+        assert_eq!(read(0x6000, 8), None);
+        assert_eq!(read(u64::MAX - 7, 8), None);
+        assert_eq!(read(u64::MAX - 7, 16), None);
+
+        let calls = std::cell::Cell::new(0);
+        let count = |_: &[AtomicU64]| calls.set(calls.get() + 1);
+        assert_eq!(make_pm(0x1000).with_backing_slice(0, 8, count), None);
+        assert_eq!(calls.get(), 0, "no backing");
     }
 }

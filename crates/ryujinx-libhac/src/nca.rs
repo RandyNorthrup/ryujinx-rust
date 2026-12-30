@@ -784,9 +784,7 @@ fn xts_read_range(
 }
 
 /// CTR-seek read: decrypt `buf.len()` bytes at NCA-file offset `abs` from the
-/// CTR-encrypted `data`. AES-CTR is a seekable stream, so only the 16-byte
-/// blocks the range touches are decrypted -- align down to the block `abs` falls
-/// in, decrypt `lead + len` bytes from there, and return the tail past `lead`.
+/// CTR-encrypted `data` directly into `buf` with zero heap allocation.
 fn ctr_read_range(
     body_key: &[u8; 16],
     section_ctr: u64,
@@ -794,30 +792,41 @@ fn ctr_read_range(
     abs: u64,
     buf: &mut [u8],
 ) -> Result<(), NcaError> {
-    let aligned = abs & !0xF;
-    let lead = usize::try_from(abs - aligned).map_err(|_| NcaError::Truncated)?;
-    let start = usize::try_from(aligned).map_err(|_| NcaError::Truncated)?;
-    let total = lead.checked_add(buf.len()).ok_or(NcaError::Truncated)?;
-    let stop = start.checked_add(total).ok_or(NcaError::Truncated)?;
-    let mut tmp = data.get(start..stop).ok_or(NcaError::Truncated)?.to_vec();
-    let ctr = build_ctr(section_ctr, aligned);
-    aes128_ctr(body_key, &ctr, &mut tmp);
-    buf.copy_from_slice(&tmp[lead..lead + buf.len()]);
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let start = usize::try_from(abs).map_err(|_| NcaError::Truncated)?;
+    let stop = start.checked_add(buf.len()).ok_or(NcaError::Truncated)?;
+    let src = data.get(start..stop).ok_or(NcaError::Truncated)?;
+    buf.copy_from_slice(src);
+    ctr_decrypt_in_place(body_key, section_ctr, abs, buf);
     Ok(())
 }
 
-/// Decrypts `buf` in-place with AES-128-CTR at NCA-file virtual offset `abs`.
+/// Decrypts `buf` in-place with AES-128-CTR at NCA-file virtual offset `abs`,
+/// using a 16-byte stack block for any unaligned leading bytes (zero heap
+/// allocation).
 fn ctr_decrypt_in_place(body_key: &[u8; 16], section_ctr: u64, abs: u64, buf: &mut [u8]) {
     if buf.is_empty() {
         return;
     }
+    let lead = usize::try_from(abs & 0xF).unwrap_or(0);
+    if lead == 0 {
+        let ctr = build_ctr(section_ctr, abs);
+        aes128_ctr(body_key, &ctr, buf);
+        return;
+    }
     let aligned = abs & !0xF;
-    let lead = usize::try_from(abs - aligned).unwrap_or(0);
-    let mut tmp = vec![0u8; lead + buf.len()];
-    tmp[lead..].copy_from_slice(buf);
-    let ctr = build_ctr(section_ctr, aligned);
-    aes128_ctr(body_key, &ctr, &mut tmp);
-    buf.copy_from_slice(&tmp[lead..]);
+    let head_len = (16 - lead).min(buf.len());
+    let mut block = [0u8; 16];
+    block[lead..lead + head_len].copy_from_slice(&buf[..head_len]);
+    let head_ctr = build_ctr(section_ctr, aligned);
+    aes128_ctr(body_key, &head_ctr, &mut block);
+    buf[..head_len].copy_from_slice(&block[lead..lead + head_len]);
+    if head_len < buf.len() {
+        let tail_ctr = build_ctr(section_ctr, aligned.wrapping_add(16));
+        aes128_ctr(body_key, &tail_ctr, &mut buf[head_len..]);
+    }
 }
 
 /// Decrypts `buf` in-place with Nintendo AES-128-XTS at section-relative `section_rel_offset`.

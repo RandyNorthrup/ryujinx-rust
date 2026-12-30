@@ -28,6 +28,25 @@ pub fn get_create_info_with_recompression(
     scale: f32,
     enable_texture_recompression: bool,
 ) -> TextureCreateInfo {
+    get_create_info_with_recompression_and_mip_drop(
+        info,
+        caps,
+        scale,
+        enable_texture_recompression,
+        0,
+    )
+}
+
+/// Like [`get_create_info_with_recompression`], but for a host texture without the first
+/// `dropped_mips` levels of the guest texture. At least one level is always kept.
+#[must_use]
+pub fn get_create_info_with_recompression_and_mip_drop(
+    info: &TextureInfo,
+    caps: &Capabilities,
+    scale: f32,
+    enable_texture_recompression: bool,
+    dropped_mips: u8,
+) -> TextureCreateInfo {
     let mut format_info =
         texture_compatibility::to_host_compatible_format(info, caps, enable_texture_recompression);
 
@@ -41,6 +60,18 @@ pub fn get_create_info_with_recompression(
     let mut height = info.height / info.samples_in_y;
     let depth = info.get_depth() * info.get_layers();
     let mut levels = info.levels;
+
+    if dropped_mips > 0
+        && matches!(
+            info.target,
+            Target::Texture2D | Target::Texture2DArray | Target::Cubemap | Target::CubemapArray
+        )
+    {
+        let drop = i32::from(dropped_mips).min(levels - 1).max(0);
+        width = (width >> drop).max(1);
+        height = (height >> drop).max(1);
+        levels = (levels - drop).max(1);
+    }
 
     if (scale - 1.0).abs() > f32::EPSILON {
         let scale_dim = |d: i32| -> i32 {
@@ -145,6 +176,8 @@ mod tests {
             supports_shader_ballot: false,
             supports_shader_barrier_divergence: false,
             supports_shader_float16: false,
+            supports_demote_to_helper_invocation: false,
+            supports_subgroup_quad: false,
             supports_shader_float64: false,
             supports_shader_non_uniform_indexing: false,
             supports_texture_gather_offsets: false,

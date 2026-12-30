@@ -66,6 +66,34 @@ impl KMemoryBlockManager {
         (address < block.end_address()).then_some(block)
     }
 
+    /// Calls `f(seg_start, seg_end, block)` for each block intersecting
+    /// `[address, end_address)` in ascending address order using a single
+    /// `BTreeMap` seek and linear cursor iteration. Stops early if `f` returns
+    /// `false`.
+    pub fn for_each_block_in(
+        &self,
+        address: u64,
+        end_address: u64,
+        mut f: impl FnMut(u64, u64, &KMemoryBlock) -> bool,
+    ) {
+        if address >= end_address
+            || address < self.addr_space_start
+            || end_address > self.addr_space_end
+        {
+            return;
+        }
+        let Some((&first_key, _)) = self.blocks.range(..=address).next_back() else {
+            return;
+        };
+        for (_, block) in self.blocks.range(first_key..end_address) {
+            let seg_start = block.base_address.max(address);
+            let seg_end = block.end_address().min(end_address);
+            if seg_start < seg_end && !f(seg_start, seg_end, block) {
+                break;
+            }
+        }
+    }
+
     /// Splits the block covering `address` so a block boundary falls on `address`.
     fn split_at_address(&mut self, address: u64) {
         if address <= self.addr_space_start || address >= self.addr_space_end {

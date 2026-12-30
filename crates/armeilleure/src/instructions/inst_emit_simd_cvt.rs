@@ -210,7 +210,40 @@ fn emit_half_to_single(
 /// Convert the 4 singles of `vector` to 4 halves with `FCVT`/`FCVTN` semantics,
 /// accumulating the FPSR exceptions raised. The halves are returned in the low 64
 /// bits; the high 64 bits are not part of the result.
+///
+/// Mirrors [`emit_half_to_single`]: when every FPCR mode flag that affects
+/// narrowing (`UFE`, `RMode`, `FZ`, `DN`, `AHP`) is clear (default IEEE-754
+/// round-to-nearest-even), runs inline via `X86_VCVTPS2PH(vector, 0)` (lowered
+/// to pure SIMD Cranelift IR returning packed halves in the low 64 bits and the
+/// exact raised FPSR bitmask in lane 2); otherwise branches to the cold
+/// `fcvtn_f32x4_to_f16x4` helper.
 fn emit_single_to_half(ctx: &mut ArmEmitterContext, vector: OperandId) -> OperandId {
+    let res = ctx.ctx.allocate_local(OperandType::V128);
+    let lbl_soft = ctx.ctx.label();
+    let lbl_done = ctx.ctx.label();
+
+    let mut non_default = get_fp_flag(ctx, FpState::UfeFlag);
+    for flag in [
+        FpState::RMode0Flag,
+        FpState::RMode1Flag,
+        FpState::FzFlag,
+        FpState::DnFlag,
+        FpState::AhpFlag,
+    ] {
+        let bit = get_fp_flag(ctx, flag);
+        non_default = ctx.ctx.bitwise_or(non_default, bit);
+    }
+    ctx.ctx
+        .branch_if_true(lbl_soft, non_default, BasicBlockFrequency::Default);
+
+    let round_ctrl = ctx.ctx.const_i32(0);
+    let converted = ctx
+        .ctx
+        .add_intrinsic(Intrinsic::X86_VCVTPS2PH, &[vector, round_ctrl]);
+    ctx.ctx.copy_to(res, converted);
+    ctx.ctx.branch(lbl_done);
+
+    ctx.ctx.mark_label(lbl_soft, BasicBlockFrequency::Cold);
     // Every FPCR flag that affects the conversion.
     let fpcr = emit_pack_fpcr_flags(
         ctx,
@@ -223,12 +256,15 @@ fn emit_single_to_half(ctx: &mut ArmEmitterContext, vector: OperandId) -> Operan
             FpState::AhpFlag,
         ],
     );
-    let res = emit_native_call(
+    let converted = emit_native_call(
         ctx,
         soft_float::jit::fcvtn_f32x4_to_f16x4 as *const (),
         OperandType::V128,
         &[vector, fpcr],
     );
+    ctx.ctx.copy_to(res, converted);
+
+    ctx.ctx.mark_label(lbl_done, BasicBlockFrequency::Default);
 
     let raised = ctx.ctx.vector_extract(OperandType::I32, res, 2);
     let one = ctx.ctx.const_i32(1);

@@ -11,7 +11,7 @@
 
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, ThreadId};
 
@@ -19,13 +19,13 @@ use parking_lot::{Mutex, RwLock};
 use ryujinx_common::configuration::DirtyHacks;
 use ryujinx_common::performance_counter::PerformanceCounter;
 use ryujinx_graphics_gal::types::{Capabilities, ImageCrop};
-use ryujinx_graphics_gal::{Renderer, Window as GalWindow};
+use ryujinx_graphics_gal::{Pipeline as _, Renderer, Window as GalWindow};
 
 use crate::graphics_config::GraphicsConfig;
 use crate::image::TextureSearchFlags;
 use crate::image::texture_cache::TextureCache;
 use crate::memory::support_buffer_updater::SupportBufferUpdater;
-use crate::memory::{BufferCache, BufferMigration, CpuMemoryBackend, PhysicalMemory};
+use crate::memory::{Buffer, BufferCache, BufferMigration, CpuMemoryBackend, PhysicalMemory};
 use crate::shader::ShaderCache;
 use crate::synchronization::{HostSyncFlags, SyncActionHandler, SynchronizationManager};
 use crate::window::Window as PresentationWindow;
@@ -40,6 +40,36 @@ pub struct ProcessGpuCaches<R: Renderer + 'static> {
     pub texture_cache: Arc<Mutex<TextureCache<R>>>,
     /// Shared shader cache for this process.
     pub shader_cache: Arc<Mutex<ShaderCache<R>>>,
+    /// Ensures `shader_cache.initialize(...)` runs at most once per process,
+    /// outside `GpuContext::process_caches`'s map lock.
+    shader_cache_init: OnceLock<()>,
+}
+
+impl<R: Renderer + 'static> ProcessGpuCaches<R> {
+    /// Creates a new per-process GPU cache bundle with uninitialized disk shader cache.
+    #[must_use]
+    pub const fn new(
+        buffer_cache: Arc<Mutex<BufferCache>>,
+        texture_cache: Arc<Mutex<TextureCache<R>>>,
+        shader_cache: Arc<Mutex<ShaderCache<R>>>,
+    ) -> Self {
+        Self {
+            buffer_cache,
+            texture_cache,
+            shader_cache,
+            shader_cache_init: OnceLock::new(),
+        }
+    }
+
+    /// Initializes the shared [`ShaderCache`] at most once outside the
+    /// `GpuContext::process_caches` map lock, honoring `cancel`.
+    pub fn ensure_shader_cache_initialized(&self, cancel: Arc<AtomicBool>) {
+        self.shader_cache_init.get_or_init(|| {
+            if !cancel.load(Ordering::Acquire) {
+                self.shader_cache.lock().initialize(cancel);
+            }
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -51,6 +81,80 @@ const NS_TO_TICKS_NUMERATOR: u64 = 384;
 
 /// Denominator of the nanosecond-to-Maxwell-tick fraction.
 const NS_TO_TICKS_DENOMINATOR: u64 = 625;
+
+/// Number of sealed sync points [`GpuContext::bda_write_epoch_at_sync`] remembers. The
+/// host is never this far behind.
+const BDA_EPOCH_RING_LEN: usize = 256;
+
+/// Why shaders have to see earlier guest memory writes also when they read them through raw
+/// addresses, rather than possibly finding older data in their caches.
+///
+/// Writes by engines, like constant buffer updates, are none by themselves: the guest has
+/// to follow up with one of these. See [`GpuContext::note_guest_barrier`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestBarrier {
+    /// The guest invalidated the shader data caches.
+    CacheInvalidate,
+    /// The guest waited for its GPU to be idle.
+    WaitForIdle,
+    /// The guest waited for, or signalled, a syncpoint or semaphore.
+    Sync,
+    /// Commands that the guest CPU submitted began.
+    Submission,
+    /// A compute shader ran.
+    Compute,
+    /// Another engine than that for draws wrote memory: the switch to it and back waits
+    /// for the GPU to be idle.
+    EngineSwitch,
+}
+
+impl GuestBarrier {
+    const NAMES: [&str; 6] = [
+        "invalidate",
+        "wfi",
+        "sync",
+        "submission",
+        "compute",
+        "engine_switch",
+    ];
+}
+
+/// Keeps track of when guest writes have to be visible to raw reads by draws.
+struct GuestBarriers {
+    /// Counts the [`GuestBarrier`]s. Starts at one, so that zero is older than all.
+    generation: AtomicU64,
+    /// Number of them since the last statistics, by cause.
+    causes: [AtomicU64; GuestBarrier::NAMES.len()],
+    /// Draws since the last statistics that had guest writes published because of a
+    /// [`GuestBarrier`].
+    barrier_publishes: AtomicU64,
+    /// The same, but only because of a search for writes by the guest CPU.
+    search_publishes: AtomicU64,
+}
+
+impl GuestBarriers {
+    const fn new() -> Self {
+        Self {
+            generation: AtomicU64::new(1),
+            causes: [const { AtomicU64::new(0) }; GuestBarrier::NAMES.len()],
+            barrier_publishes: AtomicU64::new(0),
+            search_publishes: AtomicU64::new(0),
+        }
+    }
+
+    fn dump_diag(&self) {
+        use std::fmt::Write as _;
+        let mut line = String::new();
+        for (name, count) in GuestBarrier::NAMES.iter().zip(&self.causes) {
+            let _ = write!(line, "{name}={} ", count.swap(0, Ordering::Relaxed));
+        }
+        eprintln!(
+            "[diag-guest-barrier] {line}published_draws: barrier={} cpu_search={}",
+            self.barrier_publishes.swap(0, Ordering::Relaxed),
+            self.search_publishes.swap(0, Ordering::Relaxed),
+        );
+    }
+}
 
 /// Discrete dynamic resolution ladder used by [`AutoPerfController`].
 ///
@@ -70,7 +174,8 @@ const AUTO_SCALE_STEPS: &[f32] = &[0.5, 0.75, 1.0, 1.25, 1.333_333_4, 1.5, 2.0, 
 /// time, if the post-step EMA improves by `< 5%` (indicating a 30/60 Hz
 /// internal game cap or CPU bottleneck rather than GPU fillrate), the previous
 /// resolution scale is restored and frame-time step-downs back off for
-/// `CAP_BACKOFF_FRAMES`.
+/// `CAP_BACKOFF_FRAMES`. The lower scale stays if VRAM is short, since it still
+/// saves memory.
 #[derive(Debug)]
 pub struct AutoPerfController {
     last_present: Option<std::time::Instant>,
@@ -101,8 +206,11 @@ impl Default for AutoPerfController {
 impl AutoPerfController {
     /// Minimum consecutive frames above `1.12 * target_ms` before stepping down.
     const STEP_DOWN_FRAMES: u32 = 24;
-    /// Minimum consecutive frames under VRAM pressure (`>= 88%` discrete or active spill) before stepping down.
+    /// Minimum consecutive frames under VRAM pressure (discrete GPU above
+    /// [`Self::vram_high_percent`], or growing spill) before stepping down.
     const VRAM_STEP_DOWN_FRAMES: u32 = 12;
+    /// Largest VRAM budget treated as a small (4 GiB) card.
+    const SMALL_VRAM_MAX_BUDGET_MIB: u64 = 4608;
     /// Base consecutive frames at/under target before stepping up (doubles on oscillation, capped at 720).
     const STEP_UP_BASE_FRAMES: u32 = 90;
     /// Maximum step-up hysteresis window after repeated oscillation.
@@ -152,6 +260,18 @@ impl AutoPerfController {
         } else {
             self.seeded_4k = true;
             true
+        }
+    }
+
+    /// Share of the VRAM budget in percent from which usage counts as pressure. Small
+    /// cards react earlier when above `0.75x` so giant render targets downscale before
+    /// texture eviction, but stay at `88%` once at `<= 0.75x` so idle textures between
+    /// `82%` and `88%` do not unnecessarily push resolution down to `0.5x`.
+    fn vram_high_percent(budget_mib: u64, cur_scale: f32) -> u64 {
+        if budget_mib <= Self::SMALL_VRAM_MAX_BUDGET_MIB && cur_scale > 0.75 + 0.01 {
+            82
+        } else {
+            88
         }
     }
 
@@ -259,24 +379,6 @@ impl AutoPerfController {
             self.has_sample = true;
         }
 
-        // Verify whether a recent frame-time step-down actually improved frame times.
-        if let Some((prev_scale, pre_ema, rem)) = self.pending_down_eval {
-            if rem <= 1 {
-                self.pending_down_eval = None;
-                if self.ema_frame_ms >= pre_ema * 0.95 && prev_scale <= ceiling + 0.01 {
-                    // Frame-capped or CPU-bound: lowering scale didn't help -> restore and back off.
-                    self.cap_backoff_frames = Self::CAP_BACKOFF_FRAMES;
-                    self.cooldown_frames = Self::COOLDOWN_FRAMES;
-                    self.has_sample = false;
-                    self.over_budget_streak = 0;
-                    self.under_budget_streak = 0;
-                    return Some(prev_scale);
-                }
-            } else {
-                self.pending_down_eval = Some((prev_scale, pre_ema, rem - 1));
-            }
-        }
-
         // On integrated GPUs (shared host RAM), OS-reported budget fluctuates with
         // background apps, so only react to actual VRAM spill growth.
         let vram_tight = !self.is_integrated_gpu
@@ -284,12 +386,34 @@ impl AutoPerfController {
             && vram_used_mib.saturating_mul(100) >= vram_budget_mib * 80;
         let vram_ratio_high = !self.is_integrated_gpu
             && vram_budget_mib > 0
-            && vram_used_mib.saturating_mul(100) >= vram_budget_mib * 88;
+            && vram_used_mib.saturating_mul(100)
+                >= vram_budget_mib * Self::vram_high_percent(vram_budget_mib, cur_scale);
         let vram_high = spill_grew || vram_ratio_high;
         let vram_safe_for_up = !spill_grew
             && (self.is_integrated_gpu
                 || vram_budget_mib == 0
                 || vram_used_mib.saturating_mul(100) <= vram_budget_mib * 75);
+
+        // Verify whether a recent frame-time step-down actually improved frame times.
+        if let Some((prev_scale, pre_ema, rem)) = self.pending_down_eval {
+            if rem <= 1 {
+                self.pending_down_eval = None;
+                if self.ema_frame_ms >= pre_ema * 0.95 && prev_scale <= ceiling + 0.01 {
+                    // Frame-capped or CPU-bound: lowering scale didn't help -> restore and back off.
+                    self.cap_backoff_frames = Self::CAP_BACKOFF_FRAMES;
+                    self.over_budget_streak = 0;
+                    self.under_budget_streak = 0;
+                    // The larger render targets would only add to VRAM pressure.
+                    if !vram_high && !vram_tight {
+                        self.cooldown_frames = Self::COOLDOWN_FRAMES;
+                        self.has_sample = false;
+                        return Some(prev_scale);
+                    }
+                }
+            } else {
+                self.pending_down_eval = Some((prev_scale, pre_ema, rem - 1));
+            }
+        }
 
         if vram_high {
             self.vram_pressure_streak = self.vram_pressure_streak.saturating_add(1);
@@ -360,6 +484,109 @@ impl AutoPerfController {
 // GpuContext
 // ---------------------------------------------------------------------------
 
+/// Sequence number of a [`GpuContext`], along with what made it advance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SequencePoint {
+    /// The sequence number. Resources are only checked for changes once for each.
+    pub number: i32,
+    /// How often it was advanced because something may have been written, as opposed to
+    /// because of a new frame.
+    pub writes: u32,
+}
+
+/// Boxed sync action queue storage.
+type SyncActionList = Vec<Box<dyn SyncActionHandler + Send>>;
+
+thread_local! {
+    /// Recycled scratch vector for [`run_post_sync_actions`] so fired host
+    /// syncs avoid per-sync `Vec` malloc/free churn while dropping every
+    /// `Arc<Buffer>` before returning.
+    static POST_SYNC_BUFFERS: std::cell::Cell<Vec<Arc<Buffer>>> =
+        const { std::cell::Cell::new(Vec::new()) };
+    /// Recycled scratch vector for surviving non-buffer sync actions so
+    /// drained `Box<BufferSyncAction>` handles can be returned to their owning
+    /// [`Buffer`] without dropping or reallocating them.
+    static POST_SYNC_KEEP: std::cell::Cell<SyncActionList> =
+        const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// Runs post-sync actions across `local_actions` and `local_sp_actions`,
+/// coalescing all [`Buffer`] post-actions into a single
+/// [`Buffer::run_sync_actions_batched`] pass with one shared `ReprotectBatch`
+/// and recycling each `Box<BufferSyncAction>` back onto its owning [`Buffer`].
+fn run_post_sync_actions(
+    local_actions: &mut SyncActionList,
+    local_sp_actions: &mut SyncActionList,
+    syncpoint: bool,
+) {
+    let diag = crate::engine::threed::semaphore_updater::sem_diag::enabled();
+    let mut buffers = POST_SYNC_BUFFERS.take();
+    buffers.clear();
+    let mut keep = POST_SYNC_KEEP.take();
+    keep.clear();
+    let mut run_list = |list: &mut SyncActionList| {
+        for mut action in list.drain(..) {
+            if let Some(buf) = action.take_buffer_for_batch() {
+                buf.recycle_sync_action(action);
+                buffers.push(buf);
+            } else {
+                let t_other = diag.then(std::time::Instant::now);
+                let remove = action.sync_action(syncpoint);
+                if let Some(t) = t_other {
+                    crate::memory::buffer::record_host_sync_post_tex_other(
+                        u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    );
+                }
+                if !remove {
+                    keep.push(action);
+                }
+            }
+        }
+        if !keep.is_empty() {
+            list.append(&mut keep);
+        }
+    };
+    run_list(local_actions);
+    run_list(local_sp_actions);
+    if !buffers.is_empty() {
+        Buffer::run_sync_actions_batched(&buffers);
+        buffers.clear();
+    }
+    POST_SYNC_KEEP.set(keep);
+    POST_SYNC_BUFFERS.set(buffers);
+}
+
+/// Re-inserts surviving sync actions ahead of concurrently registered ones, or
+/// recycles an emptied `Vec`'s heap capacity into `slot.1` to avoid malloc/free
+/// churn across fired host syncs.
+fn finish_sync_action_list(
+    slot: &Mutex<(SyncActionList, SyncActionList)>,
+    flag: &AtomicBool,
+    mut local: SyncActionList,
+) {
+    if local.is_empty() {
+        if local.capacity() == 0 {
+            return;
+        }
+        if let Some(mut guard) = slot
+            .try_lock()
+            .filter(|g| g.1.capacity() < local.capacity())
+        {
+            guard.1 = local;
+        }
+        return;
+    }
+    let mut guard = slot.lock();
+    if !guard.0.is_empty() {
+        local.append(&mut guard.0);
+    }
+    let old = std::mem::replace(&mut guard.0, local);
+    if guard.1.capacity() < old.capacity() {
+        guard.1 = old;
+    }
+    flag.store(true, Ordering::Release);
+}
+
 /// GPU emulation context.
 ///
 /// Generic over the host renderer `R`, which provides buffer/texture/shader
@@ -379,14 +606,22 @@ pub struct GpuContext<R: Renderer> {
     /// `Ryujinx.HLE`'s nvdrv services); see
     /// [`synchronization_arc`](Self::synchronization_arc).
     synchronization: Arc<SynchronizationManager>,
-    /// Internal sequence number -- forces resource data updates.
-    sequence_number: AtomicI32,
+    /// Internal sequence number, which forces resource data updates, in the lower
+    /// half. The upper one has [`SequencePoint::writes`].
+    sequence: AtomicU64,
     /// Internal sync number -- denotes points where host sync can be requested.
     sync_number: AtomicU64,
-    /// Actions to run when a CPU waiting syncpoint or barrier triggers.
-    sync_actions: Mutex<Vec<Box<dyn SyncActionHandler + Send>>>,
-    /// Actions to run only when a syncpoint is incremented.
-    syncpoint_actions: Mutex<Vec<Box<dyn SyncActionHandler + Send>>>,
+    /// Actions to run when a CPU waiting syncpoint or barrier triggers, paired
+    /// with a recycled spare `Vec` so `create_host_sync_if_needed` avoids
+    /// malloc/free churn across tens of thousands of fired host syncs.
+    sync_actions: Mutex<(SyncActionList, SyncActionList)>,
+    /// Lock-free mirror indicating `sync_actions` may be non-empty.
+    has_sync_actions: AtomicBool,
+    /// Actions to run only when a syncpoint is incremented, paired with a
+    /// recycled spare `Vec`.
+    syncpoint_actions: Mutex<(SyncActionList, SyncActionList)>,
+    /// Lock-free mirror indicating `syncpoint_actions` may be non-empty.
+    has_syncpoint_actions: AtomicBool,
     /// Whether a sync is pending.
     pending_sync: AtomicBool,
 
@@ -401,6 +636,10 @@ pub struct GpuContext<R: Renderer> {
     // -- Timing --
     /// First GPU timestamp (subtracted for guest-relative time).
     first_timestamp: u64,
+    /// Cached effective `fast_gpu_time` setting (`RYUJINX_FAST_GPU_TIME` env
+    /// override falling back to `config.fast_gpu_time`) to avoid `OnceLock`
+    /// lookups on every `get_timestamp()` call.
+    fast_gpu_time: bool,
     /// Monotonically increasing presented frame counter (incremented strictly
     /// once per [`present`](Self::present), unlike `sequence_number` which
     /// advances on every compute dispatch, semaphore, and DMA transfer).
@@ -428,6 +667,8 @@ pub struct GpuContext<R: Renderer> {
     // -- Buffer migrations --
     /// Pending buffer migrations waiting for sync completion.
     buffer_migrations: Mutex<Vec<Arc<BufferMigration>>>,
+    /// Lock-free mirror indicating `buffer_migrations` may be non-empty.
+    has_buffer_migrations: AtomicBool,
     /// Monotonic counter bumped whenever any host buffer replaces its backing
     /// handle in-place (e.g. `Buffer::change_backing`), forcing channel
     /// `BufferManager`s to rebind live handles.
@@ -444,6 +685,9 @@ pub struct GpuContext<R: Renderer> {
     /// Per-`PhysicalMemory` shared GPU caches (`ProcessGpuCaches<R>`), keyed by
     /// `Arc::as_ptr(&physical_memory) as usize`.
     process_caches: Mutex<HashMap<usize, Arc<dyn Any + Send + Sync>>>,
+    /// Shared cancellation token observed by disk shader cache loading and
+    /// startup pre-warming so shutdown aborts them promptly.
+    shader_cache_cancel: Arc<AtomicBool>,
 
     // -- Presentation window --
     /// Lock-free display presentation queue (C# `GpuContext.Window`).
@@ -454,11 +698,38 @@ pub struct GpuContext<R: Renderer> {
     /// dispatched, allowing `MMEv2` DMA reads to synchronize with GPU memory ONCE
     /// per GPU-write batch instead of stalling on every read.
     gpu_write_epoch: AtomicU64,
+    guest_barriers: GuestBarriers,
+    /// Monotonic generation bumped ONLY on real guest-CPU visibility events
+    /// (`Submission`, frame boundaries, or explicit pool-invalidation barriers)
+    /// so descriptor pools skip re-scanning volatile pages on GPU-internal
+    /// `advance_sequence()` ticks (`Sync`, `CacheInvalidate`, `Compute`,
+    /// `EngineSwitch`, `WaitForIdle`). Sampler-only invalidations bump only
+    /// this counter (observed by `SamplerPool`) while leaving
+    /// `guest_tex_pool_barrier_gen` untouched.
+    guest_pool_barrier_gen: AtomicU64,
+    /// Texture-header-pool visibility generation bumped on full barriers
+    /// (`Submission`, frame boundaries, `InvalidateTextureHeaderCacheNoWfi`),
+    /// NOT on sampler-only invalidations (`InvalidateSamplerCacheNoWfi`), so
+    /// 2 MiB TIC pools never run volatile sweeps on sampler-only barriers.
+    guest_tex_pool_barrier_gen: AtomicU64,
+    /// Monotonic generation bumped at every CPU->GPU memory visibility edge
+    /// (`GuestBarrier::Submission`, CPU-signaled semaphore acquires, syncpoint
+    /// waits, explicit CPU syncs, oversized guest-RAM 2D blits, and frame
+    /// boundaries). Granular volatile-only UBO pages already synchronized at
+    /// this generation skip redundant re-hashing across GPU-internal sequence
+    /// advances (`Compute`, `EngineSwitch`, `WaitForIdle`, `CacheInvalidate`,
+    /// GPU-only semaphores).
+    guest_cpu_write_gen: AtomicU64,
     /// Monotonic counter incremented ONLY when a shader using raw 64-bit BDA
     /// (`PhysicalStorageBuffer64`) runs, so `MMEv2` DMA reads outside
     /// `BufferCache` (e.g. NVN conditional-render report semaphores) never stall
     /// the GPU queue after ordinary SSBO-only compute dispatches.
     bda_write_epoch: AtomicU64,
+    /// See [`Self::last_bda_write_sync`].
+    last_bda_write_sync: AtomicU64,
+    /// `(sync_number, bda_write_epoch)` of the most recently sealed sync points, each at
+    /// `sync_number % BDA_EPOCH_RING_LEN`. `u64::MAX` is not a sync number.
+    sealed_bda_epochs: Mutex<[(u64, u64); BDA_EPOCH_RING_LEN]>,
     /// Runtime hysteresis-guarded adaptive resolution controller (active when
     /// `config.auto_performance_tune` is enabled).
     auto_perf: Mutex<AutoPerfController>,
@@ -469,6 +740,11 @@ impl<R: Renderer> GpuContext<R> {
     pub fn new(renderer: R, config: GraphicsConfig, dirty_hacks: DirtyHacks) -> Self {
         let first_timestamp =
             convert_nanoseconds_to_ticks(PerformanceCounter::elapsed_nanoseconds());
+        let fast_gpu_time = std::env::var("RYUJINX_FAST_GPU_TIME")
+            .ok()
+            .map_or(config.fast_gpu_time, |v| {
+                v != "0" && !v.eq_ignore_ascii_case("false")
+            });
 
         let mut auto_perf = AutoPerfController::new();
         let hw_model = renderer.get_hardware_info().gpu_model.to_ascii_lowercase();
@@ -486,14 +762,17 @@ impl<R: Renderer> GpuContext<R> {
         Self {
             renderer: Arc::new(renderer),
             synchronization: Arc::new(SynchronizationManager::new()),
-            sequence_number: AtomicI32::new(0),
+            sequence: AtomicU64::new(0),
             sync_number: AtomicU64::new(0),
-            sync_actions: Mutex::new(Vec::new()),
-            syncpoint_actions: Mutex::new(Vec::new()),
+            sync_actions: Mutex::new((Vec::new(), Vec::new())),
+            has_sync_actions: AtomicBool::new(false),
+            syncpoint_actions: Mutex::new((Vec::new(), Vec::new())),
+            has_syncpoint_actions: AtomicBool::new(false),
             pending_sync: AtomicBool::new(false),
             deferred_actions: Mutex::new(VecDeque::new()),
             physical_memory_registry: RwLock::new(HashMap::new()),
             first_timestamp,
+            fast_gpu_time,
             frame_number: AtomicU64::new(0),
             modified_sequence: AtomicI64::new(0),
             effective_res_scale_bits: AtomicU32::new(config.res_scale.to_bits()),
@@ -502,14 +781,22 @@ impl<R: Renderer> GpuContext<R> {
             capabilities: OnceLock::new(),
             dirty_hacks,
             buffer_migrations: Mutex::new(Vec::new()),
+            has_buffer_migrations: AtomicBool::new(false),
             buffer_generation: AtomicU64::new(0),
             support_buffer_updater: Mutex::new(SupportBufferUpdater::new()),
             texture_caches: Mutex::new(HashMap::new()),
             process_caches: Mutex::new(HashMap::new()),
+            shader_cache_cancel: Arc::new(AtomicBool::new(false)),
             window: PresentationWindow::new(),
             is_ampere: AtomicBool::new(false),
             gpu_write_epoch: AtomicU64::new(0),
+            guest_barriers: GuestBarriers::new(),
+            guest_pool_barrier_gen: AtomicU64::new(1),
+            guest_tex_pool_barrier_gen: AtomicU64::new(1),
+            guest_cpu_write_gen: AtomicU64::new(1),
             bda_write_epoch: AtomicU64::new(0),
+            last_bda_write_sync: AtomicU64::new(0),
+            sealed_bda_epochs: Mutex::new([(u64::MAX, 0); BDA_EPOCH_RING_LEN]),
             auto_perf: Mutex::new(auto_perf),
         }
     }
@@ -522,6 +809,19 @@ impl<R: Renderer> GpuContext<R> {
     #[must_use]
     pub const fn window(&self) -> &PresentationWindow {
         &self.window
+    }
+
+    /// Returns the shared cancellation token observed by disk shader cache
+    /// loading and startup pre-warming.
+    #[must_use]
+    pub fn shader_cache_cancel(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shader_cache_cancel)
+    }
+
+    /// Signals any in-progress disk shader cache load / startup pre-warm pass
+    /// to abort immediately.
+    pub fn cancel_shader_cache(&self) {
+        self.shader_cache_cancel.store(true, Ordering::Release);
     }
 
     /// Marks whether this GPU context is running Switch 2 Ampere (`GA10B`/`T239`) classes.
@@ -590,9 +890,104 @@ impl<R: Renderer> GpuContext<R> {
         self.gpu_write_epoch.load(Ordering::Acquire)
     }
 
+    /// Notes that from now on, shaders have to see all earlier guest memory writes.
+    #[inline]
+    pub fn note_guest_barrier(&self, cause: GuestBarrier) {
+        self.guest_barriers.causes[cause as usize].fetch_add(1, Ordering::Relaxed);
+        self.guest_barriers
+            .generation
+            .fetch_add(1, Ordering::AcqRel);
+        if cause == GuestBarrier::Submission {
+            self.guest_pool_barrier_gen.fetch_add(1, Ordering::AcqRel);
+            self.guest_tex_pool_barrier_gen
+                .fetch_add(1, Ordering::AcqRel);
+            self.guest_cpu_write_gen.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Current guest-CPU write visibility generation (bumped on submissions,
+    /// CPU-signaled sync waits, explicit CPU syncs, and frame boundaries).
+    #[inline]
+    #[must_use]
+    pub fn guest_cpu_write_gen(&self) -> u64 {
+        self.guest_cpu_write_gen.load(Ordering::Acquire)
+    }
+
+    /// Advances the guest-CPU write visibility generation so volatile UBO
+    /// pages re-check guest memory on their next draw bind.
+    #[inline]
+    pub fn bump_guest_cpu_write_gen(&self) {
+        self.guest_cpu_write_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Current guest-CPU combined/sampler pool visibility generation.
+    #[inline]
+    #[must_use]
+    pub fn guest_pool_barrier_gen(&self) -> u64 {
+        self.guest_pool_barrier_gen.load(Ordering::Acquire)
+    }
+
+    /// Current guest-CPU texture-header pool visibility generation (excludes
+    /// sampler-only `InvalidateSamplerCacheNoWfi` barriers).
+    #[inline]
+    #[must_use]
+    pub fn guest_tex_pool_barrier_gen(&self) -> u64 {
+        self.guest_tex_pool_barrier_gen.load(Ordering::Acquire)
+    }
+
+    /// Advance both sampler and texture-header pool visibility generations so
+    /// descriptor pools re-check volatile pages on their next synchronization.
+    #[inline]
+    pub fn bump_guest_pool_barrier_gen(&self) {
+        self.guest_pool_barrier_gen.fetch_add(1, Ordering::AcqRel);
+        self.guest_tex_pool_barrier_gen
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Advance ONLY the sampler-pool visibility generation (for
+    /// `InvalidateSamplerCacheNoWfi`), avoiding full volatile TIC pool sweeps.
+    #[inline]
+    pub fn bump_guest_sampler_pool_barrier_gen(&self) {
+        self.guest_pool_barrier_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Differs from an earlier value if there was a [`GuestBarrier`] since.
+    #[inline]
+    #[must_use]
+    pub fn guest_barrier_generation(&self) -> u64 {
+        self.guest_barriers.generation.load(Ordering::Acquire)
+    }
+
+    /// Makes uploaded guest writes visible to a draw reading via raw addresses.
+    ///
+    /// Called right before the draw after uploading everything it may read.
+    /// `published` is the [`Self::guest_barrier_generation`] of the last call for the same
+    /// channel. `has_searched` is whether writes by the guest CPU were looked for: they
+    /// may be from before a barrier that an earlier draw accounted for already.
+    pub fn publish_guest_writes(&self, published: &mut u64, has_searched: bool) {
+        let generation = self.guest_barrier_generation();
+        let publishes = if *published != generation {
+            &self.guest_barriers.barrier_publishes
+        } else if has_searched {
+            &self.guest_barriers.search_publishes
+        } else {
+            return;
+        };
+        *published = generation;
+        publishes.fetch_add(1, Ordering::Relaxed);
+        self.renderer.pipeline().publish_buffer_writes();
+    }
+
     /// Increments the global-BDA write epoch (and `gpu_write_epoch`) when a
     /// shader with raw `PhysicalStorageBuffer64` memory access executes.
+    ///
+    /// The [`sync_bda_page_table`](SupportBufferUpdater::sync_bda_page_table) for that
+    /// shader has mapped every buffer it can reach by then, so no channel has to look at
+    /// its buffers again because of this.
     pub fn bump_bda_write_epoch(&self) -> u64 {
+        // Ahead of the epoch, whose reader must not take the write for a completed one.
+        self.last_bda_write_sync
+            .fetch_max(self.sync_number(), Ordering::AcqRel);
         self.gpu_write_epoch.fetch_add(1, Ordering::AcqRel);
         self.bda_write_epoch.fetch_add(1, Ordering::AcqRel) + 1
     }
@@ -601,6 +996,29 @@ impl<R: Renderer> GpuContext<R> {
     #[must_use]
     pub fn bda_write_epoch(&self) -> u64 {
         self.bda_write_epoch.load(Ordering::Acquire)
+    }
+
+    /// The [`Self::sync_number`] as of the last [`Self::bump_bda_write_epoch`]. Once that
+    /// sync is completed, so are all writes through raw addresses.
+    #[must_use]
+    pub fn last_bda_write_sync(&self) -> u64 {
+        self.last_bda_write_sync.load(Ordering::Acquire)
+    }
+
+    /// Records the current [`Self::bda_write_epoch`] as that of `sync_number`, which is
+    /// about to be sealed: no later write is part of it.
+    pub fn record_bda_epoch_at_sync(&self, sync_number: u64) {
+        let slot = (sync_number % BDA_EPOCH_RING_LEN as u64) as usize;
+        self.sealed_bda_epochs.lock()[slot] = (sync_number, self.bda_write_epoch());
+    }
+
+    /// The global-BDA write epoch when `sync_number` was sealed, or `None` if it was not
+    /// yet, or too long ago.
+    #[must_use]
+    pub fn bda_write_epoch_at_sync(&self, sync_number: u64) -> Option<u64> {
+        let slot = (sync_number % BDA_EPOCH_RING_LEN as u64) as usize;
+        let (sealed, epoch) = self.sealed_bda_epochs.lock()[slot];
+        (sealed == sync_number).then_some(epoch)
     }
 
     /// Returns a reference to the host renderer.
@@ -614,8 +1032,11 @@ impl<R: Renderer> GpuContext<R> {
         R: 'static,
     {
         self.renderer.dump_diag_stats();
+        self.guest_barriers.dump_diag();
         crate::engine::channel_context::dump_mme_dma_diag();
+        crate::image::texture::dump_tex_flush_diag();
         crate::memory::buffer::dump_ext_flush_diag();
+        crate::memory::buffer::dump_host_sync_post_diag();
         crate::image::texture_bindings_manager::dump_ctex_diag();
         crate::image::sampler_pool::dump_sp_diag();
         crate::image::texture_pool::dump_tp_diag();
@@ -656,7 +1077,7 @@ impl<R: Renderer> GpuContext<R> {
 
     /// Returns the current sequence number.
     pub fn sequence_number(&self) -> i32 {
-        self.sequence_number.load(Ordering::Acquire)
+        self.sequence_point().number
     }
 
     /// Returns the number of frames presented so far on this GPU context.
@@ -669,6 +1090,10 @@ impl<R: Renderer> GpuContext<R> {
     /// Advances the presented frame counter by 1 (called once per present, and
     /// exposed for deterministic cache-eviction tests).
     pub fn advance_frame(&self) -> u64 {
+        self.guest_pool_barrier_gen.fetch_add(1, Ordering::AcqRel);
+        self.guest_tex_pool_barrier_gen
+            .fetch_add(1, Ordering::AcqRel);
+        self.guest_cpu_write_gen.fetch_add(1, Ordering::AcqRel);
         self.frame_number.fetch_add(1, Ordering::Relaxed) + 1
     }
 
@@ -779,6 +1204,7 @@ impl<R: Renderer> GpuContext<R> {
     where
         R: 'static,
     {
+        self.cancel_shader_cache();
         self.support_buffer_updater.lock().dispose(&*self.renderer);
         let tex_caches: Vec<_> = self
             .texture_caches
@@ -800,8 +1226,16 @@ impl<R: Renderer> GpuContext<R> {
                 typed.shader_cache.lock().stop_background_prewarm();
             }
         }
-        self.sync_actions.lock().clear();
-        self.syncpoint_actions.lock().clear();
+        {
+            let mut guard = self.sync_actions.lock();
+            guard.0.clear();
+            guard.1.clear();
+        }
+        {
+            let mut guard = self.syncpoint_actions.lock();
+            guard.0.clear();
+            guard.1.clear();
+        }
         self.deferred_actions.lock().clear();
         self.buffer_migrations.lock().clear();
         self.physical_memory_registry.write().clear();
@@ -854,7 +1288,7 @@ impl<R: Renderer> GpuContext<R> {
     where
         R: 'static,
     {
-        self.advance_sequence();
+        self.advance_sequence_for_frame();
 
         let Some(mut pt) = self.window.dequeue_frame() else {
             return false;
@@ -918,7 +1352,9 @@ impl<R: Renderer> GpuContext<R> {
                     .map(|c| Arc::clone(&c.shader_cache))
             };
             if let Some(sc) = shader_cache {
-                sc.lock().process_shader_cache_queue();
+                if let Some(mut guard) = sc.try_lock() {
+                    guard.process_shader_cache_queue();
+                }
             }
             let texture_cache = self.get_or_create_texture_cache(&physical_memory);
             let addr = pt.range.base_address();
@@ -1075,7 +1511,27 @@ impl<R: Renderer> GpuContext<R> {
 
     /// Advances the internal sequence number, forcing resource data updates.
     pub fn advance_sequence(&self) {
-        self.sequence_number.fetch_add(1, Ordering::AcqRel);
+        self.sequence
+            .fetch_add((1 << u32::BITS) | 1, Ordering::AcqRel);
+    }
+
+    /// [`Self::advance_sequence`] for the sake of a new frame, rather than because
+    /// anything was written.
+    fn advance_sequence_for_frame(&self) {
+        self.guest_pool_barrier_gen.fetch_add(1, Ordering::AcqRel);
+        self.guest_tex_pool_barrier_gen
+            .fetch_add(1, Ordering::AcqRel);
+        self.guest_cpu_write_gen.fetch_add(1, Ordering::AcqRel);
+        self.sequence.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Returns the current sequence number, and what it is made up of.
+    pub fn sequence_point(&self) -> SequencePoint {
+        let packed = self.sequence.load(Ordering::Acquire);
+        SequencePoint {
+            number: packed as u32 as i32,
+            writes: (packed >> u32::BITS) as u32,
+        }
     }
 
     /// Gets and increments the modification sequence number.
@@ -1086,18 +1542,12 @@ impl<R: Renderer> GpuContext<R> {
     /// Gets the current GPU timestamp in Maxwell ticks.
     ///
     /// Guest timestamp starts at 0 rather than using the host epoch.
+    #[inline]
     pub fn get_timestamp(&self) -> u64 {
         let mut ticks = convert_nanoseconds_to_ticks(PerformanceCounter::elapsed_nanoseconds())
             - self.first_timestamp;
 
-        static FAST_GPU_TIME_OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
-        let fast_gpu_time = (*FAST_GPU_TIME_OVERRIDE.get_or_init(|| {
-            std::env::var("RYUJINX_FAST_GPU_TIME")
-                .ok()
-                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-        }))
-        .unwrap_or(self.config.fast_gpu_time);
-        if fast_gpu_time {
+        if self.fast_gpu_time {
             ticks /= 256;
         }
 
@@ -1108,6 +1558,14 @@ impl<R: Renderer> GpuContext<R> {
     // Sync actions
     // -----------------------------------------------------------------------
 
+    /// Lock-free check for whether any non-syncpoint host sync action is
+    /// currently pending.
+    #[inline]
+    #[must_use]
+    pub fn has_pending_sync(&self) -> bool {
+        self.pending_sync.load(Ordering::Acquire)
+    }
+
     /// Registers a sync action to run the next time a syncpoint or barrier fires.
     ///
     /// If `syncpoint_only` is true, the action only runs on syncpoint increments.
@@ -1117,16 +1575,22 @@ impl<R: Renderer> GpuContext<R> {
         syncpoint_only: bool,
     ) {
         if syncpoint_only {
-            self.syncpoint_actions.lock().push(action);
+            let mut actions = self.syncpoint_actions.lock();
+            actions.0.push(action);
+            self.has_syncpoint_actions.store(true, Ordering::Release);
         } else {
-            self.sync_actions.lock().push(action);
+            let mut actions = self.sync_actions.lock();
+            actions.0.push(action);
+            self.has_sync_actions.store(true, Ordering::Release);
             self.pending_sync.store(true, Ordering::Release);
         }
     }
 
     /// Registers a buffer migration for cleanup when its sync completes.
     pub fn register_buffer_migration(&self, migration: Arc<BufferMigration>) {
-        self.buffer_migrations.lock().push(migration);
+        let mut migrations = self.buffer_migrations.lock();
+        migrations.push(migration);
+        self.has_buffer_migrations.store(true, Ordering::Release);
     }
 
     /// Creates a host sync object if there are pending sync actions.
@@ -1137,9 +1601,11 @@ impl<R: Renderer> GpuContext<R> {
         let syncpoint = flags.contains(HostSyncFlags::SYNCPOINT);
         let strict = flags.contains(HostSyncFlags::STRICT);
         let force = flags.contains(HostSyncFlags::FORCE);
+        let diag = crate::engine::threed::semaphore_updater::sem_diag::enabled();
 
-        // Clean up completed buffer migrations.
-        {
+        // Clean up completed buffer migrations (lock-free skip when empty).
+        if self.has_buffer_migrations.load(Ordering::Acquire) {
+            let t_mig = diag.then(std::time::Instant::now);
             let mut migrations = self.buffer_migrations.lock();
             if !migrations.is_empty() {
                 let current_sync = self.renderer.get_current_sync();
@@ -1153,47 +1619,123 @@ impl<R: Renderer> GpuContext<R> {
                     }
                 });
             }
+            if migrations.is_empty() {
+                self.has_buffer_migrations.store(false, Ordering::Release);
+            }
+            drop(migrations);
+            if let Some(t) = t_mig {
+                crate::engine::threed::semaphore_updater::sem_diag::record_host_sync_mig(
+                    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
+            }
         }
 
         // Consumed up front: a guest thread may register an action while the ones
-        // below run, and clearing the flag afterwards would strand it.
-        let pending = self.pending_sync.swap(false, Ordering::AcqRel);
-        let has_syncpoint_actions = syncpoint && !self.syncpoint_actions.lock().is_empty();
+        // below run, and clearing the flag afterwards would strand it. Guarded
+        // with an Acquire load so the overwhelmingly common `!pending_sync` path
+        // avoids an unconditional `LOCK XCHG` on every semaphore release.
+        let pending = self.pending_sync.load(Ordering::Acquire)
+            && self.pending_sync.swap(false, Ordering::AcqRel);
+        let has_syncpoint_actions = syncpoint && self.has_syncpoint_actions.load(Ordering::Acquire);
 
         if force || pending || has_syncpoint_actions {
+            let t_pre = diag.then(std::time::Instant::now);
+            // Swap out queued actions so guest CPU fault handlers registering
+            // new actions never block on `sync_actions` while pre/post actions
+            // execute `mprotect` or readback copies.
+            let mut local_actions = if pending || self.has_sync_actions.load(Ordering::Acquire) {
+                let mut guard = self.sync_actions.lock();
+                let taken = if guard.0.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut spare = std::mem::take(&mut guard.1);
+                    spare.clear();
+                    std::mem::replace(&mut guard.0, spare)
+                };
+                self.has_sync_actions.store(false, Ordering::Release);
+                taken
+            } else {
+                Vec::new()
+            };
+            let mut local_sp_actions = if self.has_syncpoint_actions.load(Ordering::Acquire) {
+                let mut guard = self.syncpoint_actions.lock();
+                let taken = if guard.0.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut spare = std::mem::take(&mut guard.1);
+                    spare.clear();
+                    std::mem::replace(&mut guard.0, spare)
+                };
+                self.has_syncpoint_actions.store(false, Ordering::Release);
+                taken
+            } else {
+                Vec::new()
+            };
+            let action_count = (local_actions.len() + local_sp_actions.len()) as u64;
+
             let mut effective_strict = strict;
-            // Run pre-actions on sync_actions.
-            {
-                let mut actions = self.sync_actions.lock();
-                actions.retain_mut(|action| {
-                    let remove = action.sync_pre_action(syncpoint);
-                    if !remove && !effective_strict && action.prefers_strict_sync() {
-                        effective_strict = true;
-                    }
-                    !remove
-                });
-            }
+            // Run ALL pre-actions first so trailing buffers in a multi-buffer
+            // host sync cannot re-set `written_since_submit` on
+            // `READBACK_SUBMIT_PACER` after an earlier action consumed a token.
+            local_actions.retain_mut(|action| !action.sync_pre_action(syncpoint));
             // Run pre-actions on syncpoint_actions.
-            {
-                let mut actions = self.syncpoint_actions.lock();
-                for action in actions.iter_mut() {
-                    action.sync_pre_action(syncpoint);
+            for action in &mut local_sp_actions {
+                action.sync_pre_action(syncpoint);
+            }
+            if !effective_strict {
+                for action in &local_actions {
+                    if action.prefers_strict_sync() {
+                        effective_strict = true;
+                        break;
+                    }
                 }
             }
+            let pre_ns = t_pre.map_or(0, |t| {
+                u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX)
+            });
 
+            let t_create = diag.then(std::time::Instant::now);
             let current_sync = self.sync_number.load(Ordering::Acquire);
-            self.renderer.create_sync(current_sync, effective_strict);
-            self.sync_number.fetch_add(1, Ordering::AcqRel);
-
-            // Run post-actions on sync_actions.
-            {
-                let mut actions = self.sync_actions.lock();
-                actions.retain_mut(|action| !action.sync_action(syncpoint));
+            // Ahead of the sync itself, which may retire at any time once it exists.
+            self.record_bda_epoch_at_sync(current_sync);
+            if effective_strict {
+                // Clear `written_since_submit` across all readback pacer tiers
+                // whenever this sync submits strictly (including caller-strict
+                // syncpoints and texture-triggered strict syncs) so the next
+                // unrelated non-strict sync never steals a token.
+                crate::memory::buffer::note_readback_submitted();
             }
-            // Run post-actions on syncpoint_actions.
-            {
-                let mut actions = self.syncpoint_actions.lock();
-                actions.retain_mut(|action| !action.sync_action(syncpoint));
+            self.renderer.create_sync(current_sync, effective_strict);
+            // Ahead of the post-actions: `Buffer::armed_sync` relies on them seeing a
+            // number past the one that was just created.
+            self.sync_number.fetch_add(1, Ordering::AcqRel);
+            let create_ns = t_create.map_or(0, |t| {
+                u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX)
+            });
+
+            let t_post = diag.then(std::time::Instant::now);
+            // Run post-actions across sync_actions and syncpoint_actions,
+            // coalescing all buffer reprotects into one shared ReprotectBatch.
+            run_post_sync_actions(&mut local_actions, &mut local_sp_actions, syncpoint);
+
+            // Re-insert any surviving actions ahead of concurrently registered
+            // ones, or recycle the emptied Vec buffer into `guard.1` to avoid
+            // malloc/free churn across fired host syncs.
+            finish_sync_action_list(&self.sync_actions, &self.has_sync_actions, local_actions);
+            finish_sync_action_list(
+                &self.syncpoint_actions,
+                &self.has_syncpoint_actions,
+                local_sp_actions,
+            );
+            if let Some(t) = t_post {
+                let post_ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                crate::engine::threed::semaphore_updater::sem_diag::record_host_sync(
+                    action_count,
+                    effective_strict,
+                    pre_ns,
+                    create_ns,
+                    post_ns,
+                );
             }
         }
     }
@@ -1264,13 +1806,66 @@ pub(crate) mod tests {
 
     pub struct MockRenderer {
         syncs_created: Mutex<Vec<(u64, bool)>>,
+        /// See [`Self::set_compressing`].
+        is_compressing: AtomicBool,
+        textures_created: AtomicU32,
+        /// See [`Self::set_exposing_addresses`].
+        is_exposing_addresses: AtomicBool,
+        buffers_created: AtomicU32,
+    }
+
+    /// A call that decides what shaders see when they read buffers.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum BufferCall {
+        /// `Renderer::set_buffer_data`.
+        HostWrite,
+        /// `Renderer::set_buffer_data_engine`.
+        EngineWrite,
+        /// `Renderer::set_buffer_data_cpu_sync`.
+        CpuWrite,
+        /// `Pipeline::publish_buffer_writes`.
+        Publish,
+    }
+
+    thread_local! {
+        static BUFFER_CALLS: std::cell::RefCell<Vec<BufferCall>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn note_buffer_call(call: BufferCall) {
+        BUFFER_CALLS.with_borrow_mut(|calls| calls.push(call));
+    }
+
+    /// The [`BufferCall`]s of this thread since the last time.
+    pub fn take_buffer_calls() -> Vec<BufferCall> {
+        BUFFER_CALLS.take()
     }
 
     impl MockRenderer {
         fn new() -> Self {
             Self {
                 syncs_created: Mutex::new(Vec::new()),
+                is_compressing: AtomicBool::new(false),
+                textures_created: AtomicU32::new(0),
+                is_exposing_addresses: AtomicBool::new(false),
+                buffers_created: AtomicU32::new(0),
             }
+        }
+
+        /// Makes new color textures support only what is asked for, like a backend that
+        /// keeps the framebuffer compression of the hardware.
+        pub(crate) fn set_compressing(&self) {
+            self.is_compressing.store(true, Ordering::Relaxed);
+        }
+
+        /// Gives buffers a handle and a device address, for shaders to read them through.
+        pub(crate) fn set_exposing_addresses(&self) {
+            self.is_exposing_addresses.store(true, Ordering::Relaxed);
+        }
+
+        /// How many textures were created, without views.
+        pub(crate) fn textures_created(&self) -> u32 {
+            self.textures_created.load(Ordering::Relaxed)
         }
     }
 
@@ -1285,27 +1880,42 @@ pub(crate) mod tests {
     pub struct MockTexture {
         width: i32,
         height: i32,
+        samples: i32,
         format: ryujinx_graphics_gal::Format,
+        /// Format of the texture that this is a view of, if it is one.
+        storage_format: ryujinx_graphics_gal::Format,
+        caps: TextureHostCaps,
         data: Arc<Mutex<Vec<u8>>>,
     }
+
+    const ALL_CAPS: TextureHostCaps = TextureHostCaps {
+        force_storage_usage: true,
+        force_unrestricted_mutable: true,
+    };
 
     impl Default for MockTexture {
         fn default() -> Self {
             Self {
                 width: 1,
                 height: 1,
+                samples: 1,
                 format: ryujinx_graphics_gal::Format::R8G8B8A8Unorm,
+                storage_format: ryujinx_graphics_gal::Format::R8G8B8A8Unorm,
+                caps: ALL_CAPS,
                 data: Arc::new(Mutex::new(Vec::new())),
             }
         }
     }
 
     impl MockTexture {
-        fn from_info(info: &TextureCreateInfo) -> Self {
+        fn from_info(info: &TextureCreateInfo, caps: TextureHostCaps) -> Self {
             Self {
                 width: info.width.max(1),
                 height: info.height.max(1),
+                samples: info.samples,
                 format: info.format,
+                storage_format: info.format,
+                caps,
                 data: Arc::new(Mutex::new(Vec::new())),
             }
         }
@@ -1491,6 +2101,9 @@ pub(crate) mod tests {
         fn set_viewports(&self, _viewports: &[Viewport]) {}
         fn texture_barrier(&self) {}
         fn texture_barrier_tiled(&self) {}
+        fn publish_buffer_writes(&self) {
+            note_buffer_call(BufferCall::Publish);
+        }
         fn try_host_conditional_rendering_value(
             &self,
             _value: &Self::CounterEvent,
@@ -1539,15 +2152,29 @@ pub(crate) mod tests {
         fn height(&self) -> i32 {
             self.height
         }
-        fn copy_to(&self, _dest: &Self, _first_layer: i32, _first_level: i32) {}
+        fn has_storage_usage(&self) -> bool {
+            self.caps.force_storage_usage
+        }
+        fn has_unrestricted_views(&self) -> bool {
+            self.caps.force_unrestricted_mutable
+        }
+        fn copy_to(&self, dest: &Self, _first_layer: i32, _first_level: i32) {
+            assert_eq!(self.samples, dest.samples);
+            let data = self.get_data();
+            dest.set_data(data);
+        }
         fn copy_to_layer(
             &self,
-            _dest: &Self,
+            dest: &Self,
             _src_layer: i32,
             _dst_layer: i32,
             _src_level: i32,
             _dst_level: i32,
         ) {
+            if self.samples != dest.samples && !self.format.is_depth_or_stencil() {
+                assert!(self.has_unrestricted_views() && dest.has_unrestricted_views());
+                assert!(dest.samples != 1 || dest.has_storage_usage());
+            }
         }
         fn copy_to_region(
             &self,
@@ -1564,10 +2191,20 @@ pub(crate) mod tests {
             _first_layer: i32,
             _first_level: i32,
         ) -> Self {
+            assert!(
+                self.has_unrestricted_views()
+                    || info.format.is_same_or_srgb_twin(self.storage_format),
+                "a {:?} view of {:?} is not allowed",
+                info.format,
+                self.storage_format
+            );
             Self {
                 width: info.width.max(1),
                 height: info.height.max(1),
+                samples: info.samples,
                 format: info.format,
+                storage_format: self.storage_format,
+                caps: self.caps,
                 data: Arc::clone(&self.data),
             }
         }
@@ -1676,10 +2313,20 @@ pub(crate) mod tests {
         ) {
         }
         fn create_buffer(&self, _size: i32, _access: BufferAccess) -> BufferHandle {
-            BufferHandle::from_raw(0)
+            if !self.is_exposing_addresses.load(Ordering::Relaxed) {
+                return BufferHandle::from_raw(0);
+            }
+            let created = self.buffers_created.fetch_add(1, Ordering::Relaxed);
+            BufferHandle::from_raw(u64::from(created) + 1)
+        }
+        fn get_buffer_device_address(&self, buffer: BufferHandle) -> u64 {
+            buffer.as_raw() << 32
         }
         fn create_buffer_from_host(&self, _pointer: *const u8, _size: i32) -> BufferHandle {
             BufferHandle::from_raw(0)
+        }
+        fn create_buffer_from_host_memory(&self, _host_ptr: usize, size: i32) -> BufferHandle {
+            self.create_buffer(size, BufferAccess::DEFAULT)
         }
         fn create_buffer_sparse(&self, _storage_buffers: &[BufferRange]) -> BufferHandle {
             BufferHandle::from_raw(0)
@@ -1694,7 +2341,19 @@ pub(crate) mod tests {
             MockSampler
         }
         fn create_texture(&self, info: TextureCreateInfo) -> Self::Texture {
-            MockTexture::from_info(&info)
+            self.create_texture_with_caps(info, false, TextureHostCaps::default())
+        }
+        fn create_texture_with_caps(
+            &self,
+            info: TextureCreateInfo,
+            _is_sampled: bool,
+            caps: TextureHostCaps,
+        ) -> Self::Texture {
+            self.textures_created.fetch_add(1, Ordering::Relaxed);
+            let is_restricted = self.is_compressing.load(Ordering::Relaxed)
+                && info.block_width == 1
+                && !info.format.is_depth_or_stencil();
+            MockTexture::from_info(&info, if is_restricted { caps } else { ALL_CAPS })
         }
         fn create_texture_array(&self, _size: i32, _is_buffer: bool) -> Self::TextureArray {
             MockTextureArray
@@ -1710,7 +2369,10 @@ pub(crate) mod tests {
             Vec::new()
         }
         fn get_capabilities(&self) -> Capabilities {
-            Capabilities::default()
+            Capabilities {
+                supports_buffer_device_address: self.is_exposing_addresses.load(Ordering::Relaxed),
+                ..Capabilities::default()
+            }
         }
         fn get_current_sync(&self) -> u64 {
             0
@@ -1730,7 +2392,15 @@ pub(crate) mod tests {
         ) -> Self::Program {
             MockProgram
         }
-        fn set_buffer_data(&self, _buffer: BufferHandle, _offset: i32, _data: &[u8]) {}
+        fn set_buffer_data(&self, _buffer: BufferHandle, _offset: i32, _data: &[u8]) {
+            note_buffer_call(BufferCall::HostWrite);
+        }
+        fn set_buffer_data_engine(&self, _buffer: BufferHandle, _offset: i32, _data: &[u8]) {
+            note_buffer_call(BufferCall::EngineWrite);
+        }
+        fn set_buffer_data_cpu_sync(&self, _buffer: BufferHandle, _offset: i32, _data: &[u8]) {
+            note_buffer_call(BufferCall::CpuWrite);
+        }
         fn update_counters(&self) {}
         fn pre_frame(&self) {}
         fn report_counter(
@@ -1791,6 +2461,63 @@ pub(crate) mod tests {
         assert_eq!(ctx.sequence_number(), 1);
         ctx.advance_sequence();
         assert_eq!(ctx.sequence_number(), 2);
+    }
+
+    #[test]
+    fn new_frames_advance_the_sequence_without_a_write() {
+        let ctx = Arc::new(make_ctx());
+        ctx.advance_sequence();
+        let before = ctx.sequence_point();
+        assert_eq!((before.number, before.writes), (1, 1));
+
+        // Resources are looked at again either way.
+        ctx.present(Box::new(|| {}));
+        let after = ctx.sequence_point();
+        assert_eq!((after.number, after.writes), (2, 1));
+        assert_eq!(ctx.sequence_number(), 2);
+
+        // When the number wraps around, it is taken for a write rather than for nothing.
+        for advance in [
+            GpuContext::advance_sequence,
+            GpuContext::advance_sequence_for_frame,
+        ] {
+            ctx.sequence.store(u64::from(u32::MAX), Ordering::Relaxed);
+            advance(&ctx);
+            assert_eq!(ctx.sequence_number(), 0);
+            assert_ne!(ctx.sequence_point().writes, 0);
+        }
+    }
+
+    #[test]
+    fn guest_writes_are_published_once_after_each_barrier_or_search() {
+        let ctx = make_ctx();
+        let mut published = 0;
+        let mut publishes = |has_searched| {
+            ctx.publish_guest_writes(&mut published, has_searched);
+            take_buffer_calls().len()
+        };
+        let _ = take_buffer_calls();
+        assert_eq!(publishes(false), 1, "first draw of the channel");
+        assert_eq!(publishes(false), 0);
+
+        // Several barriers in a row are as good as one.
+        ctx.note_guest_barrier(GuestBarrier::CacheInvalidate);
+        ctx.note_guest_barrier(GuestBarrier::WaitForIdle);
+        assert_eq!(publishes(false), 1);
+        assert_eq!(publishes(false), 0);
+
+        // What the guest CPU wrote may only be uploaded after the draw that accounted for
+        // the barrier.
+        assert_eq!(publishes(true), 1);
+        ctx.note_guest_barrier(GuestBarrier::Submission);
+        assert_eq!(publishes(true), 1);
+        assert_eq!(publishes(false), 0);
+
+        // Draws of another channel do not make up for those of this one.
+        ctx.note_guest_barrier(GuestBarrier::Compute);
+        ctx.publish_guest_writes(&mut 0, false);
+        assert_eq!(take_buffer_calls(), [BufferCall::Publish]);
+        assert_eq!(publishes(false), 1);
     }
 
     #[test]
@@ -1937,6 +2664,63 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn create_host_sync_runs_all_pre_actions_before_prefers_strict_sync() {
+        struct OrderAction {
+            id: usize,
+            strict: bool,
+            events: std::sync::Arc<parking_lot::Mutex<Vec<(&'static str, usize)>>>,
+        }
+
+        impl SyncActionHandler for OrderAction {
+            fn sync_pre_action(&mut self, _syncpoint: bool) -> bool {
+                self.events.lock().push(("pre", self.id));
+                false
+            }
+            fn prefers_strict_sync(&self) -> bool {
+                self.events.lock().push(("strict", self.id));
+                self.strict
+            }
+            fn sync_action(&mut self, _syncpoint: bool) -> bool {
+                self.events.lock().push(("post", self.id));
+                true
+            }
+        }
+
+        let ctx = make_ctx();
+        let events = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        ctx.register_sync_action(
+            Box::new(OrderAction {
+                id: 0,
+                strict: true,
+                events: std::sync::Arc::clone(&events),
+            }),
+            false,
+        );
+        ctx.register_sync_action(
+            Box::new(OrderAction {
+                id: 1,
+                strict: true,
+                events: std::sync::Arc::clone(&events),
+            }),
+            false,
+        );
+
+        ctx.create_host_sync_if_needed(HostSyncFlags::empty());
+
+        assert_eq!(
+            *events.lock(),
+            [
+                ("pre", 0),
+                ("pre", 1),
+                ("strict", 0),
+                ("post", 0),
+                ("post", 1),
+            ]
+        );
+        assert_eq!(*ctx.renderer.syncs_created.lock(), [(0, true)]);
+    }
+
+    #[test]
     fn action_registered_during_host_sync_runs_on_the_next_one() {
         /// Registers `next` when it runs.
         struct RegisteringAction {
@@ -1984,6 +2768,50 @@ pub(crate) mod tests {
         ctx.create_host_sync_if_needed(HostSyncFlags::empty());
         assert_eq!(ctx.sync_number(), 0);
         assert!(ctx.renderer.syncs_created.lock().is_empty());
+    }
+
+    // -- Global-BDA write epochs --
+
+    #[test]
+    fn bda_write_epoch_at_sync_is_the_one_it_was_sealed_with() {
+        let ctx = make_ctx();
+        ctx.bump_bda_write_epoch();
+        assert_eq!(ctx.bda_write_epoch_at_sync(0), None, "not sealed yet");
+        ctx.create_host_sync_if_needed(HostSyncFlags::FORCE);
+
+        // Writes of later submissions.
+        ctx.bump_bda_write_epoch();
+        ctx.bump_bda_write_epoch();
+        assert_eq!(ctx.bda_write_epoch(), 3);
+        assert_eq!(ctx.last_bda_write_sync(), 1);
+        assert_eq!(ctx.bda_write_epoch_at_sync(0), Some(1));
+        assert_eq!(ctx.bda_write_epoch_at_sync(1), None);
+
+        ctx.create_host_sync_if_needed(HostSyncFlags::FORCE);
+        assert_eq!(ctx.bda_write_epoch_at_sync(0), Some(1));
+        assert_eq!(ctx.bda_write_epoch_at_sync(1), Some(3));
+        assert_eq!(ctx.sync_number(), 2);
+        assert_eq!(ctx.last_bda_write_sync(), 1, "nobody wrote since");
+
+        for sync_number in 2..=BDA_EPOCH_RING_LEN as u64 {
+            ctx.record_bda_epoch_at_sync(sync_number);
+        }
+        assert_eq!(ctx.bda_write_epoch_at_sync(0), None, "too long ago");
+        assert_eq!(ctx.bda_write_epoch_at_sync(1), Some(3));
+    }
+
+    #[test]
+    fn bda_writers_do_not_have_buffers_looked_at_again() {
+        let ctx = make_ctx();
+        let generation = ctx.buffer_generation();
+        let gpu_write_epoch = ctx.gpu_write_epoch();
+
+        assert_eq!(ctx.bda_write_epoch(), 0);
+        assert_eq!(ctx.bump_bda_write_epoch(), 1);
+        assert_eq!(ctx.bump_bda_write_epoch(), 2);
+        assert_eq!(ctx.bda_write_epoch(), 2);
+        assert_eq!(ctx.gpu_write_epoch(), gpu_write_epoch + 2);
+        assert_eq!(ctx.buffer_generation(), generation);
     }
 
     // -- Synchronization sharing (Step 0.3) --
@@ -2137,7 +2965,7 @@ pub(crate) mod tests {
                 None
             );
         }
-        // Sustained >=88% VRAM pressure steps down cleanly even if frame time is okay.
+        // Sustained VRAM pressure (90%) steps down cleanly even if frame time is okay.
         let mut stepped = None;
         for _ in 0..20 {
             if let Some(next) = ctrl.on_frame_sample(14.0, 60, 1.0, 1.0, 3600, 4000, 0, false) {
@@ -2146,5 +2974,154 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(stepped, Some(0.75));
+    }
+
+    #[test]
+    fn auto_perf_controller_reacts_to_vram_pressure_earlier_on_small_cards() {
+        let steps_down_at = |cur_scale: f32, used_mib: u64, budget_mib: u64| {
+            let mut ctrl = AutoPerfController::new();
+            (0..60).any(|_| {
+                ctrl.on_frame_sample(16.0, 60, 1.0, cur_scale, used_mib, budget_mib, 0, false)
+                    .is_some()
+            })
+        };
+        assert!(!steps_down_at(1.0, 3358, 4096), "just under 82% at 1.0x");
+        assert!(steps_down_at(1.0, 3359, 4096), "82% at 1.0x");
+        assert!(steps_down_at(1.0, 3779, 4608));
+        assert!(
+            !steps_down_at(0.75, 3481, 4096),
+            "85% at 0.75x must not push small cards down to 0.5x"
+        );
+        assert!(steps_down_at(0.75, 3605, 4096), "88% at 0.75x");
+        assert!(!steps_down_at(1.0, 4055, 4609), "just under 88%");
+        assert!(steps_down_at(1.0, 4056, 4609), "88%");
+    }
+
+    #[test]
+    fn auto_perf_controller_keeps_vram_step_down_when_cpu_bound() {
+        let mut ctrl = AutoPerfController::new();
+        // CPU-bound at 28 ms, so no scale ever changes the frame time.
+        let mut frames = 0;
+        let mut scale = 1.0f32;
+        while scale > 0.9 && frames < 24 {
+            frames += 1;
+            if let Some(next) = ctrl.on_frame_sample(28.0, 60, 1.0, scale, 3440, 4096, 0, false) {
+                scale = next;
+            }
+        }
+        assert_eq!(scale, 0.75);
+        assert_eq!(
+            frames,
+            AutoPerfController::VRAM_STEP_DOWN_FRAMES,
+            "VRAM pressure (84%) triggers before the frame time does"
+        );
+
+        // The smaller render targets bring usage down to 78%. Frame time alone may try
+        // 0.5x, but giving that up again must not lead back to 1.0x.
+        for frame in 0..5_000 {
+            if let Some(next) = ctrl.on_frame_sample(28.0, 60, 1.0, scale, 3195, 4096, 0, false) {
+                scale = next;
+            }
+            assert!(scale <= 0.75, "reverted to {scale}x in frame {frame}");
+        }
+    }
+
+    #[test]
+    fn auto_perf_controller_does_not_restore_scale_under_vram_pressure() {
+        let mut ctrl = AutoPerfController::new();
+        let mut scale = 0.75f32;
+        for _ in 0..30 {
+            if let Some(next) = ctrl.on_frame_sample(28.0, 60, 1.0, scale, 1500, 4096, 0, false) {
+                scale = next;
+                break;
+            }
+        }
+        assert_eq!(scale, 0.5, "stepped down because of the frame time");
+
+        // It did not help, but VRAM has filled up in the meantime.
+        for _ in 0..200 {
+            assert_eq!(
+                ctrl.on_frame_sample(28.0, 60, 1.0, scale, 3440, 4096, 0, false),
+                None
+            );
+        }
+        assert!(ctrl.cap_backoff_frames > 0, "recognized as CPU-bound");
+    }
+
+    #[test]
+    fn shader_cache_cancel_flips_token_and_dispose_does_not_deadlock_during_init() {
+        let ctx = Arc::new(make_ctx());
+        ctx.set_gpu_thread();
+        ctx.register_process(
+            1,
+            Box::new(crate::memory::physical_memory::tests_helper::DummyCpuMemory),
+        );
+        let phys = ctx.physical_memory(1).expect("registered physical memory");
+
+        let cancel = ctx.shader_cache_cancel();
+        assert!(!cancel.load(Ordering::Acquire));
+
+        let caches = ctx.get_or_create_process_caches(&phys, || {
+            let (buf_renderer, buf_phys, buf_ctx) =
+                crate::memory::buffer::tests_support::make_test_deps(0x10000);
+            let buffer_cache = BufferCache::new(buf_renderer, buf_phys, buf_ctx);
+            let texture_cache = ctx.get_or_create_texture_cache(&phys);
+            let shader_cache = ShaderCache::new(Arc::clone(&ctx), ctx.renderer_arc());
+            ProcessGpuCaches::new(
+                Arc::new(Mutex::new(buffer_cache)),
+                texture_cache,
+                Arc::new(Mutex::new(shader_cache)),
+            )
+        });
+
+        // Simulate `shader_cache.initialize(cancel)` running outside `process_caches.lock()`
+        // while `dispose()` runs concurrently on another thread.
+        let entered = Arc::new((Mutex::new(false), parking_lot::Condvar::new()));
+        let worker_caches = Arc::clone(&caches);
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_entered = Arc::clone(&entered);
+        let init_thread = thread::spawn(move || {
+            let _sc_guard = worker_caches.shader_cache.lock();
+            {
+                let mut flag = worker_entered.0.lock();
+                *flag = true;
+                drop(flag);
+                worker_entered.1.notify_all();
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !worker_cancel.load(Ordering::Acquire) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "cancel token was never flipped by dispose()"
+                );
+                thread::sleep(std::time::Duration::from_millis(2));
+            }
+        });
+
+        {
+            let mut flag = entered.0.lock();
+            while !*flag {
+                entered.1.wait(&mut flag);
+            }
+        }
+
+        // `dispose()` must flip `shader_cache_cancel` and finish without deadlocking
+        // on `process_caches` or `shader_cache`.
+        let dispose_ctx = Arc::clone(&ctx);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let dispose_thread = thread::spawn(move || {
+            dispose_ctx.dispose();
+            let _ = done_tx.send(());
+        });
+
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("dispose() deadlocked while shader cache init was active");
+        init_thread.join().expect("init thread join");
+        dispose_thread.join().expect("dispose thread join");
+        assert!(cancel.load(Ordering::Acquire));
+
+        // Repeated calls to `ensure_shader_cache_initialized` after cancel return immediately.
+        caches.ensure_shader_cache_initialized(ctx.shader_cache_cancel());
     }
 }

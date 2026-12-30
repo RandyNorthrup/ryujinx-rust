@@ -5,26 +5,75 @@
 //!
 //! Corresponds to C# `Ryujinx.Graphics.Gpu.Engine.MME.Macro`.
 //!
-//! Each macro slot holds a code position and a lazily-created execution
-//! engine (interpreter, JIT, or HLE).  The FIFO class loads code and
-//! start addresses, then triggers execution through [`Macro::start_execution`]
-//! and [`Macro::execute`].
+//! Each macro slot holds a code position, its arguments, and whatever runs it:
+//!
+//! - an HLE function, if the code is known,
+//! - [`MacroCompiled`] for other `MMEv1` macros, or [`MacroInterpreter`] if the code
+//!   could not be decoded,
+//! - `execute_mme2` for other `MMEv2` macros,
+//! - [`MacroJit`] for either of them once they ran `JIT_THRESHOLD` times.
+//!
+//! The FIFO class loads code and start addresses, then triggers execution through
+//! [`Macro::start_execution`] and [`Macro::execute_typed`].
 
-use ryujinx_graphics_device::IDeviceState;
+use std::collections::VecDeque;
+use std::sync::OnceLock;
+
 use ryujinx_graphics_gal::Capabilities;
 
 use super::macro_hle_table::{try_get_ampere_macro_hle_function, try_get_macro_hle_function};
-use super::{FifoWord, IMacroEE, MacroHleFunctionName, MacroInterpreter};
+use super::{
+    FifoWord, IMacroEE, MacroCompiled, MacroHleFunctionName, MacroInterpreter, MacroJit,
+    Mme2SharedState, Mme2Target,
+};
+use crate::memory::MemoryManager;
+use crate::synchronization::SynchronizationManager;
+
+/// Number of times a macro has to run before it is compiled to native code.
+const JIT_THRESHOLD: u32 = 64;
+
+/// Whether hot macros are compiled to native code (unless `RYUJINX_NO_MME_JIT` is set).
+fn jit_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RYUJINX_NO_MME_JIT").is_none() && !trace_enabled())
+}
+
+/// Whether each instruction is to be logged, which only [`MacroInterpreter`] does.
+fn trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RYUJINX_GPU_METHOD_TRACE").is_some())
+}
+
+/// What a macro was turned into to run it.
+enum Program {
+    /// Nothing, either because it did not run yet or because it is an `MMEv2` macro
+    /// without native code.
+    None,
+    /// `MMEv1` macro that is interpreted.
+    Interpreted(MacroInterpreter),
+    /// `MMEv1` macro.
+    Mme1 {
+        vm: MacroCompiled,
+        jit: Option<MacroJit>,
+    },
+    /// `MMEv2` macro with native code, and the code it is made from.
+    Mme2 {
+        jit: MacroJit,
+        start: usize,
+        source: Box<[i32]>,
+    },
+}
 
 /// GPU macro program slot.
 ///
-/// Wraps a code position and execution engine.  On first call the engine
-/// is lazily selected based on HLE table / JIT / interpreter config.
+/// Wraps a code position and what runs the code, which is selected on the first call.
 pub struct Macro {
-    /// Word offset into the macro code array.
+    /// Word offset into the macro code array (instruction index for `MMEv2`).
     position: usize,
-    /// Lazy execution engine.
-    execution_engine: Option<Box<dyn IMacroEE>>,
+    /// Arguments that were pushed and not used yet.
+    fifo: VecDeque<FifoWord>,
+    /// Whether an execution was started before, which is when `hle_function` is set.
+    started: bool,
     /// Whether execution is pending (start was called but execute hasn't run).
     execution_pending: bool,
     /// First argument for the pending execution.
@@ -33,6 +82,12 @@ pub struct Macro {
     argument_gpu_va: u64,
     /// Detected HLE function name (if any).
     hle_function: MacroHleFunctionName,
+    program: Program,
+    /// Version of the macro code that `program` is known to match.
+    code_epoch: u64,
+    /// Executions until the macro is compiled to native code. `None` if that was
+    /// already attempted.
+    calls_until_jit: Option<u32>,
 }
 
 impl Macro {
@@ -41,11 +96,15 @@ impl Macro {
     pub fn new(position: i32) -> Self {
         Self {
             position: position as usize,
-            execution_engine: None,
+            fifo: VecDeque::new(),
+            started: false,
             execution_pending: false,
             argument: 0,
             argument_gpu_va: u64::MAX,
             hle_function: MacroHleFunctionName::None,
+            program: Program::None,
+            code_epoch: 0,
+            calls_until_jit: Some(JIT_THRESHOLD),
         }
     }
 
@@ -55,11 +114,48 @@ impl Macro {
         self.position
     }
 
+    /// Returns whether this macro slot matched an HLE implementation.
+    #[inline]
+    #[must_use]
+    pub const fn is_hle(&self) -> bool {
+        !matches!(self.hle_function, MacroHleFunctionName::None)
+    }
+
+    /// Returns whether any leftover arguments are already queued in `self.fifo`.
+    #[inline]
+    #[must_use]
+    pub fn has_queued_arguments(&self) -> bool {
+        !self.fifo.is_empty()
+    }
+
+    /// Looks for an HLE function on the first call.
+    fn prepare(
+        &mut self,
+        capabilities: &Capabilities,
+        enable_macro_hle: bool,
+        is_ampere: bool,
+        code: &[i32],
+    ) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        if !enable_macro_hle {
+            return;
+        }
+        let matched = if is_ampere {
+            code.get(self.position.saturating_mul(3)..)
+                .and_then(|slice| try_get_ampere_macro_hle_function(slice, capabilities))
+        } else {
+            code.get(self.position..)
+                .and_then(|slice| try_get_macro_hle_function(slice, capabilities))
+        };
+        if let Some(name) = matched {
+            self.hle_function = name;
+        }
+    }
+
     /// Sets the first argument and marks execution pending.
-    ///
-    /// The execution engine is lazily created on first call.
-    /// Currently only the interpreter engine is available; HLE and JIT
-    /// engines will be added when their dependencies are ported.
     pub fn start_execution(
         &mut self,
         capabilities: &Capabilities,
@@ -70,10 +166,10 @@ impl Macro {
         self.start_execution_with_arch(capabilities, enable_macro_hle, false, code, argument)
     }
 
-    /// Ensures the macro's HLE function and execution engine are initialized,
-    /// returning any `SkipFlush` hint required BEFORE fetching the next GPFIFO
-    /// entry holding the macro's arguments (e.g. Ampere `SetComputeIndirectGrid`
-    /// where `arg0` itself lives in the 12-byte GPU-written indirect buffer).
+    /// Ensures the macro's HLE function is known, returning any `SkipFlush` hint
+    /// required BEFORE fetching the next GPFIFO entry holding the macro's arguments
+    /// (e.g. Ampere `SetComputeIndirectGrid` where `arg0` itself lives in the 12-byte
+    /// GPU-written indirect buffer).
     pub fn peek_skip_flush_with_arch(
         &mut self,
         capabilities: &Capabilities,
@@ -81,25 +177,11 @@ impl Macro {
         is_ampere: bool,
         code: &[i32],
     ) -> MacroStartResult {
-        if self.execution_engine.is_none() {
-            if enable_macro_hle {
-                let matched = if is_ampere {
-                    let word_start = self.position.saturating_mul(3);
-                    code.get(word_start..)
-                        .and_then(|slice| try_get_ampere_macro_hle_function(slice, capabilities))
-                } else {
-                    code.get(self.position..)
-                        .and_then(|slice| try_get_macro_hle_function(slice, capabilities))
-                };
-                if let Some(name) = matched {
-                    self.hle_function = name;
-                }
-            }
-            self.execution_engine = Some(Box::new(MacroInterpreter::new()));
-        }
-        match self.hle_function {
-            MacroHleFunctionName::SetComputeIndirectGrid => MacroStartResult::SkipFlush(1),
-            _ => MacroStartResult::None,
+        self.prepare(capabilities, enable_macro_hle, is_ampere, code);
+        if self.hle_function.is_first_argument_indirect() {
+            self.hle_function.skip_flush()
+        } else {
+            MacroStartResult::None
         }
     }
 
@@ -139,31 +221,8 @@ impl Macro {
         self.argument_gpu_va = argument_gpu_va;
         self.execution_pending = true;
 
-        if self.execution_engine.is_none() {
-            if enable_macro_hle {
-                let matched = if is_ampere {
-                    let word_start = self.position.saturating_mul(3);
-                    code.get(word_start..)
-                        .and_then(|slice| try_get_ampere_macro_hle_function(slice, capabilities))
-                } else {
-                    code.get(self.position..)
-                        .and_then(|slice| try_get_macro_hle_function(slice, capabilities))
-                };
-                if let Some(name) = matched {
-                    self.hle_function = name;
-                }
-            }
-
-            self.execution_engine = Some(Box::new(MacroInterpreter::new()));
-        }
-
-        // Certain HLE functions skip GPU flushes for performance.
-        match self.hle_function {
-            MacroHleFunctionName::DrawElementsIndirect
-            | MacroHleFunctionName::SetComputeIndirectGrid => MacroStartResult::SkipFlush(1),
-            MacroHleFunctionName::MultiDrawElementsIndirectCount => MacroStartResult::SkipFlush(2),
-            _ => MacroStartResult::None,
-        }
+        self.prepare(capabilities, enable_macro_hle, is_ampere, code);
+        self.hle_function.skip_flush()
     }
 
     /// If a matched HLE macro is pending execution, consumes its pending flag
@@ -171,7 +230,7 @@ impl Macro {
     /// place afterwards so its backing allocation is reused across draws.
     pub fn execute_pending_hle<F>(&mut self, f: F) -> bool
     where
-        F: FnOnce(MacroHleFunctionName, i32, &mut std::collections::VecDeque<FifoWord>),
+        F: FnOnce(MacroHleFunctionName, i32, &mut VecDeque<FifoWord>),
     {
         self.execute_pending_hle_with_va(|func, arg0, _va, fifo| f(func, arg0, fifo))
     }
@@ -180,77 +239,332 @@ impl Macro {
     /// address to the callback.
     pub fn execute_pending_hle_with_va<F>(&mut self, f: F) -> bool
     where
-        F: FnOnce(MacroHleFunctionName, i32, u64, &mut std::collections::VecDeque<FifoWord>),
+        F: FnOnce(MacroHleFunctionName, i32, u64, &mut VecDeque<FifoWord>),
     {
         if self.execution_pending && self.hle_function != MacroHleFunctionName::None {
             self.execution_pending = false;
-            let arg0_va = self.argument_gpu_va;
-            if let Some(engine) = self.execution_engine.as_mut() {
-                let fifo = engine.fifo_mut();
-                f(self.hle_function, self.argument, arg0_va, fifo);
-                fifo.clear();
-            } else {
-                let mut empty = std::collections::VecDeque::new();
-                f(self.hle_function, self.argument, arg0_va, &mut empty);
-            }
+            f(
+                self.hle_function,
+                self.argument,
+                self.argument_gpu_va,
+                &mut self.fifo,
+            );
+            self.fifo.clear();
             return true;
         }
         false
     }
 
-    /// Executes the pending macro program.
-    ///
-    /// Does nothing if no execution is pending.
-    pub fn execute(&mut self, code: &[i32], state: &mut dyn IDeviceState) {
-        if self.execution_pending {
+    /// Like [`Self::execute_pending_hle_with_va`], passing trailing arguments
+    /// directly as a zero-copy slice when no leftover FIFO arguments are queued.
+    pub fn execute_pending_hle_slice_with_va<F>(
+        &mut self,
+        rest_va: u64,
+        rest_args: &[i32],
+        f: F,
+    ) -> bool
+    where
+        F: FnOnce(MacroHleFunctionName, i32, u64, &mut super::macro_hle::MacroArgs<'_>),
+    {
+        if self.execution_pending && self.hle_function != MacroHleFunctionName::None {
             self.execution_pending = false;
-            if let Some(engine) = &mut self.execution_engine {
-                engine.execute(&code[self.position..], state, self.argument);
+            if self.fifo.is_empty() {
+                let mut args = super::macro_hle::MacroArgs::from_slice(rest_args, rest_va);
+                f(
+                    self.hle_function,
+                    self.argument,
+                    self.argument_gpu_va,
+                    &mut args,
+                );
+            } else {
+                self.push_arguments(rest_va, rest_args);
+                let mut args = super::macro_hle::MacroArgs::from_fifo(&mut self.fifo);
+                f(
+                    self.hle_function,
+                    self.argument,
+                    self.argument_gpu_va,
+                    &mut args,
+                );
+                self.fifo.clear();
             }
+            return true;
+        }
+        false
+    }
+    /// Forgets the program if it was made from other code than `code`, which is that of
+    /// the macro.
+    fn validate(&mut self, is_mme2: bool, code: &[i32], code_epoch: u64) {
+        let is_valid = match &self.program {
+            Program::Mme1 { vm, .. } => {
+                !is_mme2 && (self.code_epoch == code_epoch || vm.matches(code))
+            }
+            Program::Mme2 { start, source, .. } => {
+                is_mme2
+                    && (self.code_epoch == code_epoch
+                        || code.get(*start..*start + source.len()) == Some(&**source))
+            }
+            Program::None | Program::Interpreted(_) => self.code_epoch == code_epoch,
+        };
+        if !is_valid {
+            self.program = Program::None;
+            self.calls_until_jit = Some(JIT_THRESHOLD);
+        }
+        self.code_epoch = code_epoch;
+    }
+
+    /// Counts an execution. Returns true once, when it is time to compile the macro.
+    fn is_jit_due(&mut self) -> bool {
+        match &mut self.calls_until_jit {
+            Some(0) => {
+                self.calls_until_jit = None;
+                jit_enabled()
+            }
+            Some(calls) => {
+                *calls -= 1;
+                false
+            }
+            None => false,
         }
     }
 
-    /// Executes the pending macro program using the Turing/Ampere `MMEv2`
-    /// 96-bit VLIW interpreter, where `position` is an instruction index
-    /// (3 words per instruction).
-    pub fn execute_mme2(
+    /// Executes the pending `MMEv1` macro program.
+    ///
+    /// `code_epoch` has to change whenever `code` does. Does nothing if no execution is
+    /// pending.
+    pub fn execute_typed<S: Mme2Target>(&mut self, code: &[i32], code_epoch: u64, state: &mut S) {
+        if !std::mem::take(&mut self.execution_pending) {
+            return;
+        }
+        let code = code.get(self.position..).unwrap_or_default();
+        self.validate(false, code, code_epoch);
+        if matches!(self.program, Program::None) {
+            let vm = if trace_enabled() {
+                None
+            } else {
+                MacroCompiled::compile(code)
+            };
+            self.program = vm.map_or_else(
+                || Program::Interpreted(MacroInterpreter::new()),
+                |vm| Program::Mme1 { vm, jit: None },
+            );
+        }
+
+        let is_jit_due = self.is_jit_due();
+        match &mut self.program {
+            Program::Mme1 { vm, jit } => {
+                if is_jit_due {
+                    let direct_writes = state.register_window().is_some();
+                    *jit = MacroJit::compile_mme1(vm, direct_writes)
+                        .inspect_err(|error| log_jit_error(self.position, error))
+                        .ok();
+                }
+                if let Some(jit) = jit {
+                    jit.execute_mme1(&mut self.fifo, state, self.argument);
+                } else {
+                    vm.execute(&mut self.fifo, state, self.argument);
+                }
+            }
+            Program::Interpreted(interpreter) => {
+                std::mem::swap(interpreter.fifo_mut(), &mut self.fifo);
+                interpreter.execute(code, state, self.argument);
+                std::mem::swap(interpreter.fifo_mut(), &mut self.fifo);
+            }
+            Program::None | Program::Mme2 { .. } => unreachable!("replaced above"),
+        }
+    }
+
+    /// Executes the pending Turing/Ampere `MMEv2` macro program, where `position` is an
+    /// instruction index (3 words per instruction).
+    ///
+    /// `code_epoch` has to change whenever `code` does. Does nothing if no execution is
+    /// pending.
+    pub fn execute_mme2<S: Mme2Target>(
         &mut self,
         code: &[i32],
-        shared: &mut super::Mme2SharedState,
-        state: &mut dyn super::Mme2Target,
-        memory: Option<&crate::memory::MemoryManager>,
-        sync: Option<&crate::synchronization::SynchronizationManager>,
+        code_epoch: u64,
+        shared: &mut Mme2SharedState,
+        state: &mut S,
+        memory: Option<&MemoryManager>,
+        sync: Option<&SynchronizationManager>,
     ) {
-        if self.execution_pending {
-            self.execution_pending = false;
-            if let Some(engine) = &mut self.execution_engine {
-                super::execute_mme2(
-                    code,
-                    self.position,
-                    self.argument,
-                    engine.fifo_mut(),
-                    shared,
-                    state,
-                    memory,
-                    sync,
-                );
+        if !std::mem::take(&mut self.execution_pending) {
+            return;
+        }
+        self.validate(true, code, code_epoch);
+        if self.is_jit_due() {
+            let direct_writes = state.register_window().is_some();
+            match MacroJit::compile_mme2(code, self.position, direct_writes) {
+                Ok((jit, words)) => {
+                    self.program = Program::Mme2 {
+                        jit,
+                        start: words.start,
+                        source: code[words].into(),
+                    };
+                }
+                Err(error) => log_jit_error(self.position, &error),
             }
+        }
+        if let Program::Mme2 { jit, .. } = &self.program {
+            jit.execute_mme2(&mut self.fifo, shared, state, memory, sync, self.argument);
+        } else {
+            super::execute_mme2(
+                code,
+                self.position,
+                self.argument,
+                &mut self.fifo,
+                shared,
+                state,
+                memory,
+                sync,
+            );
         }
     }
 
-    /// Pushes an argument to the execution engine's FIFO.
+    /// Executes the pending `MMEv1` macro program directly over a raw slice of
+    /// trailing command-buffer words when `self.fifo` is empty.
+    pub fn execute_typed_slice<S: Mme2Target>(
+        &mut self,
+        code: &[i32],
+        code_epoch: u64,
+        rest_va: u64,
+        rest_args: &[i32],
+        state: &mut S,
+    ) {
+        if !self.fifo.is_empty() {
+            self.push_arguments(rest_va, rest_args);
+            self.execute_typed(code, code_epoch, state);
+            return;
+        }
+        if !std::mem::take(&mut self.execution_pending) {
+            return;
+        }
+        let code = code.get(self.position..).unwrap_or_default();
+        self.validate(false, code, code_epoch);
+        if matches!(self.program, Program::None) {
+            let vm = if trace_enabled() {
+                None
+            } else {
+                MacroCompiled::compile(code)
+            };
+            self.program = vm.map_or_else(
+                || Program::Interpreted(MacroInterpreter::new()),
+                |vm| Program::Mme1 { vm, jit: None },
+            );
+        }
+
+        let is_jit_due = self.is_jit_due();
+        let fifo = &mut self.fifo;
+        let argument = self.argument;
+        let position = self.position;
+        match &mut self.program {
+            Program::Mme1 { vm, jit } => {
+                if is_jit_due {
+                    let direct_writes = state.register_window().is_some();
+                    *jit = MacroJit::compile_mme1(vm, direct_writes)
+                        .inspect_err(|error| log_jit_error(position, error))
+                        .ok();
+                }
+                let consumed = if let Some(jit) = jit {
+                    jit.execute_mme1_slice(rest_args, state, argument)
+                } else {
+                    vm.execute_slice(rest_args, state, argument)
+                };
+                if consumed < rest_args.len() {
+                    let rem_va = rest_va.wrapping_add(consumed as u64 * 4);
+                    let rem = &rest_args[consumed..];
+                    fifo.reserve(rem.len());
+                    for (i, &w) in rem.iter().enumerate() {
+                        fifo.push_back(FifoWord::new(rem_va.wrapping_add(i as u64 * 4), w));
+                    }
+                }
+            }
+            Program::Interpreted(interpreter) => {
+                fifo.reserve(rest_args.len());
+                for (i, &w) in rest_args.iter().enumerate() {
+                    fifo.push_back(FifoWord::new(rest_va.wrapping_add(i as u64 * 4), w));
+                }
+                std::mem::swap(interpreter.fifo_mut(), fifo);
+                interpreter.execute(code, state, argument);
+                std::mem::swap(interpreter.fifo_mut(), fifo);
+            }
+            Program::None | Program::Mme2 { .. } => unreachable!("replaced above"),
+        }
+    }
+
+    /// Executes the pending Turing/Ampere `MMEv2` macro program directly over a
+    /// raw slice of trailing command-buffer words when `self.fifo` is empty.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_mme2_slice<S: Mme2Target>(
+        &mut self,
+        code: &[i32],
+        code_epoch: u64,
+        rest_va: u64,
+        rest_args: &[i32],
+        shared: &mut Mme2SharedState,
+        state: &mut S,
+        memory: Option<&MemoryManager>,
+        sync: Option<&SynchronizationManager>,
+    ) {
+        if !self.fifo.is_empty() {
+            self.push_arguments(rest_va, rest_args);
+            self.execute_mme2(code, code_epoch, shared, state, memory, sync);
+            return;
+        }
+        if !std::mem::take(&mut self.execution_pending) {
+            return;
+        }
+        self.validate(true, code, code_epoch);
+        if self.is_jit_due() {
+            let direct_writes = state.register_window().is_some();
+            match MacroJit::compile_mme2(code, self.position, direct_writes) {
+                Ok((jit, words)) => {
+                    self.program = Program::Mme2 {
+                        jit,
+                        start: words.start,
+                        source: code[words].into(),
+                    };
+                }
+                Err(error) => log_jit_error(self.position, &error),
+            }
+        }
+        if let Program::Mme2 { jit, .. } = &self.program {
+            jit.execute_mme2_slice(rest_args, shared, state, memory, sync, self.argument);
+        } else {
+            super::execute_mme2_slice(
+                code,
+                self.position,
+                self.argument,
+                rest_args,
+                shared,
+                state,
+                memory,
+                sync,
+            );
+        }
+    }
+
+    /// Number of words the code of an `MMEv1` macro has, if it ran already and could be
+    /// decoded.
+    #[must_use]
+    pub fn mme1_code_len(&self) -> Option<usize> {
+        match &self.program {
+            Program::Mme1 { vm, .. } => Some(vm.code_len()),
+            _ => None,
+        }
+    }
+
+    /// Pushes an argument. This is ignored before the first start.
     pub fn push_argument(&mut self, gpu_va: u64, argument: i32) {
-        if let Some(engine) = &mut self.execution_engine {
-            engine.fifo_mut().push_back(FifoWord::new(gpu_va, argument));
+        if self.started {
+            self.fifo.push_back(FifoWord::new(gpu_va, argument));
         }
     }
 
     /// Pushes consecutive command buffer words, the first one located at
-    /// `gpu_va`, to the execution engine's FIFO.
+    /// `gpu_va`. They are ignored before the first start.
     pub fn push_arguments(&mut self, gpu_va: u64, arguments: &[i32]) {
-        if let Some(engine) = &mut self.execution_engine {
-            engine
-                .fifo_mut()
+        if self.started {
+            self.fifo
                 .extend(arguments.iter().enumerate().map(|(i, &argument)| {
                     // Wrapping: host command buffers have a `u64::MAX` base.
                     FifoWord::new(gpu_va.wrapping_add(i as u64 * 4), argument)
@@ -261,10 +575,13 @@ impl Macro {
     /// Drains the queued arguments.
     #[cfg(test)]
     pub fn take_arguments(&mut self) -> Vec<FifoWord> {
-        self.execution_engine
-            .as_mut()
-            .map_or_else(Vec::new, |engine| engine.fifo_mut().drain(..).collect())
+        self.fifo.drain(..).collect()
     }
+}
+
+/// Logs why a macro keeps being interpreted.
+fn log_jit_error(position: usize, error: &super::MmeJitError) {
+    tracing::debug!("macro at {position:#x} not compiled to native code: {error}");
 }
 
 /// Result of [`Macro::start_execution`] indicating flush skip requests.
@@ -278,7 +595,14 @@ pub enum MacroStartResult {
 
 #[cfg(test)]
 mod tests {
+    use ryujinx_graphics_device::IDeviceState;
+
     use super::*;
+    use crate::engine::mme::macro_compiled::tests::{
+        NOP, Recorder, exit, imm_op, interpret_from, method, sample_macros,
+    };
+    use crate::engine::mme::macro_jit::tests::{encode, idle_inst};
+    use crate::engine::mme::mme2_interpreter::{alu_op, out_op, reg};
 
     #[test]
     fn new_macro_position() {
@@ -300,15 +624,15 @@ mod tests {
 
         // Execute against a dummy device state.
         let mut state = DummyDeviceState;
-        m.execute(&code, &mut state);
+        m.execute_typed(&code, 0, &mut state);
         assert!(!m.execution_pending);
     }
 
     #[test]
-    fn push_argument_before_engine_is_noop() {
+    fn push_argument_before_start_is_noop() {
         let mut m = Macro::new(0);
-        // No engine yet, should not panic.
         m.push_argument(0x1000, 42);
+        assert_eq!(m.take_arguments(), []);
     }
 
     #[test]
@@ -320,9 +644,181 @@ mod tests {
         m.start_execution(&caps, false, &code, 0);
         m.push_argument(0x1000, 99);
 
-        // Engine should have the argument in its FIFO.
-        if let Some(engine) = &mut m.execution_engine {
-            assert_eq!(engine.fifo_mut().len(), 1);
+        assert_eq!(m.take_arguments().len(), 1);
+    }
+
+    fn is_native(m: &Macro) -> bool {
+        matches!(
+            m.program,
+            Program::Mme1 { jit: Some(_), .. } | Program::Mme2 { .. }
+        )
+    }
+
+    #[test]
+    fn hot_mme1_macros_are_compiled_once_and_keep_working() {
+        for (name, body) in sample_macros() {
+            // Not at the start of the code, and followed by something else.
+            let code = [&[0x5A; 7][..], &body, &[0x5A; 7]].concat();
+            let mut m = Macro::new(7);
+            let mut state = Recorder::new(3);
+            let mut expected = state.clone();
+            for call in 0..2 * JIT_THRESHOLD as i32 {
+                let args = [call, 0x1234 + call, 3];
+                let outcome = interpret_from(expected, &body, call % 5, &args);
+                expected = outcome.state;
+
+                m.start_execution(&Capabilities::default(), false, &code, call % 5);
+                m.push_arguments(0, &args);
+                m.execute_typed(&code, 1, &mut state);
+                assert_eq!(m.take_arguments(), Vec::from(outcome.left), "{name}");
+                assert_eq!(is_native(&m), call >= JIT_THRESHOLD as i32, "{name}");
+            }
+            assert_eq!(state, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn hot_mme2_macros_are_compiled_once_and_keep_working() {
+        // DWRITE(LOAD0, LOAD1), and the method of the next one is LOAD0.
+        let mut write = idle_inst();
+        write.alu[0].op = alu_op::DWRITE;
+        write.alu[0].src = [reg::LOAD0, reg::LOAD1];
+        write.out[0].mthd = out_op::LOAD0;
+        write.end_next = true;
+        let mut send = idle_inst();
+        send.out[0].emit = out_op::LOAD0;
+        let code = encode(&[idle_inst(), write, send, write, write]);
+
+        let mut m = Macro::new(1);
+        let mut shared = Mme2SharedState::new();
+        let mut state = Recorder::new(0);
+        state.writes.clear();
+        for call in 0..2 * JIT_THRESHOLD as i32 {
+            m.start_execution_with_arch(&Capabilities::default(), false, true, &code, call);
+            m.push_arguments(0, &[call * 3, call * 5, 9]);
+            m.execute_mme2(&code, 1, &mut shared, &mut state, None, None);
+            assert_eq!(m.take_arguments(), []);
+            assert_eq!(shared.dram_read(call as u32), call as u32 * 3);
+            assert_eq!(state.writes.pop(), Some((call * 4, call * 5)));
+            assert_eq!(is_native(&m), call >= JIT_THRESHOLD as i32);
+        }
+    }
+
+    #[test]
+    fn replaced_code_is_noticed() {
+        // Sends R1 plus some constant.
+        let program = |method_addr: i32, plus: i32| {
+            vec![
+                imm_op(1, 2, 0, 0, method(method_addr, 0)),
+                exit(imm_op(1, 4, 0, 1, plus)),
+                NOP,
+                NOP,
+            ]
+        };
+        let mut m = Macro::new(0);
+        let mut run = |code: &[i32], epoch: u64| {
+            let mut state = Recorder::new(0);
+            m.start_execution(&Capabilities::default(), false, code, 100);
+            m.execute_typed(code, epoch, &mut state);
+            (state.writes, is_native(&m))
+        };
+        let (old, mut new) = (program(0x800, 1), program(0x804, 2));
+        for _ in 0..=JIT_THRESHOLD {
+            assert_eq!(run(&old, 1).0, [(0x800, 101)]);
+        }
+        assert!(run(&old, 1).1);
+        // Another macro was loaded.
+        assert_eq!(run(&old, 2), (vec![(0x800, 101)], true));
+        assert_eq!(run(&new, 3), (vec![(0x804, 102)], false));
+        for _ in 0..=JIT_THRESHOLD {
+            run(&new, 3);
+        }
+        // Behind the end.
+        new[3] ^= 0x100;
+        assert_eq!(run(&new, 4), (vec![(0x804, 102)], true));
+    }
+
+    #[test]
+    fn replaced_mme2_code_is_noticed() {
+        let program = |byte_off: u16| {
+            let mut inst = idle_inst();
+            inst.imm[0] = byte_off / 4;
+            (inst.out[0].mthd, inst.out[0].emit) = (out_op::IMM0, out_op::LOAD0);
+            inst.end_next = true;
+            encode(&[inst, idle_inst()])
+        };
+        let mut m = Macro::new(0);
+        let mut run = |code: &[i32], epoch: u64| {
+            let mut state = Recorder::new(0);
+            m.start_execution_with_arch(&Capabilities::default(), false, true, code, 5);
+            let mut shared = Mme2SharedState::new();
+            m.execute_mme2(code, epoch, &mut shared, &mut state, None, None);
+            (state.writes, is_native(&m))
+        };
+        for _ in 0..=JIT_THRESHOLD {
+            run(&program(0x800), 1);
+        }
+        assert_eq!(run(&program(0x800), 2), (vec![(0x800, 5)], true));
+        assert_eq!(run(&program(0x804), 3), (vec![(0x804, 5)], false));
+    }
+
+    #[test]
+    fn unsupported_and_endless_macros_are_interpreted() {
+        // No end within reach.
+        let code = vec![NOP; 0x10000];
+        let mut m = Macro::new(0);
+        let mut state = Recorder::new(0);
+        m.start_execution(&Capabilities::default(), false, &code, 0);
+        m.execute_typed(&code, 0, &mut state);
+        assert!(matches!(m.program, Program::Interpreted(_)));
+
+        // Two control operations at once.
+        let mut inst = idle_inst();
+        inst.alu[0].op = alu_op::JAL;
+        inst.imm[0] = 1;
+        inst.alu[1].op = alu_op::LOOP;
+        inst.imm[1] = 1;
+        inst.out[0].emit = out_op::LOAD0;
+        let code = encode(&[inst]);
+        let mut m = Macro::new(0);
+        for call in 0..2 * JIT_THRESHOLD as i32 {
+            m.start_execution_with_arch(&Capabilities::default(), false, true, &code, call);
+            let mut shared = Mme2SharedState::new();
+            m.execute_mme2(&code, 0, &mut shared, &mut state, None, None);
+            assert_eq!(state.writes.pop(), Some((0, call)));
+        }
+        assert!(matches!(m.program, Program::None));
+        assert_eq!(m.calls_until_jit, None, "is not attempted again");
+    }
+
+    #[test]
+    fn position_outside_of_the_code_does_nothing() {
+        let mut m = Macro::new(100);
+        let mut state = Recorder::new(0);
+        m.start_execution(&Capabilities::default(), true, &[0; 8], 0);
+        m.execute_typed(&[0; 8], 0, &mut state);
+        assert_eq!(state.writes, []);
+    }
+
+    #[test]
+    fn indirect_functions_skip_flushes() {
+        use MacroHleFunctionName as Name;
+        for (name, skips, first) in [
+            (Name::DrawArraysIndirect, 1, false),
+            (Name::DrawElementsIndirect, 1, false),
+            (Name::AmpereDrawArraysIndirect, 1, false),
+            (Name::AmpereDrawMeshTasksIndirect, 1, true),
+            (Name::SetComputeIndirectGrid, 1, true),
+            (Name::MultiDrawArraysIndirectCount, 2, false),
+            (Name::MultiDrawElementsIndirectCount, 2, false),
+            (Name::AmpereMultiDrawElementsIndirectCount, 2, false),
+            (Name::AmpereMultiDrawMeshTasksIndirectCount, 2, false),
+        ] {
+            assert_eq!(name.skip_flush(), MacroStartResult::SkipFlush(skips));
+            assert_eq!(name.is_first_argument_indirect(), first);
+        }
+        for name in [Name::None, Name::DrawArrays, Name::BindUniformBuffer] {
+            assert_eq!(name.skip_flush(), MacroStartResult::None);
         }
     }
 
@@ -335,4 +831,6 @@ mod tests {
         }
         fn write(&mut self, _offset: i32, _data: i32) {}
     }
+
+    impl Mme2Target for DummyDeviceState {}
 }

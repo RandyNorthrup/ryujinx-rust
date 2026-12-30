@@ -140,11 +140,18 @@ pub fn run_pass(
                             Operand::constant(output_offset),
                         ],
                     )));
-                    replaced = true;
                 } else {
                     let io_var = IoVariable::from_i32(operation.source(0).value).unwrap();
                     gpu_accessor.log(&format!("Invalid output \"{io_var:?}\"."));
+                    if let Some(dest) = operation.dest().copied() {
+                        new_ops.push(IrNode::Op(Operation::with_dest(
+                            Instruction::COPY,
+                            Some(dest),
+                            vec![Operand::constant(0)],
+                        )));
+                    }
                 }
+                replaced = true;
             }
             Instruction::STORE if operation.storage_kind == StorageKind::Output => {
                 if let Some(output_offset) =
@@ -161,11 +168,11 @@ pub fn run_pass(
                             value,
                         ],
                     )));
-                    replaced = true;
                 } else {
                     let io_var = IoVariable::from_i32(operation.source(0).value).unwrap();
                     gpu_accessor.log(&format!("Invalid output \"{io_var:?}\"."));
                 }
+                replaced = true;
             }
             _ => {}
         }
@@ -570,5 +577,139 @@ fn try_get_offset(
         reservations.try_get_offset_component(storage_kind, io_var, component)
     } else {
         reservations.try_get_offset_simple(storage_kind, io_var)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::run_pass;
+    use crate::descriptors::SetBindingPair;
+    use crate::enums::{OutputTopology, ShaderStage};
+    use crate::gpu_accessor::GpuAccessor;
+    use crate::ir::{BasicBlock, Instruction, IoVariable, IrNode, Operand, Operation, StorageKind};
+    use crate::program::GpuGraphicsState;
+    use crate::translation::emitter_context::local;
+    use crate::translation::feature_flags::FeatureFlags;
+    use crate::translation::io_usage::IoUsage;
+    use crate::translation::resource_manager::ResourceManager;
+    use crate::translation::resource_reservations::ResourceReservations;
+    use crate::translation::shader_definitions::ShaderDefinitions;
+
+    struct TestGpuAccessor;
+
+    impl GpuAccessor for TestGpuAccessor {
+        fn get_code(&self, _address: u64, _minimum_size: i32) -> &[u64] {
+            &[]
+        }
+
+        fn create_constant_buffer_binding(&self, index: i32) -> SetBindingPair {
+            SetBindingPair::new(0, index)
+        }
+
+        fn create_image_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+            SetBindingPair::new(3, 0)
+        }
+
+        fn create_storage_buffer_binding(&self, index: i32) -> SetBindingPair {
+            SetBindingPair::new(1, index)
+        }
+
+        fn create_texture_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+            SetBindingPair::new(2, 0)
+        }
+
+        fn query_sampler_array_length_from_pool(&self) -> i32 {
+            1
+        }
+
+        fn query_texture_array_length_from_buffer(&self, _slot: i32) -> i32 {
+            1
+        }
+
+        fn query_texture_array_length_from_pool(&self) -> i32 {
+            1
+        }
+    }
+
+    #[test]
+    fn unconsumed_geometry_output_store_and_load_are_safely_lowered() {
+        let accessor = Arc::new(TestGpuAccessor);
+        let reservations = ResourceReservations::with_io(
+            accessor.as_ref(),
+            false,
+            true,
+            None,
+            IoUsage::new(FeatureFlags::NONE, 0, 0),
+        );
+        let accessor_dyn: Arc<dyn GpuAccessor> = Arc::clone(&accessor) as Arc<dyn GpuAccessor>;
+        let mut rm = ResourceManager::new(ShaderStage::Geometry, accessor_dyn, Some(reservations));
+        let defs = ShaderDefinitions::graphics(
+            ShaderStage::Geometry,
+            GpuGraphicsState::default(),
+            false,
+            1,
+            OutputTopology::TriangleStrip,
+            3,
+        );
+        rm.set_vertex_as_compute_local_memories(defs.stage, defs.input_topology());
+
+        let load_dest = local();
+        let mut block = BasicBlock::new();
+        block.operations.push(IrNode::Op(Operation::with_storage(
+            Instruction::STORE,
+            StorageKind::Output,
+            None,
+            vec![
+                Operand::constant(IoVariable::UserDefined as i32),
+                Operand::constant(5),
+                Operand::constant(0),
+                Operand::constant(42),
+            ],
+        )));
+        block.operations.push(IrNode::Op(Operation::with_storage(
+            Instruction::LOAD,
+            StorageKind::Output,
+            Some(load_dest),
+            vec![
+                Operand::constant(IoVariable::UserDefined as i32),
+                Operand::constant(5),
+                Operand::constant(0),
+            ],
+        )));
+        block.operations.push(IrNode::Op(Operation::with_storage(
+            Instruction::STORE,
+            StorageKind::Output,
+            None,
+            vec![
+                Operand::constant(IoVariable::Position as i32),
+                Operand::constant(0),
+                Operand::constant(7),
+            ],
+        )));
+
+        run_pass(&defs, &rm, accessor.as_ref(), &mut block);
+
+        assert!(
+            block
+                .operations
+                .iter()
+                .all(|n| !matches!(n, IrNode::Op(op) if op.storage_kind == StorageKind::Output)),
+            "no StorageKind::Output ops may remain after geometry_to_compute"
+        );
+        assert_eq!(block.operations.len(), 2);
+        let IrNode::Op(load_repl) = &block.operations[0] else {
+            panic!("expected Op for lowered load");
+        };
+        assert_eq!(load_repl.inst, Instruction::COPY);
+        assert_eq!(load_repl.dest().copied(), Some(load_dest));
+        assert_eq!(*load_repl.source(0), Operand::constant(0));
+
+        let IrNode::Op(pos_store) = &block.operations[1] else {
+            panic!("expected Op for lowered position store");
+        };
+        assert_eq!(pos_store.inst, Instruction::STORE);
+        assert_eq!(pos_store.storage_kind, StorageKind::LocalMemory);
     }
 }

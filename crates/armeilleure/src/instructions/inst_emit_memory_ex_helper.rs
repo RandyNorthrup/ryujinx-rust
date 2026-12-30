@@ -225,6 +225,19 @@ pub fn emit_clear_exclusive(ctx: &mut ArmEmitterContext) {
     ctx.ctx.store(ex_addr_ptr, max_val);
 }
 
+/// Emit a barrier for orderings the host already guarantees in hardware.
+///
+/// Under x86-64 TSO, only a Store-Load pair can be reordered. Load-acquire and
+/// the Load/Store-only `DMB` variants never order one, so they need no `MFENCE`.
+/// They still need a marker in the IR: guest accesses are plain Cranelift loads
+/// and stores, which `AliasAnalysis` would otherwise merge or forward across the
+/// barrier (`ldr y; ldar x; ldr y` reusing the stale `y`).
+///
+/// Callers must use a full barrier instead on weakly-ordered hosts.
+pub fn emit_compiler_barrier(ctx: &mut ArmEmitterContext) {
+    ctx.ctx.compiler_barrier();
+}
+
 // =========================================================================
 // Private helpers
 // =========================================================================

@@ -268,6 +268,19 @@ bitflags! {
         const SHUFFLE_QUAD_BROADCAST = 124;
         /// Subgroup execution + workgroup-memory barrier (`OpControlBarrier(Subgroup, Workgroup, WorkgroupMemory|AcquireRelease)`).
         const SUBGROUP_BARRIER = 125;
+        /// Demote fragment to a helper invocation. Execution continues after it.
+        const DEMOTE = 126;
+        /// Subgroup quad swap (`OpGroupNonUniformQuadSwap`). The second source is the
+        /// constant direction: 0 is horizontal, 1 vertical and 2 diagonal.
+        const SHUFFLE_QUAD_SWAP = 127;
+        /// Addition of two packed FP16 pairs. Like the other `HALF2` operations it takes
+        /// raw 32-bit words and a constant `Half2Flags` as the last source. Only the
+        /// SPIR-V backend implements them.
+        const HALF2_ADD = 128;
+        /// Multiplication of two packed FP16 pairs.
+        const HALF2_MUL = 129;
+        /// Fused multiply-add of three packed FP16 pairs.
+        const HALF2_FMA = 130;
     }
 }
 
@@ -276,7 +289,7 @@ pub const INSTRUCTION_MASK: u32 = 0xFFFF;
 
 /// Number of opcodes (sentinel value).
 #[allow(dead_code)]
-pub const INSTRUCTION_COUNT: u32 = 126;
+pub const INSTRUCTION_COUNT: u32 = 131;
 
 impl Instruction {
     /// Get the base opcode without type modifiers.

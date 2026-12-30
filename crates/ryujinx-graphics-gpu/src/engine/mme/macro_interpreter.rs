@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 
 use ryujinx_graphics_device::IDeviceState;
 
+use super::macro_compiled::{MAX_STEPS, consume_arguments};
 use super::{FifoWord, IMacroEE};
 
 /// Macro code interpreter.
@@ -53,7 +54,8 @@ impl MacroInterpreter {
     ///
     /// Returns `true` to continue, `false` if the program exited.
     fn step(&mut self, code: &[i32], state: &mut dyn IDeviceState) -> bool {
-        let base_addr = self.pc - 1;
+        // Zero after a branch to the start of the macro.
+        let base_addr = self.pc.wrapping_sub(1);
 
         self.fetch_op_code(code);
 
@@ -296,9 +298,18 @@ impl MacroInterpreter {
     }
 
     /// Executes a macro program with all hot MME registers kept in locals so
-    /// LLVM does not reload struct fields across every `&mut dyn IDeviceState` write.
+    /// LLVM does not reload struct fields across every device state write.
+    ///
+    /// Stops after `max_steps` instructions, and returns whether the macro ended
+    /// before that.
     #[inline]
-    fn execute_fast(&mut self, code: &[i32], state: &mut dyn IDeviceState, arg0: i32) {
+    pub(super) fn execute_limited<S: IDeviceState + ?Sized>(
+        &mut self,
+        code: &[i32],
+        state: &mut S,
+        arg0: i32,
+        max_steps: u32,
+    ) -> bool {
         let mut gprs = [0i32; 8];
         gprs[1] = arg0;
         let mut meth_addr = 0i32;
@@ -306,7 +317,7 @@ impl MacroInterpreter {
         let mut carry = false;
         let mut ignore_exit_flag = false;
         let mut op_code: i32 = 0;
-        let mut pipe_op = code[0];
+        let mut pipe_op = code.first().copied().unwrap_or(0);
         let mut pc = 1usize;
         let mut exiting = false;
         let mut steps = 0u32;
@@ -328,10 +339,11 @@ impl MacroInterpreter {
 
         loop {
             steps += 1;
-            if steps > 1_000_000 || pc >= code.len() {
+            if steps > max_steps || pc >= code.len() {
                 break;
             }
-            let base_addr = pc - 1;
+            // Zero after a branch to the start of the macro.
+            let base_addr = pc.wrapping_sub(1);
             op_code = pipe_op;
             pipe_op = code[pc];
             pc += 1;
@@ -496,8 +508,8 @@ impl MacroInterpreter {
             }
         }
 
-        let consumed = next_arg.min(self.fifo.len());
-        self.fifo.drain(..consumed);
+        let consumed = next_arg;
+        consume_arguments(&mut self.fifo, consumed);
 
         self.gprs = gprs;
         self.meth_addr = meth_addr;
@@ -507,6 +519,7 @@ impl MacroInterpreter {
         self.pipe_op = pipe_op;
         self.ignore_exit_flag = ignore_exit_flag;
         self.pc = pc;
+        steps <= max_steps
     }
 
     /// Performs a GPU method call.
@@ -548,7 +561,7 @@ impl IMacroEE for MacroInterpreter {
             return;
         }
 
-        self.execute_fast(code, state, arg0);
+        self.execute_limited(code, state, arg0, MAX_STEPS);
     }
 }
 

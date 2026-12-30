@@ -8,17 +8,24 @@
 //! Mirrors C# `Ryujinx.Graphics.Vulkan.ShaderCollection`.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use ash::vk;
-use ryujinx_graphics_gal::{Program, ProgramLinkStatus, ShaderInfo, ShaderSource, ShaderStage};
+use ryujinx_graphics_gal::{
+    DepthMode, Program, ProgramLinkStatus, ShaderInfo, ShaderSource, ShaderStage,
+};
 
 use crate::VulkanError;
 use crate::cb_pool::DeferredResource;
 use crate::compute_prewarm::ComputeJob;
 use crate::device::VulkanDevice;
-use crate::pipeline_cache::{ComputePipelineKey, PipelineLayoutEntry, PipelineLayoutKey};
+use crate::graphics_prewarm::GraphicsGplJob;
+use crate::pipeline_cache::{
+    ComputePipelineKey, PipelineLayoutEntry, PipelineLayoutKey, compute_require_full_subgroups,
+    parse_spirv_compute_local_size,
+};
 
 /// Global monotonic id generator for [`VulkanProgram`] (prevents pipeline-cache
 /// collisions if the driver reuses `VkShaderModule` handles after drop).
@@ -44,6 +51,8 @@ pub struct VulkanProgram {
     /// Tight per-binding maximum byte size accessed in set 0 for single-array
     /// `Block`-decorated constant buffers (`0` or `>= 65536` means unbounded).
     ubo_used_sizes: Arc<[u32; MAX_TRACKED_UBO_BINDINGS]>,
+    /// Hash of `ubo_used_sizes`, so that switching programs need not compare them.
+    ubo_used_sizes_hash: u64,
     /// True if any stage declares `OpCapability PhysicalStorageBufferAddresses`
     /// (`5347`), meaning draws/dispatches with this program can dereference raw
     /// `VkDeviceAddress` pointers without explicit descriptor-set bindings.
@@ -62,9 +71,51 @@ pub struct VulkanProgram {
     /// when unknown). The guest always programs all 16 attributes, most of them
     /// stale leftovers that must not multiply pipelines or vertex bindings.
     vertex_input_mask: u64,
+    /// Parsed static compute `OpExecutionMode LocalSize (x, y, z)`, if this
+    /// program contains a compute stage with a static workgroup size.
+    compute_local_size: Option<(u32, u32, u32)>,
+    /// Whether the first draw is expected to use a clip-space depth range of -1 to 1. Part
+    /// of the pre-rasterization library where that is not dynamic state.
+    default_negative_one_to_one: bool,
+    /// Whether the first draw is expected to discard everything before rasterization.
+    default_rasterizer_discard: bool,
+    /// True if any stage declares `OpCapability TransformFeedback`.
+    uses_transform_feedback: bool,
     /// The SPIR-V each stage was built from, retained for lazy module creation
     /// and disk shader caching.
     spirv: Arc<Vec<(ShaderStage, Vec<u8>)>>,
+}
+
+/// Whether draws with the pipeline state in `info` use a clip-space depth range of -1 to 1,
+/// which is also what the guest starts with.
+fn default_negative_one_to_one(info: Option<&ShaderInfo>) -> bool {
+    info.and_then(|i| i.pipeline_state.as_ref())
+        .is_none_or(|ps| ps.depth_mode == DepthMode::MinusOneToOne)
+}
+
+/// Whether draws with the pipeline state in `info` discard everything before rasterization.
+fn default_rasterizer_discard(info: Option<&ShaderInfo>) -> bool {
+    info.and_then(|i| i.pipeline_state.as_ref())
+        .is_some_and(|ps| ps.rasterizer_discard)
+}
+
+/// Whether programs without a fragment stage are prewarmed. NVIDIA's Vulkan driver
+/// (`620.85.02`, GTX 1650) crashes (`SIGSEGV`) when prewarming certain depth-only GPL
+/// libraries (e.g. `s2_yoshi`), so depth-only prewarm defaults to off on drivers that
+/// serialize GPL unless `RYUJINX_VK_PREWARM_DEPTH_ONLY=1` forces it on.
+fn prewarms_depth_only(serialize_gpl: bool) -> bool {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    let requested = *OVERRIDE.get_or_init(|| {
+        match std::env::var_os("RYUJINX_VK_PREWARM_DEPTH_ONLY")
+            .as_deref()
+            .and_then(std::ffi::OsStr::to_str)
+        {
+            Some("1" | "true") => Some(true),
+            Some("0" | "false") => Some(false),
+            _ => None,
+        }
+    });
+    requested.unwrap_or(!serialize_gpl)
 }
 
 /// Stable on-disk ordinal for a shader stage.
@@ -150,6 +201,16 @@ pub(crate) fn deserialize_program_binary(blob: &[u8]) -> Vec<ShaderSource> {
 
 /// Scan SPIR-V capability declarations for `PhysicalStorageBufferAddresses` (`5347`).
 const fn spirv_uses_bda(words: &[u32]) -> bool {
+    spirv_has_capability(words, 5347)
+}
+
+/// Scan SPIR-V capability declarations for `TransformFeedback` (`53`).
+const fn spirv_uses_transform_feedback(words: &[u32]) -> bool {
+    spirv_has_capability(words, 53)
+}
+
+/// Whether SPIR-V code declares `capability`.
+const fn spirv_has_capability(words: &[u32], capability: u32) -> bool {
     if words.len() < 5 || words[0] != 0x0723_0203 {
         return false;
     }
@@ -162,7 +223,7 @@ const fn spirv_uses_bda(words: &[u32]) -> bool {
             break;
         }
         // OpCapability (17): capabilities appear before OpMemoryModel (14) / OpEntryPoint (15).
-        if op == 17 && wc >= 2 && words[pos + 1] == 5347 {
+        if op == 17 && wc >= 2 && words[pos + 1] == capability {
             return true;
         }
         if op == 15 || op == 54 {
@@ -446,6 +507,13 @@ fn extract_spirv_image_view_types(words: &[u32], out: &mut HashMap<(u32, u32), v
     }
 }
 
+/// Hash of per-binding UBO sizes. Equal within one run for equal sizes.
+fn hash_ubo_used_sizes(sizes: &[u32; MAX_TRACKED_UBO_BINDINGS]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    sizes.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Conservatively scan SPIR-V words to determine the maximum byte offset
 /// statically accessed in each set-0 constant buffer (`Block`-decorated struct
 /// with a single `ArrayStride`-decorated array member at offset 0).
@@ -670,7 +738,9 @@ impl VulkanProgram {
         let mut writes_bda = false;
         let mut uses_subgroups = false;
         let mut uses_viewport_index = false;
+        let mut uses_transform_feedback = false;
         let mut vertex_input_mask = u64::MAX;
+        let mut compute_local_size = None;
         for shader in shaders {
             let Some(bytes) = shader.binary_code.as_ref() else {
                 continue;
@@ -691,8 +761,11 @@ impl VulkanProgram {
             }
             uses_subgroups |= spirv_uses_subgroups(&words);
             uses_viewport_index |= spirv_uses_viewport_index(&words);
+            uses_transform_feedback |= spirv_uses_transform_feedback(&words);
             if shader.stage == ShaderStage::Vertex {
                 vertex_input_mask = spirv_vertex_input_mask(&words);
+            } else if shader.stage == ShaderStage::Compute {
+                compute_local_size = parse_spirv_compute_local_size(&words);
             }
             extract_spirv_image_view_types(&words, &mut image_view_types);
             extract_spirv_ubo_used_sizes(&words, &mut ubo_used_sizes);
@@ -731,17 +804,23 @@ impl VulkanProgram {
         };
 
         let id = NEXT_PROGRAM_ID.fetch_add(1, Ordering::Relaxed);
+        device.driver_cache().add_program(id, &spirv);
         Ok(Self {
             id,
             device,
             modules: OnceLock::new(),
             layout_entry,
+            ubo_used_sizes_hash: hash_ubo_used_sizes(&ubo_used_sizes),
             ubo_used_sizes: Arc::new(ubo_used_sizes),
             uses_bda,
             writes_bda,
             uses_subgroups,
             uses_viewport_index,
             vertex_input_mask,
+            compute_local_size,
+            default_negative_one_to_one: default_negative_one_to_one(info),
+            default_rasterizer_discard: default_rasterizer_discard(info),
+            uses_transform_feedback,
             spirv: Arc::new(spirv),
         })
     }
@@ -828,6 +907,12 @@ impl VulkanProgram {
     pub(crate) fn ubo_used_sizes(&self) -> Arc<[u32; MAX_TRACKED_UBO_BINDINGS]> {
         Arc::clone(&self.ubo_used_sizes)
     }
+
+    /// Hash of [`Self::ubo_used_sizes`].
+    #[must_use]
+    pub(crate) const fn ubo_used_sizes_hash(&self) -> u64 {
+        self.ubo_used_sizes_hash
+    }
 }
 
 impl Program for VulkanProgram {
@@ -855,39 +940,131 @@ impl Program for VulkanProgram {
         self.prewarm_compute_pipeline_impl(true);
     }
 
+    fn prewarm_graphics_pipeline(&self, samples: u32) {
+        self.prewarm_graphics_pipeline_impl(samples, false);
+    }
+
+    fn prewarm_graphics_pipeline_background(&self, samples: u32) {
+        self.prewarm_graphics_pipeline_impl(samples, true);
+    }
+
     fn as_any(&self) -> &dyn core::any::Any {
         self
     }
 }
 
 impl VulkanProgram {
-    fn prewarm_compute_pipeline_impl(&self, background: bool) {
-        let Some(ref layout_entry) = self.layout_entry else {
-            return;
-        };
-        if !self.spirv.iter().any(|(s, _)| *s == ShaderStage::Compute) {
-            return;
-        }
-        let key = ComputePipelineKey {
-            program_id: self.id,
-            pipeline_layout: layout_entry.pipeline_layout,
-        };
-        if self.device.pso_cache().contains_compute(key) {
-            return;
-        }
-        let job = ComputeJob {
-            key,
+    /// What it takes to compile the compute pipeline, if this is a compute program.
+    fn compute_job(&self) -> Option<ComputeJob> {
+        let layout_entry = self.layout_entry.as_ref()?;
+        self.spirv
+            .iter()
+            .find(|(s, _)| *s == ShaderStage::Compute)?;
+        let subgroup_size = self
+            .device
+            .compute_required_subgroup_size()
+            .filter(|_| self.uses_subgroups);
+        let max_subgroups =
+            subgroup_size.and_then(|_| self.device.compute_full_subgroups_max_subgroups());
+        let require_full_subgroups =
+            compute_require_full_subgroups(subgroup_size, max_subgroups, self.compute_local_size);
+        Some(ComputeJob {
+            key: ComputePipelineKey {
+                program_id: self.id,
+                pipeline_layout: layout_entry.pipeline_layout,
+            },
             spirv: Arc::clone(&self.spirv),
-            subgroup_size: self
-                .device
-                .compute_required_subgroup_size()
-                .filter(|_| self.uses_subgroups),
+            subgroup_size,
+            require_full_subgroups,
+        })
+    }
+
+    /// Start to compile the compute pipeline of a program that was just translated, because
+    /// the game is about to dispatch it. Returns right away.
+    pub(crate) fn compile_for_first_dispatch(&self) {
+        // Nobody can have the pipeline of a new program yet. Asking the pipeline cache
+        // would wait for the render thread, which keeps it locked while it compiles.
+        if let Some(job) = self.compute_job() {
+            self.device.compute_prewarm().enqueue_first_use(job);
+        }
+    }
+
+    fn prewarm_compute_pipeline_impl(&self, background: bool) {
+        let Some(job) = self.compute_job() else {
+            return;
         };
+        {
+            let mut pso = self.device.pso_cache();
+            if pso.contains_compute(job.key) {
+                return;
+            }
+            if job.subgroup_size.is_some() {
+                pso.register_compute_local_size(self.id, self.compute_local_size);
+            }
+        }
         if background {
             self.device.compute_prewarm().enqueue(job);
         } else {
             self.device.compute_prewarm().compile_now(&job);
         }
+    }
+
+    fn prewarm_graphics_pipeline_impl(&self, samples: u32, background: bool) {
+        if !self.device.graphics_prewarm().is_enabled() || !self.device.async_pipeline_compile() {
+            return;
+        }
+        let Some(job) = self.graphics_gpl_job(samples) else {
+            return;
+        };
+        if background {
+            self.device.graphics_prewarm().enqueue(job);
+        } else {
+            self.device.graphics_prewarm().compile_now(&job);
+        }
+    }
+
+    /// What to prewarm for draws with `samples`, or `None` if this is not a graphics
+    /// program with a pipeline layout. A depth-only program has no fragment stage.
+    ///
+    /// Programs that only capture vertices are left to their first draw: those that discard
+    /// everything do not use libraries there, unless the discard is dynamic state.
+    fn graphics_gpl_job(&self, samples: u32) -> Option<GraphicsGplJob> {
+        if self.default_rasterizer_discard || self.uses_transform_feedback {
+            return None;
+        }
+        let layout_entry = self.layout_entry.as_ref()?;
+        let mut has_vertex = false;
+        let mut has_fragment = false;
+        let mut has_tess_ctrl = false;
+        let mut has_tess_eval = false;
+        for &(stage, _) in self.spirv.iter() {
+            match stage {
+                ShaderStage::Compute => return None,
+                ShaderStage::Vertex => has_vertex = true,
+                ShaderStage::Fragment => has_fragment = true,
+                ShaderStage::TessellationControl => has_tess_ctrl = true,
+                ShaderStage::TessellationEvaluation => has_tess_eval = true,
+                ShaderStage::Geometry => {}
+            }
+        }
+        let allow_depth_only = prewarms_depth_only(self.device.driver_cache().serializes_gpl());
+        if !has_vertex || (!has_fragment && !allow_depth_only) {
+            return None;
+        }
+        Some(GraphicsGplJob {
+            program_id: self.id,
+            pipeline_layout: layout_entry.pipeline_layout,
+            spirv: Arc::clone(&self.spirv),
+            // Only the fragment library depends on it.
+            samples: if has_fragment {
+                self.device.clamp_sample_count(samples.max(1))
+            } else {
+                vk::SampleCountFlags::TYPE_1
+            },
+            has_tcs_tes: has_tess_ctrl && has_tess_eval,
+            has_fragment,
+            negative_one_to_one: self.default_negative_one_to_one,
+        })
     }
 }
 
@@ -908,11 +1085,268 @@ mod tests {
     use super::VulkanProgram;
     use crate::device::VulkanDevice;
     use ryujinx_graphics_gal::Program as _;
-    use ryujinx_graphics_gal::{ProgramLinkStatus, ShaderSource, ShaderStage, TargetLanguage};
+    use ryujinx_graphics_gal::{
+        DepthMode, ProgramLinkStatus, ShaderInfo, ShaderSource, ShaderStage, TargetLanguage,
+    };
     use std::sync::Arc;
 
     fn spirv_bytes(words: &[u32]) -> Vec<u8> {
         words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// Info of a graphics program with a uniform buffer, and with a pipeline state if
+    /// `depth_mode` is known.
+    fn graphics_shader_info(depth_mode: Option<DepthMode>) -> ShaderInfo {
+        use ryujinx_graphics_gal::{
+            BlendDescriptor, BlendFactor, BlendOp, BufferPipelineDescriptor, ColorF, CompareOp,
+            DepthTestDescriptor, Face, Format, FrontFace, LogicalOp, PolygonModeMask,
+            PrimitiveTopology, ProgramPipelineState, ResourceDescriptor,
+            ResourceDescriptorCollection, ResourceLayout, ResourceStages, ResourceType, StencilOp,
+            StencilTestDescriptor, VertexAttribDescriptor,
+        };
+
+        let pipeline_state = depth_mode.map(|depth_mode| ProgramPipelineState {
+            samples_count: 1,
+            attachment_enable: [false; 8],
+            attachment_formats: [Format::R8G8B8A8Unorm; 8],
+            depth_stencil_enable: false,
+            depth_stencil_format: Format::D24UnormS8Uint,
+            logic_op_enable: false,
+            logic_op: LogicalOp::Copy,
+            blend_descriptors: [BlendDescriptor {
+                enable: false,
+                blend_constant: ColorF::new(0.0, 0.0, 0.0, 0.0),
+                color_op: BlendOp::Add,
+                color_src_factor: BlendFactor::One,
+                color_dst_factor: BlendFactor::Zero,
+                alpha_op: BlendOp::Add,
+                alpha_src_factor: BlendFactor::One,
+                alpha_dst_factor: BlendFactor::Zero,
+            }; 8],
+            color_write_mask: [0; 8],
+            vertex_attrib_count: 0,
+            vertex_attribs: [VertexAttribDescriptor {
+                buffer_index: 0,
+                offset: 0,
+                is_zero: false,
+                format: Format::R32G32B32A32Float,
+            }; 32],
+            vertex_buffer_count: 0,
+            vertex_buffers: [BufferPipelineDescriptor {
+                enable: false,
+                stride: 0,
+                divisor: 0,
+            }; 32],
+            depth_test: DepthTestDescriptor {
+                test_enable: false,
+                write_enable: false,
+                func: CompareOp::Always,
+            },
+            stencil_test: StencilTestDescriptor {
+                test_enable: false,
+                front_func: CompareOp::Always,
+                front_s_fail: StencilOp::Keep,
+                front_dp_pass: StencilOp::Keep,
+                front_dp_fail: StencilOp::Keep,
+                front_func_ref: 0,
+                front_func_mask: 0,
+                front_mask: 0,
+                back_func: CompareOp::Always,
+                back_s_fail: StencilOp::Keep,
+                back_dp_pass: StencilOp::Keep,
+                back_dp_fail: StencilOp::Keep,
+                back_func_ref: 0,
+                back_func_mask: 0,
+                back_mask: 0,
+            },
+            front_face: FrontFace::CounterClockwise,
+            cull_mode: Face::Back,
+            cull_enable: false,
+            bias_enable: PolygonModeMask::empty(),
+            line_width: 1.0,
+            depth_clamp_enable: false,
+            rasterizer_discard: false,
+            topology: PrimitiveTopology::Triangles,
+            primitive_restart_enable: false,
+            patch_control_points: 0,
+            depth_mode,
+        });
+        ShaderInfo {
+            fragment_output_map: 1,
+            resource_layout: ResourceLayout {
+                sets: vec![ResourceDescriptorCollection {
+                    descriptors: vec![ResourceDescriptor {
+                        binding: 0,
+                        count: 1,
+                        resource_type: ResourceType::UniformBuffer,
+                        stages: ResourceStages::VERTEX,
+                    }],
+                }],
+                set_usages: Vec::new(),
+            },
+            pipeline_state,
+            from_cache: false,
+            uses_hmma: false,
+        }
+    }
+
+    /// A program that draws a triangle, without a fragment stage if it is depth-only.
+    fn triangle_program(
+        device: &Arc<VulkanDevice>,
+        has_fragment: bool,
+        depth_mode: Option<DepthMode>,
+    ) -> VulkanProgram {
+        let shader = |stage, spirv| ShaderSource {
+            code: None,
+            binary_code: Some(spirv_bytes(spirv)),
+            stage,
+            language: TargetLanguage::Spirv,
+        };
+        let mut shaders = vec![shader(
+            ShaderStage::Vertex,
+            crate::shaders::TRIANGLE_VERT_SPV,
+        )];
+        if has_fragment {
+            shaders.push(shader(
+                ShaderStage::Fragment,
+                crate::shaders::TRIANGLE_FRAG_SPV,
+            ));
+        }
+        let info = graphics_shader_info(depth_mode);
+        VulkanProgram::new_with_info(Arc::clone(device), &shaders, Some(&info))
+            .expect("create graphics program")
+    }
+
+    #[test]
+    fn the_depth_range_comes_from_the_pipeline_state() {
+        use super::default_negative_one_to_one;
+
+        assert!(default_negative_one_to_one(None));
+        for (depth_mode, expected) in [
+            (None, true),
+            (Some(DepthMode::MinusOneToOne), true),
+            (Some(DepthMode::ZeroToOne), false),
+        ] {
+            let info = graphics_shader_info(depth_mode);
+            assert_eq!(default_negative_one_to_one(Some(&info)), expected);
+        }
+    }
+
+    #[test]
+    fn depth_only_programs_are_prewarmed_with_a_single_sample() {
+        use ash::vk::SampleCountFlags;
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let program = triangle_program(&device, false, Some(DepthMode::ZeroToOne));
+        for samples in [0, 1, 4] {
+            let job = program.graphics_gpl_job(samples).expect("vertex stage");
+            assert!(!job.has_fragment && !job.negative_one_to_one);
+            assert_eq!(job.samples, SampleCountFlags::TYPE_1);
+            assert!(job.frag_shader_key().is_none());
+        }
+
+        let program = triangle_program(&device, true, None);
+        let job = program.graphics_gpl_job(4).expect("vertex stage");
+        assert!(job.has_fragment && job.negative_one_to_one);
+        assert_eq!(job.samples, device.clamp_sample_count(4));
+
+        // Without a vertex stage, there is nothing to draw with.
+        let fragment = ShaderSource {
+            code: None,
+            binary_code: Some(spirv_bytes(crate::shaders::TRIANGLE_FRAG_SPV)),
+            stage: ShaderStage::Fragment,
+            language: TargetLanguage::Spirv,
+        };
+        let info = graphics_shader_info(None);
+        let program = VulkanProgram::new_with_info(device, &[fragment], Some(&info))
+            .expect("create fragment program");
+        assert!(program.graphics_gpl_job(1).is_none());
+    }
+
+    #[test]
+    fn only_transform_feedback_counts_as_such() {
+        use super::{spirv_uses_bda, spirv_uses_transform_feedback};
+
+        const HEADER: [u32; 5] = [0x0723_0203, 0x0001_0000, 0, 1, 0];
+        // OpCapability Shader, OpCapability `capability`, OpMemoryModel, OpEntryPoint
+        let module = |capability| {
+            let body = [0x0002_0011, 1, 0x0002_0011, capability, 0x0003_000e, 0, 1];
+            [&HEADER[..], &body, &[0x0002_000f, 0]].concat()
+        };
+        assert!(spirv_uses_transform_feedback(&module(53)));
+        assert!(!spirv_uses_bda(&module(53)));
+        assert!(spirv_uses_bda(&module(5347)));
+        // `StorageBufferArrayNonUniformIndexing` says nothing about transform feedback.
+        for other in [2, 5308, 5347] {
+            assert!(!spirv_uses_transform_feedback(&module(other)));
+        }
+        assert!(!spirv_uses_transform_feedback(&module(53)[..8]), "cut off");
+        assert!(!spirv_uses_transform_feedback(&[]));
+        let mut invalid = module(53);
+        invalid[0] = 0;
+        assert!(!spirv_uses_transform_feedback(&invalid));
+        for shader in [
+            crate::shaders::TRIANGLE_VERT_SPV,
+            crate::shaders::TRIANGLE_FRAG_SPV,
+        ] {
+            assert!(!spirv_uses_transform_feedback(shader));
+        }
+    }
+
+    #[test]
+    fn programs_that_only_capture_vertices_are_not_prewarmed() {
+        use super::default_rasterizer_discard;
+
+        assert!(!default_rasterizer_discard(None));
+        assert!(!default_rasterizer_discard(Some(&graphics_shader_info(
+            None
+        ))));
+        let mut discard = graphics_shader_info(Some(DepthMode::ZeroToOne));
+        assert!(!default_rasterizer_discard(Some(&discard)));
+        if let Some(state) = discard.pipeline_state.as_mut() {
+            state.rasterizer_discard = true;
+        }
+        assert!(default_rasterizer_discard(Some(&discard)));
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        // `OpCapability TransformFeedback` right after the header.
+        let mut capturing = crate::shaders::TRIANGLE_VERT_SPV.to_vec();
+        capturing.splice(5..5, [0x0002_0011, 53]);
+        let plain = crate::shaders::TRIANGLE_VERT_SPV;
+        let kept = graphics_shader_info(Some(DepthMode::ZeroToOne));
+        for (vertex, info, is_prewarmed) in [
+            (plain, &kept, true),
+            (plain, &discard, false),
+            (&capturing[..], &kept, false),
+            (&capturing[..], &discard, false),
+        ] {
+            for has_fragment in [false, true] {
+                let shader = |stage, spirv| ShaderSource {
+                    code: None,
+                    binary_code: Some(spirv_bytes(spirv)),
+                    stage,
+                    language: TargetLanguage::Spirv,
+                };
+                let mut shaders = vec![shader(ShaderStage::Vertex, vertex)];
+                if has_fragment {
+                    let fragment = crate::shaders::TRIANGLE_FRAG_SPV;
+                    shaders.push(shader(ShaderStage::Fragment, fragment));
+                }
+                let program =
+                    VulkanProgram::new_with_info(Arc::clone(&device), &shaders, Some(info))
+                        .expect("create graphics program");
+                let job = program.graphics_gpl_job(1);
+                assert_eq!(job.is_some(), is_prewarmed, "fragment: {has_fragment}");
+            }
+        }
     }
 
     #[test]
@@ -1264,5 +1698,91 @@ mod tests {
             op(54, 1),
         ];
         assert!(spirv_uses_subgroups(&with_builtin));
+    }
+
+    #[test]
+    fn program_prewarm_graphics_pipeline_feeds_pipeline_cache_claim() {
+        use crate::device::{BlendState, DepthStencilState, RasterizerState};
+        use crate::pipeline_cache::{
+            ColorBlendAttachmentKey, GraphicsPipelineCreateInputs, make_graphics_pipeline_key,
+        };
+        use crate::render_pass::{MAX_COLOR_ATTACHMENTS, RenderPassKey};
+        use ash::vk;
+
+        let Ok(device) = VulkanDevice::new() else {
+            return;
+        };
+        if !device.dynamic_rendering_supported() || !device.graphics_pipeline_library_supported() {
+            return;
+        }
+        let device = Arc::new(device);
+        let prewarm = device.graphics_prewarm();
+        let prewarms = prewarm.is_enabled() && device.async_pipeline_compile();
+        let color = RenderPassKey::single(
+            vk::Format::R8G8B8A8_UNORM,
+            vk::Format::UNDEFINED,
+            vk::SampleCountFlags::TYPE_1,
+        );
+        let depth_only = RenderPassKey {
+            color_formats: [vk::Format::UNDEFINED; MAX_COLOR_ATTACHMENTS],
+            color_count: 0,
+            depth_stencil_format: vk::Format::D32_SFLOAT,
+            ..color
+        };
+        for (has_fragment, depth_mode) in [
+            (true, None),
+            (true, Some(DepthMode::MinusOneToOne)),
+            (true, Some(DepthMode::ZeroToOne)),
+            (false, Some(DepthMode::MinusOneToOne)),
+            (false, Some(DepthMode::ZeroToOne)),
+        ] {
+            let program = triangle_program(&device, has_fragment, depth_mode);
+            program.prewarm_graphics_pipeline(1);
+            // They are kept unless VRAM is tight.
+            let is_tight = device
+                .driver_cache()
+                .vram()
+                .is_tight(std::time::Instant::now());
+            assert_eq!(prewarm.has_live_handles(), prewarms && !is_tight);
+
+            let blends = [ColorBlendAttachmentKey::from_blend(&BlendState::default());
+                MAX_COLOR_ATTACHMENTS];
+            let key = make_graphics_pipeline_key(
+                program.id(),
+                program.layout_entry().expect("layout").pipeline_layout,
+                if has_fragment { color } else { depth_only },
+                vk::PrimitiveTopology::TRIANGLE_LIST,
+                false,
+                1,
+                Vec::new(),
+                Vec::new(),
+                &RasterizerState {
+                    negative_one_to_one: depth_mode != Some(DepthMode::ZeroToOne),
+                    ..RasterizerState::default()
+                },
+                &DepthStencilState::default(),
+                false,
+                vk::LogicOp::COPY,
+                false,
+                false,
+                blends,
+                1,
+            );
+            let inputs = GraphicsPipelineCreateInputs {
+                stages: program.modules(),
+                render_pass: vk::RenderPass::null(),
+            };
+            let pipe = device
+                .pso_cache()
+                .get_or_create_graphics(&device, key, &inputs)
+                .expect("fast-link from prewarmed libraries");
+            assert_ne!(pipe, vk::Pipeline::null());
+            // Prewarmer handles were claimed by `pso_cache`, so `evict` on prewarmer finds 0 leftovers.
+            assert_eq!(
+                prewarm.evict(program.id()),
+                Vec::<vk::Pipeline>::new(),
+                "{has_fragment} {depth_mode:?}"
+            );
+        }
     }
 }

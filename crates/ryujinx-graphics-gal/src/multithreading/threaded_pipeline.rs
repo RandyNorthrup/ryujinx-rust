@@ -14,7 +14,9 @@
 
 use std::sync::Arc;
 
-use super::batch_stream::{BatchStream, RenderCmd};
+use super::batch_stream::{
+    BatchStream, CopyBufferArgs, DrawTextureArgs, IndirectCountArgs, RenderCmd,
+};
 use super::render_thread::RenderThread;
 use super::threaded_resources::{
     ThreadedCounterEvent, ThreadedImageArray, ThreadedProgram, ThreadedSampler, ThreadedTexture,
@@ -31,6 +33,9 @@ pub struct ThreadedPipeline<R: BackendRenderer + 'static> {
 
 impl<R: BackendRenderer + 'static> ThreadedPipeline<R> {
     /// Create a pipeline proxy bound directly to `thread`.
+    ///
+    /// Binding the same program again does nothing, so nothing else may bind programs on
+    /// the pipeline of that thread.
     #[must_use]
     pub fn new(thread: Arc<RenderThread<R>>) -> Self {
         Self {
@@ -55,8 +60,9 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
 
     // -- Draws --
 
+    #[inline]
     fn draw(&self, vertex_count: i32, instance_count: i32, first_vertex: i32, first_instance: i32) {
-        self.stream.push(RenderCmd::Draw {
+        self.stream.push_packed(RenderCmd::Draw {
             vertex_count,
             instance_count,
             first_vertex,
@@ -64,6 +70,7 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
         });
     }
 
+    #[inline]
     fn draw_indexed(
         &self,
         index_count: i32,
@@ -72,7 +79,7 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
         first_vertex: i32,
         first_instance: i32,
     ) {
-        self.stream.push(RenderCmd::DrawIndexed {
+        self.stream.push_packed(RenderCmd::DrawIndexed {
             index_count,
             instance_count,
             first_index,
@@ -81,8 +88,10 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
         });
     }
 
+    #[inline]
     fn draw_indirect(&self, indirect_buffer: BufferRange) {
-        self.stream.push(RenderCmd::DrawIndirect(indirect_buffer));
+        self.stream
+            .push_packed(RenderCmd::DrawIndirect(indirect_buffer.into()));
     }
 
     fn draw_indirect_count(
@@ -92,17 +101,21 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
         max_draw_count: i32,
         stride: i32,
     ) {
-        self.stream.push(RenderCmd::DrawIndirectCount {
-            indirect_buffer,
-            parameter_buffer,
-            max_draw_count,
-            stride,
+        self.stream.with_batch(|batch| {
+            let args = batch.push_indirect_count(IndirectCountArgs {
+                indirect_buffer,
+                parameter_buffer,
+                max_draw_count,
+                stride,
+            });
+            batch.cmds.push(RenderCmd::DrawIndirectCount(args));
         });
     }
 
+    #[inline]
     fn draw_indexed_indirect(&self, indirect_buffer: BufferRange) {
         self.stream
-            .push(RenderCmd::DrawIndexedIndirect(indirect_buffer));
+            .push_packed(RenderCmd::DrawIndexedIndirect(indirect_buffer.into()));
     }
 
     fn draw_indexed_indirect_count(
@@ -112,11 +125,14 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
         max_draw_count: i32,
         stride: i32,
     ) {
-        self.stream.push(RenderCmd::DrawIndexedIndirectCount {
-            indirect_buffer,
-            parameter_buffer,
-            max_draw_count,
-            stride,
+        self.stream.with_batch(|batch| {
+            let args = batch.push_indirect_count(IndirectCountArgs {
+                indirect_buffer,
+                parameter_buffer,
+                max_draw_count,
+                stride,
+            });
+            batch.cmds.push(RenderCmd::DrawIndexedIndirectCount(args));
         });
     }
 
@@ -127,16 +143,20 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
         src_region: Extents2DF,
         dst_region: Extents2DF,
     ) {
-        self.stream.push(RenderCmd::DrawTexture {
-            texture: Arc::clone(texture.inner()),
-            sampler: Arc::clone(sampler.inner()),
-            src_region,
-            dst_region,
+        self.stream.with_batch(|batch| {
+            let args = batch.push_draw_texture(DrawTextureArgs {
+                texture: Arc::clone(texture.inner()),
+                sampler: Arc::clone(sampler.inner()),
+                src_region,
+                dst_region,
+            });
+            batch.cmds.push(RenderCmd::DrawTexture(args));
         });
     }
 
+    #[inline]
     fn dispatch_compute(&self, groups_x: i32, groups_y: i32, groups_z: i32) {
-        self.stream.push(RenderCmd::DispatchCompute {
+        self.stream.push_packed(RenderCmd::DispatchCompute {
             groups_x,
             groups_y,
             groups_z,
@@ -145,7 +165,17 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
 
     fn dispatch_compute_indirect(&self, indirect_buffer: BufferRange) {
         self.stream
-            .push(RenderCmd::DispatchComputeIndirect(indirect_buffer));
+            .push_packed(RenderCmd::DispatchComputeIndirect(indirect_buffer.into()));
+    }
+
+    fn begin_independent_compute_batch(&self) {
+        self.stream
+            .push_packed(RenderCmd::BeginIndependentComputeBatch);
+    }
+
+    fn end_independent_compute_batch(&self) {
+        self.stream
+            .push_packed(RenderCmd::EndIndependentComputeBatch);
     }
 
     // -- Clears + buffer ops --
@@ -158,12 +188,15 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
         component_mask: u32,
         color: ColorF,
     ) {
-        self.stream.push(RenderCmd::ClearRenderTargetColor {
-            index,
-            layer,
-            layer_count,
-            component_mask,
-            color,
+        self.stream.with_batch(|batch| {
+            let color = batch.push_color(color);
+            batch.cmds.push(RenderCmd::ClearRenderTargetColor {
+                index,
+                layer,
+                layer_count,
+                component_mask,
+                color,
+            });
         });
     }
 
@@ -176,18 +209,19 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
         stencil_value: i32,
         stencil_mask: i32,
     ) {
-        self.stream.push(RenderCmd::ClearRenderTargetDepthStencil {
-            layer,
-            layer_count,
-            depth_value,
-            depth_mask,
-            stencil_value,
-            stencil_mask,
-        });
+        self.stream
+            .push_packed(RenderCmd::ClearRenderTargetDepthStencil {
+                layer,
+                layer_count,
+                depth_value,
+                depth_mask,
+                stencil_value,
+                stencil_mask,
+            });
     }
 
     fn clear_buffer(&self, dest: BufferHandle, offset: i32, size: i32, value: u32) {
-        self.stream.push(RenderCmd::ClearBuffer {
+        self.stream.push_packed(RenderCmd::ClearBuffer {
             dest,
             offset,
             size,
@@ -203,66 +237,41 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
         dst_offset: i32,
         size: i32,
     ) {
-        self.stream.push(RenderCmd::CopyBuffer {
-            src,
-            dst,
-            src_offset,
-            dst_offset,
-            size,
+        self.stream.with_batch(|batch| {
+            let args = batch.push_buffer_copy(CopyBufferArgs {
+                src,
+                dst,
+                src_offset,
+                dst_offset,
+                size,
+            });
+            batch.cmds.push(RenderCmd::CopyBuffer(args));
         });
     }
 
     // -- Program / render targets / resource bindings --
 
+    #[inline]
     fn set_program(&self, program: &Self::Program) {
-        self.stream
-            .push(RenderCmd::SetProgram(Arc::clone(program.inner())));
+        self.stream.push_set_program(program.inner());
     }
 
+    #[inline]
     fn set_render_targets(
         &self,
         colors: &[Option<&Self::Texture>],
         depth_stencil: Option<&Self::Texture>,
     ) {
-        let mut color_refs: [Option<&Arc<R::Texture>>; 8] = [None; 8];
-        let depth_inner = depth_stencil.map(|t| Arc::clone(t.inner()));
-        if colors.len() <= color_refs.len() {
-            for (dst, src) in color_refs.iter_mut().zip(colors.iter()) {
-                *dst = src.map(ThreadedTexture::inner);
-            }
-            let slice = &color_refs[..colors.len()];
-            self.stream.with_batch(|batch| {
-                let colors_slice = batch.push_rt_colors(slice);
-                batch.cmds.push(RenderCmd::SetRenderTargets {
-                    colors: colors_slice,
-                    depth_stencil: depth_inner,
-                });
-            });
-        } else {
-            let color_vec: Vec<Option<&Arc<R::Texture>>> = colors
-                .iter()
-                .map(|slot| slot.map(ThreadedTexture::inner))
-                .collect();
-            self.stream.with_batch(|batch| {
-                let colors_slice = batch.push_rt_colors(&color_vec);
-                batch.cmds.push(RenderCmd::SetRenderTargets {
-                    colors: colors_slice,
-                    depth_stencil: depth_inner,
-                });
-            });
-        }
+        self.stream.push_set_render_targets(colors, depth_stencil);
     }
 
+    #[inline]
     fn set_image(&self, stage: ShaderStage, binding: i32, texture: &Self::Texture) {
-        self.stream.push(RenderCmd::SetImage {
-            stage,
-            binding,
-            texture: Arc::clone(texture.inner()),
-        });
+        self.stream.push_set_image(stage, binding, texture.inner());
     }
 
     fn set_image_array(&self, stage: ShaderStage, binding: i32, array: &Self::ImageArray) {
-        self.stream.push(RenderCmd::SetImageArray {
+        self.stream.push_packed(RenderCmd::SetImageArray {
             stage,
             binding,
             array: Arc::clone(array.inner()),
@@ -275,13 +284,11 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
         set_index: i32,
         array: &Self::ImageArray,
     ) {
-        self.stream.push(RenderCmd::SetImageArraySeparate {
-            stage,
-            set_index,
-            array: Arc::clone(array.inner()),
-        });
+        self.stream
+            .push_set_image_array_separate(stage, set_index, array.inner());
     }
 
+    #[inline]
     fn set_texture_and_sampler(
         &self,
         stage: ShaderStage,
@@ -289,21 +296,29 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
         texture: &Self::Texture,
         sampler: Option<&Self::Sampler>,
     ) {
-        self.stream.push(RenderCmd::SetTextureAndSampler {
+        self.stream.push_set_texture_and_sampler(
             stage,
             binding,
-            texture: Arc::clone(texture.inner()),
-            sampler: sampler.map(|s| Arc::clone(s.inner())),
-        });
+            texture.inner(),
+            sampler.map(ThreadedSampler::inner),
+        );
+    }
+
+    #[inline]
+    fn set_textures_and_samplers(
+        &self,
+        stage: ShaderStage,
+        binds: &[(i32, &Self::Texture, Option<&Self::Sampler>)],
+    ) {
+        self.stream.push_set_textures_and_samplers(stage, binds);
     }
 
     fn unbind_texture(&self, stage: ShaderStage, binding: i32) {
-        self.stream
-            .push(RenderCmd::UnbindTexture { stage, binding });
+        self.stream.push_unbind_texture(stage, binding);
     }
 
     fn set_texture_array(&self, stage: ShaderStage, binding: i32, array: &Self::TextureArray) {
-        self.stream.push(RenderCmd::SetTextureArray {
+        self.stream.push_packed(RenderCmd::SetTextureArray {
             stage,
             binding,
             array: Arc::clone(array.inner()),
@@ -316,25 +331,18 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
         set_index: i32,
         array: &Self::TextureArray,
     ) {
-        self.stream.push(RenderCmd::SetTextureArraySeparate {
-            stage,
-            set_index,
-            array: Arc::clone(array.inner()),
-        });
+        self.stream
+            .push_set_texture_array_separate(stage, set_index, array.inner());
     }
 
+    #[inline]
     fn set_storage_buffers(&self, buffers: &[BufferAssignment]) {
-        self.stream.with_batch(|batch| {
-            let s = batch.push_buf_assigns(buffers);
-            batch.cmds.push(RenderCmd::SetStorageBuffers(s));
-        });
+        self.stream.push_set_storage_buffers(buffers);
     }
 
+    #[inline]
     fn set_uniform_buffers(&self, buffers: &[BufferAssignment]) {
-        self.stream.with_batch(|batch| {
-            let s = batch.push_buf_assigns(buffers);
-            batch.cmds.push(RenderCmd::SetUniformBuffers(s));
-        });
+        self.stream.push_set_uniform_buffers(buffers);
     }
 
     fn set_transform_feedback_buffers(&self, buffers: &[BufferRange]) {
@@ -344,88 +352,92 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
         });
     }
 
+    #[inline]
     fn set_index_buffer(&self, buffer: BufferRange, index_type: IndexType) {
-        self.stream
-            .push(RenderCmd::SetIndexBuffer { buffer, index_type });
+        self.stream.push_set_index_buffer(buffer, index_type);
     }
 
+    #[inline]
     fn set_vertex_attribs(&self, vertex_attribs: &[VertexAttribDescriptor]) {
-        self.stream.with_batch(|batch| {
-            let s = batch.push_va_descs(vertex_attribs);
-            batch.cmds.push(RenderCmd::SetVertexAttribs(s));
-        });
+        self.stream.push_set_vertex_attribs(vertex_attribs);
     }
 
+    #[inline]
     fn set_vertex_buffers(&self, vertex_buffers: &[VertexBufferDescriptor]) {
-        self.stream.with_batch(|batch| {
-            let s = batch.push_vb_descs(vertex_buffers);
-            batch.cmds.push(RenderCmd::SetVertexBuffers(s));
-        });
+        self.stream.push_set_vertex_buffers(vertex_buffers);
+    }
+
+    #[inline]
+    fn commit_graphics_draw_buffers(
+        &self,
+        index_buffer: Option<(BufferRange, IndexType)>,
+        vertex_buffers: Option<&[VertexBufferDescriptor]>,
+        storage_buffers: &[BufferAssignment],
+        uniform_buffers: &[BufferAssignment],
+    ) {
+        self.stream.push_commit_graphics_draw_buffers(
+            index_buffer,
+            vertex_buffers,
+            storage_buffers,
+            uniform_buffers,
+        );
     }
 
     // -- Fixed-function state (value args) --
 
+    #[inline]
     fn set_primitive_topology(&self, topology: PrimitiveTopology) {
-        self.stream.push(RenderCmd::SetPrimitiveTopology(topology));
+        self.stream.push_set_primitive_topology(topology);
     }
 
     fn set_blend_state(&self, index: i32, blend: BlendDescriptor) {
-        self.stream.push(RenderCmd::SetBlendState { index, blend });
+        self.stream.push_set_blend_state(index, blend);
     }
 
     fn set_blend_state_advanced(&self, blend: AdvancedBlendDescriptor) {
-        self.stream.push(RenderCmd::SetBlendStateAdvanced(blend));
+        self.stream
+            .push_packed(RenderCmd::SetBlendStateAdvanced(blend));
     }
 
     fn set_depth_bias(&self, enables: PolygonModeMask, factor: f32, units: f32, clamp: f32) {
-        self.stream.push(RenderCmd::SetDepthBias {
-            enables,
-            factor,
-            units,
-            clamp,
-        });
+        self.stream
+            .push_set_depth_bias(enables, factor, units, clamp);
     }
 
     fn set_depth_clamp(&self, clamp: bool) {
-        self.stream.push(RenderCmd::SetDepthClamp(clamp));
+        self.stream.push_set_depth_clamp(clamp);
     }
 
     fn set_depth_mode(&self, mode: DepthMode) {
-        self.stream.push(RenderCmd::SetDepthMode(mode));
+        self.stream.push_set_depth_mode(mode);
     }
 
     fn set_depth_test(&self, depth_test: DepthTestDescriptor) {
-        self.stream.push(RenderCmd::SetDepthTest(depth_test));
+        self.stream.push_set_depth_test(depth_test);
     }
 
     fn set_face_culling(&self, enable: bool, face: Face) {
-        self.stream.push(RenderCmd::SetFaceCulling { enable, face });
+        self.stream.push_set_face_culling(enable, face);
     }
 
     fn set_front_face(&self, front_face: FrontFace) {
-        self.stream.push(RenderCmd::SetFrontFace(front_face));
+        self.stream.push_set_front_face(front_face);
     }
 
     fn set_alpha_test(&self, enable: bool, reference: f32, op: CompareOp) {
-        self.stream.push(RenderCmd::SetAlphaTest {
-            enable,
-            reference,
-            op,
-        });
+        self.stream.push_set_alpha_test(enable, reference, op);
     }
 
     fn set_line_parameters(&self, width: f32, smooth: bool) {
-        self.stream
-            .push(RenderCmd::SetLineParameters { width, smooth });
+        self.stream.push_set_line_parameters(width, smooth);
     }
 
     fn set_logic_op_state(&self, enable: bool, op: LogicalOp) {
-        self.stream.push(RenderCmd::SetLogicOpState { enable, op });
+        self.stream.push_set_logic_op_state(enable, op);
     }
 
     fn set_multisample_state(&self, multisample: MultisampleDescriptor) {
-        self.stream
-            .push(RenderCmd::SetMultisampleState(multisample));
+        self.stream.push_set_multisample_state(multisample);
     }
 
     fn set_patch_parameters(&self, vertices: i32, outer_level: &[f32], inner_level: &[f32]) {
@@ -447,87 +459,85 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
         enable_point_sprite: bool,
         origin: Origin,
     ) {
-        self.stream.push(RenderCmd::SetPointParameters {
+        self.stream.push_set_point_parameters(
             size,
             is_program_point_size,
             enable_point_sprite,
             origin,
-        });
+        );
     }
 
     fn set_polygon_mode(&self, front_mode: PolygonMode, back_mode: PolygonMode) {
-        self.stream.push(RenderCmd::SetPolygonMode {
-            front_mode,
-            back_mode,
-        });
+        self.stream.push_set_polygon_mode(front_mode, back_mode);
     }
 
     fn set_primitive_restart(&self, enable: bool, index: i32) {
-        self.stream
-            .push(RenderCmd::SetPrimitiveRestart { enable, index });
+        self.stream.push_set_primitive_restart(enable, index);
     }
 
     fn set_rasterizer_discard(&self, discard: bool) {
-        self.stream.push(RenderCmd::SetRasterizerDiscard(discard));
+        self.stream.push_set_rasterizer_discard(discard);
     }
 
     fn set_render_target_color_masks(&self, component_mask: &[u32]) {
-        self.stream.with_batch(|batch| {
-            let s = batch.push_color_masks(component_mask);
-            batch.cmds.push(RenderCmd::SetRenderTargetColorMasks(s));
-        });
+        self.stream
+            .push_set_render_target_color_masks(component_mask);
     }
 
+    #[inline]
     fn set_scissors(&self, regions: &[Rectangle<i32>]) {
-        self.stream.with_batch(|batch| {
-            let s = batch.push_scissors(regions);
-            batch.cmds.push(RenderCmd::SetScissors(s));
-        });
+        self.stream.push_set_scissors(regions);
     }
 
     fn set_stencil_test(&self, stencil_test: StencilTestDescriptor) {
-        self.stream.push(RenderCmd::SetStencilTest(stencil_test));
+        self.stream.push_set_stencil_test(stencil_test);
     }
 
     fn set_user_clip_distance(&self, index: i32, enable_clip: bool) {
-        self.stream
-            .push(RenderCmd::SetUserClipDistance { index, enable_clip });
+        self.stream.push_set_user_clip_distance(index, enable_clip);
     }
 
+    #[inline]
     fn set_viewports(&self, viewports: &[Viewport]) {
-        self.stream.with_batch(|batch| {
-            let s = batch.push_viewports(viewports);
-            batch.cmds.push(RenderCmd::SetViewports(s));
-        });
+        self.stream.push_set_viewports(viewports);
     }
 
     // -- Barriers --
 
     fn barrier(&self) {
-        self.stream.push(RenderCmd::Barrier);
+        self.stream.push_packed(RenderCmd::Barrier);
     }
 
     fn command_buffer_barrier(&self) {
-        self.stream.push(RenderCmd::CommandBufferBarrier);
+        self.stream.push_packed(RenderCmd::CommandBufferBarrier);
     }
 
     fn texture_barrier(&self) {
-        self.stream.push(RenderCmd::TextureBarrier);
+        self.stream.push_packed(RenderCmd::TextureBarrier);
     }
 
     fn texture_barrier_tiled(&self) {
-        self.stream.push(RenderCmd::TextureBarrierTiled);
+        self.stream.push_packed(RenderCmd::TextureBarrierTiled);
+    }
+
+    fn publish_buffer_writes(&self) {
+        self.stream.push_packed(RenderCmd::PublishBufferWrites);
+    }
+
+    fn invalidate_shader_data_cache(&self) {
+        self.stream
+            .push_packed(RenderCmd::InvalidateShaderDataCache);
     }
 
     // -- Transform feedback --
 
     fn begin_transform_feedback(&self, topology: PrimitiveTopology) {
         self.stream
-            .push(RenderCmd::BeginTransformFeedback(topology));
+            .push_packed(RenderCmd::BeginTransformFeedback(topology));
     }
 
     fn end_transform_feedback(&self) {
-        self.stream.push(RenderCmd::EndTransformFeedback);
+        self.stream.push_packed(RenderCmd::EndTransformFeedback);
     }
 
     // -- Host conditional rendering --
@@ -546,7 +556,7 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
         let supported = self.stream.supports_host_predicate(value.slot());
         if supported {
             self.stream
-                .push(RenderCmd::BeginHostConditionalRenderingValue {
+                .push_packed(RenderCmd::BeginHostConditionalRenderingValue {
                     value: Arc::clone(value.slot()),
                     compare,
                     is_equal,
@@ -565,7 +575,7 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
             && self.stream.supports_host_predicate(compare.slot());
         if supported {
             self.stream
-                .push(RenderCmd::BeginHostConditionalRenderingEvent {
+                .push_packed(RenderCmd::BeginHostConditionalRenderingEvent {
                     value: Arc::clone(value.slot()),
                     compare: Arc::clone(compare.slot()),
                     is_equal,
@@ -575,7 +585,8 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
     }
 
     fn end_host_conditional_rendering(&self) {
-        self.stream.push(RenderCmd::EndHostConditionalRendering);
+        self.stream
+            .push_packed(RenderCmd::EndHostConditionalRendering);
     }
 
     fn try_host_conditional_rendering_dyn_value(

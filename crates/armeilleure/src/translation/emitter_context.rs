@@ -9,8 +9,9 @@
 //! `ARMeilleure.Translation.EmitterContext` class.
 
 use crate::intermediate_repr::{
-    BasicBlock, BasicBlockFrequency, BasicBlockId, Comparison, Instruction, Intrinsic, OperandData,
-    OperandId, OperandType, OperationData, OperationId, Symbol, operand_factory, operation_factory,
+    AtomicRmwOp, BasicBlock, BasicBlockFrequency, BasicBlockId, Comparison, Instruction, Intrinsic,
+    OperandData, OperandId, OperandType, OperationData, OperationId, Symbol, operand_factory,
+    operation_factory,
 };
 use crate::translation::ControlFlowGraph;
 
@@ -734,6 +735,13 @@ impl EmitterContext {
         self.emit1(Instruction::LoadArgument, dest, idx)
     }
 
+    /// Load a readonly field at constant byte offset from `NativeContext`.
+    pub fn load_context_readonly(&mut self, ty: OperandType, offset: i64) -> OperandId {
+        let dest = self.local(ty);
+        let off = self.const_i64(offset);
+        self.emit1(Instruction::LoadContextReadonly, dest, off)
+    }
+
     /// Load the immutable guest-address-space host base (`NativeContext.memory_base`).
     pub fn load_memory_base(&mut self) -> OperandId {
         let dest = self.local(OperandType::I64);
@@ -770,6 +778,11 @@ impl EmitterContext {
     /// Memory barrier.
     pub fn memory_barrier(&mut self) {
         self.emit0(Instruction::MemoryBarrier, OperandId::NONE);
+    }
+
+    /// Compiler-only memory barrier (no hardware fence on x86-64).
+    pub fn compiler_barrier(&mut self) {
+        self.emit0(Instruction::CompilerBarrier, OperandId::NONE);
     }
 
     // -----------------------------------------------------------------------
@@ -826,6 +839,47 @@ impl EmitterContext {
             expected,
             desired,
         )
+    }
+
+    // -----------------------------------------------------------------------
+    // Atomic read-modify-write
+    // -----------------------------------------------------------------------
+
+    /// Atomic read-modify-write (32/64-bit), returning the previous memory value.
+    pub fn atomic_rmw(
+        &mut self,
+        op: AtomicRmwOp,
+        address: OperandId,
+        operand: OperandId,
+    ) -> OperandId {
+        let ty = self.operand(operand).ty;
+        let dest = self.local(ty);
+        let op_const = self.const_i32(i32::from(op as u8));
+        self.emit3(Instruction::AtomicRmw, dest, address, operand, op_const)
+    }
+
+    /// Atomic read-modify-write (16-bit), returning the zero-extended previous value.
+    pub fn atomic_rmw16(
+        &mut self,
+        op: AtomicRmwOp,
+        address: OperandId,
+        operand: OperandId,
+    ) -> OperandId {
+        let dest = self.local(OperandType::I32);
+        let op_const = self.const_i32(i32::from(op as u8));
+        self.emit3(Instruction::AtomicRmw16, dest, address, operand, op_const)
+    }
+
+    /// Atomic read-modify-write (8-bit), returning the zero-extended previous value.
+    pub fn atomic_rmw8(
+        &mut self,
+        op: AtomicRmwOp,
+        address: OperandId,
+        operand: OperandId,
+    ) -> OperandId {
+        let dest = self.local(OperandType::I32);
+        let op_const = self.const_i32(i32::from(op as u8));
+        self.emit3(Instruction::AtomicRmw8, dest, address, operand, op_const)
     }
 
     // -----------------------------------------------------------------------

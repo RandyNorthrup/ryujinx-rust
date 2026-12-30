@@ -13,7 +13,8 @@
 //!   filters (Bilinear, Nearest, Area, FSR 1.0), crop/flip/letterbox blit, and
 //!   screenshot capture.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -28,6 +29,7 @@ use crate::effects::{AreaScalingEffect, FsrScalingEffect, FxaaEffect, SmaaEffect
 use crate::hud::{HUD_HEIGHT, HUD_WIDTH, HudMetadata, HudOverlay};
 use crate::queries::AsyncCounterSpan;
 use crate::swapchain::{VulkanSwapchain, compute_present_regions};
+use crate::texture::ImageLayoutCell;
 use crate::{VulkanSampler, VulkanTexture};
 
 /// A performance-counter event carrying an asynchronous GPU query span
@@ -35,8 +37,8 @@ use crate::{VulkanSampler, VulkanTexture};
 #[derive(Default)]
 pub struct VulkanCounterEvent {
     invalid: AtomicBool,
-    /// Asynchronous GPU query span polled non-blockingly via `poll_result()`
-    /// and waited on only when `flush()` is explicitly requested.
+    /// Asynchronous GPU query span read lock-free via `poll_result()` once
+    /// resolved by `VulkanCounters::update_counters()` or `flush()`.
     async_span: Option<Arc<AsyncCounterSpan>>,
     /// Whether the pipeline that produced this event can predicate draws on it.
     host_conditional: bool,
@@ -87,7 +89,7 @@ impl CounterEvent for VulkanCounterEvent {
     }
 
     fn poll_result(&self) -> Option<u64> {
-        self.async_span.as_ref()?.try_resolve()
+        self.async_span.as_ref()?.resolved_value()
     }
 
     fn supports_host_conditional_rendering(&self) -> bool {
@@ -132,13 +134,30 @@ impl ArrayFingerprint {
     }
 }
 
+/// Compact snapshot of one buffer-backed slot's byte range inside a
+/// [`VulkanTextureArray`] or [`VulkanImageArray`], allowing range-scoped
+/// mid-pass mirror checks and usage marking in O(buffer slots) without scanning
+/// thousands of non-buffer image slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ArrayBufferRange {
+    pub(crate) handle: ryujinx_graphics_gal::BufferHandle,
+    pub(crate) offset: usize,
+    /// `0` means the remainder/whole buffer.
+    pub(crate) len: usize,
+}
+
 /// One bound entry in a [`VulkanImageArray`].
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct ImageArraySlot {
     pub(crate) image_view: vk::ImageView,
     pub(crate) image: vk::Image,
+    pub(crate) aspect: vk::ImageAspectFlags,
+    pub(crate) layout: Option<ImageLayoutCell>,
     pub(crate) buffer_view: vk::BufferView,
     pub(crate) buffer_handle: ryujinx_graphics_gal::BufferHandle,
+    pub(crate) buffer_offset: usize,
+    pub(crate) buffer_len: usize,
+    pub(crate) texel_format: vk::Format,
     pub(crate) is_buffer: bool,
 }
 
@@ -156,20 +175,660 @@ impl ImageArraySlot {
     }
 }
 
-type ImageArrayState = (
-    ArrayFingerprint,
-    usize,
-    bool,
-    Arc<BTreeMap<usize, ImageArraySlot>>,
-    Arc<HashMap<vk::Image, u32>>,
-);
-type TextureArrayState = (
-    ArrayFingerprint,
-    usize,
-    bool,
-    Arc<BTreeMap<usize, TextureArraySlot>>,
-    Arc<HashMap<vk::Image, u32>>,
-);
+/// Shared lock-free-checked queue of images newly pinned to `GENERAL` while in
+/// a non-`GENERAL` layout inside a [`VulkanImageArray`].
+///
+/// Pre-draw / pre-compute transition engines check [`Self::has_pending`] in O(1)
+/// and call [`Self::take`] to emit one batched transition to `GENERAL` without
+/// ever scanning bindless slot tables.
+#[derive(Default)]
+pub(crate) struct NewlyPinnedImageQueue {
+    has_pending: AtomicBool,
+    entries: Mutex<Vec<(vk::Image, vk::ImageAspectFlags, ImageLayoutCell)>>,
+}
+
+impl NewlyPinnedImageQueue {
+    fn push(&self, image: vk::Image, aspect: vk::ImageAspectFlags, layout: ImageLayoutCell) {
+        let mut guard = self.entries.lock().expect("newly pinned image queue lock");
+        if !guard
+            .iter()
+            .any(|(img, _, cell)| *img == image && cell.is_same(&layout))
+        {
+            guard.push((image, aspect, layout));
+        }
+        self.has_pending.store(true, Ordering::Release);
+        drop(guard);
+    }
+
+    fn clear(&self) {
+        let mut guard = self.entries.lock().expect("newly pinned image queue lock");
+        guard.clear();
+        self.has_pending.store(false, Ordering::Release);
+        drop(guard);
+    }
+
+    /// Lock-free O(1) check for whether any newly pinned storage images still
+    /// need a transition to `GENERAL`.
+    #[inline]
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn has_pending(&self) -> bool {
+        self.has_pending.load(Ordering::Acquire)
+    }
+
+    /// Drain all images that were pinned to `GENERAL` while in another layout
+    /// and are still not in `GENERAL`.
+    #[allow(dead_code)]
+    pub(crate) fn take(&self) -> Vec<(vk::Image, vk::ImageAspectFlags, ImageLayoutCell)> {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut guard = self.entries.lock().expect("newly pinned image queue lock");
+        self.has_pending.store(false, Ordering::Release);
+        let mut out = std::mem::take(&mut *guard);
+        drop(guard);
+        out.retain(|(_, _, cell)| cell.get() != vk::ImageLayout::GENERAL);
+        out
+    }
+}
+
+/// Number of slots in one copy-on-write [`VulkanTextureArray`] chunk (`256`).
+const TEXTURE_ARRAY_CHUNK_SHIFT: usize = 8;
+const TEXTURE_ARRAY_CHUNK_SIZE: usize = 1 << TEXTURE_ARRAY_CHUNK_SHIFT;
+const TEXTURE_ARRAY_CHUNK_MASK: usize = TEXTURE_ARRAY_CHUNK_SIZE - 1;
+
+/// One 256-slot copy-on-write chunk inside [`ChunkedTextureSlots`].
+#[derive(Clone)]
+struct TextureArrayChunk {
+    /// Bitmask of populated lanes (`0..256`), 4 × 64-bit words for O(1)
+    /// sparse iteration (`trailing_zeros`) and O(1) highest-slot lookup.
+    populated: [u64; 4],
+    /// Number of populated lanes in this chunk (`0..=256`).
+    count: u16,
+    /// Direct-indexed 256-entry heap slice (avoids large stack arrays).
+    slots: Box<[Option<TextureArraySlot>]>,
+}
+
+impl TextureArrayChunk {
+    fn new() -> Self {
+        Self {
+            populated: [0; 4],
+            count: 0,
+            slots: vec![None; TEXTURE_ARRAY_CHUNK_SIZE].into_boxed_slice(),
+        }
+    }
+}
+
+/// Copy-on-write chunked sparse storage for [`VulkanTextureArray`] slots.
+///
+/// Slots are partitioned into 256-slot `Arc<TextureArrayChunk>` chunks
+/// (`chunk = idx >> 8`, `lane = idx & 255`). Mutating `k` slots in a 20,000-slot
+/// bindless array clones only the touched 256-slot chunk(s) instead of the entire
+/// map, while slot lookups run in O(1) direct indexing.
+#[derive(Clone, Default)]
+pub(crate) struct ChunkedTextureSlots {
+    chunks: Vec<Option<Arc<TextureArrayChunk>>>,
+    len: usize,
+}
+
+impl ChunkedTextureSlots {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn get(&self, idx: usize) -> Option<&TextureArraySlot> {
+        let chunk_idx = idx >> TEXTURE_ARRAY_CHUNK_SHIFT;
+        let lane = idx & TEXTURE_ARRAY_CHUNK_MASK;
+        let chunk = self.chunks.get(chunk_idx)?.as_deref()?;
+        chunk.slots[lane].as_ref()
+    }
+
+    #[inline]
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) fn contains_key(&self, idx: usize) -> bool {
+        self.get(idx).is_some()
+    }
+
+    /// Highest populated slot index, in O(1) amortized via chunk bitmasks.
+    #[must_use]
+    pub(crate) fn highest_slot(&self) -> Option<usize> {
+        if self.is_empty() {
+            return None;
+        }
+        for (chunk_idx, chunk_opt) in self.chunks.iter().enumerate().rev() {
+            let Some(chunk) = chunk_opt.as_deref() else {
+                continue;
+            };
+            if chunk.count == 0 {
+                continue;
+            }
+            for word_idx in (0..4).rev() {
+                let word = chunk.populated[word_idx];
+                if word != 0 {
+                    let bit = 63 - (word.leading_zeros() as usize);
+                    let lane = (word_idx << 6) | bit;
+                    return Some((chunk_idx << TEXTURE_ARRAY_CHUNK_SHIFT) | lane);
+                }
+            }
+        }
+        None
+    }
+
+    /// Inserts `slot` at `idx`, copy-on-write cloning only the touched 256-slot chunk.
+    pub(crate) fn insert(
+        &mut self,
+        idx: usize,
+        slot: TextureArraySlot,
+    ) -> Option<TextureArraySlot> {
+        let chunk_idx = idx >> TEXTURE_ARRAY_CHUNK_SHIFT;
+        let lane = idx & TEXTURE_ARRAY_CHUNK_MASK;
+        if chunk_idx >= self.chunks.len() {
+            self.chunks.resize(chunk_idx + 1, None);
+        }
+        let chunk_arc =
+            self.chunks[chunk_idx].get_or_insert_with(|| Arc::new(TextureArrayChunk::new()));
+        let chunk = Arc::make_mut(chunk_arc);
+        let prev = chunk.slots[lane].replace(slot);
+        if prev.is_none() {
+            chunk.populated[lane >> 6] |= 1u64 << (lane & 63);
+            chunk.count += 1;
+            self.len += 1;
+        }
+        prev
+    }
+
+    /// Removes any populated slot at `idx`, avoiding `CoW` cloning when already absent.
+    pub(crate) fn remove(&mut self, idx: usize) -> Option<TextureArraySlot> {
+        let chunk_idx = idx >> TEXTURE_ARRAY_CHUNK_SHIFT;
+        let lane = idx & TEXTURE_ARRAY_CHUNK_MASK;
+        let word_idx = lane >> 6;
+        let bit = 1u64 << (lane & 63);
+        let is_present = self
+            .chunks
+            .get(chunk_idx)
+            .and_then(Option::as_deref)
+            .is_some_and(|chunk| (chunk.populated[word_idx] & bit) != 0);
+        if !is_present {
+            return None;
+        }
+        let chunk_arc = self.chunks[chunk_idx].as_mut()?;
+        let chunk = Arc::make_mut(chunk_arc);
+        let prev = chunk.slots[lane].take();
+        if prev.is_some() {
+            chunk.populated[word_idx] &= !bit;
+            chunk.count -= 1;
+            self.len -= 1;
+            if chunk.count == 0 {
+                self.chunks[chunk_idx] = None;
+                while self.chunks.last().is_some_and(Option::is_none) {
+                    self.chunks.pop();
+                }
+            }
+        }
+        prev
+    }
+
+    /// Ascending iterator over all populated `(idx, &TextureArraySlot)` pairs.
+    #[inline]
+    pub(crate) fn iter(&self) -> ChunkedTextureSlotsIter<'_> {
+        self.range_to(usize::MAX)
+    }
+
+    /// Ascending iterator over populated `(idx, &TextureArraySlot)` pairs with `idx < end`.
+    pub(crate) fn range_to(&self, end: usize) -> ChunkedTextureSlotsIter<'_> {
+        let mut iter = ChunkedTextureSlotsIter {
+            chunks: &self.chunks,
+            chunk_idx: 0,
+            word_idx: 0,
+            word_bits: 0,
+            end_idx: end,
+        };
+        while iter.chunk_idx < iter.chunks.len() {
+            if (iter.chunk_idx << TEXTURE_ARRAY_CHUNK_SHIFT) >= iter.end_idx {
+                iter.chunk_idx = iter.chunks.len();
+                break;
+            }
+            if let Some(chunk) = iter.chunks[iter.chunk_idx]
+                .as_deref()
+                .filter(|chunk| chunk.count != 0)
+            {
+                iter.word_bits = chunk.populated[0];
+                break;
+            }
+            iter.chunk_idx += 1;
+        }
+        iter
+    }
+
+    /// Ascending iterator over populated slot indices.
+    #[inline]
+    pub(crate) fn keys(&self) -> impl Iterator<Item = usize> + '_ {
+        self.iter().map(|(idx, _)| idx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_chunk(&self, other: &Self, chunk_idx: usize) -> bool {
+        match (
+            self.chunks.get(chunk_idx).and_then(Option::as_ref),
+            other.chunks.get(chunk_idx).and_then(Option::as_ref),
+        ) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+/// Ascending sparse iterator over [`ChunkedTextureSlots`].
+pub(crate) struct ChunkedTextureSlotsIter<'a> {
+    chunks: &'a [Option<Arc<TextureArrayChunk>>],
+    chunk_idx: usize,
+    word_idx: usize,
+    word_bits: u64,
+    end_idx: usize,
+}
+
+impl<'a> Iterator for ChunkedTextureSlotsIter<'a> {
+    type Item = (usize, &'a TextureArraySlot);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.word_bits != 0 {
+                let bit = self.word_bits.trailing_zeros() as usize;
+                self.word_bits &= self.word_bits - 1;
+                let lane = (self.word_idx << 6) | bit;
+                let idx = (self.chunk_idx << TEXTURE_ARRAY_CHUNK_SHIFT) | lane;
+                if idx >= self.end_idx {
+                    self.chunk_idx = self.chunks.len();
+                    self.word_bits = 0;
+                    return None;
+                }
+                if let Some(slot) = self.chunks[self.chunk_idx]
+                    .as_deref()
+                    .and_then(|chunk| chunk.slots[lane].as_ref())
+                {
+                    return Some((idx, slot));
+                }
+                continue;
+            }
+            if self.chunk_idx >= self.chunks.len() {
+                return None;
+            }
+            self.word_idx += 1;
+            if self.word_idx < 4 {
+                if let Some(chunk) = self.chunks[self.chunk_idx].as_deref() {
+                    self.word_bits = chunk.populated[self.word_idx];
+                    continue;
+                }
+            }
+            self.chunk_idx += 1;
+            while self.chunk_idx < self.chunks.len() {
+                if (self.chunk_idx << TEXTURE_ARRAY_CHUNK_SHIFT) >= self.end_idx {
+                    self.chunk_idx = self.chunks.len();
+                    return None;
+                }
+                if let Some(chunk) = self.chunks[self.chunk_idx]
+                    .as_deref()
+                    .filter(|chunk| chunk.count != 0)
+                {
+                    self.word_idx = 0;
+                    self.word_bits = chunk.populated[0];
+                    break;
+                }
+                self.chunk_idx += 1;
+            }
+        }
+    }
+}
+
+/// Number of copy-on-write hash shards in [`ChunkedLiveImages`] (`128`).
+const LIVE_IMAGE_SHARDS: usize = 128;
+
+/// Fast non-cryptographic hasher for raw `u64` Vulkan `vk::Image` handles
+/// inside [`ChunkedLiveImages`] shards (independent of shard selection bits).
+#[derive(Default)]
+struct ImageHandleHasher(u64);
+
+impl Hasher for ImageHandleHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ u64::from(b);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        let h = (self.0 ^ i).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        self.0 = h ^ (h >> 31);
+    }
+}
+
+type LiveImageShardMap = HashMap<vk::Image, u32, BuildHasherDefault<ImageHandleHasher>>;
+
+/// Copy-on-write sharded refcount map of live `vk::Image` handles in a
+/// [`VulkanTextureArray`].
+///
+/// Shards live images across 128 small `CoW` maps so delta updates on a 20,000-slot
+/// bindless array clone at most 1–2 tiny shards (~150 entries) while keeping
+/// `contains_key` O(1).
+#[derive(Clone, Default)]
+pub(crate) struct ChunkedLiveImages {
+    shards: Vec<Option<Arc<LiveImageShardMap>>>,
+    unique_count: usize,
+}
+
+impl ChunkedLiveImages {
+    #[inline]
+    fn shard_index(img: vk::Image) -> usize {
+        const { assert!(LIVE_IMAGE_SHARDS == 128) };
+        usize::try_from((img.as_raw().wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 57).unwrap_or(0)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.unique_count == 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn contains_key(&self, img: vk::Image) -> bool {
+        self.get(img).is_some()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn get(&self, img: vk::Image) -> Option<u32> {
+        if self.unique_count == 0 || img == vk::Image::null() {
+            return None;
+        }
+        self.shards
+            .get(Self::shard_index(img))?
+            .as_deref()?
+            .get(&img)
+            .copied()
+    }
+
+    #[inline]
+    fn inc(&mut self, img: vk::Image) {
+        if img == vk::Image::null() {
+            return;
+        }
+        if self.shards.is_empty() {
+            self.shards.resize(LIVE_IMAGE_SHARDS, None);
+        }
+        let shard_idx = Self::shard_index(img);
+        let shard_arc =
+            self.shards[shard_idx].get_or_insert_with(|| Arc::new(LiveImageShardMap::default()));
+        let shard = Arc::make_mut(shard_arc);
+        let entry = shard.entry(img).or_insert(0);
+        if *entry == 0 {
+            self.unique_count += 1;
+        }
+        *entry += 1;
+    }
+
+    #[inline]
+    fn dec(&mut self, img: vk::Image) {
+        if img == vk::Image::null() || self.unique_count == 0 {
+            return;
+        }
+        let shard_idx = Self::shard_index(img);
+        let has_img = self
+            .shards
+            .get(shard_idx)
+            .and_then(Option::as_deref)
+            .is_some_and(|shard| shard.contains_key(&img));
+        if !has_img {
+            return;
+        }
+        let Some(shard_arc) = self.shards[shard_idx].as_mut() else {
+            return;
+        };
+        let shard = Arc::make_mut(shard_arc);
+        if let std::collections::hash_map::Entry::Occupied(mut occ) = shard.entry(img) {
+            if *occ.get() <= 1 {
+                occ.remove();
+                self.unique_count -= 1;
+                if shard.is_empty() {
+                    self.shards[shard_idx] = None;
+                    if self.unique_count == 0 {
+                        self.shards.clear();
+                    }
+                }
+            } else {
+                *occ.get_mut() -= 1;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_shard(&self, other: &Self, img: vk::Image) -> bool {
+        let shard_idx = Self::shard_index(img);
+        match (
+            self.shards.get(shard_idx).and_then(Option::as_ref),
+            other.shards.get(shard_idx).and_then(Option::as_ref),
+        ) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+struct ImageArrayInner {
+    fingerprint: ArrayFingerprint,
+    len: usize,
+    buffer_slots_map: BTreeMap<usize, ArrayBufferRange>,
+    buffer_slots: Arc<[ArrayBufferRange]>,
+    slots: Arc<BTreeMap<usize, ImageArraySlot>>,
+    live_images: Arc<HashMap<vk::Image, u32>>,
+}
+
+struct TextureArrayInner {
+    fingerprint: ArrayFingerprint,
+    len: usize,
+    buffer_slots_map: BTreeMap<usize, ArrayBufferRange>,
+    buffer_slots: Arc<[ArrayBufferRange]>,
+    slots: Arc<ChunkedTextureSlots>,
+    live_images: Arc<ChunkedLiveImages>,
+    changes: SlotChangeLog,
+}
+
+/// Slot changes kept per texture array. Older ones make room for newer ones.
+const CHANGE_LOG_CAPACITY: usize = 4096;
+
+/// Pin changes kept process-wide. Older ones make room for newer ones.
+const PIN_CHANGE_LOG_CAPACITY: usize = 256;
+
+/// Source of the process-wide unique texture array identities.
+static NEXT_TEXTURE_ARRAY_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Advances whenever a [`VulkanImageArray`] adds the first pin of an image or
+/// removes the last one, which changes the layout that sampled descriptors of
+/// that image need. Mirrors the generation of [`PIN_CHANGE_LOG`].
+static GENERAL_PIN_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Images whose pins changed in the latest generations.
+static PIN_CHANGE_LOG: Mutex<PinChangeLog> = Mutex::new(PinChangeLog::new());
+
+/// Generation of the `GENERAL` layout pins held by storage image arrays.
+#[inline]
+#[must_use]
+pub(crate) fn general_pin_generation() -> u64 {
+    GENERAL_PIN_GENERATION.load(Ordering::Acquire)
+}
+
+/// Note that each of `images` got its first `GENERAL` pin or lost its last one.
+fn record_pin_changes(images: &[vk::Image]) {
+    if images.is_empty() {
+        return;
+    }
+    let mut log = PIN_CHANGE_LOG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for &image in images {
+        log.record(image);
+    }
+    GENERAL_PIN_GENERATION.store(log.generation, Ordering::Release);
+    drop(log);
+}
+
+/// Indices of the `slots` whose image was pinned to `GENERAL` or released since
+/// `since_generation`, or `None` if that is too long ago to tell.
+///
+/// `live_images` has to hold every image in `slots`. May also name slots whose
+/// image changed after the current [`general_pin_generation`] was read.
+#[must_use]
+pub(crate) fn pin_changed_slots_since(
+    since_generation: u64,
+    live_images: &ChunkedLiveImages,
+    slots: &ChunkedTextureSlots,
+) -> Option<Vec<usize>> {
+    if since_generation == general_pin_generation() {
+        return Some(Vec::new());
+    }
+    PIN_CHANGE_LOG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .changed_slots_since(since_generation, live_images, slots)
+}
+
+/// Bounded log of the images whose `GENERAL` pins changed, one per generation.
+///
+/// Lets a descriptor set find out that a storage image bound elsewhere is none of
+/// its own, instead of checking every element.
+struct PinChangeLog {
+    /// Generation of the latest change.
+    generation: u64,
+    /// `(generation, image)` of the latest changes, without gaps.
+    changes: VecDeque<(u64, vk::Image)>,
+}
+
+impl PinChangeLog {
+    const fn new() -> Self {
+        Self {
+            generation: 1,
+            changes: VecDeque::new(),
+        }
+    }
+
+    fn record(&mut self, image: vk::Image) {
+        self.generation += 1;
+        if self.changes.len() >= PIN_CHANGE_LOG_CAPACITY {
+            self.changes.pop_front();
+        }
+        self.changes.push_back((self.generation, image));
+    }
+
+    /// See [`pin_changed_slots_since`].
+    fn changed_slots_since(
+        &self,
+        since_generation: u64,
+        live_images: &ChunkedLiveImages,
+        slots: &ChunkedTextureSlots,
+    ) -> Option<Vec<usize>> {
+        if since_generation >= self.generation {
+            return Some(Vec::new());
+        }
+        let &(oldest, _) = self.changes.front()?;
+        if oldest > since_generation + 1 {
+            return None;
+        }
+        let first = self
+            .changes
+            .partition_point(|&(generation, _)| generation <= since_generation);
+        let mut images: Vec<vk::Image> = self
+            .changes
+            .range(first..)
+            .map(|&(_, image)| image)
+            .filter(|&image| live_images.contains_key(image))
+            .collect();
+        if images.is_empty() {
+            return Some(Vec::new());
+        }
+        images.sort_unstable();
+        images.dedup();
+        Some(
+            slots
+                .iter()
+                .filter(|(_, slot)| images.binary_search(&slot.image).is_ok())
+                .map(|(idx, _)| idx)
+                .collect(),
+        )
+    }
+}
+
+/// Bounded log of the slots an array changed, in the order they changed.
+///
+/// Lets a descriptor set that is a few changes behind catch up by writing only
+/// those slots instead of the whole array.
+#[derive(Default)]
+struct SlotChangeLog {
+    /// Number of slot changes so far.
+    mutation_seq: u64,
+    /// Oldest version the log can still bring up to date.
+    full_sync_seq: u64,
+    /// `(mutation_seq, slot index)` of every change after `full_sync_seq`. Changes
+    /// of one slot in a row share an entry with the latest `mutation_seq`.
+    change_log: VecDeque<(u64, u32)>,
+}
+
+impl SlotChangeLog {
+    fn record(&mut self, idx: usize) {
+        self.mutation_seq += 1;
+        let Ok(idx) = u32::try_from(idx) else {
+            self.change_log.clear();
+            self.full_sync_seq = self.mutation_seq;
+            return;
+        };
+        if let Some(last) = self.change_log.back_mut().filter(|last| last.1 == idx) {
+            last.0 = self.mutation_seq;
+            return;
+        }
+        if self.change_log.len() >= CHANGE_LOG_CAPACITY {
+            if let Some((oldest_seq, _)) = self.change_log.pop_front() {
+                self.full_sync_seq = oldest_seq;
+            }
+        }
+        self.change_log.push_back((self.mutation_seq, idx));
+    }
+
+    fn changed_slots_since(&self, since_seq: u64) -> Option<Vec<usize>> {
+        if since_seq < self.full_sync_seq {
+            return None;
+        }
+        let first = self
+            .change_log
+            .partition_point(|&(seq, _)| seq <= since_seq);
+        let mut slots: Vec<usize> = self
+            .change_log
+            .range(first..)
+            .map(|&(_, idx)| idx as usize)
+            .collect();
+        slots.sort_unstable();
+        slots.dedup();
+        Some(slots)
+    }
+}
 
 #[inline]
 fn image_ref_dec(live: &mut HashMap<vk::Image, u32>, img: vk::Image) {
@@ -196,10 +855,12 @@ fn image_ref_inc(live: &mut HashMap<vk::Image, u32>, img: vk::Image) {
 ///
 /// Backed by a sparse `BTreeMap` of populated slots so huge bindless pools
 /// (e.g. 524,288 entries) allocate O(populated) memory and never `memcpy`
-/// megabytes on single-slot updates.
+/// megabytes on single-slot updates. Non-buffer images live in this array are
+/// refcount-pinned to `GENERAL` layout until overwritten, cleared, or dropped.
 pub struct VulkanImageArray {
     is_buffer: bool,
-    slots: Mutex<ImageArrayState>,
+    slots: Mutex<ImageArrayInner>,
+    newly_pinned: Arc<NewlyPinnedImageQueue>,
 }
 
 impl Default for VulkanImageArray {
@@ -215,13 +876,15 @@ impl VulkanImageArray {
         let len = usize::try_from(size).unwrap_or(0);
         Self {
             is_buffer,
-            slots: Mutex::new((
-                ArrayFingerprint::default(),
+            slots: Mutex::new(ImageArrayInner {
+                fingerprint: ArrayFingerprint::default(),
                 len,
-                is_buffer,
-                Arc::new(BTreeMap::new()),
-                Arc::new(HashMap::new()),
-            )),
+                buffer_slots_map: BTreeMap::new(),
+                buffer_slots: Vec::new().into(),
+                slots: Arc::new(BTreeMap::new()),
+                live_images: Arc::new(HashMap::new()),
+            }),
+            newly_pinned: Arc::new(NewlyPinnedImageQueue::default()),
         }
     }
 
@@ -238,7 +901,7 @@ impl VulkanImageArray {
     /// Panics if the internal mutex is poisoned.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.slots.lock().expect("image array lock").1
+        self.slots.lock().expect("image array lock").len
     }
 
     /// Whether the array has zero logical slots.
@@ -247,26 +910,53 @@ impl VulkanImageArray {
         self.len() == 0
     }
 
-    /// O(1) shared snapshot `(fingerprint_lo, fingerprint_hi, has_buffers, slots,
-    /// live_images)` including refcounted live `vk::Image` handles for exact
-    /// render-target feedback-loop detection (`general_subpass_mask`).
+    /// Lock-free O(1) check for whether any newly pinned storage images still
+    /// need a transition to `GENERAL`.
+    #[inline]
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn has_untransitioned_pinned(&self) -> bool {
+        self.newly_pinned.has_pending()
+    }
+
+    /// Drain all images newly pinned to `GENERAL` while in another layout so
+    /// pre-draw / pre-compute transition engines can transition them in O(1).
+    #[allow(dead_code)]
+    pub(crate) fn take_untransitioned_pinned(
+        &self,
+    ) -> Vec<(vk::Image, vk::ImageAspectFlags, ImageLayoutCell)> {
+        self.newly_pinned.take()
+    }
+
+    /// Shared handle to this array's newly-pinned transition queue (allowing
+    /// bound pipeline snapshots to drain late `set_images` updates in O(1)).
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn newly_pinned_queue(&self) -> Arc<NewlyPinnedImageQueue> {
+        Arc::clone(&self.newly_pinned)
+    }
+
+    /// O(1) shared snapshot `(fingerprint_lo, fingerprint_hi, buffer_slots, slots,
+    /// live_images)` including compact live buffer ranges and refcounted live
+    /// `vk::Image` handles for exact render-target feedback-loop detection
+    /// (`general_subpass_mask`).
     #[allow(clippy::type_complexity)]
     pub(crate) fn snapshot_arc_with_images(
         &self,
     ) -> (
         u64,
         u64,
-        bool,
+        Arc<[ArrayBufferRange]>,
         Arc<BTreeMap<usize, ImageArraySlot>>,
         Arc<HashMap<vk::Image, u32>>,
     ) {
         let guard = self.slots.lock().expect("image array lock");
         (
-            guard.0.0,
-            guard.0.1,
-            guard.2,
-            Arc::clone(&guard.3),
-            Arc::clone(&guard.4),
+            guard.fingerprint.0,
+            guard.fingerprint.1,
+            Arc::clone(&guard.buffer_slots),
+            Arc::clone(&guard.slots),
+            Arc::clone(&guard.live_images),
         )
     }
 
@@ -275,21 +965,42 @@ impl VulkanImageArray {
     pub(crate) fn snapshot(&self) -> Vec<ImageArraySlot> {
         let (len, sparse) = {
             let guard = self.slots.lock().expect("image array lock");
-            (guard.1, Arc::clone(&guard.3))
+            (guard.len, Arc::clone(&guard.slots))
         };
         let mut out = vec![ImageArraySlot::default(); len];
-        for (&idx, &slot) in sparse.as_ref() {
+        for (&idx, slot) in sparse.as_ref() {
             if let Some(dst) = out.get_mut(idx) {
-                *dst = slot;
+                *dst = slot.clone();
             }
         }
         out
     }
 }
 
+impl Drop for VulkanImageArray {
+    fn drop(&mut self) {
+        let state = self
+            .slots
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pin_changes = Vec::new();
+        for slot in state.slots.values() {
+            if let Some(ref layout) = slot.layout {
+                layout.unpin_general();
+                if !layout.is_pinned_general() {
+                    pin_changes.push(slot.image);
+                }
+            }
+        }
+        record_pin_changes(&pin_changes);
+        self.newly_pinned.clear();
+    }
+}
+
 impl ImageArray for VulkanImageArray {
     type Texture = VulkanTexture;
 
+    #[allow(clippy::too_many_lines)]
     fn set_images(&self, index: i32, images: &[&Self::Texture]) {
         let Ok(start) = usize::try_from(index) else {
             return;
@@ -298,43 +1009,61 @@ impl ImageArray for VulkanImageArray {
             return;
         }
         let make_slot = |tex: &Self::Texture| -> ImageArraySlot {
-            let (bv, bh) = tex.buffer_view_and_handle();
+            let (bv, bh, buffer_offset, buffer_len) = tex.buffer_view_and_range();
             if bv != vk::BufferView::null() || self.is_buffer {
                 ImageArraySlot {
                     image_view: vk::ImageView::null(),
                     image: vk::Image::null(),
+                    aspect: vk::ImageAspectFlags::empty(),
+                    layout: None,
                     buffer_view: bv,
                     buffer_handle: bh,
+                    buffer_offset,
+                    buffer_len,
+                    texel_format: tex.texel_format(),
                     is_buffer: true,
                 }
             } else {
+                tex.mark_in_descriptor_array();
+                let img = tex.image();
+                let view = tex.storage_view();
+                let has_img = img != vk::Image::null() && view != vk::ImageView::null();
                 ImageArraySlot {
-                    image_view: tex.storage_view(),
-                    image: tex.image(),
+                    image_view: view,
+                    image: img,
+                    aspect: if has_img {
+                        tex.aspect()
+                    } else {
+                        vk::ImageAspectFlags::empty()
+                    },
+                    layout: has_img.then(|| tex.layout_cell().clone()),
                     buffer_view: vk::BufferView::null(),
                     buffer_handle: ryujinx_graphics_gal::BufferHandle::NULL,
+                    buffer_offset: 0,
+                    buffer_len: 0,
+                    texel_format: vk::Format::UNDEFINED,
                     is_buffer: false,
                 }
             }
         };
-        let mut single_buf = [ImageArraySlot::default(); 1];
+        let single_buf;
         let vec_buf: Vec<ImageArraySlot>;
         let updates: &[ImageArraySlot] = if images.len() == 1 {
-            single_buf[0] = make_slot(images[0]);
+            single_buf = [make_slot(images[0])];
             &single_buf
         } else {
             vec_buf = images.iter().map(|tex| make_slot(tex)).collect();
             &vec_buf
         };
         let mut guard = self.slots.lock().expect("image array lock");
-        let grows = start + updates.len() > guard.1;
+        let grows = start + updates.len() > guard.len;
         let changed = grows
             || updates.iter().enumerate().any(|(offset, slot)| {
                 let idx = start + offset;
                 let is_empty = slot.image_view == vk::ImageView::null()
                     && slot.buffer_view == vk::BufferView::null();
                 guard
-                    .3
+                    .slots
                     .get(&idx)
                     .map_or(!is_empty, |prev| is_empty || prev != slot)
             });
@@ -342,53 +1071,105 @@ impl ImageArray for VulkanImageArray {
             return;
         }
         if grows {
-            guard.1 = start + updates.len();
+            guard.len = start + updates.len();
         }
-        let mut any_buf = guard.2;
+        let mut buffer_slots_changed = false;
+        let mut pin_changes = Vec::new();
         let state = &mut *guard;
-        let fingerprint = &mut state.0;
-        let slots = Arc::make_mut(&mut state.3);
-        let live_imgs = Arc::make_mut(&mut state.4);
-        for (offset, &slot) in updates.iter().enumerate() {
+        let fingerprint = &mut state.fingerprint;
+        let buffer_slots_map = &mut state.buffer_slots_map;
+        let slots = Arc::make_mut(&mut state.slots);
+        let live_imgs = Arc::make_mut(&mut state.live_images);
+        for (offset, slot) in updates.iter().enumerate() {
             let idx = start + offset;
             if slot.image_view == vk::ImageView::null()
                 && slot.buffer_view == vk::BufferView::null()
             {
                 if let Some(prev) = slots.remove(&idx) {
                     fingerprint.toggle(idx, prev.fingerprint_words());
+                    buffer_slots_changed |= buffer_slots_map.remove(&idx).is_some();
                     image_ref_dec(live_imgs, prev.image);
+                    if let Some(ref prev_layout) = prev.layout {
+                        prev_layout.unpin_general();
+                        if !prev_layout.is_pinned_general() {
+                            pin_changes.push(prev.image);
+                        }
+                    }
                 }
             } else {
                 if slot.is_buffer && slot.buffer_handle != ryujinx_graphics_gal::BufferHandle::NULL
                 {
-                    any_buf = true;
+                    let range = ArrayBufferRange {
+                        handle: slot.buffer_handle,
+                        offset: slot.buffer_offset,
+                        len: slot.buffer_len,
+                    };
+                    if buffer_slots_map.insert(idx, range) != Some(range) {
+                        buffer_slots_changed = true;
+                    }
+                } else if buffer_slots_map.remove(&idx).is_some() {
+                    buffer_slots_changed = true;
+                }
+                // Pin the incoming image BEFORE unpinning the replaced one so
+                // rebinding a different view of the same backing image never
+                // transiently drops `pinned_general_refs` to 0.
+                if let Some(ref next_layout) = slot.layout {
+                    if !next_layout.is_pinned_general() {
+                        pin_changes.push(slot.image);
+                    }
+                    next_layout.pin_general();
+                    if next_layout.get() != vk::ImageLayout::GENERAL {
+                        self.newly_pinned
+                            .push(slot.image, slot.aspect, next_layout.clone());
+                    }
                 }
                 fingerprint.toggle(idx, slot.fingerprint_words());
-                let prev = slots.insert(idx, slot);
-                if let Some(prev) = &prev {
+                let prev = slots.insert(idx, slot.clone());
+                let prev_img = if let Some(prev) = prev {
                     fingerprint.toggle(idx, prev.fingerprint_words());
-                }
-                let prev_img = prev.map_or(vk::Image::null(), |p| p.image);
+                    if let Some(ref prev_layout) = prev.layout {
+                        prev_layout.unpin_general();
+                        if !prev_layout.is_pinned_general() {
+                            pin_changes.push(prev.image);
+                        }
+                    }
+                    prev.image
+                } else {
+                    vk::Image::null()
+                };
                 if prev_img != slot.image {
                     image_ref_dec(live_imgs, prev_img);
                     image_ref_inc(live_imgs, slot.image);
                 }
             }
         }
-        state.2 = any_buf;
+        if buffer_slots_changed {
+            state.buffer_slots = state
+                .buffer_slots_map
+                .values()
+                .copied()
+                .collect::<Vec<_>>()
+                .into();
+        }
+        record_pin_changes(&pin_changes);
         drop(guard);
     }
 }
 
 /// One bound entry in a [`VulkanTextureArray`].
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct TextureArraySlot {
     pub(crate) image_view: vk::ImageView,
     pub(crate) image: vk::Image,
     pub(crate) buffer_view: vk::BufferView,
     pub(crate) buffer_handle: ryujinx_graphics_gal::BufferHandle,
+    pub(crate) buffer_offset: usize,
+    pub(crate) buffer_len: usize,
+    pub(crate) texel_format: vk::Format,
     pub(crate) sampler: vk::Sampler,
     pub(crate) is_buffer: bool,
+    pub(crate) layout: Option<ImageLayoutCell>,
+    pub(crate) is_rt_capable: bool,
 }
 
 impl TextureArraySlot {
@@ -403,16 +1184,106 @@ impl TextureArraySlot {
             self.sampler.as_raw(),
         ]
     }
+
+    /// Shared layout cell for this slot's backing image, if any.
+    #[inline]
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) const fn layout_cell(&self) -> Option<&ImageLayoutCell> {
+        self.layout.as_ref()
+    }
+
+    /// Whether this slot's backing image can be bound as a color or
+    /// depth/stencil render-target attachment.
+    #[inline]
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) const fn is_rt_capable(&self) -> bool {
+        self.is_rt_capable
+    }
+
+    /// Compute the descriptor image layout for this sampled slot under the
+    /// active layout mode, accounting for `GENERAL` pinning and active
+    /// render-target feedback-loop aliasing.
+    #[inline]
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn descriptor_image_layout(&self, is_feedback_aliased: bool) -> vk::ImageLayout {
+        self.descriptor_image_layout_for(
+            is_feedback_aliased,
+            crate::texture::PERSISTENT_OPTIMAL_LAYOUTS_ACTIVE,
+        )
+    }
+
+    /// Parameterized variant of [`Self::descriptor_image_layout`] for tests.
+    #[inline]
+    #[must_use]
+    pub(crate) fn descriptor_image_layout_for(
+        &self,
+        is_feedback_aliased: bool,
+        persistent_optimal: bool,
+    ) -> vk::ImageLayout {
+        if !persistent_optimal {
+            return vk::ImageLayout::GENERAL;
+        }
+        self.layout
+            .as_ref()
+            .map_or(vk::ImageLayout::GENERAL, |cell| {
+                if cell.is_pinned_general() || (self.is_rt_capable && is_feedback_aliased) {
+                    vk::ImageLayout::GENERAL
+                } else {
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                }
+            })
+    }
 }
 
 /// Bindable array of sampled textures + samplers (`ITextureArray`).
 ///
 /// Backed by a sparse `BTreeMap` of populated slots so huge bindless pools
 /// (e.g. 524,288 entries) allocate O(populated) memory and never `memcpy`
-/// megabytes on single-slot updates.
+/// megabytes on single-slot updates. A bounded change log lets descriptor sets
+/// follow the array by writing only the slots that changed.
 pub struct VulkanTextureArray {
+    array_id: u64,
     is_buffer: bool,
-    slots: Mutex<TextureArrayState>,
+    slots: Arc<Mutex<TextureArrayInner>>,
+}
+
+/// Version of the contents in a snapshot of a [`VulkanTextureArray`], with
+/// access to the changes made since older versions.
+#[derive(Clone)]
+pub(crate) struct TextureArrayRevision {
+    array_id: u64,
+    mutation_seq: u64,
+    slots: Arc<Mutex<TextureArrayInner>>,
+}
+
+impl TextureArrayRevision {
+    /// Unique identity of the array.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn array_id(&self) -> u64 {
+        self.array_id
+    }
+
+    /// Number of slot changes the snapshot contains.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn mutation_seq(&self) -> u64 {
+        self.mutation_seq
+    }
+
+    /// See [`VulkanTextureArray::changed_slots_since`]. May also name slots that
+    /// changed after the snapshot was taken.
+    #[must_use]
+    pub(crate) fn changed_slots_since(&self, since_seq: u64) -> Option<Vec<usize>> {
+        self.slots
+            .lock()
+            .expect("texture array lock")
+            .changes
+            .changed_slots_since(since_seq)
+    }
 }
 
 impl Default for VulkanTextureArray {
@@ -427,15 +1298,51 @@ impl VulkanTextureArray {
     pub fn new(size: i32, is_buffer: bool) -> Self {
         let len = usize::try_from(size).unwrap_or(0);
         Self {
+            array_id: NEXT_TEXTURE_ARRAY_ID.fetch_add(1, Ordering::Relaxed),
             is_buffer,
-            slots: Mutex::new((
-                ArrayFingerprint::default(),
+            slots: Arc::new(Mutex::new(TextureArrayInner {
+                fingerprint: ArrayFingerprint::default(),
                 len,
-                is_buffer,
-                Arc::new(BTreeMap::new()),
-                Arc::new(HashMap::new()),
-            )),
+                buffer_slots_map: BTreeMap::new(),
+                buffer_slots: Vec::new().into(),
+                slots: Arc::new(ChunkedTextureSlots::default()),
+                live_images: Arc::new(ChunkedLiveImages::default()),
+                changes: SlotChangeLog::default(),
+            })),
         }
+    }
+
+    /// Identity and version of the contents as `(array_id, mutation_seq)`. The
+    /// identity is never reused; the version advances on every real slot change.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    #[must_use]
+    pub fn version(&self) -> (u64, u64) {
+        let mutation_seq = self
+            .slots
+            .lock()
+            .expect("texture array lock")
+            .changes
+            .mutation_seq;
+        (self.array_id, mutation_seq)
+    }
+
+    /// Indices of the slots that changed after version `since_seq`, in ascending
+    /// order, or `None` if the log no longer reaches back that far and every slot
+    /// has to be brought up to date.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    #[must_use]
+    pub fn changed_slots_since(&self, since_seq: u64) -> Option<Vec<usize>> {
+        self.slots
+            .lock()
+            .expect("texture array lock")
+            .changes
+            .changed_slots_since(since_seq)
     }
 
     /// Whether this array stores uniform texel buffers rather than sampled images.
@@ -451,7 +1358,7 @@ impl VulkanTextureArray {
     /// Panics if the internal mutex is poisoned.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.slots.lock().expect("texture array lock").1
+        self.slots.lock().expect("texture array lock").len
     }
 
     /// Whether the array has zero logical slots.
@@ -460,26 +1367,52 @@ impl VulkanTextureArray {
         self.len() == 0
     }
 
-    /// O(1) shared snapshot `(fingerprint_lo, fingerprint_hi, has_buffers, slots,
-    /// live_images)` including refcounted live `vk::Image` handles for exact
-    /// render-target feedback-loop detection (`general_subpass_mask`).
+    /// [`Self::snapshot_with_revision`] without the revision.
+    #[cfg(test)]
     #[allow(clippy::type_complexity)]
     pub(crate) fn snapshot_arc_with_images(
         &self,
     ) -> (
         u64,
         u64,
-        bool,
-        Arc<BTreeMap<usize, TextureArraySlot>>,
-        Arc<HashMap<vk::Image, u32>>,
+        Arc<[ArrayBufferRange]>,
+        Arc<ChunkedTextureSlots>,
+        Arc<ChunkedLiveImages>,
+    ) {
+        let (lo, hi, buffer_slots, slots, live_images, _) = self.snapshot_with_revision();
+        (lo, hi, buffer_slots, slots, live_images)
+    }
+
+    /// O(1) shared snapshot of texture array slots, live images, and revision.
+    ///
+    /// Returns `(fingerprint_lo, fingerprint_hi, buffer_slots, slots,
+    /// live_images, revision)` including compact live buffer ranges, refcounted
+    /// live `vk::Image` handles for exact render-target feedback-loop detection
+    /// (`general_subpass_mask`), and the version of the contents for
+    /// incremental descriptor updates.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn snapshot_with_revision(
+        &self,
+    ) -> (
+        u64,
+        u64,
+        Arc<[ArrayBufferRange]>,
+        Arc<ChunkedTextureSlots>,
+        Arc<ChunkedLiveImages>,
+        TextureArrayRevision,
     ) {
         let guard = self.slots.lock().expect("texture array lock");
         (
-            guard.0.0,
-            guard.0.1,
-            guard.2,
-            Arc::clone(&guard.3),
-            Arc::clone(&guard.4),
+            guard.fingerprint.0,
+            guard.fingerprint.1,
+            Arc::clone(&guard.buffer_slots),
+            Arc::clone(&guard.slots),
+            Arc::clone(&guard.live_images),
+            TextureArrayRevision {
+                array_id: self.array_id,
+                mutation_seq: guard.changes.mutation_seq,
+                slots: Arc::clone(&self.slots),
+            },
         )
     }
 
@@ -488,15 +1421,249 @@ impl VulkanTextureArray {
     pub(crate) fn snapshot(&self) -> Vec<TextureArraySlot> {
         let (len, sparse) = {
             let guard = self.slots.lock().expect("texture array lock");
-            (guard.1, Arc::clone(&guard.3))
+            (guard.len, Arc::clone(&guard.slots))
         };
         let mut out = vec![TextureArraySlot::default(); len];
-        for (&idx, &slot) in sparse.as_ref() {
+        for (idx, slot) in sparse.iter() {
             if let Some(dst) = out.get_mut(idx) {
-                *dst = slot;
+                *dst = slot.clone();
             }
         }
         out
+    }
+}
+
+struct TexSlotUpdate {
+    image_view: vk::ImageView,
+    image: vk::Image,
+    buffer_view: vk::BufferView,
+    buffer_handle: ryujinx_graphics_gal::BufferHandle,
+    buffer_offset: usize,
+    buffer_len: usize,
+    texel_format: vk::Format,
+    is_buffer: bool,
+    layout: Option<ImageLayoutCell>,
+    is_rt_capable: bool,
+}
+
+impl VulkanTextureArray {
+    #[inline]
+    fn build_tex_slot_update(&self, tex: &VulkanTexture) -> TexSlotUpdate {
+        let (bv, bh, buffer_offset, buffer_len) = tex.buffer_view_and_range();
+        if bv != vk::BufferView::null() || self.is_buffer {
+            TexSlotUpdate {
+                image_view: vk::ImageView::null(),
+                image: vk::Image::null(),
+                buffer_view: bv,
+                buffer_handle: bh,
+                buffer_offset,
+                buffer_len,
+                texel_format: tex.texel_format(),
+                is_buffer: true,
+                layout: None,
+                is_rt_capable: false,
+            }
+        } else {
+            tex.mark_in_descriptor_array();
+            let img = tex.image();
+            let view = tex.sampled_view();
+            let has_img = img != vk::Image::null() && view != vk::ImageView::null();
+            TexSlotUpdate {
+                image_view: view,
+                image: img,
+                buffer_view: vk::BufferView::null(),
+                buffer_handle: ryujinx_graphics_gal::BufferHandle::NULL,
+                buffer_offset: 0,
+                buffer_len: 0,
+                texel_format: vk::Format::UNDEFINED,
+                is_buffer: false,
+                layout: has_img.then(|| tex.layout_cell().clone()),
+                is_rt_capable: has_img && tex.is_rt_capable(),
+            }
+        }
+    }
+
+    fn apply_sampler_updates(&self, updates: &[(usize, vk::Sampler)]) {
+        if updates.is_empty() {
+            return;
+        }
+        let max_end = updates
+            .iter()
+            .map(|&(idx, _)| idx.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        let mut guard = self.slots.lock().expect("texture array lock");
+        let grows = max_end > guard.len;
+        let changed = grows
+            || updates.iter().any(|&(idx, handle)| {
+                guard.slots.get(idx).map_or_else(
+                    || handle != vk::Sampler::null(),
+                    |prev| prev.sampler != handle,
+                )
+            });
+        if !changed {
+            return;
+        }
+        if grows {
+            guard.len = max_end;
+        }
+        let mut buffer_slots_changed = false;
+        let state = &mut *guard;
+        let fingerprint = &mut state.fingerprint;
+        let buffer_slots_map = &mut state.buffer_slots_map;
+        let slots = Arc::make_mut(&mut state.slots);
+        for &(idx, handle) in updates {
+            let current = slots
+                .get(idx)
+                .map_or(vk::Sampler::null(), |slot| slot.sampler);
+            if current == handle {
+                continue;
+            }
+            state.changes.record(idx);
+            let prev = slots.remove(idx);
+            if let Some(prev) = &prev {
+                fingerprint.toggle(idx, prev.fingerprint_words());
+            }
+            let slot = TextureArraySlot {
+                sampler: handle,
+                ..prev.unwrap_or_default()
+            };
+            if slot.image_view != vk::ImageView::null()
+                || slot.buffer_view != vk::BufferView::null()
+                || slot.sampler != vk::Sampler::null()
+            {
+                fingerprint.toggle(idx, slot.fingerprint_words());
+                slots.insert(idx, slot);
+            } else {
+                buffer_slots_changed |= buffer_slots_map.remove(&idx).is_some();
+            }
+        }
+        if buffer_slots_changed {
+            state.buffer_slots = state
+                .buffer_slots_map
+                .values()
+                .copied()
+                .collect::<Vec<_>>()
+                .into();
+        }
+        drop(guard);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn apply_tex_slot_updates(&self, updates: &[(usize, TexSlotUpdate)]) {
+        if updates.is_empty() {
+            return;
+        }
+        let max_end = updates
+            .iter()
+            .map(|(idx, _)| idx.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        let mut guard = self.slots.lock().expect("texture array lock");
+        let grows = max_end > guard.len;
+        let changed = grows
+            || updates.iter().any(|(idx, upd)| {
+                guard.slots.get(*idx).map_or_else(
+                    || {
+                        upd.image_view != vk::ImageView::null()
+                            || upd.buffer_view != vk::BufferView::null()
+                    },
+                    |prev| {
+                        let next_empty = upd.image_view == vk::ImageView::null()
+                            && upd.buffer_view == vk::BufferView::null()
+                            && prev.sampler == vk::Sampler::null();
+                        next_empty
+                            || prev.image_view != upd.image_view
+                            || prev.image != upd.image
+                            || prev.buffer_view != upd.buffer_view
+                            || prev.buffer_handle != upd.buffer_handle
+                            || prev.buffer_offset != upd.buffer_offset
+                            || prev.buffer_len != upd.buffer_len
+                            || prev.texel_format != upd.texel_format
+                            || prev.is_buffer != upd.is_buffer
+                            || prev.layout != upd.layout
+                            || prev.is_rt_capable != upd.is_rt_capable
+                    },
+                )
+            });
+        if !changed {
+            return;
+        }
+        if grows {
+            guard.len = max_end;
+        }
+        let mut buffer_slots_changed = false;
+        let state = &mut *guard;
+        let fingerprint = &mut state.fingerprint;
+        let buffer_slots_map = &mut state.buffer_slots_map;
+        let slots = Arc::make_mut(&mut state.slots);
+        for (idx, upd) in updates {
+            let idx = *idx;
+            let sampler = slots.get(idx).map_or(vk::Sampler::null(), |s| s.sampler);
+            if upd.image_view == vk::ImageView::null()
+                && upd.buffer_view == vk::BufferView::null()
+                && sampler == vk::Sampler::null()
+            {
+                if let Some(prev) = slots.remove(idx) {
+                    fingerprint.toggle(idx, prev.fingerprint_words());
+                    buffer_slots_changed |= buffer_slots_map.remove(&idx).is_some();
+                    if prev.image != vk::Image::null() {
+                        Arc::make_mut(&mut state.live_images).dec(prev.image);
+                    }
+                    state.changes.record(idx);
+                }
+            } else {
+                let slot = TextureArraySlot {
+                    image_view: upd.image_view,
+                    image: upd.image,
+                    buffer_view: upd.buffer_view,
+                    buffer_handle: upd.buffer_handle,
+                    buffer_offset: upd.buffer_offset,
+                    buffer_len: upd.buffer_len,
+                    texel_format: upd.texel_format,
+                    sampler,
+                    is_buffer: upd.is_buffer,
+                    layout: upd.layout.clone(),
+                    is_rt_capable: upd.is_rt_capable,
+                };
+                if slots.get(idx) == Some(&slot) {
+                    continue;
+                }
+                if upd.is_buffer && upd.buffer_handle != ryujinx_graphics_gal::BufferHandle::NULL {
+                    let range = ArrayBufferRange {
+                        handle: upd.buffer_handle,
+                        offset: upd.buffer_offset,
+                        len: upd.buffer_len,
+                    };
+                    if buffer_slots_map.insert(idx, range) != Some(range) {
+                        buffer_slots_changed = true;
+                    }
+                } else if buffer_slots_map.remove(&idx).is_some() {
+                    buffer_slots_changed = true;
+                }
+                state.changes.record(idx);
+                fingerprint.toggle(idx, slot.fingerprint_words());
+                let prev = slots.insert(idx, slot);
+                let prev_img = prev.map_or(vk::Image::null(), |prev| {
+                    fingerprint.toggle(idx, prev.fingerprint_words());
+                    prev.image
+                });
+                if prev_img != upd.image {
+                    let live_imgs = Arc::make_mut(&mut state.live_images);
+                    live_imgs.dec(prev_img);
+                    live_imgs.inc(upd.image);
+                }
+            }
+        }
+        if buffer_slots_changed {
+            state.buffer_slots = state
+                .buffer_slots_map
+                .values()
+                .copied()
+                .collect::<Vec<_>>()
+                .into();
+        }
+        drop(guard);
     }
 }
 
@@ -507,167 +1674,85 @@ impl TextureArray for VulkanTextureArray {
     fn set_samplers(&self, index: i32, samplers: &[&Self::Sampler]) {
         // Buffer textures use VkBufferView descriptors and do not have
         // samplers (mirrors Ryubing 1.4.8 `TextureArray.cs:57`).
-        if self.is_buffer {
+        if self.is_buffer || samplers.is_empty() {
             return;
         }
         let Ok(start) = usize::try_from(index) else {
             return;
         };
-        let mut guard = self.slots.lock().expect("texture array lock");
-        let grows = start + samplers.len() > guard.1;
-        let changed = grows
-            || samplers.iter().enumerate().any(|(offset, sampler)| {
-                let idx = start + offset;
-                let handle = sampler.handle();
-                guard.3.get(&idx).map_or_else(
-                    || handle != vk::Sampler::null(),
-                    |prev| prev.sampler != handle,
-                )
-            });
-        if !changed {
+        if samplers.len() == 1 {
+            self.apply_sampler_updates(&[(start, samplers[0].handle())]);
+        } else {
+            let updates: Vec<(usize, vk::Sampler)> = samplers
+                .iter()
+                .enumerate()
+                .map(|(offset, sampler)| (start + offset, sampler.handle()))
+                .collect();
+            self.apply_sampler_updates(&updates);
+        }
+    }
+
+    fn set_samplers_sparse(&self, updates: &[(i32, &Self::Sampler)]) {
+        if self.is_buffer || updates.is_empty() {
             return;
         }
-        if grows {
-            guard.1 = start + samplers.len();
-        }
-        let state = &mut *guard;
-        let fingerprint = &mut state.0;
-        let slots = Arc::make_mut(&mut state.3);
-        for (offset, sampler) in samplers.iter().enumerate() {
-            let idx = start + offset;
-            let prev = slots.remove(&idx);
-            if let Some(prev) = &prev {
-                fingerprint.toggle(idx, prev.fingerprint_words());
+        if updates.len() == 1 {
+            if let Ok(idx) = usize::try_from(updates[0].0) {
+                self.apply_sampler_updates(&[(idx, updates[0].1.handle())]);
             }
-            let slot = TextureArraySlot {
-                sampler: sampler.handle(),
-                ..prev.unwrap_or_default()
-            };
-            if slot.image_view != vk::ImageView::null()
-                || slot.buffer_view != vk::BufferView::null()
-                || slot.sampler != vk::Sampler::null()
-            {
-                fingerprint.toggle(idx, slot.fingerprint_words());
-                slots.insert(idx, slot);
-            }
+        } else {
+            let resolved: Vec<(usize, vk::Sampler)> = updates
+                .iter()
+                .filter_map(|&(index, sampler)| {
+                    usize::try_from(index)
+                        .ok()
+                        .map(|idx| (idx, sampler.handle()))
+                })
+                .collect();
+            self.apply_sampler_updates(&resolved);
         }
-        drop(guard);
     }
 
     fn set_textures(&self, index: i32, textures: &[&Self::Texture]) {
-        type TexUpdate = (
-            vk::ImageView,
-            vk::Image,
-            vk::BufferView,
-            ryujinx_graphics_gal::BufferHandle,
-            bool,
-        );
         let Ok(start) = usize::try_from(index) else {
             return;
         };
         if textures.is_empty() {
             return;
         }
-        let make_upd = |tex: &Self::Texture| -> TexUpdate {
-            let (bv, bh) = tex.buffer_view_and_handle();
-            if bv != vk::BufferView::null() || self.is_buffer {
-                (vk::ImageView::null(), vk::Image::null(), bv, bh, true)
-            } else {
-                (
-                    tex.sampled_view(),
-                    tex.image(),
-                    vk::BufferView::null(),
-                    ryujinx_graphics_gal::BufferHandle::NULL,
-                    false,
-                )
-            }
-        };
-        let mut single_buf: [TexUpdate; 1] = [(
-            vk::ImageView::null(),
-            vk::Image::null(),
-            vk::BufferView::null(),
-            ryujinx_graphics_gal::BufferHandle::NULL,
-            false,
-        )];
-        let vec_buf: Vec<TexUpdate>;
-        let updates: &[TexUpdate] = if textures.len() == 1 {
-            single_buf[0] = make_upd(textures[0]);
-            &single_buf
+        if textures.len() == 1 {
+            let single = [(start, self.build_tex_slot_update(textures[0]))];
+            self.apply_tex_slot_updates(&single);
         } else {
-            vec_buf = textures.iter().map(|tex| make_upd(tex)).collect();
-            &vec_buf
-        };
-        let mut guard = self.slots.lock().expect("texture array lock");
-        let grows = start + updates.len() > guard.1;
-        let changed = grows
-            || updates
+            let updates: Vec<(usize, TexSlotUpdate)> = textures
                 .iter()
                 .enumerate()
-                .any(|(offset, &(iv, img, bv, bh, is_buf))| {
-                    let idx = start + offset;
-                    guard.3.get(&idx).map_or_else(
-                        || iv != vk::ImageView::null() || bv != vk::BufferView::null(),
-                        |prev| {
-                            let next_empty = iv == vk::ImageView::null()
-                                && bv == vk::BufferView::null()
-                                && prev.sampler == vk::Sampler::null();
-                            next_empty
-                                || prev.image_view != iv
-                                || prev.image != img
-                                || prev.buffer_view != bv
-                                || prev.buffer_handle != bh
-                                || prev.is_buffer != is_buf
-                        },
-                    )
-                });
-        if !changed {
+                .map(|(offset, tex)| (start + offset, self.build_tex_slot_update(tex)))
+                .collect();
+            self.apply_tex_slot_updates(&updates);
+        }
+    }
+
+    fn set_textures_sparse(&self, updates: &[(i32, &Self::Texture)]) {
+        if updates.is_empty() {
             return;
         }
-        if grows {
-            guard.1 = start + updates.len();
-        }
-        let mut any_buf = guard.2;
-        let state = &mut *guard;
-        let fingerprint = &mut state.0;
-        let slots = Arc::make_mut(&mut state.3);
-        let live_imgs = Arc::make_mut(&mut state.4);
-        for (offset, &(iv, img, bv, bh, is_buf)) in updates.iter().enumerate() {
-            let idx = start + offset;
-            let sampler = slots.get(&idx).map_or(vk::Sampler::null(), |s| s.sampler);
-            if iv == vk::ImageView::null()
-                && bv == vk::BufferView::null()
-                && sampler == vk::Sampler::null()
-            {
-                if let Some(prev) = slots.remove(&idx) {
-                    fingerprint.toggle(idx, prev.fingerprint_words());
-                    image_ref_dec(live_imgs, prev.image);
-                }
-            } else {
-                if is_buf && bh != ryujinx_graphics_gal::BufferHandle::NULL {
-                    any_buf = true;
-                }
-                let slot = TextureArraySlot {
-                    image_view: iv,
-                    image: img,
-                    buffer_view: bv,
-                    buffer_handle: bh,
-                    sampler,
-                    is_buffer: is_buf,
-                };
-                fingerprint.toggle(idx, slot.fingerprint_words());
-                let prev = slots.insert(idx, slot);
-                if let Some(prev) = &prev {
-                    fingerprint.toggle(idx, prev.fingerprint_words());
-                }
-                let prev_img = prev.map_or(vk::Image::null(), |p| p.image);
-                if prev_img != img {
-                    image_ref_dec(live_imgs, prev_img);
-                    image_ref_inc(live_imgs, img);
-                }
+        if updates.len() == 1 {
+            if let Ok(idx) = usize::try_from(updates[0].0) {
+                let single = [(idx, self.build_tex_slot_update(updates[0].1))];
+                self.apply_tex_slot_updates(&single);
             }
+        } else {
+            let resolved: Vec<(usize, TexSlotUpdate)> = updates
+                .iter()
+                .filter_map(|&(index, tex)| {
+                    usize::try_from(index)
+                        .ok()
+                        .map(|idx| (idx, self.build_tex_slot_update(tex)))
+                })
+                .collect();
+            self.apply_tex_slot_updates(&resolved);
         }
-        state.2 = any_buf;
-        drop(guard);
     }
 }
 
@@ -718,6 +1803,14 @@ impl WindowState {
         }
     }
 
+    /// Destroy the swapchain, which waits for the device to become idle.
+    fn drop_swapchain(&mut self, device: &VulkanDevice) {
+        if let Some(swapchain) = self.swapchain.take() {
+            let _transfer_queue = device.lock_transfer_queue();
+            drop(swapchain);
+        }
+    }
+
     fn ensure_swapchain(
         &mut self,
         device: &Arc<VulkanDevice>,
@@ -729,6 +1822,7 @@ impl WindowState {
             if self.vsync_mode != sc.vsync_mode()
                 || self.color_space_passthrough != sc.color_space_passthrough()
             {
+                let _transfer_queue = device.lock_transfer_queue();
                 sc.recreate(
                     target_w,
                     target_h,
@@ -749,6 +1843,7 @@ impl WindowState {
             let vsync = self.vsync_mode;
             let passthrough = self.color_space_passthrough;
             if let Some(ref mut sc) = self.swapchain {
+                let _transfer_queue = device.lock_transfer_queue();
                 sc.recreate(target_w, target_h, vsync, passthrough)?;
             }
             self.swapchain_dirty = false;
@@ -833,6 +1928,15 @@ pub struct VulkanWindow {
     headless_inflight: parking_lot::Mutex<std::collections::VecDeque<u64>>,
 }
 
+impl Drop for VulkanWindow {
+    fn drop(&mut self) {
+        self.state
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drop_swapchain(&self.device);
+    }
+}
+
 impl VulkanWindow {
     /// Create a window bound to `device`.
     #[must_use]
@@ -907,7 +2011,7 @@ impl VulkanWindow {
                 .create_surface_from_raw_handles(display_handle, window_handle)
         }?;
         let mut st = self.state.lock().expect("window state lock");
-        st.swapchain = None;
+        st.drop_swapchain(&self.device);
         let sc = VulkanSwapchain::from_owned_surface(
             Arc::clone(&self.device),
             surface,
@@ -931,7 +2035,7 @@ impl VulkanWindow {
     /// Panics if the internal state mutex is poisoned.
     pub fn detach_surface(&self) {
         let mut st = self.state.lock().expect("window state lock");
-        st.swapchain = None;
+        st.drop_swapchain(&self.device);
         drop(st);
     }
 
@@ -1188,6 +2292,7 @@ impl VulkanWindow {
             height: present_tex.height().max(1),
         };
         submit_or_recreate(
+            &self.device,
             sc,
             present_tex,
             present_extent,
@@ -1202,7 +2307,6 @@ impl VulkanWindow {
             color_space_passthrough,
         )?;
 
-        present_tex.set_layout(vk::ImageLayout::GENERAL);
         drop(st);
         self.presented_frames.fetch_add(1, Ordering::AcqRel);
         Ok(true)
@@ -1398,6 +2502,7 @@ fn composite_hud_onto_frame(
 
 #[allow(clippy::too_many_arguments)]
 fn submit_or_recreate(
+    device: &VulkanDevice,
     sc: &mut VulkanSwapchain,
     present_tex: &VulkanTexture,
     present_extent: vk::Extent2D,
@@ -1417,11 +2522,13 @@ fn submit_or_recreate(
         vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
     );
     let present_view = present_tex.present_view()?;
+    let post_layout = present_tex.upload_target_layout();
     let present_result = if *screenshot_requested {
-        sc.present_view_cropped_and_read_back_with_hud(
+        sc.present_view_cropped_and_read_back_with_hud_and_layout(
             present_tex.image(),
             present_view,
-            present_tex.current_layout(),
+            present_tex.layout_cell(),
+            post_layout,
             present_extent,
             present_crop,
             linear_filter,
@@ -1439,10 +2546,11 @@ fn submit_or_recreate(
             *screenshot_requested = false;
         })
     } else {
-        sc.present_view_cropped_with_hud(
+        sc.present_view_cropped_with_hud_and_layout(
             present_tex.image(),
             present_view,
-            present_tex.current_layout(),
+            present_tex.layout_cell(),
+            post_layout,
             present_extent,
             present_crop,
             linear_filter,
@@ -1450,21 +2558,27 @@ fn submit_or_recreate(
         )
         .map(|_| ())
     };
+    present_tex.note_used(device.current_submission_id_fast());
 
     if let Err(VulkanError::Vk(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::SUBOPTIMAL_KHR)) =
         present_result
     {
-        sc.recreate(target_w, target_h, vsync_mode, color_space_passthrough)?;
-        sc.present_view_cropped_with_hud(
+        {
+            let _transfer_queue = device.lock_transfer_queue();
+            sc.recreate(target_w, target_h, vsync_mode, color_space_passthrough)?;
+        }
+        let retried = sc.present_view_cropped_with_hud_and_layout(
             present_tex.image(),
             present_view,
-            present_tex.current_layout(),
+            present_tex.layout_cell(),
+            post_layout,
             present_extent,
             present_crop,
             linear_filter,
             hud_rgba,
-        )?;
-        Ok(())
+        );
+        present_tex.note_used(device.current_submission_id_fast());
+        retried.map(|_| ())
     } else {
         present_result
     }
@@ -1539,10 +2653,13 @@ impl Window for VulkanWindow {
 #[cfg(test)]
 mod tests {
     use super::{
-        ArrayFingerprint, VulkanCounterEvent, VulkanImageArray, VulkanTextureArray, VulkanWindow,
+        ArrayFingerprint, CHANGE_LOG_CAPACITY, PIN_CHANGE_LOG_CAPACITY, PinChangeLog,
+        SlotChangeLog, TextureArraySlot, VulkanCounterEvent, VulkanImageArray, VulkanTextureArray,
+        VulkanWindow, general_pin_generation, pin_changed_slots_since,
     };
     use crate::device::VulkanDevice;
     use crate::{VulkanSampler, VulkanTexture};
+    use ash::vk::{self, Handle as _};
     use ryujinx_graphics_gal::{
         AntiAliasing, CounterEvent, ImageArray, ImageCrop, MagFilter, MinFilter, SamplerCreateInfo,
         ScalingFilter, TextureArray, VSyncMode, Window,
@@ -1614,8 +2731,11 @@ mod tests {
         big.set_textures(500_000, &[&tex]);
         let (lo1, hi1, _, sparse, live_imgs) = big.snapshot_arc_with_images();
         assert_eq!(sparse.len(), 1);
-        assert_eq!(sparse[&500_000].image_view, tex.sampled_view());
-        assert_eq!(live_imgs.get(&tex.image()).copied(), Some(1));
+        assert_eq!(
+            sparse.get(500_000).expect("slot 500_000").image_view,
+            tex.sampled_view()
+        );
+        assert_eq!(live_imgs.get(tex.image()), Some(1));
 
         // Re-binding identical handles must be a no-op so descriptor set caches stay hot.
         big.set_textures(500_000, &[&tex]);
@@ -1655,6 +2775,213 @@ mod tests {
         assert!(of(&[(0, a), (1, b)]) != of(&[(0, b), (1, a)]));
         assert!(of(&[(0, a)]) != of(&[(0, [2, 1, 0, 0, 3])]));
         assert!(of(&[(0, a), (0, a)]) == ArrayFingerprint::default());
+    }
+
+    #[test]
+    fn change_log_names_only_slots_changed_since_a_version() {
+        let mut log = SlotChangeLog::default();
+        assert_eq!(log.changed_slots_since(0), Some(Vec::new()));
+        for idx in [7, 3, 7, 40] {
+            log.record(idx);
+        }
+        assert_eq!(log.mutation_seq, 4);
+        assert_eq!(log.changed_slots_since(0), Some(vec![3, 7, 40]));
+        assert_eq!(log.changed_slots_since(2), Some(vec![7, 40]));
+        assert_eq!(log.changed_slots_since(3), Some(vec![40]));
+        assert_eq!(log.changed_slots_since(4), Some(Vec::new()));
+        // A descriptor set newer than the snapshot being bound needs nothing.
+        assert_eq!(log.changed_slots_since(9), Some(Vec::new()));
+    }
+
+    #[test]
+    fn change_log_keeps_recent_changes_after_overflow() {
+        let mut log = SlotChangeLog::default();
+        for idx in 0..CHANGE_LOG_CAPACITY {
+            log.record(idx);
+        }
+        let full = CHANGE_LOG_CAPACITY as u64;
+        assert_eq!(
+            log.changed_slots_since(0).map(|slots| slots.len()),
+            Some(CHANGE_LOG_CAPACITY)
+        );
+
+        // One more change pushes out the oldest one only.
+        log.record(9);
+        assert_eq!(log.full_sync_seq, 1);
+        assert_eq!(log.changed_slots_since(0), None);
+        assert_eq!(
+            log.changed_slots_since(1).map(|slots| slots.len()),
+            Some(CHANGE_LOG_CAPACITY - 1)
+        );
+        assert_eq!(log.changed_slots_since(full), Some(vec![9]));
+
+        for idx in 0..CHANGE_LOG_CAPACITY {
+            log.record(idx);
+        }
+        assert_eq!(log.change_log.len(), CHANGE_LOG_CAPACITY);
+        assert_eq!(log.changed_slots_since(full), None);
+        let latest = log.mutation_seq;
+        assert_eq!(
+            log.changed_slots_since(latest - 2),
+            Some(vec![CHANGE_LOG_CAPACITY - 2, CHANGE_LOG_CAPACITY - 1])
+        );
+        assert_eq!(log.changed_slots_since(latest), Some(Vec::new()));
+    }
+
+    #[test]
+    fn change_log_merges_changes_of_one_slot_in_a_row() {
+        let mut log = SlotChangeLog::default();
+        log.record(1);
+        for _ in 0..2 * CHANGE_LOG_CAPACITY {
+            log.record(5);
+        }
+        assert_eq!(log.change_log.len(), 2);
+        assert_eq!(log.full_sync_seq, 0);
+        assert_eq!(log.changed_slots_since(0), Some(vec![1, 5]));
+        assert_eq!(log.changed_slots_since(1), Some(vec![5]));
+        assert_eq!(
+            log.changed_slots_since(log.mutation_seq - 1),
+            Some(vec![5]),
+            "a merged entry carries the version of its latest change"
+        );
+        assert_eq!(log.changed_slots_since(log.mutation_seq), Some(Vec::new()));
+    }
+
+    /// Texture array contents with `images[i]` in slot `i * 10`.
+    fn array_of_images(images: &[u64]) -> (super::ChunkedLiveImages, super::ChunkedTextureSlots) {
+        let mut live_images = super::ChunkedLiveImages::default();
+        let mut slots = super::ChunkedTextureSlots::default();
+        for (i, &raw) in images.iter().enumerate() {
+            let image = vk::Image::from_raw(raw);
+            live_images.inc(image);
+            let slot = TextureArraySlot {
+                image,
+                ..TextureArraySlot::default()
+            };
+            slots.insert(i * 10, slot);
+        }
+        (live_images, slots)
+    }
+
+    #[test]
+    fn pin_log_names_only_slots_of_images_whose_pins_changed() {
+        let (live_images, slots) = array_of_images(&[1, 2, 1, 3]);
+        let mut log = PinChangeLog::new();
+        let start = log.generation;
+        let since = |log: &PinChangeLog, generation| {
+            log.changed_slots_since(generation, &live_images, &slots)
+        };
+        assert_eq!(since(&log, start), Some(Vec::new()));
+        assert_eq!(since(&log, 0), None, "never synced: check every element");
+
+        // An unrelated storage image is pinned and released again.
+        log.record(vk::Image::from_raw(77));
+        log.record(vk::Image::from_raw(77));
+        assert_eq!(log.generation, start + 2);
+        assert_eq!(since(&log, start), Some(Vec::new()));
+
+        log.record(vk::Image::from_raw(1));
+        log.record(vk::Image::from_raw(3));
+        log.record(vk::Image::from_raw(1));
+        assert_eq!(since(&log, start), Some(vec![0, 20, 30]));
+        assert_eq!(since(&log, start + 3), Some(vec![0, 20, 30]));
+        assert_eq!(since(&log, start + 4), Some(vec![0, 20]));
+        assert_eq!(since(&log, log.generation), Some(Vec::new()));
+    }
+
+    #[test]
+    fn pin_log_overflow_asks_for_a_full_check_of_older_versions() {
+        let (live_images, slots) = array_of_images(&[1]);
+        let mut log = PinChangeLog::new();
+        let start = log.generation;
+        for _ in 0..PIN_CHANGE_LOG_CAPACITY {
+            log.record(vk::Image::from_raw(77));
+        }
+        let since = |log: &PinChangeLog, generation| {
+            log.changed_slots_since(generation, &live_images, &slots)
+        };
+        assert_eq!(since(&log, start), Some(Vec::new()));
+        log.record(vk::Image::from_raw(1));
+        assert_eq!(log.changes.len(), PIN_CHANGE_LOG_CAPACITY);
+        assert_eq!(since(&log, start), None);
+        assert_eq!(since(&log, start + 1), Some(vec![0]));
+    }
+
+    #[test]
+    fn texture_array_logs_real_slot_changes_only() {
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let tex = VulkanTexture::new(Arc::clone(&device), 16, 16).expect("texture");
+        let other = VulkanTexture::new(Arc::clone(&device), 16, 16).expect("other texture");
+        let sampler = VulkanSampler::new(
+            Arc::clone(&device),
+            &SamplerCreateInfo::create(MinFilter::Linear, MagFilter::Linear),
+        )
+        .expect("sampler");
+
+        let arr = VulkanTextureArray::new(64, false);
+        let (id, seq) = arr.version();
+        assert_eq!(seq, 0);
+        assert_ne!(
+            VulkanTextureArray::new(64, false).version().0,
+            id,
+            "every array has its own identity"
+        );
+
+        arr.set_textures(4, &[&tex, &tex]);
+        assert_eq!(arr.version(), (id, 2));
+        assert_eq!(arr.changed_slots_since(0), Some(vec![4, 5]));
+        // The unchanged first slot of the batch is not logged.
+        arr.set_textures(4, &[&tex, &other]);
+        assert_eq!(arr.version(), (id, 3));
+        assert_eq!(arr.changed_slots_since(2), Some(vec![5]));
+
+        arr.set_samplers(5, &[&sampler, &sampler]);
+        arr.set_samplers(5, &[&sampler, &sampler]);
+        assert_eq!(arr.changed_slots_since(3), Some(vec![5, 6]));
+        assert_eq!(arr.version(), (id, 5));
+
+        // The version belongs to the snapshot while the log stays live.
+        let (_, _, _, slots, _, revision) = arr.snapshot_with_revision();
+        assert_eq!((revision.array_id(), revision.mutation_seq()), (id, 5));
+        assert_eq!(
+            slots.get(5).expect("slot 5").image_view,
+            other.sampled_view()
+        );
+        assert_eq!(slots.get(5).expect("slot 5").sampler, sampler.handle());
+        arr.set_textures(9, &[&tex]);
+        assert_eq!(revision.mutation_seq(), 5);
+        assert_eq!(revision.changed_slots_since(5), Some(vec![9]));
+    }
+
+    #[test]
+    fn storage_image_pins_advance_the_pin_generation() {
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let tex = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("texture");
+        let before = general_pin_generation();
+        let images = VulkanImageArray::new(4, false);
+        images.set_images(0, &[&tex]);
+        let pinned = general_pin_generation();
+        assert!(pinned > before);
+        let arr = VulkanTextureArray::new(16, false);
+        arr.set_textures(6, &[&tex]);
+        let (_, _, _, slots, live_images) = arr.snapshot_arc_with_images();
+        drop(images);
+        assert!(general_pin_generation() > pinned);
+
+        // Other tests may pin images at the same time, but not this one. They could
+        // also push the change out of the log, which asks for a full check.
+        for since in [before, pinned] {
+            let changed = pin_changed_slots_since(since, &live_images, &slots);
+            assert!(changed.is_none_or(|changed| changed == [6]));
+        }
     }
 
     #[test]
@@ -1755,5 +3082,436 @@ mod tests {
         // First pixel should be (x=1, y=1), last pixel should be (x=2, y=3).
         assert_eq!(&sub[0..4], &[1, 1, 0xaa, 0xff]);
         assert_eq!(&sub[20..24], &[2, 3, 0xaa, 0xff]);
+    }
+
+    #[test]
+    fn image_array_pins_on_insert_tracks_newly_pinned_unpins_on_overwrite_and_drop() {
+        use ash::vk;
+        use ryujinx_graphics_gal::Format;
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+
+        let tex_a = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("tex_a");
+        let tex_b = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("tex_b");
+        let empty_buf_tex = VulkanTexture::new_buffer_texture(Arc::clone(&device), Format::R32Uint);
+
+        // Simulate `tex_a` currently sitting in SHADER_READ_ONLY_OPTIMAL while `tex_b` is GENERAL.
+        tex_a.set_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        tex_b.set_layout(vk::ImageLayout::GENERAL);
+        assert!(!tex_a.layout_cell().is_pinned_general());
+        assert!(!tex_b.layout_cell().is_pinned_general());
+
+        {
+            let img_arr = VulkanImageArray::new(4, false);
+            let queue = img_arr.newly_pinned_queue();
+            assert!(!img_arr.has_untransitioned_pinned());
+            assert!(!queue.has_pending());
+
+            // Insert `tex_a` at slot 0: pins to GENERAL and records in `newly_pinned`.
+            img_arr.set_images(0, &[&tex_a]);
+            assert!(tex_a.layout_cell().is_pinned_general());
+            assert_eq!(tex_a.layout_cell().pinned_general_ref_count(), 1);
+            let snap = img_arr.snapshot();
+            assert_eq!(snap[0].image, tex_a.image());
+            assert_eq!(snap[0].aspect, vk::ImageAspectFlags::COLOR);
+            assert!(
+                snap[0]
+                    .layout
+                    .as_ref()
+                    .is_some_and(|cell| cell.is_same(tex_a.layout_cell()))
+            );
+            assert!(img_arr.has_untransitioned_pinned());
+            assert!(queue.has_pending());
+
+            let pending = img_arr.take_untransitioned_pinned();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].0, tex_a.image());
+            assert_eq!(pending[0].1, vk::ImageAspectFlags::COLOR);
+            assert!(pending[0].2.is_same(tex_a.layout_cell()));
+            assert!(!img_arr.has_untransitioned_pinned());
+            assert_eq!(img_arr.take_untransitioned_pinned().len(), 0);
+
+            // Bind `tex_a` at a second slot (slot 1): refcount becomes 2.
+            img_arr.set_images(1, &[&tex_a]);
+            assert_eq!(tex_a.layout_cell().pinned_general_ref_count(), 2);
+            // Simulate transitioning `tex_a` to GENERAL before draining -> filtered out cleanly!
+            tex_a.set_layout(vk::ImageLayout::GENERAL);
+            assert_eq!(img_arr.take_untransitioned_pinned().len(), 0);
+
+            // Insert `tex_b` (already GENERAL) at slot 2: pinned, but NOT queued for transition.
+            img_arr.set_images(2, &[&tex_b]);
+            assert_eq!(tex_b.layout_cell().pinned_general_ref_count(), 1);
+            assert!(!img_arr.has_untransitioned_pinned());
+
+            // Overwrite slot 0 with `tex_b`: `tex_a` unpins to 1, `tex_b` pins to 2.
+            img_arr.set_images(0, &[&tex_b]);
+            assert_eq!(tex_a.layout_cell().pinned_general_ref_count(), 1);
+            assert!(tex_a.layout_cell().is_pinned_general());
+            assert_eq!(tex_b.layout_cell().pinned_general_ref_count(), 2);
+
+            // Clear slot 1 via an unbound buffer texture: `tex_a` unpins to 0.
+            img_arr.set_images(1, &[&empty_buf_tex]);
+            assert_eq!(tex_a.layout_cell().pinned_general_ref_count(), 0);
+            assert!(!tex_a.layout_cell().is_pinned_general());
+        }
+
+        // Dropping `VulkanImageArray` unpins all remaining live slots (`tex_b` at slots 0 and 2).
+        assert_eq!(tex_b.layout_cell().pinned_general_ref_count(), 0);
+        assert!(!tex_b.layout_cell().is_pinned_general());
+    }
+
+    #[test]
+    fn texture_array_records_layout_and_rt_capable_metadata() {
+        use ash::vk;
+        use ryujinx_graphics_gal::{
+            DepthStencilMode, Format, SwizzleComponent, Target, TextureCreateInfo,
+        };
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+
+        let color_rt = VulkanTexture::new(Arc::clone(&device), 16, 16).expect("color RT");
+        let depth_rt =
+            VulkanTexture::new_depth(Arc::clone(&device), 16, 16, Format::D32Float).expect("depth");
+        let buf_tex = VulkanTexture::new_buffer_texture(Arc::clone(&device), Format::R32Float);
+        let sampler = VulkanSampler::new(
+            Arc::clone(&device),
+            &SamplerCreateInfo::create(MinFilter::Linear, MagFilter::Linear),
+        )
+        .expect("sampler");
+
+        let tex_arr = VulkanTextureArray::new(8, false);
+        tex_arr.set_textures(0, &[&color_rt, &depth_rt, &buf_tex]);
+        tex_arr.set_samplers(0, &[&sampler]);
+
+        let (_, _, _, sparse, _) = tex_arr.snapshot_arc_with_images();
+
+        // Slot 0: color RT (sampler set afterwards must preserve layout & is_rt_capable).
+        let slot0 = sparse.get(0).expect("slot 0");
+        assert!(slot0.is_rt_capable());
+        assert!(
+            slot0
+                .layout_cell()
+                .is_some_and(|c| c.is_same(color_rt.layout_cell()))
+        );
+        assert_eq!(slot0.sampler, sampler.handle());
+        assert_eq!(
+            slot0.descriptor_image_layout_for(false, true),
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        );
+        assert_eq!(
+            slot0.descriptor_image_layout_for(true, true),
+            vk::ImageLayout::GENERAL
+        );
+        assert_eq!(
+            slot0.descriptor_image_layout_for(false, false),
+            vk::ImageLayout::GENERAL
+        );
+
+        // Pinning color RT forces GENERAL even without feedback aliasing.
+        color_rt.layout_cell().pin_general();
+        assert_eq!(
+            slot0.descriptor_image_layout_for(false, true),
+            vk::ImageLayout::GENERAL
+        );
+        color_rt.layout_cell().unpin_general();
+
+        // Slot 1: depth RT.
+        let slot1 = sparse.get(1).expect("slot 1");
+        assert!(slot1.is_rt_capable());
+        assert!(
+            slot1
+                .layout_cell()
+                .is_some_and(|c| c.is_same(depth_rt.layout_cell()))
+        );
+
+        // Slot 2: unbound buffer texture has neither layout cell nor RT capability.
+        assert!(!sparse.contains_key(2));
+
+        // Non-RT compressed texture (BC7 when supported) records `is_rt_capable == false`.
+        let bc7_info = TextureCreateInfo {
+            width: 16,
+            height: 16,
+            depth: 1,
+            levels: 1,
+            samples: 1,
+            block_width: 4,
+            block_height: 4,
+            bytes_per_pixel: 16,
+            format: Format::Bc7Unorm,
+            depth_stencil_mode: DepthStencilMode::Depth,
+            target: Target::Texture2D,
+            swizzle_r: SwizzleComponent::Red,
+            swizzle_g: SwizzleComponent::Green,
+            swizzle_b: SwizzleComponent::Blue,
+            swizzle_a: SwizzleComponent::Alpha,
+        };
+        if let Ok(bc7) = VulkanTexture::from_create_info(Arc::clone(&device), &bc7_info) {
+            tex_arr.set_textures(3, &[&bc7]);
+            let (_, _, _, sparse2, _) = tex_arr.snapshot_arc_with_images();
+            let slot3 = sparse2.get(3).expect("slot 3");
+            assert!(!slot3.is_rt_capable());
+            assert!(
+                slot3
+                    .layout_cell()
+                    .is_some_and(|c| c.is_same(bc7.layout_cell()))
+            );
+            // Non-RT slots never require GENERAL for feedback aliasing.
+            assert_eq!(
+                slot3.descriptor_image_layout_for(true, true),
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            );
+        }
+    }
+
+    #[test]
+    fn texture_array_cow_chunks_share_untouched_chunks_and_preserve_snapshots() {
+        use super::{ChunkedLiveImages, ChunkedTextureSlots};
+        use ash::vk::{self, Handle as _};
+
+        let make_slot = |img_raw: u64, view_raw: u64| TextureArraySlot {
+            image: vk::Image::from_raw(img_raw),
+            image_view: vk::ImageView::from_raw(view_raw),
+            ..TextureArraySlot::default()
+        };
+
+        // Populate slots across chunks 0, 1, and 10 (indices 5, 300, 2600),
+        // choosing an untouched image handle whose live-image shard differs from
+        // both the removed (202) and inserted (404) handles.
+        let old_img = vk::Image::from_raw(202);
+        let new_img = vk::Image::from_raw(404);
+        let untouched_raw = (101u64..1000)
+            .find(|&raw| {
+                let s = ChunkedLiveImages::shard_index(vk::Image::from_raw(raw));
+                s != ChunkedLiveImages::shard_index(old_img)
+                    && s != ChunkedLiveImages::shard_index(new_img)
+            })
+            .expect("distinct shard image");
+        let untouched_img = vk::Image::from_raw(untouched_raw);
+
+        let mut live_a = ChunkedLiveImages::default();
+        let mut slots_a = ChunkedTextureSlots::default();
+        for &(idx, img_raw, view_raw) in &[
+            (5usize, untouched_raw, 1001u64),
+            (300, 202, 2002),
+            (2600, 303, 3003),
+        ] {
+            slots_a.insert(idx, make_slot(img_raw, view_raw));
+            live_a.inc(vk::Image::from_raw(img_raw));
+        }
+        assert_eq!(slots_a.len(), 3);
+        assert_eq!(slots_a.highest_slot(), Some(2600));
+        assert_eq!(slots_a.keys().collect::<Vec<_>>(), vec![5, 300, 2600]);
+        assert_eq!(
+            slots_a.range_to(301).map(|(i, _)| i).collect::<Vec<_>>(),
+            vec![5, 300]
+        );
+
+        // Take an immutable snapshot, then mutate ONLY slot 300 (chunk 1).
+        let snap_slots = Arc::new(slots_a);
+        let snap_live = Arc::new(live_a);
+        let mut next_slots = Arc::clone(&snap_slots);
+        let mut next_live = Arc::clone(&snap_live);
+
+        let prev = Arc::make_mut(&mut next_slots)
+            .insert(300, make_slot(404, 4004))
+            .expect("replaced slot 300");
+        assert_eq!(prev.image, old_img);
+        let live_mut = Arc::make_mut(&mut next_live);
+        live_mut.dec(prev.image);
+        live_mut.inc(new_img);
+
+        // Untouched chunks 0 and 10 (and untouched live-image shards) stay shared
+        // by Arc pointer identity, while chunk 1 and the touched shard diverged.
+        assert!(snap_slots.shares_chunk(&next_slots, 0));
+        assert!(snap_slots.shares_chunk(&next_slots, 10));
+        assert!(!snap_slots.shares_chunk(&next_slots, 1));
+        assert!(snap_live.shares_shard(&next_live, untouched_img));
+        assert!(!snap_live.shares_shard(&next_live, old_img));
+        assert_eq!(
+            snap_slots.get(300).expect("old 300").image_view,
+            vk::ImageView::from_raw(2002)
+        );
+        assert_eq!(
+            next_slots.get(300).expect("new 300").image_view,
+            vk::ImageView::from_raw(4004)
+        );
+        assert!(snap_live.contains_key(old_img));
+        assert!(!snap_live.contains_key(new_img));
+        assert!(!next_live.contains_key(old_img));
+        assert!(next_live.contains_key(new_img));
+        assert!(next_live.contains_key(untouched_img));
+        assert!(next_live.contains_key(vk::Image::from_raw(303)));
+
+        // Removing the highest slot updates `highest_slot` and shrinks trailing empty chunks.
+        let removed = Arc::make_mut(&mut next_slots).remove(2600);
+        assert!(removed.is_some());
+        assert_eq!(next_slots.len(), 2);
+        assert_eq!(next_slots.highest_slot(), Some(300));
+        assert_eq!(snap_slots.highest_slot(), Some(2600));
+    }
+
+    #[test]
+    fn texture_array_set_textures_sparse_matches_per_slot_across_chunks() {
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let tex_a = VulkanTexture::new(Arc::clone(&device), 16, 16).expect("tex_a");
+        let tex_b = VulkanTexture::new(Arc::clone(&device), 32, 32).expect("tex_b");
+        let samp_a = VulkanSampler::new(
+            Arc::clone(&device),
+            &SamplerCreateInfo::create(MinFilter::Linear, MagFilter::Linear),
+        )
+        .expect("samp_a");
+        let samp_b = VulkanSampler::new(
+            Arc::clone(&device),
+            &SamplerCreateInfo::create(MinFilter::Nearest, MagFilter::Nearest),
+        )
+        .expect("samp_b");
+
+        // Non-contiguous slots spanning chunks 0, 1, and 10 (indices 3, 255, 256, 300, 2600).
+        let arr_sparse = VulkanTextureArray::new(4096, false);
+        let arr_single = VulkanTextureArray::new(4096, false);
+        let tex_updates: [(i32, &VulkanTexture); 5] = [
+            (3, &tex_a),
+            (255, &tex_b),
+            (256, &tex_a),
+            (300, &tex_b),
+            (2600, &tex_a),
+        ];
+        arr_sparse.set_textures_sparse(&tex_updates);
+        for &(idx, tex) in &tex_updates {
+            arr_single.set_textures(idx, &[tex]);
+        }
+
+        let samp_updates: [(i32, &VulkanSampler); 3] =
+            [(3, &samp_a), (300, &samp_b), (2600, &samp_a)];
+        arr_sparse.set_samplers_sparse(&samp_updates);
+        for &(idx, samp) in &samp_updates {
+            arr_single.set_samplers(idx, &[samp]);
+        }
+
+        let (sparse_lo, sparse_hi, sparse_has_bufs, sparse_slots, _, sparse_rev) =
+            arr_sparse.snapshot_with_revision();
+        let (single_lo, single_hi, single_has_bufs, single_slots, _, single_rev) =
+            arr_single.snapshot_with_revision();
+        assert_eq!(
+            (sparse_lo, sparse_hi, sparse_has_bufs),
+            (single_lo, single_hi, single_has_bufs)
+        );
+        assert_eq!(sparse_rev.mutation_seq(), single_rev.mutation_seq());
+        assert_eq!(
+            arr_sparse.changed_slots_since(0),
+            arr_single.changed_slots_since(0)
+        );
+        for &(idx, _) in &tex_updates {
+            let slot_idx = usize::try_from(idx).expect("non-negative slot");
+            assert!(
+                sparse_slots.get(slot_idx) == single_slots.get(slot_idx),
+                "slot {idx} mismatch"
+            );
+        }
+
+        // Re-applying identical sparse batch must be a no-op (no mutation_seq bump,
+        // CoW snapshot stays shared by pointer identity).
+        let seq_before = arr_sparse.version().1;
+        arr_sparse.set_textures_sparse(&tex_updates);
+        arr_sparse.set_samplers_sparse(&samp_updates);
+        assert_eq!(arr_sparse.version().1, seq_before);
+        let (_, _, _, slots_after, _, _) = arr_sparse.snapshot_with_revision();
+        assert!(sparse_slots.shares_chunk(&slots_after, 0));
+        assert!(sparse_slots.shares_chunk(&slots_after, 1));
+        assert!(sparse_slots.shares_chunk(&slots_after, 10));
+
+        // Mutating only chunk 1 (slot 300) leaves untouched chunks 0 and 10 shared.
+        arr_sparse.set_textures_sparse(&[(300, &tex_a), (255, &tex_b)]);
+        assert_eq!(arr_sparse.version().1, seq_before + 1);
+        assert_eq!(arr_sparse.changed_slots_since(seq_before), Some(vec![300]));
+        let (_, _, _, slots_mod, _, _) = arr_sparse.snapshot_with_revision();
+        assert!(sparse_slots.shares_chunk(&slots_mod, 0));
+        assert!(!sparse_slots.shares_chunk(&slots_mod, 1));
+        assert!(sparse_slots.shares_chunk(&slots_mod, 10));
+        assert_eq!(
+            slots_mod.get(300).expect("slot 300").image_view,
+            tex_a.sampled_view()
+        );
+    }
+
+    #[test]
+    fn texture_and_image_arrays_track_compact_buffer_ranges_and_formats() {
+        use crate::buffer::BufferRegistry;
+        use ryujinx_graphics_gal::{BufferRange, Format, Texture as _};
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let registry = Arc::new(BufferRegistry::default());
+        let handle = registry.create(&device, 4096).expect("buffer");
+        let img = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("image");
+        let buf_tex =
+            VulkanTexture::new_buffer_texture(Arc::clone(&device), Format::R32G32B32A32Float)
+                .with_buffer_registry(Arc::clone(&registry));
+        buf_tex.set_storage(BufferRange {
+            handle,
+            offset: 256,
+            size: 512,
+            write: false,
+        });
+
+        let tex_arr = VulkanTextureArray::new(16, false);
+        tex_arr.set_textures(0, &[&img, &buf_tex]);
+        let (_, _, tex_bufs, tex_slots, _, _) = tex_arr.snapshot_with_revision();
+        assert_eq!(
+            tex_bufs.as_ref(),
+            [super::ArrayBufferRange {
+                handle,
+                offset: 256,
+                len: 512,
+            }]
+            .as_slice()
+        );
+        let tslot = tex_slots.get(1).expect("buffer slot");
+        assert_eq!(tslot.buffer_offset, 256);
+        assert_eq!(tslot.buffer_len, 512);
+        assert_eq!(tslot.texel_format, vk::Format::R32G32B32A32_SFLOAT);
+
+        // Overwriting the buffer slot with an ordinary image clears `buffer_slots`.
+        tex_arr.set_textures(1, &[&img]);
+        assert!(tex_arr.snapshot_with_revision().2.is_empty());
+
+        let img_arr = VulkanImageArray::new(16, false);
+        img_arr.set_images(0, &[&img, &buf_tex]);
+        let (_, _, img_bufs, img_slots, _) = img_arr.snapshot_arc_with_images();
+        assert_eq!(
+            img_bufs.as_ref(),
+            [super::ArrayBufferRange {
+                handle,
+                offset: 256,
+                len: 512,
+            }]
+            .as_slice()
+        );
+        let islot = img_slots.get(&1).expect("image buffer slot");
+        assert_eq!(islot.buffer_offset, 256);
+        assert_eq!(islot.buffer_len, 512);
+        assert_eq!(islot.texel_format, vk::Format::R32G32B32A32_SFLOAT);
+
+        img_arr.set_images(1, &[&img]);
+        assert!(img_arr.snapshot_arc_with_images().2.is_empty());
+
+        drop(buf_tex);
+        registry.delete(&device, handle);
+        device.flush_and_wait().expect("drain");
     }
 }

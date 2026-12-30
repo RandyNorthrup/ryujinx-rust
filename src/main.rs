@@ -26,6 +26,7 @@ mod gui;
 mod locale;
 mod save_manager;
 mod test_harness;
+mod updater;
 mod window;
 
 fn main() -> anyhow::Result<()> {

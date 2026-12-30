@@ -170,6 +170,13 @@ impl PerformanceCounter {
     /// core is stalled inside Cranelift codegen.
     #[must_use]
     pub fn guest_elapsed_nanoseconds() -> u64 {
+        let seq0 = JIT_CLOCK_SEQ.load(Ordering::Acquire);
+        if seq0 == 0 && SPEED_MULT_X1000.load(Ordering::Acquire) == 1000 {
+            let now = Self::elapsed_nanoseconds();
+            if JIT_CLOCK_SEQ.load(Ordering::Acquire) == 0 {
+                return now;
+            }
+        }
         loop {
             let seq1 = JIT_CLOCK_SEQ.load(Ordering::Acquire);
             if (seq1 & 1) != 0 {
@@ -287,12 +294,26 @@ impl PerformanceCounter {
     }
 
     /// Converts guest-virtual nanoseconds to system counter ticks at `freq_hz`.
+    #[inline]
     #[must_use]
     pub fn ticks_from_nanoseconds(ns: u64, freq_hz: u64) -> u64 {
-        u64::try_from(
-            u128::from(ns).saturating_mul(u128::from(freq_hz)) / u128::from(Self::NANOS_PER_SECOND),
-        )
-        .unwrap_or(u64::MAX)
+        match freq_hz {
+            // Switch 2 (31.25 MHz): 31_250_000 / 1_000_000_000 == 1 / 32 exactly.
+            SWITCH2_CNTFRQ_HZ => ns >> 5,
+            // Switch 1 (19.2 MHz): 19_200_000 / 1_000_000_000 == 12 / 625 exactly.
+            // Split `ns = 625 * q + r` so both divisions use 64-bit magic
+            // multiply-shift (zero `div` / `__udivti3`) and stay exact for all `u64`.
+            SWITCH_CNTFRQ_HZ => {
+                let q = ns / 625;
+                let r = ns - q * 625;
+                q * 12 + (r * 12) / 625
+            }
+            _ => u64::try_from(
+                u128::from(ns).saturating_mul(u128::from(freq_hz))
+                    / u128::from(Self::NANOS_PER_SECOND),
+            )
+            .unwrap_or(u64::MAX),
+        }
     }
 
     /// Unified monotonic Switch system counter (`19.2 MHz` on Switch 1, `31.25 MHz`
@@ -521,11 +542,50 @@ pub mod perf_prof {
         pub vk_rpe_buf_cp: u64,
         /// `end_render_pass` caused by command buffer flush / present / one-time submit.
         pub vk_rpe_flush: u64,
+        /// `end_render_pass` caused by mid-pass image layout transitions.
+        pub vk_rpe_lay: u64,
         /// `end_render_pass` caused by miscellaneous operations.
         pub vk_rpe_other: u64,
         /// Count of clears coalesced/executed via `LOAD_OP_CLEAR`.
         pub vk_rp_fast_clears: u64,
+        /// Time spent in subchannel-1 (Compute) macro execution (ns).
+        pub gpu_m_sub1_ns: u64,
+        /// Time spent in BDA sync (`restore_evicted` + `prepare_bda_sync` + `sync_bda_page_table`) (ns).
+        pub gpu_m_bda_ns: u64,
+        /// Time spent in `StateUpdater::update_storage_buffers` (ns).
+        pub gpu_m_ssbo_ns: u64,
+        /// Time spent in post-group and post-texture shader/RT reloads (ns).
+        pub gpu_m_post_ns: u64,
+        /// Time spent in draw conditional-render checks and draw dispatch (ns).
+        pub gpu_m_draw_ns: u64,
+        /// Number of synchronous `BatchStream::invoke` round-trips to the GAL render thread.
+        pub gal_m_invk_cnt: u64,
+        /// Time spent blocked inside `BatchStream::invoke` (ns).
+        pub gal_m_invk_ns: u64,
+        /// Per-callsite `BatchStream::invoke_tagged` round-trip counts.
+        pub gal_invk_site_cnt: [u64; GAL_INVK_SITE_COUNT],
+        /// Per-callsite `BatchStream::invoke_tagged` blocked durations (ns).
+        pub gal_invk_site_ns: [u64; GAL_INVK_SITE_COUNT],
     }
+
+    /// Number of distinct `BatchStream::invoke_tagged` callsite buckets.
+    pub const GAL_INVK_SITE_COUNT: usize = 12;
+
+    /// Human-readable labels for each `BatchStream::invoke_tagged` callsite bucket.
+    pub const GAL_INVK_SITE_NAMES: [&str; GAL_INVK_SITE_COUNT] = [
+        "other",
+        "tex_get_data",
+        "counter_flush",
+        "counter_reserve",
+        "get_bda",
+        "create_buf_sparse",
+        "get_buf_data",
+        "get_stream_ptr",
+        "create_view",
+        "prog_link",
+        "create_res",
+        "sync_flush",
+    ];
 
     static SHADER_TRANSLATE_NS: AtomicU64 = AtomicU64::new(0);
     static SHADER_TRANSLATE_CNT: AtomicU64 = AtomicU64::new(0);
@@ -595,8 +655,20 @@ pub mod perf_prof {
     static VK_RPE_TEX_UP: AtomicU64 = AtomicU64::new(0);
     static VK_RPE_BUF_CP: AtomicU64 = AtomicU64::new(0);
     static VK_RPE_FLUSH: AtomicU64 = AtomicU64::new(0);
+    static VK_RPE_LAY: AtomicU64 = AtomicU64::new(0);
     static VK_RPE_OTHER: AtomicU64 = AtomicU64::new(0);
     static VK_RP_FAST_CLEARS: AtomicU64 = AtomicU64::new(0);
+    static GPU_M_SUB1_NS: AtomicU64 = AtomicU64::new(0);
+    static GPU_M_BDA_NS: AtomicU64 = AtomicU64::new(0);
+    static GPU_M_SSBO_NS: AtomicU64 = AtomicU64::new(0);
+    static GPU_M_POST_NS: AtomicU64 = AtomicU64::new(0);
+    static GPU_M_DRAW_NS: AtomicU64 = AtomicU64::new(0);
+    static GAL_M_INVK_CNT: AtomicU64 = AtomicU64::new(0);
+    static GAL_M_INVK_NS: AtomicU64 = AtomicU64::new(0);
+    static GAL_INVK_SITE_CNT: [AtomicU64; GAL_INVK_SITE_COUNT] =
+        [const { AtomicU64::new(0) }; GAL_INVK_SITE_COUNT];
+    static GAL_INVK_SITE_NS: [AtomicU64; GAL_INVK_SITE_COUNT] =
+        [const { AtomicU64::new(0) }; GAL_INVK_SITE_COUNT];
 
     /// Returns `true` when `RYUJINX_PERF_PROFILE` is set in the environment.
     #[inline]
@@ -869,8 +941,60 @@ pub mod perf_prof {
         VK_RP_FAST_CLEARS.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record subchannel-1 (Compute) macro execution duration (`ns`).
+    #[inline]
+    pub fn record_gpu_m_sub1(ns: u64) {
+        GPU_M_SUB1_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Record BDA sync duration (`ns`).
+    #[inline]
+    pub fn record_gpu_m_bda(ns: u64) {
+        GPU_M_BDA_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Record `StateUpdater::update_storage_buffers` duration (`ns`).
+    #[inline]
+    pub fn record_gpu_m_ssbo(ns: u64) {
+        GPU_M_SSBO_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Record post-group / post-texture shader and RT reload duration (`ns`).
+    #[inline]
+    pub fn record_gpu_m_post(ns: u64) {
+        GPU_M_POST_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Record draw conditional-render check and draw dispatch duration (`ns`).
+    #[inline]
+    pub fn record_gpu_m_draw(ns: u64) {
+        GPU_M_DRAW_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Record a synchronous `BatchStream::invoke` round-trip duration (`ns`).
+    #[inline]
+    pub fn record_gal_m_invk(ns: u64) {
+        record_gal_m_invk_site(0, ns);
+    }
+
+    /// Record a synchronous `BatchStream::invoke_tagged` round-trip duration (`ns`)
+    /// attributed to callsite bucket `site` (`0..GAL_INVK_SITE_COUNT`, clamping
+    /// out-of-range ids to `0`).
+    #[inline]
+    pub fn record_gal_m_invk_site(site: u8, ns: u64) {
+        GAL_M_INVK_CNT.fetch_add(1, Ordering::Relaxed);
+        GAL_M_INVK_NS.fetch_add(ns, Ordering::Relaxed);
+        let idx = if usize::from(site) < GAL_INVK_SITE_COUNT {
+            usize::from(site)
+        } else {
+            0
+        };
+        GAL_INVK_SITE_CNT[idx].fetch_add(1, Ordering::Relaxed);
+        GAL_INVK_SITE_NS[idx].fetch_add(ns, Ordering::Relaxed);
+    }
+
     /// Record an `end_render_pass` reason
-    /// (`0=rt, 1=buf, 2=cond, 3=comp, 4=batched, 5=mirror, 6=query, 7=tex_up, 8=buf_cp, 9=flush, 10=other`).
+    /// (`0=rt, 1=buf, 2=cond, 3=comp, 4=batched, 5=mirror, 6=query, 7=tex_up, 8=buf_cp, 9=flush, 10=other, 11=layout`).
     #[inline]
     pub fn record_vk_rpe_reason(reason: u8) {
         match reason {
@@ -884,6 +1008,7 @@ pub mod perf_prof {
             7 => VK_RPE_TEX_UP.fetch_add(1, Ordering::Relaxed),
             8 => VK_RPE_BUF_CP.fetch_add(1, Ordering::Relaxed),
             9 => VK_RPE_FLUSH.fetch_add(1, Ordering::Relaxed),
+            11 => VK_RPE_LAY.fetch_add(1, Ordering::Relaxed),
             _ => VK_RPE_OTHER.fetch_add(1, Ordering::Relaxed),
         };
     }
@@ -960,8 +1085,20 @@ pub mod perf_prof {
             vk_rpe_tex_up: VK_RPE_TEX_UP.load(Ordering::Relaxed),
             vk_rpe_buf_cp: VK_RPE_BUF_CP.load(Ordering::Relaxed),
             vk_rpe_flush: VK_RPE_FLUSH.load(Ordering::Relaxed),
+            vk_rpe_lay: VK_RPE_LAY.load(Ordering::Relaxed),
             vk_rpe_other: VK_RPE_OTHER.load(Ordering::Relaxed),
             vk_rp_fast_clears: VK_RP_FAST_CLEARS.load(Ordering::Relaxed),
+            gpu_m_sub1_ns: GPU_M_SUB1_NS.load(Ordering::Relaxed),
+            gpu_m_bda_ns: GPU_M_BDA_NS.load(Ordering::Relaxed),
+            gpu_m_ssbo_ns: GPU_M_SSBO_NS.load(Ordering::Relaxed),
+            gpu_m_post_ns: GPU_M_POST_NS.load(Ordering::Relaxed),
+            gpu_m_draw_ns: GPU_M_DRAW_NS.load(Ordering::Relaxed),
+            gal_m_invk_cnt: GAL_M_INVK_CNT.load(Ordering::Relaxed),
+            gal_m_invk_ns: GAL_M_INVK_NS.load(Ordering::Relaxed),
+            gal_invk_site_cnt: std::array::from_fn(|i| {
+                GAL_INVK_SITE_CNT[i].load(Ordering::Relaxed)
+            }),
+            gal_invk_site_ns: std::array::from_fn(|i| GAL_INVK_SITE_NS[i].load(Ordering::Relaxed)),
         }
     }
 }
@@ -1099,5 +1236,80 @@ mod tests {
         PerformanceCounter::set_speed_multiplier(1.0);
         let t3 = PerformanceCounter::guest_elapsed_nanoseconds();
         assert!(t3 >= t2, "transition 2x -> 1x must be monotonic");
+    }
+
+    #[test]
+    fn ticks_from_nanoseconds_switch2_and_switch1_exact() {
+        let ref_ticks = |ns: u64, freq: u64| -> u64 {
+            u64::try_from(
+                u128::from(ns).saturating_mul(u128::from(freq))
+                    / u128::from(PerformanceCounter::NANOS_PER_SECOND),
+            )
+            .unwrap_or(u64::MAX)
+        };
+
+        let samples: &[u64] = &[
+            0,
+            1,
+            31,
+            32,
+            33,
+            52,
+            53,
+            63,
+            64,
+            624,
+            625,
+            626,
+            1_000,
+            1_000_000,
+            16_666_667,
+            1_000_000_000,
+            1_000_000_000_000,
+            (1u64 << 53) - 1,
+            (1u64 << 62) + 123_456_789,
+            u64::MAX - 624,
+            u64::MAX - 31,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+
+        for &ns in samples {
+            assert_eq!(
+                PerformanceCounter::ticks_from_nanoseconds(ns, SWITCH2_CNTFRQ_HZ),
+                ns >> 5,
+                "Switch 2 fast shift for ns={ns}"
+            );
+            assert_eq!(
+                PerformanceCounter::ticks_from_nanoseconds(ns, SWITCH2_CNTFRQ_HZ),
+                ref_ticks(ns, SWITCH2_CNTFRQ_HZ),
+                "Switch 2 exactness vs u128 for ns={ns}"
+            );
+            assert_eq!(
+                PerformanceCounter::ticks_from_nanoseconds(ns, SWITCH_CNTFRQ_HZ),
+                ref_ticks(ns, SWITCH_CNTFRQ_HZ),
+                "Switch 1 exactness vs u128 for ns={ns}"
+            );
+            assert_eq!(
+                PerformanceCounter::ticks_from_nanoseconds(ns, 24_000_000),
+                ref_ticks(ns, 24_000_000),
+                "generic frequency fallback for ns={ns}"
+            );
+        }
+
+        // Exhaustively verify all remainders modulo 625 around 0, 1s, and u64::MAX.
+        for base in [0u64, 1_000_000_000, u64::MAX - 1024] {
+            for off in 0..=625u64 {
+                let ns = base + off;
+                assert_eq!(
+                    PerformanceCounter::ticks_from_nanoseconds(ns, SWITCH2_CNTFRQ_HZ),
+                    ref_ticks(ns, SWITCH2_CNTFRQ_HZ)
+                );
+                assert_eq!(
+                    PerformanceCounter::ticks_from_nanoseconds(ns, SWITCH_CNTFRQ_HZ),
+                    ref_ticks(ns, SWITCH_CNTFRQ_HZ)
+                );
+            }
+        }
     }
 }

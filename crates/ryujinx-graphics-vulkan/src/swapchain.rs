@@ -19,13 +19,27 @@ use std::sync::Arc;
 use ash::vk;
 use ryujinx_graphics_gal::{ImageCrop, VSyncMode};
 
+use crate::checkpoints::CheckpointKind;
 use crate::device::{VulkanDevice, VulkanError};
 use crate::hud::{HUD_HEIGHT, HUD_WIDTH};
 use crate::shaders::{FXAA_VERT_SPV, PRESENT_BLIT_FRAG_SPV};
+use crate::texture::ImageLayoutCell;
 
 type SwapchainImageTargets = (Vec<vk::ImageView>, Vec<vk::Framebuffer>, Vec<vk::Semaphore>);
 
+/// Size of one HUD frame in RGBA8 bytes.
+const HUD_BYTES: usize = (HUD_WIDTH * HUD_HEIGHT * 4) as usize;
+
+/// Distance between the HUD staging buffer's frames. A multiple of the largest
+/// `nonCoherentAtomSize` Vulkan permits (256), so flushing one frame's range
+/// never touches a neighbour the GPU is reading.
+const HUD_STAGING_STRIDE: usize = HUD_BYTES.next_multiple_of(256);
+
 /// Lazy GPU texture + host-visible staging buffer for the in-window performance HUD.
+///
+/// The staging buffer holds one HUD frame per [`PresentResources::acquire_sems`]
+/// slot. A slot is only reused after its previous submission has retired, so the
+/// CPU never writes a frame the GPU may still be copying from.
 struct HudGpuResources {
     image: vk::Image,
     image_alloc: crate::memory::Allocation,
@@ -66,11 +80,10 @@ impl HudGpuResources {
                 return Err(e.into());
             }
         };
-        let byte_len = (HUD_WIDTH * HUD_HEIGHT * 4) as usize;
         let (staging_buf, staging_alloc) = match device.create_host_buffer(
-            byte_len,
+            HUD_STAGING_STRIDE * ACQUIRE_SEM_COUNT,
             vk::BufferUsageFlags::TRANSFER_SRC,
-            gpu_allocator::MemoryLocation::CpuToGpu,
+            device.host_buffer_location(),
         ) {
             Ok(b) => b,
             Err(e) => {
@@ -87,6 +100,19 @@ impl HudGpuResources {
             staging_buf,
             staging_alloc,
         })
+    }
+
+    /// Write `rgba` into the staging frame of `slot` and make it visible to the
+    /// GPU, returning its buffer offset. The slot's previous submission must have
+    /// retired.
+    fn write_staging(&mut self, device: &VulkanDevice, slot: usize, rgba: &[u8]) -> u64 {
+        let start = slot * HUD_STAGING_STRIDE;
+        if let Some(mapped) = self.staging_alloc.mapped_slice_mut() {
+            mapped[start..start + HUD_BYTES].copy_from_slice(&rgba[..HUD_BYTES]);
+        }
+        // No-op on `HOST_COHERENT` memory.
+        device.flush_allocation(&self.staging_alloc, start as u64, HUD_BYTES as u64);
+        start as u64
     }
 
     fn destroy(self, device: &VulkanDevice) {
@@ -522,6 +548,7 @@ pub struct VulkanSwapchain {
     images: Vec<vk::Image>,
     format: vk::Format,
     extent: vk::Extent2D,
+    present_mode: vk::PresentModeKHR,
     vsync_mode: VSyncMode,
     color_space_passthrough: bool,
     supports_storage: bool,
@@ -619,6 +646,7 @@ impl VulkanSwapchain {
                     images: built.images,
                     format: built.format,
                     extent: built.extent,
+                    present_mode: built.present_mode,
                     vsync_mode,
                     color_space_passthrough,
                     supports_storage: built.supports_storage,
@@ -691,6 +719,7 @@ impl VulkanSwapchain {
         self.images = built.images;
         self.format = built.format;
         self.extent = built.extent;
+        self.present_mode = built.present_mode;
         self.vsync_mode = vsync_mode;
         self.color_space_passthrough = color_space_passthrough;
         self.supports_storage = built.supports_storage;
@@ -789,6 +818,7 @@ impl VulkanSwapchain {
             images,
             format: surface_format.format,
             extent,
+            present_mode,
             supports_storage,
         })
     }
@@ -974,6 +1004,47 @@ impl VulkanSwapchain {
             source,
             source_view,
             source_layout,
+            1,
+            1,
+            vk::ImageLayout::GENERAL,
+            None,
+            src_extent,
+            regions,
+            linear_filter,
+            hud_rgba,
+            None,
+        )
+    }
+
+    /// Pipelined shader presentation synchronized with `source`'s tracked
+    /// [`ImageLayoutCell`], covering all backing subresources and leaving
+    /// `source` in `post_layout` (`SHADER_READ_ONLY_OPTIMAL` or `GENERAL`).
+    ///
+    /// # Errors
+    ///
+    /// [`VulkanError`] if acquisition, upload, submission, or present fails.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn present_view_cropped_with_hud_and_layout(
+        &mut self,
+        source: vk::Image,
+        source_view: vk::ImageView,
+        source_layout_cell: &ImageLayoutCell,
+        post_layout: vk::ImageLayout,
+        src_extent: vk::Extent2D,
+        crop: ImageCrop,
+        linear_filter: bool,
+        hud_rgba: Option<&[u8]>,
+    ) -> Result<u32, VulkanError> {
+        let regions = compute_present_regions(src_extent, self.extent, crop);
+        let (levels, layers) = source_layout_cell.backing_subresource_counts();
+        self.present_shader_inner(
+            source,
+            source_view,
+            source_layout_cell.get(),
+            levels,
+            layers,
+            post_layout,
+            Some(source_layout_cell),
             src_extent,
             regions,
             linear_filter,
@@ -1033,6 +1104,74 @@ impl VulkanSwapchain {
         linear_filter: bool,
         hud_rgba: Option<&[u8]>,
     ) -> Result<(u32, Vec<u8>), VulkanError> {
+        self.present_view_cropped_and_read_back_inner(
+            source,
+            source_view,
+            source_layout,
+            1,
+            1,
+            vk::ImageLayout::GENERAL,
+            None,
+            src_extent,
+            crop,
+            linear_filter,
+            hud_rgba,
+        )
+    }
+
+    /// Layout-aware shader-blit presentation with optional HUD overlay and
+    /// synchronous host readback of the final presented pixels.
+    ///
+    /// # Errors
+    ///
+    /// [`VulkanError`] if any step fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the host readback allocation is not mapped.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn present_view_cropped_and_read_back_with_hud_and_layout(
+        &mut self,
+        source: vk::Image,
+        source_view: vk::ImageView,
+        source_layout_cell: &ImageLayoutCell,
+        post_layout: vk::ImageLayout,
+        src_extent: vk::Extent2D,
+        crop: ImageCrop,
+        linear_filter: bool,
+        hud_rgba: Option<&[u8]>,
+    ) -> Result<(u32, Vec<u8>), VulkanError> {
+        let (levels, layers) = source_layout_cell.backing_subresource_counts();
+        self.present_view_cropped_and_read_back_inner(
+            source,
+            source_view,
+            source_layout_cell.get(),
+            levels,
+            layers,
+            post_layout,
+            Some(source_layout_cell),
+            src_extent,
+            crop,
+            linear_filter,
+            hud_rgba,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn present_view_cropped_and_read_back_inner(
+        &mut self,
+        source: vk::Image,
+        source_view: vk::ImageView,
+        source_layout: vk::ImageLayout,
+        source_levels: u32,
+        source_layers: u32,
+        post_layout: vk::ImageLayout,
+        source_layout_cell: Option<&ImageLayoutCell>,
+        src_extent: vk::Extent2D,
+        crop: ImageCrop,
+        linear_filter: bool,
+        hud_rgba: Option<&[u8]>,
+    ) -> Result<(u32, Vec<u8>), VulkanError> {
         let regions = compute_present_regions(src_extent, self.extent, crop);
         let byte_len = self.extent.width as usize * self.extent.height as usize * 4;
         let (readback, readback_alloc) = self.device.create_host_buffer(
@@ -1044,6 +1183,10 @@ impl VulkanSwapchain {
             source,
             source_view,
             source_layout,
+            source_levels,
+            source_layers,
+            post_layout,
+            source_layout_cell,
             src_extent,
             regions,
             linear_filter,
@@ -1072,34 +1215,21 @@ impl VulkanSwapchain {
         source: vk::Image,
         source_view: vk::ImageView,
         source_layout: vk::ImageLayout,
+        source_levels: u32,
+        source_layers: u32,
+        post_layout: vk::ImageLayout,
+        source_layout_cell: Option<&ImageLayoutCell>,
         src_extent: vk::Extent2D,
         regions: PresentRegions,
         linear_filter: bool,
         hud_rgba: Option<&[u8]>,
         readback: Option<vk::Buffer>,
     ) -> Result<u32, VulkanError> {
-        // Lazily initialize HUD GPU texture + staging buffer only when HUD is active.
-        let hud_expected = (HUD_WIDTH * HUD_HEIGHT * 4) as usize;
-        let hud_handles = if let Some(rgba) = hud_rgba.filter(|b| b.len() >= hud_expected) {
-            if self.present_res.hud_gpu.is_none() {
-                self.present_res.hud_gpu = Some(HudGpuResources::create(&self.device)?);
-            }
-            if let Some(ref mut hud_gpu) = self.present_res.hud_gpu {
-                if let Some(slice) = hud_gpu.staging_alloc.mapped_slice_mut() {
-                    slice[..hud_expected].copy_from_slice(&rgba[..hud_expected]);
-                }
-                Some((hud_gpu.image, hud_gpu.view, hud_gpu.staging_buf))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        // Flush pending frame rendering BEFORE acquiring the next swapchain
-        // image so all offscreen 3D render passes begin executing immediately
-        // on the GPU without waiting on `acquire_sem`, while the subsequent
-        // `submit_present_pass` submits only the lightweight present pass.
-        let _ = self.device.flush();
+        // Submit the frame's offscreen passes before acquiring, so they run while
+        // this thread waits for an image and never sit behind `acquire_sem`.
+        if flushes_before_acquire(self.present_mode) {
+            let _ = self.device.flush();
+        }
 
         let sem_slot = self.present_res.acquire_idx;
         let (acquire_sem, last_sub_id) = self.present_res.acquire_sems[sem_slot];
@@ -1108,6 +1238,20 @@ impl VulkanSwapchain {
         if last_sub_id != 0 {
             self.device.wait_submission(last_sub_id)?;
         }
+
+        // Lazily initialize HUD GPU texture + staging buffer only when HUD is active.
+        // The wait above also retired the last copy out of this slot's staging frame.
+        let hud_handles = if let Some(rgba) = hud_rgba.filter(|b| b.len() >= HUD_BYTES) {
+            let hud_gpu = match self.present_res.hud_gpu.take() {
+                Some(hud_gpu) => hud_gpu,
+                None => HudGpuResources::create(&self.device)?,
+            };
+            let hud_gpu = self.present_res.hud_gpu.insert(hud_gpu);
+            let offset = hud_gpu.write_staging(&self.device, sem_slot, rgba);
+            Some((hud_gpu.image, hud_gpu.view, hud_gpu.staging_buf, offset))
+        } else {
+            None
+        };
 
         // SAFETY: `acquire_sem` is unsignaled and unused by any in-flight work.
         let (index, _suboptimal) = unsafe {
@@ -1162,6 +1306,18 @@ impl VulkanSwapchain {
         let wait_sems = [acquire_sem];
         let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
         let signal_sems = [render_finished_sem];
+        let effective_post_layout = if post_layout == vk::ImageLayout::UNDEFINED {
+            vk::ImageLayout::GENERAL
+        } else {
+            post_layout
+        };
+        let sample_layout = if crate::texture::PERSISTENT_OPTIMAL_LAYOUTS_ACTIVE
+            && effective_post_layout == vk::ImageLayout::GENERAL
+        {
+            vk::ImageLayout::GENERAL
+        } else {
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        };
 
         let sub_id = self.device.submit_present_pass(
             set_layout,
@@ -1173,7 +1329,7 @@ impl VulkanSwapchain {
                 let img_info = vk::DescriptorImageInfo::default()
                     .sampler(sampler)
                     .image_view(source_view)
-                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                    .image_layout(sample_layout);
                 let img_infos = [img_info];
                 let write = vk::WriteDescriptorSet::default()
                     .dst_set(ds)
@@ -1183,7 +1339,7 @@ impl VulkanSwapchain {
                 // SAFETY: `ds` was freshly allocated from this slot's pool and `source_view` is live.
                 unsafe { dev.update_descriptor_sets(&[write], &[]) };
 
-                if let (Some((hud_img, hud_view, hud_staging)), Some(hud_ds)) =
+                if let (Some((hud_img, hud_view, hud_staging, hud_offset)), Some(hud_ds)) =
                     (hud_handles, hud_ds_opt)
                 {
                     let hud_img_info = vk::DescriptorImageInfo::default()
@@ -1196,22 +1352,26 @@ impl VulkanSwapchain {
                         .dst_binding(0)
                         .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                         .image_info(&hud_infos);
-                    // SAFETY: `hud_ds` and `hud_view` are live; `hud_staging` holds HUD RGBA8 bytes.
+                    // SAFETY: `hud_ds` and `hud_view` are live; `hud_staging` holds HUD
+                    // RGBA8 bytes at `hud_offset`.
                     unsafe {
                         dev.update_descriptor_sets(&[hud_write], &[]);
+                        // The previous frame may still be sampling the image.
                         barrier_stage(
                             dev,
                             cmd,
                             hud_img,
                             vk::ImageLayout::UNDEFINED,
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                            vk::PipelineStageFlags::TOP_OF_PIPE,
+                            1,
+                            1,
+                            vk::PipelineStageFlags::FRAGMENT_SHADER,
                             vk::PipelineStageFlags::TRANSFER,
                             vk::AccessFlags::empty(),
                             vk::AccessFlags::TRANSFER_WRITE,
                         );
                         let copy = vk::BufferImageCopy::default()
-                            .buffer_offset(0)
+                            .buffer_offset(hud_offset)
                             .buffer_row_length(0)
                             .buffer_image_height(0)
                             .image_subresource(vk::ImageSubresourceLayers {
@@ -1225,6 +1385,7 @@ impl VulkanSwapchain {
                                 height: HUD_HEIGHT,
                                 depth: 1,
                             });
+                        self.device.checkpoint(cmd, CheckpointKind::Copy, 0);
                         dev.cmd_copy_buffer_to_image(
                             cmd,
                             hud_staging,
@@ -1238,6 +1399,8 @@ impl VulkanSwapchain {
                             hud_img,
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            1,
+                            1,
                             vk::PipelineStageFlags::TRANSFER,
                             vk::PipelineStageFlags::FRAGMENT_SHADER,
                             vk::AccessFlags::TRANSFER_WRITE,
@@ -1246,7 +1409,24 @@ impl VulkanSwapchain {
                     }
                 }
 
-                // Transition source image to SHADER_READ_ONLY_OPTIMAL for fragment sampling.
+                // Transition source image to `sample_layout` for fragment sampling.
+                let present_src_stages = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::COMPUTE_SHADER
+                    | vk::PipelineStageFlags::TRANSFER;
+                let (pre_src_stage, pre_src_access) = if source_layout == vk::ImageLayout::UNDEFINED
+                {
+                    (
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        vk::AccessFlags::empty(),
+                    )
+                } else {
+                    (
+                        present_src_stages,
+                        vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                            | vk::AccessFlags::TRANSFER_WRITE
+                            | vk::AccessFlags::SHADER_WRITE,
+                    )
+                };
                 // SAFETY: `cmd` is recording outside any render pass.
                 unsafe {
                     barrier_stage(
@@ -1254,12 +1434,12 @@ impl VulkanSwapchain {
                         cmd,
                         source,
                         source_layout,
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        sample_layout,
+                        source_levels,
+                        source_layers,
+                        pre_src_stage,
                         vk::PipelineStageFlags::FRAGMENT_SHADER,
-                        vk::AccessFlags::COLOR_ATTACHMENT_WRITE
-                            | vk::AccessFlags::TRANSFER_WRITE
-                            | vk::AccessFlags::SHADER_WRITE,
+                        pre_src_access,
                         vk::AccessFlags::SHADER_READ,
                     );
                 }
@@ -1293,6 +1473,7 @@ impl VulkanSwapchain {
 
                 // SAFETY: valid render pass, framebuffer, pipeline, descriptor set, and push constants.
                 unsafe {
+                    self.device.checkpoint(cmd, CheckpointKind::RenderPass, 0);
                     dev.cmd_begin_render_pass(cmd, &rp_begin, vk::SubpassContents::INLINE);
                     dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
                     dev.cmd_bind_descriptor_sets(
@@ -1353,21 +1534,28 @@ impl VulkanSwapchain {
 
                     dev.cmd_end_render_pass(cmd);
 
-                    // Restore `source` back to GENERAL for subsequent draws/uploads.
-                    barrier_stage(
-                        dev,
-                        cmd,
-                        source,
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                        vk::ImageLayout::GENERAL,
-                        vk::PipelineStageFlags::FRAGMENT_SHADER,
-                        vk::PipelineStageFlags::ALL_COMMANDS,
-                        vk::AccessFlags::SHADER_READ,
-                        vk::AccessFlags::COLOR_ATTACHMENT_WRITE
-                            | vk::AccessFlags::TRANSFER_WRITE
-                            | vk::AccessFlags::SHADER_WRITE
-                            | vk::AccessFlags::SHADER_READ,
-                    );
+                    // Restore `source` to `effective_post_layout` only when it
+                    // differs from `sample_layout` (zero post-present barrier
+                    // when persistent optimal layouts keep the image in
+                    // `SHADER_READ_ONLY_OPTIMAL` or `GENERAL`).
+                    if sample_layout != effective_post_layout {
+                        barrier_stage(
+                            dev,
+                            cmd,
+                            source,
+                            sample_layout,
+                            effective_post_layout,
+                            source_levels,
+                            source_layers,
+                            vk::PipelineStageFlags::FRAGMENT_SHADER,
+                            present_src_stages,
+                            vk::AccessFlags::empty(),
+                            vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                                | vk::AccessFlags::TRANSFER_WRITE
+                                | vk::AccessFlags::SHADER_WRITE
+                                | vk::AccessFlags::SHADER_READ,
+                        );
+                    }
 
                     if let Some(rb) = readback {
                         barrier(
@@ -1396,6 +1584,13 @@ impl VulkanSwapchain {
             },
         )?;
 
+        // Update tracked layout immediately after the present pass is submitted
+        // (before `queue_present`, which may return `OUT_OF_DATE`/`SUBOPTIMAL`
+        // and trigger a recreate+retry that must observe the transitioned layout).
+        if let Some(cell) = source_layout_cell {
+            cell.set(effective_post_layout);
+        }
+
         self.present_res.acquire_sems[sem_slot].1 = sub_id.unwrap_or(0);
         self.present_res.acquire_idx = (sem_slot + 1) % ACQUIRE_SEM_COUNT;
 
@@ -1405,12 +1600,20 @@ impl VulkanSwapchain {
             .wait_semaphores(&signal_sems)
             .swapchains(&swapchains)
             .image_indices(&indices);
-        // SAFETY: `render_finished_sem` is signaled by the submitted present pass
-        // once the swapchain image reaches `PRESENT_SRC_KHR`.
-        unsafe {
-            self.swapchain_fn
-                .queue_present(self.device.queue(), &present_info)
-        }?;
+        let present_res = {
+            // Serialize `vkQueuePresentKHR` with all `vkQueueSubmit` / `vkQueueBindSparse`
+            // callers (`VUID-vkQueuePresentKHR-queue-00062`), including cross-thread
+            // `wait_sync` flushes.
+            let _rec = self.device.recorder();
+            // SAFETY: `render_finished_sem` is signaled by the submitted present pass
+            // once the swapchain image reaches `PRESENT_SRC_KHR`, and `_rec` enforces
+            // exclusive external synchronization on `self.device.queue()`.
+            unsafe {
+                self.swapchain_fn
+                    .queue_present(self.device.queue(), &present_info)
+            }
+        };
+        present_res.inspect_err(|&err| self.device.note_device_lost(err, "queue_present"))?;
 
         // Only stall on the host when an explicit screenshot readback was requested.
         if readback.is_some() {
@@ -1489,6 +1692,13 @@ impl VulkanSwapchain {
 
         let target = self.images[index as usize];
         let extent = self.extent;
+        let post_layout = if crate::texture::PERSISTENT_OPTIMAL_LAYOUTS_ACTIVE
+            && source_layout != vk::ImageLayout::UNDEFINED
+        {
+            source_layout
+        } else {
+            vk::ImageLayout::GENERAL
+        };
         let submit = self.device.one_time_submit(|cmd| {
             // SAFETY: single-threaded recording on a valid command buffer.
             unsafe {
@@ -1497,6 +1707,7 @@ impl VulkanSwapchain {
                     cmd,
                     source,
                     source_layout,
+                    post_layout,
                     target,
                     extent,
                     mode,
@@ -1513,11 +1724,20 @@ impl VulkanSwapchain {
         let present_info = vk::PresentInfoKHR::default()
             .swapchains(&swapchains)
             .image_indices(&indices);
-        // SAFETY: the swapchain image is in PRESENT_SRC and the queue is idle.
-        unsafe {
-            self.swapchain_fn
-                .queue_present(self.device.queue(), &present_info)
-        }?;
+        let present_res = {
+            // Serialize `vkQueuePresentKHR` with all `vkQueueSubmit` / `vkQueueBindSparse`
+            // callers (`VUID-vkQueuePresentKHR-queue-00062`), including cross-thread
+            // `wait_sync` flushes.
+            let _rec = self.device.recorder();
+            // SAFETY: the swapchain image is in PRESENT_SRC, the submit fence
+            // signaled, and `_rec` enforces exclusive external synchronization
+            // on `self.device.queue()`.
+            unsafe {
+                self.swapchain_fn
+                    .queue_present(self.device.queue(), &present_info)
+            }
+        };
+        present_res.inspect_err(|&err| self.device.note_device_lost(err, "queue_present"))?;
         Ok(index)
     }
 }
@@ -1528,6 +1748,7 @@ unsafe fn record_present_transfer(
     cmd: vk::CommandBuffer,
     source: vk::Image,
     source_layout: vk::ImageLayout,
+    source_post_layout: vk::ImageLayout,
     target: vk::Image,
     extent: vk::Extent2D,
     mode: TransferMode,
@@ -1625,14 +1846,14 @@ unsafe fn record_present_transfer(
                 );
             }
         }
-        // Restore `source` back to GENERAL so subsequent render passes and
-        // sampled descriptors find it in the expected layout.
+        // Restore `source` to `source_post_layout` so subsequent render passes
+        // and sampled descriptors observe its tracked layout.
         barrier(
             device,
             cmd,
             source,
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-            vk::ImageLayout::GENERAL,
+            source_post_layout,
         );
         if let Some(readback) = readback {
             barrier(
@@ -1691,6 +1912,8 @@ unsafe fn barrier_stage(
     image: vk::Image,
     old: vk::ImageLayout,
     new: vk::ImageLayout,
+    level_count: u32,
+    layer_count: u32,
     src_stage: vk::PipelineStageFlags,
     dst_stage: vk::PipelineStageFlags,
     src_access: vk::AccessFlags,
@@ -1698,8 +1921,15 @@ unsafe fn barrier_stage(
 ) {
     let subresource = vk::ImageSubresourceRange::default()
         .aspect_mask(vk::ImageAspectFlags::COLOR)
-        .level_count(1)
-        .layer_count(1);
+        .base_mip_level(0)
+        .level_count(level_count.max(1))
+        .base_array_layer(0)
+        .layer_count(layer_count.max(1));
+    let effective_src_access = if old == vk::ImageLayout::UNDEFINED {
+        vk::AccessFlags::empty()
+    } else {
+        src_access
+    };
     let b = vk::ImageMemoryBarrier::default()
         .old_layout(old)
         .new_layout(new)
@@ -1707,7 +1937,7 @@ unsafe fn barrier_stage(
         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
         .image(image)
         .subresource_range(subresource)
-        .src_access_mask(src_access)
+        .src_access_mask(effective_src_access)
         .dst_access_mask(dst_access);
     // SAFETY: caller guarantees `cmd` is recording outside a render pass and `image` is valid.
     unsafe {
@@ -1728,6 +1958,7 @@ struct BuiltSwapchain {
     images: Vec<vk::Image>,
     format: vk::Format,
     extent: vk::Extent2D,
+    present_mode: vk::PresentModeKHR,
     supports_storage: bool,
 }
 
@@ -1837,6 +2068,14 @@ fn choose_present_mode(
     }
 }
 
+/// Whether to submit recorded work before `vkAcquireNextImageKHR`. The present
+/// pass waits for the acquired image, and anything folded into its submission
+/// waits along with it, however many images the swapchain has. `IMMEDIATE` never
+/// waits for one, so it keeps the single submission.
+fn flushes_before_acquire(present_mode: vk::PresentModeKHR) -> bool {
+    present_mode != vk::PresentModeKHR::IMMEDIATE
+}
+
 /// Resolve the swapchain extent, honouring a fixed surface extent when set.
 fn choose_extent(caps: &vk::SurfaceCapabilitiesKHR, width: u32, height: u32) -> vk::Extent2D {
     if caps.current_extent.width != u32::MAX {
@@ -1890,6 +2129,17 @@ unsafe fn barrier(
     old: vk::ImageLayout,
     new: vk::ImageLayout,
 ) {
+    let (src_stage, src_access) = if old == vk::ImageLayout::UNDEFINED {
+        (
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::AccessFlags::empty(),
+        )
+    } else {
+        (
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::AccessFlags::MEMORY_WRITE,
+        )
+    };
     let barrier = vk::ImageMemoryBarrier::default()
         .old_layout(old)
         .new_layout(new)
@@ -1902,13 +2152,13 @@ unsafe fn barrier(
                 .level_count(1)
                 .layer_count(1),
         )
-        .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+        .src_access_mask(src_access)
         .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
     // SAFETY: per the contract, `cmd` is recording on `device`.
     unsafe {
         device.cmd_pipeline_barrier(
             cmd,
-            vk::PipelineStageFlags::ALL_COMMANDS,
+            src_stage,
             vk::PipelineStageFlags::ALL_COMMANDS,
             vk::DependencyFlags::empty(),
             &[],
@@ -1920,8 +2170,12 @@ unsafe fn barrier(
 
 #[cfg(test)]
 mod tests {
-    use super::{VulkanSwapchain, compute_present_regions};
+    use super::{
+        ACQUIRE_SEM_COUNT, HUD_BYTES, HUD_STAGING_STRIDE, HudGpuResources, VulkanSwapchain,
+        compute_present_regions, flushes_before_acquire,
+    };
     use crate::device::VulkanDevice;
+    use crate::texture::VulkanTexture;
     use ash::vk;
     use ryujinx_graphics_gal::ImageCrop;
     use std::sync::Arc;
@@ -2146,7 +2400,6 @@ mod tests {
 
     #[test]
     fn shader_present_preserves_srgb_bytes_and_letterboxes() {
-        use crate::texture::VulkanTexture;
         use ryujinx_graphics_gal::{
             DepthStencilMode, Format, SwizzleComponent, Target, TextureCreateInfo,
         };
@@ -2236,5 +2489,190 @@ mod tests {
             [128, 128, 128, 255],
             "sRGB guest framebuffer must NOT be double-linearized and alpha must clear to 255"
         );
+    }
+
+    #[test]
+    fn flushes_before_acquire_unless_presenting_immediately() {
+        for mode in [
+            vk::PresentModeKHR::FIFO,
+            vk::PresentModeKHR::FIFO_RELAXED,
+            vk::PresentModeKHR::MAILBOX,
+        ] {
+            assert!(flushes_before_acquire(mode), "{mode:?}");
+        }
+        assert!(!flushes_before_acquire(vk::PresentModeKHR::IMMEDIATE));
+    }
+
+    /// Presents the source stretched over the whole swapchain image.
+    const WHOLE_IMAGE: ImageCrop = ImageCrop {
+        left: 0,
+        right: 0,
+        top: 0,
+        bottom: 0,
+        flip_x: false,
+        flip_y: false,
+        is_stretched: true,
+        aspect_ratio_x: 1.0,
+        aspect_ratio_y: 1.0,
+    };
+
+    /// A headless swapchain and a 32x16 black texture to present, or `None` if
+    /// the host cannot create them.
+    fn headless_presenter(
+        width: u32,
+        height: u32,
+    ) -> Option<(Arc<VulkanDevice>, VulkanSwapchain, VulkanTexture)> {
+        use ryujinx_graphics_gal::{
+            DepthStencilMode, Format, SwizzleComponent, Target, TextureCreateInfo,
+        };
+
+        let device = VulkanDevice::new_present_capable()
+            .ok()
+            .filter(|d| d.swapchain_supported() && d.headless_surface_supported())
+            .map(Arc::new);
+        let presenter = device.and_then(|device| {
+            let swapchain = VulkanSwapchain::new(Arc::clone(&device), width, height).ok()?;
+            let info = TextureCreateInfo {
+                width: 32,
+                height: 16,
+                depth: 1,
+                levels: 1,
+                samples: 1,
+                block_width: 1,
+                block_height: 1,
+                bytes_per_pixel: 4,
+                format: Format::R8G8B8A8Unorm,
+                depth_stencil_mode: DepthStencilMode::Depth,
+                target: Target::Texture2D,
+                swizzle_r: SwizzleComponent::Red,
+                swizzle_g: SwizzleComponent::Green,
+                swizzle_b: SwizzleComponent::Blue,
+                swizzle_a: SwizzleComponent::Alpha,
+            };
+            let tex = VulkanTexture::from_create_info(Arc::clone(&device), &info).ok()?;
+            tex.upload(&[0u8; 32 * 16 * 4]).ok()?;
+            Some((device, swapchain, tex))
+        });
+        if presenter.is_none() {
+            eprintln!("skipping: headless presentation unavailable");
+        }
+        presenter
+    }
+
+    fn present_with_hud(swapchain: &mut VulkanSwapchain, tex: &VulkanTexture, hud: Option<&[u8]>) {
+        let extent = vk::Extent2D {
+            width: 32,
+            height: 16,
+        };
+        let view = tex.present_view().expect("present_view");
+        swapchain
+            .present_view_cropped_with_hud(
+                tex.image(),
+                view,
+                tex.current_layout(),
+                extent,
+                WHOLE_IMAGE,
+                false,
+                hud,
+            )
+            .expect("present");
+    }
+
+    #[test]
+    fn offscreen_work_is_submitted_apart_from_the_present_pass() {
+        let Some((device, mut swapchain, tex)) = headless_presenter(64, 64) else {
+            return;
+        };
+        assert!(swapchain.images.len() >= 3, "{}", swapchain.images.len());
+
+        // Submissions made by presenting while offscreen work is still recorded.
+        let mut submissions = |mode| {
+            swapchain.present_mode = mode;
+            tex.upload(&[0u8; 32 * 16 * 4]).expect("upload");
+            let before = device.current_submission_id_fast();
+            present_with_hud(&mut swapchain, &tex, None);
+            device.current_submission_id_fast() - before
+        };
+        assert_eq!(submissions(vk::PresentModeKHR::FIFO), 2);
+        assert_eq!(submissions(vk::PresentModeKHR::MAILBOX), 2);
+        assert_eq!(submissions(vk::PresentModeKHR::IMMEDIATE), 1);
+    }
+
+    /// An opaque gray HUD frame.
+    fn hud_frame(level: u8) -> Vec<u8> {
+        [level, level, level, 255].repeat(HUD_BYTES / 4)
+    }
+
+    #[test]
+    fn hud_staging_frames_are_separate_and_flushable() {
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let mut hud = HudGpuResources::create(&device).expect("HUD resources");
+        for slot in 0..ACQUIRE_SEM_COUNT {
+            let level = u8::try_from(slot + 1).unwrap();
+            let offset = hud.write_staging(&device, slot, &hud_frame(level));
+            assert_eq!(offset, (slot * HUD_STAGING_STRIDE) as u64);
+            // Frames share no `nonCoherentAtomSize` (at most 256 bytes) unit.
+            assert_eq!(offset % 256, 0);
+        }
+        let mapped = hud.staging_alloc.mapped_slice().expect("host visible");
+        for slot in 0..ACQUIRE_SEM_COUNT {
+            let frame = &mapped[slot * HUD_STAGING_STRIDE..][..HUD_BYTES];
+            assert!(
+                frame == hud_frame(u8::try_from(slot + 1).unwrap()),
+                "{slot}"
+            );
+        }
+        hud.destroy(&device);
+    }
+
+    #[test]
+    fn hud_frames_in_flight_are_not_overwritten() {
+        let Some((_, mut swapchain, tex)) = headless_presenter(512, 256) else {
+            return;
+        };
+
+        // Without readback nothing waits for these, so up to three are in flight.
+        for level in 1..=5u8 {
+            present_with_hud(&mut swapchain, &tex, Some(&hud_frame(level * 20)));
+        }
+        let staged: Vec<u8> = {
+            let hud = swapchain.present_res.hud_gpu.as_ref().expect("HUD in use");
+            let mapped = hud.staging_alloc.mapped_slice().expect("host visible");
+            (0..ACQUIRE_SEM_COUNT)
+                .map(|slot| {
+                    let frame = &mapped[slot * HUD_STAGING_STRIDE..][..HUD_BYTES];
+                    assert!(frame.iter().step_by(4).all(|&b| b == frame[0]), "torn");
+                    frame[0]
+                })
+                .collect()
+        };
+        assert_eq!(staged, [80, 100, 60], "the last three frames, one per slot");
+        // Every slot tracks the submission that reads its staging frame.
+        let subs = swapchain.present_res.acquire_sems.map(|(_, sub)| sub);
+        assert!(subs[2] > 0 && subs[2] < subs[0] && subs[0] < subs[1]);
+
+        // Each frame shows its own HUD contents, whichever slot carries it.
+        for level in [40u8, 90, 140, 190] {
+            let view = tex.present_view().expect("present_view");
+            let (_, pixels) = swapchain
+                .present_view_cropped_and_read_back_with_hud(
+                    tex.image(),
+                    view,
+                    tex.current_layout(),
+                    vk::Extent2D {
+                        width: 32,
+                        height: 16,
+                    },
+                    WHOLE_IMAGE,
+                    false,
+                    Some(&hud_frame(level)),
+                )
+                .expect("present");
+            let at = (64 * swapchain.extent().width as usize + 64) * 4;
+            assert_eq!(pixels[at..at + 3], [level; 3]);
+        }
     }
 }

@@ -214,6 +214,22 @@ impl<T> DeviceState<T> {
         self.size
     }
 
+    /// Direct mutable pointer to the backing array of 32-bit registers.
+    ///
+    /// Valid for [`register_count`](Self::register_count) `i32` elements while
+    /// `self` is exclusively borrowed and unmoved. Writing through this pointer
+    /// bypasses write callbacks; the caller must only use it when no write
+    /// callbacks are registered.
+    #[inline]
+    #[must_use]
+    pub const fn as_mut_ptr(&mut self) -> *mut i32 {
+        debug_assert!(
+            !self.has_write_callbacks,
+            "direct register pointer bypasses registered write callbacks"
+        );
+        self.state.as_mut_ptr().cast::<i32>()
+    }
+
     /// Read register at the given byte offset.
     ///
     /// If a read callback is registered, it is invoked and its return
@@ -535,5 +551,18 @@ mod tests {
         ds.register_callback(4, RwCallback::write_only(on_write));
         ds.write(4, 0x42);
         assert_eq!(LAST_WRITE.load(Ordering::Relaxed), 0x42);
+    }
+
+    #[test]
+    fn as_mut_ptr_reads_and_writes_registers() {
+        let mut ds = DeviceState::<TestRegs>::new();
+        let ptr = ds.as_mut_ptr();
+        // SAFETY: `TestRegs` has 4 i32 slots and `ptr` is valid for all 4.
+        unsafe {
+            ptr.add(0).write(0x1111_2222);
+            ptr.add(3).write(-7);
+        }
+        assert_eq!(ds.read(0), 0x1111_2222);
+        assert_eq!(ds.read(12), -7);
     }
 }

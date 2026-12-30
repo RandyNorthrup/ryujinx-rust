@@ -155,8 +155,12 @@ pub trait GpuAccessor {
     fn query_host_supports_geometry_shader_passthrough(&self) -> bool {
         true
     }
-    /// Formatted image load support.
+    /// Formatted image load support (`shaderStorageImageReadWithoutFormat`).
     fn query_host_supports_image_load_formatted(&self) -> bool {
+        true
+    }
+    /// Formatless storage image store support (`shaderStorageImageWriteWithoutFormat`).
+    fn query_host_supports_image_store_without_format(&self) -> bool {
         true
     }
     /// Layer output from vertex/tessellation support.
@@ -185,6 +189,14 @@ pub trait GpuAccessor {
     }
     /// Native Float16 (`shaderFloat16`) support.
     fn query_host_supports_shader_float16(&self) -> bool {
+        false
+    }
+    /// `shaderDemoteToHelperInvocation` support.
+    fn query_host_supports_demote_to_helper_invocation(&self) -> bool {
+        false
+    }
+    /// Subgroup quad operations (`GroupNonUniformQuad`) in fragment shaders support.
+    fn query_host_supports_subgroup_quad(&self) -> bool {
         false
     }
     /// Vulkan 1.2 `bufferDeviceAddress` (`PhysicalStorageBuffer64`) support.

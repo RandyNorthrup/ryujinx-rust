@@ -14,8 +14,8 @@ use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types;
 use cranelift_codegen::ir::{
-    AbiParam, BlockArg, Endianness, InstBuilder, InstructionData, MemFlags, Opcode, StackSlotData,
-    StackSlotKind, Value,
+    AbiParam, AtomicRmwOp as ClAtomicRmwOp, BlockArg, Endianness, InstBuilder, InstructionData,
+    MemFlags, Opcode, StackSlotData, StackSlotKind, Value,
 };
 use cranelift_codegen::isa::TargetIsa;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -25,10 +25,10 @@ use crate::codegen::intrinsic_helpers;
 use crate::codegen::linking::RelocInfo;
 use crate::codegen::unwinding::UnwindInfo;
 use crate::intermediate_repr::{
-    BasicBlockId, Comparison, Instruction, Intrinsic, OperandId, OperandKind, OperandType,
-    OperationId, Register, RegisterType,
+    AtomicRmwOp, BasicBlockId, Comparison, Instruction, Intrinsic, OperandId, OperandKind,
+    OperandType, OperationId, Register, RegisterType,
 };
-use crate::state::NativeContext;
+use crate::state::{NativeContext, PState};
 use crate::translation::{CompilerContext, CompilerOptions};
 
 /// Cached `LOWER_TRACE` environment flag (avoids per-instruction `getenv`).
@@ -214,6 +214,13 @@ pub(crate) const fn comparison_from_i32(val: i32) -> Comparison {
 
 /// Total guest register slots across Integer (32), Vector (32), Flag (32), `FpFlag` (32).
 const TOTAL_GUEST_REG_SLOTS: usize = 128;
+/// Bitmask covering all 128 guest register slots (Integer, Vector, Flag, `FpFlag`).
+const ALL_GUEST_REG_SLOTS: u128 = u128::MAX;
+/// Bitmask covering only Integer (0..32) and Vector (32..64) slots, excluding
+/// Flag (64..96) and `FpFlag` (96..128) slots.
+const INT_VEC_REG_SLOTS: u128 = (1u128 << 64) - 1;
+/// Bitmask covering the condition flags N, Z, C and V.
+const NZCV_REG_SLOTS: u128 = 0b1111 << (RegisterType::Flag as u32 * 32 + PState::VFlag as u32);
 
 /// Maximum CFG block count for promoting guest registers during Tier-0 (`opt_level = none`)
 /// compilation; Tier-1 (`OPTIMIZE`) promotes unconditionally. Cranelift's SSA
@@ -260,6 +267,7 @@ const fn register_from_slot(slot: usize) -> Register {
 
 /// Transient state for a single function compilation (reused across compiles
 /// via a thread-local scratch container).
+#[allow(clippy::struct_excessive_bools)]
 struct CodeGenState {
     /// Dense map from `BasicBlockId::index()` to Cranelift `Block`.
     block_map: Vec<Option<cranelift_codegen::ir::Block>>,
@@ -282,8 +290,24 @@ struct CodeGenState {
     ctx_ptr: Option<Value>,
     /// Hoisted immutable `NativeContext.memory_base` SSA value loaded once in `param_block`.
     memory_base: Option<Value>,
+    /// Hoisted immutable `NativeContext.fast_table_ptr` SSA value loaded once in `param_block`.
+    fast_table_ptr: Option<Value>,
+    /// Hoisted immutable `NativeContext.fast_table_base` SSA value loaded once in `param_block`.
+    fast_table_base: Option<Value>,
+    /// Hoisted immutable `NativeContext.fast_table_len` SSA value loaded once in `param_block`.
+    fast_table_len: Option<Value>,
+    /// Precomputed fast-table anchor `(anchor_pc, anchor_rel, anchor_slot_ptr)` in `param_block`
+    /// for folding constant slot offsets on direct `BL #imm` / `B #imm` targets.
+    fast_table_anchor: Option<(u64, Value, Value)>,
     /// Cached imported `CallConv::Tail` signature for direct JIT-to-JIT chaining.
     tail_sig: Option<cranelift_codegen::ir::SigRef>,
+    /// Cached imported host `extern "C"` signature for `check_synchronization(*mut u8) -> u32`.
+    check_sync_sig: Option<cranelift_codegen::ir::SigRef>,
+    /// Cached imported host `extern "C"` signature for `resolve_jit_target(u64) -> u64`.
+    resolve_target_sig: Option<cranelift_codegen::ir::SigRef>,
+    /// Cached imported host `extern "C"` signatures of the FP-mode switch helpers,
+    /// without and with the context pointer argument.
+    fp_mode_sigs: [Option<cranelift_codegen::ir::SigRef>; 2],
     /// Shared exit out of the host function, taking the guest address to resume
     /// at. Every caller hands that address on until it reaches the dispatcher.
     exit_block: Option<cranelift_codegen::ir::Block>,
@@ -305,8 +329,16 @@ struct CodeGenState {
     /// lowers `fma` to a libcall, whose relocation this JIT discards, so emitting
     /// one would jump to an unresolved address.
     has_native_fma: bool,
+    /// Whether the target ISA rounds floats to integral values natively (`x86_64`
+    /// with SSE4.1). Without it `ceil`/`floor`/`nearest` become libcalls, which this
+    /// JIT cannot link (see `has_native_fma`).
+    has_round: bool,
     /// Whether the target ISA implements CLIF `x86_pshufb` (`x86_64` with SSSE3).
     has_x86_pshufb: bool,
+    /// Whether the function runs in the guest FP mode, which is entered and left at
+    /// the edges of the function and around its guest calls
+    /// ([`CompilerOptions::NEEDS_FP_SYNC`] on an `x86_64` host).
+    needs_fp_sync: bool,
 }
 
 impl CodeGenState {
@@ -322,14 +354,23 @@ impl CodeGenState {
             next_sync_point: 0,
             ctx_ptr: None,
             memory_base: None,
+            fast_table_ptr: None,
+            fast_table_base: None,
+            fast_table_len: None,
+            fast_table_anchor: None,
             tail_sig: None,
+            check_sync_sig: None,
+            resolve_target_sig: None,
+            fp_mode_sigs: [None; 2],
             exit_block: None,
             return_chain_block: None,
             param_block: None,
             v128_call_slots: Vec::with_capacity(4),
             host_call_conv: cranelift_codegen::isa::CallConv::SystemV,
             has_native_fma: false,
+            has_round: false,
             has_x86_pshufb: false,
+            needs_fp_sync: false,
         }
     }
 
@@ -347,7 +388,14 @@ impl CodeGenState {
         self.next_sync_point = 0;
         self.ctx_ptr = None;
         self.memory_base = None;
+        self.fast_table_ptr = None;
+        self.fast_table_base = None;
+        self.fast_table_len = None;
+        self.fast_table_anchor = None;
         self.tail_sig = None;
+        self.check_sync_sig = None;
+        self.resolve_target_sig = None;
+        self.fp_mode_sigs = [None; 2];
         self.exit_block = None;
         self.return_chain_block = None;
         self.param_block = None;
@@ -428,6 +476,59 @@ impl CodeGenState {
         let sig_ref = builder.import_signature(sig);
         self.tail_sig = Some(sig_ref);
         sig_ref
+    }
+
+    /// Import (once per function) the host `extern "C"` signature for
+    /// `check_synchronization(ctx_ptr: *mut u8) -> u32`.
+    fn get_or_import_check_sync_sig(
+        &mut self,
+        builder: &mut FunctionBuilder,
+    ) -> cranelift_codegen::ir::SigRef {
+        if let Some(sig_ref) = self.check_sync_sig {
+            return sig_ref;
+        }
+        let mut sig = cranelift_codegen::ir::Signature::new(self.host_call_conv);
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I32));
+        let sig_ref = builder.import_signature(sig);
+        self.check_sync_sig = Some(sig_ref);
+        sig_ref
+    }
+
+    /// Import (once per function) the host `extern "C"` signature for
+    /// `resolve_jit_target(target_pc: u64) -> u64`.
+    fn get_or_import_resolve_target_sig(
+        &mut self,
+        builder: &mut FunctionBuilder,
+    ) -> cranelift_codegen::ir::SigRef {
+        if let Some(sig_ref) = self.resolve_target_sig {
+            return sig_ref;
+        }
+        let mut sig = cranelift_codegen::ir::Signature::new(self.host_call_conv);
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        let sig_ref = builder.import_signature(sig);
+        self.resolve_target_sig = Some(sig_ref);
+        sig_ref
+    }
+
+    /// Import (once per function) the host `extern "C"` signature of an FP-mode
+    /// switch helper, which returns nothing and takes the context pointer if
+    /// `takes_ctx`.
+    #[cfg(target_arch = "x86_64")]
+    fn get_or_import_fp_mode_sig(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        takes_ctx: bool,
+    ) -> cranelift_codegen::ir::SigRef {
+        let call_conv = self.host_call_conv;
+        *self.fp_mode_sigs[usize::from(takes_ctx)].get_or_insert_with(|| {
+            let mut sig = cranelift_codegen::ir::Signature::new(call_conv);
+            if takes_ctx {
+                sig.params.push(AbiParam::new(types::I64));
+            }
+            builder.import_signature(sig)
+        })
     }
 
     /// Returns a reusable 16-byte aligned stack slot at `index` for the
@@ -568,7 +669,10 @@ pub fn compile_with_isa(
         state.reset();
         state.host_call_conv = isa.default_call_conv();
         state.has_native_fma = isa.has_native_fma();
+        state.has_round = isa.has_round();
         state.has_x86_pshufb = isa.has_x86_pshufb_lowering();
+        state.needs_fp_sync =
+            cfg!(target_arch = "x86_64") && cctx.options.contains(CompilerOptions::NEEDS_FP_SYNC);
 
         {
             let mut builder = FunctionBuilder::new(&mut cl_ctx.func, builder_ctx);
@@ -663,8 +767,12 @@ struct RegOp {
     op: OperationId,
     /// Registers the operation reads.
     reads: u128,
-    /// Whether changed registers must be written back to the context.
-    flushes: bool,
+    /// Bitmask of guest register slots whose dirty values must be written back
+    /// to `NativeContext` at this point (`0` means no flush).
+    flush_mask: u128,
+    /// Registers whose old values nobody may rely on from this point on, so that
+    /// they need no write-back even where `flush_mask` leaves them out.
+    discards: u128,
     /// Whether the context may change, so that registers must be read back.
     reloads: bool,
     /// Registers the operation writes.
@@ -679,22 +787,52 @@ struct BlockRegOps {
     ops: std::ops::Range<usize>,
 }
 
-/// Whether `op` writes changed guest registers back to the context, and whether
-/// it reads registers back afterwards.
+/// Which guest register slots `op` writes back to the context (`flush_mask`),
+/// which ones it invalidates without that (`discards`), and whether it reads
+/// registers back afterwards (`reloads`).
+///
+/// The condition flags do not matter once the context has stopped (a return to
+/// address 0), as no guest code runs in it any more. Every loop has such an exit, so
+/// writing them back there would keep all four alive, and hence computed by every
+/// `CMP`, for as long as the loop runs. All other exits write them back: guest code
+/// may pass flags across calls and returns, even though AAPCS64 leaves them
+/// undefined there.
 fn register_sync(
     cfg: &crate::translation::ControlFlowGraph,
     op: &crate::intermediate_repr::OperationData,
-) -> (bool, bool) {
+) -> (u128, u128, bool) {
     match op.instruction {
-        Instruction::Return | Instruction::GuestReturn => (true, false),
-        Instruction::GuestCall => (true, true),
+        Instruction::Return if returns_to_zero(cfg, op) => {
+            (ALL_GUEST_REG_SLOTS & !NZCV_REG_SLOTS, NZCV_REG_SLOTS, false)
+        }
+        Instruction::Return | Instruction::GuestReturn => (ALL_GUEST_REG_SLOTS, 0, false),
+        Instruction::GuestCall => (ALL_GUEST_REG_SLOTS, 0, true),
         Instruction::Call | Instruction::Tailcall => match call_effect(cfg, op) {
-            CallEffect::None => (false, false),
-            CallEffect::ReadsContext => (true, false),
-            CallEffect::ReadsWritesContext => (true, true),
+            CallEffect::None => (0, 0, false),
+            CallEffect::ReadsIntVecContext => (INT_VEC_REG_SLOTS, 0, false),
+            CallEffect::ReadsWritesContext => (ALL_GUEST_REG_SLOTS, 0, true),
         },
-        _ => (false, false),
+        _ => (0, 0, false),
     }
+}
+
+/// Whether the [`Return`](Instruction::Return) `op` hands the dispatcher the address
+/// 0, which only a stopped context does.
+fn returns_to_zero(
+    cfg: &crate::translation::ControlFlowGraph,
+    op: &crate::intermediate_repr::OperationData,
+) -> bool {
+    op.sources
+        .first()
+        .is_some_and(|&target| is_const_zero(cfg, target))
+}
+
+/// Whether the operand `id` is the constant 0. Cranelift does not fold shifts by it
+/// unless the amount has the type of the shifted value, and the operand of most
+/// guest instructions is a register shifted by 0.
+fn is_const_zero(cfg: &crate::translation::ControlFlowGraph, id: OperandId) -> bool {
+    let operand = cfg.operand(id);
+    operand.kind == OperandKind::Constant && operand.value == 0
 }
 
 /// Work out which registers each flush point has to transfer, appending them to
@@ -718,9 +856,7 @@ fn plan_register_sync(
         for entry in blocks {
             let mut dirty = dirty_in[entry.block.index() as usize];
             for op in &ops[entry.ops.clone()] {
-                if op.flushes {
-                    dirty = 0;
-                }
+                dirty &= !(op.flush_mask | op.discards);
                 dirty |= op.writes;
             }
             let block = cfg.block(entry.block);
@@ -736,13 +872,13 @@ fn plan_register_sync(
     for entry in blocks {
         let mut dirty = dirty_in[entry.block.index() as usize];
         for op in &ops[entry.ops.clone()] {
-            if op.flushes {
+            if op.flush_mask != 0 {
                 sync_points.push(SyncPoint {
                     op: op.op,
-                    flush: dirty,
+                    flush: dirty & op.flush_mask,
                     reload: 0,
                 });
-                dirty = 0;
+                dirty &= !(op.flush_mask | op.discards);
             }
             dirty |= op.writes;
         }
@@ -764,7 +900,7 @@ fn plan_register_sync(
             });
             for op in ops[entry.ops.clone()].iter().rev() {
                 live &= !op.overwrites;
-                if op.flushes {
+                if op.flush_mask != 0 {
                     next_sync_point -= 1;
                     let point = &mut sync_points[next_sync_point];
                     if op.reloads {
@@ -793,96 +929,211 @@ fn ctx_offset(offset: usize) -> i32 {
 /// Emit an inline `FastJitTable` lookup of `target_pc` and return the host entry
 /// point it finds, leaving the builder in the block that is reached with it.
 ///
-/// Decrements `NativeContext.counter` by 4 (returning to the Rust dispatcher
-/// every ~1,000 chained calls so preemption, stop flags, and block accounting
-/// stay responsive in microseconds) and finds only already-promoted Tier-1
-/// targets (`(entry & 1) != 0`), so Tier-0/uncompiled/sentinel/out-of-range
-/// targets seamlessly hand `target_pc` to the dispatcher through the exit block.
+/// Decrements `NativeContext.counter` by 1; when the budget reaches `<= 0`,
+/// branches to a cold block calling `check_synchronization(ctx_ptr)` inline
+/// (all guest registers are already flushed) — refilling the budget in place
+/// with zero native host stack unwinds, and only jumping to `blk_exit(0)` if
+/// the context stopped.
 ///
+/// When `allow_resolve` is set (`lower_guest_call`), out-of-range or non-Tier-1
+/// slots branch to a cold block calling `resolve_jit_target(target_pc)` inline:
+/// a non-zero native entry jumps directly to `blk_found` without unwinding
+/// caller frames, while `0` falls through cleanly to `blk_exit(target_pc)`.
+///
+/// `target_const` enables constant slot-offset folding against the function's
+/// hoisted `fast_table_anchor` for direct `BL #imm` / `B #imm` calls.
 /// `is_a64` skips the Thumb-state test, which only `AArch32` code can trip.
+#[allow(clippy::too_many_lines)]
 fn emit_fast_table_lookup(
     builder: &mut FunctionBuilder,
     state: &mut CodeGenState,
     ctx_ptr: Value,
     target_pc: Value,
+    target_const: Option<u64>,
     is_a64: bool,
+    allow_resolve: bool,
 ) -> Value {
+    let blk_refill = builder.create_block();
+    builder.set_cold_block(blk_refill);
     let blk_check_table = builder.create_block();
     let blk_load_entry = builder.create_block();
     let blk_found = builder.create_block();
+    builder.append_block_param(blk_found, types::I64);
     let blk_exit = state.get_or_create_exit_block(builder);
     let exit_args = [BlockArg::Value(target_pc)];
 
-    // 1. Decrement budget counter; return to Rust dispatcher once exhausted.
+    let blk_resolve = if allow_resolve {
+        let block = builder.create_block();
+        builder.set_cold_block(block);
+        Some(block)
+    } else {
+        None
+    };
+    let (miss_block, miss_args): (cranelift_codegen::ir::Block, &[BlockArg]) =
+        blk_resolve.map_or((blk_exit, &exit_args[..]), |resolve_blk| (resolve_blk, &[]));
+
+    // 1. Decrement budget counter by 1; when < 0, refill inline in a cold block
+    //    without unwinding the native call stack.
     let counter_off = ctx_offset(NativeContext::counter_offset());
     let cnt = builder
         .ins()
         .load(types::I32, MemFlags::trusted(), ctx_ptr, counter_off);
-    let new_cnt = builder.ins().iadd_imm(cnt, -4);
+    let new_cnt = builder.ins().iadd_imm(cnt, -1);
     builder
         .ins()
         .store(MemFlags::trusted(), new_cnt, ctx_ptr, counter_off);
-    let ok_cnt = builder.ins().icmp_imm(IntCC::SignedGreaterThan, new_cnt, 0);
+    let ok_cnt = builder
+        .ins()
+        .icmp_imm(IntCC::SignedGreaterThanOrEqual, new_cnt, 0);
     builder
         .ins()
-        .brif(ok_cnt, blk_check_table, &[], blk_exit, &exit_args);
+        .brif(ok_cnt, blk_check_table, &[], blk_refill, &[]);
+
+    // Cold budget refill: call `check_synchronization(ctx_ptr)` inline.
+    builder.switch_to_block(blk_refill);
+    let sync_sig = state.get_or_import_check_sync_sig(builder);
+    let sync_fn = emit_host_fn_addr(
+        builder,
+        state,
+        crate::instructions::native_interface::check_synchronization as *const () as usize as u64,
+    );
+    let sync_call = builder.ins().call_indirect(sync_sig, sync_fn, &[ctx_ptr]);
+    let running = builder.inst_results(sync_call)[0];
+    let zero_pc = builder.ins().iconst(types::I64, 0);
+    builder.ins().brif(
+        running,
+        blk_check_table,
+        &[],
+        blk_exit,
+        &[BlockArg::Value(zero_pc)],
+    );
 
     // 2. Check target_pc alignment, non-Thumb mode (`TFlag == 0`), and bounds
     //    against `FastJitTable` (`ft_len == 0` disables) with one comparison:
     //    rotating the byte offset right by 2 yields the slot index when the
     //    target is aligned and otherwise carries the low bits into bits 63..62,
-    //    past any table length. ORing `TFlag` into bit 0 first lets 32-bit ARM
-    //    (A32) code use direct tail-call chaining while falling back cleanly to
-    //    Rust on any `BX`/`BLX` into Thumb mode; `AArch64` has no such state.
+    //    past any table length. For constant aligned A64 targets (`BL #imm`),
+    //    fold the slot offset against the hoisted `fast_table_anchor`.
     builder.switch_to_block(blk_check_table);
-    let base_off = ctx_offset(NativeContext::fast_table_base_offset());
-    let len_off = ctx_offset(NativeContext::fast_table_len_offset());
-    let ft_base = builder
-        .ins()
-        .load(types::I64, MemFlags::trusted(), ctx_ptr, base_off);
-    let ft_len = builder
-        .ins()
-        .load(types::I64, MemFlags::trusted(), ctx_ptr, len_off);
-    let rel = builder.ins().isub(target_pc, ft_base);
-    let rel = if is_a64 {
-        rel
+    let ft_base = state.fast_table_base.unwrap_or_else(|| {
+        builder.ins().load(
+            types::I64,
+            MemFlags::trusted().with_readonly(),
+            ctx_ptr,
+            ctx_offset(NativeContext::fast_table_base_offset()),
+        )
+    });
+    let ft_len = state.fast_table_len.unwrap_or_else(|| {
+        builder.ins().load(
+            types::I64,
+            MemFlags::trusted().with_readonly(),
+            ctx_ptr,
+            ctx_offset(NativeContext::fast_table_len_offset()),
+        )
+    });
+    let folded_slot = if is_a64 {
+        match (target_const, state.fast_table_anchor) {
+            (Some(target_u64), Some((anchor_pc, anchor_rel, anchor_slot_ptr)))
+                if target_u64.trailing_zeros() >= 2 =>
+            {
+                let delta = i64::from_ne_bytes(target_u64.wrapping_sub(anchor_pc).to_ne_bytes());
+                delta
+                    .checked_mul(2)
+                    .and_then(|d| i32::try_from(d).ok())
+                    .map(|disp32| (delta, anchor_rel, anchor_slot_ptr, disp32))
+            }
+            _ => None,
+        }
     } else {
-        let tflag_off = ctx_offset(NativeContext::get_register_offset(
-            crate::intermediate_repr::Register::new(
-                crate::state::PState::TFlag as i32,
-                crate::intermediate_repr::RegisterType::Flag,
-            ),
-        ));
-        let tflag = builder
-            .ins()
-            .load(types::I32, MemFlags::trusted(), ctx_ptr, tflag_off);
-        let tflag64 = builder.ins().uextend(types::I64, tflag);
-        builder.ins().bor(rel, tflag64)
+        None
+    };
+
+    let rel = if let Some((delta, anchor_rel, _, _)) = folded_slot {
+        if delta == 0 {
+            anchor_rel
+        } else {
+            builder.ins().iadd_imm(anchor_rel, delta)
+        }
+    } else {
+        let rel = builder.ins().isub(target_pc, ft_base);
+        if is_a64 {
+            rel
+        } else {
+            let tflag_off = ctx_offset(NativeContext::get_register_offset(
+                crate::intermediate_repr::Register::new(
+                    crate::state::PState::TFlag as i32,
+                    crate::intermediate_repr::RegisterType::Flag,
+                ),
+            ));
+            let tflag = builder
+                .ins()
+                .load(types::I32, MemFlags::trusted(), ctx_ptr, tflag_off);
+            let tflag64 = builder.ins().uextend(types::I64, tflag);
+            builder.ins().bor(rel, tflag64)
+        }
     };
     let idx = builder.ins().rotr_imm(rel, 2);
     let in_range = builder.ins().icmp(IntCC::UnsignedLessThan, idx, ft_len);
     builder
         .ins()
-        .brif(in_range, blk_load_entry, &[], blk_exit, &exit_args);
+        .brif(in_range, blk_load_entry, &[], miss_block, miss_args);
 
     // 3. Load flat table slot and verify Tier-1 bit (`raw & 1 != 0`).
     builder.switch_to_block(blk_load_entry);
-    let ptr_off = ctx_offset(NativeContext::fast_table_ptr_offset());
-    let ft_ptr = builder
-        .ins()
-        .load(types::I64, MemFlags::trusted(), ctx_ptr, ptr_off);
-    let byte_off = builder.ins().ishl_imm(idx, 3);
-    let slot_addr = builder.ins().iadd(ft_ptr, byte_off);
-    let raw = builder
-        .ins()
-        .load(types::I64, MemFlags::trusted(), slot_addr, 0);
+    let raw = if let Some((_, _, anchor_slot_ptr, disp32)) = folded_slot {
+        builder
+            .ins()
+            .load(types::I64, MemFlags::trusted(), anchor_slot_ptr, disp32)
+    } else {
+        let ft_ptr = state.fast_table_ptr.unwrap_or_else(|| {
+            builder.ins().load(
+                types::I64,
+                MemFlags::trusted().with_readonly(),
+                ctx_ptr,
+                ctx_offset(NativeContext::fast_table_ptr_offset()),
+            )
+        });
+        let byte_off = builder.ins().ishl_imm(idx, 3);
+        let slot_addr = builder.ins().iadd(ft_ptr, byte_off);
+        builder
+            .ins()
+            .load(types::I64, MemFlags::trusted(), slot_addr, 0)
+    };
     let is_tier1 = builder.ins().band_imm(raw, 1);
-    builder
-        .ins()
-        .brif(is_tier1, blk_found, &[], blk_exit, &exit_args);
+    let untagged = builder.ins().band_imm(raw, -2i64);
+    builder.ins().brif(
+        is_tier1,
+        blk_found,
+        &[BlockArg::Value(untagged)],
+        miss_block,
+        miss_args,
+    );
+
+    // Cold inline target resolver for `lower_guest_call` (Tier-0 / uncompiled /
+    // out-of-table targets): resolves natively without unwinding caller frames.
+    if let Some(resolve_blk) = blk_resolve {
+        builder.switch_to_block(resolve_blk);
+        let resolve_sig = state.get_or_import_resolve_target_sig(builder);
+        let resolve_fn = emit_host_fn_addr(
+            builder,
+            state,
+            crate::instructions::native_interface::resolve_jit_target as *const () as usize as u64,
+        );
+        let resolve_call = builder
+            .ins()
+            .call_indirect(resolve_sig, resolve_fn, &[target_pc]);
+        let resolved_ptr = builder.inst_results(resolve_call)[0];
+        builder.ins().brif(
+            resolved_ptr,
+            blk_found,
+            &[BlockArg::Value(resolved_ptr)],
+            blk_exit,
+            &exit_args,
+        );
+    }
 
     builder.switch_to_block(blk_found);
-    builder.ins().band_imm(raw, -2i64)
+    builder.block_params(blk_found)[0]
 }
 
 /// Emit a `FastJitTable` lookup ([`emit_fast_table_lookup`]) + zero-stack-growth
@@ -893,9 +1144,18 @@ fn emit_fast_table_tail_chain(
     state: &mut CodeGenState,
     ctx_ptr: Value,
     target_pc: Value,
+    target_const: Option<u64>,
     is_a64: bool,
 ) {
-    let fn_ptr = emit_fast_table_lookup(builder, state, ctx_ptr, target_pc, is_a64);
+    let fn_ptr = emit_fast_table_lookup(
+        builder,
+        state,
+        ctx_ptr,
+        target_pc,
+        target_const,
+        is_a64,
+        false,
+    );
     let sig_ref = state.get_or_import_tail_sig(builder);
     builder
         .ins()
@@ -925,7 +1185,12 @@ fn lower_guest_call(
     op: &crate::intermediate_repr::OperationData,
     op_id: OperationId,
 ) -> Result<(), CodeGenError> {
-    let target_pc = resolve_operand(cfg, builder, state, op.get_source(0));
+    let target_src = op.get_source(0);
+    let target_pc = resolve_operand(cfg, builder, state, target_src);
+    let target_const = {
+        let opnd = cfg.operand(target_src);
+        (opnd.kind == OperandKind::Constant).then_some(opnd.value)
+    };
     let return_pc = cfg.operand(op.get_source(1)).value;
     let Some(ctx_ptr) = state.ctx_ptr else {
         return Err(CodeGenError::InvalidOperand(
@@ -934,6 +1199,7 @@ fn lower_guest_call(
     };
     let sync = state.take_sync_point(op_id);
     flush_guest_registers(builder, state, sync.flush);
+    emit_check_fp_mode_exit(builder, state);
 
     // Unwind to the dispatcher rather than nest without bound.
     let blk_exit = state.get_or_create_exit_block(builder);
@@ -955,7 +1221,8 @@ fn lower_guest_call(
         &[BlockArg::Value(target_pc)],
     );
     builder.switch_to_block(blk_lookup);
-    let fn_ptr = emit_fast_table_lookup(builder, state, ctx_ptr, target_pc, true);
+    let fn_ptr =
+        emit_fast_table_lookup(builder, state, ctx_ptr, target_pc, target_const, true, true);
 
     let nested = builder.ins().iadd_imm(depth, 1);
     builder
@@ -986,6 +1253,7 @@ fn lower_guest_call(
         &[BlockArg::Value(next_pc)],
     );
     builder.switch_to_block(blk_returned);
+    emit_check_fp_mode_enter(builder, state);
     reload_guest_registers(builder, state, sync.reload);
     Ok(())
 }
@@ -1005,6 +1273,7 @@ fn lower_guest_return(
     let target_pc = resolve_operand(&cctx.cfg, builder, state, op.get_source(0));
     let sync = state.take_sync_point(op_id);
     flush_guest_registers(builder, state, sync.flush);
+    emit_check_fp_mode_exit(builder, state);
 
     let is_chained = cfg!(target_arch = "x86_64")
         && cctx
@@ -1041,7 +1310,7 @@ fn emit_shared_blocks(builder: &mut FunctionBuilder, state: &mut CodeGenState) {
         builder.switch_to_block(block);
         let target_pc = builder.block_params(block)[0];
         // Only A64 code has `GuestReturn`s.
-        emit_fast_table_tail_chain(builder, state, ctx_ptr, target_pc, true);
+        emit_fast_table_tail_chain(builder, state, ctx_ptr, target_pc, None, true);
     }
     if let Some(block) = state.exit_block {
         builder.switch_to_block(block);
@@ -1091,6 +1360,107 @@ fn reload_guest_registers(builder: &mut FunctionBuilder, state: &CodeGenState, s
 }
 
 // ---------------------------------------------------------------------------
+// Guest FP mode
+// ---------------------------------------------------------------------------
+
+/// Enter the guest FP mode, if the function [needs it](CodeGenState::needs_fp_sync)
+/// and the guest FPCR selects one other than the host default.
+///
+/// Cranelift models FP arithmetic as pure, so nothing but data dependencies keeps
+/// it behind the mode change. Hence this must come right before the promoted guest
+/// registers are loaded from the context: every FP operation on guest values then
+/// depends on one of those loads, which cannot move above the call.
+fn emit_check_fp_mode_enter(builder: &mut FunctionBuilder, state: &mut CodeGenState) {
+    #[cfg(target_arch = "x86_64")]
+    emit_fp_mode_switch(
+        builder,
+        state,
+        crate::instructions::arm_fp_mode::host_enter_arm_fp_mode as *const () as usize as u64,
+        true,
+    );
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (builder, state);
+}
+
+/// Restore the host default FP mode, if the function
+/// [needs the guest one](CodeGenState::needs_fp_sync) and the guest FPCR selects
+/// another.
+///
+/// This must come right after the registers are flushed, both to see an FPCR that
+/// this function changed and because the stores are what keeps the FP arithmetic
+/// behind the flushed values in front of the mode change (see
+/// [`emit_check_fp_mode_enter`]). No guest register is live any more by then.
+fn emit_check_fp_mode_exit(builder: &mut FunctionBuilder, state: &mut CodeGenState) {
+    #[cfg(target_arch = "x86_64")]
+    emit_fp_mode_switch(
+        builder,
+        state,
+        crate::instructions::arm_fp_mode::host_reset_arm_fp_mode as *const () as usize as u64,
+        false,
+    );
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (builder, state);
+}
+
+/// Call the FP-mode switch helper `fn_addr` from a cold block unless the FPCR in the
+/// native context selects the host default mode (round-to-nearest, no flush-to-zero),
+/// and leave the builder in the block that is reached either way.
+///
+/// The FPCR is read from the context rather than from promoted registers, so
+/// checking it neither ties up host registers nor adds to what is reloaded.
+#[cfg(target_arch = "x86_64")]
+fn emit_fp_mode_switch(
+    builder: &mut FunctionBuilder,
+    state: &mut CodeGenState,
+    fn_addr: u64,
+    takes_ctx: bool,
+) {
+    use crate::state::FpState;
+
+    let Some(ctx_ptr) = state.ctx_ptr.filter(|_| state.needs_fp_sync) else {
+        return;
+    };
+    let flag_offset = |flag: FpState| {
+        ctx_offset(NativeContext::get_register_offset(Register::new(
+            flag as i32,
+            RegisterType::FpFlag,
+        )))
+    };
+    // The two rounding-mode flags are adjacent `u32`s at an 8-byte boundary, so one
+    // load covers both.
+    let rmode_offset = flag_offset(FpState::RMode0Flag);
+    debug_assert_eq!(flag_offset(FpState::RMode1Flag), rmode_offset + 4);
+    debug_assert_eq!(rmode_offset % 8, 0);
+    let rmode = builder
+        .ins()
+        .load(types::I64, MemFlags::trusted(), ctx_ptr, rmode_offset);
+    let fz = builder.ins().load(
+        types::I32,
+        MemFlags::trusted(),
+        ctx_ptr,
+        flag_offset(FpState::FzFlag),
+    );
+    let fz = builder.ins().uextend(types::I64, fz);
+    let non_default = builder.ins().bor(rmode, fz);
+
+    let blk_switch = builder.create_block();
+    builder.set_cold_block(blk_switch);
+    let blk_done = builder.create_block();
+    builder
+        .ins()
+        .brif(non_default, blk_switch, &[], blk_done, &[]);
+
+    builder.switch_to_block(blk_switch);
+    let sig = state.get_or_import_fp_mode_sig(builder, takes_ctx);
+    let helper = emit_host_fn_addr(builder, state, fn_addr);
+    let args: &[Value] = if takes_ctx { &[ctx_ptr] } else { &[] };
+    builder.ins().call_indirect(sig, helper, args);
+    builder.ins().jump(blk_done, &[]);
+
+    builder.switch_to_block(blk_done);
+}
+
+// ---------------------------------------------------------------------------
 // CFG lowering
 // ---------------------------------------------------------------------------
 
@@ -1108,6 +1478,10 @@ fn lower_cfg(
     let param_block = state.param_block.expect("param block created");
     builder.switch_to_block(param_block);
     state.ctx_ptr = builder.block_params(param_block).first().copied();
+    // The CFG entry block may be a loop header, so the mode is entered out here. The
+    // check then runs once, and a loop-invariant FP operation can be hoisted no
+    // further than the block this leaves the builder in, which is behind it.
+    emit_check_fp_mode_enter(builder, state);
     analyze_and_setup_entry(cctx, builder, state, param_block);
     let cfg_entry = state
         .get_block(cfg.entry().index())
@@ -1166,6 +1540,13 @@ fn analyze_and_setup_entry(
     let mut reg_ops: Vec<RegOp> = Vec::new();
     let mut block_reg_ops: Vec<BlockRegOps> = Vec::new();
     let mut uses_memory_base = false;
+    let is_chained = cfg!(target_arch = "x86_64")
+        && cctx
+            .options
+            .contains(CompilerOptions::GUEST_ABI.union(CompilerOptions::OPTIMIZE));
+    let is_a64 = cctx.options.contains(CompilerOptions::A64_GUEST);
+    let mut uses_fast_table = false;
+    let mut first_const_fast_target: Option<u64> = None;
     let mut load_args: Vec<(OperandId, usize)> = Vec::new();
 
     let ensure_local_slot = |defs: &mut Vec<u32>, idx: usize| {
@@ -1183,17 +1564,44 @@ fn analyze_and_setup_entry(
         while !op_id.is_none() {
             let op = cfg.operation(op_id);
             let inst = op.instruction;
-            let (flushes, reloads) = register_sync(cfg, op);
+            let (flush_mask, discards, reloads) = register_sync(cfg, op);
             let mut reg_op = RegOp {
                 op: op_id,
                 reads: 0,
-                flushes,
+                flush_mask,
+                discards,
                 reloads,
                 writes: 0,
                 overwrites: 0,
             };
             if inst == Instruction::LoadMemoryBase {
                 uses_memory_base = true;
+            } else if inst == Instruction::GuestCall {
+                uses_fast_table = true;
+                if first_const_fast_target.is_none() {
+                    let target_op = cfg.operand(op.get_source(0));
+                    if target_op.kind == OperandKind::Constant
+                        && target_op.value.trailing_zeros() >= 2
+                    {
+                        first_const_fast_target = Some(target_op.value);
+                    }
+                }
+            } else if is_chained {
+                if inst == Instruction::GuestReturn {
+                    uses_fast_table = true;
+                } else if inst == Instruction::Return && !op.sources.is_empty() {
+                    let target_op = cfg.operand(op.get_source(0));
+                    if !(target_op.kind == OperandKind::Constant && target_op.value == 0) {
+                        uses_fast_table = true;
+                        if is_a64
+                            && first_const_fast_target.is_none()
+                            && target_op.kind == OperandKind::Constant
+                            && target_op.value.trailing_zeros() >= 2
+                        {
+                            first_const_fast_target = Some(target_op.value);
+                        }
+                    }
+                }
             }
             for &src_id in &op.sources {
                 if src_id.is_none() {
@@ -1265,7 +1673,7 @@ fn analyze_and_setup_entry(
                     _ => {}
                 }
             }
-            if reg_op.flushes || (reg_op.reads | reg_op.writes) != 0 {
+            if reg_op.flush_mask != 0 || (reg_op.reads | reg_op.writes) != 0 {
                 reg_ops.push(reg_op);
             }
             op_id = op.list_next;
@@ -1302,6 +1710,45 @@ fn analyze_and_setup_entry(
                 offset,
             );
             state.memory_base = Some(mem_base);
+        }
+    }
+
+    // Hoist immutable `FastJitTable` descriptor fields once in `param_block`
+    // (identical to `memory_base`), plus a precomputed slot-pointer anchor for
+    // constant direct `BL #imm` / `B #imm` calls.
+    if uses_fast_table {
+        if let Some(base) = state.ctx_ptr {
+            let ro = MemFlags::trusted().with_readonly();
+            let ft_ptr = builder.ins().load(
+                types::I64,
+                ro,
+                base,
+                ctx_offset(NativeContext::fast_table_ptr_offset()),
+            );
+            let ft_base = builder.ins().load(
+                types::I64,
+                ro,
+                base,
+                ctx_offset(NativeContext::fast_table_base_offset()),
+            );
+            let ft_len = builder.ins().load(
+                types::I64,
+                ro,
+                base,
+                ctx_offset(NativeContext::fast_table_len_offset()),
+            );
+            state.fast_table_ptr = Some(ft_ptr);
+            state.fast_table_base = Some(ft_base);
+            state.fast_table_len = Some(ft_len);
+            if let Some(anchor_pc) = first_const_fast_target {
+                let anchor_val = builder
+                    .ins()
+                    .iconst(types::I64, i64::from_ne_bytes(anchor_pc.to_ne_bytes()));
+                let anchor_rel = builder.ins().isub(anchor_val, ft_base);
+                let anchor_byte_off = builder.ins().ishl_imm(anchor_rel, 1);
+                let anchor_slot_ptr = builder.ins().iadd(ft_ptr, anchor_byte_off);
+                state.fast_table_anchor = Some((anchor_pc, anchor_rel, anchor_slot_ptr));
+            }
         }
     }
 
@@ -1661,29 +2108,45 @@ fn lower_operation(
         Instruction::ShiftLeft => {
             let (s0, s1) = (op.get_source(0), op.get_source(1));
             let a = resolve_operand(cfg, builder, state, s0);
-            let b = resolve_operand(cfg, builder, state, s1);
-            let result = builder.ins().ishl(a, b);
+            let result = if is_const_zero(cfg, s1) {
+                a
+            } else {
+                let b = resolve_operand(cfg, builder, state, s1);
+                builder.ins().ishl(a, b)
+            };
             define_dest(cfg, builder, state, dest_id, result);
         }
         Instruction::ShiftRightSI => {
             let (s0, s1) = (op.get_source(0), op.get_source(1));
             let a = resolve_operand(cfg, builder, state, s0);
-            let b = resolve_operand(cfg, builder, state, s1);
-            let result = builder.ins().sshr(a, b);
+            let result = if is_const_zero(cfg, s1) {
+                a
+            } else {
+                let b = resolve_operand(cfg, builder, state, s1);
+                builder.ins().sshr(a, b)
+            };
             define_dest(cfg, builder, state, dest_id, result);
         }
         Instruction::ShiftRightUI => {
             let (s0, s1) = (op.get_source(0), op.get_source(1));
             let a = resolve_operand(cfg, builder, state, s0);
-            let b = resolve_operand(cfg, builder, state, s1);
-            let result = builder.ins().ushr(a, b);
+            let result = if is_const_zero(cfg, s1) {
+                a
+            } else {
+                let b = resolve_operand(cfg, builder, state, s1);
+                builder.ins().ushr(a, b)
+            };
             define_dest(cfg, builder, state, dest_id, result);
         }
         Instruction::RotateRight => {
             let (s0, s1) = (op.get_source(0), op.get_source(1));
             let a = resolve_operand(cfg, builder, state, s0);
-            let b = resolve_operand(cfg, builder, state, s1);
-            let result = builder.ins().rotr(a, b);
+            let result = if is_const_zero(cfg, s1) {
+                a
+            } else {
+                let b = resolve_operand(cfg, builder, state, s1);
+                builder.ins().rotr(a, b)
+            };
             define_dest(cfg, builder, state, dest_id, result);
         }
 
@@ -1767,7 +2230,7 @@ fn lower_operation(
             let a = resolve_operand(cfg, builder, state, op.get_source(0));
             // Source 1 is the rounding-mode selector constant.
             let mode = cfg.operand(op.get_source(1)).value;
-            let result = lower_fp_round(builder, a, mode);
+            let result = lower_fp_round(builder, a, mode, state.has_round);
             define_dest(cfg, builder, state, dest_id, result);
         }
 
@@ -1877,6 +2340,16 @@ fn lower_operation(
         Instruction::MemoryBarrier => {
             builder.ins().fence();
         }
+        Instruction::CompilerBarrier => {
+            // Both keep Cranelift from moving or merging memory accesses across
+            // them, but `sequence_point` emits no machine code. That is enough only
+            // where the host itself keeps the order, as x86 TSO does.
+            if cfg!(target_arch = "x86_64") {
+                builder.ins().sequence_point();
+            } else {
+                builder.ins().fence();
+            }
+        }
 
         // -- Control flow ---------------------------------------------------
         Instruction::BranchIf => {
@@ -1886,23 +2359,41 @@ fn lower_operation(
             let sync = state.take_sync_point(op_id);
             if op.sources.is_empty() {
                 flush_guest_registers(builder, state, sync.flush);
+                emit_check_fp_mode_exit(builder, state);
                 builder.ins().return_(&[]);
             } else {
                 let s0 = op.get_source(0);
                 let val = resolve_operand(cfg, builder, state, s0);
                 flush_guest_registers(builder, state, sync.flush);
-                let is_const_zero = {
-                    let opnd = cfg.operand(s0);
-                    opnd.kind == OperandKind::Constant && opnd.value == 0
-                };
-                if !is_const_zero
+                let is_stopped = returns_to_zero(cfg, op);
+                let is_cold = is_stopped && block_id != cfg.entry();
+                if is_cold {
+                    mark_current_block_cold(builder);
+                }
+                emit_check_fp_mode_exit(builder, state);
+                if is_cold {
+                    // The check may have started a new block.
+                    mark_current_block_cold(builder);
+                }
+                if !is_stopped
                     && cfg!(target_arch = "x86_64")
                     && cctx.options.contains(CompilerOptions::GUEST_ABI)
                     && cctx.options.contains(CompilerOptions::OPTIMIZE)
                 {
                     if let Some(ctx_ptr) = state.ctx_ptr {
                         let is_a64 = cctx.options.contains(CompilerOptions::A64_GUEST);
-                        emit_fast_table_tail_chain(builder, state, ctx_ptr, val, is_a64);
+                        let target_const = {
+                            let opnd = cfg.operand(s0);
+                            (opnd.kind == OperandKind::Constant).then_some(opnd.value)
+                        };
+                        emit_fast_table_tail_chain(
+                            builder,
+                            state,
+                            ctx_ptr,
+                            val,
+                            target_const,
+                            is_a64,
+                        );
                         return Ok(());
                     }
                 }
@@ -1941,6 +2432,23 @@ fn lower_operation(
                 state.set_cached_value(dest_id.index(), val);
             }
         }
+        Instruction::LoadContextReadonly => {
+            let off_op = cfg.operand(op.get_source(0));
+            let dest_ty = if dest_id.is_none() {
+                types::I64
+            } else {
+                to_cl_type(cfg.operand(dest_id).ty)
+            };
+            let result = if let Some(ctx_ptr) = state.ctx_ptr {
+                let off = i32::try_from(off_op.value).expect("context offset fits in i32");
+                builder
+                    .ins()
+                    .load(dest_ty, MemFlags::trusted().with_readonly(), ctx_ptr, off)
+            } else {
+                builder.ins().iconst(dest_ty, 0)
+            };
+            define_dest(cfg, builder, state, dest_id, result);
+        }
         Instruction::LoadMemoryBase => {
             let val = state
                 .memory_base
@@ -1948,11 +2456,14 @@ fn lower_operation(
             define_dest(cfg, builder, state, dest_id, val);
         }
 
-        // -- Compare-and-swap (atomics) ------------------------------------
+        // -- Compare-and-swap & read-modify-write (atomics) ----------------
         Instruction::CompareAndSwap
         | Instruction::CompareAndSwap16
         | Instruction::CompareAndSwap8 => {
             lower_compare_and_swap(cfg, builder, state, op, inst, dest_id)?;
+        }
+        Instruction::AtomicRmw | Instruction::AtomicRmw16 | Instruction::AtomicRmw8 => {
+            lower_atomic_rmw(cfg, builder, state, op, inst, dest_id)?;
         }
 
         // -- Vector operations ----------------------------------------------
@@ -2416,16 +2927,21 @@ fn lower_intrinsic(
         let a = resolve_operand(cfg, builder, state, op.get_source(0));
         let av = vec_bitcast(builder, fty, a);
         let imm = intrinsic_imm(cfg, op.get_source(1));
-        let full = match imm & 3 {
-            0 => builder.ins().nearest(av),
-            1 => builder.ins().floor(av),
-            2 => builder.ins().ceil(av),
-            _ => builder.ins().trunc(av),
+        let value = if scalar {
+            builder.ins().extractlane(av, 0)
+        } else {
+            av
+        };
+        let rounded = match imm & 3 {
+            0 => builder.ins().nearest(value),
+            1 => builder.ins().floor(value),
+            2 => builder.ins().ceil(value),
+            _ => builder.ins().trunc(value),
         };
         let res = if scalar {
-            fp_scalar_splice(builder, av, full)
+            builder.ins().insertlane(av, rounded, 0)
         } else {
-            full
+            rounded
         };
         let result = vec_bitcast(builder, types::I8X16, res);
         define_dest(cfg, builder, state, dest_id, result);
@@ -2869,6 +3385,136 @@ fn emit_half_to_single(builder: &mut FunctionBuilder, v: Value) -> Value {
     vec_bitcast(builder, types::I8X16, result)
 }
 
+/// Convert 4 binary32 lanes of `v` to 4 binary16 lanes under the default
+/// IEEE-754 FPCR (`RNE`, `FZ=0`, `DN=0`, `AHP=0`, `UFE=0`), returning the
+/// 4 packed halves in the low 64 bits and the exact cumulative FPSR exception
+/// bitmask (`IOC | OFC | UFC | IXC`) in 32-bit lane 2 (matching
+/// `soft_float::jit::fcvtn_f32x4_to_f16x4`).
+fn emit_single_to_half_rne(builder: &mut FunctionBuilder, v: Value) -> Value {
+    let splat = |builder: &mut FunctionBuilder, bits: i64| {
+        let lane = builder.ins().iconst(types::I32, bits);
+        builder.ins().splat(types::I32X4, lane)
+    };
+
+    let bits = vec_bitcast(builder, types::I32X4, v);
+    let abs_mask = splat(builder, 0x7FFF_FFFF);
+    let mag = builder.ins().band(bits, abs_mask);
+    // Sign bit shifted into bit 15 of each 32-bit lane.
+    let sign = builder.ins().bxor(bits, mag);
+    let sign = builder.ins().ushr_imm(sign, 16);
+
+    let infinity = splat(builder, 0x7F80_0000);
+    let max_norm_below_ovf = splat(builder, 0x477F_EFFF);
+    let min_normal = splat(builder, 0x3880_0000);
+    let max_sub = splat(builder, 0x387F_FFFF);
+
+    // Region masks (signed I32X4 comparisons are exact because mag >= 0).
+    let is_nan = builder.ins().icmp(IntCC::SignedGreaterThan, mag, infinity);
+    let is_ge_ovf = builder
+        .ins()
+        .icmp(IntCC::SignedGreaterThan, mag, max_norm_below_ovf);
+    let is_lt_inf = builder.ins().icmp(IntCC::SignedLessThan, mag, infinity);
+    let is_ovf = builder.ins().band(is_ge_ovf, is_lt_inf);
+    let is_sub = builder.ins().icmp(IntCC::SignedLessThan, mag, min_normal);
+    let is_ge_norm = builder.ins().icmp(IntCC::SignedGreaterThan, mag, max_sub);
+    let is_norm = builder.ins().band_not(is_ge_norm, is_ge_ovf);
+
+    // Normal range: rebias by -(127 - 15) << 23 and round to nearest even.
+    let rebias = splat(builder, (127 - 15) << 23);
+    let unbiased = builder.ins().isub(mag, rebias);
+    let lsb = builder.ins().ushr_imm(unbiased, 13);
+    let one = splat(builder, 1);
+    let lsb = builder.ins().band(lsb, one);
+    let round_bias = splat(builder, 0x0FFF);
+    let rounded = builder.ins().iadd(unbiased, round_bias);
+    let rounded = builder.ins().iadd(rounded, lsb);
+    let normal_half = builder.ins().ushr_imm(rounded, 13);
+
+    // Subnormal & zero range: adding 0.5_f32 (0x3F00_0000) aligns ULP to 2^-24
+    // and rounds ties to even in IEEE-754 binary32; subtracting 0.5_f32 back is
+    // exact (Sterbenz's lemma) and reveals inexactness bit-for-bit.
+    let half_magic_i = splat(builder, 0x3F00_0000);
+    let half_magic_f = vec_bitcast(builder, types::F32X4, half_magic_i);
+    let mag_f = vec_bitcast(builder, types::F32X4, mag);
+    let summed_f = builder.ins().fadd(mag_f, half_magic_f);
+    let summed_i = vec_bitcast(builder, types::I32X4, summed_f);
+    let sub_half = builder.ins().isub(summed_i, half_magic_i);
+    let recon_f = builder.ins().fsub(summed_f, half_magic_f);
+    let recon_i = vec_bitcast(builder, types::I32X4, recon_f);
+    let sub_diff = builder.ins().icmp(IntCC::NotEqual, recon_i, mag);
+    let is_sub_inexact = builder.ins().band(is_sub, sub_diff);
+
+    // Special values: Inf / Overflow -> 0x7C00; NaN -> 0x7E00 | payload.
+    let h_inf = splat(builder, 0x7C00);
+    let h_qnan = splat(builder, 0x7E00);
+    let payload_mask = splat(builder, 0x01FF);
+    let nan_payload = builder.ins().ushr_imm(mag, 13);
+    let nan_payload = builder.ins().band(nan_payload, payload_mask);
+    let nan_half = builder.ins().bor(h_qnan, nan_payload);
+
+    let mut half_mag = builder.ins().bitselect(is_sub, sub_half, normal_half);
+    half_mag = builder.ins().bitselect(is_ge_ovf, h_inf, half_mag);
+    half_mag = builder.ins().bitselect(is_nan, nan_half, half_mag);
+    let half_32 = builder.ins().bor(half_mag, sign);
+
+    // Exact cumulative FPSR exception flags (IDC is never raised when FZ == 0).
+    let zero = splat(builder, 0);
+    let quiet_bit = splat(builder, 0x0040_0000);
+    let qbit = builder.ins().band(mag, quiet_bit);
+    let is_not_quiet = builder.ins().icmp(IntCC::Equal, qbit, zero);
+    let is_snan = builder.ins().band(is_nan, is_not_quiet);
+
+    let rem_mask = splat(builder, 0x1FFF);
+    let norm_rem = builder.ins().band(mag, rem_mask);
+    let norm_rem_nz = builder.ins().icmp(IntCC::NotEqual, norm_rem, zero);
+    let is_norm_inexact = builder.ins().band(is_norm, norm_rem_nz);
+
+    let ioc_bits = splat(builder, i64::from(crate::state::Fpsr::IOC.bits()));
+    let ovf_bits = splat(
+        builder,
+        i64::from(crate::state::Fpsr::OFC.bits() | crate::state::Fpsr::IXC.bits()),
+    );
+    let ufc_bits = splat(
+        builder,
+        i64::from(crate::state::Fpsr::UFC.bits() | crate::state::Fpsr::IXC.bits()),
+    );
+    let ixc_bits = splat(builder, i64::from(crate::state::Fpsr::IXC.bits()));
+
+    let r0 = builder.ins().band(is_snan, ioc_bits);
+    let r1 = builder.ins().band(is_ovf, ovf_bits);
+    let r2 = builder.ins().band(is_sub_inexact, ufc_bits);
+    let r3 = builder.ins().band(is_norm_inexact, ixc_bits);
+    let lane_flags01 = builder.ins().bor(r0, r1);
+    let lane_flags23 = builder.ins().bor(r2, r3);
+    let lane_flags = builder.ins().bor(lane_flags01, lane_flags23);
+
+    // Horizontal OR of all 4 lane exception masks into every 32-bit lane.
+    let lf_b = vec_bitcast(builder, types::I8X16, lane_flags);
+    let lf_hi = emit_i8x16_shuffle(
+        builder,
+        lf_b,
+        lf_b,
+        [8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7],
+    );
+    let lf_or2 = builder.ins().bor(lf_b, lf_hi);
+    let lf_hi2 = emit_i8x16_shuffle(
+        builder,
+        lf_or2,
+        lf_or2,
+        [4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11],
+    );
+    let raised_all = builder.ins().bor(lf_or2, lf_hi2);
+
+    // Pack the 4 u16 halves into bytes 0..8 and `raised` into bytes 8..12 (lane 2).
+    let half_b = vec_bitcast(builder, types::I8X16, half_32);
+    emit_i8x16_shuffle(
+        builder,
+        half_b,
+        raised_all,
+        [0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 18, 19, 20, 21, 22, 23],
+    )
+}
+
 /// Lower helper-backed crypto, CRC32C, carry-less multiply, and F16C intrinsics.
 fn lower_helper_intrinsic(
     cfg: &crate::translation::ControlFlowGraph,
@@ -2987,13 +3633,17 @@ fn lower_helper_intrinsic(
         I::X86_VCVTPS2PH => {
             let a = resolve_operand(cfg, builder, state, op.get_source(0));
             let imm = intrinsic_imm(cfg, op.get_source(1));
-            call_v128_helper(
-                builder,
-                state,
-                intrinsic_helpers::x86_vcvtps2ph as *const () as usize,
-                &[a],
-                Some(imm),
-            )
+            if imm == 0 {
+                emit_single_to_half_rne(builder, a)
+            } else {
+                call_v128_helper(
+                    builder,
+                    state,
+                    intrinsic_helpers::x86_vcvtps2ph as *const () as usize,
+                    &[a],
+                    Some(imm),
+                )
+            }
         }
         I::X86_CRC32_8 | I::X86_CRC32_16 | I::X86_CRC32 => {
             let mut crc = resolve_operand(cfg, builder, state, op.get_source(0));
@@ -3679,20 +4329,37 @@ fn lower_fp_blendv(
     define_dest(cfg, builder, state, dest_id, res);
 }
 
+/// Mark the block being filled as rarely executed.
+fn mark_current_block_cold(builder: &mut FunctionBuilder) {
+    if let Some(block) = builder.current_block() {
+        builder.set_cold_block(block);
+    }
+}
+
 /// Round a floating-point value to an integral value (keeping its FP type) per
-/// an `fp_rounding_mode` selector, using only Cranelift ops that lower inline on
-/// x86-64 (`trunc` + compares + arithmetic). Cranelift's dedicated
-/// `ceil`/`floor`/`nearest` lower to libcalls, which this JIT does not link (it
-/// discards relocations), so they would call an unrelocated address; `trunc`
-/// lowers inline (`ROUNDSS`/`ROUNDSD`), so the other modes are built from it.
-fn lower_fp_round(builder: &mut FunctionBuilder, a: Value, mode: u64) -> Value {
+/// an `fp_rounding_mode` selector.
+///
+/// With `has_round` every mode but `TO_NEAREST_AWAY`, which x86 lacks, is a single
+/// `ROUNDSS`/`ROUNDSD` on x86-64. The immediate gives the rounding mode, so the
+/// result does not depend on the host MXCSR one, and like `FRINT*` it keeps the sign
+/// of zero (also where a fraction rounds to zero), passes infinities through, and
+/// quiets a NaN.
+///
+/// The remaining cases are built from `trunc`, compares, and arithmetic. Without
+/// `has_round`, `ceil`/`floor`/`nearest` would lower to libcalls, which this JIT does
+/// not link (it discards relocations), so they would call an unrelocated address.
+fn lower_fp_round(builder: &mut FunctionBuilder, a: Value, mode: u64, has_round: bool) -> Value {
     use cranelift_codegen::ir::condcodes::FloatCC;
 
-    // TOWARDS_ZERO is a plain `trunc` and needs no rounding constants. Returning
-    // early avoids materialising dead `f32const`/`f64const` values (each lowers to
-    // a constant-pool entry), which keeps the common `FCVTZ*` path constant-free.
-    if mode == 3 {
-        return builder.ins().trunc(a);
+    // These need no rounding constants. Returning early avoids materializing dead
+    // `f32const`/`f64const` values (each lowers to a constant-pool entry), which
+    // keeps the common `FCVTZ*` path constant-free.
+    match mode {
+        0 if has_round => return builder.ins().nearest(a),
+        1 if has_round => return builder.ins().ceil(a),
+        2 if has_round => return builder.ins().floor(a),
+        3 => return builder.ins().trunc(a),
+        _ => {}
     }
 
     let ty = builder.func.dfg.value_type(a);
@@ -3708,8 +4375,6 @@ fn lower_fp_round(builder: &mut FunctionBuilder, a: Value, mode: u64) -> Value {
     };
 
     match mode {
-        // TOWARDS_ZERO.
-        3 => builder.ins().trunc(a),
         // TOWARDS_PLUS_INFINITY (ceil): trunc, +1 when a positive fraction was dropped.
         1 => {
             let t = builder.ins().trunc(a);
@@ -3869,9 +4534,10 @@ fn lower_branch_if(
 enum CallEffect {
     /// Never touches guest registers: they stay live across the call.
     None,
-    /// May read guest registers from the `NativeContext` but never writes them:
-    /// flush before the call, no reload after it.
-    ReadsContext,
+    /// May read guest Integer and Vector registers (`0..64`) from `NativeContext`,
+    /// never Flag/`FpFlag` slots (`64..128`), and never writes any back: flush only
+    /// dirty Int/Vec slots before the call, no reload after it.
+    ReadsIntVecContext,
     /// May read and write guest registers (or must act as a barrier for FP
     /// arithmetic): flush before the call and reload after it.
     ReadsWritesContext,
@@ -3894,11 +4560,12 @@ fn call_effect(
 /// Classify a constant `extern "C"` host helper target. Unlisted helpers get the
 /// full flush + reload.
 ///
-/// `check_synchronization` is `ReadsContext`, not `None`: its handler parks the
-/// thread and snapshots every guest register for `svcGetThreadContext3`, which
-/// garbage collectors use to find live pointers. It never writes one back (see
-/// `SynchronizationHandler`), so reloading would only add a loop-carried phi per
-/// promoted register to every guest loop.
+/// `check_synchronization` is `ReadsIntVecContext`: its handler parks the thread
+/// and snapshots guest Integer/Vector registers (`0..64`) for GC / preemption,
+/// never modifying them (and never reading flags). Neither this call nor the
+/// return that follows once the context has stopped (see [`register_sync`]) writes
+/// `N/Z/C/V` back, which lets Cranelift eliminate their dead math in fused
+/// `CMP; B.cond` loops.
 ///
 /// NOTE: `arm_fp_mode::{host_set_arm_fp_mode, host_reset_arm_fp_mode,
 /// host_set_mxcsr}` MUST stay `ReadsWritesContext`: Cranelift treats `fadd`/
@@ -3910,7 +4577,7 @@ fn call_effect(
 fn host_call_effect(fn_addr: u64) -> CallEffect {
     use crate::instructions::native_interface;
     if fn_addr as usize == native_interface::check_synchronization as *const () as usize {
-        CallEffect::ReadsContext
+        CallEffect::ReadsIntVecContext
     } else if is_pure_host_call(fn_addr) {
         CallEffect::None
     } else {
@@ -3935,6 +4602,7 @@ fn is_cold_host_call(fn_addr: u64) -> bool {
     }
     addr == native_interface::check_synchronization as *const () as usize
         || addr == soft_float::fcvtl_f16x4_to_f32x4 as *const () as usize
+        || addr == soft_float::fcvtn_f32x4_to_f16x4 as *const () as usize
 }
 
 /// Returns `true` for constant `extern "C"` host helper functions that NEVER
@@ -4198,6 +4866,61 @@ fn lower_compare_and_swap(
     Ok(())
 }
 
+/// Lower an `AtomicRmw` / `AtomicRmw16` / `AtomicRmw8` instruction directly to
+/// Cranelift's native `atomic_rmw` (single `XCHG`, `LOCK XADD`, or single-block
+/// locked RMW).
+///
+/// Sources: `[address, operand, rmw_op_const]`
+fn lower_atomic_rmw(
+    cfg: &crate::translation::ControlFlowGraph,
+    builder: &mut FunctionBuilder,
+    state: &mut CodeGenState,
+    op: &crate::intermediate_repr::OperationData,
+    inst: Instruction,
+    dest_id: OperandId,
+) -> Result<(), CodeGenError> {
+    let addr = resolve_operand(cfg, builder, state, op.get_source(0));
+    let mut operand = resolve_operand(cfg, builder, state, op.get_source(1));
+    let rmw_op_val = cfg.operand(op.get_source(2)).value;
+    let cl_op = match AtomicRmwOp::from_u64(rmw_op_val) {
+        Some(AtomicRmwOp::Add) => ClAtomicRmwOp::Add,
+        Some(AtomicRmwOp::Xchg) => ClAtomicRmwOp::Xchg,
+        Some(AtomicRmwOp::And) => ClAtomicRmwOp::And,
+        Some(AtomicRmwOp::Or) => ClAtomicRmwOp::Or,
+        Some(AtomicRmwOp::Xor) => ClAtomicRmwOp::Xor,
+        None => {
+            return Err(CodeGenError::InvalidOperand(format!(
+                "unknown AtomicRmwOp discriminant: {rmw_op_val}"
+            )));
+        }
+    };
+
+    let narrow_ty = match inst {
+        Instruction::AtomicRmw8 => Some(types::I8),
+        Instruction::AtomicRmw16 => Some(types::I16),
+        _ => None,
+    };
+
+    let access_ty = if let Some(ty) = narrow_ty {
+        operand = builder.ins().ireduce(ty, operand);
+        ty
+    } else {
+        builder.func.dfg.value_type(operand)
+    };
+
+    let flags = MemFlags::new();
+    let mut result = builder
+        .ins()
+        .atomic_rmw(access_ty, flags, cl_op, addr, operand);
+
+    if narrow_ty.is_some() && !dest_id.is_none() {
+        let dest_ty = to_cl_type(cfg.operand(dest_id).ty);
+        result = builder.ins().uextend(dest_ty, result);
+    }
+    define_dest(cfg, builder, state, dest_id, result);
+    Ok(())
+}
+
 /// Lower a sign-extend operation.
 fn lower_sign_extend(
     cfg: &crate::translation::ControlFlowGraph,
@@ -4360,6 +5083,64 @@ mod tests {
         };
 
         compile_with_isa(&cctx, native_isa())
+    }
+
+    /// Which registers `instruction` syncs when its only source is `source`.
+    fn sync_of(instruction: Instruction, source: OperandData) -> (u128, u128, bool) {
+        let op = OperationData {
+            instruction,
+            sources: vec![OperandId::new(0)],
+            ..OperationData::default()
+        };
+        let entry = BasicBlockId::new(0);
+        let block = BasicBlock::new(0);
+        let cfg = ControlFlowGraph::new(
+            vec![source],
+            vec![op],
+            vec![block],
+            entry,
+            entry,
+            entry,
+            1,
+            0,
+        );
+        register_sync(&cfg, cfg.operation(OperationId::new(0)))
+    }
+
+    #[test]
+    fn only_stopped_exits_drop_the_condition_flags() {
+        let constant = |value| OperandData::new(OperandKind::Constant, OperandType::I64, value);
+        let variable = OperandData::new(OperandKind::LocalVariable, OperandType::I64, 0);
+
+        let (flushes, discards, reloads) = sync_of(Instruction::Return, constant(0));
+        assert_eq!(flushes, !NZCV_REG_SLOTS, "everything else is written back");
+        assert_eq!(discards, NZCV_REG_SLOTS);
+        assert!(!reloads);
+
+        let all = ALL_GUEST_REG_SLOTS;
+        assert_eq!(
+            sync_of(Instruction::Return, constant(0x1000)),
+            (all, 0, false)
+        );
+        assert_eq!(
+            sync_of(Instruction::Return, variable.clone()),
+            (all, 0, false)
+        );
+        assert_eq!(
+            sync_of(Instruction::GuestReturn, variable.clone()),
+            (all, 0, false)
+        );
+        assert_eq!(sync_of(Instruction::GuestCall, variable), (all, 0, true));
+    }
+
+    #[test]
+    fn nzcv_slots_are_the_four_condition_flags() {
+        let flags = [PState::NFlag, PState::ZFlag, PState::CFlag, PState::VFlag];
+        let slots = flags.into_iter().fold(0u128, |slots, flag| {
+            let register = Register::new(flag as i32, RegisterType::Flag);
+            slots | 1 << guest_reg_slot(register).expect("flags have a slot")
+        });
+        assert_eq!(slots, NZCV_REG_SLOTS);
     }
 
     #[test]

@@ -5,6 +5,8 @@
 //! `Renderer/Dsp/BiquadFilterHelper.ProcessBiquadFilter` (transposed direct
 //! form II, the canonical float path).
 
+use super::math::madd;
+
 /// Biquad filter coefficients in the renderer's convention: `numerator`
 /// `[a0, a1, a2]` is the feed-forward path, `denominator` `[b1, b2]` the
 /// feedback path. Mirrors the float `BiquadFilterParameter`.
@@ -39,16 +41,21 @@ impl BiquadFilter {
     /// `input`), advancing `state`. Mirrors C#
     /// `BiquadFilterHelper.ProcessBiquadFilter`.
     pub fn process(&self, state: &mut BiquadState, input: &[f32], output: &mut [f32]) {
-        for (i, &x) in input.iter().enumerate() {
-            output[i] = self.step(state, x);
+        let output = &mut output[..input.len()];
+        let mut local = *state;
+        for (y, &x) in output.iter_mut().zip(input) {
+            *y = self.step(&mut local, x);
         }
+        *state = local;
     }
 
     /// Filters `buffer` in place, advancing `state`.
     pub fn process_in_place(&self, state: &mut BiquadState, buffer: &mut [f32]) {
+        let mut local = *state;
         for x in buffer.iter_mut() {
-            *x = self.step(state, *x);
+            *x = self.step(&mut local, *x);
         }
+        *state = local;
     }
 
     /// One transposed-direct-form-II step: filters one sample, advancing `state`.
@@ -56,9 +63,9 @@ impl BiquadFilter {
     fn step(&self, state: &mut BiquadState, x: f32) -> f32 {
         let [a0, a1, a2] = self.numerator;
         let [b1, b2] = self.denominator;
-        let y = x.mul_add(a0, state.s0);
-        state.s0 = x.mul_add(a1, y.mul_add(b1, state.s1));
-        state.s1 = x.mul_add(a2, y * b2);
+        let y = madd(x, a0, state.s0);
+        state.s0 = madd(x, a1, madd(y, b1, state.s1));
+        state.s1 = madd(x, a2, y * b2);
         y
     }
 }

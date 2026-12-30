@@ -246,6 +246,10 @@ pub struct CliArgs {
     #[arg(long)]
     pub input_script: Option<String>,
 
+    /// Record Player 1's live controller inputs to a timestamped replay script file.
+    #[arg(long, value_name = "PATH")]
+    pub record_input_script: Option<PathBuf>,
+
     /// Directory to write scheduled screenshots during headless test runs.
     #[arg(long)]
     pub screenshot_dir: Option<PathBuf>,
@@ -339,6 +343,14 @@ pub struct CliArgs {
     /// print the shareable Dump Reference ID & pre-filled GitHub Issue URL, and exit.
     #[arg(long)]
     pub upload_dump: bool,
+
+    /// Check GitHub Releases (with Forgejo mirror fallback) for a newer `SwitchEmu` release and exit.
+    #[arg(long)]
+    pub check_update: bool,
+
+    /// Download, SHA-256 verify, and apply the latest `SwitchEmu` release in-place, then exit.
+    #[arg(long)]
+    pub self_update: bool,
 }
 
 #[cfg(test)]
@@ -437,5 +449,25 @@ mod tests {
         let native4k = CliArgs::try_parse_from(["ryujinx", "/games/starfox.nup", "--native-4k"])
             .expect("parse native-4k flag");
         assert!(native4k.native_4k);
+
+        let rec = CliArgs::try_parse_from([
+            "ryujinx",
+            "/games/starfox.nup",
+            "--record-input-script",
+            "/tmp/starfox_replay.txt",
+            "--input-script",
+            "@/tmp/existing.txt",
+        ])
+        .expect("parse input recording and replay flags");
+        assert_eq!(
+            rec.record_input_script.as_deref(),
+            Some(std::path::Path::new("/tmp/starfox_replay.txt"))
+        );
+        assert_eq!(rec.input_script.as_deref(), Some("@/tmp/existing.txt"));
+
+        let upd = CliArgs::try_parse_from(["ryujinx", "--check-update", "--self-update"])
+            .expect("parse update flags");
+        assert!(upd.check_update);
+        assert!(upd.self_update);
     }
 }

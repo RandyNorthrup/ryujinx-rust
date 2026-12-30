@@ -23,6 +23,11 @@ parking_lot = { workspace = true }
 crossbeam = { workspace = true }
 flate2 = { workspace = true }
 brotli = { workspace = true }
+cranelift-codegen = { workspace = true }
+cranelift-frontend = { workspace = true }
+cranelift-jit = { workspace = true }
+cranelift-module = { workspace = true }
+cranelift-native = { workspace = true }
 
 [dev-dependencies]
 mockall = { workspace = true }

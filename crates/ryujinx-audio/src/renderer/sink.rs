@@ -61,17 +61,39 @@ pub fn write_circular_buffer(
     circular_buffer_size: u64,
     current_offset: u64,
 ) -> u64 {
+    write_circular_buffer_with(
+        inputs,
+        memory,
+        circular_buffer_address,
+        circular_buffer_size,
+        current_offset,
+        &mut Vec::new(),
+    )
+}
+
+/// [`write_circular_buffer`] encoding through a caller-owned `bytes` buffer, so
+/// a per-frame caller does not allocate.
+pub(crate) fn write_circular_buffer_with(
+    inputs: &[&[f32]],
+    memory: &dyn AudioMemoryManager,
+    circular_buffer_address: u64,
+    circular_buffer_size: u64,
+    current_offset: u64,
+    bytes: &mut Vec<u8>,
+) -> u64 {
     let mut offset = current_offset;
     if circular_buffer_size == 0 {
         return offset;
     }
 
     for input in inputs {
-        let mut bytes = Vec::with_capacity(input.len() * 2);
-        for &value in *input {
-            bytes.extend_from_slice(&saturate_to_i16(value).to_le_bytes());
-        }
-        memory.write(circular_buffer_address + offset, &bytes);
+        bytes.clear();
+        bytes.extend(
+            input
+                .iter()
+                .flat_map(|&value| saturate_to_i16(value).to_le_bytes()),
+        );
+        memory.write(circular_buffer_address + offset, bytes);
 
         offset += u64::try_from(input.len()).unwrap_or(0) * BYTES_PER_SAMPLE;
         if offset >= circular_buffer_size {

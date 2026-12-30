@@ -3,6 +3,38 @@
 
 //! IR instruction opcodes.
 
+/// Operation selector for [`Instruction::AtomicRmw`], [`Instruction::AtomicRmw16`],
+/// and [`Instruction::AtomicRmw8`], carried in source operand 2 as an `I32` constant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum AtomicRmwOp {
+    /// Atomic addition (`old + val`, returns `old`).
+    Add = 0,
+    /// Atomic swap (`val`, returns `old`).
+    Xchg = 1,
+    /// Atomic bitwise AND (`old & val`, returns `old`).
+    And = 2,
+    /// Atomic bitwise OR (`old | val`, returns `old`).
+    Or = 3,
+    /// Atomic bitwise XOR (`old ^ val`, returns `old`).
+    Xor = 4,
+}
+
+impl AtomicRmwOp {
+    /// Decode an [`AtomicRmwOp`] from its constant operand discriminant.
+    #[must_use]
+    pub const fn from_u64(val: u64) -> Option<Self> {
+        match val {
+            0 => Some(Self::Add),
+            1 => Some(Self::Xchg),
+            2 => Some(Self::And),
+            3 => Some(Self::Or),
+            4 => Some(Self::Xor),
+            _ => None,
+        }
+    }
+}
+
 /// Intermediate representation instruction opcode.
 ///
 /// All opcodes up to (but not including) [`Extended`](Self::Extended) are "simple"
@@ -14,6 +46,12 @@
 pub enum Instruction {
     /// Integer addition.
     Add = 0,
+    /// Atomic read-modify-write (32/64-bit). Sources: `[address, operand, rmw_op]`.
+    AtomicRmw,
+    /// Atomic read-modify-write (16-bit). Sources: `[address, operand, rmw_op]`.
+    AtomicRmw16,
+    /// Atomic read-modify-write (8-bit). Sources: `[address, operand, rmw_op]`.
+    AtomicRmw8,
     /// Bitwise AND.
     BitwiseAnd,
     /// Bitwise XOR.
@@ -36,6 +74,10 @@ pub enum Instruction {
     CompareAndSwap16,
     /// Atomic compare-and-swap (8-bit).
     CompareAndSwap8,
+    /// Compiler-only memory barrier: no memory access may be reordered, merged or
+    /// forwarded across it. Orders nothing in hardware on x86-64 (zero bytes of
+    /// machine code); a full fence elsewhere.
+    CompilerBarrier,
     /// Conditional select (`cond ? a : b`).
     ConditionalSelect,
     /// Truncate 64-bit integer to 32-bit.
@@ -71,6 +113,8 @@ pub enum Instruction {
     Load8,
     /// Load a function argument from the calling convention slot.
     LoadArgument,
+    /// Load a readonly field at constant byte offset (source 0) from `NativeContext`.
+    LoadContextReadonly,
     /// Load the immutable guest-address-space host base pointer (`memory_base`).
     LoadMemoryBase,
     /// Full memory barrier / fence.
@@ -173,16 +217,17 @@ mod tests {
 
     #[test]
     fn variant_count() {
-        // The C# enum has 65 variants; this Cranelift backend adds 6 native ops
-        // (`ConvertToSIntSat`, `ConvertToUIntSat`, `FpRound`, `LoadMemoryBase`,
-        // `GuestCall`, `GuestReturn`) -> 71.
-        assert_eq!(Instruction::GuestReturn as u16 + 1, 71);
+        // The C# enum has 65 variants; this Cranelift backend adds 11 native ops
+        // (`AtomicRmw`, `AtomicRmw16`, `AtomicRmw8`, `CompilerBarrier`,
+        // `ConvertToSIntSat`, `ConvertToUIntSat`, `FpRound`, `LoadContextReadonly`,
+        // `LoadMemoryBase`, `GuestCall`, `GuestReturn`) -> 76.
+        assert_eq!(Instruction::GuestReturn as u16 + 1, 76);
     }
 
     #[test]
     fn first_and_last() {
         assert_eq!(Instruction::Add as u16, 0);
-        assert_eq!(Instruction::GuestReturn as u16, 70);
+        assert_eq!(Instruction::GuestReturn as u16, 75);
     }
 
     #[test]

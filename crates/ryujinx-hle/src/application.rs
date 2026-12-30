@@ -14,10 +14,13 @@
 //! memory-maps the multi-GB file), and only the small `ExeFS` is decrypted here;
 //! the large `RomFS` stays on disk for an on-demand data storage.
 
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::SystemTime;
 
 use ryujinx_horizon::boot::ApplicationControl;
 use ryujinx_horizon::services::fs_proxy::DataStorage;
@@ -242,6 +245,7 @@ impl DataStorage for NcaRomFsStorage {
     }
 
     fn read(&self, offset: u64, buf: &mut [u8]) -> bool {
+        crate::storage_timing::note_read(buf.len());
         let whole: &[u8] = (*self.package).as_ref();
         let Some(nca) =
             whole.get(self.location.nca_offset..self.location.nca_offset + self.location.nca_len)
@@ -440,6 +444,7 @@ impl DataStorage for BktrRomFsStorage {
     }
 
     fn read(&self, offset: u64, buf: &mut [u8]) -> bool {
+        crate::storage_timing::note_read(buf.len());
         let base_whole: &[u8] = (*self.base_package).as_ref();
         let patch_whole: &[u8] = (*self.patch_package).as_ref();
         let base_sec_off = self.location.bktr.base_section_offset();
@@ -530,6 +535,7 @@ impl DataStorage for NczRomFsStorage {
     }
 
     fn read(&self, offset: u64, buf: &mut [u8]) -> bool {
+        crate::storage_timing::note_read(buf.len());
         let len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
         if offset.saturating_add(len) > self.location.size {
             return false;
@@ -566,6 +572,7 @@ impl DataStorage for SliceRomFsStorage {
     }
 
     fn read(&self, offset: u64, buf: &mut [u8]) -> bool {
+        crate::storage_timing::note_read(buf.len());
         let Ok(off) = usize::try_from(offset) else {
             return false;
         };
@@ -605,14 +612,271 @@ impl NupRomFsLocation {
 }
 
 /// Default uncompressed size above which a compressed `.nup` `RomFS` extent is
-/// streamed once into an ephemeral memory-mapped temp file instead of being
-/// materialized in host RAM (128 MiB). Prevents multi-GB Switch 2 archives
-/// (e.g. 6.7 GiB UE5 `.ucas` files) from exhausting host RAM or re-decompressing
-/// on every read when larger than the RAM LRU budget.
-const NUP_DISK_CACHE_THRESHOLD_BYTES: u64 = 128 * 1024 * 1024;
+/// streamed once into a disk-backed cache file instead of being materialized in
+/// host RAM (32 MiB). Prevents large Switch 2 archives from exhausting host RAM
+/// or re-decompressing across runs.
+const NUP_DISK_CACHE_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Process-unique counter for ephemeral disk-backed `.nup` cache files.
+/// Minimum uncompressed extent size eligible for the persistent on-disk `.nup`
+/// extent cache (32 MiB).
+const NUP_PERSISTENT_CACHE_MIN_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Strict LRU total-size cap for the persistent `.nup` extent disk cache
+/// (24 GiB). Oldest-`mtime` cached files are pruned before writing new entries.
+const NUP_PERSISTENT_CACHE_MAX_BYTES: u64 = 24 * 1024 * 1024 * 1024;
+
+/// Minimum free disk space required on the persistent cache volume after
+/// materializing a new extent (10 GiB); falls back to ephemeral temp if below.
+const NUP_PERSISTENT_CACHE_MIN_FREE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+/// Number of independent read-only Windows file handles pooled per `.nup` /
+/// cached extent so concurrent `seek_read` calls avoid NT `FILE_OBJECT` lock
+/// serialization.
+#[cfg(windows)]
+const WIN_READ_HANDLE_POOL_SIZE: usize = 4;
+
+/// Process-unique counter for ephemeral/staging disk-backed `.nup` cache files.
 static NEXT_NUP_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Serializes persistent `.nup` cache directory LRU pruning checks.
+static NUP_CACHE_PRUNE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+fn sha256_hex(hash: &[u8; 32]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(64);
+    for b in hash {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Resolves `<cache_dir>/ryujinx_nup_cache` for persistent decompressed `.nup`
+/// extents, or `None` if explicitly disabled (`RYUJINX_NUP_CACHE_DIR=0`).
+fn select_nup_persistent_cache_dir() -> Option<PathBuf> {
+    if let Some(override_dir) = std::env::var_os("RYUJINX_NUP_CACHE_DIR") {
+        if override_dir.is_empty() || override_dir == "0" {
+            return None;
+        }
+        return Some(PathBuf::from(override_dir));
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()) {
+            return Some(PathBuf::from(local).join("ryujinx_nup_cache"));
+        }
+        Some(std::env::temp_dir().join("ryujinx_nup_cache"))
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|s| !s.is_empty()) {
+            return Some(PathBuf::from(xdg).join("ryujinx_nup_cache"));
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
+            return Some(PathBuf::from(home).join(".cache").join("ryujinx_nup_cache"));
+        }
+        Some(std::env::temp_dir().join("ryujinx_nup_cache"))
+    }
+}
+
+/// Best-effort `mtime` bump on persistent cache hits so LRU pruning retains
+/// recently-used extents.
+fn touch_file_mtime(path: &Path) {
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
+}
+
+/// Enforces the persistent `.nup` disk cache's strict total-size cap and
+/// minimum free-space guard by pruning oldest-`mtime` `ext_*.raw` files.
+///
+/// Returns `true` iff `needed_bytes` fits within `max_total_bytes` AND the
+/// backing volume has at least `min_free_bytes + needed_bytes` available.
+fn prune_persistent_nup_cache(
+    dir: &Path,
+    needed_bytes: u64,
+    max_total_bytes: u64,
+    min_free_bytes: u64,
+) -> bool {
+    if needed_bytes > max_total_bytes {
+        return false;
+    }
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut entries: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total_size = 0u64;
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let is_cache_raw = path
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|n| {
+                n.starts_with("ext_")
+                    && std::path::Path::new(n)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("raw"))
+            });
+        if !is_cache_raw {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let size = meta.len();
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        total_size = total_size.saturating_add(size);
+        entries.push((path, size, mtime));
+    }
+    entries.sort_unstable_by_key(|&(_, _, mtime)| mtime);
+
+    let mut pruned_idx = 0usize;
+    while total_size.saturating_add(needed_bytes) > max_total_bytes && pruned_idx < entries.len() {
+        let (ref path, size, _) = entries[pruned_idx];
+        pruned_idx += 1;
+        if std::fs::remove_file(path).is_ok() {
+            total_size = total_size.saturating_sub(size);
+        }
+    }
+    if total_size.saturating_add(needed_bytes) > max_total_bytes {
+        return false;
+    }
+
+    let required_free = min_free_bytes.saturating_add(needed_bytes);
+    let Some(mut free) = ryujinx_common::system_interop::host_volume_space(dir, true) else {
+        return false;
+    };
+    if free < required_free {
+        while free < required_free && pruned_idx < entries.len() {
+            let (ref path, size, _) = entries[pruned_idx];
+            pruned_idx += 1;
+            if std::fs::remove_file(path).is_ok() {
+                free = free.saturating_add(size);
+            }
+        }
+        let Some(actual_free) = ryujinx_common::system_interop::host_volume_space(dir, true) else {
+            return false;
+        };
+        if actual_free < required_free {
+            return false;
+        }
+    }
+    true
+}
+
+/// Pool of read-only OS file handles for concurrent positioned reads.
+///
+/// On Windows, synchronous `seek_read` serializes on the kernel `FILE_OBJECT`
+/// lock when multiple threads share a single handle; opening up to 4
+/// independent read handles to the same path lets parallel `StorageObject::read`
+/// calls execute concurrently. On Unix, `pread` (`read_at`) is already
+/// lock-free on a single descriptor.
+struct ReadFilePool {
+    #[cfg(windows)]
+    handles: Vec<std::fs::File>,
+    #[cfg(windows)]
+    next: AtomicUsize,
+    #[cfg(not(windows))]
+    file: std::fs::File,
+}
+
+impl ReadFilePool {
+    #[cfg(windows)]
+    #[allow(clippy::missing_const_for_fn)]
+    fn from_single(file: std::fs::File) -> Self {
+        Self {
+            handles: vec![file],
+            next: AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(not(windows))]
+    const fn from_single(file: std::fs::File) -> Self {
+        Self { file }
+    }
+
+    #[allow(clippy::missing_const_for_fn)]
+    fn from_file_and_path(file: std::fs::File, path: &Path) -> Self {
+        #[cfg(windows)]
+        {
+            let mut handles = Vec::with_capacity(WIN_READ_HANDLE_POOL_SIZE);
+            handles.push(file);
+            for _ in 1..WIN_READ_HANDLE_POOL_SIZE {
+                if let Ok(extra) = std::fs::File::open(path) {
+                    handles.push(extra);
+                } else {
+                    break;
+                }
+            }
+            Self {
+                handles,
+                next: AtomicUsize::new(0),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            Self { file }
+        }
+    }
+
+    fn open_path(path: &Path) -> std::io::Result<Self> {
+        let primary = std::fs::File::open(path)?;
+        Ok(Self::from_file_and_path(primary, path))
+    }
+
+    #[inline]
+    #[allow(clippy::missing_const_for_fn)]
+    fn get(&self) -> &std::fs::File {
+        #[cfg(windows)]
+        {
+            if self.handles.len() == 1 {
+                &self.handles[0]
+            } else {
+                let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.handles.len();
+                &self.handles[idx]
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            &self.file
+        }
+    }
+
+    fn read_exact_at(&self, mut offset: u64, file_len: u64, mut dst: &mut [u8]) -> bool {
+        #[cfg(unix)]
+        use std::os::unix::fs::FileExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::FileExt;
+
+        let end = offset.saturating_add(u64::try_from(dst.len()).unwrap_or(u64::MAX));
+        if end > file_len {
+            return false;
+        }
+        let file = self.get();
+        while !dst.is_empty() {
+            #[cfg(windows)]
+            let res = file.seek_read(dst, offset);
+            #[cfg(unix)]
+            let res = file.read_at(dst, offset);
+            #[cfg(not(any(windows, unix)))]
+            let res: std::io::Result<usize> = Err(std::io::Error::other("unsupported"));
+
+            match res {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => {
+                    offset = offset.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                    dst = &mut dst[n..];
+                }
+            }
+        }
+        true
+    }
+}
 
 /// Selects a temp directory suitable for materializing a decompressed `.nup`
 /// extent of `uncompressed_size` bytes.
@@ -689,15 +953,18 @@ fn select_nup_temp_dir(uncompressed_size: u64) -> PathBuf {
     }
 }
 
-/// An ephemeral, OS-page-cached temp file holding a decompressed
-/// multi-hundred-MB or multi-GB `.nup` extent, served via lock-free positioned
-/// reads (`seek_read` / `read_at`) with zero `unsafe` code.
+/// A disk-backed, OS-page-cached file holding a decompressed multi-megabyte or
+/// multi-GB `.nup` extent, served via lock-free positioned reads (`seek_read` /
+/// `read_at`) with zero `unsafe` code. May be backed either by a bounded
+/// persistent cache entry (`ephemeral = false`) or an auto-deleted ephemeral
+/// temp file (`ephemeral = true`).
 struct DiskCachedExtent {
-    /// Stored inside `Option` so `Drop` closes the file handle *before*
-    /// attempting to delete `path` (required on Windows).
-    file: Option<std::fs::File>,
+    /// Stored inside `Option` so `Drop` closes all file handles *before*
+    /// attempting to delete `path` (required on Windows for ephemeral files).
+    pool: Option<ReadFilePool>,
     len: u64,
     path: PathBuf,
+    ephemeral: bool,
 }
 
 impl DiskCachedExtent {
@@ -708,8 +975,7 @@ impl DiskCachedExtent {
         {
             use std::os::windows::fs::OpenOptionsExt;
             // `FILE_FLAG_DELETE_ON_CLOSE`: Windows automatically deletes the
-            // temp file once the handle closes, even if the process terminates
-            // abruptly.
+            // temp file once all handles close, even on abrupt termination.
             const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
             opts.custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
         }
@@ -736,56 +1002,195 @@ impl DiskCachedExtent {
         None
     }
 
-    fn create_from_extent(
-        whole: &[u8],
+    fn write_backing_to_file(
+        backing: &NupPackageBacking,
         extent_offset: u64,
         extent_size: u64,
         uncompressed_size: u64,
         codec: NupCodec,
-    ) -> Option<Self> {
-        let (mut file, path) = Self::open_temp_file(uncompressed_size)?;
-        #[cfg(unix)]
-        {
-            // Unlink immediately on Unix so the kernel reclaims the inode
-            // automatically even if the process is killed with SIGKILL.
-            let _ = std::fs::remove_file(&path);
-        }
-
-        // Pre-allocate to reduce filesystem fragmentation for multi-GB archives.
-        let _ = file.set_len(uncompressed_size);
-        if file.seek(SeekFrom::Start(0)).is_err() {
-            drop(file);
-            let _ = std::fs::remove_file(&path);
-            return None;
-        }
-        let write_res: Result<(), String> = {
-            let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, &file);
-            copy_nup_extent_to_writer(
-                whole,
+        dst_file: &std::fs::File,
+    ) -> Result<(), String> {
+        let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, dst_file);
+        match backing {
+            NupPackageBacking::Memory(pkg) => copy_nup_extent_to_writer(
+                (**pkg).as_ref(),
                 extent_offset,
                 extent_size,
                 uncompressed_size,
                 codec,
                 &mut writer,
             )
-            .map_err(|e| e.to_string())
-            .and_then(|()| writer.flush().map_err(|e| e.to_string()))
-        };
-        if let Err(e) = write_res {
+            .map_err(|e| e.to_string())?,
+            NupPackageBacking::File { pool, len } => {
+                if extent_offset.saturating_add(extent_size) > *len {
+                    return Err("extent out of bounds".to_owned());
+                }
+                let reader = BufReader::with_capacity(
+                    4 * 1024 * 1024,
+                    FileSliceReader {
+                        file: pool.get(),
+                        offset: extent_offset,
+                        remaining: extent_size,
+                    },
+                );
+                copy_nup_extent_from_reader(
+                    reader,
+                    extent_size,
+                    uncompressed_size,
+                    codec,
+                    &mut writer,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        writer.flush().map_err(|e| e.to_string())
+    }
+
+    fn open_or_create_persistent(
+        backing: &NupPackageBacking,
+        extent_offset: u64,
+        extent_size: u64,
+        uncompressed_size: u64,
+        codec: NupCodec,
+        sha256: &[u8; 32],
+    ) -> Option<Self> {
+        if *sha256 == [0u8; 32]
+            || uncompressed_size <= NUP_PERSISTENT_CACHE_MIN_BYTES
+            || uncompressed_size > NUP_PERSISTENT_CACHE_MAX_BYTES
+        {
+            return None;
+        }
+        let cache_dir = select_nup_persistent_cache_dir()?;
+        std::fs::create_dir_all(&cache_dir).ok()?;
+        let hex = sha256_hex(sha256);
+        let final_path = cache_dir.join(format!("ext_{hex}.raw"));
+
+        // Fast persistent cache hit.
+        if let Some(pool) = ReadFilePool::open_path(&final_path).ok().filter(|p| {
+            p.get()
+                .metadata()
+                .is_ok_and(|m| m.len() == uncompressed_size)
+        }) {
+            touch_file_mtime(&final_path);
+            return Some(Self {
+                pool: Some(pool),
+                len: uncompressed_size,
+                path: final_path,
+                ephemeral: false,
+            });
+        }
+
+        // Enforce strict 24 GiB LRU cap & 10 GiB minimum free disk guard.
+        {
+            let _prune_guard = NUP_CACHE_PRUNE_LOCK.lock();
+            if !prune_persistent_nup_cache(
+                &cache_dir,
+                uncompressed_size,
+                NUP_PERSISTENT_CACHE_MAX_BYTES,
+                NUP_PERSISTENT_CACHE_MIN_FREE_BYTES,
+            ) {
+                return None;
+            }
+        }
+
+        let pid = std::process::id();
+        let id = NEXT_NUP_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = cache_dir.join(format!("ext_{hex}.{pid}_{id}.tmp"));
+        let mut tmp_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .ok()?;
+        let _ = tmp_file.set_len(uncompressed_size);
+        if tmp_file.seek(SeekFrom::Start(0)).is_err() {
+            drop(tmp_file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return None;
+        }
+        if let Err(e) = Self::write_backing_to_file(
+            backing,
+            extent_offset,
+            extent_size,
+            uncompressed_size,
+            codec,
+            &tmp_file,
+        ) {
+            tracing::warn!(
+                path = %tmp_path.display(),
+                uncompressed_size,
+                error = %e,
+                "failed to populate persistent NUP extent cache; falling back to ephemeral"
+            );
+            drop(tmp_file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return None;
+        }
+        drop(tmp_file);
+
+        if std::fs::rename(&tmp_path, &final_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        let pool = ReadFilePool::open_path(&final_path).ok()?;
+        if !pool
+            .get()
+            .metadata()
+            .is_ok_and(|m| m.len() == uncompressed_size)
+        {
+            return None;
+        }
+        Some(Self {
+            pool: Some(pool),
+            len: uncompressed_size,
+            path: final_path,
+            ephemeral: false,
+        })
+    }
+
+    fn create_ephemeral(
+        backing: &NupPackageBacking,
+        extent_offset: u64,
+        extent_size: u64,
+        uncompressed_size: u64,
+        codec: NupCodec,
+    ) -> Option<Self> {
+        let (mut dst_file, path) = Self::open_temp_file(uncompressed_size)?;
+        #[cfg(unix)]
+        {
+            // Unlink immediately on Unix so the kernel reclaims the inode
+            // automatically even if the process is killed with SIGKILL.
+            let _ = std::fs::remove_file(&path);
+        }
+        let _ = dst_file.set_len(uncompressed_size);
+        if dst_file.seek(SeekFrom::Start(0)).is_err() {
+            drop(dst_file);
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+        if let Err(e) = Self::write_backing_to_file(
+            backing,
+            extent_offset,
+            extent_size,
+            uncompressed_size,
+            codec,
+            &dst_file,
+        ) {
             tracing::warn!(
                 path = %path.display(),
                 uncompressed_size,
                 error = %e,
-                "failed to stream compressed NUP extent to disk cache"
+                "failed to stream compressed NUP extent to ephemeral disk cache"
             );
-            drop(file);
+            drop(dst_file);
             let _ = std::fs::remove_file(&path);
             return None;
         }
+        let pool = ReadFilePool::from_file_and_path(dst_file, &path);
         Some(Self {
-            file: Some(file),
+            pool: Some(pool),
             len: uncompressed_size,
             path,
+            ephemeral: true,
         })
     }
 
@@ -795,105 +1200,41 @@ impl DiskCachedExtent {
         extent_size: u64,
         uncompressed_size: u64,
         codec: NupCodec,
+        sha256: &[u8; 32],
     ) -> Option<Self> {
-        match backing {
-            NupPackageBacking::Memory(pkg) => Self::create_from_extent(
-                (**pkg).as_ref(),
-                extent_offset,
-                extent_size,
-                uncompressed_size,
-                codec,
-            ),
-            NupPackageBacking::File { file, len } => {
-                if extent_offset.saturating_add(extent_size) > *len {
-                    return None;
-                }
-                let (mut dst_file, path) = Self::open_temp_file(uncompressed_size)?;
-                #[cfg(unix)]
-                {
-                    let _ = std::fs::remove_file(&path);
-                }
-                let _ = dst_file.set_len(uncompressed_size);
-                if dst_file.seek(SeekFrom::Start(0)).is_err() {
-                    drop(dst_file);
-                    let _ = std::fs::remove_file(&path);
-                    return None;
-                }
-                let reader = FileSliceReader {
-                    file,
-                    offset: extent_offset,
-                    remaining: extent_size,
-                };
-                let write_res: Result<(), String> = {
-                    let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, &dst_file);
-                    copy_nup_extent_from_reader(
-                        reader,
-                        extent_size,
-                        uncompressed_size,
-                        codec,
-                        &mut writer,
-                    )
-                    .map_err(|e| e.to_string())
-                    .and_then(|()| writer.flush().map_err(|e| e.to_string()))
-                };
-                if let Err(e) = write_res {
-                    tracing::warn!(
-                        path = %path.display(),
-                        uncompressed_size,
-                        error = %e,
-                        "failed to stream compressed NUP extent from file to disk cache"
-                    );
-                    drop(dst_file);
-                    let _ = std::fs::remove_file(&path);
-                    return None;
-                }
-                Some(Self {
-                    file: Some(dst_file),
-                    len: uncompressed_size,
-                    path,
-                })
-            }
+        if let Some(persistent) = Self::open_or_create_persistent(
+            backing,
+            extent_offset,
+            extent_size,
+            uncompressed_size,
+            codec,
+            sha256,
+        ) {
+            return Some(persistent);
         }
+        Self::create_ephemeral(
+            backing,
+            extent_offset,
+            extent_size,
+            uncompressed_size,
+            codec,
+        )
     }
 
-    fn read_at(&self, mut offset: u64, mut dst: &mut [u8]) -> bool {
-        #[cfg(unix)]
-        use std::os::unix::fs::FileExt;
-        #[cfg(windows)]
-        use std::os::windows::fs::FileExt;
-
-        let Some(ref file) = self.file else {
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> bool {
+        let Some(ref pool) = self.pool else {
             return false;
         };
-        let end = offset.saturating_add(u64::try_from(dst.len()).unwrap_or(u64::MAX));
-        if end > self.len {
-            return false;
-        }
-
-        while !dst.is_empty() {
-            #[cfg(windows)]
-            let res = file.seek_read(dst, offset);
-            #[cfg(unix)]
-            let res = file.read_at(dst, offset);
-            #[cfg(not(any(windows, unix)))]
-            let res: std::io::Result<usize> = Err(std::io::Error::other("unsupported"));
-
-            match res {
-                Ok(0) | Err(_) => return false,
-                Ok(n) => {
-                    offset = offset.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-                    dst = &mut dst[n..];
-                }
-            }
-        }
-        true
+        pool.read_exact_at(offset, self.len, dst)
     }
 }
 
 impl Drop for DiskCachedExtent {
     fn drop(&mut self) {
-        self.file.take();
-        let _ = std::fs::remove_file(&self.path);
+        self.pool.take();
+        if self.ephemeral {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -1063,11 +1404,11 @@ impl std::io::Read for FileSliceReader<'_> {
 /// working-set RAM while retaining OS page-cache speed).
 enum NupPackageBacking {
     Memory(Arc<dyn AsRef<[u8]> + Send + Sync>),
-    File { file: std::fs::File, len: u64 },
+    File { pool: ReadFilePool, len: u64 },
 }
 
 impl NupPackageBacking {
-    fn read_exact_at(&self, mut offset: u64, mut dst: &mut [u8]) -> bool {
+    fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> bool {
         match self {
             Self::Memory(pkg) => {
                 let whole: &[u8] = (**pkg).as_ref();
@@ -1081,35 +1422,10 @@ impl NupPackageBacking {
                     return false;
                 };
                 dst.copy_from_slice(src);
+                true
             }
-            Self::File { file, len } => {
-                #[cfg(unix)]
-                use std::os::unix::fs::FileExt;
-                #[cfg(windows)]
-                use std::os::windows::fs::FileExt;
-
-                let end = offset.saturating_add(u64::try_from(dst.len()).unwrap_or(u64::MAX));
-                if end > *len {
-                    return false;
-                }
-                while !dst.is_empty() {
-                    #[cfg(windows)]
-                    let res = file.seek_read(dst, offset);
-                    #[cfg(unix)]
-                    let res = file.read_at(dst, offset);
-                    #[cfg(not(any(windows, unix)))]
-                    let res: std::io::Result<usize> = Err(std::io::Error::other("unsupported"));
-                    match res {
-                        Ok(0) | Err(_) => return false,
-                        Ok(n) => {
-                            offset = offset.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-                            dst = &mut dst[n..];
-                        }
-                    }
-                }
-            }
+            Self::File { pool, len } => pool.read_exact_at(offset, *len, dst),
         }
-        true
     }
 
     fn decompress_extent(
@@ -1177,7 +1493,7 @@ impl NupRomFsStorage {
         Self {
             location,
             backing: NupPackageBacking::File {
-                file,
+                pool: ReadFilePool::from_single(file),
                 len: file_len,
             },
             cache: parking_lot::Mutex::new(NupExtentCache::new(
@@ -1185,6 +1501,33 @@ impl NupRomFsStorage {
                 NUP_DISK_CACHE_THRESHOLD_BYTES,
             )),
         }
+    }
+
+    /// Build on-demand virtual `RomFS` storage backed by positioned OS file I/O
+    /// at `path`, pooling independent read-only handles on Windows so
+    /// concurrent reads never serialize on one `FILE_OBJECT`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if `path` cannot be opened or stat'd.
+    pub fn from_path(location: NupRomFsLocation, path: &Path) -> std::io::Result<Self> {
+        let pool = ReadFilePool::open_path(path)?;
+        let file_len = pool.get().metadata()?.len();
+        let total_ram =
+            usize::try_from(ryujinx_common::system_interop::total_physical_memory_bytes())
+                .unwrap_or(16 * 1024 * 1024 * 1024);
+        let max_bytes = (total_ram / 32).clamp(256 * 1024 * 1024, 512 * 1024 * 1024);
+        Ok(Self {
+            location,
+            backing: NupPackageBacking::File {
+                pool,
+                len: file_len,
+            },
+            cache: parking_lot::Mutex::new(NupExtentCache::new(
+                max_bytes,
+                NUP_DISK_CACHE_THRESHOLD_BYTES,
+            )),
+        })
     }
 
     /// Build on-demand virtual `RomFS` storage with explicit RAM LRU budget and
@@ -1210,6 +1553,7 @@ impl DataStorage for NupRomFsStorage {
     }
 
     fn read(&self, offset: u64, buf: &mut [u8]) -> bool {
+        crate::storage_timing::note_read(buf.len());
         let layout = &self.location.layout;
         let len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
         if offset.saturating_add(len) > layout.total_size {
@@ -1281,6 +1625,7 @@ impl DataStorage for NupRomFsStorage {
                                                     ext.extent_size,
                                                     ext.size,
                                                     ext.codec,
+                                                    &ext.sha256,
                                                 )
                                             {
                                                 CachedNupExtent::Disk(mapped)
@@ -2744,7 +3089,20 @@ fn apply_single_ips(target: &mut [u8], patch: &[u8]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::load_application_from_nsp;
+    use super::{DataStorage, SliceRomFsStorage, load_application_from_nsp};
+    use crate::storage_timing::take_read_bytes;
+
+    #[test]
+    fn reading_game_data_takes_time_on_the_emulated_medium() {
+        let package = std::sync::Arc::new((0..64).collect::<Vec<u8>>());
+        let storage = SliceRomFsStorage::new(8, 32, package);
+        let _ = take_read_bytes();
+        let mut buf = [0u8; 16];
+        assert!(storage.read(4, &mut buf));
+        assert_eq!(buf[0], 12);
+        assert!(storage.read(20, &mut buf[..3]));
+        assert_eq!(take_read_bytes(), 19);
+    }
 
     /// Manual probe: load a retail game's NSP and lay out its program image,
     /// exercising the full `ProcessLoader.LoadNsp` pipeline (ticket title key ->
@@ -3369,6 +3727,7 @@ mod tests {
             extent_offset: 0,
             extent_size: u64::try_from(zstd_frame.len()).unwrap(),
             codec: NupCodec::Zstd,
+            sha256: [0u8; 32],
         };
         let layout = VirtualRomFsLayout {
             header_and_tables: vec![0xAA; 0x50],

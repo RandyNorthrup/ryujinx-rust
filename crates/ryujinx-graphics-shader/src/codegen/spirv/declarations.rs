@@ -16,7 +16,7 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::enums::AggregateType as EnumAggregateType;
-use crate::enums::{SamplerType, ShaderStage, TextureFormat, TextureUsageFlags};
+use crate::enums::{BufferUsageFlags, SamplerType, ShaderStage, TextureFormat, TextureUsageFlags};
 use crate::ir::{Instruction, IoVariable, OperandType, StorageKind};
 use crate::structured_ir::ast_node::{AstArena, AstBlockType, AstNodeData, NodeId};
 use crate::structured_ir::definitions::{BufferDefinition, BufferLayout, IoDefinition};
@@ -63,7 +63,10 @@ pub fn declare_locals(context: &mut CodeGenContext<'_>, function: &StructuredFun
     let ssa_locals = compute_ssa_locals(context, function);
     context.set_ssa_locals(ssa_locals);
 
-    for &local_id in &function.locals {
+    let mut locals: Vec<NodeId> = function.locals.iter().copied().collect();
+    locals.sort_unstable_by_key(|id| id.index());
+
+    for local_id in locals {
         if context.is_ssa_local(local_id) {
             continue;
         }
@@ -291,19 +294,21 @@ fn declare_memories(
     kind: MemoryKind,
     storage: spirv::StorageClass,
 ) {
-    if matches!(kind, MemoryKind::Shared) && context.shared_mem_bda_stride_bytes > 0 {
-        return;
-    }
     let memories = match kind {
         MemoryKind::Local => context.properties.local_memories(),
         MemoryKind::Shared => context.properties.shared_memories(),
     };
 
-    // Collect keys to avoid borrow conflicts.
-    let entries: Vec<_> = memories
+    // Collect keys to avoid borrow conflicts, excluding guest shared memories
+    // that spilled to BDA while keeping internal native `Workgroup` variables.
+    let mut entries: Vec<_> = memories
         .iter()
+        .filter(|&(&id, _)| {
+            !matches!(kind, MemoryKind::Shared) || !context.shared_mem_bda_layout.contains_key(&id)
+        })
         .map(|(&id, m)| (id, m.mem_type, m.array_length))
         .collect();
+    entries.sort_unstable_by_key(|&(id, _, _)| id);
 
     for (id, mem_type, array_length) in entries {
         let spv_type = context.get_type(mem_type, array_length);
@@ -328,22 +333,24 @@ fn declare_memories(
 // -----------------------------------------------------------------------
 
 fn declare_constant_buffers(context: &mut CodeGenContext<'_>) {
-    let buffers: Vec<_> = context
+    let mut buffers: Vec<_> = context
         .properties
         .constant_buffers()
         .values()
         .cloned()
         .collect();
+    buffers.sort_unstable_by(|a, b| (a.set, a.binding, &a.name).cmp(&(b.set, b.binding, &b.name)));
     declare_buffers(context, &buffers, false);
 }
 
 fn declare_storage_buffers(context: &mut CodeGenContext<'_>) {
-    let buffers: Vec<_> = context
+    let mut buffers: Vec<_> = context
         .properties
         .storage_buffers()
         .values()
         .cloned()
         .collect();
+    buffers.sort_unstable_by(|a, b| (a.set, a.binding, &a.name).cmp(&(b.set, b.binding, &b.name)));
     declare_buffers(context, &buffers, true);
 }
 
@@ -435,6 +442,24 @@ fn declare_buffers(
                 buffer.binding as u32,
             )],
         );
+        if is_buffer {
+            let is_written = buffer.flags.contains(BufferUsageFlags::WRITE)
+                || context.written_storage_buffers.contains(&buffer.binding)
+                || context.all_storage_buffers_written
+                || context.uses_global_bda_write;
+            if !is_written {
+                context
+                    .module
+                    .decorate(variable, spirv::Decoration::NonWritable, &[]);
+                context
+                    .module
+                    .decorate(variable, spirv::Decoration::Restrict, &[]);
+            } else if context.uses_atomics_or_membar {
+                context
+                    .module
+                    .decorate(variable, spirv::Decoration::Coherent, &[]);
+            }
+        }
         context.module.add_global_variable(variable);
 
         if is_buffer {
@@ -450,7 +475,8 @@ fn declare_buffers(
 // -----------------------------------------------------------------------
 
 fn declare_samplers(context: &mut CodeGenContext<'_>) {
-    let samplers: Vec<_> = context.properties.textures().values().cloned().collect();
+    let mut samplers: Vec<_> = context.properties.textures().values().cloned().collect();
+    samplers.sort_unstable_by_key(|s| (s.set, s.binding));
     for sampler in &samplers {
         let set_index = if context.target_api == crate::translation::target::TargetApi::Vulkan {
             sampler.set
@@ -565,7 +591,8 @@ fn declare_samplers(context: &mut CodeGenContext<'_>) {
 // -----------------------------------------------------------------------
 
 fn declare_images(context: &mut CodeGenContext<'_>) {
-    let images: Vec<_> = context.properties.images().values().cloned().collect();
+    let mut images: Vec<_> = context.properties.images().values().cloned().collect();
+    images.sort_unstable_by_key(|i| (i.set, i.binding));
     for image in &images {
         let set_index = if context.target_api == crate::translation::target::TargetApi::Vulkan {
             image.set
@@ -651,6 +678,21 @@ fn declare_images(context: &mut CodeGenContext<'_>) {
                 .decorate(variable, spirv::Decoration::Coherent, &[]);
         }
 
+        let pair = crate::descriptors::SetBindingPair::new(image.set, image.binding);
+        let is_written = image.flags.contains(TextureUsageFlags::IMAGE_STORE)
+            || context.written_images.contains(&pair);
+        let is_read = context.read_images.contains(&pair);
+        if !is_written {
+            context
+                .module
+                .decorate(variable, spirv::Decoration::NonWritable, &[]);
+        }
+        if !is_read && image.format == TextureFormat::Unknown {
+            context
+                .module
+                .decorate(variable, spirv::Decoration::NonReadable, &[]);
+        }
+
         context.module.add_global_variable(variable);
     }
 }
@@ -662,8 +704,16 @@ fn declare_images(context: &mut CodeGenContext<'_>) {
 fn declare_inputs_and_outputs(context: &mut CodeGenContext<'_>) {
     let mut first_location = i32::MAX;
 
-    // Collect io_definitions upfront to avoid borrow conflicts.
-    let io_defs: Vec<IoDefinition> = context.info.io_definitions.iter().copied().collect();
+    // Collect io_definitions upfront in deterministic order to avoid borrow conflicts.
+    let mut io_defs: Vec<IoDefinition> = context.info.io_definitions.iter().copied().collect();
+    io_defs.sort_unstable_by_key(|d| {
+        (
+            d.storage_kind as u8,
+            d.io_variable as u8,
+            d.location,
+            d.component,
+        )
+    });
 
     if context.definitions.stage == ShaderStage::Fragment && context.definitions.dual_source_blend()
     {

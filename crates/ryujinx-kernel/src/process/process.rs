@@ -4,6 +4,9 @@
 //! Process object. A focused port of C# `KProcess` binding together the page
 //! table, handle table, capabilities, thread list, and lifecycle state.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use ryujinx_horizon_common::Result as ResultCode;
 
 use super::capabilities::KProcessCapabilities;
@@ -51,6 +54,18 @@ pub enum KObjectId {
     Session(u64),
 }
 
+/// Shared lock-free accounting for process memory sizes.
+///
+/// Allows decoupled memory SVCs (`0x01..0x06`, `0x2A..0x2D`, `0x90..0x91`) to
+/// update `svcGetInfo` counters without holding the global kernel lock.
+#[derive(Debug, Default)]
+#[allow(clippy::struct_field_names)]
+pub(crate) struct ProcessMemoryAccounting {
+    pub(crate) heap_size: AtomicU64,
+    pub(crate) physical_memory_size: AtomicU64,
+    pub(crate) system_resource_size: AtomicU64,
+}
+
 /// A process: its identity, capabilities, page table, handle table, threads,
 /// and state.
 #[derive(Debug)]
@@ -69,17 +84,8 @@ pub struct KProcess {
     pub capabilities: KProcessCapabilities,
     /// The process virtual-memory page table.
     pub page_table: KPageTable,
-    /// Current heap size in bytes (managed by `svcSetHeapSize`).
-    pub heap_size: u64,
-    /// Total alias-region physical memory currently mapped by
-    /// `svcMapPhysicalMemory` / `svcMapPhysicalMemoryUnsafe` /
-    /// `svcMapInsecureMemory`, in bytes. Reported as part of `svcGetInfo`
-    /// `UsedMemorySize` and `UsedNonSystemMemorySize` (C# `KProcess.GetMemoryUsage`).
-    pub physical_memory_size: u64,
-    /// The personal-mm-heap / system-resource size in bytes (the NPDM
-    /// `system_resource_size`). Reported by `svcGetInfo` `SystemResourceSizeTotal`;
-    /// `0` for a process that declares none.
-    pub system_resource_size: u64,
+    /// Lock-free shared accounting for heap / physical-memory / system-resource sizes.
+    pub(crate) memory_accounting: Arc<ProcessMemoryAccounting>,
     /// The committed memory that is *not* heap: the loaded image plus the main
     /// thread stack. Fixed at load. `svcGetInfo` `UsedMemorySize` reports this plus
     /// the heap (C# `KProcess.GetMemoryUsage` = image + main-thread stack + heap).
@@ -221,9 +227,7 @@ impl KProcess {
             default_cpu_core: 0,
             capabilities,
             page_table: KPageTable::new(layout, backend),
-            heap_size: 0,
-            physical_memory_size: 0,
-            system_resource_size: 0,
+            memory_accounting: Arc::new(ProcessMemoryAccounting::default()),
             image_and_stack_size: 0,
             is_application: false,
             user_exception_context_address: 0,
@@ -253,6 +257,28 @@ impl KProcess {
     #[must_use]
     pub const fn has_exited(&self) -> bool {
         matches!(self.state, ProcessState::Exited)
+    }
+
+    /// Current heap size in bytes (`svcSetHeapSize`).
+    #[must_use]
+    pub fn heap_size(&self) -> u64 {
+        self.memory_accounting.heap_size.load(Ordering::Acquire)
+    }
+
+    /// Total alias-region physical memory mapped in bytes.
+    #[must_use]
+    pub fn physical_memory_size(&self) -> u64 {
+        self.memory_accounting
+            .physical_memory_size
+            .load(Ordering::Acquire)
+    }
+
+    /// Configured personal-mm-heap / system-resource size in bytes.
+    #[must_use]
+    pub fn system_resource_size(&self) -> u64 {
+        self.memory_accounting
+            .system_resource_size
+            .load(Ordering::Acquire)
     }
 }
 

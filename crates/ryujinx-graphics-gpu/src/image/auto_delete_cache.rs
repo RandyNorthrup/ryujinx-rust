@@ -28,6 +28,9 @@ const MIN_COUNT_FOR_DELETION: usize = 32;
 const MAX_CAPACITY: usize = 2048;
 
 const GIB: u64 = 1024 * 1024 * 1024;
+/// Largest GPU memory (4.5 GiB) of the cards with the tightest budgets, such as a 4 GiB
+/// GTX 1650.
+pub(crate) const VERY_LOW_VRAM_BYTES: u64 = 4 * GIB + GIB / 2;
 /// Cache size floor.
 const MIN_TEXTURE_SIZE_CAPACITY: u64 = 512 * 1024 * 1024;
 /// Cache size floor in conservative VRAM mode.
@@ -54,8 +57,45 @@ pub(crate) const MIN_PRESSURE_IDLE_FRAMES: u64 = 4;
 const UNRESTORABLE_IDLE_FRAMES: u64 = 60;
 /// Textures smaller than this are not worth reloading for the VRAM they free.
 const MIN_PRESSURE_BYTES: u64 = 64 * 1024;
+/// GPU-modified textures smaller than this stay as well. Reading back even a tiny one
+/// waits for the GPU, which takes about 9 ms, and games have hundreds of them that are
+/// drawn again soon. The size limit of [`AutoDeleteCache`] still applies to them.
+const MIN_READ_BACK_BYTES: u64 = 1024 * 1024;
+/// Idle frames after which VRAM pressure evicts larger GPU-modified textures. Shadow maps
+/// that are not drawn in a menu, for example, would only be written back and loaded again.
+pub(crate) const READ_BACK_IDLE_FRAMES: u64 = 120;
+/// Idle frames after which live VRAM spill evicts larger GPU-modified textures.
+pub(crate) const SPILL_READ_BACK_IDLE_FRAMES: u64 = 120;
+/// Idle frames after which live VRAM spill may evict cold direct-bindless textures.
+pub(crate) const SPILL_DIRECT_BINDLESS_IDLE_FRAMES: u64 = 180;
 /// GPU-modified bytes that one trim reads back, which stalls on the GPU.
-const MAX_FLUSH_BYTES_PER_TRIM: u64 = 128 * 1024 * 1024;
+const MAX_FLUSH_BYTES_PER_TRIM: u64 = 32 * 1024 * 1024;
+/// GPU-modified textures that one trim reads back. Each of them waits for the GPU.
+const MAX_FLUSH_COUNT_PER_TRIM: usize = 2;
+
+/// Policy overrides controlling how aggressively [`select_coldest_with_policy`]
+/// evicts pooled GPU-modified render targets and cold direct-bindless textures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EvictionPolicy {
+    /// Minimum idle age before reading back a non-superseded GPU-modified texture.
+    pub(crate) read_back_idle_frames: u64,
+    /// Whether non-superseded pooled (`cache_node().is_none()`) GPU-modified
+    /// textures may be considered by policy (superseded pooled RTs drop with
+    /// zero readback under [`Self::STANDARD`] as well).
+    pub(crate) allow_pooled_modified: bool,
+    /// Base idle age for evicting cold `direct_bindless` textures under live
+    /// spill (`None` keeps them pinned).
+    pub(crate) direct_bindless_min_idle: Option<u64>,
+}
+
+impl EvictionPolicy {
+    /// Default policy for normal headroom / sampler-budget trims.
+    pub(crate) const STANDARD: Self = Self {
+        read_back_idle_frames: READ_BACK_IDLE_FRAMES,
+        allow_pooled_modified: false,
+        direct_bindless_min_idle: None,
+    };
+}
 
 /// Presented frames a texture has to be unused before VRAM pressure evicts it.
 /// Reloading gets more expensive from top to bottom.
@@ -67,6 +107,9 @@ pub(crate) struct IdleLimits {
     pub(crate) sampled: u64,
     /// Sampled ASTC textures, which are decoded on the CPU.
     pub(crate) astc: u64,
+    /// How many times these are doubled at most for textures that were loaded again soon
+    /// after being evicted, once for each time that happened.
+    pub(crate) max_reload_doublings: u8,
 }
 
 impl IdleLimits {
@@ -78,43 +121,77 @@ impl IdleLimits {
         } else {
             self.render_target
         };
-        limit.max(MIN_PRESSURE_IDLE_FRAMES)
+        let doublings = texture.eviction_reloads().min(self.max_reload_doublings);
+        limit.max(MIN_PRESSURE_IDLE_FRAMES) << doublings
     }
 }
 
 /// How much evicting `texture` helps against VRAM pressure, or `None` if it has to
-/// stay. Large textures that have been unused for long score highest.
+/// stay. Large textures that have been unused for long score highest, and ASTC textures
+/// lower than others because decoding them again takes the CPU milliseconds.
 fn eviction_score<R: Renderer>(
     texture: &Texture<R>,
     cur_frame: u64,
     limits: &IdleLimits,
+    policy: EvictionPolicy,
+    is_superseded: bool,
 ) -> Option<u64> {
     let bytes = texture.cache_accounting_size();
     let age = cur_frame.saturating_sub(texture.last_used_frame());
+    let modified = texture.is_gpu_modified();
+    let min_age = if modified && is_superseded {
+        MIN_PRESSURE_IDLE_FRAMES
+    } else {
+        limits.for_texture(texture)
+    };
     if bytes < MIN_PRESSURE_BYTES
-        || age < limits.for_texture(texture)
+        || age < min_age
         || texture.is_disposed()
         || texture.is_actively_bound()
-        || texture.is_direct_bindless()
     {
         return None;
     }
-    let modified = texture.is_gpu_modified();
-    if modified && texture.cache_node().is_none() {
-        // Newer textures may have taken over its memory since it left the cache.
+    let direct_pinned = texture.is_direct_bindless_pinned();
+    if direct_pinned {
+        let min_idle = policy.direct_bindless_min_idle?;
+        let required = min_idle << texture.eviction_reloads().min(2);
+        if age < required {
+            return None;
+        }
+    }
+    let needs_readback = modified && !is_superseded;
+    if needs_readback && !policy.allow_pooled_modified && texture.cache_node().is_none() {
         return None;
     }
-    let reloadable =
-        !modified && texture.is_sampler_owned() && !texture.info().target.is_multisample();
+    if needs_readback && texture.cache_node().is_none() {
+        return None;
+    }
+    if needs_readback && (bytes < MIN_READ_BACK_BYTES || age < policy.read_back_idle_frames) {
+        return None;
+    }
+    let reloadable = is_superseded
+        || (!needs_readback
+            && texture.is_sampler_owned()
+            && !texture.info().target.is_multisample());
     if !reloadable
         && !texture.is_restorable()
         && (age < UNRESTORABLE_IDLE_FRAMES || !texture.has_one_reference())
     {
         return None;
     }
-    // Reading back GPU data costs about as much as loading it again.
-    let score = bytes.saturating_mul(age);
-    Some(if modified { score / 2 } else { score })
+    let mut score = bytes.saturating_mul(age);
+    if texture.is_astc() {
+        score = (score / 24).max(1);
+    }
+    if direct_pinned {
+        score = (score / 4).max(1);
+    }
+    // Reading back GPU data stalls on the GPU, on top of loading it again later.
+    Some(if needs_readback {
+        (score / 8).max(1)
+    } else {
+        score
+    })
 }
 
 /// Pick textures to evict until `wanted_bytes` are covered, in the order of their
@@ -125,25 +202,90 @@ pub(crate) fn select_coldest<'a, R: Renderer + 'a>(
     cur_frame: u64,
     limits: &IdleLimits,
 ) -> (Vec<Arc<Texture<R>>>, u64) {
+    select_coldest_by_tier(
+        candidates,
+        wanted_bytes,
+        cur_frame,
+        std::slice::from_ref(limits),
+        false,
+    )
+}
+
+/// Like [`select_coldest`], but textures that meet the first of the `tiers` go ahead of
+/// those that only meet the second one, and so on. Within a tier, the order is that of
+/// their `eviction_score`, so textures that have to be read back come after those that
+/// can just be dropped unless they are much larger or colder. With `clean_first`, they
+/// always do.
+///
+/// What may be read back is limited for all tiers together. Selecting from one tier
+/// after the other would grant each of them [`MAX_FLUSH_COUNT_PER_TRIM`] stalls, even
+/// though all of those textures are evicted in one go.
+pub(crate) fn select_coldest_by_tier<'a, R: Renderer + 'a>(
+    candidates: impl Iterator<Item = &'a Arc<Texture<R>>>,
+    wanted_bytes: u64,
+    cur_frame: u64,
+    tiers: &[IdleLimits],
+    clean_first: bool,
+) -> (Vec<Arc<Texture<R>>>, u64) {
+    select_coldest_with_policy(
+        candidates,
+        wanted_bytes,
+        cur_frame,
+        tiers,
+        clean_first,
+        EvictionPolicy::STANDARD,
+        |_| false,
+    )
+}
+
+/// Like [`select_coldest_by_tier`], applying `policy` and `is_superseded` so
+/// superseded pooled GPU-modified render targets can be dropped with zero
+/// readback stalls while non-superseded ones remain subject to readback caps.
+pub(crate) fn select_coldest_with_policy<'a, R: Renderer + 'a>(
+    candidates: impl Iterator<Item = &'a Arc<Texture<R>>>,
+    wanted_bytes: u64,
+    cur_frame: u64,
+    tiers: &[IdleLimits],
+    clean_first: bool,
+    policy: EvictionPolicy,
+    is_superseded: impl Fn(&Texture<R>) -> bool,
+) -> (Vec<Arc<Texture<R>>>, u64) {
     let mut scored: Vec<_> = candidates
-        .filter_map(|texture| Some((eviction_score(texture, cur_frame, limits)?, texture)))
+        .filter_map(|texture| {
+            let modified = texture.is_gpu_modified();
+            let superseded = modified && is_superseded(texture);
+            let needs_readback = modified && !superseded;
+            tiers.iter().enumerate().find_map(|(tier, limits)| {
+                let score = eviction_score(texture, cur_frame, limits, policy, superseded)?;
+                let goes_last = clean_first && needs_readback;
+                Some((
+                    (tier, goes_last, std::cmp::Reverse(score)),
+                    needs_readback,
+                    texture,
+                ))
+            })
+        })
         .collect();
-    scored.sort_unstable_by_key(|&(score, _)| std::cmp::Reverse(score));
+    scored.sort_unstable_by_key(|&(order, _, _)| order);
 
     let mut selected = Vec::new();
     let mut selected_bytes = 0u64;
     let mut flush_bytes = 0u64;
-    for (_, texture) in scored {
+    let mut flush_count = 0usize;
+    for (_, needs_readback, texture) in scored {
         if selected_bytes >= wanted_bytes {
             break;
         }
         let bytes = texture.cache_accounting_size();
-        if texture.is_gpu_modified() {
+        if needs_readback {
             // A single larger texture still has to be evictable.
-            if flush_bytes > 0 && flush_bytes + bytes > MAX_FLUSH_BYTES_PER_TRIM {
+            if flush_count >= MAX_FLUSH_COUNT_PER_TRIM
+                || (flush_count > 0 && flush_bytes + bytes > MAX_FLUSH_BYTES_PER_TRIM)
+            {
                 continue;
             }
             flush_bytes += bytes;
+            flush_count += 1;
         }
         selected_bytes = selected_bytes.saturating_add(bytes);
         selected.push(Arc::clone(texture));
@@ -232,8 +374,7 @@ impl<R: Renderer> AutoDeleteCache<R> {
         cpu_memory_size: u64,
         mode: VramUsageMode,
     ) {
-        const FOUR_POINT_FIVE_GIB: u64 = 4 * GIB + 512 * 1024 * 1024;
-        let very_low_vram = maximum_gpu_memory > 0 && maximum_gpu_memory <= FOUR_POINT_FIVE_GIB;
+        let very_low_vram = maximum_gpu_memory > 0 && maximum_gpu_memory <= VERY_LOW_VRAM_BYTES;
         let low_vram = maximum_gpu_memory > 0 && maximum_gpu_memory <= 6 * GIB;
         let (scale_factor, min_cap, max_cap, count_cap) = match mode {
             VramUsageMode::Conservative => (
@@ -254,9 +395,11 @@ impl<R: Renderer> AutoDeleteCache<R> {
                 },
                 if very_low_vram { 512 } else { 768 },
             ),
+            // Up to 4.5 GiB, more than what `Conservative` gets makes render targets spill
+            // into system memory.
             VramUsageMode::Balanced => (
                 if very_low_vram {
-                    0.20_f32
+                    1.0_f32 / 6.0_f32
                 } else if low_vram {
                     0.30_f32
                 } else {
@@ -268,13 +411,13 @@ impl<R: Renderer> AutoDeleteCache<R> {
                     MIN_TEXTURE_SIZE_CAPACITY
                 },
                 if very_low_vram {
-                    768 * 1024 * 1024
+                    512 * 1024 * 1024
                 } else if low_vram {
                     1280 * 1024 * 1024
                 } else {
                     4 * GIB
                 },
-                if very_low_vram { 1024 } else { 1536 },
+                if very_low_vram { 512 } else { 1536 },
             ),
             VramUsageMode::Aggressive => (0.60_f32, MIN_TEXTURE_SIZE_CAPACITY, 6 * GIB, 2048),
             VramUsageMode::HighEnd => (0.75_f32, GIB, 12 * GIB, 4096),
@@ -386,9 +529,31 @@ impl<R: Renderer> AutoDeleteCache<R> {
     ///
     /// Returns the textures that were disposed right away.
     pub(crate) fn evict_family(&mut self, storage: &Arc<Texture<R>>) -> Vec<Arc<Texture<R>>> {
-        if !storage.check_modified(false) {
-            storage.synchronize_dependents();
-            storage.flush_if_modified();
+        self.evict_family_inner(storage, true)
+    }
+
+    /// Like [`Self::evict_family`], but discards GPU-modified state instead of
+    /// reading back to guest RAM when the caller has already verified a newer
+    /// live texture superseded `storage`'s physical memory range.
+    pub(crate) fn evict_family_superseded(
+        &mut self,
+        storage: &Arc<Texture<R>>,
+    ) -> Vec<Arc<Texture<R>>> {
+        self.evict_family_inner(storage, false)
+    }
+
+    fn evict_family_inner(
+        &mut self,
+        storage: &Arc<Texture<R>>,
+        flush_modified: bool,
+    ) -> Vec<Arc<Texture<R>>> {
+        if flush_modified {
+            if !storage.check_modified(false) {
+                storage.synchronize_dependents();
+                storage.flush_if_modified();
+            }
+        } else {
+            storage.discard_superseded_gpu_modified();
         }
         let mut family = storage.child_views();
         family.push(Arc::clone(storage));
@@ -478,6 +643,21 @@ impl<R: Renderer> AutoDeleteCache<R> {
         } else {
             self.add_with_frame(texture, cur_frame, min_idle_frames)
         }
+    }
+
+    /// Move `texture` to the most-recently-used position and stamp `cur_frame` if it is
+    /// cached, which has no other one evicted.
+    pub(crate) fn touch(&mut self, texture: &Texture<R>, cur_frame: u64) {
+        texture.touch_used_frame(cur_frame);
+        if let Some(node) = texture.cache_node() {
+            self.textures.move_to_back(node);
+        }
+    }
+
+    /// The texture that would be evicted next if none of them was in use.
+    #[cfg(test)]
+    pub(crate) fn least_recently_used(&self) -> Option<&Arc<Texture<R>>> {
+        self.textures.front()
     }
 
     /// How many of `wanted` textures are still worth looking at in search of one
@@ -692,8 +872,9 @@ impl<R: Renderer> AutoDeleteCache<R> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AutoDeleteCache, DEFAULT_TEXTURE_SIZE_CAPACITY, IdleLimits, MIN_PRESSURE_IDLE_FRAMES,
-        MIN_TEXTURE_SIZE_CAPACITY, select_coldest,
+        AutoDeleteCache, DEFAULT_TEXTURE_SIZE_CAPACITY, IdleLimits, MAX_FLUSH_BYTES_PER_TRIM,
+        MAX_FLUSH_COUNT_PER_TRIM, MIN_PRESSURE_IDLE_FRAMES, MIN_READ_BACK_BYTES,
+        MIN_TEXTURE_SIZE_CAPACITY, READ_BACK_IDLE_FRAMES, select_coldest, select_coldest_by_tier,
     };
     use crate::gpu_context::tests::{MockRenderer, make_test_gpu_context};
     use crate::image::texture::Texture;
@@ -816,6 +997,22 @@ mod tests {
     }
 
     #[test]
+    fn touch_only_reorders_cached_textures() {
+        let mut cache = AutoDeleteCache::<MockRenderer>::new();
+        let [a, b, other] = [0; 3].map(|_| make_texture(0x1000));
+        cache.add(&a);
+        cache.add(&b);
+        for texture in [&a, &other] {
+            cache.touch(texture, 7);
+            assert_eq!(texture.last_used_frame(), 7);
+        }
+        assert!(other.cache_node().is_none());
+        assert_eq!(a.reference_count(), 1);
+        assert_eq!(cache.len(), 2);
+        assert!(Arc::ptr_eq(cache.least_recently_used().unwrap(), &b));
+    }
+
+    #[test]
     fn evicts_least_used_under_memory_pressure() {
         let mut cache = AutoDeleteCache::<MockRenderer>::new();
         // 64 MiB textures; the default budget is 1 GiB (16 of them), and
@@ -885,15 +1082,40 @@ mod tests {
         assert!(b.max_capacity < a.max_capacity);
         assert!(a.max_capacity < h.max_capacity);
 
-        // 4 GiB discrete GPUs keep Balanced <= 768 MiB and Conservative <= 512 MiB
-        // so `auto_del + samp_lru` leaves ample headroom inside ~3.4 GiB usable VRAM.
+        // 4 GiB discrete GPUs keep both Balanced and Conservative <= 512 MiB so
+        // `auto_del + samp_lru` leaves ample headroom inside ~3.4 GiB usable VRAM.
         let gpu_4g = 4 * 1024 * 1024 * 1024u64;
         let cpu_16g = 16 * 1024 * 1024 * 1024u64;
         c.initialize_with_mode(gpu_4g, cpu_16g, VramUsageMode::Conservative);
         b.initialize_with_mode(gpu_4g, cpu_16g, VramUsageMode::Balanced);
         assert!(c.max_cache_memory_usage <= 512 * 1024 * 1024);
-        assert!(b.max_cache_memory_usage <= 768 * 1024 * 1024);
-        assert!(c.max_cache_memory_usage < b.max_cache_memory_usage);
+        assert_eq!(b.max_cache_memory_usage, c.max_cache_memory_usage);
+        assert_eq!(b.max_capacity, c.max_capacity);
+    }
+
+    #[test]
+    fn balanced_budget_only_shrinks_on_very_low_vram() {
+        use crate::graphics_config::VramUsageMode::{Aggressive, Balanced, HighEnd};
+        let budget = |gpu_mib: u64, mode| {
+            let mut cache = AutoDeleteCache::<MockRenderer>::new();
+            cache.initialize_with_mode(gpu_mib * MIB, 16 * 1024 * MIB, mode);
+            (cache.max_cache_memory_usage() / MIB, cache.max_capacity)
+        };
+        // What the driver leaves of a GTX 1650, and all of it.
+        assert_eq!(budget(3300, Balanced), (512, 512));
+        assert_eq!(budget(4096, Balanced), (512, 512));
+        // A sixth in between the limits.
+        assert_eq!(budget(2700, Balanced), (450, 512));
+        assert_eq!(budget(2048, Balanced), (384, 512));
+
+        // 4.5 GiB is the last size that this applies to.
+        assert_eq!(budget(4608, Balanced), (512, 512));
+        assert_eq!(budget(4609, Balanced), (1280, 1536));
+        assert_eq!(budget(8192, Balanced), (3276, 1536));
+
+        // The modes that are meant to use more VRAM still do.
+        assert_eq!(budget(4096, Aggressive), (2457, 2048));
+        assert_eq!(budget(4096, HighEnd), (3072, 4096));
     }
 
     #[test]
@@ -981,6 +1203,7 @@ mod tests {
         render_target: 4,
         sampled: 20,
         astc: 120,
+        max_reload_doublings: 1,
     };
 
     /// A texture that was last used in `frame`, on a context with host capabilities.
@@ -1000,6 +1223,37 @@ mod tests {
     }
 
     #[test]
+    fn select_coldest_keeps_textures_longer_that_were_loaded_again() {
+        // All of them went unused for 10 frames.
+        let textures: Vec<_> = [0, 1, 2, u8::MAX]
+            .into_iter()
+            .map(|reloads| {
+                let tex = make_used_texture(make_info(), 32 * MIB, 90);
+                tex.set_eviction_reloads(reloads);
+                tex
+            })
+            .collect();
+        let selected = |frame: u64, max_reload_doublings: u8| {
+            let limits = IdleLimits {
+                max_reload_doublings,
+                ..SPILLING
+            };
+            let (selected, _) = select_coldest(textures.iter(), u64::MAX, frame, &limits);
+            textures
+                .iter()
+                .map(|tex| selected.iter().any(|other| Arc::ptr_eq(tex, other)))
+                .collect::<Vec<_>>()
+        };
+        // The limit is 4 frames, then 8, 16 and 32.
+        assert_eq!(selected(100, 3), [true, true, false, false]);
+        assert_eq!(selected(106, 3), [true, true, true, false]);
+        assert_eq!(selected(121, 3), [true, true, true, false]);
+        assert_eq!(selected(122, 3), [true; 4]);
+        assert_eq!(selected(100, 1), [true; 4]);
+        assert_eq!(selected(97, 0), [true; 4]);
+    }
+
+    #[test]
     fn select_coldest_never_picks_the_live_working_set() {
         let textures: Vec<_> = (0..8)
             .map(|age| make_used_texture(make_info(), 32 * MIB, 100 - age))
@@ -1009,6 +1263,7 @@ mod tests {
             render_target: 0,
             sampled: 0,
             astc: 0,
+            max_reload_doublings: 0,
         };
         let (selected, bytes) = select_coldest(textures.iter(), u64::MAX, 100, &limits);
         assert_eq!(selected.len(), 4);
@@ -1062,12 +1317,272 @@ mod tests {
         assert_eq!(selected.len(), 3);
     }
 
+    /// A render target in `cache` that the GPU drew to, last used in `frame`.
+    fn add_drawn_texture(
+        cache: &mut AutoDeleteCache<MockRenderer>,
+        bytes: u64,
+        frame: u64,
+    ) -> Arc<Texture<MockRenderer>> {
+        let ctx = make_test_gpu_context();
+        ctx.set_gpu_thread();
+        let tex = Texture::new(
+            Arc::new(ctx),
+            Arc::new(make_test_physical_memory(0x10000)),
+            make_info(),
+            SizeInfo::new_linear(bytes as i32),
+            MultiRange::single(0x1000, 0x1000),
+            TextureScaleMode::Undesired,
+        );
+        tex.initialize_group(false, false);
+        cache.add(&tex);
+        tex.signal_modified();
+        assert!(tex.is_gpu_modified());
+        tex.touch_used_frame(frame);
+        tex
+    }
+
+    /// Each texture that has to be read back stalls on the GPU, so one trim must not do
+    /// that to many of them, no matter how much VRAM is missing.
+    #[test]
+    fn one_trim_reads_back_few_textures() {
+        let select = |sizes: &[u64]| {
+            let mut cache = AutoDeleteCache::<MockRenderer>::new();
+            for &bytes in sizes {
+                add_drawn_texture(&mut cache, bytes, 0);
+            }
+            // Those that only have to be dropped are not limited.
+            let clean: Vec<_> = (0..4)
+                .map(|_| make_used_texture(make_info(), MIB, 0))
+                .collect();
+            let all = cache.iter().chain(&clean);
+            let (selected, _) = select_coldest(all, u64::MAX, 1_000, &SPILLING);
+            let mut read_back: Vec<_> = selected
+                .iter()
+                .filter(|t| t.is_gpu_modified())
+                .map(|t| t.cache_accounting_size() / MIB)
+                .collect();
+            assert_eq!(selected.len() - read_back.len(), clean.len());
+            read_back.sort_unstable();
+            read_back
+        };
+
+        assert_eq!(MAX_FLUSH_COUNT_PER_TRIM, 2);
+        assert_eq!(MAX_FLUSH_BYTES_PER_TRIM, 32 * MIB);
+        assert_eq!(select(&[2 * MIB; 5]), [2, 2]);
+        assert_eq!(select(&[16 * MIB; 3]), [16, 16], "32 MiB");
+        // The largest one comes first, and smaller ones only join it below 32 MiB.
+        assert_eq!(select(&[24 * MIB, 16 * MIB, 8 * MIB]), [8, 24]);
+        assert_eq!(select(&[64 * MIB, 48 * MIB, MIB]), [64], "a single one");
+    }
+
+    /// Limits that are tried ahead of `SPILLING`.
+    const PATIENT: IdleLimits = IdleLimits {
+        render_target: 200,
+        sampled: 200,
+        astc: 1800,
+        max_reload_doublings: 1,
+    };
+
+    /// One trim evicts from several tiers in one go, so what it reads back has to be
+    /// limited across all of them: two per tier would be four stalls in a row.
+    #[test]
+    fn a_trim_with_two_tiers_reads_back_as_few_textures_as_one() {
+        // Idle for 1000 frames, and for 150, which only the second tier accepts.
+        let select = |old: &[u64], recent: &[u64]| {
+            let mut cache = AutoDeleteCache::<MockRenderer>::new();
+            for &bytes in old {
+                add_drawn_texture(&mut cache, bytes, 0);
+            }
+            for &bytes in recent {
+                add_drawn_texture(&mut cache, bytes, 850);
+            }
+            let clean = make_used_texture(make_info(), MIB, 850);
+            let all = || cache.iter().chain([&clean]);
+            let tiers = [PATIENT, SPILLING];
+            let (selected, bytes) = select_coldest_by_tier(all(), u64::MAX, 1_000, &tiers, false);
+
+            let read_back: Vec<_> = selected
+                .iter()
+                .filter(|t| t.is_gpu_modified())
+                .map(|t| (t.last_used_frame(), t.cache_accounting_size() / MIB))
+                .collect();
+            assert!(read_back.len() <= MAX_FLUSH_COUNT_PER_TRIM);
+            let read_back_bytes: u64 = read_back.iter().map(|&(_, mib)| mib * MIB).sum();
+            assert!(read_back.len() == 1 || read_back_bytes <= MAX_FLUSH_BYTES_PER_TRIM);
+            assert!(
+                selected.iter().any(|t| Arc::ptr_eq(t, &clean)),
+                "not limited"
+            );
+            assert_eq!(bytes, read_back_bytes + MIB);
+
+            // Each tier by itself would have read back as many again.
+            let one_by_one: usize = tiers
+                .iter()
+                .map(|limits| {
+                    let (selected, _) = select_coldest(all(), u64::MAX, 1_000, limits);
+                    selected.iter().filter(|t| t.is_gpu_modified()).count()
+                })
+                .sum();
+            (read_back, one_by_one)
+        };
+
+        let two = 2 * MIB;
+        assert_eq!(select(&[two; 3], &[two; 3]), (vec![(0, 2), (0, 2)], 4));
+        // What the first tier leaves of the count and of the bytes is for the second.
+        assert_eq!(select(&[two], &[two; 3]), (vec![(0, 2), (850, 2)], 3));
+        assert_eq!(select(&[], &[two; 3]).0, [(850, 2), (850, 2)]);
+        assert_eq!(
+            select(&[24 * MIB], &[16 * MIB, 8 * MIB]).0,
+            [(0, 24), (850, 8)]
+        );
+        assert_eq!(select(&[64 * MIB], &[two; 2]).0, [(0, 64)]);
+    }
+
+    /// The order of tiers comes first, and that of the scores applies within each.
+    #[test]
+    fn tiers_are_evicted_one_after_the_other() {
+        let mut cache = AutoDeleteCache::<MockRenderer>::new();
+        let drawn = add_drawn_texture(&mut cache, 8 * MIB, 700);
+        let dropped = make_used_texture(make_info(), 8 * MIB, 700);
+        let warm_drawn = add_drawn_texture(&mut cache, 144 * MIB, 860);
+        let warm = make_used_texture(make_info(), 144 * MIB, 900);
+        let all = [&warm_drawn, &warm, &drawn, &dropped];
+        let select = |wanted: u64| {
+            let tiers = [PATIENT, SPILLING];
+            let (selected, _) =
+                select_coldest_by_tier(all.into_iter(), wanted, 1_000, &tiers, false);
+            selected
+                .iter()
+                .map(|t| all.iter().position(|other| Arc::ptr_eq(t, other)).unwrap())
+                .collect::<Vec<_>>()
+        };
+        // Those in use a moment ago are much larger, but only go once they have to.
+        assert_eq!(select(1), [3]);
+        assert_eq!(select(16 * MIB), [3, 2]);
+        assert_eq!(select(17 * MIB), [3, 2, 1]);
+        // 144 MiB on top of 8 MiB are more than one trim may read back.
+        assert_eq!(select(u64::MAX), [3, 2, 1]);
+        drop(cache.evict_family(&drawn));
+        drawn.touch_used_frame(1_000);
+        assert_eq!(select(u64::MAX), [3, 1, 0]);
+
+        let none = select_coldest_by_tier(all.into_iter(), u64::MAX, 1_000, &[], false);
+        assert!(none.0.is_empty());
+    }
+
+    /// However much larger and colder they are, but only within the same tier.
+    #[test]
+    fn clean_first_reads_back_only_what_dropping_does_not_cover() {
+        let mut cache = AutoDeleteCache::<MockRenderer>::new();
+        let drawn = add_drawn_texture(&mut cache, 24 * MIB, 0);
+        let clean = make_used_texture(make_info(), 2 * MIB, 790);
+        let cooler = make_used_texture(make_info(), 2 * MIB, 780);
+        let warm = make_used_texture(make_info(), 2 * MIB, 900);
+        let all = [&drawn, &clean, &cooler, &warm];
+        let select = |wanted: u64, clean_first| {
+            let tiers = [PATIENT, SPILLING];
+            let (selected, _) =
+                select_coldest_by_tier(all.into_iter(), wanted, 1_000, &tiers, clean_first);
+            selected
+                .iter()
+                .map(|t| all.iter().position(|other| Arc::ptr_eq(t, other)).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(select(4 * MIB, false), [0]);
+        assert_eq!(select(4 * MIB, true), [2, 1]);
+        assert_eq!(select(5 * MIB, true), [2, 1, 0]);
+        assert_eq!(select(u64::MAX, true), [2, 1, 0, 3]);
+    }
+
+    #[test]
+    fn drawn_textures_are_evicted_after_those_that_can_just_be_dropped() {
+        let mut cache = AutoDeleteCache::<MockRenderer>::new();
+        let drawn = add_drawn_texture(&mut cache, 8 * MIB, 0);
+        let clean = make_used_texture(make_info(), 8 * MIB, 0);
+        let all = [&drawn, &clean];
+
+        // Idle for 1000 frames against 126 and 124, which is a little less and a little
+        // more than 8 times as long.
+        for (last_used, coldest) in [(874, &clean), (876, &drawn)] {
+            clean.touch_used_frame(last_used);
+            let (selected, _) = select_coldest(all.into_iter(), 8 * MIB, 1_000, &SPILLING);
+            assert_eq!(selected.len(), 1);
+            assert!(Arc::ptr_eq(&selected[0], coldest), "{last_used}");
+        }
+        let (selected, _) = select_coldest(all.into_iter(), 16 * MIB, 1_000, &SPILLING);
+        assert_eq!(selected.len(), 2, "both once that is not enough");
+    }
+
+    /// Waiting for the GPU costs far more than what a small texture frees.
+    #[test]
+    fn small_textures_are_not_read_back_to_free_vram() {
+        for (bytes, is_evictable) in [
+            (MIN_READ_BACK_BYTES - 4096, false),
+            (MIN_READ_BACK_BYTES, true),
+        ] {
+            let ctx = make_test_gpu_context();
+            ctx.set_gpu_thread();
+            let tex = Texture::new(
+                Arc::new(ctx),
+                Arc::new(make_test_physical_memory(0x10000)),
+                make_info(),
+                SizeInfo::new_linear(bytes as i32),
+                MultiRange::single(0x1000, 0x1000),
+                TextureScaleMode::Undesired,
+            );
+            tex.initialize_group(false, false);
+            let mut cache = AutoDeleteCache::<MockRenderer>::new();
+            cache.add(&tex);
+            let count = || {
+                select_coldest([&tex].into_iter(), u64::MAX, 1_000, &SPILLING)
+                    .0
+                    .len()
+            };
+            assert_eq!(count(), 1, "guest memory has the same content");
+            tex.signal_modified();
+            assert!(tex.is_gpu_modified());
+            assert_eq!(count(), usize::from(is_evictable), "{bytes} bytes");
+            tex.touch_used_frame(1_000 - READ_BACK_IDLE_FRAMES + 1);
+            assert_eq!(count(), 0, "it is likely to be used again");
+        }
+    }
+
+    #[test]
+    fn astc_textures_are_evicted_after_others_of_the_same_size() {
+        let mut astc_info = make_info();
+        astc_info.format_info = FormatInfo::new(Format::Astc8x8Unorm, 8, 8, 16, 4);
+        let astc = make_used_texture(astc_info, 8 * MIB, 0);
+        astc.mark_sampler_owned();
+        let sampled = make_used_texture(make_info(), 8 * MIB, 850);
+        sampled.mark_sampler_owned();
+        let all = [&astc, &sampled];
+
+        // Idle for 1000 and 150 frames, both beyond their limit.
+        let (selected, _) = select_coldest(all.into_iter(), u64::MAX, 1000, &SPILLING);
+        assert_eq!(selected.len(), 2);
+        assert!(Arc::ptr_eq(&selected[0], &sampled));
+        assert!(Arc::ptr_eq(&selected[1], &astc));
+        let (selected, bytes) = select_coldest(all.into_iter(), 8 * MIB, 1000, &SPILLING);
+        assert_eq!(selected.len(), 1, "the other one covers the goal");
+        assert!(Arc::ptr_eq(&selected[0], &sampled));
+        assert_eq!(bytes, 8 * MIB);
+
+        // An ASTC texture that has been idle for more than 24 times as long still goes
+        // first, so that none of them stays forever: here 1000 frames against 42 and 41.
+        for (last_used, coldest) in [(958, &sampled), (959, &astc)] {
+            sampled.touch_used_frame(last_used);
+            let (selected, _) = select_coldest(all.into_iter(), 8 * MIB, 1000, &SPILLING);
+            assert_eq!(selected.len(), 1);
+            assert!(Arc::ptr_eq(&selected[0], coldest));
+        }
+    }
+
     #[test]
     fn bound_and_direct_bindless_textures_are_never_cold() {
         let bound = make_used_texture(make_info(), 64 * MIB, 0);
         bound.signal_modifying(true);
         let bindless = make_used_texture(make_info(), 64 * MIB, 0);
-        bindless.mark_direct_bindless();
+        bindless.inc_direct_bindless_ref();
         let all = [&bound, &bindless];
         let (selected, _) = select_coldest(all.into_iter(), u64::MAX, 1_000, &SPILLING);
         assert!(selected.is_empty());
@@ -1075,6 +1590,38 @@ mod tests {
         bound.signal_modifying(false);
         let (selected, _) = select_coldest(all.into_iter(), u64::MAX, 1_000, &SPILLING);
         assert_eq!(selected.len(), 1, "no longer bound");
+
+        // Under live spill policy, very cold direct-bindless textures become evictable.
+        let spill_policy = super::EvictionPolicy {
+            read_back_idle_frames: super::SPILL_READ_BACK_IDLE_FRAMES,
+            allow_pooled_modified: true,
+            direct_bindless_min_idle: Some(super::SPILL_DIRECT_BINDLESS_IDLE_FRAMES),
+        };
+        let (spill_sel, _) = super::select_coldest_with_policy(
+            [&bindless].into_iter(),
+            u64::MAX,
+            super::SPILL_DIRECT_BINDLESS_IDLE_FRAMES - 1,
+            std::slice::from_ref(&SPILLING),
+            false,
+            spill_policy,
+            |_| false,
+        );
+        assert!(spill_sel.is_empty());
+        let (spill_sel, _) = super::select_coldest_with_policy(
+            [&bindless].into_iter(),
+            u64::MAX,
+            super::SPILL_DIRECT_BINDLESS_IDLE_FRAMES,
+            std::slice::from_ref(&SPILLING),
+            false,
+            spill_policy,
+            |_| false,
+        );
+        assert_eq!(spill_sel.len(), 1);
+
+        // Dropping the direct-bindless ref unpins it under standard policy too.
+        bindless.dec_direct_bindless_ref();
+        let (selected, _) = select_coldest([&bindless].into_iter(), u64::MAX, 1_000, &SPILLING);
+        assert_eq!(selected.len(), 1, "no longer pinned in any bindless array");
     }
 
     #[test]
@@ -1134,5 +1681,185 @@ mod tests {
         assert_eq!(orphans.len(), 1);
         assert!(Arc::ptr_eq(&orphans[0], &tex));
         assert!(cache.take_orphans().is_empty(), "reported once");
+    }
+
+    #[test]
+    fn superseded_pooled_rt_evicts_fast_while_live_pooled_rt_skips_readback() {
+        let ctx = make_test_gpu_context();
+        ctx.set_gpu_thread();
+        let pooled_rt = Texture::new(
+            Arc::new(ctx),
+            Arc::new(make_test_physical_memory(0x10000)),
+            make_info(),
+            SizeInfo::new_linear((8 * MIB) as i32),
+            MultiRange::single(0x1000, 0x1000),
+            TextureScaleMode::Undesired,
+        );
+        pooled_rt.initialize_group(false, false);
+        pooled_rt.signal_modified();
+        pooled_rt.touch_used_frame(100);
+        assert!(pooled_rt.cache_node().is_none());
+        assert!(pooled_rt.is_gpu_modified());
+
+        let severe_policy = super::EvictionPolicy {
+            read_back_idle_frames: super::SPILL_READ_BACK_IDLE_FRAMES,
+            allow_pooled_modified: true,
+            direct_bindless_min_idle: None,
+        };
+        let limits = IdleLimits {
+            render_target: 12,
+            sampled: 90,
+            astc: 600,
+            max_reload_doublings: 3,
+        };
+
+        // Superseded pooled GPU-modified RT waits MIN_PRESSURE_IDLE_FRAMES (4), then drops
+        // with zero readback without waiting for `limits.render_target` (12).
+        let (early, _) = super::select_coldest_with_policy(
+            [&pooled_rt].into_iter(),
+            u64::MAX,
+            100 + super::MIN_PRESSURE_IDLE_FRAMES - 1,
+            std::slice::from_ref(&limits),
+            false,
+            severe_policy,
+            |_| true,
+        );
+        assert!(early.is_empty());
+
+        let (superseded_sel, bytes) = super::select_coldest_with_policy(
+            [&pooled_rt].into_iter(),
+            u64::MAX,
+            100 + super::MIN_PRESSURE_IDLE_FRAMES,
+            std::slice::from_ref(&limits),
+            false,
+            severe_policy,
+            |_| true,
+        );
+        assert_eq!(superseded_sel.len(), 1);
+        assert_eq!(bytes, 8 * MIB);
+
+        // Non-superseded pooled GPU-modified RT is never read back even after long idle.
+        let (live_sel, _) = super::select_coldest_with_policy(
+            [&pooled_rt].into_iter(),
+            u64::MAX,
+            10_000,
+            std::slice::from_ref(&limits),
+            false,
+            severe_policy,
+            |_| false,
+        );
+        assert!(
+            live_sel.is_empty(),
+            "non-superseded pooled GPU-modified RT must never trigger a readback"
+        );
+    }
+
+    #[test]
+    fn standard_policy_drops_superseded_pooled_rt_while_protecting_live_pooled_rt() {
+        let ctx = make_test_gpu_context();
+        ctx.set_gpu_thread();
+        let pooled_rt = Texture::new(
+            Arc::new(ctx),
+            Arc::new(make_test_physical_memory(0x10000)),
+            make_info(),
+            SizeInfo::new_linear((8 * MIB) as i32),
+            MultiRange::single(0x1000, 0x1000),
+            TextureScaleMode::Undesired,
+        );
+        pooled_rt.initialize_group(false, false);
+        pooled_rt.signal_modified();
+        pooled_rt.touch_used_frame(100);
+        assert!(pooled_rt.cache_node().is_none());
+        assert!(pooled_rt.is_gpu_modified());
+
+        let limits = IdleLimits {
+            render_target: 12,
+            sampled: 90,
+            astc: 600,
+            max_reload_doublings: 3,
+        };
+
+        // Under `EvictionPolicy::STANDARD` (`Headroom`), a live (non-superseded)
+        // modified pooled RT stays protected even after long idle.
+        assert_eq!(
+            super::eviction_score(
+                &pooled_rt,
+                10_000,
+                &limits,
+                super::EvictionPolicy::STANDARD,
+                false,
+            ),
+            None,
+            "live modified pooled RT must remain protected under STANDARD policy"
+        );
+
+        // A superseded modified pooled RT still respects `MIN_PRESSURE_IDLE_FRAMES`.
+        assert_eq!(
+            super::eviction_score(
+                &pooled_rt,
+                100 + MIN_PRESSURE_IDLE_FRAMES - 1,
+                &limits,
+                super::EvictionPolicy::STANDARD,
+                true,
+            ),
+            None
+        );
+
+        // Once idle >= `MIN_PRESSURE_IDLE_FRAMES`, a superseded modified pooled RT
+        // becomes eligible for zero-readback eviction under `EvictionPolicy::STANDARD`.
+        assert!(
+            super::eviction_score(
+                &pooled_rt,
+                100 + MIN_PRESSURE_IDLE_FRAMES,
+                &limits,
+                super::EvictionPolicy::STANDARD,
+                true,
+            )
+            .is_some(),
+            "superseded modified pooled RT must be evictable under STANDARD policy"
+        );
+
+        // Direct-bindless pinning still protects even a superseded pooled RT under STANDARD.
+        pooled_rt.inc_direct_bindless_ref();
+        assert_eq!(
+            super::eviction_score(
+                &pooled_rt,
+                10_000,
+                &limits,
+                super::EvictionPolicy::STANDARD,
+                true,
+            ),
+            None,
+            "direct-bindless pin must still block eviction under STANDARD policy"
+        );
+        pooled_rt.dec_direct_bindless_ref();
+
+        // Actively bound guard still protects a superseded pooled RT under STANDARD.
+        pooled_rt.signal_modifying(true);
+        assert_eq!(
+            super::eviction_score(
+                &pooled_rt,
+                10_000,
+                &limits,
+                super::EvictionPolicy::STANDARD,
+                true,
+            ),
+            None,
+            "actively bound RT must stay protected under STANDARD policy"
+        );
+        pooled_rt.signal_modifying(false);
+
+        // End-to-end via `select_coldest_with_policy` with `EvictionPolicy::STANDARD`.
+        let (selected, bytes) = super::select_coldest_with_policy(
+            [&pooled_rt].into_iter(),
+            u64::MAX,
+            100 + MIN_PRESSURE_IDLE_FRAMES,
+            std::slice::from_ref(&limits),
+            false,
+            super::EvictionPolicy::STANDARD,
+            |_| true,
+        );
+        assert_eq!(selected.len(), 1);
+        assert_eq!(bytes, 8 * MIB);
     }
 }

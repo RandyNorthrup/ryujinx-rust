@@ -452,6 +452,27 @@ fn emit_load_constant(context: &mut EmitterContext, slot: Operand, offset: Opera
     emit_load_constant_banks(context, slot, offset, None)
 }
 
+/// Allocates a `RegisterType::Shadow` index strictly above any shadow register
+/// already emitted in `context`, so a pre-SSA software CAS loop carries its
+/// loop-header value through an SSA phi node without colliding with live
+/// deferred Ampere scoreboard writes in the current basic block.
+pub(crate) fn fresh_cas_shadow_reg(context: &EmitterContext) -> Operand {
+    let mut next_idx = 0i32;
+    for node in context.operations_slice(0..context.operations_count()) {
+        if let Some(op) = node.as_operation() {
+            for &operand in op.dests.iter().chain(op.sources.iter()) {
+                if operand.op_type == OperandType::Register {
+                    let reg = operand.register();
+                    if reg.reg_type == RegisterType::Shadow {
+                        next_idx = next_idx.max(reg.index + 1);
+                    }
+                }
+            }
+        }
+    }
+    emitter_context::register(next_idx, RegisterType::Shadow)
+}
+
 fn emit_atomic_f32_cas(
     context: &mut EmitterContext,
     storage_kind: StorageKind,
@@ -460,9 +481,12 @@ fn emit_atomic_f32_cas(
     e1: Operand,
     value: Operand,
 ) -> Operand {
+    let cur_reg = fresh_cas_shadow_reg(context);
+    let init = context.load_2(storage_kind, e0, e1);
+    context.copy_to(cur_reg, init);
     let lbl_loop = emitter_context::label();
     context.mark_label(lbl_loop);
-    let cur = context.load_2(storage_kind, e0, e1);
+    let cur = context.copy(cur_reg);
     let next = match op {
         AtomOp::Add => context.fp_add(cur, value, Instruction::FP32),
         AtomOp::Min => context.fp_minimum(cur, value, Instruction::FP32),
@@ -470,6 +494,7 @@ fn emit_atomic_f32_cas(
         _ => value,
     };
     let prev = context.atomic_compare_and_swap(storage_kind, e0, e1, cur, next);
+    context.copy_to(cur_reg, prev);
     let eq = context.i_compare_equal(prev, cur);
     context.branch_if_false(lbl_loop, eq);
     cur
@@ -485,9 +510,12 @@ fn emit_atomic_f16x2_cas(
 ) -> Operand {
     let v_lo = context.unpack_half_2x16_low(value);
     let v_hi = context.unpack_half_2x16_high(value);
+    let cur_reg = fresh_cas_shadow_reg(context);
+    let init = context.load_2(storage_kind, e0, e1);
+    context.copy_to(cur_reg, init);
     let lbl_loop = emitter_context::label();
     context.mark_label(lbl_loop);
-    let cur = context.load_2(storage_kind, e0, e1);
+    let cur = context.copy(cur_reg);
     let c_lo = context.unpack_half_2x16_low(cur);
     let c_hi = context.unpack_half_2x16_high(cur);
     let (n_lo, n_hi) = match op {
@@ -507,6 +535,7 @@ fn emit_atomic_f16x2_cas(
     };
     let next = context.pack_half_2x16(n_lo, n_hi);
     let prev = context.atomic_compare_and_swap(storage_kind, e0, e1, cur, next);
+    context.copy_to(cur_reg, prev);
     let eq = context.i_compare_equal(prev, cur);
     context.branch_if_false(lbl_loop, eq);
     cur

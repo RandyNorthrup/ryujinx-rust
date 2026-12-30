@@ -45,12 +45,12 @@ pub const fn unpack_offsets(handle: i32) -> (i32, i32, TextureHandleType) {
     let offset1 = (handle >> 14) & 0x3FFF;
     #[allow(clippy::cast_sign_loss)]
     let type_bits = ((handle >> 28) & 0xF) as u8;
-    // Safety: values 0-4 are valid TextureHandleType variants
     let handle_type = match type_bits {
         1 => TextureHandleType::SeparateSamplerHandle,
         2 => TextureHandleType::SeparateSamplerId,
         3 => TextureHandleType::SeparateConstantSamplerHandle,
         4 => TextureHandleType::Direct,
+        5 => TextureHandleType::Computed,
         _ => TextureHandleType::CombinedSampler,
     };
     (offset0, offset1, handle_type)

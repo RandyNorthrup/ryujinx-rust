@@ -2078,10 +2078,17 @@ impl NvDrv {
     ///    unless `SuppressWfi`).
     /// 7. The GPU thread is signalled and the fence is written back (flags
     ///    cleared, as C# zeroes `header.Flags`).
+    ///
+    /// Everything pushed in between is one submission, which the signal ends: the
+    /// GPU looks for what the guest CPU wrote once for all of it. So the synthetic
+    /// buffers must go right before and behind the entries, which have to be pushed
+    /// even if there are none, all on the calling thread.
     fn submit_gpfifo_deferred(&self, fd: u32, data: &mut [u8], entries_bytes: &[u8]) -> u32 {
         const FENCE_WAIT: u32 = 1 << 0;
         const FENCE_INCREMENT: u32 = 1 << 1;
         const INCREMENT_WITH_VALUE: u32 = 1 << 8;
+        /// Submissions of up to this many entries are decoded without allocating.
+        const STACK_ENTRIES: usize = 64;
 
         let flags = read_u32(data, 12);
         let num_entries = read_u32(data, 8) as usize;
@@ -2098,20 +2105,21 @@ impl NvDrv {
         };
         let gpu = Arc::clone(self.gpu.as_ref().expect("deferred path requires a backend"));
 
-        if flags & FENCE_WAIT != 0 {
+        let wait_buf = if flags & FENCE_WAIT != 0 {
             if in_fence_id as usize >= crate::services::syncpoints::MAX_SYNCPOINTS {
                 return nv_result::INVALID_INPUT;
             }
-            if !self
+            if self
                 .host_syncpt
                 .is_syncpoint_expired(in_fence_id, in_fence_value)
             {
-                gpu.push_host_command_buffer(
-                    backend_channel,
-                    &wait_command_buffer(in_fence_id, in_fence_value),
-                );
+                None
+            } else {
+                Some(wait_command_buffer(in_fence_id, in_fence_value))
             }
-        }
+        } else {
+            None
+        };
 
         let fence_id = channel.syncpoint_id();
         let fence_value = if flags & (FENCE_INCREMENT | INCREMENT_WITH_VALUE) != 0 {
@@ -2129,21 +2137,35 @@ impl NvDrv {
             self.host_syncpt.read_syncpoint_max_value(fence_id)
         };
 
-        let entries: Vec<u64> = entries_bytes
+        let inc_buf = if flags & FENCE_INCREMENT != 0 {
+            Some(increment_command_buffer(fence_id, flags))
+        } else {
+            None
+        };
+        let wait_slice = wait_buf.as_ref().map(<[u32; 4]>::as_slice);
+        let inc_slice = inc_buf.as_ref().map(|(buf, len)| &buf[..*len]);
+
+        // The buffer can hold fewer entries than the header declares.
+        let entries = entries_bytes
             .chunks_exact(8)
             .take(num_entries)
-            .map(|c| u64::from_le_bytes(c.try_into().expect("8 bytes")))
-            .collect();
-        gpu.push_entries(backend_channel, &entries);
-
-        if flags & FENCE_INCREMENT != 0 {
-            gpu.push_host_command_buffer(
+            .map(|c| u64::from_le_bytes(c.try_into().expect("8 bytes")));
+        let count = entries.len();
+        if count <= STACK_ENTRIES {
+            let mut stack_entries = [0u64; STACK_ENTRIES];
+            for (slot, entry) in stack_entries.iter_mut().zip(entries) {
+                *slot = entry;
+            }
+            gpu.submit_gpfifo_batch(
                 backend_channel,
-                &increment_command_buffer(fence_id, flags),
+                wait_slice,
+                &stack_entries[..count],
+                inc_slice,
             );
+        } else {
+            let heap_entries: Vec<u64> = entries.collect();
+            gpu.submit_gpfifo_batch(backend_channel, wait_slice, &heap_entries, inc_slice);
         }
-
-        gpu.signal_new_entries();
 
         write_u32(data, 12, 0);
         write_u32(data, 16, fence_id);
@@ -2428,15 +2450,38 @@ const fn wait_command_buffer(fence_id: u32, fence_value: u32) -> [u32; 4] {
 /// bit 4), `SyncpointValue = 0`, then TWO
 /// `SyncpointAction(fence.id, increment: true)` (mitigating a hardware bug).
 /// Byte-for-byte C# `CreateIncrementCommandBuffer`.
-fn increment_command_buffer(fence_id: u32, flags: u32) -> Vec<u32> {
+const fn increment_command_buffer(fence_id: u32, flags: u32) -> ([u32; 8], usize) {
     const SUPPRESS_WFI: u32 = 1 << 4;
     let action = (fence_id << 8) | 1;
-    let mut buffer = Vec::with_capacity(8);
     if flags & SUPPRESS_WFI == 0 {
-        buffer.extend([0x2001_001E, 0]);
+        (
+            [
+                0x2001_001E,
+                0,
+                0x2001_001C,
+                0,
+                0x2001_001D,
+                action,
+                0x2001_001D,
+                action,
+            ],
+            8,
+        )
+    } else {
+        (
+            [
+                0x2001_001C,
+                0,
+                0x2001_001D,
+                action,
+                0x2001_001D,
+                action,
+                0,
+                0,
+            ],
+            6,
+        )
     }
-    buffer.extend([0x2001_001C, 0, 0x2001_001D, action, 0x2001_001D, action]);
-    buffer
 }
 
 /// Apply a host1x semaphore reduction `op` to the current memory value `mem` and
@@ -2716,6 +2761,7 @@ impl NvDrvService {
     /// argument buffer at the A (send `0x21`) / B (recv `0x22`) descriptor; the
     /// extra inline buffer (`Ioctl2` input / `Ioctl3` output) is the second
     /// descriptor, threaded to the core when the ioctl consumes it.
+    #[allow(clippy::too_many_lines)]
     fn run_ioctl(
         &mut self,
         ctx: &ServiceContext,
@@ -2778,6 +2824,13 @@ impl NvDrvService {
             .out_buffer(0)
             .map_or(0, |(_, size)| usize::try_from(size).unwrap_or(0));
         if send_buf.is_some() || out_size > 0 {
+            // Fast stack path for `<= 64B` `IOCTL` / `IOCTL2` (covers 24B
+            // `SubmitGpfifo`, syncpt reads, nvmap ops) with zero heap clone
+            // when `RequestMemory::write` is available.
+            let buf_len = send_buf.map_or(out_size, |b| b.len().max(out_size));
+            if ctx.command_id != nvdrv_command::IOCTL3 && buf_len <= 64 {
+                return self.run_ioctl_small_stack(ctx, fd, code, buf_len, memory);
+            }
             let mut buffer = send_buf.map_or_else(
                 || vec![0u8; out_size],
                 |b| {
@@ -2837,6 +2890,57 @@ impl NvDrvService {
         let mut out = errno.to_le_bytes().to_vec();
         out.extend_from_slice(&buffer);
         let mut reply = ServiceReply::ok(out);
+        reply.guest_writes = self.nvdrv.take_pending_guest_writes();
+        reply
+    }
+
+    /// Zero-allocation stack path for `<= 64B` `IOCTL` / `IOCTL2` commands
+    /// (such as 24B `SubmitGpfifo` `cmd=11`), writing the response directly to
+    /// guest memory when [`RequestMemory::write`] is supported and falling back
+    /// to [`ServiceReply::recv_data`] otherwise.
+    fn run_ioctl_small_stack(
+        &mut self,
+        ctx: &ServiceContext,
+        fd: u32,
+        code: u32,
+        buf_len: usize,
+        memory: Option<&dyn RequestMemory>,
+    ) -> ServiceReply {
+        let mut stack_buf = [0u8; 64];
+        if let Some(src) = ctx.request.send_data.first().filter(|b| !b.is_empty()) {
+            stack_buf[..src.len()].copy_from_slice(src);
+        }
+        let buf = &mut stack_buf[..buf_len];
+        let inline_in: &[u8] = ctx.request.send_data.get(1).map_or(&[], Vec::as_slice);
+        self.nvdrv.can_defer_waits = memory.is_some();
+        let errno = self
+            .nvdrv
+            .ioctl_with_memory(fd, code, buf, memory, inline_in);
+        self.nvdrv.can_defer_waits = false;
+        let mut reply = ServiceReply::ok(errno.to_le_bytes().to_vec());
+        if let Some(wait) = self.nvdrv.deferred_wait.take() {
+            reply.defer_timeout = wait.timeout_value.map(|value| {
+                let mut recv_data = buf.to_vec();
+                write_u32(&mut recv_data, 12, value);
+                DeferredTimeoutReply {
+                    output: nv_result::TIMEOUT.to_le_bytes().to_vec(),
+                    recv_data,
+                }
+            });
+            reply.defer_wait_event = Some(wait.reached);
+            reply.defer_sleep_ns = wait.timeout_ns;
+        }
+        let wrote_direct = match (memory, ctx.request.out_buffer(0)) {
+            (Some(mem), Some((out_va, out_cap))) => {
+                let limit = usize::try_from(out_cap).unwrap_or(buf.len());
+                let write_len = buf.len().min(limit);
+                mem.write(out_va, &buf[..write_len])
+            }
+            _ => false,
+        };
+        if !wrote_direct {
+            reply.recv_data = buf.to_vec();
+        }
         reply.guest_writes = self.nvdrv.take_pending_guest_writes();
         reply
     }
@@ -2965,7 +3069,8 @@ impl NvDrvService {
 #[cfg(test)]
 mod tests {
     use super::{
-        GuestMemReader, NvDrv, NvDrvService, nv_result, read_u32, read_u64, write_u32, write_u64,
+        GuestMemReader, NvDrv, NvDrvService, nv_result, read_u32, read_u64, wait_command_buffer,
+        write_u32, write_u64,
     };
     use crate::services::guest_memory::{GuestMemory, SparseGuestMemory};
     use crate::sf::hipc::{HipcBufferDescriptor, HipcMessage};
@@ -4074,6 +4179,149 @@ mod tests {
         write_u32(&mut buf, 16, 0xFFFF); // out-of-range in_fence_id
         write_u32(&mut buf, 20, 1);
         assert_eq!(nv.ioctl(ch, 0x4808, &mut buf), nv_result::INVALID_INPUT);
+    }
+
+    #[test]
+    fn submit_gpfifo_deferred_handles_stack_small_and_heap_large_batches() {
+        use crate::services::gpu_backend::GpuChannelBackend;
+        use crate::services::syncpoints::LocalSyncpoints;
+        use std::sync::Mutex;
+
+        #[derive(Debug, Default)]
+        struct RecordingGpu(Mutex<Vec<(u64, Vec<u64>)>>);
+        impl GpuChannelBackend for RecordingGpu {
+            fn create_channel(&self) -> u64 {
+                7
+            }
+            fn destroy_channel(&self, _: u64) {}
+            fn create_address_space(&self) -> u64 {
+                1
+            }
+            fn as_map(&self, _: u64, _: u64, _: u64, _: u64, _: u8) {}
+            fn as_unmap(&self, _: u64, _: u64, _: u64) {}
+            fn bind_channel(&self, _: u64, _: u64) {}
+            fn push_entries(&self, channel: u64, entries: &[u64]) {
+                self.0.lock().unwrap().push((channel, entries.to_vec()));
+            }
+            fn push_host_command_buffer(&self, _: u64, _: &[u32]) {}
+            fn signal_new_entries(&self) {}
+            fn interrupt(&self) {}
+        }
+
+        let gpu = Arc::new(RecordingGpu::default());
+        let mut nv = NvDrv::new()
+            .with_syncpoints(Arc::new(LocalSyncpoints::new()))
+            .with_gpu(Arc::clone(&gpu) as Arc<dyn GpuChannelBackend>);
+        let ch = nv.open("/dev/nvhost-gpu").unwrap();
+
+        // (entries the header declares, entries present behind it)
+        for (declared, present) in [
+            (0, 0),
+            (1, 1),
+            (64, 64),
+            (65, 65),
+            (200, 200),
+            (2, 100),
+            (100, 3),
+            (u32::MAX, 70),
+        ] {
+            let entries: Vec<u64> = (1..=present).map(|i| (i << 32) | 0xABCD).collect();
+            let mut buf = vec![0u8; 24];
+            write_u32(&mut buf, 8, declared);
+            buf.extend(entries.iter().flat_map(|e| e.to_le_bytes()));
+            assert_eq!(nv.ioctl(ch, 0x4808, &mut buf), nv_result::SUCCESS);
+
+            let pushed = std::mem::take(&mut *gpu.0.lock().unwrap());
+            let expected = &entries[..entries.len().min(declared as usize)];
+            assert_eq!(
+                pushed,
+                [(7, expected.to_vec())],
+                "{declared} declared, {present} present"
+            );
+        }
+    }
+
+    /// The backend tells by the order of the calls what belongs to a submission.
+    #[test]
+    fn submit_gpfifo_deferred_pushes_one_submission_ended_by_a_signal() {
+        use crate::services::gpu_backend::GpuChannelBackend;
+        use crate::services::syncpoints::LocalSyncpoints;
+        use std::sync::Mutex;
+
+        #[derive(Debug, Default)]
+        struct RecordingGpu(Mutex<Vec<String>>);
+        impl RecordingGpu {
+            fn log(&self, call: String) {
+                self.0.lock().unwrap().push(call);
+            }
+        }
+        impl GpuChannelBackend for RecordingGpu {
+            fn create_channel(&self) -> u64 {
+                7
+            }
+            fn destroy_channel(&self, _: u64) {}
+            fn create_address_space(&self) -> u64 {
+                1
+            }
+            fn as_map(&self, _: u64, _: u64, _: u64, _: u64, _: u8) {}
+            fn as_unmap(&self, _: u64, _: u64, _: u64) {}
+            fn bind_channel(&self, _: u64, _: u64) {}
+            fn push_entries(&self, channel: u64, entries: &[u64]) {
+                self.log(format!("{channel}: {} entries", entries.len()));
+            }
+            fn push_host_command_buffer(&self, channel: u64, words: &[u32]) {
+                let is_wait = words == wait_command_buffer(3, 1);
+                self.log(format!("{channel}: wait={is_wait}"));
+            }
+            fn signal_new_entries(&self) {
+                self.log("signal".into());
+            }
+            fn interrupt(&self) {}
+        }
+
+        const FENCE_WAIT: u32 = 1 << 0;
+        const FENCE_INCREMENT: u32 = 1 << 1;
+
+        let gpu = Arc::new(RecordingGpu::default());
+        let mut nv = NvDrv::new()
+            .with_syncpoints(Arc::new(LocalSyncpoints::new()))
+            .with_gpu(Arc::clone(&gpu) as Arc<dyn GpuChannelBackend>);
+        let ch = nv.open("/dev/nvhost-gpu").unwrap();
+        // Arm syncpoint 3 with max=1 (> min=0) so threshold 1 is genuinely pending
+        // and not elided by the expired-syncpoint fast path.
+        let _ = nv.host_syncpt.increment_syncpoint_max_ext(3, 1);
+        for entries in [0u32, 2] {
+            for flags in [0, FENCE_WAIT, FENCE_INCREMENT, FENCE_WAIT | FENCE_INCREMENT] {
+                let mut buf = vec![0u8; 24 + entries as usize * 8];
+                write_u32(&mut buf, 8, entries);
+                write_u32(&mut buf, 12, flags);
+                write_u32(&mut buf, 16, 3);
+                write_u32(&mut buf, 20, 1);
+                assert_eq!(nv.ioctl(ch, 0x4808, &mut buf), nv_result::SUCCESS);
+
+                let mut expected = Vec::new();
+                if flags & FENCE_WAIT != 0 {
+                    expected.push("7: wait=true".to_owned());
+                }
+                expected.push(format!("7: {entries} entries"));
+                if flags & FENCE_INCREMENT != 0 {
+                    expected.push("7: wait=false".to_owned());
+                }
+                expected.push("signal".to_owned());
+                assert_eq!(std::mem::take(&mut *gpu.0.lock().unwrap()), expected);
+            }
+        }
+        // Already-expired syncpoint (threshold 0 <= min 0) elides the wait buffer.
+        let mut expired_buf = [0u8; 24];
+        write_u32(&mut expired_buf, 8, 0);
+        write_u32(&mut expired_buf, 12, FENCE_WAIT);
+        write_u32(&mut expired_buf, 16, 3);
+        write_u32(&mut expired_buf, 20, 0);
+        assert_eq!(nv.ioctl(ch, 0x4808, &mut expired_buf), nv_result::SUCCESS);
+        assert_eq!(
+            std::mem::take(&mut *gpu.0.lock().unwrap()),
+            ["7: 0 entries", "signal"]
+        );
     }
 
     #[test]

@@ -140,6 +140,8 @@ pub struct ShaderSpecializationState {
     all_textures: Vec<(TextureKey, Box<TextureSpecializationState>)>,
     texture_by_binding: Vec<Vec<Option<Box<TextureSpecializationState>>>>,
     image_by_binding: Vec<Vec<Option<Box<TextureSpecializationState>>>>,
+    stage_has_texture_spec: [bool; 6],
+    stage_has_image_spec: [bool; 6],
 }
 
 impl ShaderSpecializationState {
@@ -164,6 +166,8 @@ impl ShaderSpecializationState {
             all_textures: Vec::new(),
             texture_by_binding: Vec::new(),
             image_by_binding: Vec::new(),
+            stage_has_texture_spec: [false; 6],
+            stage_has_image_spec: [false; 6],
         }
     }
 
@@ -214,6 +218,8 @@ impl ShaderSpecializationState {
 
         self.texture_by_binding = Vec::with_capacity(stages.len());
         self.image_by_binding = Vec::with_capacity(stages.len());
+        self.stage_has_texture_spec = [false; 6];
+        self.stage_has_image_spec = [false; 6];
 
         for (i, stage_opt) in stages.iter().enumerate() {
             if let Some(stage) = stage_opt {
@@ -246,6 +252,12 @@ impl ShaderSpecializationState {
                         })
                         .collect();
 
+                    if i < self.stage_has_texture_spec.len() {
+                        self.stage_has_texture_spec[i] = tex_bindings.iter().any(Option::is_some);
+                    }
+                    if i < self.stage_has_image_spec.len() {
+                        self.stage_has_image_spec[i] = img_bindings.iter().any(Option::is_some);
+                    }
                     self.texture_by_binding.push(tex_bindings);
                     self.image_by_binding.push(img_bindings);
                 } else {
@@ -257,6 +269,26 @@ impl ShaderSpecializationState {
                 self.image_by_binding.push(Vec::new());
             }
         }
+    }
+
+    /// Returns `true` if `stage_idx` (index into `stages`: `0` = compute/vertexA,
+    /// `1..=5` = graphics stages) has any per-texture specialization entries.
+    #[must_use]
+    pub fn stage_has_texture_spec(&self, stage_idx: usize) -> bool {
+        self.stage_has_texture_spec
+            .get(stage_idx)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Returns `true` if `stage_idx` (index into `stages`: `0` = compute/`vertexA`,
+    /// `1..=5` = graphics stages) has any per-image specialization entries.
+    #[must_use]
+    pub fn stage_has_image_spec(&self, stage_idx: usize) -> bool {
+        self.stage_has_image_spec
+            .get(stage_idx)
+            .copied()
+            .unwrap_or(false)
     }
 
     // -------------------------------------------------------------------
@@ -575,10 +607,29 @@ impl ShaderSpecializationState {
         state: &TextureSpecializationState,
         descriptor: &D,
     ) -> bool {
-        !(state
+        if state
+            .queried_flags
+            .contains(QueriedTextureStateFlags::TEXTURE_FORMAT)
+            && (state.format != descriptor.unpack_format()
+                || state.format_srgb != descriptor.unpack_srgb())
+        {
+            return false;
+        }
+        if state
+            .queried_flags
+            .contains(QueriedTextureStateFlags::SAMPLER_TYPE)
+            && state.texture_target != descriptor.unpack_texture_target()
+        {
+            return false;
+        }
+        if state
             .queried_flags
             .contains(QueriedTextureStateFlags::COORD_NORMALIZED)
-            && state.coord_normalized != descriptor.unpack_texture_coord_normalized())
+            && state.coord_normalized != descriptor.unpack_texture_coord_normalized()
+        {
+            return false;
+        }
+        true
     }
 
     /// Checks if the recorded texture state for a given texture binding matches a descriptor.
@@ -1148,5 +1199,119 @@ mod tests {
             filter_attribute_type(&caps, AttributeType::USCALED),
             AttributeType::FLOAT
         );
+    }
+
+    #[derive(Clone, Copy)]
+    struct MockTextureDescriptor {
+        format: u32,
+        srgb: bool,
+        target: TextureTarget,
+        coord_normalized: bool,
+    }
+
+    impl ITextureDescriptor for MockTextureDescriptor {
+        fn unpack_format(&self) -> u32 {
+            self.format
+        }
+        fn unpack_srgb(&self) -> bool {
+            self.srgb
+        }
+        fn unpack_texture_target(&self) -> TextureTarget {
+            self.target
+        }
+        fn unpack_texture_coord_normalized(&self) -> bool {
+            self.coord_normalized
+        }
+    }
+
+    #[test]
+    fn matches_texture_state_checks_format_sampler_type_and_coords() {
+        let base = MockTextureDescriptor {
+            format: 0x0002_4908,
+            srgb: false,
+            target: TextureTarget::Texture2D,
+            coord_normalized: true,
+        };
+        let mut state = TextureSpecializationState {
+            queried_flags: QueriedTextureStateFlags::empty(),
+            format: base.format,
+            format_srgb: base.srgb,
+            texture_target: base.target,
+            coord_normalized: base.coord_normalized,
+        };
+
+        // Unqueried flags never fail matching even when all fields differ.
+        let different = MockTextureDescriptor {
+            format: 0x0007_ff83,
+            srgb: true,
+            target: TextureTarget::Texture3D,
+            coord_normalized: false,
+        };
+        assert!(ShaderSpecializationState::matches_texture_state(
+            &state, &different
+        ));
+
+        // TEXTURE_FORMAT: checks both raw format and sRGB flag.
+        state.queried_flags = QueriedTextureStateFlags::TEXTURE_FORMAT;
+        assert!(ShaderSpecializationState::matches_texture_state(
+            &state, &base
+        ));
+        assert!(!ShaderSpecializationState::matches_texture_state(
+            &state,
+            &MockTextureDescriptor {
+                format: 0x0007_ff83,
+                ..base
+            }
+        ));
+        assert!(!ShaderSpecializationState::matches_texture_state(
+            &state,
+            &MockTextureDescriptor { srgb: true, ..base }
+        ));
+        // Target and coord normalization still ignored when only TEXTURE_FORMAT was queried.
+        assert!(ShaderSpecializationState::matches_texture_state(
+            &state,
+            &MockTextureDescriptor {
+                target: TextureTarget::Texture3D,
+                coord_normalized: false,
+                ..base
+            }
+        ));
+
+        // SAMPLER_TYPE: checks texture target.
+        state.queried_flags = QueriedTextureStateFlags::SAMPLER_TYPE;
+        assert!(ShaderSpecializationState::matches_texture_state(
+            &state, &base
+        ));
+        assert!(!ShaderSpecializationState::matches_texture_state(
+            &state,
+            &MockTextureDescriptor {
+                target: TextureTarget::Texture2DArray,
+                ..base
+            }
+        ));
+
+        // COORD_NORMALIZED: checks normalized flag.
+        state.queried_flags = QueriedTextureStateFlags::COORD_NORMALIZED;
+        assert!(ShaderSpecializationState::matches_texture_state(
+            &state, &base
+        ));
+        assert!(!ShaderSpecializationState::matches_texture_state(
+            &state,
+            &MockTextureDescriptor {
+                coord_normalized: false,
+                ..base
+            }
+        ));
+
+        // All flags together must all match.
+        state.queried_flags = QueriedTextureStateFlags::TEXTURE_FORMAT
+            | QueriedTextureStateFlags::SAMPLER_TYPE
+            | QueriedTextureStateFlags::COORD_NORMALIZED;
+        assert!(ShaderSpecializationState::matches_texture_state(
+            &state, &base
+        ));
+        assert!(!ShaderSpecializationState::matches_texture_state(
+            &state, &different
+        ));
     }
 }

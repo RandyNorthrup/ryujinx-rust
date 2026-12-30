@@ -540,6 +540,22 @@ impl Module {
         self.builder.kill()
     }
 
+    /// `OpDemoteToHelperInvocation`
+    ///
+    /// Unlike [`Self::kill`] this does not terminate the block, so it cannot go
+    /// through the `rspirv` builder method, which closes the current block.
+    pub fn demote_to_helper_invocation(&mut self) -> Result<(), dr::Error> {
+        self.builder.insert_into_block(
+            dr::InsertPoint::End,
+            dr::Instruction::new(spirv::Op::DemoteToHelperInvocation, None, None, Vec::new()),
+        )
+    }
+
+    /// `OpIsHelperInvocationEXT`
+    pub fn is_helper_invocation_ext(&mut self, result_type: Word) -> Result<Word, dr::Error> {
+        self.builder.is_helper_invocation_ext(result_type, None)
+    }
+
     /// `OpUnreachable`
     pub fn unreachable(&mut self) -> Result<(), dr::Error> {
         self.builder.unreachable()
@@ -1707,6 +1723,20 @@ impl Module {
     ) -> Result<Word, dr::Error> {
         self.builder
             .group_non_uniform_quad_broadcast(result_type, None, execution, value, index)
+    }
+
+    /// `OpGroupNonUniformQuadSwap`
+    ///
+    /// `direction` is a constant: 0 is horizontal, 1 vertical and 2 diagonal.
+    pub fn group_non_uniform_quad_swap(
+        &mut self,
+        result_type: Word,
+        execution: Word,
+        value: Word,
+        direction: Word,
+    ) -> Result<Word, dr::Error> {
+        self.builder
+            .group_non_uniform_quad_swap(result_type, None, execution, value, direction)
     }
 
     /// `OpGroupNonUniformShuffle`

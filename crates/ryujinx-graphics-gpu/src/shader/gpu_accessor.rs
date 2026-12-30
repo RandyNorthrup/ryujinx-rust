@@ -524,6 +524,14 @@ impl GpuAccessorTrait for GpuAccessor {
         self.base.query_host_supports_shader_float16()
     }
 
+    fn query_host_supports_demote_to_helper_invocation(&self) -> bool {
+        self.base.query_host_supports_demote_to_helper_invocation()
+    }
+
+    fn query_host_supports_subgroup_quad(&self) -> bool {
+        self.base.query_host_supports_subgroup_quad()
+    }
+
     fn query_host_supports_buffer_device_address(&self) -> bool {
         self.base.query_host_supports_buffer_device_address()
     }

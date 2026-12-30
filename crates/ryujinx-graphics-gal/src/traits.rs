@@ -7,6 +7,8 @@
 //! `IProgram`, `ISampler`, `IWindow`, `ICounterEvent`, `IImageArray`, and
 //! `ITextureArray`.
 
+use std::sync::Arc;
+
 use crate::enums::{
     BufferAccess, CompareOp, CounterType, DepthMode, Face, FrontFace, IndexType, LogicalOp, Origin,
     PolygonMode, PolygonModeMask, PrimitiveTopology, ProgramLinkStatus,
@@ -15,13 +17,166 @@ use crate::types::{
     AdvancedBlendDescriptor, BlendDescriptor, BufferAssignment, BufferHandle, BufferRange,
     Capabilities, ColorF, DepthTestDescriptor, Extents2DF, HardwareInfo, ImageCrop,
     MultisampleDescriptor, ProgramPipelineState, Rectangle, ResourceLayout, SamplerCreateInfo,
-    ScreenCaptureImageInfo, StencilTestDescriptor, TextureCreateInfo, VertexAttribDescriptor,
-    VertexBufferDescriptor, Viewport,
+    ScreenCaptureImageInfo, StencilTestDescriptor, TextureCreateInfo, TextureHostCaps,
+    VertexAttribDescriptor, VertexBufferDescriptor, Viewport,
 };
 
 // We re-use the descriptors from enums via the type aliases below to keep
 // the trait signatures readable.  The descriptor types live in `types` but
 // are re-exported from the crate root.
+
+/// A staged CPU-sync upload span `(dst_offset, rel_src_offset, len)` used
+/// with [`CpuSyncStaging`] and [`BackendRenderer::set_buffer_data_cpu_sync_with`].
+pub type CpuSyncSpan = (i32, usize, usize);
+
+/// Safe zero-copy staging writer for [`BackendRenderer::set_buffer_data_cpu_sync_with`].
+///
+/// Lets callers copy candidate upload pages directly into the active command
+/// batch's byte arena, reusing the trailing slot across unchanged pages and
+/// rolling back cleanly when zero spans are committed.
+pub struct CpuSyncStaging<'a> {
+    bytes: &'a mut Vec<u8>,
+    base: usize,
+    committed: usize,
+}
+
+impl<'a> CpuSyncStaging<'a> {
+    /// Creates a new staging writer appending to `bytes`.
+    #[inline]
+    #[must_use]
+    pub fn new(bytes: &'a mut Vec<u8>) -> Self {
+        let base = bytes.len();
+        Self {
+            bytes,
+            base,
+            committed: 0,
+        }
+    }
+
+    /// Returns a mutable slice of `len` bytes immediately after all committed
+    /// bytes, reusing already-grown trailing bytes across consecutive unchanged
+    /// pages without re-zeroing.
+    #[inline]
+    pub fn tail_mut(&mut self, len: usize) -> &mut [u8] {
+        let start = self.base + self.committed;
+        let end = start + len;
+        if self.bytes.len() < end {
+            self.bytes.resize(end, 0);
+        }
+        &mut self.bytes[start..end]
+    }
+
+    /// Writes and commits `data` at the current tail, returning its byte offset
+    /// relative to the start of this staging session.
+    ///
+    /// When no uncommitted trailing scratch bytes exist past the committed
+    /// cursor, appends directly via [`Vec::extend_from_slice`] without
+    /// zero-initializing the target range.
+    #[inline]
+    pub fn write_slice(&mut self, data: &[u8]) -> usize {
+        let rel = self.committed;
+        let start = self.base + rel;
+        let end = start + data.len();
+        if self.bytes.len() == start {
+            self.bytes.extend_from_slice(data);
+        } else if self.bytes.len() <= end {
+            self.bytes.truncate(start);
+            self.bytes.extend_from_slice(data);
+        } else {
+            self.bytes[start..end].copy_from_slice(data);
+        }
+        self.committed += data.len();
+        rel
+    }
+
+    /// Commits `len` bytes at the current tail (previously populated via
+    /// [`Self::tail_mut`]) and returns their byte offset relative to the start
+    /// of this staging session.
+    #[inline]
+    pub const fn commit(&mut self, len: usize) -> usize {
+        let rel = self.committed;
+        self.committed += len;
+        rel
+    }
+
+    /// Returns the number of committed bytes in this staging session.
+    #[inline]
+    #[must_use]
+    pub const fn committed_len(&self) -> usize {
+        self.committed
+    }
+
+    /// Truncates the underlying buffer back to `base + committed`, discarding
+    /// any uncommitted trailing scratch bytes, and returns `(base, committed)`.
+    #[inline]
+    #[must_use]
+    pub fn finish(self) -> (usize, usize) {
+        self.bytes.truncate(self.base + self.committed);
+        (self.base, self.committed)
+    }
+}
+
+/// Lock-free queue of caller-supplied tags (such as GPU virtual addresses)
+/// whose reported counters resolved immediately on the render thread.
+///
+/// Shared by [`Arc`] between a GPU `CounterCache` and a threaded [`Renderer`]
+/// so immediately-resolved counters enqueue their exact keys in `O(1)` without
+/// triggering full FIFO tail scans.
+#[derive(Debug)]
+pub struct ImmediateCounterQueue {
+    queue: crossbeam::queue::ArrayQueue<u64>,
+    overflow: std::sync::atomic::AtomicBool,
+}
+
+impl ImmediateCounterQueue {
+    /// Creates a new immediate-counter queue with capacity `cap`.
+    #[must_use]
+    pub fn new(cap: usize) -> Self {
+        Self {
+            queue: crossbeam::queue::ArrayQueue::new(cap),
+            overflow: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Pushes `tag`, latching the overflow flag if the queue is full.
+    #[inline]
+    pub fn push(&self, tag: u64) {
+        if self.queue.push(tag).is_err() {
+            self.overflow
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Pops the next queued tag, if any.
+    #[inline]
+    #[must_use]
+    pub fn pop(&self) -> Option<u64> {
+        self.queue.pop()
+    }
+
+    /// Returns `true` when the queue currently holds no tags.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    /// Returns `true` if a previous [`Self::push`] overflowed since the last
+    /// [`Self::take_overflow`].
+    #[inline]
+    #[must_use]
+    pub fn has_overflow(&self) -> bool {
+        self.overflow.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Atomically reads and clears the overflow flag.
+    #[inline]
+    #[must_use]
+    pub fn take_overflow(&self) -> bool {
+        self.overflow
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+}
 
 /// Shader source for program creation.
 #[derive(Debug, Clone)]
@@ -101,6 +256,9 @@ pub struct ShaderInfo {
     pub pipeline_state: Option<ProgramPipelineState>,
     /// Whether this was loaded from cache.
     pub from_cache: bool,
+    /// Whether any stage uses tensor core matrix operations (`HMMA`). The GPU emulation
+    /// replaces most of those programs, so they are only worth compiling once they run.
+    pub uses_hmma: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -148,6 +306,15 @@ pub trait BackendRenderer {
     /// Get the pipeline.
     fn pipeline(&self) -> &Self::Pipeline;
 
+    /// Get the pipeline for exclusive use, or `None` if the backend shares it.
+    ///
+    /// The render thread owns its backend, so it prefers this and the `*_mut` methods of
+    /// [`Pipeline`]. A backend that returns its pipeline here can implement those without
+    /// locking any state. It must be the same pipeline as [`Self::pipeline`].
+    fn pipeline_mut(&mut self) -> Option<&mut Self::Pipeline> {
+        None
+    }
+
     /// Get the window surface manager.
     fn window(&self) -> &Self::Window;
 
@@ -180,6 +347,30 @@ pub trait BackendRenderer {
 
     /// Create a texture.
     fn create_texture(&self, info: TextureCreateInfo) -> Self::Texture;
+
+    /// Create a texture that is meant to be sampled rather than drawn to. Backends may
+    /// give it less priority than render targets when VRAM runs low, but it supports
+    /// everything that one from [`Self::create_texture`] does.
+    fn create_sampled_texture(&self, info: TextureCreateInfo) -> Self::Texture {
+        self.create_texture(info)
+    }
+
+    /// Create a texture like [`Self::create_sampled_texture`] if `is_sampled`, or like
+    /// [`Self::create_texture`] otherwise, that supports everything in `caps`.
+    /// Backends whose textures always do need not implement this.
+    fn create_texture_with_caps(
+        &self,
+        info: TextureCreateInfo,
+        is_sampled: bool,
+        caps: TextureHostCaps,
+    ) -> Self::Texture {
+        let _ = caps;
+        if is_sampled {
+            self.create_sampled_texture(info)
+        } else {
+            self.create_texture(info)
+        }
+    }
 
     /// Create a sparse virtual texture (`SPARSE_BINDING | SPARSE_RESIDENCY`)
     /// backed by on-demand memory pages bound during
@@ -230,12 +421,144 @@ pub trait BackendRenderer {
     ) -> Self::Program;
 
     /// Write data to a buffer.
+    ///
+    /// Every later draw and dispatch sees the data, also when it reads the buffer through
+    /// a raw device address.
     fn set_buffer_data(&self, buffer: BufferHandle, offset: i32, data: &[u8]);
+
+    /// Write data that a guest engine wrote in between two draws, like a constant buffer
+    /// update, an inline upload, or a DMA copy.
+    ///
+    /// Later draws that bind the buffer see the data like with [`Self::set_buffer_data`].
+    /// Draws that only read memory through raw device addresses need not see it before
+    /// [`Pipeline::publish_buffer_writes`]: the guest's shaders may read stale data from
+    /// their caches as well until the guest invalidates these.
+    fn set_buffer_data_engine(&self, buffer: BufferHandle, offset: i32, data: &[u8]) {
+        self.set_buffer_data(buffer, offset, data);
+    }
+
+    /// Uploads bytes from guest CPU RAM during lazy buffer synchronization.
+    ///
+    /// Unlike GPU-timeline inline writes (`UpdateUniformBuffer`, `Inline2Memory`,
+    /// `CopyBuffer`), lazy CPU-RAM synchronization represents bytes already
+    /// present in guest memory before the current command buffer began, so the
+    /// backend may hoist them ahead of read-only BDA draws in the same submission
+    /// when the written range was not yet used or GPU-written in that submission.
+    ///
+    /// Like with [`Self::set_buffer_data_engine`], draws that only read memory through raw
+    /// device addresses need not see the bytes before [`Pipeline::publish_buffer_writes`].
+    fn set_buffer_data_cpu_sync(&self, buffer: BufferHandle, offset: i32, data: &[u8]) {
+        self.set_buffer_data(buffer, offset, data);
+    }
+
+    /// Batched variant of [`Self::set_buffer_data_cpu_sync`] uploading multiple
+    /// `(offset, bytes)` spans into the same `buffer` under one backend lock and
+    /// staging allocation.
+    fn set_buffer_data_batch_cpu_sync(&self, buffer: BufferHandle, spans: &[(i32, &[u8])]) {
+        for &(offset, data) in spans {
+            self.set_buffer_data_cpu_sync(buffer, offset, data);
+        }
+    }
+
+    /// Upload multiple disjoint slices of a shared owned buffer (`bytes`) to
+    /// `buffer` on the CPU-sync path without copying `bytes` into the batch stream.
+    ///
+    /// Each span is `(dst_offset, src_offset, len)` uploading
+    /// `&bytes[src_offset as usize..(src_offset + len) as usize]` to `dst_offset`.
+    fn set_buffer_data_batch_cpu_sync_owned(
+        &self,
+        buffer: BufferHandle,
+        bytes: std::sync::Arc<Vec<u8>>,
+        spans: &[(i32, u32, u32)],
+    ) {
+        if spans.is_empty() {
+            return;
+        }
+        let mut tmp: Vec<(i32, &[u8])> = Vec::with_capacity(spans.len());
+        for &(dst_offset, src_offset, len) in spans {
+            let start = src_offset as usize;
+            let end = start + len as usize;
+            tmp.push((dst_offset, &bytes[start..end]));
+        }
+        self.set_buffer_data_batch_cpu_sync(buffer, &tmp);
+    }
+
+    /// Populates zero-copy CPU-sync upload spans directly into the renderer's
+    /// staging arena via `fill`, rolling back with zero commands if `fill`
+    /// commits no spans.
+    ///
+    /// `fill` receives a [`CpuSyncStaging`] writer and an output span slice
+    /// `(dst_offset, rel_src_offset, len)` and returns the number of spans
+    /// written into `out_spans` (`<= out_spans.len()`).
+    fn set_buffer_data_cpu_sync_with(
+        &self,
+        buffer: BufferHandle,
+        max_spans: usize,
+        fill: &mut dyn FnMut(&mut CpuSyncStaging<'_>, &mut [CpuSyncSpan]) -> usize,
+    ) {
+        if max_spans == 0 {
+            return;
+        }
+        let mut tmp = Vec::new();
+        let mut staging = CpuSyncStaging::new(&mut tmp);
+        let mut spans = vec![(0_i32, 0_usize, 0_usize); max_spans];
+        let count = fill(&mut staging, &mut spans).min(max_spans);
+        let (_, committed) = staging.finish();
+        if count == 0 || committed == 0 {
+            return;
+        }
+        if count == 1 {
+            let (offset, rel, len) = spans[0];
+            self.set_buffer_data_cpu_sync(buffer, offset, &tmp[rel..rel + len]);
+        } else {
+            let mut batch: Vec<(i32, &[u8])> = Vec::with_capacity(count);
+            for &(offset, rel, len) in &spans[..count] {
+                batch.push((offset, &tmp[rel..rel + len]));
+            }
+            self.set_buffer_data_batch_cpu_sync(buffer, &batch);
+        }
+    }
+
+    /// Inline UBO data update from `UNIFORM_BUFFER_UPDATE_DATA` into a pure-UBO
+    /// buffer (never GPU-modified or bound as storage/DMA target), allowing the
+    /// backend to elide unnecessary BDA render-pass mirror splits until a shader
+    /// data cache invalidation or BDA-writing draw occurs.
+    fn set_buffer_data_ubo_inline(&self, buffer: BufferHandle, offset: i32, data: &[u8]) {
+        self.set_buffer_data(buffer, offset, data);
+    }
+
+    /// Whether buffers in host memory are cached by the CPU, so that reading them
+    /// back is as fast as reading any other memory. Usually the case for GPUs that
+    /// share their memory with the CPU.
+    fn host_buffers_are_cached(&self) -> bool {
+        false
+    }
+
+    /// Whether every non-sparse buffer allocated by this backend lives in
+    /// CPU-visible cached host memory (true on UMA integrated GPUs where VRAM is
+    /// shared host RAM and no unmapped device-local buffers are allocated).
+    fn all_buffers_are_host_visible(&self) -> bool {
+        false
+    }
 
     /// Returns the 64-bit GPU device address (`VkDeviceAddress`) of `buffer`,
     /// or `0` if buffer device addresses are unsupported or the handle is invalid.
     fn get_buffer_device_address(&self, _buffer: BufferHandle) -> u64 {
         0
+    }
+
+    /// Returns `(mapped_ptr_addr, byte_size, is_host_coherent)` for a
+    /// persistently mapped host-visible `BufferAccess::STREAM` buffer owned
+    /// exclusively by a CPU ring updater, or `None` if direct mapped writes
+    /// are unsupported or ineligible for `buffer`.
+    ///
+    /// Callers writing directly through `mapped_ptr_addr` must verify
+    /// `is_host_coherent` is `true`, never expose `buffer` to GPU writes or
+    /// BDA, only write into non-overlapping ring slots ahead of binding and
+    /// submission, and clear the cached pointer before calling
+    /// [`Self::delete_buffer`].
+    fn get_stream_buffer_mapped_ptr(&self, _buffer: BufferHandle) -> Option<(usize, usize, bool)> {
+        None
     }
 
     /// Imports an existing aligned host memory slice zero-copy as a GPU buffer
@@ -248,8 +571,47 @@ pub trait BackendRenderer {
     /// Update performance counters.
     fn update_counters(&self);
 
+    /// Lock-free hint indicating whether the backend has completed GPU counter
+    /// spans or newly retired submissions awaiting [`Self::update_counters`].
+    ///
+    /// Backends that cannot cheaply check off the render thread keep the
+    /// default `true` so callers always dispatch [`Self::update_counters`].
+    fn has_ready_counters(&self) -> bool {
+        true
+    }
+
+    /// Lock-free monotonic generation bumped whenever any backend counter event
+    /// finishes resolving, allowing `MemoryManager` writeback sweeps to skip
+    /// scanning pending counters when no new results have arrived.
+    ///
+    /// Backends that do not track a resolution generation keep the default
+    /// `u64::MAX`, which disables generation-based skipping.
+    fn resolved_counter_generation(&self) -> u64 {
+        u64::MAX
+    }
+
+    /// Lock-free monotonic generation bumped whenever a counter resolves
+    /// immediately out-of-band from the GPU hardware query FIFO (for example
+    /// an immediately-resolved zero-draw counter on a threaded render stream).
+    ///
+    /// Backends that do not separately track out-of-order immediate counters
+    /// keep the default `u64::MAX`, which preserves full FIFO tail scanning.
+    fn immediate_counter_generation(&self) -> u64 {
+        u64::MAX
+    }
+
     /// Per-frame setup.
     fn pre_frame(&self);
+
+    /// Optional idle timeout for flushing a deferred strict/readback command
+    /// buffer when the render-thread command queue goes empty.
+    fn strict_flush_idle_timeout(&self) -> Option<std::time::Duration> {
+        None
+    }
+
+    /// Flush any overdue deferred strict/readback command buffer on
+    /// render-thread idle.
+    fn flush_overdue_strict_sync(&self) {}
 
     /// Report a counter event.
     fn report_counter(
@@ -259,11 +621,53 @@ pub trait BackendRenderer {
         host_reserved: bool,
     ) -> Self::CounterEvent;
 
+    /// Report a counter event, returning either an immediately known result or
+    /// a (potentially pooled) `Arc<dyn CounterEvent>` to avoid caller-side
+    /// `Arc::new` heap allocations on hot query paths.
+    fn report_counter_arc(
+        &self,
+        counter_type: CounterType,
+        divisor: f32,
+        host_reserved: bool,
+    ) -> ReportedCounter
+    where
+        Self::CounterEvent: 'static,
+    {
+        let evt = self.report_counter(counter_type, divisor, host_reserved);
+        evt.poll_result().map_or_else(
+            || ReportedCounter::Pending(Arc::new(evt)),
+            ReportedCounter::Ready,
+        )
+    }
+
+    /// Like [`Self::report_counter_arc`], attaching an optional
+    /// `(tag, notifier)` so threaded render streams push `tag` directly into
+    /// `notifier` when the counter resolves immediately on the render thread
+    /// without bumping the coarse immediate-counter generation.
+    fn report_counter_arc_with_notify(
+        &self,
+        counter_type: CounterType,
+        divisor: f32,
+        host_reserved: bool,
+        _tag: u64,
+        _notifier: Option<&Arc<ImmediateCounterQueue>>,
+    ) -> ReportedCounter
+    where
+        Self::CounterEvent: 'static,
+    {
+        self.report_counter_arc(counter_type, divisor, host_reserved)
+    }
+
     /// Reset a counter.
     fn reset_counter(&self, counter_type: CounterType);
 
     /// Wait for a sync point.
     fn wait_sync(&self, id: u64);
+
+    /// Adjust the backend's lock-free count of guest threads actively waiting
+    /// in [`Self::wait_sync`] (`+1` on entry, `-1` on exit). Backends that do
+    /// not defer command-buffer flushes keep the default no-op.
+    fn note_guest_sync_waiter(&self, _delta: i32) {}
 
     /// Callback type for interrupt actions.
     type InterruptAction: Fn(Box<dyn FnOnce() + Send>) + Send + Sync + ?Sized;
@@ -299,11 +703,32 @@ pub trait BackendRenderer {
         0
     }
 
+    /// Bytes included in the used VRAM of [`Self::vram_usage_mib`] that the backend holds
+    /// but can still hand out to small resources, or `0` when unknown. Never blocks.
+    fn vram_suballocator_free_bytes(&self) -> u64 {
+        0
+    }
+
     /// Returns `true` while the foreground render thread is actively compiling
     /// a graphics/compute pipeline (or within a short post-compile cooldown),
     /// allowing background pre-warm workers to yield CPU and driver compiler
     /// memory cleanly.
     fn is_foreground_pso_compiling(&self) -> bool {
+        false
+    }
+
+    /// Snapshot `[offset..offset+size)` of `handle` into a host-cached readback
+    /// ring before `sync_id` is recorded, invoking `on_retire` once the GPU
+    /// submission carrying the snapshot completes. Returns `true` if queued.
+    #[allow(clippy::type_complexity)]
+    fn snapshot_buffer_for_readback(
+        &self,
+        _handle: BufferHandle,
+        _offset: usize,
+        _size: usize,
+        _sync_id: u64,
+        _on_retire: Box<dyn FnOnce(&[u8]) + Send>,
+    ) -> bool {
         false
     }
 
@@ -331,9 +756,25 @@ pub trait Renderer: BackendRenderer + Send + Sync {}
 
 impl<T: BackendRenderer + Send + Sync> Renderer for T {}
 
+/// Defines the `*_mut` methods of [`Pipeline`], which call the ones they are named after.
+macro_rules! exclusive_methods {
+    ($($(#[$attr:meta])* $name_mut:ident => $name:ident($($arg:ident: $ty:ty),* $(,)?);)*) => {$(
+        $(#[$attr])*
+        #[doc = concat!("[`Self::", stringify!($name), "`] for the exclusive user of the pipeline.")]
+        fn $name_mut(&mut self, $($arg: $ty),*) {
+            self.$name($($arg),*);
+        }
+    )*};
+}
+
 /// GPU command pipeline.
 ///
 /// Corresponds to C# `IPipeline` (~50 methods).
+///
+/// The render thread calls the `*_mut` variant of a method if the backend implements
+/// [`BackendRenderer::pipeline_mut`]. By default these do the same as the methods they are
+/// named after. A backend that overrides one has to keep it that way: both can be called
+/// on the same pipeline, in any order.
 #[allow(clippy::too_many_arguments)]
 pub trait Pipeline: Send + Sync {
     /// Associated texture type for this pipeline.
@@ -389,6 +830,15 @@ pub trait Pipeline: Send + Sync {
     fn dispatch_compute(&self, groups_x: i32, groups_y: i32, groups_z: i32);
     /// Dispatch compute indirectly from a 3x`u32` `{x, y, z}` command in `indirect_buffer`.
     fn dispatch_compute_indirect(&self, _indirect_buffer: BufferRange) {}
+    /// Begins a batch of independent compute dispatches writing to disjoint
+    /// buffer slices, allowing the backend to elide inter-dispatch barriers.
+    fn begin_independent_compute_batch(&self) {}
+    /// Ends a batch of independent compute dispatches.
+    fn end_independent_compute_batch(&self) {}
+    /// Signals a guest GPU shader data cache invalidation (`InvalidateShaderCaches`,
+    /// `WaitForIdle`, or compute QMD data-cache invalidate) so deferred inline UBO
+    /// mirrors are drained before subsequent BDA reads.
+    fn invalidate_shader_data_cache(&self) {}
     /// Draw primitives.
     fn draw(&self, vertex_count: i32, instance_count: i32, first_vertex: i32, first_instance: i32);
     /// Draw indexed.
@@ -510,6 +960,17 @@ pub trait Pipeline: Send + Sync {
         texture: &Self::Texture,
         sampler: Option<&Self::Sampler>,
     );
+    /// Bind a batch of textures and optional samplers for `stage` in one call.
+    #[allow(clippy::type_complexity)]
+    fn set_textures_and_samplers(
+        &self,
+        stage: ShaderStage,
+        binds: &[(i32, &Self::Texture, Option<&Self::Sampler>)],
+    ) {
+        for &(binding, texture, sampler) in binds {
+            self.set_texture_and_sampler(stage, binding, texture, sampler);
+        }
+    }
     /// Clear a texture/sampler binding so draws sample the backend null/dummy
     /// texture rather than a stale texture from a previous draw.
     fn unbind_texture(&self, _stage: ShaderStage, _binding: i32) {}
@@ -528,6 +989,33 @@ pub trait Pipeline: Send + Sync {
     fn set_uniform_buffers(&self, buffers: &[BufferAssignment]);
     /// Set user clip distance.
     fn set_user_clip_distance(&self, index: i32, enable_clip: bool);
+    /// Commit any updated graphics draw buffers (index, vertex, storage, and
+    /// uniform buffers) in a single call, allowing backends to acquire pipeline
+    /// state locks once instead of up to four times per draw.
+    ///
+    /// `None` for `index_buffer` or `vertex_buffers`, and empty slices for
+    /// `storage_buffers` or `uniform_buffers`, leave the corresponding bindings
+    /// unchanged.
+    fn commit_graphics_draw_buffers(
+        &self,
+        index_buffer: Option<(BufferRange, IndexType)>,
+        vertex_buffers: Option<&[VertexBufferDescriptor]>,
+        storage_buffers: &[BufferAssignment],
+        uniform_buffers: &[BufferAssignment],
+    ) {
+        if let Some((buffer, index_type)) = index_buffer {
+            self.set_index_buffer(buffer, index_type);
+        }
+        if let Some(vertex_buffers) = vertex_buffers {
+            self.set_vertex_buffers(vertex_buffers);
+        }
+        if !storage_buffers.is_empty() {
+            self.set_storage_buffers(storage_buffers);
+        }
+        if !uniform_buffers.is_empty() {
+            self.set_uniform_buffers(uniform_buffers);
+        }
+    }
     /// Set vertex attributes.
     fn set_vertex_attribs(&self, vertex_attribs: &[VertexAttribDescriptor]);
     /// Set vertex buffers.
@@ -538,6 +1026,14 @@ pub trait Pipeline: Send + Sync {
     fn texture_barrier(&self);
     /// Tiled texture memory barrier.
     fn texture_barrier_tiled(&self);
+    /// Make all earlier [`BackendRenderer::set_buffer_data_engine`] and
+    /// [`BackendRenderer::set_buffer_data_cpu_sync`] writes visible to later draws that read
+    /// memory through raw device addresses.
+    ///
+    /// Called before such a draw if the guest invalidated its shader caches or waited for
+    /// its GPU since the last one. Backends that never defer these writes need not do
+    /// anything.
+    fn publish_buffer_writes(&self) {}
     /// Try host-accelerated conditional rendering.
     fn try_host_conditional_rendering_value(
         &self,
@@ -602,6 +1098,179 @@ pub trait Pipeline: Send + Sync {
         let _ = (value, compare, is_equal);
         false
     }
+
+    // Draws and dispatches.
+    exclusive_methods! {
+        draw_mut => draw(
+            vertex_count: i32,
+            instance_count: i32,
+            first_vertex: i32,
+            first_instance: i32,
+        );
+        draw_indexed_mut => draw_indexed(
+            index_count: i32,
+            instance_count: i32,
+            first_index: i32,
+            first_vertex: i32,
+            first_instance: i32,
+        );
+        draw_indirect_mut => draw_indirect(indirect_buffer: BufferRange);
+        draw_indirect_count_mut => draw_indirect_count(
+            indirect_buffer: BufferRange,
+            parameter_buffer: BufferRange,
+            max_draw_count: i32,
+            stride: i32,
+        );
+        draw_indexed_indirect_mut => draw_indexed_indirect(indirect_buffer: BufferRange);
+        draw_indexed_indirect_count_mut => draw_indexed_indirect_count(
+            indirect_buffer: BufferRange,
+            parameter_buffer: BufferRange,
+            max_draw_count: i32,
+            stride: i32,
+        );
+        draw_texture_mut => draw_texture(
+            texture: &Self::Texture,
+            sampler: &Self::Sampler,
+            src_region: Extents2DF,
+            dst_region: Extents2DF,
+        );
+        dispatch_compute_mut => dispatch_compute(groups_x: i32, groups_y: i32, groups_z: i32);
+        dispatch_compute_indirect_mut => dispatch_compute_indirect(indirect_buffer: BufferRange);
+        begin_independent_compute_batch_mut => begin_independent_compute_batch();
+        end_independent_compute_batch_mut => end_independent_compute_batch();
+    }
+
+    // Clears, copies, and barriers.
+    exclusive_methods! {
+        clear_render_target_color_mut => clear_render_target_color(
+            index: i32,
+            layer: i32,
+            layer_count: i32,
+            component_mask: u32,
+            color: ColorF,
+        );
+        clear_render_target_depth_stencil_mut => clear_render_target_depth_stencil(
+            layer: i32,
+            layer_count: i32,
+            depth_value: f32,
+            depth_mask: bool,
+            stencil_value: i32,
+            stencil_mask: i32,
+        );
+        clear_buffer_mut => clear_buffer(dest: BufferHandle, offset: i32, size: i32, value: u32);
+        copy_buffer_mut => copy_buffer(
+            src: BufferHandle,
+            dst: BufferHandle,
+            src_offset: i32,
+            dst_offset: i32,
+            size: i32,
+        );
+        barrier_mut => barrier();
+        command_buffer_barrier_mut => command_buffer_barrier();
+        texture_barrier_mut => texture_barrier();
+        texture_barrier_tiled_mut => texture_barrier_tiled();
+        publish_buffer_writes_mut => publish_buffer_writes();
+        invalidate_shader_data_cache_mut => invalidate_shader_data_cache();
+    }
+
+    // Program, render targets, and resource bindings.
+    exclusive_methods! {
+        set_program_mut => set_program(program: &Self::Program);
+        set_render_targets_mut => set_render_targets(
+            colors: &[Option<&Self::Texture>],
+            depth_stencil: Option<&Self::Texture>,
+        );
+        set_image_mut => set_image(stage: ShaderStage, binding: i32, texture: &Self::Texture);
+        set_image_array_mut => set_image_array(
+            stage: ShaderStage,
+            binding: i32,
+            array: &Self::ImageArray,
+        );
+        set_image_array_separate_mut => set_image_array_separate(
+            stage: ShaderStage,
+            set_index: i32,
+            array: &Self::ImageArray,
+        );
+        set_texture_and_sampler_mut => set_texture_and_sampler(
+            stage: ShaderStage,
+            binding: i32,
+            texture: &Self::Texture,
+            sampler: Option<&Self::Sampler>,
+        );
+        #[allow(clippy::type_complexity)]
+        set_textures_and_samplers_mut => set_textures_and_samplers(
+            stage: ShaderStage,
+            binds: &[(i32, &Self::Texture, Option<&Self::Sampler>)],
+        );
+        unbind_texture_mut => unbind_texture(stage: ShaderStage, binding: i32);
+        set_texture_array_mut => set_texture_array(
+            stage: ShaderStage,
+            binding: i32,
+            array: &Self::TextureArray,
+        );
+        set_texture_array_separate_mut => set_texture_array_separate(
+            stage: ShaderStage,
+            set_index: i32,
+            array: &Self::TextureArray,
+        );
+        set_storage_buffers_mut => set_storage_buffers(buffers: &[BufferAssignment]);
+        set_uniform_buffers_mut => set_uniform_buffers(buffers: &[BufferAssignment]);
+        set_transform_feedback_buffers_mut => set_transform_feedback_buffers(
+            buffers: &[BufferRange],
+        );
+        set_index_buffer_mut => set_index_buffer(buffer: BufferRange, index_type: IndexType);
+        set_vertex_attribs_mut => set_vertex_attribs(vertex_attribs: &[VertexAttribDescriptor]);
+        set_vertex_buffers_mut => set_vertex_buffers(vertex_buffers: &[VertexBufferDescriptor]);
+        commit_graphics_draw_buffers_mut => commit_graphics_draw_buffers(
+            index_buffer: Option<(BufferRange, IndexType)>,
+            vertex_buffers: Option<&[VertexBufferDescriptor]>,
+            storage_buffers: &[BufferAssignment],
+            uniform_buffers: &[BufferAssignment],
+        );
+    }
+
+    // Fixed-function state.
+    exclusive_methods! {
+        set_primitive_topology_mut => set_primitive_topology(topology: PrimitiveTopology);
+        set_blend_state_mut => set_blend_state(index: i32, blend: BlendDescriptor);
+        set_blend_state_advanced_mut => set_blend_state_advanced(blend: AdvancedBlendDescriptor);
+        set_depth_bias_mut => set_depth_bias(
+            enables: PolygonModeMask,
+            factor: f32,
+            units: f32,
+            clamp: f32,
+        );
+        set_depth_clamp_mut => set_depth_clamp(clamp: bool);
+        set_depth_mode_mut => set_depth_mode(mode: DepthMode);
+        set_depth_test_mut => set_depth_test(depth_test: DepthTestDescriptor);
+        set_face_culling_mut => set_face_culling(enable: bool, face: Face);
+        set_front_face_mut => set_front_face(front_face: FrontFace);
+        set_alpha_test_mut => set_alpha_test(enable: bool, reference: f32, op: CompareOp);
+        set_line_parameters_mut => set_line_parameters(width: f32, smooth: bool);
+        set_logic_op_state_mut => set_logic_op_state(enable: bool, op: LogicalOp);
+        set_multisample_state_mut => set_multisample_state(multisample: MultisampleDescriptor);
+        set_patch_parameters_mut => set_patch_parameters(
+            vertices: i32,
+            outer_level: &[f32],
+            inner_level: &[f32],
+        );
+        set_point_parameters_mut => set_point_parameters(
+            size: f32,
+            is_program_point_size: bool,
+            enable_point_sprite: bool,
+            origin: Origin,
+        );
+        set_polygon_mode_mut => set_polygon_mode(front_mode: PolygonMode, back_mode: PolygonMode);
+        set_primitive_restart_mut => set_primitive_restart(enable: bool, index: i32);
+        set_rasterizer_discard_mut => set_rasterizer_discard(discard: bool);
+        set_render_target_color_masks_mut => set_render_target_color_masks(
+            component_mask: &[u32],
+        );
+        set_scissors_mut => set_scissors(regions: &[Rectangle<i32>]);
+        set_stencil_test_mut => set_stencil_test(stencil_test: StencilTestDescriptor);
+        set_user_clip_distance_mut => set_user_clip_distance(index: i32, enable_clip: bool);
+        set_viewports_mut => set_viewports(viewports: &[Viewport]);
+    }
 }
 
 /// GPU texture.
@@ -612,6 +1281,19 @@ pub trait Texture: Send + Sync {
     fn width(&self) -> i32;
     /// Height in texels.
     fn height(&self) -> i32;
+    /// Whether this texture can be bound as a storage image. If not, one created with
+    /// [`TextureHostCaps::force_storage_usage`] can. Also `true` if no texture with this
+    /// format could. Must be cheap and safe to call from any thread.
+    fn has_storage_usage(&self) -> bool {
+        true
+    }
+    /// Whether [`Self::create_view`] accepts all formats with texels of the same size,
+    /// not just those with [`crate::Format::is_same_or_srgb_twin`]. If not, one created
+    /// with [`TextureHostCaps::force_unrestricted_mutable`] does. Must be cheap and safe
+    /// to call from any thread.
+    fn has_unrestricted_views(&self) -> bool {
+        true
+    }
     /// Copy entire texture to another.
     fn copy_to(&self, dest: &Self, first_layer: i32, first_level: i32);
     /// Copy specific layer/level.
@@ -647,6 +1329,15 @@ pub trait Texture: Send + Sync {
     }
     /// Copy to a buffer.
     fn copy_to_buffer(&self, range: BufferRange, layer: i32, level: i32, stride: i32);
+    /// Whether this texture supports GPU-side linear buffer -> texture upload via
+    /// [`Self::copy_from_buffer`] without a CPU round-trip. Must be cheap and safe
+    /// to call from any thread.
+    fn supports_copy_from_buffer(&self) -> bool {
+        false
+    }
+    /// Copy linear texel data from a GPU buffer directly into `layer`/`level` of
+    /// this texture with the given `row_stride` in bytes.
+    fn copy_from_buffer(&self, _src: BufferRange, _layer: i32, _level: i32, _row_stride: i32) {}
     /// Create a view of this texture.
     #[must_use]
     fn create_view(&self, info: TextureCreateInfo, first_layer: i32, first_level: i32) -> Self
@@ -717,6 +1408,14 @@ pub trait Program: Send + Sync {
     fn prewarm_compute_pipeline_background(&self) {
         self.prewarm_compute_pipeline();
     }
+    /// Pre-compile formatless graphics GPL shader libraries (`PRE_RASTERIZATION`
+    /// and `FRAGMENT`) so first runtime draw incurs only fast-link overhead.
+    fn prewarm_graphics_pipeline(&self, _samples: u32) {}
+    /// Background variant of [`Self::prewarm_graphics_pipeline`] that yields to
+    /// active foreground compiles.
+    fn prewarm_graphics_pipeline_background(&self, samples: u32) {
+        self.prewarm_graphics_pipeline(samples);
+    }
     /// Access the concrete type for downcasting. The shader cache stores host
     /// programs type-erased as `dyn Program`; the draw path downcasts back to the
     /// renderer's concrete `Program` to bind it on the pipeline. Implementors
@@ -728,6 +1427,15 @@ pub trait Program: Send + Sync {
 ///
 /// Corresponds to C# `ISampler : IDisposable` (empty marker interface).
 pub trait Sampler: Send + Sync {}
+
+/// Result of [`BackendRenderer::report_counter_arc`].
+pub enum ReportedCounter {
+    /// Counter value is already known immediately (no deferred
+    /// [`CounterEvent`] allocation or write-back sweep required).
+    Ready(u64),
+    /// Deferred counter event whose result will resolve asynchronously.
+    Pending(Arc<dyn CounterEvent>),
+}
 
 /// Performance counter event.
 ///
@@ -763,6 +1471,11 @@ pub trait CounterEvent: Send + Sync {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         None
     }
+    /// Releases this counter handle, allowing pooled backends (such as
+    /// `ThreadedRenderer`) to reclaim the `Arc` allocation in place when the
+    /// caller holds the sole strong reference instead of freeing and
+    /// reallocating on the next [`BackendRenderer::report_counter_arc`].
+    fn recycle(self: Arc<Self>) {}
 }
 
 /// Windowing / presentation surface.
@@ -815,6 +1528,18 @@ pub trait TextureArray: Send + Sync {
     fn set_samplers(&self, index: i32, samplers: &[&Self::Sampler]);
     /// Bind textures to array slots.
     fn set_textures(&self, index: i32, textures: &[&Self::Texture]);
+    /// Bind samplers to arbitrary (non-contiguous) array slots in one call.
+    fn set_samplers_sparse(&self, updates: &[(i32, &Self::Sampler)]) {
+        for &(index, sampler) in updates {
+            self.set_samplers(index, &[sampler]);
+        }
+    }
+    /// Bind textures to arbitrary (non-contiguous) array slots in one call.
+    fn set_textures_sparse(&self, updates: &[(i32, &Self::Texture)]) {
+        for &(index, texture) in updates {
+            self.set_textures(index, &[texture]);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

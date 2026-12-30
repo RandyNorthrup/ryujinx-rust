@@ -99,13 +99,11 @@ pub fn emit_mrc(ctx: &mut ArmEmitterContext) {
         // TPIDRURW (TPIDR_EL0) / TPIDRURO (TPIDRRO_EL0).
         (13, 0, 2) => emit_get_tpidr_el0(ctx),
         (13, 0, 3) => emit_get_tpidrro_el0(ctx),
-        // CNTFRQ (Counter Frequency).
+        // CNTFRQ (Counter Frequency) -- fast readonly field load from NativeContext.
         (14, 0, 0) => {
-            #[allow(clippy::cast_possible_wrap)]
-            let fn_addr = ctx
+            let res64 = ctx
                 .ctx
-                .const_i64(native_interface::get_cntfrq_el0 as *const () as usize as i64);
-            let res64 = ctx.ctx.call(fn_addr, OperandType::I64, &[]);
+                .load_context_readonly(OperandType::I64, NativeContext::cntfrq_offset() as i64);
             ctx.ctx.convert_i64_to_i32(res64)
         }
         _ => {

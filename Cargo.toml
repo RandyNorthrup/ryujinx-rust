@@ -297,3 +297,14 @@ harness = false
 [[bench]]
 name = "shader_compile"
 harness = false
+
+# Same as in the release workflow. Fat LTO takes much longer to link. To use it anyway, set
+# CARGO_PROFILE_RELEASE_LTO=fat and CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1.
+[profile.release]
+lto = "thin"
+
+# ryujinx-graphics-gpu has ~2,000 unit tests across large modules; opt-level = 0
+# avoids >25 min LLVM codegen timeouts in CI / cargo-llvm-cov while keeping other
+# crates (notably ryujinx-graphics-gal) at [profile.test] opt-level = 1.
+[profile.test.package.ryujinx-graphics-gpu]
+opt-level = 0

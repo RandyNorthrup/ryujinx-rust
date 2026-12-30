@@ -10,6 +10,7 @@
 //! - Direct constant-buffer handle.
 //! - `BitwiseOr` of two constant-buffer handles (masked, shifted or
 //!   constant patterns).
+//! - Handles that are computed from memory that is constant for the draw.
 //! - Pool-based bindless access with separate texture/sampler indices.
 
 use std::collections::HashMap;
@@ -23,7 +24,9 @@ use crate::ir::{
 use crate::structured_ir::shader_properties::ShaderProperties;
 use crate::texture_handle;
 use crate::translation::emitter_context;
-use crate::translation::optimizations::bindless_to_array;
+use crate::translation::handle_expr::HandleExpr;
+use crate::translation::optimizations::def_index::{MappedDefs, phi_def};
+use crate::translation::optimizations::{bindless_to_array, utils};
 use crate::translation::resource_manager::ResourceManager;
 
 /// Whether 1D textures are sampled as 2D (matches `SAMPLE_1D_AS_2D` in
@@ -53,36 +56,24 @@ pub fn run_pass(
     }) {
         return;
     }
-    // Collect phi nodes and SSA definitions across ALL basic blocks (mirroring
-    // C#'s global `operand.AsgOp` pointers), because bindless handles are often
-    // computed in a dominating entry block and sampled inside a conditional
-    // successor block.
-    let phi_nodes: Vec<PhiNode> = blocks
-        .iter()
-        .flat_map(|b| b.operations.iter())
-        .filter_map(|n| match n {
-            IrNode::Phi(p) => Some(p.clone()),
-            _ => None,
-        })
-        .collect();
-
+    // Index SSA definitions across ALL basic blocks (mirroring C#'s global
+    // `operand.AsgOp` pointers), because bindless handles are often computed in
+    // a dominating entry block and sampled inside a conditional successor block.
     let mut def_map = build_def_map(blocks);
     run_pass_with_maps(
         blocks,
         block_index,
-        &phi_nodes,
         &mut def_map,
         resource_manager,
         gpu_accessor,
     );
 }
 
-/// Runs bindless elimination over `blocks[block_index]` reusing prebuilt
-/// global `phi_nodes` and `def_map` (refreshing only `block_index` on edits).
+/// Runs bindless elimination over `blocks[block_index]` reusing a prebuilt
+/// global `def_map` (refreshing only `block_index` on edits).
 pub(crate) fn run_pass_with_maps(
     blocks: &mut [BasicBlock],
     block_index: usize,
-    phi_nodes: &[PhiNode],
     def_map: &mut HashMap<i32, (usize, usize)>,
     resource_manager: &mut ResourceManager,
     gpu_accessor: &dyn GpuAccessor,
@@ -108,7 +99,18 @@ pub(crate) fn run_pass_with_maps(
         if try_convert_bindless(
             blocks,
             block_index,
-            phi_nodes,
+            def_map,
+            resource_manager,
+            gpu_accessor,
+            i,
+        ) {
+            i += 1;
+            continue;
+        }
+
+        if try_convert_computed(
+            blocks,
+            block_index,
             def_map,
             resource_manager,
             gpu_accessor,
@@ -121,7 +123,6 @@ pub(crate) fn run_pass_with_maps(
         if let Some(inserted) = generate_bindless_access(
             blocks,
             block_index,
-            phi_nodes,
             def_map,
             resource_manager,
             gpu_accessor,
@@ -250,14 +251,13 @@ fn is_dead_non_handle_leaf(
 /// predicated if-conversion or deferred Ampere write commits).
 fn is_phi_or_select(
     operand: Operand,
-    phi_nodes: &[PhiNode],
     blocks: &[BasicBlock],
     def_map: &HashMap<i32, (usize, usize)>,
 ) -> bool {
     if operand.op_type != OperandType::LocalVariable {
         return false;
     }
-    if find_phi_for_operand(operand, phi_nodes).is_some() {
+    if find_phi_for_operand(operand, blocks, def_map).is_some() {
         return true;
     }
     find_def_op(blocks, def_map, operand).is_some_and(|op| {
@@ -272,19 +272,11 @@ fn try_get_operation<'a>(
     operand: Operand,
     blocks: &'a [BasicBlock],
     def_map: &HashMap<i32, (usize, usize)>,
-    phi_nodes: &[PhiNode],
 ) -> Option<&'a Operation> {
-    if is_phi_or_select(operand, phi_nodes, blocks, def_map) {
+    if is_phi_or_select(operand, blocks, def_map) {
         let mut leaves = Vec::new();
         let mut visited = Vec::new();
-        collect_handle_leaves(
-            operand,
-            phi_nodes,
-            blocks,
-            def_map,
-            &mut visited,
-            &mut leaves,
-        );
+        collect_handle_leaves(operand, blocks, def_map, &mut visited, &mut leaves);
         leaves.retain(|&leaf| !is_dead_non_handle_leaf(leaf, blocks, def_map));
         let &first = leaves.first()?;
         for &leaf in &leaves[1..] {
@@ -302,20 +294,19 @@ fn try_get_operation<'a>(
 /// cycles via `visited`).
 fn collect_handle_leaves(
     operand: Operand,
-    phi_nodes: &[PhiNode],
     blocks: &[BasicBlock],
     def_map: &HashMap<i32, (usize, usize)>,
     visited: &mut Vec<i32>,
     out: &mut Vec<Operand>,
 ) {
     if operand.op_type == OperandType::LocalVariable {
-        if let Some(phi) = find_phi_for_operand(operand, phi_nodes) {
+        if let Some(phi) = find_phi_for_operand(operand, blocks, def_map) {
             if visited.contains(&operand.value) {
                 return;
             }
             visited.push(operand.value);
             for idx in 0..phi.sources_count() {
-                collect_handle_leaves(*phi.source(idx), phi_nodes, blocks, def_map, visited, out);
+                collect_handle_leaves(*phi.source(idx), blocks, def_map, visited, out);
             }
             return;
         }
@@ -325,7 +316,7 @@ fn collect_handle_leaves(
                     return;
                 }
                 visited.push(operand.value);
-                collect_handle_leaves(*op.source(0), phi_nodes, blocks, def_map, visited, out);
+                collect_handle_leaves(*op.source(0), blocks, def_map, visited, out);
                 return;
             }
             if op.inst.opcode() == Instruction::CONDITIONAL_SELECT.opcode()
@@ -335,8 +326,8 @@ fn collect_handle_leaves(
                     return;
                 }
                 visited.push(operand.value);
-                collect_handle_leaves(*op.source(1), phi_nodes, blocks, def_map, visited, out);
-                collect_handle_leaves(*op.source(2), phi_nodes, blocks, def_map, visited, out);
+                collect_handle_leaves(*op.source(1), blocks, def_map, visited, out);
+                collect_handle_leaves(*op.source(2), blocks, def_map, visited, out);
                 return;
             }
         }
@@ -376,16 +367,28 @@ fn are_both_equal_constant_buffers(x: Operand, y: Operand) -> bool {
         && x.value == y.value
 }
 
-/// Finds a phi node whose destination matches `operand`.
-fn find_phi_for_operand(operand: Operand, phi_nodes: &[PhiNode]) -> Option<&PhiNode> {
+/// Finds the phi node whose destination is `operand`.
+fn find_phi_for_operand<'a>(
+    operand: Operand,
+    blocks: &'a [BasicBlock],
+    def_map: &HashMap<i32, (usize, usize)>,
+) -> Option<&'a PhiNode> {
     if operand.op_type != OperandType::LocalVariable {
         return None;
     }
-    phi_nodes.iter().find(|phi| {
-        phi.dest
-            .as_ref()
-            .is_some_and(|d| d.op_type == OperandType::LocalVariable && d.value == operand.value)
-    })
+    let &(blk_idx, op_idx) = def_map.get(&operand.value)?;
+    phi_def(&blocks[blk_idx].operations[op_idx], operand)
+}
+
+/// Resolves copies, selects and phi nodes as seen from block `block_index`.
+fn find_last_operation(
+    operand: Operand,
+    blocks: &[BasicBlock],
+    def_map: &HashMap<i32, (usize, usize)>,
+    block_index: usize,
+) -> Operand {
+    let defs = MappedDefs { blocks, def_map };
+    utils::find_last_operation_indexed(operand, &defs, block_index, true)
 }
 
 /// For a `BitwiseAnd` operation, returns the constant-buffer source when the
@@ -397,22 +400,9 @@ fn get_source_for_masked_handle(
     def_map: &HashMap<i32, (usize, usize)>,
     blocks: &[BasicBlock],
     block_index: usize,
-    phi_nodes: &[PhiNode],
 ) -> Option<Operand> {
-    let raw0 = crate::translation::optimizations::utils::find_last_operation(
-        *op.source(0),
-        blocks,
-        block_index,
-        phi_nodes,
-        true,
-    );
-    let raw1 = crate::translation::optimizations::utils::find_last_operation(
-        *op.source(1),
-        blocks,
-        block_index,
-        phi_nodes,
-        true,
-    );
+    let raw0 = find_last_operation(*op.source(0), blocks, def_map, block_index);
+    let raw1 = find_last_operation(*op.source(1), blocks, def_map, block_index);
     let src0 = resolve_operand(raw0, blocks, def_map);
     let src1 = resolve_operand(raw1, blocks, def_map);
 
@@ -466,7 +456,6 @@ fn resolve_operand(
 fn try_convert_bindless(
     blocks: &mut [BasicBlock],
     block_index: usize,
-    phi_nodes: &[PhiNode],
     def_map: &HashMap<i32, (usize, usize)>,
     resource_manager: &mut ResourceManager,
     gpu_accessor: &dyn GpuAccessor,
@@ -480,7 +469,6 @@ fn try_convert_bindless(
         return try_convert_bindless_sample(
             blocks,
             block_index,
-            phi_nodes,
             def_map,
             resource_manager,
             gpu_accessor,
@@ -492,7 +480,6 @@ fn try_convert_bindless(
         return try_convert_bindless_image(
             blocks,
             block_index,
-            phi_nodes,
             def_map,
             resource_manager,
             gpu_accessor,
@@ -508,7 +495,6 @@ fn try_convert_bindless(
 fn try_convert_bindless_sample(
     blocks: &mut [BasicBlock],
     block_index: usize,
-    phi_nodes: &[PhiNode],
     def_map: &HashMap<i32, (usize, usize)>,
     resource_manager: &mut ResourceManager,
     gpu_accessor: &dyn GpuAccessor,
@@ -528,28 +514,15 @@ fn try_convert_bindless_sample(
     }
 
     // Resolve through phi nodes.
-    bindless_handle = crate::translation::optimizations::utils::find_last_operation(
-        bindless_handle,
-        blocks,
-        block_index,
-        phi_nodes,
-        true,
-    );
+    bindless_handle = find_last_operation(bindless_handle, blocks, def_map, block_index);
 
     // If `bindless_handle` is still a phi or `CONDITIONAL_SELECT` whose only
     // viable (non-dead/non-FP) leaves are the same ConstantBuffer operand, see
     // through it directly.
-    if is_phi_or_select(bindless_handle, phi_nodes, blocks, def_map) {
+    if is_phi_or_select(bindless_handle, blocks, def_map) {
         let mut leaves = Vec::new();
         let mut visited = Vec::new();
-        collect_handle_leaves(
-            bindless_handle,
-            phi_nodes,
-            blocks,
-            def_map,
-            &mut visited,
-            &mut leaves,
-        );
+        collect_handle_leaves(bindless_handle, blocks, def_map, &mut visited, &mut leaves);
         leaves.retain(|&leaf| !is_dead_non_handle_leaf(leaf, blocks, def_map));
         if let Some(&first) = leaves.first() {
             if first.op_type == OperandType::ConstantBuffer
@@ -587,7 +560,7 @@ fn try_convert_bindless_sample(
     }
 
     // BitwiseOr pattern.
-    let Some(combine_op) = try_get_operation(bindless_handle, blocks, def_map, phi_nodes) else {
+    let Some(combine_op) = try_get_operation(bindless_handle, blocks, def_map) else {
         return false;
     };
     if combine_op.inst != Instruction::BITWISE_OR {
@@ -598,20 +571,8 @@ fn try_convert_bindless_sample(
     let raw_src1 = *combine_op.source(1);
 
     // Resolve through phi nodes.
-    let src0_resolved = crate::translation::optimizations::utils::find_last_operation(
-        raw_src0,
-        blocks,
-        block_index,
-        phi_nodes,
-        true,
-    );
-    let src1_resolved = crate::translation::optimizations::utils::find_last_operation(
-        raw_src1,
-        blocks,
-        block_index,
-        phi_nodes,
-        true,
-    );
+    let src0_resolved = find_last_operation(raw_src0, blocks, def_map, block_index);
+    let src1_resolved = find_last_operation(raw_src1, blocks, def_map, block_index);
 
     // Canonicalise: constant always as src1.
     let (mut src0, mut src1) = if src0_resolved.op_type == OperandType::Constant
@@ -635,41 +596,16 @@ fn try_convert_bindless_sample(
         .zip(src1_def)
         .filter(|(a, b)| a.inst == Instruction::BITWISE_AND && b.inst == Instruction::BITWISE_AND)
     {
-        let mut tex_src = get_source_for_masked_handle(
-            src0_op,
-            0xF_FFFF,
-            def_map,
-            blocks,
-            block_index,
-            phi_nodes,
-        );
-        let mut samp_src = get_source_for_masked_handle(
-            src1_op,
-            0xFFF0_0000,
-            def_map,
-            blocks,
-            block_index,
-            phi_nodes,
-        );
+        let mut tex_src =
+            get_source_for_masked_handle(src0_op, 0xF_FFFF, def_map, blocks, block_index);
+        let mut samp_src =
+            get_source_for_masked_handle(src1_op, 0xFFF0_0000, def_map, blocks, block_index);
 
         // OR is commutative -- try swapping.
         if tex_src.is_none() || samp_src.is_none() {
-            tex_src = get_source_for_masked_handle(
-                src1_op,
-                0xF_FFFF,
-                def_map,
-                blocks,
-                block_index,
-                phi_nodes,
-            );
-            samp_src = get_source_for_masked_handle(
-                src0_op,
-                0xFFF0_0000,
-                def_map,
-                blocks,
-                block_index,
-                phi_nodes,
-            );
+            tex_src = get_source_for_masked_handle(src1_op, 0xF_FFFF, def_map, blocks, block_index);
+            samp_src =
+                get_source_for_masked_handle(src0_op, 0xFFF0_0000, def_map, blocks, block_index);
         }
 
         let (Some(t), Some(s)) = (tex_src, samp_src) else {
@@ -681,13 +617,7 @@ fn try_convert_bindless_sample(
         .filter(|op0| op0.inst == Instruction::SHIFT_LEFT)
         .and_then(check_shift_left_20)
     {
-        let shift_src = crate::translation::optimizations::utils::find_last_operation(
-            shift_src,
-            blocks,
-            block_index,
-            phi_nodes,
-            true,
-        );
+        let shift_src = find_last_operation(shift_src, blocks, def_map, block_index);
         src0 = resolve_operand(src1, blocks, def_map);
         src1 = resolve_operand(shift_src, blocks, def_map);
         handle_type = TextureHandleType::SeparateSamplerId;
@@ -695,13 +625,7 @@ fn try_convert_bindless_sample(
         .filter(|op1| op1.inst == Instruction::SHIFT_LEFT)
         .and_then(check_shift_left_20)
     {
-        let shift_src = crate::translation::optimizations::utils::find_last_operation(
-            shift_src,
-            blocks,
-            block_index,
-            phi_nodes,
-            true,
-        );
+        let shift_src = find_last_operation(shift_src, blocks, def_map, block_index);
         src0 = resolve_operand(src0, blocks, def_map);
         src1 = resolve_operand(shift_src, blocks, def_map);
         handle_type = TextureHandleType::SeparateSamplerId;
@@ -769,7 +693,6 @@ fn check_shift_left_20(op: &Operation) -> Option<Operand> {
 fn try_convert_bindless_image(
     blocks: &mut [BasicBlock],
     block_index: usize,
-    phi_nodes: &[PhiNode],
     def_map: &HashMap<i32, (usize, usize)>,
     resource_manager: &mut ResourceManager,
     gpu_accessor: &dyn GpuAccessor,
@@ -780,18 +703,12 @@ fn try_convert_bindless_image(
         .unwrap();
     let handle_src = *tex_op.op.source(0);
 
-    let mut src0 = crate::translation::optimizations::utils::find_last_operation(
-        handle_src,
-        blocks,
-        block_index,
-        phi_nodes,
-        true,
-    );
+    let mut src0 = find_last_operation(handle_src, blocks, def_map, block_index);
 
-    if is_phi_or_select(src0, phi_nodes, blocks, def_map) {
+    if is_phi_or_select(src0, blocks, def_map) {
         let mut leaves = Vec::new();
         let mut visited = Vec::new();
-        collect_handle_leaves(src0, phi_nodes, blocks, def_map, &mut visited, &mut leaves);
+        collect_handle_leaves(src0, blocks, def_map, &mut visited, &mut leaves);
         leaves.retain(|&leaf| !is_dead_non_handle_leaf(leaf, blocks, def_map));
         if let Some(&first) = leaves.first() {
             if first.op_type == OperandType::ConstantBuffer
@@ -819,6 +736,12 @@ fn try_convert_bindless_image(
         if tex_op.op.inst == Instruction::IMAGE_ATOMIC {
             tex_op.format =
                 ShaderProperties::get_texture_format_atomic(gpu_accessor, cbuf_offset, cbuf_slot);
+        } else if tex_op.op.inst == Instruction::IMAGE_STORE {
+            tex_op.format = ShaderProperties::get_texture_format_for_store(
+                gpu_accessor,
+                cbuf_offset,
+                cbuf_slot,
+            );
         } else {
             tex_op.format =
                 ShaderProperties::get_texture_format(gpu_accessor, cbuf_offset, cbuf_slot);
@@ -848,6 +771,55 @@ fn try_convert_bindless_image(
 }
 
 // ---------------------------------------------------------------------------
+// Computed handles
+// ---------------------------------------------------------------------------
+
+/// Uses a regular texture binding if the handle is constant for the whole draw,
+/// even though the shader has to compute it.
+///
+/// The type of the texture is not known here, so this doesn't handle images, which
+/// might need a format, and buffer textures, which might turn out not to be buffers.
+fn try_convert_computed(
+    blocks: &mut [BasicBlock],
+    block_index: usize,
+    def_map: &HashMap<i32, (usize, usize)>,
+    resource_manager: &mut ResourceManager,
+    gpu_accessor: &dyn GpuAccessor,
+    op_index: usize,
+) -> bool {
+    let tex_op = blocks[block_index].operations[op_index]
+        .as_texture_op()
+        .unwrap();
+    let inst = tex_op.op.inst;
+    let sampler_type = tex_op.sampler_type;
+    let flags = tex_op.flags & !TextureFlags::BINDLESS;
+    let base_type = SamplerType::from_bits(sampler_type.bits() & SamplerType::MASK);
+    if inst.is_image()
+        || sampler_type == SamplerType::NONE
+        || base_type == SamplerType::TEXTURE_BUFFER
+    {
+        return false;
+    }
+
+    let handle = *tex_op.op.source(0);
+    let Some(expr) = HandleExpr::extract(handle, blocks, def_map, resource_manager, gpu_accessor)
+    else {
+        return false;
+    };
+    let Some(pair) =
+        resource_manager.try_get_computed_texture_binding(inst, sampler_type, flags, expr)
+    else {
+        return false;
+    };
+
+    blocks[block_index].operations[op_index]
+        .as_texture_op_mut()
+        .unwrap()
+        .set_binding(pair.set_index, pair.binding);
+    true
+}
+
+// ---------------------------------------------------------------------------
 // GenerateBindlessAccess
 // ---------------------------------------------------------------------------
 
@@ -858,7 +830,6 @@ fn try_convert_bindless_image(
 fn generate_bindless_access(
     blocks: &mut [BasicBlock],
     block_index: usize,
-    phi_nodes: &[PhiNode],
     def_map: &HashMap<i32, (usize, usize)>,
     resource_manager: &mut ResourceManager,
     gpu_accessor: &dyn GpuAccessor,
@@ -873,7 +844,7 @@ fn generate_bindless_access(
         .unwrap();
     let bindless_handle = *tex_op.op.source(0);
 
-    if !is_bindless_access_allowed(bindless_handle, phi_nodes, blocks, def_map) {
+    if !is_bindless_access_allowed(bindless_handle, blocks, def_map) {
         return None;
     }
 
@@ -1019,12 +990,11 @@ fn build_bindless_ops(
 /// phi/bit-packing expressions combining those with constants).
 fn is_bindless_access_allowed(
     handle: Operand,
-    phi_nodes: &[PhiNode],
     blocks: &[BasicBlock],
     def_map: &HashMap<i32, (usize, usize)>,
 ) -> bool {
     let mut visited = Vec::new();
-    is_bindless_handle_expr_allowed(handle, phi_nodes, blocks, def_map, &mut visited, 0)
+    is_bindless_handle_expr_allowed(handle, blocks, def_map, &mut visited, 0)
 }
 
 /// Recursively checks whether `operand` is a valid dynamic bindless handle
@@ -1033,7 +1003,6 @@ fn is_bindless_access_allowed(
 /// and constants).
 fn is_bindless_handle_expr_allowed(
     operand: Operand,
-    phi_nodes: &[PhiNode],
     blocks: &[BasicBlock],
     def_map: &HashMap<i32, (usize, usize)>,
     visited: &mut Vec<i32>,
@@ -1053,17 +1022,10 @@ fn is_bindless_handle_expr_allowed(
     }
     visited.push(operand.value);
 
-    if is_phi_or_select(operand, phi_nodes, blocks, def_map) {
+    if is_phi_or_select(operand, blocks, def_map) {
         let mut leaves = Vec::new();
         let mut phi_visited = Vec::new();
-        collect_handle_leaves(
-            operand,
-            phi_nodes,
-            blocks,
-            def_map,
-            &mut phi_visited,
-            &mut leaves,
-        );
+        collect_handle_leaves(operand, blocks, def_map, &mut phi_visited, &mut leaves);
         if leaves.is_empty() {
             return false;
         }
@@ -1075,8 +1037,7 @@ fn is_bindless_handle_expr_allowed(
                 continue;
             }
             any_non_const = true;
-            if !is_bindless_handle_expr_allowed(src, phi_nodes, blocks, def_map, visited, depth + 1)
-            {
+            if !is_bindless_handle_expr_allowed(src, blocks, def_map, visited, depth + 1) {
                 return false;
             }
         }
@@ -1104,7 +1065,6 @@ fn is_bindless_handle_expr_allowed(
         if op.inst == Instruction::COPY && op.sources_count() == 1 {
             return is_bindless_handle_expr_allowed(
                 *op.source(0),
-                phi_nodes,
                 blocks,
                 def_map,
                 visited,
@@ -1129,14 +1089,7 @@ fn is_bindless_handle_expr_allowed(
                     continue;
                 }
                 any_non_const = true;
-                if !is_bindless_handle_expr_allowed(
-                    s,
-                    phi_nodes,
-                    blocks,
-                    def_map,
-                    visited,
-                    depth + 1,
-                ) {
+                if !is_bindless_handle_expr_allowed(s, blocks, def_map, visited, depth + 1) {
                     return false;
                 }
             }

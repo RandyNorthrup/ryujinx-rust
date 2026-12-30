@@ -274,6 +274,10 @@ impl GpuAccessorTrait for DiskCacheGpuAccessor {
         self.base.query_host_subgroup_size()
     }
 
+    fn query_host_maximum_compute_shared_memory_size(&self) -> i32 {
+        self.base.query_host_maximum_compute_shared_memory_size()
+    }
+
     fn query_host_supports_bgra_format(&self) -> bool {
         self.base.query_host_supports_bgra_format()
     }
@@ -325,6 +329,14 @@ impl GpuAccessorTrait for DiskCacheGpuAccessor {
 
     fn query_host_supports_shader_float16(&self) -> bool {
         self.base.query_host_supports_shader_float16()
+    }
+
+    fn query_host_supports_demote_to_helper_invocation(&self) -> bool {
+        self.base.query_host_supports_demote_to_helper_invocation()
+    }
+
+    fn query_host_supports_subgroup_quad(&self) -> bool {
+        self.base.query_host_supports_subgroup_quad()
     }
 
     fn query_host_supports_buffer_device_address(&self) -> bool {
@@ -673,6 +685,27 @@ mod tests {
         assert_eq!(accessor.query_compute_local_size_z(), 1);
         assert_eq!(accessor.query_compute_local_memory_size(), 0x800);
         assert_eq!(accessor.query_compute_shared_memory_size(), 0x4000);
+    }
+
+    #[test]
+    fn host_maximum_compute_shared_memory_size_delegates_to_capabilities() {
+        let mut caps = test_caps();
+        caps.maximum_compute_shared_memory_size = 32768;
+        let accessor = DiskCacheGpuAccessor::new(
+            caps,
+            vec![],
+            vec![],
+            test_old_spec_state_compute(),
+            new_spec_state(),
+            ResourceCounts::default(),
+            0,
+            false,
+        );
+
+        assert_eq!(
+            accessor.query_host_maximum_compute_shared_memory_size(),
+            32768
+        );
     }
 
     #[test]

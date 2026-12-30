@@ -100,6 +100,26 @@ pub trait GpuChannelBackend: Send + Sync + std::fmt::Debug {
     /// `GPFifo.SignalNewEntries`).
     fn signal_new_entries(&self);
 
+    /// Atomically submit one complete GPFIFO submission (`wait_words` ->
+    /// `entries` -> `increment_words` -> `signal_new_entries`) while resolving
+    /// `channel` and its processor only once.
+    fn submit_gpfifo_batch(
+        &self,
+        channel: u64,
+        wait_words: Option<&[u32]>,
+        entries: &[u64],
+        increment_words: Option<&[u32]>,
+    ) {
+        if let Some(words) = wait_words {
+            self.push_host_command_buffer(channel, words);
+        }
+        self.push_entries(channel, entries);
+        if let Some(words) = increment_words {
+            self.push_host_command_buffer(channel, words);
+        }
+        self.signal_new_entries();
+    }
+
     /// Interrupt the GPU dispatch loop (C# `GPFifo.Interrupt`, used when a
     /// buffer is released to the compositor).
     fn interrupt(&self);

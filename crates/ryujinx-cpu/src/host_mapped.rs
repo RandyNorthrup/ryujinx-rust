@@ -21,10 +21,9 @@
 //! Accesses to unmapped (reserved-hole) addresses fault as genuine guest access
 //! violations.
 
-#[cfg(windows)]
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use armeilleure::memory::{MemoryManager, MemoryManagerType};
 use armeilleure::state::V128;
@@ -106,6 +105,35 @@ impl AtomicBackingTable {
             unsafe { (*l2)[va_page_idx & BACKING_L2_MASK].swap(UNMAPPED_PA, Ordering::AcqRel) };
         (prev != UNMAPPED_PA).then_some(prev)
     }
+
+    /// Returns `true` if any page in `[start_page, start_page + count)` is
+    /// currently mapped.
+    #[cfg(unix)]
+    fn has_any_mapped_in_pages(&self, start_page: usize, count: usize) -> bool {
+        let mut cur = start_page;
+        let end = start_page.saturating_add(count);
+        while cur < end {
+            let l1_idx = cur >> BACKING_L2_BITS;
+            let l2_start = cur & BACKING_L2_MASK;
+            let chunk = (BACKING_L2_LEN - l2_start).min(end - cur);
+            let Some(slot) = self.l1.get(l1_idx) else {
+                return false;
+            };
+            let l2 = slot.load(Ordering::Acquire);
+            if !l2.is_null() {
+                // SAFETY: `l2` is a live boxed L2 leaf until `Drop`.
+                let slice = unsafe { &(&*l2)[l2_start..l2_start + chunk] };
+                if slice
+                    .iter()
+                    .any(|entry| entry.load(Ordering::Acquire) != UNMAPPED_PA)
+                {
+                    return true;
+                }
+            }
+            cur += chunk;
+        }
+        false
+    }
 }
 
 impl Drop for AtomicBackingTable {
@@ -120,6 +148,346 @@ impl Drop for AtomicBackingTable {
             }
         }
     }
+}
+
+/// Host page protection: an `mprotect` mask on Unix, a `PAGE_*` constant on
+/// Windows.
+#[cfg(unix)]
+type HostProt = libc::c_int;
+#[cfg(windows)]
+type HostProt = u32;
+
+/// Two-bit protection tags stored per page in [`AtomicProtTable`].
+const PROT_TAG_RW: u64 = 0b00;
+const PROT_TAG_RO: u64 = 0b01;
+const PROT_TAG_NOACCESS: u64 = 0b10;
+/// The page is unmapped, its protection is being changed right now, or the last
+/// change failed. Never satisfies a query, so callers fall back to the locks.
+const PROT_TAG_MIXED: u64 = 0b11;
+
+/// Bytes of guest VA described by one `AtomicU64` of an [`AtomicProtTable`]
+/// (32 pages of two bits each).
+const PROT_WORD_SPAN: u64 = 32 * PAGE_SIZE;
+/// Words per lazily allocated [`AtomicProtTable`] leaf (128 MiB of guest VA).
+const PROT_LEAF_LEN: usize = 1024;
+/// Maximum run of already-matching intermediate pages (`1 MiB` = 256 pages)
+/// bridged into a single OS `mprotect`/`VirtualProtect` syscall by
+/// [`HostReservation::reprotect_span`], matching `ReprotectBatch`'s
+/// `MAX_BRIDGED_GAP` so coalesced GPU reprotects are never split back into
+/// per-page TLB shootdowns.
+const MAX_REPROTECT_BRIDGED_GAP_PAGES: usize = 256;
+/// Process-wide diagnostic count of OS page-protection syscalls (`mprotect` /
+/// `VirtualProtect`) issued by [`HostReservation::reprotect_span`].
+static REPROTECT_SYSCALLS: AtomicU64 = AtomicU64::new(0);
+
+/// Two-level lock-free shadow of the host protection of every guest page, so a
+/// protection change that would change nothing costs a few atomic loads instead
+/// of the reservation lock and an `mprotect`/`VirtualProtect` call.
+///
+/// Queries need no lock. The writer of a word must be its only writer: it holds
+/// the mapping lock of the `HostReservation` (`unix_mappings`/`win_segments`)
+/// exclusively, or shared together with the `prot_stripes` entry covering the
+/// word.
+struct AtomicProtTable {
+    l1: Box<[AtomicPtr<[AtomicU64; PROT_LEAF_LEN]>]>,
+}
+
+impl AtomicProtTable {
+    fn new(reservation_bytes: usize) -> Self {
+        let leaf_bytes = PROT_WORD_SPAN as usize * PROT_LEAF_LEN;
+        let l1_len = reservation_bytes.div_ceil(leaf_bytes).max(1);
+        let l1 = (0..l1_len)
+            .map(|_| AtomicPtr::new(std::ptr::null_mut()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self { l1 }
+    }
+
+    #[cfg(unix)]
+    const fn tag_of(prot: HostProt) -> u64 {
+        // Named, because `PROT_READ | PROT_WRITE` as a pattern means "either".
+        const READ_WRITE: HostProt = libc::PROT_READ | libc::PROT_WRITE;
+        match prot {
+            READ_WRITE => PROT_TAG_RW,
+            libc::PROT_READ => PROT_TAG_RO,
+            libc::PROT_NONE => PROT_TAG_NOACCESS,
+            _ => PROT_TAG_MIXED,
+        }
+    }
+
+    #[cfg(windows)]
+    const fn tag_of(prot: HostProt) -> u64 {
+        use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE};
+        match prot {
+            PAGE_READWRITE => PROT_TAG_RW,
+            PAGE_READONLY => PROT_TAG_RO,
+            PAGE_NOACCESS => PROT_TAG_NOACCESS,
+            _ => PROT_TAG_MIXED,
+        }
+    }
+
+    /// `tag` repeated for all 32 pages of a word.
+    const fn splat(tag: u64) -> u64 {
+        tag * 0x5555_5555_5555_5555
+    }
+
+    /// Index of every word covering the page-aligned, non-empty span
+    /// `[start, end)`, with a mask of the bits belonging to the span.
+    fn words(start: u64, end: u64) -> impl Iterator<Item = (usize, u64)> {
+        (start / PROT_WORD_SPAN..end.div_ceil(PROT_WORD_SPAN)).map(move |index| {
+            let word_start = index * PROT_WORD_SPAN;
+            let lo = start.saturating_sub(word_start) / PAGE_SIZE;
+            let hi = (end - word_start).min(PROT_WORD_SPAN) / PAGE_SIZE;
+            let mask = (u64::MAX >> (64 - 2 * (hi - lo))) << (2 * lo);
+            (index as usize, mask)
+        })
+    }
+
+    #[inline]
+    fn word(&self, index: usize) -> u64 {
+        let Some(slot) = self.l1.get(index / PROT_LEAF_LEN) else {
+            return Self::splat(PROT_TAG_MIXED);
+        };
+        let leaf = slot.load(Ordering::Acquire);
+        if leaf.is_null() {
+            return Self::splat(PROT_TAG_MIXED);
+        }
+        // SAFETY: leaves live until `Drop` of `AtomicProtTable`.
+        unsafe { (*leaf)[index % PROT_LEAF_LEN].load(Ordering::Acquire) }
+    }
+
+    /// Whether every page of the non-empty span `[start, end)` is mapped and
+    /// carries `prot`, so that applying it again would change nothing.
+    #[inline]
+    fn is_range_prot(&self, start: u64, end: u64, prot: HostProt) -> bool {
+        let tag = Self::tag_of(prot);
+        start < end
+            && tag != PROT_TAG_MIXED
+            && Self::words(start, end)
+                .all(|(index, mask)| (self.word(index) ^ Self::splat(tag)) & mask == 0)
+    }
+
+    /// Records `prot` for `[start, end)`.
+    fn set_range_locked(&self, start: u64, end: u64, prot: HostProt) {
+        self.set_tag_locked(start, end, Self::tag_of(prot));
+    }
+
+    /// Makes `[start, end)` fail every query until its protection is recorded
+    /// again.
+    fn invalidate_range_locked(&self, start: u64, end: u64) {
+        self.set_tag_locked(start, end, PROT_TAG_MIXED);
+    }
+
+    fn set_tag_locked(&self, start: u64, end: u64, tag: u64) {
+        if start >= end {
+            return;
+        }
+        for (index, mask) in Self::words(start, end) {
+            let Some(slot) = self.l1.get(index / PROT_LEAF_LEN) else {
+                return;
+            };
+            let mut leaf = slot.load(Ordering::Acquire);
+            if leaf.is_null() {
+                if tag == PROT_TAG_MIXED {
+                    // A missing leaf already reads as mixed.
+                    continue;
+                }
+                leaf = Self::install_leaf(slot);
+            }
+            // SAFETY: leaves live until `Drop` of `AtomicProtTable`.
+            let word = unsafe { &(*leaf)[index % PROT_LEAF_LEN] };
+            let bits = (word.load(Ordering::Relaxed) & !mask) | (Self::splat(tag) & mask);
+            word.store(bits, Ordering::Release);
+        }
+    }
+
+    /// Installs an all-mixed leaf in `slot`, or returns the one another thread
+    /// installed first: a leaf spans several stripes, so its creation can race.
+    #[cold]
+    fn install_leaf(
+        slot: &AtomicPtr<[AtomicU64; PROT_LEAF_LEN]>,
+    ) -> *mut [AtomicU64; PROT_LEAF_LEN] {
+        let fresh = Box::into_raw(Box::new(
+            [const { AtomicU64::new(Self::splat(PROT_TAG_MIXED)) }; PROT_LEAF_LEN],
+        ));
+        match slot.compare_exchange(
+            std::ptr::null_mut(),
+            fresh,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => fresh,
+            Err(installed) => {
+                // SAFETY: `fresh` came from `Box::into_raw` and was never shared.
+                unsafe { drop(Box::from_raw(fresh)) };
+                installed
+            }
+        }
+    }
+
+    /// Calls `f(run_start, run_end)` for every maximal run of pages in
+    /// `[start, end)` that is not known to carry `prot`. That includes all mixed
+    /// pages, and every page if the table cannot represent `prot`.
+    ///
+    /// `f` may update the run it is given: pages are not looked at again once
+    /// they have been reported.
+    ///
+    /// Production callers use [`Self::for_each_differing_run_bridged`], so only
+    /// tests need this unbridged variant.
+    #[cfg(test)]
+    fn for_each_differing_run(
+        &self,
+        start: u64,
+        end: u64,
+        prot: HostProt,
+        mut f: impl FnMut(u64, u64),
+    ) {
+        let tag = Self::tag_of(prot);
+        let mut run_start = None;
+        let mut va = start;
+        while va < end {
+            let index = va / PROT_WORD_SPAN;
+            let word = self.word(index as usize);
+            let word_end = ((index + 1) * PROT_WORD_SPAN).min(end);
+            while va < word_end {
+                let page_tag = (word >> (2 * (va % PROT_WORD_SPAN / PAGE_SIZE))) & 0b11;
+                if page_tag != tag || tag == PROT_TAG_MIXED {
+                    run_start.get_or_insert(va);
+                } else if let Some(run_start) = run_start.take() {
+                    f(run_start, va);
+                }
+                va += PAGE_SIZE;
+            }
+        }
+        if let Some(run_start) = run_start {
+            f(run_start, end);
+        }
+    }
+
+    /// Calls `f(run_start, run_end)` for runs of pages in `[start, end)` that
+    /// are not known to carry `prot`, merging consecutive differing runs whose
+    /// intervening already-matching gap is at most `max_gap_pages` pages.
+    ///
+    /// Leading and trailing already-matching pages are always trimmed. Setting
+    /// `max_gap_pages == 0` reproduces unbridged per-gap splitting.
+    ///
+    /// `f` may update the run it is given: pages are not looked at again once
+    /// they have been reported.
+    fn for_each_differing_run_bridged(
+        &self,
+        start: u64,
+        end: u64,
+        prot: HostProt,
+        max_gap_pages: usize,
+        mut f: impl FnMut(u64, u64),
+    ) {
+        let tag = Self::tag_of(prot);
+        let max_gap_bytes = (max_gap_pages as u64).saturating_mul(PAGE_SIZE);
+        let splat_tag = Self::splat(tag);
+        let mut run_start: Option<u64> = None;
+        let mut last_diff_end: u64 = 0;
+        let mut va = start;
+        while va < end {
+            let index = va / PROT_WORD_SPAN;
+            let word = self.word(index as usize);
+            let word_end = ((index + 1) * PROT_WORD_SPAN).min(end);
+            if tag != PROT_TAG_MIXED && word == splat_tag {
+                if let Some(rs) = run_start {
+                    if word_end - last_diff_end > max_gap_bytes {
+                        f(rs, last_diff_end);
+                        run_start = None;
+                    }
+                }
+                va = word_end;
+                continue;
+            }
+            while va < word_end {
+                let page_tag = (word >> (2 * (va % PROT_WORD_SPAN / PAGE_SIZE))) & 0b11;
+                if page_tag != tag || tag == PROT_TAG_MIXED {
+                    run_start.get_or_insert(va);
+                    last_diff_end = va + PAGE_SIZE;
+                } else if let Some(rs) = run_start {
+                    if va + PAGE_SIZE - last_diff_end > max_gap_bytes {
+                        f(rs, last_diff_end);
+                        run_start = None;
+                    }
+                }
+                va += PAGE_SIZE;
+            }
+        }
+        if let Some(rs) = run_start {
+            f(rs, last_diff_end);
+        }
+    }
+
+    /// Calls `f(run_start, run_end, prot)` for every maximal run of pages in
+    /// `[start, end)` sharing a known protection. Mixed pages are skipped.
+    #[cfg(windows)]
+    fn for_each_known_run(&self, start: u64, end: u64, mut f: impl FnMut(u64, u64, u32)) {
+        use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE};
+
+        let mut emit = |run_start: u64, run_end: u64, tag: u64| match tag {
+            PROT_TAG_RW => f(run_start, run_end, PAGE_READWRITE),
+            PROT_TAG_RO => f(run_start, run_end, PAGE_READONLY),
+            PROT_TAG_NOACCESS => f(run_start, run_end, PAGE_NOACCESS),
+            _ => {}
+        };
+        let mut run_start = start;
+        let mut run_tag = PROT_TAG_MIXED;
+        let mut va = start;
+        while va < end {
+            let index = va / PROT_WORD_SPAN;
+            let word = self.word(index as usize);
+            let word_end = ((index + 1) * PROT_WORD_SPAN).min(end);
+            if word == Self::splat(run_tag) {
+                va = word_end;
+                continue;
+            }
+            while va < word_end {
+                let tag = (word >> (2 * (va % PROT_WORD_SPAN / PAGE_SIZE))) & 0b11;
+                if tag != run_tag {
+                    emit(run_start, va, run_tag);
+                    run_start = va;
+                    run_tag = tag;
+                }
+                va += PAGE_SIZE;
+            }
+        }
+        emit(run_start, end, run_tag);
+    }
+}
+
+impl Drop for AtomicProtTable {
+    fn drop(&mut self) {
+        for slot in &mut self.l1 {
+            let leaf = *slot.get_mut();
+            if !leaf.is_null() {
+                // SAFETY: allocated with `Box::into_raw` in `install_leaf`.
+                unsafe {
+                    drop(Box::from_raw(leaf));
+                }
+            }
+        }
+    }
+}
+
+/// Number of `HostReservation::prot_stripes`, each covering one `1 MiB` slot of
+/// guest VA in every 64.
+const PROT_STRIPE_COUNT: usize = 64;
+/// Size of a stripe slot (`1 MiB`, the size of a full Windows chunk view).
+const PROT_STRIPE_SHIFT: u32 = 20;
+
+// Two threads holding different stripes must never write the same table word.
+const _: () = assert!((1u64 << PROT_STRIPE_SHIFT) % PROT_WORD_SPAN == 0);
+
+/// Bit set of the stripes covering the non-empty span `[start, end)`.
+const fn prot_stripe_mask(start: u64, end: u64) -> u64 {
+    let first = start >> PROT_STRIPE_SHIFT;
+    let count = ((end - 1) >> PROT_STRIPE_SHIFT) - first + 1;
+    if count >= PROT_STRIPE_COUNT as u64 {
+        return u64::MAX;
+    }
+    (u64::MAX >> (64 - count)).rotate_left((first % PROT_STRIPE_COUNT as u64) as u32)
 }
 
 /// Translates a kernel permission to an `mmap`/`mprotect` protection mask. Guest
@@ -176,26 +544,25 @@ const WIN_MEM_COALESCE_PLACEHOLDERS: u32 = 0x0000_0001;
 #[cfg(windows)]
 const WIN_ALLOC_GRANULARITY: u64 = 0x1_0000;
 
-/// Maximum / preferred granularity of coarsened Windows `MapViewOfFile3`
-/// chunks (`1 MiB` = 256 pages).
-///
-/// Virtual-memory-heavy engines (such as UE5 `FMallocBinned2` and Nintendo's
-/// `NinVirtualAddressHeap` on Switch 2) issue tens of thousands of 4 KiB-aligned
-/// `svcMapPhysicalMemory` calls (including non-64 KiB lengths like `0x2f000` or
-/// `0x1b000`, and calls bordering standalone mappings on 64 KiB boundaries).
-/// Backing fresh alias commits inside `64 KiB..=1 MiB` pre-mapped
-/// `PAGE_NOACCESS` chunk views turns 99.6% of commits into a single
-/// `VirtualProtect(PAGE_NOACCESS -> PAGE_READWRITE)` call (~10 µs, zero VAD
-/// splits, zero TLB shootdowns) and guarantees 4 KiB-sized commits always
-/// succeed regardless of Windows' 64 KiB `MapViewOfFile3` granularity.
+/// Maximum / preferred granularity of coarsened `1 MiB` (`256`-page) pre-mapped
+/// chunk views (`WinChunk` on Windows, `UnixChunk` on Linux).
+const CHUNK_SHIFT: u32 = 20;
+const CHUNK_SIZE: u64 = 1u64 << CHUNK_SHIFT;
+
+/// Windows `MapViewOfFile3` chunk granularity alias (`1 MiB`).
 #[cfg(windows)]
-const WIN_CHUNK_SHIFT: u32 = 20;
-#[cfg(windows)]
-const WIN_CHUNK_SIZE: u64 = 1u64 << WIN_CHUNK_SHIFT;
+const WIN_CHUNK_SIZE: u64 = CHUNK_SIZE;
 /// Sparse `SEC_RESERVE` section tail reserved for chunk views (`8 GiB`
 /// virtual span, zero host RAM until individual chunks are committed).
 #[cfg(windows)]
 const WIN_CHUNK_POOL_SIZE: usize = 0x2_0000_0000;
+/// Sparse `memfd` tail reserved for Linux `1 MiB` `mprotect` chunk views
+/// (`8 GiB` virtual span, zero host RAM until pages are touched). Disabled on
+/// macOS POSIX `shm_open` (`0`), which falls back cleanly to direct `mmap`.
+#[cfg(target_os = "linux")]
+const UNIX_CHUNK_POOL_SIZE: usize = 0x2_0000_0000;
+#[cfg(all(unix, not(target_os = "linux")))]
+const UNIX_CHUNK_POOL_SIZE: usize = 0;
 
 /// One contiguous sub-region of a Windows placeholder reservation.
 ///
@@ -203,7 +570,7 @@ const WIN_CHUNK_POOL_SIZE: usize = 0x2_0000_0000;
 /// - `backing_pa: None` represents a `MEM_RESERVE_PLACEHOLDER` range (adjacent
 ///   unmapped placeholders are always coalesced both in the map and in the OS).
 /// - `backing_pa: Some(pa)` represents a live `MapViewOfFile3` view at section
-///   offset `pa` (either a standalone mapping or a `64 KiB..=1 MiB` [`WinChunk`]
+///   offset `pa` (either a standalone mapping or a `64 KiB..=1 MiB` [`PageChunk`]
 ///   view when `is_chunk` is `true`).
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug)]
@@ -214,22 +581,21 @@ struct WinSegment {
 }
 
 /// Live-page ledger for one `64 KiB..=1 MiB` (`16..=256`-page) pre-mapped
-/// `MapViewOfFile3` chunk view at a `64 KiB`-aligned guest virtual address.
+/// chunk view (`WinChunk` on Windows, `UnixChunk` on Linux).
 ///
-/// Unmapped pages inside the chunk stay `PAGE_NOACCESS` so stray guest reads
-/// or writes still raise a genuine access violation; mapped pages are flipped
-/// with a single `VirtualProtect` without modifying Windows VADs.
-#[cfg(windows)]
+/// Unmapped pages inside the chunk stay `PAGE_NOACCESS` / `PROT_NONE` so stray
+/// guest reads or writes still raise a genuine access violation; mapped pages
+/// are flipped with a single `VirtualProtect` / `mprotect` without modifying
+/// OS VADs / VMAs.
 #[derive(Clone, Copy, Debug)]
-struct WinChunk {
+struct PageChunk {
     host_pa_base: u64,
     size: u64,
     live_mask: [u64; 4],
     live_count: u16,
 }
 
-#[cfg(windows)]
-impl WinChunk {
+impl PageChunk {
     const fn new(host_pa_base: u64, size: u64) -> Self {
         Self {
             host_pa_base,
@@ -296,17 +662,14 @@ impl WinChunk {
 
 /// A growable list whose first `N` items live on the stack.
 ///
-/// Page-protection changes run inside the fault handler for every tracked guest
-/// store and nearly always touch a single span, so they must not reach for the
-/// heap.
-#[cfg(windows)]
+/// Used both for Windows saved-protection runs and for zero-allocation chunk
+/// planning on `map_fresh`.
 struct SpanList<T, const N: usize> {
     inline: [T; N],
     inline_len: usize,
     spilled: Vec<T>,
 }
 
-#[cfg(windows)]
 impl<T: Copy + Default, const N: usize> SpanList<T, N> {
     fn new() -> Self {
         Self {
@@ -334,19 +697,238 @@ impl<T: Copy + Default, const N: usize> SpanList<T, N> {
     }
 }
 
-/// Windows placeholder/view partition, `64 KiB..=1 MiB` chunk pool, and
-/// non-default page-protection ledger.
+/// Flat 2-level page-indexed `kpa -> (host_pa, refcount)` table covering
+/// `[0, 16 GiB)` in O(1) with zero hashing (4 MiB per lazily allocated L1 slab),
+/// falling back to a `HashMap` only for higher or unaligned addresses.
+type FlatKpaL1 = Box<[(u64, u32); 1024]>;
+
+struct FlatKpaTable {
+    l0: Box<[Option<FlatKpaL1>]>,
+    overflow: HashMap<u64, (u64, u32)>,
+    len: usize,
+}
+
+impl FlatKpaTable {
+    const L1_BITS: u32 = 10;
+    const L1_LEN: usize = 1 << Self::L1_BITS;
+    const L1_MASK: u64 = (Self::L1_LEN as u64) - 1;
+    /// 4096 L0 slots × 4 MiB = 16 GiB of physical address space.
+    const L0_LEN: usize = 4096;
+
+    fn new() -> Self {
+        let mut slots = Vec::with_capacity(Self::L0_LEN);
+        slots.resize_with(Self::L0_LEN, || None);
+        Self {
+            l0: slots.into_boxed_slice(),
+            overflow: HashMap::new(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    const fn flat_indices(kpa: u64) -> Option<(usize, usize)> {
+        if (kpa & (PAGE_SIZE - 1)) != 0 {
+            return None;
+        }
+        let page = kpa >> 12;
+        let l0 = (page >> Self::L1_BITS) as usize;
+        if l0 >= Self::L0_LEN {
+            return None;
+        }
+        let l1 = (page & Self::L1_MASK) as usize;
+        Some((l0, l1))
+    }
+
+    #[inline]
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    fn contains_key(&self, kpa: &u64) -> bool {
+        if let Some((l0, l1)) = Self::flat_indices(*kpa) {
+            self.l0[l0].as_ref().is_some_and(|leaf| leaf[l1].1 != 0)
+        } else {
+            self.overflow.contains_key(kpa)
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    fn get_mut(&mut self, kpa: &u64) -> Option<&mut (u64, u32)> {
+        if let Some((l0, l1)) = Self::flat_indices(*kpa) {
+            let leaf = self.l0[l0].as_mut()?;
+            if leaf[l1].1 != 0 {
+                Some(&mut leaf[l1])
+            } else {
+                None
+            }
+        } else {
+            self.overflow.get_mut(kpa)
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, kpa: u64, value: (u64, u32)) {
+        debug_assert!(value.1 > 0);
+        if let Some((l0, l1)) = Self::flat_indices(kpa) {
+            let leaf = self.l0[l0].get_or_insert_with(|| Box::new([(0, 0); Self::L1_LEN]));
+            if leaf[l1].1 == 0 {
+                self.len += 1;
+            }
+            leaf[l1] = value;
+        } else if self.overflow.insert(kpa, value).is_none() {
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    fn remove(&mut self, kpa: &u64) {
+        if let Some((l0, l1)) = Self::flat_indices(*kpa) {
+            if let Some(leaf) = self.l0[l0].as_mut() {
+                if leaf[l1].1 != 0 {
+                    leaf[l1] = (0, 0);
+                    self.len = self.len.saturating_sub(1);
+                }
+            }
+        } else if self.overflow.remove(kpa).is_some() {
+            self.len = self.len.saturating_sub(1);
+        }
+    }
+}
+
+/// Page protections `(start, end, prot)` held while their view is replaced.
+#[cfg(windows)]
+type SavedProtections = SpanList<(u64, u64, u32), 4>;
+
+/// Linux `1 MiB` `mprotect` chunk pool state held under
+/// `HostReservation::unix_mappings`.
+#[cfg(unix)]
+struct UnixMappingState {
+    chunks: BTreeMap<u64, PageChunk>,
+    chunk_pool_base: u64,
+    free_chunk_spans: BTreeMap<u64, u64>,
+    chunk_host_allocs: BTreeMap<u64, (u64, u32, bool)>,
+    kpa_to_host: FlatKpaTable,
+}
+
+#[cfg(unix)]
+impl UnixMappingState {
+    fn new(chunk_pool_base: u64, chunk_pool_end: u64) -> Self {
+        let mut free_chunk_spans = BTreeMap::new();
+        if chunk_pool_end > chunk_pool_base {
+            free_chunk_spans.insert(chunk_pool_base, chunk_pool_end - chunk_pool_base);
+        }
+        Self {
+            chunks: BTreeMap::new(),
+            chunk_pool_base,
+            free_chunk_spans,
+            chunk_host_allocs: BTreeMap::new(),
+            kpa_to_host: FlatKpaTable::new(),
+        }
+    }
+
+    fn alloc_chunk_pa(&mut self, size: u64) -> Option<u64> {
+        let found = self
+            .free_chunk_spans
+            .iter()
+            .find(|&(_, &span_len)| span_len >= size)
+            .map(|(&start, &span_len)| (start, span_len))?;
+        let (start, span_len) = found;
+        self.free_chunk_spans.remove(&start);
+        if span_len > size {
+            self.free_chunk_spans.insert(start + size, span_len - size);
+        }
+        self.chunk_host_allocs.insert(start, (size, 0, false));
+        Some(start)
+    }
+
+    fn release_chunk_span(&mut self, mut start: u64, mut len: u64) {
+        if let Some((&prev_s, &prev_len)) = self.free_chunk_spans.range(..start).next_back() {
+            if prev_s + prev_len == start {
+                self.free_chunk_spans.remove(&prev_s);
+                start = prev_s;
+                len += prev_len;
+            }
+        }
+        if let Some((&next_s, &next_len)) = self.free_chunk_spans.range(start + len..).next() {
+            if next_s == start + len {
+                self.free_chunk_spans.remove(&next_s);
+                len += next_len;
+            }
+        }
+        self.free_chunk_spans.insert(start, len);
+    }
+
+    fn retire_or_free_chunk_pa(&mut self, host_pa_base: u64) {
+        let free_size = match self.chunk_host_allocs.get_mut(&host_pa_base) {
+            Some((size, ext_refs, retired)) => {
+                if *ext_refs == 0 {
+                    Some(*size)
+                } else {
+                    *retired = true;
+                    None
+                }
+            }
+            None => None,
+        };
+        if let Some(size) = free_size {
+            self.chunk_host_allocs.remove(&host_pa_base);
+            self.release_chunk_span(host_pa_base, size);
+        }
+    }
+
+    fn chunk_ext_refs(&self, host_pa_base: u64) -> u32 {
+        self.chunk_host_allocs
+            .get(&host_pa_base)
+            .map_or(0, |&(_, refs, _)| refs)
+    }
+
+    fn inc_chunk_ext_ref(&mut self, host_pa: u64) {
+        if host_pa >= self.chunk_pool_base {
+            if let Some((&base, &mut (size, ref mut refs, _))) =
+                self.chunk_host_allocs.range_mut(..=host_pa).next_back()
+            {
+                if host_pa < base + size {
+                    *refs += 1;
+                }
+            }
+        }
+    }
+
+    fn dec_chunk_ext_ref(&mut self, host_pa: u64) {
+        if host_pa >= self.chunk_pool_base {
+            let release = self
+                .chunk_host_allocs
+                .range_mut(..=host_pa)
+                .next_back()
+                .and_then(|(&base, (size, refs, retired))| {
+                    if host_pa < base + *size {
+                        *refs = refs.saturating_sub(1);
+                        if *refs == 0 && *retired {
+                            return Some((base, *size));
+                        }
+                    }
+                    None
+                });
+            if let Some((base, size)) = release {
+                self.chunk_host_allocs.remove(&base);
+                self.release_chunk_span(base, size);
+            }
+        }
+    }
+}
+
+/// Windows placeholder/view partition and `64 KiB..=1 MiB` chunk pool.
 ///
-/// `protections` records every non-`PAGE_READWRITE` sub-range `[start, end)`
-/// (from GPU memory tracking or kernel `reprotect`) so that when Windows
-/// partial-unmap splits and remaps a surviving view via `UnmapViewOfFile2` +
-/// `MapViewOfFile3`, all per-page `VirtualProtect` flags on the surviving
-/// prefix/suffix are restored atomically (mirroring C# `PlaceholderManager`).
+/// Page protections live in `HostReservation::prot_table`, which can be updated
+/// while this state is only locked shared.
 #[cfg(windows)]
 struct WinMappingState {
     segments: BTreeMap<u64, WinSegment>,
-    protections: BTreeMap<u64, (u64, u32)>,
-    chunks: BTreeMap<u64, WinChunk>,
+    chunks: BTreeMap<u64, PageChunk>,
     chunk_pool_base: u64,
     /// Coalesced free `64 KiB`-aligned spans (`host_pa_start -> byte_len`)
     /// inside `[chunk_pool_base, chunk_pool_end)`.
@@ -356,7 +938,7 @@ struct WinMappingState {
     /// Maps a kernel physical page (`kpa`) allocated into the chunk pool to
     /// `(host_section_offset, refcount)` so `svcMapMemory` aliasing maps the
     /// exact same host section page.
-    kpa_to_host: HashMap<u64, (u64, u32)>,
+    kpa_to_host: FlatKpaTable,
 }
 
 #[cfg(windows)]
@@ -377,22 +959,16 @@ impl WinMappingState {
         }
         Self {
             segments,
-            protections: BTreeMap::new(),
             chunks: BTreeMap::new(),
             chunk_pool_base,
             free_chunk_spans,
             chunk_host_allocs: BTreeMap::new(),
-            kpa_to_host: HashMap::new(),
+            kpa_to_host: FlatKpaTable::new(),
         }
     }
 
-    fn find_chunk(&self, va: u64) -> Option<(u64, &WinChunk)> {
+    fn find_chunk(&self, va: u64) -> Option<(u64, &PageChunk)> {
         let (&cva, chunk) = self.chunks.range(..=va).next_back()?;
-        (va < cva + chunk.size).then_some((cva, chunk))
-    }
-
-    fn find_chunk_mut(&mut self, va: u64) -> Option<(u64, &mut WinChunk)> {
-        let (&cva, chunk) = self.chunks.range_mut(..=va).next_back()?;
         (va < cva + chunk.size).then_some((cva, chunk))
     }
 
@@ -486,65 +1062,6 @@ impl WinMappingState {
             }
         }
     }
-
-    /// Record Win32 protection `prot` for `[start, end)`, coalescing adjacent
-    /// identical intervals and omitting default `PAGE_READWRITE` ranges.
-    fn set_protection(&mut self, start: u64, end: u64, prot: u32) {
-        use windows_sys::Win32::System::Memory::PAGE_READWRITE;
-        if start >= end {
-            return;
-        }
-        let first_key = self
-            .protections
-            .range(..=start)
-            .next_back()
-            .map_or(start, |(&k, _)| k);
-        let mut overlapping = SpanList::<(u64, u64, u32), 4>::new();
-        for (&s, &(e, p)) in self.protections.range(first_key..end) {
-            if e > start {
-                overlapping.push((s, e, p));
-            }
-        }
-
-        let mut ins_start = start;
-        let mut ins_end = end;
-        for (s, e, p) in overlapping.iter() {
-            self.protections.remove(&s);
-            if s < start {
-                if p == prot && prot != PAGE_READWRITE {
-                    ins_start = ins_start.min(s);
-                } else {
-                    self.protections.insert(s, (start, p));
-                }
-            }
-            if e > end {
-                if p == prot && prot != PAGE_READWRITE {
-                    ins_end = ins_end.max(e);
-                } else {
-                    self.protections.insert(end, (e, p));
-                }
-            }
-        }
-
-        if prot != PAGE_READWRITE {
-            // Coalesce with immediately adjacent left/right intervals of same `prot`.
-            if let Some((&prev_s, &(prev_e, prev_p))) =
-                self.protections.range(..ins_start).next_back()
-            {
-                if prev_e == ins_start && prev_p == prot {
-                    self.protections.remove(&prev_s);
-                    ins_start = prev_s;
-                }
-            }
-            if let Some((&next_s, &(next_e, next_p))) = self.protections.range(ins_end..).next() {
-                if next_s == ins_end && next_p == prot {
-                    self.protections.remove(&next_s);
-                    ins_end = next_e;
-                }
-            }
-            self.protections.insert(ins_start, (ins_end, prot));
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -553,10 +1070,10 @@ impl WinMappingState {
 
 /// Callback invoked when guest virtual memory mappings change.
 ///
-/// Receives `(guest_va, byte_size, mapped)` where `mapped == false` fires
-/// before an unmap completes and `mapped == true` fires after a map or guest
-/// permission update completes. Mirrors C# `MemoryManagerHostMapped.Map`/
-/// `Unmap` notifying `MemoryTracking`.
+/// Receives `(guest_va, byte_size, mapped)` where `mapped == false` fires after
+/// an unmap completes and `mapped == true` fires after a map or guest permission
+/// update completes. No reservation lock is held during the call. Mirrors C#
+/// `MemoryManagerHostMapped.Map`/`Unmap` notifying `MemoryTracking`.
 pub type MappingObserver = dyn Fn(u64, u64, bool) + Send + Sync;
 
 /// A host-virtual reservation backed by a shared backing object (`memfd` on
@@ -579,28 +1096,55 @@ struct HostReservation {
     /// Shared backing section (`CreateFileMappingW` with `SEC_RESERVE`).
     #[cfg(windows)]
     backing_handle: windows_sys::Win32::Foundation::HANDLE,
-    /// Placeholder / view partition table and protection ledger covering `[0, size)`.
+    /// Placeholder / view partition table covering `[0, size)`. Mapping and
+    /// unmapping lock it exclusively; protection changes only need the views to
+    /// stay in place and lock it shared.
+    ///
+    /// Lock order: `win_segments`, then `prot_stripes` by ascending index, then
+    /// `map_write_lock`.
     #[cfg(windows)]
-    win_segments: Mutex<WinMappingState>,
+    win_segments: parking_lot::RwLock<WinMappingState>,
+    /// Keeps the shared views and `1 MiB` chunk pool in place. Mapping,
+    /// unmapping and guest permission updates lock it exclusively;
+    /// [`Self::reprotect_span`] locks it shared.
+    ///
+    /// Lock order: `unix_mappings`, then `prot_stripes` by ascending index, then
+    /// `map_write_lock`.
+    #[cfg(unix)]
+    unix_mappings: parking_lot::RwLock<UnixMappingState>,
+    /// Current host protection of every page, readable without any lock.
+    prot_table: AtomicProtTable,
+    /// Serializes protection changes to the same `1 MiB` slot of guest VA, so
+    /// that the OS and `prot_table` agree on the last one. Taken with the mapping
+    /// lock (`unix_mappings`/`win_segments`) held shared; an exclusive holder
+    /// already excludes them all.
+    prot_stripes: [parking_lot::Mutex<()>; PROT_STRIPE_COUNT],
     /// Backing object size in bytes.
     backing_size: usize,
     /// Lock-free 2-level `va_page -> host_pa` table (authority for `is_mapped`
     /// and zero-lock `backing_base` reads/writes).
     backing_table: AtomicBackingTable,
-    /// Lock-free 2-level `va_page -> kernel_pa` table on Windows so
-    /// `get_physical_regions` recovers exact kernel physical addresses even
-    /// when fresh commits live inside coarsened `1 MiB` chunk views.
-    #[cfg(windows)]
+    /// Lock-free 2-level `va_page -> kernel_pa` table so `get_physical_regions`
+    /// recovers exact kernel physical addresses even when fresh commits live
+    /// inside coarsened `1 MiB` chunk views.
     kpa_table: AtomicBackingTable,
     /// Writer lock serializing `map`/`unmap` mutations to `backing_table`.
     map_write_lock: Mutex<()>,
-    /// Registered mapping-change observers (`MemoryTracking::map`/`unmap`).
-    /// Stored as `Weak` so dropping a GPU memory backend unregisters cleanly.
+    /// Monotonic generation incremented (with `Release` ordering) after every
+    /// `backing_table` map/unmap mutation so lock-free backing-page pointer
+    /// caches invalidate immediately on `svcMapMemory`/`svcUnmapMemory`.
+    /// Always non-zero (`>= 1`).
+    cpu_remap_gen: AtomicU64,
+    /// Lock-free primary mapping-change observer (`MemoryTracking::map`/`unmap`).
+    primary_mapping_observer: OnceLock<Weak<MappingObserver>>,
+    /// Overflow mapping-change observers registered beyond the primary slot.
     mapping_observers: Mutex<Vec<Weak<MappingObserver>>>,
+    /// Lock-free fast-check indicating `mapping_observers` is non-empty.
+    has_extra_mapping_observers: AtomicBool,
 }
 
 // SAFETY: the reservation is a raw region addressed by offset; concurrent guest
-// access is synchronized by the owner, and the mapping table is mutex-guarded.
+// access is synchronized by the owner, and the mapping table is lock-guarded.
 unsafe impl Send for HostReservation {}
 unsafe impl Sync for HostReservation {}
 
@@ -628,13 +1172,42 @@ impl HostReservation {
 
         // SAFETY: create an anonymous shared backing object sized for the guest
         // physical address space; pages are faulted in lazily (sparse).
+        #[cfg(target_os = "macos")]
+        let backing_fd = {
+            static NEXT_SHM_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = NEXT_SHM_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let name = std::ffi::CString::new(format!("/ryu_{}_{}", std::process::id(), id))
+                .expect("valid POSIX shm name");
+            // SAFETY: create a unique POSIX shared-memory object and immediately
+            // unlink its name so the kernel reclaims it automatically on exit.
+            let fd = unsafe {
+                libc::shm_open(
+                    name.as_ptr(),
+                    libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+                    0o600,
+                )
+            };
+            if fd >= 0 {
+                // SAFETY: `name` was just created above.
+                unsafe { libc::shm_unlink(name.as_ptr()) };
+            }
+            fd
+        };
+        #[cfg(not(target_os = "macos"))]
         let backing_fd = unsafe {
             let name = c"ryujinx-guest-dram";
             libc::memfd_create(name.as_ptr(), 0)
         };
-        assert!(backing_fd >= 0, "memfd_create failed");
+        assert!(backing_fd >= 0, "guest DRAM backing fd creation failed");
+        let chunk_pool_base = (backing_size as u64 + CHUNK_SIZE - 1) & !(CHUNK_SIZE - 1);
+        let total_backing = usize::try_from(chunk_pool_base)
+            .ok()
+            .and_then(|base| base.checked_add(UNIX_CHUNK_POOL_SIZE))
+            .expect("backing size + chunk pool fits usize");
+        let total_backing_u64 = total_backing as u64;
+
         // SAFETY: size the backing object; sparse until pages are written.
-        let backing_off = libc::off_t::try_from(backing_size).expect("backing size fits off_t");
+        let backing_off = libc::off_t::try_from(total_backing).expect("backing size fits off_t");
         let truncated = unsafe { libc::ftruncate(backing_fd, backing_off) };
         assert_eq!(truncated, 0, "ftruncate of backing object failed");
 
@@ -643,7 +1216,7 @@ impl HostReservation {
         let backing_ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
-                backing_size,
+                total_backing,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED,
                 backing_fd,
@@ -661,17 +1234,89 @@ impl HostReservation {
             backing_base: backing_ptr.cast::<u8>(),
             size,
             backing_fd,
-            backing_size,
+            unix_mappings: parking_lot::RwLock::new(UnixMappingState::new(
+                chunk_pool_base,
+                total_backing_u64,
+            )),
+            prot_table: AtomicProtTable::new(size),
+            prot_stripes: std::array::from_fn(|_| parking_lot::Mutex::new(())),
+            backing_size: total_backing,
             backing_table: AtomicBackingTable::new(size),
+            kpa_table: AtomicBackingTable::new(size),
             map_write_lock: Mutex::new(()),
+            cpu_remap_gen: AtomicU64::new(1),
+            primary_mapping_observer: OnceLock::new(),
             mapping_observers: Mutex::new(Vec::new()),
+            has_extra_mapping_observers: AtomicBool::new(false),
+        }
+    }
+
+    /// Decrements `kpa_to_host` refcounts for unmapped Unix pages, zeroing any
+    /// chunk-pool page whose last mapping disappears so recycled chunks observe
+    /// clean zeroed memory.
+    fn release_unix_kpa_refs_locked(
+        &self,
+        state: &mut UnixMappingState,
+        pages: &[(u64, u64, bool)],
+    ) {
+        for &(host_pa, kpa, in_chunk) in pages {
+            let zero_and_remove = state.kpa_to_host.get_mut(&kpa).is_some_and(|(_, refcnt)| {
+                *refcnt = refcnt.saturating_sub(1);
+                *refcnt == 0
+            });
+            if zero_and_remove {
+                state.kpa_to_host.remove(&kpa);
+                // SAFETY: `[backing_base + host_pa, +PAGE)` is a mapped RW page
+                // inside `backing_size`, now with zero remaining references.
+                unsafe {
+                    std::ptr::write_bytes(self.backing_base.add(host_pa as usize), 0, PAGE);
+                }
+            }
+            if !in_chunk {
+                state.dec_chunk_ext_ref(host_pa);
+            }
+        }
+    }
+
+    /// Retires any active `UnixChunk` overlapping `[req_start, req_end)` so a
+    /// standalone `map()` can install arbitrary `MAP_FIXED` views without
+    /// leaving stale chunk descriptors behind. All surviving live pages retain
+    /// their existing `MAP_SHARED` VMA and host protections in place.
+    fn retire_unix_chunks_in_range_locked(
+        state: &mut UnixMappingState,
+        req_start: u64,
+        req_end: u64,
+    ) {
+        if req_start >= req_end || state.chunks.is_empty() {
+            return;
+        }
+        let first_chunk = state
+            .chunks
+            .range(..=req_start)
+            .next_back()
+            .map_or(req_start, |(&k, _)| k);
+        let chunk_vas: Vec<u64> = state
+            .chunks
+            .range(first_chunk..req_end)
+            .filter_map(|(&cva, chunk)| (cva + chunk.size > req_start).then_some(cva))
+            .collect();
+        for cva in chunk_vas {
+            let Some(chunk) = state.chunks.remove(&cva) else {
+                continue;
+            };
+            chunk.for_each_live_run(0, chunk.pages(), |lo, hi| {
+                for idx in lo..hi {
+                    state.inc_chunk_ext_ref(chunk.host_pa_base + (idx as u64) * PAGE_SIZE);
+                }
+            });
+            state.retire_or_free_chunk_pa(chunk.host_pa_base);
         }
     }
 
     /// Maps the physical pages of `page_list` at virtual address `va`, with the
     /// given protection. The same physical pages may be mapped at more than one
-    /// `va` (aliasing). Records each `va_page -> pa`.
-    #[allow(clippy::significant_drop_tightening)]
+    /// `va` (aliasing). Records each `va_page -> host_pa` and `va_page -> kpa`.
+    #[allow(clippy::too_many_lines, clippy::significant_drop_tightening)]
     fn map(
         &self,
         va: u64,
@@ -679,50 +1324,156 @@ impl HostReservation {
         permission: KMemoryPermission,
     ) -> Result<(), ryujinx_horizon_common::Result> {
         let prot = prot_of(permission);
-        let mut current_va = va;
-        let mut to_insert: Vec<(u64, u64)> = Vec::new();
-        for node in page_list.nodes() {
-            let len = node.pages_count as usize * PAGE;
-            let offset = libc::off_t::try_from(node.address)
-                .map_err(|_| ryujinx_horizon_common::kernel_result::INVALID_MEM_RANGE)?;
-            // SAFETY: maps the shared backing at physical offset `node.address`
-            // over the reserved hole at `base + current_va`. MAP_FIXED
-            // atomically replaces it.
-            let mapped = unsafe {
-                libc::mmap(
-                    self.base.add(current_va as usize).cast(),
-                    len,
-                    prot,
-                    libc::MAP_SHARED | libc::MAP_FIXED,
-                    self.backing_fd,
-                    offset,
-                )
-            };
-            if mapped == libc::MAP_FAILED {
-                return Err(ryujinx_horizon_common::kernel_result::OUT_OF_MEMORY);
-            }
-            for i in 0..node.pages_count {
-                to_insert.push((current_va + i * PAGE_SIZE, node.address + i * PAGE_SIZE));
-            }
-            current_va += node.pages_count * PAGE_SIZE;
+        let total_pages = page_list.pages_count();
+        let mapped_len = total_pages.saturating_mul(PAGE_SIZE);
+        if mapped_len == 0 {
+            return Ok(());
         }
-        // Record the mappings only after all host views are installed.
         {
-            let _guard = self.map_write_lock.lock().expect("map_write_lock poisoned");
-            for (v, p) in to_insert {
-                self.backing_table
-                    .set_page_locked((v / PAGE_SIZE) as usize, p);
+            let mut state = self.unix_mappings.write();
+            Self::retire_unix_chunks_in_range_locked(&mut state, va, va + mapped_len);
+
+            // Release any pages overwritten by this mapping.
+            let base_page = (va / PAGE_SIZE) as usize;
+            if self
+                .backing_table
+                .has_any_mapped_in_pages(base_page, total_pages as usize)
+            {
+                let mut overwritten: Vec<(u64, u64, bool)> = Vec::new();
+                {
+                    let _guard = self.map_write_lock.lock().expect("map_write_lock poisoned");
+                    for i in 0..total_pages as usize {
+                        let old_host = self.backing_table.take_page_locked(base_page + i);
+                        let old_kpa = self.kpa_table.take_page_locked(base_page + i);
+                        if let (Some(h), Some(k)) = (old_host, old_kpa) {
+                            overwritten.push((h, k, false));
+                        }
+                    }
+                }
+                if !overwritten.is_empty() {
+                    self.release_unix_kpa_refs_locked(&mut state, &overwritten);
+                }
             }
+
+            self.prot_table.invalidate_range_locked(va, va + mapped_len);
+
+            if state.kpa_to_host.is_empty() {
+                let mut current_va = va;
+                for node in page_list.nodes() {
+                    if let Err(error) =
+                        self.map_view_locked(current_va, node.address, node.pages_count, prot)
+                    {
+                        self.prot_table.invalidate_range_locked(va, current_va);
+                        return Err(error);
+                    }
+                    current_va += node.pages_count * PAGE_SIZE;
+                }
+                let _guard = self.map_write_lock.lock().expect("map_write_lock poisoned");
+                let mut cur_va = va;
+                for node in page_list.nodes() {
+                    for i in 0..node.pages_count {
+                        let pa = node.address + i * PAGE_SIZE;
+                        let va_page = (cur_va / PAGE_SIZE) as usize;
+                        self.backing_table.set_page_locked(va_page, pa);
+                        self.kpa_table.set_page_locked(va_page, pa);
+                        cur_va += PAGE_SIZE;
+                    }
+                }
+            } else {
+                // Translate each kernel PA through `kpa_to_host` so `svcMapMemory`
+                // aliases of chunk-backed pages share the exact same `memfd` page.
+                let mut entries: Vec<(u64, u64, u64)> = Vec::with_capacity(total_pages as usize);
+                let mut runs: Vec<(u64, u64, u64)> = Vec::new();
+                let mut bumped_kpas: Vec<(u64, u64)> = Vec::new();
+                let mut cur_va = va;
+                for node in page_list.nodes() {
+                    for i in 0..node.pages_count {
+                        let kpa = node.address + i * PAGE_SIZE;
+                        let host_pa = if let Some((hpa, refcnt)) = state.kpa_to_host.get_mut(&kpa) {
+                            *refcnt += 1;
+                            let hpa = *hpa;
+                            state.inc_chunk_ext_ref(hpa);
+                            bumped_kpas.push((kpa, hpa));
+                            hpa
+                        } else {
+                            kpa
+                        };
+                        entries.push((cur_va, host_pa, kpa));
+                        if let Some(last) = runs.last_mut() {
+                            if last.1 == cur_va && last.2 + (last.1 - last.0) == host_pa {
+                                last.1 = cur_va + PAGE_SIZE;
+                            } else {
+                                runs.push((cur_va, cur_va + PAGE_SIZE, host_pa));
+                            }
+                        } else {
+                            runs.push((cur_va, cur_va + PAGE_SIZE, host_pa));
+                        }
+                        cur_va += PAGE_SIZE;
+                    }
+                }
+                for &(run_va, run_end, run_host_pa) in &runs {
+                    let run_pages = (run_end - run_va) / PAGE_SIZE;
+                    if let Err(error) = self.map_view_locked(run_va, run_host_pa, run_pages, prot) {
+                        self.prot_table.invalidate_range_locked(va, run_va);
+                        for (kpa, hpa) in bumped_kpas {
+                            if let Some((_, refcnt)) = state.kpa_to_host.get_mut(&kpa) {
+                                *refcnt = refcnt.saturating_sub(1);
+                            }
+                            state.dec_chunk_ext_ref(hpa);
+                        }
+                        return Err(error);
+                    }
+                }
+                let _guard = self.map_write_lock.lock().expect("map_write_lock poisoned");
+                for (v, host_pa, kpa) in entries {
+                    let va_page = (v / PAGE_SIZE) as usize;
+                    self.backing_table.set_page_locked(va_page, host_pa);
+                    self.kpa_table.set_page_locked(va_page, kpa);
+                }
+            }
+            self.cpu_remap_gen.fetch_add(1, Ordering::Release);
         }
-        let mapped_len = current_va.saturating_sub(va);
-        if mapped_len > 0 {
-            self.notify_mapping(va, mapped_len, true);
-        }
+        self.notify_mapping(va, mapped_len, true);
         Ok(())
     }
 
-    /// Maps freshly-allocated pages (same path as `map` on Unix where `mmap`
-    /// has no Win32 VAD/placeholder split overhead).
+    /// Maps `pages_count` pages of the shared backing at physical offset `pa`
+    /// over the already invalidated span at `va`, and records `prot` for it.
+    ///
+    /// The caller holds `unix_mappings` exclusively.
+    fn map_view_locked(
+        &self,
+        va: u64,
+        pa: u64,
+        pages_count: u64,
+        prot: HostProt,
+    ) -> Result<(), ryujinx_horizon_common::Result> {
+        let offset = libc::off_t::try_from(pa)
+            .map_err(|_| ryujinx_horizon_common::kernel_result::INVALID_MEM_RANGE)?;
+        // SAFETY: maps the shared backing at physical offset `pa` over the
+        // reserved hole at `base + va`. MAP_FIXED atomically replaces it.
+        let mapped = unsafe {
+            libc::mmap(
+                self.base.add(va as usize).cast(),
+                pages_count as usize * PAGE,
+                prot,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                self.backing_fd,
+                offset,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            return Err(ryujinx_horizon_common::kernel_result::OUT_OF_MEMORY);
+        }
+        self.prot_table
+            .set_range_locked(va, va + pages_count * PAGE_SIZE, prot);
+        Ok(())
+    }
+
+    /// Maps freshly-allocated pages into coarsened `1 MiB` `UnixChunk`
+    /// `PROT_NONE` views on Linux, turning small/fragmented `svcMapPhysicalMemory`
+    /// commits into a single `mprotect` syscall with zero VMA splits and zero
+    /// heap allocations.
     #[allow(clippy::too_many_lines, clippy::significant_drop_tightening)]
     fn map_fresh(
         &self,
@@ -730,69 +1481,403 @@ impl HostReservation {
         page_list: &KPageList,
         permission: KMemoryPermission,
     ) -> Result<(), ryujinx_horizon_common::Result> {
-        self.map(va, page_list, permission)
+        let total_pages = page_list.pages_count();
+        if total_pages == 0 {
+            return Ok(());
+        }
+        let total_len = total_pages.saturating_mul(PAGE_SIZE);
+        let Some(va_end) = va.checked_add(total_len) else {
+            return self.map(va, page_list, permission);
+        };
+        if va_end > self.size as u64 {
+            return self.map(va, page_list, permission);
+        }
+        // Single contiguous `>= 1 MiB` runs map directly with one `mmap` so
+        // large arenas and `decommit_physical` tests bypass the chunk pool.
+        if total_len >= CHUNK_SIZE && page_list.nodes().len() == 1 {
+            return self.map(va, page_list, permission);
+        }
+
+        let prot = prot_of(permission);
+        {
+            let mut state = self.unix_mappings.write();
+            if state.free_chunk_spans.is_empty() && state.chunks.is_empty() {
+                drop(state);
+                return self.map(va, page_list, permission);
+            }
+
+            let mut chunks_to_create: SpanList<(u64, u64), 4> = SpanList::new();
+            let mut covered_chunks: SpanList<(u64, u64), 4> = SpanList::new();
+            let mut cursor = va;
+            while cursor < va_end {
+                let cva = cursor & !(CHUNK_SIZE - 1);
+                let c_end = cva.saturating_add(CHUNK_SIZE).min(self.size as u64);
+                let sub_s = cursor;
+                let sub_e = va_end.min(c_end);
+                if let Some(chunk) = state.chunks.get(&cva) {
+                    if state.chunk_ext_refs(chunk.host_pa_base) > 0 {
+                        drop(state);
+                        return self.map(va, page_list, permission);
+                    }
+                    let lo = ((sub_s - cva) / PAGE_SIZE) as usize;
+                    let hi = ((sub_e - cva) / PAGE_SIZE) as usize;
+                    if (lo..hi).any(|idx| chunk.is_live(idx)) {
+                        drop(state);
+                        return self.map(va, page_list, permission);
+                    }
+                } else {
+                    if c_end - cva != CHUNK_SIZE
+                        || self.backing_table.has_any_mapped_in_pages(
+                            (cva / PAGE_SIZE) as usize,
+                            (CHUNK_SIZE / PAGE_SIZE) as usize,
+                        )
+                    {
+                        drop(state);
+                        return self.map(va, page_list, permission);
+                    }
+                    chunks_to_create.push((cva, CHUNK_SIZE));
+                }
+                covered_chunks.push((cva, c_end));
+                cursor = sub_e;
+            }
+
+            for node in page_list.nodes() {
+                for i in 0..node.pages_count {
+                    let kpa = node.address + i * PAGE_SIZE;
+                    if state.kpa_to_host.contains_key(&kpa) {
+                        drop(state);
+                        return self.map(va, page_list, permission);
+                    }
+                }
+            }
+
+            // Materialize missing `1 MiB` `PROT_NONE` shared views.
+            let mut newly_created: SpanList<u64, 4> = SpanList::new();
+            for (c_start, c_size) in chunks_to_create.iter() {
+                let mapped_host_pa = state.alloc_chunk_pa(c_size).and_then(|host_pa_base| {
+                    let offset = libc::off_t::try_from(host_pa_base).ok()?;
+                    // SAFETY: replaces the unmapped reserved hole `[base + c_start, +c_size)`
+                    // with a `PROT_NONE` shared view of `backing_fd`.
+                    let mapped = unsafe {
+                        libc::mmap(
+                            self.base.add(c_start as usize).cast(),
+                            c_size as usize,
+                            libc::PROT_NONE,
+                            libc::MAP_SHARED | libc::MAP_FIXED,
+                            self.backing_fd,
+                            offset,
+                        )
+                    };
+                    if mapped == libc::MAP_FAILED {
+                        state.retire_or_free_chunk_pa(host_pa_base);
+                        None
+                    } else {
+                        state
+                            .chunks
+                            .insert(c_start, PageChunk::new(host_pa_base, c_size));
+                        Some(host_pa_base)
+                    }
+                });
+                if mapped_host_pa.is_none() {
+                    for cva in newly_created.iter() {
+                        if let Some(c) = state.chunks.remove(&cva) {
+                            // SAFETY: restores anonymous `PROT_NONE` hole over rolled-back chunk.
+                            unsafe {
+                                libc::mmap(
+                                    self.base.add(cva as usize).cast(),
+                                    c.size as usize,
+                                    libc::PROT_NONE,
+                                    libc::MAP_ANONYMOUS
+                                        | libc::MAP_PRIVATE
+                                        | libc::MAP_FIXED
+                                        | libc::MAP_NORESERVE,
+                                    -1,
+                                    0,
+                                );
+                            }
+                            state.retire_or_free_chunk_pa(c.host_pa_base);
+                        }
+                    }
+                    drop(state);
+                    return self.map(va, page_list, permission);
+                }
+                newly_created.push(c_start);
+            }
+
+            // Flip protections on the newly mapped sub-range(s).
+            for (c_start, c_end) in covered_chunks.iter() {
+                let sub_s = va.max(c_start);
+                let sub_e = va_end.min(c_end);
+                let _ = self.protect_span_locked(sub_s, sub_e, prot);
+            }
+
+            // Record live bits, `kpa_to_host`, and lock-free page tables with
+            // hoisted per-chunk lookup.
+            let _table_guard = self.map_write_lock.lock().expect("map_write_lock poisoned");
+            let UnixMappingState {
+                chunks,
+                kpa_to_host,
+                ..
+            } = &mut *state;
+            let mut cur_va = va;
+            for node in page_list.nodes() {
+                let mut rem = node.pages_count;
+                let mut kpa = node.address;
+                while rem > 0 {
+                    let cva = cur_va & !(CHUNK_SIZE - 1);
+                    let chunk = chunks
+                        .get_mut(&cva)
+                        .expect("UnixChunk materialized for cur_va");
+                    let chunk_end = cva + chunk.size;
+                    let pages_in_chunk = ((chunk_end - cur_va) / PAGE_SIZE).min(rem);
+                    let start_idx = ((cur_va - cva) / PAGE_SIZE) as usize;
+                    let mut host_pa = chunk.host_pa_base + (start_idx as u64) * PAGE_SIZE;
+                    let base_va_page = (cur_va / PAGE_SIZE) as usize;
+                    for p in 0..pages_in_chunk as usize {
+                        let va_page = base_va_page + p;
+                        chunk.set_live(start_idx + p);
+                        kpa_to_host.insert(kpa, (host_pa, 1));
+                        self.backing_table.set_page_locked(va_page, host_pa);
+                        self.kpa_table.set_page_locked(va_page, kpa);
+                        kpa += PAGE_SIZE;
+                        host_pa += PAGE_SIZE;
+                    }
+                    cur_va += pages_in_chunk * PAGE_SIZE;
+                    rem -= pages_in_chunk;
+                }
+            }
+            self.cpu_remap_gen.fetch_add(1, Ordering::Release);
+        }
+
+        self.notify_mapping(va, total_len, true);
+        Ok(())
     }
 
-    /// Unmaps `pages_count` pages at `va`, restoring the `PROT_NONE` reserved hole
-    /// and returning the physical page runs that backed the range.
+    /// Unmaps `pages_count` pages at `va`, restoring `PROT_NONE` holes (via
+    /// fast `mprotect` inside active `UnixChunk`s, tearing down empty chunks
+    /// cleanly) and returning the kernel physical page runs that backed the range.
+    #[allow(clippy::too_many_lines, clippy::significant_drop_tightening)]
     fn unmap(&self, va: u64, pages_count: u64) -> KPageList {
-        let byte_len = pages_count.saturating_mul(PAGE_SIZE);
         let mut freed = KPageList::new();
+        let byte_len = pages_count.saturating_mul(PAGE_SIZE);
+        if byte_len == 0 {
+            return freed;
+        }
+        let end = va.saturating_add(byte_len);
         {
-            let _guard = self.map_write_lock.lock().expect("map_write_lock poisoned");
+            let mut state = self.unix_mappings.write();
+            let mut to_release: Vec<(u64, u64, bool)> = Vec::new();
             let base_page = (va / PAGE_SIZE) as usize;
-            for i in 0..pages_count as usize {
-                if let Some(pa) = self.backing_table.take_page_locked(base_page + i) {
-                    freed.add_range(pa, 1);
+            {
+                let _guard = self.map_write_lock.lock().expect("map_write_lock poisoned");
+                for i in 0..pages_count as usize {
+                    let cur_va = va + (i as u64) * PAGE_SIZE;
+                    let old_host = self.backing_table.take_page_locked(base_page + i);
+                    let old_kpa = self.kpa_table.take_page_locked(base_page + i);
+                    if let Some(kpa) = old_kpa {
+                        freed.add_range(kpa, 1);
+                    }
+                    if let (Some(h), Some(k)) = (old_host, old_kpa) {
+                        let cva = cur_va & !(CHUNK_SIZE - 1);
+                        let in_chunk = state
+                            .chunks
+                            .get(&cva)
+                            .is_some_and(|c| cur_va < cva + c.size);
+                        to_release.push((h, k, in_chunk));
+                    }
+                }
+                self.cpu_remap_gen.fetch_add(1, Ordering::Release);
+            }
+            if !to_release.is_empty() {
+                self.release_unix_kpa_refs_locked(&mut state, &to_release);
+            }
+
+            let mut cursor = va;
+            while cursor < end {
+                let cva = cursor & !(CHUNK_SIZE - 1);
+                let chunk_info = state
+                    .chunks
+                    .get(&cva)
+                    .filter(|c| cursor < cva + c.size)
+                    .map(|c| (c.size, c.host_pa_base));
+                if let Some((c_size, host_pa_base)) = chunk_info {
+                    let c_end = cva + c_size;
+                    let sub_s = cursor;
+                    let sub_e = end.min(c_end);
+                    let lo = ((sub_s - cva) / PAGE_SIZE) as usize;
+                    let hi = ((sub_e - cva) / PAGE_SIZE) as usize;
+                    let empty = state.chunks.get_mut(&cva).is_some_and(|chunk| {
+                        for idx in lo..hi {
+                            chunk.clear_live(idx);
+                        }
+                        chunk.live_count == 0
+                    });
+                    if empty && state.chunk_ext_refs(host_pa_base) == 0 {
+                        state.chunks.remove(&cva);
+                        self.prot_table.invalidate_range_locked(cva, c_end);
+                        // SAFETY: restores an anonymous PROT_NONE hole over the
+                        // now-empty chunk so the pool span can be recycled.
+                        unsafe {
+                            libc::mmap(
+                                self.base.add(cva as usize).cast(),
+                                c_size as usize,
+                                libc::PROT_NONE,
+                                libc::MAP_ANONYMOUS
+                                    | libc::MAP_PRIVATE
+                                    | libc::MAP_FIXED
+                                    | libc::MAP_NORESERVE,
+                                -1,
+                                0,
+                            );
+                        }
+                        self.decommit_physical(host_pa_base, c_size / PAGE_SIZE);
+                        state.retire_or_free_chunk_pa(host_pa_base);
+                    } else {
+                        self.prot_table.invalidate_range_locked(sub_s, sub_e);
+                        // SAFETY: `[base + sub_s, base + sub_e)` lies within the
+                        // live `UnixChunk` view; resetting to `PROT_NONE` keeps
+                        // the chunk VMA intact while faulting stray accesses.
+                        unsafe {
+                            libc::mprotect(
+                                self.base.add(sub_s as usize).cast(),
+                                (sub_e - sub_s) as usize,
+                                libc::PROT_NONE,
+                            );
+                        }
+                    }
+                    cursor = sub_e;
+                } else {
+                    // Advance up to `end` or the start of the next `UnixChunk`.
+                    let next_chunk = state
+                        .chunks
+                        .range(cursor..end)
+                        .next()
+                        .map_or(end, |(&k, _)| k);
+                    let sub_e = end.min(next_chunk);
+                    self.prot_table.invalidate_range_locked(cursor, sub_e);
+                    // SAFETY: restores an anonymous PROT_NONE reserved hole over
+                    // the unmapped range.
+                    unsafe {
+                        libc::mmap(
+                            self.base.add(cursor as usize).cast(),
+                            (sub_e - cursor) as usize,
+                            libc::PROT_NONE,
+                            libc::MAP_ANONYMOUS
+                                | libc::MAP_PRIVATE
+                                | libc::MAP_FIXED
+                                | libc::MAP_NORESERVE,
+                            -1,
+                            0,
+                        );
+                    }
+                    cursor = sub_e;
                 }
             }
         }
-        if byte_len > 0 {
-            self.notify_mapping(va, byte_len, false);
-        }
-        let len = pages_count as usize * PAGE;
-        // SAFETY: restores an anonymous PROT_NONE reserved hole over the range,
-        // dropping the shared view so a future map starts from a clean state.
-        unsafe {
-            libc::mmap(
-                self.base.add(va as usize).cast(),
-                len,
-                libc::PROT_NONE,
-                libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_FIXED | libc::MAP_NORESERVE,
-                -1,
-                0,
-            );
-        }
+        self.notify_mapping(va, byte_len, false);
         freed
     }
 
-    /// Changes the protection of `pages_count` pages at `va`.
+    /// Changes the protection of `pages_count` mapped pages at `va`.
     fn reprotect(&self, va: u64, pages_count: u64, permission: KMemoryPermission) {
-        let len = pages_count as usize * PAGE;
-        // SAFETY: `[va, va + len)` lies within the reservation and is mapped.
-        unsafe {
-            libc::mprotect(self.base.add(va as usize).cast(), len, prot_of(permission));
-        }
         let byte_len = pages_count.saturating_mul(PAGE_SIZE);
-        if byte_len > 0 {
-            self.notify_mapping(va, byte_len, true);
+        if byte_len == 0 {
+            return;
         }
+        {
+            let _mappings = self.unix_mappings.write();
+            self.protect_span_locked(va, va.saturating_add(byte_len), prot_of(permission));
+        }
+        self.notify_mapping(va, byte_len, true);
     }
 
-    /// Changes the host protection of the page-aligned span covering
-    /// `[va, va + len)` to a raw `mprotect` mask. The memory-tracking
+    /// Changes the host protection of the mapped pages in the page-aligned span
+    /// covering `[va, va + len)` to a raw `mprotect` mask. The memory-tracking
     /// write-protection primitive (C# `MemoryBlock.Reprotect` as used by
     /// `MemoryTracking`); never grants `PROT_EXEC` -- the JIT does not execute
     /// from the guest reservation.
-    fn reprotect_span(&self, va: u64, len: usize, prot: libc::c_int) {
-        let start = (va as usize) & !(PAGE - 1);
-        let end = (va as usize + len + PAGE - 1) & !(PAGE - 1);
-        // SAFETY: the span lies within the fixed reservation; `mprotect` on
-        // unmapped holes inside it fails harmlessly (checked by callers via
-        // `is_mapped` where it matters), and is async-signal-safe.
-        unsafe {
-            libc::mprotect(self.base.add(start).cast(), end - start, prot);
+    ///
+    /// Pages that already carry `prot` are skipped, as are unmapped ones:
+    /// `mprotect` would succeed on the reserved hole and make it accessible.
+    /// Returns whether any protection was changed.
+    ///
+    /// Guest write faults and GPU reprotect batches both land here, so calls for
+    /// different `1 MiB` slots run in parallel, and a call that would change
+    /// nothing returns without taking a lock. A page only matches the table
+    /// before a concurrent change to it starts or after it finished, so skipping
+    /// it has the same effect on that page as running before or after the change.
+    fn reprotect_span(&self, va: u64, len: usize, prot: HostProt) -> bool {
+        let Some((start, end)) = self.page_span(va, len) else {
+            return false;
+        };
+        if self.prot_table.is_range_prot(start, end, prot) {
+            return false;
         }
+
+        let _mappings = self.unix_mappings.read();
+        let _stripes = self.lock_prot_stripes(start, end);
+        let mut changed = false;
+        // Another thread may have finished the same change in the meantime, which
+        // leaves no differing runs. Bridge intermediate already-matching gaps up
+        // to `MAX_REPROTECT_BRIDGED_GAP_PAGES` (1 MiB) so coalesced
+        // `ReprotectBatch` spans execute as one `mprotect` / TLB shootdown while
+        // `for_each_mapped_run` still excludes unmapped holes.
+        self.prot_table.for_each_differing_run_bridged(
+            start,
+            end,
+            prot,
+            MAX_REPROTECT_BRIDGED_GAP_PAGES,
+            |run_start, run_end| {
+                self.for_each_mapped_run(run_start, run_end, |start, end| {
+                    REPROTECT_SYSCALLS.fetch_add(1, Ordering::Relaxed);
+                    changed |= self.protect_span_locked(start, end, prot);
+                });
+            },
+        );
+        changed
+    }
+
+    /// Calls `f(run_start, run_end)` for every maximal run of mapped pages in the
+    /// page-aligned span `[start, end)`.
+    fn for_each_mapped_run(&self, start: u64, end: u64, mut f: impl FnMut(u64, u64)) {
+        let mut va = start;
+        while va < end {
+            let run_start = va;
+            let mapped = self.is_mapped(va);
+            while va < end && self.is_mapped(va) == mapped {
+                va += PAGE_SIZE;
+            }
+            if mapped {
+                f(run_start, va);
+            }
+        }
+    }
+
+    /// Applies `prot` to the mapped pages `[start, end)` and records it in
+    /// `prot_table`. Returns whether the OS accepted it.
+    ///
+    /// The span stays invalidated while the call is in flight, so a thread that
+    /// already faulted on the new protection cannot match the old one and skip
+    /// its own change. It also stays that way if the call fails, so that the
+    /// next change is attempted instead of skipped.
+    ///
+    /// The caller holds `unix_mappings` exclusively, or shared together with the
+    /// stripes covering the span.
+    fn protect_span_locked(&self, start: u64, end: u64, prot: HostProt) -> bool {
+        self.prot_table.invalidate_range_locked(start, end);
+        // SAFETY: `[start, end)` lies within the reservation and is mapped.
+        // `mprotect` is async-signal-safe.
+        let rc = unsafe {
+            libc::mprotect(
+                self.base.add(start as usize).cast(),
+                (end - start) as usize,
+                prot,
+            )
+        };
+        if rc == 0 {
+            self.prot_table.set_range_locked(start, end, prot);
+        }
+        rc == 0
     }
 
     /// Releases physical backing pages in `[pa, pa + pages_count * PAGE_SIZE)`
@@ -801,6 +1886,10 @@ impl HostReservation {
     /// Called only when the kernel physical page allocator's reference count for
     /// those pages has dropped to zero, reclaiming `shmem-rss` immediately and
     /// guaranteeing zero-filled pages on future allocation.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(clippy::unused_self, clippy::missing_const_for_fn)
+    )]
     fn decommit_physical(&self, pa: u64, pages_count: u64) {
         #[cfg(target_os = "linux")]
         {
@@ -920,32 +2009,39 @@ impl HostReservation {
             backing_base: backing_view.Value.cast::<u8>(),
             size,
             backing_handle,
-            win_segments: Mutex::new(WinMappingState::new(
+            win_segments: parking_lot::RwLock::new(WinMappingState::new(
                 size as u64,
                 chunk_pool_base,
                 total_backing_u64,
             )),
+            prot_table: AtomicProtTable::new(size),
+            prot_stripes: std::array::from_fn(|_| parking_lot::Mutex::new(())),
             backing_size: total_backing,
             backing_table: AtomicBackingTable::new(size),
             kpa_table: AtomicBackingTable::new(size),
             map_write_lock: Mutex::new(()),
+            cpu_remap_gen: AtomicU64::new(1),
+            primary_mapping_observer: OnceLock::new(),
             mapping_observers: Mutex::new(Vec::new()),
+            has_extra_mapping_observers: AtomicBool::new(false),
         }
     }
 
-    /// Maps `[start, end)` into an already-unmapped placeholder segment at
-    /// physical section offset `pa` with protection `prot`.
+    /// Maps `[start, end)` as `PAGE_READWRITE` into an already-unmapped
+    /// placeholder segment at physical section offset `pa`.
+    ///
+    /// Leaves the span invalidated in `prot_table`: the caller records the
+    /// protection once it is final (see [`Self::settle_protection_locked`]).
     fn map_into_placeholder_locked(
         &self,
         segs: &mut BTreeMap<u64, WinSegment>,
         start: u64,
         end: u64,
         pa: u64,
-        prot: u32,
     ) -> Result<(), ryujinx_horizon_common::Result> {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
-            MapViewOfFile3, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+            MapViewOfFile3, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -1026,8 +2122,7 @@ impl HostReservation {
             return Err(ryujinx_horizon_common::kernel_result::OUT_OF_MEMORY);
         }
 
-        // Commit the mapped pages in the `SEC_RESERVE` section, then apply the
-        // requested protection if narrower than RW.
+        // Commit the mapped pages in the `SEC_RESERVE` section.
         // SAFETY: `[base + start, base + end)` is a live RW view of the section.
         let committed = unsafe {
             VirtualAlloc(
@@ -1080,19 +2175,6 @@ impl HostReservation {
             );
             self.coalesce_around_locked(segs, start, end);
             return Err(ryujinx_horizon_common::kernel_result::OUT_OF_MEMORY);
-        }
-
-        if prot != PAGE_READWRITE {
-            let mut old: u32 = 0;
-            // SAFETY: `[base + start, base + end)` is a single committed view.
-            unsafe {
-                VirtualProtect(
-                    self.base.add(start as usize).cast(),
-                    len,
-                    prot,
-                    &raw mut old,
-                );
-            }
         }
 
         segs.insert(
@@ -1260,7 +2342,7 @@ impl HostReservation {
         );
         state
             .chunks
-            .insert(chunk_va, WinChunk::new(host_pa_base, chunk_size));
+            .insert(chunk_va, PageChunk::new(host_pa_base, chunk_size));
         Some(host_pa_base)
     }
 
@@ -1274,7 +2356,7 @@ impl HostReservation {
         req_end: u64,
     ) {
         use windows_sys::Win32::System::Memory::{
-            MEM_PRESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE, UnmapViewOfFile2,
+            MEM_PRESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile2,
         };
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -1297,6 +2379,8 @@ impl HostReservation {
             };
             let chunk_end = chunk_va + chunk.size;
             state.segments.remove(&chunk_va);
+            let mut saved = SavedProtections::new();
+            self.take_protections_locked(chunk_va, chunk_end, &mut saved);
             // SAFETY: `base + chunk_va` is the exact base of the chunk view.
             unsafe {
                 UnmapViewOfFile2(
@@ -1326,16 +2410,10 @@ impl HostReservation {
                 let run_end = chunk_va + (r_hi as u64) * PAGE_SIZE;
                 let host_pa = chunk.host_pa_base + (r_lo as u64) * PAGE_SIZE;
                 if self
-                    .map_into_placeholder_locked(
-                        &mut state.segments,
-                        run_va,
-                        run_end,
-                        host_pa,
-                        PAGE_READWRITE,
-                    )
+                    .map_into_placeholder_locked(&mut state.segments, run_va, run_end, host_pa)
                     .is_ok()
                 {
-                    self.restore_range_protection_locked(&state.protections, run_va, run_end);
+                    self.restore_protections_locked(&saved, run_va, run_end);
                 }
                 for idx in r_lo..r_hi {
                     state.inc_chunk_ext_ref(chunk.host_pa_base + (idx as u64) * PAGE_SIZE);
@@ -1428,58 +2506,85 @@ impl HostReservation {
         }
     }
 
-    /// Restores recorded non-default (`!= PAGE_READWRITE`) Win32 protections
-    /// across `[start, end)` after a surviving view is remapped.
-    fn restore_range_protection_locked(
-        &self,
-        protections: &BTreeMap<u64, (u64, u32)>,
-        start: u64,
-        end: u64,
-    ) {
+    /// Applies `prot` to `[start, end)`, which must lie inside one live view,
+    /// and records it in `prot_table`. Returns whether the OS accepted it.
+    ///
+    /// The span stays invalidated while the call is in flight, so a thread that
+    /// already faulted on the new protection cannot match the old one and skip
+    /// its own change. It also stays that way if the call fails, so that the
+    /// next change is attempted instead of skipped.
+    ///
+    /// The caller holds `win_segments` exclusively, or shared together with the
+    /// stripes covering the span.
+    fn protect_span_locked(&self, start: u64, end: u64, prot: u32) -> bool {
         use windows_sys::Win32::System::Memory::VirtualProtect;
-        if start >= end {
-            return;
+
+        self.prot_table.invalidate_range_locked(start, end);
+        let mut old: u32 = 0;
+        // SAFETY: `[base + start, base + end)` lies inside a single live view.
+        let ok = unsafe {
+            VirtualProtect(
+                self.base.add(start as usize).cast(),
+                (end - start) as usize,
+                prot,
+                &raw mut old,
+            )
+        };
+        if ok != 0 {
+            self.prot_table.set_range_locked(start, end, prot);
         }
-        let first_key = protections
-            .range(..=start)
-            .next_back()
-            .map_or(start, |(&k, _)| k);
-        for (&p_start, &(p_end, prot)) in protections.range(first_key..end) {
-            if p_end <= start {
-                continue;
-            }
-            let sub_s = p_start.max(start);
-            let sub_e = p_end.min(end);
+        ok != 0
+    }
+
+    /// Gives `[start, end)` of a freshly mapped view its final protection
+    /// `prot`, where the OS currently has it at `current`.
+    ///
+    /// `current` is never recorded when it differs from `prot`: a concurrent
+    /// `reprotect_span` asking for `current` would skip its change, only for
+    /// `prot` to be applied afterward and stick.
+    fn settle_protection_locked(&self, start: u64, end: u64, current: u32, prot: u32) {
+        if current == prot {
+            self.prot_table.set_range_locked(start, end, prot);
+        } else {
+            self.protect_span_locked(start, end, prot);
+        }
+    }
+
+    /// Appends the recorded protections of `[start, end)` to `saved` and
+    /// invalidates the span, ahead of unmapping the view it lies in.
+    fn take_protections_locked(&self, start: u64, end: u64, saved: &mut SavedProtections) {
+        self.prot_table
+            .for_each_known_run(start, end, |run_s, run_e, prot| {
+                saved.push((run_s, run_e, prot));
+            });
+        self.prot_table.invalidate_range_locked(start, end);
+    }
+
+    /// Reapplies `saved` protections across `[start, end)` after a surviving
+    /// view is remapped as `PAGE_READWRITE`.
+    fn restore_protections_locked(&self, saved: &SavedProtections, start: u64, end: u64) {
+        use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+
+        for (run_s, run_e, prot) in saved.iter() {
+            let sub_s = run_s.max(start);
+            let sub_e = run_e.min(end);
             if sub_s < sub_e {
-                let mut old: u32 = 0;
-                // SAFETY: `[sub_s, sub_e)` lies inside a freshly remapped live view.
-                unsafe {
-                    VirtualProtect(
-                        self.base.add(sub_s as usize).cast(),
-                        (sub_e - sub_s) as usize,
-                        prot,
-                        &raw mut old,
-                    );
-                }
+                self.settle_protection_locked(sub_s, sub_e, PAGE_READWRITE, prot);
             }
         }
     }
 
     /// Unmaps all views overlapping `[req_start, req_end)`, preserving any
     /// surviving prefix/suffix of partially overlapped views along with all
-    /// per-page Win32 protections recorded in `state.protections`.
-    fn unmap_range_locked(
-        &self,
-        state: &mut WinMappingState,
-        req_start: u64,
-        req_end: u64,
-        clear_protections: bool,
-    ) {
+    /// their per-page Win32 protections recorded in `prot_table`.
+    fn unmap_range_locked(&self, state: &mut WinMappingState, req_start: u64, req_end: u64) {
         use windows_sys::Win32::System::Memory::{
-            MEM_PRESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_NOACCESS, PAGE_READWRITE,
-            UnmapViewOfFile2, VirtualProtect,
+            MEM_PRESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_NOACCESS, UnmapViewOfFile2,
+            VirtualProtect,
         };
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        self.prot_table.invalidate_range_locked(req_start, req_end);
 
         let first_key = state
             .segments
@@ -1494,6 +2599,7 @@ impl HostReservation {
             .collect();
 
         let mut survivors: Vec<(u64, u64, u64)> = Vec::new();
+        let mut saved = SavedProtections::new();
         let mut min_touched = req_start;
         let mut max_touched = req_end;
         let mut unmapped_any = false;
@@ -1563,6 +2669,15 @@ impl HostReservation {
             max_touched = max_touched.max(seg.end);
             state.segments.remove(&s);
 
+            if s < req_start {
+                self.take_protections_locked(s, req_start, &mut saved);
+                survivors.push((s, req_start, pa));
+            }
+            if seg.end > req_end {
+                self.take_protections_locked(req_end, seg.end, &mut saved);
+                survivors.push((req_end, seg.end, pa + (req_end - s)));
+            }
+
             // SAFETY: `base + s` is the exact base of a mapped view;
             // `MEM_PRESERVE_PLACEHOLDER` converts it back into a placeholder.
             unsafe {
@@ -1582,29 +2697,18 @@ impl HostReservation {
                     is_chunk: false,
                 },
             );
-
-            if s < req_start {
-                survivors.push((s, req_start, pa));
-            }
-            if seg.end > req_end {
-                survivors.push((req_end, seg.end, pa + (req_end - s)));
-            }
         }
 
         if unmapped_any {
             self.coalesce_around_locked(&mut state.segments, min_touched, max_touched);
             for (s, e, pa) in survivors {
                 if self
-                    .map_into_placeholder_locked(&mut state.segments, s, e, pa, PAGE_READWRITE)
+                    .map_into_placeholder_locked(&mut state.segments, s, e, pa)
                     .is_ok()
                 {
-                    self.restore_range_protection_locked(&state.protections, s, e);
+                    self.restore_protections_locked(&saved, s, e);
                 }
             }
-        }
-
-        if clear_protections {
-            state.set_protection(req_start, req_end, PAGE_READWRITE);
         }
     }
 
@@ -1650,7 +2754,6 @@ impl HostReservation {
     ) -> Result<(), ryujinx_horizon_common::Result> {
         use windows_sys::Win32::System::Memory::{
             MEM_PRESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_NOACCESS, UnmapViewOfFile2,
-            VirtualProtect,
         };
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -1686,13 +2789,14 @@ impl HostReservation {
         let prot = win_prot_of(permission);
 
         {
-            let mut state = self.win_segments.lock().expect("win_segments poisoned");
+            let mut state = self.win_segments.write();
 
             // Plan all existing chunks and new `64 KiB..=1 MiB` chunks needed to
-            // cover `[va, va_end)`, clamping preferred `1 MiB` slots to
-            // surrounding `64 KiB`-aligned placeholder boundaries.
-            let mut chunks_to_create: Vec<(u64, u64)> = Vec::new();
-            let mut covered_chunks: Vec<(u64, u64)> = Vec::new();
+            // cover `[va, va_end)` on the stack (zero heap alloc for <= 4 chunks),
+            // clamping preferred `1 MiB` slots to surrounding `64 KiB`-aligned
+            // placeholder boundaries.
+            let mut chunks_to_create: SpanList<(u64, u64), 4> = SpanList::new();
+            let mut covered_chunks: SpanList<(u64, u64), 4> = SpanList::new();
             let mut cursor = va;
             while cursor < va_end {
                 if let Some((cva, chunk)) = state.find_chunk(cursor) {
@@ -1758,14 +2862,14 @@ impl HostReservation {
             }
 
             // Materialize any missing chunk(s).
-            let mut newly_created: Vec<u64> = Vec::with_capacity(chunks_to_create.len());
-            for &(c_start, c_size) in &chunks_to_create {
+            let mut newly_created: SpanList<u64, 4> = SpanList::new();
+            for (c_start, c_size) in chunks_to_create.iter() {
                 if self
                     .map_chunk_placeholder_locked(&mut state, c_start, c_size)
                     .is_none()
                 {
                     // Roll back any newly-created empty chunks before falling back.
-                    for cva in newly_created {
+                    for cva in newly_created.iter() {
                         if let Some(c) = state.chunks.remove(&cva) {
                             state.segments.remove(&cva);
                             // SAFETY: `base + cva` is the newly created chunk view.
@@ -1798,44 +2902,51 @@ impl HostReservation {
             }
 
             // Flip protections on the live sub-range(s) inside the chunk(s).
-            for &(c_start, c_end) in &covered_chunks {
+            for (c_start, c_end) in covered_chunks.iter() {
                 let sub_s = va.max(c_start);
                 let sub_e = va_end.min(c_end);
-                if prot != PAGE_NOACCESS {
-                    let mut old: u32 = 0;
-                    // SAFETY: `[base + sub_s, base + sub_e)` lies inside the committed chunk.
-                    unsafe {
-                        VirtualProtect(
-                            self.base.add(sub_s as usize).cast(),
-                            (sub_e - sub_s) as usize,
-                            prot,
-                            &raw mut old,
-                        );
-                    }
-                }
-                state.set_protection(sub_s, sub_e, prot);
+                self.settle_protection_locked(sub_s, sub_e, PAGE_NOACCESS, prot);
             }
 
-            // Record live bits, `kpa_to_host`, and lock-free page tables.
+            // Record live bits, `kpa_to_host`, and lock-free page tables with
+            // hoisted per-chunk `BTreeMap` lookup (one lookup per chunk instead
+            // of one per 4 KiB page).
             let _table_guard = self.map_write_lock.lock().expect("map_write_lock poisoned");
+            let WinMappingState {
+                chunks,
+                kpa_to_host,
+                ..
+            } = &mut *state;
             let mut cur_va = va;
             for node in page_list.nodes() {
-                for i in 0..node.pages_count {
-                    let kpa = node.address + i * PAGE_SIZE;
-                    let host_pa = {
-                        let (cva, chunk) = state
-                            .find_chunk_mut(cur_va)
-                            .expect("chunk materialized for cur_va");
-                        let idx = ((cur_va - cva) / PAGE_SIZE) as usize;
-                        chunk.set_live(idx);
-                        chunk.host_pa_base + (idx as u64) * PAGE_SIZE
-                    };
-                    state.kpa_to_host.insert(kpa, (host_pa, 1));
-                    let va_page = (cur_va / PAGE_SIZE) as usize;
-                    self.backing_table.set_page_locked(va_page, host_pa);
-                    self.kpa_table.set_page_locked(va_page, kpa);
-                    cur_va += PAGE_SIZE;
+                let mut rem = node.pages_count;
+                let mut kpa = node.address;
+                while rem > 0 {
+                    let (&cva, chunk) = chunks
+                        .range_mut(..=cur_va)
+                        .next_back()
+                        .filter(|(&cva, c)| cur_va < cva + c.size)
+                        .expect("chunk materialized for cur_va");
+                    let chunk_end = cva + chunk.size;
+                    let pages_in_chunk = ((chunk_end - cur_va) / PAGE_SIZE).min(rem);
+                    let start_idx = ((cur_va - cva) / PAGE_SIZE) as usize;
+                    let mut host_pa = chunk.host_pa_base + (start_idx as u64) * PAGE_SIZE;
+                    let base_va_page = (cur_va / PAGE_SIZE) as usize;
+                    for p in 0..pages_in_chunk as usize {
+                        let va_page = base_va_page + p;
+                        chunk.set_live(start_idx + p);
+                        kpa_to_host.insert(kpa, (host_pa, 1));
+                        self.backing_table.set_page_locked(va_page, host_pa);
+                        self.kpa_table.set_page_locked(va_page, kpa);
+                        kpa += PAGE_SIZE;
+                        host_pa += PAGE_SIZE;
+                    }
+                    cur_va += pages_in_chunk * PAGE_SIZE;
+                    rem -= pages_in_chunk;
                 }
+            }
+            if total_len > 0 {
+                self.cpu_remap_gen.fetch_add(1, Ordering::Release);
             }
         }
 
@@ -1852,6 +2963,8 @@ impl HostReservation {
         page_list: &KPageList,
         permission: KMemoryPermission,
     ) -> Result<(), ryujinx_horizon_common::Result> {
+        use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+
         let total_pages: u64 = page_list.nodes().iter().map(|n| n.pages_count).sum();
         if total_pages == 0 {
             return Ok(());
@@ -1860,7 +2973,7 @@ impl HostReservation {
         let prot = win_prot_of(permission);
 
         {
-            let mut state = self.win_segments.lock().expect("win_segments poisoned");
+            let mut state = self.win_segments.write();
 
             // Demote any chunk overlapping `[va, va + total_len)` into standalone
             // views before replacing pages.
@@ -1878,10 +2991,13 @@ impl HostReservation {
                         overwritten.push((host_pa, old_kpa, false));
                     }
                 }
+                if !overwritten.is_empty() {
+                    self.cpu_remap_gen.fetch_add(1, Ordering::Release);
+                }
             }
             if !overwritten.is_empty() {
                 self.release_kpa_refs_locked(&mut state, &overwritten);
-                self.unmap_range_locked(&mut state, va, va + total_len, true);
+                self.unmap_range_locked(&mut state, va, va + total_len);
                 for &(host_pa, _, _) in &overwritten {
                     state.dec_chunk_ext_ref(host_pa);
                 }
@@ -1921,17 +3037,16 @@ impl HostReservation {
             }
 
             for (mapped_runs, &(run_va, run_end, run_host_pa)) in runs.iter().enumerate() {
-                self.unmap_range_locked(&mut state, run_va, run_end, false);
+                self.unmap_range_locked(&mut state, run_va, run_end);
                 if let Err(err) = self.map_into_placeholder_locked(
                     &mut state.segments,
                     run_va,
                     run_end,
                     run_host_pa,
-                    prot,
                 ) {
                     // Roll back partially installed views and refcount bumps.
                     for &(prev_va, prev_end, _) in &runs[..mapped_runs] {
-                        self.unmap_range_locked(&mut state, prev_va, prev_end, true);
+                        self.unmap_range_locked(&mut state, prev_va, prev_end);
                     }
                     for (kpa, hpa) in bumped_kpas {
                         if let Some((_, refcnt)) = state.kpa_to_host.get_mut(&kpa) {
@@ -1941,7 +3056,7 @@ impl HostReservation {
                     }
                     return Err(err);
                 }
-                state.set_protection(run_va, run_end, prot);
+                self.settle_protection_locked(run_va, run_end, PAGE_READWRITE, prot);
             }
 
             let _table_guard = self.map_write_lock.lock().expect("map_write_lock poisoned");
@@ -1950,6 +3065,7 @@ impl HostReservation {
                 self.backing_table.set_page_locked(va_page, host_pa);
                 self.kpa_table.set_page_locked(va_page, kpa);
             }
+            self.cpu_remap_gen.fetch_add(1, Ordering::Release);
         }
 
         self.notify_mapping(va, total_len, true);
@@ -1967,7 +3083,7 @@ impl HostReservation {
         let end = va + byte_len;
         let mut freed = KPageList::new();
         {
-            let mut state = self.win_segments.lock().expect("win_segments poisoned");
+            let mut state = self.win_segments.write();
             let mut removed: Vec<(u64, Option<u64>, bool)> = Vec::new();
             {
                 let _table_guard = self.map_write_lock.lock().expect("map_write_lock poisoned");
@@ -1986,9 +3102,10 @@ impl HostReservation {
                         removed.push((host_pa, old_kpa, in_chunk));
                     }
                 }
+                self.cpu_remap_gen.fetch_add(1, Ordering::Release);
             }
             self.release_kpa_refs_locked(&mut state, &removed);
-            self.unmap_range_locked(&mut state, va, end, true);
+            self.unmap_range_locked(&mut state, va, end);
             for &(host_pa, _, in_chunk) in &removed {
                 if !in_chunk {
                     state.dec_chunk_ext_ref(host_pa);
@@ -2011,94 +3128,134 @@ impl HostReservation {
     /// Changes the Win32 protection of all mapped views intersecting the
     /// page-aligned span covering `[va, va + len)`. Unmapped holes inside
     /// `1 MiB` `WinChunk` views always remain `PAGE_NOACCESS`.
-    fn reprotect_span(&self, va: u64, len: usize, prot: u32) {
-        use windows_sys::Win32::System::Memory::VirtualProtect;
-
-        if len == 0 {
-            return;
+    ///
+    /// Runs that already carry `prot` are skipped. Returns whether any
+    /// protection was changed.
+    ///
+    /// Guest write faults and GPU reprotect batches both land here, so calls for
+    /// different `1 MiB` slots run in parallel, and a call that would change
+    /// nothing returns without taking a lock. A page only matches the table
+    /// before a concurrent change to it starts or after it finished, so skipping
+    /// it has the same effect on that page as running before or after the change.
+    #[allow(clippy::significant_drop_tightening)]
+    fn reprotect_span(&self, va: u64, len: usize, prot: u32) -> bool {
+        let Some((req_start, req_end)) = self.page_span(va, len) else {
+            return false;
+        };
+        if self.prot_table.is_range_prot(req_start, req_end, prot) {
+            return false;
         }
-        let req_start = va & !(PAGE_SIZE - 1);
-        let req_end = va
-            .saturating_add(len as u64)
-            .saturating_add(PAGE_SIZE - 1)
-            .min(self.size as u64)
-            & !(PAGE_SIZE - 1);
-        if req_start >= req_end {
-            return;
-        }
 
-        let mut state = self.win_segments.lock().expect("win_segments poisoned");
-        let first_key = state
-            .segments
-            .range(..=req_start)
-            .next_back()
-            .map_or(req_start, |(&k, _)| k);
-        let mut applied = SpanList::<(u64, u64), 4>::new();
-        for (&s, seg) in state.segments.range(first_key..req_end) {
-            if seg.backing_pa.is_none() || seg.end <= req_start {
-                continue;
-            }
-            let sub_s = s.max(req_start);
-            let sub_e = seg.end.min(req_end);
-            if sub_s >= sub_e {
-                continue;
-            }
-            if seg.is_chunk {
-                if let Some(chunk) = state.chunks.get(&s) {
-                    let lo = ((sub_s - s) / PAGE_SIZE) as usize;
-                    let hi = ((sub_e - s) / PAGE_SIZE) as usize;
-                    chunk.for_each_live_run(lo, hi, |r_lo, r_hi| {
-                        let run_s = s + (r_lo as u64) * PAGE_SIZE;
-                        let run_e = s + (r_hi as u64) * PAGE_SIZE;
-                        let mut old: u32 = 0;
-                        // SAFETY: `[base + run_s, base + run_e)` is a live sub-run in the chunk view.
-                        unsafe {
-                            VirtualProtect(
-                                self.base.add(run_s as usize).cast(),
-                                (run_e - run_s) as usize,
-                                prot,
-                                &raw mut old,
-                            );
+        let state = self.win_segments.read();
+        let _stripes = self.lock_prot_stripes(req_start, req_end);
+        let mut changed = false;
+        // Another thread may have finished the same change in the meantime, which
+        // leaves no differing runs. Bridge intermediate already-matching gaps up
+        // to `MAX_REPROTECT_BRIDGED_GAP_PAGES` (1 MiB) so coalesced
+        // `ReprotectBatch` spans execute as one `VirtualProtect` per mapped run
+        // while `WinChunk::for_each_live_run` still excludes unmapped holes.
+        self.prot_table.for_each_differing_run_bridged(
+            req_start,
+            req_end,
+            prot,
+            MAX_REPROTECT_BRIDGED_GAP_PAGES,
+            |run_start, run_end| {
+                let first_key = state
+                    .segments
+                    .range(..=run_start)
+                    .next_back()
+                    .map_or(run_start, |(&k, _)| k);
+                for (&s, seg) in state.segments.range(first_key..run_end) {
+                    let sub_s = s.max(run_start);
+                    let sub_e = seg.end.min(run_end);
+                    if seg.backing_pa.is_none() || sub_s >= sub_e {
+                        continue;
+                    }
+                    if !seg.is_chunk {
+                        if !self.prot_table.is_range_prot(sub_s, sub_e, prot) {
+                            REPROTECT_SYSCALLS.fetch_add(1, Ordering::Relaxed);
+                            changed |= self.protect_span_locked(sub_s, sub_e, prot);
                         }
-                        applied.push((run_s, run_e));
-                    });
+                    } else if let Some(chunk) = state.chunks.get(&s) {
+                        let lo = ((sub_s - s) / PAGE_SIZE) as usize;
+                        let hi = ((sub_e - s) / PAGE_SIZE) as usize;
+                        chunk.for_each_live_run(lo, hi, |r_lo, r_hi| {
+                            let c_start = s + (r_lo as u64) * PAGE_SIZE;
+                            let c_end = s + (r_hi as u64) * PAGE_SIZE;
+                            if !self.prot_table.is_range_prot(c_start, c_end, prot) {
+                                REPROTECT_SYSCALLS.fetch_add(1, Ordering::Relaxed);
+                                changed |= self.protect_span_locked(c_start, c_end, prot);
+                            }
+                        });
+                    }
                 }
-            } else {
-                let mut old: u32 = 0;
-                // SAFETY: `[sub_s, sub_e)` lies inside a single live view.
-                unsafe {
-                    VirtualProtect(
-                        self.base.add(sub_s as usize).cast(),
-                        (sub_e - sub_s) as usize,
-                        prot,
-                        &raw mut old,
-                    );
-                }
-                applied.push((sub_s, sub_e));
-            }
-        }
-        for (sub_s, sub_e) in applied.iter() {
-            state.set_protection(sub_s, sub_e, prot);
-        }
+            },
+        );
+        changed
     }
 }
 
 impl HostReservation {
+    /// Page-aligned span covering `[va, va + len)`, clipped to the reservation, or
+    /// `None` if that leaves nothing.
+    fn page_span(&self, va: u64, len: usize) -> Option<(u64, u64)> {
+        if len == 0 {
+            return None;
+        }
+        let start = va & !(PAGE_SIZE - 1);
+        let end = va
+            .saturating_add(len as u64)
+            .saturating_add(PAGE_SIZE - 1)
+            .min(self.size as u64)
+            & !(PAGE_SIZE - 1);
+        (start < end).then_some((start, end))
+    }
+
+    /// Locks every stripe covering the non-empty span `[start, end)`.
+    ///
+    /// Going through the stripes by index takes each at most once and always in
+    /// ascending order, so overlapping spans cannot deadlock.
+    fn lock_prot_stripes(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> [Option<parking_lot::MutexGuard<'_, ()>>; PROT_STRIPE_COUNT] {
+        let mask = prot_stripe_mask(start, end);
+        std::array::from_fn(|i| ((mask >> i) & 1 != 0).then(|| self.prot_stripes[i].lock()))
+    }
+
     /// Register an observer notified whenever guest virtual memory is mapped,
     /// unmapped, or reprotected by the kernel page table.
     fn register_mapping_observer(&self, observer: &Arc<MappingObserver>) {
+        if self
+            .primary_mapping_observer
+            .set(Arc::downgrade(observer))
+            .is_ok()
+        {
+            return;
+        }
         let mut observers = self
             .mapping_observers
             .lock()
             .expect("mapping_observers poisoned");
         observers.retain(|w| w.strong_count() > 0);
         observers.push(Arc::downgrade(observer));
+        drop(observers);
+        self.has_extra_mapping_observers
+            .store(true, Ordering::Release);
     }
 
     /// Notify registered observers of a mapping or permission change without
     /// holding any reservation lock (avoiding AB-BA inversions with
-    /// `MemoryTracking`).
+    /// `MemoryTracking`). Uses a lock-free `OnceLock` primary slot on the hot
+    /// path (zero mutex lock, zero heap allocation).
     fn notify_mapping(&self, va: u64, size: u64, mapped: bool) {
+        if let Some(obs) = self.primary_mapping_observer.get().and_then(Weak::upgrade) {
+            obs(va, size, mapped);
+        }
+        if !self.has_extra_mapping_observers.load(Ordering::Acquire) {
+            return;
+        }
         let live: Vec<Arc<MappingObserver>> = {
             let observers = self
                 .mapping_observers
@@ -2113,6 +3270,13 @@ impl HostReservation {
             obs(va, size, mapped);
         }
     }
+    /// Monotonic generation incremented after every `backing_table` map/unmap
+    /// mutation (`>= 1`).
+    #[inline]
+    fn cpu_remap_generation(&self) -> u64 {
+        self.cpu_remap_gen.load(Ordering::Acquire)
+    }
+
     /// JIT `NativeContext` memory base: guest VA `va` is reached at `base + va`.
     fn native_memory_base(&self) -> u64 {
         self.base as u64
@@ -2132,12 +3296,8 @@ impl HostReservation {
     fn get_physical_regions(&self, va: u64, pages_count: u64) -> KPageList {
         let mut list = KPageList::new();
         let base_page = (va / PAGE_SIZE) as usize;
-        #[cfg(windows)]
-        let table = &self.kpa_table;
-        #[cfg(not(windows))]
-        let table = &self.backing_table;
         for i in 0..pages_count as usize {
-            let pa = table.get_page(base_page + i);
+            let pa = self.kpa_table.get_page(base_page + i);
             if pa != UNMAPPED_PA {
                 list.add_range(pa, 1);
             }
@@ -2563,15 +3723,29 @@ impl HostReservation {
     /// is released before copying so a fault on a write-protected tracked page
     /// can safely enter `MemoryTracking::virtual_memory_event` without
     /// deadlocking.
+    #[inline]
     fn write_bytes(&self, va: u64, data: &[u8]) {
-        match self.snapshot_mapped_runs(va, data.len()) {
+        let len = data.len();
+        if len == 0 {
+            return;
+        }
+        let page_off = (va & (PAGE_SIZE - 1)) as usize;
+        if len <= PAGE - page_off {
+            if self.is_mapped(va) {
+                // SAFETY: `va`'s page is mapped within the reservation and
+                // `[va, va + len)` lies entirely within that single page.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), self.host_ptr(va), len);
+                }
+            }
+            return;
+        }
+        match self.snapshot_mapped_runs(va, len) {
             Ok(()) => {
-                if !data.is_empty() {
-                    // SAFETY: every page in `[va, va + data.len())` is mapped
-                    // within the reservation and `data` is disjoint.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(data.as_ptr(), self.host_ptr(va), data.len());
-                    }
+                // SAFETY: every page in `[va, va + len)` is mapped
+                // within the reservation and `data` is disjoint.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), self.host_ptr(va), len);
                 }
             }
             Err(runs) => {
@@ -2667,6 +3841,23 @@ impl GuestMemoryView {
         } else {
             Some(pa.wrapping_add(va & (PAGE_SIZE - 1)))
         }
+    }
+
+    /// Total OS page-protection syscalls (`mprotect` / `VirtualProtect`)
+    /// executed by [`Self::reprotect`] across the process (lock-free diagnostic
+    /// counter).
+    #[inline]
+    #[must_use]
+    pub fn reprotect_syscall_count() -> u64 {
+        REPROTECT_SYSCALLS.load(Ordering::Relaxed)
+    }
+
+    /// Monotonic generation incremented on every guest CPU VA -> DRAM mapping
+    /// mutation (`map`/`unmap`/`alias`). Always non-zero (`>= 1`).
+    #[inline]
+    #[must_use]
+    pub fn cpu_remap_generation(&self) -> u64 {
+        self.reservation.cpu_remap_generation()
     }
 
     /// Ensures `[backing_offset, backing_offset + len)` inside the linear DRAM
@@ -2834,7 +4025,16 @@ impl GuestMemoryView {
     /// the tracking handler, exactly like C# `MemoryTracking` calling
     /// `MemoryBlock.Reprotect`. `EXECUTE` is never granted -- JIT-compiled code
     /// does not live in the guest reservation.
-    pub fn reprotect(&self, va: u64, size: u64, permission: ryujinx_memory::MemoryPermission) {
+    ///
+    /// Returns whether any protection was changed. Unmapped pages and pages that
+    /// already carry `permission` are skipped.
+    #[allow(clippy::must_use_candidate)]
+    pub fn reprotect(
+        &self,
+        va: u64,
+        size: u64,
+        permission: ryujinx_memory::MemoryPermission,
+    ) -> bool {
         #[cfg(unix)]
         {
             use ryujinx_memory::MemoryPermission;
@@ -2849,13 +4049,13 @@ impl GuestMemoryView {
                 prot = libc::PROT_NONE;
             }
             self.reservation
-                .reprotect_span(va, usize::try_from(size).unwrap_or(usize::MAX), prot);
+                .reprotect_span(va, usize::try_from(size).unwrap_or(usize::MAX), prot)
         }
         #[cfg(windows)]
         {
             let prot = win_prot_of_mem_perm(permission);
             self.reservation
-                .reprotect_span(va, usize::try_from(size).unwrap_or(usize::MAX), prot);
+                .reprotect_span(va, usize::try_from(size).unwrap_or(usize::MAX), prot)
         }
     }
 }
@@ -2879,11 +4079,7 @@ impl Drop for HostReservation {
             };
             use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-            let segs = &self
-                .win_segments
-                .get_mut()
-                .expect("win_segments poisoned")
-                .segments;
+            let segs = &self.win_segments.get_mut().segments;
             let had_multiple = segs.len() > 1;
             for (&s, seg) in segs {
                 if seg.backing_pa.is_some() {
@@ -3180,6 +4376,14 @@ impl HostMappedAddressSpace {
         GuestMemoryView {
             reservation: Arc::clone(&self.reservation),
         }
+    }
+
+    /// Monotonic generation incremented on every guest CPU VA -> DRAM mapping
+    /// mutation (`map`/`unmap`/`alias`). Always non-zero (`>= 1`).
+    #[inline]
+    #[must_use]
+    pub fn cpu_remap_generation(&self) -> u64 {
+        self.reservation.cpu_remap_generation()
     }
 
     /// Create an independent host `PROT_READ | PROT_WRITE` `MAP_SHARED` alias
@@ -3529,6 +4733,24 @@ mod tests {
     use super::HostMappedAddressSpace;
     use armeilleure::memory::MemoryManager;
     use ryujinx_kernel::memory::{KMemoryPermission, PAGE_SIZE};
+
+    /// Host protections known to `AtomicProtTable`, and one it cannot represent.
+    #[cfg(unix)]
+    mod prot {
+        use super::super::HostProt;
+
+        pub const RW: HostProt = libc::PROT_READ | libc::PROT_WRITE;
+        pub const RO: HostProt = libc::PROT_READ;
+        pub const NONE: HostProt = libc::PROT_NONE;
+        pub const OTHER: HostProt = libc::PROT_READ | libc::PROT_EXEC;
+    }
+    #[cfg(windows)]
+    mod prot {
+        pub use windows_sys::Win32::System::Memory::{
+            PAGE_EXECUTE_READ as OTHER, PAGE_NOACCESS as NONE, PAGE_READONLY as RO,
+            PAGE_READWRITE as RW,
+        };
+    }
 
     #[test]
     fn maps_and_round_trips_shared_memory() {
@@ -4025,11 +5247,9 @@ mod tests {
         assert_eq!(ctx.get_v(7), idx);
     }
 
-    /// A protection change across more spans than fit inline must still apply to,
-    /// and be recorded for, every one of them.
     #[cfg(windows)]
     #[test]
-    fn protection_ledger_handles_more_spans_than_fit_inline() {
+    fn protection_table_lists_more_runs_than_fit_inline() {
         use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE};
 
         let mut list = super::SpanList::<(u64, u64), 4>::new();
@@ -4038,25 +5258,832 @@ mod tests {
         }
         assert!(list.iter().eq((0..9u64).map(|i| (i, i + 1))));
 
-        let mut state = super::WinMappingState::new(0x100_0000, 0, 0);
+        let table = super::AtomicProtTable::new(0x1000_0000);
+        let runs = |start, end| {
+            let mut runs = Vec::new();
+            table.for_each_known_run(start, end, |s, e, prot| runs.push((s, e, prot)));
+            runs
+        };
+        assert_eq!(runs(0, 0x1000_0000).len(), 0);
+
         // Ten isolated read-only pages, then one change covering all but the
         // outer two.
         for i in 0..10u64 {
-            state.set_protection(i * 0x2000, i * 0x2000 + 0x1000, PAGE_READONLY);
+            table.set_range_locked(i * 0x2000, i * 0x2000 + 0x1000, PAGE_READONLY);
         }
-        assert_eq!(state.protections.len(), 10);
-        state.set_protection(0x2000, 0x1_2000, PAGE_NOACCESS);
-        let ledger: Vec<_> = state.protections.iter().map(|(&s, &v)| (s, v)).collect();
+        assert_eq!(runs(0, 0x2_0000).len(), 10);
+        table.set_range_locked(0x2000, 0x1_2000, PAGE_NOACCESS);
         assert_eq!(
-            ledger,
+            runs(0, 0x2_0000),
             vec![
-                (0, (0x1000, PAGE_READONLY)),
-                (0x2000, (0x1_2000, PAGE_NOACCESS)),
-                (0x1_2000, (0x1_3000, PAGE_READONLY)),
+                (0, 0x1000, PAGE_READONLY),
+                (0x2000, 0x1_2000, PAGE_NOACCESS),
+                (0x1_2000, 0x1_3000, PAGE_READONLY),
             ]
         );
-        state.set_protection(0, 0x2_0000, PAGE_READWRITE);
-        assert!(state.protections.is_empty());
+        assert_eq!(
+            runs(0x3000, 0x5000),
+            vec![(0x3000, 0x5000, PAGE_NOACCESS)],
+            "runs are clipped to the queried span"
+        );
+        table.invalidate_range_locked(0, 0x2_0000);
+        assert_eq!(runs(0, 0x2_0000).len(), 0);
+
+        // One run across several words and the 128 MiB leaf boundary.
+        table.set_range_locked(0x7FB_F000, 0x804_1000, PAGE_READWRITE);
+        assert_eq!(
+            runs(0x700_0000, 0x900_0000),
+            vec![(0x7FB_F000, 0x804_1000, PAGE_READWRITE)]
+        );
+    }
+
+    #[test]
+    fn protection_table_answers_range_queries() {
+        let table = super::AtomicProtTable::new(0x100_0000);
+        // Unmapped pages match nothing, not even a protection the table cannot
+        // represent. Neither do pages past the end of the reservation.
+        for prot in [prot::RW, prot::RO, prot::NONE, prot::OTHER] {
+            assert!(!table.is_range_prot(0x0, 0x1000, prot));
+            assert!(!table.is_range_prot(0x4000_0000, 0x4000_1000, prot));
+        }
+
+        table.set_range_locked(0x0, 0x10_0000, prot::RW);
+        assert!(table.is_range_prot(0x0, 0x10_0000, prot::RW));
+        assert!(!table.is_range_prot(0x0, 0x10_1000, prot::RW));
+        assert!(!table.is_range_prot(0x0, 0x1000, prot::RO));
+
+        table.set_range_locked(0x2000, 0x6000, prot::RO);
+        // Inside, exact, and past either edge of the read-only interval.
+        assert!(table.is_range_prot(0x3000, 0x4000, prot::RO));
+        assert!(table.is_range_prot(0x2000, 0x6000, prot::RO));
+        assert!(!table.is_range_prot(0x1000, 0x3000, prot::RO));
+        assert!(!table.is_range_prot(0x5000, 0x7000, prot::RO));
+        assert!(!table.is_range_prot(0x3000, 0x4000, prot::NONE));
+
+        assert!(table.is_range_prot(0x0, 0x2000, prot::RW));
+        assert!(table.is_range_prot(0x6000, 0x8000, prot::RW));
+        assert!(!table.is_range_prot(0x0, 0x3000, prot::RW));
+        assert!(!table.is_range_prot(0x5000, 0x8000, prot::RW));
+        assert!(!table.is_range_prot(0x0, 0x10_0000, prot::RW));
+    }
+
+    #[test]
+    fn protection_table_lists_runs_that_differ() {
+        // Two leaves of 128 MiB each.
+        let table = super::AtomicProtTable::new(0x1000_0000);
+        let runs = |start, end, prot| {
+            let mut runs = Vec::new();
+            table.for_each_differing_run(start, end, prot, |s, e| runs.push((s, e)));
+            runs
+        };
+
+        // Unmapped pages differ from everything, as one run across words and
+        // leaves. An empty span has no runs, whatever its alignment.
+        for prot in [prot::RW, prot::RO, prot::NONE, prot::OTHER] {
+            assert_eq!(runs(0x1000, 0x900_1000, prot), [(0x1000, 0x900_1000)]);
+            assert_eq!(runs(0x3000, 0x3000, prot), []);
+            assert_eq!(runs(0x2_0000, 0x2_0000, prot), []);
+        }
+
+        // Matching pages have none, and all of them differ from another
+        // protection, including one the table cannot represent.
+        table.set_range_locked(0x0, 0x10_0000, prot::RW);
+        assert_eq!(runs(0x0, 0x10_0000, prot::RW), []);
+        assert_eq!(runs(0x1_F000, 0x2_1000, prot::RW), []);
+        for prot in [prot::RO, prot::NONE, prot::OTHER] {
+            assert_eq!(runs(0x1_F000, 0x4_1000, prot), [(0x1_F000, 0x4_1000)]);
+        }
+
+        // Neighbors carrying different protections form one run if none of them
+        // is the requested one: read-only, no access, then mixed.
+        table.set_range_locked(0x2000, 0x4000, prot::RO);
+        table.set_range_locked(0x4000, 0x5000, prot::NONE);
+        table.invalidate_range_locked(0x5000, 0x7000);
+        assert_eq!(runs(0x0, 0x10_0000, prot::RW), [(0x2000, 0x7000)]);
+        assert_eq!(
+            runs(0x0, 0x8000, prot::RO),
+            [(0x0, 0x2000), (0x4000, 0x8000)]
+        );
+        assert_eq!(
+            runs(0x0, 0x8000, prot::NONE),
+            [(0x0, 0x4000), (0x5000, 0x8000)]
+        );
+        // Clipped at both ends, down to single pages.
+        assert_eq!(runs(0x3000, 0x6000, prot::RW), [(0x3000, 0x6000)]);
+        assert_eq!(runs(0x3000, 0x6000, prot::RO), [(0x4000, 0x6000)]);
+        assert_eq!(runs(0x1000, 0x3000, prot::RW), [(0x2000, 0x3000)]);
+        assert_eq!(runs(0x6000, 0x7000, prot::RW), [(0x6000, 0x7000)]);
+        assert_eq!(runs(0x7000, 0x8000, prot::RW), []);
+
+        // Runs that touch, cross and fill 128 KiB words.
+        table.set_range_locked(0x0, 0x10_0000, prot::RW);
+        table.set_range_locked(0x1_F000, 0x2_0000, prot::RO);
+        table.set_range_locked(0x3_F000, 0x4_1000, prot::RO);
+        table.set_range_locked(0x6_0000, 0x8_0000, prot::RO);
+        assert_eq!(
+            runs(0x0, 0x10_0000, prot::RW),
+            [
+                (0x1_F000, 0x2_0000),
+                (0x3_F000, 0x4_1000),
+                (0x6_0000, 0x8_0000)
+            ]
+        );
+        assert_eq!(
+            runs(0x0, 0x10_0000, prot::RO),
+            [
+                (0x0, 0x1_F000),
+                (0x2_0000, 0x3_F000),
+                (0x4_1000, 0x6_0000),
+                (0x8_0000, 0x10_0000)
+            ]
+        );
+
+        // The 128 MiB leaf boundary, and pages past the end of the table.
+        table.set_range_locked(0x7F0_0000, 0x810_0000, prot::RW);
+        table.set_range_locked(0x7FF_F000, 0x800_1000, prot::RO);
+        assert_eq!(
+            runs(0x7F0_0000, 0x810_0000, prot::RW),
+            [(0x7FF_F000, 0x800_1000)]
+        );
+        assert_eq!(
+            runs(0x4000_0000, 0x4000_2000, prot::RW),
+            [(0x4000_0000, 0x4000_2000)]
+        );
+    }
+
+    #[test]
+    fn protection_table_bridged_runs_merge_small_gaps_and_split_large_ones() {
+        let table = super::AtomicProtTable::new(0x100_0000);
+        let bridged = |start, end, prot, max_gap| {
+            let mut runs = Vec::new();
+            table.for_each_differing_run_bridged(start, end, prot, max_gap, |s, e| {
+                runs.push((s, e));
+            });
+            runs
+        };
+
+        // Start with 4 MiB already carrying `prot::NONE`.
+        table.set_range_locked(0x0, 0x40_0000, prot::NONE);
+        assert_eq!(bridged(0x0, 0x40_0000, prot::NONE, 256), []);
+
+        // Differing pages at page 4 (`0x4000`), page 10 (`0xA000`, gap = 5 pages),
+        // and page 18 (`0x1_2000`, gap = 7 pages), with leading matching pages
+        // `[0..4)` and trailing matching pages `[19..64)`.
+        table.set_range_locked(0x4000, 0x5000, prot::RO);
+        table.set_range_locked(0xA000, 0xB000, prot::RW);
+        table.set_range_locked(0x1_2000, 0x1_3000, prot::RO);
+
+        // `max_gap == 0` reproduces exact unbridged runs and trims both ends.
+        assert_eq!(
+            bridged(0x0, 0x4_0000, prot::NONE, 0),
+            [(0x4000, 0x5000), (0xA000, 0xB000), (0x1_2000, 0x1_3000)]
+        );
+
+        // `max_gap == 5` bridges the 5-page gap `[5..10)` into one run, splits
+        // on the 7-page gap `[11..18)`, and trims leading/trailing matching pages.
+        assert_eq!(
+            bridged(0x0, 0x4_0000, prot::NONE, 5),
+            [(0x4000, 0xB000), (0x1_2000, 0x1_3000)]
+        );
+
+        // `max_gap == 7` bridges both gaps into a single `[0x4000, 0x1_3000)` run.
+        assert_eq!(bridged(0x0, 0x4_0000, prot::NONE, 7), [(0x4000, 0x1_3000)]);
+
+        // Multi-word boundary test: two differing pages separated by exactly 256
+        // matching pages (`0x10_0000` bytes = 8 full 128 KiB words) merge into
+        // one run, while 257 matching pages split cleanly into two runs.
+        table.set_range_locked(0x0, 0x40_0000, prot::NONE);
+        table.set_range_locked(0x1_0000, 0x1_1000, prot::RW);
+        table.set_range_locked(0x11_1000, 0x11_2000, prot::RW); // gap = 256 pages
+        assert_eq!(
+            bridged(0x0, 0x40_0000, prot::NONE, 256),
+            [(0x1_0000, 0x11_2000)]
+        );
+
+        table.set_range_locked(0x11_1000, 0x11_2000, prot::NONE);
+        table.set_range_locked(0x11_2000, 0x11_3000, prot::RW); // gap = 257 pages
+        assert_eq!(
+            bridged(0x0, 0x40_0000, prot::NONE, 256),
+            [(0x1_0000, 0x1_1000), (0x11_2000, 0x11_3000)]
+        );
+    }
+
+    /// Compares against a page-by-page model, applying every reported run while
+    /// it is being reported, as `reprotect_span` does.
+    #[test]
+    fn protection_table_differing_runs_match_a_page_model() {
+        const PAGES: u64 = 0x100;
+
+        let table = super::AtomicProtTable::new((PAGES * PAGE_SIZE) as usize);
+        let mut model = [None; PAGES as usize];
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut random = |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        for _ in 0..4000 {
+            let first = random(PAGES);
+            let end = first + 1 + random((PAGES - first).min(70));
+            let (start_va, end_va) = (first * PAGE_SIZE, end * PAGE_SIZE);
+            if random(4) == 0 {
+                table.invalidate_range_locked(start_va, end_va);
+                model[first as usize..end as usize].fill(None);
+                continue;
+            }
+
+            let prot = [prot::RW, prot::RO, prot::NONE][random(3) as usize];
+            let mut expected: Vec<(u64, u64)> = Vec::new();
+            for page in (first..end).filter(|&page| model[page as usize] != Some(prot)) {
+                let va = page * PAGE_SIZE;
+                match expected.last_mut() {
+                    Some(last) if last.1 == va => last.1 += PAGE_SIZE,
+                    _ => expected.push((va, va + PAGE_SIZE)),
+                }
+            }
+            assert_eq!(
+                table.is_range_prot(start_va, end_va, prot),
+                expected.is_empty()
+            );
+
+            let mut runs = Vec::new();
+            table.for_each_differing_run(start_va, end_va, prot, |s, e| {
+                table.invalidate_range_locked(s, e);
+                table.set_range_locked(s, e, prot);
+                runs.push((s, e));
+            });
+            assert_eq!(runs, expected);
+            assert!(table.is_range_prot(start_va, end_va, prot));
+            model[first as usize..end as usize].fill(Some(prot));
+        }
+    }
+
+    #[test]
+    fn protection_stripes_cover_each_touched_slot_once() {
+        use super::prot_stripe_mask;
+
+        assert_eq!(prot_stripe_mask(0x0, 0x1000), 1);
+        assert_eq!(prot_stripe_mask(0xF_F000, 0x10_0000), 1);
+        assert_eq!(prot_stripe_mask(0xF_F000, 0x10_1000), 0b11);
+        // Slot 64 shares its stripe with slot 0.
+        assert_eq!(prot_stripe_mask(63 << 20, 65 << 20), 1 << 63 | 1);
+        assert_eq!(prot_stripe_mask(5 << 20, 68 << 20), !(1 << 4));
+        assert_eq!(prot_stripe_mask(5 << 20, 69 << 20), u64::MAX);
+        assert_eq!(prot_stripe_mask(0x1000, 1 << 40), u64::MAX);
+    }
+
+    /// Host protection of the page at guest address `va`.
+    #[cfg(target_os = "macos")]
+    fn os_protection(space: &HostMappedAddressSpace, va: u64) -> super::HostProt {
+        #[repr(C)]
+        #[derive(Default)]
+        struct VmRegionBasicInfo64 {
+            protection: i32,
+            max_protection: i32,
+            inheritance: u32,
+            shared: u32,
+            reserved: u32,
+            offset: u64,
+            behavior: i32,
+            user_wired_count: u16,
+        }
+        unsafe extern "C" {
+            static mach_task_self_: u32;
+            fn mach_vm_region(
+                target_task: u32,
+                address: *mut u64,
+                size: *mut u64,
+                flavor: i32,
+                info: *mut VmRegionBasicInfo64,
+                info_cnt: *mut u32,
+                object_name: *mut u32,
+            ) -> i32;
+        }
+        const VM_REGION_BASIC_INFO_64: i32 = 9;
+        const VM_REGION_BASIC_INFO_COUNT_64: u32 = 9;
+        const VM_PROT_READ: i32 = 1;
+        const VM_PROT_WRITE: i32 = 2;
+
+        let target = space.native_memory_base() + va;
+        let mut address = target;
+        let mut size: u64 = 0;
+        let mut info = VmRegionBasicInfo64::default();
+        let mut count = VM_REGION_BASIC_INFO_COUNT_64;
+        let mut object_name: u32 = 0;
+        // SAFETY: queries the Mach VM map of the current task for `target`.
+        let kr = unsafe {
+            mach_vm_region(
+                mach_task_self_,
+                &raw mut address,
+                &raw mut size,
+                VM_REGION_BASIC_INFO_64,
+                &raw mut info,
+                &raw mut count,
+                &raw mut object_name,
+            )
+        };
+        assert_eq!(kr, 0, "mach_vm_region failed for {va:#x} (kr={kr})");
+        assert!(
+            (address..address.saturating_add(size)).contains(&target),
+            "{va:#x} is not in the macOS VM map"
+        );
+        match (
+            info.protection & VM_PROT_READ != 0,
+            info.protection & VM_PROT_WRITE != 0,
+        ) {
+            (true, true) => prot::RW,
+            (true, false) => prot::RO,
+            (false, false) => prot::NONE,
+            _ => panic!(
+                "unexpected macOS protection {:#x} at {va:#x}",
+                info.protection
+            ),
+        }
+    }
+
+    /// Host protection of the page at guest address `va`.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn os_protection(space: &HostMappedAddressSpace, va: u64) -> super::HostProt {
+        let address = space.native_memory_base() + va;
+        let maps = std::fs::read_to_string("/proc/self/maps").expect("read memory map");
+        for line in maps.lines() {
+            // "7f0000000000-7f0000001000 rw-s 00000000 00:01 1024 /memfd:..."
+            let (range, rest) = line.split_once(' ').expect("address range");
+            let (start, end) = range.split_once('-').expect("range bounds");
+            let bound = |hex| u64::from_str_radix(hex, 16).expect("hexadecimal address");
+            if (bound(start)..bound(end)).contains(&address) {
+                return match &rest[..3] {
+                    "rw-" => prot::RW,
+                    "r--" => prot::RO,
+                    "---" => prot::NONE,
+                    other => panic!("unexpected protection {other} at {va:#x}"),
+                };
+            }
+        }
+        panic!("{va:#x} is not in the memory map");
+    }
+
+    /// Host protection of the page at guest address `va`.
+    #[cfg(windows)]
+    fn os_protection(space: &HostMappedAddressSpace, va: u64) -> super::HostProt {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+
+        let mut info = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::zeroed();
+        let size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
+        // SAFETY: `VirtualQuery` only inspects the address, and `info` has room
+        // for the `size` bytes it writes. All-zero is a valid value of it.
+        unsafe {
+            let address = space.reservation.base.add(va as usize);
+            assert_ne!(VirtualQuery(address.cast(), info.as_mut_ptr(), size), 0);
+            info.assume_init().Protect
+        }
+    }
+
+    /// Host protection recorded for the page at guest address `va`, if any.
+    fn table_protection(space: &HostMappedAddressSpace, va: u64) -> Option<super::HostProt> {
+        let table = &space.reservation.prot_table;
+        [prot::RW, prot::RO, prot::NONE]
+            .into_iter()
+            .find(|&prot| table.is_range_prot(va, va + PAGE_SIZE, prot))
+    }
+
+    /// The lock that keeps the views of `reservation` in place.
+    #[cfg(unix)]
+    const fn mapping_lock(
+        reservation: &super::HostReservation,
+    ) -> &parking_lot::RwLock<super::UnixMappingState> {
+        &reservation.unix_mappings
+    }
+
+    /// The lock that keeps the views of `reservation` in place.
+    #[cfg(windows)]
+    const fn mapping_lock(
+        reservation: &super::HostReservation,
+    ) -> &parking_lot::RwLock<super::WinMappingState> {
+        &reservation.win_segments
+    }
+
+    /// Maps `len` bytes of fresh physical memory at `va`, backed by `pa`.
+    fn map_fresh_range(space: &mut HostMappedAddressSpace, va: u64, pa: u64, len: u64) {
+        let mut pages = super::KPageList::new();
+        pages.add_range(pa, len / PAGE_SIZE);
+        space
+            .page_table_mut()
+            .map_physical_memory(va, len, &pages)
+            .expect("map physical memory");
+    }
+
+    #[test]
+    fn reprotect_span_fast_skips_already_protected_pages_lock_free() {
+        use ryujinx_memory::MemoryPermission;
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        use std::time::Duration;
+
+        let mut space = HostMappedAddressSpace::new(4);
+        // One view (a chunk on Windows), with two read-only and two read-write
+        // pages.
+        let va = (space.page_table().layout().alias_region_start + 0x10_0000) & !0xF_FFFF;
+        map_fresh_range(&mut space, va, 0x8400_0000, 4 * PAGE_SIZE);
+        let view = space.memory_view();
+        assert!(view.reprotect(va, 2 * PAGE_SIZE, MemoryPermission::READ));
+
+        // Hold every lock a protection change could wait for.
+        let mappings = mapping_lock(&space.reservation).write();
+        let stripes: Vec<_> = space
+            .reservation
+            .prot_stripes
+            .iter()
+            .map(parking_lot::Mutex::lock)
+            .collect();
+
+        let (results, received) = channel();
+        std::thread::spawn(move || {
+            for (offset, permission) in [
+                (0, MemoryPermission::READ),
+                (2 * PAGE_SIZE, MemoryPermission::READ_WRITE),
+                // This one changes something, so it has to wait.
+                (0, MemoryPermission::READ_WRITE),
+            ] {
+                let changed = view.reprotect(va + offset, 2 * PAGE_SIZE, permission);
+                results.send(changed).expect("send result");
+            }
+        });
+        for _ in 0..2 {
+            assert_eq!(received.recv_timeout(Duration::from_secs(30)), Ok(false));
+        }
+        assert_eq!(
+            received.recv_timeout(Duration::from_millis(100)),
+            Err(RecvTimeoutError::Timeout)
+        );
+
+        drop(stripes);
+        drop(mappings);
+        assert_eq!(received.recv_timeout(Duration::from_secs(30)), Ok(true));
+    }
+
+    #[test]
+    fn reprotect_span_updates_atomic_prot_table_across_multi_stripe_boundary() {
+        use ryujinx_memory::MemoryPermission;
+
+        const LEN: u64 = 0x10_0000;
+
+        let mut space = HostMappedAddressSpace::new(4);
+        let base = space.page_table().layout().alias_region_start;
+        // Centered on a 64 MiB boundary, where stripe 63 is followed by stripe 0,
+        // once as a standalone view and once as chunk views, which only Windows
+        // tells apart.
+        let standalone = (base + 0x400_0000).next_multiple_of(0x400_0000) - LEN / 2;
+        let chunks = standalone + 0x400_0000;
+        map_fresh_range(&mut space, standalone, 0x8400_0000, LEN);
+        map_fresh_range(&mut space, chunks, 0x8500_1000, LEN);
+        #[cfg(windows)]
+        assert_eq!(space.reservation.win_segments.read().chunks.len(), 2);
+
+        for va in [standalone, chunks] {
+            let boundary = va + LEN / 2;
+            assert_eq!((boundary >> 20) & 63, 0);
+            let view = space.memory_view();
+
+            let (start, end) = (boundary - 3 * PAGE_SIZE, boundary + 2 * PAGE_SIZE);
+            assert!(view.reprotect(start, end - start, MemoryPermission::READ));
+            assert!(!view.reprotect(start, end - start, MemoryPermission::READ));
+            for page in (start - PAGE_SIZE..=end).step_by(PAGE_SIZE as usize) {
+                let expected = if (start..end).contains(&page) {
+                    prot::RO
+                } else {
+                    prot::RW
+                };
+                assert_eq!(table_protection(&space, page), Some(expected));
+                assert_eq!(os_protection(&space, page), expected);
+            }
+
+            // Overlapping changes from several threads neither deadlock nor leave
+            // the table and the OS disagreeing.
+            std::thread::scope(|scope| {
+                for thread in 0..4u64 {
+                    let view = space.memory_view();
+                    scope.spawn(move || {
+                        for i in 0..200 {
+                            let first = (thread * 37 + i * 13) % 200;
+                            let permission = if (thread + i) % 2 == 0 {
+                                MemoryPermission::READ
+                            } else {
+                                MemoryPermission::READ_WRITE
+                            };
+                            view.reprotect(
+                                va + first * PAGE_SIZE,
+                                (1 + i % 56) * PAGE_SIZE,
+                                permission,
+                            );
+                        }
+                    });
+                }
+            });
+            for page in (va..va + LEN).step_by(PAGE_SIZE as usize) {
+                assert_eq!(
+                    table_protection(&space, page),
+                    Some(os_protection(&space, page))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn map_and_unmap_invalidate_atomic_prot_table() {
+        use ryujinx_memory::MemoryPermission;
+
+        let mut space = HostMappedAddressSpace::new(4);
+        let standalone = (space.page_table().layout().alias_region_start + 0x10_0000) & !0xF_FFFF;
+        let chunk = standalone + 0x20_0000;
+        let check = |space: &HostMappedAddressSpace, va: u64, prot: super::HostProt| {
+            assert_eq!(table_protection(space, va), Some(prot), "table at {va:#x}");
+            assert_eq!(os_protection(space, va), prot, "OS at {va:#x}");
+        };
+
+        for (va, pa, len) in [
+            (standalone, 0x8400_0000, 0x10_0000),
+            (chunk, 0x8500_0000, 0x1_0000),
+        ] {
+            assert_eq!(table_protection(&space, va), None);
+            map_fresh_range(&mut space, va, pa, len);
+            check(&space, va, prot::RW);
+            check(&space, va + len - PAGE_SIZE, prot::RW);
+            assert_eq!(table_protection(&space, va + len), None);
+
+            let view = space.memory_view();
+            assert!(view.reprotect(va, 8 * PAGE_SIZE, MemoryPermission::READ));
+
+            // Unmapping pages in the middle keeps the protection of the others,
+            // even though Windows has to map a standalone view anew for them.
+            space
+                .page_table_mut()
+                .unmap_physical_memory(va + 3 * PAGE_SIZE, 2 * PAGE_SIZE)
+                .expect("unmap two pages");
+            for page in 0..9 {
+                let page_va = va + page * PAGE_SIZE;
+                match page {
+                    3 | 4 => assert_eq!(table_protection(&space, page_va), None),
+                    8 => check(&space, page_va, prot::RW),
+                    _ => check(&space, page_va, prot::RO),
+                }
+            }
+            assert!(!view.reprotect(va, 8 * PAGE_SIZE, MemoryPermission::READ));
+
+            // Pages mapped in their place start out writable, so protecting them
+            // must not be skipped over what was there before.
+            map_fresh_range(
+                &mut space,
+                va + 3 * PAGE_SIZE,
+                pa + 0x20_3000,
+                2 * PAGE_SIZE,
+            );
+            check(&space, va + 3 * PAGE_SIZE, prot::RW);
+            check(&space, va + 4 * PAGE_SIZE, prot::RW);
+            assert!(view.reprotect(va, 8 * PAGE_SIZE, MemoryPermission::READ));
+            check(&space, va + 3 * PAGE_SIZE, prot::RO);
+        }
+
+        // Mapping over part of a view replaces just that part. On Windows it
+        // splits a chunk into standalone views.
+        let mut page = super::KPageList::new();
+        page.add_range(0x8600_6000, 1);
+        space
+            .reservation
+            .map(
+                chunk + 6 * PAGE_SIZE,
+                &page,
+                KMemoryPermission::READ_AND_WRITE,
+            )
+            .expect("map over a chunk page");
+        #[cfg(windows)]
+        assert!(space.reservation.win_segments.read().chunks.is_empty());
+        check(&space, chunk + 5 * PAGE_SIZE, prot::RO);
+        check(&space, chunk + 6 * PAGE_SIZE, prot::RW);
+        check(&space, chunk + 7 * PAGE_SIZE, prot::RO);
+        check(&space, chunk + 8 * PAGE_SIZE, prot::RW);
+
+        for (va, pages) in [(standalone, 0x100), (chunk, 0x10)] {
+            space.reservation.unmap(va, pages);
+            for page in 0..pages {
+                assert_eq!(table_protection(&space, va + page * PAGE_SIZE), None);
+            }
+        }
+    }
+
+    /// Unmapping part of a view on Windows briefly maps the rest of it read-write
+    /// before restoring its protection. A change made meanwhile must still take
+    /// effect there, and on Unix must survive updates to neighboring table entries.
+    #[test]
+    fn reprotect_is_not_lost_to_concurrent_unmap_of_the_same_view() {
+        use ryujinx_memory::MemoryPermission;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut space = HostMappedAddressSpace::new(4);
+        let va = (space.page_table().layout().alias_region_start + 0x10_0000) & !0xF_FFFF;
+        map_fresh_range(&mut space, va, 0x8400_0000, 0x10_0000);
+        let view = space.memory_view();
+        let reservation = &*space.reservation;
+
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for page in (1..0x100).rev() {
+                    reservation.unmap(va + page * PAGE_SIZE, 1);
+                }
+                done.store(true, Ordering::Release);
+            });
+            while !done.load(Ordering::Acquire) {
+                for (permission, prot) in [
+                    (MemoryPermission::READ, prot::RO),
+                    (MemoryPermission::READ_WRITE, prot::RW),
+                ] {
+                    view.reprotect(va, PAGE_SIZE, permission);
+                    // Keeps the view in place while looking at it.
+                    let _mappings = mapping_lock(reservation).read();
+                    assert_eq!(os_protection(&space, va), prot);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn reprotect_skips_identical_protection_and_applies_changes() {
+        use super::KPageList;
+        use ryujinx_memory::MemoryPermission;
+
+        let mut space = HostMappedAddressSpace::new(4);
+
+        // Pages in a standalone view, and pages sharing a chunk view on Windows.
+        let heap_va = space.page_table().layout().heap_region_start;
+        space
+            .map_heap(heap_va, 4, KMemoryPermission::READ_AND_WRITE)
+            .expect("map heap pages");
+        let chunk_va = (space.page_table().layout().alias_region_start + 0x10_0000) & !0xF_FFFF;
+        let mut pl = KPageList::new();
+        pl.add_range(0x8400_0000, 4);
+        space
+            .page_table_mut()
+            .map_physical_memory(chunk_va, 4 * PAGE_SIZE, &pl)
+            .expect("map chunk pages");
+
+        for va in [heap_va, chunk_va] {
+            let view = space.memory_view();
+            let all = 4 * PAGE_SIZE;
+
+            assert!(!view.reprotect(va, all, MemoryPermission::READ_WRITE));
+            assert!(view.reprotect(va, all, MemoryPermission::READ));
+            assert!(!view.reprotect(va, all, MemoryPermission::READ));
+            assert!(!view.reprotect(va + PAGE_SIZE, PAGE_SIZE, MemoryPermission::READ));
+            assert_eq!(os_protection(&space, va + PAGE_SIZE), prot::RO);
+
+            // One differing page is enough to apply the whole span.
+            assert!(view.reprotect(va + PAGE_SIZE, PAGE_SIZE, MemoryPermission::READ_WRITE));
+            assert_eq!(os_protection(&space, va), prot::RO);
+            assert_eq!(os_protection(&space, va + PAGE_SIZE), prot::RW);
+            assert!(view.reprotect(va, all, MemoryPermission::READ));
+            assert_eq!(os_protection(&space, va + PAGE_SIZE), prot::RO);
+
+            assert!(view.reprotect(va, all, MemoryPermission::READ_WRITE));
+            assert!(!view.reprotect(va, all, MemoryPermission::READ_WRITE));
+            assert_eq!(os_protection(&space, va + 3 * PAGE_SIZE), prot::RW);
+        }
+    }
+
+    /// `mprotect` succeeds on the reserved hole left by an unmap, so changing a
+    /// span across one must not hand out access to it.
+    #[test]
+    fn reprotect_leaves_unmapped_holes_inaccessible() {
+        use ryujinx_memory::MemoryPermission;
+
+        let mut space = HostMappedAddressSpace::new(4);
+        let va = (space.page_table().layout().alias_region_start + 0x10_0000) & !0xF_FFFF;
+        map_fresh_range(&mut space, va, 0x8400_0000, 8 * PAGE_SIZE);
+        space
+            .page_table_mut()
+            .unmap_physical_memory(va + 2 * PAGE_SIZE, 3 * PAGE_SIZE)
+            .expect("unmap three pages");
+        let view = space.memory_view();
+
+        for (permission, expected) in [
+            (MemoryPermission::READ, prot::RO),
+            (MemoryPermission::NONE, prot::NONE),
+            (MemoryPermission::READ_WRITE, prot::RW),
+        ] {
+            assert!(view.reprotect(va, 8 * PAGE_SIZE, permission));
+            for page in 0..8 {
+                let page_va = va + page * PAGE_SIZE;
+                let (table, os) = if (2..5).contains(&page) {
+                    (None, prot::NONE)
+                } else {
+                    (Some(expected), expected)
+                };
+                assert_eq!(table_protection(&space, page_va), table, "page {page}");
+                assert_eq!(os_protection(&space, page_va), os, "page {page}");
+            }
+            // With nothing left to change but the hole, nothing is reported.
+            assert!(!view.reprotect(va, 8 * PAGE_SIZE, permission));
+            assert!(!view.reprotect(va + 2 * PAGE_SIZE, 3 * PAGE_SIZE, permission));
+        }
+
+        // Spans reaching past the reservation are clipped to it.
+        let size = view.reservation_size();
+        assert!(!view.reprotect(size, PAGE_SIZE, MemoryPermission::READ));
+        assert!(!view.reprotect(u64::MAX, u64::MAX, MemoryPermission::READ));
+        assert!(!view.reprotect(va, 0, MemoryPermission::READ));
+    }
+
+    /// `MemoryTracking` holds its own lock while calling `reprotect` and takes the
+    /// same lock when notified, so a notification under a reservation lock would
+    /// deadlock.
+    #[test]
+    fn mapping_observers_run_without_reservation_locks() {
+        use std::sync::{Arc, Mutex};
+
+        let mut space = HostMappedAddressSpace::new(4);
+        let va = (space.page_table().layout().alias_region_start + 0x10_0000) & !0xF_FFFF;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let observer: Arc<super::MappingObserver> = {
+            let reservation = Arc::clone(&space.reservation);
+            let calls = Arc::clone(&calls);
+            Arc::new(move |va, size, mapped| {
+                assert!(mapping_lock(&reservation).try_write().is_some());
+                assert!(reservation.map_write_lock.try_lock().is_ok());
+                let page_mapped = reservation.is_mapped(va);
+                calls
+                    .lock()
+                    .expect("calls")
+                    .push((va, size, mapped, page_mapped));
+            })
+        };
+        space.memory_view().register_mapping_observer(&observer);
+
+        map_fresh_range(&mut space, va, 0x8400_0000, 4 * PAGE_SIZE);
+        space
+            .reservation
+            .reprotect(va, 2, KMemoryPermission::READ_AND_WRITE);
+        space.reservation.unmap(va, 4);
+        assert_eq!(
+            *calls.lock().expect("calls"),
+            [
+                (va, 4 * PAGE_SIZE, true, true),
+                (va, 2 * PAGE_SIZE, true, true),
+                (va, 4 * PAGE_SIZE, false, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn guest_permission_updates_are_recorded() {
+        use ryujinx_memory::MemoryPermission;
+
+        let mut space = HostMappedAddressSpace::new(4);
+        let va = (space.page_table().layout().alias_region_start + 0x10_0000) & !0xF_FFFF;
+        map_fresh_range(&mut space, va, 0x8400_0000, 4 * PAGE_SIZE);
+        let view = space.memory_view();
+
+        for (permission, expected) in [
+            (KMemoryPermission::READ, prot::RO),
+            (KMemoryPermission::NONE, prot::NONE),
+            (KMemoryPermission::READ_AND_WRITE, prot::RW),
+            (KMemoryPermission::READ, prot::RO),
+        ] {
+            space.reservation.reprotect(va + PAGE_SIZE, 2, permission);
+            for (page, prot) in [prot::RW, expected, expected, prot::RW]
+                .into_iter()
+                .enumerate()
+            {
+                let page_va = va + page as u64 * PAGE_SIZE;
+                assert_eq!(table_protection(&space, page_va), Some(prot));
+                assert_eq!(os_protection(&space, page_va), prot);
+            }
+        }
+        // Tracking skips what the kernel already applied.
+        assert!(!view.reprotect(va + PAGE_SIZE, 2 * PAGE_SIZE, MemoryPermission::READ));
+        assert!(view.reprotect(va, 4 * PAGE_SIZE, MemoryPermission::READ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_map_records_no_protection() {
+        let mut space = HostMappedAddressSpace::new(4);
+        let va = (space.page_table().layout().alias_region_start + 0x10_0000) & !0xF_FFFF;
+        map_fresh_range(&mut space, va, 0x8400_0000, PAGE_SIZE);
+
+        // The second run lies beyond any file offset, so only the first is mapped.
+        let mut pages = super::KPageList::new();
+        pages.add_range(0x8500_0000, 2);
+        pages.add_range(1 << 63, 2);
+        space
+            .reservation
+            .map(va + PAGE_SIZE, &pages, KMemoryPermission::READ_AND_WRITE)
+            .expect_err("offset out of range");
+
+        assert_eq!(table_protection(&space, va), Some(prot::RW));
+        for page in 1..5 {
+            assert_eq!(table_protection(&space, va + page * PAGE_SIZE), None);
+            assert!(!space.reservation.is_mapped(va + page * PAGE_SIZE));
+        }
     }
 
     #[test]
@@ -4179,7 +6206,7 @@ mod tests {
         // On Windows, all 64 scattered 4 KiB pages share ONE 1 MiB chunk view!
         #[cfg(windows)]
         {
-            let state = space.reservation.win_segments.lock().unwrap();
+            let state = space.reservation.win_segments.read();
             assert_eq!(state.chunks.len(), 1);
             assert_eq!(state.chunks[&alias_base].live_count, 64);
         }
@@ -4238,7 +6265,7 @@ mod tests {
         }
         #[cfg(windows)]
         {
-            let state = space.reservation.win_segments.lock().unwrap();
+            let state = space.reservation.win_segments.read();
             assert!(state.chunks.is_empty());
             assert!(state.kpa_to_host.is_empty());
             assert!(state.chunk_host_allocs.is_empty());
@@ -4338,7 +6365,7 @@ mod tests {
             .expect("unmap 1.875 MiB");
         #[cfg(windows)]
         {
-            let state = space.reservation.win_segments.lock().unwrap();
+            let state = space.reservation.win_segments.read();
             assert!(state.chunks.is_empty());
             assert!(state.kpa_to_host.is_empty());
             assert!(state.chunk_host_allocs.is_empty());
@@ -4430,5 +6457,37 @@ mod tests {
         // Clear the byte back to zero and verify all-zero again.
         view.write_backing(va + 2 * PAGE_SIZE + 4093, &[0]);
         assert!(view.is_range_zero_backing(va, (3 * PAGE_SIZE) as usize));
+    }
+
+    #[test]
+    fn cpu_remap_generation_increments_on_map_alias_and_unmap() {
+        let mut space = HostMappedAddressSpace::new(4);
+        let view = space.memory_view();
+        let g0 = space.cpu_remap_generation();
+        assert!(g0 >= 1);
+        assert_eq!(view.cpu_remap_generation(), g0);
+
+        let heap_va = space.guest_base();
+        space
+            .map_heap(heap_va, 2, KMemoryPermission::READ_AND_WRITE)
+            .expect("map heap");
+        let g1 = space.cpu_remap_generation();
+        assert!(g1 > g0);
+        assert_eq!(view.cpu_remap_generation(), g1);
+
+        let stack_base = space.page_table().layout().stack_region_start;
+        space
+            .map_memory(stack_base, heap_va, PAGE_SIZE)
+            .expect("alias map_memory");
+        let g2 = space.cpu_remap_generation();
+        assert!(g2 > g1);
+        assert_eq!(view.cpu_remap_generation(), g2);
+
+        space
+            .unmap_memory(stack_base, heap_va, PAGE_SIZE)
+            .expect("unmap_memory");
+        let g3 = space.cpu_remap_generation();
+        assert!(g3 > g2);
+        assert_eq!(view.cpu_remap_generation(), g3);
     }
 }

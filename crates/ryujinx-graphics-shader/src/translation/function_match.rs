@@ -535,11 +535,12 @@ pub fn run_pass(program: &mut DecodedProgram) {
 #[allow(clippy::cast_possible_truncation)]
 fn find_fsi_get_address(program: &DecodedProgram, external_regs: &mut [u8; 4]) -> Option<u64> {
     let rz = register_consts::REGISTER_ZERO_INDEX as u8;
-    let func_addrs: Vec<u64> = program
+    let mut func_addrs: Vec<u64> = program
         .functions()
         .filter(|f| f.address != program.main_function_address())
         .map(|f| f.address)
         .collect();
+    func_addrs.sort_unstable();
 
     for &addr in &func_addrs {
         let Some(func) = program.get_function_by_address(addr) else {
@@ -584,11 +585,12 @@ fn find_fsi_get_address(program: &DecodedProgram, external_regs: &mut [u8; 4]) -
 
 /// Phase 2: Match FSI begin/end patterns among non-main, non-compiler-generated functions.
 fn match_fsi_begin_end(program: &mut DecodedProgram, external_regs: &mut [u8; 4]) {
-    let func_addrs: Vec<u64> = program
+    let mut func_addrs: Vec<u64> = program
         .functions()
         .filter(|f| !f.is_compiler_generated() && f.address != program.main_function_address())
         .map(|f| f.address)
         .collect();
+    func_addrs.sort_unstable();
 
     for &addr in &func_addrs {
         let blocks_owned = {

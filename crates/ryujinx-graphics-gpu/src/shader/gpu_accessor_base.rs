@@ -350,6 +350,18 @@ impl GpuAccessorBase {
         self.capabilities.supports_shader_float16
     }
 
+    /// Whether the host supports demoting fragments to helper invocations.
+    #[must_use]
+    pub const fn query_host_supports_demote_to_helper_invocation(&self) -> bool {
+        self.capabilities.supports_demote_to_helper_invocation
+    }
+
+    /// Whether the host supports subgroup quad operations in fragment shaders.
+    #[must_use]
+    pub const fn query_host_supports_subgroup_quad(&self) -> bool {
+        self.capabilities.supports_subgroup_quad
+    }
+
     /// Whether the host supports Vulkan 1.2 `bufferDeviceAddress` (`PhysicalStorageBuffer`).
     #[must_use]
     pub const fn query_host_supports_buffer_device_address(&self) -> bool {
@@ -432,14 +444,10 @@ impl GpuAccessorBase {
         Self::get_stage_index(self.stage_index) * max_per_stage as i32 + index
     }
 
-    /// Converts a packed Maxwell texture format to the shader texture format.
+    /// Converts a GAL [`Format`] to the shader [`TextureFormat`].
     #[must_use]
-    pub fn convert_to_texture_format(format: u32, format_srgb: bool) -> TextureFormat {
-        let Some(format_info) = format_table::try_get_texture_format(format, format_srgb) else {
-            return TextureFormat::Unknown;
-        };
-
-        match format_info.format {
+    pub const fn convert_format_to_texture_format(format: Format) -> TextureFormat {
+        match format {
             Format::R8Unorm => TextureFormat::R8Unorm,
             Format::R8Snorm => TextureFormat::R8Snorm,
             Format::R8Uint => TextureFormat::R8Uint,
@@ -464,11 +472,13 @@ impl GpuAccessorBase {
             Format::R32G32Float => TextureFormat::R32G32Float,
             Format::R32G32Uint => TextureFormat::R32G32Uint,
             Format::R32G32Sint => TextureFormat::R32G32Sint,
-            Format::R8G8B8A8Unorm => TextureFormat::R8G8B8A8Unorm,
+            Format::R8G8B8A8Unorm
+            | Format::R8G8B8A8Srgb
+            | Format::B8G8R8A8Unorm
+            | Format::B8G8R8A8Srgb => TextureFormat::R8G8B8A8Unorm,
             Format::R8G8B8A8Snorm => TextureFormat::R8G8B8A8Snorm,
             Format::R8G8B8A8Uint => TextureFormat::R8G8B8A8Uint,
             Format::R8G8B8A8Sint => TextureFormat::R8G8B8A8Sint,
-            Format::R8G8B8A8Srgb => TextureFormat::R8G8B8A8Unorm,
             Format::R16G16B16A16Float => TextureFormat::R16G16B16A16Float,
             Format::R16G16B16A16Unorm => TextureFormat::R16G16B16A16Unorm,
             Format::R16G16B16A16Snorm => TextureFormat::R16G16B16A16Snorm,
@@ -482,6 +492,16 @@ impl GpuAccessorBase {
             Format::R11G11B10Float => TextureFormat::R11G11B10Float,
             _ => TextureFormat::Unknown,
         }
+    }
+
+    /// Converts a packed Maxwell texture format to the shader texture format.
+    #[must_use]
+    pub fn convert_to_texture_format(format: u32, format_srgb: bool) -> TextureFormat {
+        let Some(format_info) = format_table::try_get_texture_format(format, format_srgb) else {
+            return TextureFormat::Unknown;
+        };
+
+        Self::convert_format_to_texture_format(format_info.format)
     }
 }
 
@@ -605,10 +625,34 @@ mod tests {
     #[test]
     fn convert_to_texture_format_r32_float() {
         // format value for R32F is looked up via format_table
+        assert_eq!(
+            GpuAccessorBase::convert_to_texture_format(0x0007_ff8f, false),
+            TextureFormat::R32Float,
+        );
         // We test the fallback path
         assert_eq!(
             GpuAccessorBase::convert_to_texture_format(0xFFFF_FFFF, false),
             TextureFormat::Unknown,
+        );
+    }
+
+    #[test]
+    fn convert_format_maps_bgra8_to_rgba8_unorm() {
+        assert_eq!(
+            GpuAccessorBase::convert_format_to_texture_format(Format::B8G8R8A8Unorm),
+            TextureFormat::R8G8B8A8Unorm,
+        );
+        assert_eq!(
+            GpuAccessorBase::convert_format_to_texture_format(Format::B8G8R8A8Srgb),
+            TextureFormat::R8G8B8A8Unorm,
+        );
+        assert_eq!(
+            GpuAccessorBase::convert_format_to_texture_format(Format::R8G8B8A8Unorm),
+            TextureFormat::R8G8B8A8Unorm,
+        );
+        assert_eq!(
+            GpuAccessorBase::convert_format_to_texture_format(Format::R8G8B8A8Srgb),
+            TextureFormat::R8G8B8A8Unorm,
         );
     }
 

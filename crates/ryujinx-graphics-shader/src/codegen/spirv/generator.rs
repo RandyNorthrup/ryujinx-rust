@@ -13,7 +13,12 @@
     clippy::cast_possible_wrap
 )]
 
-use crate::enums::{InputTopology, OutputTopology, ShaderStage, TessPatchType, TessSpacing};
+use std::collections::HashSet;
+
+use crate::descriptors::SetBindingPair;
+use crate::enums::{
+    InputTopology, OutputTopology, ShaderStage, TessPatchType, TessSpacing, TextureUsageFlags,
+};
 use crate::ir::{Instruction, IoVariable, OperandType, StorageKind};
 use crate::structured_ir::ast_node::{AstArena, AstBlockType, AstNodeData, NodeId};
 use crate::structured_ir::definitions::IoDefinition;
@@ -22,7 +27,7 @@ use crate::structured_ir::structured_program_info::StructuredProgramInfo;
 use crate::translation::aggregate_type::AggregateType;
 use crate::translation::target::TargetApi;
 
-use super::bda::{self, BdaGlobalKind};
+use super::bda::{self, BdaGlobalKind, BdaHelperControls};
 use super::context::CodeGenContext;
 use super::declarations;
 use super::enum_conversion;
@@ -33,12 +38,23 @@ use crate::codegen::parameters::CodeGenParameters;
 
 const NEEDS_INVOCATION_ID_MASK: HelperFunctionsMask = HelperFunctionsMask::SWIZZLE_ADD;
 
-/// Global memory call sites above which the access helpers stay out of line, so
-/// pathological shaders do not explode driver compile times.
-const MAX_INLINE_BDA_CALLS: u32 = 256;
+// Emitted calls of each kind of global memory helper above which it stays out of line,
+// so pathological shaders do not explode driver compile times.
+
+/// Limit for page walks.
+const MAX_INLINE_BDA_WALKS: u32 = 256;
+/// Limit for accesses that compare page numbers and may walk again.
+const MAX_INLINE_BDA_ACCESS_CALLS: u32 = 256;
+/// Limit for accesses to the address of a walk, which are little more than a load or store.
+const MAX_INLINE_BDA_DIRECT_CALLS: u32 = 1024;
+/// Same as [`MAX_INLINE_BDA_DIRECT_CALLS`], for shaders that also call matrix helpers.
+const MAX_INLINE_BDA_DIRECT_CALLS_HMMA: u32 = 512;
+/// Limit for sub-word stores, which loop around a compare-and-swap.
+const MAX_INLINE_BDA_SUBWORD_STORES: u32 = 64;
 
 /// Facts gathered from the AST before any SPIR-V is emitted.
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
 struct SpirvHints {
     /// Static `CALL` count per function index.
     call_counts: Vec<u32>,
@@ -48,6 +64,22 @@ struct SpirvHints {
     subgroup_caps: Vec<spirv::Capability>,
     /// Whether the shader writes memory that a storage-buffer load may alias.
     writes_buffers: bool,
+    /// Storage buffer bindings written via `STORE` or `ATOMIC_*`.
+    written_storage_buffers: HashSet<i32>,
+    /// Set conservatively if a storage-buffer write has a non-constant binding.
+    all_storage_buffers_written: bool,
+    /// Storage image `(set, binding)` pairs written via `IMAGE_STORE` or `IMAGE_ATOMIC`.
+    written_images: HashSet<SetBindingPair>,
+    /// Storage image `(set, binding)` pairs read via `IMAGE_LOAD` or `IMAGE_ATOMIC`.
+    read_images: HashSet<SetBindingPair>,
+    /// Whether the shader emits any fragment shader interlock ops (`FSI_BEGIN`/`FSI_END`).
+    uses_interlock: bool,
+    /// Whether the shader emits any `DISCARD`.
+    uses_discard: bool,
+    /// Whether the shader emits any `DEMOTE`.
+    uses_demote: bool,
+    /// Whether the shader emits any packed half arithmetic (`HALF2_*`).
+    uses_half2: bool,
 }
 
 impl SpirvHints {
@@ -87,11 +119,18 @@ pub fn generate(
     };
     let mut uses_native_f16_hmma = false;
     let mut uses_global_bda = false;
-    for func in &info.functions {
+    let mut uses_global_bda_write = false;
+    let supports_demote = parameters.definitions.stage == ShaderStage::Fragment
+        && parameters
+            .host_capabilities
+            .supports_demote_to_helper_invocation;
+    for (func_index, func) in info.functions.iter().enumerate() {
         if func.name.starts_with("BdaGlobal") {
             uses_global_bda = true;
-            hints.writes_buffers |=
-                func.name.starts_with("BdaGlobalStore") || func.name.starts_with("BdaGlobalAtomic");
+            if func.name.starts_with("BdaGlobalStore") || func.name.starts_with("BdaGlobalAtomic") {
+                uses_global_bda_write = true;
+                hints.writes_buffers = true;
+            }
         }
         if parameters.host_capabilities.supports_shader_float16
             && matches!(
@@ -106,6 +145,9 @@ pub fn generate(
             hints.require_subgroup_cap(spirv::Capability::GroupNonUniformQuad);
         }
         scan_ast_for_spirv_hints(arena, func.main_block, &mut hints);
+        if func_index == 0 && supports_demote {
+            hints.uses_demote |= hints.uses_discard;
+        }
     }
     for io_def in &info.io_definitions {
         match io_def.io_variable {
@@ -136,10 +178,12 @@ pub fn generate(
         && host_max_smem > 0
         && !parameters.properties.shared_memories().is_empty()
     {
+        let native_internal_smem_bytes = parameters.properties.native_shared_memory_bytes();
         let mut smem_ids: Vec<(i32, i32)> = parameters
             .properties
             .shared_memories()
             .iter()
+            .filter(|&(&id, _)| !parameters.properties.is_native_shared_memory(id))
             .map(|(&id, m)| (id, m.array_length.max(1)))
             .collect();
         smem_ids.sort_unstable_by_key(|&(id, _)| id);
@@ -149,7 +193,8 @@ pub fn generate(
             shared_mem_bda_layout.insert(id, (off, words as u32));
             off = (off + bytes + 15) & !15;
         }
-        if off > host_max_smem as u64 {
+        let guest_budget = (host_max_smem as u64).saturating_sub(native_internal_smem_bytes);
+        if off > 0 && off > guest_budget {
             shared_mem_bda_stride_bytes = off;
             info.io_definitions
                 .insert(IoDefinition::simple(StorageKind::Input, IoVariable::CtaId));
@@ -166,7 +211,14 @@ pub fn generate(
     context.shared_mem_bda_layout = shared_mem_bda_layout;
     context.shared_mem_bda_stride_bytes = shared_mem_bda_stride_bytes;
     context.uses_global_bda = uses_global_bda;
+    context.uses_global_bda_write = uses_global_bda_write;
     context.writes_buffers = hints.writes_buffers;
+    context.written_storage_buffers = hints.written_storage_buffers;
+    context.all_storage_buffers_written = hints.all_storage_buffers_written;
+    context.written_images = hints.written_images;
+    context.read_images = hints.read_images;
+    context.uses_interlock = hints.uses_interlock;
+    context.uses_demote = hints.uses_demote;
     context.tracks_uniform_locals = context
         .host_capabilities
         .supports_shader_non_uniform_indexing
@@ -201,26 +253,20 @@ pub fn generate(
     for &cap in &hints.subgroup_caps {
         context.module.add_capability(cap);
     }
-    context
-        .module
-        .add_capability(spirv::Capability::ImageBuffer);
-    context
-        .module
-        .add_capability(spirv::Capability::ImageGatherExtended);
-    context.module.add_capability(spirv::Capability::ImageQuery);
-    context
-        .module
-        .add_capability(spirv::Capability::SampledBuffer);
 
     // Emit dynamic texture/image capabilities matching actual shader declarations.
     let mut needs_runtime_array = false;
     let mut needs_sampled_1d = false;
+    let mut needs_sampled_buffer = false;
     let mut needs_sampled_cube_array = false;
     let mut needs_uniform_tb_non_uniform = false;
     for tex in context.properties.textures().values() {
         let base = tex.sampler_type.base_type();
         if base == crate::enums::SamplerType::TEXTURE_1D.bits() {
             needs_sampled_1d = true;
+        }
+        if base == crate::enums::SamplerType::TEXTURE_BUFFER.bits() {
+            needs_sampled_buffer = true;
         }
         if base == crate::enums::SamplerType::TEXTURE_CUBE.bits() && tex.sampler_type.is_array() {
             needs_sampled_cube_array = true;
@@ -235,15 +281,20 @@ pub fn generate(
         }
     }
     let mut needs_image_1d = false;
+    let mut needs_image_buffer = false;
     let mut needs_image_cube_array = false;
     let mut needs_storage_ms = false;
-    let mut needs_storage_unformatted = false;
+    let mut needs_storage_read_unformatted = false;
+    let mut needs_storage_write_unformatted = false;
     let mut needs_storage_extended = false;
     let mut needs_storage_tb_non_uniform = false;
     for img in context.properties.images().values() {
         let base = img.sampler_type.base_type();
         if base == crate::enums::SamplerType::TEXTURE_1D.bits() {
             needs_image_1d = true;
+        }
+        if base == crate::enums::SamplerType::TEXTURE_BUFFER.bits() {
+            needs_image_buffer = true;
         }
         if base == crate::enums::SamplerType::TEXTURE_CUBE.bits() && img.sampler_type.is_array() {
             needs_image_cube_array = true;
@@ -252,7 +303,16 @@ pub fn generate(
             needs_storage_ms = true;
         }
         if img.format == crate::enums::TextureFormat::Unknown {
-            needs_storage_unformatted = true;
+            let pair = img.set_binding_pair();
+            let is_written = img.flags.contains(TextureUsageFlags::IMAGE_STORE)
+                || context.written_images.contains(&pair);
+            let is_read = context.read_images.contains(&pair);
+            if is_read {
+                needs_storage_read_unformatted = true;
+            }
+            if is_written {
+                needs_storage_write_unformatted = true;
+            }
         } else if !matches!(
             img.format,
             crate::enums::TextureFormat::R32Float
@@ -286,6 +346,16 @@ pub fn generate(
     if needs_image_1d {
         context.module.add_capability(spirv::Capability::Image1D);
     }
+    if needs_sampled_buffer {
+        context
+            .module
+            .add_capability(spirv::Capability::SampledBuffer);
+    }
+    if needs_image_buffer {
+        context
+            .module
+            .add_capability(spirv::Capability::ImageBuffer);
+    }
     if needs_sampled_cube_array {
         context
             .module
@@ -301,10 +371,12 @@ pub fn generate(
             .module
             .add_capability(spirv::Capability::StorageImageMultisample);
     }
-    if needs_storage_unformatted {
+    if needs_storage_read_unformatted {
         context
             .module
             .add_capability(spirv::Capability::StorageImageReadWithoutFormat);
+    }
+    if needs_storage_write_unformatted {
         context
             .module
             .add_capability(spirv::Capability::StorageImageWriteWithoutFormat);
@@ -342,12 +414,10 @@ pub fn generate(
         }
     }
 
-    if uses_native_f16_hmma {
+    if uses_native_f16_hmma
+        || (hints.uses_half2 && context.host_capabilities.supports_shader_float16)
+    {
         context.module.add_capability(spirv::Capability::Float16);
-    }
-
-    if context.host_capabilities.supports_shader_float64 {
-        context.module.add_capability(spirv::Capability::Float64);
     }
 
     if context.definitions.transform_feedback_enabled && context.definitions.last_in_vertex_pipeline
@@ -379,13 +449,23 @@ pub fn generate(
                     .module
                     .add_capability(spirv::Capability::SampleRateShading);
             }
-            if context.host_capabilities.supports_fragment_shader_interlock {
+            if context.uses_interlock
+                && context.host_capabilities.supports_fragment_shader_interlock
+            {
                 context
                     .module
                     .add_capability(spirv::Capability::FragmentShaderPixelInterlockEXT);
                 context
                     .module
                     .add_extension("SPV_EXT_fragment_shader_interlock");
+            }
+            if context.uses_demote {
+                context
+                    .module
+                    .add_capability(spirv::Capability::DemoteToHelperInvocation);
+                context
+                    .module
+                    .add_extension("SPV_EXT_demote_to_helper_invocation");
             }
         }
         ShaderStage::Geometry => {
@@ -520,18 +600,40 @@ pub fn generate(
         );
     }
 
-    // Inlining page walks alongside unrolled HMMA blocks explodes IGC compile
-    // times and EU register pressure; everything else is left to the driver.
-    let bda_control = if total_hmma_calls > 0 || total_bda_calls > MAX_INLINE_BDA_CALLS {
-        spirv::FunctionControl::DONT_INLINE
-    } else {
-        spirv::FunctionControl::NONE
-    };
-    bda::emit_helpers(&mut context, bda_control);
+    let bda_controls = bda_helper_controls(&context, total_hmma_calls);
+    bda::emit_helpers(&mut context, bda_controls);
 
     // -- Output -----------------------------------------------------------
 
     context.module.generate()
+}
+
+/// Chooses which global memory helpers stay out of line, from the calls emitted by all
+/// functions.
+fn bda_helper_controls(context: &CodeGenContext<'_>, total_hmma_calls: u32) -> BdaHelperControls {
+    let out_of_line_if = |condition: bool| {
+        if condition {
+            spirv::FunctionControl::DONT_INLINE
+        } else {
+            spirv::FunctionControl::NONE
+        }
+    };
+    // Inlining page walks alongside unrolled HMMA blocks explodes IGC compile
+    // times and EU register pressure; everything else is left to the driver.
+    let has_hmma = total_hmma_calls > 0;
+    let max_direct_calls = if has_hmma {
+        MAX_INLINE_BDA_DIRECT_CALLS_HMMA
+    } else {
+        MAX_INLINE_BDA_DIRECT_CALLS
+    };
+    BdaHelperControls {
+        walk: out_of_line_if(has_hmma || context.bda_walk_calls > MAX_INLINE_BDA_WALKS),
+        access: out_of_line_if(has_hmma || context.bda_access_calls > MAX_INLINE_BDA_ACCESS_CALLS),
+        direct_access: out_of_line_if(context.bda_direct_access_calls > max_direct_calls),
+        subword_store: out_of_line_if(
+            has_hmma || context.bda_subword_store_calls > MAX_INLINE_BDA_SUBWORD_STORES,
+        ),
+    }
 }
 
 fn scan_ast_for_spirv_hints(arena: &AstArena, node: NodeId, hints: &mut SpirvHints) {
@@ -570,10 +672,35 @@ fn scan_ast_for_spirv_hints(arena: &AstArena, node: NodeId, hints: &mut SpirvHin
                         }
                     }
                 }
+            } else if opc == Instruction::FSI_BEGIN.opcode() || opc == Instruction::FSI_END.opcode()
+            {
+                hints.uses_interlock = true;
+            } else if opc == Instruction::DISCARD.opcode() {
+                hints.uses_discard = true;
+            } else if opc == Instruction::DEMOTE.opcode() {
+                hints.uses_demote = true;
+            } else if opc == Instruction::HALF2_ADD.opcode()
+                || opc == Instruction::HALF2_MUL.opcode()
+                || opc == Instruction::HALF2_FMA.opcode()
+            {
+                hints.uses_half2 = true;
             } else if *storage_kind == StorageKind::StorageBuffer
                 && (opc == Instruction::STORE.opcode() || inst.is_atomic())
             {
                 hints.writes_buffers = true;
+                if let Some(&first) = sources.first() {
+                    if let AstNodeData::Operand(o) = arena.get(first) {
+                        if o.op_type == OperandType::Constant {
+                            hints.written_storage_buffers.insert(o.value);
+                        } else {
+                            hints.all_storage_buffers_written = true;
+                        }
+                    } else {
+                        hints.all_storage_buffers_written = true;
+                    }
+                } else {
+                    hints.all_storage_buffers_written = true;
+                }
             }
             for &src in &sources[..(*sources_count).min(sources.len())] {
                 scan_ast_for_spirv_hints(arena, src, hints);
@@ -583,9 +710,19 @@ fn scan_ast_for_spirv_hints(arena: &AstArena, node: NodeId, hints: &mut SpirvHin
             inst,
             sources,
             sources_count,
+            tex_data,
             ..
         } => {
-            hints.writes_buffers |= inst.is_image_store();
+            let pair = SetBindingPair::new(tex_data.set, tex_data.binding);
+            if inst.is_image_store() {
+                hints.writes_buffers = true;
+                hints.written_images.insert(pair);
+            }
+            if inst.opcode() == Instruction::IMAGE_LOAD.opcode()
+                || inst.opcode() == Instruction::IMAGE_ATOMIC.opcode()
+            {
+                hints.read_images.insert(pair);
+            }
             for &src in &sources[..(*sources_count).min(sources.len())] {
                 scan_ast_for_spirv_hints(arena, src, hints);
             }
@@ -620,7 +757,9 @@ fn subgroup_capability(
         spirv::Capability::GroupNonUniformShuffle
     } else if opc == Instruction::SHUFFLE_DOWN.opcode() || opc == Instruction::SHUFFLE_UP.opcode() {
         spirv::Capability::GroupNonUniformShuffleRelative
-    } else if opc == Instruction::SHUFFLE_QUAD_BROADCAST.opcode() {
+    } else if opc == Instruction::SHUFFLE_QUAD_BROADCAST.opcode()
+        || opc == Instruction::SHUFFLE_QUAD_SWAP.opcode()
+    {
         spirv::Capability::GroupNonUniformQuad
     } else if opc == Instruction::VOTE_ALL.opcode()
         || opc == Instruction::VOTE_ALL_EQUAL.opcode()
@@ -1730,10 +1869,7 @@ fn add_execution_modes(context: &mut CodeGenContext<'_>, spv_func: spv_generator
                     .add_execution_mode(spv_func, spirv::ExecutionMode::EarlyFragmentTests);
             }
 
-            if context
-                .info
-                .helper_functions_mask
-                .contains(HelperFunctionsMask::FSI)
+            if context.uses_interlock
                 && context.host_capabilities.supports_fragment_shader_interlock
             {
                 context
@@ -1825,6 +1961,7 @@ fn ast_conflicts_with_hmma_batch(
                 || opc == Instruction::IMAGE_STORE.opcode()
                 || opc == Instruction::IMAGE_ATOMIC.opcode()
                 || opc == Instruction::DISCARD.opcode()
+                || opc == Instruction::DEMOTE.opcode()
                 || opc == Instruction::RETURN.opcode()
                 || opc == Instruction::BRANCH.opcode()
                 || opc == Instruction::BRANCH_IF_TRUE.opcode()
@@ -2159,6 +2296,16 @@ fn generate_block(context: &mut CodeGenContext<'_>, block: NodeId) {
                             && super::instructions::is_trivially_uniform_index(context, src_id)
                         {
                             context.mark_uniform_ssa_local(dest_id);
+                        }
+                        if context.is_ssa_local(dest_id)
+                            && var_type != AggregateType::BOOL
+                            && var_type.size_in_bytes() == 4
+                        {
+                            if let Some(range) =
+                                super::instructions::fp32_finite_bound(context, src_id)
+                            {
+                                context.mark_finite_fp32_ssa_local(dest_id, range);
+                            }
                         }
                         if context.is_ssa_local(dest_id) && var_type != AggregateType::BOOL {
                             // Keep the producer's native 32/64-bit scalar type on
@@ -2744,6 +2891,7 @@ mod tests {
         let relative = spirv::Capability::GroupNonUniformShuffleRelative as u32;
         let vote = spirv::Capability::GroupNonUniformVote as u32;
         let basic = spirv::Capability::GroupNonUniform as u32;
+        let quad = spirv::Capability::GroupNonUniformQuad as u32;
         // (instruction, constant second operand, expected capability)
         let cases = [
             (None, false, None),
@@ -2756,6 +2904,8 @@ mod tests {
             (Some(Instruction::SHUFFLE_XOR), true, Some(shuffle)),
             (Some(Instruction::SHUFFLE_UP), true, Some(relative)),
             (Some(Instruction::SHUFFLE_DOWN), true, Some(relative)),
+            (Some(Instruction::SHUFFLE_QUAD_BROADCAST), true, Some(quad)),
+            (Some(Instruction::SHUFFLE_QUAD_SWAP), true, Some(quad)),
             (Some(Instruction::SUBGROUP_BARRIER), true, Some(basic)),
         ];
         for (inst, const_operand, expected) in cases {
@@ -2767,7 +2917,8 @@ mod tests {
                     arena.block_add(func.main_block, barrier);
                 } else {
                     let value = alloc_const(&mut arena, 1);
-                    let mut operand = alloc_const(&mut arena, 3);
+                    // The direction of a quad swap is at most 2.
+                    let mut operand = alloc_const(&mut arena, 2);
                     if !const_operand {
                         operand = assign_local(&mut arena, &mut func, AggregateType::U32, operand);
                     }
@@ -2777,6 +2928,8 @@ mod tests {
                             | Instruction::SHUFFLE_XOR
                             | Instruction::SHUFFLE_UP
                             | Instruction::SHUFFLE_DOWN
+                            | Instruction::SHUFFLE_QUAD_BROADCAST
+                            | Instruction::SHUFFLE_QUAD_SWAP
                     );
                     let (sources, var_type) = if is_shuffle {
                         (vec![value, operand], AggregateType::FP32)
@@ -3001,7 +3154,13 @@ mod tests {
 
             // `main` is the first function; helpers are told apart by result type.
             let functions: Vec<usize> = (0..ops.len()).filter(|&i| ops[i].0 == FUNCTION).collect();
-            assert_eq!(functions.len(), 4, "main, walk, access and cold walk");
+            let has_access = offsets.len() > expected_walks;
+            let expected_fns = if has_access { 5 } else { 3 };
+            assert_eq!(
+                functions.len(),
+                expected_fns,
+                "main, walk, direct access (plus access and cold walk when reusing page)"
+            );
             let u64_ty = ops
                 .iter()
                 .find(|(op, args)| *op == spirv::Op::TypeInt as u32 && args[1] == 64)
@@ -3021,7 +3180,7 @@ mod tests {
                 .iter()
                 .filter(|&&i| ops[i].1[2] == spirv::FunctionControl::DONT_INLINE.bits())
                 .count();
-            assert_eq!(out_of_line, 1);
+            assert_eq!(out_of_line, usize::from(has_access));
         }
     }
 
@@ -3103,5 +3262,1473 @@ mod tests {
             !has_cull_cap && !has_cull_builtin,
             "gl_PerVertex must not declare unused CullDistance (Clip[8]+Cull[1]=9 exceeds maxCombinedClipAndCullDistances=8)"
         );
+    }
+
+    fn add_u32_storage_buffer(
+        props: &mut ShaderProperties,
+        binding: i32,
+        flags: crate::enums::BufferUsageFlags,
+    ) {
+        use crate::structured_ir::definitions::{
+            BufferDefinition, BufferLayout, StructureField, StructureType,
+        };
+        let st = StructureType::new(vec![StructureField::new(
+            AggregateType::ARRAY | AggregateType::U32,
+            "data".to_owned(),
+            0,
+        )]);
+        props.add_or_update_storage_buffer(
+            BufferDefinition::new(BufferLayout::Std430, 1, binding, format!("sb{binding}"), st)
+                .with_flags(flags),
+        );
+    }
+
+    fn var_id_by_name(ops: &[(u32, Vec<u32>)], target_name: &str) -> u32 {
+        ops.iter()
+            .find_map(|(op, args)| {
+                if *op != spirv::Op::Name as u32 || args.len() < 2 {
+                    return None;
+                }
+                let mut bytes = Vec::new();
+                for &w in &args[1..] {
+                    for b in w.to_le_bytes() {
+                        if b == 0 {
+                            break;
+                        }
+                        bytes.push(b);
+                    }
+                }
+                (bytes == target_name.as_bytes()).then_some(args[0])
+            })
+            .unwrap_or_else(|| panic!("variable `{target_name}` not found"))
+    }
+
+    fn has_decoration(ops: &[(u32, Vec<u32>)], id: u32, dec: spirv::Decoration) -> bool {
+        ops.iter().any(|(op, args)| {
+            *op == spirv::Op::Decorate as u32
+                && args.len() >= 2
+                && args[0] == id
+                && args[1] == dec as u32
+        })
+    }
+
+    fn extensions(ops: &[(u32, Vec<u32>)]) -> Vec<String> {
+        ops.iter()
+            .filter(|(op, _)| *op == spirv::Op::Extension as u32)
+            .map(|(_, args)| {
+                let mut bytes = Vec::new();
+                for &w in args {
+                    for b in w.to_le_bytes() {
+                        if b == 0 {
+                            break;
+                        }
+                        bytes.push(b);
+                    }
+                }
+                String::from_utf8(bytes).expect("utf8 ext")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn readonly_ssbo_and_images_emit_nonwritable_and_restrict_safely() {
+        use crate::enums::{BufferUsageFlags, SamplerType, TextureFormat, TextureUsageFlags};
+        use crate::ir::TextureFlags;
+        use crate::structured_ir::TextureDefinition;
+
+        let mut arena = AstArena::new();
+        let mut func = new_main(&mut arena);
+        let mut props = ShaderProperties::new();
+
+        // sb0: read-only, sb1: written via AST store, sb2: written via BufferUsageFlags::WRITE.
+        add_u32_storage_buffer(&mut props, 0, BufferUsageFlags::NONE);
+        add_u32_storage_buffer(&mut props, 1, BufferUsageFlags::NONE);
+        add_u32_storage_buffer(&mut props, 2, BufferUsageFlags::WRITE);
+
+        let b1 = alloc_const(&mut arena, 1);
+        let f0 = alloc_const(&mut arena, 0);
+        let idx0 = alloc_const(&mut arena, 0);
+        let val = alloc_const(&mut arena, 42);
+        let store_sb1 = alloc_op(
+            &mut arena,
+            Instruction::STORE,
+            StorageKind::StorageBuffer,
+            vec![b1, f0, idx0, val],
+        );
+        arena.block_add(func.main_block, store_sb1);
+
+        // img_ro: read-only, img_wo_unknown: write-only Unknown format, img_atomic: atomic.
+        props.add_or_update_image(TextureDefinition::new(
+            3,
+            0,
+            1,
+            false,
+            "img_ro".to_owned(),
+            SamplerType::TEXTURE_2D,
+            TextureFormat::R8G8B8A8Uint,
+            TextureUsageFlags::NONE,
+        ));
+        props.add_or_update_image(TextureDefinition::new(
+            3,
+            1,
+            1,
+            false,
+            "img_wo_unknown".to_owned(),
+            SamplerType::TEXTURE_2D,
+            TextureFormat::Unknown,
+            TextureUsageFlags::IMAGE_STORE,
+        ));
+        props.add_or_update_image(TextureDefinition::new(
+            3,
+            2,
+            1,
+            false,
+            "img_atomic".to_owned(),
+            SamplerType::TEXTURE_2D,
+            TextureFormat::R32Uint,
+            TextureUsageFlags::NONE,
+        ));
+
+        let x = alloc_const(&mut arena, 0);
+        let y = alloc_const(&mut arena, 0);
+        let img_load = arena.alloc_texture_operation(
+            Instruction::IMAGE_LOAD,
+            SamplerType::TEXTURE_2D,
+            TextureFormat::R8G8B8A8Uint,
+            TextureFlags::empty(),
+            3,
+            0,
+            0,
+            -1,
+            1,
+            vec![x, y],
+            2,
+        );
+        assign_local(&mut arena, &mut func, AggregateType::U32, img_load);
+
+        let r0 = alloc_const(&mut arena, 0);
+        let img_store = arena.alloc_texture_operation(
+            Instruction::IMAGE_STORE,
+            SamplerType::TEXTURE_2D,
+            TextureFormat::Unknown,
+            TextureFlags::empty(),
+            3,
+            1,
+            0,
+            -1,
+            0,
+            vec![x, y, r0, r0, r0, r0],
+            6,
+        );
+        arena.block_add(func.main_block, img_store);
+
+        let img_atomic = arena.alloc_texture_operation(
+            Instruction::IMAGE_ATOMIC,
+            SamplerType::TEXTURE_2D,
+            TextureFormat::R32Uint,
+            TextureFlags::ADD,
+            3,
+            2,
+            0,
+            -1,
+            0,
+            vec![x, y, val],
+            3,
+        );
+        assign_local(&mut arena, &mut func, AggregateType::U32, img_atomic);
+
+        let mut info = StructuredProgramInfo::new();
+        info.functions.push(func);
+        let ops = gen_compute(&mut info, &arena, &props, &HostCapabilities::default());
+
+        let sb0_id = var_id_by_name(&ops, "sb0");
+        let sb1_id = var_id_by_name(&ops, "sb1");
+        let sb2_id = var_id_by_name(&ops, "sb2");
+        assert!(has_decoration(&ops, sb0_id, spirv::Decoration::NonWritable));
+        assert!(has_decoration(&ops, sb0_id, spirv::Decoration::Restrict));
+        assert!(!has_decoration(
+            &ops,
+            sb1_id,
+            spirv::Decoration::NonWritable
+        ));
+        assert!(!has_decoration(&ops, sb1_id, spirv::Decoration::Restrict));
+        assert!(!has_decoration(
+            &ops,
+            sb2_id,
+            spirv::Decoration::NonWritable
+        ));
+        assert!(!has_decoration(&ops, sb2_id, spirv::Decoration::Restrict));
+
+        let readonly_img_id = var_id_by_name(&ops, "img_ro");
+        let writeonly_img_id = var_id_by_name(&ops, "img_wo_unknown");
+        let atomic_img_id = var_id_by_name(&ops, "img_atomic");
+        assert!(has_decoration(
+            &ops,
+            readonly_img_id,
+            spirv::Decoration::NonWritable
+        ));
+        assert!(!has_decoration(
+            &ops,
+            readonly_img_id,
+            spirv::Decoration::NonReadable
+        ));
+        assert!(!has_decoration(
+            &ops,
+            writeonly_img_id,
+            spirv::Decoration::NonWritable
+        ));
+        assert!(has_decoration(
+            &ops,
+            writeonly_img_id,
+            spirv::Decoration::NonReadable
+        ));
+        assert!(!has_decoration(
+            &ops,
+            atomic_img_id,
+            spirv::Decoration::NonWritable
+        ));
+        assert!(!has_decoration(
+            &ops,
+            atomic_img_id,
+            spirv::Decoration::NonReadable
+        ));
+
+        // Write-only Unknown image must emit StorageImageWriteWithoutFormat ONLY.
+        let caps = capabilities(&ops);
+        assert!(caps.contains(&(spirv::Capability::StorageImageWriteWithoutFormat as u32)));
+        assert!(!caps.contains(&(spirv::Capability::StorageImageReadWithoutFormat as u32)));
+
+        // Adding a BdaGlobalStore32 placeholder disables NonWritable/Restrict on sb0.
+        let mut info_bda = StructuredProgramInfo::new();
+        let placeholder_main = new_main(&mut arena);
+        let placeholder_bda = arena.alloc_block(AstBlockType::Main, None);
+        info_bda.functions.push(placeholder_main);
+        info_bda.functions.push(
+            crate::structured_ir::structured_function::StructuredFunction::new(
+                placeholder_bda,
+                "BdaGlobalStore32".to_owned(),
+                AggregateType::VOID,
+                vec![AggregateType::U32, AggregateType::U32, AggregateType::U32],
+                vec![],
+            ),
+        );
+        let mut props_bda = ShaderProperties::new();
+        add_u32_storage_buffer(&mut props_bda, 0, BufferUsageFlags::NONE);
+        let ops_bda = gen_compute(
+            &mut info_bda,
+            &arena,
+            &props_bda,
+            &HostCapabilities::default(),
+        );
+        let sb0_bda_id = var_id_by_name(&ops_bda, "sb0");
+        assert!(!has_decoration(
+            &ops_bda,
+            sb0_bda_id,
+            spirv::Decoration::NonWritable
+        ));
+        assert!(!has_decoration(
+            &ops_bda,
+            sb0_bda_id,
+            spirv::Decoration::Restrict
+        ));
+    }
+
+    fn gen_fragment(
+        info: &mut StructuredProgramInfo,
+        arena: &AstArena,
+        supports_demote: bool,
+    ) -> Vec<(u32, Vec<u32>)> {
+        let host = HostCapabilities {
+            supports_demote_to_helper_invocation: supports_demote,
+            ..HostCapabilities::default()
+        };
+        let defs = graphics_defs(ShaderStage::Fragment);
+        let usage = AttributeUsage::new();
+        let props = ShaderProperties::new();
+        let params = CodeGenParameters {
+            attribute_usage: &usage,
+            definitions: &defs,
+            properties: &props,
+            host_capabilities: &host,
+            target_api: TargetApi::Vulkan,
+        };
+        let bytes = generate(info, arena, &params);
+        validate_spirv(&bytes);
+        spirv_ops(&bytes)
+    }
+
+    /// Opcodes from the first `OpLabel` on, so of the function bodies.
+    fn body_opcodes(ops: &[(u32, Vec<u32>)]) -> Vec<u32> {
+        ops.iter()
+            .map(|&(op, _)| op)
+            .skip_while(|&op| op != spirv::Op::Label as u32)
+            .collect()
+    }
+
+    fn declares_demote(ops: &[(u32, Vec<u32>)]) -> bool {
+        let cap = capabilities(ops)
+            .iter()
+            .filter(|&&cap| cap == spirv::Capability::DemoteToHelperInvocation as u32)
+            .count();
+        let ext = extensions(ops)
+            .iter()
+            .filter(|ext| *ext == "SPV_EXT_demote_to_helper_invocation")
+            .count();
+        assert_eq!(cap, ext);
+        assert!(cap <= 1);
+        cap == 1
+    }
+
+    #[test]
+    fn discard_demotes_and_returns_when_supported_and_kills_otherwise() {
+        for supports_demote in [false, true] {
+            let mut arena = AstArena::new();
+            let func = new_main(&mut arena);
+            let discard = alloc_op(
+                &mut arena,
+                Instruction::DISCARD,
+                StorageKind::None,
+                Vec::new(),
+            );
+            arena.block_add(func.main_block, discard);
+            let mut info = StructuredProgramInfo::new();
+            info.functions.push(func);
+
+            let ops = gen_fragment(&mut info, &arena, supports_demote);
+            let expected: &[spirv::Op] = if supports_demote {
+                &[
+                    spirv::Op::Label,
+                    spirv::Op::DemoteToHelperInvocation,
+                    spirv::Op::Return,
+                    spirv::Op::FunctionEnd,
+                ]
+            } else {
+                &[spirv::Op::Label, spirv::Op::Kill, spirv::Op::FunctionEnd]
+            };
+            let expected: Vec<u32> = expected.iter().map(|&op| op as u32).collect();
+            assert_eq!(body_opcodes(&ops), expected);
+            assert_eq!(declares_demote(&ops), supports_demote);
+        }
+    }
+
+    #[test]
+    fn demoted_fragments_run_the_code_after_the_branch() {
+        let mut arena = AstArena::new();
+        let mut func = new_main(&mut arena);
+        let one = alloc_const(&mut arena, 1);
+        let cond_value = alloc_op(
+            &mut arena,
+            Instruction::COMPARE_EQUAL,
+            StorageKind::None,
+            vec![one, one],
+        );
+        let cond = assign_local(&mut arena, &mut func, AggregateType::BOOL, cond_value);
+        let if_block = arena.alloc_block(AstBlockType::If, Some(cond));
+        let demote = alloc_op(
+            &mut arena,
+            Instruction::DEMOTE,
+            StorageKind::None,
+            Vec::new(),
+        );
+        arena.block_add(if_block, demote);
+        arena.block_add(func.main_block, if_block);
+        // The guest reads whether the fragment was killed.
+        let kill_id = alloc_const(&mut arena, IoVariable::ThreadKill as i32);
+        let is_killed = alloc_op(
+            &mut arena,
+            Instruction::LOAD,
+            StorageKind::Input,
+            vec![kill_id],
+        );
+        assign_local(&mut arena, &mut func, AggregateType::BOOL, is_killed);
+        let mut info = StructuredProgramInfo::new();
+        info.functions.push(func);
+        info.io_definitions.insert(IoDefinition::simple(
+            StorageKind::Input,
+            IoVariable::ThreadKill,
+        ));
+
+        let ops = gen_fragment(&mut info, &arena, true);
+        assert!(declares_demote(&ops));
+        let body = body_opcodes(&ops);
+        assert!(!body.contains(&(spirv::Op::Kill as u32)));
+        let demote_at = body
+            .iter()
+            .position(|&op| op == spirv::Op::DemoteToHelperInvocation as u32)
+            .expect("demote");
+        assert_eq!(body[demote_at + 1], spirv::Op::Branch as u32);
+        assert_eq!(body[demote_at + 2], spirv::Op::Label as u32);
+        // `BuiltIn::HelperInvocation` does not change when the fragment is demoted.
+        assert!(body[demote_at..].contains(&(spirv::Op::IsHelperInvocationEXT as u32)));
+        let returns = body
+            .iter()
+            .filter(|&&op| op == spirv::Op::Return as u32)
+            .count();
+        assert_eq!(returns, 1);
+    }
+
+    #[test]
+    fn discard_of_a_helper_function_does_not_return_to_its_caller() {
+        let mut arena = AstArena::new();
+        let main = new_main(&mut arena);
+        let helper = new_main(&mut arena);
+        let discard = alloc_op(
+            &mut arena,
+            Instruction::DISCARD,
+            StorageKind::None,
+            Vec::new(),
+        );
+        arena.block_add(helper.main_block, discard);
+        let mut info = StructuredProgramInfo::new();
+        info.functions.push(main);
+        info.functions.push(helper);
+
+        let ops = gen_fragment(&mut info, &arena, true);
+        assert!(!declares_demote(&ops));
+        let body = body_opcodes(&ops);
+        assert!(body.contains(&(spirv::Op::Kill as u32)));
+        assert!(!body.contains(&(spirv::Op::DemoteToHelperInvocation as u32)));
+    }
+
+    #[test]
+    fn unused_capabilities_and_interlock_extension_are_pruned_and_gated_on_use() {
+        use crate::enums::{SamplerType, TextureFormat, TextureUsageFlags};
+        use crate::ir::TextureFlags;
+        use crate::structured_ir::TextureDefinition;
+
+        let host = HostCapabilities {
+            supports_shader_float64: true,
+            supports_fragment_shader_interlock: true,
+            ..HostCapabilities::default()
+        };
+
+        // 1) Minimal fragment shader must NOT emit pruned capabilities or interlock ext.
+        let mut arena = AstArena::new();
+        let func = new_main(&mut arena);
+        let mut info = StructuredProgramInfo::new();
+        info.functions.push(func);
+        let defs = graphics_defs(ShaderStage::Fragment);
+        let usage = AttributeUsage::new();
+        let props = ShaderProperties::new();
+        let params = CodeGenParameters {
+            attribute_usage: &usage,
+            definitions: &defs,
+            properties: &props,
+            host_capabilities: &host,
+            target_api: TargetApi::Vulkan,
+        };
+        let ops = spirv_ops(&generate(&mut info, &arena, &params));
+        let caps = capabilities(&ops);
+        for forbidden in [
+            spirv::Capability::Float64,
+            spirv::Capability::ImageBuffer,
+            spirv::Capability::ImageGatherExtended,
+            spirv::Capability::ImageQuery,
+            spirv::Capability::SampledBuffer,
+            spirv::Capability::FragmentShaderPixelInterlockEXT,
+        ] {
+            assert!(
+                !caps.contains(&(forbidden as u32)),
+                "minimal fragment shader should not declare {forbidden:?}"
+            );
+        }
+        assert!(
+            !extensions(&ops)
+                .iter()
+                .any(|e| e == "SPV_EXT_fragment_shader_interlock"),
+            "minimal fragment shader must not declare SPV_EXT_fragment_shader_interlock"
+        );
+
+        // 2) Fragment shader with FSI_BEGIN/FSI_END, FP64, ImageQuery (x+y coalesced),
+        //    SampledBuffer, ImageBuffer, and Gather+OFFSETS emits each exact capability once.
+        let mut arena2 = AstArena::new();
+        let mut func2 = new_main(&mut arena2);
+        let fsi_b = alloc_op(
+            &mut arena2,
+            Instruction::FSI_BEGIN,
+            StorageKind::None,
+            vec![],
+        );
+        let fsi_e = alloc_op(&mut arena2, Instruction::FSI_END, StorageKind::None, vec![]);
+        arena2.block_add(func2.main_block, fsi_b);
+        let c1f = alloc_const(&mut arena2, 1.0_f32.to_bits() as i32);
+        let to_f64 = alloc_op(
+            &mut arena2,
+            Instruction::CONVERT_FP32_TO_FP64,
+            StorageKind::None,
+            vec![c1f],
+        );
+        assign_local(&mut arena2, &mut func2, AggregateType::FP64, to_f64);
+
+        // Two TEXTURE_QUERY_SIZE calls (axis 0 and axis 1) on the same 2D texture.
+        let lod0 = alloc_const(&mut arena2, 0);
+        let qx = arena2.alloc_texture_operation(
+            Instruction::TEXTURE_QUERY_SIZE,
+            SamplerType::TEXTURE_2D,
+            TextureFormat::Unknown,
+            TextureFlags::empty(),
+            2,
+            0,
+            0,
+            -1,
+            0,
+            vec![lod0],
+            1,
+        );
+        let qy = arena2.alloc_texture_operation(
+            Instruction::TEXTURE_QUERY_SIZE,
+            SamplerType::TEXTURE_2D,
+            TextureFormat::Unknown,
+            TextureFlags::empty(),
+            2,
+            0,
+            0,
+            -1,
+            1,
+            vec![lod0],
+            1,
+        );
+        assign_local(&mut arena2, &mut func2, AggregateType::S32, qx);
+        assign_local(&mut arena2, &mut func2, AggregateType::S32, qy);
+
+        // Gather with dynamic offset triggers ImageGatherExtended.
+        let dyn_off = assign_local(&mut arena2, &mut func2, AggregateType::S32, lod0);
+        let u0 = alloc_const(&mut arena2, 0.5_f32.to_bits() as i32);
+        let gather_op = arena2.alloc_texture_operation(
+            Instruction::TEXTURE_SAMPLE,
+            SamplerType::TEXTURE_2D,
+            TextureFormat::Unknown,
+            TextureFlags::GATHER | TextureFlags::OFFSET,
+            2,
+            0,
+            0,
+            -1,
+            0xF,
+            vec![u0, u0, dyn_off, dyn_off, lod0],
+            5,
+        );
+        assign_local(
+            &mut arena2,
+            &mut func2,
+            AggregateType::FP32 | AggregateType::VECTOR4,
+            gather_op,
+        );
+        arena2.block_add(func2.main_block, fsi_e);
+
+        let mut props2 = ShaderProperties::new();
+        props2.add_or_update_texture(TextureDefinition::simple(
+            2,
+            0,
+            "t2d".to_owned(),
+            SamplerType::TEXTURE_2D,
+        ));
+        props2.add_or_update_texture(TextureDefinition::simple(
+            2,
+            1,
+            "tbuf".to_owned(),
+            SamplerType::TEXTURE_BUFFER,
+        ));
+        props2.add_or_update_image(TextureDefinition::new(
+            3,
+            0,
+            1,
+            false,
+            "ibuf".to_owned(),
+            SamplerType::TEXTURE_BUFFER,
+            TextureFormat::R32Uint,
+            TextureUsageFlags::NONE,
+        ));
+        let mut info2 = StructuredProgramInfo::new();
+        info2.functions.push(func2);
+        let params2 = CodeGenParameters {
+            attribute_usage: &usage,
+            definitions: &defs,
+            properties: &props2,
+            host_capabilities: &host,
+            target_api: TargetApi::Vulkan,
+        };
+        let ops2 = spirv_ops(&generate(&mut info2, &arena2, &params2));
+        let caps2 = capabilities(&ops2);
+        for required in [
+            spirv::Capability::Float64,
+            spirv::Capability::ImageBuffer,
+            spirv::Capability::ImageGatherExtended,
+            spirv::Capability::ImageQuery,
+            spirv::Capability::SampledBuffer,
+            spirv::Capability::FragmentShaderPixelInterlockEXT,
+        ] {
+            let count = caps2.iter().filter(|&&c| c == required as u32).count();
+            assert_eq!(count, 1, "expected exactly one {required:?}");
+        }
+        assert!(
+            extensions(&ops2)
+                .iter()
+                .any(|e| e == "SPV_EXT_fragment_shader_interlock")
+        );
+        let query_size_lod_count = ops2
+            .iter()
+            .filter(|(op, _)| *op == spirv::Op::ImageQuerySizeLod as u32)
+            .count();
+        assert_eq!(
+            query_size_lod_count, 1,
+            "axis 0 and axis 1 size queries on the same texture must coalesce to one OpImageQuerySizeLod"
+        );
+    }
+
+    #[test]
+    fn uv_nan_guard_skipped_for_provably_finite_coords_and_kept_for_inputs() {
+        use crate::enums::{SamplerType, TextureFormat};
+        use crate::ir::TextureFlags;
+        use crate::structured_ir::TextureDefinition;
+
+        let make_sample_ops = |kind: &str| -> Vec<(u32, Vec<u32>)> {
+            let mut arena = AstArena::new();
+            let mut func = new_main(&mut arena);
+            let mut info = StructuredProgramInfo::new();
+            let mut props = ShaderProperties::new();
+            props.add_or_update_texture(TextureDefinition::simple(
+                2,
+                0,
+                "t2d".to_owned(),
+                SamplerType::TEXTURE_2D,
+            ));
+
+            let (u, v) = match kind {
+                "finite_const_and_clamp" => {
+                    info.io_definitions.insert(IoDefinition::new(
+                        StorageKind::Input,
+                        IoVariable::UserDefined,
+                        0,
+                        0,
+                    ));
+                    let var = alloc_const(&mut arena, IoVariable::UserDefined as i32);
+                    let loc = alloc_const(&mut arena, 0);
+                    let comp = alloc_const(&mut arena, 0);
+                    let raw_in = alloc_op(
+                        &mut arena,
+                        Instruction::LOAD,
+                        StorageKind::Input,
+                        vec![var, loc, comp],
+                    );
+                    let zero = alloc_const(&mut arena, 0.0_f32.to_bits() as i32);
+                    let one = alloc_const(&mut arena, 1.0_f32.to_bits() as i32);
+                    let clamped = alloc_op(
+                        &mut arena,
+                        Instruction::FP32 | Instruction::CLAMP,
+                        StorageKind::None,
+                        vec![raw_in, zero, one],
+                    );
+                    let clamped_l =
+                        assign_local(&mut arena, &mut func, AggregateType::FP32, clamped);
+                    let half = alloc_const(&mut arena, 0.5_f32.to_bits() as i32);
+                    (clamped_l, half)
+                }
+                "user_input" => {
+                    info.io_definitions.insert(IoDefinition::new(
+                        StorageKind::Input,
+                        IoVariable::UserDefined,
+                        0,
+                        0,
+                    ));
+                    let var = alloc_const(&mut arena, IoVariable::UserDefined as i32);
+                    let loc = alloc_const(&mut arena, 0);
+                    let c0 = alloc_const(&mut arena, 0);
+                    let c1 = alloc_const(&mut arena, 1);
+                    let u_in = alloc_op(
+                        &mut arena,
+                        Instruction::LOAD,
+                        StorageKind::Input,
+                        vec![var, loc, c0],
+                    );
+                    let v_in = alloc_op(
+                        &mut arena,
+                        Instruction::LOAD,
+                        StorageKind::Input,
+                        vec![var, loc, c1],
+                    );
+                    (u_in, v_in)
+                }
+                "nan_const" => {
+                    let nan = alloc_const(&mut arena, f32::NAN.to_bits() as i32);
+                    let half = alloc_const(&mut arena, 0.5_f32.to_bits() as i32);
+                    (nan, half)
+                }
+                _ => unreachable!(),
+            };
+
+            let sample = arena.alloc_texture_operation(
+                Instruction::TEXTURE_SAMPLE,
+                SamplerType::TEXTURE_2D,
+                TextureFormat::Unknown,
+                TextureFlags::empty(),
+                2,
+                0,
+                0,
+                -1,
+                0xF,
+                vec![u, v],
+                2,
+            );
+            assign_local(
+                &mut arena,
+                &mut func,
+                AggregateType::FP32 | AggregateType::VECTOR4,
+                sample,
+            );
+            info.functions.push(func);
+
+            let defs = graphics_defs(ShaderStage::Fragment);
+            let usage = AttributeUsage::new();
+            let host = HostCapabilities::default();
+            let params = CodeGenParameters {
+                attribute_usage: &usage,
+                definitions: &defs,
+                properties: &props,
+                host_capabilities: &host,
+                target_api: TargetApi::Vulkan,
+            };
+            spirv_ops(&generate(&mut info, &arena, &params))
+        };
+
+        let ops_finite = make_sample_ops("finite_const_and_clamp");
+        assert!(
+            !ops_finite
+                .iter()
+                .any(|(op, _)| *op == spirv::Op::IsNan as u32),
+            "provably finite UVs must skip OpIsNan"
+        );
+        assert!(
+            !ops_finite
+                .iter()
+                .any(|(op, _)| *op == spirv::Op::Select as u32),
+            "provably finite UVs must skip OpSelect"
+        );
+
+        let ops_input = make_sample_ops("user_input");
+        assert!(
+            ops_input
+                .iter()
+                .any(|(op, _)| *op == spirv::Op::IsNan as u32),
+            "user-defined fragment inputs may be NaN and must retain OpIsNan guard"
+        );
+
+        let ops_nan = make_sample_ops("nan_const");
+        assert!(
+            ops_nan.iter().any(|(op, _)| *op == spirv::Op::IsNan as u32),
+            "NaN constant UV must retain OpIsNan guard"
+        );
+    }
+
+    #[test]
+    fn shared_mem_bda_atomics_use_device_scope_and_acquire_release_uniform_semantics() {
+        use crate::structured_ir::definitions::MemoryDefinition;
+
+        let mut arena = AstArena::new();
+        let mut func = new_main(&mut arena);
+        let mut props = ShaderProperties::new();
+        add_vec4_constant_buffer(
+            &mut props,
+            crate::constants::SUPPORT_BUFFER_BINDING as i32,
+            crate::constants::support_buffer_field::SHARED_MEM_SCRATCH_ADDR as usize + 1,
+        );
+        // 12288 words = 48 KiB > host 32 KiB max -> triggers BDA shared memory spill.
+        let smem_id = props.add_shared_memory(MemoryDefinition::new(
+            "shared_memory".to_owned(),
+            AggregateType::ARRAY | AggregateType::U32,
+            12288,
+        ));
+
+        let bid = alloc_const(&mut arena, smem_id);
+        let idx = alloc_const(&mut arena, 0);
+        let v1 = alloc_const(&mut arena, 1);
+        let v2 = alloc_const(&mut arena, 2);
+
+        let add_op = alloc_op(
+            &mut arena,
+            Instruction::ATOMIC_ADD,
+            StorageKind::SharedMemory,
+            vec![bid, idx, v1],
+        );
+        assign_local(&mut arena, &mut func, AggregateType::U32, add_op);
+
+        let cas_op = alloc_op(
+            &mut arena,
+            Instruction::ATOMIC_COMPARE_AND_SWAP,
+            StorageKind::SharedMemory,
+            vec![bid, idx, v1, v2],
+        );
+        assign_local(&mut arena, &mut func, AggregateType::U32, cas_op);
+
+        let mut info = StructuredProgramInfo::new();
+        info.functions.push(func);
+        let host = HostCapabilities {
+            supports_buffer_device_address: true,
+            maximum_compute_shared_memory_size: 32768,
+            ..HostCapabilities::default()
+        };
+        let ops = gen_compute(&mut info, &arena, &props, &host);
+
+        let const_u32 = |id: u32| -> u32 {
+            ops.iter()
+                .find_map(|(op, args)| {
+                    (*op == spirv::Op::Constant as u32 && args.len() >= 3 && args[1] == id)
+                        .then(|| args[2])
+                })
+                .expect("constant operand")
+        };
+
+        let expected_scope = spirv::Scope::Device as u32;
+        let expected_equal_sem = (spirv::MemorySemantics::ACQUIRE_RELEASE
+            | spirv::MemorySemantics::UNIFORM_MEMORY)
+            .bits();
+        let expected_unequal_sem =
+            (spirv::MemorySemantics::ACQUIRE | spirv::MemorySemantics::UNIFORM_MEMORY).bits();
+
+        // OpAtomicIAdd: [res_type, res_id, ptr, scope, semantics, value]
+        let (_, add_args) = ops
+            .iter()
+            .find(|(op, _)| *op == spirv::Op::AtomicIAdd as u32)
+            .expect("OpAtomicIAdd");
+        assert_eq!(const_u32(add_args[3]), expected_scope);
+        assert_eq!(const_u32(add_args[4]), expected_equal_sem);
+
+        // OpAtomicCompareExchange: [res_type, res_id, ptr, scope, equal, unequal, val, cmp]
+        let (_, cas_args) = ops
+            .iter()
+            .find(|(op, _)| *op == spirv::Op::AtomicCompareExchange as u32)
+            .expect("OpAtomicCompareExchange");
+        assert_eq!(const_u32(cas_args[3]), expected_scope);
+        assert_eq!(const_u32(cas_args[4]), expected_equal_sem);
+        assert_eq!(const_u32(cas_args[5]), expected_unequal_sem);
+    }
+
+    /// Computes total byte size of all `StorageClass::Workgroup` `OpVariable`s
+    /// declared in a SPIR-V module.
+    fn workgroup_variable_bytes(ops: &[(u32, Vec<u32>)]) -> u64 {
+        let mut int_widths: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+        let mut float_widths: std::collections::HashMap<u32, u64> =
+            std::collections::HashMap::new();
+        let mut const_u32s: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+        let mut arrays: std::collections::HashMap<u32, (u32, u32)> =
+            std::collections::HashMap::new();
+        let mut ptr_targets: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+
+        for (op, args) in ops {
+            if *op == spirv::Op::TypeInt as u32 && args.len() >= 2 {
+                int_widths.insert(args[0], u64::from(args[1]) / 8);
+            } else if *op == spirv::Op::TypeFloat as u32 && args.len() >= 2 {
+                float_widths.insert(args[0], u64::from(args[1]) / 8);
+            } else if *op == spirv::Op::Constant as u32 && args.len() >= 3 {
+                const_u32s.insert(args[1], u64::from(args[2]));
+            } else if *op == spirv::Op::TypeArray as u32 && args.len() >= 3 {
+                arrays.insert(args[0], (args[1], args[2]));
+            } else if *op == spirv::Op::TypePointer as u32 && args.len() >= 3 {
+                ptr_targets.insert(args[0], args[2]);
+            }
+        }
+
+        let mut total = 0u64;
+        for (op, args) in ops {
+            if *op == spirv::Op::Variable as u32
+                && args.len() >= 3
+                && args[2] == spirv::StorageClass::Workgroup as u32
+            {
+                let elem_ty = ptr_targets[&args[0]];
+                let bytes = if let Some(&(inner, len_id)) = arrays.get(&elem_ty) {
+                    let elem_sz = int_widths
+                        .get(&inner)
+                        .or_else(|| float_widths.get(&inner))
+                        .copied()
+                        .unwrap_or(4);
+                    elem_sz * const_u32s[&len_id]
+                } else {
+                    int_widths
+                        .get(&elem_ty)
+                        .or_else(|| float_widths.get(&elem_ty))
+                        .copied()
+                        .unwrap_or(4)
+                };
+                total += bytes;
+            }
+        }
+        total
+    }
+
+    fn build_mkw_family1_ast(
+        smem_words: i32,
+    ) -> (AstArena, StructuredProgramInfo, ShaderProperties) {
+        use crate::structured_ir::definitions::MemoryDefinition;
+
+        let mut arena = AstArena::new();
+        let mut func = new_main(&mut arena);
+        let mut info = StructuredProgramInfo::new();
+        info.io_definitions.insert(IoDefinition::simple(
+            StorageKind::Input,
+            IoVariable::ThreadId,
+        ));
+
+        let mut props = ShaderProperties::new();
+        add_vec4_constant_buffer(
+            &mut props,
+            crate::constants::SUPPORT_BUFFER_BINDING as i32,
+            crate::constants::support_buffer_field::SHARED_MEM_SCRATCH_ADDR as usize + 1,
+        );
+        add_vec4_constant_buffer(&mut props, 3, 1);
+        let smem_id = props.add_shared_memory(MemoryDefinition::new(
+            "shared_memory".to_owned(),
+            AggregateType::ARRAY | AggregateType::U32,
+            smem_words,
+        ));
+
+        let var_tid = alloc_const(&mut arena, IoVariable::ThreadId as i32);
+        let c2 = alloc_const(&mut arena, 2);
+        let ld_tz = alloc_op(
+            &mut arena,
+            Instruction::LOAD,
+            StorageKind::Input,
+            vec![var_tid, c2],
+        );
+        let tid_z = assign_local(&mut arena, &mut func, AggregateType::U32, ld_tz);
+
+        let cb_srcs = [3, 0, 0].map(|v| alloc_const(&mut arena, v)).to_vec();
+        let ld_dim = alloc_op(
+            &mut arena,
+            Instruction::LOAD,
+            StorageKind::ConstantBuffer,
+            cb_srcs,
+        );
+        let dim_z = assign_local(&mut arena, &mut func, AggregateType::U32, ld_dim);
+
+        let cmp_ret = alloc_op(
+            &mut arena,
+            Instruction::COMPARE_GREATER_OR_EQUAL_U32,
+            StorageKind::None,
+            vec![tid_z, dim_z],
+        );
+        let if_ret = arena.alloc_block(AstBlockType::If, Some(cmp_ret));
+        let ret = alloc_op(&mut arena, Instruction::RETURN, StorageKind::None, vec![]);
+        arena.block_add(if_ret, ret);
+        arena.block_add(func.main_block, if_ret);
+
+        let z = assign_local(&mut arena, &mut func, AggregateType::U32, tid_z);
+
+        let c_true = alloc_const(&mut arena, 1);
+        let lp = arena.alloc_block(AstBlockType::DoWhile, Some(c_true));
+
+        let sm_c = alloc_const(&mut arena, smem_id);
+        let c0 = alloc_const(&mut arena, 0);
+        let c1 = alloc_const(&mut arena, 1);
+        let c4 = alloc_const(&mut arena, 4);
+
+        let st1 = alloc_op(
+            &mut arena,
+            Instruction::STORE,
+            StorageKind::SharedMemory,
+            vec![sm_c, tid_z, z],
+        );
+        arena.block_add(lp, st1);
+
+        let b1 = alloc_op(&mut arena, Instruction::BARRIER, StorageKind::None, vec![]);
+        arena.block_add(lp, b1);
+
+        let cmp_z0 = alloc_op(
+            &mut arena,
+            Instruction::COMPARE_EQUAL,
+            StorageKind::None,
+            vec![tid_z, c0],
+        );
+        let if_z0 = arena.alloc_block(AstBlockType::If, Some(cmp_z0));
+        let ld0 = alloc_op(
+            &mut arena,
+            Instruction::LOAD,
+            StorageKind::SharedMemory,
+            vec![sm_c, c0],
+        );
+        let tmp = arena.alloc_local(AggregateType::U32);
+        func.locals.insert(tmp);
+        let a_tmp = arena.alloc_assignment(tmp, ld0);
+        arena.block_add(if_z0, a_tmp);
+        let st2 = alloc_op(
+            &mut arena,
+            Instruction::STORE,
+            StorageKind::SharedMemory,
+            vec![sm_c, c1, tmp],
+        );
+        arena.block_add(if_z0, st2);
+        arena.block_add(lp, if_z0);
+
+        let b2 = alloc_op(&mut arena, Instruction::BARRIER, StorageKind::None, vec![]);
+        arena.block_add(lp, b2);
+
+        let ld1 = alloc_op(
+            &mut arena,
+            Instruction::LOAD,
+            StorageKind::SharedMemory,
+            vec![sm_c, c1],
+        );
+        let out_v = arena.alloc_local(AggregateType::U32);
+        func.locals.insert(out_v);
+        let a_out = arena.alloc_assignment(out_v, ld1);
+        arena.block_add(lp, a_out);
+
+        let z_next = alloc_op(&mut arena, Instruction::ADD, StorageKind::None, vec![z, c4]);
+        let a_z = arena.alloc_assignment(z, z_next);
+        arena.block_add(lp, a_z);
+
+        let cmp_brk = alloc_op(
+            &mut arena,
+            Instruction::COMPARE_GREATER_OR_EQUAL_U32,
+            StorageKind::None,
+            vec![z, dim_z],
+        );
+        let if_brk = arena.alloc_block(AstBlockType::If, Some(cmp_brk));
+        let brk = alloc_op(
+            &mut arena,
+            Instruction::LOOP_BREAK,
+            StorageKind::None,
+            vec![],
+        );
+        arena.block_add(if_brk, brk);
+        arena.block_add(lp, if_brk);
+        arena.block_add(func.main_block, lp);
+
+        info.functions.push(func);
+        (arena, info, props)
+    }
+
+    #[test]
+    fn barrier_uniformization_mkw_family1_emits_uniform_spirv_barriers_and_native_wg_any() {
+        let (mut arena, mut info, mut props) = build_mkw_family1_ast(1024);
+        assert!(crate::structured_ir::uniformity::demote_divergent_barriers(
+            &mut info,
+            &mut arena,
+            &mut props,
+            [8, 8, 4],
+        ));
+
+        let defs = ShaderDefinitions::compute(ShaderStage::Compute, 8, 8, 4);
+        let usage = AttributeUsage::new();
+        let host = HostCapabilities {
+            supports_shader_barrier_divergence: false,
+            supports_buffer_device_address: true,
+            maximum_compute_shared_memory_size: 32768,
+            ..HostCapabilities::default()
+        };
+        let params = CodeGenParameters {
+            attribute_usage: &usage,
+            definitions: &defs,
+            properties: &props,
+            host_capabilities: &host,
+            target_api: TargetApi::Vulkan,
+        };
+
+        // Both SPIR-V and GLSL must generate cleanly.
+        let glsl = crate::codegen::glsl::generate(&info, &arena, &params);
+        assert!(glsl.contains("shared uint ryu_wg_any;"));
+        assert!(glsl.contains("atomicOr(ryu_wg_any, 1u)"));
+        assert_eq!(glsl.matches('{').count(), glsl.matches('}').count());
+
+        let ops = spirv_ops(&generate(&mut info, &arena, &params));
+        let barrier_indices: Vec<usize> = ops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (op, _))| (*op == spirv::Op::ControlBarrier as u32).then_some(i))
+            .collect();
+        assert_eq!(
+            barrier_indices.len(),
+            5,
+            "all 5 uniformized OpControlBarriers must be emitted"
+        );
+        let last_barrier_idx = *barrier_indices.last().unwrap();
+        let first_return_idx = ops
+            .iter()
+            .position(|(op, _)| *op == spirv::Op::Return as u32)
+            .expect("OpReturn");
+        assert!(
+            first_return_idx > last_barrier_idx,
+            "no OpReturn may precede any OpControlBarrier"
+        );
+
+        let const_u32 = |id: u32| -> u32 {
+            ops.iter()
+                .find_map(|(op, args)| {
+                    (*op == spirv::Op::Constant as u32 && args.len() >= 3 && args[1] == id)
+                        .then(|| args[2])
+                })
+                .expect("constant operand")
+        };
+        let (_, atom_args) = ops
+            .iter()
+            .find(|(op, _)| *op == spirv::Op::AtomicOr as u32)
+            .expect("OpAtomicOr on ryu_wg_any");
+        assert_eq!(const_u32(atom_args[3]), spirv::Scope::Workgroup as u32);
+        assert_eq!(const_u32(atom_args[4]), spirv::MemorySemantics::NONE.bits());
+        assert_eq!(workgroup_variable_bytes(&ops), 4096 + 4);
+    }
+
+    #[test]
+    fn barrier_uniformization_mkw_family2_spills_48kib_smem_and_preserves_barrier() {
+        use crate::enums::BufferUsageFlags;
+        use crate::structured_ir::definitions::MemoryDefinition;
+
+        let mut arena = AstArena::new();
+        let mut func = new_main(&mut arena);
+        let mut info = StructuredProgramInfo::new();
+        info.io_definitions.insert(IoDefinition::simple(
+            StorageKind::Input,
+            IoVariable::GlobalId,
+        ));
+
+        let mut props = ShaderProperties::new();
+        add_vec4_constant_buffer(
+            &mut props,
+            crate::constants::SUPPORT_BUFFER_BINDING as i32,
+            crate::constants::support_buffer_field::SHARED_MEM_SCRATCH_ADDR as usize + 1,
+        );
+        add_vec4_constant_buffer(&mut props, 3, 1);
+        add_u32_storage_buffer(&mut props, 0, BufferUsageFlags::WRITE);
+        // 12288 words = 49152 B > Intel Iris Xe 32768 B SLM limit.
+        let smem_id = props.add_shared_memory(MemoryDefinition::new(
+            "shared_memory".to_owned(),
+            AggregateType::ARRAY | AggregateType::U32,
+            12288,
+        ));
+
+        let var_gid = alloc_const(&mut arena, IoVariable::GlobalId as i32);
+        let c0 = alloc_const(&mut arena, 0);
+        let ld_gid = alloc_op(
+            &mut arena,
+            Instruction::LOAD,
+            StorageKind::Input,
+            vec![var_gid, c0],
+        );
+        let gid = assign_local(&mut arena, &mut func, AggregateType::U32, ld_gid);
+
+        let cb_srcs = [3, 0, 0].map(|v| alloc_const(&mut arena, v)).to_vec();
+        let count = alloc_op(
+            &mut arena,
+            Instruction::LOAD,
+            StorageKind::ConstantBuffer,
+            cb_srcs,
+        );
+        let cmp_ret = alloc_op(
+            &mut arena,
+            Instruction::COMPARE_GREATER_OR_EQUAL_U32,
+            StorageKind::None,
+            vec![gid, count],
+        );
+        let if_ret = arena.alloc_block(AstBlockType::If, Some(cmp_ret));
+        let ret = alloc_op(&mut arena, Instruction::RETURN, StorageKind::None, vec![]);
+        arena.block_add(if_ret, ret);
+        arena.block_add(func.main_block, if_ret);
+
+        let sm_c = alloc_const(&mut arena, smem_id);
+        let st_sm = alloc_op(
+            &mut arena,
+            Instruction::STORE,
+            StorageKind::SharedMemory,
+            vec![sm_c, gid, gid],
+        );
+        arena.block_add(func.main_block, st_sm);
+
+        let bar = alloc_op(&mut arena, Instruction::BARRIER, StorageKind::None, vec![]);
+        arena.block_add(func.main_block, bar);
+
+        let cmp_0 = alloc_op(
+            &mut arena,
+            Instruction::COMPARE_EQUAL,
+            StorageKind::None,
+            vec![gid, c0],
+        );
+        let if_0 = arena.alloc_block(AstBlockType::If, Some(cmp_0));
+        let ld_sm = alloc_op(
+            &mut arena,
+            Instruction::LOAD,
+            StorageKind::SharedMemory,
+            vec![sm_c, c0],
+        );
+        let store_ssbo = alloc_op(
+            &mut arena,
+            Instruction::STORE,
+            StorageKind::StorageBuffer,
+            vec![c0, c0, c0, ld_sm],
+        );
+        arena.block_add(if_0, store_ssbo);
+        arena.block_add(func.main_block, if_0);
+
+        info.functions.push(func);
+
+        assert!(crate::structured_ir::uniformity::demote_divergent_barriers(
+            &mut info,
+            &mut arena,
+            &mut props,
+            [64, 1, 1],
+        ));
+
+        let defs = ShaderDefinitions::compute(ShaderStage::Compute, 64, 1, 1);
+        let usage = AttributeUsage::new();
+        let host = HostCapabilities {
+            supports_shader_barrier_divergence: false,
+            supports_buffer_device_address: true,
+            maximum_compute_shared_memory_size: 32768,
+            ..HostCapabilities::default()
+        };
+        let params = CodeGenParameters {
+            attribute_usage: &usage,
+            definitions: &defs,
+            properties: &props,
+            host_capabilities: &host,
+            target_api: TargetApi::Vulkan,
+        };
+        let ops = spirv_ops(&generate(&mut info, &arena, &params));
+
+        assert!(
+            capabilities(&ops)
+                .contains(&(spirv::Capability::PhysicalStorageBufferAddresses as u32)),
+            "48 KiB guest SMEM must spill to PhysicalStorageBuffer BDA on 32 KiB host"
+        );
+        let barrier_indices: Vec<usize> = ops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (op, _))| (*op == spirv::Op::ControlBarrier as u32).then_some(i))
+            .collect();
+        assert_eq!(barrier_indices.len(), 1);
+        let first_return_idx = ops
+            .iter()
+            .position(|(op, _)| *op == spirv::Op::Return as u32)
+            .expect("OpReturn");
+        assert!(first_return_idx > barrier_indices[0]);
+        assert!(
+            workgroup_variable_bytes(&ops) <= 4,
+            "spilled Family 2 shader must use <= 4 B native Workgroup SLM"
+        );
+        assert_eq!(workgroup_variable_bytes(&ops), 0);
+    }
+
+    #[test]
+    fn barrier_uniformization_family1_with_48kib_and_32kib_smem_keeps_wg_any_native_and_spills_guest()
+     {
+        for (smem_words, expected_stride) in [(12288, 49152u64), (8192, 32768u64)] {
+            let (mut arena, mut info, mut props) = build_mkw_family1_ast(smem_words);
+            assert!(crate::structured_ir::uniformity::demote_divergent_barriers(
+                &mut info,
+                &mut arena,
+                &mut props,
+                [8, 8, 4],
+            ));
+
+            let defs = ShaderDefinitions::compute(ShaderStage::Compute, 8, 8, 4);
+            let usage = AttributeUsage::new();
+            let host = HostCapabilities {
+                supports_shader_barrier_divergence: false,
+                supports_buffer_device_address: true,
+                maximum_compute_shared_memory_size: 32768,
+                ..HostCapabilities::default()
+            };
+            let params = CodeGenParameters {
+                attribute_usage: &usage,
+                definitions: &defs,
+                properties: &props,
+                host_capabilities: &host,
+                target_api: TargetApi::Vulkan,
+            };
+            let ops = spirv_ops(&generate(&mut info, &arena, &params));
+
+            // Guest SMEM spilled to BDA, while `ryu_wg_any` stays 4 B native Workgroup!
+            assert!(
+                capabilities(&ops)
+                    .contains(&(spirv::Capability::PhysicalStorageBufferAddresses as u32)),
+                "smem_words={smem_words} + 4B ryu_wg_any > 32768 must spill guest SMEM to BDA"
+            );
+            assert_eq!(
+                workgroup_variable_bytes(&ops),
+                4,
+                "only 4 B native ryu_wg_any may remain in Workgroup storage"
+            );
+            // Verify stride constant matches byte-exact `(guest_bytes + 15) & !15`
+            // (not polluted by the 4-byte native `ryu_wg_any`).
+            let has_exact_stride = ops.iter().any(|(op, args)| {
+                *op == spirv::Op::Constant as u32
+                    && args.len() >= 4
+                    && (u64::from(args[2]) | (u64::from(args[3]) << 32)) == expected_stride
+            });
+            assert!(
+                has_exact_stride,
+                "BDA shared-memory stride must remain byte-exact ({expected_stride})"
+            );
+
+            // All 5 barriers emitted and `OpAtomicOr` uses Workgroup scope on native `ryu_wg_any`.
+            let barrier_count = ops
+                .iter()
+                .filter(|(op, _)| *op == spirv::Op::ControlBarrier as u32)
+                .count();
+            assert_eq!(barrier_count, 5);
+            let const_u32 = |id: u32| -> u32 {
+                ops.iter()
+                    .find_map(|(op, args)| {
+                        (*op == spirv::Op::Constant as u32 && args.len() >= 3 && args[1] == id)
+                            .then(|| args[2])
+                    })
+                    .expect("constant operand")
+            };
+            let (_, atom_args) = ops
+                .iter()
+                .find(|(op, _)| *op == spirv::Op::AtomicOr as u32)
+                .expect("OpAtomicOr");
+            assert_eq!(const_u32(atom_args[3]), spirv::Scope::Workgroup as u32);
+        }
+    }
+
+    #[test]
+    fn spirv_codegen_is_byte_deterministic_across_hash_and_insertion_orders() {
+        use crate::enums::{BufferUsageFlags, SamplerType, TextureFormat, TextureUsageFlags};
+        use crate::structured_ir::definitions::{
+            BufferDefinition, BufferLayout, MemoryDefinition, StructureField, StructureType,
+            TextureDefinition,
+        };
+
+        let build_spirv = |reverse: bool| -> Vec<u8> {
+            let mut arena = AstArena::new();
+            let mut func = new_main(&mut arena);
+            let mut info = StructuredProgramInfo::new();
+            let mut props = ShaderProperties::new();
+
+            // Allocate 4 non-SSA locals (each assigned twice so `declare_locals`
+            // emits `OpVariable Function` for all 4) and insert into `func.locals`
+            // in forward or reverse order.
+            let mut local_ids = Vec::with_capacity(4);
+            for i in 0..4 {
+                let loc = arena.alloc_operand(OperandType::LocalVariable, i);
+                arena.operand_mut(loc).var_type = AggregateType::U32;
+                let c1 = alloc_const(&mut arena, i);
+                let c2 = alloc_const(&mut arena, i + 10);
+                let asg1 = arena.alloc_assignment(loc, c1);
+                let asg2 = arena.alloc_assignment(loc, c2);
+                arena.block_add(func.main_block, asg1);
+                arena.block_add(func.main_block, asg2);
+                local_ids.push(loc);
+            }
+            if reverse {
+                for &loc in local_ids.iter().rev() {
+                    func.locals.insert(loc);
+                }
+            } else {
+                for &loc in &local_ids {
+                    func.locals.insert(loc);
+                }
+            }
+            info.functions.push(func);
+
+            // Local memories (HashMap<i32, MemoryDefinition>).
+            for i in 0..3 {
+                props.add_local_memory(MemoryDefinition::new(
+                    format!("lmem_{i}"),
+                    AggregateType::ARRAY | AggregateType::U32,
+                    16 + i * 4,
+                ));
+            }
+
+            // Constant & storage buffers inserted in forward or reverse order.
+            let mut cbs = [1, 3, 5, 7];
+            let mut sbs = [0, 2, 4, 6];
+            if reverse {
+                cbs.reverse();
+                sbs.reverse();
+            }
+            for binding in cbs {
+                props.add_or_update_constant_buffer(BufferDefinition::new(
+                    BufferLayout::Std140,
+                    0,
+                    binding,
+                    format!("cb_{binding}"),
+                    StructureType::new(vec![StructureField::new(
+                        AggregateType::ARRAY | AggregateType::VECTOR4 | AggregateType::FP32,
+                        "data".to_owned(),
+                        4,
+                    )]),
+                ));
+            }
+            for binding in sbs {
+                props.add_or_update_storage_buffer(
+                    BufferDefinition::new(
+                        BufferLayout::Std430,
+                        1,
+                        binding,
+                        format!("sb_{binding}"),
+                        StructureType::new(vec![StructureField::new(
+                            AggregateType::ARRAY | AggregateType::U32,
+                            "data".to_owned(),
+                            0,
+                        )]),
+                    )
+                    .with_flags(BufferUsageFlags::WRITE),
+                );
+            }
+
+            // Textures & images inserted in forward or reverse order.
+            let mut bindings = [0, 1, 2, 3];
+            if reverse {
+                bindings.reverse();
+            }
+            for binding in bindings {
+                props.add_or_update_texture(TextureDefinition::simple(
+                    2,
+                    binding,
+                    format!("tex_{binding}"),
+                    SamplerType::TEXTURE_2D,
+                ));
+                props.add_or_update_image(TextureDefinition::new(
+                    3,
+                    binding,
+                    1,
+                    false,
+                    format!("img_{binding}"),
+                    SamplerType::TEXTURE_2D,
+                    TextureFormat::R32Uint,
+                    TextureUsageFlags::IMAGE_STORE,
+                ));
+            }
+
+            // Inputs & outputs inserted in forward or reverse order.
+            let mut io_defs = [
+                IoDefinition::new(StorageKind::Input, IoVariable::UserDefined, 0, 0),
+                IoDefinition::new(StorageKind::Input, IoVariable::UserDefined, 1, 0),
+                IoDefinition::new(StorageKind::Input, IoVariable::UserDefined, 2, 0),
+                IoDefinition::simple(StorageKind::Input, IoVariable::FragmentCoord),
+                IoDefinition::new(StorageKind::Output, IoVariable::FragmentOutputColor, 0, 0),
+                IoDefinition::new(StorageKind::Output, IoVariable::FragmentOutputColor, 1, 0),
+                IoDefinition::new(StorageKind::Output, IoVariable::FragmentOutputColor, 2, 0),
+            ];
+            if reverse {
+                io_defs.reverse();
+            }
+            for io_def in io_defs {
+                info.io_definitions.insert(io_def);
+            }
+
+            let defs = graphics_defs(ShaderStage::Fragment);
+            let usage = AttributeUsage::new();
+            let host = HostCapabilities::default();
+            let params = CodeGenParameters {
+                attribute_usage: &usage,
+                definitions: &defs,
+                properties: &props,
+                host_capabilities: &host,
+                target_api: TargetApi::Vulkan,
+            };
+            let bytes = generate(&mut info, &arena, &params);
+            validate_spirv(&bytes);
+            bytes
+        };
+
+        let baseline = build_spirv(false);
+        for run in 0..8 {
+            let reverse = (run & 1) != 0;
+            let bytes = build_spirv(reverse);
+            assert_eq!(
+                bytes, baseline,
+                "SPIR-V output must be byte-identical across runs (run={run}, reverse={reverse})",
+            );
+        }
     }
 }

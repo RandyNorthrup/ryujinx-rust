@@ -11,6 +11,7 @@
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ryujinx_graphics_gal::types::{Capabilities, TargetApi};
 use ryujinx_graphics_shader::descriptors::{BufferDescriptor, TextureDescriptor};
@@ -18,6 +19,7 @@ use ryujinx_graphics_shader::enums::{
     BufferUsageFlags, SamplerType, ShaderStage, TextureFormat, TextureUsageFlags,
 };
 use ryujinx_graphics_shader::program::ShaderProgramInfo;
+use ryujinx_graphics_shader::translation::handle_expr::HandleExpr;
 
 use crate::shader::disk_cache::{
     BinarySerializer, DiskCacheGuestStorage, DiskCacheLoadError, DiskCacheLoadResult,
@@ -34,13 +36,17 @@ const TOCH_MAGIC: u32 = u32::from_le_bytes(*b"TOCH");
 const SHDI_MAGIC: u32 = u32::from_le_bytes(*b"SHDI");
 const BUFD_MAGIC: u32 = u32::from_le_bytes(*b"BUFD");
 const TEXD_MAGIC: u32 = u32::from_le_bytes(*b"TEXD");
+const HEXP_MAGIC: u32 = u32::from_le_bytes(*b"HEXP");
 
 const FILE_FORMAT_VERSION_MAJOR: u16 = 1;
-const FILE_FORMAT_VERSION_MINOR: u16 = 2;
+const FILE_FORMAT_VERSION_MINOR: u16 = 3;
 const FILE_FORMAT_VERSION_PACKED: u32 =
     ((FILE_FORMAT_VERSION_MAJOR as u32) << 16) | FILE_FORMAT_VERSION_MINOR as u32;
+/// Oldest minor version with the current layout of the shared files. Only the host files
+/// changed since, and those are generated again for a different version.
+const SHARED_FORMAT_VERSION_MINOR_MIN: u16 = 2;
 /// Shader codegen version; changing this invalidates cached host SPIR-V & PSOs.
-pub const CODEGEN_VERSION: u32 = 7386;
+pub const CODEGEN_VERSION: u32 = 7393;
 
 const SHARED_TOC_FILE_NAME: &str = "shared.toc";
 const SHARED_DATA_FILE_NAME: &str = "shared.data";
@@ -55,6 +61,7 @@ const SHARED_DATA_FILE_NAME: &str = "shared.data";
 struct TocHeader {
     magic: u32,
     format_version: u32,
+    /// `CODEGEN_VERSION` in the shared TOC, `host_codegen_caps` in the host one.
     codegen_version: u32,
     padding: u32,
     timestamp: u64,
@@ -105,6 +112,8 @@ struct DataShaderInfo {
     uses_global_bda: u8,
     uses_hmma: u8,
     uses_global_bda_write: u8,
+    handle_exprs_count: u16,
+    _padding: [u8; 2],
 }
 
 /// Buffer descriptor in serialization format.
@@ -135,6 +144,15 @@ struct DataTextureDescriptor {
     separate: u8,
     flags: u8,
     _pad1: [u8; 2],
+}
+
+/// Header of a computed texture handle, in serialization format. The words of the
+/// expression follow.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DataHandleExpr {
+    index: u16,
+    words_count: u16,
 }
 
 impl From<&BufferDescriptor> for DataBufferDescriptor {
@@ -199,6 +217,8 @@ impl From<DataTextureDescriptor> for TextureDescriptor {
             array_length: d.array_length,
             separate: d.separate != 0,
             flags: TextureUsageFlags::from_bits_truncate(d.flags),
+            // Stored separately.
+            handle_expr: None,
         }
     }
 }
@@ -364,11 +384,14 @@ impl DiskCacheHostStorage {
             return Err(DiskCacheLoadResult::FileCorruptedGeneric.into());
         }
 
-        if header.format_version != FILE_FORMAT_VERSION_PACKED {
+        if !is_compatible_shared_version(header.format_version) {
             return Err(DiskCacheLoadResult::IncompatibleVersion.into());
         }
 
-        let codegen_matches = header.codegen_version == CODEGEN_VERSION;
+        // The host files are from the same version as the shared ones. The programs can
+        // still be compiled again for an older one.
+        let codegen_matches = header.format_version == FILE_FORMAT_VERSION_PACKED
+            && header.codegen_version == CODEGEN_VERSION;
         let toc_len = toc_file.metadata().map_or(0, |m| m.len());
 
         let mut entries = Vec::new();
@@ -455,11 +478,11 @@ impl DiskCacheHostStorage {
 
     /// Reads host code for a specific program from the host cache.
     ///
-    /// Returns `None` if host cache files do not exist, timestamp is stale,
-    /// or the entry is not present.
+    /// Returns `None` if host cache files do not exist or are from another version or
+    /// for other host capabilities, timestamp is stale, or the entry is not present.
     ///
     /// # Parameters
-    /// - `capabilities`: Host GPU capabilities (for cache file naming).
+    /// - `capabilities`: Host GPU capabilities, which the host code has to match.
     /// - `guest_shaders`: Guest shader slots from the shared entry.
     /// - `program_index`: Program index in the cache.
     /// - `expected_timestamp`: Timestamp from the shared TOC. Host cache must
@@ -490,9 +513,15 @@ impl DiskCacheHostStorage {
             let mut toc = open_file(base, &format!("{host_name}.toc"), false)?;
 
             let mut toc_reader = BinarySerializer::new_reader(&mut toc);
-            let header: TocHeader = toc_reader.read_pod()?;
+            let Some(header) = toc_reader.try_read_pod::<TocHeader>()? else {
+                return Ok(None);
+            };
 
-            if header.timestamp < expected_timestamp {
+            if header.magic != TOCH_MAGIC
+                || header.format_version != FILE_FORMAT_VERSION_PACKED
+                || header.codegen_version != host_codegen_caps(capabilities)
+                || header.timestamp < expected_timestamp
+            {
                 return Ok(None);
             }
 
@@ -728,7 +757,8 @@ impl DiskCacheHostStorage {
         };
 
         if toc_file.metadata().map_or(0, |m| m.len()) == 0 {
-            Self::create_toc(toc_file, TOCH_MAGIC, 0, timestamp)?;
+            let codegen_caps = host_codegen_caps(capabilities);
+            Self::create_toc(toc_file, TOCH_MAGIC, codegen_caps, timestamp)?;
         }
 
         toc_file.seek(SeekFrom::End(0))?;
@@ -814,6 +844,26 @@ impl DiskCacheHostStorage {
     }
 }
 
+/// Whether shared files with this format version can be read.
+const fn is_compatible_shared_version(format_version: u32) -> bool {
+    let major = (format_version >> 16) as u16;
+    let minor = format_version as u16;
+    major == FILE_FORMAT_VERSION_MAJOR
+        && minor >= SHARED_FORMAT_VERSION_MINOR_MIN
+        && minor <= FILE_FORMAT_VERSION_MINOR
+}
+
+/// Packs the host capabilities that select between different generated code for the
+/// same GPU. A driver update or an environment variable can change those, and host code
+/// that was generated for others must not be used then.
+fn host_codegen_caps(capabilities: &Capabilities) -> u32 {
+    let gather_bias_precision = capabilities.gather_bias_precision as u32 & 0xff;
+    u32::from(capabilities.supports_demote_to_helper_invocation)
+        | (u32::from(capabilities.supports_subgroup_quad) << 1)
+        | (u32::from(capabilities.supports_shader_float16) << 2)
+        | (gather_bias_precision << 8)
+}
+
 // ---------------------------------------------------------------------------
 // ShaderProgramInfo serialization (standalone functions)
 // ---------------------------------------------------------------------------
@@ -852,6 +902,19 @@ pub fn read_shader_program_info<R: Read>(
         images.push(TextureDescriptor::from(raw));
     }
 
+    let handle_exprs = (0..data_info.handle_exprs_count)
+        .map(|_| read_handle_expr(reader))
+        .collect::<Result<Vec<_>, _>>()?;
+    for texture in &mut textures {
+        if let Some(index) = texture.handle_expr_index() {
+            let (_, expr) = handle_exprs
+                .iter()
+                .find(|(i, _)| i32::from(*i) == index)
+                .ok_or(DiskCacheLoadResult::FileCorruptedGeneric)?;
+            texture.handle_expr = Some(Arc::clone(expr));
+        }
+    }
+
     // Safety: ShaderStage is repr(u8) with known variants 0..=5.
     let stage = if data_info.stage <= ShaderStage::Fragment as u8 {
         unsafe { core::mem::transmute::<u8, ShaderStage>(data_info.stage) }
@@ -880,6 +943,36 @@ pub fn read_shader_program_info<R: Read>(
     })
 }
 
+/// Reads how a texture handle is computed, and the index of the handle.
+fn read_handle_expr<R: Read>(
+    reader: &mut BinarySerializer<R>,
+) -> Result<(u16, Arc<HandleExpr>), DiskCacheLoadError> {
+    let header: DataHandleExpr = reader.read_with_magic_and_size(HEXP_MAGIC)?;
+    let words = (0..header.words_count)
+        .map(|_| reader.read_pod::<u32>())
+        .collect::<Result<Vec<_>, _>>()?;
+    let expr = HandleExpr::from_words(&words).ok_or(DiskCacheLoadResult::FileCorruptedGeneric)?;
+    Ok((header.index, Arc::new(expr)))
+}
+
+/// Writes how the texture handle with index `index` is computed.
+fn write_handle_expr<W: Write>(
+    writer: &mut BinarySerializer<W>,
+    index: u16,
+    expr: &HandleExpr,
+) -> Result<(), DiskCacheLoadError> {
+    let words = expr.to_words();
+    let header = DataHandleExpr {
+        index,
+        words_count: words.len() as u16,
+    };
+    writer.write_with_magic_and_size(&header, HEXP_MAGIC)?;
+    for word in &words {
+        writer.write_pod(word)?;
+    }
+    Ok(())
+}
+
 /// Writes a [`ShaderProgramInfo`] to the cache.
 ///
 /// If `info` is `None`, this is a no-op.
@@ -891,6 +984,13 @@ pub fn write_shader_program_info<W: Write>(
     info: Option<&ShaderProgramInfo>,
 ) -> Result<(), DiskCacheLoadError> {
     let Some(info) = info else { return Ok(()) };
+
+    // There is one texture for each of them.
+    let handle_exprs: Vec<_> = info
+        .textures
+        .iter()
+        .filter_map(|t| Some((t.handle_expr_index()? as u16, t.handle_expr.as_ref()?)))
+        .collect();
 
     let data_info = DataShaderInfo {
         c_buffers_count: info.c_buffers.len() as u16,
@@ -910,6 +1010,8 @@ pub fn write_shader_program_info<W: Write>(
         uses_global_bda: u8::from(info.uses_global_bda),
         uses_hmma: u8::from(info.uses_hmma),
         uses_global_bda_write: u8::from(info.uses_global_bda_write),
+        handle_exprs_count: handle_exprs.len() as u16,
+        _padding: [0; 2],
     };
 
     writer.write_with_magic_and_size(&data_info, SHDI_MAGIC)?;
@@ -932,6 +1034,10 @@ pub fn write_shader_program_info<W: Write>(
     for d in &info.images {
         let raw = DataTextureDescriptor::from(d);
         writer.write_with_magic_and_size(&raw, TEXD_MAGIC)?;
+    }
+
+    for (index, expr) in handle_exprs {
+        write_handle_expr(writer, index, expr)?;
     }
 
     Ok(())
@@ -1040,6 +1146,7 @@ mod tests {
                 array_length: 1,
                 separate: false,
                 flags: TextureUsageFlags::empty(),
+                handle_expr: None,
             }],
             images: vec![],
             stage: ShaderStage::Fragment,
@@ -1143,6 +1250,7 @@ mod tests {
             array_length: 4,
             separate: true,
             flags: TextureUsageFlags::IMAGE_STORE,
+            handle_expr: None,
         };
 
         let raw = DataTextureDescriptor::from(&orig);
@@ -1157,6 +1265,268 @@ mod tests {
         assert_eq!(restored.array_length, orig.array_length);
         assert_eq!(restored.separate, orig.separate);
         assert_eq!(restored.flags, orig.flags);
+    }
+
+    /// A handle with an entry of a table in a storage buffer.
+    fn table_handle(index: i32, cbuf_offset: u16) -> TextureDescriptor {
+        use ryujinx_graphics_shader::enums::TextureHandleType;
+        use ryujinx_graphics_shader::texture_handle::pack_offsets;
+        use ryujinx_graphics_shader::translation::handle_expr::{
+            HandleArg, HandleNode, HandleOp, HandleStorage,
+        };
+
+        let zero = HandleArg::Const(0);
+        let expr = HandleExpr::new(vec![
+            HandleNode::Cbuf {
+                slot: 4,
+                offset: cbuf_offset,
+            },
+            HandleNode::Op {
+                op: HandleOp::BitfieldExtractU32,
+                args: [HandleArg::Node(0), zero, HandleArg::Const(20), zero],
+            },
+            HandleNode::Storage {
+                buffer: HandleStorage {
+                    cbuf_slot: 0,
+                    cbuf_offset: 0x148,
+                    base_mask: -16,
+                },
+                word_offset: HandleArg::Node(1),
+            },
+        ]);
+        TextureDescriptor {
+            handle_expr: Some(Arc::new(expr.unwrap())),
+            ..TextureDescriptor::new(
+                2,
+                index,
+                SamplerType::TEXTURE_2D,
+                TextureFormat::Unknown,
+                0,
+                pack_offsets(index, 0, TextureHandleType::Computed),
+                1,
+                false,
+                TextureUsageFlags::empty(),
+            )
+        }
+    }
+
+    fn write_info(info: &ShaderProgramInfo) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut writer = BinarySerializer::new_writer(Cursor::new(&mut buf));
+        write_shader_program_info(&mut writer, Some(info)).unwrap();
+        buf
+    }
+
+    #[test]
+    fn computed_handles_round_trip() {
+        let regular = TextureDescriptor {
+            handle_expr: None,
+            handle_index: 8,
+            ..table_handle(3, 0)
+        };
+        // The order of the textures is not the one of the handles.
+        let textures = vec![table_handle(1, 0x22), regular, table_handle(0, 0x21)];
+        let info = ShaderProgramInfo {
+            textures: textures.clone(),
+            uses_hmma: true,
+            uses_global_bda_write: true,
+            ..ShaderProgramInfo::default()
+        };
+
+        // Two in a row, to check that all of the first one is read.
+        let mut buf = write_info(&info);
+        buf.extend(write_info(&info));
+        let mut reader = BinarySerializer::new_reader(Cursor::new(&buf[..]));
+        for _ in 0..2 {
+            let restored = read_shader_program_info(&mut reader).unwrap();
+            assert_eq!(restored.textures, textures);
+            for (index, texture) in [(0, 2), (1, 0)] {
+                assert_eq!(
+                    restored.handle_expr(index),
+                    textures[texture].handle_expr.as_deref()
+                );
+            }
+            assert_eq!(restored.handle_expr(8), None);
+            assert!(restored.uses_hmma && restored.uses_global_bda_write);
+        }
+    }
+
+    #[test]
+    fn invalid_computed_handles_are_corruption() {
+        let read = |buf: &[u8]| {
+            read_shader_program_info(&mut BinarySerializer::new_reader(Cursor::new(buf)))
+                .map(|_| ())
+                .map_err(|e| e.result)
+        };
+        let info = |texture| ShaderProgramInfo {
+            textures: vec![texture],
+            ..ShaderProgramInfo::default()
+        };
+        let buf = write_info(&info(table_handle(0, 0x21)));
+        assert_eq!(read(&buf), Ok(()));
+
+        // A handle without expression.
+        let missing = TextureDescriptor {
+            handle_expr: None,
+            ..table_handle(0, 0x21)
+        };
+        let corrupted = Err(DiskCacheLoadResult::FileCorruptedGeneric);
+        assert_eq!(read(&write_info(&info(missing))), corrupted);
+
+        // An expression with an invalid operator.
+        let words = table_handle(0, 0x21).handle_expr.unwrap().to_words();
+        let mut invalid = buf.clone();
+        let first_word = buf.len() - words.len() * 4;
+        invalid[first_word] = 0x7f;
+        assert_eq!(read(&invalid), corrupted);
+
+        // Missing data at the end.
+        for size in 0..buf.len() {
+            assert!(read(&buf[..size]).is_err(), "{size}");
+        }
+    }
+
+    #[test]
+    fn versions_include_computed_handles() {
+        assert_eq!(FILE_FORMAT_VERSION_PACKED, 0x1_0003);
+        assert_eq!(CODEGEN_VERSION, 7393);
+        assert!(is_compatible_shared_version(0x1_0002));
+        assert!(is_compatible_shared_version(0x1_0003));
+        for version in [0, 0x1_0000, 0x1_0001, 0x1_0004, 0x2_0002, 0x2_0003] {
+            assert!(!is_compatible_shared_version(version), "{version:#x}");
+        }
+    }
+
+    /// Overwrites the versions in the header of a TOC file.
+    fn set_versions(path: &Path, format_version: u32, codegen_version: u32) {
+        let mut bytes = fs::read(path).unwrap();
+        bytes[4..8].copy_from_slice(&format_version.to_le_bytes());
+        bytes[8..12].copy_from_slice(&codegen_version.to_le_bytes());
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn old_caches_are_generated_again_from_the_shared_files() {
+        use crate::engine::test_utils::MockProgram;
+        use crate::shader::GpuChannelComputeState;
+
+        let dir = tempfile::tempdir().unwrap();
+        let caps = test_caps();
+        let mut storage = DiskCacheHostStorage::new(Some(dir.path().to_path_buf()));
+        let info = ShaderProgramInfo {
+            textures: vec![table_handle(0, 0x21)],
+            ..ShaderProgramInfo::default()
+        };
+        let guest_code = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        let stage = CachedShaderStage::new(Some(info), Some(guest_code.clone()), Some(vec![9; 4]));
+        let program = CachedShaderProgram::new(
+            Arc::new(MockProgram),
+            ShaderSpecializationState::new_compute(&GpuChannelComputeState::default()),
+            vec![Some(stage)],
+        );
+        storage
+            .add_shader(&program, &[0xAA; 16], &caps, None)
+            .unwrap();
+
+        let load = |storage: &mut DiskCacheHostStorage| {
+            let (codegen_matches, entries) = storage.load_shared_entries()?;
+            assert_eq!(entries.len(), 1);
+            let guest = &entries[0].guest_shaders;
+            assert_eq!(guest[0].as_ref().unwrap().code, guest_code);
+            let timestamp = storage.get_shared_timestamp();
+            let host = storage.read_host_code(&caps, guest, 0, timestamp, &mut None, &mut None)?;
+            Ok::<_, DiskCacheLoadError>((codegen_matches, host))
+        };
+
+        let (codegen_matches, host) = load(&mut storage).unwrap();
+        assert!(codegen_matches);
+        let host = host.unwrap();
+        assert_eq!(host.host_code, [0xAA; 16]);
+        let restored = host.shaders[0].as_ref().unwrap().info.as_ref().unwrap();
+        assert_eq!(restored.textures, [table_handle(0, 0x21)]);
+
+        // Before computed handles. The guest code is still there, but no host code is used.
+        let shared_toc = dir.path().join(SHARED_TOC_FILE_NAME);
+        let host_toc = dir.path().join("vulkan_nvidia.toc");
+        set_versions(&shared_toc, 0x1_0002, 7387);
+        set_versions(&host_toc, 0x1_0002, 0);
+        let (codegen_matches, host) = load(&mut storage).unwrap();
+        assert!(!codegen_matches);
+        assert!(host.is_none());
+
+        // The host files on their own are not enough to make old ones current.
+        set_versions(&shared_toc, 0x1_0002, CODEGEN_VERSION);
+        assert!(!load(&mut storage).unwrap().0);
+        set_versions(&shared_toc, FILE_FORMAT_VERSION_PACKED, CODEGEN_VERSION);
+        let (codegen_matches, host) = load(&mut storage).unwrap();
+        assert!(codegen_matches);
+        assert!(host.is_none());
+
+        // An empty file, like after clearing the cache.
+        fs::write(&host_toc, []).unwrap();
+        assert!(load(&mut storage).unwrap().1.is_none());
+
+        // Files with another layout.
+        set_versions(&shared_toc, 0x1_0001, 7387);
+        let error = load(&mut storage).err().unwrap();
+        assert_eq!(error.result, DiskCacheLoadResult::IncompatibleVersion);
+    }
+
+    #[test]
+    fn host_code_for_other_capabilities_is_not_used() {
+        use crate::engine::test_utils::MockProgram;
+        use crate::shader::GpuChannelComputeState;
+
+        let caps = Capabilities {
+            supports_demote_to_helper_invocation: true,
+            supports_subgroup_quad: true,
+            gather_bias_precision: 8,
+            ..test_caps()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut storage = DiskCacheHostStorage::new(Some(dir.path().to_path_buf()));
+        let info = Some(ShaderProgramInfo::default());
+        let stage = CachedShaderStage::new(info, Some(vec![1; 8]), Some(vec![]));
+        let program = CachedShaderProgram::new(
+            Arc::new(MockProgram),
+            ShaderSpecializationState::new_compute(&GpuChannelComputeState::default()),
+            vec![Some(stage)],
+        );
+        storage
+            .add_shader(&program, &[0xAA; 16], &caps, None)
+            .unwrap();
+
+        let (_, entries) = storage.load_shared_entries().unwrap();
+        let guest = &entries[0].guest_shaders;
+        let timestamp = storage.get_shared_timestamp();
+        let has_host_code = |caps: &Capabilities| {
+            storage
+                .read_host_code(caps, guest, 0, timestamp, &mut None, &mut None)
+                .unwrap()
+                .is_some()
+        };
+        assert!(has_host_code(&caps));
+        for other in [
+            Capabilities {
+                supports_demote_to_helper_invocation: false,
+                ..caps.clone()
+            },
+            Capabilities {
+                supports_subgroup_quad: false,
+                ..caps.clone()
+            },
+            Capabilities {
+                gather_bias_precision: 0,
+                ..caps.clone()
+            },
+        ] {
+            assert!(!has_host_code(&other));
+        }
+        // Does not change the code.
+        assert!(has_host_code(&Capabilities {
+            supports_sparse_buffer: !caps.supports_sparse_buffer,
+            ..caps.clone()
+        }));
     }
 
     #[test]
@@ -1378,6 +1748,221 @@ mod tests {
                 .unwrap()
                 .stage,
             ShaderStage::Fragment
+        );
+    }
+
+    /// Capabilities close to those of the Turing GPU the corpus was recorded on.
+    fn corpus_caps() -> Capabilities {
+        Capabilities {
+            api: TargetApi::Vulkan,
+            vendor_name: "NVIDIA GeForce GTX 1650".to_string(),
+            supports_geometry_shader: true,
+            supports_geometry_shader_passthrough: true,
+            supports_transform_feedback: true,
+            supports_image_load_formatted: true,
+            supports_layer_vertex_tessellation: true,
+            supports_non_constant_texture_offset: true,
+            supports_separate_sampler: true,
+            supports_shader_ballot: true,
+            supports_shader_float16: true,
+            supports_demote_to_helper_invocation: true,
+            supports_subgroup_quad: true,
+            supports_shader_float64: true,
+            supports_shader_non_uniform_indexing: true,
+            supports_texture_gather_offsets: true,
+            supports_vertex_store_and_atomics: true,
+            supports_viewport_index_vertex_tessellation: true,
+            supports_viewport_mask: true,
+            supports_depth_clip_control: true,
+            uniform_buffer_set_index: 0,
+            storage_buffer_set_index: 1,
+            texture_set_index: 2,
+            image_set_index: 3,
+            extra_set_base_index: 4,
+            maximum_extra_sets: 4,
+            maximum_uniform_buffers_per_stage: 18,
+            maximum_storage_buffers_per_stage: 16,
+            maximum_textures_per_stage: 32,
+            maximum_images_per_stage: 8,
+            storage_buffer_offset_alignment: 16,
+            shader_subgroup_size: 32,
+            gather_bias_precision: 8,
+            ..Capabilities::default()
+        }
+    }
+
+    /// Translates every program of one cache entry like the disk cache loader does.
+    fn translate_entry(
+        caps: &Capabilities,
+        entry: &SharedCacheEntry,
+    ) -> Result<Vec<ryujinx_graphics_shader::program::ShaderProgram>, DiskCacheLoadError> {
+        use std::sync::Arc;
+
+        use parking_lot::Mutex;
+        use ryujinx_graphics_shader::translation::target::{
+            TargetApi as ShaderApi, TargetLanguage as ShaderLanguage, TranslationFlags,
+        };
+        use ryujinx_graphics_shader::translation::translation_options::TranslationOptions;
+        use ryujinx_graphics_shader::translation::translator;
+
+        use crate::shader::ResourceCounts;
+        use crate::shader::disk_cache::DiskCacheGpuAccessor;
+        use crate::shader::shader_cache::DEFAULT_FLAGS;
+
+        let old = Arc::new(entry.specialization_state.clone());
+        let new = Arc::new(Mutex::new(if entry.is_compute {
+            ShaderSpecializationState::new_compute(&old.compute_state)
+        } else {
+            ShaderSpecializationState::new_graphics(
+                &old.graphics_state,
+                old.pipeline_state,
+                old.transform_feedback_descriptors.clone(),
+            )
+        }));
+        let counts = ResourceCounts::default();
+        let has_gs = entry.guest_shaders.get(4).is_some_and(Option::is_some);
+        let mut errors = Vec::new();
+        let mut create = |slot: usize, stage_index: usize, flags: TranslationFlags| {
+            let guest = entry.guest_shaders[slot].as_ref()?;
+            let accessor = DiskCacheGpuAccessor::new(
+                caps.clone(),
+                guest.code.clone(),
+                guest.cb1_data.clone(),
+                Arc::clone(&old),
+                Arc::clone(&new),
+                counts.clone(),
+                stage_index as i32,
+                has_gs,
+            );
+            errors.push(accessor.error_slot());
+            let options = TranslationOptions {
+                target_language: ShaderLanguage::Spirv,
+                target_api: ShaderApi::Vulkan,
+                flags: DEFAULT_FLAGS | flags,
+            };
+            Some(translator::create_context(0, Box::new(accessor), options))
+        };
+
+        let mut programs = Vec::new();
+        if entry.is_compute {
+            counts.initialize_reserved_counts(caps.supports_transform_feedback, false, false);
+            let mut ctx = create(0, 0, TranslationFlags::COMPUTE).unwrap();
+            programs.push(ctx.translate(false));
+        } else {
+            let mut contexts: Vec<_> = (0..entry.guest_shaders.len()).map(|_| None).collect();
+            let mut next = None;
+            for slot in (1..entry.guest_shaders.len()).rev() {
+                let Some(mut ctx) = create(slot, slot - 1, TranslationFlags::NONE) else {
+                    continue;
+                };
+                if let Some(next) = next.and_then(|n: usize| contexts[n].as_ref()) {
+                    ctx.set_next_stage(next);
+                }
+                if slot == 1 {
+                    contexts[0] = create(0, 0, TranslationFlags::VERTEX_A);
+                }
+                contexts[slot] = Some(ctx);
+                next = Some(slot);
+            }
+            counts.initialize_reserved_counts(
+                caps.supports_transform_feedback,
+                old.transform_feedback_descriptors.is_some(),
+                false,
+            );
+            let mut vertex_a = contexts[0].take();
+            for ctx in contexts[1..].iter_mut().flatten() {
+                programs.push(match vertex_a.take() {
+                    Some(mut a) => ctx.translate_dual(&mut a, false),
+                    None => ctx.translate(false),
+                });
+            }
+        }
+        for error in errors {
+            if let Some(e) = error.lock().take() {
+                return Err(e);
+            }
+        }
+        Ok(programs)
+    }
+
+    /// Translates all programs in the shader cache at `RYUJINX_SHADER_CORPUS`, and reports
+    /// how they access bindless textures. With `RYUJINX_SHADER_CORPUS_OUT`, also writes the
+    /// SPIR-V of programs with computed handles there.
+    #[test]
+    #[ignore = "needs RYUJINX_SHADER_CORPUS"]
+    fn corpus_report() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::var_os("RYUJINX_SHADER_CORPUS").expect("RYUJINX_SHADER_CORPUS");
+        let out = std::env::var_os("RYUJINX_SHADER_CORPUS_OUT").map(PathBuf::from);
+        let (_, entries) = DiskCacheHostStorage::new(Some(dir.into()))
+            .load_shared_entries()
+            .unwrap();
+        let caps = corpus_caps();
+        let next = AtomicUsize::new(0);
+        let [
+            failed,
+            with_array,
+            arrays,
+            with_computed,
+            computed,
+            max_nodes,
+        ] = [const { AtomicUsize::new(0) }; 6];
+
+        let report = |entry: &SharedCacheEntry| {
+            let programs = match translate_entry(&caps, entry) {
+                Ok(programs) => programs,
+                Err(e) => {
+                    failed.fetch_add(1, Ordering::Relaxed);
+                    eprintln!("failed: {} {e}", entry.program_index);
+                    return;
+                }
+            };
+            let mut entry_arrays = 0;
+            let mut entry_computed = 0;
+            for (index, program) in programs.iter().enumerate() {
+                let info = &program.info;
+                let slots: Vec<_> = info.c_buffers.iter().map(|b| b.slot).collect();
+                let textures = info.textures.iter().chain(&info.images);
+                entry_arrays += textures.filter(|t| t.array_length > 1).count();
+                let exprs: Vec<_> = info
+                    .textures
+                    .iter()
+                    .filter_map(|t| t.handle_expr.as_ref())
+                    .collect();
+                entry_computed += exprs.len();
+                for expr in &exprs {
+                    assert!(expr.cbuf_slots().all(|slot| slots.contains(&slot)));
+                    max_nodes.fetch_max(expr.nodes().len(), Ordering::Relaxed);
+                }
+                if let (Some(out), Some(code), false) =
+                    (&out, &program.binary_code, exprs.is_empty())
+                {
+                    let name = format!("{}_{index}.spv", entry.program_index);
+                    fs::write(out.join(name), code).unwrap();
+                }
+            }
+            with_array.fetch_add(usize::from(entry_arrays != 0), Ordering::Relaxed);
+            arrays.fetch_add(entry_arrays, Ordering::Relaxed);
+            with_computed.fetch_add(usize::from(entry_computed != 0), Ordering::Relaxed);
+            computed.fetch_add(entry_computed, Ordering::Relaxed);
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, || {
+                        while let Some(entry) = entries.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            report(entry);
+                        }
+                    })
+                    .unwrap();
+            }
+        });
+        eprintln!(
+            "programs={} failed={failed:?} with_array={with_array:?} arrays={arrays:?} \
+             with_computed={with_computed:?} computed={computed:?} max_nodes={max_nodes:?}",
+            entries.len()
         );
     }
 }

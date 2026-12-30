@@ -29,8 +29,9 @@ use ryujinx_horizon::services::syncpoints::{
 /// whichever of "the syncpoint fired" and "the caller unregistered" wins.
 type CallbackCell = parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>;
 
-/// The adapter's live waiters, keyed by the raw [`WaiterHandle`] id.
-type PendingWaiters = parking_lot::Mutex<HashMap<u64, Arc<CallbackCell>>>;
+/// The adapter's live waiters, keyed by the raw [`WaiterHandle`] id, storing
+/// the manager's monotonic waiter token (once registered) alongside its cell.
+type PendingWaiters = parking_lot::Mutex<HashMap<u64, (Option<u64>, Arc<CallbackCell>)>>;
 
 /// A [`GpuSyncpoints`] backed by the GPU's real [`SynchronizationManager`].
 pub struct GpuBackedSyncpoints {
@@ -94,7 +95,9 @@ impl GpuSyncpoints for GpuBackedSyncpoints {
         // On the manager, so it also sees the increments the GPU makes there
         // without going through this adapter.
         self.manager
-            .set_shm_observer(Some(Arc::new(move |id, _value| observer(id as usize))));
+            .set_shm_observer(Some(Arc::new(move |id, value| {
+                observer(id as usize, value);
+            })));
     }
 
     fn wait(&self, id: usize, threshold: u32) -> WaitResult {
@@ -127,12 +130,21 @@ impl GpuSyncpoints for GpuBackedSyncpoints {
             return None;
         }
 
+        // Lock-free, allocation-free fast path when the counter has already
+        // reached `threshold` (mirrors `Syncpoint::is_reached`).
+        let sid = syncpoint_id(id);
+        let value = self.manager.get_syncpoint_value(sid);
+        if value.wrapping_sub(threshold) < 0x8000_0000 {
+            callback();
+            return None;
+        }
+
         let raw = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let cell: Arc<CallbackCell> = Arc::new(parking_lot::Mutex::new(Some(callback)));
         // Publish the cell before registering, so a waiter that fires between
         // the manager queuing it and this function returning finds (and
         // removes) its entry instead of leaving a stale one behind.
-        self.pending.lock().insert(raw, Arc::clone(&cell));
+        self.pending.lock().insert(raw, (None, Arc::clone(&cell)));
 
         let adapted = {
             let pending = Arc::clone(&self.pending);
@@ -153,41 +165,41 @@ impl GpuSyncpoints for GpuBackedSyncpoints {
             })
         };
 
-        if self
-            .manager
-            .register_callback_on_syncpoint(syncpoint_id(id), threshold, adapted)
-            .is_some()
-        {
-            Some(WaiterHandle::from_raw(raw))
-        } else {
-            // Already past threshold: the manager called `adapted(None)` and
-            // queued nothing, so no increment can race this inline invocation
-            // (C# invokes the callback under its re-entrant lock instead,
-            // `Syncpoint.cs:41-45`).
-            self.pending.lock().remove(&raw);
-            take_and_invoke(&cell);
-            None
-        }
+        self.manager
+            .register_callback_on_syncpoint(sid, threshold, adapted)
+            .map_or_else(
+                || {
+                    // Already past threshold: the manager called `adapted(None)` and
+                    // queued nothing, so no increment can race this inline invocation
+                    // (C# invokes the callback under its re-entrant lock instead,
+                    // `Syncpoint.cs:41-45`).
+                    self.pending.lock().remove(&raw);
+                    take_and_invoke(&cell);
+                    None
+                },
+                |token| {
+                    if let Some(entry) = self.pending.lock().get_mut(&raw) {
+                        entry.0 = Some(token);
+                    }
+                    Some(WaiterHandle::from_raw(raw))
+                },
+            )
     }
 
     fn unregister_callback(&self, id: usize, handle: WaiterHandle) {
         if id >= MAX_HARDWARE_SYNCPOINTS {
             return;
         }
-        let cell = self.pending.lock().remove(&handle.raw());
-        if let Some(cell) = cell {
-            // DIVERGENCE from C# `Syncpoint.UnregisterCallback`, which removes
-            // the waiter object from the syncpoint's list by reference
-            // identity: the current graphics-crate API identifies a waiter by
-            // its *index* in the waiter `Vec`, and both `increment` and
-            // `unregister_callback` reorder that `Vec` with `swap_remove`, so
-            // a stored index can go stale and remove a *different* waiter.
-            // Instead of risking that, the callback cell is emptied here: the
-            // manager-side waiter stays queued but becomes a no-op when its
-            // threshold is eventually reached. Behaviour (the callback never
-            // fires; other waiters are untouched) matches C#; the cost is the
-            // inert manager-side entry lingering until the threshold passes.
+        let removed = self.pending.lock().remove(&handle.raw());
+        if let Some((token, cell)) = removed {
+            // Empty the callback cell first so even a concurrent increment that
+            // already popped this waiter cannot invoke it, then remove the
+            // manager-side entry by its never-reused token so cancelled waiters
+            // never accumulate in `Syncpoint::waiters`.
             cell.lock().take();
+            if let Some(token) = token {
+                self.manager.unregister_callback(syncpoint_id(id), token);
+            }
         }
     }
 }
@@ -402,10 +414,10 @@ mod tests {
         let sp = Arc::new(GpuBackedSyncpoints::new(Arc::clone(&manager)));
         let last = Arc::new(AtomicU32::new(0));
         let (observed, source) = (Arc::clone(&last), Arc::downgrade(&sp));
-        sp.set_increment_observer(Arc::new(move |id| {
+        sp.set_increment_observer(Arc::new(move |id, value| {
             if id == 5 {
-                let value = source.upgrade().and_then(|sp| sp.read(id));
-                observed.store(value.unwrap_or(0), Ordering::SeqCst);
+                assert_eq!(source.upgrade().and_then(|sp| sp.read(id)), Some(value));
+                observed.store(value, Ordering::SeqCst);
             }
         }));
 

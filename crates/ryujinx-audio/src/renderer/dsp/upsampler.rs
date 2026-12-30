@@ -16,6 +16,8 @@ use std::f32::consts::PI;
 use std::fmt;
 use std::sync::LazyLock;
 
+use super::math::madd;
+
 /// Length of the per-channel sample history (and of each filter bank).
 const HISTORY_LENGTH: usize = 20;
 /// Number of taps in a filter bank (equal to the history length).
@@ -124,11 +126,14 @@ impl UpsamplerBufferState {
 /// The dot product of a filter `bank` with the current `history` (one polyphase
 /// output sample). Mirrors `UpsamplerHelper.DoFilterBank`.
 fn do_filter_bank(history: &[f32; HISTORY_LENGTH], bank: &[f32; FILTER_BANK_LENGTH]) -> f32 {
-    let mut result = 0.0f32;
-    for (&b, &h) in bank.iter().zip(history.iter()) {
-        result = b.mul_add(h, result);
+    // Four independent partial sums, so the taps vectorise.
+    let mut lanes = [0.0f32; 4];
+    for (b, h) in bank.chunks_exact(4).zip(history.chunks_exact(4)) {
+        for (lane, (&b, &h)) in lanes.iter_mut().zip(b.iter().zip(h)) {
+            *lane = madd(b, h, *lane);
+        }
     }
-    result
+    lanes.iter().sum()
 }
 
 /// Error: the upsampler input frame size is not one the renderer produces.

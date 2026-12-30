@@ -3,7 +3,13 @@
 
 //! Resource descriptor types for shader program metadata.
 
-use crate::enums::{BufferUsageFlags, SamplerType, TextureFormat, TextureUsageFlags};
+use std::sync::Arc;
+
+use crate::enums::{
+    BufferUsageFlags, SamplerType, TextureFormat, TextureHandleType, TextureUsageFlags,
+};
+use crate::texture_handle::unpack_offsets;
+use crate::translation::handle_expr::HandleExpr;
 
 /// Constant/storage buffer descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -58,7 +64,7 @@ impl BufferDescriptor {
 }
 
 /// Texture/image descriptor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TextureDescriptor {
     /// Descriptor set index.
     pub set: i32,
@@ -78,6 +84,8 @@ pub struct TextureDescriptor {
     pub separate: bool,
     /// Usage flags.
     pub flags: TextureUsageFlags,
+    /// How the handle is computed. Only for `TextureHandleType::Computed` handles.
+    pub handle_expr: Option<Arc<HandleExpr>>,
 }
 
 impl TextureDescriptor {
@@ -105,6 +113,16 @@ impl TextureDescriptor {
             array_length,
             separate,
             flags,
+            handle_expr: None,
+        }
+    }
+
+    /// The index of the handle expression, for `TextureHandleType::Computed` handles.
+    #[must_use]
+    pub const fn handle_expr_index(&self) -> Option<i32> {
+        match unpack_offsets(self.handle_index) {
+            (index, _, TextureHandleType::Computed) => Some(index),
+            _ => None,
         }
     }
 }

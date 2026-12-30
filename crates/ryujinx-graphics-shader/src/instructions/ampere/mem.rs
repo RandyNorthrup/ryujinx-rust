@@ -26,7 +26,7 @@ use crate::enums::{SamplerType, TextureFormat};
 use crate::instructions::inst_emit_attribute::{emit_ald, emit_ast, emit_ipa, emit_out};
 use crate::instructions::inst_emit_helper::get_src_reg;
 use crate::instructions::inst_emit_memory::{
-    emit_atomic_op, emit_load, emit_store, get_storage_kind, get_vector_count,
+    emit_atomic_op, emit_load, emit_store, fresh_cas_shadow_reg, get_storage_kind, get_vector_count,
 };
 use crate::instructions::inst_emit_surface::{
     emit_suatom_ext, emit_suld_ext, emit_sured_ext, emit_sust_ext,
@@ -34,7 +34,8 @@ use crate::instructions::inst_emit_surface::{
 use crate::instructions::inst_emit_texture::convert_sampler_type_dim;
 use crate::ir::texture_flags::TextureFlags;
 use crate::ir::{
-    DEFAULT_CBUF_SLOT, Instruction, IoVariable, Operand, RegisterType, StorageKind, register_consts,
+    DEFAULT_CBUF_SLOT, Instruction, IoVariable, Operand, Operation, RegisterType, StorageKind,
+    register_consts,
 };
 use crate::translation::attribute_consts;
 use crate::translation::emitter_context::{
@@ -424,12 +425,13 @@ pub fn a_ast(context: &mut EmitterContext) {
 // Global Memory
 // ===========================================================================
 
-fn a_global_address(
+/// Emits the register part of a global address, which is the address without its
+/// immediate offset.
+fn a_global_base(
     context: &mut EmitterContext,
     x: AmpereOp,
     ra_pair_bit: u32,
     ur_lo: u32,
-    extra_offset: i32,
     desc_bit: u32,
 ) -> (Operand, Operand) {
     let uniform_form = x.bit(91);
@@ -438,7 +440,6 @@ fn a_global_address(
     } else {
         x.bit(72)
     };
-    let offset = (x.signed_field(40, 64) as i32).wrapping_add(extra_offset);
 
     let mut lo = register(x.ra(), RegisterType::Gpr);
     let mut hi = if ra_pair && x.ra() != register_consts::REGISTER_ZERO_INDEX {
@@ -465,27 +466,105 @@ fn a_global_address(
         }
     }
 
-    if offset != 0 {
-        let sum = context.i_add(lo, const_val(offset));
-        let carry = if offset > 0 {
-            let lt = context.i_compare_less_unsigned(sum, lo);
-            context.conditional_select(lt, const_val(1), const_val(0))
-        } else {
-            let gt = context.i_compare_greater_unsigned(sum, lo);
-            context.conditional_select(gt, const_val(-1), const_val(0))
-        };
-        hi = context.i_add(hi, carry);
-        lo = sum;
-    }
-
     (lo, hi)
+}
+
+/// Emits the 64-bit sum of the address `(lo, hi)` and a constant.
+fn a_offset_address(
+    context: &mut EmitterContext,
+    (lo, hi): (Operand, Operand),
+    offset: i32,
+) -> (Operand, Operand) {
+    if offset == 0 {
+        return (lo, hi);
+    }
+    let sum = context.i_add(lo, const_val(offset));
+    let carry = if offset > 0 {
+        let lt = context.i_compare_less_unsigned(sum, lo);
+        context.conditional_select(lt, const_val(1), const_val(0))
+    } else {
+        let gt = context.i_compare_greater_unsigned(sum, lo);
+        context.conditional_select(gt, const_val(-1), const_val(0))
+    };
+    (sum, context.i_add(hi, carry))
+}
+
+fn a_global_address(
+    context: &mut EmitterContext,
+    x: AmpereOp,
+    ra_pair_bit: u32,
+    ur_lo: u32,
+    desc_bit: u32,
+) -> (Operand, Operand) {
+    let base = a_global_base(context, x, ra_pair_bit, ur_lo, desc_bit);
+    a_offset_address(context, base, x.signed_field(40, 64) as i32)
+}
+
+/// Emits the address of each word accessed by `LDG` or `STG`.
+///
+/// The addresses are computed from copies of the registers, so they stay valid
+/// while the destination registers of a load are written.
+fn a_global_word_addresses(
+    context: &mut EmitterContext,
+    x: AmpereOp,
+    ur_lo: u32,
+    size: LsSize,
+) -> Vec<(Operand, Operand)> {
+    let (base_lo, base_hi) = a_global_base(context, x, 90, ur_lo, 76);
+    let base_lo = context.copy(base_lo);
+    let base_hi = context.copy(base_hi);
+    let offset = x.signed_field(40, 64) as i32;
+    let (lo, hi) = a_offset_address(context, (base_lo, base_hi), offset);
+
+    let mut addresses = vec![(lo, hi)];
+    for index in 1..get_vector_count(size) {
+        // Every word is a single constant away from the base, which keeps the base
+        // recognizable to the passes that trace it.
+        let word_offset = offset.wrapping_add(index * 4);
+        let word_lo = if word_offset == 0 {
+            base_lo
+        } else {
+            context.i_add(base_lo, const_val(word_offset))
+        };
+        // Only an unaligned access can cross into the next 4 GiB.
+        let word_hi = if size == LsSize::UB128 {
+            let lt = context.i_compare_less_unsigned(word_lo, lo);
+            let carry = context.conditional_select(lt, const_val(1), const_val(0));
+            context.i_add(hi, carry)
+        } else {
+            hi
+        };
+        addresses.push((word_lo, word_hi));
+    }
+    addresses
+}
+
+/// Emits the global memory access of word `index` of an `LDG` or `STG`.
+///
+/// Words of naturally aligned 64-bit and 128-bit accesses are marked as such, which
+/// lets the global-to-storage pass combine them again.
+fn a_global_word_access(
+    context: &mut EmitterContext,
+    inst: Instruction,
+    size: LsSize,
+    index: i32,
+    dest: Option<Operand>,
+    sources: Vec<Operand>,
+) {
+    let (storage_kind, index) = match size {
+        LsSize::B64 => (StorageKind::GlobalMemory64, index),
+        LsSize::B128 => (StorageKind::GlobalMemory128, index),
+        _ => (get_storage_kind(size), 0),
+    };
+    let mut op = Operation::with_storage(inst, storage_kind, dest, sources);
+    op.index = index;
+    context.add_operation(op);
 }
 
 pub fn a_ldg(context: &mut EmitterContext) {
     let x = AmpereOp::from_inst(&context.curr_op);
     let size = decode_ls_size(x.bits(73, 76));
     let count = get_vector_count(size);
-    let storage_kind = get_storage_kind(size);
 
     let mut pred: Option<Operand> = None;
     if x.opcode() == 0x981 {
@@ -500,13 +579,7 @@ pub fn a_ldg(context: &mut EmitterContext) {
         }
     }
 
-    let mut addrs = Vec::with_capacity(count as usize);
-    for index in 0..count {
-        let (lo, hi) = a_global_address(context, x, 90, 32, index * 4, 76);
-        let lo_c = context.copy(lo);
-        let hi_c = context.copy(hi);
-        addrs.push((lo_c, hi_c));
-    }
+    let addrs = a_global_word_addresses(context, x, 32, size);
 
     let lbl_skip = pred.map(|p| {
         for index in 0..count {
@@ -525,7 +598,9 @@ pub fn a_ldg(context: &mut EmitterContext) {
         if x.rd() + idx >= register_consts::REGISTER_ZERO_INDEX {
             break;
         }
-        let value = context.load_2(storage_kind, lo, hi);
+        let value = local();
+        let sources = vec![lo, hi];
+        a_global_word_access(context, Instruction::LOAD, size, idx, Some(value), sources);
         context.copy_to(register(x.rd() + idx, RegisterType::Gpr), value);
     }
 
@@ -537,17 +612,16 @@ pub fn a_ldg(context: &mut EmitterContext) {
 pub fn a_stg(context: &mut EmitterContext) {
     let x = AmpereOp::from_inst(&context.curr_op);
     let size = decode_ls_size(x.bits(73, 76));
-    let count = get_vector_count(size);
-    let storage_kind = get_storage_kind(size);
 
-    for index in 0..count {
+    let addrs = a_global_word_addresses(context, x, 64, size);
+    for (index, (lo, hi)) in (0..).zip(addrs) {
         let value = if x.rb() + index >= register_consts::REGISTER_ZERO_INDEX {
             const_val(0)
         } else {
             register(x.rb() + index, RegisterType::Gpr)
         };
-        let (lo, hi) = a_global_address(context, x, 90, 64, index * 4, 76);
-        context.store_3(storage_kind, lo, hi, value);
+        let sources = vec![lo, hi, value];
+        a_global_word_access(context, Instruction::STORE, size, index, None, sources);
     }
 }
 
@@ -676,9 +750,12 @@ fn a_global_inc_dec(
     hi: Operand,
     value: Operand,
 ) -> Operand {
+    let cur_reg = fresh_cas_shadow_reg(context);
+    let init = context.load_2(StorageKind::GlobalMemory, lo, hi);
+    context.copy_to(cur_reg, init);
     let lp = label();
     context.mark_label(lp);
-    let cur = context.load_2(StorageKind::GlobalMemory, lo, hi);
+    let cur = context.copy(cur_reg);
     let next = if op == AtomOp::Inc {
         let ge = context.i_compare_greater_or_equal_unsigned(cur, value);
         let p1 = context.i_add(cur, const_val(1));
@@ -691,6 +768,7 @@ fn a_global_inc_dec(
         context.conditional_select(wrap, value, m1)
     };
     let prev = context.atomic_compare_and_swap(StorageKind::GlobalMemory, lo, hi, cur, next);
+    context.copy_to(cur_reg, prev);
     let eq = context.i_compare_equal(prev, cur);
     context.branch_if_false(lp, eq);
     cur
@@ -698,7 +776,7 @@ fn a_global_inc_dec(
 
 pub fn a_red(context: &mut EmitterContext) {
     let x = AmpereOp::from_inst(&context.curr_op);
-    let (lo, hi) = a_global_address(context, x, 90, 64, 0, 71);
+    let (lo, hi) = a_global_address(context, x, 90, 64, 71);
     let op = decode_atom_op(x.bits(87, 90));
     let val = register(x.rb(), RegisterType::Gpr);
     if matches!(op, AtomOp::Inc | AtomOp::Dec) && matches!(x.bits(73, 75), 0 | 1) {
@@ -718,7 +796,7 @@ pub fn a_red(context: &mut EmitterContext) {
 
 pub fn a_atomg(context: &mut EmitterContext) {
     let x = AmpereOp::from_inst(&context.curr_op);
-    let (lo, hi) = a_global_address(context, x, 70, 64, 0, 71);
+    let (lo, hi) = a_global_address(context, x, 70, 64, 71);
     let op = decode_atom_op(x.bits(87, 91));
     let value = a_gpr(x.rb());
     let res = if matches!(op, AtomOp::Inc | AtomOp::Dec) && matches!(x.bits(73, 75), 0 | 1) {
@@ -743,7 +821,7 @@ pub fn a_atomg_cas(context: &mut EmitterContext) {
         a_fail(context, &format!("ATOMG.CAS size {}", x.bits(73, 76)));
         return;
     }
-    let (lo, hi) = a_global_address(context, x, 70, 64, 0, 71);
+    let (lo, hi) = a_global_address(context, x, 70, 64, 71);
     let expected = context.copy(a_gpr(x.rb()));
     let value = a_gpr(x.bits(64, 72));
     let res = context.atomic_compare_and_swap(StorageKind::GlobalMemory, lo, hi, expected, value);
@@ -854,9 +932,12 @@ pub fn a_atoms(context: &mut EmitterContext) {
     let value = a_gpr(x.rb());
     let op = decode_atom_op(x.bits(87, 91));
     if matches!(op, AtomOp::Inc | AtomOp::Dec) && matches!(x.bits(73, 75), 0 | 1) {
+        let cur_reg = fresh_cas_shadow_reg(context);
+        let init = context.load_2(StorageKind::SharedMemory, id, offset);
+        context.copy_to(cur_reg, init);
         let lp = label();
         context.mark_label(lp);
-        let cur = context.load_2(StorageKind::SharedMemory, id, offset);
+        let cur = context.copy(cur_reg);
         let next = if op == AtomOp::Inc {
             let ge = context.i_compare_greater_or_equal_unsigned(cur, value);
             let p1 = context.i_add(cur, const_val(1));
@@ -870,6 +951,7 @@ pub fn a_atoms(context: &mut EmitterContext) {
         };
         let prev =
             context.atomic_compare_and_swap(StorageKind::SharedMemory, id, offset, cur, next);
+        context.copy_to(cur_reg, prev);
         let eq = context.i_compare_equal(prev, cur);
         context.branch_if_false(lp, eq);
         a_set(context, x, cur, false);
@@ -1658,4 +1740,192 @@ pub fn a_txq(context: &mut EmitterContext) {
     }
 
     a_tex_results(context, x, &results, false);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::instructions::ampere::get_op;
+    use crate::ir::{IrNode, OperandType};
+
+    const LDG: u64 = 0x381;
+    const STG: u64 = 0x386;
+
+    /// `R4`, the first data register of the instructions under test.
+    const DATA: i32 = 4;
+
+    /// Emits `LDG.<size> R4, [<ra> + offset]` or `STG.<size> [<ra> + offset], R4`, with a
+    /// 64-bit address in `ra`.
+    fn emit_access(opcode: u64, size: LsSize, ra: u64, offset: i32) -> Vec<IrNode> {
+        let mut ctx = EmitterContext::new();
+        let data = DATA as u64;
+        let offset = u64::from(offset as u32 & 0xFF_FFFF) << 40;
+        let lo = opcode | data << 16 | ra << 24 | data << 32 | offset;
+        ctx.curr_op = get_op(0, lo, (size as u64) << 9 | 1 << 8);
+        if opcode == LDG {
+            a_ldg(&mut ctx);
+        } else {
+            a_stg(&mut ctx);
+        }
+        ctx.get_operations()
+    }
+
+    /// A global memory operation of an instruction.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Access {
+        storage_kind: StorageKind,
+        index: i32,
+        address: u64,
+        /// Number of the register that is loaded or stored.
+        register: i32,
+    }
+
+    /// Executes operations with an address in `R2` and returns their memory accesses.
+    fn execute(operations: &[IrNode], base: u64) -> Vec<Access> {
+        let mut values = HashMap::from([
+            (register(2, RegisterType::Gpr), base as u32),
+            (register(3, RegisterType::Gpr), (base >> 32) as u32),
+        ]);
+        let mut accesses = Vec::new();
+        let mut loaded = HashMap::new();
+        for op in operations.iter().filter_map(IrNode::as_operation) {
+            let value = |index: usize| {
+                let source = op.source(index);
+                if source.op_type == OperandType::Constant {
+                    source.value as u32
+                } else {
+                    values[source]
+                }
+            };
+            let address = || u64::from(value(1)) << 32 | u64::from(value(0));
+            let result = match op.inst {
+                Instruction::ADD => value(0).wrapping_add(value(1)),
+                Instruction::COMPARE_LESS_U32 => u32::from(value(0) < value(1)),
+                Instruction::COMPARE_GREATER_U32 => u32::from(value(0) > value(1)),
+                Instruction::CONDITIONAL_SELECT => value(if value(0) == 0 { 2 } else { 1 }),
+                Instruction::COPY => {
+                    if let Some(&access) = loaded.get(op.source(0)) {
+                        let access: &mut Access = &mut accesses[access];
+                        access.register = op.dests[0].register().index;
+                        // Loaded data, which must not be used as an address.
+                        0xDEAD_BEEF
+                    } else {
+                        value(0)
+                    }
+                }
+                Instruction::LOAD => {
+                    loaded.insert(op.dests[0], accesses.len());
+                    accesses.push(Access {
+                        storage_kind: op.storage_kind,
+                        index: op.index,
+                        address: address(),
+                        register: -1,
+                    });
+                    continue;
+                }
+                Instruction::STORE => {
+                    accesses.push(Access {
+                        storage_kind: op.storage_kind,
+                        index: op.index,
+                        address: address(),
+                        register: op.source(2).register().index,
+                    });
+                    continue;
+                }
+                inst => panic!("unexpected {inst:?}"),
+            };
+            values.insert(op.dests[0], result);
+        }
+        accesses
+    }
+
+    fn count(operations: &[IrNode], inst: Instruction) -> usize {
+        let operations = operations.iter().filter_map(IrNode::as_operation);
+        operations.filter(|op| op.inst == inst).count()
+    }
+
+    #[test]
+    fn global_accesses_address_consecutive_words() {
+        for (size, storage_kind, words, alignment) in [
+            (LsSize::B32, StorageKind::GlobalMemory, 1, 4),
+            (LsSize::B64, StorageKind::GlobalMemory64, 2, 8),
+            (LsSize::B128, StorageKind::GlobalMemory128, 4, 16),
+            (LsSize::UB128, StorageKind::GlobalMemory, 4, 4),
+        ] {
+            for opcode in [LDG, STG] {
+                for offset in [0, 0x20, -0x20, -4, -8, 0x7F_FFF0, -0x80_0000] {
+                    let operations = emit_access(opcode, size, 2, offset);
+                    // Near both ends of 4 GiB, and in the middle.
+                    for address in [
+                        0x5_0000_0000,
+                        0x5_0000_0010,
+                        0x5_1234_5670,
+                        0x4_FFFF_FFF0,
+                        0x4_FFFF_FFF8,
+                        0x4_FFFF_FFFC,
+                    ] {
+                        if address % alignment != 0 {
+                            continue;
+                        }
+                        let base = u64::wrapping_add_signed(address, -i64::from(offset));
+                        let is_marked = storage_kind != StorageKind::GlobalMemory;
+                        let expected: Vec<_> = (0..words)
+                            .map(|word| Access {
+                                storage_kind,
+                                index: if is_marked { word } else { 0 },
+                                address: address + word as u64 * 4,
+                                register: DATA + word,
+                            })
+                            .collect();
+                        let accesses = execute(&operations, base);
+                        assert_eq!(accesses, expected, "{size:?} {offset:#x} {base:#x}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aligned_global_accesses_compute_one_carry() {
+        for opcode in [LDG, STG] {
+            for (size, words) in [(LsSize::B64, 2), (LsSize::B128, 4)] {
+                let operations = emit_access(opcode, size, 2, 0x20);
+                assert_eq!(count(&operations, Instruction::CONDITIONAL_SELECT), 1);
+                // The low half of each word, and the high half they share.
+                assert_eq!(count(&operations, Instruction::ADD), words + 1);
+
+                let operations = emit_access(opcode, size, 2, 0);
+                assert_eq!(count(&operations, Instruction::CONDITIONAL_SELECT), 0);
+                assert_eq!(count(&operations, Instruction::ADD), words - 1);
+            }
+            // Any word of an unaligned access can be the first one past 4 GiB.
+            let operations = emit_access(opcode, LsSize::UB128, 2, 0x20);
+            assert_eq!(count(&operations, Instruction::CONDITIONAL_SELECT), 4);
+        }
+    }
+
+    #[test]
+    fn global_loads_can_overwrite_their_address() {
+        // `R4` and `R5` are both the address and the first two results.
+        let operations = emit_access(LDG, LsSize::B128, DATA as u64, 0x10);
+        let base = 0x5_1234_5670;
+        let mut with_base: Vec<_> = [(4, 2), (5, 3)]
+            .map(|(dest, source)| {
+                let gpr = |index| register(index, RegisterType::Gpr);
+                IrNode::Op(Operation::with_dest(
+                    Instruction::COPY,
+                    Some(gpr(dest)),
+                    vec![gpr(source)],
+                ))
+            })
+            .into();
+        with_base.extend(operations);
+        let addresses: Vec<_> = execute(&with_base, base)
+            .iter()
+            .map(|access| access.address)
+            .collect();
+        assert_eq!(addresses, [0x10, 0x14, 0x18, 0x1C].map(|word| base + word));
+    }
 }

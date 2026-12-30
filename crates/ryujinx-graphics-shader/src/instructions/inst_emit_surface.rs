@@ -873,7 +873,11 @@ pub(crate) fn emit_sust_ext(
         }
 
         if !is_bindless {
-            format = ShaderProperties::get_texture_format(context.gpu_accessor(), imm, cbuf_slot);
+            format = ShaderProperties::get_texture_format_for_store(
+                context.gpu_accessor(),
+                imm,
+                cbuf_slot,
+            );
         }
     } else {
         let components = get_components(size);

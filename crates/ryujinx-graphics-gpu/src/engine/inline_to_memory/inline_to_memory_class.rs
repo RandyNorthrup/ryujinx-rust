@@ -46,6 +46,9 @@ pub struct InlineToMemoryClass<R: Renderer> {
     state: DeviceState<InlineToMemoryClassState>,
     /// Where finished transfers are recorded.
     guest_writes: Arc<GuestWriteJournal>,
+    /// Physical page of the last transfer that no cached texture overlaps, and
+    /// the [`TextureCache::generation`] this was found at.
+    last_non_texture_page: Option<(u64, u64)>,
 
     // -- Transfer state --
     /// Whether the destination layout is linear.
@@ -100,6 +103,7 @@ impl<R: Renderer + 'static> InlineToMemoryClass<R> {
             channel,
             state: DeviceState::new(),
             guest_writes: Arc::default(),
+            last_non_texture_page: None,
             is_linear: false,
             offset: 0,
             size: 0,
@@ -288,21 +292,41 @@ impl<R: Renderer + 'static> InlineToMemoryClass<R> {
 
         if self.is_linear && self.line_count == 1 {
             // Fast path: single linear line.
+            let has_caches = caches.is_some();
             let len = self.line_length_in as usize;
-            mm.write_tracked_resource(self.dst_gpu_va, &data[..len]);
-            if let Some((buffer_cache, texture_cache)) = caches {
-                let range = mm.get_physical_regions(self.dst_gpu_va, len as u64);
-                for i in 0..range.count() {
-                    let sub = range.get_sub_range(i);
-                    if sub.address() != PTE_UNMAPPED {
-                        buffer_cache.force_dirty_range(sub.address(), sub.size());
-                        texture_cache.invalidate_overlapping_range(sub.address(), sub.size());
+            let dst_gpu_va = self.dst_gpu_va;
+            mm.write_tracked_resource(dst_gpu_va, &data[..len]);
+            let len = len as u64;
+            if len != 0 && (dst_gpu_va ^ dst_gpu_va.wrapping_add(len - 1)) < 0x1000 {
+                // Constants uploaded ahead of a draw or dispatch: within a page, so
+                // that one translation serves everything below.
+                let address = mm.translate(dst_gpu_va);
+                if address != PTE_UNMAPPED {
+                    if let Some((buffer_cache, texture_cache)) = caches {
+                        buffer_cache.force_dirty_range(address, len);
+                        self.invalidate_textures_in_page(address, len, texture_cache);
+                    }
+                    self.guest_writes.record(address, len);
+                }
+            } else {
+                if let Some((buffer_cache, texture_cache)) = caches {
+                    let range = mm.get_physical_regions(dst_gpu_va, len);
+                    for i in 0..range.count() {
+                        let sub = range.get_sub_range(i);
+                        if sub.address() != PTE_UNMAPPED {
+                            buffer_cache.force_dirty_range(sub.address(), sub.size());
+                            texture_cache.invalidate_overlapping_range(sub.address(), sub.size());
+                        }
                     }
                 }
+                self.guest_writes.record_gpu_va(&mm, dst_gpu_va, len);
             }
-            self.guest_writes
-                .record_gpu_va(&mm, self.dst_gpu_va, len as u64);
-            self.guest_writes.advance_sequence(&self.context);
+            // When caches were supplied, `force_dirty_range`, `write_tracked_resource`
+            // (Pool precise action), texture invalidation, and `guest_writes.record`
+            // already notified every affected consumer without churning global `cur_seq`.
+            if !has_caches {
+                self.guest_writes.advance_sequence(&self.context);
+            }
         } else {
             // Block-linear (or multi-line linear) path.
             // Try direct texture region upload for block-linear destinations
@@ -478,15 +502,39 @@ impl<R: Renderer + 'static> InlineToMemoryClass<R> {
                         if sub.address() != PTE_UNMAPPED {
                             buffer_cache.force_dirty_range(sub.address(), sub.size());
                             texture_cache.invalidate_overlapping_range(sub.address(), sub.size());
+                            self.guest_writes.record(sub.address(), sub.size());
                         }
                     }
                 }
+            } else {
+                self.guest_writes.invalidate();
+                self.guest_writes.advance_sequence(&self.context);
             }
-
-            self.context.advance_sequence();
         }
 
         self.finished = true;
+    }
+
+    /// Marks textures overlapping a written range within a physical page dirty.
+    ///
+    /// Consecutive uploads usually go to the same page of a ring buffer, which
+    /// does not have to be looked up again until another texture is cached.
+    fn invalidate_textures_in_page(
+        &mut self,
+        address: u64,
+        size: u64,
+        texture_cache: &TextureCache<R>,
+    ) {
+        let page = address >> 12;
+        let key = Some((page, texture_cache.generation()));
+        if self.last_non_texture_page == key {
+            return;
+        }
+        if texture_cache.has_overlap_range(page << 12, 0x1000) {
+            texture_cache.invalidate_overlapping_range(address, size);
+        } else {
+            self.last_non_texture_page = key;
+        }
     }
 
     /// Provides read access to the backing state.
@@ -726,7 +774,7 @@ mod tests {
         engine.state.state_mut().set_dst_width = 64;
         engine.state.state_mut().set_dst_height = 8;
 
-        let searched = journal.prepare_bda_sync(ctx.sequence_number(), &buffer_cache);
+        let searched = journal.prepare_bda_sync(&ctx, &buffer_cache);
         for value in 1..4 {
             engine.write(offsets::LAUNCH_DMA, 1);
             // Word by word, as macros do.
@@ -734,17 +782,122 @@ mod tests {
             engine.write(offsets::LOAD_INLINE_DATA, -value);
             assert_eq!(mm.get_span(0x1000, 4, false), value.to_le_bytes());
             assert_ne!(ctx.sequence_number(), searched);
-            assert_eq!(
-                journal.prepare_bda_sync(ctx.sequence_number(), &buffer_cache),
-                searched
-            );
+            assert_eq!(journal.prepare_bda_sync(&ctx, &buffer_cache), searched);
         }
 
         engine.write(offsets::LAUNCH_DMA, 0);
         engine.load_inline_data(&[1, 2]);
         assert!(engine.finished);
         let current = ctx.sequence_number();
-        assert_eq!(journal.prepare_bda_sync(current, &buffer_cache), current);
+        assert_eq!(journal.prepare_bda_sync(&ctx, &buffer_cache), current);
+    }
+
+    /// Transfers of several lines are recorded as well, given that the caches are
+    /// at hand.
+    #[test]
+    fn multi_line_transfers_are_recorded() {
+        use crate::memory::buffer::tests_support::make_test_deps;
+        use crate::memory::physical_memory::tests::make_test_physical_memory;
+
+        let (renderer, phys, buffer_ctx) = make_test_deps(0x10000);
+        let mut buffer_cache = BufferCache::new(renderer, phys, buffer_ctx);
+        let ctx = make_context();
+        ctx.set_gpu_thread();
+        let texture_memory = Arc::new(make_test_physical_memory(0x10000));
+        let mut texture_cache = TextureCache::new(Arc::clone(&ctx), texture_memory);
+        let (channel, mm) = make_channel_with_mm(0x10000);
+        let journal = Arc::new(GuestWriteJournal::default());
+        let mut engine = InlineToMemoryClass::<MockRenderer>::new(Arc::clone(&ctx), channel, true);
+        engine.share_guest_writes(Arc::clone(&journal));
+        engine.state.state_mut().line_length_in = 4;
+        engine.state.state_mut().line_count = 2;
+        engine.state.state_mut().offset_out = 0x1000;
+        engine.state.state_mut().pitch_out = 0x40;
+        engine.state.state_mut().set_dst_width = 64;
+        engine.state.state_mut().set_dst_height = 8;
+
+        let searched = journal.prepare_bda_sync(&ctx, &buffer_cache);
+        engine.write(offsets::LAUNCH_DMA, 1);
+        engine.load_inline_data_with_caches(&[1, 2], &mut buffer_cache, &mut texture_cache);
+        assert!(engine.finished);
+        assert_eq!(mm.get_span(0x1040, 4, false), 2i32.to_le_bytes());
+        assert_eq!(ctx.sequence_number(), searched);
+        assert_eq!(journal.prepare_bda_sync(&ctx, &buffer_cache), searched);
+    }
+
+    #[test]
+    fn upload_looks_up_textures_once_per_page_until_another_is_cached() {
+        use crate::image::{FormatInfo, TextureInfo, TextureSearchFlags};
+        use crate::memory::buffer::tests_support::make_test_deps;
+        use crate::memory::physical_memory::tests::make_test_physical_memory;
+        use ryujinx_graphics_gal::{DepthStencilMode, Format, SwizzleComponent, Target};
+        use ryujinx_memory::range::MultiRange;
+
+        let (renderer, phys, buffer_ctx) = make_test_deps(0x10000);
+        let mut buffer_cache = BufferCache::new(renderer, phys, buffer_ctx);
+        let ctx = make_context();
+        ctx.set_gpu_thread();
+        let texture_memory = Arc::new(make_test_physical_memory(0x10000));
+        let mut texture_cache = TextureCache::new(Arc::clone(&ctx), texture_memory);
+        let (channel, mm) = make_channel_with_mm(0x10000);
+        let mut engine = InlineToMemoryClass::<MockRenderer>::new(ctx, channel, true);
+        engine.state.state_mut().line_length_in = 4;
+        engine.state.state_mut().line_count = 1;
+
+        let mut upload = |va: u32, value: i32, texture_cache: &mut TextureCache<MockRenderer>| {
+            engine.state.state_mut().offset_out = va;
+            engine.write(offsets::LAUNCH_DMA, 1);
+            engine.load_inline_data_with_caches(&[value], &mut buffer_cache, texture_cache);
+            assert_eq!(mm.get_span(u64::from(va), 4, false), value.to_le_bytes());
+            engine.last_non_texture_page
+        };
+
+        assert_eq!(upload(0x1010, 1, &mut texture_cache), Some((1, 0)));
+        assert_eq!(upload(0x1020, 2, &mut texture_cache), Some((1, 0)));
+        assert_eq!(upload(0x2FFC, 3, &mut texture_cache), Some((2, 0)));
+
+        let info = TextureInfo {
+            gpu_address: 0x2000,
+            width: 16,
+            height: 8,
+            depth_or_layers: 1,
+            levels: 1,
+            samples_in_x: 1,
+            samples_in_y: 1,
+            stride: 0,
+            is_linear: false,
+            gob_blocks_in_y: 1,
+            gob_blocks_in_z: 1,
+            gob_blocks_in_tile_x: 1,
+            ampere_gob: false,
+            target: Target::Texture2D,
+            format_info: FormatInfo::new(Format::R8G8B8A8Unorm, 1, 1, 4, 4),
+            depth_stencil_mode: DepthStencilMode::Depth,
+            swizzle_r: SwizzleComponent::Red,
+            swizzle_g: SwizzleComponent::Green,
+            swizzle_b: SwizzleComponent::Blue,
+            swizzle_a: SwizzleComponent::Alpha,
+        };
+        let texture = texture_cache
+            .find_or_create_texture(
+                0x2000,
+                info,
+                TextureSearchFlags::NONE,
+                Some(MultiRange::single(0x2000, 0x200)),
+                0,
+            )
+            .expect("texture created");
+        let generation = texture_cache.generation();
+        assert_ne!(generation, 0);
+
+        // Not on the texture, but in its page, which thus is not remembered.
+        texture.signal_modified();
+        assert_eq!(upload(0x2800, 4, &mut texture_cache), Some((2, 0)));
+        assert!(texture.is_gpu_modified());
+        // On the texture, right after an upload elsewhere.
+        assert_eq!(upload(0x1000, 5, &mut texture_cache), Some((1, generation)));
+        assert_eq!(upload(0x2100, 6, &mut texture_cache), Some((1, generation)));
+        assert!(!texture.is_gpu_modified());
     }
 
     #[test]

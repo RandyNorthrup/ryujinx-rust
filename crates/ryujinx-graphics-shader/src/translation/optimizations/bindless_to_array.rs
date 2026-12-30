@@ -13,11 +13,12 @@ use std::collections::HashMap;
 use crate::enums::TextureHandleType;
 use crate::gpu_accessor::GpuAccessor;
 use crate::ir::{
-    BasicBlock, Instruction, IrNode, Operand, OperandType, Operation, PhiNode, StorageKind,
-    TextureFlags, TextureOperation,
+    BasicBlock, Instruction, IrNode, Operand, OperandType, Operation, StorageKind, TextureFlags,
+    TextureOperation,
 };
 use crate::texture_handle;
 use crate::translation::emitter_context;
+use crate::translation::optimizations::def_index::MappedDefs;
 use crate::translation::optimizations::utils;
 use crate::translation::resource_manager::ResourceManager;
 
@@ -218,19 +219,10 @@ pub fn run_pass(
     if !block_has_bindless(&blocks[block_index]) {
         return;
     }
-    let phi_nodes: Vec<PhiNode> = blocks
-        .iter()
-        .flat_map(|b| b.operations.iter())
-        .filter_map(|n| match n {
-            IrNode::Phi(p) => Some(p.clone()),
-            _ => None,
-        })
-        .collect();
     let def_map = build_def_map(blocks);
     let _ = run_pass_with_maps(
         blocks,
         block_index,
-        &phi_nodes,
         &def_map,
         resource_manager,
         gpu_accessor,
@@ -238,12 +230,11 @@ pub fn run_pass(
 }
 
 /// Runs the bindless-to-array lowering over `blocks[block_index]` for Vulkan
-/// using prebuilt global `phi_nodes` and `def_map`. Returns `true` if
-/// `blocks[block_index]` was modified.
+/// using a prebuilt global `def_map`. Returns `true` if `blocks[block_index]`
+/// was modified.
 pub(crate) fn run_pass_with_maps(
     blocks: &mut [BasicBlock],
     block_index: usize,
-    phi_nodes: &[PhiNode],
     def_map: &HashMap<i32, (usize, usize)>,
     resource_manager: &mut ResourceManager,
     gpu_accessor: &dyn GpuAccessor,
@@ -251,14 +242,8 @@ pub(crate) fn run_pass_with_maps(
     if !block_has_bindless(&blocks[block_index]) {
         return false;
     }
-    let rewrites = collect_vk_rewrites(
-        blocks,
-        block_index,
-        phi_nodes,
-        def_map,
-        resource_manager,
-        gpu_accessor,
-    );
+    let rewrites =
+        collect_vk_rewrites(blocks, block_index, def_map, resource_manager, gpu_accessor);
     if rewrites.is_empty() {
         return false;
     }
@@ -271,11 +256,11 @@ pub(crate) fn run_pass_with_maps(
 fn collect_vk_rewrites(
     blocks: &[BasicBlock],
     block_index: usize,
-    phi_nodes: &[PhiNode],
     def_map: &HashMap<i32, (usize, usize)>,
     resource_manager: &ResourceManager,
     gpu_accessor: &dyn GpuAccessor,
 ) -> Vec<VkRewrite> {
+    let defs = MappedDefs { blocks, def_map };
     let mut rewrites: Vec<VkRewrite> = Vec::new();
 
     for (node_idx, node) in blocks[block_index].operations.iter().enumerate() {
@@ -287,7 +272,7 @@ fn collect_vk_rewrites(
         }
 
         let bindless_handle =
-            utils::find_last_operation(tex_op.op.sources[0], blocks, block_index, phi_nodes, true);
+            utils::find_last_operation_indexed(tex_op.op.sources[0], &defs, block_index, true);
 
         // Try to resolve through the def chain.
         let Some(mut handle_asg_op) = find_def_op(blocks, def_map, bindless_handle) else {
@@ -300,18 +285,16 @@ fn collect_vk_rewrites(
 
         // Check for BitwiseOr pattern (separate sampler handle).
         if handle_asg_op.inst == Instruction::BITWISE_OR {
-            let src0 = utils::find_last_operation(
+            let src0 = utils::find_last_operation_indexed(
                 *handle_asg_op.source(0),
-                blocks,
+                &defs,
                 block_index,
-                phi_nodes,
                 true,
             );
-            let src1 = utils::find_last_operation(
+            let src1 = utils::find_last_operation_indexed(
                 *handle_asg_op.source(1),
-                blocks,
+                &defs,
                 block_index,
-                phi_nodes,
                 true,
             );
 

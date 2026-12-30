@@ -10,6 +10,7 @@ use ryujinx_common::hash::Hash128;
 use ryujinx_graphics_gal::Capabilities;
 
 use super::MacroHleFunctionName;
+use super::macro_hle_probe::{probe_mme1, probe_mme2};
 
 /// Internal table entry mapping a hash + length to a named HLE function.
 struct TableEntry {
@@ -250,6 +251,14 @@ static AMPERE_TABLE: &[TableEntry] = &[
         Hash128::new(0xa11c966250196211, 0x4e9f9e2619d6925d),
         60,
     ),
+    // AmpereSetScissorEnableAndBounds (9 insts = 108 bytes):
+    // NVN2 slot 0x68 — updates scissor/clip enable & bounds (`0x2a00+idx*16`),
+    // tracks bit `idx` in `dram[0x54f]` low 16 bits, and emits `0x1534`.
+    TableEntry::new(
+        MacroHleFunctionName::AmpereSetScissorEnableAndBounds,
+        Hash128::new(0xa6bce6543540790e, 0x63e25bed7f728194),
+        108,
+    ),
     // AmpereSetClipDistances (18 insts = 216 bytes):
     // NVN2 slot 0x14 — updates `dram[0x52e..=0x536]` and emits `0x1240..` + `0x208`.
     TableEntry::new(
@@ -292,11 +301,13 @@ static AMPERE_TABLE: &[TableEntry] = &[
         Hash128::new(0x53d44f1847872dfa, 0xa9ab4bfdadeef62c),
         24,
     ),
-    // DrawArraysInstanced (9 insts = 108 bytes):
+    // AmpereDrawArraysIndirect (9 insts = 108 bytes):
     // NVN2 slot 0x26 — instanced non-indexed draw with `base_instance` (eliminates
-    // per-instance MME2 draw loops & per-instance `c[0][0x644]` UBO updates).
+    // per-instance MME2 draw loops & per-instance `c[0][0x644]` UBO updates). Its
+    // parameters are laid out like an indirect draw, and drawn as such if the GPU
+    // wrote them.
     TableEntry::new(
-        MacroHleFunctionName::DrawArraysInstanced,
+        MacroHleFunctionName::AmpereDrawArraysIndirect,
         Hash128::new(0x7276e0d59860acb9, 0x72786d03129dad97),
         108,
     ),
@@ -307,10 +318,11 @@ static AMPERE_TABLE: &[TableEntry] = &[
         Hash128::new(0x7aae76b880230611, 0x3923ef80d904f8f7),
         24,
     ),
-    // AmpereDrawMeshTasks (2 insts = 24 bytes):
-    // NVN2 slot 0x51 — `Begin(Points); first = arg1; count = arg0; End`.
+    // AmpereDrawMeshTasksIndirect (2 insts = 24 bytes):
+    // NVN2 slot 0x51 — `Begin(Points); first = arg1; count = arg0; End`, which is the
+    // layout of an indirect mesh draw.
     TableEntry::new(
-        MacroHleFunctionName::AmpereDrawMeshTasks,
+        MacroHleFunctionName::AmpereDrawMeshTasksIndirect,
         Hash128::new(0x227568f270730fb5, 0x6f4efb5304f37632),
         24,
     ),
@@ -349,12 +361,33 @@ static AMPERE_TABLE: &[TableEntry] = &[
         Hash128::new(0x73c7d0803d3deb89, 0x8f61eaca9025bc73),
         132,
     ),
+    // AmpereComputePatchAndScheduleQmd (17 insts = 204 bytes):
+    // NVN2 slot 0x44 — patch QMD at `dram[0x27]+delta` via two I2M writes, schedule
+    // `r3` (`0x2c0=3`), record `dram[0x390]=r3`, and decrement dependence on `r4` (`0x2c0=7`).
+    TableEntry::new(
+        MacroHleFunctionName::AmpereComputePatchAndScheduleQmd,
+        Hash128::new(0x487eb744e7f3299f, 0x08c8346fbe325563),
+        204,
+    ),
+    // AmpereMultiDrawElementsIndirectCount (28 insts = 336 bytes):
+    // NVN2 slot 0x2c — indexed multi-draw indirect count with per-draw base-vertex/
+    // base-instance/draw-id UBO updates (`c[0][0x640..0x64C]`) and `0x1118` mirror
+    // register; routes directly to `vkCmdDrawIndexedIndirectCount` with `SkipFlush(2)`.
+    TableEntry::new(
+        MacroHleFunctionName::AmpereMultiDrawElementsIndirectCount,
+        Hash128::new(0x1a402e081dfb4b61, 0x21a5bc07b73c9bcc),
+        336,
+    ),
 ];
 
 /// Returns whether the host supports the given HLE macro.
 const fn is_macro_hle_supported(caps: &Capabilities, name: MacroHleFunctionName) -> bool {
     match name {
-        MacroHleFunctionName::MultiDrawElementsIndirectCount => caps.supports_indirect_parameters,
+        MacroHleFunctionName::MultiDrawElementsIndirectCount
+        | MacroHleFunctionName::MultiDrawArraysIndirectCount
+        | MacroHleFunctionName::AmpereMultiDrawElementsIndirectCount => {
+            caps.supports_indirect_parameters
+        }
         MacroHleFunctionName::None => false,
         _ => true,
     }
@@ -369,7 +402,7 @@ pub fn try_get_macro_hle_function(
     code: &[i32],
     caps: &Capabilities,
 ) -> Option<MacroHleFunctionName> {
-    try_match_table(code, caps, TABLE)
+    try_match_table(code, caps, TABLE, probe_mme1)
 }
 
 /// Tries to find a HLE implementation for the given Ampere `MMEv2` macro code
@@ -379,13 +412,16 @@ pub fn try_get_ampere_macro_hle_function(
     code: &[i32],
     caps: &Capabilities,
 ) -> Option<MacroHleFunctionName> {
-    try_match_table(code, caps, AMPERE_TABLE)
+    try_match_table(code, caps, AMPERE_TABLE, probe_mme2)
 }
 
+/// Looks for the hash of `code` in `table`. If it is not there, `probe` gets to find out
+/// whether the macro is a variant of a known one.
 fn try_match_table(
     code: &[i32],
     caps: &Capabilities,
     table: &[TableEntry],
+    probe: fn(&[i32]) -> Option<MacroHleFunctionName>,
 ) -> Option<MacroHleFunctionName> {
     // Safety: i32 and u8 are both POD types, reinterpret is always valid.
     let mc = unsafe {
@@ -396,15 +432,12 @@ fn try_match_table(
         if entry.length <= mc.len() {
             let hash = Hash128::compute(&mc[..entry.length]);
             if hash == entry.hash {
-                if is_macro_hle_supported(caps, entry.name) {
-                    return Some(entry.name);
-                }
-                break;
+                return is_macro_hle_supported(caps, entry.name).then_some(entry.name);
             }
         }
     }
 
-    None
+    probe(code).filter(|&name| is_macro_hle_supported(caps, name))
 }
 
 #[cfg(test)]
@@ -451,6 +484,8 @@ mod tests {
             supports_shader_ballot: false,
             supports_shader_barrier_divergence: false,
             supports_shader_float16: false,
+            supports_demote_to_helper_invocation: false,
+            supports_subgroup_quad: false,
             supports_shader_float64: false,
             supports_shader_non_uniform_indexing: false,
             supports_texture_gather_offsets: false,

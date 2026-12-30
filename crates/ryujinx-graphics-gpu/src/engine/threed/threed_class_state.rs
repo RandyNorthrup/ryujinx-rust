@@ -108,8 +108,12 @@ pub struct ThreedClassState {
     pub reserved_1b8: [u32; 22],
     /// Early Z force.
     pub early_z_force: Boolean32,
-    /// Reserved (45 words).
-    pub reserved_214: [u32; 45],
+    /// Reserved (2 words).
+    pub reserved_214: [u32; 2],
+    /// Invalidate shader caches.
+    pub invalidate_shader_caches: u32,
+    /// Reserved (42 words).
+    pub reserved_220: [u32; 42],
     /// Syncpoint action.
     pub syncpoint_action: u32,
     /// Reserved (10 words).
@@ -164,8 +168,11 @@ pub struct ThreedClassState {
     pub reserved_d94: [u32; 3],
     /// Clear stencil value.
     pub clear_stencil_value: u32,
-    /// Reserved (2 words).
-    pub reserved_da4: [u32; 2],
+    /// Invalidate shader caches (no WFI), at the offset that the 3D classes
+    /// define (`NVB197_INVALIDATE_SHADER_CACHES_NO_WFI`, `0xda4`).
+    pub threed_invalidate_shader_caches_no_wfi: u32,
+    /// Reserved (1 word).
+    pub reserved_da8: [u32; 1],
     /// Polygon mode front.
     pub polygon_mode_front: PolygonMode,
     /// Polygon mode back.
@@ -420,8 +427,13 @@ pub struct ThreedClassState {
     pub reserved_161c: [u32; 10],
     /// Primitive restart state.
     pub primitive_restart_state: PrimitiveRestartState,
-    /// Reserved (95 words).
-    pub reserved_164c: [u32; 95],
+    /// Reserved (19 words).
+    pub reserved_164c: [u32; 19],
+    /// Invalidate shader caches (no WFI), at the offset that the compute
+    /// classes define (`NVB1C0_INVALIDATE_SHADER_CACHES_NO_WFI`, `0x1698`).
+    pub invalidate_shader_caches_no_wfi: u32,
+    /// Reserved (75 words).
+    pub reserved_169c: [u32; 75],
     /// Index buffer state.
     pub index_buffer_state: IndexBufferState,
     /// Index buffer count.
@@ -759,6 +771,19 @@ mod tests {
         assert_eq!(
             mem::offset_of!(ThreedClassState, blend_float_option),
             0x19c0
+        );
+        assert_eq!(mem::offset_of!(ThreedClassState, wait_for_idle), 0x110);
+        assert_eq!(
+            mem::offset_of!(ThreedClassState, invalidate_shader_caches),
+            0x21c
+        );
+        assert_eq!(
+            mem::offset_of!(ThreedClassState, threed_invalidate_shader_caches_no_wfi),
+            0xda4
+        );
+        assert_eq!(
+            mem::offset_of!(ThreedClassState, invalidate_shader_caches_no_wfi),
+            0x1698
         );
     }
 

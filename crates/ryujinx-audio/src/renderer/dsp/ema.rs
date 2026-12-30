@@ -5,6 +5,8 @@
 //! effects (limiter/compressor). Mirrors C#
 //! `Renderer/Dsp/Effect/ExponentialMovingAverage`.
 
+use super::math::madd;
+
 /// A single-pole exponential moving average: each update moves the running mean
 /// a fraction `alpha` of the way toward the new value.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -29,7 +31,7 @@ impl ExponentialMovingAverage {
     /// smoothing, instantly tracks the value), returning the new mean. Mirrors
     /// C# `ExponentialMovingAverage.Update`.
     pub fn update(&mut self, value: f32, alpha: f32) -> f32 {
-        self.mean = alpha.mul_add(value - self.mean, self.mean);
+        self.mean = madd(alpha, value - self.mean, self.mean);
         self.mean
     }
 }

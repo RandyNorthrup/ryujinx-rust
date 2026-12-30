@@ -15,6 +15,7 @@ pub mod emitter_context;
 pub mod feature_flags;
 /// FSI pattern matching for decoded shader functions.
 pub mod function_match;
+pub mod handle_expr;
 pub mod helper_function_manager;
 pub mod helper_function_name;
 pub mod host_capabilities;

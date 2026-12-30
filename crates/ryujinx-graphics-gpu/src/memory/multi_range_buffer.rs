@@ -233,6 +233,29 @@ impl MultiRangeBuffer {
 
         self.modification_sequence_number
             .store(modified_sequence_number, Ordering::Release);
+        drop(mr);
+
+        // Notify every underlying physical buffer whose range overlaps the
+        // modified virtual sub-ranges so single-range fast paths detect
+        // pending virtual GPU writes in O(1) without locking `virtual_dependencies`.
+        let deps = self.dependencies.read();
+        for dep in deps.iter() {
+            let dep_start = dep.buffer.address().saturating_add(dep.physical_offset);
+            let dep_end = dep_start.saturating_add(dep.size);
+            let mut overlaps = false;
+            for i in 0..range.count() {
+                let sub = range.get_sub_range(i);
+                let sub_start = sub.address();
+                let sub_end = sub_start.saturating_add(sub.size());
+                if sub_start < dep_end && dep_start < sub_end {
+                    overlaps = true;
+                    break;
+                }
+            }
+            if overlaps {
+                dep.buffer.note_pending_virtual_write();
+            }
+        }
     }
 
     /// Consume modified regions overlapping a buffer's range.

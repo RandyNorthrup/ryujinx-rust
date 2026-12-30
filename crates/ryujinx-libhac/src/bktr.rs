@@ -870,32 +870,78 @@ pub struct CompressedEntry {
     pub physical_size: u32,
 }
 
-/// Small LRU cache of decompressed LZ4 blocks for [`CompressedSection`].
+#[derive(Debug)]
+struct CompressedBlockSlot {
+    block_index: usize,
+    data: Vec<u8>,
+    referenced: bool,
+}
+
+/// O(1) clock-eviction cache of decompressed LZ4 blocks for [`CompressedSection`].
 #[derive(Debug, Default)]
 pub struct CompressedBlockCache {
-    slots: Vec<(usize, Vec<u8>)>,
+    entries: Vec<CompressedBlockSlot>,
+    index: std::collections::HashMap<usize, usize>,
+    hand: usize,
 }
 
 impl CompressedBlockCache {
-    const CAPACITY: usize = 8;
+    const CAPACITY: usize = 128;
 
     fn get(&mut self, block_index: usize) -> Option<&[u8]> {
-        let pos = self.slots.iter().position(|(idx, _)| *idx == block_index)?;
-        if pos != 0 {
-            let entry = self.slots.remove(pos);
-            self.slots.insert(0, entry);
-        }
-        self.slots.first().map(|(_, data)| data.as_slice())
+        let &slot_idx = self.index.get(&block_index)?;
+        let slot = self.entries.get_mut(slot_idx)?;
+        slot.referenced = true;
+        Some(slot.data.as_slice())
     }
 
     fn insert(&mut self, block_index: usize, data: Vec<u8>) -> &[u8] {
-        if let Some(pos) = self.slots.iter().position(|(idx, _)| *idx == block_index) {
-            self.slots.remove(pos);
-        } else if self.slots.len() >= Self::CAPACITY {
-            self.slots.pop();
-        }
-        self.slots.insert(0, (block_index, data));
-        &self.slots[0].1
+        let out_idx = if let Some(&slot_idx) = self.index.get(&block_index) {
+            if let Some(slot) = self.entries.get_mut(slot_idx) {
+                slot.data = data;
+                slot.referenced = true;
+                Some(slot_idx)
+            } else {
+                None
+            }
+        } else if self.entries.len() < Self::CAPACITY {
+            let slot_idx = self.entries.len();
+            self.entries.push(CompressedBlockSlot {
+                block_index,
+                data,
+                referenced: true,
+            });
+            self.index.insert(block_index, slot_idx);
+            Some(slot_idx)
+        } else {
+            let len = self.entries.len();
+            let victim = loop {
+                let idx = self.hand % len;
+                self.hand = (idx + 1) % len;
+                if let Some(slot) = self.entries.get_mut(idx) {
+                    if slot.referenced {
+                        slot.referenced = false;
+                    } else {
+                        break idx;
+                    }
+                } else {
+                    break 0;
+                }
+            };
+            if let Some(slot) = self.entries.get_mut(victim) {
+                self.index.remove(&slot.block_index);
+                slot.block_index = block_index;
+                slot.data = data;
+                slot.referenced = true;
+                self.index.insert(block_index, victim);
+                Some(victim)
+            } else {
+                None
+            }
+        };
+        out_idx
+            .and_then(|idx| self.entries.get(idx))
+            .map_or(&[], |s| s.data.as_slice())
     }
 }
 

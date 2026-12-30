@@ -30,6 +30,10 @@ use crate::save_manager::{
     backup_title_save_to_zip, import_title_save_from_path, inspect_title_save, list_installed_saves,
 };
 use crate::test_harness::{InputScript, TestHarnessConfig};
+use crate::updater::{
+    InstallWritability, UpdateCheckOutcome, check_for_updates,
+    cleanup_previous_update_artifacts_for_current_exe, download_and_apply_update,
+};
 use crate::window::run_windowed;
 
 /// Initialize logging, parse CLI flags, load `Config.json`, and dispatch to
@@ -41,12 +45,24 @@ use crate::window::run_windowed;
 /// execution fails.
 #[allow(clippy::too_many_lines)]
 pub fn run() -> Result<()> {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    // Before anything else: it needs a process without other threads, and the driver only
+    // looks at the environment when Vulkan is loaded.
+    let nvidia_cache_configured =
+        ryujinx_common::system_interop::configure_nvidia_shader_cache_env();
+
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,cranelift_jit=warn,cranelift_codegen=warn"));
     tracing_subscriber::registry()
         .with(filter)
         .with(tracing_subscriber::fmt::layer())
         .with(RingLogLayer)
         .init();
+    if !nvidia_cache_configured {
+        tracing::warn!("Too late to configure the shader disk cache of the NVIDIA driver.");
+    }
+
+    // Silently remove any `.old` backups or staging leftovers from a prior self-update.
+    cleanup_previous_update_artifacts_for_current_exe();
 
     let args = CliArgs::parse();
     let (data_dir, mode) =
@@ -239,6 +255,80 @@ pub fn run() -> Result<()> {
         return Ok(());
     }
 
+    if args.check_update {
+        match check_for_updates()? {
+            UpdateCheckOutcome::UpToDate { current, latest } => {
+                println!("Current Version: v{current}");
+                println!("Latest Version:  v{latest}");
+                println!("Status:          Up to date");
+            }
+            UpdateCheckOutcome::UpdateAvailable(info) => {
+                println!("Current Version: v{}", info.current);
+                println!("Latest Version:  v{} ({})", info.latest, info.tag_name);
+                println!("Source:          {}", info.source_label);
+                match info.asset {
+                    Some(ref asset) => {
+                        println!("Platform Asset:  {} ({} bytes)", asset.name, asset.size);
+                    }
+                    None => println!("Platform Asset:  Not available for this OS/arch"),
+                }
+                println!(
+                    "SHA-256 Sums:    {}",
+                    if info.checksums_asset.is_some() {
+                        "Available (SHA256SUMS.txt)"
+                    } else {
+                        "Missing (self-update refused)"
+                    }
+                );
+                match info.writability {
+                    InstallWritability::Writable => {
+                        println!("Install Dir:     Writable (in-place self-update supported)");
+                    }
+                    InstallWritability::ReadOnly { ref reason, .. } => {
+                        println!("Install Dir:     Read-only ({reason})");
+                    }
+                }
+                println!("Release Page:    {}", info.html_url);
+                let notes = info.release_notes.trim();
+                if !notes.is_empty() {
+                    println!("\nRelease Notes:");
+                    for line in notes.lines().take(15) {
+                        println!("  {line}");
+                    }
+                    if notes.lines().count() > 15 {
+                        println!("  ... (see full notes at {})", info.html_url);
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    if args.self_update {
+        match check_for_updates()? {
+            UpdateCheckOutcome::UpToDate { current, latest } => {
+                println!("SwitchEmu v{current} is already up to date (latest: v{latest}).");
+            }
+            UpdateCheckOutcome::UpdateAvailable(info) => {
+                println!(
+                    "Update available: SwitchEmu v{} -> v{} (via {})",
+                    info.current, info.latest, info.source_label
+                );
+                let applied = download_and_apply_update(&info, |stage| {
+                    println!("  {stage}");
+                })?;
+                println!("Verified SHA-256: {}", applied.verified_sha256);
+                println!(
+                    "Updated SwitchEmu v{} -> v{} successfully ({} file(s) installed). Restart ryujinx-rust to launch the new version.",
+                    applied.previous_version,
+                    applied.new_version,
+                    applied.files_installed.len()
+                );
+            }
+        }
+        return Ok(());
+    }
+
     if args.export_dump.is_some() || args.upload_dump {
         let pending = load_pending_crash_dump(&data_dir);
         let kind = if pending.is_some() {
@@ -289,6 +379,11 @@ pub fn run() -> Result<()> {
             Some(ref spec) if !spec.trim().is_empty() => Some(InputScript::parse_spec(spec)?),
             _ => None,
         };
+        let record_input_script = args.record_input_script.or_else(|| {
+            std::env::var_os("RYUJINX_RECORD_INPUT_SCRIPT")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+        });
         let harness = TestHarnessConfig {
             screenshot_dir: args.screenshot_dir,
             screenshot_frames: args.screenshot_frames,
@@ -296,6 +391,7 @@ pub fn run() -> Result<()> {
             screenshot_interval_ms: args.screenshot_interval_ms,
             single_screenshot: None,
             input_script,
+            record_input_script,
             report_json: args.report_json,
             bench_start_ms: args.bench_start_ms,
             bench_start_frame: args.bench_start_frame,
@@ -378,6 +474,14 @@ pub fn run() -> Result<()> {
         return Ok(());
     }
 
+    let mut relaunch_args = Vec::new();
+    if args.portable {
+        relaunch_args.push("--portable".to_owned());
+    } else if let Some(ref custom_dir) = args.root_data_dir {
+        relaunch_args.push("--root-data-dir".to_owned());
+        relaunch_args.push(custom_dir.display().to_string());
+    }
+
     run_gui(
         data_dir,
         config,
@@ -385,6 +489,7 @@ pub fn run() -> Result<()> {
         args.keys,
         args.firmware,
         args.big_picture,
+        relaunch_args,
     )
 }
 

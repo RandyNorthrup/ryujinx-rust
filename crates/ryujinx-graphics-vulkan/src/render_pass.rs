@@ -40,7 +40,8 @@ pub struct RenderPassKey {
     pub clear_mask: u16,
     /// Bitmask of attachments kept in `vk::ImageLayout::GENERAL` during subpass 0
     /// (bits `0..8` = color slot `i`, bit `8` = depth/stencil) to support
-    /// simultaneous sampling/storage feedback loops. All other attachments use
+    /// simultaneous sampling/storage feedback loops and, for color attachments, images
+    /// that are pinned to `GENERAL`. All other attachments use
     /// `COLOR_ATTACHMENT_OPTIMAL` / `DEPTH_STENCIL_ATTACHMENT_OPTIMAL` during
     /// subpass 0 (unlocking Intel Gen12+ `CCS_E` color compression and `HiZ`), while
     /// `initial_layout` and `final_layout` remain `GENERAL`.
@@ -85,6 +86,25 @@ impl RenderPassKey {
     pub const fn has_depth_stencil(&self) -> bool {
         self.depth_stencil_format.as_raw() != vk::Format::UNDEFINED.as_raw()
     }
+
+    /// Return `(depth_attachment_format, stencil_attachment_format)` for
+    /// `VkPipelineRenderingCreateInfo` / `vkCmdBeginRendering`, strictly
+    /// complying with `VUID-VkPipelineRenderingCreateInfo-depthAttachmentFormat-06165`
+    /// and `VUID-VkPipelineRenderingCreateInfo-stencilAttachmentFormat-06166`.
+    #[must_use]
+    pub const fn depth_stencil_rendering_formats(&self) -> (vk::Format, vk::Format) {
+        let fmt = self.depth_stencil_format;
+        match fmt {
+            vk::Format::D16_UNORM | vk::Format::D32_SFLOAT | vk::Format::X8_D24_UNORM_PACK32 => {
+                (fmt, vk::Format::UNDEFINED)
+            }
+            vk::Format::S8_UINT => (vk::Format::UNDEFINED, fmt),
+            vk::Format::D16_UNORM_S8_UINT
+            | vk::Format::D24_UNORM_S8_UINT
+            | vk::Format::D32_SFLOAT_S8_UINT => (fmt, fmt),
+            _ => (vk::Format::UNDEFINED, vk::Format::UNDEFINED),
+        }
+    }
 }
 
 /// Key uniquely identifying a cached `VkFramebuffer`.
@@ -106,6 +126,19 @@ pub struct FramebufferKey {
 
 type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastDescKeyHasher>>;
 
+/// Select the subpass-0 layout for color attachment `slot` (`0..8`).
+///
+/// Only attachments explicitly marked in `general_subpass_mask` stay in `GENERAL`: those
+/// in a feedback loop, and those whose image is pinned to it. All other color attachments
+/// stay in `COLOR_ATTACHMENT_OPTIMAL` so NVIDIA DCC and Intel `CCS_E` remain active.
+const fn color_subpass_layout(general_subpass_mask: u16, slot: usize) -> vk::ImageLayout {
+    if (general_subpass_mask & (1u16 << slot)) != 0 {
+        vk::ImageLayout::GENERAL
+    } else {
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+    }
+}
+
 /// Cache of `VkRenderPass` and `VkFramebuffer` objects owned by [`VulkanDevice`].
 #[derive(Default)]
 pub struct RenderPassCache {
@@ -117,6 +150,13 @@ pub struct RenderPassCache {
 }
 
 impl RenderPassCache {
+    /// Create a new, empty render-pass cache. No layout depends on the host GPU vendor:
+    /// [`RenderPassKey::general_subpass_mask`] names the attachments that stay in `GENERAL`.
+    #[must_use]
+    pub fn new(_is_intel: bool) -> Self {
+        Self::default()
+    }
+
     /// Get or create a `VkRenderPass` matching `key` (uses `LOAD_OP_LOAD` /
     /// `STORE_OP_STORE` and `GENERAL` layout matching C# `RenderPassHolder`).
     ///
@@ -153,18 +193,7 @@ impl RenderPassCache {
                 } else {
                     vk::AttachmentLoadOp::LOAD
                 };
-                // Keep `B10G11R11_UFLOAT_PACK32` and mixed feedback-loop
-                // subpasses in `GENERAL` layout to avoid Intel Gen12 `CCS_E`
-                // render-pass compression corruption (random quadrant NaNs on
-                // stencil-tested HDR lighting passes).
-                let subpass_layout = if (key.general_subpass_mask & (1u16 << i)) != 0
-                    || key.general_subpass_mask != 0
-                    || fmt == vk::Format::B10G11R11_UFLOAT_PACK32
-                {
-                    vk::ImageLayout::GENERAL
-                } else {
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
-                };
+                let subpass_layout = color_subpass_layout(key.general_subpass_mask, i);
                 attachments.push(
                     vk::AttachmentDescription::default()
                         .format(fmt)
@@ -413,6 +442,87 @@ impl RenderPassCache {
         for (_, rp) in self.render_passes.drain() {
             // SAFETY: device is idle during teardown.
             unsafe { dev.destroy_render_pass(rp, None) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_COLOR_ATTACHMENTS, RenderPassKey, color_subpass_layout};
+    use ash::vk;
+
+    #[test]
+    fn depth_stencil_rendering_formats_respect_aspect_vuids() {
+        let with_ds = |fmt| {
+            RenderPassKey::single(
+                vk::Format::R8G8B8A8_UNORM,
+                fmt,
+                vk::SampleCountFlags::TYPE_1,
+            )
+            .depth_stencil_rendering_formats()
+        };
+        assert_eq!(
+            with_ds(vk::Format::UNDEFINED),
+            (vk::Format::UNDEFINED, vk::Format::UNDEFINED)
+        );
+        for depth_only in [
+            vk::Format::D16_UNORM,
+            vk::Format::D32_SFLOAT,
+            vk::Format::X8_D24_UNORM_PACK32,
+        ] {
+            assert_eq!(
+                with_ds(depth_only),
+                (depth_only, vk::Format::UNDEFINED),
+                "depth-only format {depth_only:?} must set stencil format UNDEFINED"
+            );
+        }
+        assert_eq!(
+            with_ds(vk::Format::S8_UINT),
+            (vk::Format::UNDEFINED, vk::Format::S8_UINT),
+            "stencil-only format must set depth format UNDEFINED"
+        );
+        for combined in [
+            vk::Format::D16_UNORM_S8_UINT,
+            vk::Format::D24_UNORM_S8_UINT,
+            vk::Format::D32_SFLOAT_S8_UINT,
+        ] {
+            assert_eq!(
+                with_ds(combined),
+                (combined, combined),
+                "combined format {combined:?} must populate both depth and stencil"
+            );
+        }
+    }
+
+    #[test]
+    fn non_aliased_mrt_attachments_keep_optimal_layout() {
+        // Slot 0 aliased (bit 0 set) or depth aliased (bit 8 set): other slots must remain OPTIMAL.
+        assert_eq!(color_subpass_layout(1 << 0, 0), vk::ImageLayout::GENERAL);
+        assert_eq!(
+            color_subpass_layout(1 << 0, 1),
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+        );
+        assert_eq!(
+            color_subpass_layout(1 << 8, 0),
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+        );
+    }
+
+    #[test]
+    fn only_the_mask_keeps_color_attachments_general() {
+        for slot in 0..MAX_COLOR_ATTACHMENTS {
+            assert_eq!(
+                color_subpass_layout(0, slot),
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                "slot {slot} is neither pinned nor in a feedback loop"
+            );
+            for masked in 0..MAX_COLOR_ATTACHMENTS {
+                assert_eq!(
+                    color_subpass_layout(1 << masked, slot) == vk::ImageLayout::GENERAL,
+                    slot == masked,
+                    "slot {slot} with only slot {masked} in the mask"
+                );
+            }
         }
     }
 }

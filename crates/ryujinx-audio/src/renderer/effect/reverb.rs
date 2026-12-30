@@ -11,6 +11,7 @@
 //! channel routing.
 
 use super::delay_line::{DecayDelay, DelayLine, rate_khz, sample_count_for};
+use crate::renderer::dsp::math::madd;
 
 /// The renderer scales reverb I/O by this factor internally (matches the Switch).
 const INTERNAL_SCALE: f32 = 64.0;
@@ -528,7 +529,8 @@ impl ReverbEffect {
                     .state
                     .pre_delay_line
                     .tap_unsafe(self.state.early_delay_time[early_index], 0);
-                output_values[output_index] = tap.mul_add(
+                output_values[output_index] = madd(
+                    tap,
                     self.state.early_gain[early_index],
                     output_values[output_index],
                 );
@@ -543,7 +545,7 @@ impl ReverbEffect {
             for channel in 0..self.channel_count {
                 let scaled = inputs[channel][sample_index] * INTERNAL_SCALE;
                 channel_input[channel] = scaled;
-                target_pre_delay_value = scaled.mul_add(self.reverb_gain, target_pre_delay_value);
+                target_pre_delay_value = madd(scaled, self.reverb_gain, target_pre_delay_value);
             }
             self.state.pre_delay_line.update(target_pre_delay_value);
 
@@ -558,7 +560,8 @@ impl ReverbEffect {
             for (i, fb) in feedback_output.iter_mut().enumerate() {
                 let direct = self.state.fdn_delay_lines[i].read();
                 let previous = self.state.previous_feedback_output[i];
-                *fb = direct.mul_add(
+                *fb = madd(
+                    direct,
                     self.state.high_frequency_decay_direct_gain[i],
                     previous * self.state.high_frequency_decay_previous_gain[i],
                 );
@@ -597,8 +600,11 @@ impl ReverbEffect {
 
             // Mix wet (out gain) and dry (dry gain) back down to the output.
             for channel in 0..self.channel_count {
-                let wet = output_values[channel]
-                    .mul_add(self.out_gain, channel_input[channel] * self.dry_gain);
+                let wet = madd(
+                    output_values[channel],
+                    self.out_gain,
+                    channel_input[channel] * self.dry_gain,
+                );
                 outputs[channel][sample_index] = wet / INTERNAL_SCALE;
             }
         }

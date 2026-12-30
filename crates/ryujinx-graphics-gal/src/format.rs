@@ -499,6 +499,20 @@ impl Format {
         )
     }
 
+    /// Returns `true` if `other` is this format, or only differs from it in the
+    /// sRGB encoding of the color channels.
+    #[must_use]
+    pub const fn is_same_or_srgb_twin(self, other: Self) -> bool {
+        self as u32 == other as u32
+            || matches!(
+                (self, other),
+                (Self::R8G8B8A8Unorm, Self::R8G8B8A8Srgb)
+                    | (Self::R8G8B8A8Srgb, Self::R8G8B8A8Unorm)
+                    | (Self::B8G8R8A8Unorm, Self::B8G8R8A8Srgb)
+                    | (Self::B8G8R8A8Srgb, Self::B8G8R8A8Unorm)
+            )
+    }
+
     /// Returns `true` for formats compatible with image load/store.
     #[must_use]
     pub const fn is_image_compatible(self) -> bool {
@@ -545,5 +559,27 @@ impl Format {
                 | Self::R11G11B10Float
                 | Self::B8G8R8A8Unorm
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Format;
+
+    #[test]
+    fn only_the_srgb_encoding_makes_a_twin() {
+        for (unorm, srgb) in [
+            (Format::R8G8B8A8Unorm, Format::R8G8B8A8Srgb),
+            (Format::B8G8R8A8Unorm, Format::B8G8R8A8Srgb),
+        ] {
+            assert!(unorm.is_same_or_srgb_twin(unorm));
+            assert!(unorm.is_same_or_srgb_twin(srgb));
+            assert!(srgb.is_same_or_srgb_twin(unorm));
+            assert!(!unorm.is_same_or_srgb_twin(Format::R32Uint));
+            assert!(!srgb.is_same_or_srgb_twin(Format::R8G8B8A8Uint));
+        }
+        assert!(Format::R16G16B16A16Float.is_same_or_srgb_twin(Format::R16G16B16A16Float));
+        assert!(!Format::R8G8B8A8Unorm.is_same_or_srgb_twin(Format::B8G8R8A8Srgb));
+        assert!(!Format::R16G16Float.is_same_or_srgb_twin(Format::R32Float));
     }
 }

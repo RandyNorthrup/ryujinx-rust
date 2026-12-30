@@ -5,10 +5,15 @@
 
 mod fifo_word;
 mod i_macro_ee;
+/// Register based VM for `MMEv1` macros.
+pub mod macro_compiled;
 /// High-level emulation (HLE) of NVN MME macros.
 pub mod macro_hle;
+mod macro_hle_probe;
 pub mod macro_hle_table;
 mod macro_interpreter;
+/// Native code for macros that run often.
+pub mod macro_jit;
 pub mod macro_jit_context;
 /// GPU macro program wrapper.
 pub mod macro_program;
@@ -18,12 +23,14 @@ mod mme_shadow_scratch;
 
 pub use fifo_word::FifoWord;
 pub use i_macro_ee::IMacroEE;
+pub use macro_compiled::MacroCompiled;
 pub use macro_hle_table::try_get_macro_hle_function;
 pub use macro_interpreter::MacroInterpreter;
+pub use macro_jit::{MacroJit, MmeJitError, RegisterWindow};
 pub use macro_jit_context::MacroJitContext;
 pub use macro_program::{Macro, MacroStartResult};
 pub use mme_shadow_scratch::MmeShadowScratch;
-pub use mme2_interpreter::{Mme2SharedState, Mme2Target, execute_mme2};
+pub use mme2_interpreter::{Mme2SharedState, Mme2Target, execute_mme2, execute_mme2_slice};
 
 /// GPU Macro Arithmetic and Logic unit operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -118,8 +125,19 @@ pub enum MacroHleFunctionName {
     AmpereUnbindShaderProgram,
     /// Ampere NVN2 `slot=0x25`: non-indexed single-instance draw (`topology, first_vertex, count`).
     AmpereDrawArrays,
-    /// Ampere NVN2 `slot=0x51`: direct mesh draw (`count, first`).
+    /// Direct mesh draw (`count, first`).
     AmpereDrawMeshTasks,
+    /// Ampere NVN2 `slot=0x51`: mesh draw whose parameters (`count, first`) may be in an
+    /// indirect buffer.
+    AmpereDrawMeshTasksIndirect,
+    /// Ampere mesh draws from an indirect buffer, with the draw count in another buffer.
+    AmpereMultiDrawMeshTasksIndirectCount,
+    /// Ampere NVN2 `slot=0x26`: non-indexed draw whose parameters after the topology may
+    /// be in an indirect buffer.
+    AmpereDrawArraysIndirect,
+    /// Ampere indexed draws from an indirect buffer, with the draw count in another
+    /// buffer.
+    AmpereMultiDrawElementsIndirectCount,
     /// Ampere NVN2 `slot=0x2e`: update RT control (`0x360/0x364`) clamped against `dram[0x53a]`.
     AmpereSetRtControl,
     /// Ampere NVN2 `slot=0x34`: write single word `dram[arg0] = arg1` (3D & Compute).
@@ -130,6 +148,9 @@ pub enum MacroHleFunctionName {
     AmpereDispatchInlineQmd,
     /// Ampere NVN2 `slot=0x3d`: bulk compute Inline-to-Memory UBO upload splicing `dram[0x20..=0x22]`.
     AmpereComputeUploadInlineUbo,
+    /// Ampere NVN2 `slot=0x44`: patch QMD at `dram[0x27]+delta`, schedule `r3`,
+    /// record `dram[0x390]=r3`, and decrement dependence on `r4`.
+    AmpereComputePatchAndScheduleQmd,
     /// Ampere NVN2 `slot=0x49`: update `dram[0x54b]` and conditionally flush `0x11f4=0`.
     AmpereSetRasterStateFlag,
     /// Ampere NVN2 `slot=0x4b`: upload vertex attribute formats (`0x1160+`) and zero unused tail.
@@ -140,16 +161,27 @@ pub enum MacroHleFunctionName {
     AmpereWriteDramBulk,
     /// Ampere NVN2 `slot=0x67`: update `dram[0x54f]` high 16 bits and emit `0x1534`.
     AmpereSetRenderEnableFlag,
+    /// Ampere NVN2 `slot=0x68`: update scissor/clip slot enable & bounds (`0x2a00+idx*16`),
+    /// track bit `idx` in `dram[0x54f]` low 16 bits, and emit `0x1534`.
+    AmpereSetScissorEnableAndBounds,
     /// Ampere NVN2 `slot=0x6b`: masked bitfield update of `dram[0x545]` and emit `0x11f0`.
     AmpereUpdateMaskedStateFlag,
     /// Bind shader program.
     BindShaderProgram,
+    /// Select a uniform buffer and bind it to a stage.
+    BindUniformBuffer,
     /// Clear color target.
     ClearColor,
     /// Clear depth-stencil target.
     ClearDepthStencil,
     /// Ampere conditional render counter comparison (`slot=0x16`).
     ConditionalRenderCompare,
+    /// Draw arrays (`topology, first_vertex, vertex_count`).
+    DrawArrays,
+    /// Draw arrays indirect.
+    DrawArraysIndirect,
+    /// Multi draw arrays indirect count.
+    MultiDrawArraysIndirectCount,
     /// Draw arrays instanced.
     DrawArraysInstanced,
     /// Draw elements.
@@ -176,4 +208,35 @@ pub enum MacroHleFunctionName {
     UpdateUniformBufferStateCbu,
     /// Update uniform buffer state (CBU v2 variant).
     UpdateUniformBufferStateCbuV2,
+}
+
+impl MacroHleFunctionName {
+    /// How many of the following command buffer entries hold parameters that the
+    /// implementation reads from GPU memory itself, if they were written by the GPU.
+    #[must_use]
+    pub const fn skip_flush(self) -> MacroStartResult {
+        match self {
+            Self::DrawElementsIndirect
+            | Self::DrawArraysIndirect
+            | Self::AmpereDrawArraysIndirect
+            | Self::AmpereDrawMeshTasksIndirect
+            | Self::SetComputeIndirectGrid => MacroStartResult::SkipFlush(1),
+            // The draw count is in a buffer of its own.
+            Self::MultiDrawElementsIndirectCount
+            | Self::MultiDrawArraysIndirectCount
+            | Self::AmpereMultiDrawElementsIndirectCount
+            | Self::AmpereMultiDrawMeshTasksIndirectCount => MacroStartResult::SkipFlush(2),
+            _ => MacroStartResult::None,
+        }
+    }
+
+    /// Whether the very first argument already is among the parameters that
+    /// [`Self::skip_flush`] is about.
+    #[must_use]
+    pub const fn is_first_argument_indirect(self) -> bool {
+        matches!(
+            self,
+            Self::SetComputeIndirectGrid | Self::AmpereDrawMeshTasksIndirect
+        )
+    }
 }

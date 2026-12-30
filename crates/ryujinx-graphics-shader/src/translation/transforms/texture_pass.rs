@@ -8,6 +8,8 @@
 //! add gather bias, emulate non-constant offsets, and normalise
 //! SNORM format reads.
 
+use std::collections::HashMap;
+
 use crate::enums::{SamplerType, ShaderStage, TextureFormat};
 use crate::gpu_accessor::GpuAccessor;
 use crate::ir::{
@@ -80,6 +82,34 @@ pub fn run_pass(
     );
 }
 
+/// Cache key for block-local reuse of gather-bias offsets on the same texture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct GatherBiasCacheKey {
+    set: i32,
+    binding: i32,
+    sampler_type: SamplerType,
+    handle: Option<Operand>,
+}
+
+fn invalidate_gather_bias_cache(
+    cache: &mut HashMap<GatherBiasCacheKey, Vec<Operand>>,
+    node: &IrNode,
+) {
+    if cache.is_empty() {
+        return;
+    }
+    let dests: &[Operand] = match node {
+        IrNode::Op(op) => &op.dests,
+        IrNode::TextureOp(tex_op) => &tex_op.op.dests,
+        IrNode::Phi(phi) => phi.dest.as_slice(),
+        IrNode::Comment(_) => return,
+    };
+    if dests.is_empty() {
+        return;
+    }
+    cache.retain(|key, _| key.handle.is_none_or(|handle| !dests.contains(&handle)));
+}
+
 fn run_pass_in_blocks(
     hfm: &mut HelperFunctionManager,
     resource_manager: &mut ResourceManager,
@@ -88,9 +118,11 @@ fn run_pass_in_blocks(
     blk_index: usize,
     stage: ShaderStage,
 ) {
+    let mut gather_bias_cache: HashMap<GatherBiasCacheKey, Vec<Operand>> = HashMap::new();
     let mut i = 0;
     while i < blocks[blk_index].operations.len() {
         if blocks[blk_index].operations[i].as_texture_op().is_none() {
+            invalidate_gather_bias_cache(&mut gather_bias_cache, &blocks[blk_index].operations[i]);
             i += 1;
             continue;
         }
@@ -114,7 +146,13 @@ fn run_pass_in_blocks(
                 stage,
                 i,
             );
-            i = insert_coord_gather_bias(resource_manager, gpu_accessor, &mut blocks[blk_index], i);
+            i = insert_coord_gather_bias(
+                resource_manager,
+                gpu_accessor,
+                &mut blocks[blk_index],
+                i,
+                &mut gather_bias_cache,
+            );
             i = insert_const_offsets(
                 resource_manager,
                 gpu_accessor,
@@ -140,6 +178,10 @@ fn run_pass_in_blocks(
                     );
                 }
             }
+        }
+
+        if let Some(node) = blocks[blk_index].operations.get(i) {
+            invalidate_gather_bias_cache(&mut gather_bias_cache, node);
         }
 
         i += 1;
@@ -458,20 +500,25 @@ fn insert_coord_normalization(
 // InsertCoordGatherBias
 // ---------------------------------------------------------------------------
 
-/// Adds a small bias to gather coordinates for precision. Returns the
-/// (possibly shifted) current index.
+/// Adds a small bias to gather coordinates for precision. Reuses the computed
+/// per-axis bias across multiple gathers of the same texture within the same
+/// basic block and computes `FMul(FDiv(1.0, i2f(size)), inv_scale)` where
+/// `inv_scale = 1.0 / (1 << (prec + 1))` is an exact power of two so the scale
+/// multiply can fuse with the subsequent coordinate add. Returns the (possibly
+/// shifted) current index.
 fn insert_coord_gather_bias(
     resource_manager: &ResourceManager,
     gpu_accessor: &dyn GpuAccessor,
     block: &mut BasicBlock,
     idx: usize,
+    gather_bias_cache: &mut HashMap<GatherBiasCacheKey, Vec<Operand>>,
 ) -> usize {
     let tex_op = block.operations[idx].as_texture_op().unwrap();
     let is_bindless = tex_op.flags.contains(TextureFlags::BINDLESS);
     let is_gather = tex_op.flags.contains(TextureFlags::GATHER);
     let gather_bias_precision = gpu_accessor.query_host_gather_bias_precision();
 
-    if !is_gather || gather_bias_precision == 0 {
+    if !is_gather || gather_bias_precision <= 0 {
         return idx;
     }
 
@@ -484,6 +531,11 @@ fn insert_coord_gather_bias(
     let binding = tex_op.binding;
     let coords_count = sampler_type.dimensions() as usize;
     let coords_index = texture_coords_start_index(resource_manager, tex_op, false);
+    let handle_opt = if is_bindless || is_indexed {
+        Some(*tex_op.op.source(0))
+    } else {
+        None
+    };
 
     let base_type = SamplerType::from_bits(sampler_type.bits() & SamplerType::MASK);
     let norm_coords_count = if base_type == SamplerType::TEXTURE_CUBE {
@@ -492,65 +544,82 @@ fn insert_coord_gather_bias(
         coords_count
     };
 
+    let cache_key = GatherBiasCacheKey {
+        set,
+        binding,
+        sampler_type,
+        handle: handle_opt,
+    };
+
     let mut cur = idx;
-    for index in 0..norm_coords_count {
-        let coord_size = emitter_context::local();
-        let scaled_size = emitter_context::local();
-        let bias = emitter_context::local();
+    let biases = if let Some(cached) = gather_bias_cache.get(&cache_key) {
+        cached.clone()
+    } else {
+        #[allow(clippy::cast_precision_loss, clippy::cast_sign_loss)]
+        let inv_scale = 1.0_f32 / ((1u64 << (gather_bias_precision.min(62) as u32 + 1)) as f32);
 
-        let tex_size_sources = if is_bindless || is_indexed {
-            let handle_src = *block.operations[cur].as_texture_op().unwrap().op.source(0);
-            vec![handle_src, Operand::constant(0)]
-        } else {
-            vec![Operand::constant(0)]
-        };
+        let mut computed = Vec::with_capacity(norm_coords_count);
+        for index in 0..norm_coords_count {
+            let coord_size = emitter_context::local();
+            let inv_size = emitter_context::local();
+            let bias = emitter_context::local();
 
-        block.operations.insert(
-            cur,
-            IrNode::TextureOp(Box::new(TextureOperation::new(
-                Instruction::TEXTURE_QUERY_SIZE,
-                sampler_type,
-                format,
-                flags,
-                set,
-                binding,
-                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                {
-                    index as i32
-                },
-                vec![coord_size],
-                tex_size_sources,
-            ))),
-        );
-        cur += 1;
+            let tex_size_sources = handle_opt.map_or_else(
+                || vec![Operand::constant(0)],
+                |handle_src| vec![handle_src, Operand::constant(0)],
+            );
 
-        let i2f_result = generate_i2f(block, &mut cur, coord_size);
+            block.operations.insert(
+                cur,
+                IrNode::TextureOp(Box::new(TextureOperation::new(
+                    Instruction::TEXTURE_QUERY_SIZE,
+                    sampler_type,
+                    format,
+                    flags,
+                    set,
+                    binding,
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                    {
+                        index as i32
+                    },
+                    vec![coord_size],
+                    tex_size_sources,
+                ))),
+            );
+            cur += 1;
 
-        #[allow(clippy::cast_precision_loss)]
-        let scale_factor = (1 << (gather_bias_precision + 1)) as f32;
+            let i2f_result = generate_i2f(block, &mut cur, coord_size);
 
-        block.operations.insert(
-            cur,
-            IrNode::Op(Operation::new(
-                Instruction::FP32 | Instruction::MULTIPLY,
-                0,
-                vec![scaled_size],
-                vec![i2f_result, Operand::const_f(scale_factor)],
-            )),
-        );
-        cur += 1;
+            block.operations.insert(
+                cur,
+                IrNode::Op(Operation::new(
+                    Instruction::FP32 | Instruction::DIVIDE,
+                    0,
+                    vec![inv_size],
+                    vec![Operand::const_f(1.0), i2f_result],
+                )),
+            );
+            cur += 1;
 
-        block.operations.insert(
-            cur,
-            IrNode::Op(Operation::new(
-                Instruction::FP32 | Instruction::DIVIDE,
-                0,
-                vec![bias],
-                vec![Operand::const_f(1.0), scaled_size],
-            )),
-        );
-        cur += 1;
+            block.operations.insert(
+                cur,
+                IrNode::Op(Operation::new(
+                    Instruction::FP32 | Instruction::MULTIPLY,
+                    0,
+                    vec![bias],
+                    vec![inv_size, Operand::const_f(inv_scale)],
+                )),
+            );
+            cur += 1;
 
+            computed.push(bias);
+        }
+
+        gather_bias_cache.insert(cache_key, computed.clone());
+        computed
+    };
+
+    for (index, &bias) in biases.iter().enumerate() {
         let source = *block.operations[cur]
             .as_texture_op()
             .unwrap()
@@ -1374,5 +1443,129 @@ mod tests {
             blocks[1].operations[0].as_operation().unwrap().sources[0],
             unscaled
         );
+    }
+
+    struct GatherBiasGpuAccessor {
+        precision: i32,
+    }
+
+    impl GpuAccessor for GatherBiasGpuAccessor {
+        fn get_code(&self, _address: u64, _minimum_size: i32) -> &[u64] {
+            &[]
+        }
+
+        fn create_constant_buffer_binding(&self, index: i32) -> SetBindingPair {
+            SetBindingPair::new(0, index)
+        }
+
+        fn create_image_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+            SetBindingPair::new(3, 0)
+        }
+
+        fn create_storage_buffer_binding(&self, index: i32) -> SetBindingPair {
+            SetBindingPair::new(1, index)
+        }
+
+        fn create_texture_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+            SetBindingPair::new(2, 0)
+        }
+
+        fn query_host_gather_bias_precision(&self) -> i32 {
+            self.precision
+        }
+
+        fn query_sampler_array_length_from_pool(&self) -> i32 {
+            1
+        }
+
+        fn query_texture_array_length_from_buffer(&self, _slot: i32) -> i32 {
+            1
+        }
+
+        fn query_texture_array_length_from_pool(&self) -> i32 {
+            1
+        }
+    }
+
+    #[test]
+    fn gather_bias_reuses_per_block_queries_and_multiplies_by_inv_scale() {
+        let accessor = Arc::new(GatherBiasGpuAccessor { precision: 8 });
+        let stage = ShaderStage::Fragment;
+        let mut hfm = HelperFunctionManager::new(Vec::new(), stage);
+        let mut rm = ResourceManager::new(stage, accessor.clone(), None);
+
+        let pair = rm.get_texture_or_image_binding(
+            Instruction::TEXTURE_SAMPLE,
+            SamplerType::TEXTURE_2D,
+            TextureFormat::Unknown,
+            TextureFlags::GATHER,
+            0,
+            8,
+            1,
+            false,
+        );
+
+        let mut block = BasicBlock::new();
+        for _ in 0..2 {
+            let dest = emitter_context::local();
+            let u = emitter_context::local();
+            let v = emitter_context::local();
+            let tex_op = TextureOperation::new(
+                Instruction::TEXTURE_SAMPLE,
+                SamplerType::TEXTURE_2D,
+                TextureFormat::Unknown,
+                TextureFlags::GATHER,
+                pair.set_index,
+                pair.binding,
+                0xF,
+                vec![dest],
+                vec![u, v, Operand::constant(0)],
+            );
+            block.operations.push(IrNode::TextureOp(Box::new(tex_op)));
+        }
+
+        run_pass(&mut hfm, &mut rm, accessor.as_ref(), &mut block, stage);
+
+        let query_count = block
+            .operations
+            .iter()
+            .filter(|n| {
+                n.as_texture_op()
+                    .is_some_and(|t| t.op.inst == Instruction::TEXTURE_QUERY_SIZE)
+            })
+            .count();
+        let div_count = block
+            .operations
+            .iter()
+            .filter(|n| {
+                n.as_operation()
+                    .is_some_and(|op| op.inst == (Instruction::FP32 | Instruction::DIVIDE))
+            })
+            .count();
+        let mul_inv_scale_count = block
+            .operations
+            .iter()
+            .filter(|n| {
+                n.as_operation().is_some_and(|op| {
+                    op.inst == (Instruction::FP32 | Instruction::MULTIPLY)
+                        && op.sources.get(1) == Some(&Operand::const_f(1.0_f32 / 512.0))
+                })
+            })
+            .count();
+        let add_count = block
+            .operations
+            .iter()
+            .filter(|n| {
+                n.as_operation()
+                    .is_some_and(|op| op.inst == (Instruction::FP32 | Instruction::ADD))
+            })
+            .count();
+
+        // Two 2D gathers on the same texture in one block share one set of
+        // per-axis queries + `FDiv(1.0, i2f)` + `FMul(inv_size, 1/512)`.
+        assert_eq!(query_count, 2);
+        assert_eq!(div_count, 2);
+        assert_eq!(mul_inv_scale_count, 2);
+        assert_eq!(add_count, 4);
     }
 }

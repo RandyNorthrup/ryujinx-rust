@@ -30,9 +30,9 @@ use crate::decoders::{
     decode_a32_function, decode_function, decode_function_across_calls, decode_single_block,
     direct_branch_target,
 };
-use crate::instructions::arm_fp_mode::{emit_enter_arm_fp_mode, opcode_uses_host_fp_mode};
+use crate::instructions::arm_fp_mode::opcode_uses_host_fp_mode;
 use crate::instructions::{check_synchronization, emit_cond_branch};
-use crate::intermediate_repr::{BasicBlockFrequency, OperandId, OperandType};
+use crate::intermediate_repr::{BasicBlockFrequency, Comparison, OperandType};
 use crate::state::{Aarch32Mode, NativeContext};
 use crate::translation::cache::JitCache;
 use crate::translation::compiler::host_architecture;
@@ -55,17 +55,30 @@ pub(crate) fn emit_synchronization(ctx: &mut ArmEmitterContext) {
     #[allow(clippy::cast_possible_wrap)]
     let count_offs = ctx.ctx.const_i64(NativeContext::counter_offset() as i64);
 
-    let lbl_non_zero = ctx.ctx.label();
     let lbl_exit = ctx.ctx.label();
 
     let native_ctx = ctx.ctx.load_argument(OperandType::I64, 0);
     let count_addr = ctx.ctx.add(native_ctx, count_offs);
     let count = ctx.ctx.load(OperandType::I32, count_addr);
-    // Hot path: budget remaining -- decrement and continue.
-    ctx.ctx
-        .branch_if_true(lbl_non_zero, count, BasicBlockFrequency::Cold);
+    let one = ctx.ctx.const_i32(1);
+    let decremented = ctx.ctx.subtract(count, one);
+    ctx.ctx.store(count_addr, decremented);
 
-    // Budget exhausted: ask the host whether to keep running.
+    // Hot path (single branch): budget remaining -> continue directly.
+    // Matches the original contract: budget `N` allows `N` passes before the
+    // `(N + 1)`-th pass drops below zero and calls `check_synchronization`
+    // (a stopped context with `counter == 0` hits `-1 < 0` immediately).
+    let zero = ctx.ctx.const_i32(0);
+    ctx.ctx.branch_if(
+        lbl_exit,
+        decremented,
+        zero,
+        Comparison::GreaterOrEqual,
+        BasicBlockFrequency::Default,
+    );
+
+    // Cold path: budget exhausted (or stopped with counter == 0) -- ask the
+    // host whether to keep running.
     #[allow(clippy::cast_possible_wrap)]
     let fn_addr = ctx
         .ctx
@@ -75,21 +88,16 @@ pub(crate) fn emit_synchronization(ctx: &mut ArmEmitterContext) {
         .branch_if_true(lbl_exit, running, BasicBlockFrequency::Cold);
 
     // Stopped: return 0 to the dispatcher (C# `context.Return(Const(0L))`).
-    let zero = ctx.ctx.const_i64(0);
-    ctx.emit_function_return(zero);
-
-    ctx.ctx
-        .mark_label(lbl_non_zero, BasicBlockFrequency::Default);
-    let one = ctx.ctx.const_i32(1);
-    let decremented = ctx.ctx.subtract(count, one);
-    ctx.ctx.store(count_addr, decremented);
+    let zero_pc = ctx.ctx.const_i64(0);
+    ctx.emit_function_return(zero_pc);
 
     ctx.ctx.mark_label(lbl_exit, BasicBlockFrequency::Default);
 }
 
 /// Upper bound on instructions decoded into one Tier-1 (`high_cq = true`) unit.
-/// 1024 instructions keeps complete hot physics/AI/simulation functions in a
-/// single Cranelift CFG with cross-loop guest register promotion.
+/// 1024 instructions keeps large hot inner loops (such as archive decompression
+/// workers) and native guest calls in a single Cranelift CFG with cross-loop
+/// guest register promotion instead of splitting mid-loop across dispatcher exits.
 const MAX_BLOCK_INSTRUCTIONS: usize = 1024;
 /// Upper bound on the instructions a Tier-1 unit entered at the return address of
 /// a call decodes before it stops following further calls.
@@ -225,11 +233,8 @@ impl Translator {
             ArmEmitterContext::new(entry_address, high_cq, false, Aarch32Mode::User, false);
 
         // If the block does FP arithmetic, bracket it with the guest FP mode so
-        // the SSE intrinsic paths honour the guest FPCR rounding / flush-to-zero.
+        // the SSE intrinsic paths honor the guest FPCR rounding / flush-to-zero.
         ctx.set_needs_fp_sync(block.op_codes.iter().any(opcode_uses_host_fp_mode));
-        if ctx.needs_fp_sync() {
-            emit_enter_arm_fp_mode(&mut ctx);
-        }
 
         for op in &block.op_codes {
             ctx.curr_op = Some(CurrOp::A64(*op));
@@ -246,26 +251,6 @@ impl Translator {
         }
 
         self.finish(ctx, entry_address, guest_size, high_cq, true)
-    }
-
-    /// Emit the guest FP-mode entry in a prologue block of its own that branches
-    /// to the block at `entry_address`, returning the prologue's label (or `None`
-    /// when the function needs no FP bracket).
-    ///
-    /// The entry block itself may be a loop header. Entering the mode there would
-    /// repeat the FPCR check on every iteration, and would let the code generator
-    /// hoist a loop-invariant FP operation above the mode change; a separate
-    /// prologue is outside every loop, so it dominates and precedes all FP code.
-    fn emit_fp_prologue(ctx: &mut ArmEmitterContext, entry_address: u64) -> Option<OperandId> {
-        if !ctx.needs_fp_sync() {
-            return None;
-        }
-        let prologue = ctx.ctx.label();
-        ctx.ctx.mark_label(prologue, BasicBlockFrequency::Default);
-        emit_enter_arm_fp_mode(ctx);
-        let entry_label = ctx.get_label(entry_address);
-        ctx.ctx.branch(entry_label);
-        Some(prologue)
     }
 
     /// How many instructions a Tier-1 unit at `entry_address` may decode before it
@@ -372,16 +357,14 @@ impl Translator {
             ArmEmitterContext::new(entry_address, high_cq, false, Aarch32Mode::User, false);
 
         // If any block does FP arithmetic, bracket the function with the guest FP
-        // mode so the SSE intrinsic paths honour the guest FPCR rounding /
-        // flush-to-zero. `EnterArmFpMode` goes in a prologue ahead of the *entry*
-        // block (which is not necessarily the first decoded block).
+        // mode so the SSE intrinsic paths honor the guest FPCR rounding /
+        // flush-to-zero.
         ctx.set_needs_fp_sync(
             blocks
                 .iter()
                 .flat_map(|b| b.op_codes.iter())
                 .any(opcode_uses_host_fp_mode),
         );
-        let fp_prologue = Self::emit_fp_prologue(&mut ctx, entry_address);
 
         // Block start addresses, for the back-edge test below (C# expresses the
         // same condition as `block.Branch is { Exit: false }` -- the branch
@@ -474,9 +457,8 @@ impl Translator {
         // lowest-address block the first one emitted. When the entry address is
         // reached only by a backward branch (a loop tail jumping back to its
         // body), that lowest-address block is *not* the entry; pin the CFG entry
-        // to the block at the entry address (or the FP prologue that branches to
-        // it) so execution starts there.
-        let entry_label = fp_prologue.unwrap_or_else(|| ctx.get_label(entry_address));
+        // to the block at the entry address so execution starts there.
+        let entry_label = ctx.get_label(entry_address);
         ctx.ctx.set_entry_block_for_label(entry_label);
 
         self.finish(ctx, guest_start, guest_size, high_cq, true)
@@ -527,7 +509,6 @@ impl Translator {
                 .flat_map(|b| b.op_codes.iter())
                 .any(|(inst, _)| matches!(inst, AArch32Inst::Simd(_))),
         );
-        let fp_prologue = Self::emit_fp_prologue(&mut ctx, entry_address);
 
         let block_addresses: std::collections::HashSet<u64> =
             blocks.iter().map(|b| b.address).collect();
@@ -597,7 +578,7 @@ impl Translator {
             ctx.emit_function_return(pc);
         }
 
-        let entry_label = fp_prologue.unwrap_or_else(|| ctx.get_label(entry_address));
+        let entry_label = ctx.get_label(entry_address);
         ctx.ctx.set_entry_block_for_label(entry_label);
 
         self.finish(ctx, guest_start, guest_size, high_cq, false)
@@ -616,10 +597,11 @@ impl Translator {
         high_cq: bool,
         is_a64: bool,
     ) -> Result<TranslatedFunction, TranslateError> {
-        let cfg = ctx.ctx.into_control_flow_graph();
         let mut options = CompilerOptions::GUEST_ABI;
         options.set(CompilerOptions::OPTIMIZE, high_cq);
         options.set(CompilerOptions::A64_GUEST, is_a64);
+        options.set(CompilerOptions::NEEDS_FP_SYNC, ctx.needs_fp_sync());
+        let cfg = ctx.ctx.into_control_flow_graph();
         let mut cctx = CompilerContext::new(cfg, vec![OperandType::I64], OperandType::I64, options);
         let compiled = compile(&mut cctx, host_architecture())
             .map_err(|e| TranslateError::CodeGen(e.to_string()))?;
@@ -2273,6 +2255,237 @@ mod tests {
         }
     }
 
+    /// Opcode byte and rounding-mode immediate of every register-to-register
+    /// `ROUNDSS` (`0A`) and `ROUNDSD` (`0B`) in `code`, in the legacy
+    /// (`66 [REX] 0F 3A`) or the AVX encoding.
+    #[cfg(target_arch = "x86_64")]
+    fn scalar_rounds(code: &[u8]) -> Vec<(u8, u8)> {
+        let mut rounds = Vec::new();
+        for start in 0..code.len() {
+            let (opcode, operands) = match &code[start..] {
+                [0x66, 0x0F, 0x3A, opcode @ (0x0A | 0x0B), operands @ ..]
+                | [
+                    0x66,
+                    0x40..=0x4F,
+                    0x0F,
+                    0x3A,
+                    opcode @ (0x0A | 0x0B),
+                    operands @ ..,
+                ] => (*opcode, operands),
+                // Three-byte VEX with opcode map `0F 3A` and the `66` prefix.
+                [0xC4, map, prefix, opcode @ (0x0A | 0x0B), operands @ ..]
+                    if map & 0x1F == 3 && prefix & 3 == 1 =>
+                {
+                    (*opcode, operands)
+                }
+                _ => continue,
+            };
+            if let [0xC0..=0xFF, immediate, ..] = operands {
+                rounds.push((opcode, immediate & 0b11));
+            }
+        }
+        rounds
+    }
+
+    #[test]
+    fn frint_is_native_and_exact_at_the_edges() {
+        use crate::state::V128;
+
+        const DOUBLE: u32 = 1 << 22;
+        // Each with the immediate that `ROUNDSS`/`ROUNDSD` takes for it.
+        const INSTRUCTIONS: [(&str, u32, u8); 3] = [
+            ("FRINTN", 0x1E24_4020, 0),
+            ("FRINTM", 0x1E25_4020, 1),
+            ("FRINTP", 0x1E24_C020, 2),
+        ];
+        // Input, then the result of each of the above.
+        const CASES: [(f32, [f32; 3]); 18] = [
+            (0.0, [0.0, 0.0, 0.0]),
+            (-0.0, [-0.0, -0.0, -0.0]),
+            // A fraction that rounds to zero keeps its sign.
+            (0.25, [0.0, 0.0, 1.0]),
+            (-0.25, [-0.0, -1.0, -0.0]),
+            (1.0e-45, [0.0, 0.0, 1.0]),
+            (-1.0e-45, [-0.0, -1.0, -0.0]),
+            // Ties go to even.
+            (0.5, [0.0, 0.0, 1.0]),
+            (-0.5, [-0.0, -1.0, -0.0]),
+            (1.5, [2.0, 1.0, 2.0]),
+            (-1.5, [-2.0, -2.0, -1.0]),
+            (2.5, [2.0, 2.0, 3.0]),
+            (-2.5, [-2.0, -3.0, -2.0]),
+            // Just off a tie.
+            (0.499_999_97, [0.0, 0.0, 1.0]),
+            (0.500_000_06, [1.0, 0.0, 1.0]),
+            // The largest single with a fraction, and one that cannot have any.
+            (8_388_607.5, [8_388_608.0, 8_388_607.0, 8_388_608.0]),
+            (-1.0e30, [-1.0e30, -1.0e30, -1.0e30]),
+            (f32::INFINITY, [f32::INFINITY; 3]),
+            (f32::NEG_INFINITY, [f32::NEG_INFINITY; 3]),
+        ];
+        // A NaN keeps its sign and payload, and a signaling one becomes quiet.
+        const SINGLE_NANS: [(u32, u32); 2] =
+            [(0x7FC0_1234, 0x7FC0_1234), (0xFFA0_0001, 0xFFE0_0001)];
+        const DOUBLE_NANS: [(u64, u64); 2] = [
+            (0x7FF8_0000_0000_1234, 0x7FF8_0000_0000_1234),
+            (0xFFF4_0000_0000_0001, 0xFFFC_0000_0000_0001),
+        ];
+
+        let translator = Translator::new();
+        for (column, (name, word, immediate)) in INSTRUCTIONS.into_iter().enumerate() {
+            let single = CASES.iter().map(|&(input, results)| {
+                (
+                    u64::from(input.to_bits()),
+                    u64::from(results[column].to_bits()),
+                )
+            });
+            let single_nans = SINGLE_NANS.map(|(input, result)| (input.into(), result.into()));
+            let double = CASES.iter().map(|&(input, results)| {
+                (
+                    f64::from(input).to_bits(),
+                    f64::from(results[column]).to_bits(),
+                )
+            });
+            let forms = [
+                (word, 0x0A, single.chain(single_nans).collect::<Vec<_>>()),
+                (word | DOUBLE, 0x0B, double.chain(DOUBLE_NANS).collect()),
+            ];
+            for (word, opcode, cases) in forms {
+                for high_cq in [false, true] {
+                    let func = compile_at_zero(&translator, &[word, RET], high_cq);
+                    #[cfg(target_arch = "x86_64")]
+                    if std::arch::is_x86_feature_detected!("sse4.1") {
+                        assert_eq!(
+                            scalar_rounds(func.code_bytes()),
+                            [(opcode, immediate)],
+                            "{name} {word:#010x} high_cq={high_cq}"
+                        );
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let _ = (opcode, immediate);
+
+                    // The FPCR rounding mode has no say in these.
+                    for rmode in 0u32..4 {
+                        for &(input, expected) in &cases {
+                            let ctx = NativeContext::new();
+                            ctx.set_fp_state(rmode << 22, 0b11 << 22);
+                            ctx.set_v(1, V128::from_u64(input, u64::MAX));
+                            // SAFETY: matching guest ABI; `ctx` lives for the call.
+                            unsafe { func.execute(ctx.base_ptr()) };
+                            assert_eq!(
+                                ctx.get_v(0),
+                                V128::from_u64(expected, 0),
+                                "{name} {word:#010x} of {input:#x} high_cq={high_cq} rmode={rmode}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Saturating like `as`, with NaN converted to zero, is what `FCVT*` does.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    #[test]
+    fn fcvt_to_a_general_register_rounds_as_its_opcode_says() {
+        use crate::state::V128;
+
+        const UNSIGNED: u32 = 1 << 16;
+        const DOUBLE: u32 = 1 << 22;
+        const TO_X: u32 = 1 << 31;
+        type Rounding = (&'static str, u32, fn(f64) -> f64, Option<u8>);
+        // Each with the immediate that `ROUNDSS`/`ROUNDSD` takes for it, where one
+        // instruction does the rounding. x86 cannot round ties away from zero.
+        const ROUNDINGS: [Rounding; 5] = [
+            ("FCVTN", 0x1E20_0020, f64::round_ties_even, Some(0)),
+            ("FCVTP", 0x1E28_0020, f64::ceil, Some(2)),
+            ("FCVTM", 0x1E30_0020, f64::floor, Some(1)),
+            ("FCVTZ", 0x1E38_0020, f64::trunc, Some(3)),
+            ("FCVTA", 0x1E24_0020, f64::round, None),
+        ];
+        const INPUTS: [f64; 28] = [
+            0.0,
+            -0.0,
+            0.25,
+            -0.25,
+            0.5,
+            -0.5,
+            0.75,
+            -0.75,
+            1.5,
+            -1.5,
+            2.5,
+            -2.5,
+            0.499_999_970_197_677_6, // the largest single below 0.5
+            -0.499_999_970_197_677_6,
+            8_388_607.5,
+            -8_388_607.5,
+            2_147_483_646.5, // around the limits of each integer type
+            2_147_483_647.5,
+            -2_147_483_648.5,
+            4_294_967_295.5,
+            9.3e18,
+            -9.3e18,
+            1.9e19,
+            1.0e30,
+            -1.0e30,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+
+        let translator = Translator::new();
+        for (name, base, round, immediate) in ROUNDINGS {
+            for form in 0u32..8 {
+                let [unsigned, double, to_x] = [1, 2, 4].map(|bit| form & bit != 0);
+                let word = base
+                    | if unsigned { UNSIGNED } else { 0 }
+                    | if double { DOUBLE } else { 0 }
+                    | if to_x { TO_X } else { 0 };
+                for high_cq in [false, true] {
+                    let func = compile_at_zero(&translator, &[word, RET], high_cq);
+                    #[cfg(target_arch = "x86_64")]
+                    if std::arch::is_x86_feature_detected!("sse4.1") {
+                        if let Some(immediate) = immediate {
+                            assert_eq!(
+                                scalar_rounds(func.code_bytes()),
+                                [(if double { 0x0B } else { 0x0A }, immediate)],
+                                "{name} {word:#010x} high_cq={high_cq}"
+                            );
+                        }
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let _ = immediate;
+
+                    for input in INPUTS {
+                        let (value, bits) = if double {
+                            (input, input.to_bits())
+                        } else {
+                            let single = input as f32;
+                            (f64::from(single), u64::from(single.to_bits()))
+                        };
+                        let rounded = round(value);
+                        let expected = match (unsigned, to_x) {
+                            (false, false) => u64::from(rounded as i32 as u32),
+                            (false, true) => rounded as i64 as u64,
+                            (true, false) => u64::from(rounded as u32),
+                            (true, true) => rounded as u64,
+                        };
+                        let ctx = NativeContext::new();
+                        ctx.set_v(1, V128::from_u64(bits, u64::MAX));
+                        // SAFETY: matching guest ABI; `ctx` lives for the call.
+                        unsafe { func.execute(ctx.base_ptr()) };
+                        assert_eq!(
+                            ctx.get_x(0),
+                            expected,
+                            "{name} {word:#010x} of {value} high_cq={high_cq}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn tail_chain_enters_only_aligned_in_range_tier1_targets() {
@@ -2514,14 +2727,76 @@ mod tests {
         }
 
         #[test]
-        fn an_exhausted_budget_unwinds_to_the_dispatcher() {
+        fn an_exhausted_budget_refills_inline_without_unwinding() {
+            use std::sync::atomic::{AtomicU32, Ordering};
+
             let mut program = arithmetic_program();
             let ctx = NativeContext::new();
             ctx.set_x(0, 5);
-            // Used up by the first call. Its callee then runs without a native
-            // caller, so its return is dispatched too; the rest runs natively.
-            ctx.set_counter(4);
-            assert_eq!(program.run(&ctx), [BASE, 0x101C, 0x1008]);
+            // Exhausted on the first call; `emit_fast_table_lookup` refills the
+            // budget inline via `check_synchronization` with zero host-stack unwinds.
+            ctx.set_counter(0);
+
+            static SYNC_CALLS: AtomicU32 = AtomicU32::new(0);
+            SYNC_CALLS.store(0, Ordering::SeqCst);
+            crate::instructions::set_synchronization_handler(Box::new(|| {
+                SYNC_CALLS.fetch_add(1, Ordering::SeqCst);
+            }));
+            let dispatched = program.run(&ctx);
+            crate::instructions::clear_synchronization_handler();
+
+            assert_eq!(dispatched, [BASE], "inline budget refill must not unwind");
+            assert_eq!(SYNC_CALLS.load(Ordering::SeqCst), 1);
+            assert_eq!(ctx.get_x(0), 16);
+        }
+
+        #[test]
+        fn budget_refill_stopping_context_unwinds_all_frames() {
+            let mut program = arithmetic_program();
+            let ctx = NativeContext::new();
+            ctx.set_x(0, 5);
+            ctx.set_counter(0);
+
+            let ctx_ptr = std::ptr::from_ref(&ctx);
+            crate::instructions::set_synchronization_handler(Box::new(move || {
+                // SAFETY: `ctx` outlives the run this handler executes in.
+                unsafe { (*ctx_ptr).stop_running() };
+            }));
+            let dispatched = program.run(&ctx);
+            crate::instructions::clear_synchronization_handler();
+
+            assert_eq!(dispatched, [BASE]);
+            assert_eq!(ctx.get_x(0), 5, "stopped before the first callee ran");
+        }
+
+        #[test]
+        fn resolve_jit_target_chains_missing_target_without_unwinding() {
+            use std::sync::atomic::{AtomicU32, Ordering};
+
+            let mut program = arithmetic_program();
+            // Clear 0x1024 from the flat table so `lower_guest_call` misses
+            // and enters its cold `resolve_jit_target` path.
+            program.table[(0x1024 - BASE as usize) / 4] = 0;
+            let callee_ptr = program.function(0x1024).func_pointer() as u64;
+
+            static RESOLVE_CALLS: AtomicU32 = AtomicU32::new(0);
+            RESOLVE_CALLS.store(0, Ordering::SeqCst);
+            crate::instructions::set_jit_resolve_handler(Box::new(move |target| {
+                RESOLVE_CALLS.fetch_add(1, Ordering::SeqCst);
+                if target == 0x1024 { callee_ptr } else { 0 }
+            }));
+
+            let ctx = NativeContext::new();
+            ctx.set_x(0, 5);
+            let dispatched = program.run(&ctx);
+            crate::instructions::clear_jit_resolve_handler();
+
+            assert_eq!(
+                dispatched,
+                [BASE],
+                "resolve_jit_target must invoke the resolved callee natively without unwinding"
+            );
+            assert_eq!(RESOLVE_CALLS.load(Ordering::SeqCst), 1);
             assert_eq!(ctx.get_x(0), 16);
         }
 
@@ -2674,6 +2949,8 @@ mod tests {
 
         #[test]
         fn doubly_recursive_calls_are_exact_across_budget_refills() {
+            use std::sync::atomic::{AtomicU32, Ordering};
+
             // fib(n) = n < 2 ? n : fib(n - 1) + fib(n - 2)
             let mut program = Program::new(
                 &[
@@ -2695,8 +2972,28 @@ mod tests {
             let mut stack = vec![0u64; 1024];
             let ctx = context_with_stack(&mut stack);
             ctx.set_x(0, 16);
+            // Seed a small initial budget so the 3,192 recursive calls trigger
+            // inline `check_synchronization` refill without unwinding to the
+            // dispatcher.
+            ctx.set_counter(100);
+
+            static REFILLS: AtomicU32 = AtomicU32::new(0);
+            REFILLS.store(0, Ordering::SeqCst);
+            crate::instructions::set_synchronization_handler(Box::new(|| {
+                REFILLS.fetch_add(1, Ordering::SeqCst);
+            }));
             let dispatched = program.run(&ctx);
-            assert!(dispatched.len() > 1, "3192 calls exceed one budget");
+            crate::instructions::clear_synchronization_handler();
+
+            assert_eq!(
+                dispatched,
+                [BASE],
+                "inline budget refill keeps call stack intact"
+            );
+            assert!(
+                REFILLS.load(Ordering::SeqCst) >= 1,
+                "budget refilled inline"
+            );
             assert_eq!(ctx.get_x(0), 987);
         }
 
@@ -2833,6 +3130,446 @@ mod tests {
                     "the host FP mode is restored on exit"
                 );
             }
+        }
+
+        const FPCR_MASK: u32 = FLUSH_TO_ZERO | (0b11 << 22);
+        const FLUSH_TO_ZERO: u32 = 1 << 24;
+        const SIGN: u64 = 1 << 63;
+
+        /// `MSR FPCR, Xt`.
+        const fn msr_fpcr(rt: u32) -> u32 {
+            0xD51B_4400 | rt
+        }
+
+        /// `FDIV Vd.2D, V1.2D, V2.2D`, which [`fp_context`] makes `[0.1, -0.1]`.
+        const fn divide(rd: u32) -> u32 {
+            0x6E62_FC20 | rd
+        }
+
+        /// `FMUL Vd.2D, V3.2D, V4.2D`, which [`fp_context`] makes a subnormal and its
+        /// negative.
+        const fn multiply(rd: u32) -> u32 {
+            0x6E64_DC60 | rd
+        }
+
+        /// A context in the FP mode `fpcr`, with the operands of [`divide`] and
+        /// [`multiply`].
+        fn fp_context(fpcr: u32) -> NativeContext {
+            let ctx = NativeContext::new();
+            ctx.set_fp_state(fpcr, FPCR_MASK);
+            ctx.set_v(1, V128::from_f64(1.0, -1.0));
+            ctx.set_v(2, V128::from_f64(10.0, 10.0));
+            ctx.set_v(3, V128::from_f64(f64::MIN_POSITIVE, -f64::MIN_POSITIVE));
+            ctx.set_v(4, V128::from_f64(0.5, 0.5));
+            ctx
+        }
+
+        /// The result of [`divide`] in the FP mode `fpcr`. No two rounding modes agree.
+        fn quotient(fpcr: u32) -> V128 {
+            const DOWN: u64 = 0x3FB9_9999_9999_9999;
+            const UP: u64 = 0x3FB9_9999_9999_999A;
+            match (fpcr >> 22) & 0b11 {
+                0 => V128::from_u64(UP, SIGN | UP),
+                1 => V128::from_u64(UP, SIGN | DOWN),
+                2 => V128::from_u64(DOWN, SIGN | UP),
+                _ => V128::from_u64(DOWN, SIGN | DOWN),
+            }
+        }
+
+        /// The result of [`multiply`] in the FP mode `fpcr`.
+        fn product(fpcr: u32) -> V128 {
+            let magnitude = if fpcr & FLUSH_TO_ZERO == 0 {
+                1 << 51
+            } else {
+                0
+            };
+            V128::from_u64(magnitude, SIGN | magnitude)
+        }
+
+        /// The rounding-mode and flush-to-zero bits of the host MXCSR.
+        fn host_fp_mode() -> u32 {
+            crate::instructions::arm_fp_mode::host_get_mxcsr() & 0xE040
+        }
+
+        #[test]
+        fn every_fp_mode_change_applies_across_calls_and_returns() {
+            const SET_MODE: u64 = 0x1038;
+            const COMPUTE: u64 = 0x1040;
+            let code = [
+                SAVE_LR_X19,
+                divide(16),
+                multiply(17),
+                bl(0x100C, SET_MODE),
+                divide(18),
+                multiply(19),
+                bl(0x1018, COMPUTE),
+                divide(20),
+                multiply(21),
+                msr_fpcr(3),
+                divide(22),
+                multiply(23),
+                LOAD_LR_X19,
+                RET,
+                // 0x1038: has no FP arithmetic of its own.
+                msr_fpcr(1),
+                RET,
+                // 0x1040
+                divide(24),
+                multiply(25),
+                msr_fpcr(2),
+                divide(26),
+                multiply(27),
+                RET,
+            ];
+            let modes = [0, FLUSH_TO_ZERO]
+                .into_iter()
+                .flat_map(|flush| (0u32..4).map(move |rmode| (rmode << 22) | flush))
+                .collect::<Vec<_>>();
+
+            // With native calls, and with every call leaving for the dispatcher.
+            for (entries, dispatched) in [
+                (&[BASE, SET_MODE, COMPUTE][..], &[BASE][..]),
+                (&[BASE], &[BASE, SET_MODE, 0x1010, COMPUTE, 0x101C]),
+            ] {
+                let mut program = Program::new(&code, entries);
+                for combination in 0..modes.len().pow(4) {
+                    let [first, second, third, fourth] =
+                        [1, 8, 64, 512].map(|place| modes[combination / place % 8]);
+                    let ctx = fp_context(first);
+                    ctx.set_x(1, u64::from(second));
+                    ctx.set_x(2, u64::from(third));
+                    ctx.set_x(3, u64::from(fourth));
+                    assert_eq!(program.run(&ctx), dispatched);
+
+                    for (register, mode) in [
+                        (16, first),
+                        (18, second),
+                        (24, second),
+                        (26, third),
+                        (20, third),
+                        (22, fourth),
+                    ] {
+                        let name = format!(
+                            "V{register} {first:#x} -> {second:#x} -> {third:#x} -> {fourth:#x}"
+                        );
+                        assert_eq!(ctx.get_v(register), quotient(mode), "{name}");
+                        assert_eq!(ctx.get_v(register + 1), product(mode), "{name}");
+                    }
+                    assert_eq!(ctx.get_fp_state(FPCR_MASK), fourth);
+                    assert_eq!(host_fp_mode(), 0, "the host FP mode is restored on exit");
+                }
+            }
+        }
+
+        #[test]
+        fn host_code_run_by_a_call_or_after_a_stop_sees_the_default_fp_mode() {
+            use std::cell::Cell;
+            use std::rc::Rc;
+
+            const ROUND_UP_AND_FLUSH: u32 = FLUSH_TO_ZERO | (0b01 << 22);
+            const ROUND_DOWN: u32 = 0b10 << 22;
+
+            for fpcr in [0, ROUND_UP_AND_FLUSH, ROUND_DOWN] {
+                for stop in [false, true] {
+                    let mut program = Program::new(
+                        &[
+                            SAVE_LR_X19,
+                            divide(16),
+                            bl(0x1008, 0x1018),
+                            divide(17),
+                            LOAD_LR_X19,
+                            RET,
+                            // 0x1018
+                            add_x0(1),
+                            RET,
+                        ],
+                        &[BASE, 0x1018],
+                    );
+                    let ctx = fp_context(fpcr);
+                    // An exhausted budget makes the call run the handler first.
+                    ctx.set_counter(0);
+                    let seen = Rc::new(Cell::new(None));
+                    let handler_seen = Rc::clone(&seen);
+                    let ctx_ptr = std::ptr::from_ref(&ctx);
+                    crate::instructions::set_synchronization_handler(Box::new(move || {
+                        handler_seen.set(Some(host_fp_mode()));
+                        if stop {
+                            // SAFETY: `ctx` outlives the run this handler executes in.
+                            unsafe { (*ctx_ptr).stop_running() };
+                        }
+                    }));
+                    assert_eq!(program.run(&ctx), [BASE]);
+                    crate::instructions::clear_synchronization_handler();
+
+                    let name = format!("fpcr={fpcr:#x} stop={stop}");
+                    assert_eq!(seen.get(), Some(0), "{name}: during the call");
+                    assert_eq!(host_fp_mode(), 0, "{name}: afterwards");
+                    assert_eq!(ctx.get_v(16), quotient(fpcr), "{name}");
+                    let after_call = if stop {
+                        V128::from_u64(0, 0)
+                    } else {
+                        quotient(fpcr)
+                    };
+                    assert_eq!(ctx.get_v(17), after_call, "{name}");
+                }
+
+                // A loop whose back-edge finds the context stopped.
+                let mut program = Program::new(&[divide(16), 0x17FF_FFFF], &[BASE]);
+                let ctx = fp_context(fpcr);
+                ctx.stop_running();
+                assert_eq!(program.run(&ctx), [BASE]);
+                assert_eq!(ctx.get_v(16), quotient(fpcr), "fpcr={fpcr:#x}");
+                assert_eq!(host_fp_mode(), 0, "fpcr={fpcr:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn lse_atomics_and_tso_barriers_are_exact_across_all_widths() {
+        // Encode an A64 LSE atomic RMW instruction:
+        //   size[31:30] 111000 A[23] R[22] 1 Rs[20:16] 0 opc[14:12] 00 Rn[9:5] Rt[4:0]
+        const fn lse(size: u32, acq: u32, rel: u32, rs: u32, opc: u32, rn: u32, rt: u32) -> u32 {
+            (size << 30)
+                | (0b11_1000 << 24)
+                | (acq << 23)
+                | (rel << 22)
+                | (1 << 21)
+                | (rs << 16)
+                | (opc << 12)
+                | (rn << 5)
+                | rt
+        }
+        // DMB <CRm>
+        const fn dmb(crm: u32) -> u32 {
+            0xD503_30BF | (crm << 8)
+        }
+        // STLR{B,H,,} Rt, [Rn] / LDAR{B,H,,} Rt, [Rn]
+        const fn stlr(size: u32, rn: u32, rt: u32) -> u32 {
+            (size << 30) | 0x089F_FC00 | (rn << 5) | rt
+        }
+        const fn ldar(size: u32, rn: u32, rt: u32) -> u32 {
+            (size << 30) | 0x08DF_FC00 | (rn << 5) | rt
+        }
+
+        const OPC_LDADD: u32 = 0b0000;
+        const OPC_LDCLR: u32 = 0b0001;
+        const OPC_LDEOR: u32 = 0b0010;
+        const OPC_LDSET: u32 = 0b0011;
+        const OPC_LDSMAX: u32 = 0b0100;
+        const OPC_LDSMIN: u32 = 0b0101;
+        const OPC_LDUMAX: u32 = 0b0110;
+        const OPC_LDUMIN: u32 = 0b0111;
+        const OPC_SWP: u32 = 0b1000;
+
+        let translator = Translator::new();
+        for high_cq in [false, true] {
+            for size in 0u32..4 {
+                let width_bits = 8u32 << size;
+                let mask: u64 = if width_bits == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << width_bits) - 1
+                };
+                let sign_ext = |v: u64| -> i64 {
+                    let shift = 64 - width_bits;
+                    ((v << shift) as i64) >> shift
+                };
+
+                // Test native atomic_rmw ops (LDADD, SWP, LDCLR, LDSET, LDEOR) and
+                // CAS-loop minmax ops (LDSMAX, LDSMIN, LDUMAX, LDUMIN), all with
+                // Acquire+Release (`A=1, R=1`), plus TSO-elided DMBs and STLR/LDAR.
+                for (opc, name) in [
+                    (OPC_LDADD, "LDADDAL"),
+                    (OPC_SWP, "SWPAL"),
+                    (OPC_LDCLR, "LDCLRAL"),
+                    (OPC_LDSET, "LDSETAL"),
+                    (OPC_LDEOR, "LDEORAL"),
+                    (OPC_LDSMAX, "LDSMAXAL"),
+                    (OPC_LDSMIN, "LDSMINAL"),
+                    (OPC_LDUMAX, "LDUMAXAL"),
+                    (OPC_LDUMIN, "LDUMINAL"),
+                ] {
+                    // X0 = guest addr, X1 = Rs (operand), X2 = Rt (old out)
+                    let code = [
+                        dmb(9),  // DMB ISHLD (elided on x86-64 TSO)
+                        dmb(10), // DMB ISHST (elided on x86-64 TSO)
+                        dmb(13), // DMB LD    (elided on x86-64 TSO)
+                        dmb(14), // DMB ST    (elided on x86-64 TSO)
+                        dmb(11), // DMB ISH   (full fence)
+                        lse(size, 1, 1, 1, opc, 0, 2),
+                        RET,
+                    ];
+                    let func = compile_at_zero(&translator, &code, high_cq);
+
+                    // Sentinel bytes around slot offset 8 ensure 8/16/32-bit
+                    // atomics never clobber neighbouring bytes.
+                    let init_full: u64 = 0xA55A_C33C_F00F_1289;
+                    let rhs_full: u64 = 0x3377_99BB_0F55_EE71;
+                    let mut mem = [0xEEu8; 32];
+                    mem[8..16].copy_from_slice(&init_full.to_le_bytes());
+
+                    let ctx = NativeContext::new();
+                    ctx.set_memory_base(mem.as_mut_ptr() as u64);
+                    ctx.set_x(0, 8);
+                    ctx.set_x(1, rhs_full);
+                    ctx.set_x(2, 0xDEAD_BEEF_DEAD_BEEF);
+                    // SAFETY: matching guest ABI; `ctx` and `mem` live for the call.
+                    unsafe { func.execute(ctx.base_ptr()) };
+
+                    let old = init_full & mask;
+                    let rhs = rhs_full & mask;
+                    let expected_new = match opc {
+                        OPC_LDADD => old.wrapping_add(rhs) & mask,
+                        OPC_SWP => rhs,
+                        OPC_LDCLR => (old & !rhs) & mask,
+                        OPC_LDSET => (old | rhs) & mask,
+                        OPC_LDEOR => (old ^ rhs) & mask,
+                        OPC_LDSMAX => {
+                            if sign_ext(old) > sign_ext(rhs) {
+                                old
+                            } else {
+                                rhs
+                            }
+                        }
+                        OPC_LDSMIN => {
+                            if sign_ext(old) < sign_ext(rhs) {
+                                old
+                            } else {
+                                rhs
+                            }
+                        }
+                        OPC_LDUMAX => old.max(rhs),
+                        OPC_LDUMIN => old.min(rhs),
+                        _ => unreachable!(),
+                    };
+
+                    assert_eq!(
+                        ctx.get_x(2),
+                        old,
+                        "{name} size={size} high_cq={high_cq}: returned old value"
+                    );
+                    let after_full = u64::from_le_bytes(mem[8..16].try_into().unwrap());
+                    let expected_full = (init_full & !mask) | expected_new;
+                    assert_eq!(
+                        after_full, expected_full,
+                        "{name} size={size} high_cq={high_cq}: updated memory without clobbering neighbours"
+                    );
+                    assert!(mem[..8].iter().all(|&b| b == 0xEE));
+                    assert!(mem[16..].iter().all(|&b| b == 0xEE));
+                }
+
+                // Also verify STLR (x86-64 XCHG) + LDAR (TSO plain load) round-trip
+                // across all 4 widths without clobbering adjacent bytes.
+                let stlr_ldar = [stlr(size, 0, 1), ldar(size, 0, 2), RET];
+                let func = compile_at_zero(&translator, &stlr_ldar, high_cq);
+                let mut mem = [0xAAu8; 24];
+                let val_full: u64 = 0x1122_3344_5566_7788;
+                let ctx = NativeContext::new();
+                ctx.set_memory_base(mem.as_mut_ptr() as u64);
+                ctx.set_x(0, 8);
+                ctx.set_x(1, val_full);
+                // SAFETY: matching guest ABI; `ctx` and `mem` live for the call.
+                unsafe { func.execute(ctx.base_ptr()) };
+                assert_eq!(ctx.get_x(2), val_full & mask, "STLR/LDAR size={size}");
+                let stored = u64::from_le_bytes(mem[8..16].try_into().unwrap());
+                let untouched = u64::from_le_bytes([0xAA; 8]);
+                assert_eq!(
+                    stored,
+                    (untouched & !mask) | (val_full & mask),
+                    "STLR size={size} preserves neighbouring bytes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cntfrq_el0_reads_cached_switch1_and_switch2_frequencies() {
+        //   MRS X0, CNTFRQ_EL0 ; 0xD53B_E000
+        //   RET                ; 0xD65F_03C0
+        const CODE: [u32; 2] = [0xD53B_E000, RET];
+        let translator = Translator::new();
+        for high_cq in [false, true] {
+            let func = compile_at_zero(&translator, &CODE, high_cq);
+            let ctx = NativeContext::new();
+            // Switch 1 default (19.2 MHz)
+            ctx.set_cntfrq(ryujinx_common::performance_counter::SWITCH_CNTFRQ_HZ);
+            // SAFETY: matching guest ABI; `ctx` lives for the call.
+            unsafe { func.execute(ctx.base_ptr()) };
+            assert_eq!(
+                ctx.get_x(0),
+                19_200_000,
+                "Switch 1 CNTFRQ_EL0 high_cq={high_cq}"
+            );
+            // Switch 2 (31.25 MHz) using the exact same compiled machine code (PPTC-safe!)
+            ctx.set_cntfrq(ryujinx_common::performance_counter::SWITCH2_CNTFRQ_HZ);
+            // SAFETY: matching guest ABI; `ctx` lives for the call.
+            unsafe { func.execute(ctx.base_ptr()) };
+            assert_eq!(
+                ctx.get_x(0),
+                31_250_000,
+                "Switch 2 CNTFRQ_EL0 high_cq={high_cq}"
+            );
+        }
+    }
+
+    #[test]
+    fn fcvtn_default_fpcr_inline_is_bit_exact_against_soft_float() {
+        use crate::instructions::soft_float::fp32_to_fp16;
+        use crate::state::{Fpsr, V128};
+
+        //   FCVTN V0.4H, V1.4S
+        //   RET
+        const CODE: [u32; 2] = [0x0E21_6820, RET];
+        let translator = Translator::new();
+        let func = compile_at_zero(&translator, &CODE, true);
+        let ctx = NativeContext::new();
+
+        // Sweep every sign and critical exponent band (zero, f32 subnormals,
+        // f16 underflow/subnormal/normal/overflow boundaries, ties-to-even,
+        // infinities, QNaN/SNaN payloads) with low bits below/on/above ties.
+        let mut samples = Vec::new();
+        for sign in [0u32, 0x8000_0000] {
+            for exp in [
+                0x00u32, 0x01, 0x65, 0x66, 0x67, 0x68, 0x6F, 0x70, 0x71, 0x7F, 0x80, 0x8E, 0x8F,
+                0x90, 0xFE, 0xFF,
+            ] {
+                for hi_frac in [
+                    0x000u32, 0x001, 0x002, 0x1FF, 0x200, 0x201, 0x3FE, 0x3FF, 0x400, 0x7FE, 0x7FF,
+                ] {
+                    for lo_frac in [0x0000u32, 0x0001, 0x0FFF, 0x1000, 0x1001, 0x1FFF] {
+                        let frac = ((hi_frac & 0x3FF) << 13) | lo_frac;
+                        let bits = sign | (exp << 23) | frac;
+                        samples.push(bits);
+                    }
+                }
+            }
+        }
+        while samples.len() % 4 != 0 {
+            samples.push(0);
+        }
+
+        for chunk in samples.chunks_exact(4) {
+            ctx.set_fp_state(0, u32::MAX);
+            ctx.set_v(1, V128::from_u32(chunk[0], chunk[1], chunk[2], chunk[3]));
+            // SAFETY: matching guest ABI; `ctx` lives for the call.
+            unsafe { func.execute(ctx.base_ptr()) };
+
+            let mut soft = soft_float_context(0);
+            let mut expected_halves = 0u64;
+            for (i, &bits) in chunk.iter().enumerate() {
+                let h = fp32_to_fp16(f32::from_bits(bits), &mut soft);
+                expected_halves |= u64::from(h) << (16 * i);
+            }
+            assert_eq!(
+                ctx.get_v(0),
+                V128::from_u64(expected_halves, 0),
+                "FCVTN default-FPCR mismatch for {chunk:08x?}"
+            );
+            assert_eq!(
+                ctx.get_fp_state(Fpsr::MASK.bits()),
+                soft.fpsr.bits(),
+                "FCVTN default-FPCR FPSR mismatch for {chunk:08x?}"
+            );
         }
     }
 }
