@@ -310,12 +310,14 @@ jobs:
           ref: ${{ needs.sync-nightly-branch.outputs.sha }}
       - name: Install native macOS dependencies (Homebrew)
         run: |
-          brew install pkg-config cmake opus zstd ffmpeg molten-vk
+          brew install pkg-config cmake opus zstd ffmpeg@8 molten-vk
           BREW_PREFIX="$(brew --prefix)"
+          FFMPEG_PREFIX="$(brew --prefix ffmpeg@8)"
           {
-            echo "PKG_CONFIG_PATH=${BREW_PREFIX}/lib/pkgconfig:${BREW_PREFIX}/opt/ffmpeg/lib/pkgconfig"
-            echo "LIBRARY_PATH=${BREW_PREFIX}/lib"
-            echo "DYLD_FALLBACK_LIBRARY_PATH=${BREW_PREFIX}/lib:${BREW_PREFIX}/opt/molten-vk/lib"
+            echo "FFMPEG_DIR=${FFMPEG_PREFIX}"
+            echo "PKG_CONFIG_PATH=${FFMPEG_PREFIX}/lib/pkgconfig:${BREW_PREFIX}/lib/pkgconfig"
+            echo "LIBRARY_PATH=${FFMPEG_PREFIX}/lib:${BREW_PREFIX}/lib"
+            echo "DYLD_FALLBACK_LIBRARY_PATH=${FFMPEG_PREFIX}/lib:${BREW_PREFIX}/lib:${BREW_PREFIX}/opt/molten-vk/lib"
           } >> "$GITHUB_ENV"
       - name: Install toolchain (from rust-toolchain.toml)
         run: rustup show
@@ -340,9 +342,10 @@ jobs:
           SwitchEmu macOS Nightly Pre-Release
           ===================================
           Install runtime libraries via Homebrew before launching:
-            brew install ffmpeg opus zstd molten-vk
+            brew install ffmpeg@8 opus zstd molten-vk
 
-          Then launch with MoltenVK enabled:
+          Then launch with MoltenVK and FFmpeg 8 libraries on the search path:
+            export DYLD_FALLBACK_LIBRARY_PATH="$(brew --prefix ffmpeg@8)/lib:$(brew --prefix)/lib:$(brew --prefix)/opt/molten-vk/lib"
             export VK_ICD_FILENAMES="$(brew --prefix)/etc/vulkan/icd.d/MoltenVK_icd.json"
             ./ryujinx-rust
           EOF
@@ -428,7 +431,7 @@ jobs:
             ### Included Archives
             - **Linux (`x86_64`)**: `ryujinx-rust-linux-x86_64.tar.gz`
             - **Windows (`x86_64`)**: `ryujinx-rust-windows-x86_64.zip` (self-contained with FFmpeg 8.1 LGPL & Opus/Zstd DLLs)
-            - **macOS (`arm64` & `x86_64`, MoltenVK)**: `ryujinx-rust-macos-arm64.tar.gz`, `ryujinx-rust-macos-x86_64.tar.gz` (experimental; requires `brew install ffmpeg opus zstd molten-vk`)
+            - **macOS (`arm64` & `x86_64`, MoltenVK)**: `ryujinx-rust-macos-arm64.tar.gz`, `ryujinx-rust-macos-x86_64.tar.gz` (experimental; requires `brew install ffmpeg@8 opus zstd molten-vk`)
             - **Supply-Chain Integrity**: `ryujinx-rust.spdx.json` (SPDX 2.3 SBOM) + `SHA256SUMS.txt` + Sigstore Build Provenance Attestations
 
             ### Verify Your Download
