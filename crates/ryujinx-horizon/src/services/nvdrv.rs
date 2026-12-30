@@ -2103,7 +2103,7 @@ impl NvDrv {
         else {
             return nv_result::INVALID_INPUT;
         };
-        let gpu = Arc::clone(self.gpu.as_ref().expect("deferred path requires a backend"));
+        let gpu = self.gpu.as_ref().expect("deferred path requires a backend");
 
         let wait_buf = if flags & FENCE_WAIT != 0 {
             if in_fence_id as usize >= crate::services::syncpoints::MAX_SYNCPOINTS {
@@ -2806,7 +2806,7 @@ impl NvDrvService {
             for (address, bytes) in self.nvdrv.take_pending_guest_writes() {
                 guest_memory.write(address, &bytes);
             }
-            return ServiceReply::ok(errno.to_le_bytes().to_vec());
+            return ServiceReply::ok_u32(errno);
         }
 
         // Bridge-resolved buffers (the executor path): the in/out ioctl buffer
@@ -2852,7 +2852,7 @@ impl NvDrvService {
                     .map_or(0, |(_, size)| usize::try_from(size).unwrap_or(0));
                 let mut inline = vec![0u8; inline_size];
                 let errno = self.nvdrv.ioctl3(fd, code, &mut buffer, &mut inline);
-                reply = ServiceReply::ok(errno.to_le_bytes().to_vec());
+                reply = ServiceReply::ok_u32(errno);
                 reply.inline_recv_data = inline;
             } else {
                 // Request memory means the executor bridge is calling, which
@@ -2862,7 +2862,7 @@ impl NvDrvService {
                     .nvdrv
                     .ioctl_with_memory(fd, code, &mut buffer, memory, inline_in);
                 self.nvdrv.can_defer_waits = false;
-                reply = ServiceReply::ok(errno.to_le_bytes().to_vec());
+                reply = ServiceReply::ok_u32(errno);
             }
             if let Some(wait) = self.nvdrv.deferred_wait.take() {
                 reply.defer_timeout = wait.timeout_value.map(|value| {
@@ -2917,7 +2917,7 @@ impl NvDrvService {
             .nvdrv
             .ioctl_with_memory(fd, code, buf, memory, inline_in);
         self.nvdrv.can_defer_waits = false;
-        let mut reply = ServiceReply::ok(errno.to_le_bytes().to_vec());
+        let mut reply = ServiceReply::ok_u32(errno);
         if let Some(wait) = self.nvdrv.deferred_wait.take() {
             reply.defer_timeout = wait.timeout_value.map(|value| {
                 let mut recv_data = buf.to_vec();
@@ -3007,9 +3007,10 @@ impl NvDrvService {
                 if nv_trace_enabled() {
                     eprintln!("[nv-open] path={path:?} -> fd={fd} errno={errno:#x}");
                 }
-                let mut out = fd.to_le_bytes().to_vec();
-                out.extend_from_slice(&errno.to_le_bytes());
-                ServiceReply::ok(out)
+                let mut out = [0u8; 8];
+                out[0..4].copy_from_slice(&fd.to_le_bytes());
+                out[4..8].copy_from_slice(&errno.to_le_bytes());
+                ServiceReply::ok_inline(&out)
             }
             nvdrv_command::IOCTL | nvdrv_command::IOCTL2 | nvdrv_command::IOCTL3 => {
                 self.run_ioctl(ctx, memory)
@@ -3030,36 +3031,34 @@ impl NvDrvService {
                 let event_id = u32::from_le_bytes(ctx.input[4..8].try_into().unwrap());
                 if self.nvdrv.is_ctrl_fd(fd) {
                     let Some(event) = self.nvdrv.ctrl_query_event(fd, event_id) else {
-                        return ServiceReply::ok(nv_result::INVALID_INPUT.to_le_bytes().to_vec());
+                        return ServiceReply::ok_u32(nv_result::INVALID_INPUT);
                     };
                     self.pending_events.push(event);
-                    return ServiceReply::ok(nv_result::SUCCESS.to_le_bytes().to_vec());
+                    return ServiceReply::ok_u32(nv_result::SUCCESS);
                 }
                 let event = self.query_events.entry((fd, event_id)).or_default().clone();
                 self.pending_events.push(event);
-                ServiceReply::ok(nv_result::SUCCESS.to_le_bytes().to_vec())
+                ServiceReply::ok_u32(nv_result::SUCCESS)
             }
             nvdrv_command::CLOSE => {
                 if ctx.input.len() >= 4 {
                     let fd = u32::from_le_bytes(ctx.input[0..4].try_into().unwrap());
                     self.nvdrv.close(fd);
                 }
-                ServiceReply::ok(nv_result::SUCCESS.to_le_bytes().to_vec())
+                ServiceReply::ok_u32(nv_result::SUCCESS)
             }
             nvdrv_command::INITIALIZE
             | nvdrv_command::MAP_SHARED_MEM
             | nvdrv_command::FORCE_SET_CLIENT_PID
             | nvdrv_command::SET_CLIENT_PID
-            | nvdrv_command::INITIALIZE_DEVTOOLS => {
-                ServiceReply::ok(nv_result::SUCCESS.to_le_bytes().to_vec())
-            }
-            nvdrv_command::GET_STATUS => ServiceReply::ok(vec![0u8; 0x24]),
+            | nvdrv_command::INITIALIZE_DEVTOOLS => ServiceReply::ok_u32(nv_result::SUCCESS),
+            nvdrv_command::GET_STATUS => ServiceReply::ok_inline(&[0u8; 0x24]),
             // FinishInitialize (3.0.0+) / DumpGraphicsMemoryInfo / SetGraphicsFirmwareMemoryMarginEnabled:
             // reply with NO raw data.
             nvdrv_command::FINISH_INITIALIZE
             | nvdrv_command::DUMP_GRAPHICS_MEMORY_INFO
             | nvdrv_command::SET_GRAPHICS_FIRMWARE_MEMORY_MARGIN_ENABLED => {
-                ServiceReply::ok(vec![])
+                ServiceReply::ok_empty()
             }
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
@@ -3096,10 +3095,10 @@ mod tests {
             request: &request,
         });
         assert_eq!(reply.result, 0);
-        let fd = u32::from_le_bytes(reply.output[0..4].try_into().unwrap());
+        let fd = u32::from_le_bytes(reply.output_bytes()[0..4].try_into().unwrap());
         assert_ne!(fd, 0);
         assert_eq!(
-            u32::from_le_bytes(reply.output[4..8].try_into().unwrap()),
+            u32::from_le_bytes(reply.output_bytes()[4..8].try_into().unwrap()),
             nv_result::SUCCESS
         );
 
@@ -3116,10 +3115,10 @@ mod tests {
         });
         // output: [errno][buffer]; handle is at buffer offset 4 => output offset 8.
         assert_eq!(
-            u32::from_le_bytes(reply.output[0..4].try_into().unwrap()),
+            u32::from_le_bytes(reply.output_bytes()[0..4].try_into().unwrap()),
             nv_result::SUCCESS
         );
-        let handle = u32::from_le_bytes(reply.output[8..12].try_into().unwrap());
+        let handle = u32::from_le_bytes(reply.output_bytes()[8..12].try_into().unwrap());
         assert_ne!(
             handle, 0,
             "nvmap Create returned a handle through the IPC service"
@@ -3132,7 +3131,7 @@ mod tests {
             request: &request,
         });
         assert_eq!(
-            u32::from_le_bytes(reply.output[0..4].try_into().unwrap()),
+            u32::from_le_bytes(reply.output_bytes()[0..4].try_into().unwrap()),
             nv_result::SUCCESS
         );
     }
@@ -3217,7 +3216,7 @@ mod tests {
             input: b"/dev/nvmap",
             request: &empty,
         });
-        let fd = u32::from_le_bytes(reply.output[0..4].try_into().unwrap());
+        let fd = u32::from_le_bytes(reply.output_bytes()[0..4].try_into().unwrap());
 
         // Ioctl Create: fd+code inline, the buffer via the A/B descriptors @0x5000.
         let descriptor = HipcBufferDescriptor {
@@ -3239,7 +3238,7 @@ mod tests {
             request: &request,
         });
         assert_eq!(
-            u32::from_le_bytes(reply.output[0..4].try_into().unwrap()),
+            u32::from_le_bytes(reply.output_bytes()[0..4].try_into().unwrap()),
             nv_result::SUCCESS
         );
 
@@ -3270,7 +3269,7 @@ mod tests {
             });
             assert_eq!(reply.result, 0, "command {cmd} dispatched");
             assert_eq!(
-                u32::from_le_bytes(reply.output[0..4].try_into().unwrap()),
+                u32::from_le_bytes(reply.output_bytes()[0..4].try_into().unwrap()),
                 nv_result::SUCCESS,
                 "command {cmd} returns NvResult::Success",
             );
@@ -3282,7 +3281,7 @@ mod tests {
         });
         assert_eq!(reply.result, 0, "FinishInitialize dispatched");
         assert!(
-            reply.output.is_empty(),
+            reply.output_bytes().is_empty(),
             "FinishInitialize replies with no raw data"
         );
     }
@@ -3386,10 +3385,10 @@ mod tests {
             input: &[],
             request: &request,
         });
-        let fd = u32::from_le_bytes(reply.output[0..4].try_into().unwrap());
+        let fd = u32::from_le_bytes(reply.output_bytes()[0..4].try_into().unwrap());
         assert_ne!(fd, 0, "the ctrl-gpu node opened from the send buffer");
         assert_eq!(
-            u32::from_le_bytes(reply.output[4..8].try_into().unwrap()),
+            u32::from_le_bytes(reply.output_bytes()[4..8].try_into().unwrap()),
             nv_result::SUCCESS
         );
 
@@ -3419,7 +3418,7 @@ mod tests {
             input: b"/dev/nvhost-ctrl-gpu",
             request: &empty,
         });
-        let fd = u32::from_le_bytes(reply.output[0..4].try_into().unwrap());
+        let fd = u32::from_le_bytes(reply.output_bytes()[0..4].try_into().unwrap());
 
         // Ioctl3 (12): fd+code inline; the main buffer rides on `send_data`; the
         // inline output buffer is sized by the second recv descriptor.
@@ -3447,7 +3446,7 @@ mod tests {
             request: &request,
         });
         assert_eq!(
-            u32::from_le_bytes(reply.output[0..4].try_into().unwrap()),
+            u32::from_le_bytes(reply.output_bytes()[0..4].try_into().unwrap()),
             nv_result::SUCCESS
         );
         assert_eq!(
@@ -4080,7 +4079,7 @@ mod tests {
         write_u32(&mut wait, 4, 3); // threshold 3
         write_u32(&mut wait, 8, 100); // 100 ms
         let reply = bridge_ioctl(&mut svc, ctrl, 0x16, &wait);
-        assert_eq!(read_u32(&reply.output, 0), nv_result::SUCCESS);
+        assert_eq!(read_u32(reply.output_bytes(), 0), nv_result::SUCCESS);
         assert_eq!(read_u32(&reply.recv_data, 12), 3);
         assert_eq!(reply.defer_sleep_ns, 100_000_000);
         let timed_out = reply.defer_timeout.expect("timeout answer");
@@ -4095,12 +4094,12 @@ mod tests {
 
         // A fence already reached, and a zero-timeout poll, need no wait.
         let reply = bridge_ioctl(&mut svc, ctrl, 0x16, &wait);
-        assert_eq!(read_u32(&reply.output, 0), nv_result::SUCCESS);
+        assert_eq!(read_u32(reply.output_bytes(), 0), nv_result::SUCCESS);
         assert!(reply.defer_wait_event.is_none());
         write_u32(&mut wait, 4, 9);
         write_u32(&mut wait, 8, 0);
         let reply = bridge_ioctl(&mut svc, ctrl, 0x16, &wait);
-        assert_eq!(read_u32(&reply.output, 0), nv_result::TIMEOUT);
+        assert_eq!(read_u32(reply.output_bytes(), 0), nv_result::TIMEOUT);
         assert!(reply.defer_wait_event.is_none());
     }
 
@@ -4121,15 +4120,15 @@ mod tests {
 
         for _ in 0..2 {
             let reply = bridge_ioctl(&mut svc, ctrl, 0x1d, &wait);
-            assert_eq!(read_u32(&reply.output, 0), nv_result::TRY_AGAIN);
+            assert_eq!(read_u32(reply.output_bytes(), 0), nv_result::TRY_AGAIN);
             assert!(reply.defer_wait_event.is_none());
             let slot = read_u32(&reply.recv_data, 12) & 0xFFFF;
             let reply = bridge_ioctl(&mut svc, ctrl, 0x1c, &slot.to_le_bytes());
-            assert_eq!(read_u32(&reply.output, 0), nv_result::SUCCESS);
+            assert_eq!(read_u32(reply.output_bytes(), 0), nv_result::SUCCESS);
         }
 
         let reply = bridge_ioctl(&mut svc, ctrl, 0x1d, &wait);
-        assert_eq!(read_u32(&reply.output, 0), nv_result::SUCCESS);
+        assert_eq!(read_u32(reply.output_bytes(), 0), nv_result::SUCCESS);
         assert_eq!(read_u32(&reply.recv_data, 12), 1);
         assert!(reply.defer_timeout.is_none(), "succeeds either way");
         let reached = reply.defer_wait_event.expect("wait event");
@@ -4143,7 +4142,7 @@ mod tests {
 
         // EventUnregister succeeds: the slot is not stuck waiting.
         let reply = bridge_ioctl(&mut svc, ctrl, 0x20, &0u32.to_le_bytes());
-        assert_eq!(read_u32(&reply.output, 0), nv_result::SUCCESS);
+        assert_eq!(read_u32(reply.output_bytes(), 0), nv_result::SUCCESS);
     }
 
     #[test]
@@ -4348,7 +4347,7 @@ mod tests {
 
         let reply = svc.dispatch(&ctx);
         assert_eq!(reply.result, 0);
-        let errno = u32::from_le_bytes(reply.output[0..4].try_into().unwrap());
+        let errno = u32::from_le_bytes(reply.output_bytes()[0..4].try_into().unwrap());
         assert_eq!(errno, nv_result::SUCCESS);
         let out = &reply.recv_data;
         assert_eq!(out.len(), 40);

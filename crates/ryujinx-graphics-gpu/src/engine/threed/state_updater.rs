@@ -2688,9 +2688,15 @@ struct StorageBuffersSource {
     /// Folded 4-byte word generation stamp of the Ampere root-table words
     /// holding SSBO descriptors, if any descriptor is read from the root table.
     root_table_stamp: Option<u64>,
-    /// Advances before guest memory is expected to have other contents (`0` for
-    /// root-table-only SSBO shaders that do not read guest CB memory).
-    sequence_number: i32,
+    /// Write sequence guarding CB memory contents: `guest_cpu_write_gen()`
+    /// when `uses_cpu_write_gen` is `true` (all tracked CB backing buffers
+    /// have `!has_non_ubo_gpu_write()`), `sequence_number() as u64` otherwise
+    /// (or `0` for root-table-only SSBO shaders).
+    write_seq: u64,
+    /// Whether `write_seq` tracks `guest_cpu_write_gen()` instead of
+    /// `sequence_number()`, letting GPU-internal sequence advances stay on the
+    /// Tier-1 fast path when descriptor CBs are CPU-written only.
+    uses_cpu_write_gen: bool,
     /// Exact folded per-buffer `force_dirty_gen` across tracked CB backing
     /// buffers (when `force_dirty_exact`), global `global_force_dirty_gen()`
     /// fallback (when `!force_dirty_exact`), or `0` for root-table-only SSBOs.
@@ -2958,9 +2964,10 @@ pub struct StateUpdater<R: Renderer + 'static> {
     /// 32-set 2-way (64-entry, ~3 KiB) L0 `(gpu_va, index_type)` cache covering
     /// both contiguous and multi-range IBs, validated by `ib_l0_cache_gens`.
     ib_l0_cache: Box<[[Option<IbL0CacheEntry>; IB_L0_CACHE_WAYS]; IB_L0_CACHE_SETS]>,
-    /// `(ib_epoch, ib_l0_invalidation_gen, cache_gen, ib_override_gen)` guarding
-    /// every entry in `ib_l0_cache`.
-    ib_l0_cache_gens: (u64, u64, u64, u64),
+    /// `(ib_epoch, ib_l0_invalidation_gen, cache_gen)` guarding every entry in
+    /// `ib_l0_cache` (inline index overrides bump `index_buffer_source.ib_override_gen`
+    /// without wiping valid guest VA->PA bindings cached here).
+    ib_l0_cache_gens: (u64, u64, u64),
     /// What the storage buffer bindings of `current_shader` were last set from.
     storage_buffers_source: Option<StorageBuffersSource>,
     /// Last programmed `(sb_va, explicit_raw_size, remap_gen, is_write)` per
@@ -3458,7 +3465,7 @@ where
             last_attrib_formats_valid: false,
             index_buffer_source: None,
             ib_l0_cache: boxed_array_with(|| [None, None]),
-            ib_l0_cache_gens: (u64::MAX, u64::MAX, u64::MAX, u64::MAX),
+            ib_l0_cache_gens: (u64::MAX, u64::MAX, u64::MAX),
             storage_buffers_source: None,
             ssbo_slot_cache: [[SSBO_SLOT_EMPTY; TOTAL_GP_STORAGE_BUFFERS]; SHADER_STAGES],
             ssbo_slot_cache_buf_gen: u64::MAX,
@@ -3596,7 +3603,7 @@ where
         self.ssbo_slot_cache_buf_gen = u64::MAX;
         self.index_buffer_source = None;
         self.ib_l0_cache.fill([None, None]);
-        self.ib_l0_cache_gens = (u64::MAX, u64::MAX, u64::MAX, u64::MAX);
+        self.ib_l0_cache_gens = (u64::MAX, u64::MAX, u64::MAX);
         self.vb_slot_cache = [None; TOTAL_VERTEX_BUFFERS];
         self.vb_cache_l0_inv_gen = u64::MAX;
         self.vb_cache_buf_gen = u64::MAX;
@@ -4491,33 +4498,15 @@ where
         memory_manager: &MemoryManager,
         physical_memory: &PhysicalMemory,
     ) -> Option<(usize, usize)> {
-        let cpu_remap_gen = physical_memory.cpu_remap_generation();
-        if cpu_remap_gen == 0 {
-            self.cbuf_backing_cpu_remap_gen = 0;
-            self.cbuf_backing_base = 0;
-            self.cbuf_backing_size = 0;
-            self.cbuf_page_cache.clear();
-            return None;
-        }
-        let mm_id = memory_manager.id();
-        self.cbuf_page_cache.sync_remap(mm_id, cpu_remap_gen);
-        if self.cbuf_backing_mm_id != mm_id || self.cbuf_backing_cpu_remap_gen != cpu_remap_gen {
-            self.cbuf_backing_mm_id = mm_id;
-            self.cbuf_backing_cpu_remap_gen = cpu_remap_gen;
-            if let Some((base, size)) = memory_manager
-                .physical()
-                .backing_host_info()
-                .filter(|&(base, size)| base != 0 && size >= CBUF_PAGE_SIZE as usize)
-            {
-                self.cbuf_backing_base = base;
-                self.cbuf_backing_size = size;
-            } else {
-                self.cbuf_backing_base = 0;
-                self.cbuf_backing_size = 0;
-                self.cbuf_page_cache.clear();
-            }
-        }
-        (self.cbuf_backing_base != 0).then_some((self.cbuf_backing_base, self.cbuf_backing_size))
+        refresh_cbuf_backing(
+            &mut self.cbuf_backing_mm_id,
+            &mut self.cbuf_backing_cpu_remap_gen,
+            &mut self.cbuf_backing_base,
+            &mut self.cbuf_backing_size,
+            &mut self.cbuf_page_cache,
+            memory_manager,
+            physical_memory,
+        )
     }
 
     /// Commits the texture manager's graphics bindings, resolving packed
@@ -4660,13 +4649,15 @@ where
 
     /// Collects and deduplicates the physical [`Buffer`]s backing every
     /// graphics CB slot selected by `cb_slot_masks` for exact per-buffer
-    /// `force_dirty_gen` tracking, reusing any already-held enclosing
-    /// `Arc<Buffer>` in `out_bufs` at the same `buf_cache_gen` before querying
-    /// `buffer_cache.find_buffer_arc`. Returns `false` if any mapped slot is
-    /// uncached or partially covered (requiring global `force_dirty_gen` fallback).
+    /// `force_dirty_gen` and `has_non_ubo_gpu_write()` tracking, reusing any
+    /// already-held enclosing `Arc<Buffer>` in `out_bufs` or lock-free
+    /// `BufferManager::cached_graphics_ubo_buffer` at `cache_gen` before
+    /// querying `buffer_cache.find_buffer_arc`. Returns `false` if any mapped
+    /// slot is uncached or partially covered (requiring global fallback).
     fn collect_ssbo_cb_track_bufs(
         buffer_manager: &BufferManager,
         buffer_cache: &BufferCache,
+        cache_gen: u64,
         cb_slot_masks: &[u32; SHADER_STAGES],
         out_bufs: &mut Vec<Arc<Buffer>>,
     ) -> bool {
@@ -4691,31 +4682,39 @@ where
                 for i in 0..bounds.range.count() {
                     let sub = bounds.range.get_sub_range(i);
                     let sub_addr = sub.address();
-                    if sub_addr == crate::memory::PTE_UNMAPPED || sub.size() == 0 {
+                    let sub_size = sub.size();
+                    if sub_addr == crate::memory::PTE_UNMAPPED || sub_size == 0 {
                         continue;
                     }
                     if out_bufs[..used_len]
                         .iter()
-                        .any(|existing| existing.fully_contains(sub_addr, sub.size()))
+                        .any(|existing| existing.fully_contains(sub_addr, sub_size))
                     {
                         continue;
                     }
                     if let Some(rel_pos) = out_bufs[used_len..]
                         .iter()
-                        .position(|existing| existing.fully_contains(sub_addr, sub.size()))
+                        .position(|existing| existing.fully_contains(sub_addr, sub_size))
                     {
                         out_bufs.swap(used_len, used_len + rel_pos);
                         used_len += 1;
                         continue;
                     }
-                    let Some(buf) = buffer_cache.find_buffer_arc(sub_addr, sub.size()) else {
-                        out_bufs.clear();
-                        return false;
+                    let buf = if let Some(cached) = buffer_manager
+                        .cached_graphics_ubo_buffer(stage, cb_slot, cache_gen, sub_addr, sub_size)
+                    {
+                        Arc::clone(cached)
+                    } else {
+                        let Some(found) = buffer_cache.find_buffer_arc(sub_addr, sub_size) else {
+                            out_bufs.clear();
+                            return false;
+                        };
+                        if !found.fully_contains(sub_addr, sub_size) {
+                            out_bufs.clear();
+                            return false;
+                        }
+                        found
                     };
-                    if !buf.fully_contains(sub_addr, sub.size()) {
-                        out_bufs.clear();
-                        return false;
-                    }
                     out_bufs.push(buf);
                     let last = out_bufs.len() - 1;
                     out_bufs.swap(used_len, last);
@@ -4790,32 +4789,53 @@ where
                 stamp
             }
         });
-        let (ubo_gen, sequence_number, force_dirty_gen, force_dirty_exact) = if uses_cb {
-            let ubo_gen = if shader.graphics_ssbo_has_overflow_cb_slot {
-                deps.buffer_manager.graphics_uniform_buffer_generation()
+        let (ubo_gen, write_seq, uses_cpu_write_gen, force_dirty_gen, force_dirty_exact) =
+            if uses_cb {
+                let ubo_gen = if shader.graphics_ssbo_has_overflow_cb_slot {
+                    deps.buffer_manager.graphics_uniform_buffer_generation()
+                } else {
+                    deps.buffer_manager
+                        .graphics_ubo_slots_signature(&shader.graphics_ssbo_cb_slot_mask)
+                };
+                if self.ssbo_cb_track_valid
+                    && self.ssbo_cb_track_ubo_gen == ubo_gen
+                    && self.ssbo_cb_track_buf_gen == buf_cache_gen
+                    && self.ssbo_cb_track_cb_masks == shader.graphics_ssbo_cb_slot_mask
+                {
+                    let all_cpu_only = self
+                        .ssbo_cb_track_bufs
+                        .iter()
+                        .all(|b| !b.has_non_ubo_gpu_write());
+                    let seq = if all_cpu_only {
+                        deps.context.guest_cpu_write_gen()
+                    } else {
+                        deps.context.sequence_number() as u64
+                    };
+                    (
+                        ubo_gen,
+                        seq,
+                        all_cpu_only,
+                        fold_tracked_buf_fdg(&self.ssbo_cb_track_bufs),
+                        true,
+                    )
+                } else {
+                    (
+                        ubo_gen,
+                        deps.context.sequence_number() as u64,
+                        false,
+                        global_force_dirty_gen(),
+                        false,
+                    )
+                }
             } else {
-                deps.buffer_manager
-                    .graphics_ubo_slots_signature(&shader.graphics_ssbo_cb_slot_mask)
+                (deps.buffer_manager.rebind_generation(), 0, false, 0, true)
             };
-            let seq = deps.context.sequence_number();
-            let (fdg, exact) = if self.ssbo_cb_track_valid
-                && self.ssbo_cb_track_ubo_gen == ubo_gen
-                && self.ssbo_cb_track_buf_gen == buf_cache_gen
-                && self.ssbo_cb_track_cb_masks == shader.graphics_ssbo_cb_slot_mask
-            {
-                (fold_tracked_buf_fdg(&self.ssbo_cb_track_bufs), true)
-            } else {
-                (global_force_dirty_gen(), false)
-            };
-            (ubo_gen, seq, fdg, exact)
-        } else {
-            (deps.buffer_manager.rebind_generation(), 0, 0, true)
-        };
 
         let mut source = StorageBuffersSource {
             ubo_gen,
             root_table_stamp,
-            sequence_number,
+            write_seq,
+            uses_cpu_write_gen,
             force_dirty_gen,
             force_dirty_exact,
             remap_gen,
@@ -4824,22 +4844,6 @@ where
         if self.storage_buffers_source == Some(source) {
             return;
         }
-
-        // Lazy-arm exact per-buffer CB tracking ONLY when the exact same
-        // `(shader, ubo_gen, root_table_stamp, sequence_number, remap_gen, buf_cache_gen)`
-        // missed solely due to an unrelated `global_force_dirty_gen()` bump.
-        let missed_only_global_fdg = uses_cb
-            && !shader.graphics_ssbo_has_overflow_cb_slot
-            && !force_dirty_exact
-            && self.storage_buffers_source.is_some_and(|prev| {
-                !prev.force_dirty_exact
-                    && prev.ubo_gen == source.ubo_gen
-                    && prev.root_table_stamp == source.root_table_stamp
-                    && prev.sequence_number == source.sequence_number
-                    && prev.remap_gen == source.remap_gen
-                    && prev.buf_cache_gen == source.buf_cache_gen
-                    && prev.force_dirty_gen != source.force_dirty_gen
-            });
 
         let mut cur_buf_gen = buf_cache_gen;
         if self.ssbo_slot_cache_buf_gen != cur_buf_gen {
@@ -4851,48 +4855,78 @@ where
             self.ssbo_cb_track_failed = None;
         }
 
+        // Eagerly arm exact per-buffer CB tracking (lock-free via
+        // `cached_graphics_ubo_buffer`) so CPU-only descriptor CBs immediately
+        // qualify for Tier-1 `guest_cpu_write_gen` skips across GPU-internal
+        // sequence advances and ignore unrelated buffer `force_dirty` bumps.
         let mut resolved_all_cb_masks = false;
-        if missed_only_global_fdg {
-            let already_failed = self.ssbo_cb_track_failed
-                == Some((shader.graphics_ssbo_cb_slot_mask, ubo_gen, cur_buf_gen));
-            if !already_failed {
-                deps.buffer_manager.resolve_pending_gp_ubo_masks(
-                    deps.buffer_cache,
-                    deps.memory_manager,
-                    &shader.graphics_ssbo_cb_slot_mask,
-                );
-                resolved_all_cb_masks = true;
-                let post_resolve_gen = deps.buffer_cache.removal_generation();
-                if post_resolve_gen != cur_buf_gen {
-                    cur_buf_gen = post_resolve_gen;
-                    self.ssbo_slot_cache =
-                        [[SSBO_SLOT_EMPTY; TOTAL_GP_STORAGE_BUFFERS]; SHADER_STAGES];
-                    self.ssbo_slot_cache_buf_gen = cur_buf_gen;
-                    self.last_gp_sb_program = None;
-                    self.ssbo_cb_track_bufs.clear();
-                    self.ssbo_cb_track_valid = false;
-                    self.ssbo_cb_track_failed = None;
-                }
-                let ok = Self::collect_ssbo_cb_track_bufs(
-                    deps.buffer_manager,
-                    deps.buffer_cache,
-                    &shader.graphics_ssbo_cb_slot_mask,
-                    &mut self.ssbo_cb_track_bufs,
-                );
-                if ok {
-                    self.ssbo_cb_track_valid = true;
-                    self.ssbo_cb_track_cb_masks = shader.graphics_ssbo_cb_slot_mask;
-                    self.ssbo_cb_track_ubo_gen = ubo_gen;
-                    self.ssbo_cb_track_buf_gen = cur_buf_gen;
-                    self.ssbo_cb_track_failed = None;
-                    source.force_dirty_gen = fold_tracked_buf_fdg(&self.ssbo_cb_track_bufs);
-                    source.force_dirty_exact = true;
-                } else {
-                    self.ssbo_cb_track_valid = false;
-                    self.ssbo_cb_track_failed =
-                        Some((shader.graphics_ssbo_cb_slot_mask, ubo_gen, cur_buf_gen));
-                    source.force_dirty_gen = global_force_dirty_gen();
-                    source.force_dirty_exact = false;
+        if uses_cb && !shader.graphics_ssbo_has_overflow_cb_slot {
+            let track_current = self.ssbo_cb_track_valid
+                && self.ssbo_cb_track_ubo_gen == ubo_gen
+                && self.ssbo_cb_track_buf_gen == cur_buf_gen
+                && self.ssbo_cb_track_cb_masks == shader.graphics_ssbo_cb_slot_mask;
+            if !track_current {
+                let already_failed = self.ssbo_cb_track_failed
+                    == Some((shader.graphics_ssbo_cb_slot_mask, ubo_gen, cur_buf_gen));
+                if !already_failed {
+                    deps.buffer_manager.resolve_pending_gp_ubo_masks(
+                        deps.buffer_cache,
+                        deps.memory_manager,
+                        &shader.graphics_ssbo_cb_slot_mask,
+                    );
+                    resolved_all_cb_masks = true;
+                    let resolved_ubo_gen = deps
+                        .buffer_manager
+                        .graphics_ubo_slots_signature(&shader.graphics_ssbo_cb_slot_mask);
+                    source.ubo_gen = resolved_ubo_gen;
+                    let post_resolve_gen = deps.buffer_cache.removal_generation();
+                    if post_resolve_gen != cur_buf_gen {
+                        cur_buf_gen = post_resolve_gen;
+                        self.ssbo_slot_cache =
+                            [[SSBO_SLOT_EMPTY; TOTAL_GP_STORAGE_BUFFERS]; SHADER_STAGES];
+                        self.ssbo_slot_cache_buf_gen = cur_buf_gen;
+                        self.last_gp_sb_program = None;
+                        self.ssbo_cb_track_bufs.clear();
+                        self.ssbo_cb_track_valid = false;
+                        self.ssbo_cb_track_failed = None;
+                    }
+                    let ok = Self::collect_ssbo_cb_track_bufs(
+                        deps.buffer_manager,
+                        deps.buffer_cache,
+                        cur_buf_gen,
+                        &shader.graphics_ssbo_cb_slot_mask,
+                        &mut self.ssbo_cb_track_bufs,
+                    );
+                    if ok {
+                        self.ssbo_cb_track_valid = true;
+                        self.ssbo_cb_track_cb_masks = shader.graphics_ssbo_cb_slot_mask;
+                        self.ssbo_cb_track_ubo_gen = resolved_ubo_gen;
+                        self.ssbo_cb_track_buf_gen = cur_buf_gen;
+                        self.ssbo_cb_track_failed = None;
+                        let all_cpu_only = self
+                            .ssbo_cb_track_bufs
+                            .iter()
+                            .all(|b| !b.has_non_ubo_gpu_write());
+                        source.force_dirty_gen = fold_tracked_buf_fdg(&self.ssbo_cb_track_bufs);
+                        source.force_dirty_exact = true;
+                        source.uses_cpu_write_gen = all_cpu_only;
+                        source.write_seq = if all_cpu_only {
+                            deps.context.guest_cpu_write_gen()
+                        } else {
+                            deps.context.sequence_number() as u64
+                        };
+                    } else {
+                        self.ssbo_cb_track_valid = false;
+                        self.ssbo_cb_track_failed = Some((
+                            shader.graphics_ssbo_cb_slot_mask,
+                            resolved_ubo_gen,
+                            cur_buf_gen,
+                        ));
+                        source.force_dirty_gen = global_force_dirty_gen();
+                        source.force_dirty_exact = false;
+                        source.uses_cpu_write_gen = false;
+                        source.write_seq = deps.context.sequence_number() as u64;
+                    }
                 }
             }
         }
@@ -4904,15 +4938,30 @@ where
         let capabilities = deps.context.capabilities();
 
         if !layout.overflow {
-            // Batch-read up to two graphics CB descriptor spans (e.g. VS c[0] +
-            // FS c[0]) in one `physical().read()` each into reusable heap scratch,
-            // then extract ONLY the exact `(sb_va, explicit_raw)` values of this
-            // shader's SSBO descriptors so unrelated changing uniforms or Ampere
-            // words +2/+3 never cause false snapshot misses.
+            // Read up to two graphics CB descriptor spans directly from the
+            // linear DRAM backing via `cbuf_page_cache.tlb` (zero bulk copies),
+            // falling back to batched `physical().read()` into heap scratch
+            // when a span crosses a 4 KiB page or linear backing is unavailable,
+            // and compare each decoded `(sb_va, explicit_raw)` inline against
+            // `last_gp_sb_descs`.
             let n = layout.entries.len();
+            let cached_backing = if sb_trace {
+                None
+            } else {
+                refresh_cbuf_backing(
+                    &mut self.cbuf_backing_mm_id,
+                    &mut self.cbuf_backing_cpu_remap_gen,
+                    &mut self.cbuf_backing_base,
+                    &mut self.cbuf_backing_size,
+                    &mut self.cbuf_page_cache,
+                    deps.memory_manager,
+                    deps.physical_memory,
+                )
+            };
             let scratch = &mut *self.gp_sb_scratch;
             let mut s0_pa = crate::memory::PTE_UNMAPPED;
             let mut s1_pa = crate::memory::PTE_UNMAPPED;
+            let mut s0_direct: Option<*const u8> = None;
             let mut bulk0_ok = false;
             if layout.s0_stage != u8::MAX {
                 let stg = usize::from(layout.s0_stage);
@@ -4930,17 +4979,34 @@ where
                     .get_uniform_buffer_bounds(false, stg, cb);
                 if bounds.range.count() == 1 {
                     let sub = bounds.range.get_sub_range(0);
-                    if sub.address() != crate::memory::PTE_UNMAPPED && layout.s0_end <= sub.size() {
-                        let len = (layout.s0_end - layout.s0_min) as usize;
-                        let pa = sub.address().wrapping_add(layout.s0_min);
-                        deps.memory_manager
-                            .physical()
-                            .read(pa, &mut scratch.bulk0[..len]);
-                        s0_pa = sub.address();
-                        bulk0_ok = true;
+                    let sub_addr = sub.address();
+                    let sub_size = sub.size();
+                    if sub_addr != crate::memory::PTE_UNMAPPED && layout.s0_end <= sub_size {
+                        s0_direct = cached_backing.and_then(|(b_base, b_size)| {
+                            resolve_sb_direct_span(
+                                b_base,
+                                b_size,
+                                deps.memory_manager,
+                                &mut self.cbuf_page_cache.tlb,
+                                sub_addr,
+                                sub_size,
+                                layout.s0_min,
+                                layout.s0_end,
+                            )
+                        });
+                        if s0_direct.is_none() {
+                            let len = (layout.s0_end - layout.s0_min) as usize;
+                            let pa = sub_addr.wrapping_add(layout.s0_min);
+                            deps.memory_manager
+                                .physical()
+                                .read(pa, &mut scratch.bulk0[..len]);
+                            s0_pa = sub_addr;
+                            bulk0_ok = true;
+                        }
                     }
                 }
             }
+            let mut s1_direct: Option<*const u8> = None;
             let mut bulk1_ok = false;
             if layout.s1_stage != u8::MAX {
                 let stg = usize::from(layout.s1_stage);
@@ -4958,64 +5024,91 @@ where
                     .get_uniform_buffer_bounds(false, stg, cb);
                 if bounds.range.count() == 1 {
                     let sub = bounds.range.get_sub_range(0);
-                    if sub.address() != crate::memory::PTE_UNMAPPED && layout.s1_end <= sub.size() {
-                        let len = (layout.s1_end - layout.s1_min) as usize;
-                        let pa = sub.address().wrapping_add(layout.s1_min);
-                        deps.memory_manager
-                            .physical()
-                            .read(pa, &mut scratch.bulk1[..len]);
-                        s1_pa = sub.address();
-                        bulk1_ok = true;
+                    let sub_addr = sub.address();
+                    let sub_size = sub.size();
+                    if sub_addr != crate::memory::PTE_UNMAPPED && layout.s1_end <= sub_size {
+                        s1_direct = cached_backing.and_then(|(b_base, b_size)| {
+                            resolve_sb_direct_span(
+                                b_base,
+                                b_size,
+                                deps.memory_manager,
+                                &mut self.cbuf_page_cache.tlb,
+                                sub_addr,
+                                sub_size,
+                                layout.s1_min,
+                                layout.s1_end,
+                            )
+                        });
+                        if s1_direct.is_none() {
+                            let len = (layout.s1_end - layout.s1_min) as usize;
+                            let pa = sub_addr.wrapping_add(layout.s1_min);
+                            deps.memory_manager
+                                .physical()
+                                .read(pa, &mut scratch.bulk1[..len]);
+                            s1_pa = sub_addr;
+                            bulk1_ok = true;
+                        }
                     }
                 }
             }
 
-            for (idx, entry) in layout.entries.iter().copied().enumerate() {
-                let (sb_desc_address, sb_descriptor) = match entry.source_kind {
-                    0 if bulk0_ok => {
-                        let desc_off = u64::from(entry.sb_cb_offset) * 4;
-                        (
-                            s0_pa.wrapping_add(desc_off),
-                            decode_sb_descriptor_le(
-                                &scratch.bulk0[(desc_off - layout.s0_min) as usize..],
-                            ),
-                        )
-                    }
-                    1 if bulk1_ok => {
-                        let desc_off = u64::from(entry.sb_cb_offset) * 4;
-                        (
-                            s1_pa.wrapping_add(desc_off),
-                            decode_sb_descriptor_le(
-                                &scratch.bulk1[(desc_off - layout.s1_min) as usize..],
-                            ),
-                        )
-                    }
-                    2 => (
-                        0u64,
-                        deps.support_buffer_updater
-                            .read_root_table_sb_descriptor(i32::from(entry.sb_cb_offset)),
-                    ),
-                    _ => {
-                        let stage = usize::from(entry.stage);
-                        let cb_slot = usize::from(entry.cb_slot);
-                        let desc_off = u64::from(entry.sb_cb_offset) * 4;
-                        if !resolved_all_cb_masks {
-                            deps.buffer_manager.resolve_pending_gp_ubo_slot(
-                                deps.buffer_cache,
-                                deps.memory_manager,
-                                stage,
-                                cb_slot,
-                            );
-                        }
-                        let addr = deps
-                            .buffer_manager
-                            .get_graphics_uniform_buffer_address(stage, cb_slot)
-                            .wrapping_add(desc_off);
-                        (addr, read_sb_descriptor(deps.memory_manager, addr))
-                    }
-                };
+            let pre_loop_gp_stamp = GpSbSnapStamp {
+                remap_gen: source.remap_gen,
+                buf_cache_gen: pre_read_buf_gen,
+                rebind_gen: deps.buffer_manager.rebind_generation(),
+                len: n as u8,
+            };
+            let mut inline_snap_matching = !sb_trace
+                && self.last_gp_sb_stamp == pre_loop_gp_stamp
+                && self.last_gp_sb_program.as_ref().is_some_and(|prev| {
+                    prev.strong_count() > 0 && std::ptr::eq(prev.as_ptr(), Arc::as_ptr(shader))
+                });
 
-                if sb_trace {
+            for (idx, entry) in layout.entries.iter().copied().enumerate() {
+                let pair = if sb_trace {
+                    let (sb_desc_address, sb_descriptor) = match entry.source_kind {
+                        0 if bulk0_ok => {
+                            let desc_off = u64::from(entry.sb_cb_offset) * 4;
+                            (
+                                s0_pa.wrapping_add(desc_off),
+                                decode_sb_descriptor_le(
+                                    &scratch.bulk0[(desc_off - layout.s0_min) as usize..],
+                                ),
+                            )
+                        }
+                        1 if bulk1_ok => {
+                            let desc_off = u64::from(entry.sb_cb_offset) * 4;
+                            (
+                                s1_pa.wrapping_add(desc_off),
+                                decode_sb_descriptor_le(
+                                    &scratch.bulk1[(desc_off - layout.s1_min) as usize..],
+                                ),
+                            )
+                        }
+                        2 => (
+                            0u64,
+                            deps.support_buffer_updater
+                                .read_root_table_sb_descriptor(i32::from(entry.sb_cb_offset)),
+                        ),
+                        _ => {
+                            let stage = usize::from(entry.stage);
+                            let cb_slot = usize::from(entry.cb_slot);
+                            let desc_off = u64::from(entry.sb_cb_offset) * 4;
+                            if !resolved_all_cb_masks {
+                                deps.buffer_manager.resolve_pending_gp_ubo_slot(
+                                    deps.buffer_cache,
+                                    deps.memory_manager,
+                                    stage,
+                                    cb_slot,
+                                );
+                            }
+                            let addr = deps
+                                .buffer_manager
+                                .get_graphics_uniform_buffer_address(stage, cb_slot)
+                                .wrapping_add(desc_off);
+                            (addr, read_sb_descriptor(deps.memory_manager, addr))
+                        }
+                    };
                     static SB_CNT: std::sync::atomic::AtomicU32 =
                         std::sync::atomic::AtomicU32::new(0);
                     let c = SB_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5043,28 +5136,126 @@ where
                             sb_descriptor.size
                         );
                     }
-                }
-
-                let sb_va = sb_descriptor.pack_address();
-                let explicit_raw = if usize::from(entry.cb_slot) == DRIVER_RESERVED_UNIFORM_BUFFER
-                    && sb_descriptor.padding == 0
-                    && sb_descriptor.size > 0
-                {
-                    // Only trust the SbDescriptor size if it comes from slot 0 and
-                    // carries Maxwell's zero padding word. Ampere NVN2 `c[0]` packs
-                    // 8-byte raw GPU pointers where word +2/+3 is the next pointer
-                    // (non-zero upper half or bogus hundreds-of-MiB low word).
-                    let raw = u64::from(sb_descriptor.size as u32);
-                    if raw <= 64 * 1024 * 1024 { raw } else { 0 }
+                    decode_sb_pair(sb_descriptor, entry.cb_slot)
                 } else {
-                    0
+                    match (entry.source_kind, s0_direct, s1_direct) {
+                        (0, Some(ptr), _) => {
+                            let desc_off = u64::from(entry.sb_cb_offset) * 4;
+                            // SAFETY: `s0_direct` covers `[s0_min, s0_end)` inside one
+                            // validated 4 KiB DRAM backing page and `desc_off + 16 <= s0_end`.
+                            unsafe {
+                                decode_sb_pair_direct(
+                                    ptr,
+                                    (desc_off - layout.s0_min) as usize,
+                                    entry.cb_slot,
+                                )
+                            }
+                        }
+                        (0, None, _) if bulk0_ok => {
+                            let desc_off = u64::from(entry.sb_cb_offset) * 4;
+                            decode_sb_pair(
+                                decode_sb_descriptor_le(
+                                    &scratch.bulk0[(desc_off - layout.s0_min) as usize..],
+                                ),
+                                entry.cb_slot,
+                            )
+                        }
+                        (1, _, Some(ptr)) => {
+                            let desc_off = u64::from(entry.sb_cb_offset) * 4;
+                            // SAFETY: `s1_direct` covers `[s1_min, s1_end)` inside one
+                            // validated 4 KiB DRAM backing page and `desc_off + 16 <= s1_end`.
+                            unsafe {
+                                decode_sb_pair_direct(
+                                    ptr,
+                                    (desc_off - layout.s1_min) as usize,
+                                    entry.cb_slot,
+                                )
+                            }
+                        }
+                        (1, _, None) if bulk1_ok => {
+                            let desc_off = u64::from(entry.sb_cb_offset) * 4;
+                            decode_sb_pair(
+                                decode_sb_descriptor_le(
+                                    &scratch.bulk1[(desc_off - layout.s1_min) as usize..],
+                                ),
+                                entry.cb_slot,
+                            )
+                        }
+                        (2, _, _) => decode_sb_pair(
+                            deps.support_buffer_updater
+                                .read_root_table_sb_descriptor(i32::from(entry.sb_cb_offset)),
+                            entry.cb_slot,
+                        ),
+                        _ => {
+                            let stage = usize::from(entry.stage);
+                            let cb_slot = usize::from(entry.cb_slot);
+                            let desc_off = u64::from(entry.sb_cb_offset) * 4;
+                            if !resolved_all_cb_masks {
+                                deps.buffer_manager.resolve_pending_gp_ubo_slot(
+                                    deps.buffer_cache,
+                                    deps.memory_manager,
+                                    stage,
+                                    cb_slot,
+                                );
+                            }
+                            let direct_ptr = cached_backing.and_then(|(b_base, b_size)| {
+                                let bounds = deps
+                                    .buffer_manager
+                                    .get_uniform_buffer_bounds(false, stage, cb_slot);
+                                if bounds.range.count() != 1 {
+                                    return None;
+                                }
+                                let sub = bounds.range.get_sub_range(0);
+                                resolve_sb_direct_span(
+                                    b_base,
+                                    b_size,
+                                    deps.memory_manager,
+                                    &mut self.cbuf_page_cache.tlb,
+                                    sub.address(),
+                                    sub.size(),
+                                    desc_off,
+                                    desc_off.saturating_add(16),
+                                )
+                            });
+                            direct_ptr.map_or_else(
+                                || {
+                                    let addr = deps
+                                        .buffer_manager
+                                        .get_graphics_uniform_buffer_address(stage, cb_slot)
+                                        .wrapping_add(desc_off);
+                                    decode_sb_pair(
+                                        read_sb_descriptor(deps.memory_manager, addr),
+                                        entry.cb_slot,
+                                    )
+                                },
+                                |ptr| {
+                                    // SAFETY: `direct_ptr` covers 16 bytes inside one validated
+                                    // 4 KiB DRAM backing page.
+                                    unsafe { decode_sb_pair_direct(ptr, 0, entry.cb_slot) }
+                                },
+                            )
+                        }
+                    }
                 };
-                scratch.cur_descs[idx] = (sb_va, explicit_raw);
+
+                if inline_snap_matching {
+                    if self.last_gp_sb_descs[idx] != pair {
+                        scratch.cur_descs[..idx].copy_from_slice(&self.last_gp_sb_descs[..idx]);
+                        scratch.cur_descs[idx] = pair;
+                        inline_snap_matching = false;
+                    }
+                } else {
+                    scratch.cur_descs[idx] = pair;
+                }
             }
 
             if !resolved_all_cb_masks {
                 let post_read_gen = deps.buffer_cache.removal_generation();
                 if post_read_gen != cur_buf_gen {
+                    if inline_snap_matching {
+                        scratch.cur_descs[..n].copy_from_slice(&self.last_gp_sb_descs[..n]);
+                        inline_snap_matching = false;
+                    }
                     cur_buf_gen = post_read_gen;
                     pre_read_buf_gen = post_read_gen;
                     self.ssbo_slot_cache =
@@ -5077,24 +5268,13 @@ where
                     if uses_cb {
                         source.force_dirty_gen = global_force_dirty_gen();
                         source.force_dirty_exact = false;
+                        source.uses_cpu_write_gen = false;
+                        source.write_seq = deps.context.sequence_number() as u64;
                     }
                 }
             }
 
-            let gp_stamp = GpSbSnapStamp {
-                remap_gen: source.remap_gen,
-                buf_cache_gen: pre_read_buf_gen,
-                rebind_gen: deps.buffer_manager.rebind_generation(),
-                len: n as u8,
-            };
-
-            if !sb_trace
-                && self.last_gp_sb_stamp == gp_stamp
-                && self.last_gp_sb_program.as_ref().is_some_and(|prev| {
-                    prev.strong_count() > 0 && std::ptr::eq(prev.as_ptr(), Arc::as_ptr(shader))
-                })
-                && self.last_gp_sb_descs[..n] == scratch.cur_descs[..n]
-            {
+            if inline_snap_matching {
                 if draw_diag::enabled() {
                     draw_diag::record_gp_sb_snap(true);
                 }
@@ -5106,6 +5286,12 @@ where
                 draw_diag::record_gp_sb_snap(false);
             }
             self.last_gp_sb_program = None;
+            let gp_stamp = GpSbSnapStamp {
+                remap_gen: source.remap_gen,
+                buf_cache_gen: pre_read_buf_gen,
+                rebind_gen: deps.buffer_manager.rebind_generation(),
+                len: n as u8,
+            };
 
             for (idx, entry) in layout.entries.iter().copied().enumerate() {
                 let (sb_va, explicit_raw) = scratch.cur_descs[idx];
@@ -5163,6 +5349,8 @@ where
                 self.ssbo_cb_track_failed = None;
                 source.force_dirty_gen = global_force_dirty_gen();
                 source.force_dirty_exact = false;
+                source.uses_cpu_write_gen = false;
+                source.write_seq = deps.context.sequence_number() as u64;
             }
             // Includes the buffers created for the bindings themselves.
             source.buf_cache_gen = cur_buf_gen;
@@ -5211,16 +5399,7 @@ where
                         read_sb_descriptor(deps.memory_manager, addr)
                     };
 
-                let sb_va = sb_descriptor.pack_address();
-                let explicit_raw = if usize::from(sb.sb_cb_slot) == DRIVER_RESERVED_UNIFORM_BUFFER
-                    && sb_descriptor.padding == 0
-                    && sb_descriptor.size > 0
-                {
-                    let raw = u64::from(sb_descriptor.size as u32);
-                    if raw <= 64 * 1024 * 1024 { raw } else { 0 }
-                } else {
-                    0
-                };
+                let (sb_va, explicit_raw) = decode_sb_pair(sb_descriptor, sb.sb_cb_slot);
                 let slot_idx = usize::from(sb.slot);
                 let is_write = sb
                     .flags
@@ -5271,6 +5450,8 @@ where
             self.ssbo_cb_track_failed = None;
             source.force_dirty_gen = global_force_dirty_gen();
             source.force_dirty_exact = false;
+            source.uses_cpu_write_gen = false;
+            source.write_seq = deps.context.sequence_number() as u64;
         }
         // Recompute `source.ubo_gen` after any lazy CB slots were resolved so
         // the next draw hits `storage_buffers_source` on its resolved stamp.
@@ -6123,7 +6304,10 @@ where
 
         // 32-set 2-way (64-entry) L0 `(gpu_va, index_type)` IB cache covering
         // both contiguous and non-contiguous multi-range IBs, validated by
-        // `(ib_epoch, ib_l0_invalidation_gen, cache_gen, ib_override_gen)`.
+        // `(ib_epoch, ib_l0_invalidation_gen, cache_gen)`. Inline index draws
+        // bump `ib_override_gen` (forcing `is_index_range_set_with_gens` to
+        // miss and `apply_ib_l0_binding` to re-dirty the host IB) without
+        // wiping valid VA->PA bindings in `ib_l0_cache`.
         if gpu_va != 0 && size != 0 {
             let ib_epoch = pre_ib_epoch.unwrap_or_else(|| {
                 let epoch = deps
@@ -6133,7 +6317,7 @@ where
                 epoch
             });
             let ib_l0_inv_gen = deps.buffer_manager.ib_l0_invalidation_gen();
-            let l0_gens = (ib_epoch, ib_l0_inv_gen, cache_gen, ib_override_gen);
+            let l0_gens = (ib_epoch, ib_l0_inv_gen, cache_gen);
             if self.ib_l0_cache_gens == l0_gens {
                 let set = &mut self.ib_l0_cache[ib_l0_set(gpu_va)];
                 let hit_way = if set[0].as_ref().is_some_and(|e| {
@@ -6212,7 +6396,6 @@ where
                     ib_epoch,
                     deps.buffer_manager.ib_l0_invalidation_gen(),
                     post_cache_gen,
-                    ib_override_gen,
                 );
                 if self.ib_l0_cache_gens != post_gens {
                     self.ib_l0_cache.fill([None, None]);
@@ -11297,6 +11480,152 @@ fn graphics_cbuf_word_address(
     None
 }
 
+/// Refreshes the cached linear DRAM backing view and synchronizes
+/// `cbuf_page_cache` against `(memory_manager.id(), physical_memory.cpu_remap_generation())`.
+///
+/// Split out from [`StateUpdater::cached_cbuf_backing`] so callers borrowing
+/// `self.current_shader` can refresh the backing fields without conflicting
+/// with `&self.current_shader`.
+#[inline]
+fn refresh_cbuf_backing(
+    cbuf_backing_mm_id: &mut u64,
+    cbuf_backing_cpu_remap_gen: &mut u64,
+    cbuf_backing_base: &mut usize,
+    cbuf_backing_size: &mut usize,
+    cbuf_page_cache: &mut PersistentCbufPageCache,
+    memory_manager: &MemoryManager,
+    physical_memory: &PhysicalMemory,
+) -> Option<(usize, usize)> {
+    let cpu_remap_gen = physical_memory.cpu_remap_generation();
+    if cpu_remap_gen == 0 {
+        *cbuf_backing_cpu_remap_gen = 0;
+        *cbuf_backing_base = 0;
+        *cbuf_backing_size = 0;
+        cbuf_page_cache.clear();
+        return None;
+    }
+    let mm_id = memory_manager.id();
+    cbuf_page_cache.sync_remap(mm_id, cpu_remap_gen);
+    if *cbuf_backing_mm_id != mm_id || *cbuf_backing_cpu_remap_gen != cpu_remap_gen {
+        *cbuf_backing_mm_id = mm_id;
+        *cbuf_backing_cpu_remap_gen = cpu_remap_gen;
+        if let Some((base, size)) = memory_manager
+            .physical()
+            .backing_host_info()
+            .filter(|&(base, size)| base != 0 && size >= CBUF_PAGE_SIZE as usize)
+        {
+            *cbuf_backing_base = base;
+            *cbuf_backing_size = size;
+        } else {
+            *cbuf_backing_base = 0;
+            *cbuf_backing_size = 0;
+            cbuf_page_cache.clear();
+        }
+    }
+    (*cbuf_backing_base != 0).then_some((*cbuf_backing_base, *cbuf_backing_size))
+}
+
+/// Resolves a direct linear DRAM backing pointer for `[min_off, end_off)`
+/// inside a single-subrange constant buffer `[sub_addr, sub_addr + sub_size)`
+/// when the span fits inside a single 4 KiB backing page, reusing and
+/// populating `tlb`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn resolve_sb_direct_span(
+    backing_base: usize,
+    backing_size: usize,
+    memory_manager: &MemoryManager,
+    tlb: &mut [CbufBackingTlbEntry; CBUF_BACKING_TLB_LEN],
+    sub_addr: u64,
+    sub_size: u64,
+    min_off: u64,
+    end_off: u64,
+) -> Option<*const u8> {
+    if sub_addr == crate::memory::PTE_UNMAPPED || end_off <= min_off || end_off > sub_size {
+        return None;
+    }
+    let span_len = end_off - min_off;
+    let pa_start = sub_addr.wrapping_add(min_off);
+    let page_off = pa_start & (CBUF_PAGE_SIZE - 1);
+    if page_off.saturating_add(span_len) > CBUF_PAGE_SIZE {
+        return None;
+    }
+    let va_page = pa_start & !(CBUF_PAGE_SIZE - 1);
+    let slot = cbuf_backing_tlb_slot(va_page);
+    let entry = tlb[slot];
+    let page_host_addr = if entry.cpu_va_page == va_page && entry.page_host_addr != 0 {
+        entry.page_host_addr
+    } else {
+        let page_pa = memory_manager.physical().translate_to_backing_pa(va_page)?;
+        if (page_pa & (CBUF_PAGE_SIZE - 1)) != 0 {
+            return None;
+        }
+        let page_pa_usize = usize::try_from(page_pa).ok()?;
+        let page_end = page_pa_usize.checked_add(CBUF_PAGE_SIZE as usize)?;
+        if page_end > backing_size {
+            return None;
+        }
+        let host_addr = backing_base.wrapping_add(page_pa_usize);
+        tlb[slot] = CbufBackingTlbEntry {
+            cpu_va_page: va_page,
+            page_host_addr: host_addr,
+        };
+        host_addr
+    };
+    Some(page_host_addr.wrapping_add(page_off as usize) as *const u8)
+}
+
+/// Extracts `(sb_va, explicit_raw)` from a decoded [`SbDescriptor`] for
+/// constant buffer `cb_slot`.
+#[inline]
+fn decode_sb_pair(sb_descriptor: SbDescriptor, cb_slot: u8) -> (u64, u64) {
+    let sb_va = sb_descriptor.pack_address();
+    let explicit_raw = if usize::from(cb_slot) == DRIVER_RESERVED_UNIFORM_BUFFER
+        && sb_descriptor.padding == 0
+        && sb_descriptor.size > 0
+    {
+        // Only trust the SbDescriptor size if it comes from slot 0 and
+        // carries Maxwell's zero padding word. Ampere NVN2 `c[0]` packs
+        // 8-byte raw GPU pointers where word +2/+3 is the next pointer
+        // (non-zero upper half or bogus hundreds-of-MiB low word).
+        let raw = u64::from(sb_descriptor.size as u32);
+        if raw <= 64 * 1024 * 1024 { raw } else { 0 }
+    } else {
+        0
+    };
+    (sb_va, explicit_raw)
+}
+
+/// Decodes `(sb_va, explicit_raw)` directly from a validated host backing
+/// pointer (`base_ptr + rel_off`), reading 8 bytes for non-slot-0 descriptors
+/// and 16 bytes for `DRIVER_RESERVED_UNIFORM_BUFFER` (slot 0).
+///
+/// # Safety
+/// Caller must guarantee `[base_ptr + rel_off, base_ptr + rel_off + 16)` lies
+/// within a committed 4 KiB page of the linear DRAM backing view.
+#[inline]
+unsafe fn decode_sb_pair_direct(base_ptr: *const u8, rel_off: usize, cb_slot: u8) -> (u64, u64) {
+    // SAFETY: Guaranteed by caller contract.
+    let p = unsafe { base_ptr.add(rel_off) };
+    // SAFETY: Unaligned read of 8 bytes inside validated 16-byte descriptor span.
+    let sb_va = u64::from_le(unsafe { std::ptr::read_unaligned(p.cast::<u64>()) });
+    let explicit_raw = if usize::from(cb_slot) == DRIVER_RESERVED_UNIFORM_BUFFER {
+        // SAFETY: Bytes +8..+16 lie inside validated 16-byte descriptor span.
+        let size_i32 =
+            u32::from_le(unsafe { std::ptr::read_unaligned(p.add(8).cast::<u32>()) }) as i32;
+        let pad_u32 = u32::from_le(unsafe { std::ptr::read_unaligned(p.add(12).cast::<u32>()) });
+        if pad_u32 == 0 && size_i32 > 0 {
+            let raw = u64::from(size_i32 as u32);
+            if raw <= 64 * 1024 * 1024 { raw } else { 0 }
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    (sb_va, explicit_raw)
+}
+
 /// Decodes a little-endian 16-byte [`SbDescriptor`] from `bytes` (`len >= 16`).
 #[inline]
 fn decode_sb_descriptor_le(bytes: &[u8]) -> SbDescriptor {
@@ -15290,18 +15619,16 @@ mod tests {
         write_descriptor(&fx, CB, 0x10000);
         assert_eq!(update_ssbo(&mut fx), 0x10000);
 
-        // Nothing announced the change. Other tests may advance the process-wide
-        // force-dirty generation in between, so allow for a few attempts.
-        let skipped = (0..1000).any(|_| {
-            write_descriptor(&fx, CB, 0x10000);
-            fx.ctx.advance_sequence();
-            assert_eq!(update_ssbo(&mut fx), 0x10000);
-            write_descriptor(&fx, CB, 0x11000);
-            update_ssbo(&mut fx) == 0x10000
-        });
-        assert!(skipped);
-
+        // Nothing announced the change. Eager CB tracking tracks CPU-only CBs
+        // by `guest_cpu_write_gen`, so GPU-internal `advance_sequence()` alone
+        // stays on the Tier-1 fast path until a CPU write boundary is announced.
+        write_descriptor(&fx, CB, 0x11000);
+        assert_eq!(update_ssbo(&mut fx), 0x10000);
         fx.ctx.advance_sequence();
+        assert_eq!(update_ssbo(&mut fx), 0x10000);
+
+        // Announcing a guest CPU write boundary invalidates Tier-1 immediately.
+        fx.ctx.bump_guest_cpu_write_gen();
         assert_eq!(update_ssbo(&mut fx), 0x11000);
 
         // Another constant buffer.
@@ -17619,7 +17946,7 @@ mod tests {
 
         assert_eq!(update_ssbo(&mut fx), 0x10000);
         let src_rt0 = fx.updater.storage_buffers_source.expect("rt source");
-        assert_eq!(src_rt0.sequence_number, 0);
+        assert_eq!(src_rt0.write_seq, 0);
         assert_eq!(src_rt0.force_dirty_gen, 0);
 
         // Write sibling word 2 (same 16B chunk as words 0..2), advance sequence_number,
@@ -17671,50 +17998,47 @@ mod tests {
             fx.phys.write_untracked(CB_PA + 0x20, &bytes);
         };
         write_desc(&fx_cb, 0x10000);
-        // Draw 1: initial shader/UBO miss must NOT eagerly collect `ssbo_cb_track_bufs`!
+        // Draw 1: eagerly arms `ssbo_cb_track_bufs` (lock-free via
+        // `cached_graphics_ubo_buffer`) and enables `guest_cpu_write_gen` Tier-1.
         assert_eq!(update_ssbo(&mut fx_cb), 0x10000);
         assert!(
-            !fx_cb.updater.ssbo_cb_track_valid,
-            "initial miss must not eagerly arm ssbo_cb_track_bufs"
+            fx_cb.updater.ssbo_cb_track_valid,
+            "initial miss must eagerly arm ssbo_cb_track_bufs"
         );
-        assert!(
-            !fx_cb
-                .updater
-                .storage_buffers_source
-                .expect("cb source")
-                .force_dirty_exact
-        );
+        let src1 = fx_cb.updater.storage_buffers_source.expect("cb source");
+        assert!(src1.force_dirty_exact);
+        assert!(src1.uses_cpu_write_gen);
         let cb_buf = fx_cb
             .bc
             .find_buffer_arc(CB_PA, 0x100)
             .expect("CB buffer created by UBO slot");
 
-        // Draw 2: an unrelated `force_dirty` causes a miss SOLELY due to
-        // `global_force_dirty_gen` on the exact same `(shader, ubo_gen, seq, remap, buf_gen)`,
-        // lazily arming exact per-buffer CB tracking!
+        // Draw 2: mutating CB memory untracked + unrelated `force_dirty` +
+        // GPU-internal `advance_sequence()` stays on Tier-1 and skips re-reading!
+        write_desc(&fx_cb, 0x11000);
         other_buf.force_dirty(OTHER_PA, 0x100);
+        fx_cb.ctx.advance_sequence();
         assert_eq!(update_ssbo(&mut fx_cb), 0x10000);
+
+        // Draw 3: calling `force_dirty` on the tracked CB buffer itself invalidates immediately.
+        cb_buf.force_dirty(CB_PA, 0x100);
+        assert_eq!(update_ssbo(&mut fx_cb), 0x11000);
+
+        // Draw 4: marking the tracked CB buffer GPU-written (`signal_modified`)
+        // disables `uses_cpu_write_gen` so `advance_sequence()` alone re-reads.
+        cb_buf.signal_modified(CB_PA, 0x100, crate::memory::BufferStage::Compute);
+        write_desc(&fx_cb, 0x12000);
+        assert_eq!(update_ssbo(&mut fx_cb), 0x12000);
         assert!(
-            fx_cb.updater.ssbo_cb_track_valid,
-            "global_force_dirty_gen-only miss must lazily arm ssbo_cb_track_bufs"
-        );
-        assert!(
-            fx_cb
+            !fx_cb
                 .updater
                 .storage_buffers_source
                 .expect("cb source")
-                .force_dirty_exact
+                .uses_cpu_write_gen
         );
-
-        // Draw 3: mutating CB memory untracked + calling `force_dirty` on an
-        // UNRELATED buffer now hits `storage_buffers_source` and skips re-reading!
-        write_desc(&fx_cb, 0x11000);
-        other_buf.force_dirty(OTHER_PA, 0x100);
-        assert_eq!(update_ssbo(&mut fx_cb), 0x10000);
-
-        // Draw 4: calling `force_dirty` on the tracked CB buffer itself invalidates immediately.
-        cb_buf.force_dirty(CB_PA, 0x100);
-        assert_eq!(update_ssbo(&mut fx_cb), 0x11000);
+        write_desc(&fx_cb, 0x13000);
+        fx_cb.ctx.advance_sequence();
+        assert_eq!(update_ssbo(&mut fx_cb), 0x13000);
 
         // Cached `ssbo_rt_stamp` stays warm across identical `(shader, rt_gen)` calls.
         assert_eq!(
@@ -17788,7 +18112,9 @@ mod tests {
             0xC000
         );
 
-        // Overriding index buffer externally bumps `ib_override_gen` and invalidates L0 cleanly.
+        // Overriding index buffer externally bumps `ib_override_gen` (forcing
+        // `index_buffer_source` to miss and `apply_ib_l0_binding` to re-dirty
+        // the host IB) WITHOUT wiping valid entries in `ib_l0_cache`.
         use ryujinx_graphics_gal::BackendRenderer as _;
         fx.bm.set_index_buffer_range(
             fx.ctx.renderer().pipeline(),
@@ -17800,8 +18126,17 @@ mod tests {
             fx.bm.index_buffer_range().get_sub_range(0).address(),
             0x4000
         );
+        assert!(
+            fx.updater.ib_l0_cache[set_a][0].is_some()
+                && fx.updater.ib_l0_cache[set_b][0].is_some(),
+            "inline index override must not wipe valid guest entries in ib_l0_cache"
+        );
         assert_eq!(
-            fx.updater.ib_l0_cache_gens.3,
+            fx.updater
+                .index_buffer_source
+                .as_ref()
+                .expect("ib source")
+                .ib_override_gen,
             fx.bm.index_buffer_override_gen()
         );
     }
@@ -17857,5 +18192,55 @@ mod tests {
         fx.draw.draw_vertex_count = 64;
         run_group(&mut fx, VERTEX_BUFFER_STATE_INDEX);
         assert_eq!(fx.updater.vb_size_computations, size_calcs_before);
+    }
+
+    #[test]
+    fn ssbo_inline_descriptor_compare_skips_rebind_on_unchanged_cpu_gen_bump() {
+        const CB_PA: u64 = 0x4000;
+        const CB_SLOT: u8 = 0; // slot 0 tests both 8-byte VA and explicit size decoding
+
+        let write_desc = |fx: &Fx, gpu_va: u32, explicit_size: u32| {
+            let mut bytes = [0u8; 16];
+            bytes[..4].copy_from_slice(&gpu_va.to_le_bytes());
+            bytes[8..12].copy_from_slice(&explicit_size.to_le_bytes());
+            fx.phys.write_untracked(CB_PA + 0x20, &bytes);
+        };
+
+        let mut fx = make_fx();
+        fx.mm.map(CB_PA, 0x1000, 0x1000, PteKind::Pitch);
+        fx.mm.map(0x10000, 0x10000, 0x10000, PteKind::Pitch);
+        fx.bm.set_graphics_uniform_buffer(
+            &mut fx.bc,
+            &fx.mm,
+            0,
+            usize::from(CB_SLOT),
+            0x1000,
+            0x100,
+        );
+        install_program_with_ssbo(&mut fx, CB_SLOT, 8);
+
+        write_desc(&fx, 0x10000, 0x200);
+        assert_eq!(update_ssbo(&mut fx), 0x10000);
+        assert_eq!(fx.updater.last_gp_sb_descs[0], (0x10000, 0x200));
+
+        // Poison `gp_sb_scratch.cur_descs[0]` and bump `guest_cpu_write_gen`
+        // without changing the CB descriptor: inline compare matches
+        // `last_gp_sb_descs[0]` directly without overwriting `cur_descs[0]`.
+        fx.updater.gp_sb_scratch.cur_descs[0] = (0xDEAD_BEEF, 0xBAD);
+        fx.ctx.bump_guest_cpu_write_gen();
+        assert_eq!(update_ssbo(&mut fx), 0x10000);
+        assert_eq!(
+            fx.updater.gp_sb_scratch.cur_descs[0],
+            (0xDEAD_BEEF, 0xBAD),
+            "unchanged inline descriptor compare must return without writing scratch.cur_descs"
+        );
+
+        // Changing the descriptor mismatches inline compare, writes `cur_descs[0]`,
+        // and updates the bound storage buffer address immediately.
+        write_desc(&fx, 0x12000, 0x400);
+        fx.ctx.bump_guest_cpu_write_gen();
+        assert_eq!(update_ssbo(&mut fx), 0x12000);
+        assert_eq!(fx.updater.gp_sb_scratch.cur_descs[0], (0x12000, 0x400));
+        assert_eq!(fx.updater.last_gp_sb_descs[0], (0x12000, 0x400));
     }
 }

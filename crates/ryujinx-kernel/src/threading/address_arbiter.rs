@@ -26,13 +26,23 @@ use super::fast_collections::{FastIntMap, InlineWaiters};
 /// (`Signal`) and `svcSignalProcessWideKey` idle fast paths.
 pub const ARBITER_BUCKETS: usize = 4096;
 
-/// Maps a 4-byte-aligned guest arbiter address to its lock-free waiter-count
-/// bucket in `0..ARBITER_BUCKETS`.
+/// Golden-ratio multiplier for Fibonacci hashing of guest arbiter addresses.
+const ARBITER_BUCKET_FIB_MULT: u64 = 0x9E37_79B9_7F4A_7C15;
+/// Right shift extracting the top `log2(ARBITER_BUCKETS)` bits of the 64-bit
+/// Fibonacci product.
+const ARBITER_BUCKET_SHIFT: u32 = u64::BITS - ARBITER_BUCKETS.trailing_zeros();
+
+const _: () = assert!(ARBITER_BUCKETS.is_power_of_two());
+
+/// Maps a guest arbiter address to its lock-free waiter-count bucket.
+///
+/// Uses Fibonacci hashing into `0..ARBITER_BUCKETS` so adjacent 4-/8-byte
+/// guest futexes and condvars scatter across distinct 64-byte cache lines.
 #[inline]
 #[must_use]
-#[allow(clippy::cast_possible_truncation)] // Bit-masked to 12-bit bucket index in `0..ARBITER_BUCKETS`.
+#[allow(clippy::cast_possible_truncation)] // Top 12 bits fit in `0..ARBITER_BUCKETS`.
 pub const fn arbiter_bucket_index(address: u64) -> usize {
-    (((address >> 2) ^ (address >> 14) ^ (address >> 26)) as usize) & (ARBITER_BUCKETS - 1)
+    (address.wrapping_mul(ARBITER_BUCKET_FIB_MULT) >> ARBITER_BUCKET_SHIFT) as usize
 }
 
 /// Allocates a zeroed `[AtomicU32; ARBITER_BUCKETS]` directly on the heap to
@@ -737,6 +747,30 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         for signaler in signalers {
             signaler.join().expect("signaler");
+        }
+    }
+
+    #[test]
+    fn fibonacci_bucket_hash_scatters_adjacent_addresses_across_cache_lines() {
+        use super::{ARBITER_BUCKETS, arbiter_bucket_index};
+        use std::collections::HashSet;
+
+        for addr in [0u64, 4, 8, 0x1000, 0x1004, 0x7FFF_FFFF_FFFC, u64::MAX] {
+            assert!(arbiter_bucket_index(addr) < ARBITER_BUCKETS);
+        }
+
+        // 16 `AtomicU32` buckets occupy one 64-byte cache line (`bucket / 16`).
+        // Adjacent 4-, 8-, 64-, and 4096-byte guest sync words must scatter
+        // across 16 distinct cache lines to eliminate false sharing.
+        for stride in [4u64, 8, 64, 4096] {
+            let lines: HashSet<usize> = (0..16u64)
+                .map(|i| arbiter_bucket_index(0x1000 + stride * i) / 16)
+                .collect();
+            assert_eq!(
+                lines.len(),
+                16,
+                "stride {stride} should scatter 16 adjacent addresses across 16 cache lines"
+            );
         }
     }
 }

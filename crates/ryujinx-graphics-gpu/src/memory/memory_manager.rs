@@ -217,6 +217,83 @@ impl<T: PhysicalMemoryOps + ?Sized> PhysicalMemoryOps for Arc<T> {
 /// Callback invoked when GPU virtual memory is unmapped.
 pub type UnmapHandler = Box<dyn Fn(&mut UnmapEventArgs) + Send + Sync>;
 
+/// Callback invoked during GPU virtual memory `map`/`unmap` with the previously
+/// mapped physical regions collected in the same single PTE pass (`None` when
+/// every page in the range was already unmapped).
+pub(crate) type UnmapRegionHandler =
+    Box<dyn Fn(&mut UnmapEventArgs, Option<MultiRange>) + Send + Sync>;
+
+/// Single-pass builder coalescing physical ranges encountered while scanning or
+/// clearing GPU PTEs.
+struct PhysicalRegionBuilder {
+    region_start: u64,
+    region_size: u64,
+    regions: Vec<MemoryRange>,
+    any_mapped: bool,
+}
+
+impl PhysicalRegionBuilder {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            region_start: PTE_UNMAPPED,
+            region_size: 0,
+            regions: Vec::new(),
+            any_mapped: false,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, curr_pa: u64, step: u64) {
+        if step == 0 {
+            return;
+        }
+        if curr_pa != PTE_UNMAPPED {
+            self.any_mapped = true;
+        }
+        if self.region_size == 0 {
+            self.region_start = curr_pa;
+            self.region_size = step;
+        } else {
+            let contiguous = (self.region_start == PTE_UNMAPPED && curr_pa == PTE_UNMAPPED)
+                || (self.region_start != PTE_UNMAPPED
+                    && curr_pa != PTE_UNMAPPED
+                    && self.region_start.checked_add(self.region_size) == Some(curr_pa));
+            if contiguous {
+                self.region_size += step;
+            } else {
+                self.regions
+                    .push(MemoryRange::new(self.region_start, self.region_size));
+                self.region_start = curr_pa;
+                self.region_size = step;
+            }
+        }
+    }
+
+    #[inline]
+    fn push_pte(&mut self, pte: u64, page_off: u64, step: u64) {
+        let curr_pa = if pte == PTE_UNMAPPED {
+            PTE_UNMAPPED
+        } else {
+            unpack_pa_from_pte(pte) + page_off
+        };
+        self.push(curr_pa, step);
+    }
+
+    #[inline]
+    fn finish_if_mapped(mut self) -> Option<MultiRange> {
+        if !self.any_mapped {
+            return None;
+        }
+        if self.regions.is_empty() {
+            return Some(MultiRange::single(self.region_start, self.region_size));
+        }
+        self.regions
+            .push(MemoryRange::new(self.region_start, self.region_size));
+        Some(MultiRange::new(self.regions))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // MemoryManager
 // ---------------------------------------------------------------------------
@@ -247,6 +324,11 @@ pub struct MemoryManager {
     map_lock: parking_lot::Mutex<()>,
     /// Event handlers for memory unmap notifications.
     unmap_handlers: parking_lot::Mutex<Vec<UnmapHandler>>,
+    /// Single-pass region-collecting unmap handlers notified with the previous
+    /// mapped physical regions gathered in the same PTE loop.
+    unmap_region_handlers: parking_lot::Mutex<Vec<UnmapRegionHandler>>,
+    /// Lock-free fast flag indicating `unmap_region_handlers` is non-empty.
+    has_unmap_region_handlers: std::sync::atomic::AtomicBool,
     /// Counter events and unified pending writebacks cache, keyed by GPU VA.
     counter_cache: super::counter_cache::CounterCache,
     /// Monotonic counter incremented on every GPU page-table `map`/`unmap` so
@@ -280,6 +362,8 @@ impl MemoryManager {
             page_table,
             map_lock: parking_lot::Mutex::new(()),
             unmap_handlers: parking_lot::Mutex::new(Vec::new()),
+            unmap_region_handlers: parking_lot::Mutex::new(Vec::new()),
+            has_unmap_region_handlers: std::sync::atomic::AtomicBool::new(false),
             counter_cache: super::counter_cache::CounterCache::new(),
             remap_generation: AtomicU64::new(0),
             l0_generations,
@@ -360,6 +444,14 @@ impl MemoryManager {
     /// Registers an unmap event handler.
     pub fn add_unmap_handler(&self, handler: UnmapHandler) {
         self.unmap_handlers.lock().push(handler);
+    }
+
+    /// Registers an internal unmap handler receiving previously mapped physical
+    /// regions gathered during the single PTE clear/remap pass.
+    pub(crate) fn add_unmap_regions_handler(&self, handler: UnmapRegionHandler) {
+        self.unmap_region_handlers.lock().push(handler);
+        self.has_unmap_region_handlers
+            .store(true, Ordering::Release);
     }
 
     /// Returns a reference to the physical memory backing.
@@ -1068,10 +1160,15 @@ impl MemoryManager {
     pub fn map(&self, pa: u64, va: u64, size: u64, kind: PteKind) {
         let _guard = self.map_lock.lock();
         let mut e = UnmapEventArgs::new(va, size);
-        for handler in self.unmap_handlers.lock().iter() {
-            handler(&mut e);
+        {
+            let handlers = self.unmap_handlers.lock();
+            for handler in handlers.iter() {
+                handler(&mut e);
+            }
         }
 
+        let collect_old = self.has_unmap_region_handlers.load(Ordering::Acquire);
+        let mut old_builder = PhysicalRegionBuilder::new();
         let mut offset = 0u64;
         while offset < size {
             let cur_va = va.wrapping_add(offset);
@@ -1087,27 +1184,58 @@ impl MemoryManager {
                     .collect()
             });
             let mut cur_pa = pa.wrapping_add(offset);
-            for entry in &table[l1_start..l1_end] {
-                entry.store(pack_pte(cur_pa, kind), Ordering::Release);
-                cur_pa = cur_pa.wrapping_add(PAGE_SIZE);
+            if collect_old {
+                let mut rem_bytes = size - offset;
+                for entry in &table[l1_start..l1_end] {
+                    let step = rem_bytes.min(PAGE_SIZE);
+                    rem_bytes -= step;
+                    let old_pte = entry.load(Ordering::Relaxed);
+                    old_builder.push_pte(old_pte, 0, step);
+                    entry.store(pack_pte(cur_pa, kind), Ordering::Release);
+                    cur_pa = cur_pa.wrapping_add(PAGE_SIZE);
+                }
+            } else {
+                for entry in &table[l1_start..l1_end] {
+                    entry.store(pack_pte(cur_pa, kind), Ordering::Release);
+                    cur_pa = cur_pa.wrapping_add(PAGE_SIZE);
+                }
             }
             self.l0_generations[l0].fetch_add(1, Ordering::Release);
             offset = offset.saturating_add((chunk_pages as u64) * PAGE_SIZE);
+        }
+        if collect_old {
+            let mut old_mapped = old_builder.finish_if_mapped();
+            let handlers = self.unmap_region_handlers.lock();
+            let count = handlers.len();
+            for (idx, handler) in handlers.iter().enumerate() {
+                let arg = if idx + 1 == count {
+                    old_mapped.take()
+                } else {
+                    old_mapped.clone()
+                };
+                handler(&mut e, arg);
+            }
         }
         self.remap_generation.fetch_add(1, Ordering::Release);
 
         run_remap_actions(e);
     }
 
-    /// Unmaps a range of GPU virtual addresses. Serialized like
-    /// [`map`](Self::map).
+    /// Unmaps a range of GPU virtual addresses in a single PTE pass. Serialized
+    /// like [`map`](Self::map).
     pub fn unmap(&self, va: u64, size: u64) {
         let _guard = self.map_lock.lock();
         let mut e = UnmapEventArgs::new(va, size);
-        for handler in self.unmap_handlers.lock().iter() {
-            handler(&mut e);
+        {
+            let handlers = self.unmap_handlers.lock();
+            for handler in handlers.iter() {
+                handler(&mut e);
+            }
         }
 
+        let collect_old = self.has_unmap_region_handlers.load(Ordering::Acquire);
+        let mut old_builder = PhysicalRegionBuilder::new();
+        let mut any_cleared = false;
         let mut offset = 0u64;
         while offset < size {
             let cur_va = va.wrapping_add(offset);
@@ -1117,15 +1245,54 @@ impl MemoryManager {
             let rem_pages = (size - offset).div_ceil(PAGE_SIZE);
             let chunk_pages = rem_pages.min(l0_rem_pages as u64) as usize;
             let l1_end = l1_start + chunk_pages;
+            let chunk_bytes = ((chunk_pages as u64) * PAGE_SIZE).min(size - offset);
             if let Some(table) = self.page_table[l0].get() {
-                for entry in &table[l1_start..l1_end] {
-                    entry.store(PTE_UNMAPPED, Ordering::Release);
+                let mut l0_cleared = false;
+                if collect_old {
+                    let mut rem_bytes = chunk_bytes;
+                    for entry in &table[l1_start..l1_end] {
+                        let step = rem_bytes.min(PAGE_SIZE);
+                        rem_bytes -= step;
+                        let old_pte = entry.load(Ordering::Relaxed);
+                        if old_pte != PTE_UNMAPPED {
+                            entry.store(PTE_UNMAPPED, Ordering::Release);
+                            l0_cleared = true;
+                        }
+                        old_builder.push_pte(old_pte, 0, step);
+                    }
+                } else {
+                    for entry in &table[l1_start..l1_end] {
+                        if entry.load(Ordering::Relaxed) != PTE_UNMAPPED {
+                            entry.store(PTE_UNMAPPED, Ordering::Release);
+                            l0_cleared = true;
+                        }
+                    }
                 }
-                self.l0_generations[l0].fetch_add(1, Ordering::Release);
+                if l0_cleared {
+                    self.l0_generations[l0].fetch_add(1, Ordering::Release);
+                    any_cleared = true;
+                }
+            } else if collect_old {
+                old_builder.push(PTE_UNMAPPED, chunk_bytes);
             }
             offset = offset.saturating_add((chunk_pages as u64) * PAGE_SIZE);
         }
-        self.remap_generation.fetch_add(1, Ordering::Release);
+        if collect_old {
+            let mut old_mapped = old_builder.finish_if_mapped();
+            let handlers = self.unmap_region_handlers.lock();
+            let count = handlers.len();
+            for (idx, handler) in handlers.iter().enumerate() {
+                let arg = if idx + 1 == count {
+                    old_mapped.take()
+                } else {
+                    old_mapped.clone()
+                };
+                handler(&mut e, arg);
+            }
+        }
+        if any_cleared {
+            self.remap_generation.fetch_add(1, Ordering::Release);
+        }
 
         run_remap_actions(e);
     }
@@ -2881,5 +3048,46 @@ mod tests {
             );
             assert_eq!(mm.l0_generation(l0), 0);
         }
+    }
+
+    #[test]
+    fn single_pass_unmap_collects_regions_and_skips_empty_gen_bumps() {
+        use std::sync::Arc;
+
+        let mm = make_mm(0x10000);
+        let observed: Arc<parking_lot::Mutex<Vec<Option<MultiRange>>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let obs_clone = Arc::clone(&observed);
+        mm.add_unmap_regions_handler(Box::new(move |_e, regions| {
+            obs_clone.lock().push(regions);
+        }));
+
+        // Mapping into empty space reports `None` old regions.
+        mm.map(0x2000, 0x1000, PAGE_SIZE * 2, PteKind::Pitch);
+        assert_eq!(observed.lock().len(), 1);
+        assert!(observed.lock()[0].is_none());
+
+        // Single-pass unmap clears PTEs, bumps `remap_generation`, and reports
+        // the exact previously mapped `[0x2000..0x4000)` span.
+        let gen_before = mm.remap_generation();
+        let l0_before = mm.l0_generation(0);
+        mm.unmap(0x1000, PAGE_SIZE * 2);
+        assert!(mm.remap_generation() > gen_before);
+        assert!(mm.l0_generation(0) > l0_before);
+        assert_eq!(mm.translate(0x1000), PTE_UNMAPPED);
+        assert_eq!(mm.translate(0x2000), PTE_UNMAPPED);
+        assert_eq!(
+            observed.lock()[1],
+            Some(MultiRange::single(0x2000, PAGE_SIZE * 2))
+        );
+
+        // Unmapping an already-unmapped range in an allocated L0 table reports
+        // `None` and avoids redundant `l0_generations` / `remap_generation` bumps.
+        let gen_after = mm.remap_generation();
+        let l0_after = mm.l0_generation(0);
+        mm.unmap(0x1000, PAGE_SIZE * 2);
+        assert_eq!(mm.remap_generation(), gen_after);
+        assert_eq!(mm.l0_generation(0), l0_after);
+        assert!(observed.lock()[2].is_none());
     }
 }

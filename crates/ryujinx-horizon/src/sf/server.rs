@@ -22,8 +22,9 @@ use super::event::ServiceEvent;
 use super::hipc::{HipcMessage, HipcStaticDescriptor};
 use super::memory::ServiceMemory;
 use super::service::{
-    ConcurrentIpcService, DispatchError, IpcService, RequestMemory, ServiceContext, ServiceReply,
-    dispatch_parsed, dispatch_parsed_concurrent, encode_reply, encode_reply_parts,
+    ConcurrentIpcService, DispatchError, IpcService, ReplyPacket, RequestMemory, ServiceContext,
+    ServiceReply, dispatch_parsed, dispatch_parsed_concurrent, encode_domain_reply_parts,
+    encode_reply_packet, encode_reply_parts,
 };
 
 /// Factory producing an independent per-session [`IpcService`] instance for
@@ -855,8 +856,9 @@ impl Default for ServerManager {
 /// output) that the CPU<->service bridge copies in separately.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ProcessReply {
-    /// The encoded HIPC reply packet (for the thread's IPC message buffer).
-    pub reply: Vec<u8>,
+    /// The encoded HIPC reply packet (for the thread's IPC message buffer),
+    /// stored inline up to 256 bytes to avoid per-IPC heap allocations.
+    pub reply: ReplyPacket,
     /// Bytes to copy into the request's first receive buffer (empty for the
     /// common case of a command with no out buffer).
     pub recv_data: Vec<u8>,
@@ -882,7 +884,7 @@ pub struct ProcessReply {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TimeoutReply {
     /// Replaces [`ProcessReply::reply`].
-    pub reply: Vec<u8>,
+    pub reply: ReplyPacket,
     /// Replaces [`ProcessReply::recv_data`].
     pub recv_data: Vec<u8>,
 }
@@ -890,7 +892,7 @@ pub struct TimeoutReply {
 impl ProcessReply {
     /// A reply with no receive-buffer data (the common case).
     #[must_use]
-    const fn reply_only(reply: Vec<u8>) -> Self {
+    const fn reply_only(reply: ReplyPacket) -> Self {
         Self {
             reply,
             recv_data: Vec::new(),
@@ -1073,7 +1075,7 @@ impl ServerManager {
     /// request, as [`process`](Self::process).
     pub fn process_shared(&self, handle: u32, request: &[u8]) -> Result<Vec<u8>, ServerError> {
         self.process_with_send_buffers_shared(handle, request, Vec::new(), None)
-            .map(|r| r.reply)
+            .map(|r| r.reply.to_vec())
     }
 
     /// Service a request, returning the encoded HIPC reply **and** any
@@ -1195,9 +1197,9 @@ impl ServerManager {
                 released
             };
             drop(released);
-            return Ok(ProcessReply::reply_only(encode_reply(
+            return Ok(ProcessReply::reply_only(encode_reply_packet(
                 message.kind,
-                &ServiceReply::ok(vec![]),
+                &ServiceReply::ok_empty(),
             )));
         }
 
@@ -1321,10 +1323,10 @@ impl ServerManager {
 
         match resolved {
             ResolvedTarget::Direct { target, in_objects } => {
-                let (kind, reply, pending) =
+                let (kind, mut reply, pending) =
                     dispatch_service_cells(&target, &in_objects, message, memory)?;
-                let mut move_handles = reply.move_handles;
-                let mut copy_handles = reply.copy_handles;
+                let mut move_handles = std::mem::take(&mut reply.move_handles);
+                let mut copy_handles = std::mem::take(&mut reply.copy_handles);
                 if !pending.is_empty() {
                     self.registry.write().register_pending_handles(
                         pending,
@@ -1332,7 +1334,7 @@ impl ServerManager {
                         &mut copy_handles,
                     );
                 }
-                let defer_timeout = reply.defer_timeout.map(|timeout| TimeoutReply {
+                let defer_timeout = reply.defer_timeout.take().map(|timeout| TimeoutReply {
                     reply: encode_reply_parts(
                         kind,
                         reply.result,
@@ -1343,15 +1345,16 @@ impl ServerManager {
                     ),
                     recv_data: timeout.recv_data,
                 });
+                let encoded = encode_reply_parts(
+                    kind,
+                    reply.result,
+                    reply.output_bytes(),
+                    copy_handles,
+                    move_handles,
+                    reply_statics,
+                );
                 Ok(ProcessReply {
-                    reply: encode_reply_parts(
-                        kind,
-                        reply.result,
-                        &reply.output,
-                        copy_handles,
-                        move_handles,
-                        reply_statics,
-                    ),
+                    reply: encoded,
                     recv_data: reply.recv_data,
                     inline_recv_data: reply.inline_recv_data,
                     guest_writes: reply.guest_writes,
@@ -1400,8 +1403,9 @@ impl ServerManager {
                 message.kind = kind;
                 let (_, reply, pending) = dispatched?;
 
-                let mut move_handles = reply.move_handles;
-                let mut copy_handles = reply.copy_handles;
+                let mut reply = reply;
+                let mut move_handles = std::mem::take(&mut reply.move_handles);
+                let mut copy_handles = std::mem::take(&mut reply.copy_handles);
                 let (out_ids, orphaned) = if pending.is_empty() {
                     (Vec::new(), Vec::new())
                 } else {
@@ -1414,7 +1418,7 @@ impl ServerManager {
                 };
                 drop(orphaned);
 
-                let defer_timeout = reply.defer_timeout.map(|timeout| TimeoutReply {
+                let defer_timeout = reply.defer_timeout.take().map(|timeout| TimeoutReply {
                     reply: domain_reply(
                         kind,
                         reply.result,
@@ -1426,16 +1430,17 @@ impl ServerManager {
                     ),
                     recv_data: timeout.recv_data,
                 });
+                let encoded = domain_reply(
+                    kind,
+                    reply.result,
+                    reply.output_bytes(),
+                    &out_ids,
+                    copy_handles,
+                    move_handles,
+                    reply_statics,
+                );
                 Ok(ProcessReply {
-                    reply: domain_reply(
-                        kind,
-                        reply.result,
-                        &reply.output,
-                        &out_ids,
-                        copy_handles,
-                        move_handles,
-                        reply_statics,
-                    ),
+                    reply: encoded,
                     recv_data: reply.recv_data,
                     inline_recv_data: reply.inline_recv_data,
                     guest_writes: reply.guest_writes,
@@ -1478,9 +1483,9 @@ impl ServerManager {
     /// the HIPC message type minus [`TIPC_COMMAND_BASE`] and there is no CMIF
     /// (`SFCI`) header, the request args follow the headers directly. Older callers
     /// (and the in-tree tests) use CMIF (type 4). Detect by the message type.
-    fn process_sm_shared(&self, msg: &HipcMessage) -> Result<Vec<u8>, ServerError> {
+    fn process_sm_shared(&self, msg: &HipcMessage) -> Result<ReplyPacket, ServerError> {
         if msg.kind == HIPC_CLOSE_COMMAND {
-            return Ok(encode_reply(msg.kind, &ServiceReply::ok(vec![])));
+            return Ok(encode_reply_packet(msg.kind, &ServiceReply::ok_empty()));
         }
         if is_control_request(msg.kind) {
             return Ok(self.process_control_shared(SM_HANDLE, msg));
@@ -1492,20 +1497,21 @@ impl ServerManager {
         let header = CmifInHeader::parse(&msg.raw_data).map_err(DispatchError::from)?;
         let input = &msg.raw_data[super::cmif::CMIF_HEADER_SIZE..];
 
-        let reply = match header.command_id {
-            sm_cmd::REGISTER_CLIENT => ServiceReply::ok(vec![]),
+        let mut reply = match header.command_id {
+            sm_cmd::REGISTER_CLIENT => ServiceReply::ok_empty(),
             sm_cmd::GET_SERVICE_HANDLE => self.sm_get_service_shared(input),
             _ => ServiceReply::err(ResultModule::SM_UNKNOWN_COMMAND),
         };
 
-        let response_raw = super::cmif::build_response(reply.result, &reply.output);
-        Ok(HipcMessage {
-            kind: msg.kind,
-            raw_data: response_raw,
-            move_handles: reply.move_handles,
-            ..HipcMessage::default()
-        }
-        .encode())
+        let move_handles = std::mem::take(&mut reply.move_handles);
+        Ok(encode_reply_parts(
+            msg.kind,
+            reply.result,
+            reply.output_bytes(),
+            Vec::new(),
+            move_handles,
+            Vec::new(),
+        ))
     }
 
     /// Resolve a `GetServiceHandle` for the 8-byte service name in `input`,
@@ -1531,24 +1537,25 @@ impl ServerManager {
     /// is `msg.kind - TIPC_COMMAND_BASE`; the response is a HIPC message of type 0
     /// whose data begins with the result code, with any session handle returned as
     /// a move handle.
-    fn process_sm_tipc_shared(&self, msg: &HipcMessage) -> Vec<u8> {
+    fn process_sm_tipc_shared(&self, msg: &HipcMessage) -> ReplyPacket {
         let reply = match u32::from(msg.kind - TIPC_COMMAND_BASE) {
             // RegisterClient/Initialize: the client just registers (its pid arrives
             // via the special header); acknowledge with success.
-            sm_cmd::REGISTER_CLIENT => ServiceReply::ok(vec![]),
+            sm_cmd::REGISTER_CLIENT => ServiceReply::ok_empty(),
             sm_cmd::GET_SERVICE_HANDLE => self.sm_get_service_shared(&msg.raw_data),
             _ => ServiceReply::err(ResultModule::SM_UNKNOWN_COMMAND),
         };
 
         // TIPC response: type 0, the result code as the leading data word, then any
         // move handle.
-        HipcMessage {
-            kind: 0,
-            raw_data: reply.result.to_le_bytes().to_vec(),
-            move_handles: reply.move_handles,
-            ..HipcMessage::default()
-        }
-        .encode()
+        encode_reply_parts(
+            TIPC_COMMAND_BASE,
+            reply.result,
+            &[],
+            Vec::new(),
+            reply.move_handles,
+            Vec::new(),
+        )
     }
 
     /// Service a framework **Control** (session-management) request -- the
@@ -1561,18 +1568,18 @@ impl ServerManager {
     /// `UnknownCommandType` until a booted guest needs them. The reply echoes the
     /// request's `kind` so the CMIF response stays 16-byte aligned, as the client
     /// expects for the request it sent.
-    fn process_control_shared(&self, handle: u32, message: &HipcMessage) -> Vec<u8> {
+    fn process_control_shared(&self, handle: u32, message: &HipcMessage) -> ReplyPacket {
         let Ok(header) = CmifInHeader::parse(&message.raw_data) else {
-            return encode_reply(
+            return encode_reply_packet(
                 message.kind,
                 &ServiceReply::err(ResultModule::HIPC_INVALID_CMIF_REQUEST),
             );
         };
         let input = &message.raw_data[super::cmif::CMIF_HEADER_SIZE..];
         match header.command_id {
-            control_cmd::QUERY_POINTER_BUFFER_SIZE => encode_reply(
+            control_cmd::QUERY_POINTER_BUFFER_SIZE => encode_reply_packet(
                 message.kind,
-                &ServiceReply::ok(POINTER_BUFFER_SIZE.to_le_bytes().to_vec()),
+                &ServiceReply::ok_inline(&POINTER_BUFFER_SIZE.to_le_bytes()),
             ),
             control_cmd::CONVERT_CURRENT_OBJECT_TO_DOMAIN => {
                 self.convert_to_domain_shared(handle, message.kind)
@@ -1585,7 +1592,7 @@ impl ServerManager {
             control_cmd::CLONE_CURRENT_OBJECT | control_cmd::CLONE_CURRENT_OBJECT_EX => {
                 self.clone_session_shared(handle, message.kind)
             }
-            _ => encode_reply(
+            _ => encode_reply_packet(
                 message.kind,
                 &ServiceReply::err(ResultModule::HIPC_UNKNOWN_COMMAND_TYPE),
             ),
@@ -1596,9 +1603,9 @@ impl ServerManager {
     /// `object_id` from a domain session and return a fresh standalone session
     /// handle to the same refcounted object as a move handle. Mirrors C#
     /// `HipcManager.CopyFromCurrentDomain`.
-    fn copy_from_domain_shared(&self, handle: u32, kind: u16, input: &[u8]) -> Vec<u8> {
+    fn copy_from_domain_shared(&self, handle: u32, kind: u16, input: &[u8]) -> ReplyPacket {
         if input.len() < 4 {
-            return encode_reply(
+            return encode_reply_packet(
                 kind,
                 &ServiceReply::err(ResultModule::HIPC_INVALID_CMIF_REQUEST),
             );
@@ -1607,7 +1614,7 @@ impl ServerManager {
         let new_handle = {
             let mut reg = self.registry.write();
             let Some(SessionRef::Domain(domain_id)) = reg.sessions.get(&handle).copied() else {
-                return encode_reply(
+                return encode_reply_packet(
                     kind,
                     &ServiceReply::err(ResultModule::HIPC_TARGET_NOT_DOMAIN),
                 );
@@ -1617,7 +1624,7 @@ impl ServerManager {
                 .get(&domain_id)
                 .and_then(|slot| slot.value.objects.get(&object_id).copied());
             let Some(target) = target else {
-                return encode_reply(
+                return encode_reply_packet(
                     kind,
                     &ServiceReply::err(ResultModule::HIPC_DOMAIN_OBJECT_NOT_FOUND),
                 );
@@ -1633,7 +1640,7 @@ impl ServerManager {
             reg.sessions.insert(new_handle, new_ref);
             new_handle
         };
-        encode_reply(
+        encode_reply_packet(
             kind,
             &ServiceReply {
                 result: 0,
@@ -1648,11 +1655,11 @@ impl ServerManager {
     /// *move* handle in the reply), incrementing its reference count so closing
     /// either handle never dangles the other. Mirrors C#
     /// `HipcManager.CloneCurrentObject`.
-    fn clone_session_shared(&self, handle: u32, kind: u16) -> Vec<u8> {
+    fn clone_session_shared(&self, handle: u32, kind: u16) -> ReplyPacket {
         let clone_handle = {
             let mut reg = self.registry.write();
             let Some(session_ref) = reg.sessions.get(&handle).copied() else {
-                return encode_reply(
+                return encode_reply_packet(
                     kind,
                     &ServiceReply::err(ResultModule::HIPC_DOMAIN_OBJECT_NOT_FOUND),
                 );
@@ -1666,7 +1673,7 @@ impl ServerManager {
             reg.sessions.insert(clone_handle, session_ref);
             clone_handle
         };
-        encode_reply(
+        encode_reply_packet(
             kind,
             &ServiceReply {
                 result: 0,
@@ -1679,11 +1686,11 @@ impl ServerManager {
     /// Service `ConvertCurrentObjectToDomain`: promote the session at `handle` to
     /// a domain whose object id 1 is the object the handle currently refers to
     /// (a named service or a refcounted object slot), and return that id.
-    fn convert_to_domain_shared(&self, handle: u32, kind: u16) -> Vec<u8> {
+    fn convert_to_domain_shared(&self, handle: u32, kind: u16) -> ReplyPacket {
         {
             let mut reg = self.registry.write();
             let Some(current) = reg.sessions.get(&handle).copied() else {
-                return encode_reply(
+                return encode_reply_packet(
                     kind,
                     &ServiceReply::err(ResultModule::HIPC_UNKNOWN_COMMAND_TYPE),
                 );
@@ -1693,7 +1700,7 @@ impl ServerManager {
                 SessionRef::Object(slot_id) => DomainObject::Object(slot_id),
                 // Already a domain: nothing to convert.
                 SessionRef::Domain(_) => {
-                    return encode_reply(
+                    return encode_reply_packet(
                         kind,
                         &ServiceReply::err(ResultModule::HIPC_UNKNOWN_COMMAND_TYPE),
                     );
@@ -1705,7 +1712,7 @@ impl ServerManager {
             reg.sessions.insert(handle, SessionRef::Domain(domain_id));
         }
         // The reserved object id (always 1) is the reply's i32 output.
-        encode_reply(kind, &ServiceReply::ok(1i32.to_le_bytes().to_vec()))
+        encode_reply_packet(kind, &ServiceReply::ok_inline(&1i32.to_le_bytes()))
     }
 }
 
@@ -1767,28 +1774,16 @@ fn domain_reply(
     copy_handles: Vec<u32>,
     move_handles: Vec<u32>,
     send_statics: Vec<HipcStaticDescriptor>,
-) -> Vec<u8> {
-    let mut raw = Vec::with_capacity(DOMAIN_HEADER_SIZE + output.len() + out_ids.len() * 4);
-    // CmifDomainOutHeader: the out-object count, then padding to 16 bytes.
-    raw.extend_from_slice(
-        &u32::try_from(out_ids.len())
-            .unwrap_or_default()
-            .to_le_bytes(),
-    );
-    raw.resize(DOMAIN_HEADER_SIZE, 0);
-    raw.extend_from_slice(&super::cmif::build_response(result, output));
-    for id in out_ids {
-        raw.extend_from_slice(&id.to_le_bytes());
-    }
-    HipcMessage {
+) -> ReplyPacket {
+    encode_domain_reply_parts(
         kind,
-        raw_data: raw,
-        send_statics,
+        result,
+        output,
+        out_ids,
         copy_handles,
         move_handles,
-        ..HipcMessage::default()
-    }
-    .encode()
+        send_statics,
+    )
 }
 
 /// A small set of result codes used by the server manager.

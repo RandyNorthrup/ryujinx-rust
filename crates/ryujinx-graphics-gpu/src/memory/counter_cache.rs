@@ -86,6 +86,10 @@ struct PendingWriteEntry {
     /// `None` marks a cancelled or unmapped tombstone compacted on the next sweep.
     event: Option<Arc<dyn CounterEvent>>,
     meta: CounterWritebackMeta,
+    /// `true` iff `CounterCacheInner::map[gpu_va]` currently points to this
+    /// exact FIFO entry, allowing Phase-1/Phase-2 drains to perform one direct
+    /// `map.remove(&gpu_va)` instead of `map.entry()` + variant match.
+    still_in_map: bool,
 }
 
 /// Value stored in [`CounterCacheInner::map`].
@@ -178,6 +182,7 @@ impl KindFifo {
             gpu_va,
             event: Some(event),
             meta,
+            still_in_map: true,
         });
         self.pending += 1;
         seq
@@ -186,6 +191,7 @@ impl KindFifo {
     #[inline]
     fn take_slot_event(&mut self, slot_idx: usize) -> Option<Arc<dyn CounterEvent>> {
         let entry = self.deque.get_mut(slot_idx)?;
+        entry.still_in_map = false;
         let ev = entry.event.take()?;
         self.pending = self.pending.saturating_sub(1);
         Some(ev)
@@ -270,22 +276,6 @@ impl CounterCacheInner {
         } else {
             COUNTER_KIND_OTHER as usize
         }
-    }
-
-    /// Removes the map entry for `gpu_va` if it still points to
-    /// `Pending { kind, seq }`.
-    #[inline]
-    fn remove_pending_map_entry(&mut self, gpu_va: u64, kind: u8, seq: u64) -> bool {
-        if let Entry::Occupied(occ) = self.map.entry(gpu_va) {
-            if matches!(
-                occ.get(),
-                CounterEntry::Pending { kind: k, seq: s } if *k == kind && *s == seq
-            ) {
-                occ.remove();
-                return true;
-            }
-        }
-        false
     }
 
     /// Compacts `fifos[kind_idx]` if empty or sparse (`> 4x + 256` tombstones).
@@ -1067,8 +1057,6 @@ impl CounterCache {
                 }
                 continue;
             }
-            let kind_u8 = k as u8;
-
             // Phase 1: O(1) front pop for resolved entries and leading tombstones.
             while let Some(front) = inner.fifos[k].deque.front() {
                 if front.event.is_none() {
@@ -1079,7 +1067,6 @@ impl CounterCache {
                 if !poll_pending_writeback(front, ready) {
                     break;
                 }
-                let seq = inner.fifos[k].head_seq;
                 if let Some(mut popped) = inner.fifos[k].deque.pop_front() {
                     inner.fifos[k].head_seq += 1;
                     inner.fifos[k].pending = inner.fifos[k].pending.saturating_sub(1);
@@ -1087,7 +1074,7 @@ impl CounterCache {
                     if let Some(ev) = popped.event.take() {
                         to_drop.push(ev);
                     }
-                    if inner.remove_pending_map_entry(popped.gpu_va, kind_u8, seq) {
+                    if popped.still_in_map && inner.map.remove(&popped.gpu_va).is_some() {
                         self.clear_bloom_va(&mut inner.bloom_counts, popped.gpu_va);
                         removed_events += 1;
                     }
@@ -1107,12 +1094,12 @@ impl CounterCache {
                         continue;
                     }
                     let gpu_va = inner.fifos[k].deque[offset].gpu_va;
-                    let seq = inner.fifos[k].head_seq + offset as u64;
+                    let was_in_map = inner.fifos[k].deque[offset].still_in_map;
                     if let Some(ev) = inner.fifos[k].take_slot_event(offset) {
                         to_drop.push(ev);
                         inner.pending_writebacks -= 1;
                     }
-                    if inner.remove_pending_map_entry(gpu_va, kind_u8, seq) {
+                    if was_in_map && inner.map.remove(&gpu_va).is_some() {
                         self.clear_bloom_va(&mut inner.bloom_counts, gpu_va);
                         removed_events += 1;
                     }

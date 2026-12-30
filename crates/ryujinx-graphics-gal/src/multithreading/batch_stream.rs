@@ -702,6 +702,193 @@ fn with_sparse_refs<T>(items: &[(i32, Arc<T>)], f: impl FnOnce(&[(i32, &T)])) {
     }
 }
 
+/// Kind of contiguous or overlapping same-buffer upload coalesced by
+/// `CommandBatch::execute`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoalesceUploadKind {
+    UboInline,
+    Engine,
+}
+
+impl CoalesceUploadKind {
+    #[inline]
+    fn peek<R: BackendRenderer + 'static>(
+        self,
+        cmd: Option<&RenderCmd<R>>,
+        target_buf: BufferHandle,
+    ) -> Option<(i32, ArenaSlice)> {
+        match (self, cmd) {
+            (
+                Self::UboInline,
+                Some(&RenderCmd::SetBufferDataUboInline {
+                    buffer,
+                    offset,
+                    bytes,
+                }),
+            )
+            | (
+                Self::Engine,
+                Some(&RenderCmd::SetBufferDataEngine {
+                    buffer,
+                    offset,
+                    bytes,
+                }),
+            ) if buffer == target_buf => Some((offset, bytes)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn dispatch<R: BackendRenderer + 'static>(
+        self,
+        r: &R,
+        buffer: BufferHandle,
+        offset: i32,
+        data: &[u8],
+    ) {
+        match self {
+            Self::UboInline => r.set_buffer_data_ubo_inline(buffer, offset, data),
+            Self::Engine => r.set_buffer_data_engine(buffer, offset, data),
+        }
+    }
+}
+
+/// Merge touching or overlapping consecutive same-buffer uploads in exact stream
+/// order into a bounded stack scratch buffer so later writes overwrite earlier
+/// ones without crossing any intervening command or gap.
+#[inline(never)]
+fn coalesce_overlapping_upload<R: BackendRenderer + 'static>(
+    arena_bytes: &[u8],
+    iter: &mut std::iter::Peekable<std::vec::Drain<'_, RenderCmd<R>>>,
+    r: &R,
+    kind: CoalesceUploadKind,
+    first: (BufferHandle, usize, &[u8]),
+) {
+    const MAX_OVERLAP_STACK_BYTES: usize = 4_096;
+    let (buffer, first_off, first_slice) = first;
+    let mut scratch = [0u8; MAX_OVERLAP_STACK_BYTES];
+    let mut cur_off = first_off;
+    let mut cur_len = first_slice.len();
+    scratch[..cur_len].copy_from_slice(first_slice);
+
+    while let Some((next_off_i32, next_bytes)) = kind.peek(iter.peek(), buffer) {
+        let Ok(next_off) = usize::try_from(next_off_i32) else {
+            break;
+        };
+        let next_len = next_bytes.len as usize;
+        if next_len == 0 {
+            break;
+        }
+        let Some(next_end) = next_off.checked_add(next_len) else {
+            break;
+        };
+        let cur_end = cur_off + cur_len;
+        if next_off > cur_end || next_end < cur_off {
+            break;
+        }
+        let union_start = cur_off.min(next_off);
+        let union_end = cur_end.max(next_end);
+        let union_len = union_end - union_start;
+        if union_len > MAX_OVERLAP_STACK_BYTES || i32::try_from(union_start).is_err() {
+            break;
+        }
+        let _ = iter.next();
+        if union_start < cur_off {
+            let shift = cur_off - union_start;
+            scratch.copy_within(0..cur_len, shift);
+            cur_off = union_start;
+        }
+        let rel = next_off - cur_off;
+        scratch[rel..rel + next_len].copy_from_slice(&arena_bytes[next_bytes.range()]);
+        cur_len = union_len;
+    }
+    let dst_off = i32::try_from(cur_off).unwrap_or(0);
+    kind.dispatch(r, buffer, dst_off, &scratch[..cur_len]);
+}
+
+/// Coalesce consecutive same-buffer `SetBufferDataUboInline` or
+/// `SetBufferDataEngine` commands with zero copies when contiguous in both the
+/// destination buffer and byte arena (or when a later write completely
+/// supersedes the earlier one), falling back to bounded stack merging for
+/// touching/overlapping ranges.
+fn coalesce_and_dispatch_upload<R: BackendRenderer + 'static>(
+    arena_bytes: &[u8],
+    iter: &mut std::iter::Peekable<std::vec::Drain<'_, RenderCmd<R>>>,
+    r: &R,
+    kind: CoalesceUploadKind,
+    first: (BufferHandle, i32, ArenaSlice),
+) {
+    const MAX_CONTIG_BYTES: usize = 65_536;
+    const MAX_OVERLAP_STACK_BYTES: usize = 4_096;
+    let (buffer, offset, bytes) = first;
+    let Ok(mut cur_off) = usize::try_from(offset) else {
+        kind.dispatch(r, buffer, offset, &arena_bytes[bytes.range()]);
+        return;
+    };
+    let mut cur_len = bytes.len as usize;
+    if cur_len == 0 {
+        kind.dispatch(r, buffer, offset, &arena_bytes[bytes.range()]);
+        return;
+    }
+    let mut bytes_start = bytes.start as usize;
+    let mut cur_end = cur_off.saturating_add(cur_len);
+
+    while let Some((next_off_i32, next_bytes)) = kind.peek(iter.peek(), buffer) {
+        let Ok(next_off) = usize::try_from(next_off_i32) else {
+            break;
+        };
+        let next_len = next_bytes.len as usize;
+        if next_len == 0 {
+            break;
+        }
+        let Some(next_end) = next_off.checked_add(next_len) else {
+            break;
+        };
+        let bytes_end = bytes_start + cur_len;
+        if next_off == cur_end
+            && next_bytes.start as usize == bytes_end
+            && cur_len.saturating_add(next_len) <= MAX_CONTIG_BYTES
+        {
+            let _ = iter.next();
+            cur_len += next_len;
+            cur_end = next_end;
+            continue;
+        }
+        if next_off <= cur_off && next_end >= cur_end {
+            let _ = iter.next();
+            cur_off = next_off;
+            cur_len = next_len;
+            cur_end = next_end;
+            bytes_start = next_bytes.start as usize;
+            continue;
+        }
+        let union_start = cur_off.min(next_off);
+        let union_end = cur_end.max(next_end);
+        if next_off <= cur_end
+            && next_end >= cur_off
+            && union_end.saturating_sub(union_start) <= MAX_OVERLAP_STACK_BYTES
+            && i32::try_from(union_start).is_ok()
+        {
+            coalesce_overlapping_upload(
+                arena_bytes,
+                iter,
+                r,
+                kind,
+                (buffer, cur_off, &arena_bytes[bytes_start..bytes_end]),
+            );
+            return;
+        }
+        break;
+    }
+    let dst_off = i32::try_from(cur_off).unwrap_or(offset);
+    kind.dispatch(
+        r,
+        buffer,
+        dst_off,
+        &arena_bytes[bytes_start..bytes_start + cur_len],
+    );
+}
+
 /// Invoke `bind` with borrowed references to all of `binds`, in order and without
 /// allocating. More than [`TEXTURE_BINDS_PER_CALL`] take several calls.
 #[allow(clippy::type_complexity)]
@@ -1143,7 +1330,31 @@ impl<R: BackendRenderer + 'static> CommandBatch<R> {
                 r.set_buffer_data_cpu_sync(buffer, offset, first_slice);
                 continue;
             }
-            self.execute_cmd(cmd, r, shared, &mut saw_immediate_mask);
+            match cmd {
+                RenderCmd::SetBufferDataUboInline {
+                    buffer,
+                    offset,
+                    bytes,
+                } => coalesce_and_dispatch_upload(
+                    &self.bytes,
+                    &mut iter,
+                    r,
+                    CoalesceUploadKind::UboInline,
+                    (buffer, offset, bytes),
+                ),
+                RenderCmd::SetBufferDataEngine {
+                    buffer,
+                    offset,
+                    bytes,
+                } => coalesce_and_dispatch_upload(
+                    &self.bytes,
+                    &mut iter,
+                    r,
+                    CoalesceUploadKind::Engine,
+                    (buffer, offset, bytes),
+                ),
+                other => self.execute_cmd(other, r, shared, &mut saw_immediate_mask),
+            }
         }
         shared.flush_immediate_counter(&mut saw_immediate_mask);
         drop(iter);

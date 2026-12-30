@@ -84,7 +84,7 @@ const STRICT_DEFER_SMALL_CB: u32 = 64;
 
 /// Commands that may follow a deferred strict sync before it is submitted even if
 /// that splits the open render pass.
-const STRICT_DEFER_MAX_COMMANDS: u32 = 64;
+const STRICT_DEFER_MAX_COMMANDS: u32 = 256;
 
 /// Longest a strict sync stays deferred while commands keep being recorded.
 const STRICT_DEFER_MAX_TIME: std::time::Duration = std::time::Duration::from_millis(4);
@@ -149,6 +149,11 @@ const PERSISTENT_SSBO_POOL_MAX_SETS: u32 = 4096;
 /// Tighter Set 1 (`SSBO`) persistent pool capacity on `<= 4.5 GiB` discrete GPUs
 /// so 8 pools match [`PERSISTENT_MAX_SSBO_SETS_LOW_VRAM`] (`16_384`).
 const PERSISTENT_SSBO_POOL_MAX_SETS_LOW_VRAM: u32 = 2048;
+
+/// Descriptor sets per Set 2/3 (`Images`) persistent pool on non-low-VRAM GPUs
+/// so 16 pools reach the full [`PERSISTENT_MAX_IMG_SETS`] (`32_768`) budget
+/// without premature cold-set sweeping.
+const PERSISTENT_IMG_POOL_MAX_SETS: u32 = 2048;
 
 /// Storage buffers for each Set 1 that a persistent pool has room for on average. Shaders
 /// of Switch 2 games use 16 to 32 of them (`4096 * 24 = 98_304` descriptors/pool).
@@ -2168,45 +2173,72 @@ pub enum PersistentSetKind {
 }
 
 impl PersistentSetKind {
-    /// Demand-weighted low-VRAM `Images` pool sizing preserving the exact 38,912
-    /// descriptor budget per pool (`1024` sets) while concentrating capacity on
-    /// the requesting layout's descriptor types.
-    fn low_vram_image_pool_sizes(
+    const LOW_VRAM_IMG_DEFAULTS: [(vk::DescriptorType, u32); 6] = [
+        (
+            vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            PERSISTENT_COMBINED_IMG_SAMPLERS_PER_SET_LOW_VRAM,
+        ),
+        (
+            vk::DescriptorType::STORAGE_IMAGE,
+            PERSISTENT_STORAGE_IMAGES_PER_SET,
+        ),
+        (
+            vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+            PERSISTENT_UNIFORM_TEXELS_PER_SET_LOW_VRAM,
+        ),
+        (
+            vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+            PERSISTENT_STORAGE_TEXELS_PER_SET_LOW_VRAM,
+        ),
+        (
+            vk::DescriptorType::SAMPLER,
+            PERSISTENT_SAMPLERS_PER_SET_LOW_VRAM,
+        ),
+        (
+            vk::DescriptorType::SAMPLED_IMAGE,
+            PERSISTENT_SAMPLED_IMAGES_PER_SET_LOW_VRAM,
+        ),
+    ];
+
+    const HIGH_VRAM_IMG_DEFAULTS: [(vk::DescriptorType, u32); 6] = [
+        (
+            vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            PERSISTENT_COMBINED_IMG_SAMPLERS_PER_SET,
+        ),
+        (
+            vk::DescriptorType::STORAGE_IMAGE,
+            PERSISTENT_STORAGE_IMAGES_PER_SET,
+        ),
+        (
+            vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+            PERSISTENT_UNIFORM_TEXELS_PER_SET,
+        ),
+        (
+            vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+            PERSISTENT_STORAGE_TEXELS_PER_SET,
+        ),
+        (vk::DescriptorType::SAMPLER, PERSISTENT_SAMPLERS_PER_SET),
+        (
+            vk::DescriptorType::SAMPLED_IMAGE,
+            PERSISTENT_SAMPLED_IMAGES_PER_SET,
+        ),
+    ];
+
+    /// Demand-weighted `Images` pool sizing preserving the exact per-pool
+    /// descriptor budget (`max_sets * sum(defaults)`) while concentrating
+    /// capacity on the requesting layout's descriptor types and keeping a
+    /// `max_sets / 2` per-type floor for mixed sets.
+    fn weighted_image_pool_sizes(
+        max_sets: u32,
+        defaults: [(vk::DescriptorType, u32); 6],
         min_descriptors: u32,
         required_counts: &[(vk::DescriptorType, u32)],
     ) -> (u32, Vec<vk::DescriptorPoolSize>) {
-        const LOW_VRAM_IMG_DEFAULTS: [(vk::DescriptorType, u32); 6] = [
-            (
-                vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                PERSISTENT_COMBINED_IMG_SAMPLERS_PER_SET_LOW_VRAM,
-            ),
-            (
-                vk::DescriptorType::STORAGE_IMAGE,
-                PERSISTENT_STORAGE_IMAGES_PER_SET,
-            ),
-            (
-                vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
-                PERSISTENT_UNIFORM_TEXELS_PER_SET_LOW_VRAM,
-            ),
-            (
-                vk::DescriptorType::STORAGE_TEXEL_BUFFER,
-                PERSISTENT_STORAGE_TEXELS_PER_SET_LOW_VRAM,
-            ),
-            (
-                vk::DescriptorType::SAMPLER,
-                PERSISTENT_SAMPLERS_PER_SET_LOW_VRAM,
-            ),
-            (
-                vk::DescriptorType::SAMPLED_IMAGE,
-                PERSISTENT_SAMPLED_IMAGES_PER_SET_LOW_VRAM,
-            ),
-        ];
-        let max_sets = POOL_MAX_SETS;
-        let total_per_set: u32 = LOW_VRAM_IMG_DEFAULTS.iter().map(|&(_, c)| c).sum();
+        let total_per_set: u32 = defaults.iter().map(|&(_, c)| c).sum();
         let total_budget = max_sets.saturating_mul(total_per_set);
         let mut reqs = [0u32; 6];
         for &(ty, cnt) in required_counts {
-            if let Some(idx) = LOW_VRAM_IMG_DEFAULTS.iter().position(|&(t, _)| t == ty) {
+            if let Some(idx) = defaults.iter().position(|&(t, _)| t == ty) {
                 reqs[idx] = reqs[idx].saturating_add(cnt);
             }
         }
@@ -2214,13 +2246,13 @@ impl PersistentSetKind {
         let mut counts = [0u32; 6];
         if req_total == 0 {
             let min_floor = min_descriptors.saturating_mul(2).max(1);
-            for (dst, &(_, per_set)) in counts.iter_mut().zip(&LOW_VRAM_IMG_DEFAULTS) {
+            for (dst, &(_, per_set)) in counts.iter_mut().zip(&defaults) {
                 *dst = max_sets.saturating_mul(per_set).max(min_floor);
             }
         } else {
-            // Keep the exact 38,912 descriptor budget per pool while shifting
-            // capacity proportionally toward the requesting layout's descriptor
-            // types and preserving a 512-descriptor floor per type for mixed sets.
+            // Keep the exact descriptor budget per pool while shifting capacity
+            // proportionally toward the requesting layout's descriptor types
+            // and preserving a `max_sets / 2` floor per type for mixed sets.
             let floor = max_sets / 2;
             let distributable = total_budget.saturating_sub(floor.saturating_mul(6));
             let mut assigned = 0u32;
@@ -2244,7 +2276,7 @@ impl PersistentSetKind {
                 }
             }
         }
-        let mut sizes: Vec<vk::DescriptorPoolSize> = LOW_VRAM_IMG_DEFAULTS
+        let mut sizes: Vec<vk::DescriptorPoolSize> = defaults
             .iter()
             .zip(counts)
             .map(|(&(ty, _), descriptor_count)| vk::DescriptorPoolSize {
@@ -2255,7 +2287,7 @@ impl PersistentSetKind {
         for &(ty, cnt) in required_counts {
             if ty != vk::DescriptorType::STORAGE_BUFFER
                 && ty != vk::DescriptorType::UNIFORM_BUFFER
-                && !LOW_VRAM_IMG_DEFAULTS.iter().any(|&(t, _)| t == ty)
+                && !defaults.iter().any(|&(t, _)| t == ty)
             {
                 let needed = cnt.max(1).saturating_mul(2);
                 if let Some(existing) = sizes.iter_mut().find(|p| p.ty == ty) {
@@ -2304,32 +2336,20 @@ impl PersistentSetKind {
             );
         }
         if is_very_low_vram_discrete {
-            return Self::low_vram_image_pool_sizes(min_descriptors, required_counts);
+            Self::weighted_image_pool_sizes(
+                POOL_MAX_SETS,
+                Self::LOW_VRAM_IMG_DEFAULTS,
+                min_descriptors,
+                required_counts,
+            )
+        } else {
+            Self::weighted_image_pool_sizes(
+                PERSISTENT_IMG_POOL_MAX_SETS,
+                Self::HIGH_VRAM_IMG_DEFAULTS,
+                min_descriptors,
+                required_counts,
+            )
         }
-        let (max_sets, mut sizes) =
-            compute_descriptor_pool_sizes(min_descriptors, false, required_counts, false);
-        sizes.retain(|size| {
-            size.ty != vk::DescriptorType::STORAGE_BUFFER
-                && size.ty != vk::DescriptorType::UNIFORM_BUFFER
-        });
-        // A pool is given up as soon as it runs out of any type, no matter how many more
-        // sets it could have.
-        for size in &mut sizes {
-            let per_set = match size.ty {
-                vk::DescriptorType::STORAGE_IMAGE => PERSISTENT_STORAGE_IMAGES_PER_SET,
-                vk::DescriptorType::COMBINED_IMAGE_SAMPLER => {
-                    PERSISTENT_COMBINED_IMG_SAMPLERS_PER_SET
-                }
-                vk::DescriptorType::SAMPLED_IMAGE => PERSISTENT_SAMPLED_IMAGES_PER_SET,
-                vk::DescriptorType::SAMPLER => PERSISTENT_SAMPLERS_PER_SET,
-                vk::DescriptorType::UNIFORM_TEXEL_BUFFER => PERSISTENT_UNIFORM_TEXELS_PER_SET,
-                vk::DescriptorType::STORAGE_TEXEL_BUFFER => PERSISTENT_STORAGE_TEXELS_PER_SET,
-                _ => continue,
-            };
-            let count = max_sets.saturating_mul(per_set);
-            size.descriptor_count = size.descriptor_count.max(count);
-        }
-        (max_sets, sizes)
     }
 }
 
@@ -2337,7 +2357,7 @@ impl PersistentSetKind {
 const PERSISTENT_L1_SLOTS_SSBO: usize = 8192;
 
 /// Number of direct-mapped L1 front-cache slots for Set 2/3 (`Images`) persistent sets.
-const PERSISTENT_L1_SLOTS_IMG: usize = 2048;
+const PERSISTENT_L1_SLOTS_IMG: usize = 8192;
 
 /// Maximum cold cached sets recycled per bounded sweep when approaching capacity.
 const PERSISTENT_COLD_SWEEP_LIMIT: usize = 64;
@@ -2822,6 +2842,30 @@ impl PersistentSetCache {
         retired.into_iter().map(|p| p.pool).collect()
     }
 
+    #[inline]
+    fn push_unique_ref(
+        map: &mut FastU64KeyMap,
+        seen: &mut [u64; 32],
+        seen_len: &mut usize,
+        raw: u64,
+        key: DescSetKey,
+    ) -> usize {
+        if seen[..*seen_len].contains(&raw) {
+            return 0;
+        }
+        if *seen_len < seen.len() {
+            seen[*seen_len] = raw;
+            *seen_len += 1;
+        }
+        let entry = map.entry(raw).or_default();
+        if entry.last().copied() == Some(key) {
+            0
+        } else {
+            entry.push(key);
+            1
+        }
+    }
+
     /// See [`CommandRecorder::record_persistent_refs`].
     fn record_refs(
         &mut self,
@@ -2831,29 +2875,6 @@ impl PersistentSetCache {
         texel_views: &[vk::BufferView],
         buf_infos: &[vk::DescriptorBufferInfo],
     ) {
-        #[inline]
-        fn push_unique_ref(
-            map: &mut FastU64KeyMap,
-            seen: &mut [u64; 32],
-            seen_len: &mut usize,
-            raw: u64,
-            key: DescSetKey,
-        ) -> usize {
-            if seen[..*seen_len].contains(&raw) {
-                return 0;
-            }
-            if *seen_len < seen.len() {
-                seen[*seen_len] = raw;
-                *seen_len += 1;
-            }
-            let entry = map.entry(raw).or_default();
-            if entry.last().copied() == Some(key) {
-                0
-            } else {
-                entry.push(key);
-                1
-            }
-        }
         // Compact BEFORE pushing `key`'s refs, because callers insert `key` into
         // `sets` immediately after `record_refs` returns.
         if self.ref_count > self.ref_limit {
@@ -2873,7 +2894,7 @@ impl PersistentSetCache {
         let mut added = 0usize;
         for info in img_infos {
             if !device.is_dummy_image_view(info.image_view) {
-                added += push_unique_ref(
+                added += Self::push_unique_ref(
                     &mut self.ref_img_views,
                     &mut seen_imgs,
                     &mut seen_imgs_len,
@@ -2882,7 +2903,7 @@ impl PersistentSetCache {
                 );
             }
             if info.sampler != vk::Sampler::null() && info.sampler != dummy_sampler {
-                added += push_unique_ref(
+                added += Self::push_unique_ref(
                     &mut self.ref_samplers,
                     &mut seen_samplers,
                     &mut seen_samplers_len,
@@ -2893,7 +2914,7 @@ impl PersistentSetCache {
         }
         for &bv in texel_views {
             if bv != vk::BufferView::null() && bv != dummy_bv {
-                added += push_unique_ref(
+                added += Self::push_unique_ref(
                     &mut self.ref_buf_views,
                     &mut seen_bvs,
                     &mut seen_bvs_len,
@@ -2904,13 +2925,98 @@ impl PersistentSetCache {
         }
         for info in buf_infos {
             if info.buffer != vk::Buffer::null() && info.buffer != dummy_buf {
-                added += push_unique_ref(
+                added += Self::push_unique_ref(
                     &mut self.ref_buffers,
                     &mut seen_bufs,
                     &mut seen_bufs_len,
                     info.buffer.as_raw(),
                     key,
                 );
+            }
+        }
+        self.ref_count += added;
+    }
+
+    /// See [`CommandRecorder::record_persistent_refs_from_template`].
+    fn record_refs_from_template(
+        &mut self,
+        device: &VulkanDevice,
+        key: DescSetKey,
+        specs: &[crate::pipeline_cache::BindingSpec],
+        template_data: &[crate::pipeline_cache::Set2TemplateData],
+    ) {
+        if self.ref_count > self.ref_limit {
+            self.compact_refs();
+        }
+        let dummy_sampler = device.dummy_sampler();
+        let dummy_bv = device.dummy_buffer_view();
+        let mut seen_imgs = [0u64; 32];
+        let mut seen_imgs_len = 0usize;
+        let mut seen_samplers = [0u64; 32];
+        let mut seen_samplers_len = 0usize;
+        let mut seen_bvs = [0u64; 32];
+        let mut seen_bvs_len = 0usize;
+        let mut added = 0usize;
+        let mut cursor = 0usize;
+        for spec in specs {
+            let count = usize::try_from(spec.count.max(1)).unwrap_or(1);
+            let Some(slice) = template_data.get(cursor..cursor + count) else {
+                break;
+            };
+            cursor += count;
+            match spec.descriptor_type() {
+                vk::DescriptorType::COMBINED_IMAGE_SAMPLER
+                | vk::DescriptorType::SAMPLED_IMAGE
+                | vk::DescriptorType::STORAGE_IMAGE
+                | vk::DescriptorType::SAMPLER => {
+                    let has_img = spec.descriptor_type() != vk::DescriptorType::SAMPLER;
+                    let has_sampler = matches!(
+                        spec.descriptor_type(),
+                        vk::DescriptorType::COMBINED_IMAGE_SAMPLER | vk::DescriptorType::SAMPLER
+                    );
+                    for entry in slice {
+                        // SAFETY: caller populated `entry.image` for image/sampler descriptors.
+                        let info = unsafe { entry.image };
+                        if has_img && !device.is_dummy_image_view(info.image_view) {
+                            added += Self::push_unique_ref(
+                                &mut self.ref_img_views,
+                                &mut seen_imgs,
+                                &mut seen_imgs_len,
+                                info.image_view.as_raw(),
+                                key,
+                            );
+                        }
+                        if has_sampler
+                            && info.sampler != vk::Sampler::null()
+                            && info.sampler != dummy_sampler
+                        {
+                            added += Self::push_unique_ref(
+                                &mut self.ref_samplers,
+                                &mut seen_samplers,
+                                &mut seen_samplers_len,
+                                info.sampler.as_raw(),
+                                key,
+                            );
+                        }
+                    }
+                }
+                vk::DescriptorType::UNIFORM_TEXEL_BUFFER
+                | vk::DescriptorType::STORAGE_TEXEL_BUFFER => {
+                    for entry in slice {
+                        // SAFETY: caller populated `entry.buffer_view` for texel buffers.
+                        let bv = unsafe { entry.buffer_view };
+                        if bv != vk::BufferView::null() && bv != dummy_bv {
+                            added += Self::push_unique_ref(
+                                &mut self.ref_buf_views,
+                                &mut seen_bvs,
+                                &mut seen_bvs_len,
+                                bv.as_raw(),
+                                key,
+                            );
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         self.ref_count += added;
@@ -4125,11 +4231,8 @@ pub struct CommandRecorder {
     /// Uploads into buffer ranges nothing unretired references, executed ahead of
     /// the active command buffer (see [`Self::queue_prologue_upload`]).
     prologue_uploads: Vec<PrologueCopy>,
-    /// Indices in `prologue_uploads` where uploads begin that overlap earlier ones, and so
-    /// have to wait for them.
-    prologue_groups: Vec<usize>,
-    /// Uploads since the last of `prologue_groups`, which are disjoint, keyed per
-    /// destination buffer as a sorted flat `Vec<(dst_offset, upload_idx)>`.
+    /// Disjoint queued uploads keyed per destination buffer as a sorted flat
+    /// `Vec<(dst_offset, upload_idx)>`.
     prologue_dsts: HashMap<vk::Buffer, Vec<(u64, usize)>, BuildHasherDefault<FastDescKeyHasher>>,
     /// O(1) tail cursor `(dst, end_offset, upload_idx)` when no entry in
     /// `prologue_dsts` targets `dst` at or past `end_offset`, enabling fast
@@ -4251,6 +4354,10 @@ pub struct CommandRecorder {
     /// Texture barrier requested inside the open render pass, recorded only if
     /// another draw follows in the same pass.
     pending_tex_barrier: PendingTexBarrier,
+    /// Full graphics barrier requested inside an open dynamic-rendering pass,
+    /// split and emitted only if another draw continues this same pass (folded
+    /// into `defer_full_gfx_barrier()` if the pass ends first).
+    pending_full_barrier_in_pass: bool,
     /// Whether a graphics shader in the open render pass may have written a
     /// storage buffer or image.
     rp_shader_writes: bool,
@@ -4497,7 +4604,6 @@ impl CommandRecorder {
             free_staging: Vec::new(),
             staging_max_retained_chunks: None,
             prologue_uploads: Vec::new(),
-            prologue_groups: Vec::new(),
             prologue_dsts: HashMap::default(),
             prologue_tail: None,
             prologue_bytes: 0,
@@ -4540,6 +4646,7 @@ impl CommandRecorder {
             ts_query_pool,
             barrier_dirty: BarrierDirtyFlags::new(),
             pending_tex_barrier: PendingTexBarrier::None,
+            pending_full_barrier_in_pass: false,
             rp_shader_writes: false,
             rp_transform_feedback: false,
             gfx_shader_writes_unsynced: false,
@@ -6489,8 +6596,7 @@ impl CommandRecorder {
         true
     }
 
-    /// Index of the last upload since the last of `prologue_groups` that overlaps
-    /// `[start, end)` of `dst`.
+    /// Index of the last queued upload that overlaps `[start, end)` of `dst`.
     fn last_overlapping_upload(&self, dst: vk::Buffer, start: u64, end: u64) -> Option<usize> {
         let list = self.prologue_dsts.get(&dst)?;
         let pos = list.partition_point(|&(off, _)| off < end);
@@ -6523,8 +6629,13 @@ impl CommandRecorder {
         true
     }
 
-    /// Queue `upload` to execute after all queued ones that it overlaps.
+    /// Queue `upload`, carving any superseded destination bytes out of earlier
+    /// uploads so all queued copies remain strictly disjoint without needing
+    /// inter-group `TRANSFER -> TRANSFER` barriers.
     fn push_prologue_upload(&mut self, upload: PrologueCopy) {
+        if upload.size == 0 {
+            return;
+        }
         let start = upload.dst_offset;
         let end = start + upload.size;
         let strictly_past_tail = self
@@ -6532,21 +6643,54 @@ impl CommandRecorder {
             .is_some_and(|(last_dst, last_end, _)| last_dst == upload.dst && start >= last_end);
         if !strictly_past_tail {
             while let Some(idx) = self.last_overlapping_upload(upload.dst, start, end) {
-                let earlier = &mut self.prologue_uploads[idx];
-                if earlier.dst_offset < start || earlier.dst_offset + earlier.size > end {
-                    self.prologue_groups.push(self.prologue_uploads.len());
-                    for list in self.prologue_dsts.values_mut() {
-                        list.clear();
-                    }
+                if self
+                    .prologue_tail
+                    .is_some_and(|(last_dst, _, _)| last_dst == upload.dst)
+                {
                     self.prologue_tail = None;
-                    break;
                 }
-                // Nobody will see any of its bytes.
-                earlier.size = 0;
-                let earlier_off = earlier.dst_offset;
-                if let Some(list) = self.prologue_dsts.get_mut(&upload.dst) {
-                    if let Ok(pos) = list.binary_search_by_key(&earlier_off, |&(off, _)| off) {
-                        list.remove(pos);
+                let earlier = self.prologue_uploads[idx];
+                let e_start = earlier.dst_offset;
+                let e_end = e_start + earlier.size;
+                if e_start >= start && e_end <= end {
+                    // Completely superseded by `upload`.
+                    self.prologue_uploads[idx].size = 0;
+                    if let Some(list) = self.prologue_dsts.get_mut(&upload.dst) {
+                        if let Ok(pos) = list.binary_search_by_key(&e_start, |&(off, _)| off) {
+                            list.remove(pos);
+                        }
+                    }
+                } else if e_start < start && e_end <= end {
+                    // Keep prefix `[e_start, start)` in-place; offset key unchanged.
+                    self.prologue_uploads[idx].size = start - e_start;
+                } else if e_start >= start {
+                    // Keep suffix `[end, e_end)` in-place; shifted offset stays sorted.
+                    let trim = end - e_start;
+                    let slot = &mut self.prologue_uploads[idx];
+                    slot.src_offset += trim;
+                    slot.dst_offset = end;
+                    slot.size = e_end - end;
+                    if let Some(list) = self.prologue_dsts.get_mut(&upload.dst) {
+                        if let Ok(pos) = list.binary_search_by_key(&e_start, |&(off, _)| off) {
+                            list[pos].0 = end;
+                        }
+                    }
+                } else {
+                    // Earlier strictly surrounds `[start, end)`: keep prefix in-place
+                    // and append disjoint suffix `[end, e_end)`.
+                    self.prologue_uploads[idx].size = start - e_start;
+                    let suffix_idx = self.prologue_uploads.len();
+                    self.prologue_uploads.push(PrologueCopy {
+                        src: earlier.src,
+                        dst: earlier.dst,
+                        src_offset: earlier.src_offset + (end - e_start),
+                        dst_offset: end,
+                        size: e_end - end,
+                    });
+                    if let Some(list) = self.prologue_dsts.get_mut(&upload.dst) {
+                        if let Ok(pos) = list.binary_search_by_key(&e_start, |&(off, _)| off) {
+                            list.insert(pos + 1, (end, suffix_idx));
+                        }
                     }
                 }
             }
@@ -6854,7 +6998,6 @@ impl CommandRecorder {
             self.prologue_dsts.clear();
         }
         self.prologue_tail = None;
-        let mut groups = std::mem::take(&mut self.prologue_groups);
         let follows_use = std::mem::take(&mut self.prologue_follows_use);
         if self.prologue_uploads.is_empty() && self.prologue_copies.is_empty() {
             return Ok(None);
@@ -6877,11 +7020,12 @@ impl CommandRecorder {
         let any_access = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
         let transfer = |access| (vk::PipelineStageFlags::TRANSFER, access);
         // SAFETY: `cmd` is recording outside a render pass, whoever queued the copies kept
-        // them in bounds, those of each group are disjoint, and all buffers stay alive
-        // until this submission retires. The outer scopes of the first and last barrier extend to the earlier
-        // submissions and to the main command buffer in submission order.
+        // them in bounds, all uploads are carved to disjoint destinations, and all buffers
+        // stay alive until this submission retires. When `self.queued.is_empty()` and there
+        // are no GPU-source `copies`, every prior submission has already retired on its fence
+        // and host writes to staging are ordered by Vulkan §6.9 without a pre-barrier.
         unsafe {
-            if follows_use {
+            if follows_use && (!self.queued.is_empty() || !copies.is_empty()) {
                 Self::buffer_memory_barrier(
                     device,
                     cmd,
@@ -6889,20 +7033,9 @@ impl CommandRecorder {
                     transfer(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE),
                 );
             }
-            let mut start = 0;
-            for end in groups.iter().copied().chain([uploads.len()]) {
-                if start > 0 {
-                    Self::buffer_memory_barrier(
-                        device,
-                        cmd,
-                        transfer(vk::AccessFlags::TRANSFER_WRITE),
-                        transfer(vk::AccessFlags::TRANSFER_WRITE),
-                    );
-                }
-                Self::record_prologue_copies(device, cmd, &mut uploads[start..end]);
-                start = end;
+            if !uploads.is_empty() {
+                Self::record_prologue_copies(device, cmd, &mut uploads);
             }
-            groups.clear();
             if !copies.is_empty() {
                 if !uploads.is_empty() {
                     // Hoisted copies may read as well as overwrite what was uploaded.
@@ -6926,7 +7059,6 @@ impl CommandRecorder {
         uploads.clear();
         copies.clear();
         self.prologue_uploads = uploads;
-        self.prologue_groups = groups;
         self.prologue_copies = copies;
         Ok(Some(cmd))
     }
@@ -7302,7 +7434,9 @@ impl CommandRecorder {
     pub const fn request_texture_barrier(&mut self, tiled: bool) {
         self.force_compute_barrier();
         let dirty = self.consume_tex_barrier_needed(tiled);
-        if self.pending_clear.is_some() || (dirty && self.active_render_pass.is_some()) {
+        if !self.pending_full_barrier_in_pass
+            && (self.pending_clear.is_some() || (dirty && self.active_render_pass.is_some()))
+        {
             self.pending_tex_barrier = match (tiled, self.pending_tex_barrier) {
                 (true, PendingTexBarrier::None | PendingTexBarrier::Tiled) => {
                     PendingTexBarrier::Tiled
@@ -7370,6 +7504,16 @@ impl CommandRecorder {
         self.full_barrier_after_pass = self.gfx_shader_writes_unsynced;
     }
 
+    /// Defer a full graphics barrier inside an open dynamic-rendering pass until
+    /// another draw or clear actually continues this same pass. If the pass ends
+    /// first, `close_render_pass` folds it into [`Self::defer_full_gfx_barrier`]
+    /// without breaking and reopening the pass.
+    pub const fn request_full_barrier_in_pass(&mut self) {
+        self.pending_full_barrier_in_pass = true;
+        self.pending_tex_barrier = PendingTexBarrier::None;
+        self.request_full_barrier_after_pass();
+    }
+
     /// Defer an outside-render-pass full graphics/compute/transfer memory barrier
     /// so consecutive `WaitForIdle` calls coalesce and fold into the next image
     /// transition, compute, upload, inter-pass, or submit barrier.
@@ -7386,11 +7530,12 @@ impl CommandRecorder {
 
     /// Record a texture barrier requested earlier in the open render pass, now
     /// that another draw or clear is about to be recorded in the same pass.
-    /// Whether continuing the open render pass has to interrupt it for a requested texture
+    /// Whether continuing the open render pass has to interrupt it for a requested
     /// barrier, because dynamic rendering does not allow any inside.
     #[must_use]
     pub(crate) fn tex_barrier_restarts_pass(&self) -> bool {
-        !matches!(self.pending_tex_barrier, PendingTexBarrier::None)
+        (self.pending_full_barrier_in_pass
+            || !matches!(self.pending_tex_barrier, PendingTexBarrier::None))
             && self.open_pass_has_self_hazard()
             && self
                 .active_render_pass
@@ -7502,7 +7647,59 @@ impl CommandRecorder {
         Ok(())
     }
 
+    fn flush_pending_full_barrier_in_pass(&mut self, device: &VulkanDevice) {
+        self.pending_full_barrier_in_pass = false;
+        self.pending_tex_barrier = PendingTexBarrier::None;
+        if !self.open_pass_has_self_hazard() {
+            return;
+        }
+        let Some(active) = self.active_render_pass else {
+            return;
+        };
+        let Some(cmd) = self.active_cmd_in_render_pass() else {
+            return;
+        };
+        if active.base.render_pass == vk::RenderPass::null() {
+            self.end_all_active_rp_queries(device);
+            let barrier = vk::MemoryBarrier::default()
+                .src_access_mask(
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+                        | vk::AccessFlags::SHADER_WRITE,
+                )
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+            #[cfg(test)]
+            note_rp_command(RpCommand::EndPass);
+            // SAFETY: `cmd` is inside an active dynamic rendering pass started
+            // by `begin_render_pass_target`; ending, emitting the barrier, and
+            // reopening preserves all attachment contents (`STORE_OP_STORE` +
+            // `LOAD_OP_LOAD`).
+            unsafe {
+                device.cmd_end_rendering(cmd);
+                device.checkpoint(cmd, CheckpointKind::Barrier, 0);
+                device.device().cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::ALL_GRAPHICS,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::DependencyFlags::empty(),
+                    &[barrier],
+                    &[],
+                    &[],
+                );
+                record_begin_rendering(device, cmd, &active, 0, None, false);
+            }
+            self.clear_unsynced_graphics_writes();
+            if ryujinx_common::performance_counter::perf_prof::enabled() {
+                ryujinx_common::performance_counter::perf_prof::record_vk_barrier_all();
+            }
+        }
+    }
+
     fn flush_pending_tex_barrier(&mut self, device: &VulkanDevice) {
+        if self.pending_full_barrier_in_pass {
+            self.flush_pending_full_barrier_in_pass(device);
+            return;
+        }
         let tiled = match self.pending_tex_barrier {
             PendingTexBarrier::None => return,
             PendingTexBarrier::Tiled => true,
@@ -8097,6 +8294,7 @@ impl CommandRecorder {
         }
         // Inter-pass synchronization orders everything a requested texture barrier would have.
         self.pending_tex_barrier = PendingTexBarrier::None;
+        self.pending_full_barrier_in_pass = false;
         self.rp_shader_writes = false;
         self.rp_transform_feedback = false;
         self.last_continued_rp = None;
@@ -8523,6 +8721,7 @@ impl CommandRecorder {
             // Nothing in this pass reads what was just cleared, and the inter-pass
             // barrier / subpass `EXTERNAL -> 0` dependency orders all earlier writes.
             self.pending_tex_barrier = PendingTexBarrier::None;
+            self.pending_full_barrier_in_pass = false;
             return Ok((idx, cmd));
         }
 
@@ -9602,6 +9801,22 @@ impl CommandRecorder {
             .record_refs(device, key, img_infos, texel_views, buf_infos);
     }
 
+    /// Record every live non-dummy Vulkan handle embedded into a newly cached
+    /// persistent Set-2/3 descriptor set directly from its flat
+    /// [`Set2TemplateData`](crate::pipeline_cache::Set2TemplateData) update
+    /// template payload, avoiding duplicate image/texel array population.
+    pub fn record_persistent_refs_from_template(
+        &mut self,
+        device: &VulkanDevice,
+        kind: PersistentSetKind,
+        key: DescSetKey,
+        specs: &[crate::pipeline_cache::BindingSpec],
+        template_data: &[crate::pipeline_cache::Set2TemplateData],
+    ) {
+        self.persistent_sets_mut(kind)
+            .record_refs_from_template(device, key, specs, template_data);
+    }
+
     /// Look up a cached cross-frame Set 1/2/3 descriptor set.
     #[inline]
     #[must_use]
@@ -10489,6 +10704,15 @@ impl CommandRecorder {
         self.active_slot.is_some_and(|idx| {
             self.direct_readback_pending || !self.slots[idx].retire_readbacks.is_empty()
         })
+    }
+
+    /// Whether a continuing open render pass must split and flush immediately
+    /// before the next draw because a deferred strict sync awaits readback data.
+    #[inline]
+    #[must_use]
+    pub(crate) fn needs_mid_pass_readback_split(&self) -> bool {
+        self.strict_flush_pending
+            .is_some_and(|sync| sync.allow_mid_pass_split && self.active_slot_awaits_readback())
     }
 
     /// Whether an outside-pass command buffer holding a readback has accumulated
@@ -13985,6 +14209,44 @@ mod tests {
         let (_, sizes) = Ssbos.pool_sizes(large, &required, false);
         assert!(sizes[0].descriptor_count >= large);
 
+        // Non-low-VRAM `Images` pools use 2048 sets with demand-weighted
+        // sizing: empty demand falls back to 20/8/6/4/8/16 ratios, while
+        // non-empty demand preserves the exact `2048 * 62` budget while
+        // concentrating capacity on requested descriptor types.
+        let (default_hi_sets, default_hi_sizes) = Images.pool_sizes(0, &[], false);
+        let find_default_hi = |ty| {
+            default_hi_sizes
+                .iter()
+                .find(|size| size.ty == ty)
+                .map(|size| size.descriptor_count)
+                .expect("descriptor type present")
+        };
+        assert_eq!(default_hi_sets, 2048);
+        assert_eq!(
+            find_default_hi(vk::DescriptorType::STORAGE_IMAGE),
+            default_hi_sets * 8
+        );
+        assert_eq!(
+            find_default_hi(vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
+            default_hi_sets * 20
+        );
+        assert_eq!(
+            find_default_hi(vk::DescriptorType::SAMPLED_IMAGE),
+            default_hi_sets * 16
+        );
+        assert_eq!(
+            find_default_hi(vk::DescriptorType::SAMPLER),
+            default_hi_sets * 8
+        );
+        assert_eq!(
+            find_default_hi(vk::DescriptorType::UNIFORM_TEXEL_BUFFER),
+            default_hi_sets * 6
+        );
+        assert_eq!(
+            find_default_hi(vk::DescriptorType::STORAGE_TEXEL_BUFFER),
+            default_hi_sets * 4
+        );
+
         let required = [(vk::DescriptorType::COMBINED_IMAGE_SAMPLER, 600)];
         let (max_sets, sizes) = Images.pool_sizes(600, &required, false);
         let has = |ty| sizes.iter().any(|size| size.ty == ty);
@@ -13995,21 +14257,12 @@ mod tests {
                 .map(|size| size.descriptor_count)
                 .expect("descriptor type present")
         };
-        assert_eq!(find_count(vk::DescriptorType::STORAGE_IMAGE), max_sets * 8);
-        assert_eq!(
-            find_count(vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
-            max_sets * 20
-        );
-        assert_eq!(find_count(vk::DescriptorType::SAMPLED_IMAGE), max_sets * 16);
-        assert_eq!(find_count(vk::DescriptorType::SAMPLER), max_sets * 8);
-        assert_eq!(
-            find_count(vk::DescriptorType::UNIFORM_TEXEL_BUFFER),
-            max_sets * 6
-        );
-        assert_eq!(
-            find_count(vk::DescriptorType::STORAGE_TEXEL_BUFFER),
-            max_sets * 4
-        );
+        let hi_total: u32 = sizes.iter().map(|s| s.descriptor_count).sum();
+        assert_eq!(max_sets, 2048);
+        assert_eq!(hi_total, max_sets * 62);
+        assert!(find_count(vk::DescriptorType::COMBINED_IMAGE_SAMPLER) > max_sets * 20);
+        assert!(find_count(vk::DescriptorType::COMBINED_IMAGE_SAMPLER) >= 1200);
+        assert!(find_count(vk::DescriptorType::STORAGE_IMAGE) >= 1024);
         assert!(!has(vk::DescriptorType::STORAGE_BUFFER));
         assert!(!has(vk::DescriptorType::UNIFORM_BUFFER));
 
@@ -14635,7 +14888,7 @@ mod tests {
         );
         assert_eq!(MAX_COMMANDS_PER_CB, 4096);
         assert_eq!(MAX_COMPUTE_WORK_WEIGHT_PER_CB, 4096);
-        assert_eq!(STRICT_DEFER_MAX_COMMANDS, 64);
+        assert_eq!(STRICT_DEFER_MAX_COMMANDS, 256);
         assert_eq!(STRICT_DEFER_MAX_TIME, std::time::Duration::from_millis(4));
     }
 

@@ -303,6 +303,7 @@ impl<T> SeparateArrayMap<T> {
             .any(|&set| layout_sets_has(sets_mask, set))
     }
 
+    #[cfg(test)]
     fn values(&self) -> impl Iterator<Item = &T> + '_ {
         let mut mask = self.active_mask;
         let inline = std::iter::from_fn(move || {
@@ -865,9 +866,7 @@ impl InlineImageUsage {
         for spec in key.sets.iter().take(4).flatten() {
             let end = spec.binding.saturating_add(spec.count.max(1));
             match spec.descriptor_type() {
-                vk::DescriptorType::COMBINED_IMAGE_SAMPLER
-                | vk::DescriptorType::SAMPLED_IMAGE
-                | vk::DescriptorType::SAMPLER => {
+                vk::DescriptorType::COMBINED_IMAGE_SAMPLER | vk::DescriptorType::SAMPLED_IMAGE => {
                     for binding in spec.binding..end.min(2 * u128::BITS) {
                         usage.sampled[(binding / u128::BITS) as usize] |=
                             1u128 << (binding % u128::BITS);
@@ -904,14 +903,16 @@ static NEXT_TARGET_GEN: AtomicU64 = AtomicU64::new(1);
 /// Source of [`StageTextureBindings::separate_image_seqs`].
 static NEXT_IMAGE_ARRAY_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Direct-mapped entry for fully-dynamic DR+EDS1+EDS2+EDS3+VIDS graphics
-/// pipelines whose static state depends solely on `(pso_gen, program_id,
-/// target_gen, topo_key)`.
+/// Direct-mapped entry for dynamic-rendering + EDS1 + EDS2 graphics pipelines
+/// whose static state is captured by `(pso_gen, program_id, target_gen,
+/// draw_structural_gen, vids_gen, topo_key)`.
 #[derive(Clone, Copy)]
 struct FastPsoSlot {
     pso_gen: u64,
     program_id: u64,
     target_gen: u64,
+    draw_structural_gen: u64,
+    vids_gen: u64,
     topo_key: vk::PrimitiveTopology,
     pipeline: vk::Pipeline,
     lto_countdown: u8,
@@ -1051,11 +1052,13 @@ struct PipelineState {
     rt_images: [vk::Image; MAX_COLOR_ATTACHMENTS + 1],
     /// Number of valid entries in `rt_images` (`0..=9`).
     rt_image_count: u8,
-    /// Cached `(textures_gen, images_gen, inline_alias_mask)` for inline RT aliasing.
-    cached_inline_alias_mask: Option<(u64, u64, u16)>,
-    /// Cached `(separate_arrays_gen, bindless_alias_mask)` so texture binds never
+    /// Cached `(textures_gen, images_gen, layout_usage_gen, samples_bindless, inline_alias_mask)`
+    /// for usage-filtered inline RT aliasing.
+    cached_inline_alias_mask: Option<(u64, u64, u64, bool, u16)>,
+    /// Cached `(separate_arrays_gen, bindless_sets_mask, bindless_alias_mask)` so
+    /// unused bindless arrays never force `GENERAL` layout and texture binds never
     /// rescan bindless `HashMap`s when separate arrays are unchanged.
-    cached_bindless_alias_mask: Option<(u64, u16)>,
+    cached_bindless_alias_mask: Option<(u64, u64, u16)>,
     /// Cached last graphics `VkPipeline` + `(pso_evict_gen, topology, primitive_restart, vp_count, pipeline, lto_countdown)`
     /// cleared whenever any pipeline-affecting setter modifies state.
     cached_pso: Option<(u64, vk::PrimitiveTopology, bool, u32, vk::Pipeline, u8)>,
@@ -1115,6 +1118,11 @@ struct PipelineState {
     /// Monotonic counter bumped when `vertex_attribs` changes, or the stride, divisor
     /// or presence of a buffer in `vertex_buffers`.
     vids_gen: u64,
+    /// 128-bit content hash of `vertex_attribs` for content-addressed VIDS caching.
+    attrib_layout_hash: (u64, u64),
+    /// 128-bit content hash of `vertex_buffers` layout (`stride`, `divisor`, nullness)
+    /// for content-addressed VIDS caching.
+    vb_layout_hash: (u64, u64),
     /// Monotonic counter bumped whenever any graphics buffer binding (`uniform_buffers`,
     /// `storage_buffers`, `vertex_buffers`, `vertex_attribs`, `index_buffer`, or program
     /// buffer usage/vertex input mask) changes, enabling O(1) `resolve_buffers_or_drain`
@@ -1212,6 +1220,8 @@ impl Default for PipelineState {
             ib_gen: 1,
             vb_buf_gen: 1,
             vids_gen: 1,
+            attrib_layout_hash: hash_vertex_attribs(&[]),
+            vb_layout_hash: hash_vertex_buffers_layout(&[]),
             buffers_gen: 1,
             draw_structural_gen: 1,
             draw_dyn_gen: 1,
@@ -1721,24 +1731,51 @@ impl PipelineState {
     }
 
     /// Compute the bitmask of bound render targets whose `vk::Image` is
-    /// simultaneously bound as a sampled texture or storage image (requiring
-    /// `GENERAL` layout during subpass 0 instead of `*_ATTACHMENT_OPTIMAL`).
+    /// simultaneously bound as a sampled texture or storage image accessed by
+    /// the active shader (requiring `GENERAL` layout during subpass 0 instead of
+    /// `*_ATTACHMENT_OPTIMAL`).
     ///
-    /// Splits inline (`textures_gen`, `images_gen`) and bindless
-    /// (`separate_arrays_gen`) checks so per-draw inline texture changes skip
-    /// bindless `HashMap` lookups completely and scan inline bindings in one pass.
-    /// Textures that cannot be render targets do not even need that.
+    /// Filters both inline and bindless slots by active shader usage so lingering
+    /// previous render targets in unused slots never poison `GENERAL` layout or
+    /// disable `DCC`/`HTILE`/`CCS_E` compression.
     #[inline]
     fn general_subpass_mask(&mut self) -> u16 {
-        let inline_mask = match self.cached_inline_alias_mask {
-            Some((tg, ig, mask)) if tg == self.gfx.textures_gen && ig == self.gfx.images_gen => {
+        self.inline_alias_mask() | self.bindless_alias_mask()
+    }
+
+    #[inline]
+    fn inline_alias_mask(&mut self) -> u16 {
+        let samples_bindless = self
+            .gfx
+            .separate_texture_arrays
+            .has_any_set_in(self.program_usage.sets);
+        match self.cached_inline_alias_mask {
+            Some((tg, ig, lg, sb, mask))
+                if tg == self.gfx.textures_gen
+                    && ig == self.gfx.images_gen
+                    && lg == self.layout_usage_gen
+                    && sb == samples_bindless =>
+            {
                 mask
             }
-            Some((_, ig, 0)) if ig == self.gfx.images_gen && !self.gfx.textures_may_alias_rt => {
-                self.cached_inline_alias_mask = Some((self.gfx.textures_gen, ig, 0));
+            Some((_, ig, lg, sb, 0))
+                if ig == self.gfx.images_gen
+                    && lg == self.layout_usage_gen
+                    && sb == samples_bindless
+                    && !self.gfx.textures_may_alias_rt =>
+            {
+                self.cached_inline_alias_mask = Some((self.gfx.textures_gen, ig, lg, sb, 0));
                 0
             }
             _ => {
+                let inline_usage = if samples_bindless {
+                    InlineImageUsage {
+                        storage: u128::MAX,
+                        ..self.inline_images
+                    }
+                } else {
+                    self.inline_images
+                };
                 let mut atts = [(0u16, vk::Image::null()); MAX_COLOR_ATTACHMENTS + 1];
                 let mut att_count = 0usize;
                 let mut all_bits = 0u16;
@@ -1764,13 +1801,12 @@ impl PipelineState {
                 let active_atts = &atts[..att_count];
                 let mut mask = 0u16;
                 if !active_atts.is_empty() {
-                    for entry in self.gfx.textures.values() {
-                        let img = entry.image;
-                        if img == vk::Image::null() {
+                    for (binding, entry) in self.gfx.textures.iter() {
+                        if !inline_usage.uses_sampled(binding) || entry.image == vk::Image::null() {
                             continue;
                         }
                         for &(bit, att_img) in active_atts {
-                            if att_img == img {
+                            if att_img == entry.image {
                                 mask |= bit;
                             }
                         }
@@ -1779,13 +1815,14 @@ impl PipelineState {
                         }
                     }
                     if mask != all_bits {
-                        for entry in self.gfx.images.values() {
-                            let img = entry.image;
-                            if img == vk::Image::null() {
+                        for (binding, entry) in self.gfx.images.iter() {
+                            if !inline_usage.uses_storage(binding)
+                                || entry.image == vk::Image::null()
+                            {
                                 continue;
                             }
                             for &(bit, att_img) in active_atts {
-                                if att_img == img {
+                                if att_img == entry.image {
                                     mask |= bit;
                                 }
                             }
@@ -1795,50 +1832,63 @@ impl PipelineState {
                         }
                     }
                 }
-                self.cached_inline_alias_mask =
-                    Some((self.gfx.textures_gen, self.gfx.images_gen, mask));
+                self.cached_inline_alias_mask = Some((
+                    self.gfx.textures_gen,
+                    self.gfx.images_gen,
+                    self.layout_usage_gen,
+                    samples_bindless,
+                    mask,
+                ));
                 self.gfx.textures_may_alias_rt = false;
                 mask
             }
-        };
+        }
+    }
 
-        let bindless_mask = match self.cached_bindless_alias_mask {
-            Some((sg, mask)) if sg == self.gfx.separate_arrays_gen => mask,
-            _ => {
-                let mut mask = 0u16;
-                if !self.gfx.separate_texture_arrays.is_empty()
-                    || !self.gfx.separate_image_arrays.is_empty()
-                {
-                    let is_bindless_aliased =
-                        |img: vk::Image| -> bool {
-                            self.gfx
-                                .separate_texture_arrays
-                                .values()
-                                .any(|(_, _, _, _, live_imgs, _)| live_imgs.contains_key(img))
-                                || self.gfx.separate_image_arrays.values().any(
-                                    |(_, _, _, _, live_imgs, _, _)| live_imgs.contains_key(&img),
-                                )
-                        };
-                    let color_count = self.colors.len().min(MAX_COLOR_ATTACHMENTS);
-                    for (i, slot) in self.colors.iter().take(color_count).enumerate() {
-                        if let Some(att) = slot {
-                            if att.image != vk::Image::null() && is_bindless_aliased(att.image) {
-                                mask |= 1u16 << i;
-                            }
-                        }
-                    }
-                    if let Some(ds) = &self.depth_stencil_target {
-                        if ds.image != vk::Image::null() && is_bindless_aliased(ds.image) {
-                            mask |= 1u16 << 8;
-                        }
+    #[inline]
+    fn bindless_alias_mask(&mut self) -> u16 {
+        let bindless_sets = self.program_usage.sets & !0xFu64;
+        if bindless_sets == 0 {
+            return 0;
+        }
+        if let Some((sg, bs, mask)) = self.cached_bindless_alias_mask {
+            if sg == self.gfx.separate_arrays_gen && bs == bindless_sets {
+                return mask;
+            }
+        }
+        let mut mask = 0u16;
+        if !self.gfx.separate_texture_arrays.is_empty()
+            || !self.gfx.separate_image_arrays.is_empty()
+        {
+            let usage = self.program_usage;
+            let is_bindless_aliased =
+                |img: vk::Image| -> bool {
+                    self.gfx.separate_texture_arrays.iter().any(
+                        |(set, (_, _, _, _, live_imgs, _))| {
+                            usage.has_set(set) && live_imgs.contains_key(img)
+                        },
+                    ) || self.gfx.separate_image_arrays.iter().any(
+                        |(set, (_, _, _, _, live_imgs, _, _))| {
+                            usage.has_set(set) && live_imgs.contains_key(&img)
+                        },
+                    )
+                };
+            let color_count = self.colors.len().min(MAX_COLOR_ATTACHMENTS);
+            for (i, slot) in self.colors.iter().take(color_count).enumerate() {
+                if let Some(att) = slot {
+                    if att.image != vk::Image::null() && is_bindless_aliased(att.image) {
+                        mask |= 1u16 << i;
                     }
                 }
-                self.cached_bindless_alias_mask = Some((self.gfx.separate_arrays_gen, mask));
-                mask
             }
-        };
-
-        inline_mask | bindless_mask
+            if let Some(ds) = &self.depth_stencil_target {
+                if ds.image != vk::Image::null() && is_bindless_aliased(ds.image) {
+                    mask |= 1u16 << 8;
+                }
+            }
+        }
+        self.cached_bindless_alias_mask = Some((self.gfx.separate_arrays_gen, bindless_sets, mask));
+        mask
     }
 
     /// Bitmask of the bound color render targets whose image is pinned to `GENERAL`.
@@ -2392,17 +2442,52 @@ impl StagingMirrorViewCache {
     }
 }
 
-/// Bit width / slot count of [`VidsLayoutCache`] (`16` direct-mapped slots).
-const VIDS_CACHE_BITS: u32 = 4;
+/// Bit width / slot count of [`VidsLayoutCache`] (`64` direct-mapped slots).
+const VIDS_CACHE_BITS: u32 = 6;
 const VIDS_CACHE_SLOTS: usize = 1 << VIDS_CACHE_BITS;
 
-/// Cached `VK_EXT_vertex_input_dynamic_state` layout for one `(vids_gen, inputs,
-/// bound_slots)` tuple, skipping `vertex_vk_format` lookups and VIDS hashing
-/// across repeated shader switches.
+/// 128-bit content hash of `vertex_attribs` for [`VidsLayoutCache`].
+fn hash_vertex_attribs(attribs: &[VertexAttribDescriptor]) -> (u64, u64) {
+    let mut h = SetContentHasher::new(11);
+    h.mix(attribs.len() as u64);
+    for a in attribs {
+        h.mix((raw_bits(a.buffer_index) << 32) | raw_bits(a.offset));
+        h.mix((u64::from(a.is_zero) << 32) | (a.format as u64));
+    }
+    h.finish()
+}
+
+/// 128-bit content hash of `vertex_buffers` layout (`stride`, `divisor`, nullness)
+/// for [`VidsLayoutCache`].
+fn hash_vertex_buffers_layout(vbs: &[VertexBufferDescriptor]) -> (u64, u64) {
+    let mut h = SetContentHasher::new(12);
+    let mut present_mask = 0u64;
+    h.mix(vbs.len() as u64);
+    for (i, vb) in vbs.iter().enumerate() {
+        let present = vb.buffer.handle != BufferHandle::NULL;
+        if present && i < 64 {
+            present_mask |= 1u64 << i;
+        }
+        h.mix((raw_bits(vb.stride) << 32) | raw_bits(vb.divisor));
+        if i >= 64 {
+            h.mix(u64::from(present));
+        }
+    }
+    h.mix(present_mask);
+    h.finish()
+}
+
+/// Cached `VK_EXT_vertex_input_dynamic_state` layout keyed by content hashes of
+/// `(vertex_attribs, vertex_buffers_layout, inputs, attrib_len, vb_len, bound_slots)`,
+/// preserving cache hits across alternating mesh formats and shader switches.
 #[derive(Clone, Default)]
 struct VidsCacheEntry {
-    vids_gen: u64,
+    valid: bool,
+    attrib_hash: (u64, u64),
+    vb_hash: (u64, u64),
     inputs: u64,
+    attrib_len: u32,
+    vb_len: u32,
     bound_slots: u64,
     wanted_slots: u64,
     used_slots: u64,
@@ -2412,7 +2497,26 @@ struct VidsCacheEntry {
     attribs: Vec<vk::VertexInputAttributeDescription2EXT<'static>>,
 }
 
-/// 16-slot direct-mapped VIDS layout cache owned by [`ResolvedBindings`].
+impl VidsCacheEntry {
+    #[inline]
+    fn matches(
+        &self,
+        attrib_hash: (u64, u64),
+        vb_hash: (u64, u64),
+        inputs: u64,
+        attrib_len: usize,
+        vb_len: usize,
+    ) -> bool {
+        self.valid
+            && self.attrib_hash == attrib_hash
+            && self.vb_hash == vb_hash
+            && self.inputs == inputs
+            && self.attrib_len == u32::try_from(attrib_len).unwrap_or(u32::MAX)
+            && self.vb_len == u32::try_from(vb_len).unwrap_or(u32::MAX)
+    }
+}
+
+/// 64-slot direct-mapped content-hashed VIDS layout cache owned by [`ResolvedBindings`].
 struct VidsLayoutCache {
     slots: Box<[VidsCacheEntry; VIDS_CACHE_SLOTS]>,
 }
@@ -2432,8 +2536,13 @@ impl Default for VidsLayoutCache {
 
 impl VidsLayoutCache {
     #[inline]
-    const fn slot(vids_gen: u64, inputs: u64) -> usize {
-        direct_mapped_slot(vids_gen ^ inputs.rotate_left(23), VIDS_CACHE_BITS)
+    const fn slot(attrib_hash: (u64, u64), vb_hash: (u64, u64), inputs: u64) -> usize {
+        let key = attrib_hash.0
+            ^ attrib_hash.1.rotate_left(17)
+            ^ vb_hash.0.rotate_left(31)
+            ^ vb_hash.1.rotate_left(47)
+            ^ inputs.rotate_left(23);
+        direct_mapped_slot(key, VIDS_CACHE_BITS)
     }
 }
 
@@ -2622,7 +2731,11 @@ struct ResolvedBindings {
     vids_bindings: Vec<vk::VertexInputBindingDescription2EXT<'static>>,
     vids_attribs: Vec<vk::VertexInputAttributeDescription2EXT<'static>>,
     vids_hash: (u64, u64),
-    /// 16-slot direct-mapped VIDS layout cache across shader switches.
+    /// Active [`VidsLayoutCache`] slot when the current VIDS descriptors live
+    /// directly in `vids_cache.slots[slot]` (zero Vec copy on cache hit).
+    active_vids_slot: Option<usize>,
+    /// 64-slot direct-mapped content-hashed VIDS layout cache across mesh and
+    /// shader switches.
     vids_cache: VidsLayoutCache,
     /// Whether the vertex layout matches the stamps below. It names no buffers, so
     /// new submissions, mirrors and buffer deletions leave it intact.
@@ -2783,6 +2896,22 @@ struct ResolvedBindings {
 }
 
 impl ResolvedBindings {
+    #[inline]
+    fn active_vids_bindings(&self) -> &[vk::VertexInputBindingDescription2EXT<'static>] {
+        self.active_vids_slot
+            .map_or(self.vids_bindings.as_slice(), |slot| {
+                self.vids_cache.slots[slot].bindings.as_slice()
+            })
+    }
+
+    #[inline]
+    fn active_vids_attribs(&self) -> &[vk::VertexInputAttributeDescription2EXT<'static>] {
+        self.active_vids_slot
+            .map_or(self.vids_attribs.as_slice(), |slot| {
+                self.vids_cache.slots[slot].attribs.as_slice()
+            })
+    }
+
     #[inline]
     const fn bump_vb_resolved_gen(&mut self) {
         let next = self.vb_resolved_gen.wrapping_add(1);
@@ -4077,12 +4206,16 @@ struct DrawScratch {
     layout_barriers: Vec<vk::ImageMemoryBarrier<'static>>,
     /// Inputs of the last draw whose layout transitions were worked out.
     last_layout_check: Option<DrawLayoutCheck>,
-    /// Whether every bound inline graphics texture (including slots unused by the
-    /// previous program) was already in its sampled layout after `last_layout_check`.
-    last_layout_all_sampled: bool,
-    /// Whether every bound inline graphics storage image (including slots unused by
-    /// the previous program) was already in `GENERAL` after `last_layout_check`.
-    last_layout_all_images_general: bool,
+    /// Bitmask of inline texture bindings (`0..256`) that were either not in their
+    /// sampled layout or aliased an active attachment after `last_layout_check`.
+    last_layout_non_sampled_mask: [u128; 2],
+    /// True if any inline texture binding `>= 256` was non-sampled or attachment-aliased.
+    last_layout_non_sampled_overflow: bool,
+    /// Bitmask of inline storage image bindings (`0..128`) that were either not in
+    /// `GENERAL` or aliased an active attachment after `last_layout_check`.
+    last_layout_non_general_img_mask: u128,
+    /// True if any inline storage image binding `>= 128` was non-`GENERAL` or attachment-aliased.
+    last_layout_non_general_img_overflow: bool,
     /// `PipelineState::program_usage.sets` covered by `last_layout_check`.
     last_layout_program_sets: u64,
     /// `(submission_id, target_gen)` last passed to `track_draw_attachments`.
@@ -4094,6 +4227,20 @@ struct DrawScratch {
     last_draw_fast: Option<LastDrawFast>,
     /// Snapshot of the last compute dispatch eligible for the fast path.
     last_compute_fast: Option<LastComputeFast>,
+}
+
+impl DrawScratch {
+    /// Whether every inline texture/storage binding accessed by `usage` was
+    /// already verified non-aliased and in its required layout by the last
+    /// `transition_draw_layouts`.
+    #[inline]
+    const fn layout_usage_clean(&self, usage: InlineImageUsage) -> bool {
+        !self.last_layout_non_sampled_overflow
+            && (usage.sampled[0] & self.last_layout_non_sampled_mask[0]) == 0
+            && (usage.sampled[1] & self.last_layout_non_sampled_mask[1]) == 0
+            && !self.last_layout_non_general_img_overflow
+            && (usage.storage & self.last_layout_non_general_img_mask) == 0
+    }
 }
 
 /// Fast 128-bit content hasher (two independent 64-bit accumulators) used to
@@ -5076,6 +5223,7 @@ impl VulkanPipeline {
             buf_resolve_gen,
             mirror_epoch,
             mirror_write_gen,
+            false,
             resolved,
         )
     }
@@ -6358,6 +6506,7 @@ impl VulkanPipelineCore {
             resolved.vids_hash = h.finish();
         }
         resolved.vids_valid = true;
+        resolved.active_vids_slot = None;
         resolved.fast_vids_gen = state.vids_gen;
         resolved.fast_vids_inputs = inputs;
         resolved.vids_bound_slots = bound_slots;
@@ -6697,7 +6846,7 @@ impl VulkanPipelineCore {
             resolved.ubo_has_sparse = has_sparse;
             resolved.ubo_has_mirror |= has_mirror;
         } else if need_ubos {
-            let diff_preserve = resolved.ubo_valid && ubo_unmirrored;
+            let diff_preserve = resolved.ubo_valid;
             let prev_mask = if diff_preserve {
                 resolved.ubos.active_mask
             } else {
@@ -7200,16 +7349,23 @@ impl VulkanPipelineCore {
             resolved.vb_valid = false;
             resolved.vertex_buffers.clear();
             resolved.vb_used.clear();
-            let vids_slot = VidsLayoutCache::slot(state.vids_gen, state.vertex_input_mask);
+            let vids_slot = VidsLayoutCache::slot(
+                state.attrib_layout_hash,
+                state.vb_layout_hash,
+                state.vertex_input_mask,
+            );
             if !same_vertex_layout {
                 // Only attributes the shader reads matter: the guest always programs
                 // all 16, and the rest usually point at stale vertex buffers.
                 resolved.vids_valid = false;
                 let cached_vids = &resolved.vids_cache.slots[vids_slot];
-                #[allow(clippy::suspicious_operation_groupings)]
-                let vids_hit = state.vids_gen != 0
-                    && cached_vids.vids_gen == state.vids_gen
-                    && cached_vids.inputs == state.vertex_input_mask;
+                let vids_hit = cached_vids.matches(
+                    state.attrib_layout_hash,
+                    state.vb_layout_hash,
+                    state.vertex_input_mask,
+                    state.vertex_attribs.len(),
+                    state.vertex_buffers.len(),
+                );
                 if vids_hit {
                     resolved.vids_wanted_slots = cached_vids.wanted_slots;
                 } else {
@@ -7354,16 +7510,15 @@ impl VulkanPipelineCore {
             if build_vb_keys || !same_vertex_layout || resolved.vids_bound_slots != bound_slots {
                 let vids_cache_hit = use_vids && !build_vb_keys && {
                     let cached = &resolved.vids_cache.slots[vids_slot];
-                    #[allow(clippy::suspicious_operation_groupings)]
-                    let vids_hit = state.vids_gen != 0
-                        && cached.vids_gen == state.vids_gen
-                        && cached.inputs == state.vertex_input_mask
-                        && cached.bound_slots == bound_slots;
+                    let vids_hit = cached.matches(
+                        state.attrib_layout_hash,
+                        state.vb_layout_hash,
+                        state.vertex_input_mask,
+                        state.vertex_attribs.len(),
+                        state.vertex_buffers.len(),
+                    ) && cached.bound_slots == bound_slots;
                     if vids_hit {
-                        resolved.vids_bindings.clear();
-                        resolved.vids_bindings.extend_from_slice(&cached.bindings);
-                        resolved.vids_attribs.clear();
-                        resolved.vids_attribs.extend_from_slice(&cached.attribs);
+                        resolved.active_vids_slot = Some(vids_slot);
                         resolved.vids_hash = cached.vids_hash;
                         resolved.vids_valid = true;
                         resolved.fast_vids_gen = state.vids_gen;
@@ -7378,19 +7533,24 @@ impl VulkanPipelineCore {
                 };
                 if !vids_cache_hit {
                     self.build_vertex_layout(state, bound_slots, use_vids, build_vb_keys, resolved);
-                    if use_vids && !build_vb_keys && state.vids_gen != 0 {
+                    if use_vids && !build_vb_keys {
                         let cached = &mut resolved.vids_cache.slots[vids_slot];
-                        cached.vids_gen = state.vids_gen;
+                        cached.valid = true;
+                        cached.attrib_hash = state.attrib_layout_hash;
+                        cached.vb_hash = state.vb_layout_hash;
                         cached.inputs = state.vertex_input_mask;
+                        cached.attrib_len =
+                            u32::try_from(state.vertex_attribs.len()).unwrap_or(u32::MAX);
+                        cached.vb_len =
+                            u32::try_from(state.vertex_buffers.len()).unwrap_or(u32::MAX);
                         cached.bound_slots = bound_slots;
                         cached.wanted_slots = resolved.vids_wanted_slots;
                         cached.used_slots = resolved.vids_used_slots;
                         cached.needs_zero = resolved.vids_needs_zero;
                         cached.vids_hash = resolved.vids_hash;
-                        cached.bindings.clear();
-                        cached.bindings.extend_from_slice(&resolved.vids_bindings);
-                        cached.attribs.clear();
-                        cached.attribs.extend_from_slice(&resolved.vids_attribs);
+                        std::mem::swap(&mut cached.bindings, &mut resolved.vids_bindings);
+                        std::mem::swap(&mut cached.attribs, &mut resolved.vids_attribs);
+                        resolved.active_vids_slot = Some(vids_slot);
                     }
                 }
             }
@@ -7951,6 +8111,7 @@ impl VulkanPipelineCore {
         buf_resolve_gen: u64,
         mirror_epoch: u64,
         mirror_write_gen: u64,
+        ubo_mirror_dirty: bool,
         resolved: &mut ResolvedBindings,
     ) -> bool {
         use crate::buffer::ResolvedBufferRange;
@@ -7984,13 +8145,20 @@ impl VulkanPipelineCore {
             if vids_changed {
                 let use_vids = self.device.dynamic_rendering_supported()
                     && self.device.vertex_input_dynamic_state_supported();
-                let vids_slot = VidsLayoutCache::slot(state.vids_gen, state.vertex_input_mask);
+                let vids_slot = VidsLayoutCache::slot(
+                    state.attrib_layout_hash,
+                    state.vb_layout_hash,
+                    state.vertex_input_mask,
+                );
                 let cached = &resolved.vids_cache.slots[vids_slot];
-                #[allow(clippy::suspicious_operation_groupings)]
                 let vids_hit = use_vids
-                    && state.vids_gen != 0
-                    && cached.vids_gen == state.vids_gen
-                    && cached.inputs == state.vertex_input_mask;
+                    && cached.matches(
+                        state.attrib_layout_hash,
+                        state.vb_layout_hash,
+                        state.vertex_input_mask,
+                        state.vertex_attribs.len(),
+                        state.vertex_buffers.len(),
+                    );
                 if !vids_hit {
                     resolved.last_gfx_fast_key = None;
                     return false;
@@ -8028,20 +8196,39 @@ impl VulkanPipelineCore {
             resolved.last_gfx_fast_key = None;
             return false;
         }
-        let changed_ubos = if ubo_changed || missing_ubos != 0 {
+        let changed_ubos = if ubo_changed || missing_ubos != 0 || ubo_mirror_dirty {
             if resolved.ubo_has_sparse {
                 resolved.last_gfx_fast_key = None;
                 return false;
             }
-            if ubo_changed {
+            let state_changed = if ubo_changed {
                 let Some(mask) = state.ubos_changed_since(resolved.fast_ubo_gen) else {
                     resolved.last_gfx_fast_key = None;
                     return false;
                 };
-                Some(mask)
+                mask
             } else {
-                Some(0u128)
+                0u128
+            };
+            let mut mirrored_ubos = 0u128;
+            if ubo_mirror_dirty {
+                let mut m = resolved.ubos.active_mask;
+                while m != 0 {
+                    let binding = m.trailing_zeros();
+                    m &= m - 1;
+                    let is_mirrored = state.uniform_buffers.get(&binding).is_none_or(|range| {
+                        let bgen = resolved.mirror_bucket_cache.get(&self.device, range.handle);
+                        resolved
+                            .cached_ubos
+                            .get(&binding)
+                            .is_none_or(|c| c.1 != bgen)
+                    });
+                    if is_mirrored {
+                        mirrored_ubos |= 1u128 << binding;
+                    }
+                }
             }
+            Some(state_changed | mirrored_ubos)
         } else {
             None
         };
@@ -8232,10 +8419,7 @@ impl VulkanPipelineCore {
         }
         if let Some(vids_slot) = vids_slot {
             let cached = &resolved.vids_cache.slots[vids_slot];
-            resolved.vids_bindings.clear();
-            resolved.vids_bindings.extend_from_slice(&cached.bindings);
-            resolved.vids_attribs.clear();
-            resolved.vids_attribs.extend_from_slice(&cached.attribs);
+            resolved.active_vids_slot = Some(vids_slot);
             resolved.vids_hash = cached.vids_hash;
             resolved.fast_vids_gen = state.vids_gen;
             resolved.fast_vids_inputs = state.vertex_input_mask;
@@ -8735,6 +8919,7 @@ impl VulkanPipelineCore {
             };
             let mut fast_hit = false;
             let mut can_incremental = false;
+            let mut ubo_mirror_dirty = false;
             if let Some(ref mut last) = resolved.last_gfx_fast_key {
                 if *last == key {
                     fast_hit = true;
@@ -8756,6 +8941,23 @@ impl VulkanPipelineCore {
                         } else {
                             can_incremental = true;
                         }
+                    } else if (mirror_write_gen & 1) == 0
+                        && resolved.ubo_valid
+                        && !resolved.ubo_has_sparse
+                        && !state.uniform_buffers.has_overflow()
+                        && resolved.ubos.overflow.is_empty()
+                    {
+                        let bucket_ok = |(m, s): (u64, u64)| {
+                            s != u64::MAX && (m == 0 || self.device.mirror_bucket_sum_fast(m) == s)
+                        };
+                        if bucket_ok(resolved.ssbo_buckets)
+                            && bucket_ok(resolved.texel_buckets)
+                            && bucket_ok(resolved.vb_buckets)
+                            && bucket_ok(resolved.ib_buckets)
+                        {
+                            can_incremental = true;
+                            ubo_mirror_dirty = true;
+                        }
                     }
                 }
             }
@@ -8768,6 +8970,7 @@ impl VulkanPipelineCore {
                     buf_resolve_gen,
                     mirror_epoch,
                     mirror_write_gen,
+                    ubo_mirror_dirty,
                     resolved,
                 );
             }
@@ -9193,18 +9396,31 @@ impl VulkanPipelineCore {
         };
         // Textures bound since the last check change nothing if all of them are in the
         // layout they are sampled in. A shader switch (`layout_usage_gen` change)
-        // also skips transitions when every bound inline texture/image is already in
-        // its sampled/`GENERAL` layout, no inline RT alias is active, and no new
-        // bindless texture array set was activated.
+        // also skips transitions when every inline texture/image the new shader
+        // accesses was already verified non-aliased and in its required layout,
+        // no inline RT alias is active, and no new bindless texture array set was activated.
+        let samples_bindless = state
+            .gfx
+            .separate_texture_arrays
+            .has_any_set_in(state.program_usage.sets);
+        let cur_inline_usage = if samples_bindless {
+            InlineImageUsage {
+                storage: u128::MAX,
+                ..state.inline_images
+            }
+        } else {
+            state.inline_images
+        };
         let shader_switch_clean = !state.gfx.textures_need_layout_check
             && !state.gfx.textures_may_alias_rt
-            && scratch.last_layout_all_sampled
-            && scratch.last_layout_all_images_general
+            && scratch.layout_usage_clean(cur_inline_usage)
             && state
                 .cached_inline_alias_mask
-                .is_some_and(|(tg, ig, mask)| {
+                .is_some_and(|(tg, ig, lg, sb, mask)| {
                     (tg == state.gfx.textures_gen || !state.gfx.textures_may_alias_rt)
                         && ig == state.gfx.images_gen
+                        && lg == state.layout_usage_gen
+                        && sb == samples_bindless
                         && mask == 0
                 })
             && ((state.gfx.separate_texture_arrays.is_empty()
@@ -9290,7 +9506,8 @@ impl VulkanPipelineCore {
         //    alternating shaders with different sampled-binding subsets keep a
         //    stable `sampled_layouts` signature.
         let mut sampled_layouts = 0u64;
-        let mut all_inline_textures_sampled = true;
+        let mut non_sampled_mask = [0u128; 2];
+        let mut non_sampled_overflow = false;
         for (binding, entry) in state.gfx.textures.iter() {
             if entry.image == vk::Image::null() || entry.view == vk::ImageView::null() {
                 continue;
@@ -9303,8 +9520,12 @@ impl VulkanPipelineCore {
                 || is_draw_attachment(entry.image)
                 || is_inline_storage(entry.image)
             {
-                if cur != sampled_layout(cell) {
-                    all_inline_textures_sampled = false;
+                if cur != sampled_layout(cell) || is_draw_attachment(entry.image) {
+                    if binding < 256 {
+                        non_sampled_mask[(binding / 128) as usize] |= 1u128 << (binding % 128);
+                    } else {
+                        non_sampled_overflow = true;
+                    }
                 }
                 sampled_layouts = mix_sampled_layout(sampled_layouts, entry.image, cur);
                 continue;
@@ -9333,7 +9554,8 @@ impl VulkanPipelineCore {
         }
 
         // 2. Inline storage images the program can access -> `GENERAL`.
-        let mut all_inline_images_general = true;
+        let mut non_general_img_mask = 0u128;
+        let mut non_general_img_overflow = false;
         for (binding, entry) in state.gfx.images.iter() {
             if entry.image == vk::Image::null() || entry.view == vk::ImageView::null() {
                 continue;
@@ -9343,8 +9565,12 @@ impl VulkanPipelineCore {
             };
             let cur = cell.get();
             if !inline_usage.uses_storage(binding) {
-                if cur != vk::ImageLayout::GENERAL {
-                    all_inline_images_general = false;
+                if cur != vk::ImageLayout::GENERAL || is_draw_attachment(entry.image) {
+                    if binding < 128 {
+                        non_general_img_mask |= 1u128 << binding;
+                    } else {
+                        non_general_img_overflow = true;
+                    }
                 }
                 continue;
             }
@@ -9529,8 +9755,10 @@ impl VulkanPipelineCore {
             .desc
             .note_sampled_layouts(false, state.gfx.textures_gen, sampled_layouts);
         scratch.last_layout_check = Some(check);
-        scratch.last_layout_all_sampled = all_inline_textures_sampled;
-        scratch.last_layout_all_images_general = all_inline_images_general;
+        scratch.last_layout_non_sampled_mask = non_sampled_mask;
+        scratch.last_layout_non_sampled_overflow = non_sampled_overflow;
+        scratch.last_layout_non_general_img_mask = non_general_img_mask;
+        scratch.last_layout_non_general_img_overflow = non_general_img_overflow;
         scratch.last_layout_program_sets = state.program_usage.sets;
         state.gfx.textures_need_layout_check = false;
 
@@ -10697,10 +10925,11 @@ impl VulkanPipelineCore {
                             .sampler(s)
                             .image_view(v)
                             .image_layout(layout);
-                        desc.img_infos.push(info);
                         if use_template {
                             desc.set2_template_data
                                 .push(Set2TemplateData { image: info });
+                        } else {
+                            desc.img_infos.push(info);
                         }
                     }
                     if !use_template {
@@ -10745,10 +10974,11 @@ impl VulkanPipelineCore {
                         let info = vk::DescriptorImageInfo::default()
                             .image_view(v)
                             .image_layout(layout);
-                        desc.img_infos.push(info);
                         if use_template {
                             desc.set2_template_data
                                 .push(Set2TemplateData { image: info });
+                        } else {
+                            desc.img_infos.push(info);
                         }
                     }
                     if !use_template {
@@ -10780,10 +11010,11 @@ impl VulkanPipelineCore {
                             rs
                         };
                         let info = vk::DescriptorImageInfo::default().sampler(s);
-                        desc.img_infos.push(info);
                         if use_template {
                             desc.set2_template_data
                                 .push(Set2TemplateData { image: info });
+                        } else {
+                            desc.img_infos.push(info);
                         }
                     }
                     if !use_template {
@@ -10821,10 +11052,11 @@ impl VulkanPipelineCore {
                         let info = vk::DescriptorImageInfo::default()
                             .image_view(v)
                             .image_layout(vk::ImageLayout::GENERAL);
-                        desc.img_infos.push(info);
                         if use_template {
                             desc.set2_template_data
                                 .push(Set2TemplateData { image: info });
+                        } else {
+                            desc.img_infos.push(info);
                         }
                     }
                     if !use_template {
@@ -10859,10 +11091,11 @@ impl VulkanPipelineCore {
                                     rbv
                                 }
                             });
-                        desc.texel_views.push(bv);
                         if use_template {
                             desc.set2_template_data
                                 .push(Set2TemplateData { buffer_view: bv });
+                        } else {
+                            desc.texel_views.push(bv);
                         }
                     }
                     if !use_template {
@@ -10895,10 +11128,11 @@ impl VulkanPipelineCore {
                         } else {
                             rbv
                         };
-                        desc.texel_views.push(bv);
                         if use_template {
                             desc.set2_template_data
                                 .push(Set2TemplateData { buffer_view: bv });
+                        } else {
+                            desc.texel_views.push(bv);
                         }
                     }
                     if !use_template {
@@ -12262,19 +12496,28 @@ impl VulkanPipelineCore {
                 }
 
                 let min_desc = var_desc_count.unwrap_or(traits.min_desc);
-                let required_counts = &mut desc.required_counts;
-                required_counts.clear();
-                for spec in specs {
-                    let ty = spec.descriptor_type();
-                    let cnt = var_desc_count
-                        .map_or_else(|| spec.count.max(1), |vc| vc.min(spec.count.max(1)));
-                    if let Some((_, existing)) = required_counts.iter_mut().find(|(t, _)| *t == ty)
-                    {
-                        *existing = existing.saturating_add(cnt);
-                    } else {
-                        required_counts.push((ty, cnt));
+                if let Some(vc) = var_desc_count {
+                    desc.required_counts.clear();
+                    for spec in specs {
+                        let ty = spec.descriptor_type();
+                        let cnt = vc.min(spec.count.max(1));
+                        if let Some((_, existing)) =
+                            desc.required_counts.iter_mut().find(|(t, _)| *t == ty)
+                        {
+                            *existing = existing.saturating_add(cnt);
+                        } else {
+                            desc.required_counts.push((ty, cnt));
+                        }
                     }
                 }
+                let required_counts: &[(vk::DescriptorType, u32)] = if var_desc_count.is_some() {
+                    &desc.required_counts
+                } else {
+                    layout_entry
+                        .set_required_counts
+                        .get(set_idx)
+                        .map_or(&[], Box::as_ref)
+                };
                 let salt = if use_alt_slot { ALT_SET_SALT } else { 0 };
                 let bindless_key = extra_cache_key
                     .map(|(l, lo, hi)| (l, lo ^ salt, hi))
@@ -12451,7 +12694,9 @@ impl VulkanPipelineCore {
                     desc,
                 );
                 drop(live);
-                if use_template && desc.set2_template_data.len() == img_template_slots {
+                let applied_template =
+                    use_template && desc.set2_template_data.len() == img_template_slots;
+                if applied_template {
                     // SAFETY: `set` matches `layout_entry.set_layouts[set_idx]`,
                     // `img_update_template` was built for that layout and slot count,
                     // and `desc.set2_template_data` has the exact expected length.
@@ -12498,14 +12743,24 @@ impl VulkanPipelineCore {
                 }
                 if let Some(key) = inline_cache_key {
                     if let Some(kind) = persistent_kind {
-                        rec.record_persistent_refs(
-                            &self.device,
-                            kind,
-                            key,
-                            &desc.img_infos,
-                            &desc.texel_views,
-                            &desc.buf_infos,
-                        );
+                        if applied_template {
+                            rec.record_persistent_refs_from_template(
+                                &self.device,
+                                kind,
+                                key,
+                                specs,
+                                &desc.set2_template_data,
+                            );
+                        } else {
+                            rec.record_persistent_refs(
+                                &self.device,
+                                kind,
+                                key,
+                                &desc.img_infos,
+                                &desc.texel_views,
+                                &desc.buf_infos,
+                            );
+                        }
                         if use_alt_slot {
                             rec.insert_persistent_set_alt(kind, key, set, persistent_pool_gen);
                         } else {
@@ -14394,6 +14649,8 @@ impl VulkanPipelineCore {
         prof: bool,
         draw_t0: Option<std::time::Instant>,
     ) -> Option<Option<(u64, u64)>> {
+        const STRICT_RB_MASK: u32 = VulkanDevice::REC_FLAG_STRICT_FLUSH_PENDING
+            | VulkanDevice::REC_FLAG_ACTIVE_SLOT_HAS_READBACKS;
         let is_simple_draw = matches!(
             kind,
             DrawKind::Direct { .. }
@@ -14411,7 +14668,7 @@ impl VulkanPipelineCore {
             || state.program_id == 0
             || state.target_gen == 0
             || self.lto_ready.load(Ordering::Acquire)
-            || (rec_flags & VulkanDevice::REC_FLAG_STRICT_FLUSH_PENDING) != 0
+            || (rec_flags & STRICT_RB_MASK) == STRICT_RB_MASK
             || self.device.urgent_sync_sub_fast() >= sub_id
             || (needed_queries != 0 && self.counters.drain_due())
         {
@@ -14431,13 +14688,13 @@ impl VulkanPipelineCore {
         );
         let tex_changed = state.gfx.textures_gen != last_ref.textures_gen;
         let usage_changed = state.layout_usage_gen != last_ref.layout_usage_gen;
+        let uses_images = state.program_usage.storage_images;
+        let uses_separate_arrays = (state.program_usage.sets & !0xFu64) != 0;
         let layouts_ok = (!tex_changed && !usage_changed)
             || (!state.gfx.textures_may_alias_rt
                 && !state.gfx.textures_need_layout_check
                 && last_ref.inline_alias_zero
-                && (!usage_changed
-                    || (scratch.last_layout_all_sampled
-                        && scratch.last_layout_all_images_general))
+                && (!usage_changed || scratch.layout_usage_clean(state.inline_image_usage(false)))
                 && (state.program_usage.sets & !scratch.last_layout_program_sets) == 0);
         if last_ref.draw_structural_gen != state.draw_structural_gen
             || last_ref.draw_inval_epoch != draw_inval_epoch
@@ -14445,8 +14702,9 @@ impl VulkanPipelineCore {
             || last_ref.target_gen != state.target_gen
             || last_ref.pin_gen != pin_gen
             || last_ref.sub_id != sub_id
-            || last_ref.images_gen != state.gfx.images_gen
-            || last_ref.separate_arrays_gen != state.gfx.separate_arrays_gen
+            || (uses_images && last_ref.images_gen != state.gfx.images_gen)
+            || (uses_separate_arrays
+                && last_ref.separate_arrays_gen != state.gfx.separate_arrays_gen)
             || !layouts_ok
             || state.has_newly_pinned_images(false)
             || (state.program_uses_bda
@@ -14501,23 +14759,23 @@ impl VulkanPipelineCore {
                 last_ref.vk_pipeline
             } else {
                 let can_use_fast_pso = use_dr
-                    && caps.vids
                     && caps.eds1
                     && caps.eds2
-                    && caps.eds2_logic_op
                     && has_fragment
                     && (caps.eds2_patch_control_points
-                        || topo_key != vk::PrimitiveTopology::PATCH_LIST)
-                    && caps.eds3.contains(Eds3Features::all());
+                        || topo_key != vk::PrimitiveTopology::PATCH_LIST);
                 if !can_use_fast_pso {
                     return Some(None);
                 }
+                let fast_vids_key = if use_vids { 0 } else { state.vids_gen };
                 let fast_pso_idx = pso_fast_slot(state.program_id, state.target_gen, topo_key);
                 let Some(pipe) = state.pso_fast_ring[fast_pso_idx]
                     .filter(|slot| {
                         slot.pso_gen == pso_gen
                             && slot.program_id == state.program_id
                             && slot.target_gen == state.target_gen
+                            && slot.draw_structural_gen == state.draw_structural_gen
+                            && slot.vids_gen == fast_vids_key
                             && slot.topo_key == topo_key
                             && slot.lto_countdown == 0
                     })
@@ -14597,10 +14855,13 @@ impl VulkanPipelineCore {
         let mut rec = self.device.recorder();
         let last_ref = scratch.last_draw_fast.as_ref().expect("verified above");
         let rec_ok = rec.current_submission_id() == sub_id
+            && !rec.needs_mid_pass_readback_split()
+            && self.device.urgent_sync_sub_fast() < sub_id
             && rec.can_continue_known_render_pass(&last_ref.target, last_ref.target_gen)
             && !rec.has_pending_clear()
             && rec.pending_conditional_render().is_none()
             && rec.active_rp_query_mask() == needed_queries
+            && (needed_queries == 0 || !rec.tex_barrier_restarts_pass())
             && rec.layout_transition_gen() == last_ref.layout_gen
             && (!dyn_unchanged
                 || (rec.bound_graphics_pipeline() == Some(vk_pipeline)
@@ -14615,33 +14876,42 @@ impl VulkanPipelineCore {
             self.discard_pending_transient_buffers(&mut scratch.resolved);
             return Some(None);
         }
+        let DrawScratch {
+            resolved,
+            desc,
+            last_layout_check,
+            last_draw_fast,
+            ..
+        } = scratch;
+        let last_ref = last_draw_fast.as_ref().expect("verified above");
+        desc.sync_external_layouts(last_ref.layout_gen);
         let eff_pin_gen = if layout_entry.key.sets.len() > 4 {
             pin_gen
         } else {
             0
         };
         let fast_later_kept = set0_is_direct_single_ubo
-            && scratch.desc.last_seen_rec_layout_gen == last_ref.layout_gen
             && (layout_entry.key.sets.len() <= 1
                 || (!tex_changed
                     && state.gfx.texel_gen == last_ref.texel_gen
-                    && scratch.resolved.texel_mirror_gen == last_ref.texel_mirror_gen
-                    && scratch.resolved.ssbo_resolved_gen == last_ref.ssbo_resolved_gen
+                    && resolved.texel_mirror_gen == last_ref.texel_mirror_gen
+                    && resolved.ssbo_resolved_gen == last_ref.ssbo_resolved_gen
                     && cur_buf_delete_gen == last_ref.buf_delete_gen
-                    && scratch.desc.sampled_layout_gen == last_ref.sampled_layout_gen
+                    && desc.sampled_layout_gen == last_ref.sampled_layout_gen
                     && (rec.bound_sets(vk::PipelineBindPoint::GRAPHICS).0
                         == layout_entry.pipeline_layout
                         || rec.sets_compatible_from_1(
                             vk::PipelineBindPoint::GRAPHICS,
                             &layout_entry.set_layouts,
                         ))
-                    && scratch.desc.later_sets.as_ref().is_some_and(|(lk, sets)| {
+                    && desc.later_sets.as_ref().is_some_and(|(lk, sets)| {
                         lk.submission_id == sub_id
                             && lk.textures_gen == last_ref.textures_gen
-                            && lk.images_gen == last_ref.images_gen
+                            && (!uses_images || lk.images_gen == state.gfx.images_gen)
                             && lk.texel_gen == last_ref.texel_gen
                             && lk.texel_mirror_gen == last_ref.texel_mirror_gen
-                            && lk.separate_arrays_gen == last_ref.separate_arrays_gen
+                            && (!uses_separate_arrays
+                                || lk.separate_arrays_gen == state.gfx.separate_arrays_gen)
                             && lk.ssbo_resolved_gen == last_ref.ssbo_resolved_gen
                             && lk.validated_live_gen == fb_gen
                             && lk.live_gen == fb_gen
@@ -14652,15 +14922,20 @@ impl VulkanPipelineCore {
                             && lk.buf_delete_gen == last_ref.buf_delete_gen
                             && sets[1..] == rec.bound_sets(vk::PipelineBindPoint::GRAPHICS).1[1..]
                     })));
-        let later_sets = if !fast_later_kept && cur_uab_set_mask != 0 {
-            let check = self.check_later_sets(
+        let later_sets = if fast_later_kept {
+            None
+        } else if cur_uab_set_mask != 0 {
+            let check = self.check_later_sets_with_gens(
                 &rec,
                 vk::PipelineBindPoint::GRAPHICS,
                 layout_entry,
                 state,
-                Some(&scratch.last_draw_fast.as_ref().expect("verified").target),
-                &scratch.resolved,
-                &mut scratch.desc,
+                Some(&last_ref.target),
+                resolved,
+                desc,
+                fb_gen,
+                eff_pin_gen,
+                cur_buf_delete_gen,
             );
             if !check.kept {
                 // When ONLY bindless Sets 4..7 are UAB and every UAB set's
@@ -14673,7 +14948,7 @@ impl VulkanPipelineCore {
                 let mut uab_ready = cur_uab_set_mask.trailing_zeros() >= 4;
                 if uab_ready {
                     if let Some(k) = check.key {
-                        let set_traits = scratch.desc.layout_traits.get(layout_entry);
+                        let set_traits = desc.layout_traits.get(layout_entry);
                         let arr_target_hash =
                             state.gfx.separate_arrays_gen ^ k.target_gen.rotate_left(32);
                         let extra_layout_stamp = k.live_gen
@@ -14701,13 +14976,12 @@ impl VulkanPipelineCore {
                                 idx,
                                 layout_entry.pipeline_layout,
                                 &layout_entry.set_layouts,
-                                scratch.resolved.instance_tag.0,
+                                resolved.instance_tag.0,
                                 stamp,
                             ) {
                                 continue;
                             }
-                            let recent_ok = scratch
-                                .desc
+                            let recent_ok = desc
                                 .get_recent_set(false, idx, k.submission_id, stamp)
                                 .is_some_and(|recent_set| {
                                     !(self.is_intel
@@ -14730,25 +15004,37 @@ impl VulkanPipelineCore {
                 }
                 if !uab_ready {
                     drop(rec);
-                    if scratch.resolved.pending_transient_buffers.is_empty() {
+                    if resolved.pending_transient_buffers.is_empty() {
                         return Some(Some((resolved_sub_id, resolved_retired)));
                     }
-                    self.discard_pending_transient_buffers(&mut scratch.resolved);
+                    self.discard_pending_transient_buffers(resolved);
                     return Some(None);
                 }
             }
             Some(check)
+        } else if set0_is_direct_single_ubo {
+            Some(LaterSetsCheck {
+                key: Some(LaterSetsKey {
+                    submission_id: sub_id,
+                    textures_gen: state.gfx.textures_gen,
+                    images_gen: state.gfx.images_gen,
+                    texel_gen: state.gfx.texel_gen,
+                    texel_mirror_gen: resolved.texel_mirror_gen,
+                    separate_arrays_gen: state.gfx.separate_arrays_gen,
+                    ssbo_resolved_gen: resolved.ssbo_resolved_gen,
+                    validated_live_gen: state.gfx.validated_live_gen,
+                    live_gen: fb_gen,
+                    layout_gen: desc.sampled_layout_gen,
+                    target_gen: Self::effective_target_gen(false, state, Some(&last_ref.target)),
+                    pin_gen: eff_pin_gen,
+                    buf_delete_gen: cur_buf_delete_gen,
+                }),
+                kept: false,
+            })
         } else {
             None
         };
 
-        let DrawScratch {
-            resolved,
-            desc,
-            last_layout_check,
-            last_draw_fast,
-            ..
-        } = scratch;
         let last = last_draw_fast.as_mut().expect("verified above");
         if tex_changed || usage_changed {
             if let Some(ref mut lc) = *last_layout_check {
@@ -14791,8 +15077,8 @@ impl VulkanPipelineCore {
                         unsafe {
                             vids.cmd_set_vertex_input(
                                 cmd,
-                                &resolved.vids_bindings,
-                                &resolved.vids_attribs,
+                                resolved.active_vids_bindings(),
+                                resolved.active_vids_attribs(),
                             );
                         }
                         rec.set_bound_vertex_input_hash(vids_hash);
@@ -15167,16 +15453,14 @@ impl VulkanPipelineCore {
             },
         );
         let can_use_fast_pso = use_dr
-            && caps.vids
             && caps.eds1
             && caps.eds2
-            && caps.eds2_logic_op
             && has_fragment
             && state.program_id != 0
             && state.target_gen != 0
             && state.layout_entry.is_some()
-            && (caps.eds2_patch_control_points || topo_key != vk::PrimitiveTopology::PATCH_LIST)
-            && caps.eds3.contains(Eds3Features::all());
+            && (caps.eds2_patch_control_points || topo_key != vk::PrimitiveTopology::PATCH_LIST);
+        let fast_vids_key = if use_vids { 0 } else { state.vids_gen };
         let fast_pso_idx = if can_use_fast_pso {
             pso_fast_slot(state.program_id, state.target_gen, topo_key)
         } else {
@@ -15203,6 +15487,8 @@ impl VulkanPipelineCore {
                     slot.pso_gen == pso_gen
                         && slot.program_id == state.program_id
                         && slot.target_gen == state.target_gen
+                        && slot.draw_structural_gen == state.draw_structural_gen
+                        && slot.vids_gen == fast_vids_key
                         && slot.topo_key == topo_key
                 })
                 .map(|slot| {
@@ -15445,11 +15731,13 @@ impl VulkanPipelineCore {
             if !pso_cache_hit {
                 state.cached_pso = Some((pso_gen, topo_key, restart_key, vp_key, ready, lto_cd));
             }
-            if can_use_fast_pso && !fast_pso_hit {
+            if can_use_fast_pso && !fast_pso_hit && (use_vids || !scratch.resolved.vb_unresolved) {
                 state.pso_fast_ring[fast_pso_idx] = Some(FastPsoSlot {
                     pso_gen,
                     program_id: state.program_id,
                     target_gen: state.target_gen,
+                    draw_structural_gen: state.draw_structural_gen,
+                    vids_gen: fast_vids_key,
                     topo_key,
                     pipeline: ready,
                     lto_countdown: lto_cd,
@@ -15523,6 +15811,8 @@ impl VulkanPipelineCore {
                         pso_gen,
                         program_id: state.program_id,
                         target_gen: state.target_gen,
+                        draw_structural_gen: state.draw_structural_gen,
+                        vids_gen: fast_vids_key,
                         topo_key,
                         pipeline: p,
                         lto_countdown: cd,
@@ -15851,8 +16141,8 @@ impl VulkanPipelineCore {
                     unsafe {
                         vids.cmd_set_vertex_input(
                             cmd,
-                            &scratch.resolved.vids_bindings,
-                            &scratch.resolved.vids_attribs,
+                            scratch.resolved.active_vids_bindings(),
+                            scratch.resolved.active_vids_attribs(),
                         );
                     }
                     rec.set_bound_vertex_input_hash(vids_hash);
@@ -16203,7 +16493,7 @@ impl VulkanPipelineCore {
             let buf_delete_gen = self.device.buf_delete_gen_fast();
             let inline_alias_zero = state
                 .cached_inline_alias_mask
-                .is_some_and(|(_, _, m)| m == 0);
+                .is_some_and(|(_, _, _, _, m)| m == 0);
             let is_indexed = matches!(
                 kind,
                 DrawKind::Indexed { .. } | DrawKind::IndexedIndirect { .. }
@@ -17901,6 +18191,7 @@ impl VulkanPipeline {
         }
         state.vertex_attribs.clear();
         state.vertex_attribs.extend_from_slice(vertex_attribs);
+        state.attrib_layout_hash = hash_vertex_attribs(vertex_attribs);
         if !use_vids {
             state.cached_pso = None;
             state.vertex_fingerprint = None;
@@ -17939,6 +18230,7 @@ impl VulkanPipeline {
             state.vb_buf_gen = state.vb_buf_gen.wrapping_add(1);
         }
         if layout_changed {
+            state.vb_layout_hash = hash_vertex_buffers_layout(vertex_buffers);
             state.vids_gen = state.vids_gen.wrapping_add(1);
             state.bump_draw_dyn();
             if !use_vids {
@@ -20449,53 +20741,55 @@ impl Pipeline for VulkanPipeline {
                 }
                 // `ALL_GRAPHICS -> ALL_GRAPHICS` barriers are illegal inside
                 // `vkCmdBeginRendering` (`VUID-vkCmdPipelineBarrier-None-09553`).
-                // Close dynamic rendering cleanly and fall through to the
-                // outside-render-pass barrier (and inter-pass DR barrier).
-                rec.end_render_pass_keep_mirrors(&self.core.device, 10);
-            } else {
-                rec.request_full_barrier_after_pass();
-                if !dirty || !rec.open_pass_has_self_hazard() {
-                    return;
-                }
-                rec.clear_pending_texture_barrier();
-                if ryujinx_common::performance_counter::perf_prof::enabled() {
-                    ryujinx_common::performance_counter::perf_prof::record_vk_barrier_all();
-                }
-                // Stay inside the active legacy render pass using the subpass 0 -> 0 self-dependency
-                // so we avoid ending/reopening the render pass and reloading all attachments.
-                let barrier = vk::MemoryBarrier::default()
-                    .src_access_mask(
-                        vk::AccessFlags::COLOR_ATTACHMENT_WRITE
-                            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
-                            | vk::AccessFlags::SHADER_WRITE,
-                    )
-                    .dst_access_mask(
-                        vk::AccessFlags::COLOR_ATTACHMENT_READ
-                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
-                            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
-                            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
-                            | vk::AccessFlags::SHADER_READ
-                            | vk::AccessFlags::SHADER_WRITE
-                            | vk::AccessFlags::UNIFORM_READ
-                            | vk::AccessFlags::VERTEX_ATTRIBUTE_READ
-                            | vk::AccessFlags::INDEX_READ
-                            | vk::AccessFlags::INDIRECT_COMMAND_READ,
-                    );
-                // SAFETY: `cmd` is inside a legacy render pass whose `dep_self` matches these masks.
-                unsafe {
-                    self.core.device.checkpoint(cmd, CheckpointKind::Barrier, 0);
-                    dev.cmd_pipeline_barrier(
-                        cmd,
-                        vk::PipelineStageFlags::ALL_GRAPHICS,
-                        vk::PipelineStageFlags::ALL_GRAPHICS,
-                        vk::DependencyFlags::empty(),
-                        &[barrier],
-                        &[],
-                        &[],
-                    );
-                }
+                // Defer splitting the dynamic rendering pass until another draw
+                // actually continues it; if the pass ends first (RT switch,
+                // compute, transfer, flush), `close_render_pass` folds it into
+                // `defer_full_gfx_barrier()` without reopening the pass.
+                rec.request_full_barrier_in_pass();
                 return;
             }
+            rec.request_full_barrier_after_pass();
+            if !dirty || !rec.open_pass_has_self_hazard() {
+                return;
+            }
+            rec.clear_pending_texture_barrier();
+            if ryujinx_common::performance_counter::perf_prof::enabled() {
+                ryujinx_common::performance_counter::perf_prof::record_vk_barrier_all();
+            }
+            // Stay inside the active legacy render pass using the subpass 0 -> 0 self-dependency
+            // so we avoid ending/reopening the render pass and reloading all attachments.
+            let barrier = vk::MemoryBarrier::default()
+                .src_access_mask(
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+                        | vk::AccessFlags::SHADER_WRITE,
+                )
+                .dst_access_mask(
+                    vk::AccessFlags::COLOR_ATTACHMENT_READ
+                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+                        | vk::AccessFlags::SHADER_READ
+                        | vk::AccessFlags::SHADER_WRITE
+                        | vk::AccessFlags::UNIFORM_READ
+                        | vk::AccessFlags::VERTEX_ATTRIBUTE_READ
+                        | vk::AccessFlags::INDEX_READ
+                        | vk::AccessFlags::INDIRECT_COMMAND_READ,
+                );
+            // SAFETY: `cmd` is inside a legacy render pass whose `dep_self` matches these masks.
+            unsafe {
+                self.core.device.checkpoint(cmd, CheckpointKind::Barrier, 0);
+                dev.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::ALL_GRAPHICS,
+                    vk::PipelineStageFlags::ALL_GRAPHICS,
+                    vk::DependencyFlags::empty(),
+                    &[barrier],
+                    &[],
+                    &[],
+                );
+            }
+            return;
         }
         if !rec.has_unsynced_graphics_writes() {
             return;
@@ -27430,12 +27724,12 @@ mod tests {
     /// Everything a draw takes from the vertex and index groups of `resolved`.
     fn vertex_state(resolved: &super::ResolvedBindings) -> impl PartialEq + std::fmt::Debug {
         let bindings: Vec<_> = resolved
-            .vids_bindings
+            .active_vids_bindings()
             .iter()
             .map(|b| (b.binding, b.stride, b.input_rate, b.divisor))
             .collect();
         let attribs: Vec<_> = resolved
-            .vids_attribs
+            .active_vids_attribs()
             .iter()
             .map(|a| (a.location, a.binding, a.format, a.offset))
             .collect();
@@ -27725,7 +28019,7 @@ mod tests {
             assert_eq!(resolved.vids_hash != hash, use_vids, "{what}");
         };
         let stride_of = |resolved: &super::ResolvedBindings, slot: u32| {
-            let mut bindings = resolved.vids_bindings.iter();
+            let mut bindings = resolved.active_vids_bindings().iter();
             bindings.find(|b| b.binding == slot).map(|b| b.stride)
         };
 

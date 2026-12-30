@@ -212,13 +212,14 @@ mod storage_command {
     pub const OPERATE_RANGE: u32 = 5;
 }
 
-/// Chunk size (256 KiB) for zero-copy streaming `IStorage::Read` directly into
+/// Chunk size (1 MiB) for zero-copy streaming `IStorage::Read` directly into
 /// guest memory via [`RequestMemory::write`], avoiding multi-megabyte per-read
-/// heap allocations and copies.
-const STORAGE_STREAM_CHUNK_SIZE: usize = 256 * 1024;
+/// heap allocations and copies while cutting storage read / syscall roundtrips
+/// 4x on large Switch 2 asset streams.
+const STORAGE_STREAM_CHUNK_SIZE: usize = 1024 * 1024;
 
 thread_local! {
-    /// Reusable per-thread 256 KiB scratch buffer for [`StorageObject::read`].
+    /// Reusable per-thread up-to-1 MiB scratch buffer for [`StorageObject::read`].
     static STORAGE_READ_SCRATCH: std::cell::RefCell<Vec<u8>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -245,7 +246,7 @@ impl StorageObject {
     ///
     /// When `memory` supports direct guest writes ([`RequestMemory::write`])
     /// and an output buffer is present, streams directly into guest memory in
-    /// 256 KiB chunks via a thread-local scratch buffer (returning empty
+    /// 1 MiB chunks via a thread-local scratch buffer (returning empty
     /// `recv_data`), falling back to `ServiceReply::recv_data` otherwise.
     fn read(&self, ctx: &ServiceContext, memory: Option<&dyn RequestMemory>) -> ServiceReply {
         const MAX_UNBOUNDED_READ: u64 = 64 * 1024 * 1024;
@@ -274,13 +275,13 @@ impl StorageObject {
             return ServiceReply::err(result(2, 4));
         };
         if len == 0 {
-            return ServiceReply::ok(vec![]);
+            return ServiceReply::ok_empty();
         }
 
         let svc_trace = *SVC_TRACE.get_or_init(|| std::env::var_os("RYUJINX_SVC_TRACE").is_some());
         let fs_trace = *FS_TRACE.get_or_init(|| std::env::var_os("RYUJINX_FS_TRACE").is_some());
 
-        // Zero-copy 256 KiB chunked streaming directly into guest memory.
+        // Zero-copy 1 MiB chunked streaming directly into guest memory.
         if !svc_trace && !fs_trace {
             if let (Some(mem), Some((dst_va, _))) = (memory, out_buf) {
                 return self.read_streaming(offset, len, dst_va, mem);
@@ -340,7 +341,7 @@ impl StorageObject {
     }
 
     /// Streams `len` bytes from `offset` straight into guest `dst_va` in
-    /// 256 KiB chunks using a reusable per-thread scratch buffer. Falls back to
+    /// 1 MiB chunks using a reusable per-thread scratch buffer. Falls back to
     /// [`ServiceReply::recv_data`] if `mem.write` is unsupported (`false`).
     fn read_streaming(
         &self,
@@ -359,7 +360,7 @@ impl StorageObject {
             let mut scratch = cell.borrow_mut();
             let target_cap = len.min(STORAGE_STREAM_CHUNK_SIZE);
             if scratch.len() < target_cap {
-                scratch.resize(STORAGE_STREAM_CHUNK_SIZE, 0);
+                scratch.resize(target_cap, 0);
             }
             let mut done = 0usize;
             while done < len {
@@ -391,11 +392,11 @@ impl StorageObject {
         });
 
         match outcome {
-            StreamOutcome::Done => ServiceReply::ok(vec![]),
+            StreamOutcome::Done => ServiceReply::ok_empty(),
             StreamOutcome::Error => ServiceReply::err(result(2, 4)),
             StreamOutcome::Fallback(buf) => ServiceReply {
                 recv_data: buf,
-                ..ServiceReply::ok(vec![])
+                ..ServiceReply::ok_empty()
             },
         }
     }
@@ -413,9 +414,9 @@ impl ConcurrentIpcService for StorageObject {
         memory: Option<&dyn RequestMemory>,
     ) -> ServiceReply {
         match ctx.command_id {
-            storage_command::GET_SIZE => ServiceReply::ok(self.data.size().to_le_bytes().to_vec()),
+            storage_command::GET_SIZE => ServiceReply::ok_u64(self.data.size()),
             storage_command::READ => self.read(ctx, memory),
-            storage_command::OPERATE_RANGE => ServiceReply::ok(vec![0u8; 0x40]),
+            storage_command::OPERATE_RANGE => ServiceReply::ok_inline(&[0u8; 0x40]),
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }
@@ -1884,8 +1885,8 @@ mod tests {
             }
         }
 
-        // 600 KiB payload (> 2 × 256 KiB streaming chunks).
-        let payload_len = 600 * 1024;
+        // 2.5 MiB payload (> 2 × 1 MiB streaming chunks).
+        let payload_len = 2 * 1024 * 1024 + 512 * 1024;
         let payload: Arc<[u8]> = Arc::from(
             (0..payload_len)
                 .map(|i| u8::try_from((i * 31 + 7) & 0xFF).unwrap())
@@ -1914,7 +1915,7 @@ mod tests {
         };
 
         // 1. Direct streaming path (`RequestMemory::write` returns `true`):
-        //    streams in 3 chunks (256 KiB + 256 KiB + 88 KiB) and leaves `recv_data` empty.
+        //    streams in 3 chunks (1 MiB + 1 MiB + 512 KiB) and leaves `recv_data` empty.
         let mem = MockWritableMem {
             base: dst_va,
             data: Mutex::new(vec![0u8; payload_len]),

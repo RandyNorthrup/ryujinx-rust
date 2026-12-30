@@ -17,7 +17,7 @@
 use std::io::{BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU8, AtomicUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
@@ -631,9 +631,9 @@ const NUP_PERSISTENT_CACHE_MIN_FREE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
 /// Number of independent read-only Windows file handles pooled per `.nup` /
 /// cached extent so concurrent `seek_read` calls avoid NT `FILE_OBJECT` lock
-/// serialization.
+/// serialization (tracked via a collision-free 8-bit `AtomicU8` checkout mask).
 #[cfg(windows)]
-const WIN_READ_HANDLE_POOL_SIZE: usize = 4;
+const WIN_READ_HANDLE_POOL_SIZE: usize = 8;
 
 /// Process-unique counter for ephemeral/staging disk-backed `.nup` cache files.
 static NEXT_NUP_TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -771,17 +771,38 @@ fn prune_persistent_nup_cache(
 /// Pool of read-only OS file handles for concurrent positioned reads.
 ///
 /// On Windows, synchronous `seek_read` serializes on the kernel `FILE_OBJECT`
-/// lock when multiple threads share a single handle; opening up to 4
-/// independent read handles to the same path lets parallel `StorageObject::read`
-/// calls execute concurrently. On Unix, `pread` (`read_at`) is already
-/// lock-free on a single descriptor.
+/// lock when multiple threads share a single handle; opening up to 8
+/// independent read handles to the same path with an `AtomicU8` busy-bitmask
+/// checkout guard ensures parallel `StorageObject::read` calls never collide on
+/// the same handle. On Unix, `pread` (`read_at`) is already lock-free on a
+/// single descriptor.
 struct ReadFilePool {
     #[cfg(windows)]
     handles: Vec<std::fs::File>,
     #[cfg(windows)]
+    busy_mask: AtomicU8,
+    #[cfg(windows)]
     next: AtomicUsize,
     #[cfg(not(windows))]
     file: std::fs::File,
+}
+
+#[cfg(windows)]
+struct ReadFileGuard<'a> {
+    pool: &'a ReadFilePool,
+    slot_bit: u8,
+    file: &'a std::fs::File,
+}
+
+#[cfg(windows)]
+impl Drop for ReadFileGuard<'_> {
+    fn drop(&mut self) {
+        if self.slot_bit != 0 {
+            self.pool
+                .busy_mask
+                .fetch_and(!self.slot_bit, Ordering::Release);
+        }
+    }
 }
 
 impl ReadFilePool {
@@ -790,6 +811,7 @@ impl ReadFilePool {
     fn from_single(file: std::fs::File) -> Self {
         Self {
             handles: vec![file],
+            busy_mask: AtomicU8::new(0),
             next: AtomicUsize::new(0),
         }
     }
@@ -814,6 +836,7 @@ impl ReadFilePool {
             }
             Self {
                 handles,
+                busy_mask: AtomicU8::new(0),
                 next: AtomicUsize::new(0),
             }
         }
@@ -834,16 +857,66 @@ impl ReadFilePool {
     fn get(&self) -> &std::fs::File {
         #[cfg(windows)]
         {
-            if self.handles.len() == 1 {
-                &self.handles[0]
-            } else {
-                let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.handles.len();
-                &self.handles[idx]
-            }
+            &self.handles[0]
         }
         #[cfg(not(windows))]
         {
             &self.file
+        }
+    }
+
+    /// Checks out an idle Windows file handle slot using a lock-free `AtomicU8`
+    /// bitmask so concurrent readers never serialize on the same `FILE_OBJECT`.
+    #[cfg(windows)]
+    fn checkout(&self) -> ReadFileGuard<'_> {
+        let count = self.handles.len().min(WIN_READ_HANDLE_POOL_SIZE);
+        if count <= 1 {
+            return ReadFileGuard {
+                pool: self,
+                slot_bit: 0,
+                file: &self.handles[0],
+            };
+        }
+        let valid_mask = if count >= 8 {
+            u8::MAX
+        } else {
+            (1u8 << count) - 1
+        };
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % count;
+        let mut mask = self.busy_mask.load(Ordering::Relaxed);
+        loop {
+            let free = !mask & valid_mask;
+            if free == 0 {
+                // All 8 slots are simultaneously busy; fall back to round-robin
+                // without blocking.
+                return ReadFileGuard {
+                    pool: self,
+                    slot_bit: 0,
+                    file: &self.handles[start],
+                };
+            }
+            let hi_mask = free & !((1u8 << start) - 1);
+            let slot = if hi_mask == 0 {
+                usize::try_from(free.trailing_zeros()).unwrap_or(0)
+            } else {
+                usize::try_from(hi_mask.trailing_zeros()).unwrap_or(0)
+            };
+            let bit = 1u8 << slot;
+            match self.busy_mask.compare_exchange_weak(
+                mask,
+                mask | bit,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return ReadFileGuard {
+                        pool: self,
+                        slot_bit: bit,
+                        file: &self.handles[slot],
+                    };
+                }
+                Err(actual) => mask = actual,
+            }
         }
     }
 
@@ -857,7 +930,12 @@ impl ReadFilePool {
         if end > file_len {
             return false;
         }
-        let file = self.get();
+        #[cfg(windows)]
+        let guard = self.checkout();
+        #[cfg(windows)]
+        let file = guard.file;
+        #[cfg(not(windows))]
+        let file = &self.file;
         while !dst.is_empty() {
             #[cfg(windows)]
             let res = file.seek_read(dst, offset);
@@ -1466,10 +1544,21 @@ impl NupPackageBacking {
 pub struct NupRomFsStorage {
     location: NupRomFsLocation,
     backing: NupPackageBacking,
+    /// Lock-free direct slot table for immutable disk-backed extents
+    /// (`.pak`/`.ucas` archives `> disk_threshold`), bypassing `self.cache.lock()`
+    /// and `Arc` refcount churn on every steady-state read.
+    disk_slots: Box<[OnceLock<Arc<CachedNupExtent>>]>,
     cache: parking_lot::Mutex<NupExtentCache>,
 }
 
 impl NupRomFsStorage {
+    fn make_disk_slots(count: usize) -> Box<[OnceLock<Arc<CachedNupExtent>>]> {
+        (0..count)
+            .map(|_| OnceLock::new())
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    }
+
     /// Build on-demand virtual `RomFS` storage for a `.nup` package backed by
     /// an in-memory or memory-mapped buffer.
     #[must_use]
@@ -1490,12 +1579,14 @@ impl NupRomFsStorage {
             usize::try_from(ryujinx_common::system_interop::total_physical_memory_bytes())
                 .unwrap_or(16 * 1024 * 1024 * 1024);
         let max_bytes = (total_ram / 32).clamp(256 * 1024 * 1024, 512 * 1024 * 1024);
+        let disk_slots = Self::make_disk_slots(location.layout.extents.len());
         Self {
             location,
             backing: NupPackageBacking::File {
                 pool: ReadFilePool::from_single(file),
                 len: file_len,
             },
+            disk_slots,
             cache: parking_lot::Mutex::new(NupExtentCache::new(
                 max_bytes,
                 NUP_DISK_CACHE_THRESHOLD_BYTES,
@@ -1517,12 +1608,14 @@ impl NupRomFsStorage {
             usize::try_from(ryujinx_common::system_interop::total_physical_memory_bytes())
                 .unwrap_or(16 * 1024 * 1024 * 1024);
         let max_bytes = (total_ram / 32).clamp(256 * 1024 * 1024, 512 * 1024 * 1024);
+        let disk_slots = Self::make_disk_slots(location.layout.extents.len());
         Ok(Self {
             location,
             backing: NupPackageBacking::File {
                 pool,
                 len: file_len,
             },
+            disk_slots,
             cache: parking_lot::Mutex::new(NupExtentCache::new(
                 max_bytes,
                 NUP_DISK_CACHE_THRESHOLD_BYTES,
@@ -1539,9 +1632,11 @@ impl NupRomFsStorage {
         max_ram_bytes: usize,
         disk_threshold: u64,
     ) -> Self {
+        let disk_slots = Self::make_disk_slots(location.layout.extents.len());
         Self {
             location,
             backing: NupPackageBacking::Memory(package),
+            disk_slots,
             cache: parking_lot::Mutex::new(NupExtentCache::new(max_ram_bytes, disk_threshold)),
         }
     }
@@ -1600,6 +1695,19 @@ impl DataStorage for NupRomFsStorage {
                             }
                         }
                         NupCodec::Zstd | NupCodec::Lz4Block => {
+                            // Lock-free fast path for immutable disk-backed extents
+                            // (large Switch 2 `.pak`/`.ucas` archives): bypasses
+                            // `self.cache.lock()` and avoids `Arc` refcount churn.
+                            if let Some(disk_hit) =
+                                self.disk_slots.get(ext_idx).and_then(OnceLock::get)
+                            {
+                                if !disk_hit.read_at(rel, &mut buf[dst_pos..dst_pos + take]) {
+                                    return false;
+                                }
+                                cur = cur.saturating_add(u64::try_from(take).unwrap_or(u64::MAX));
+                                dst_pos += take;
+                                continue;
+                            }
                             let (hit_or_slot, disk_threshold, max_ram_bytes) = {
                                 let mut cache = self.cache.lock();
                                 let thresh = cache.disk_threshold;
@@ -1665,6 +1773,11 @@ impl DataStorage for NupRomFsStorage {
                                             CachedNupExtent::Ram(dec)
                                         };
                                         let arc = Arc::new(cached);
+                                        if matches!(arc.as_ref(), CachedNupExtent::Disk(_)) {
+                                            if let Some(disk_slot) = self.disk_slots.get(ext_idx) {
+                                                let _ = disk_slot.set(Arc::clone(&arc));
+                                            }
+                                        }
                                         *slot_guard = Some(Arc::clone(&arc));
                                         drop(slot_guard);
                                         self.cache.lock().insert(ext_idx, Arc::clone(&arc));
@@ -1672,9 +1785,7 @@ impl DataStorage for NupRomFsStorage {
                                     }
                                 }
                             };
-                            if !plain
-                                .read_at(cur - ext.virt_offset, &mut buf[dst_pos..dst_pos + take])
-                            {
+                            if !plain.read_at(rel, &mut buf[dst_pos..dst_pos + take]) {
                                 return false;
                             }
                         }
@@ -3754,7 +3865,12 @@ mod tests {
         assert!(storage.read(0x50 + 3000, &mut slice2));
         assert_eq!(&slice2[..], &plain[3000..3768]);
 
-        // Verify the extent landed in `disk_entries` (not RAM) and capture its path.
+        // Verify the extent landed in both the lock-free `disk_slots` table
+        // and `cache.disk_entries` (not RAM), and capture its path.
+        assert!(
+            storage.disk_slots[0].get().is_some(),
+            "disk-backed extent must populate lock-free disk_slots"
+        );
         let temp_path = {
             let cache = storage.cache.lock();
             assert_eq!(cache.ram_entries.len(), 0);
