@@ -14,6 +14,8 @@ export const LINKS = {
     site: "https://switchemu.dev/",
     github: "https://github.com/RandyNorthrup/ryujinx-rust",
     releases: "https://github.com/RandyNorthrup/ryujinx-rust/releases",
+    nightly: "https://github.com/RandyNorthrup/ryujinx-rust/releases/tag/nightly",
+    nightlyBranch: "https://github.com/RandyNorthrup/ryujinx-rust/tree/nightly",
     issues: "https://github.com/RandyNorthrup/ryujinx-rust/issues/new/choose",
     wiki: "https://github.com/RandyNorthrup/ryujinx-rust/wiki",
     forgejo: "https://git.switchemu.dev/RandyNorthrup/ryujinx-rust",

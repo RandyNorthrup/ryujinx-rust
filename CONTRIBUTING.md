@@ -11,6 +11,12 @@ Thank you for your interest in contributing to **SwitchEmu (`ryujinx-rust`)**, a
 - **Good first issues (small tasks)**: New contributors looking for well-scoped starter tasks can browse issues labeled [`good first issue`](https://github.com/RandyNorthrup/ryujinx-rust/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) or [`help wanted`](https://github.com/RandyNorthrup/ryujinx-rust/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22).
 - **Code, documentation, and test pull requests**: Fork the repository, create a feature branch, verify all quality gates locally, and open a pull request against `main`.
 
+## Branching, Nightly Pre-Releases & Stable Releases
+
+- **`main`**: Primary integration branch. Every pull request targeting `main` runs the full automated scan suite: DCO sign-off, `rustfmt`, `clippy --workspace --all-targets --locked`, workspace unit/integration tests, `cargo doc` (`-D warnings`), `cargo-deny`, CodeQL (Rust/Python/Actions), AddressSanitizer + `proptest` fuzzing, and statement coverage.
+- **`nightly` branch & rolling `nightly` pre-release**: Whenever `CI` succeeds on `main` (and daily at 05:00 UTC via [`.github/workflows/nightly.yml`](.github/workflows/nightly.yml)), automation fast-forwards the `nightly` branch to the verified `main` commit and publishes an updated rolling `nightly` GitHub Pre-Release (`prerelease: true`, `make_latest: false`) with Linux, Windows, and macOS archives, SPDX 2.3 SBOM, `SHA256SUMS.txt`, and Sigstore provenance attestations. This gives users access to recent work ahead of stable releases without altering the stable `Latest` release or `--self-update` channel.
+- **Stable releases (`v*.*.*` tags)**: Tagged and signed only after milestone performance and compatibility gates are cleared (see open roadmap issues on GitHub).
+
 ## Legal Clean-Room & Copyright Policy
 
 - **No proprietary assets**: Never commit Nintendo firmware, keys, ROMs, game assets, or reverse-engineered proprietary code.

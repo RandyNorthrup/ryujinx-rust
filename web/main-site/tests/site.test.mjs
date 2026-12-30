@@ -137,6 +137,9 @@ test("unknown paths are 404, shortcuts redirect, and writes are refused", async 
     const discord = await get("/discord");
     assert.equal(discord.status, 302);
     assert.equal(discord.headers.get("location"), "https://discord.gg/UJwzDaa5aY");
+    const nightly = await get("/nightly");
+    assert.equal(nightly.status, 302);
+    assert.equal(nightly.headers.get("location"), "https://github.com/RandyNorthrup/ryujinx-rust/releases/tag/nightly");
     assert.equal((await get("/", { method: "POST" })).status, 405);
     const etag = (await get("/")).headers.get("etag");
     assert.equal((await get("/", { headers: { "If-None-Match": etag } })).status, 304);
