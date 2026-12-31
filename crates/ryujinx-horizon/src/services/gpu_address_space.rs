@@ -258,6 +258,77 @@ impl GpuAddressSpace {
         Ok(mapping)
     }
 
+    /// Remove or trim every mapping overlapping `[gpu_va, gpu_va + size)`,
+    /// reclaiming auto-allocated spans for fully removed entries and preserving
+    /// any prefix/suffix portions outside the unmapped span.
+    ///
+    /// Used when coalesced `/dev/nvhost-as-gpu` `Remap` (`0x0d` / `0x14`)
+    /// unmaps or overwrites span multiple separately-mapped regions or subranges
+    /// of a larger mapping so no stale entries remain in the software registry.
+    pub fn unmap_range(&mut self, gpu_va: u64, size: u64) -> usize {
+        if size == 0 {
+            return 0;
+        }
+        let end = gpu_va.saturating_add(size);
+        let mut removed = 0usize;
+
+        // 1. Check for a mapping starting strictly before `gpu_va` that extends
+        //    into `[gpu_va, end)`.
+        let prev_overlap =
+            self.mappings
+                .range(..gpu_va)
+                .next_back()
+                .and_then(|(&start, &mapping)| {
+                    let map_end = start.saturating_add(mapping.size);
+                    (map_end > gpu_va).then_some((start, mapping, map_end))
+                });
+        if let Some((start, mut mapping, map_end)) = prev_overlap {
+            let prefix_len = gpu_va - start;
+            mapping.size = prefix_len;
+            self.mappings.insert(start, mapping);
+            if map_end > end {
+                let suffix_off = end - start;
+                self.mappings.insert(
+                    end,
+                    GpuMapping {
+                        nvmap_handle: mapping.nvmap_handle,
+                        buffer_offset: mapping.buffer_offset.saturating_add(suffix_off),
+                        size: map_end - end,
+                    },
+                );
+            }
+            removed += 1;
+        }
+
+        // 2. Remove every mapping starting inside `[gpu_va, end)`, preserving
+        //    any tail that extends past `end`.
+        if self.mappings.range(gpu_va..end).next().is_some() {
+            let keys: Vec<u64> = self
+                .mappings
+                .range(gpu_va..end)
+                .map(|(&start, _)| start)
+                .collect();
+            for key in keys {
+                if let Ok(mapping) = self.unmap(key) {
+                    removed += 1;
+                    let map_end = key.saturating_add(mapping.size);
+                    if map_end > end {
+                        let suffix_off = end - key;
+                        self.mappings.insert(
+                            end,
+                            GpuMapping {
+                                nvmap_handle: mapping.nvmap_handle,
+                                buffer_offset: mapping.buffer_offset.saturating_add(suffix_off),
+                                size: map_end - end,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        removed
+    }
+
     /// Resolve a GPU VA to its mapping (the handle + byte offset within it),
     /// accounting for an offset into a mapped region.
     #[must_use]

@@ -1305,7 +1305,7 @@ impl NvDrv {
                     for op in ops.iter() {
                         match *op {
                             PreparedRemapOp::Unmap { gpu_va, size } => {
-                                let _ = as_file.space.unmap(gpu_va);
+                                let _ = as_file.space.unmap_range(gpu_va, size);
                                 if let (Some(gpu), Some(as_id)) = (gpu, backend_id) {
                                     gpu.as_unmap(as_id, gpu_va, size);
                                 }
@@ -1315,6 +1315,7 @@ impl NvDrv {
                                 mapping,
                                 gpu_map,
                             } => {
+                                let _ = as_file.space.unmap_range(gpu_va, mapping.size);
                                 let _ = as_file.space.map_fixed(gpu_va, mapping);
                                 if let (Some(gpu), Some(as_id), Some((cpu_va, kind))) =
                                     (gpu, backend_id, gpu_map)
@@ -1390,7 +1391,7 @@ impl NvDrv {
                     for op in ops.iter() {
                         match *op {
                             PreparedRemapOp::Unmap { gpu_va, size } => {
-                                let _ = as_file.space.unmap(gpu_va);
+                                let _ = as_file.space.unmap_range(gpu_va, size);
                                 if let (Some(gpu), Some(as_id)) = (gpu, backend_id) {
                                     gpu.as_unmap(as_id, gpu_va, size);
                                 }
@@ -1400,6 +1401,7 @@ impl NvDrv {
                                 mapping,
                                 gpu_map,
                             } => {
+                                let _ = as_file.space.unmap_range(gpu_va, mapping.size);
                                 let _ = as_file.space.map_fixed(gpu_va, mapping);
                                 if let (Some(gpu), Some(as_id), Some((cpu_va, eff_kind))) =
                                     (gpu, backend_id, gpu_map)
@@ -4887,6 +4889,51 @@ mod tests {
                 "unmap:42:0x230000:0x10000",
             ]
         );
+        // Verify software address-space registry stays exact across partial
+        // unmaps of the coalesced 4-page mapping (`0x22_0000` survives;
+        // `0x20_0000`, `0x21_0000`, `0x23_0000` are unmapped).
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x20_0000), None);
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x21_0000), None);
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x22_0000), Some(0x2002_0000));
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x23_0000), None);
+
+        // 3. Separately mapped adjacent regions unmapped together via coalesced
+        //    `0x14` / `0x0d` must ALL be removed from the software registry
+        //    (no stale entries left at subsequent addresses).
+        for p in 0u32..3 {
+            let mut single = encode_14(0xFE, handle, p, 0x40 + p, 1).to_vec();
+            assert_eq!(nv.ioctl(as_fd, 0x4114, &mut single), nv_result::SUCCESS);
+        }
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x40_0000), Some(0x2000_0000));
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x41_0000), Some(0x2001_0000));
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x42_0000), Some(0x2002_0000));
+        let mut s1_unmap_batch = Vec::new();
+        for p in 0u32..3 {
+            s1_unmap_batch.extend_from_slice(&encode_14(0, 0, 0, 0x40 + p, 1));
+        }
+        assert_eq!(
+            nv.ioctl(as_fd, 0x4114, &mut s1_unmap_batch),
+            nv_result::SUCCESS
+        );
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x40_0000), None);
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x41_0000), None);
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x42_0000), None);
+
+        for p in 0u64..3 {
+            let mut single = encode_s2_remap(handle, p, 0x50 + p, 1).to_vec();
+            assert_eq!(nv.ioctl(as_fd, 0x410d, &mut single), nv_result::SUCCESS);
+        }
+        let mut s2_unmap_batch = Vec::new();
+        for p in 0u64..3 {
+            s2_unmap_batch.extend_from_slice(&encode_s2_remap(0, 0, 0x50 + p, 1));
+        }
+        assert_eq!(
+            nv.ioctl(as_fd, 0x410d, &mut s2_unmap_batch),
+            nv_result::SUCCESS
+        );
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x50_0000), None);
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x51_0000), None);
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x52_0000), None);
     }
 
     #[test]

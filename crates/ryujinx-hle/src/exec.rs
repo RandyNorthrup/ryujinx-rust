@@ -6605,14 +6605,116 @@ fn run_guest_fast_loop(
 /// VEH / `Buffer::external_flush` readbacks) and immediately reclaim or
 /// re-acquire it strictly before returning to guest execution.
 struct GuestCoreLendContext {
-    shared: ThreadedShared,
+    sched_notify: SchedNotify,
+    stop: Arc<AtomicBool>,
+    memory_base: u64,
+    addr_space_size: u64,
+    shared: Option<ThreadedShared>,
     tid: ThreadId,
     activity: Arc<ThreadActivityState>,
+    /// Nesting depth of enclosing memory-tracking fault/signal scopes
+    /// ([`GuestFaultCoreScope`]). While `> 0`, a lent core is NOT reacquired
+    /// inside `guest_sync_wait_on_exit` so `UnlockedPreAction::run` can drop
+    /// its `FlightGuard` and wake any sibling thread holding the virtual core
+    /// before this thread blocks trying to reacquire that core.
+    deferred_reclaim_depth: std::cell::Cell<u32>,
+    /// Whether `guest_sync_wait_on_enter` lent this thread's core while inside
+    /// a [`GuestFaultCoreScope`] and deferred reacquisition until scope exit.
+    deferred_reclaim_pending: std::cell::Cell<bool>,
 }
 
 thread_local! {
     static GUEST_CORE_LEND_CTX: RefCell<Option<GuestCoreLendContext>> =
         const { RefCell::new(None) };
+}
+
+fn reclaim_or_reacquire_core(
+    sched_notify: &SchedNotify,
+    stop: &AtomicBool,
+    shared: Option<&ThreadedShared>,
+    tid: ThreadId,
+    activity: &ThreadActivityState,
+) {
+    reclaim_lent_core(sched_notify, tid, activity);
+    if !stop.load(Ordering::Acquire)
+        && (activity.held_core.load(Ordering::Acquire) == NO_HELD_CORE
+            || (activity.sched_flags.load(Ordering::Acquire) & SCHED_FLAGS_DESELECTED_MASK) != 0)
+    {
+        if let Some(shared) = shared {
+            activity.is_paused.store(true, Ordering::Release);
+            let acquired = acquire_selected_core_or_park(shared, tid, activity, None);
+            activity.is_paused.store(false, Ordering::Release);
+            if !acquired {
+                activity.zero_jit_counter_lock_free();
+            }
+        } else if let Some(core) = sched_notify.selected_core_of(tid) {
+            if sched_notify.core_slots[core].try_acquire(tid) {
+                activity.held_core.store(
+                    u8::try_from(core).unwrap_or(NO_HELD_CORE),
+                    Ordering::Release,
+                );
+            }
+        }
+    }
+}
+
+/// RAII scope guarding a guest memory-tracking fault or signal action
+/// (`virtual_memory_event`).
+///
+/// If a blocking GPU `wait_sync` inside `UnlockedPreAction::run` lends the
+/// thread's virtual core, reacquisition is deferred until this scope exits
+/// (strictly after `FlightGuard` drops and notifies any sibling thread waiting
+/// on `pre_action_done` while holding that core), preventing AB/BA deadlock.
+pub(crate) struct GuestFaultCoreScope {
+    active: bool,
+}
+
+impl GuestFaultCoreScope {
+    #[inline]
+    pub(crate) fn enter() -> Self {
+        let active = GUEST_CORE_LEND_CTX.with(|cell| {
+            let Ok(borrow) = cell.try_borrow() else {
+                return false;
+            };
+            let Some(ctx) = borrow.as_ref() else {
+                return false;
+            };
+            ctx.deferred_reclaim_depth
+                .set(ctx.deferred_reclaim_depth.get().saturating_add(1));
+            true
+        });
+        Self { active }
+    }
+}
+
+impl Drop for GuestFaultCoreScope {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let reclaim = GUEST_CORE_LEND_CTX.with(|cell| {
+            let Ok(borrow) = cell.try_borrow() else {
+                return None;
+            };
+            let ctx = borrow.as_ref()?;
+            let next_depth = ctx.deferred_reclaim_depth.get().saturating_sub(1);
+            ctx.deferred_reclaim_depth.set(next_depth);
+            if next_depth == 0 && ctx.deferred_reclaim_pending.replace(false) {
+                Some((
+                    ctx.sched_notify.clone(),
+                    Arc::clone(&ctx.stop),
+                    ctx.shared.clone(),
+                    ctx.tid,
+                    Arc::clone(&ctx.activity),
+                ))
+            } else {
+                None
+            }
+        });
+        if let Some((sched_notify, stop, shared, tid, activity)) = reclaim {
+            reclaim_or_reacquire_core(&sched_notify, &stop, shared.as_ref(), tid, &activity);
+        }
+    }
 }
 
 fn guest_sync_wait_on_enter() -> usize {
@@ -6623,22 +6725,28 @@ fn guest_sync_wait_on_enter() -> usize {
         let Some(ctx) = borrow.as_ref() else {
             return 0;
         };
+        if ctx.deferred_reclaim_pending.get() {
+            return 0;
+        }
         if ctx.activity.held_core.load(Ordering::Relaxed) == NO_HELD_CORE {
             return 0;
         }
         if read_user_disable_count(
-            ctx.shared.memory_base,
-            ctx.shared.addr_space_size,
+            ctx.memory_base,
+            ctx.addr_space_size,
             ctx.activity.ipc_buffer,
         ) != 0
         {
             return 0;
         }
-        usize::from(lend_held_core(
-            &ctx.shared.sched_notify,
-            ctx.tid,
-            &ctx.activity,
-        ))
+        if !lend_held_core(&ctx.sched_notify, ctx.tid, &ctx.activity) {
+            return 0;
+        }
+        if ctx.deferred_reclaim_depth.get() > 0 {
+            ctx.deferred_reclaim_pending.set(true);
+            return 0;
+        }
+        1
     })
 }
 
@@ -6648,26 +6756,21 @@ fn guest_sync_wait_on_exit(token: usize) {
     }
     let ctx = GUEST_CORE_LEND_CTX.with(|cell| {
         cell.try_borrow().ok().and_then(|borrow| {
-            borrow
-                .as_ref()
-                .map(|c| (c.shared.clone(), c.tid, Arc::clone(&c.activity)))
+            borrow.as_ref().map(|c| {
+                (
+                    c.sched_notify.clone(),
+                    Arc::clone(&c.stop),
+                    c.shared.clone(),
+                    c.tid,
+                    Arc::clone(&c.activity),
+                )
+            })
         })
     });
-    let Some((shared, tid, activity)) = ctx else {
+    let Some((sched_notify, stop, shared, tid, activity)) = ctx else {
         return;
     };
-    reclaim_lent_core(&shared.sched_notify, tid, &activity);
-    if !shared.stop.load(Ordering::Acquire)
-        && (activity.held_core.load(Ordering::Acquire) == NO_HELD_CORE
-            || (activity.sched_flags.load(Ordering::Acquire) & SCHED_FLAGS_DESELECTED_MASK) != 0)
-    {
-        activity.is_paused.store(true, Ordering::Release);
-        let acquired = acquire_selected_core_or_park(&shared, tid, &activity, None);
-        activity.is_paused.store(false, Ordering::Release);
-        if !acquired {
-            activity.zero_jit_counter_lock_free();
-        }
-    }
+    reclaim_or_reacquire_core(&sched_notify, &stop, shared.as_ref(), tid, &activity);
 }
 
 /// RAII registration installing [`GUEST_CORE_LEND_CTX`] and the GAL
@@ -6685,9 +6788,15 @@ impl GuestCoreLendGuard {
     ) -> Self {
         GUEST_CORE_LEND_CTX.with(|cell| {
             *cell.borrow_mut() = Some(GuestCoreLendContext {
-                shared: shared.clone(),
+                sched_notify: shared.sched_notify.clone(),
+                stop: Arc::clone(&shared.stop),
+                memory_base: shared.memory_base,
+                addr_space_size: shared.addr_space_size,
+                shared: Some(shared.clone()),
                 tid,
                 activity: Arc::clone(activity),
+                deferred_reclaim_depth: std::cell::Cell::new(0),
+                deferred_reclaim_pending: std::cell::Cell::new(false),
             });
         });
         let prev_hooks =
@@ -12975,6 +13084,71 @@ mod tests {
         assert_eq!(act_out.held_core.load(Ordering::Acquire), NO_HELD_CORE);
         assert_eq!(notify.core_slots[0].owner_tid.load(Ordering::SeqCst), t_in);
         let _ = notify.core_slots[0].release(t_in);
+    }
+
+    /// Regression test for AB/BA deadlock between `UnlockedPreAction::run` and
+    /// `guest_sync_wait_on_exit`: while inside a [`GuestFaultCoreScope`], a
+    /// `wait_sync` lends the core on entry and defers reacquisition until the
+    /// scope drops (after `FlightGuard` has notified sibling waiters holding
+    /// the core).
+    #[test]
+    fn guest_fault_core_scope_defers_reacquire_until_scope_exit() {
+        use super::{
+            GUEST_CORE_LEND_CTX, GuestCoreLendContext, GuestFaultCoreScope, NO_HELD_CORE,
+            SchedNotify, ThreadActivityState, guest_sync_wait_on_enter, guest_sync_wait_on_exit,
+        };
+
+        let t_a = 10u32;
+        let t_b = 11u32;
+        let act_a = Arc::new(ThreadActivityState::new(0, false));
+        let act_b = Arc::new(ThreadActivityState::new(0, true));
+        let notify = SchedNotify::new();
+        notify.insert_activity(t_a, Arc::clone(&act_a));
+        notify.insert_activity(t_b, Arc::clone(&act_b));
+        let _ = act_a.host_thread.set(std::thread::current());
+        assert!(notify.core_slots[0].try_acquire(t_a));
+        act_a.held_core.store(0, Ordering::Release);
+        notify.cores[0].selected.store(t_a, Ordering::Release);
+
+        GUEST_CORE_LEND_CTX.with(|cell| {
+            *cell.borrow_mut() = Some(GuestCoreLendContext {
+                sched_notify: notify.clone(),
+                stop: Arc::new(AtomicBool::new(false)),
+                memory_base: 0,
+                addr_space_size: 0,
+                shared: None,
+                tid: t_a,
+                activity: Arc::clone(&act_a),
+                deferred_reclaim_depth: std::cell::Cell::new(0),
+                deferred_reclaim_pending: std::cell::Cell::new(false),
+            });
+        });
+
+        let scope = GuestFaultCoreScope::enter();
+        // Entering `wait_sync` lends core 0 and defers reacquire (`token == 0`).
+        let token = guest_sync_wait_on_enter();
+        assert_eq!(token, 0);
+        // A second nested `wait_sync` inside the same fault scope stays lent.
+        assert_eq!(guest_sync_wait_on_enter(), 0);
+        // Sibling thread B claims lent core 0 while A is in `wait_sync`.
+        assert!(notify.core_slots[0].try_acquire(t_b));
+        // `guest_sync_wait_on_exit` returns immediately without blocking on B,
+        // letting `FlightGuard` drop and wake B before A reacquires core 0.
+        guest_sync_wait_on_exit(token);
+        assert_eq!(notify.core_slots[0].owner_tid.load(Ordering::SeqCst), t_b);
+
+        // Simulate B waking from `pre_action_done` and releasing core 0.
+        let _ = notify.core_slots[0].release(t_b);
+        // Exiting the enclosing fault scope reacquires core 0 for thread A.
+        drop(scope);
+        assert_eq!(act_a.held_core.load(Ordering::Acquire), 0);
+        assert_eq!(notify.core_slots[0].owner_tid.load(Ordering::SeqCst), t_a);
+
+        let _ = notify.core_slots[0].release(t_a);
+        act_a.held_core.store(NO_HELD_CORE, Ordering::Release);
+        GUEST_CORE_LEND_CTX.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
     }
 
     /// Concurrent 3-thread Dekker stress test for `CoreSlot` handoff: races
