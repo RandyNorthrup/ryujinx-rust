@@ -2968,13 +2968,17 @@ struct ResolvedBindings {
     /// (`ubos`, `ssbos`, `texels`) covered by `last_comp_fast_key`.
     last_comp_fast_buckets: (u64, u64),
     /// Transient host-visible Vulkan buffers allocated during buffer resolution
-    /// outside the recorder lock.
+    /// outside the recorder lock, plus retired backing rings/caches replaced
+    /// while resolving bindings for the current draw.
     ///
-    /// Covers temporary buffers such as expanded uint8 index buffers or
-    /// stride-repacked vertex buffers, attached to the active submission's
-    /// deferred-drop list once the draw's render pass is open (or destroyed
-    /// directly if the draw bails or re-resolves before recording).
-    pending_transient_buffers: Vec<(vk::Buffer, crate::memory::Allocation, u64)>,
+    /// Each entry is `(buffer, allocation, byte_weight, may_be_in_flight)`:
+    /// attached to the active submission's deferred-drop list once the draw's
+    /// render pass is open. If the draw bails before recording, never-bound
+    /// transient buffers (`!may_be_in_flight`) are destroyed immediately while
+    /// retired rings/caches (`may_be_in_flight`) are deferred via
+    /// [`VulkanDevice::defer_drop`] so any earlier in-flight submission still
+    /// referencing them remains valid.
+    pending_transient_buffers: Vec<(vk::Buffer, crate::memory::Allocation, u64, bool)>,
 }
 
 impl ResolvedBindings {
@@ -5358,7 +5362,7 @@ impl Drop for VulkanPipeline {
                 .resolved
                 .pending_transient_buffers,
         );
-        for (buf, alloc, _) in pending {
+        for (buf, alloc, _, _) in pending {
             self.core.device.destroy_buffer_alloc(buf, alloc);
         }
         if let Ok(mut cache) = self.core.masked_clear.lock() {
@@ -5799,7 +5803,9 @@ impl VulkanPipelineCore {
 
     /// Ensure the cached repeating triangle-fan-to-triangle-list `u32` index
     /// buffer covers at least `tri_count` triangles
-    /// (`[0, 1, 2, 0, 2, 3, ..., 0, n-2, n-1]` for `vertex_count = tri_count + 2`).
+    /// (`[1, 2, 0, 2, 3, 0, ..., n-2, n-1, 0]` for `vertex_count = tri_count + 2`,
+    /// preserving the first-vertex provoking convention `[t + 1, t + 2, 0]` to
+    /// match `expand_indexed_triangle_fan_into`).
     fn ensure_fan_index_buffer(&self, tri_count: u32, sub_id: u64) -> Option<vk::Buffer> {
         if tri_count == 0 {
             return None;
@@ -5820,7 +5826,7 @@ impl VulkanPipelineCore {
         let byte_size = index_count.checked_mul(4)?;
         let mut bytes = Vec::with_capacity(byte_size);
         for t in 0..cap {
-            for idx in [0u32, t + 1, t + 2] {
+            for idx in [t + 1, t + 2, 0u32] {
                 bytes.extend_from_slice(&idx.to_le_bytes());
             }
         }
@@ -7568,8 +7574,9 @@ impl VulkanPipelineCore {
     }
 
     /// Write a repacked vertex buffer prefix into the persistent 32 MiB
-    /// [`VbRepackRing`] (`out_len <= VB_REPACK_RING_BYTES / 2`), defer-dropping
-    /// any wrapped backing ring outside the ring lock.
+    /// [`VbRepackRing`] (`out_len <= VB_REPACK_RING_BYTES / 2`), appending any
+    /// wrapped backing ring to `retired_rings` so it stays alive until the
+    /// consuming draw is recorded.
     // `ring` mutably borrows `guard` across the entire write + cache-insert sequence.
     #[allow(clippy::significant_drop_tightening)]
     fn repack_into_vb_ring(
@@ -7579,6 +7586,7 @@ impl VulkanPipelineCore {
         cache_key: VbRepackCacheKey,
         clamped_len: usize,
         out_len: usize,
+        retired_rings: &mut Vec<(vk::Buffer, crate::memory::Allocation, u64, bool)>,
     ) -> Option<(RingOrTransientSlice, usize)> {
         const MAX_RING_CACHE_ENTRIES: usize = 4096;
         let align = usize::try_from(self.device.min_vertex_input_binding_stride_alignment())
@@ -7637,18 +7645,16 @@ impl VulkanPipelineCore {
             Some((ring.buffer, ring_off as u64))
         })();
         if let Some((old_buf, old_alloc, old_cap)) = old_ring_drop {
-            self.device.defer_drop(
-                crate::cb_pool::DeferredResource::Buffer(old_buf, Some(old_alloc)),
-                old_cap,
-            );
+            retired_rings.push((old_buf, old_alloc, old_cap, true));
         }
         let (buf, off) = ring_result?;
         Some(((buf, off, None), clamped_len))
     }
 
     /// Allocate and cache a large (`> VB_REPACK_RING_BYTES / 2`) repacked vertex
-    /// buffer in [`LargeVbRepackCache`], defer-dropping any LRU-evicted buffers
-    /// outside the cache lock.
+    /// buffer in [`LargeVbRepackCache`], appending any LRU-evicted buffers to
+    /// `retired_rings` so they stay alive until the consuming draw is recorded.
+    #[allow(clippy::too_many_arguments)]
     fn repack_into_large_vb_cache(
         &self,
         req: &PendingVbRepack,
@@ -7657,6 +7663,7 @@ impl VulkanPipelineCore {
         clamped_len: usize,
         out_len: usize,
         evict_small_ring_key: bool,
+        retired_rings: &mut Vec<(vk::Buffer, crate::memory::Allocation, u64, bool)>,
     ) -> Option<(RingOrTransientSlice, usize)> {
         let (stg, alloc) = self
             .device
@@ -7696,10 +7703,7 @@ impl VulkanPipelineCore {
             guard.insert(cache_key, clamped_len, stg, Some(alloc), out_len)
         };
         for (ev_buf, ev_alloc, ev_bytes) in evicted {
-            self.device.defer_drop(
-                crate::cb_pool::DeferredResource::Buffer(ev_buf, Some(ev_alloc)),
-                ev_bytes as u64,
-            );
+            retired_rings.push((ev_buf, ev_alloc, ev_bytes as u64, true));
         }
         Some(((stg, 0, None), clamped_len))
     }
@@ -7721,6 +7725,7 @@ impl VulkanPipelineCore {
         &self,
         req: &PendingVbRepack,
         raw_scratch: &mut Vec<u8>,
+        retired_rings: &mut Vec<(vk::Buffer, crate::memory::Allocation, u64, bool)>,
     ) -> Option<(RingOrTransientSlice, usize)> {
         const MAX_REPACK_SRC_BYTES: usize = 64 * 1024 * 1024;
         const MAX_REPACK_DST_BYTES: usize = LARGE_VB_REPACK_MAX_BYTES;
@@ -7805,7 +7810,14 @@ impl VulkanPipelineCore {
         }
 
         if out_len <= VB_REPACK_RING_BYTES / 2 {
-            self.repack_into_vb_ring(req, raw_scratch.as_slice(), cache_key, clamped_len, out_len)
+            self.repack_into_vb_ring(
+                req,
+                raw_scratch.as_slice(),
+                cache_key,
+                clamped_len,
+                out_len,
+                retired_rings,
+            )
         } else {
             self.repack_into_large_vb_cache(
                 req,
@@ -7814,6 +7826,7 @@ impl VulkanPipelineCore {
                 clamped_len,
                 out_len,
                 prev_ring_len.is_some(),
+                retired_rings,
             )
         }
     }
@@ -7824,7 +7837,7 @@ impl VulkanPipelineCore {
     /// [`BufferRegistry::read_cpu_shadowed_data`] with zero GPU stalls.
     ///
     /// Returns `(vk_buf, byte_offset, optional_transient_alloc)`.
-    #[allow(clippy::significant_drop_tightening)]
+    #[allow(clippy::significant_drop_tightening, clippy::too_many_arguments)]
     fn expand_uint8_index_slice(
         &self,
         handle: BufferHandle,
@@ -7833,6 +7846,7 @@ impl VulkanPipelineCore {
         primitive_restart: bool,
         write_gen: u64,
         raw_scratch: &mut Vec<u8>,
+        retired_rings: &mut Vec<(vk::Buffer, crate::memory::Allocation, u64, bool)>,
     ) -> Option<RingOrTransientSlice> {
         const UINT8_RING_BYTES: usize = 4 * 1024 * 1024;
         const MAX_RING_CACHE_ENTRIES: usize = 4096;
@@ -7869,10 +7883,7 @@ impl VulkanPipelineCore {
             if needs_new_ring {
                 if let Some(mut old) = guard.take() {
                     if let Some(alloc) = old.allocation.take() {
-                        self.device.defer_drop(
-                            crate::cb_pool::DeferredResource::Buffer(old.buffer, Some(alloc)),
-                            old.capacity as u64,
-                        );
+                        retired_rings.push((old.buffer, alloc, old.capacity as u64, true));
                     }
                 }
                 let (buf, alloc) = self
@@ -9248,13 +9259,15 @@ impl VulkanPipelineCore {
                 continue;
             }
             let ring_gen = self.vb_repack_ring_gen.load(Ordering::Acquire);
-            if let Some(((buf, off, transient), cached_len)) =
-                self.repack_unaligned_vertex_buffer(&req, &mut resolved.cpu_read_scratch)
-            {
+            if let Some(((buf, off, transient), cached_len)) = self.repack_unaligned_vertex_buffer(
+                &req,
+                &mut resolved.cpu_read_scratch,
+                &mut resolved.pending_transient_buffers,
+            ) {
                 if let Some((alloc, weight)) = transient {
                     resolved
                         .pending_transient_buffers
-                        .push((buf, alloc, weight));
+                        .push((buf, alloc, weight, false));
                 }
                 if let Some(entry) = resolved.vertex_buffers.iter_mut().find(|e| e.0 == req.slot) {
                     entry.1 = buf;
@@ -9300,11 +9313,12 @@ impl VulkanPipelineCore {
                 state.primitive_restart,
                 write_gen,
                 &mut resolved.cpu_read_scratch,
+                &mut resolved.pending_transient_buffers,
             ) {
                 if let Some((alloc, weight)) = transient {
                     resolved
                         .pending_transient_buffers
-                        .push((buf, alloc, weight));
+                        .push((buf, alloc, weight, false));
                 }
                 resolved.index_buffer = Some((buf, off, vk::IndexType::UINT16));
                 resolved.ib_first_index_zeroed = zero_first_index;
@@ -15398,7 +15412,7 @@ impl VulkanPipelineCore {
         if resolved.pending_transient_buffers.is_empty() {
             return;
         }
-        for (buf, alloc, weight) in resolved.pending_transient_buffers.drain(..) {
+        for (buf, alloc, weight, _) in resolved.pending_transient_buffers.drain(..) {
             rec.defer_drop(
                 &self.device,
                 crate::cb_pool::DeferredResource::Buffer(buf, Some(alloc)),
@@ -15407,18 +15421,30 @@ impl VulkanPipelineCore {
         }
     }
 
-    /// Destroys transient buffers created during buffer resolution that were
-    /// never bound into any command buffer.
+    /// Releases transient buffers and retired backing rings created or replaced
+    /// during buffer resolution that were never bound into the current command
+    /// buffer.
     ///
-    /// Invalidates cached buffer groups whenever any buffer is discarded so a
-    /// destroyed `VkBuffer` handle can never be reused by a subsequent fast-skip.
+    /// Never-bound transient allocations (`!may_be_in_flight`) are destroyed
+    /// directly, whereas retired rings/caches (`may_be_in_flight`) are deferred
+    /// via [`VulkanDevice::defer_drop`] in case an earlier in-flight submission
+    /// still references them. Invalidates cached buffer groups whenever any
+    /// entry is released so a destroyed or retired `VkBuffer` handle can never
+    /// be reused by a subsequent fast-skip.
     #[inline]
     fn discard_pending_transient_buffers(&self, resolved: &mut ResolvedBindings) {
         if resolved.pending_transient_buffers.is_empty() {
             return;
         }
-        for (buf, alloc, _) in resolved.pending_transient_buffers.drain(..) {
-            self.device.destroy_buffer_alloc(buf, alloc);
+        for (buf, alloc, weight, may_be_in_flight) in resolved.pending_transient_buffers.drain(..) {
+            if may_be_in_flight {
+                self.device.defer_drop(
+                    crate::cb_pool::DeferredResource::Buffer(buf, Some(alloc)),
+                    weight,
+                );
+            } else {
+                self.device.destroy_buffer_alloc(buf, alloc);
+            }
         }
         resolved.invalidate_groups();
     }
@@ -33027,15 +33053,16 @@ mod tests {
             tail_bytes: 7,
             write_gen,
         };
+        let mut retired = Vec::new();
         let ((b1, off1, tr1), len1) = pipeline
             .core
-            .repack_unaligned_vertex_buffer(&req_ring, &mut scratch)
+            .repack_unaligned_vertex_buffer(&req_ring, &mut scratch, &mut retired)
             .expect("ring repack 1");
         assert!(tr1.is_none());
         assert_eq!(len1, arena_14m);
         let ((b2, off2, tr2), len2) = pipeline
             .core
-            .repack_unaligned_vertex_buffer(&req_ring, &mut scratch)
+            .repack_unaligned_vertex_buffer(&req_ring, &mut scratch, &mut retired)
             .expect("ring repack 2");
         assert!(tr2.is_none());
         assert_eq!((b2, off2, len2), (b1, off1, arena_14m));
@@ -33045,7 +33072,7 @@ mod tests {
         };
         let ((b3, off3, tr3), len3) = pipeline
             .core
-            .repack_unaligned_vertex_buffer(&req_ring_prefix, &mut scratch)
+            .repack_unaligned_vertex_buffer(&req_ring_prefix, &mut scratch, &mut retired)
             .expect("ring prefix hit");
         assert!(tr3.is_none());
         assert_eq!((b3, off3, len3), (b1, off1, arena_14m));
@@ -33068,19 +33095,22 @@ mod tests {
         };
         let ((large_buf1, large_off1, large_tr1), large_len1) = pipeline
             .core
-            .repack_unaligned_vertex_buffer(&req_large, &mut scratch)
+            .repack_unaligned_vertex_buffer(&req_large, &mut scratch, &mut retired)
             .expect("large repack 1");
         assert!(large_tr1.is_none());
         assert_eq!((large_off1, large_len1), (0, arena_14m));
         let ((large_buf2, large_off2, large_tr2), large_len2) = pipeline
             .core
-            .repack_unaligned_vertex_buffer(&req_large, &mut scratch)
+            .repack_unaligned_vertex_buffer(&req_large, &mut scratch, &mut retired)
             .expect("large repack 2");
         assert!(large_tr2.is_none());
         assert_eq!(
             (large_buf2, large_off2, large_len2),
             (large_buf1, 0, arena_14m)
         );
+        for (buf, alloc, _, _) in retired {
+            device.destroy_buffer_alloc(buf, alloc);
+        }
 
         drop(pipeline);
         buffers.clear(&device);

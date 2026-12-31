@@ -1084,23 +1084,22 @@ impl<R: Renderer + 'static> DmaClass<R> {
             let mut zero_copy_done = false;
             let mut repeated = false;
             let backed = mm.with_backing_slice(src_start_va, src_len, |words| {
-                let mut computed_hash: Option<(u64, u64)> = None;
                 if let Some(wt) = whole_target {
                     if wt.is_repeated_upload(crate::memory::buffer::sample_words_128(words), || {
-                        let h = crate::memory::buffer::hash_words_128(words);
-                        computed_hash = Some(h);
-                        h
+                        crate::memory::buffer::hash_words_128(words)
                     }) {
                         repeated = true;
                         return;
                     }
+                    // When the predictor wants a content hash recorded via
+                    // `note_whole_upload`, fall back to the immutable
+                    // `DMA_SRC_SCRATCH` snapshot so the recorded hash and the
+                    // uploaded bytes are guaranteed to come from the exact same
+                    // snapshot even under concurrent guest CPU writes.
+                    if wt.wants_whole_upload_hash() {
+                        return;
+                    }
                 }
-                let content = whole_target
-                    .filter(|wt| wt.wants_whole_upload_hash())
-                    .map(|_| {
-                        computed_hash
-                            .unwrap_or_else(|| crate::memory::buffer::hash_words_128(words))
-                    });
                 prepare_upload(target);
                 // SAFETY: `words` is a committed linear DRAM backing slice of
                 // `std::mem::size_of_val(words)` bytes whose byte layout
@@ -1114,9 +1113,6 @@ impl<R: Renderer + 'static> DmaClass<R> {
                 };
                 if target.set_data_linear_slice(backing_bytes) {
                     target.signal_modified();
-                    if let Some(content) = content {
-                        target.note_whole_upload(content);
-                    }
                     zero_copy_done = true;
                 }
             });
@@ -3769,9 +3765,11 @@ mod tests {
             values.into_iter().map(|value| f.copy(value)).collect()
         }
 
-        /// Zero-copy uploads from contiguous linear backing avoid copying through
-        /// `DMA_SRC_SCRATCH` for both repeated and new pictures; without linear
-        /// backing, the fallback copies through `DMA_SRC_SCRATCH`.
+        /// Repeated pictures are compared in place with zero copy; new pictures
+        /// that record `note_whole_upload` snapshot once through `DMA_SRC_SCRATCH`
+        /// so the recorded hash matches the exact uploaded bytes, while
+        /// streaming pictures (`!wants_whole_upload_hash()`) upload zero-copy
+        /// directly from contiguous linear backing.
         #[test]
         fn repeated_pictures_are_compared_in_place() {
             use std::sync::atomic::Ordering::Relaxed;
@@ -3782,7 +3780,7 @@ mod tests {
                 let before = memory.bytes_read.load(Relaxed);
                 let uploaded = f.copy(value);
                 let bytes = memory.bytes_read.load(Relaxed) - before;
-                assert_eq!(bytes, 0, "contiguous backing must upload zero-copy");
+                assert_eq!(bytes, if uploaded { SIZE as u64 } else { 0 });
                 uploaded
             };
             assert!(copied(1));
@@ -3798,6 +3796,19 @@ mod tests {
             assert!(memory.bytes_read.load(Relaxed) > before);
             assert!(f.copy(3));
             assert!(!f.copy(3));
+
+            // Once changing frames disable whole-upload hashing, contiguous
+            // linear backing uploads directly with zero `DMA_SRC_SCRATCH` copy.
+            memory.has_backing.store(true, Relaxed);
+            assert_eq!(copy_all(&mut f, 10..100), [true; 90]);
+            assert!(!f.target.wants_whole_upload_hash());
+            let before = memory.bytes_read.load(Relaxed);
+            assert!(f.copy(200));
+            assert_eq!(
+                memory.bytes_read.load(Relaxed) - before,
+                0,
+                "streaming upload without whole-upload hash must stay zero-copy"
+            );
         }
 
         /// A video that changes with every frame is not hashed for long, and one that
