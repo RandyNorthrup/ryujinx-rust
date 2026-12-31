@@ -1093,12 +1093,17 @@ impl AliasState {
     }
 }
 
+/// Returns `true` for control-barrier opcodes (`Instruction::BARRIER` and
+/// `Instruction::SUBGROUP_BARRIER`) that require workgroup-uniform reachability
+/// when `supports_shader_barrier_divergence` is `false`.
+const fn is_control_barrier_opcode(op: u32) -> bool {
+    op == Instruction::BARRIER.opcode() || op == Instruction::SUBGROUP_BARRIER.opcode()
+}
+
 fn block_contains_barrier(arena: &AstArena, block_id: NodeId) -> bool {
     for child in arena.iter_block_children(block_id) {
         match arena.get(child) {
-            AstNodeData::Operation { inst, .. }
-                if inst.opcode() == Instruction::BARRIER.opcode() =>
-            {
+            AstNodeData::Operation { inst, .. } if is_control_barrier_opcode(inst.opcode()) => {
                 return true;
             }
             AstNodeData::Block { .. } if block_contains_barrier(arena, child) => {
@@ -1653,7 +1658,7 @@ fn walk_block(
                 flush_if_chain(&mut if_chain, tainted_spills, aliases);
                 let op = inst.opcode();
                 let storage_kind = *storage_kind;
-                if op == Instruction::BARRIER.opcode() {
+                if is_control_barrier_opcode(op) {
                     if cur_uniform {
                         if let Some(res) = out_analysis.as_deref_mut() {
                             res.uniform_barriers.insert(child);
@@ -2061,7 +2066,7 @@ fn collect_barriers_in_node(arena: &AstArena, node: NodeId, out: &mut Vec<NodeId
         return;
     }
     match arena.get(node) {
-        AstNodeData::Operation { inst, .. } if inst.opcode() == Instruction::BARRIER.opcode() => {
+        AstNodeData::Operation { inst, .. } if is_control_barrier_opcode(inst.opcode()) => {
             out.push(node);
         }
         AstNodeData::Block { .. } => {
@@ -2078,7 +2083,7 @@ fn node_contains_barrier(arena: &AstArena, node: NodeId) -> bool {
         return false;
     }
     match arena.get(node) {
-        AstNodeData::Operation { inst, .. } => inst.opcode() == Instruction::BARRIER.opcode(),
+        AstNodeData::Operation { inst, .. } => is_control_barrier_opcode(inst.opcode()),
         AstNodeData::Block { .. } => block_contains_barrier(arena, node),
         _ => false,
     }
@@ -2100,7 +2105,7 @@ fn node_contains_non_uniform_barrier(
     }
     match arena.get(node) {
         AstNodeData::Operation { inst, .. } => {
-            inst.opcode() == Instruction::BARRIER.opcode() && !uniform_barriers.contains(&node)
+            is_control_barrier_opcode(inst.opcode()) && !uniform_barriers.contains(&node)
         }
         AstNodeData::Block { .. } => arena
             .iter_block_children(node)
@@ -2223,7 +2228,7 @@ fn can_clone_expr(arena: &AstArena, node: NodeId) -> bool {
             let op = inst.opcode();
             if op == Instruction::STORE.opcode()
                 || op == Instruction::CALL.opcode()
-                || op == Instruction::BARRIER.opcode()
+                || is_control_barrier_opcode(op)
                 || op == Instruction::RETURN.opcode()
                 || op == Instruction::DISCARD.opcode()
                 || op == Instruction::LOOP_BREAK.opcode()
@@ -2899,18 +2904,26 @@ impl BarrierUniformizer<'_> {
         let mut last_direct_barrier: Option<NodeId> = None;
 
         for item in items {
-            // 1. Direct `BARRIER` statement: always emitted outside `if (pred)`.
+            // 1. Direct control-barrier statement: always emitted outside `if (pred)`.
             if let StmtItem::Single(node) = &item {
-                if matches!(
-                    self.arena.get(*node),
+                let barrier_op = match self.arena.get(*node) {
                     AstNodeData::Operation { inst, .. }
-                        if inst.opcode() == Instruction::BARRIER.opcode()
-                ) {
+                        if is_control_barrier_opcode(inst.opcode()) =>
+                    {
+                        Some(inst.opcode())
+                    }
+                    _ => None,
+                };
+                if let Some(op) = barrier_op {
                     self.flush_guarded(target_block, &mut pending);
                     self.arena.block_add(target_block, *node);
-                    self.wg_any_dirty_read = false;
-                    direct_barriers_since_wg_read += 1;
-                    last_direct_barrier = Some(*node);
+                    // Only a workgroup-scope `BARRIER` fences workgroup-wide
+                    // `ryu_wg_any` reads across all subgroups.
+                    if op == Instruction::BARRIER.opcode() {
+                        self.wg_any_dirty_read = false;
+                        direct_barriers_since_wg_read += 1;
+                        last_direct_barrier = Some(*node);
+                    }
                     continue;
                 }
             }
@@ -5820,5 +5833,65 @@ mod tests {
         // Barriers, uniform ones, and shaders where the others are demoted. Only
         // change these if the analysis is meant to have other results.
         assert_eq!(totals, [2311, 598, 23]);
+    }
+
+    #[test]
+    fn subgroup_barrier_preserved_in_uniform_analysis_and_uniformizer() {
+        let mut arena = AstArena::new();
+        let main = arena.alloc_block(AstBlockType::Main, None);
+
+        // Top-level uniform `SUBGROUP_BARRIER` (e.g. `LDSM` subgroup sync).
+        let sb_top = arena.alloc_operation(
+            Instruction::SUBGROUP_BARRIER,
+            StorageKind::None,
+            false,
+            0,
+            vec![],
+            0,
+        );
+        arena.block_add(main, sb_top);
+
+        // Divergent `if (tid.x == 0) { subgroupBarrier(); }`.
+        let tid = alloc_load_input(&mut arena, IoVariable::ThreadId, 0);
+        let zero = arena.alloc_operand(OperandType::Constant, 0);
+        let cond = arena.alloc_operation(
+            Instruction::COMPARE_EQUAL,
+            StorageKind::None,
+            false,
+            0,
+            vec![tid, zero],
+            2,
+        );
+        let if_blk = arena.alloc_block(AstBlockType::If, Some(cond));
+        let sb_div = arena.alloc_operation(
+            Instruction::SUBGROUP_BARRIER,
+            StorageKind::None,
+            false,
+            0,
+            vec![],
+            0,
+        );
+        arena.block_add(if_blk, sb_div);
+        arena.block_add(main, if_blk);
+
+        let uniform = analyze_uniform_barriers(&arena, main);
+        assert!(
+            uniform.contains(&sb_top),
+            "uniform SUBGROUP_BARRIER must be preserved in uniform_barriers"
+        );
+        assert!(
+            !uniform.contains(&sb_div),
+            "divergent SUBGROUP_BARRIER must not be classified as uniform before demotion"
+        );
+
+        let mut info = make_program_with_main(main, &[]);
+        let mut props = ShaderProperties::new();
+        assert!(
+            demote_divergent_barriers(&mut info, &mut arena, &mut props, [64, 1, 1]),
+            "divergent SUBGROUP_BARRIER should be hoisted by demote_divergent_barriers"
+        );
+        let uniform_after = analyze_uniform_barriers_with_functions(&arena, main, &info.functions);
+        assert!(uniform_after.contains(&sb_top));
+        assert!(uniform_after.contains(&sb_div));
     }
 }

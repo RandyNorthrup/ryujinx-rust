@@ -634,7 +634,9 @@ use ryujinx_graphics_texture::pixel_converter::{
 };
 use ryujinx_graphics_texture::size_info::SizeInfo;
 use ryujinx_memory::range::{AddressRange, MultiRange};
-use ryujinx_memory::tracking::{RegionHandle, TrackedAccess, current_tracked_access};
+use ryujinx_memory::tracking::{
+    RegionHandle, ReprotectBatch, TrackedAccess, current_tracked_access,
+};
 
 use crate::gpu_context::GpuContext;
 use crate::image::host_data_cache::{self, HostDataKey};
@@ -1217,8 +1219,11 @@ impl PendingAsyncEviction {
                 self.written.store(true, Ordering::Release);
             }
         }
-        for h in &self.handles {
-            let _ = h.clear_pre_action_if_idle(&|| true);
+        {
+            let mut batch = ReprotectBatch::new();
+            for h in &self.handles {
+                let _ = h.clear_pre_action_if_idle_batched(&|| true, &mut batch);
+            }
         }
         self.remove_from_pending_list();
         if tex_flush_diag_enabled() {
@@ -1263,24 +1268,37 @@ impl PendingAsyncEviction {
                 let _guard = self.write_lock.lock();
                 self.written.store(true, Ordering::Release);
             }
-            for h in &self.handles {
-                let _ = h.clear_pre_action_if_idle(&|| true);
+            {
+                let mut batch = ReprotectBatch::new();
+                for h in &self.handles {
+                    let _ = h.clear_pre_action_if_idle_batched(&|| true, &mut batch);
+                }
             }
         } else {
             let guest = self.swizzle_host_to_guest(data);
             let _guard = self.write_lock.lock();
             if !self.written.load(Ordering::Acquire) {
-                for h in &self.handles {
-                    let wrote_in_cb = Cell::new(false);
-                    let cleared = h.clear_pre_action_if_idle(&|| {
-                        if !h.dirty() && !h.unmapped() {
+                {
+                    let mut batch = ReprotectBatch::new();
+                    for h in &self.handles {
+                        let wrote_in_cb = Cell::new(false);
+                        let cleared = h.clear_pre_action_if_idle_batched(
+                            &|| {
+                                if !h.dirty() && !h.unmapped() {
+                                    self.write_guest_span(
+                                        &guest,
+                                        h.real_address(),
+                                        h.real_end_address(),
+                                    );
+                                }
+                                wrote_in_cb.set(true);
+                                true
+                            },
+                            &mut batch,
+                        );
+                        if !cleared && !wrote_in_cb.get() && !h.dirty() && !h.unmapped() {
                             self.write_guest_span(&guest, h.real_address(), h.real_end_address());
                         }
-                        wrote_in_cb.set(true);
-                        true
-                    });
-                    if !cleared && !wrote_in_cb.get() && !h.dirty() && !h.unmapped() {
-                        self.write_guest_span(&guest, h.real_address(), h.real_end_address());
                     }
                 }
                 self.written.store(true, Ordering::Release);
@@ -1434,8 +1452,11 @@ pub(crate) fn cancel_pending_async_evictions<R: Renderer>(
             let _guard = ev.write_lock.lock();
             ev.written.store(true, Ordering::Release);
         }
-        for h in &ev.handles {
-            let _ = h.clear_pre_action_if_idle(&|| true);
+        {
+            let mut batch = ReprotectBatch::new();
+            for h in &ev.handles {
+                let _ = h.clear_pre_action_if_idle_batched(&|| true, &mut batch);
+            }
         }
         ev.release_accounting_once();
     }
@@ -7759,9 +7780,6 @@ impl<R: Renderer> Texture<R> {
         let handles = self
             .physical_memory
             .begin_tracking_multi(&range, ResourceKind::Texture);
-        for h in &handles {
-            h.reprotect(false);
-        }
         let num_chunks = total_host_bytes.div_ceil(READBACK_CHUNK_MAX_BYTES);
         let chunk_assembly = (num_chunks > 1).then(|| {
             Mutex::new(ChunkAssembly {
@@ -7798,9 +7816,16 @@ impl<R: Renderer> Texture<R> {
                 ev.retire_sync(None);
             }
         });
-        for h in &eviction.handles {
-            let cb = Arc::clone(&action);
-            h.register_action(Box::new(move |addr, sz| cb(addr, sz)));
+        {
+            let mut batch = ReprotectBatch::new();
+            for h in &eviction.handles {
+                h.arm_action_batched(&action, &mut batch);
+            }
+            let read_start = batch.pending_len();
+            for h in &eviction.handles {
+                h.reprotect_batched(false, &mut batch);
+            }
+            batch.strip_redundant_reads_from(read_start);
         }
 
         ASYNC_EVICT_IN_FLIGHT_COUNT.fetch_add(1, Ordering::AcqRel);
@@ -7851,8 +7876,11 @@ impl<R: Renderer> Texture<R> {
                 let _guard = eviction.write_lock.lock();
                 eviction.written.store(true, Ordering::Release);
             }
-            for h in &eviction.handles {
-                let _ = h.clear_pre_action_if_idle(&|| true);
+            {
+                let mut batch = ReprotectBatch::new();
+                for h in &eviction.handles {
+                    let _ = h.clear_pre_action_if_idle_batched(&|| true, &mut batch);
+                }
             }
             eviction.release_accounting_once();
             if any_queued {

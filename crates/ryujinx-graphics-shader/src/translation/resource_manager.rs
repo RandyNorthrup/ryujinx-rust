@@ -117,6 +117,8 @@ pub struct ResourceManager {
     pub uses_global_bda: bool,
     /// Whether this stage lowered any global memory store/atomic via BDA 2-level page table.
     pub uses_global_bda_write: bool,
+    /// Whether this stage emulated `ViewportMask` in software geometry-shader passthrough.
+    pub gp_passthrough_emulated_viewport_mask: bool,
 
     /// Shader properties (buffers, textures, images, memories).
     pub properties: ShaderProperties,
@@ -160,6 +162,7 @@ impl ResourceManager {
             ttu_state_memory_id: -1,
             uses_global_bda: false,
             uses_global_bda_write: false,
+            gp_passthrough_emulated_viewport_mask: false,
             properties: ShaderProperties::new(),
             reservations,
         };

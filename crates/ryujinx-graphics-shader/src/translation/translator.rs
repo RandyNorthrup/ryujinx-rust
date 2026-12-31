@@ -984,6 +984,22 @@ fn emit_ops(context: &mut EmitterContext, block: &Block, _options: TranslationOp
                 let mut per_inst_map: Vec<(Operand, Operand)> = Vec::new();
                 for node in context.operations_slice_mut(body_start..body_end) {
                     if let Some(ir_op) = node.as_operation_mut() {
+                        // Remap sources before dests (matching
+                        // `apply_predicated_if_conversion`) so multi-op
+                        // emitters (`a_f2i`, `a_f2i64`, `a_f2f`) that write
+                        // `Rd` and read it back within the same instruction
+                        // read `shadow_val` instead of stale pre-instruction
+                        // `Rd`.
+                        for src in &mut ir_op.sources {
+                            if src.op_type != OperandType::Register {
+                                continue;
+                            }
+                            if let Some(&(_, shadow_val)) =
+                                per_inst_map.iter().find(|&&(r, _)| r == *src)
+                            {
+                                *src = shadow_val;
+                            }
+                        }
                         for dest in &mut ir_op.dests {
                             if dest.op_type == OperandType::Register
                                 && dest.register().reg_type != RegisterType::Shadow
@@ -1386,5 +1402,66 @@ mod tests {
         assert_eq!(op.dest().copied(), Some(r4));
         // pred_inv = true -> keep r4 when guard is true, else sh.
         assert_eq!(op.sources, vec![guard, r4, sh]);
+    }
+
+    #[test]
+    fn deferred_ampere_write_remaps_same_instruction_self_reads() {
+        // `F2I.S8.F64` (`0x311` = form 1 `a_f2i64`, src_size=3 F64, dst_size=0 S8, signed=1)
+        // with write barrier `wr_bar = 0` (`hi[46..49] = 0`) followed by a `NOP` waiting
+        // on barrier 0 (`hi[52..58] = 1`). `a_f2i64` writes `Rd` (`R4`) via `emit_f2i`,
+        // then reads `R4` back to clamp to `-128..=127` and writes `R4` again.
+        // Without source remapping, the clamp would read stale `R4` instead of `Shadow(0)`.
+        let rd = 4u64;
+        let rb = 6u64;
+        let f2i64_lo = 0x311u64 | (7u64 << 12) | (rd << 16) | (rb << 32);
+        // hi bits: bit 72 (hi bit 8) = signed = 1, bits 75..77 (hi bits 11..13) = dst_size = 0,
+        // bits 84..86 (hi bits 20..22) = src_size = 3, wr_bar = 0 (hi bits 46..49 = 0).
+        let f2i64_hi = (1u64 << 8) | (3u64 << 20);
+        let f2i64_op = ampere::get_op(0, f2i64_lo, f2i64_hi);
+
+        // `NOP` (`0x918`) with `wr_bar = 7` (none) and `wait_mask = 1` (flush barrier 0).
+        let nop_lo = 0x918u64 | (7u64 << 12);
+        let nop_hi = (7u64 << 46) | (1u64 << 52);
+        let nop_op = ampere::get_op(16, nop_lo, nop_hi);
+
+        let mut blk = Block::new(0);
+        blk.op_codes.push(f2i64_op);
+        blk.op_codes.push(nop_op);
+
+        let mut ctx = EmitterContext::new();
+        emit_ops(&mut ctx, &blk, TranslationOptions::default());
+
+        let ops = ctx.get_operations();
+        let r4 = register(4, RegisterType::Gpr);
+        let shadow0 = register(0, RegisterType::Shadow);
+
+        // Before the final commit `COPY R4, Shadow(0)`, no op inside `a_f2i64`
+        // should read `R4` directly; the clamp must read `Shadow(0)`.
+        let commit_idx = ops
+            .iter()
+            .position(|n| {
+                n.as_operation().is_some_and(|op| {
+                    op.inst == Instruction::COPY
+                        && op.dest().copied() == Some(r4)
+                        && op.sources == vec![shadow0]
+                })
+            })
+            .expect("deferred write must commit Shadow(0) to R4 on wait_mask");
+
+        let clamp_reads_shadow = ops[..commit_idx].iter().any(|n| {
+            n.as_operation()
+                .is_some_and(|op| op.inst == Instruction::CLAMP && op.sources.contains(&shadow0))
+        });
+        assert!(
+            clamp_reads_shadow,
+            "multi-op deferred instruction must read Shadow(0) instead of stale R4"
+        );
+        let reads_stale_r4 = ops[..commit_idx]
+            .iter()
+            .any(|n| n.as_operation().is_some_and(|op| op.sources.contains(&r4)));
+        assert!(
+            !reads_stale_r4,
+            "deferred instruction body must not read stale pre-instruction R4"
+        );
     }
 }

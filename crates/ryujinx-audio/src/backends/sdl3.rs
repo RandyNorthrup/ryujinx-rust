@@ -366,11 +366,15 @@ impl AudioCallback<f32> for Sdl3Callback {
             self.stretcher.push_input(&self.scratch_f32);
         }
 
+        let frames_requested = len / ch;
         let dropped_frames = self.stretcher.trim_excess_backlog();
-        self.stretcher
-            .update_ratio(self.stretcher.buffered_input_frames(), true);
+        self.stretcher.update_ratio(
+            self.stretcher.total_buffered_frames(),
+            frames_requested,
+            true,
+        );
 
-        let aligned_len = (len / ch) * ch;
+        let aligned_len = frames_requested * ch;
         if self.samples_out.len() < len {
             self.samples_out.resize(len, 0.0);
         }

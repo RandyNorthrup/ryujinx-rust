@@ -260,6 +260,19 @@ pub struct EmitterContext {
     /// Current decoded instruction being emitted.
     pub curr_op: InstOp,
 
+    /// Private `u32` `LocalMemory` slot storing `ViewportMask` when emulating
+    /// geometry-shader passthrough (`!supports_geometry_shader_passthrough`).
+    gp_passthrough_viewport_mask_id: Option<i32>,
+    /// Private `u32` `LocalMemory` slot storing `ViewportIndex` when emulating
+    /// geometry-shader passthrough.
+    gp_passthrough_viewport_index_id: Option<i32>,
+    /// Private `u32` `LocalMemory` slot storing `Layer` when emulating
+    /// geometry-shader passthrough.
+    gp_passthrough_layer_id: Option<i32>,
+    /// Private `u32` `LocalMemory` loop-cursor slot used by `prepare_for_return`
+    /// when iterating over set bits of an emulated `ViewportMask`.
+    gp_passthrough_loop_mask_id: Option<i32>,
+
     operations: Vec<IrNode>,
     labels: HashMap<u64, BlockLabel>,
 }
@@ -289,9 +302,75 @@ impl EmitterContext {
             curr_block: None,
             curr_block_index: 0,
             curr_op: InstOp::default(),
+            gp_passthrough_viewport_mask_id: None,
+            gp_passthrough_viewport_index_id: None,
+            gp_passthrough_layer_id: None,
+            gp_passthrough_loop_mask_id: None,
             operations: Vec::new(),
             labels: HashMap::new(),
         }
+    }
+
+    /// Returns `true` when geometry-shader passthrough is being emulated in
+    /// software because the host lacks `VK_NV_geometry_shader_passthrough`.
+    #[must_use]
+    pub fn is_emulated_gp_passthrough(&self) -> bool {
+        self.definitions.stage == crate::enums::ShaderStage::Geometry
+            && self.definitions.gp_passthrough
+            && self
+                .gpu_accessor
+                .as_ref()
+                .is_some_and(|g| !g.query_host_supports_geometry_shader_passthrough())
+    }
+
+    fn alloc_gp_passthrough_slot(&mut self, name: &str, fallback_id: i32) -> i32 {
+        if self.has_resource_manager() {
+            self.resource_manager_mut().add_private_u32(name)
+        } else {
+            fallback_id
+        }
+    }
+
+    /// Stores `value` into the shadow private variable for `ViewportMask`
+    /// during software geometry-shader passthrough emulation.
+    pub fn store_gp_passthrough_viewport_mask(&mut self, value: Operand) {
+        let id = self.gp_passthrough_viewport_mask_id.unwrap_or_else(|| {
+            let new_id = self.alloc_gp_passthrough_slot("gp_passthrough_viewport_mask", 0);
+            self.gp_passthrough_viewport_mask_id = Some(new_id);
+            if self.has_resource_manager() {
+                self.resource_manager_mut()
+                    .gp_passthrough_emulated_viewport_mask = true;
+            }
+            let user_vecs = (self.attribute_usage.passthrough_attributes
+                | self.attribute_usage.used_output_attributes)
+                .count_ones();
+            self.definitions
+                .expand_gp_passthrough_viewport_mask_vertices(user_vecs);
+            new_id
+        });
+        self.store_binding(StorageKind::LocalMemory, id, value);
+    }
+
+    /// Stores `value` into the shadow private variable for `ViewportIndex`
+    /// during software geometry-shader passthrough emulation.
+    pub fn store_gp_passthrough_viewport_index(&mut self, value: Operand) {
+        let id = self.gp_passthrough_viewport_index_id.unwrap_or_else(|| {
+            let new_id = self.alloc_gp_passthrough_slot("gp_passthrough_viewport_index", 1);
+            self.gp_passthrough_viewport_index_id = Some(new_id);
+            new_id
+        });
+        self.store_binding(StorageKind::LocalMemory, id, value);
+    }
+
+    /// Stores `value` into the shadow private variable for `Layer` during
+    /// software geometry-shader passthrough emulation.
+    pub fn store_gp_passthrough_layer(&mut self, value: Operand) {
+        let id = self.gp_passthrough_layer_id.unwrap_or_else(|| {
+            let new_id = self.alloc_gp_passthrough_slot("gp_passthrough_layer", 2);
+            self.gp_passthrough_layer_id = Some(new_id);
+            new_id
+        });
+        self.store_binding(StorageKind::LocalMemory, id, value);
     }
 
     /// Sets the GPU accessor for this context.
@@ -519,7 +598,41 @@ impl EmitterContext {
 
     /// Returns all emitted operations.
     #[must_use]
-    pub fn get_operations(self) -> Vec<IrNode> {
+    pub fn get_operations(mut self) -> Vec<IrNode> {
+        if !self.is_non_main {
+            let mut init_ops: Vec<IrNode> = Vec::new();
+            // Default `ViewportMask` to bit 0 (viewport 0) so paths that never
+            // write `ViewportMask` still emit to viewport 0, while paths that
+            // store `0` truly cull the primitive.
+            if let Some(id) = self.gp_passthrough_viewport_mask_id {
+                init_ops.push(IrNode::Op(Operation::with_storage(
+                    Instruction::STORE,
+                    StorageKind::LocalMemory,
+                    None,
+                    vec![const_val(id), const_val(1)],
+                )));
+            }
+            if let Some(id) = self.gp_passthrough_viewport_index_id {
+                init_ops.push(IrNode::Op(Operation::with_storage(
+                    Instruction::STORE,
+                    StorageKind::LocalMemory,
+                    None,
+                    vec![const_val(id), const_val(0)],
+                )));
+            }
+            if let Some(id) = self.gp_passthrough_layer_id {
+                init_ops.push(IrNode::Op(Operation::with_storage(
+                    Instruction::STORE,
+                    StorageKind::LocalMemory,
+                    None,
+                    vec![const_val(id), const_val(0)],
+                )));
+            }
+            if !init_ops.is_empty() {
+                init_ops.append(&mut self.operations);
+                return init_ops;
+            }
+        }
         self.operations
     }
 
@@ -1948,6 +2061,61 @@ impl EmitterContext {
         (old_x, old_y, old_z)
     }
 
+    fn emit_gp_passthrough_primitive(
+        &mut self,
+        input_start: i32,
+        input_end: i32,
+        input_step: i32,
+        viewport_index: Option<Operand>,
+        layer: Option<Operand>,
+    ) {
+        use crate::ir::IoVariable;
+
+        let pos_io = const_val(IoVariable::Position as i32);
+        let ud_io = const_val(IoVariable::UserDefined as i32);
+
+        let mut prim_index = input_start;
+        while prim_index < input_end {
+            let pv = const_val(prim_index);
+            // Re-emit `ViewportIndex` and `Layer` before every `EmitVertex`
+            // because SPIR-V §15.1 leaves all geometry output variables
+            // undefined after each `OpEmitVertex`.
+            if let Some(vp) = viewport_index {
+                self.store_io(
+                    StorageKind::Output,
+                    IoVariable::ViewportIndex as i32,
+                    None,
+                    vp,
+                );
+            }
+            if let Some(lyr) = layer {
+                self.store_io(StorageKind::Output, IoVariable::Layer as i32, None, lyr);
+            }
+            for comp in 0..4 {
+                let c = const_val(comp);
+                let val = self.load_io_indexed(StorageKind::Input, &[pos_io, pv, c]);
+                self.store_io_indexed(StorageKind::Output, &[pos_io, c, val]);
+            }
+
+            let mut passthrough_attrs = self.attribute_usage.passthrough_attributes;
+            while passthrough_attrs != 0 {
+                let index = passthrough_attrs.trailing_zeros() as i32;
+                let idx_op = const_val(index);
+                for comp in 0..4 {
+                    let c = const_val(comp);
+                    let val = self.load_io_indexed(StorageKind::Input, &[ud_io, idx_op, pv, c]);
+                    self.store_io_indexed(StorageKind::Output, &[ud_io, idx_op, c, val]);
+                }
+                passthrough_attrs &= !(1u32 << index);
+            }
+
+            self.emit_vertex();
+            prim_index += input_step;
+        }
+
+        self.end_primitive();
+    }
+
     /// Prepares for returning from the main function: emits vertex exit fixups,
     /// geometry passthrough emulation, fragment depth/alpha-test/color outputs,
     /// and vertex/geometry-as-compute output writebacks.
@@ -1983,11 +2151,7 @@ impl EmitterContext {
         {
             self.emit_vertex_return_fixups();
         } else if stage == ShaderStage::Geometry {
-            if self.definitions.gp_passthrough
-                && !self
-                    .gpu_accessor()
-                    .query_host_supports_geometry_shader_passthrough()
-            {
+            if self.is_emulated_gp_passthrough() {
                 let topology = self.definitions.input_topology();
                 let (input_start, input_end, input_step) = match topology {
                     InputTopology::LinesAdjacency => (1, 3, 1),
@@ -1995,36 +2159,55 @@ impl EmitterContext {
                     _ => (0, topology.input_vertex_count_no_adjacency() as i32, 1),
                 };
 
-                let pos_io = const_val(IoVariable::Position as i32);
-                let ud_io = const_val(IoVariable::UserDefined as i32);
+                let saved_layer = self
+                    .gp_passthrough_layer_id
+                    .map(|id| self.load_binding(StorageKind::LocalMemory, id));
 
-                let mut prim_index = input_start;
-                while prim_index < input_end {
-                    let pv = const_val(prim_index);
-                    for comp in 0..4 {
-                        let c = const_val(comp);
-                        let val = self.load_io_indexed(StorageKind::Input, &[pos_io, pv, c]);
-                        self.store_io_indexed(StorageKind::Output, &[pos_io, c, val]);
-                    }
+                if let Some(mask_id) = self.gp_passthrough_viewport_mask_id {
+                    let loop_mask_id = self.gp_passthrough_loop_mask_id.unwrap_or_else(|| {
+                        let new_id = self.alloc_gp_passthrough_slot("gp_passthrough_loop_mask", 3);
+                        self.gp_passthrough_loop_mask_id = Some(new_id);
+                        new_id
+                    });
+                    let raw_mask = self.load_binding(StorageKind::LocalMemory, mask_id);
+                    // Maxwell / Vulkan `gl_ViewportMask[0]` covers viewports `0..16`.
+                    let init_mask = self.bitwise_and(raw_mask, const_val(0xffff));
+                    self.store_binding(StorageKind::LocalMemory, loop_mask_id, init_mask);
 
-                    let mut passthrough_attrs = self.attribute_usage.passthrough_attributes;
-                    while passthrough_attrs != 0 {
-                        let index = passthrough_attrs.trailing_zeros() as i32;
-                        let idx_op = const_val(index);
-                        for comp in 0..4 {
-                            let c = const_val(comp);
-                            let val =
-                                self.load_io_indexed(StorageKind::Input, &[ud_io, idx_op, pv, c]);
-                            self.store_io_indexed(StorageKind::Output, &[ud_io, idx_op, c, val]);
-                        }
-                        passthrough_attrs &= !(1u32 << index);
-                    }
+                    let lbl_loop = label();
+                    let lbl_done = label();
+                    self.mark_label(lbl_loop);
+                    let cur_mask = self.load_binding(StorageKind::LocalMemory, loop_mask_id);
+                    let has_bits = self.i_compare_not_equal(cur_mask, const_val(0));
+                    self.branch_if_false(lbl_done, has_bits);
 
-                    self.emit_vertex();
-                    prim_index += input_step;
+                    let vp = self.find_lsb(cur_mask);
+                    let mask_m1 = self.i_subtract(cur_mask, const_val(1));
+                    let next_mask = self.bitwise_and(cur_mask, mask_m1);
+                    self.store_binding(StorageKind::LocalMemory, loop_mask_id, next_mask);
+
+                    self.emit_gp_passthrough_primitive(
+                        input_start,
+                        input_end,
+                        input_step,
+                        Some(vp),
+                        saved_layer,
+                    );
+
+                    self.branch(lbl_loop);
+                    self.mark_label(lbl_done);
+                } else {
+                    let saved_vp = self
+                        .gp_passthrough_viewport_index_id
+                        .map(|id| self.load_binding(StorageKind::LocalMemory, id));
+                    self.emit_gp_passthrough_primitive(
+                        input_start,
+                        input_end,
+                        input_step,
+                        saved_vp,
+                        saved_layer,
+                    );
                 }
-
-                self.end_primitive();
             }
         } else if stage == ShaderStage::Fragment {
             self.generate_alpha_to_coverage_dither_discard();
@@ -2704,5 +2887,261 @@ mod tests {
         let glsl = TargetLanguage::Glsl;
         assert_eq!(discards(ampere_kill(0, PT), glsl, ampere::a_kill), discard);
         assert_eq!(discards(maxwell_kil(0, false), glsl, kil), discard);
+    }
+
+    struct NoPassthroughAccessor;
+
+    impl GpuAccessor for NoPassthroughAccessor {
+        fn get_code(&self, _address: u64, _minimum_size: i32) -> &[u64] {
+            &[]
+        }
+
+        fn create_constant_buffer_binding(&self, index: i32) -> SetBindingPair {
+            SetBindingPair::new(0, index)
+        }
+
+        fn create_image_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+            SetBindingPair::new(0, 0)
+        }
+
+        fn create_storage_buffer_binding(&self, index: i32) -> SetBindingPair {
+            SetBindingPair::new(0, index)
+        }
+
+        fn create_texture_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+            SetBindingPair::new(0, 0)
+        }
+
+        fn query_sampler_array_length_from_pool(&self) -> i32 {
+            0
+        }
+
+        fn query_texture_array_length_from_buffer(&self, _slot: i32) -> i32 {
+            0
+        }
+
+        fn query_texture_array_length_from_pool(&self) -> i32 {
+            0
+        }
+
+        fn query_host_supports_geometry_shader_passthrough(&self) -> bool {
+            false
+        }
+
+        fn query_host_supports_viewport_mask(&self) -> bool {
+            false
+        }
+    }
+
+    fn make_emulated_gp_passthrough_context() -> EmitterContext {
+        use crate::enums::{InputTopology, OutputTopology, ShaderStage};
+        use crate::program::GpuGraphicsState;
+
+        let accessor: Arc<dyn GpuAccessor> = Arc::new(NoPassthroughAccessor);
+        let gs = GpuGraphicsState {
+            topology: InputTopology::Triangles,
+            ..GpuGraphicsState::default()
+        };
+        let mut ctx = EmitterContext::new();
+        ctx.definitions = ShaderDefinitions::graphics(
+            ShaderStage::Geometry,
+            gs,
+            true,
+            1,
+            OutputTopology::TriangleStrip,
+            3,
+        );
+        ctx.set_gpu_accessor(Arc::clone(&accessor));
+        ctx.set_resource_manager(ResourceManager::new(ShaderStage::Geometry, accessor, None));
+        ctx
+    }
+
+    /// Interprets emitted IR for a `gp_passthrough` shader and returns the list
+    /// of emitted primitives, each as a vector of `(viewport_index, layer)` pairs
+    /// observed at each `EMIT_VERTEX`.
+    fn run_gp_passthrough_ir(ops: &[IrNode]) -> Vec<Vec<(Option<i32>, Option<i32>)>> {
+        use crate::ir::IoVariable;
+
+        let mut label_pos: HashMap<i32, usize> = HashMap::new();
+        for (i, node) in ops.iter().enumerate() {
+            let Some(op) = node.as_operation() else {
+                continue;
+            };
+            if op.inst == Instruction::MARK_LABEL {
+                label_pos.insert(op.dest().expect("label dest").value, i);
+            }
+        }
+
+        let mut locals: HashMap<i32, i32> = HashMap::new();
+        let mut local_mem: HashMap<i32, i32> = HashMap::new();
+        let mut cur_vp: Option<i32> = None;
+        let mut cur_layer: Option<i32> = None;
+        let mut cur_prim: Vec<(Option<i32>, Option<i32>)> = Vec::new();
+        let mut prims: Vec<Vec<(Option<i32>, Option<i32>)>> = Vec::new();
+
+        let eval = |op: Operand, locals: &HashMap<i32, i32>| -> i32 {
+            match op.op_type {
+                OperandType::Constant => op.value,
+                OperandType::LocalVariable => *locals.get(&op.value).expect("defined local"),
+                other => panic!("unexpected operand type {other:?}"),
+            }
+        };
+
+        let mut pc = 0usize;
+        let mut steps = 0usize;
+        while pc < ops.len() {
+            steps += 1;
+            assert!(steps < 10_000, "infinite loop in gp_passthrough IR");
+            let Some(op) = ops[pc].as_operation() else {
+                pc += 1;
+                continue;
+            };
+            match op.inst {
+                Instruction::MARK_LABEL => {}
+                Instruction::BRANCH => {
+                    pc = label_pos[&op.dest().expect("branch label").value];
+                    continue;
+                }
+                Instruction::BRANCH_IF_FALSE => {
+                    if eval(op.sources[0], &locals) == 0 {
+                        pc = label_pos[&op.dest().expect("branch label").value];
+                        continue;
+                    }
+                }
+                Instruction::LOAD if op.storage_kind == StorageKind::LocalMemory => {
+                    let id = eval(op.sources[0], &locals);
+                    locals.insert(
+                        op.dest().expect("load dest").value,
+                        *local_mem.get(&id).expect("initialized local_mem"),
+                    );
+                }
+                Instruction::LOAD if op.storage_kind == StorageKind::Input => {
+                    locals.insert(op.dest().expect("load dest").value, 0);
+                }
+                Instruction::STORE if op.storage_kind == StorageKind::LocalMemory => {
+                    let id = eval(op.sources[0], &locals);
+                    let val = eval(op.sources[1], &locals);
+                    local_mem.insert(id, val);
+                }
+                Instruction::STORE if op.storage_kind == StorageKind::Output => {
+                    let io_var = eval(op.sources[0], &locals);
+                    let val = eval(*op.sources.last().expect("store value"), &locals);
+                    if io_var == IoVariable::ViewportIndex as i32 {
+                        cur_vp = Some(val);
+                    } else if io_var == IoVariable::Layer as i32 {
+                        cur_layer = Some(val);
+                    }
+                }
+                Instruction::BITWISE_AND => {
+                    let v = eval(op.sources[0], &locals) & eval(op.sources[1], &locals);
+                    locals.insert(op.dest().expect("dest").value, v);
+                }
+                Instruction::SUBTRACT => {
+                    let v = eval(op.sources[0], &locals).wrapping_sub(eval(op.sources[1], &locals));
+                    locals.insert(op.dest().expect("dest").value, v);
+                }
+                Instruction::COMPARE_NOT_EQUAL => {
+                    let v = if eval(op.sources[0], &locals) == eval(op.sources[1], &locals) {
+                        IR_FALSE
+                    } else {
+                        IR_TRUE
+                    };
+                    locals.insert(op.dest().expect("dest").value, v);
+                }
+                Instruction::FIND_LSB => {
+                    let raw = eval(op.sources[0], &locals) as u32;
+                    let lsb = if raw == 0 {
+                        -1
+                    } else {
+                        raw.trailing_zeros() as i32
+                    };
+                    locals.insert(op.dest().expect("dest").value, lsb);
+                }
+                Instruction::EMIT_VERTEX => {
+                    cur_prim.push((cur_vp, cur_layer));
+                    // SPIR-V §15.1: outputs become undefined after `OpEmitVertex`.
+                    cur_vp = None;
+                    cur_layer = None;
+                }
+                Instruction::END_PRIMITIVE => {
+                    prims.push(std::mem::take(&mut cur_prim));
+                }
+                other => panic!("unexpected instruction {other:?}"),
+            }
+            pc += 1;
+        }
+        prims
+    }
+
+    #[test]
+    fn gp_passthrough_viewport_mask_culls_zero_and_broadcasts_multibit() {
+        use crate::instructions::attribute_map;
+        use crate::ir::IoVariable;
+
+        // 1. `mask == 0` -> 0 emitted primitives (true culling).
+        let mut ctx_cull = make_emulated_gp_passthrough_context();
+        attribute_map::generate_attribute_store(&mut ctx_cull, 0x3a0, false, const_val(0));
+        assert!(ctx_cull.prepare_for_return());
+        assert!(
+            ctx_cull.definitions.max_output_vertices >= 48,
+            "multi-viewport emulation must expand max_output_vertices (got {})",
+            ctx_cull.definitions.max_output_vertices
+        );
+        assert!(
+            ctx_cull
+                .resource_manager()
+                .gp_passthrough_emulated_viewport_mask
+        );
+        let ops_cull = ctx_cull.get_operations();
+        // Must never emit `IoVariable::ViewportMask` output directly.
+        let emits_viewport_mask_io = ops_cull.iter().any(|n| {
+            n.as_operation().is_some_and(|op| {
+                op.inst == Instruction::STORE
+                    && op.storage_kind == StorageKind::Output
+                    && op.sources.first().copied()
+                        == Some(const_val(IoVariable::ViewportMask as i32))
+            })
+        });
+        assert!(!emits_viewport_mask_io);
+        assert!(
+            run_gp_passthrough_ir(&ops_cull).is_empty(),
+            "ViewportMask == 0 must cull the primitive completely"
+        );
+
+        // 2. Multi-bit `mask == 0b10110` (viewports 1, 2, 4) with `Layer = 3`.
+        let mut ctx_bcast = make_emulated_gp_passthrough_context();
+        attribute_map::generate_attribute_store(&mut ctx_bcast, 0x064, false, const_val(3));
+        attribute_map::generate_attribute_store(&mut ctx_bcast, 0x3a0, false, const_val(0b10110));
+        assert!(ctx_bcast.prepare_for_return());
+        let prims = run_gp_passthrough_ir(&ctx_bcast.get_operations());
+        assert_eq!(
+            prims,
+            vec![
+                vec![(Some(1), Some(3)), (Some(1), Some(3)), (Some(1), Some(3))],
+                vec![(Some(2), Some(3)), (Some(2), Some(3)), (Some(2), Some(3))],
+                vec![(Some(4), Some(3)), (Some(4), Some(3)), (Some(4), Some(3))],
+            ]
+        );
+    }
+
+    #[test]
+    fn gp_passthrough_reemits_viewport_index_and_layer_before_every_vertex() {
+        use crate::instructions::attribute_map;
+
+        let mut ctx = make_emulated_gp_passthrough_context();
+        attribute_map::generate_attribute_store(&mut ctx, 0x068, false, const_val(5));
+        attribute_map::generate_attribute_store(&mut ctx, 0x064, false, const_val(2));
+        assert!(ctx.prepare_for_return());
+        // Single-primitive passthrough without `ViewportMask` keeps `max_output_vertices == 3`.
+        assert_eq!(ctx.definitions.max_output_vertices, 3);
+        let prims = run_gp_passthrough_ir(&ctx.get_operations());
+        assert_eq!(
+            prims,
+            vec![vec![
+                (Some(5), Some(2)),
+                (Some(5), Some(2)),
+                (Some(5), Some(2)),
+            ]]
+        );
     }
 }

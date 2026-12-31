@@ -595,6 +595,30 @@ pub fn generate_attribute_store(
         return;
     }
 
+    // When emulating geometry-shader passthrough in software (host lacks
+    // `VK_NV_geometry_shader_passthrough`), capture `ViewportMask`,
+    // `ViewportIndex`, and `Layer` into private shadow variables so
+    // `EmitterContext::prepare_for_return` can cull (`mask == 0`), broadcast
+    // multi-bit masks across set viewports, and re-emit per-vertex built-ins
+    // before every `OpEmitVertex` (SPIR-V §15.1).
+    if !is_per_patch && context.is_emulated_gp_passthrough() {
+        match entry.io_variable {
+            IoVariable::ViewportMask => {
+                context.store_gp_passthrough_viewport_mask(value);
+                return;
+            }
+            IoVariable::ViewportIndex => {
+                context.store_gp_passthrough_viewport_index(value);
+                return;
+            }
+            IoVariable::Layer => {
+                context.store_gp_passthrough_layer(value);
+                return;
+            }
+            _ => {}
+        }
+    }
+
     if !is_supported_by_host(
         context.gpu_accessor(),
         context.definitions.stage,

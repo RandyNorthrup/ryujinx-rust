@@ -14,28 +14,36 @@
 use std::collections::VecDeque;
 
 /// Target buffered latency in milliseconds (healthy operating point).
-const TARGET_LATENCY_MS: f32 = 40.0;
-/// Lower bound of the unity-speed deadband (ms): Switch `AudioRenderer`
-/// normally queues 2-4 five-millisecond packets (10-20 ms) ahead of playback,
-/// so keeping the lower deadband at 10 ms ensures healthy games stay in
-/// bit-exact 1:1 passthrough instead of engaging WSOLA unnecessarily.
-const DEADBAND_LOW_MS: f32 = 10.0;
+const TARGET_LATENCY_MS: f32 = 45.0;
+/// Lower bound of the unity-speed deadband (ms): strictly above
+/// `win + search` (`25 ms`) so WSOLA always engages while enough buffered audio
+/// remains for a full overlap-add window instead of deadlocking below `win`.
+const DEADBAND_LOW_MS: f32 = 28.0;
 /// Upper bound of the unity-speed deadband (ms).
 const DEADBAND_HIGH_MS: f32 = 90.0;
 /// Maximum retained input backlog (ms); excess samples beyond this are dropped
 /// with a short crossfade so audio never drifts seconds behind video or clicks.
 const MAX_BACKLOG_MS: f32 = 220.0;
-/// Minimum allowed playback speed multiplier (slow-down floor).
-const MIN_RATIO: f32 = 0.50;
+/// Minimum allowed playback speed multiplier (slow-down floor, supporting
+/// 10-20 FPS gameplay without continuous underruns).
+const MIN_RATIO: f32 = 0.25;
 /// Maximum allowed playback speed multiplier (fast-forward / Turbo ceiling).
 const MAX_RATIO: f32 = 2.00;
-/// Exponential smoothing coefficient for speed ratio adjustments per callback.
-const RATIO_SMOOTH_ALPHA: f32 = 0.12;
-/// WSOLA synthesis hop size in milliseconds (`win = 2 * hop = 36 ms`, spanning
-/// multiple pitch periods down to ~85 Hz to avoid metallic buzz on speech/music).
-const WSOLA_HOP_MS: f32 = 18.0;
-/// WSOLA search half-window in milliseconds for phase-coherent overlap matching.
-const WSOLA_SEARCH_MS: f32 = 9.0;
+/// Fast attack time constant (ms) when slowing down (`desired < smoothed_ratio`).
+const TAU_ATTACK_MS: f64 = 35.0;
+/// Gentler release time constant (ms) when recovering toward `1.0` or speeding up.
+const TAU_RELEASE_MS: f64 = 120.0;
+/// WSOLA synthesis hop size in milliseconds (`win = 2 * hop = 20 ms`, fitting
+/// cleanly inside Switch `audren`/`audout` buffer depths).
+const WSOLA_HOP_MS: f32 = 10.0;
+/// WSOLA search half-window in milliseconds for phase-coherent overlap matching
+/// (`win + search = 25 ms`).
+const WSOLA_SEARCH_MS: f32 = 5.0;
+/// Minimum prefill depth (ms) required before resuming output after a genuine
+/// underrun (`>= win = 20 ms`), eliminating 50-100 Hz crackle during stalls.
+const UNDERRUN_PREFILL_MS: f32 = 24.0;
+/// Raised-cosine fade-in duration (ms) applied when audio resumes after an underrun.
+const UNDERRUN_FADE_IN_MS: usize = 4;
 /// Short crossfade length (frames) used when trimming excess backlog.
 const TRIM_XFADE_FRAMES: usize = 128;
 
@@ -50,6 +58,9 @@ pub struct AdaptiveTimeStretcher {
     /// Pre-synthesized interleaved `f32` output queue (at `guest_rate`, before
     /// any host sample-rate conversion).
     ola_out: VecDeque<f32>,
+    /// Circular history of the last `win` (`2 * hop_frames`) consumed guest
+    /// frames so WSOLA can enter or continue seamlessly even on modest buffers.
+    history_tail: VecDeque<f32>,
     /// Overlap-add tail from the previous synthesis window (`hop_frames * channels`).
     prev_tail: Vec<f32>,
     /// Precomputed Hann window (`2 * hop_frames` entries).
@@ -58,6 +69,12 @@ pub struct AdaptiveTimeStretcher {
     hop_frames: usize,
     /// WSOLA cross-correlation search tolerance in frames.
     search_frames: usize,
+    /// Minimum buffered guest frames required before exiting genuine underrun.
+    prefill_frames: usize,
+    /// Total length (in host output frames) of the post-underrun fade-in ramp.
+    recovery_ramp_total: usize,
+    /// Remaining frames in the post-underrun raised-cosine fade-in ramp.
+    underrun_recovery_frames: usize,
     /// Smoothed time-stretch ratio (`1.0` = real-time, `< 1.0` = slower, `> 1.0` = faster).
     smoothed_ratio: f32,
     /// Fractional read cursor for sample-rate conversion (`guest_rate != host_rate`).
@@ -69,9 +86,8 @@ pub struct AdaptiveTimeStretcher {
     /// True while `prev_tail` holds valid overlap-add state from WSOLA mode so
     /// transitions between unity passthrough and WSOLA crossfade seamlessly.
     wsola_active: bool,
-    /// Nominal frame offset inside `self.input` for the next Verhelst-Roelands
-    /// WSOLA analysis window (keeps average advance locked to `hop * ratio`).
-    wsola_nominal_off: usize,
+    /// True after a genuine underrun until `buffered_input_frames() >= prefill_frames`.
+    in_underrun: bool,
 }
 
 impl AdaptiveTimeStretcher {
@@ -91,6 +107,9 @@ impl AdaptiveTimeStretcher {
         let win_frames = hop_frames * 2;
         let search_frames =
             (((guest_rate as f32) * WSOLA_SEARCH_MS / 1000.0).round() as usize).max(16);
+        let prefill_frames =
+            (((guest_rate as f32) * UNDERRUN_PREFILL_MS / 1000.0).round() as usize).max(win_frames);
+        let recovery_ramp_total = ((host_rate as usize) * UNDERRUN_FADE_IN_MS / 1000).max(16);
 
         let mut hann = Vec::with_capacity(win_frames);
         for i in 0..win_frames {
@@ -105,16 +124,20 @@ impl AdaptiveTimeStretcher {
             channels,
             input: VecDeque::with_capacity(max_buf_samples),
             ola_out: VecDeque::with_capacity(win_frames * 4 * channels),
+            history_tail: VecDeque::with_capacity((win_frames + 1) * channels),
             prev_tail: vec![0.0; hop_frames * channels],
             hann,
             hop_frames,
             search_frames,
+            prefill_frames,
+            recovery_ramp_total,
+            underrun_recovery_frames: 0,
             smoothed_ratio: 1.0,
             resample_phase: 0.0,
             last_frame: [0.0; 8],
             work_in: Vec::with_capacity((win_frames + search_frames * 3) * channels),
             wsola_active: false,
-            wsola_nominal_off: 0,
+            in_underrun: false,
         }
     }
 
@@ -177,23 +200,47 @@ impl AdaptiveTimeStretcher {
         let drop_samples = (drop_frames * ch).min(self.input.len());
         self.input.drain(..drop_samples);
         self.wsola_active = false;
-        self.wsola_nominal_off = 0;
+        self.history_tail.clear();
         drop_frames
     }
 
     /// Updates [`smoothed_ratio`](Self::current_ratio) from total pending guest
-    /// frames (`ring_buffer_frames + internal_frames`) when `stretching_enabled`.
-    #[allow(clippy::cast_precision_loss)]
-    pub fn update_ratio(&mut self, total_pending_frames: usize, stretching_enabled: bool) {
+    /// frames (`total_buffered_frames()`) and the upcoming host callback demand
+    /// (`requested_frames`) when `stretching_enabled`.
+    ///
+    /// Subtracting the upcoming callback demand prevents reacting one full
+    /// callback too late, while callback-duration-normalized asymmetric
+    /// smoothing (`TAU_ATTACK_MS` down, `TAU_RELEASE_MS` up) reacts swiftly to
+    /// frame-rate dips without pitch wobble during recovery.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    pub fn update_ratio(
+        &mut self,
+        total_pending_frames: usize,
+        requested_frames: usize,
+        stretching_enabled: bool,
+    ) {
         if !stretching_enabled {
             self.smoothed_ratio = 1.0;
             return;
         }
-        let pending_ms = (total_pending_frames as f32) * 1000.0 / (self.guest_rate as f32);
+
+        let requested_guest_frames = if self.guest_rate == self.host_rate {
+            requested_frames
+        } else {
+            ((requested_frames as f64) * f64::from(self.guest_rate) / f64::from(self.host_rate))
+                .round() as usize
+        };
+        let pending_after = total_pending_frames.saturating_sub(requested_guest_frames);
+        let pending_ms = (pending_after as f32) * 1000.0 / (self.guest_rate as f32);
+
         let desired = if (DEADBAND_LOW_MS..=DEADBAND_HIGH_MS).contains(&pending_ms) {
             1.0
         } else if pending_ms < DEADBAND_LOW_MS {
-            // Smoothly slow down as buffer nears empty to prevent crackling.
+            // Smoothly slow down as post-callback buffer drops below `DEADBAND_LOW_MS`.
             let t = (pending_ms / DEADBAND_LOW_MS).clamp(0.0, 1.0);
             (1.0 - MIN_RATIO)
                 .mul_add(t, MIN_RATIO)
@@ -203,8 +250,21 @@ impl AdaptiveTimeStretcher {
             let excess = (pending_ms - TARGET_LATENCY_MS) / TARGET_LATENCY_MS;
             0.35f32.mul_add(excess, 1.0).clamp(1.0, MAX_RATIO)
         };
-        self.smoothed_ratio =
-            (desired - self.smoothed_ratio).mul_add(RATIO_SMOOTH_ALPHA, self.smoothed_ratio);
+
+        let callback_ms = if requested_frames > 0 {
+            (requested_frames as f64) * 1000.0 / f64::from(self.host_rate)
+        } else {
+            10.0
+        };
+        let tau_ms = if desired < self.smoothed_ratio {
+            TAU_ATTACK_MS
+        } else {
+            TAU_RELEASE_MS
+        };
+        let alpha = (-(-callback_ms / tau_ms).exp_m1()) as f32;
+        let alpha = alpha.clamp(0.0, 1.0);
+        self.smoothed_ratio = (desired - self.smoothed_ratio).mul_add(alpha, self.smoothed_ratio);
+
         if (self.smoothed_ratio - 1.0).abs() < 0.015
             && (DEADBAND_LOW_MS..=DEADBAND_HIGH_MS).contains(&pending_ms)
         {
@@ -213,7 +273,7 @@ impl AdaptiveTimeStretcher {
     }
 
     /// Generates `out_frames` interleaved frames into `out` (`out.len() >= out_frames * channels`),
-    /// returning `(guest_frames_consumed, produced_non_silent_frames)`.
+    /// returning the number of guest input frames consumed.
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -226,24 +286,23 @@ impl AdaptiveTimeStretcher {
             return 0;
         }
 
+        // Underrun prefill hysteresis: hold silence until at least
+        // `prefill_frames` (~24 ms >= win) are queued before resuming.
+        if self.in_underrun {
+            if self.buffered_input_frames() < self.prefill_frames {
+                self.fill_underrun_decay(&mut out[..out_frames * ch]);
+                return 0;
+            }
+            self.in_underrun = false;
+        }
+
         let rate_match = self.guest_rate == self.host_rate;
         let unity_stretch = !stretching_enabled || (self.smoothed_ratio - 1.0).abs() < 1e-4;
 
         // Fast 1:1 passthrough path when rates match, ratio is unity, and WSOLA
         // has no active tail to crossfade out.
         if rate_match && unity_stretch && self.ola_out.is_empty() && !self.wsola_active {
-            let avail_frames = self.input.len() / ch;
-            let take_frames = out_frames.min(avail_frames);
-            for frame in 0..take_frames {
-                let base = frame * ch;
-                for c in 0..ch {
-                    let s = self.input.pop_front().unwrap_or(0.0);
-                    out[base + c] = s;
-                    self.last_frame[c] = s;
-                }
-            }
-            self.fill_underrun_decay(&mut out[take_frames * ch..out_frames * ch]);
-            return take_frames;
+            return self.process_passthrough(out, out_frames);
         }
 
         // Compute how many guest-rate frames we need in `ola_out` to produce `out_frames`.
@@ -254,103 +313,239 @@ impl AdaptiveTimeStretcher {
             ((out_frames as f64).mul_add(rate_step, self.resample_phase) + 4.0).ceil() as usize
         };
 
-        let mut consumed_guest_frames = 0usize;
-        if unity_stretch {
-            if self.wsola_active {
-                // Crossfade out of WSOLA using the stored `prev_tail` aligned
-                // to the current nominal offset so exiting time-stretch back
-                // to 1:1 never jumps phase.
-                let hop = self.hop_frames;
-                let avail_total = self.input.len() / ch;
-                let skip = self.wsola_nominal_off.min(avail_total);
-                if skip > 0 {
-                    self.input.drain(..skip * ch);
-                    consumed_guest_frames += skip;
-                }
-                let avail = (self.input.len() / ch).min(hop);
-                for j in 0..avail {
-                    let w_in = self.hann[j];
-                    let w_prev = 1.0 - w_in;
-                    let tail_base = j * ch;
-                    for c in 0..ch {
-                        let s_in = self.input.pop_front().unwrap_or(0.0);
-                        let s = s_in.mul_add(w_in, self.prev_tail[tail_base + c] * w_prev);
-                        self.ola_out.push_back(s);
-                    }
-                }
-                consumed_guest_frames += avail;
-                self.wsola_active = false;
-                self.wsola_nominal_off = 0;
-            }
-            while self.ola_out.len() / ch < needed_guest_frames {
-                if self.input.len() < ch {
-                    break;
-                }
-                for _ in 0..ch {
-                    if let Some(s) = self.input.pop_front() {
-                        self.ola_out.push_back(s);
-                    }
-                }
-                consumed_guest_frames += 1;
-            }
+        let consumed_guest_frames = if unity_stretch {
+            self.fill_ola_unity(needed_guest_frames)
         } else {
-            consumed_guest_frames += self.synthesize_wsola_until(needed_guest_frames);
-        }
+            self.synthesize_wsola_until(needed_guest_frames)
+        };
 
         // Emit to `out` (direct pop if `rate_match`, or 4-point Catmull-Rom cubic
         // resampling for `guest_rate != host_rate` to avoid linear aliasing).
         if rate_match {
-            let avail = self.ola_out.len() / ch;
-            let take = out_frames.min(avail);
-            for frame in 0..take {
-                let base = frame * ch;
-                for c in 0..ch {
-                    let s = self.ola_out.pop_front().unwrap_or(0.0);
-                    out[base + c] = s;
-                    self.last_frame[c] = s;
-                }
-            }
-            self.fill_underrun_decay(&mut out[take * ch..out_frames * ch]);
+            self.emit_direct(out, out_frames);
         } else {
-            let mut produced = 0usize;
-            for frame in 0..out_frames {
-                let idx1 = self.resample_phase.floor() as usize;
-                let t = (self.resample_phase - (idx1 as f64)) as f32;
-                let avail_frames = self.ola_out.len() / ch;
-                if idx1 + 1 >= avail_frames {
-                    break;
-                }
-                let idx0 = idx1.saturating_sub(1);
-                let idx2 = (idx1 + 1).min(avail_frames - 1);
-                let idx3 = (idx1 + 2).min(avail_frames - 1);
-                let base = frame * ch;
-                for c in 0..ch {
-                    let y0 = self.ola_out[idx0 * ch + c];
-                    let y1 = self.ola_out[idx1 * ch + c];
-                    let y2 = self.ola_out[idx2 * ch + c];
-                    let y3 = self.ola_out[idx3 * ch + c];
-                    // Catmull-Rom cubic spline (C1 continuous, unity DC gain).
-                    let a0 = 0.5f32.mul_add(y3, 1.5f32.mul_add(-y2, 1.5f32.mul_add(y1, -0.5 * y0)));
-                    let a1 = 0.5f32.mul_add(-y3, 2.0f32.mul_add(y2, 2.5f32.mul_add(-y1, y0)));
-                    let a2 = 0.5f32.mul_add(y2, -0.5 * y0);
-                    let s = a0.mul_add(t, a1).mul_add(t, a2).mul_add(t, y1);
-                    out[base + c] = s;
-                    self.last_frame[c] = s;
-                }
-                self.resample_phase += rate_step;
-                produced += 1;
-            }
-            let drop_frames = (self.resample_phase.floor() as usize)
-                .saturating_sub(1)
-                .min(self.ola_out.len() / ch);
-            if drop_frames > 0 {
-                self.ola_out.drain(..drop_frames * ch);
-                self.resample_phase -= drop_frames as f64;
-            }
-            self.fill_underrun_decay(&mut out[produced * ch..out_frames * ch]);
+            self.emit_resampled(out, out_frames, rate_step);
         }
 
         consumed_guest_frames
+    }
+
+    /// Fast 1:1 passthrough emission when sample rates match and WSOLA is inactive.
+    fn process_passthrough(&mut self, out: &mut [f32], out_frames: usize) -> usize {
+        let ch = self.channels;
+        let avail_frames = self.input.len() / ch;
+        let take_frames = out_frames.min(avail_frames);
+        for frame in 0..take_frames {
+            let base = frame * ch;
+            for c in 0..ch {
+                let s = self.pop_input_sample_to_history();
+                out[base + c] = s;
+                self.last_frame[c] = s;
+            }
+        }
+        self.apply_recovery_fade_in(out, take_frames);
+        self.fill_underrun_decay(&mut out[take_frames * ch..out_frames * ch]);
+        take_frames
+    }
+
+    /// Drains guest input directly into `ola_out` at unity speed, smoothly
+    /// crossfading out any active WSOLA tail first.
+    fn fill_ola_unity(&mut self, needed_guest_frames: usize) -> usize {
+        let ch = self.channels;
+        let mut consumed = 0usize;
+        if self.wsola_active {
+            // Crossfade out of WSOLA using the stored `prev_tail` (which is
+            // already aligned with `input[0]` when exiting near unity ratio).
+            let avail = (self.input.len() / ch).min(self.hop_frames);
+            for j in 0..avail {
+                let w_in = self.hann[j];
+                let w_prev = 1.0 - w_in;
+                let tail_base = j * ch;
+                for c in 0..ch {
+                    let s_in = self.pop_input_sample_to_history();
+                    let s = s_in.mul_add(w_in, self.prev_tail[tail_base + c] * w_prev);
+                    self.ola_out.push_back(s);
+                }
+            }
+            consumed += avail;
+            self.wsola_active = false;
+        }
+        while self.ola_out.len() / ch < needed_guest_frames {
+            if self.input.len() < ch {
+                break;
+            }
+            for _ in 0..ch {
+                let s = self.pop_input_sample_to_history();
+                self.ola_out.push_back(s);
+            }
+            consumed += 1;
+        }
+        consumed
+    }
+
+    /// Emits `ola_out` directly into `out` when `guest_rate == host_rate`.
+    fn emit_direct(&mut self, out: &mut [f32], out_frames: usize) {
+        let ch = self.channels;
+        let avail = self.ola_out.len() / ch;
+        let take = out_frames.min(avail);
+        for frame in 0..take {
+            let base = frame * ch;
+            for c in 0..ch {
+                let s = self.ola_out.pop_front().unwrap_or(0.0);
+                out[base + c] = s;
+                self.last_frame[c] = s;
+            }
+        }
+        self.apply_recovery_fade_in(out, take);
+        self.fill_underrun_decay(&mut out[take * ch..out_frames * ch]);
+    }
+
+    /// Resamples `ola_out` into `out` using a 4-point Catmull-Rom cubic spline.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn emit_resampled(&mut self, out: &mut [f32], out_frames: usize, rate_step: f64) {
+        let ch = self.channels;
+        let mut produced = 0usize;
+        for frame in 0..out_frames {
+            let idx1 = self.resample_phase.floor() as usize;
+            let t = (self.resample_phase - (idx1 as f64)) as f32;
+            let avail_frames = self.ola_out.len() / ch;
+            if idx1 + 1 >= avail_frames {
+                break;
+            }
+            let idx0 = idx1.saturating_sub(1);
+            let idx2 = (idx1 + 1).min(avail_frames - 1);
+            let idx3 = (idx1 + 2).min(avail_frames - 1);
+            let base = frame * ch;
+            for c in 0..ch {
+                let y0 = self.ola_out[idx0 * ch + c];
+                let y1 = self.ola_out[idx1 * ch + c];
+                let y2 = self.ola_out[idx2 * ch + c];
+                let y3 = self.ola_out[idx3 * ch + c];
+                // Catmull-Rom cubic spline (C1 continuous, unity DC gain).
+                let a0 = 0.5f32.mul_add(y3, 1.5f32.mul_add(-y2, 1.5f32.mul_add(y1, -0.5 * y0)));
+                let a1 = 0.5f32.mul_add(-y3, 2.0f32.mul_add(y2, 2.5f32.mul_add(-y1, y0)));
+                let a2 = 0.5f32.mul_add(y2, -0.5 * y0);
+                let s = a0.mul_add(t, a1).mul_add(t, a2).mul_add(t, y1);
+                out[base + c] = s;
+                self.last_frame[c] = s;
+            }
+            self.resample_phase += rate_step;
+            produced += 1;
+        }
+        let drop_frames = (self.resample_phase.floor() as usize)
+            .saturating_sub(1)
+            .min(self.ola_out.len() / ch);
+        if drop_frames > 0 {
+            self.ola_out.drain(..drop_frames * ch);
+            self.resample_phase -= drop_frames as f64;
+        }
+        self.apply_recovery_fade_in(out, produced);
+        self.fill_underrun_decay(&mut out[produced * ch..out_frames * ch]);
+    }
+
+    /// Pops one sample from `self.input` and appends it to the bounded `history_tail`.
+    fn pop_input_sample_to_history(&mut self) -> f32 {
+        let s = self.input.pop_front().unwrap_or(0.0);
+        let max_samples = self.hop_frames * 2 * self.channels;
+        if self.history_tail.len() >= max_samples {
+            self.history_tail.pop_front();
+        }
+        self.history_tail.push_back(s);
+        s
+    }
+
+    /// Drains `frames` guest frames from `self.input` into the bounded `history_tail`.
+    fn drain_input_to_history(&mut self, frames: usize) {
+        let samples = (frames * self.channels).min(self.input.len());
+        if samples == 0 {
+            return;
+        }
+        let max_samples = self.hop_frames * 2 * self.channels;
+        if samples >= max_samples {
+            let skip = samples - max_samples;
+            self.input.drain(..skip);
+            self.history_tail.clear();
+            for _ in 0..max_samples {
+                if let Some(s) = self.input.pop_front() {
+                    self.history_tail.push_back(s);
+                }
+            }
+        } else {
+            let new_len = self.history_tail.len() + samples;
+            if new_len > max_samples {
+                self.history_tail.drain(..new_len - max_samples);
+            }
+            for _ in 0..samples {
+                if let Some(s) = self.input.pop_front() {
+                    self.history_tail.push_back(s);
+                }
+            }
+        }
+    }
+
+    /// Copies `copy_frames` starting at virtual frame index `lo_virt` across the
+    /// concatenated `[history_tail | input]` timeline into `self.work_in`.
+    fn fill_work_in(&mut self, lo_virt: usize, copy_frames: usize) {
+        let ch = self.channels;
+        let hist_samples = self.history_tail.len();
+        let start_sample = lo_virt * ch;
+        let total_samples = copy_frames * ch;
+
+        self.work_in.clear();
+        if start_sample < hist_samples {
+            let from_hist = (hist_samples - start_sample).min(total_samples);
+            for i in start_sample..(start_sample + from_hist) {
+                self.work_in.push(self.history_tail[i]);
+            }
+            let rem = total_samples - from_hist;
+            for i in 0..rem {
+                self.work_in.push(self.input[i]);
+            }
+        } else {
+            let in_start = start_sample - hist_samples;
+            for i in in_start..(in_start + total_samples) {
+                self.work_in.push(self.input[i]);
+            }
+        }
+    }
+
+    /// Flushes any residual input frames out of WSOLA when input genuinely
+    /// starves with an empty `ola_out`.
+    fn flush_wsola_on_starve(&mut self) -> usize {
+        let ch = self.channels;
+        let hop = self.hop_frames;
+        let rem = self.input.len() / ch;
+        if self.wsola_active {
+            let fade = rem.min(hop);
+            for j in 0..fade {
+                let weight_in = self.hann[j];
+                let weight_prev = 1.0 - weight_in;
+                let tail_base = j * ch;
+                for c in 0..ch {
+                    let s_in = self.pop_input_sample_to_history();
+                    self.ola_out.push_back(
+                        s_in.mul_add(weight_in, self.prev_tail[tail_base + c] * weight_prev),
+                    );
+                }
+            }
+            for _ in fade..rem {
+                for _ in 0..ch {
+                    let s = self.pop_input_sample_to_history();
+                    self.ola_out.push_back(s);
+                }
+            }
+            self.wsola_active = false;
+        } else {
+            for _ in 0..(rem * ch) {
+                let s = self.pop_input_sample_to_history();
+                self.ola_out.push_back(s);
+            }
+        }
+        rem
     }
 
     /// Finds the relative frame offset in `0..=max_rel` within `self.work_in`
@@ -430,99 +625,68 @@ impl AdaptiveTimeStretcher {
         let hop = self.hop_frames;
         let win = hop * 2;
         let search = self.search_frames;
-        let analysis_hop = (((hop as f32) * self.smoothed_ratio).round() as usize).max(32);
+        let analysis_hop = (((hop as f32) * self.smoothed_ratio).round() as usize).max(16);
         let mut total_consumed = 0usize;
 
         while self.ola_out.len() / ch < target_frames {
             let avail_frames = self.input.len() / ch;
+            let hist_frames = self.history_tail.len() / ch;
 
-            // On fresh entry from unity passthrough, emit the leading `hop`
-            // frames directly into `ola_out` and capture `[hop..2*hop)` as
-            // `prev_tail`, advancing the nominal cursor to `analysis_hop`.
             if !self.wsola_active {
-                if avail_frames < win {
-                    if avail_frames > 0 && self.ola_out.is_empty() {
-                        for _ in 0..(avail_frames * ch) {
-                            if let Some(s) = self.input.pop_front() {
-                                self.ola_out.push_back(s);
-                            }
-                        }
-                        total_consumed += avail_frames;
+                if avail_frames >= win {
+                    // Fresh entry with full window: emit leading `hop` verbatim
+                    // and capture `[hop..2*hop)` as `prev_tail`.
+                    for i in 0..(hop * ch) {
+                        self.ola_out.push_back(self.input[i]);
                     }
-                    break;
-                }
-                for i in 0..(hop * ch) {
-                    self.ola_out.push_back(self.input[i]);
-                }
-                for j in 0..hop {
-                    for c in 0..ch {
-                        self.prev_tail[j * ch + c] = self.input[(hop + j) * ch + c];
-                    }
-                }
-                let drain_frames = analysis_hop.saturating_sub(search).min(avail_frames);
-                if drain_frames > 0 {
-                    self.input.drain(..drain_frames * ch);
-                    total_consumed += drain_frames;
-                }
-                self.wsola_nominal_off = analysis_hop - drain_frames;
-                self.wsola_active = true;
-                continue;
-            }
-
-            let lo = self.wsola_nominal_off.saturating_sub(search);
-            if avail_frames < lo + win {
-                // Not enough frames for a full WSOLA hop right now. Wait for
-                // more guest audio if `ola_out` already has buffered output;
-                // only flush out of WSOLA on genuine underrun.
-                if avail_frames > 0 && self.ola_out.is_empty() {
-                    let skip = self.wsola_nominal_off.min(avail_frames);
-                    if skip > 0 {
-                        self.input.drain(..skip * ch);
-                        total_consumed += skip;
-                    }
-                    let rem = self.input.len() / ch;
-                    let fade = rem.min(hop);
-                    for j in 0..fade {
-                        let weight_in = self.hann[j];
-                        let weight_prev = 1.0 - weight_in;
-                        let tail_base = j * ch;
+                    for j in 0..hop {
                         for c in 0..ch {
-                            let s_in = self.input.pop_front().unwrap_or(0.0);
-                            self.ola_out.push_back(
-                                s_in.mul_add(
-                                    weight_in,
-                                    self.prev_tail[tail_base + c] * weight_prev,
-                                ),
-                            );
+                            self.prev_tail[j * ch + c] = self.input[(hop + j) * ch + c];
                         }
                     }
-                    for _ in fade..rem {
-                        for _ in 0..ch {
-                            if let Some(s) = self.input.pop_front() {
-                                self.ola_out.push_back(s);
-                            }
+                    let drain_frames = analysis_hop.min(avail_frames);
+                    self.drain_input_to_history(drain_frames);
+                    total_consumed += drain_frames;
+                    self.wsola_active = true;
+                    continue;
+                }
+                if avail_frames >= hop && hist_frames + avail_frames >= win {
+                    // Modest buffer entry: seed `prev_tail` with the natural
+                    // continuation `[0..hop)` and immediately run overlap-add
+                    // against `[history_tail | input]` so WSOLA never deadlocks.
+                    for j in 0..hop {
+                        for c in 0..ch {
+                            self.prev_tail[j * ch + c] = self.input[j * ch + c];
                         }
                     }
-                    total_consumed += rem;
-                    self.wsola_active = false;
-                    self.wsola_nominal_off = 0;
+                    self.wsola_active = true;
+                    continue;
+                }
+                if avail_frames > 0 && self.ola_out.is_empty() {
+                    total_consumed += self.flush_wsola_on_starve();
                 }
                 break;
             }
 
-            let hi = self
-                .wsola_nominal_off
-                .saturating_add(search)
-                .min(avail_frames - win);
-            let max_rel = hi - lo;
-            let copy_frames = max_rel + win;
-            self.work_in.clear();
-            for i in (lo * ch)..((lo + copy_frames) * ch) {
-                self.work_in.push(self.input[i]);
+            let total_virt = hist_frames + avail_frames;
+            if avail_frames == 0 || total_virt < win {
+                if self.ola_out.is_empty() {
+                    total_consumed += self.flush_wsola_on_starve();
+                }
+                break;
             }
 
-            let best_rel =
-                self.find_best_wsola_offset(self.wsola_nominal_off.saturating_sub(lo), max_rel);
+            let max_start = total_virt - win;
+            let nom_virt = hist_frames;
+            let hi_virt = nom_virt.saturating_add(search).min(max_start);
+            let lo_virt = nom_virt
+                .saturating_sub(search)
+                .min(hi_virt.saturating_sub(search));
+            let max_rel = hi_virt - lo_virt;
+            self.fill_work_in(lo_virt, max_rel + win);
+
+            let nominal_rel = nom_virt.saturating_sub(lo_virt).min(max_rel);
+            let best_rel = self.find_best_wsola_offset(nominal_rel, max_rel);
 
             // Overlap-add first half (`0..hop`) with `prev_tail` using Hann window.
             for j in 0..hop {
@@ -538,30 +702,45 @@ impl AdaptiveTimeStretcher {
             }
 
             // Save second half (`hop..win`) as the next hop's overlap tail.
-            for j in 0..hop {
-                let src_base = (best_rel + hop + j) * ch;
-                let tail_base = j * ch;
-                for c in 0..ch {
-                    self.prev_tail[tail_base + c] = self.work_in[src_base + c];
-                }
-            }
+            self.prev_tail
+                .copy_from_slice(&self.work_in[(best_rel + hop) * ch..(best_rel + win) * ch]);
 
-            // Advance the nominal cursor by `analysis_hop` and discard input
-            // frames strictly before the next hop's search window.
-            let next_nom = self.wsola_nominal_off + analysis_hop;
-            let drain_frames = next_nom.saturating_sub(search).min(avail_frames);
-            if drain_frames > 0 {
-                self.input.drain(..drain_frames * ch);
-                total_consumed += drain_frames;
-            }
-            self.wsola_nominal_off = next_nom - drain_frames;
+            let drain_frames = analysis_hop.min(avail_frames);
+            self.drain_input_to_history(drain_frames);
+            total_consumed += drain_frames;
         }
 
         total_consumed
     }
 
+    /// Applies a raised-cosine fade-in ramp over `UNDERRUN_FADE_IN_MS` when
+    /// audio resumes after a genuine underrun, eliminating hard-step clicks.
+    fn apply_recovery_fade_in(&mut self, buf: &mut [f32], produced_frames: usize) {
+        if self.underrun_recovery_frames == 0 || produced_frames == 0 {
+            return;
+        }
+        let ch = self.channels;
+        let total = self.recovery_ramp_total.max(1);
+        let ramp_frames = produced_frames.min(self.underrun_recovery_frames);
+        for frame in 0..ramp_frames {
+            let elapsed = total - self.underrun_recovery_frames;
+            #[allow(clippy::cast_precision_loss)]
+            let progress = (elapsed as f32) / (total as f32);
+            let gain = 0.5 * (1.0 - (core::f32::consts::PI * progress).cos());
+            let base = frame * ch;
+            for c in 0..ch {
+                buf[base + c] *= gain;
+            }
+            self.underrun_recovery_frames -= 1;
+        }
+        // Keep `last_frame` aligned with the final (possibly faded) emitted frame.
+        let last_base = (produced_frames - 1) * ch;
+        self.last_frame[..ch].copy_from_slice(&buf[last_base..last_base + ch]);
+    }
+
     /// Fills any trailing underrun region with a short exponential decay from
-    /// `last_frame` to `0.0` so genuine silence transitions never produce a click.
+    /// `last_frame` to `0.0`, arming prefill hysteresis and smooth fade-in on
+    /// recovery so genuine silence transitions never click or buzz.
     fn fill_underrun_decay(&mut self, tail: &mut [f32]) {
         if tail.is_empty() {
             return;
@@ -578,6 +757,12 @@ impl AdaptiveTimeStretcher {
                 tail[base + c] = self.last_frame[c];
             }
         }
+        self.in_underrun = true;
+        self.underrun_recovery_frames = self.recovery_ramp_total;
+        self.wsola_active = false;
+        self.history_tail.clear();
+        self.ola_out.clear();
+        self.resample_phase = 0.0;
     }
 }
 
@@ -601,7 +786,8 @@ mod tests {
         let mut st = AdaptiveTimeStretcher::new(48_000, 48_000, 2);
         let src = sine_stereo(48_000, 2048, 440.0);
         st.push_input(&src);
-        st.update_ratio(2048, true);
+        // 2048 - 512 = 1536 frames (32 ms) remaining -> inside [28, 90] ms deadband.
+        st.update_ratio(2048, 512, true);
         assert!((st.current_ratio() - 1.0).abs() < 1e-4);
 
         let mut out = vec![0.0f32; 512 * 2];
@@ -615,9 +801,9 @@ mod tests {
         let mut st = AdaptiveTimeStretcher::new(48_000, 48_000, 2);
         let src = sine_stereo(48_000, 4800, 440.0);
         st.push_input(&src);
-        // Simulate low buffer (5 ms) several times so ratio smoothly drops below 1.0.
+        // Simulate low post-callback buffer (5 ms) so ratio drops smoothly below 1.0.
         for _ in 0..15 {
-            st.update_ratio(240, true);
+            st.update_ratio(720, 480, true);
         }
         assert!(
             st.current_ratio() < 0.85,
@@ -648,7 +834,7 @@ mod tests {
         assert!(st.buffered_input_frames() <= 4800);
 
         for _ in 0..15 {
-            st.update_ratio(6000, true); // 125 ms buffered -> speed up
+            st.update_ratio(6000, 480, true); // 115 ms post-callback -> speed up
         }
         assert!(
             st.current_ratio() > 1.2,
@@ -681,19 +867,19 @@ mod tests {
     }
 
     #[test]
-    fn switch_15ms_normal_buffer_stays_bit_exact_passthrough() {
-        // Switch `AudioRenderer` normally queues 10-20 ms ahead of playback.
-        // At 15 ms (720 frames @ 48 kHz), WSOLA must stay inactive (ratio 1.0)
-        // so normal playback is 100% bit-exact without time-stretch coloration.
+    fn healthy_target_buffer_stays_bit_exact_passthrough() {
+        // At TARGET_LATENCY_MS (45 ms = 2160 frames @ 48 kHz) with a 10 ms
+        // (480-frame) callback, post-callback depth is 35 ms (inside [28, 90] ms),
+        // so WSOLA must stay inactive and output 100% bit-exact audio.
         let mut st = AdaptiveTimeStretcher::new(48_000, 48_000, 2);
-        let src = sine_stereo(48_000, 720, 440.0);
+        let src = sine_stereo(48_000, 2160, 440.0);
         st.push_input(&src);
         for _ in 0..20 {
-            st.update_ratio(st.total_buffered_frames(), true);
+            st.update_ratio(st.total_buffered_frames(), 480, true);
         }
         assert!(
             (st.current_ratio() - 1.0).abs() < 1e-4,
-            "15 ms buffer must stay unity passthrough, got {}",
+            "45 ms healthy buffer must stay unity passthrough, got {}",
             st.current_ratio()
         );
         let mut out = vec![0.0f32; 480 * 2];
@@ -711,7 +897,8 @@ mod tests {
         let src = sine_stereo(48_000, 12_000, 440.0);
         st.push_input(&src);
         for _ in 0..20 {
-            st.update_ratio(240, true); // 5 ms -> ~0.75x ratio
+            // 1376 - 480 = 896 frames (~18.67 ms) -> desired ~0.75x.
+            st.update_ratio(1376, 480, true);
         }
         assert!(st.current_ratio() < 0.80);
 
@@ -731,6 +918,213 @@ mod tests {
         assert!(
             max_delta < 0.06,
             "WSOLA overlap-add must stay phase-continuous without clicks, max_delta={max_delta}"
+        );
+    }
+
+    #[test]
+    fn wsola_activates_and_stretches_at_25_percent_realtime_without_deadlock() {
+        // Simulate a 60 FPS game dropping to 15 FPS (25% real-time audio rate:
+        // 120 guest frames arriving per 480-frame / 10 ms host callback).
+        // WSOLA must engage before starving, stretch smoothly down toward 0.25x,
+        // stay active without underrunning or deadlocking, and avoid clicks.
+        let mut st = AdaptiveTimeStretcher::new(48_000, 48_000, 2);
+        let src = sine_stereo(48_000, 16_000, 440.0);
+        let initial_frames = 1440; // 30 ms initial buffer
+        st.push_input(&src[..initial_frames * 2]);
+        let mut src_cursor = initial_frames;
+
+        let mut all_out = Vec::with_capacity(50 * 480 * 2);
+        let mut out = vec![0.0f32; 480 * 2];
+        let mut total_consumed = 0usize;
+        let mut ever_active = false;
+
+        for cb in 0..50 {
+            let feed = 120; // 25% of 480 frames
+            st.push_input(&src[src_cursor * 2..(src_cursor + feed) * 2]);
+            src_cursor += feed;
+
+            st.update_ratio(st.total_buffered_frames(), 480, true);
+            total_consumed += st.process(&mut out, true);
+
+            assert!(
+                !st.in_underrun,
+                "must not drop into underrun at 25% real-time feed (callback {cb})"
+            );
+            if st.wsola_active {
+                ever_active = true;
+            }
+            let cb_energy: f32 = out.iter().map(|s| s * s).sum();
+            assert!(
+                cb_energy > 1.0,
+                "callback {cb} must emit audible stretched audio, energy={cb_energy}"
+            );
+            all_out.extend_from_slice(&out);
+        }
+
+        assert!(ever_active, "WSOLA must activate during 25% real-time feed");
+        assert!(
+            st.wsola_active,
+            "WSOLA must remain active without deadlocking out"
+        );
+        let final_ratio = st.current_ratio();
+        assert!(
+            (0.24..0.35).contains(&final_ratio),
+            "expected smoothed ratio near 0.25x at 25% feed, got {final_ratio}"
+        );
+        let total_output_frames = all_out.len() / 2;
+        assert!(
+            total_consumed < total_output_frames / 2,
+            "expected stretched consumption ({total_consumed}) << output ({total_output_frames})"
+        );
+
+        let mut max_delta = 0.0f32;
+        for f in 1..total_output_frames {
+            let d = (all_out[f * 2] - all_out[(f - 1) * 2]).abs();
+            if d > max_delta {
+                max_delta = d;
+            }
+        }
+        assert!(
+            max_delta < 0.08,
+            "25% real-time WSOLA output must remain click-free, max_delta={max_delta}"
+        );
+    }
+
+    #[test]
+    fn wsola_enters_from_modest_buffer_using_history_tail() {
+        // Populate `history_tail` via normal 1:1 playback, then enter WSOLA with
+        // only 600 frames (12.5 ms: >= hop 10 ms, < win 20 ms). WSOLA must engage
+        // immediately via `history_tail` instead of dumping raw samples.
+        let mut st = AdaptiveTimeStretcher::new(48_000, 48_000, 2);
+        let src = sine_stereo(48_000, 4800, 440.0);
+        st.push_input(&src[..960 * 2]);
+        let mut out = vec![0.0f32; 480 * 2];
+        assert_eq!(st.process(&mut out, true), 480);
+        assert_eq!(st.process(&mut out, true), 480);
+        assert!(!st.wsola_active);
+
+        // Push 600 frames (< win = 960) and trigger slowdown.
+        st.push_input(&src[960 * 2..1560 * 2]);
+        st.update_ratio(st.total_buffered_frames(), 480, true);
+        assert!(st.current_ratio() < 1.0);
+
+        let _ = st.process(&mut out, true);
+        assert!(
+            st.wsola_active,
+            "WSOLA must enter from a 12.5 ms buffer using history_tail"
+        );
+        assert!(!st.in_underrun);
+    }
+
+    #[test]
+    fn underrun_recovery_respects_prefill_hysteresis_and_fades_in_smoothly() {
+        let dc_10ms = [0.8f32; 480 * 2];
+
+        // 1. Trigger a genuine underrun in 1:1 passthrough mode.
+        let mut st = AdaptiveTimeStretcher::new(48_000, 48_000, 2);
+        st.push_input(&dc_10ms);
+        let mut out = vec![0.0f32; 960 * 2];
+        let _ = st.process(&mut out, false);
+        assert!(st.in_underrun);
+        assert!(out[out.len() - 1].abs() < 1e-4);
+
+        // 2. Feed < prefill_frames (24 ms = 1152 frames): must hold silence.
+        let mut cb_out = vec![0.0f32; 480 * 2];
+        st.push_input(&dc_10ms);
+        assert_eq!(st.process(&mut cb_out, false), 0);
+        assert!(st.in_underrun);
+        assert!(cb_out.iter().all(|s| s.abs() < 1e-4));
+
+        st.push_input(&dc_10ms); // total 960 < 1152
+        assert_eq!(st.process(&mut cb_out, false), 0);
+        assert!(st.in_underrun);
+        assert!(cb_out.iter().all(|s| s.abs() < 1e-4));
+
+        // 3. Cross prefill threshold (total 1440 >= 1152): resumes with 4 ms raised-cosine fade-in.
+        st.push_input(&dc_10ms);
+        let consumed = st.process(&mut cb_out, false);
+        assert_eq!(consumed, 480);
+        assert!(!st.in_underrun);
+        assert!(
+            cb_out[0].abs() < 0.02,
+            "first recovered passthrough sample must start near 0, got {}",
+            cb_out[0]
+        );
+        // Midpoint of 4 ms (192 frames) ramp is frame 96 -> gain ~0.5 -> ~0.4.
+        assert!(
+            (0.30..0.50).contains(&cb_out[96 * 2]),
+            "fade-in midpoint should be near 0.4, got {}",
+            cb_out[96 * 2]
+        );
+        // Past 4 ms (frame 220), ramp is complete at full 0.8 amplitude.
+        assert!((cb_out[220 * 2] - 0.8).abs() < 1e-4);
+
+        let mut max_step = 0.0f32;
+        for f in 1..480 {
+            let d = (cb_out[f * 2] - cb_out[(f - 1) * 2]).abs();
+            if d > max_step {
+                max_step = d;
+            }
+        }
+        assert!(
+            max_step < 0.02,
+            "passthrough underrun recovery must not hard-step, max_step={max_step}"
+        );
+
+        // 4. Verify the WSOLA output path also applies the 4 ms fade-in ramp.
+        let mut st_wsola = AdaptiveTimeStretcher::new(48_000, 48_000, 2);
+        st_wsola.push_input(&dc_10ms[..240 * 2]);
+        let _ = st_wsola.process(&mut out, true);
+        assert!(st_wsola.in_underrun);
+        for _ in 0..10 {
+            st_wsola.update_ratio(0, 480, true);
+        }
+        assert!(st_wsola.current_ratio() < 0.6);
+
+        for _ in 0..3 {
+            st_wsola.push_input(&dc_10ms); // 1440 frames >= prefill_frames (1152)
+        }
+        st_wsola.update_ratio(st_wsola.total_buffered_frames(), 480, true);
+        let _ = st_wsola.process(&mut cb_out, true);
+        assert!(!st_wsola.in_underrun);
+        assert!(st_wsola.wsola_active);
+        assert!(
+            cb_out[0].abs() < 0.02,
+            "first recovered WSOLA sample must start near 0, got {}",
+            cb_out[0]
+        );
+        assert!((cb_out[220 * 2] - 0.8).abs() < 0.05);
+    }
+
+    #[test]
+    fn asymmetric_ratio_smoothing_is_callback_duration_invariant() {
+        // Two 5 ms callbacks (240 frames) must produce the same smoothed ratio
+        // as one 10 ms callback (480 frames) at equal post-callback pending depth.
+        let mut st_10ms = AdaptiveTimeStretcher::new(48_000, 48_000, 2);
+        let mut st_5ms = AdaptiveTimeStretcher::new(48_000, 48_000, 2);
+        st_10ms.update_ratio(480, 480, true); // pending_after = 0, dt = 10 ms
+        st_5ms.update_ratio(240, 240, true); // pending_after = 0, dt = 5 ms
+        st_5ms.update_ratio(240, 240, true); // pending_after = 0, dt = 5 ms
+        assert!(
+            (st_10ms.current_ratio() - st_5ms.current_ratio()).abs() < 1e-4,
+            "smoothing must be callback-duration invariant: 10ms={} vs 2x5ms={}",
+            st_10ms.current_ratio(),
+            st_5ms.current_ratio()
+        );
+
+        // Attack (slowing down, tau = 35 ms) must move faster than release
+        // (recovering toward 1.0, tau = 120 ms) over the same 10 ms callback.
+        let drop_10ms = 1.0 - st_10ms.current_ratio();
+        let mut st_rec = AdaptiveTimeStretcher::new(48_000, 48_000, 2);
+        for _ in 0..30 {
+            st_rec.update_ratio(0, 480, true);
+        }
+        let low = st_rec.current_ratio();
+        st_rec.update_ratio(2400, 480, true); // pending_after = 40 ms -> desired = 1.0
+        let rise_10ms = st_rec.current_ratio() - low;
+        assert!(
+            drop_10ms > rise_10ms * 2.0,
+            "attack ({drop_10ms}) must be substantially faster than release ({rise_10ms})"
         );
     }
 }

@@ -559,7 +559,11 @@ fn build_stream_with_config(
         }
 
         let dropped_frames = stretcher.trim_excess_backlog();
-        stretcher.update_ratio(stretcher.total_buffered_frames(), stretch_on);
+        stretcher.update_ratio(
+            stretcher.total_buffered_frames(),
+            frames_requested,
+            stretch_on,
+        );
 
         let guest_out_samples = frames_requested * guest_channels;
         if stretched_out.len() < guest_out_samples {

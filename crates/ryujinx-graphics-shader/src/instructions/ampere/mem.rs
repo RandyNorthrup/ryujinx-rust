@@ -521,6 +521,13 @@ fn a_global_word_addresses(
         // Every word is a single constant away from the base, which keeps the base
         // recognizable to the passes that trace it.
         let word_offset = offset.wrapping_add(index * 4);
+        // If word 0 had a negative offset and this word crosses back to `>= 0`,
+        // word 0's `hi` may have borrowed across a 4 GiB boundary; recompute
+        // from `(base_lo, base_hi)` instead of reusing the borrowed `hi`.
+        if offset < 0 && word_offset >= 0 {
+            addresses.push(a_offset_address(context, (base_lo, base_hi), word_offset));
+            continue;
+        }
         let word_lo = if word_offset == 0 {
             base_lo
         } else {
@@ -1927,5 +1934,32 @@ mod tests {
             .map(|access| access.address)
             .collect();
         assert_eq!(addresses, [0x10, 0x14, 0x18, 0x1C].map(|word| base + word));
+    }
+
+    #[test]
+    fn negative_offset_b64_b128_crossing_4gib_boundary_does_not_reuse_borrowed_hi() {
+        let base = 0x5_0000_0000u64;
+        for opcode in [LDG, STG] {
+            // `B64` with `offset = -4`: word 0 borrows into `0x4_FFFF_FFFC`,
+            // word 1 (`word_offset = 0`) must land at `0x5_0000_0000` (not `0x4_0000_0000`).
+            let ops_b64 = emit_access(opcode, LsSize::B64, 2, -4);
+            let addrs_b64: Vec<_> = execute(&ops_b64, base)
+                .iter()
+                .map(|access| access.address)
+                .collect();
+            assert_eq!(addrs_b64, vec![0x4_FFFF_FFFC, 0x5_0000_0000]);
+
+            // `B128` with `offset = -8`: words 0..2 borrow into `0x4_FFFF_FFF8..=C`,
+            // words 2..4 (`word_offset = 0, +4`) must land at `0x5_0000_0000, 0x5_0000_0004`.
+            let ops_b128 = emit_access(opcode, LsSize::B128, 2, -8);
+            let addrs_b128: Vec<_> = execute(&ops_b128, base)
+                .iter()
+                .map(|access| access.address)
+                .collect();
+            assert_eq!(
+                addrs_b128,
+                vec![0x4_FFFF_FFF8, 0x4_FFFF_FFFC, 0x5_0000_0000, 0x5_0000_0004]
+            );
+        }
     }
 }

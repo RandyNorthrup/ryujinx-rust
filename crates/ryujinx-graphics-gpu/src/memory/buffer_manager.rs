@@ -2650,9 +2650,11 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
     /// buffers and small (`sync_sz <= 65536`) granular ranges.
     ///
     /// Synchronizes `[addr, addr + sync_sz)` directly via
-    /// [`Buffer::synchronize_memory_exact`] without re-running `is_synced_for_seq`
-    /// or a `BufferCache` lookup. Returns `None` when the slot cannot be handled
-    /// directly so the caller falls back to [`Self::resolve_with_multi_and_recent`].
+    /// [`Buffer::synchronize_memory`] (coalescing up to `1 + SYNC_READ_AHEAD_PAGES`
+    /// contiguous dirty granular pages in one `VirtualProtect`) without re-running
+    /// `is_synced_for_seq` or a `BufferCache` lookup. Returns `None` when the slot
+    /// cannot be handled directly so the caller falls back to
+    /// [`Self::resolve_with_multi_and_recent`].
     #[inline]
     fn try_sync_single_resident_ubo(
         &mut self,
@@ -2694,7 +2696,7 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
         let gfdg = buf.granular_fdg();
         let is_granular = buf.is_granular();
         if sync_sz != 0 {
-            buf.synchronize_memory_exact(addr, sync_sz);
+            buf.synchronize_memory(addr, sync_sz);
             if cur_cpu_gen != 0
                 && buf.force_dirty_gen() == fdg
                 && buf.granular_fdg() == gfdg

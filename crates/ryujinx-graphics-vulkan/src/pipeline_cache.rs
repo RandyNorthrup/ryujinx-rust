@@ -3311,17 +3311,24 @@ impl PipelineCacheStore {
         let _fg_pso = device.begin_foreground_pso_compile();
         let _fg_local = self.fg_tracker.begin();
         let driver_cache = device.driver_cache();
-        let created = driver_cache.create_pipeline(key.program_id, |cache, flags| {
-            create_compute_pipeline_with_flags(
-                device.device(),
-                cache,
-                module,
-                key.pipeline_layout,
-                subgroup_size,
-                require_full_subgroups,
-                flags,
-            )
-        });
+        let created = compile_compute_with_subgroup_fallback(
+            key.program_id,
+            subgroup_size,
+            require_full_subgroups,
+            |req_sg, full_sg| {
+                driver_cache.create_pipeline(key.program_id, |cache, flags| {
+                    create_compute_pipeline_with_flags(
+                        device.device(),
+                        cache,
+                        module,
+                        key.pipeline_layout,
+                        req_sg,
+                        full_sg,
+                        flags,
+                    )
+                })
+            },
+        );
         let elapsed = t0.elapsed();
         driver_cache.stats().record(PsoWork::Compute, elapsed);
         let pipeline = created.step_ctx(|| {
@@ -3993,6 +4000,42 @@ pub(crate) fn create_compute_pipeline(
     flags: vk::PipelineCreateFlags,
 ) -> Result<vk::Pipeline, vk::Result> {
     create_compute_pipeline_with_flags(dev, cache, module, layout, subgroup_size, false, flags)
+}
+
+/// Compile a compute pipeline via `compile(subgroup_size, require_full_subgroups)`,
+/// retrying without `REQUIRE_FULL_SUBGROUPS` and then without `required_subgroup_size`
+/// on Vulkan errors so heavy compute shaders (e.g. `HMMA`/`LDSM` on Intel `igvk64.dll`)
+/// are never silently dropped when strict subgroup flags fail.
+fn compile_compute_with_subgroup_fallback<T, E: std::fmt::Debug>(
+    program_id: u64,
+    subgroup_size: Option<u32>,
+    require_full_subgroups: bool,
+    mut compile: impl FnMut(Option<u32>, bool) -> Result<T, E>,
+) -> Result<T, E> {
+    let mut created = compile(subgroup_size, require_full_subgroups);
+    if require_full_subgroups {
+        created = created.or_else(|err| {
+            tracing::warn!(
+                program_id,
+                ?subgroup_size,
+                ?err,
+                "compute pipeline compile failed with require_full_subgroups=true; retrying with require_full_subgroups=false"
+            );
+            compile(subgroup_size, false)
+        });
+    }
+    if subgroup_size.is_some() {
+        created = created.or_else(|err| {
+            tracing::warn!(
+                program_id,
+                ?subgroup_size,
+                ?err,
+                "compute pipeline compile failed with required_subgroup_size; retrying with subgroup_size=None"
+            );
+            compile(None, false)
+        });
+    }
+    created
 }
 
 /// Compile a compute pipeline running `main` of `module`, optionally setting
@@ -6124,5 +6167,62 @@ mod tests {
         device.destroy_image_alloc(depth_img, depth_alloc);
         device.destroy_shader_module(vert);
         device.destroy_shader_module(frag);
+    }
+
+    #[test]
+    fn compute_pipeline_subgroup_fallback_retries_full_subgroups_then_unpinned() {
+        use super::compile_compute_with_subgroup_fallback;
+
+        // 1. Fails with `require_full_subgroups=true`, succeeds on retry with `false`.
+        let mut attempts = Vec::new();
+        let res = compile_compute_with_subgroup_fallback(101, Some(32), true, |sg, full| {
+            attempts.push((sg, full));
+            if full {
+                Err(vk::Result::ERROR_UNKNOWN)
+            } else {
+                Ok(42u32)
+            }
+        });
+        assert_eq!(res, Ok(42));
+        assert_eq!(attempts, vec![(Some(32), true), (Some(32), false)]);
+
+        // 2. Fails with both `Some(32)` attempts, succeeds on final `subgroup_size=None`.
+        let mut attempts = Vec::new();
+        let res = compile_compute_with_subgroup_fallback(102, Some(32), true, |sg, full| {
+            attempts.push((sg, full));
+            if sg.is_some() {
+                Err(vk::Result::ERROR_UNKNOWN)
+            } else {
+                Ok(99u32)
+            }
+        });
+        assert_eq!(res, Ok(99));
+        assert_eq!(
+            attempts,
+            vec![(Some(32), true), (Some(32), false), (None, false)]
+        );
+
+        // 3. When `require_full_subgroups` starts `false`, skips straight to `None`.
+        let mut attempts = Vec::new();
+        let res = compile_compute_with_subgroup_fallback(103, Some(32), false, |sg, full| {
+            attempts.push((sg, full));
+            if sg.is_some() {
+                Err(vk::Result::ERROR_UNKNOWN)
+            } else {
+                Ok(7u32)
+            }
+        });
+        assert_eq!(res, Ok(7));
+        assert_eq!(attempts, vec![(Some(32), false), (None, false)]);
+
+        // 4. When `subgroup_size` is already `None`, does not retry.
+        let mut attempts = Vec::new();
+        let res: Result<u32, vk::Result> =
+            compile_compute_with_subgroup_fallback(104, None, false, |sg, full| {
+                attempts.push((sg, full));
+                Err(vk::Result::ERROR_INITIALIZATION_FAILED)
+            });
+        assert_eq!(res, Err(vk::Result::ERROR_INITIALIZATION_FAILED));
+        assert_eq!(attempts, vec![(None, false)]);
     }
 }
