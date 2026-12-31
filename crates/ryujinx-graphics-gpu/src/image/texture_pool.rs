@@ -1791,6 +1791,8 @@ pub struct TexturePool<R: Renderer> {
     /// Reused by [`Self::sync_with_cache`] for the removed textures that the
     /// texture cache should keep.
     sync_lift_batch: Vec<Arc<Texture<R>>>,
+    /// Reused scratch buffer for draining [`TexturePoolInvalidator::drain_host_swaps`].
+    host_swap_scratch: Vec<i32>,
     /// Reusable 32 KiB scratch buffer for bulk descriptor reads during direct scans.
     direct_chunk_buf: Vec<u8>,
     /// Reusable 4 KiB scratch buffer for [`Self::invalidate_range_impl`]
@@ -1919,6 +1921,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
             slot_bloom: SlotBloomRing::new(0),
             sync_removed: Vec::new(),
             sync_lift_batch: Vec::new(),
+            host_swap_scratch: Vec::new(),
             direct_chunk_buf: Vec::new(),
             sync_chunk_buf: Vec::new(),
             recent_descriptors: RecentDescriptors::new(),
@@ -2248,6 +2251,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
     ) -> bool {
         if self.invalidator.has_pending()
             || self.invalidator.has_pending_disposed()
+            || self.invalidator.has_pending_host_swaps()
             || self.pool.needs_non_volatile_sync()
             || cur_frame != self.last_demote_check_frame
             || cur_frame != self.last_clean_check_frame
@@ -2705,13 +2709,14 @@ impl<R: Renderer + 'static> TexturePool<R> {
         self.pool.sequence_number()
     }
 
-    /// Whether any cross-thread slot invalidations, out-of-band disposals, or
-    /// pending remaps are queued.
+    /// Whether any cross-thread slot invalidations, out-of-band disposals,
+    /// in-place host texture swaps, or pending remaps are queued.
     #[inline]
     #[must_use]
     pub fn has_pending_invalidations_or_remaps(&self) -> bool {
         self.invalidator.has_pending()
             || self.invalidator.has_pending_disposed()
+            || self.invalidator.has_pending_host_swaps()
             || self.invalidator.has_pending_remaps()
     }
 
@@ -2988,6 +2993,62 @@ impl<R: Renderer + 'static> TexturePool<R> {
         }
     }
 
+    /// Drain in-place host-texture swap notifications in **O(swapped)**,
+    /// pushing swapped slot IDs into `direct_deltas` and bumping
+    /// `modified_sequence_number()` WITHOUT dropping `pool.items()[id]`,
+    /// WITHOUT setting `direct_dirty_bitmap`, and WITHOUT touching
+    /// `last_used_frame`, so direct-bindless `can_delta` -> `patch_slot` loops
+    /// patch ONLY the swapped slots.
+    #[cold]
+    fn process_host_swaps(&mut self) {
+        if !self.invalidator.has_pending_host_swaps() {
+            return;
+        }
+        let mut ids = std::mem::take(&mut self.host_swap_scratch);
+        self.invalidator.drain_host_swaps(&mut ids);
+        if ids.is_empty() {
+            self.host_swap_scratch = ids;
+            return;
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let has_direct = self.direct_populated_seq != i32::MIN;
+        let mut new_seq: Option<i32> = None;
+        let mut changed_mask = 0u64;
+        for &id in &ids {
+            if !self.pool.is_valid_id(id) {
+                continue;
+            }
+            let idx = id as usize;
+            if self.pool.items()[idx]
+                .as_deref()
+                .is_none_or(Texture::is_disposed)
+            {
+                continue;
+            }
+            let in_direct = has_direct && self.direct_slot_to_pos[idx] != u32::MAX;
+            if has_direct && !in_direct {
+                continue;
+            }
+            let seq = *new_seq.get_or_insert_with(|| {
+                self.pool.bump_modified_sequence();
+                self.pool.modified_sequence_number()
+            });
+            if in_direct {
+                self.direct_deltas.push(seq, id);
+            }
+            changed_mask |= 1u64 << (idx & 63);
+        }
+        if let Some(seq) = new_seq {
+            self.slot_bloom.push(seq, changed_mask);
+            if has_direct && !self.direct_dirty_any && !self.direct_dirty_full_rebuild {
+                self.direct_populated_seq = seq;
+            }
+        }
+        ids.clear();
+        self.host_swap_scratch = ids;
+    }
+
     /// Empty all slots queued for invalidation and return the textures that were
     /// disposed as a result.
     fn drop_invalidated_slots(&mut self) -> Vec<Arc<Texture<R>>> {
@@ -3199,6 +3260,9 @@ impl<R: Renderer + 'static> TexturePool<R> {
         }
         if self.invalidator.has_pending_disposed() {
             self.process_disposed();
+        }
+        if self.invalidator.has_pending_host_swaps() {
+            self.process_host_swaps();
         }
         if cur_frame != self.last_clean_check_frame {
             self.pool.note_frame_clean_checks(cur_frame);
@@ -3566,6 +3630,9 @@ impl<R: Renderer + 'static> TexturePool<R> {
         }
         if self.invalidator.has_pending_disposed() {
             self.process_disposed();
+        }
+        if self.invalidator.has_pending_host_swaps() {
+            self.process_host_swaps();
         }
         let ctx = self.pool.context();
         let ctx_seq = ctx.sequence_number();
@@ -4069,6 +4136,9 @@ impl<R: Renderer + 'static> TexturePool<R> {
         if self.invalidator.has_pending_disposed() {
             self.process_disposed();
         }
+        if self.invalidator.has_pending_host_swaps() {
+            self.process_host_swaps();
+        }
         // A remap arrived since the caller synchronized: without the page table
         // at hand, report the slot as changed so it goes through `get_synced`.
         if self.invalidator.has_pending_remaps() {
@@ -4131,6 +4201,9 @@ impl<R: Renderer + 'static> TexturePool<R> {
         }
         if self.invalidator.has_pending_disposed() {
             self.process_disposed();
+        }
+        if self.invalidator.has_pending_host_swaps() {
+            self.process_host_swaps();
         }
         let idx = id as usize;
         self.pool.items()[idx].is_none() && self.is_invalid_slot(idx)
@@ -4215,6 +4288,9 @@ impl<R: Renderer + 'static> TexturePool<R> {
         if self.invalidator.has_pending_disposed() {
             self.process_disposed();
         }
+        if self.invalidator.has_pending_host_swaps() {
+            self.process_host_swaps();
+        }
         if self.invalidator.has_pending_remaps() {
             self.process_pending_remaps(memory_manager, cache);
         }
@@ -4250,6 +4326,9 @@ impl<R: Renderer + 'static> TexturePool<R> {
         }
         if self.invalidator.has_pending_disposed() {
             self.process_disposed();
+        }
+        if self.invalidator.has_pending_host_swaps() {
+            self.process_host_swaps();
         }
         if self.invalidator.has_pending_remaps() {
             self.process_pending_remaps(memory_manager, cache);
@@ -4571,6 +4650,9 @@ impl<R: Renderer + 'static> TexturePool<R> {
             if self.invalidator.has_pending_disposed() {
                 self.process_disposed();
             }
+            if self.invalidator.has_pending_host_swaps() {
+                self.process_host_swaps();
+            }
             if self.pool.has_volatile_pages() {
                 let cap_pages = limit.div_ceil(128);
                 let vol_already_synced = self.last_direct_vol_gen == synced_vol_gen
@@ -4604,6 +4686,9 @@ impl<R: Renderer + 'static> TexturePool<R> {
         }
         if self.invalidator.has_pending_disposed() {
             self.process_disposed();
+        }
+        if self.invalidator.has_pending_host_swaps() {
+            self.process_host_swaps();
         }
 
         let mut cur_seq = self.pool.modified_sequence_number();
@@ -5668,6 +5753,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
         self.direct_dirty_full_rebuild = true;
         self.direct_deltas.reset(i32::MAX);
         self.slot_bloom.reset_bulk(i32::MAX);
+        self.host_swap_scratch.clear();
         self.recent_descriptors.clear();
         self.slot_meta.fill(PoolSlotHotMeta::RESET);
         self.slot_versions.fill(0);
@@ -5723,6 +5809,9 @@ impl<R: Renderer + 'static> crate::image::pool_cache::IPool for TexturePool<R> {
         }
         if self.invalidator.has_pending_disposed() {
             self.process_disposed();
+        }
+        if self.invalidator.has_pending_host_swaps() {
+            self.process_host_swaps();
         }
     }
 }
@@ -9000,6 +9089,323 @@ mod tests {
             pool.slot_bucket_bloom_since(seq_before, seq_after),
             Some(1u64 << (0x13 & 0x3f)),
             "clearing a previously-invalid empty slot must push its bucket bit into slot_bloom"
+        );
+    }
+
+    #[test]
+    fn host_swap_invalidator_updates_direct_deltas_without_dropping_slot_or_bumping_oob_gen() {
+        use crate::gpu_context::tests::MockRenderer;
+        use crate::image::texture::{TexturePoolInvalidator, direct_bindless_oob_dispose_gen};
+        use crate::image::texture_cache::TextureCache;
+        use crate::memory::physical_memory::tests::make_test_physical_memory;
+        use crate::memory::{MemoryManager, PteKind};
+        use std::sync::Arc;
+
+        // 1. Direct invalidator fast-path + drain check.
+        let inv = TexturePoolInvalidator::default();
+        let mut drained = vec![99];
+        assert!(!inv.has_pending_host_swaps());
+        inv.drain_host_swaps(&mut drained);
+        assert_eq!(drained, Vec::<i32>::new());
+        inv.push_host_swap(3);
+        inv.push_host_swap(7);
+        assert!(inv.has_pending_host_swaps());
+        inv.drain_host_swaps(&mut drained);
+        assert_eq!(drained, vec![3, 7]);
+        assert!(!inv.has_pending_host_swaps());
+
+        // 2. End-to-end pool integration with a system-memory-capable renderer.
+        struct PoolSysramRenderer {
+            inner: MockRenderer,
+        }
+        impl ryujinx_graphics_gal::BackendRenderer for PoolSysramRenderer {
+            type Pipeline = <MockRenderer as ryujinx_graphics_gal::BackendRenderer>::Pipeline;
+            type Window = <MockRenderer as ryujinx_graphics_gal::BackendRenderer>::Window;
+            type Texture = <MockRenderer as ryujinx_graphics_gal::BackendRenderer>::Texture;
+            type Program = <MockRenderer as ryujinx_graphics_gal::BackendRenderer>::Program;
+            type Sampler = <MockRenderer as ryujinx_graphics_gal::BackendRenderer>::Sampler;
+            type CounterEvent =
+                <MockRenderer as ryujinx_graphics_gal::BackendRenderer>::CounterEvent;
+            type ImageArray = <MockRenderer as ryujinx_graphics_gal::BackendRenderer>::ImageArray;
+            type TextureArray =
+                <MockRenderer as ryujinx_graphics_gal::BackendRenderer>::TextureArray;
+            type InterruptAction =
+                <MockRenderer as ryujinx_graphics_gal::BackendRenderer>::InterruptAction;
+
+            fn prefer_threading(&self) -> bool {
+                self.inner.prefer_threading()
+            }
+            fn pipeline(&self) -> &Self::Pipeline {
+                self.inner.pipeline()
+            }
+            fn window(&self) -> &Self::Window {
+                self.inner.window()
+            }
+            fn program_count(&self) -> u32 {
+                self.inner.program_count()
+            }
+            fn initialize(&mut self, log_level: ryujinx_graphics_gal::GraphicsDebugLevel) {
+                self.inner.initialize(log_level);
+            }
+            fn background_context_action(
+                &self,
+                action: Box<dyn FnOnce() + Send>,
+                always_background: bool,
+            ) {
+                self.inner
+                    .background_context_action(action, always_background);
+            }
+            fn create_buffer(
+                &self,
+                size: i32,
+                access: ryujinx_graphics_gal::BufferAccess,
+            ) -> ryujinx_graphics_gal::BufferHandle {
+                self.inner.create_buffer(size, access)
+            }
+            fn create_buffer_from_host(
+                &self,
+                pointer: *const u8,
+                size: i32,
+            ) -> ryujinx_graphics_gal::BufferHandle {
+                self.inner.create_buffer_from_host(pointer, size)
+            }
+            fn create_buffer_sparse(
+                &self,
+                storage_buffers: &[ryujinx_graphics_gal::BufferRange],
+            ) -> ryujinx_graphics_gal::BufferHandle {
+                self.inner.create_buffer_sparse(storage_buffers)
+            }
+            fn create_image_array(&self, size: i32, is_buffer: bool) -> Self::ImageArray {
+                self.inner.create_image_array(size, is_buffer)
+            }
+            fn create_program(
+                &self,
+                shaders: &[ryujinx_graphics_gal::ShaderSource],
+                info: ryujinx_graphics_gal::ShaderInfo,
+            ) -> Self::Program {
+                self.inner.create_program(shaders, info)
+            }
+            fn create_sampler(
+                &self,
+                info: ryujinx_graphics_gal::SamplerCreateInfo,
+            ) -> Self::Sampler {
+                self.inner.create_sampler(info)
+            }
+            fn create_texture(
+                &self,
+                info: ryujinx_graphics_gal::TextureCreateInfo,
+            ) -> Self::Texture {
+                self.inner.create_texture(info)
+            }
+            fn create_texture_with_caps(
+                &self,
+                info: ryujinx_graphics_gal::TextureCreateInfo,
+                is_sampled: bool,
+                caps: ryujinx_graphics_gal::TextureHostCaps,
+            ) -> Self::Texture {
+                self.inner.create_texture_with_caps(info, is_sampled, caps)
+            }
+            fn create_texture_array(&self, size: i32, is_buffer: bool) -> Self::TextureArray {
+                self.inner.create_texture_array(size, is_buffer)
+            }
+            fn prepare_host_mapping(&self, address: usize, size: u64) -> bool {
+                self.inner.prepare_host_mapping(address, size)
+            }
+            fn create_sync(&self, id: u64, strict: bool) {
+                self.inner.create_sync(id, strict);
+            }
+            fn delete_buffer(&self, buffer: ryujinx_graphics_gal::BufferHandle) {
+                self.inner.delete_buffer(buffer);
+            }
+            fn get_buffer_data(
+                &self,
+                buffer: ryujinx_graphics_gal::BufferHandle,
+                offset: i32,
+                size: i32,
+            ) -> Vec<u8> {
+                self.inner.get_buffer_data(buffer, offset, size)
+            }
+            fn get_capabilities(&self) -> ryujinx_graphics_gal::Capabilities {
+                ryujinx_graphics_gal::Capabilities {
+                    supports_system_memory_textures: true,
+                    ..self.inner.get_capabilities()
+                }
+            }
+            fn get_current_sync(&self) -> u64 {
+                self.inner.get_current_sync()
+            }
+            fn get_hardware_info(&self) -> ryujinx_graphics_gal::HardwareInfo {
+                self.inner.get_hardware_info()
+            }
+            fn load_program_binary(
+                &self,
+                program_binary: &[u8],
+                has_fragment_shader: bool,
+                info: ryujinx_graphics_gal::ShaderInfo,
+            ) -> Self::Program {
+                self.inner
+                    .load_program_binary(program_binary, has_fragment_shader, info)
+            }
+            fn set_buffer_data(
+                &self,
+                buffer: ryujinx_graphics_gal::BufferHandle,
+                offset: i32,
+                data: &[u8],
+            ) {
+                self.inner.set_buffer_data(buffer, offset, data);
+            }
+            fn update_counters(&self) {
+                self.inner.update_counters();
+            }
+            fn pre_frame(&self) {
+                self.inner.pre_frame();
+            }
+            fn report_counter(
+                &self,
+                counter_type: ryujinx_graphics_gal::CounterType,
+                divisor: f32,
+                host_reserved: bool,
+            ) -> Self::CounterEvent {
+                self.inner
+                    .report_counter(counter_type, divisor, host_reserved)
+            }
+            fn reset_counter(&self, counter_type: ryujinx_graphics_gal::CounterType) {
+                self.inner.reset_counter(counter_type);
+            }
+            fn wait_sync(&self, id: u64) {
+                self.inner.wait_sync(id);
+            }
+            fn set_interrupt_action(&self, action: Box<Self::InterruptAction>) {
+                self.inner.set_interrupt_action(action);
+            }
+            fn screenshot(&self) -> Option<ryujinx_graphics_gal::ScreenCaptureImageInfo> {
+                self.inner.screenshot()
+            }
+        }
+
+        const POOL_ADDR: u64 = 0x1000;
+        const VA_BASE: u64 = 0x2000_0000;
+        let ctx = Arc::new(crate::gpu_context::GpuContext::new(
+            PoolSysramRenderer {
+                inner: MockRenderer::new(),
+            },
+            crate::graphics_config::GraphicsConfig::default(),
+            ryujinx_common::configuration::DirtyHacks::default(),
+        ));
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x8_0000));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&pm)));
+        mm.map(0x1_0000, VA_BASE, 0x4_0000, PteKind::Pitch);
+
+        let write_desc = |slot: usize, va: u64| {
+            let words: [u32; 8] = [
+                0x08 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16),
+                va as u32,
+                ((va >> 32) as u32) & 0xFFFF,
+                0,
+                63 | (1 << 23),
+                63,
+                0,
+                0,
+            ];
+            let mut bytes = [0u8; 32];
+            for (i, w) in words.iter().enumerate() {
+                bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            pm.write(POOL_ADDR + (slot as u64) * 0x20, &bytes);
+        };
+        write_desc(3, VA_BASE);
+        write_desc(7, VA_BASE + 0x1_0000);
+
+        let mut pool = super::TexturePool::new(Arc::clone(&ctx), Arc::clone(&pm), POOL_ADDR, 31);
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+
+        ctx.advance_frame();
+        ctx.advance_sequence();
+        let populated = pool.scan_populated_direct_ref(32, u16::MAX, &mm, &mut cache);
+        assert_eq!(populated.len(), 2);
+        let tex3 = Arc::clone(pool.direct_texture(3).expect("slot 3 populated"));
+        let tex7 = Arc::clone(pool.direct_texture(7).expect("slot 7 populated"));
+        let seq0 = pool.modified_sequence_number();
+        let last_frame_before = tex3.last_used_frame();
+
+        // Advance frame so any accidental `touch_used_frame` would be observable.
+        for _ in 0..10 {
+            ctx.advance_frame();
+        }
+        let oob_before = direct_bindless_oob_dispose_gen();
+
+        // Demoting slot 3's live texture replaces its host image in-place and queues
+        // a host swap on the live pool without bumping `DIRECT_BINDLESS_OOB_DISPOSE_GEN`.
+        assert!(tex3.demote_to_system_memory(false, false) > 0);
+        assert!(tex3.is_in_system_memory());
+        assert_eq!(
+            direct_bindless_oob_dispose_gen(),
+            oob_before,
+            "host swap with live pool owners must NOT bump DIRECT_BINDLESS_OOB_DISPOSE_GEN"
+        );
+        assert!(pool.has_pending_invalidations_or_remaps());
+
+        // `check_modified` drains `pending_host_swaps`, updates `direct_deltas`, and
+        // bumps `modified_sequence_number` without dropping slot 3, dirtying
+        // `direct_dirty_bitmap`, or touching `last_used_frame`.
+        let seq1 = pool.check_modified(&mut cache);
+        assert!(seq1 > seq0);
+        assert!(!pool.has_pending_invalidations_or_remaps());
+        assert!(!pool.direct_dirty_any);
+        assert!(Arc::ptr_eq(
+            pool.get_cached_texture(3)
+                .expect("slot 3 must stay installed"),
+            &tex3
+        ));
+        assert_eq!(
+            tex3.last_used_frame(),
+            last_frame_before,
+            "host swap delta must not call touch_used_frame on demoted textures"
+        );
+        let mut delta_slots = Vec::new();
+        assert!(pool.direct_delta_since(seq0, &mut delta_slots));
+        assert_eq!(delta_slots, vec![3]);
+        assert_eq!(pool.slot_bucket_bloom_since(seq0, seq1), Some(1u64 << 3));
+
+        // Subsequent presynced scan hits O(1) fast path and keeps `direct_texture(3)` live.
+        let _ = pool.scan_populated_direct_ref_presynced(
+            32,
+            u16::MAX,
+            ctx.guest_tex_pool_barrier_gen(),
+            mm.remap_generation(),
+            &mm,
+            &mut cache,
+        );
+        assert!(pool.direct_delta_since(seq0, &mut delta_slots));
+        assert_eq!(delta_slots, vec![3]);
+        assert!(Arc::ptr_eq(pool.direct_texture(3).unwrap(), &tex3));
+
+        // `remove_from_pools` with a live pool owner also avoids bumping OOB gen
+        // because the live pool receives `inv.push(7)`.
+        let oob_before_rm = direct_bindless_oob_dispose_gen();
+        tex7.remove_from_pools();
+        assert_eq!(
+            direct_bindless_oob_dispose_gen(),
+            oob_before_rm,
+            "remove_from_pools with live pool owners must NOT bump DIRECT_BINDLESS_OOB_DISPOSE_GEN"
+        );
+        assert!(pool.has_pending_invalidations_or_remaps());
+        let seq2 = pool.check_modified(&mut cache);
+        assert!(seq2 > seq1);
+        assert!(pool.get_cached_texture(7).is_none());
+
+        // When no live pool owner exists (after pool drop while texture stays alive),
+        // host swap DOES fall back to bumping `DIRECT_BINDLESS_OOB_DISPOSE_GEN`.
+        tex3.increment_reference_count();
+        pool.dispose();
+        drop(pool);
+        tex3.mark_direct_bindless();
+        let oob_before_orphan = direct_bindless_oob_dispose_gen();
+        assert!(tex3.ensure_vram_resident(false));
+        assert!(
+            direct_bindless_oob_dispose_gen() > oob_before_orphan,
+            "host swap without live pool owners must bump DIRECT_BINDLESS_OOB_DISPOSE_GEN"
         );
     }
 }

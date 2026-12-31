@@ -13,6 +13,7 @@ mod generator;
 mod instructions;
 mod io_map;
 mod operation_result;
+mod single_return;
 mod types;
 
 pub use generator::generate;

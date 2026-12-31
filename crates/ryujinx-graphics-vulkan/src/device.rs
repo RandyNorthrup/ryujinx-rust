@@ -372,12 +372,31 @@ fn checkpoints_requested() -> bool {
     crate::checkpoints::is_requested(std::env::var_os(crate::checkpoints::ENV_VAR).as_deref())
 }
 
-/// Whether `RYUJINX_FORCE_NO_ASTC=1` hides the ASTC support of the host, to debug the
-/// software decoder on a GPU that has native ASTC.
-fn force_no_astc() -> bool {
-    static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FORCED
-        .get_or_init(|| std::env::var_os("RYUJINX_FORCE_NO_ASTC").is_some_and(|value| value == "1"))
+/// Whether native hardware ASTC decoding may be advertised for this Vulkan device.
+///
+/// - `RYUJINX_FORCE_NO_ASTC=1` disables native ASTC on any GPU (forces software decode).
+/// - `RYUJINX_FORCE_NO_ASTC=0` explicitly allows native ASTC even on quirked drivers.
+/// - Default: disabled on Intel Linux (`cfg!(target_os = "linux") && vendor_id == 0x8086`).
+///   Only Intel Gen9/Gen9.5/Gen11 (Skylake–Comet Lake / Ice Lake) expose hardware
+///   `textureCompressionASTC_LDR` on Mesa ANV (Gen12+ Iris Xe / Arc dropped HW ASTC),
+///   and Mesa ANV 26.0.8 on Comet Lake (`CML GT2`) deterministically triggers
+///   `VK_ERROR_DEVICE_LOST` on Switch ASTC workloads (e.g. `Donkey Kong Country:
+///   Tropical Freeze`) unless ASTC falls back to the software decoder.
+fn allow_native_astc(vendor_id: u32, requested: Option<&std::ffi::OsStr>) -> bool {
+    match requested.and_then(std::ffi::OsStr::to_str) {
+        Some("1") => false,
+        Some("0") => true,
+        _ => !(cfg!(target_os = "linux") && vendor_id == 0x8086),
+    }
+}
+
+/// Cached result of `RYUJINX_FORCE_NO_ASTC` combined with the vendor quirk.
+fn host_allows_native_astc(vendor_id: u32) -> bool {
+    static ENV: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+    let requested = ENV
+        .get_or_init(|| std::env::var_os("RYUJINX_FORCE_NO_ASTC"))
+        .as_deref();
+    allow_native_astc(vendor_id, requested)
 }
 
 /// Returns `Some(32)` when `VK_EXT_subgroup_size_control` (or Vulkan 1.3 core)
@@ -8175,7 +8194,7 @@ impl VulkanDevice {
         caps.has_front_facing_bug = cfg!(target_os = "windows") && is_intel;
         caps.supports_astc_compression = features.texture_compression_astc_ldr == vk::TRUE
             && supports_astc_formats
-            && !force_no_astc();
+            && host_allows_native_astc(props.vendor_id);
         caps.supports_bc123_compression = supports_bc123;
         caps.supports_bc45_compression = supports_bc45;
         caps.supports_bc67_compression = supports_bc67;
@@ -15756,6 +15775,24 @@ mod tests {
                 let requested = Some(OsStr::new(value));
                 assert_eq!(serializes_gpl(vendor_id, requested), expected, "{value}");
             }
+        }
+    }
+
+    #[test]
+    fn intel_linux_disables_native_astc_by_default_with_env_override() {
+        use super::allow_native_astc;
+        use std::ffi::OsStr;
+
+        const INTEL: u32 = 0x8086;
+        assert_eq!(allow_native_astc(INTEL, None), !cfg!(target_os = "linux"));
+        assert!(allow_native_astc(0x10de, None));
+        assert!(allow_native_astc(0x1002, None));
+        assert!(allow_native_astc(0x106b, None));
+
+        let (one, zero) = (Some(OsStr::new("1")), Some(OsStr::new("0")));
+        for vendor in [INTEL, 0x10de, 0x1002, 0x106b] {
+            assert!(!allow_native_astc(vendor, one));
+            assert!(allow_native_astc(vendor, zero));
         }
     }
 

@@ -31,6 +31,7 @@ use super::bda::{self, BdaGlobalKind, BdaHelperControls};
 use super::context::CodeGenContext;
 use super::declarations;
 use super::enum_conversion;
+use super::single_return;
 
 use spv_generator::spirv;
 
@@ -112,6 +113,31 @@ pub fn generate(
             IoVariable::SubgroupLaneId,
         ));
     }
+
+    // Intel Windows `igc64.dll` corrupts the heap during pipeline creation when
+    // a Geometry Shader `OpEntryPoint` (`main`) has multiple `OpReturn`s. Lower
+    // any nested `RETURN`s in GS `main` to structured control flow with a single
+    // unified `OpReturn` at the end of `main` (zero overhead when unnecessary).
+    let mut lowered_gs_main = if parameters.definitions.stage == ShaderStage::Geometry
+        && info
+            .functions
+            .first()
+            .is_some_and(|f| single_return::needs_single_return_lowering(arena, f.main_block))
+    {
+        let mut lowered_info = info.clone();
+        let mut lowered_arena = arena.clone();
+        single_return::lower_geometry_main_single_return(
+            &mut lowered_arena,
+            &mut lowered_info.functions[0],
+        );
+        Some((lowered_info, lowered_arena))
+    } else {
+        None
+    };
+    let (info, arena) = match lowered_gs_main.as_mut() {
+        Some((lowered_info, lowered_arena)) => (lowered_info, &*lowered_arena),
+        None => (info, arena),
+    };
 
     let mut hints = SpirvHints {
         call_counts: vec![0; info.functions.len()],

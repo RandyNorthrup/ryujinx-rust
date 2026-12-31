@@ -180,6 +180,17 @@ struct TrimInFlight {
     used_mib: u64,
 }
 
+/// Lightweight 1-frame settle state for proactive frame-boundary demotion
+/// (avoids `TRIM_SETTLE_TIME = 1500 ms` stalling proactive drain while still
+/// preventing double-demotion before deferred image frees retire on the next
+/// presented frame).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProactiveDemoteInFlight {
+    frame: u64,
+    bytes: u64,
+    used_mib: u64,
+}
+
 /// Frames to wait after finding too few cold textures before looking again.
 const TRIM_RETRY_FRAMES: u64 = 15;
 /// Frames to wait before retrying eviction after exhaustion under severe pressure
@@ -226,21 +237,45 @@ const SMALL_SAMPLER_TRIGGER_PCT: u64 = 75;
 const DEMOTE_MIN_BYTES: u64 = 256 * 1024;
 /// Idle frames before a superseded `direct_bindless_pinned` texture is
 /// zero-copy demoted in-place to system RAM.
-const DEMOTE_SUPERSEDED_IDLE_FRAMES: u64 = 16;
+const DEMOTE_SUPERSEDED_IDLE_FRAMES: u64 = 12;
 /// Idle frames before a cold non-sampler or depth/float RT `db=1` texture is
-/// demoted in-place to system RAM under `Headroom`, `Severe`, and `Spill`.
-const DEMOTE_RT_IDLE_HEADROOM: u64 = 180;
-const DEMOTE_RT_IDLE_SEVERE: u64 = 90;
-const DEMOTE_RT_IDLE_SPILL: u64 = 60;
-/// Idle frames before a cold sampled/ASTC `db=1` texture is demoted in-place
-/// to system RAM under `Headroom`, `Severe`, and `Spill`.
-const DEMOTE_SAMPLED_IDLE_HEADROOM: u64 = 360;
-const DEMOTE_SAMPLED_IDLE_SEVERE: u64 = 240;
-const DEMOTE_SAMPLED_IDLE_SPILL: u64 = 180;
-/// Maximum `db=1` textures demoted in one trim pass.
+/// demoted in-place to system RAM under proactive/headroom, severe, and spill.
+const DEMOTE_RT_IDLE_PROACTIVE: u64 = 30;
+const DEMOTE_RT_IDLE_SEVERE: u64 = 24;
+const DEMOTE_RT_IDLE_SPILL: u64 = 16;
+/// Idle frames before a cold non-ASTC sampled `db=1` texture is demoted in-place
+/// to system RAM under proactive/headroom, severe, and spill.
+const DEMOTE_SAMPLED_IDLE_PROACTIVE: u64 = 120;
+const DEMOTE_SAMPLED_IDLE_SEVERE: u64 = 60;
+const DEMOTE_SAMPLED_IDLE_SPILL: u64 = 30;
+/// Idle frames before a cold ASTC sampled `db=1` texture is demoted in-place
+/// to system RAM under proactive/headroom, severe, and spill.
+const DEMOTE_ASTC_IDLE_PROACTIVE: u64 = 240;
+const DEMOTE_ASTC_IDLE_SEVERE: u64 = 120;
+const DEMOTE_ASTC_IDLE_SPILL: u64 = 60;
+/// Minimum idle frames before an unowned superseded scaled texture is downscaled
+/// to 1.0x upon system-RAM demotion.
+const DEMOTE_DOWNSCALE_MIN_IDLE_FRAMES: u64 = 120;
+/// Maximum `db=1` textures demoted in one mid-frame trim pass.
 const DEMOTE_MAX_COUNT_PER_TRIM: usize = 64;
-/// Maximum `DEVICE_LOCAL` VRAM bytes demoted in one trim pass.
+/// Maximum `DEVICE_LOCAL` VRAM bytes demoted in one mid-frame trim pass.
 const DEMOTE_MAX_BYTES_PER_TRIM: u64 = 256 * 1024 * 1024;
+/// Maximum `db=1` textures demoted in one proactive frame-boundary pass.
+const PROACTIVE_DEMOTE_MAX_COUNT_PER_FRAME: usize = 128;
+/// Maximum `DEVICE_LOCAL` VRAM bytes demoted in one proactive frame-boundary pass.
+const PROACTIVE_DEMOTE_MAX_BYTES_PER_FRAME: u64 = 512 * 1024 * 1024;
+/// Proactive frame-boundary demotion trigger (% of VRAM budget) on discrete GPUs
+/// above [`SMALL_HEADROOM_MAX_BUDGET_MIB`] (well below Pascal's ~9.5 GiB cliff).
+const PROACTIVE_DEMOTE_TRIGGER_PCT: u64 = 68;
+/// Proactive frame-boundary demotion target (% of VRAM budget).
+const PROACTIVE_DEMOTE_TARGET_PCT: u64 = 62;
+/// Mid-frame `make_room_at` demotion fallback trigger (% of VRAM budget).
+const MIDFRAME_DEMOTE_TRIGGER_PCT: u64 = 78;
+/// Mid-frame emergency demotion fallback target (% of VRAM budget), leaving
+/// further draining to the frame boundary outside render passes.
+const MIDFRAME_DEMOTE_TARGET_PCT: u64 = 75;
+/// `track_sampled_texture` demotion fallback trigger (% of VRAM budget).
+const SAMPLER_DEMOTE_TRIGGER_PCT: u64 = 65;
 
 /// Whether `format` is a depth/stencil or floating-point render-target format
 /// (prioritized ahead of sampled/ASTC textures for Layer-2 system-RAM demotion).
@@ -934,6 +969,10 @@ pub struct TextureCache<R: Renderer> {
     spill_debt: Option<(Instant, u64)>,
     /// What was evicted during the current [`TRIM_SETTLE_TIME`].
     trim_in_flight: Option<TrimInFlight>,
+    /// Last presented frame at which [`Self::proactive_frame_boundary_demote`] ran.
+    last_proactive_demote_frame: u64,
+    /// Lightweight 1-frame settle state for proactive system-RAM demotion.
+    proactive_demote_in_flight: Option<ProactiveDemoteInFlight>,
     /// Frame at which too few cold textures were found, and the level whose
     /// [`PressureLevel::limits`] applied.
     trim_exhausted: Option<(u64, PressureLevel)>,
@@ -974,6 +1013,8 @@ impl<R: Renderer> TextureCache<R> {
             last_observed_spill_bytes: 0,
             spill_debt: None,
             trim_in_flight: None,
+            last_proactive_demote_frame: u64::MAX,
+            proactive_demote_in_flight: None,
             trim_exhausted: None,
             evictions: EvictionHistory::default(),
             auto_recompress: false,
@@ -1149,6 +1190,90 @@ impl<R: Renderer> TextureCache<R> {
         vram_deficit_bytes(effective_used_mib, budget_mib)
     }
 
+    /// Settle or expire the lightweight 1-frame proactive demotion window.
+    fn settle_proactive_demote(&mut self, cur_frame: u64, used_mib: u64) {
+        if let Some(pf) = &mut self.proactive_demote_in_flight {
+            if cur_frame.saturating_sub(pf.frame) > 1 {
+                self.proactive_demote_in_flight = None;
+                return;
+            }
+            let dropped = pf.used_mib.saturating_sub(used_mib) * 1024 * 1024;
+            pf.bytes = pf.bytes.saturating_sub(dropped);
+            pf.used_mib = used_mib;
+            if pf.bytes == 0 {
+                self.proactive_demote_in_flight = None;
+            }
+        }
+    }
+
+    /// Record bytes demoted to system RAM within the 1-frame proactive settle gate.
+    fn note_proactive_demote(&mut self, cur_frame: u64, demoted: u64, used_mib: u64) {
+        if demoted == 0 {
+            return;
+        }
+        let pf = self
+            .proactive_demote_in_flight
+            .get_or_insert(ProactiveDemoteInFlight {
+                frame: cur_frame,
+                bytes: 0,
+                used_mib,
+            });
+        pf.frame = cur_frame;
+        pf.bytes = pf.bytes.saturating_add(demoted);
+        let (after_mib, _) = self.context.renderer().vram_usage_mib();
+        self.settle_proactive_demote(cur_frame, after_mib);
+    }
+
+    /// Proactively demote cold `direct_bindless_pinned` textures to GPU-accessible
+    /// system RAM at the frame boundary (called from `GpuContext::present()` while
+    /// `TextureCache` is already locked and outside any active render pass).
+    ///
+    /// Keeps discrete GPUs (`> 4.5 GiB`) comfortably below driver VRAM paging
+    /// cliffs (e.g. NVIDIA Pascal's `~9.5 GiB` cliff on 1080 Ti) by triggering at
+    /// `> 68%` of budget and targeting `62%` with a lightweight 1-frame settle
+    /// gate and `512 MiB` / `128` texture per-frame cap.
+    pub fn proactive_frame_boundary_demote(&mut self) {
+        if !self.context.capabilities().supports_system_memory_textures {
+            return;
+        }
+        super::texture::drain_retired_eviction_buffers(&self.context);
+        let (resident_mib, budget_mib) = self.context.renderer().vram_usage_mib();
+        if budget_mib <= SMALL_HEADROOM_MAX_BUDGET_MIB {
+            return;
+        }
+        let cur_frame = self.context.frame_number();
+        self.settle_proactive_demote(cur_frame, resident_mib);
+        if self.last_proactive_demote_frame == cur_frame {
+            return;
+        }
+        let effective_used_mib = self.effective_used_mib(resident_mib, budget_mib, 0);
+        let trigger_mib = budget_mib * PROACTIVE_DEMOTE_TRIGGER_PCT / 100;
+        if effective_used_mib <= trigger_mib {
+            return;
+        }
+        let target_mib = budget_mib * PROACTIVE_DEMOTE_TARGET_PCT / 100;
+        let raw_wanted = effective_used_mib
+            .saturating_sub(target_mib)
+            .saturating_mul(1024 * 1024);
+        let in_flight = self
+            .proactive_demote_in_flight
+            .map_or(0, |pf| pf.bytes)
+            .max(super::texture::async_evict_in_flight_bytes());
+        let wanted = raw_wanted.saturating_sub(in_flight);
+        if wanted == 0 {
+            return;
+        }
+        self.last_proactive_demote_frame = cur_frame;
+        let (demoted, _) = self.demote_cold_direct_bindless_with_caps(
+            wanted,
+            cur_frame,
+            EvictionCause::Headroom,
+            PROACTIVE_DEMOTE_MAX_BYTES_PER_FRAME,
+            PROACTIVE_DEMOTE_MAX_COUNT_PER_FRAME,
+        );
+        self.note_proactive_demote(cur_frame, demoted, resident_mib);
+    }
+
     fn make_room_at(&mut self, now: Instant, upcoming_bytes: u64) {
         // Reclaim any retired async eviction staging buffers before sampling
         // live VRAM usage and spill telemetry.
@@ -1159,6 +1284,8 @@ impl<R: Renderer> TextureCache<R> {
         let used_mib = resident_mib + upcoming_bytes / (1024 * 1024);
         let spill_debt = self.update_spill_debt(now, spilled, budget_mib > 0);
         self.settle_trims(resident_mib);
+        let cur_frame = self.context.frame_number();
+        self.settle_proactive_demote(cur_frame, resident_mib);
 
         let async_evict_bytes = super::texture::async_evict_in_flight_bytes();
         let async_evict_mib = async_evict_bytes / (1024 * 1024);
@@ -1211,22 +1338,55 @@ impl<R: Renderer> TextureCache<R> {
             deficit
         };
         // The debt only counts what was not made room for yet. Include async
-        // eviction bytes already queued by `AutoDeleteCache` so pending GPU
-        // retirements do not trigger redundant `Severe` eviction storms.
+        // eviction bytes already queued by `AutoDeleteCache` and any 1-frame
+        // proactive demotion in flight so pending retirements do not trigger
+        // redundant mid-frame storms.
+        let proactive_in_flight = self.proactive_demote_in_flight.map_or(0, |pf| pf.bytes);
         let in_flight = self
             .trim_in_flight
             .map_or(0, |trim| trim.bytes)
-            .max(async_evict_bytes);
+            .max(async_evict_bytes)
+            .max(proactive_in_flight);
         let wanted = wanted.saturating_sub(in_flight).max(spill_debt);
-        if wanted == 0 {
-            return;
-        }
         let retry_frames = if severe {
             TRIM_RETRY_FRAMES_SEVERE
         } else {
             TRIM_RETRY_FRAMES
         };
-        let cur_frame = self.context.frame_number();
+        if wanted == 0 {
+            // Mid-frame emergency demotion fallback when a single-frame spike
+            // pushes a discrete GPU above 78% before the next `present()`.
+            let uncounted_mib = effective_used_mib.saturating_sub(in_flight / (1024 * 1024));
+            if self.context.capabilities().supports_system_memory_textures
+                && budget_mib > SMALL_HEADROOM_MAX_BUDGET_MIB
+                && uncounted_mib > budget_mib * MIDFRAME_DEMOTE_TRIGGER_PCT / 100
+                && !self.trim_exhausted.is_some_and(|(frame, exhausted)| {
+                    cur_frame.saturating_sub(frame) < TRIM_RETRY_FRAMES
+                        && PressureLevel::Normal <= exhausted
+                })
+            {
+                let target_mib = budget_mib * MIDFRAME_DEMOTE_TARGET_PCT / 100;
+                let midframe_wanted = uncounted_mib
+                    .saturating_sub(target_mib)
+                    .saturating_mul(1024 * 1024);
+                if midframe_wanted > 0 {
+                    let (demoted, hit_batch_cap) = self.demote_cold_direct_bindless_with_caps(
+                        midframe_wanted,
+                        cur_frame,
+                        EvictionCause::Headroom,
+                        DEMOTE_MAX_BYTES_PER_TRIM,
+                        DEMOTE_MAX_COUNT_PER_TRIM,
+                    );
+                    self.trim_exhausted = (demoted < midframe_wanted && !hit_batch_cap)
+                        .then_some((cur_frame, PressureLevel::Normal));
+                    if demoted > 0 {
+                        self.note_proactive_demote(cur_frame, demoted, resident_mib);
+                        self.note_trim(now, demoted, resident_mib);
+                    }
+                }
+            }
+            return;
+        }
         if self.trim_exhausted.is_some_and(|(frame, exhausted)| {
             cur_frame.saturating_sub(frame) < retry_frames && level <= exhausted
         }) {
@@ -1241,8 +1401,17 @@ impl<R: Renderer> TextureCache<R> {
         };
         let clean_first = cause == EvictionCause::Headroom
             || (cause == EvictionCause::Severe && budget_mib > 0 && used_mib < budget_mib);
-        let freed = self.trim_cold_textures(wanted, cur_frame, level.limits(), cause, clean_first);
-        self.trim_exhausted = (freed < wanted).then_some((cur_frame, level));
+        let allow_midframe_demote =
+            budget_mib == 0 || effective_used_mib > budget_mib * MIDFRAME_DEMOTE_TRIGGER_PCT / 100;
+        let (freed, hit_batch_cap) = self.trim_cold_textures_inner(
+            wanted,
+            cur_frame,
+            level.limits(),
+            cause,
+            clean_first,
+            allow_midframe_demote,
+        );
+        self.trim_exhausted = (freed < wanted && !hit_batch_cap).then_some((cur_frame, level));
         if let Some((_, debt)) = &mut self.spill_debt {
             *debt = debt.saturating_sub(freed);
         }
@@ -1298,6 +1467,19 @@ impl<R: Renderer> TextureCache<R> {
         cause: EvictionCause,
         clean_first: bool,
     ) -> u64 {
+        self.trim_cold_textures_inner(wanted, cur_frame, limits, cause, clean_first, true)
+            .0
+    }
+
+    fn trim_cold_textures_inner(
+        &mut self,
+        wanted: u64,
+        cur_frame: u64,
+        limits: &[IdleLimits],
+        cause: EvictionCause,
+        clean_first: bool,
+        allow_demote: bool,
+    ) -> (u64, bool) {
         let start = Instant::now();
         self.adopt_orphans();
         self.purge_untracked_entries();
@@ -1316,7 +1498,7 @@ impl<R: Renderer> TextureCache<R> {
             );
         }
         if freed >= wanted {
-            return freed;
+            return (freed, false);
         }
         let policy = match cause {
             EvictionCause::Headroom => EvictionPolicy::HEADROOM,
@@ -1336,40 +1518,72 @@ impl<R: Renderer> TextureCache<R> {
         EvictionStep::Scan.finish(start);
         self.evict_selected(&cold, cur_frame, cause);
         freed = freed.saturating_add(bytes);
-        if freed < wanted
+        let mut hit_batch_cap = false;
+        if allow_demote
+            && freed < wanted
             && matches!(
                 cause,
                 EvictionCause::Headroom | EvictionCause::Severe | EvictionCause::Spill
             )
             && self.context.capabilities().supports_system_memory_textures
         {
-            freed = freed.saturating_add(self.demote_cold_direct_bindless(
-                wanted - freed,
-                cur_frame,
-                cause,
-            ));
+            let (demoted, cap_hit) =
+                self.demote_cold_direct_bindless(wanted - freed, cur_frame, cause);
+            freed = freed.saturating_add(demoted);
+            hit_batch_cap = cap_hit;
         }
-        freed
+        (freed, hit_batch_cap)
     }
 
     /// Layer-2 in-place VRAM pressure relief: migrates cold `direct_bindless_pinned`
     /// textures from `DEVICE_LOCAL` VRAM into GPU-accessible system memory without
     /// disposing them or removing them from `TexturePool` slots (zero
     /// `scan_populated_direct_ref_presynced` reload storm).
+    ///
+    /// Returns `(demoted_bytes, hit_batch_cap)`.
     fn demote_cold_direct_bindless(
         &mut self,
         wanted: u64,
         cur_frame: u64,
         cause: EvictionCause,
-    ) -> u64 {
+    ) -> (u64, bool) {
+        self.demote_cold_direct_bindless_with_caps(
+            wanted,
+            cur_frame,
+            cause,
+            DEMOTE_MAX_BYTES_PER_TRIM,
+            DEMOTE_MAX_COUNT_PER_TRIM,
+        )
+    }
+
+    fn demote_cold_direct_bindless_with_caps(
+        &mut self,
+        wanted: u64,
+        cur_frame: u64,
+        cause: EvictionCause,
+        max_bytes: u64,
+        max_count: usize,
+    ) -> (u64, bool) {
         if wanted == 0 || !self.context.capabilities().supports_system_memory_textures {
-            return 0;
+            return (0, false);
         }
-        let (rt_min_age, sampled_min_age) = match cause {
-            EvictionCause::Headroom => (DEMOTE_RT_IDLE_HEADROOM, DEMOTE_SAMPLED_IDLE_HEADROOM),
-            EvictionCause::Severe => (DEMOTE_RT_IDLE_SEVERE, DEMOTE_SAMPLED_IDLE_SEVERE),
-            EvictionCause::Spill => (DEMOTE_RT_IDLE_SPILL, DEMOTE_SAMPLED_IDLE_SPILL),
-            EvictionCause::SamplerBudget | EvictionCause::Reclaim => return 0,
+        let (rt_min_age, sampled_min_age, astc_min_age) = match cause {
+            EvictionCause::Headroom | EvictionCause::SamplerBudget => (
+                DEMOTE_RT_IDLE_PROACTIVE,
+                DEMOTE_SAMPLED_IDLE_PROACTIVE,
+                DEMOTE_ASTC_IDLE_PROACTIVE,
+            ),
+            EvictionCause::Severe => (
+                DEMOTE_RT_IDLE_SEVERE,
+                DEMOTE_SAMPLED_IDLE_SEVERE,
+                DEMOTE_ASTC_IDLE_SEVERE,
+            ),
+            EvictionCause::Spill => (
+                DEMOTE_RT_IDLE_SPILL,
+                DEMOTE_SAMPLED_IDLE_SPILL,
+                DEMOTE_ASTC_IDLE_SPILL,
+            ),
+            EvictionCause::Reclaim => return (0, false),
         };
         self.adopt_orphans();
         self.purge_untracked_entries();
@@ -1380,8 +1594,13 @@ impl<R: Renderer> TextureCache<R> {
             .collect();
 
         // Priority tier: superseded first (0), then RTs (1), non-ASTC sampled (2), ASTC (3).
-        let mut candidates: Vec<((u8, std::cmp::Reverse<u64>), bool, u64, Arc<Texture<R>>)> =
-            Vec::new();
+        let mut candidates: Vec<(
+            (u8, std::cmp::Reverse<u64>),
+            bool,
+            u64,
+            u64,
+            Arc<Texture<R>>,
+        )> = Vec::new();
         for tex in self.cache.iter().chain(&pooled) {
             if tex.is_view()
                 || tex.is_disposed()
@@ -1398,15 +1617,23 @@ impl<R: Renderer> TextureCache<R> {
                 continue;
             }
             let age = cur_frame.saturating_sub(tex.last_used_frame());
+            // Gate by minimum superseded idle age BEFORE scanning physical range
+            // overlaps so active current-frame textures skip range queries.
+            if age < DEMOTE_SUPERSEDED_IDLE_FRAMES {
+                continue;
+            }
             let is_superseded = self.is_superseded_by_newer_texture(tex);
             let is_rt = !tex.is_sampler_owned()
                 || is_depth_or_float_rt_format(tex.info().format_info.format);
+            let is_astc = tex.is_astc();
             let min_age = if is_superseded {
                 DEMOTE_SUPERSEDED_IDLE_FRAMES
             } else if is_rt {
                 rt_min_age
-            } else {
+            } else if !is_astc {
                 sampled_min_age
+            } else {
+                astc_min_age
             };
             if age < min_age {
                 continue;
@@ -1415,7 +1642,7 @@ impl<R: Renderer> TextureCache<R> {
                 0
             } else if is_rt {
                 1
-            } else if !tex.is_astc() {
+            } else if !is_astc {
                 2
             } else {
                 3
@@ -1424,24 +1651,34 @@ impl<R: Renderer> TextureCache<R> {
             candidates.push((
                 (tier, std::cmp::Reverse(score)),
                 is_superseded,
+                age,
                 vram_bytes,
                 Arc::clone(tex),
             ));
         }
-        candidates.sort_unstable_by_key(|&(order, _, _, _)| order);
+        candidates.sort_unstable_by_key(|&(order, _, _, _, _)| order);
 
         let mut demoted_bytes = 0u64;
         let mut demoted_count = 0usize;
-        for (_, is_superseded, vram_bytes, tex) in candidates {
-            if demoted_bytes >= wanted || demoted_count >= DEMOTE_MAX_COUNT_PER_TRIM {
+        let mut hit_batch_cap = false;
+        for (_, is_superseded, age, vram_bytes, tex) in candidates {
+            if demoted_bytes >= wanted {
                 break;
             }
-            if demoted_count > 0
-                && demoted_bytes.saturating_add(vram_bytes) > DEMOTE_MAX_BYTES_PER_TRIM
-            {
+            if demoted_count >= max_count || (demoted_count > 0 && demoted_bytes >= max_bytes) {
+                hit_batch_cap = true;
+                break;
+            }
+            if demoted_count > 0 && demoted_bytes.saturating_add(vram_bytes) > max_bytes {
+                hit_batch_cap = true;
                 continue;
             }
-            let freed = tex.demote_to_system_memory(is_superseded, is_superseded);
+            // Never downscale live pooled textures: re-binding them would trigger
+            // `ensure_vram_resident` followed by a `scale_mismatch` reallocation.
+            let downscale_to_1x = is_superseded
+                && age >= DEMOTE_DOWNSCALE_MIN_IDLE_FRAMES
+                && !tex.has_live_pool_owner_in_family();
+            let freed = tex.demote_to_system_memory(is_superseded, downscale_to_1x);
             if freed > 0 {
                 demoted_bytes = demoted_bytes.saturating_add(freed);
                 demoted_count += 1;
@@ -1449,7 +1686,10 @@ impl<R: Renderer> TextureCache<R> {
                 DEMOTED_SYSRAM.1.fetch_add(freed, AtomicOrdering::Relaxed);
             }
         }
-        demoted_bytes
+        if demoted_bytes > 0 {
+            self.purge_untracked_entries();
+        }
+        (demoted_bytes, hit_batch_cap)
     }
 
     /// Returns `true` iff every mapped physical sub-range of `range` is covered
@@ -1583,12 +1823,14 @@ impl<R: Renderer> TextureCache<R> {
 
     /// Add a texture that is alive without being in `cache` to `sampler_lru`.
     fn track_pooled(&mut self, texture: &Arc<Texture<R>>) {
-        let bytes = texture.cache_accounting_size();
-        if bytes < 64 * 1024 || texture.set_pressure_tracked(true) {
+        let cache_bytes = texture.cache_accounting_size();
+        if cache_bytes < 64 * 1024 || texture.set_pressure_tracked(true) {
             return;
         }
-        self.sampler_lru.push_back((Arc::downgrade(texture), bytes));
-        self.sampler_lru_bytes = self.sampler_lru_bytes.saturating_add(bytes);
+        let vram_bytes = texture.vram_accounting_size();
+        self.sampler_lru
+            .push_back((Arc::downgrade(texture), vram_bytes));
+        self.sampler_lru_bytes = self.sampler_lru_bytes.saturating_add(vram_bytes);
     }
 
     /// Keep track of textures that left `cache` while a texture pool or a view still
@@ -1602,25 +1844,27 @@ impl<R: Renderer> TextureCache<R> {
         }
     }
 
-    /// Drop `sampler_lru` entries whose texture is gone, or is owned by `cache` again.
-    /// Their bytes would otherwise count against the budget and push out textures
-    /// that are still resident.
+    /// Drop `sampler_lru` entries whose texture is gone, or is owned by `cache` again,
+    /// and reconcile each live entry's byte weight against its live VRAM residency
+    /// (`vram_accounting_size`, which drops to `0` while demoted to system RAM and
+    /// restores automatically upon promotion back to VRAM).
     fn purge_untracked_entries(&mut self) {
-        let mut purged_bytes = 0u64;
-        self.sampler_lru.retain(|(weak, bytes)| {
-            let keep = weak.upgrade().is_some_and(|texture| {
-                let keep = !texture.is_disposed() && texture.cache_node().is_none();
-                if !keep {
-                    texture.set_pressure_tracked(false);
-                }
-                keep
-            });
+        let mut live_vram_bytes = 0u64;
+        self.sampler_lru.retain_mut(|(weak, bytes)| {
+            let Some(texture) = weak.upgrade() else {
+                return false;
+            };
+            let keep = !texture.is_disposed() && texture.cache_node().is_none();
             if !keep {
-                purged_bytes = purged_bytes.saturating_add(*bytes);
+                texture.set_pressure_tracked(false);
+                return false;
             }
-            keep
+            let vram_bytes = texture.vram_accounting_size();
+            *bytes = vram_bytes;
+            live_vram_bytes = live_vram_bytes.saturating_add(vram_bytes);
+            true
         });
-        self.sampler_lru_bytes = self.sampler_lru_bytes.saturating_sub(purged_bytes);
+        self.sampler_lru_bytes = live_vram_bytes;
     }
 
     /// Bytes of sampled textures to evict when they exceed their budget, or `None` when
@@ -1675,21 +1919,51 @@ impl<R: Renderer> TextureCache<R> {
             return;
         }
         let excess = self.sampler_lru_bytes - budget / 8 * 7;
+        let (used_mib, budget_mib) = self.context.renderer().vram_usage_mib();
         let wanted = self
             .vram_beyond_sampler_trigger()
             .map_or(excess, |bytes| excess.min(bytes));
-        if wanted == 0 {
-            return;
+        let mut freed = 0u64;
+        if wanted > 0 {
+            let limits = sampler_budget_limits(self.sampler_lru_bytes, budget);
+            let pooled: Vec<_> = self
+                .sampler_lru
+                .iter()
+                .filter_map(|(weak, _)| weak.upgrade())
+                .collect();
+            let (cold, evict_freed) = select_coldest(pooled.iter(), wanted, cur_frame, &limits);
+            self.evict_selected(&cold, cur_frame, EvictionCause::SamplerBudget);
+            freed = evict_freed;
         }
-        let limits = sampler_budget_limits(self.sampler_lru_bytes, budget);
-        let pooled: Vec<_> = self
-            .sampler_lru
-            .iter()
-            .filter_map(|(weak, _)| weak.upgrade())
-            .collect();
-        let (cold, freed) = select_coldest(pooled.iter(), wanted, cur_frame, &limits);
-        let (used_mib, _) = self.context.renderer().vram_usage_mib();
-        self.evict_selected(&cold, cur_frame, EvictionCause::SamplerBudget);
+        if self.context.capabilities().supports_system_memory_textures && budget_mib > 0 {
+            let effective_used_mib = self.effective_used_mib(used_mib, budget_mib, 0);
+            if effective_used_mib > budget_mib * SAMPLER_DEMOTE_TRIGGER_PCT / 100 {
+                self.settle_proactive_demote(cur_frame, used_mib);
+                let demote_in_flight = self
+                    .proactive_demote_in_flight
+                    .map_or(0, |pf| pf.bytes)
+                    .max(super::texture::async_evict_in_flight_bytes());
+                let vram_above_target = effective_used_mib
+                    .saturating_sub(budget_mib * PROACTIVE_DEMOTE_TARGET_PCT / 100)
+                    .saturating_mul(1024 * 1024);
+                let target = excess.min(vram_above_target).max(wanted);
+                let rem = target
+                    .saturating_sub(freed)
+                    .saturating_sub(demote_in_flight);
+                if rem > 0 {
+                    let (demoted, _) = self.demote_cold_direct_bindless_with_caps(
+                        rem,
+                        cur_frame,
+                        EvictionCause::SamplerBudget,
+                        DEMOTE_MAX_BYTES_PER_TRIM,
+                        DEMOTE_MAX_COUNT_PER_TRIM,
+                    );
+                    if demoted > 0 {
+                        self.note_proactive_demote(cur_frame, demoted, used_mib);
+                    }
+                }
+            }
+        }
         self.note_trim(Instant::now(), freed, used_mib);
     }
 
@@ -7716,6 +7990,21 @@ mod tests {
 
     struct SysramMockRenderer {
         inner: crate::gpu_context::tests::MockRenderer,
+        used_mib: Arc<std::sync::atomic::AtomicU64>,
+        budget_mib: Arc<std::sync::atomic::AtomicU64>,
+        spill_bytes: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl SysramMockRenderer {
+        fn new(used_mib: u64, budget_mib: u64, spill_bytes: u64) -> Self {
+            use std::sync::atomic::AtomicU64;
+            Self {
+                inner: crate::gpu_context::tests::MockRenderer::new(),
+                used_mib: Arc::new(AtomicU64::new(used_mib)),
+                budget_mib: Arc::new(AtomicU64::new(budget_mib)),
+                spill_bytes: Arc::new(AtomicU64::new(spill_bytes)),
+            }
+        }
     }
 
     impl ryujinx_graphics_gal::BackendRenderer for SysramMockRenderer {
@@ -7881,6 +8170,13 @@ mod tests {
         fn screenshot(&self) -> Option<ryujinx_graphics_gal::ScreenCaptureImageInfo> {
             self.inner.screenshot()
         }
+        fn vram_usage_mib(&self) -> (u64, u64) {
+            use std::sync::atomic::Ordering::Relaxed;
+            (self.used_mib.load(Relaxed), self.budget_mib.load(Relaxed))
+        }
+        fn vram_spill_bytes(&self) -> u64 {
+            self.spill_bytes.load(std::sync::atomic::Ordering::Relaxed)
+        }
     }
 
     #[test]
@@ -7888,9 +8184,7 @@ mod tests {
         use ryujinx_graphics_gal::Texture as GalTexture;
         const MIB: u64 = 1024 * 1024;
 
-        let renderer = SysramMockRenderer {
-            inner: crate::gpu_context::tests::MockRenderer::new(),
-        };
+        let renderer = SysramMockRenderer::new(0, 0, 0);
         let ctx = Arc::new(crate::gpu_context::GpuContext::new(
             renderer,
             crate::graphics_config::GraphicsConfig::default(),
@@ -7924,7 +8218,7 @@ mod tests {
             tex
         };
 
-        // 1. Superseded scaled `db=1` RGBA16F RT (1 MiB at 1x -> 4 MiB at 2x).
+        // 1. Superseded scaled `db=1` RGBA16F RT with live pool owner (2 MiB at 1x -> 8 MiB at 2x).
         let rgba16f = FormatInfo::new(Format::R16G16B16A16Float, 1, 1, 8, 4);
         let superseded_rt = make_rt(&mut cache, 0x1000, rgba16f, TextureScaleMode::Eligible);
         superseded_rt.set_scale(2.0);
@@ -7952,8 +8246,45 @@ mod tests {
         cold_depth_rt.touch_used_frame(0);
         cache.track_pooled(&cold_depth_rt);
         assert_eq!(cold_depth_rt.vram_accounting_size(), MIB);
+        assert_eq!(cache.sampler_lru_bytes, 9 * MIB);
 
-        // At frame 15 (< 16), neither texture qualifies for demotion.
+        // At frame 11 (< DEMOTE_SUPERSEDED_IDLE_FRAMES = 12), neither qualifies.
+        newer_at_1000.touch_used_frame(11);
+        let freed_11 = cache.trim_cold_textures(
+            u64::MAX,
+            11,
+            &[super::SPILL_PRESSURE_LIMITS],
+            EvictionCause::Spill,
+            false,
+        );
+        assert_eq!(freed_11, 0);
+        assert!(!superseded_rt.is_in_system_memory());
+        assert!(!cold_depth_rt.is_in_system_memory());
+
+        // At frame 12, ONLY `superseded_rt` demotes (zero-copy) while PRESERVING
+        // `scale_factor == 2.0` because `has_live_pool_owner_in_family()` is true;
+        // `cold_depth_rt` waits until DEMOTE_RT_IDLE_SPILL (16).
+        newer_at_1000.touch_used_frame(12);
+        let freed_12 = cache.trim_cold_textures(
+            u64::MAX,
+            12,
+            &[super::SPILL_PRESSURE_LIMITS],
+            EvictionCause::Spill,
+            false,
+        );
+        assert_eq!(freed_12, 8 * MIB);
+        assert!(superseded_rt.is_in_system_memory());
+        assert_eq!(superseded_rt.vram_accounting_size(), 0);
+        assert!(!superseded_rt.is_disposed());
+        assert!(superseded_rt.has_live_pool_owner_in_family());
+        assert_eq!(superseded_rt.scale_factor(), 2.0);
+        assert_eq!(superseded_rt.scale_mode(), TextureScaleMode::Scaled);
+        assert_eq!(cache.sampler_lru_bytes, MIB);
+        // Zero-copy check: dead data was NOT copied into the replacement image.
+        superseded_rt.with_host_texture(|h| assert_eq!(h.unwrap().get_data(), Vec::<u8>::new()));
+        assert!(!cold_depth_rt.is_in_system_memory());
+
+        // At frame 15 (< 16), `cold_depth_rt` still stays in VRAM.
         newer_at_1000.touch_used_frame(15);
         let freed_15 = cache.trim_cold_textures(
             u64::MAX,
@@ -7963,11 +8294,10 @@ mod tests {
             false,
         );
         assert_eq!(freed_15, 0);
-        assert!(!superseded_rt.is_in_system_memory());
         assert!(!cold_depth_rt.is_in_system_memory());
 
-        // At frame 16, ONLY `superseded_rt` demotes (zero-copy, downscaled to 1x),
-        // without disposing or removing from pools; `cold_depth_rt` waits until 60.
+        // At frame 16, `cold_depth_rt` demotes in-place to system memory WITH
+        // GPU-to-GPU copy preserving its exact contents, without disposal or pool removal.
         newer_at_1000.touch_used_frame(16);
         let freed_16 = cache.trim_cold_textures(
             u64::MAX,
@@ -7976,43 +8306,10 @@ mod tests {
             EvictionCause::Spill,
             false,
         );
-        assert_eq!(freed_16, 8 * MIB);
-        assert!(superseded_rt.is_in_system_memory());
-        assert_eq!(superseded_rt.vram_accounting_size(), 0);
-        assert!(!superseded_rt.is_disposed());
-        assert!(superseded_rt.has_live_pool_owner_in_family());
-        assert_eq!(superseded_rt.scale_factor(), 1.0);
-        assert_eq!(superseded_rt.scale_mode(), TextureScaleMode::Eligible);
-        // Zero-copy check: dead data was NOT copied into the replacement image.
-        superseded_rt.with_host_texture(|h| assert_eq!(h.unwrap().get_data(), Vec::<u8>::new()));
-        assert!(!cold_depth_rt.is_in_system_memory());
-
-        // At frame 59 (< 60), `cold_depth_rt` still stays in VRAM (and `superseded_rt`
-        // is already in system memory so it is not demoted again).
-        newer_at_1000.touch_used_frame(59);
-        let freed_59 = cache.trim_cold_textures(
-            u64::MAX,
-            59,
-            &[super::SPILL_PRESSURE_LIMITS],
-            EvictionCause::Spill,
-            false,
-        );
-        assert_eq!(freed_59, 0);
-        assert!(!cold_depth_rt.is_in_system_memory());
-
-        // At frame 60, `cold_depth_rt` demotes in-place to system memory WITH
-        // GPU-to-GPU copy preserving its exact contents, without disposal or pool removal.
-        newer_at_1000.touch_used_frame(60);
-        let freed_60 = cache.trim_cold_textures(
-            u64::MAX,
-            60,
-            &[super::SPILL_PRESSURE_LIMITS],
-            EvictionCause::Spill,
-            false,
-        );
-        assert_eq!(freed_60, MIB);
+        assert_eq!(freed_16, MIB);
         assert!(cold_depth_rt.is_in_system_memory());
         assert_eq!(cold_depth_rt.vram_accounting_size(), 0);
+        assert_eq!(cache.sampler_lru_bytes, 0);
         assert!(!cold_depth_rt.is_disposed());
         assert!(cold_depth_rt.has_live_pool_owner_in_family());
         cold_depth_rt.with_host_texture(|h| assert_eq!(h.unwrap().get_data(), payload));
@@ -8025,11 +8322,258 @@ mod tests {
         cold_depth_rt.with_host_texture(|h| assert_eq!(h.unwrap().get_data(), payload));
         assert!(!cold_depth_rt.ensure_vram_resident(false));
 
-        // Re-binding a demoted RT through `TextureManager` promotes it back to VRAM.
+        // Reconciling `sampler_lru` restores `sampler_lru_bytes` after promotion.
+        cache.purge_untracked_entries();
+        assert_eq!(cache.sampler_lru_bytes, MIB);
+
+        // Re-binding a demoted scaled RT through `TextureManager` promotes it back
+        // to VRAM at its preserved 2.0x scale (no double-reallocation).
         let mut mgr = crate::image::texture_manager::TextureManager::<SysramMockRenderer>::new();
         assert!(superseded_rt.is_in_system_memory());
-        let _ = mgr.set_render_target_color(0, Some(Arc::clone(&superseded_rt)), 1.0);
+        let _ = mgr.set_render_target_color(0, Some(Arc::clone(&superseded_rt)), 2.0);
         assert!(!superseded_rt.is_in_system_memory());
-        assert_eq!(superseded_rt.vram_accounting_size(), 2 * MIB);
+        assert_eq!(superseded_rt.scale_factor(), 2.0);
+        assert_eq!(superseded_rt.vram_accounting_size(), 8 * MIB);
+
+        // 3. Unowned superseded scaled texture (`!has_live_pool_owner_in_family()`)
+        //    at `age >= 120` DOES downscale to 1.0x upon demotion.
+        let orphan_superseded = make_rt(&mut cache, 0x5000, rgba16f, TextureScaleMode::Eligible);
+        orphan_superseded.set_scale(2.0);
+        orphan_superseded.signal_modified();
+        orphan_superseded.inc_direct_bindless_ref();
+        orphan_superseded.touch_used_frame(0);
+        cache.track_pooled(&orphan_superseded);
+        let newer_at_5000 = make_rt(&mut cache, 0x5000, rgba16f, TextureScaleMode::Undesired);
+        newer_at_5000.signal_modified();
+        newer_at_5000.touch_used_frame(120);
+        cache.lift(&newer_at_5000);
+        superseded_rt.touch_used_frame(120);
+        cold_depth_rt.touch_used_frame(120);
+        let (demoted_orphan, _) =
+            cache.demote_cold_direct_bindless(u64::MAX, 120, EvictionCause::Headroom);
+        assert_eq!(demoted_orphan, 8 * MIB);
+        assert!(orphan_superseded.is_in_system_memory());
+        assert_eq!(orphan_superseded.scale_factor(), 1.0);
+        assert_eq!(orphan_superseded.scale_mode(), TextureScaleMode::Eligible);
+    }
+
+    #[test]
+    fn proactive_frame_boundary_demote_drains_cold_rts_updates_sampler_lru_and_preserves_scale() {
+        use std::sync::atomic::Ordering::Relaxed;
+        const MIB: u64 = 1024 * 1024;
+
+        let renderer = SysramMockRenderer::new(7_500, 10_200, 0);
+        let used_mib = Arc::clone(&renderer.used_mib);
+        let budget_mib = Arc::clone(&renderer.budget_mib);
+        let ctx = Arc::new(crate::gpu_context::GpuContext::new(
+            renderer,
+            crate::graphics_config::GraphicsConfig::default(),
+            ryujinx_common::configuration::DirtyHacks::default(),
+        ));
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x10_0000));
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+
+        let rgba16f = FormatInfo::new(Format::R16G16B16A16Float, 1, 1, 8, 4);
+        let make_pooled_scaled_rt =
+            |cache: &mut TextureCache<SysramMockRenderer>, addr: u64, slot: i32| {
+                let mut tex_info = info(1024, 256, 1, Target::Texture2D, rgba16f);
+                tex_info.gpu_address = addr;
+                let tex = Texture::new(
+                    Arc::clone(&ctx),
+                    Arc::clone(&pm),
+                    tex_info,
+                    SizeInfo::new_linear(1024 * 256 * 8),
+                    MultiRange::single(addr, 0x1000),
+                    TextureScaleMode::Eligible,
+                );
+                tex.create_default_host_texture();
+                tex.set_scale(2.0);
+                tex.initialize_group(false, false);
+                tex.signal_modified();
+                tex.increment_pool_reference(0x8000, slot, addr, std::sync::Weak::new());
+                tex.inc_direct_bindless_ref();
+                tex.touch_used_frame(0);
+                cache.add_to_index(&tex);
+                cache.track_pooled(&tex);
+                tex
+            };
+
+        let rt1 = make_pooled_scaled_rt(&mut cache, 0x1000, 1);
+        let rt2 = make_pooled_scaled_rt(&mut cache, 0x3000, 2);
+        assert_eq!(cache.sampler_lru_bytes, 16 * MIB);
+
+        // Advance to frame 29 (< DEMOTE_RT_IDLE_PROACTIVE = 30): nothing demotes yet.
+        for _ in 0..29 {
+            ctx.advance_frame();
+        }
+        cache.proactive_frame_boundary_demote();
+        assert!(!rt1.is_in_system_memory());
+        assert!(!rt2.is_in_system_memory());
+
+        // Advance to frame 30; first verify small GPUs (<= 4608 MiB) are skipped.
+        ctx.advance_frame();
+        assert_eq!(ctx.frame_number(), 30);
+        budget_mib.store(4_096, Relaxed);
+        used_mib.store(3_200, Relaxed);
+        cache.proactive_frame_boundary_demote();
+        assert!(!rt1.is_in_system_memory());
+
+        // Verify <= 68% on a 1080 Ti (6,936 MiB trigger) does NOT demote.
+        budget_mib.store(10_200, Relaxed);
+        used_mib.store(6_936, Relaxed);
+        cache.proactive_frame_boundary_demote();
+        assert!(!rt1.is_in_system_memory());
+
+        // Above 68% (7,500 MiB > 6,936 MiB -> targeting 62% = 6,324 MiB):
+        // demotes both cold RTs at age == 30, keeps 2.0x scale on live pooled RTs,
+        // and updates `sampler_lru_bytes` down to 0.
+        used_mib.store(7_500, Relaxed);
+        cache.proactive_frame_boundary_demote();
+        assert!(rt1.is_in_system_memory());
+        assert!(rt2.is_in_system_memory());
+        assert_eq!(rt1.scale_factor(), 2.0);
+        assert_eq!(rt1.scale_mode(), TextureScaleMode::Scaled);
+        assert_eq!(rt2.scale_factor(), 2.0);
+        assert_eq!(rt2.scale_mode(), TextureScaleMode::Scaled);
+        assert_eq!(cache.sampler_lru_bytes, 0);
+
+        // Promoting rt1 back to VRAM and reconciling restores `sampler_lru_bytes`.
+        assert!(rt1.ensure_vram_resident(false));
+        cache.purge_untracked_entries();
+        assert_eq!(cache.sampler_lru_bytes, 8 * MIB);
+    }
+
+    #[test]
+    fn make_room_at_does_not_set_trim_exhausted_when_demote_hits_batch_cap() {
+        use std::time::{Duration, Instant};
+        const MIB: u64 = 1024 * 1024;
+
+        // 9,600 / 10,200 MiB (94% > 78%) -> deficit is ~640+ MiB, exceeding the
+        // 256 MiB mid-frame demotion cap.
+        let renderer = SysramMockRenderer::new(9_600, 10_200, 0);
+        let ctx = Arc::new(crate::gpu_context::GpuContext::new(
+            renderer,
+            crate::graphics_config::GraphicsConfig::default(),
+            ryujinx_common::configuration::DirtyHacks::default(),
+        ));
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x10_0000));
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+
+        let rgba16f = FormatInfo::new(Format::R16G16B16A16Float, 1, 1, 8, 4);
+        let mut rts = Vec::new();
+        for i in 0..4u64 {
+            // 2048x2048 RGBA16F at 2.0x scale = 128 MiB each (4 * 128 = 512 MiB total).
+            let addr = 0x1000 + i * 0x2000;
+            let mut tex_info = info(2048, 2048, 1, Target::Texture2D, rgba16f);
+            tex_info.gpu_address = addr;
+            let tex = Texture::new(
+                Arc::clone(&ctx),
+                Arc::clone(&pm),
+                tex_info,
+                SizeInfo::new_linear(2048 * 2048 * 8),
+                MultiRange::single(addr, 0x1000),
+                TextureScaleMode::Eligible,
+            );
+            tex.create_default_host_texture();
+            tex.set_scale(2.0);
+            assert_eq!(tex.vram_accounting_size(), 128 * MIB);
+            tex.initialize_group(false, false);
+            tex.signal_modified();
+            tex.increment_pool_reference(0x8000, i as i32, addr, std::sync::Weak::new());
+            tex.inc_direct_bindless_ref();
+            tex.touch_used_frame(0);
+            cache.add_to_index(&tex);
+            cache.track_pooled(&tex);
+            rts.push(tex);
+        }
+
+        for _ in 0..60 {
+            ctx.advance_frame();
+        }
+        let t0 = Instant::now();
+        cache.evict_for_vram_pressure_at(t0);
+        let demoted_first = rts.iter().filter(|t| t.is_in_system_memory()).count();
+        assert_eq!(
+            demoted_first, 2,
+            "mid-frame pass must stop at the 256 MiB batch cap (2 x 128 MiB)"
+        );
+        assert!(
+            cache.trim_exhausted.is_none(),
+            "hitting the per-trim demotion batch cap must NOT trigger the 15-frame trim_exhausted blackout"
+        );
+
+        // Once the remaining 2 RTs are demoted on the next trim (after settle window),
+        // there are no eligible candidates left; now `trim_exhausted` IS set cleanly.
+        let t1 = t0 + Duration::from_secs(2);
+        cache.evict_for_vram_pressure_at(t1);
+        assert_eq!(rts.iter().filter(|t| t.is_in_system_memory()).count(), 4);
+        assert!(
+            cache.trim_exhausted.is_some(),
+            "genuinely exhausting all candidates with freed < wanted must set trim_exhausted"
+        );
+    }
+
+    #[test]
+    fn track_sampled_texture_demotes_cold_direct_bindless_above_65_pct() {
+        const MIB: u64 = 1024 * 1024;
+
+        // 7,000 / 10,200 MiB = 68.6% (> 65% demote trigger, < 85% destructive trigger).
+        let renderer = SysramMockRenderer::new(7_000, 10_200, 0);
+        let ctx = Arc::new(crate::gpu_context::GpuContext::new(
+            renderer,
+            crate::graphics_config::GraphicsConfig::default(),
+            ryujinx_common::configuration::DirtyHacks::default(),
+        ));
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x10_0000));
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+        cache.sampler_budget_bytes = 2 * MIB;
+
+        let d32f = FormatInfo::new(Format::D32Float, 1, 1, 4, 1);
+        let mut rt_info = info(1024, 1024, 1, Target::Texture2D, d32f);
+        rt_info.gpu_address = 0x1000;
+        let cold_db_rt = Texture::new(
+            Arc::clone(&ctx),
+            Arc::clone(&pm),
+            rt_info,
+            SizeInfo::new_linear(1024 * 1024 * 4),
+            MultiRange::single(0x1000, 0x1000),
+            TextureScaleMode::Undesired,
+        );
+        cold_db_rt.create_default_host_texture();
+        cold_db_rt.initialize_group(false, false);
+        cold_db_rt.increment_pool_reference(0x8000, 1, 0x1000, std::sync::Weak::new());
+        cold_db_rt.inc_direct_bindless_ref();
+        cold_db_rt.touch_used_frame(0);
+        cache.add_to_index(&cold_db_rt);
+        cache.track_pooled(&cold_db_rt);
+        assert_eq!(cache.sampler_lru_bytes, 4 * MIB);
+
+        for _ in 0..30 {
+            ctx.advance_frame();
+        }
+        let mut new_info = info(256, 256, 1, Target::Texture2D, d32f);
+        new_info.gpu_address = 0x5000;
+        let new_tex = Texture::new(
+            Arc::clone(&ctx),
+            Arc::clone(&pm),
+            new_info,
+            SizeInfo::new_linear(256 * 256 * 4),
+            MultiRange::single(0x5000, 0x1000),
+            TextureScaleMode::Undesired,
+        );
+        new_tex.create_default_host_texture();
+        cache.track_sampled_texture(&new_tex);
+
+        assert!(
+            cold_db_rt.is_in_system_memory(),
+            "cold db=1 RT in over-budget sampler_lru must demote when VRAM > 65%"
+        );
+        assert!(
+            cache.sampler_lru_bytes < 4 * MIB,
+            "sampler_lru_bytes must drop after in-place demotion"
+        );
     }
 }

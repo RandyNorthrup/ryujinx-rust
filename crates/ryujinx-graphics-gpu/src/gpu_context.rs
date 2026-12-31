@@ -1400,6 +1400,7 @@ impl<R: Renderer> GpuContext<R> {
                 if let Some(ref tex) = found {
                     tex.touch_used_frame(cur_frame);
                 }
+                tc.proactive_frame_boundary_demote();
                 found
             };
             if trace {
