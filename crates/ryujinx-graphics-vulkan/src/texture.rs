@@ -749,12 +749,28 @@ impl PartialEq for ImageLayoutCell {
 
 impl Eq for ImageLayoutCell {}
 
-/// Whether `RYUJINX_VK_INTEL_PIN_R11G11B10=1` pins all `B10G11R11_UFLOAT_PACK32` images to
-/// `GENERAL` on Intel GPUs, to tell whether a corrupted image is due to their compression.
-fn intel_force_pin_r11g11b10() -> bool {
+/// Policy helper for [`intel_force_pin_r11g11b10`]:
+///
+/// - `RYUJINX_VK_INTEL_PIN_R11G11B10=1` / `true`: pin all `B10G11R11_UFLOAT_PACK32`
+///   images to `GENERAL` on Intel GPUs on any OS.
+/// - `RYUJINX_VK_INTEL_PIN_R11G11B10=0` / `false`: only pin mutable/storage ones.
+/// - Default: enabled on Intel Windows (`cfg!(target_os = "windows")`), where Intel
+///   Gen12 `igvk64.dll` `CCS_E` compression corrupts non-mutable HDR scene buffers
+///   (e.g. `Donkey Kong Bananza` Ingot Isle 3D world rendering solid black behind
+///   the HUD unless `B10G11R11_UFLOAT_PACK32` is pinned to `GENERAL`).
+pub(crate) fn intel_force_pin_r11g11b10_for(requested: Option<&std::ffi::OsStr>) -> bool {
+    match requested.and_then(std::ffi::OsStr::to_str) {
+        Some("1" | "true") => true,
+        Some("0" | "false") => false,
+        _ => cfg!(target_os = "windows"),
+    }
+}
+
+/// Whether all `B10G11R11_UFLOAT_PACK32` images are pinned to `GENERAL` on Intel GPUs.
+pub(crate) fn intel_force_pin_r11g11b10() -> bool {
     static FORCED: OnceLock<bool> = OnceLock::new();
     *FORCED.get_or_init(|| {
-        std::env::var_os("RYUJINX_VK_INTEL_PIN_R11G11B10").is_some_and(|value| value == "1")
+        intel_force_pin_r11g11b10_for(std::env::var_os("RYUJINX_VK_INTEL_PIN_R11G11B10").as_deref())
     })
 }
 
@@ -6896,5 +6912,23 @@ mod tests {
         registry.delete(&device, handle_c);
         device.flush_and_wait().expect("drain third buffer drop");
         assert_eq!(device.cached_buffer_view_count(), 0);
+    }
+
+    #[test]
+    fn intel_windows_pins_r11g11b10_by_default_with_env_override() {
+        use std::ffi::OsStr;
+
+        assert_eq!(
+            super::intel_force_pin_r11g11b10_for(None),
+            cfg!(target_os = "windows")
+        );
+        assert!(super::intel_force_pin_r11g11b10_for(Some(OsStr::new("1"))));
+        assert!(super::intel_force_pin_r11g11b10_for(Some(OsStr::new(
+            "true"
+        ))));
+        assert!(!super::intel_force_pin_r11g11b10_for(Some(OsStr::new("0"))));
+        assert!(!super::intel_force_pin_r11g11b10_for(Some(OsStr::new(
+            "false"
+        ))));
     }
 }

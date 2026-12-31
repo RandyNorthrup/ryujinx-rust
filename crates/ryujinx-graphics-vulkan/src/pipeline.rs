@@ -28994,9 +28994,11 @@ mod tests {
             pipeline.clear_render_target_color(0, 0, 1, 0x2, WHITE);
 
             let is_pinned = hdr.layout_cell().is_pinned_general();
+            let force_pin = crate::texture::intel_force_pin_r11g11b10();
             assert_eq!(
                 is_pinned,
-                vendor_id == 0x8086 && (hdr.has_unrestricted_views() || hdr.has_storage_usage())
+                vendor_id == 0x8086
+                    && (force_pin || hdr.has_unrestricted_views() || hdr.has_storage_usage())
             );
             if is_pinned {
                 assert_eq!(hdr.current_layout(), vk::ImageLayout::GENERAL);
@@ -29010,8 +29012,7 @@ mod tests {
         });
         assert!(promoted.has_unrestricted_views());
         if device.limits_view_formats() && crate::device::selective_storage_enabled() {
-            let is_forced = std::env::var_os("RYUJINX_VK_INTEL_PIN_R11G11B10")
-                .is_some_and(|value| value == "1");
+            let is_forced = crate::texture::intel_force_pin_r11g11b10();
             assert_eq!(
                 compressed.layout_cell().is_pinned_general(),
                 vendor_id == 0x8086 && is_forced
