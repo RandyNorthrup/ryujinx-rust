@@ -28,8 +28,8 @@ INSERT OR REPLACE INTO game_benchmarks (
 ('s2-tennis-irisxe-720p', '0400d4201c6ea000', 'Intel Iris Xe (96 EU)', 'Intel', 'Windows 11', '720p', '1280x720', 1, 1.0, 0, 0, 36.12, NULL, NULL, NULL, NULL, NULL, 1, 0, 0, 0, '30 Hz', '0.5.0-nightly', 'Mushroom Kingdom Stadium live match (Wave 21.65: zero shadow boxes, zero white bloom)', '2026-12-31 02:00:00'),
 ('s2-dkb-gtx1650-4k', '040074a01bf12000', 'NVIDIA GeForce GTX 1650 (4 GiB)', 'NVIDIA', 'Linux (NeoDesk OS)', '4K', '3840x2160', 1, 2.0, 1, 0, 34.38, 25.55, NULL, NULL, NULL, 1357, 1, 0, 0, 0, '30 Hz', '0.5.0-nightly', 'Ingot Isle mining tunnel native 4K live 3D (Wave 21.66 sync deferral +19.3%, 1,357 MiB VRAM)', '2026-12-31 02:00:00'),
 ('s2-totk-gtx1080ti-4k', '0400f2c0115b6001', 'NVIDIA GeForce GTX 1080 Ti (11 GiB)', 'NVIDIA', 'Linux (NeoDesk OS)', '4K', '3840x2160', 1, 2.0, 1, 0, 32.80, 28.15, NULL, NULL, NULL, 3015, 1, 0, 0, 0, '30 Hz', '0.5.0-nightly', 'Cave climbing native 4K live 3D (Wave 21.65, 3,015 MiB VRAM, 0 OOMs/clips/NaNs)', '2026-12-31 02:00:00'),
-('s2-starfox-gtx1650-4k', '0400e88025b1a000', 'NVIDIA GeForce GTX 1650 (4 GiB)', 'NVIDIA', 'Linux (NeoDesk OS)', '4K', '3840x2160', 1, 2.0, 1, 0, 29.83, 31.52, 50.47, 8.86, 7927, 3254, 0, 0, 0, 0, '', '0.5.0-nightly', 'Campaign Mission 1 Corneria native 4K Arwing combat (P0 LightEvent + P1 cb_pool fixes, 31.7 FPS median, 0 crashes)', '2026-12-31 02:55:00'),
-('s2-mkw-gtx1080ti-4k', '0400c3f00006e000', 'NVIDIA GeForce GTX 1080 Ti (11 GiB)', 'NVIDIA', 'Linux (NeoDesk OS)', '4K', '3840x2160', 1, 2.0, 1, 0, 29.69, 33.40, NULL, NULL, 3472, 5414, 0, 0, 0, 0, '', '0.5.0-nightly', 'Free Roam desert highway native 4K live 3D (spotless 4K render; 16.89 FPS dense Crown City on 4C/4T CPU)', '2026-12-31 02:50:00'),
+('s2-starfox-gtx1650-4k', '0400e88025b1a000', 'NVIDIA GeForce GTX 1650 (4 GiB)', 'NVIDIA', 'Linux (NeoDesk OS)', '4K', '3840x2160', 1, 2.0, 1, 0, 29.83, 31.52, 50.47, 8.86, 7927, 3254, 1, 0, 0, 0, '30 Hz', '0.5.0-nightly', 'Campaign Mission 1 Corneria native 4K Arwing combat (P0 LightEvent + P1 cb_pool fixes, 31.7 FPS median, 0 crashes)', '2026-12-31 02:55:00'),
+('s2-mkw-gtx1080ti-4k', '0400c3f00006e000', 'NVIDIA GeForce GTX 1080 Ti (11 GiB)', 'NVIDIA', 'Linux (NeoDesk OS)', '4K', '3840x2160', 1, 2.0, 1, 0, 29.69, 33.40, NULL, NULL, 3472, 5414, 1, 0, 0, 0, '30 Hz', '0.5.0-nightly', 'Free Roam desert highway native 4K live 3D (spotless 4K render; 16.89 FPS dense Crown City on 4C/4T CPU)', '2026-12-31 02:50:00'),
 ('s2-orbitals-gtx1080ti-4k', '040032b023ca4000', 'NVIDIA GeForce GTX 1080 Ti (11 GiB)', 'NVIDIA', 'Linux (NeoDesk OS)', '4K', '3840x2160', 1, 2.0, 1, 0, 18.27, 50.93, 86.23, 8.54, 5785, 4964, 0, 0, 0, 0, '', '0.5.0-nightly', 'Split-screen co-op Leave Settlement native 4K (Wave 21.66 -38% rpe[fls], CPU/readback bound on 4C/4T)', '2026-12-31 02:55:00'),
 
 -- ============================================================================
@@ -59,6 +59,9 @@ INSERT OR REPLACE INTO game_benchmarks (
 UPDATE games SET
     verified_fps_unbounded = 89.41,
     verified_p50_ms = 10.05,
+    verified_p99_ms = NULL,
+    verified_low1_fps = NULL,
+    verified_peak_ram_mb = NULL,
     verified_resolution = '3840x2160',
     verified_scene = 'Flower Kingdom native 4K (3840x2160) live 3D — 89.41 FPS steady (p50 10.05 ms, 959 MiB VRAM, 0 OOMs/clips/NaNs) on GTX 1650 Linux; 32.75 FPS 4K on Intel Iris Xe.',
     verified_version = '0.5.0-nightly',
@@ -68,7 +71,9 @@ WHERE title_id = '040015100b514001';
 UPDATE games SET
     verified_fps_unbounded = 79.42,
     verified_p50_ms = 12.42,
+    verified_p99_ms = NULL,
     verified_low1_fps = 62.04,
+    verified_peak_ram_mb = NULL,
     verified_resolution = '3840x2160',
     verified_scene = 'Anti-gravity live native 4K (3840x2160) racing — 79.42 FPS steady (p50 12.42 ms, 62.04 1% low, 0 clips/NaNs/OOMs) on GTX 1650 Linux; 36.68 FPS 1080p on Intel Iris Xe.',
     verified_version = '0.5.0-nightly',
@@ -78,6 +83,8 @@ WHERE title_id = '040041e0212ae000';
 UPDATE games SET
     verified_fps_unbounded = 62.72,
     verified_p50_ms = 10.37,
+    verified_p99_ms = NULL,
+    verified_low1_fps = NULL,
     verified_peak_ram_mb = 1606,
     verified_resolution = '3840x2160',
     verified_scene = 'Kokiri Forest native 4K (3840x2160) live 3D — 62.72 FPS steady (p50 10.37 ms, 1,606 MB RAM, 0 clips/NaNs) on GTX 1080 Ti Linux; 48.73 FPS 4K on GTX 1650; spotless on Intel Iris Xe (zero shadow boxes).',
@@ -88,7 +95,9 @@ WHERE title_id = '0400486024dec000';
 UPDATE games SET
     verified_fps_unbounded = 61.10,
     verified_p50_ms = 14.93,
+    verified_p99_ms = NULL,
     verified_low1_fps = 41.95,
+    verified_peak_ram_mb = NULL,
     verified_resolution = '3840x2160',
     verified_scene = 'Joy-Con 2 (L) Area native 4K (3840x2160) live 3D — 61.10 FPS steady (p50 14.93 ms, 41.95 1% low, 2,227 MiB VRAM, 0 OOMs/clips/NaNs) on GTX 1650 Linux after P0 LightEvent CAS fix.',
     verified_version = '0.5.0-nightly',
@@ -98,7 +107,9 @@ WHERE title_id = '040057c02159a000';
 UPDATE games SET
     verified_fps_unbounded = 60.30,
     verified_p50_ms = 16.25,
+    verified_p99_ms = NULL,
     verified_low1_fps = 44.56,
+    verified_peak_ram_mb = NULL,
     verified_resolution = '3840x2160',
     verified_scene = 'Spirhalite Island native 4K (3840x2160) live 3D — 60.30 FPS steady (p50 16.25 ms, 44.56 1% low, 2,790 MiB VRAM, 0 OOMs/clips/NaNs) on GTX 1650 Linux.',
     verified_version = '0.5.0-nightly',
@@ -120,7 +131,9 @@ WHERE title_id = '04008e001f098000';
 UPDATE games SET
     verified_fps_unbounded = 48.96,
     verified_p50_ms = 19.79,
+    verified_p99_ms = NULL,
     verified_low1_fps = 23.21,
+    verified_peak_ram_mb = NULL,
     verified_resolution = '3840x2160',
     verified_scene = 'Hyrule Field native 4K (3840x2160) live 3D — 48.96 FPS steady (p50 19.79 ms, 23.21 1% low, 2,258 MiB VRAM, 0 OOMs/clips/NaNs) on GTX 1650 Linux.',
     verified_version = '0.5.0-nightly',
@@ -130,6 +143,9 @@ WHERE title_id = '04003f40232de000';
 UPDATE games SET
     verified_fps_unbounded = 46.93,
     verified_p50_ms = 20.02,
+    verified_p99_ms = NULL,
+    verified_low1_fps = NULL,
+    verified_peak_ram_mb = NULL,
     verified_resolution = '3840x2160',
     verified_scene = 'Tactical battlefield native 4K (3840x2160) live 3D — 46.93 FPS steady (p50 20.02 ms, 2,564 MiB VRAM, 0 OOMs/clips/NaNs) on GTX 1650 Linux.',
     verified_version = '0.5.0-nightly',
@@ -139,6 +155,9 @@ WHERE title_id = '04007ef01f8ae000';
 UPDATE games SET
     verified_fps_unbounded = 43.66,
     verified_p50_ms = 22.30,
+    verified_p99_ms = NULL,
+    verified_low1_fps = NULL,
+    verified_peak_ram_mb = NULL,
     verified_resolution = '3840x2160',
     verified_scene = 'Open-world native 4K (3840x2160) live 3D — 43.66 FPS steady (p50 22.30 ms, 1,587 MiB VRAM, 0 OOMs/clips/NaNs) on GTX 1650 Linux.',
     verified_version = '0.5.0-nightly',
@@ -148,6 +167,9 @@ WHERE title_id = '0400a3a01ee4c000';
 UPDATE games SET
     verified_fps_unbounded = 36.43,
     verified_p50_ms = 25.73,
+    verified_p99_ms = NULL,
+    verified_low1_fps = NULL,
+    verified_peak_ram_mb = NULL,
     verified_resolution = '3840x2160',
     verified_scene = 'Mushroom Kingdom Stadium native 4K (3840x2160) live match — 36.43 FPS steady (+45.3%, p50 25.73 ms) on GTX 1650 Linux; 36.12 FPS spotless on Intel Iris Xe (zero shadow boxes or bloom).',
     verified_version = '0.5.0-nightly',
@@ -157,6 +179,9 @@ WHERE title_id = '0400d4201c6ea000';
 UPDATE games SET
     verified_fps_unbounded = 34.38,
     verified_p50_ms = 25.55,
+    verified_p99_ms = NULL,
+    verified_low1_fps = NULL,
+    verified_peak_ram_mb = NULL,
     verified_resolution = '3840x2160',
     verified_scene = 'Ingot Isle mining tunnel native 4K (3840x2160) live 3D — 34.38 FPS steady (+19.3% via Wave 21.66 sync deferral, p50 25.55 ms, 1,357 MiB VRAM, 0 OOMs) on GTX 1650 Linux.',
     verified_version = '0.5.0-nightly',
@@ -166,6 +191,9 @@ WHERE title_id = '040074a01bf12000';
 UPDATE games SET
     verified_fps_unbounded = 32.80,
     verified_p50_ms = 28.15,
+    verified_p99_ms = NULL,
+    verified_low1_fps = NULL,
+    verified_peak_ram_mb = NULL,
     verified_resolution = '3840x2160',
     verified_scene = 'Cave climbing native 4K (3840x2160) live 3D — 32.80 FPS steady (p50 28.15 ms, 3,015 MiB VRAM, 0 OOMs/clips/NaNs) on GTX 1080 Ti Linux; 21.55 FPS 4K on 4 GiB GTX 1650.',
     verified_version = '0.5.0-nightly',
@@ -175,6 +203,8 @@ WHERE title_id = '0400f2c0115b6001';
 UPDATE games SET
     verified_fps_unbounded = 29.69,
     verified_p50_ms = 33.40,
+    verified_p99_ms = NULL,
+    verified_low1_fps = NULL,
     verified_peak_ram_mb = 3472,
     verified_resolution = '3840x2160',
     verified_scene = 'Free Roam native 4K (3840x2160) live 3D driving — 29.69 FPS desert highway (16.89 FPS dense Crown City) on GTX 1080 Ti Linux (spotless 4K render, 0 OOMs/clips/NaNs).',
@@ -186,7 +216,9 @@ WHERE title_id = '0400c3f00006e000';
 UPDATE games SET
     verified_fps_unbounded = 174.41,
     verified_p50_ms = 5.75,
+    verified_p99_ms = NULL,
     verified_low1_fps = 78.31,
+    verified_peak_ram_mb = NULL,
     verified_resolution = '1920x1080',
     verified_scene = 'King''s Pass live gameplay — 174.41 FPS (p50 5.75 ms, 78.31 1% low) on macOS MoltenVK (AMD 560X); 113.11 FPS on Linux Intel UHD Mesa ANV; 0 clips/NaNs/underruns.',
     verified_version = '0.5.0-nightly',
@@ -195,7 +227,10 @@ WHERE title_id = '0100633007d48000';
 
 UPDATE games SET
     verified_fps_unbounded = 77.37,
-    verified_p50_ms = 16.71,
+    verified_p50_ms = NULL,
+    verified_p99_ms = NULL,
+    verified_low1_fps = NULL,
+    verified_peak_ram_mb = NULL,
     verified_resolution = '1920x1080',
     verified_scene = 'Live 3D diorama ruin gameplay — 77.37 FPS on macOS MoltenVK (AMD 560X); 47.33 FPS (p50 16.71 ms) on Linux Intel UHD Mesa ANV; 0 clips/NaNs.',
     verified_version = '0.5.0-nightly',
@@ -204,6 +239,10 @@ WHERE title_id = '01009bf0072d4000';
 
 UPDATE games SET
     verified_fps_unbounded = 79.38,
+    verified_p50_ms = NULL,
+    verified_p99_ms = NULL,
+    verified_low1_fps = NULL,
+    verified_peak_ram_mb = NULL,
     verified_resolution = '1920x1080',
     verified_scene = 'Live 3D village gameplay — 79.38 FPS on macOS MoltenVK (AMD 560X); 25.50 FPS on Linux Intel UHD Mesa ANV; 0 clips/NaNs.',
     verified_version = '0.5.0-nightly',
@@ -212,6 +251,10 @@ WHERE title_id = '010082400bcc6000';
 
 UPDATE games SET
     verified_fps_unbounded = 47.74,
+    verified_p50_ms = NULL,
+    verified_p99_ms = NULL,
+    verified_low1_fps = NULL,
+    verified_peak_ram_mb = NULL,
     verified_resolution = '1920x1080',
     verified_scene = 'Live 3D anti-gravity race — 47.74 FPS on macOS MoltenVK (AMD 560X); 19.00 FPS spotless on Linux Intel UHD Mesa ANV; 0 clips/NaNs.',
     verified_version = '0.5.0-nightly',
@@ -221,6 +264,7 @@ WHERE title_id = '01009510001ca000';
 UPDATE games SET
     verified_fps_unbounded = 23.43,
     verified_p50_ms = 43.35,
+    verified_p99_ms = NULL,
     verified_low1_fps = 20.00,
     verified_peak_ram_mb = 2472,
     verified_resolution = '1920x1080',
