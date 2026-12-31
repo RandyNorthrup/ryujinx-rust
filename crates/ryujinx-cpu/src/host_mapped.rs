@@ -2262,12 +2262,13 @@ impl HostReservation {
     }
 
     /// Checks whether every byte in `[run_pa, run_pa + run_len)` is zero on
-    /// Linux without faulting sparse `memfd` holes into physical `Shmem` RAM.
+    /// Linux without faulting sparse `memfd` holes into physical `Shmem` RAM
+    /// and without unbounded `lseek(SEEK_HOLE)` kernel xarray scans.
     ///
-    /// Uses `lseek(SEEK_DATA / SEEK_HOLE)` under `backing_seek_lock` (note that
-    /// Linux `shmem_seek_hole_data` treats both resident and swapped-out pages
-    /// as data and skips only truly unallocated zero holes), then releases the
-    /// lock before scanning each allocated sub-range.
+    /// Uses lock-free `mincore(2)` bounded strictly to `[run_pa, run_end)` to
+    /// scan resident pages directly in RAM; non-resident sub-ranges are skipped
+    /// in `O(1)` via `backing_range_has_data` (`SEEK_DATA`) when all-hole or
+    /// inspected via lock-free `pread(2)` if swapped out.
     #[cfg(target_os = "linux")]
     fn is_backing_run_zero(&self, run_pa: u64, run_len: usize) -> bool {
         if run_len == 0 {
@@ -2276,81 +2277,92 @@ impl HostReservation {
         let Some(run_end) = run_pa.checked_add(run_len as u64) else {
             return false;
         };
-        let mut pos = run_pa;
-        while pos < run_end {
-            let Ok(pos_off) = libc::off_t::try_from(pos) else {
-                // SAFETY: `[pos, run_end)` is committed in `backing_base`.
-                return unsafe {
-                    raw_slice_is_zero_atomic(
-                        self.backing_base.add(pos as usize),
-                        (run_end - pos) as usize,
-                    )
-                };
+        if run_end > self.backing_size as u64 {
+            return false;
+        }
+        // Fast path for completely untouched sparse regions: single `SEEK_DATA`
+        // skips giant sparse holes without walking every 1 MiB `mincore` window.
+        if run_len >= 64 * 1024 && !self.backing_range_has_data(run_pa, run_len) {
+            return true;
+        }
+        let mut vec = [0u8; 256];
+        let mut pread_buf = [0u8; 8 * 1024];
+        let start_page = run_pa & !(PAGE_SIZE - 1);
+        let end_page = (run_end + (PAGE_SIZE - 1)) & !(PAGE_SIZE - 1);
+        let mut win_page = start_page;
+        while win_page < end_page {
+            let win_pages = (((end_page - win_page) >> 12) as usize).min(vec.len());
+            let win_bytes = win_pages * PAGE;
+            // SAFETY: `[self.backing_base + win_page, +win_bytes)` is a mapped
+            // page-aligned slice of the `memfd` backing and `vec` has `win_pages`
+            // writable bytes. `mincore(2)` never faults unallocated pages.
+            let rc = unsafe {
+                libc::mincore(
+                    self.backing_base.add(win_page as usize).cast(),
+                    win_bytes,
+                    vec.as_mut_ptr(),
+                )
             };
-            let span: Option<(u64, u64)> = {
-                let _seek_guard = self.backing_seek_lock.lock();
-                // SAFETY: `self.backing_fd` is a valid `memfd` and the lock
-                // serializes its file offset across threads.
-                let data_off = unsafe { libc::lseek(self.backing_fd, pos_off, libc::SEEK_DATA) };
-                if data_off < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.raw_os_error() == Some(libc::ENXIO) {
-                        return true;
-                    }
-                    None
-                } else {
-                    #[allow(clippy::cast_sign_loss)]
-                    let data_u64 = data_off as u64;
-                    if data_u64 >= run_end {
-                        return true;
-                    }
-                    // SAFETY: `data_off >= 0` is a valid data offset in `backing_fd`.
-                    let hole_off =
-                        unsafe { libc::lseek(self.backing_fd, data_off, libc::SEEK_HOLE) };
-                    if hole_off < 0 {
-                        None
-                    } else {
-                        #[allow(clippy::cast_sign_loss)]
-                        let hole_u64 = hole_off as u64;
-                        Some((data_u64.max(pos), hole_u64.min(run_end)))
+            if rc != 0 {
+                let s = win_page.max(run_pa);
+                let e = (win_page + win_bytes as u64).min(run_end);
+                // SAFETY: `[s, e)` is within `backing_base`.
+                if !unsafe {
+                    raw_slice_is_zero_atomic(self.backing_base.add(s as usize), (e - s) as usize)
+                } {
+                    return false;
+                }
+                win_page += win_bytes as u64;
+                continue;
+            }
+            let mut idx = 0usize;
+            while idx < win_pages {
+                let resident = (vec[idx] & 1) != 0;
+                let mut next = idx + 1;
+                while next < win_pages && ((vec[next] & 1) != 0) == resident {
+                    next += 1;
+                }
+                let seg_start = (win_page + (idx as u64) * PAGE_SIZE).max(run_pa);
+                let seg_end = (win_page + (next as u64) * PAGE_SIZE).min(run_end);
+                if seg_end > seg_start {
+                    let seg_len = (seg_end - seg_start) as usize;
+                    if resident {
+                        // SAFETY: every page in `[seg_start, seg_end)` is resident in RAM.
+                        if !unsafe {
+                            raw_slice_is_zero_atomic(
+                                self.backing_base.add(seg_start as usize),
+                                seg_len,
+                            )
+                        } {
+                            return false;
+                        }
+                    } else if self.backing_range_has_data(seg_start, seg_len) {
+                        // Non-resident pages contain swapped-out data; check via `pread`.
+                        let mut cur = seg_start;
+                        while cur < seg_end {
+                            let step = ((seg_end - cur) as usize).min(pread_buf.len());
+                            self.pread_backing_exact(cur, &mut pread_buf[..step]);
+                            if !slice_is_all_zero(&pread_buf[..step]) {
+                                return false;
+                            }
+                            cur += step as u64;
+                        }
                     }
                 }
-            };
-            let Some((seg_start, seg_end)) = span else {
-                // SAFETY: `[pos, run_end)` lies inside `backing_base`.
-                return unsafe {
-                    raw_slice_is_zero_atomic(
-                        self.backing_base.add(pos as usize),
-                        (run_end - pos) as usize,
-                    )
-                };
-            };
-            if seg_end <= seg_start {
-                // SAFETY: `[pos, run_end)` lies inside `backing_base`.
-                return unsafe {
-                    raw_slice_is_zero_atomic(
-                        self.backing_base.add(pos as usize),
-                        (run_end - pos) as usize,
-                    )
-                };
+                idx = next;
             }
-            // SAFETY: `[seg_start, seg_end)` is a live allocated data segment
-            // within `backing_base`.
-            if !unsafe {
-                raw_slice_is_zero_atomic(
-                    self.backing_base.add(seg_start as usize),
-                    (seg_end - seg_start) as usize,
-                )
-            } {
-                return false;
-            }
-            pos = seg_end;
+            win_page += win_bytes as u64;
         }
         true
     }
 
-    /// Returns `true` if `[pa, pa + len)` contains any sparse hole in the Linux
-    /// `memfd` backing (always `false` on non-Linux Unix).
+    /// Returns `true` if `[pa, pa + len)` contains any non-resident page (sparse
+    /// hole or swapped-out page) in the Linux `memfd` backing (always `false` on
+    /// non-Linux Unix).
+    ///
+    /// Uses lock-free `mincore(2)` strictly bounded to `[pa, pa + len)` — unlike
+    /// `lseek(SEEK_HOLE)`, it never acquires `backing_seek_lock` and never scans
+    /// gigabytes of resident xarray entries past `pa + len`.
     #[cfg_attr(
         not(target_os = "linux"),
         allow(clippy::unused_self, clippy::missing_const_for_fn)
@@ -2364,20 +2376,32 @@ impl HostReservation {
             if len == 0 || end > self.backing_size as u64 {
                 return false;
             }
-            let Ok(off) = libc::off_t::try_from(pa) else {
-                return false;
-            };
-            let _seek_guard = self.backing_seek_lock.lock();
-            // SAFETY: `self.backing_fd` is a valid `memfd` and the lock
-            // serializes its file offset across threads.
-            let hole = unsafe { libc::lseek(self.backing_fd, off, libc::SEEK_HOLE) };
-            if hole < 0 {
-                return false;
+            let start_page = pa & !(PAGE_SIZE - 1);
+            let end_page = (end + (PAGE_SIZE - 1)) & !(PAGE_SIZE - 1);
+            let mut vec = [0u8; 256];
+            let mut cur = start_page;
+            while cur < end_page {
+                let chunk_pages = (((end_page - cur) >> 12) as usize).min(vec.len());
+                let chunk_bytes = chunk_pages * PAGE;
+                // SAFETY: `[self.backing_base + cur, +chunk_bytes)` is a mapped
+                // page-aligned slice of the `memfd` backing and `vec` has
+                // `chunk_pages` writable bytes. `mincore(2)` never faults pages.
+                let rc = unsafe {
+                    libc::mincore(
+                        self.backing_base.add(cur as usize).cast(),
+                        chunk_bytes,
+                        vec.as_mut_ptr(),
+                    )
+                };
+                if rc != 0 {
+                    return false;
+                }
+                if vec[..chunk_pages].iter().any(|&b| (b & 1) == 0) {
+                    return true;
+                }
+                cur += chunk_bytes as u64;
             }
-            #[allow(clippy::cast_sign_loss)]
-            {
-                (hole as u64) < end
-            }
+            false
         }
         #[cfg(not(target_os = "linux"))]
         {
