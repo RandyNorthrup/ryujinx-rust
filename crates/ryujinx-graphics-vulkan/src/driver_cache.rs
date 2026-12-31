@@ -260,7 +260,7 @@ const fn max_shard_bytes(total_ram_kib: Option<u64>) -> u64 {
 
 /// Version of the rules that [`prune_stale_pipeline_caches`] goes by. A change has every host
 /// go through its files once more, even if the shader translator stays the same.
-const PRUNE_POLICY_VERSION: u32 = 1;
+const PRUNE_POLICY_VERSION: u32 = 2;
 
 /// Size from which the single file of earlier versions is not carried over to another shader
 /// translator.
@@ -450,6 +450,21 @@ const LEGACY_MIN_LOOKUPS: usize = 64;
 /// are found in it. It can take over 1 GiB of RAM and disk space.
 const LEGACY_MIN_SHARE: usize = 8;
 
+/// Atomically subtract `amount` from `counter`, saturating at `0`.
+fn atomic_saturating_sub(counter: &AtomicU32, amount: u32) {
+    if amount == 0 {
+        return;
+    }
+    let mut current = counter.load(Ordering::Acquire);
+    while current > 0 {
+        let next = current.saturating_sub(amount);
+        match counter.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 /// What a file contains, to tell whether a save would change it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileState {
@@ -486,7 +501,8 @@ struct Shard {
     /// that the driver found in `cache` count too, see [`DriverPipelineCache::write_shard`].
     new_pipelines_since_save: AtomicU32,
     /// Non-empty temporary caches merged into `cache` whose `vkMergePipelineCaches` returned
-    /// `VK_SUCCESS` without increasing `cache_bytes`. Reset when the shard grows or rotates.
+    /// `VK_SUCCESS` without increasing `cache_bytes`. Stepped down by 1 on a growing merge and
+    /// reset only when the shard is loaded or rotated.
     stalled_merges: AtomicU32,
     /// Pipelines confirmed to have compiled against `cache` (slow direct compiles or
     /// post-lookup background compiles) since the last observed growth or rotation.
@@ -1122,15 +1138,19 @@ impl DriverPipelineCache {
         if to_merge.is_empty() {
             return;
         }
-        let non_empty_sources = to_merge
-            .iter()
-            .filter(|&&temp| {
-                temp != vk::PipelineCache::null()
-                    && self
-                        .cache_bytes(temp)
-                        .is_some_and(|bytes| bytes > self.empty_cache_bytes)
-            })
-            .count();
+        let mut non_empty_sources = 0_usize;
+        let mut source_payload_bytes = 0_usize;
+        for &temp in &to_merge {
+            if temp != vk::PipelineCache::null() {
+                if let Some(bytes) = self.cache_bytes(temp) {
+                    if bytes > self.empty_cache_bytes {
+                        non_empty_sources += 1;
+                        source_payload_bytes =
+                            source_payload_bytes.saturating_add(bytes - self.empty_cache_bytes);
+                    }
+                }
+            }
+        }
         let dst_cache = self.shards[shard_idx].handle();
         if dst_cache != vk::PipelineCache::null() {
             let before_bytes = self.cache_bytes(dst_cache);
@@ -1153,17 +1173,24 @@ impl DriverPipelineCache {
                 if let (Some(before), Some(after)) = (before_bytes, after_bytes) {
                     let shard = &self.shards[shard_idx];
                     if after > before {
-                        shard.stalled_merges.store(0, Ordering::Release);
-                        shard.confirmed_compiles.store(0, Ordering::Release);
+                        let grown = after - before;
+                        // Partial saturation can accept 1 pipeline out of several while silently
+                        // dropping the rest; step down by 1 instead of wiping `stalled_merges`
+                        // back to 0 so saturated dense shards still rotate.
+                        atomic_saturating_sub(&shard.stalled_merges, 1);
+                        if source_payload_bytes > 0 && grown >= source_payload_bytes / 2 {
+                            let absorbed = u32::try_from(non_empty_sources).unwrap_or(u32::MAX);
+                            atomic_saturating_sub(&shard.confirmed_compiles, absorbed);
+                        }
                     } else if non_empty_sources > 0 {
-                        let added = u32::try_from(non_empty_sources).unwrap_or(u32::MAX);
-                        let stalled = shard
-                            .stalled_merges
-                            .fetch_add(added, Ordering::AcqRel)
-                            .saturating_add(added);
                         if let Some(threshold) =
                             saturation_threshold_for(before, self.carried_shard_bytes)
                         {
+                            let added = u32::try_from(non_empty_sources).unwrap_or(u32::MAX);
+                            let stalled = shard
+                                .stalled_merges
+                                .fetch_add(added, Ordering::AcqRel)
+                                .saturating_add(added);
                             if stalled >= threshold {
                                 tracing::warn!(
                                     shard = shard_idx,
@@ -1313,12 +1340,17 @@ impl DriverPipelineCache {
                 .ok()
                 .filter(|&cache| cache != vk::PipelineCache::null());
             if let Some(temp) = temp {
+                let started = Instant::now();
                 let created = create(temp, vk::PipelineCreateFlags::empty());
                 if created.is_ok() {
-                    self.merge_or_enqueue_temp_cache(home.shard, temp);
-                    self.shards[home.shard]
+                    let shard = &self.shards[home.shard];
+                    shard
                         .new_pipelines_since_save
                         .fetch_add(1, Ordering::AcqRel);
+                    if started.elapsed() >= SLOW_PSO {
+                        shard.confirmed_compiles.fetch_add(1, Ordering::AcqRel);
+                    }
+                    self.merge_or_enqueue_temp_cache(home.shard, temp);
                 } else {
                     // SAFETY: `temp` was never shared and produced no pipeline.
                     unsafe { self.device.destroy_pipeline_cache(temp, None) };
@@ -1928,12 +1960,10 @@ impl DriverPipelineCache {
         let mut cache = shard.handle();
         let mut cache_bytes = self.cache_bytes(cache);
         let mut rotated = false;
+        let mut clear_confirmed = 0_u32;
         let file = *shard.file.lock();
         if let (Some(file), Some(bytes)) = (file, cache_bytes) {
-            if bytes > file.cache_bytes {
-                shard.stalled_merges.store(0, Ordering::Release);
-                shard.confirmed_compiles.store(0, Ordering::Release);
-            } else if bytes == file.cache_bytes && on_disk == file.file_bytes {
+            if bytes == file.cache_bytes && on_disk == file.file_bytes {
                 let (fresh, unabsorbed) =
                     self.maybe_rotate_saturated_locked(shard_idx, path, bytes, new_pipelines);
                 if let Some(fresh) = fresh {
@@ -1952,6 +1982,12 @@ impl DriverPipelineCache {
                 let ripe = is_ripe(grown, file.cache_bytes, new_pipelines, file.since.elapsed());
                 if matches!(scope, SaveScope::Ripe) && !ripe {
                     return Outcome::Unripe;
+                }
+                // `stalled_merges` tracks per-merge health and must never be wiped by
+                // cumulative file growth since the last save. Only clear `confirmed_compiles`
+                // once a grown shard saves cleanly with no stalled merges.
+                if bytes > file.cache_bytes && shard.stalled_merges.load(Ordering::Acquire) == 0 {
+                    clear_confirmed = shard.confirmed_compiles.load(Ordering::Acquire);
                 }
             }
         }
@@ -1978,6 +2014,9 @@ impl DriverPipelineCache {
             return Outcome::Failed;
         }
         if shard.handle() == cache {
+            if clear_confirmed > 0 {
+                atomic_saturating_sub(&shard.confirmed_compiles, clear_confirmed);
+            }
             *shard.file.lock() = cache_bytes.map(|cache_bytes| FileState {
                 file_bytes: data.len() as u64,
                 cache_bytes,
@@ -2066,6 +2105,9 @@ mod tests {
         pub enum MergeMode {
             /// Return `VK_SUCCESS` without appending bytes (simulates a saturated cache).
             DropWrites,
+            /// Return `VK_SUCCESS` while appending at most this many bytes (simulates a
+            /// partially saturated cache accepting a tiny fraction of a merge).
+            PartialBytes(usize),
             /// Return an error result from `vkMergePipelineCaches`.
             Fail(vk::Result),
         }
@@ -2147,6 +2189,26 @@ mod tests {
             match mode {
                 Some(MergeMode::Fail(err)) => return err,
                 Some(MergeMode::DropWrites) => return vk::Result::SUCCESS,
+                Some(MergeMode::PartialBytes(cap)) => {
+                    let mut remaining = cap;
+                    for index in 0..count as usize {
+                        if remaining == 0 {
+                            break;
+                        }
+                        // SAFETY: there are `count` sources.
+                        let source = unsafe { *sources.add(index) };
+                        let added = contents(device, source).unwrap_or_default();
+                        let take = added.len().min(remaining);
+                        let destination = (device, destination.as_raw());
+                        CACHES
+                            .lock()
+                            .entry(destination)
+                            .or_default()
+                            .extend_from_slice(&added[..take]);
+                        remaining -= take;
+                    }
+                    return vk::Result::SUCCESS;
+                }
                 None => {}
             }
             for index in 0..count as usize {
@@ -2209,6 +2271,11 @@ mod tests {
         /// Override how `vkMergePipelineCaches` behaves when merging into `cache`.
         pub fn set_merge_mode(id: u64, cache: vk::PipelineCache, mode: MergeMode) {
             MERGE_MODES.lock().insert((id, cache.as_raw()), mode);
+        }
+
+        /// Restore normal `vkMergePipelineCaches` behavior for `cache`.
+        pub fn clear_merge_mode(id: u64, cache: vk::PipelineCache) {
+            MERGE_MODES.lock().remove(&(id, cache.as_raw()));
         }
     }
 
@@ -3749,5 +3816,185 @@ mod tests {
         unsafe { file.destroy() };
         assert_eq!(fake_driver::live_caches(DEVICE), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn policy_version_bump_prunes_bloated_shards_once_without_touching_warm_shards() {
+        let title = Title::new("prune_policy_v2");
+        // Simulate an existing v1 policy version file for the same codegen version.
+        let old_ver = [7392_u32.to_le_bytes(), 1_u32.to_le_bytes()].concat();
+        assert!(write_file(&title.path.with_extension("ver"), &old_ver));
+        // Bloated Kirby-sized shards (> 16 MiB on 16 GiB host) vs warm small shards.
+        title.add_shard(Some(0), 19 * MIB);
+        title.add_shard(Some(1), 24 * MIB);
+        title.add_shard(Some(2), 5 * MIB);
+        title.add_shard(Some(3), 16 * MIB);
+
+        assert_eq!(
+            title.prune(7392, RAM_16_GIB),
+            ["vulkan_pso.02.bin", "vulkan_pso.03.bin"]
+        );
+
+        // Once upgraded to `PRUNE_POLICY_VERSION`, subsequent boots leave shards alone.
+        title.add_shard(Some(0), 19 * MIB);
+        assert_eq!(
+            title.prune(7392, RAM_16_GIB),
+            [
+                "vulkan_pso.00.bin",
+                "vulkan_pso.02.bin",
+                "vulkan_pso.03.bin"
+            ]
+        );
+    }
+
+    #[test]
+    fn partial_saturation_still_rotates_dense_shard_across_small_growth_and_saves() {
+        const DEVICE: u64 = 0xdc13;
+        let dir = temp_dir("partial_saturation");
+        let path = dir.join("vulkan_pso.bin");
+        let mut file = DriverPipelineCache::new_with_options(fake_driver::new(DEVICE), 1, true);
+        // Load a 200-byte dense shard above `carried_shard_bytes` (128) so its threshold is
+        // `DENSE_SHARD_SATURATED_PIPELINES` (6).
+        file.carried_shard_bytes = 128;
+        file.add_program(1, &[(ShaderStage::Compute, vec![3; 16])]);
+        let shard_idx = file.home(1).shard;
+        let shard = &file.shards[shard_idx];
+        let shard_path = file.shard_path(&path, shard);
+        assert!(write_file(&shard_path, &[0x44; 200]));
+        file.open(path);
+
+        let old_handle = shard.handle();
+        // 5 stalled merges bring `stalled_merges` right below the dense threshold (6).
+        fake_driver::set_merge_mode(DEVICE, old_handle, fake_driver::MergeMode::DropWrites);
+        for _ in 0..(DENSE_SHARD_SATURATED_PIPELINES - 1) {
+            let out = file.create_compute_background(1, |temp| {
+                fake_driver::grow(DEVICE, temp, 48);
+                Some(())
+            });
+            assert_eq!(out, Some(()));
+        }
+        assert_eq!(shard.handle(), old_handle);
+        assert_eq!(
+            shard.stalled_merges.load(Ordering::Acquire),
+            DENSE_SHARD_SATURATED_PIPELINES - 1
+        );
+
+        // One small accepted merge (4 bytes out of a 48-byte temp cache) must only step
+        // `stalled_merges` down by 1 rather than wiping it back to 0, and must not wipe
+        // `confirmed_compiles` on partial growth.
+        shard.confirmed_compiles.store(3, Ordering::Release);
+        fake_driver::set_merge_mode(DEVICE, old_handle, fake_driver::MergeMode::PartialBytes(4));
+        let out = file.create_compute_background(1, |temp| {
+            fake_driver::grow(DEVICE, temp, 48);
+            Some(())
+        });
+        assert_eq!(out, Some(()));
+        assert_eq!(shard.handle(), old_handle);
+        assert_eq!(
+            shard.stalled_merges.load(Ordering::Acquire),
+            DENSE_SHARD_SATURATED_PIPELINES - 2
+        );
+        assert_eq!(shard.confirmed_compiles.load(Ordering::Acquire), 3);
+
+        // Saving the grown shard (`bytes > file.cache_bytes`) must NOT wipe `stalled_merges`
+        // (or `confirmed_compiles` while merges are stalled).
+        file.save();
+        assert_eq!(std::fs::metadata(&shard_path).expect("saved").len(), 204);
+        assert_eq!(
+            shard.stalled_merges.load(Ordering::Acquire),
+            DENSE_SHARD_SATURATED_PIPELINES - 2
+        );
+        assert_eq!(shard.confirmed_compiles.load(Ordering::Acquire), 3);
+
+        // Two more stalled merges push `stalled_merges` from 4 -> 5 -> 6 and rotate the shard,
+        // seeding the fresh cache with the latest compiled temp cache.
+        fake_driver::set_merge_mode(DEVICE, old_handle, fake_driver::MergeMode::DropWrites);
+        let out = file.create_compute_background(1, |temp| {
+            fake_driver::grow(DEVICE, temp, 48);
+            Some(())
+        });
+        assert_eq!(out, Some(()));
+        assert_eq!(shard.handle(), old_handle);
+        assert_eq!(
+            shard.stalled_merges.load(Ordering::Acquire),
+            DENSE_SHARD_SATURATED_PIPELINES - 1
+        );
+
+        let out = file.create_compute_background(1, |temp| {
+            fake_driver::grow(DEVICE, temp, 64);
+            Some(())
+        });
+        assert_eq!(out, Some(()));
+        let rotated_handle = shard.handle();
+        assert_ne!(
+            rotated_handle, old_handle,
+            "partially saturated dense shard must still rotate"
+        );
+        assert_eq!(
+            fake_driver::contents(DEVICE, rotated_handle).map(|data| data.len()),
+            Some(64)
+        );
+        assert_eq!(shard.stalled_merges.load(Ordering::Acquire), 0);
+        assert_eq!(shard.confirmed_compiles.load(Ordering::Acquire), 0);
+
+        // Verify a healthy shard recovers cleanly: clean full-size merges step `stalled_merges`
+        // back down to 0 and do not falsely rotate.
+        fake_driver::grow(DEVICE, rotated_handle, 136); // 200 bytes total
+        fake_driver::set_merge_mode(DEVICE, rotated_handle, fake_driver::MergeMode::DropWrites);
+        for _ in 0..2 {
+            let _ = file.create_compute_background(1, |temp| {
+                fake_driver::grow(DEVICE, temp, 32);
+                Some(())
+            });
+        }
+        assert_eq!(shard.stalled_merges.load(Ordering::Acquire), 2);
+        fake_driver::clear_merge_mode(DEVICE, rotated_handle);
+        for _ in 0..2 {
+            let _ = file.create_compute_background(1, |temp| {
+                fake_driver::grow(DEVICE, temp, 32);
+                Some(())
+            });
+        }
+        assert_eq!(shard.handle(), rotated_handle);
+        assert_eq!(shard.stalled_merges.load(Ordering::Acquire), 0);
+
+        // SAFETY: nothing uses the caches anymore.
+        unsafe { file.destroy() };
+        assert_eq!(fake_driver::live_caches(DEVICE), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn busy_shard_temp_pipeline_tracks_slow_confirmed_compiles() {
+        const DEVICE: u64 = 0xdc14;
+        let file = DriverPipelineCache::new_with_options(fake_driver::new(DEVICE), 1, true);
+        file.add_program(1, &[(ShaderStage::Compute, vec![4; 16])]);
+        let shard_idx = file.home(1).shard;
+        let shard = &file.shards[shard_idx];
+
+        // Hold `in_use.write()` so `create_pipeline` falls through to the busy-shard temp cache
+        // path and enqueues the temp cache instead of merging immediately.
+        let busy = shard.in_use.write();
+        let res = file.create_pipeline(1, |temp, _| {
+            assert_ne!(temp, vk::PipelineCache::null());
+            assert_ne!(temp, shard.handle());
+            fake_driver::grow(DEVICE, temp, 32);
+            std::thread::sleep(super::SLOW_PSO + Duration::from_millis(5));
+            Ok::<_, ()>(())
+        });
+        assert_eq!(res, Ok(()));
+        assert_eq!(shard.new_pipelines_since_save.load(Ordering::Acquire), 1);
+        assert_eq!(shard.confirmed_compiles.load(Ordering::Acquire), 1);
+        assert!(file.has_pending_merges());
+        drop(busy);
+
+        // Merging cleanly absorbs the queued temp cache and decrements `confirmed_compiles`.
+        file.try_merge_pending_for(shard_idx);
+        assert!(!file.has_pending_merges());
+        assert_eq!(shard.confirmed_compiles.load(Ordering::Acquire), 0);
+
+        // SAFETY: nothing uses the caches anymore.
+        unsafe { file.destroy() };
+        assert_eq!(fake_driver::live_caches(DEVICE), 0);
     }
 }

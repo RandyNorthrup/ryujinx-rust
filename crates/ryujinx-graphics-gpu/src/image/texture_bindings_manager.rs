@@ -114,9 +114,11 @@ static CTEX_SETTLED_CP_REBIND: AtomicU64 = AtomicU64::new(0);
 static CTEX_T1_MISS_CB0: AtomicU64 = AtomicU64::new(0);
 static CTEX_T1_MISS_CB1: AtomicU64 = AtomicU64::new(0);
 static CTEX_T1_MISS_SEQ: AtomicU64 = AtomicU64::new(0);
+static CTEX_T1_MISS_CPU: AtomicU64 = AtomicU64::new(0);
 static CTEX_T1_MISS_BAR: AtomicU64 = AtomicU64::new(0);
 static CTEX_T1_MISS_UBO: AtomicU64 = AtomicU64::new(0);
 static CTEX_T1_MISS_TBO: AtomicU64 = AtomicU64::new(0);
+static CTEX_T1_MISS_BFD: AtomicU64 = AtomicU64::new(0);
 static CTEX_T1_MISS_FRM: AtomicU64 = AtomicU64::new(0);
 static CTEX_CP_MISS_NOSRC: AtomicU64 = AtomicU64::new(0);
 static CTEX_CP_MISS_NOTRDY: AtomicU64 = AtomicU64::new(0);
@@ -251,9 +253,11 @@ pub(crate) fn dump_ctex_diag() {
     let tm_cb0 = CTEX_T1_MISS_CB0.swap(0, AtomicOrdering::Relaxed);
     let tm_cb1 = CTEX_T1_MISS_CB1.swap(0, AtomicOrdering::Relaxed);
     let tm_seq = CTEX_T1_MISS_SEQ.swap(0, AtomicOrdering::Relaxed);
+    let tm_cpu = CTEX_T1_MISS_CPU.swap(0, AtomicOrdering::Relaxed);
     let tm_bar = CTEX_T1_MISS_BAR.swap(0, AtomicOrdering::Relaxed);
     let tm_ubo = CTEX_T1_MISS_UBO.swap(0, AtomicOrdering::Relaxed);
     let tm_tbo = CTEX_T1_MISS_TBO.swap(0, AtomicOrdering::Relaxed);
+    let tm_bfd = CTEX_T1_MISS_BFD.swap(0, AtomicOrdering::Relaxed);
     let tm_frm = CTEX_T1_MISS_FRM.swap(0, AtomicOrdering::Relaxed);
     let cm_nosrc = CTEX_CP_MISS_NOSRC.swap(0, AtomicOrdering::Relaxed);
     let cm_notrdy = CTEX_CP_MISS_NOTRDY.swap(0, AtomicOrdering::Relaxed);
@@ -276,7 +280,7 @@ pub(crate) fn dump_ctex_diag() {
     let p2_arr = CTEX_PHASE2_TARR_NS.swap(0, AtomicOrdering::Relaxed);
     if ps + tah_ns + tad_ns + tai_ns + taf_ns + ts_ns + ia_ns + is_ns + p2 + s_ns > 0 {
         eprintln!(
-            "[diag-ctex] pool_sync={:.1}ms | tex_arr[hit={tah}({:.1}ms) delta={tad}({:.1}ms) ind={tai}({:.1}ms) full={taf}({:.1}ms) sync={ta_sync}({:.1}ms, {ta_visited} tex) sub[vol={:.1} scan={:.1} inv={:.1} patch={:.1}(sync={:.1} set={:.1} fin={:.1} stale={:.1} samp={:.1}) buf={:.1} ind={:.1}]] | tex_s[hit={tsh} lru={tsl} l15={tsl15}(fast={tsl15_f} reval={tsl15_r} m[tag={tsl15_mtag} v0={tsl15_mv0} inv={tsl15_minv} drt={tsl15_mdrt}]) l2={tsl2} direct={dbind} miss={tsm} ({:.1}ms: pool={:.1} sync={:.1} samp={:.1} bind={:.1})] | settled[t1={st1} t2={st2} rb={srb} ({:.1}ms: rb={:.1}ms) t1_miss[cb0={tm_cb0} cb1={tm_cb1} seq={tm_seq} bar={tm_bar} ubo={tm_ubo} tbo={tm_tbo} frm={tm_frm}] cp=({scp1},{scp2},{scprb}) cp_miss[ns={cm_nosrc} nr={cm_notrdy} bg={cm_bgen} pl={cm_pool} br={cm_bar} ot={cm_oth} hd={cm_hdl} rf={cm_rec}(ar={rf_ar} bf={rf_bf} rg={rf_rg} bl={rf_bl} ot={rf_ot})]] | img_arr[hit={iah} delta={iad} full={iaf} ({:.1}ms)] | img_s[hit={ish} lru={isl} l15={isl15} l2={isl2}(ring={is_rl2}) miss={ism}(ring={is_rmiss}) ({:.1}ms: pool={:.1} sync={:.1} sig={:.1} prep={:.1} buf={:.1} l1sync={:.1} vol={:.1} bind={:.1} bskip={is_bskip})] | p2={:.1}ms(n={p2_cnt} sbuf={:.1} def={:.1} arr={:.1})",
+            "[diag-ctex] pool_sync={:.1}ms | tex_arr[hit={tah}({:.1}ms) delta={tad}({:.1}ms) ind={tai}({:.1}ms) full={taf}({:.1}ms) sync={ta_sync}({:.1}ms, {ta_visited} tex) sub[vol={:.1} scan={:.1} inv={:.1} patch={:.1}(sync={:.1} set={:.1} fin={:.1} stale={:.1} samp={:.1}) buf={:.1} ind={:.1}]] | tex_s[hit={tsh} lru={tsl} l15={tsl15}(fast={tsl15_f} reval={tsl15_r} m[tag={tsl15_mtag} v0={tsl15_mv0} inv={tsl15_minv} drt={tsl15_mdrt}]) l2={tsl2} direct={dbind} miss={tsm} ({:.1}ms: pool={:.1} sync={:.1} samp={:.1} bind={:.1})] | settled[t1={st1} t2={st2} rb={srb} ({:.1}ms: rb={:.1}ms) t1_miss[cb0={tm_cb0} cb1={tm_cb1} seq={tm_seq} cpu={tm_cpu} bar={tm_bar} ubo={tm_ubo} tbo={tm_tbo} bfd={tm_bfd} frm={tm_frm}] cp=({scp1},{scp2},{scprb}) cp_miss[ns={cm_nosrc} nr={cm_notrdy} bg={cm_bgen} pl={cm_pool} br={cm_bar} ot={cm_oth} hd={cm_hdl} rf={cm_rec}(ar={rf_ar} bf={rf_bf} rg={rf_rg} bl={rf_bl} ot={rf_ot})]] | img_arr[hit={iah} delta={iad} full={iaf} ({:.1}ms)] | img_s[hit={ish} lru={isl} l15={isl15} l2={isl2}(ring={is_rl2}) miss={ism}(ring={is_rmiss}) ({:.1}ms: pool={:.1} sync={:.1} sig={:.1} prep={:.1} buf={:.1} l1sync={:.1} vol={:.1} bind={:.1} bskip={is_bskip})] | p2={:.1}ms(n={p2_cnt} sbuf={:.1} def={:.1} arr={:.1})",
             ps as f64 / 1e6,
             tah_ns as f64 / 1e6,
             tad_ns as f64 / 1e6,
@@ -1101,10 +1105,28 @@ struct BoundArray {
 
 /// The arrays currently bound on the host pipeline, to not bind them again for
 /// every draw.
+///
+/// Tracks the live count of [`ArrayPlace::Slots`] entries in `.1` so
+/// [`Self::replace_slot`] is an O(1) zero-branch no-op when only separate-set
+/// ([`ArrayPlace::Set`]) bindless arrays are bound.
 #[derive(Default)]
-struct BoundArrays(Vec<BoundArray>);
+struct BoundArrays(Vec<BoundArray>, u32);
 
 impl BoundArrays {
+    /// Clears all recorded host-bound arrays.
+    #[inline]
+    fn clear(&mut self) {
+        self.0.clear();
+        self.1 = 0;
+    }
+
+    /// Whether any currently bound array occupies single-binding slots
+    /// ([`ArrayPlace::Slots`]).
+    #[inline]
+    const fn has_slot_arrays(&self) -> bool {
+        self.1 != 0
+    }
+
     /// Whether `array` is already bound on the host with the same content.
     #[inline]
     fn contains(&self, array: &BoundArray) -> bool {
@@ -1117,8 +1139,19 @@ impl BoundArrays {
         if self.0.contains(&array) {
             return false;
         }
-        self.0.retain(|bound| !bound.place.overlaps(&array.place));
+        let is_slots = matches!(array.place, ArrayPlace::Slots { .. });
+        let slot_count = &mut self.1;
+        self.0.retain(|bound| {
+            let keep = !bound.place.overlaps(&array.place);
+            if !keep && matches!(bound.place, ArrayPlace::Slots { .. }) {
+                *slot_count -= 1;
+            }
+            keep
+        });
         self.0.push(array);
+        if is_slots {
+            self.1 += 1;
+        }
         true
     }
 
@@ -1126,13 +1159,20 @@ impl BoundArrays {
     /// replaces one slot of any array bound there.
     #[inline]
     fn replace_slot(&mut self, stage: ShaderStage, binding: i32) {
-        if !self.0.is_empty() {
+        if self.1 != 0 {
             let slot = ArrayPlace::Slots {
                 is_compute: stage == ShaderStage::Compute,
                 first: binding,
                 count: 1,
             };
-            self.0.retain(|bound| !bound.place.overlaps(&slot));
+            let slot_count = &mut self.1;
+            self.0.retain(|bound| {
+                let keep = !bound.place.overlaps(&slot);
+                if !keep && matches!(bound.place, ArrayPlace::Slots { .. }) {
+                    *slot_count -= 1;
+                }
+                keep
+            });
         }
     }
 }
@@ -7671,12 +7711,13 @@ impl StageTexturesSource {
 }
 
 /// Maximum distinct constant-buffer slots tracked per settled stage for
-/// Tier-1.5 per-slot window skipping and exact UBO byte-span tracking.
-const SETTLED_CB_SLOTS: usize = 4;
+/// Tier-1.5 per-slot window skipping, compact multi-CB handle checks, and
+/// exact UBO byte-span tracking.
+const SETTLED_CB_SLOTS: usize = 8;
 
-/// Full 4-bit `handle_ubo_cb_mask` indicating all slots in `cb_slots` are
+/// Full 8-bit `handle_ubo_cb_mask` indicating all slots in `cb_slots` are
 /// covered by `handle_ubos` (or zero DRAM CB slots exist).
-const SETTLED_ALL_CB_MASK: u8 = (1u8 << SETTLED_CB_SLOTS) - 1;
+const SETTLED_ALL_CB_MASK: u8 = ((1u16 << SETTLED_CB_SLOTS) - 1) as u8;
 
 /// Returns the bitmask of `cb_slots[0..SETTLED_CB_SLOTS]` indices that refer
 /// to DRAM constant-buffer slots (excluding unused `i32::MIN` and
@@ -7738,53 +7779,102 @@ const fn cb_slot_is_unchanged(
     false
 }
 
-/// Compact 8-byte single-CB handle check (`3x` denser than
-/// [`SettledHandleCheck`]) populated when `cb_slots[1] == i32::MIN` and every
-/// handle is [`TextureHandleType::CombinedSampler`] or
+/// Compact 8-byte handle check (`3x` denser than [`SettledHandleCheck`])
+/// populated when every handle reads from `cb_slots[0..SETTLED_CB_SLOTS]` using
+/// [`TextureHandleType::CombinedSampler`] or
 /// [`TextureHandleType::SeparateConstantSamplerHandle`].
+///
+/// Packs the 3-bit CB window index (`0..SETTLED_CB_SLOTS`) into bits `12..=15`
+/// of `cb_idx_and_samp` and the 12-bit constant sampler ID (`0..=0x0FFF`) into
+/// bits `0..=11`, keeping the struct strictly 8 bytes. Shifting
+/// `i32::from(cb_idx_and_samp) << SAMPLER_ID_SHIFT` (`<< 20`) places the 12-bit
+/// sampler ID in bits `20..=31` and shifts out `cb_idx` in zero extra
+/// instructions.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CompactHandleCheck {
-    /// Word offset relative to `cb_min_word[0]` (`0..=cb_max_word[0] - cb_min_word[0]`).
+    /// Word offset relative to `cb_min_word[cb_idx]`
+    /// (`0..=cb_max_word[cb_idx] - cb_min_word[cb_idx]`).
     rel_off: u16,
-    /// Low 12-bit constant sampler ID (`0..=0x0FFF`) for
+    /// Bits `0..=11`: low 12-bit constant sampler ID (`0..=0x0FFF`) for
     /// `SeparateConstantSamplerHandle`, or `0` for `CombinedSampler`.
-    const_samp_id: u16,
+    /// Bits `12..=15`: CB window index `cb_idx` (`0..SETTLED_CB_SLOTS`).
+    cb_idx_and_samp: u16,
     /// Expected packed 32-bit handle (or unpacked texture ID for storage images).
     expected_packed: i32,
 }
 
+impl CompactHandleCheck {
+    #[inline]
+    const fn new(cb_idx: u8, rel_off: u16, const_samp_id: u16, expected_packed: i32) -> Self {
+        debug_assert!((cb_idx as usize) < SETTLED_CB_SLOTS);
+        debug_assert!(const_samp_id <= SAMPLER_ID_MASK as u16);
+        Self {
+            rel_off,
+            cb_idx_and_samp: ((cb_idx as u16) << 12) | (const_samp_id & (SAMPLER_ID_MASK as u16)),
+            expected_packed,
+        }
+    }
+
+    #[inline]
+    const fn cb_idx(self) -> usize {
+        (self.cb_idx_and_samp >> 12) as usize
+    }
+
+    #[inline]
+    const fn shifted_const_samp(self) -> i32 {
+        const { assert!(SAMPLER_ID_SHIFT == 20 && SAMPLER_ID_MASK == 0x0FFF) };
+        (self.cb_idx_and_samp as i32) << SAMPLER_ID_SHIFT
+    }
+}
+
 const _: () = assert!(std::mem::size_of::<CompactHandleCheck>() == 8);
 
-/// Populates `out` with compact 8-byte single-CB handle checks when
-/// `cb_slots[1] == i32::MIN` and every entry in `handles` reads from
-/// `cb_slots[0]` using `CombinedSampler` or `SeparateConstantSamplerHandle`
-/// within `[cb_min_word, cb_max_word]`. Leaves `out` empty otherwise.
+/// Populates `out` with compact 8-byte handle checks covering `1..=SETTLED_CB_SLOTS`
+/// constant-buffer slots when every entry in `handles` reads from `cb_slots`
+/// using `CombinedSampler` or `SeparateConstantSamplerHandle` within its slot's
+/// `[cb_min_word[k], cb_max_word[k]]`. Leaves `out` empty otherwise.
 fn build_compact_handles(
     handles: &[SettledHandleCheck],
     cb_slots: [i32; SETTLED_CB_SLOTS],
-    cb_min_word: i32,
-    cb_max_word: i32,
+    cb_min_word: [i32; SETTLED_CB_SLOTS],
+    cb_max_word: [i32; SETTLED_CB_SLOTS],
     out: &mut Vec<CompactHandleCheck>,
 ) {
     out.clear();
-    if handles.is_empty()
-        || cb_slots[0] == i32::MIN
-        || cb_slots[1] != i32::MIN
-        || cb_min_word < 0
-        || cb_max_word < cb_min_word
-        || u16::try_from(cb_max_word - cb_min_word).is_err()
-    {
+    if handles.is_empty() || cb_slots[0] == i32::MIN {
         return;
     }
-    let single_slot = cb_slots[0];
+    let mut cb_count = 0usize;
+    while cb_count < SETTLED_CB_SLOTS {
+        if cb_slots[cb_count] == i32::MIN {
+            break;
+        }
+        if cb_min_word[cb_count] < 0
+            || cb_max_word[cb_count] < cb_min_word[cb_count]
+            || u16::try_from(cb_max_word[cb_count] - cb_min_word[cb_count]).is_err()
+        {
+            return;
+        }
+        cb_count += 1;
+    }
     out.reserve(handles.len());
     for h in handles {
-        if h.tex_slot != single_slot || h.tex_off < cb_min_word || h.tex_off > cb_max_word {
+        let mut cb_idx = usize::MAX;
+        for k in 0..cb_count {
+            if cb_slots[k] == h.tex_slot {
+                cb_idx = k;
+                break;
+            }
+        }
+        if cb_idx == usize::MAX
+            || h.tex_off < cb_min_word[cb_idx]
+            || h.tex_off > cb_max_word[cb_idx]
+        {
             out.clear();
             return;
         }
-        let Ok(rel_off) = u16::try_from(h.tex_off - cb_min_word) else {
+        let Ok(rel_off) = u16::try_from(h.tex_off - cb_min_word[cb_idx]) else {
             out.clear();
             return;
         };
@@ -7798,12 +7888,89 @@ fn build_compact_handles(
                 return;
             }
         };
-        out.push(CompactHandleCheck {
+        out.push(CompactHandleCheck::new(
+            cb_idx as u8,
             rel_off,
             const_samp_id,
-            expected_packed: h.expected_packed,
-        });
+            h.expected_packed,
+        ));
     }
+}
+
+/// Prepared per-slot host slice for multi-CB compact handle verification.
+#[derive(Clone, Copy)]
+enum CompactCbSource<'a> {
+    Unchanged,
+    Dram(&'a [std::sync::atomic::AtomicU32]),
+    RootTable(&'a [u8]),
+}
+
+/// Pre-validates and slices all active CB windows (`0..cb_count`) once up front
+/// for multi-CB [`CompactHandleCheck`] loops. Returns `Some((sources, dram_slices,
+/// unchanged_mask, has_rt))` when every active slot is either unchanged or backed
+/// by a window covering `[cb_min_word[k]..=cb_max_word[k]]`, or `None` to fall
+/// back to [`SettledHandleCheck`].
+#[inline]
+fn prepare_compact_cb_sources(
+    cb_slots: [i32; SETTLED_CB_SLOTS],
+    cb_min_word: [i32; SETTLED_CB_SLOTS],
+    cb_max_word: [i32; SETTLED_CB_SLOTS],
+    slot_unchanged: [bool; SETTLED_CB_SLOTS],
+    windows: [Option<CbufHostWindow<'_>>; SETTLED_CB_SLOTS],
+) -> Option<(
+    [CompactCbSource<'_>; SETTLED_CB_SLOTS],
+    [&'_ [std::sync::atomic::AtomicU32]; SETTLED_CB_SLOTS],
+    u8,
+    bool,
+)> {
+    if cb_slots[0] == i32::MIN {
+        return None;
+    }
+    let mut sources = [CompactCbSource::Unchanged; SETTLED_CB_SLOTS];
+    let mut dram_slices: [&[std::sync::atomic::AtomicU32]; SETTLED_CB_SLOTS] =
+        [&[]; SETTLED_CB_SLOTS];
+    let mut unchanged_mask = 0u8;
+    let mut has_rt = false;
+    for k in 0..SETTLED_CB_SLOTS {
+        if cb_slots[k] == i32::MIN {
+            break;
+        }
+        if slot_unchanged[k] {
+            unchanged_mask |= 1u8 << k;
+            continue;
+        }
+        let min_w = cb_min_word[k];
+        let max_w = cb_max_word[k];
+        if min_w < 0 || max_w < min_w {
+            return None;
+        }
+        match windows[k] {
+            Some(CbufHostWindow::Dram(words, base_word))
+                if base_word >= 0
+                    && min_w >= base_word
+                    && ((max_w - base_word) as usize) < words.len() =>
+            {
+                let start = (min_w - base_word) as usize;
+                let end = (max_w - base_word) as usize;
+                let slice = &words[start..=end];
+                sources[k] = CompactCbSource::Dram(slice);
+                dram_slices[k] = slice;
+            }
+            Some(CbufHostWindow::RootTable(rt))
+                if (max_w as usize)
+                    .checked_add(1)
+                    .and_then(|w| w.checked_mul(4))
+                    .is_some_and(|end_bytes| end_bytes <= rt.len()) =>
+            {
+                let base_byte = (min_w as usize) * 4;
+                let end_byte = ((max_w as usize) + 1) * 4;
+                sources[k] = CompactCbSource::RootTable(&rt[base_byte..end_byte]);
+                has_rt = true;
+            }
+            _ => return None,
+        }
+    }
+    Some((sources, dram_slices, unchanged_mask, has_rt))
 }
 
 /// Branchless single-CB handle verification over 8-byte [`CompactHandleCheck`]
@@ -7843,7 +8010,7 @@ fn match_compact_handles_in_window(
                     unsafe { slice.get_unchecked(usize::from(c.rel_off)) }
                         .load(AtomicOrdering::Relaxed),
                 ) as i32;
-                let packed = raw | (i32::from(c.const_samp_id) << SAMPLER_ID_SHIFT);
+                let packed = raw | c.shifted_const_samp();
                 *dst = packed;
                 mismatch |= packed ^ c.expected_packed;
             }
@@ -7871,7 +8038,7 @@ fn match_compact_handles_in_window(
                         *rt_slice.get_unchecked(off + 3),
                     ])
                 };
-                let packed = raw | (i32::from(c.const_samp_id) << SAMPLER_ID_SHIFT);
+                let packed = raw | c.shifted_const_samp();
                 *dst = packed;
                 mismatch |= packed ^ c.expected_packed;
             }
@@ -7879,6 +8046,92 @@ fn match_compact_handles_in_window(
         }
         _ => None,
     }
+}
+
+/// Multi-CB (`2..=SETTLED_CB_SLOTS`) handle verification over 8-byte
+/// [`CompactHandleCheck`] entries across hoisted `windows[0..cb_count]`,
+/// skipping unchanged CB slots via `slot_unchanged` and filling
+/// `prefetched[..compact.len()]`.
+#[inline]
+fn match_compact_handles_in_windows(
+    compact: &[CompactHandleCheck],
+    cb_slots: [i32; SETTLED_CB_SLOTS],
+    cb_min_word: [i32; SETTLED_CB_SLOTS],
+    cb_max_word: [i32; SETTLED_CB_SLOTS],
+    slot_unchanged: [bool; SETTLED_CB_SLOTS],
+    windows: [Option<CbufHostWindow<'_>>; SETTLED_CB_SLOTS],
+    prefetched: &mut [i32],
+) -> Option<bool> {
+    let len = compact.len();
+    if len == 0 || prefetched.len() < len {
+        return None;
+    }
+    let (sources, dram_slices, unchanged_mask, has_rt) =
+        prepare_compact_cb_sources(cb_slots, cb_min_word, cb_max_word, slot_unchanged, windows)?;
+    let mut mismatch = 0i32;
+    if has_rt {
+        for (dst, c) in prefetched[..len].iter_mut().zip(compact.iter()) {
+            let idx = c.cb_idx();
+            // SAFETY: `build_compact_handles` guarantees `idx < cb_count <= SETTLED_CB_SLOTS`
+            // and `c.rel_off` fits within the validated slice for `sources[idx]`.
+            let packed = match unsafe { *sources.get_unchecked(idx) } {
+                CompactCbSource::Unchanged => c.expected_packed,
+                CompactCbSource::Dram(slice) => {
+                    let raw = u32::from_le(
+                        unsafe { slice.get_unchecked(usize::from(c.rel_off)) }
+                            .load(AtomicOrdering::Relaxed),
+                    ) as i32;
+                    raw | c.shifted_const_samp()
+                }
+                CompactCbSource::RootTable(rt_slice) => {
+                    let off = usize::from(c.rel_off) * 4;
+                    let raw = unsafe {
+                        i32::from_le_bytes([
+                            *rt_slice.get_unchecked(off),
+                            *rt_slice.get_unchecked(off + 1),
+                            *rt_slice.get_unchecked(off + 2),
+                            *rt_slice.get_unchecked(off + 3),
+                        ])
+                    };
+                    raw | c.shifted_const_samp()
+                }
+            };
+            *dst = packed;
+            mismatch |= packed ^ c.expected_packed;
+        }
+    } else if unchanged_mask == 0 {
+        for (dst, c) in prefetched[..len].iter_mut().zip(compact.iter()) {
+            let idx = c.cb_idx();
+            // SAFETY: `build_compact_handles` guarantees `idx < cb_count <= SETTLED_CB_SLOTS`
+            // and `usize::from(c.rel_off) <= cb_max_word[idx] - cb_min_word[idx] < dram_slices[idx].len()`.
+            let slice = unsafe { *dram_slices.get_unchecked(idx) };
+            let raw = u32::from_le(
+                unsafe { slice.get_unchecked(usize::from(c.rel_off)) }
+                    .load(AtomicOrdering::Relaxed),
+            ) as i32;
+            let packed = raw | c.shifted_const_samp();
+            *dst = packed;
+            mismatch |= packed ^ c.expected_packed;
+        }
+    } else {
+        for (dst, c) in prefetched[..len].iter_mut().zip(compact.iter()) {
+            let idx = c.cb_idx();
+            let packed = if (unchanged_mask & (1u8 << idx)) != 0 {
+                c.expected_packed
+            } else {
+                // SAFETY: `idx` is a changed active DRAM slot validated by `prepare_compact_cb_sources`.
+                let slice = unsafe { *dram_slices.get_unchecked(idx) };
+                let raw = u32::from_le(
+                    unsafe { slice.get_unchecked(usize::from(c.rel_off)) }
+                        .load(AtomicOrdering::Relaxed),
+                ) as i32;
+                raw | c.shifted_const_samp()
+            };
+            *dst = packed;
+            mismatch |= packed ^ c.expected_packed;
+        }
+    }
+    Some(mismatch == 0)
 }
 
 /// Early-exit variant of [`match_compact_handles_in_window`] for
@@ -7908,7 +8161,7 @@ fn check_compact_handles_in_window(
                     unsafe { slice.get_unchecked(usize::from(c.rel_off)) }
                         .load(AtomicOrdering::Relaxed),
                 ) as i32;
-                let packed = raw | (i32::from(c.const_samp_id) << SAMPLER_ID_SHIFT);
+                let packed = raw | c.shifted_const_samp();
                 if packed != c.expected_packed {
                     return Some(false);
                 }
@@ -7935,7 +8188,7 @@ fn check_compact_handles_in_window(
                         *rt_slice.get_unchecked(off + 3),
                     ])
                 };
-                let packed = raw | (i32::from(c.const_samp_id) << SAMPLER_ID_SHIFT);
+                let packed = raw | c.shifted_const_samp();
                 if packed != c.expected_packed {
                     return Some(false);
                 }
@@ -7944,6 +8197,72 @@ fn check_compact_handles_in_window(
         }
         _ => None,
     }
+}
+
+/// Early-exit multi-CB variant of [`match_compact_handles_in_windows`] for
+/// [`SettledStage::handles_match`].
+#[inline]
+fn check_compact_handles_in_windows(
+    compact: &[CompactHandleCheck],
+    cb_slots: [i32; SETTLED_CB_SLOTS],
+    cb_min_word: [i32; SETTLED_CB_SLOTS],
+    cb_max_word: [i32; SETTLED_CB_SLOTS],
+    windows: [Option<CbufHostWindow<'_>>; SETTLED_CB_SLOTS],
+) -> Option<bool> {
+    if compact.is_empty() {
+        return None;
+    }
+    let (sources, dram_slices, _, has_rt) = prepare_compact_cb_sources(
+        cb_slots,
+        cb_min_word,
+        cb_max_word,
+        [false; SETTLED_CB_SLOTS],
+        windows,
+    )?;
+    if has_rt {
+        for c in compact {
+            let idx = c.cb_idx();
+            let packed = match unsafe { *sources.get_unchecked(idx) } {
+                CompactCbSource::Unchanged => c.expected_packed,
+                CompactCbSource::Dram(slice) => {
+                    let raw = u32::from_le(
+                        unsafe { slice.get_unchecked(usize::from(c.rel_off)) }
+                            .load(AtomicOrdering::Relaxed),
+                    ) as i32;
+                    raw | c.shifted_const_samp()
+                }
+                CompactCbSource::RootTable(rt_slice) => {
+                    let off = usize::from(c.rel_off) * 4;
+                    let raw = unsafe {
+                        i32::from_le_bytes([
+                            *rt_slice.get_unchecked(off),
+                            *rt_slice.get_unchecked(off + 1),
+                            *rt_slice.get_unchecked(off + 2),
+                            *rt_slice.get_unchecked(off + 3),
+                        ])
+                    };
+                    raw | c.shifted_const_samp()
+                }
+            };
+            if packed != c.expected_packed {
+                return Some(false);
+            }
+        }
+    } else {
+        for c in compact {
+            let idx = c.cb_idx();
+            // SAFETY: `build_compact_handles` guarantees `idx < cb_count` and `c.rel_off < slice.len()`.
+            let slice = unsafe { *dram_slices.get_unchecked(idx) };
+            let raw = u32::from_le(
+                unsafe { slice.get_unchecked(usize::from(c.rel_off)) }
+                    .load(AtomicOrdering::Relaxed),
+            ) as i32;
+            if (raw | c.shifted_const_samp()) != c.expected_packed {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
 }
 
 /// Storage-image equivalent of [`match_compact_handles_in_window`] masking each
@@ -8014,6 +8333,84 @@ fn match_compact_image_handles_in_window(
     }
 }
 
+/// Multi-CB storage-image equivalent of [`match_compact_handles_in_windows`].
+#[inline]
+fn match_compact_image_handles_in_windows(
+    compact: &[CompactHandleCheck],
+    cb_slots: [i32; SETTLED_CB_SLOTS],
+    cb_min_word: [i32; SETTLED_CB_SLOTS],
+    cb_max_word: [i32; SETTLED_CB_SLOTS],
+    slot_unchanged: [bool; SETTLED_CB_SLOTS],
+    windows: [Option<CbufHostWindow<'_>>; SETTLED_CB_SLOTS],
+    prefetched: &mut [i32],
+) -> Option<bool> {
+    let len = compact.len();
+    if len == 0 || prefetched.len() < len {
+        return None;
+    }
+    let (sources, dram_slices, unchanged_mask, has_rt) =
+        prepare_compact_cb_sources(cb_slots, cb_min_word, cb_max_word, slot_unchanged, windows)?;
+    let mut mismatch = 0i32;
+    if has_rt {
+        for (dst, c) in prefetched[..len].iter_mut().zip(compact.iter()) {
+            let idx = c.cb_idx();
+            let tex_id = match unsafe { *sources.get_unchecked(idx) } {
+                CompactCbSource::Unchanged => c.expected_packed,
+                CompactCbSource::Dram(slice) => {
+                    let raw = u32::from_le(
+                        unsafe { slice.get_unchecked(usize::from(c.rel_off)) }
+                            .load(AtomicOrdering::Relaxed),
+                    ) as i32;
+                    unpack_texture_id(raw)
+                }
+                CompactCbSource::RootTable(rt_slice) => {
+                    let off = usize::from(c.rel_off) * 4;
+                    let raw = unsafe {
+                        i32::from_le_bytes([
+                            *rt_slice.get_unchecked(off),
+                            *rt_slice.get_unchecked(off + 1),
+                            *rt_slice.get_unchecked(off + 2),
+                            *rt_slice.get_unchecked(off + 3),
+                        ])
+                    };
+                    unpack_texture_id(raw)
+                }
+            };
+            *dst = tex_id;
+            mismatch |= tex_id ^ c.expected_packed;
+        }
+    } else if unchanged_mask == 0 {
+        for (dst, c) in prefetched[..len].iter_mut().zip(compact.iter()) {
+            let idx = c.cb_idx();
+            let slice = unsafe { *dram_slices.get_unchecked(idx) };
+            let raw = u32::from_le(
+                unsafe { slice.get_unchecked(usize::from(c.rel_off)) }
+                    .load(AtomicOrdering::Relaxed),
+            ) as i32;
+            let tex_id = unpack_texture_id(raw);
+            *dst = tex_id;
+            mismatch |= tex_id ^ c.expected_packed;
+        }
+    } else {
+        for (dst, c) in prefetched[..len].iter_mut().zip(compact.iter()) {
+            let idx = c.cb_idx();
+            let tex_id = if (unchanged_mask & (1u8 << idx)) != 0 {
+                c.expected_packed
+            } else {
+                let slice = unsafe { *dram_slices.get_unchecked(idx) };
+                let raw = u32::from_le(
+                    unsafe { slice.get_unchecked(usize::from(c.rel_off)) }
+                        .load(AtomicOrdering::Relaxed),
+                ) as i32;
+                unpack_texture_id(raw)
+            };
+            *dst = tex_id;
+            mismatch |= tex_id ^ c.expected_packed;
+        }
+    }
+    Some(mismatch == 0)
+}
+
 /// Early-exit variant of [`match_compact_image_handles_in_window`] for
 /// [`SettledImageStage::handles_match`].
 #[inline]
@@ -8075,6 +8472,71 @@ fn check_compact_image_handles_in_window(
         }
         _ => None,
     }
+}
+
+/// Early-exit multi-CB storage-image variant of
+/// [`match_compact_image_handles_in_windows`] for [`SettledImageStage::handles_match`].
+#[inline]
+fn check_compact_image_handles_in_windows(
+    compact: &[CompactHandleCheck],
+    cb_slots: [i32; SETTLED_CB_SLOTS],
+    cb_min_word: [i32; SETTLED_CB_SLOTS],
+    cb_max_word: [i32; SETTLED_CB_SLOTS],
+    windows: [Option<CbufHostWindow<'_>>; SETTLED_CB_SLOTS],
+) -> Option<bool> {
+    if compact.is_empty() {
+        return None;
+    }
+    let (sources, dram_slices, _, has_rt) = prepare_compact_cb_sources(
+        cb_slots,
+        cb_min_word,
+        cb_max_word,
+        [false; SETTLED_CB_SLOTS],
+        windows,
+    )?;
+    if has_rt {
+        for c in compact {
+            let idx = c.cb_idx();
+            let tex_id = match unsafe { *sources.get_unchecked(idx) } {
+                CompactCbSource::Unchanged => c.expected_packed,
+                CompactCbSource::Dram(slice) => {
+                    let raw = u32::from_le(
+                        unsafe { slice.get_unchecked(usize::from(c.rel_off)) }
+                            .load(AtomicOrdering::Relaxed),
+                    ) as i32;
+                    unpack_texture_id(raw)
+                }
+                CompactCbSource::RootTable(rt_slice) => {
+                    let off = usize::from(c.rel_off) * 4;
+                    let raw = unsafe {
+                        i32::from_le_bytes([
+                            *rt_slice.get_unchecked(off),
+                            *rt_slice.get_unchecked(off + 1),
+                            *rt_slice.get_unchecked(off + 2),
+                            *rt_slice.get_unchecked(off + 3),
+                        ])
+                    };
+                    unpack_texture_id(raw)
+                }
+            };
+            if tex_id != c.expected_packed {
+                return Some(false);
+            }
+        }
+    } else {
+        for c in compact {
+            let idx = c.cb_idx();
+            let slice = unsafe { *dram_slices.get_unchecked(idx) };
+            let raw = u32::from_le(
+                unsafe { slice.get_unchecked(usize::from(c.rel_off)) }
+                    .load(AtomicOrdering::Relaxed),
+            ) as i32;
+            if unpack_texture_id(raw) != c.expected_packed {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
 }
 
 /// Pre-unpacked constant-buffer location and expected packed handle for a
@@ -8186,24 +8648,19 @@ impl SettledHandleCheck {
         last_samp_word: &mut (i32, i32, i32),
     ) -> i32 {
         let read_from = |slot: i32, off: i32| -> i32 {
-            if slot == cb_slots[0] {
-                if let Some(w) = windows[0] {
-                    return w.read_word(off);
+            let mut k = 0usize;
+            while k < SETTLED_CB_SLOTS {
+                let s = cb_slots[k];
+                if s == i32::MIN {
+                    break;
                 }
-            } else if slot == cb_slots[1] {
-                if let Some(w) = windows[1] {
-                    return w.read_word(off);
-                }
-            } else if cb_slots[2] != i32::MIN {
-                if slot == cb_slots[2] {
-                    if let Some(w) = windows[2] {
+                if slot == s {
+                    if let Some(w) = windows[k] {
                         return w.read_word(off);
                     }
-                } else if slot == cb_slots[3] {
-                    if let Some(w) = windows[3] {
-                        return w.read_word(off);
-                    }
+                    break;
                 }
+                k += 1;
             }
             read_cbuf_word.read_word(stage_index, slot, off)
         };
@@ -8250,10 +8707,11 @@ impl SettledHandleCheck {
     }
 }
 
-/// Computes up to 4 distinct CB windows `(cb_slots, min_word, max_word)` when
-/// every entry in `handles` reads from at most 4 constant-buffer slots with
-/// non-negative word offsets (returning `([i32::MIN; 4], [0; 4], [0; 4])`
-/// otherwise).
+/// Computes up to `SETTLED_CB_SLOTS` (8) distinct CB windows
+/// `(cb_slots, min_word, max_word)` when every entry in `handles` reads from
+/// at most `SETTLED_CB_SLOTS` constant-buffer slots with non-negative word
+/// offsets (returning `([i32::MIN; SETTLED_CB_SLOTS], [0; SETTLED_CB_SLOTS],
+/// [0; SETTLED_CB_SLOTS])` otherwise).
 #[inline]
 fn compute_cb_windows(
     handles: &[SettledHandleCheck],
@@ -8327,17 +8785,26 @@ fn compute_cb_windows(
 /// candidates on `active_way` (zero hot-path overhead when diag is off).
 #[cold]
 #[inline(never)]
-fn record_t1_miss_diag(prev: &StageTexturesSource, src: &StageTexturesSource, check_tbo_fdg: bool) {
+fn record_t1_miss_diag(
+    prev: &StageTexturesSource,
+    src: &StageTexturesSource,
+    check_tbo_fdg: bool,
+    check_buf_fdg: bool,
+) {
     if prev.cbuf_bindings.0 != src.cbuf_bindings.0 {
         CTEX_T1_MISS_CB0.fetch_add(1, AtomicOrdering::Relaxed);
     } else if prev.cbuf_bindings.1 != src.cbuf_bindings.1 {
         CTEX_T1_MISS_CB1.fetch_add(1, AtomicOrdering::Relaxed);
     } else if prev.sequence_number != src.sequence_number {
         CTEX_T1_MISS_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    } else if prev.cpu_write_gen != src.cpu_write_gen {
+        CTEX_T1_MISS_CPU.fetch_add(1, AtomicOrdering::Relaxed);
     } else if prev.pool_barrier_gen != src.pool_barrier_gen {
         CTEX_T1_MISS_BAR.fetch_add(1, AtomicOrdering::Relaxed);
     } else if check_tbo_fdg && prev.tbo_fdg != src.tbo_fdg {
         CTEX_T1_MISS_TBO.fetch_add(1, AtomicOrdering::Relaxed);
+    } else if check_buf_fdg && prev.buf_force_dirty_gen != src.buf_force_dirty_gen {
+        CTEX_T1_MISS_BFD.fetch_add(1, AtomicOrdering::Relaxed);
     } else if prev.frame != src.frame {
         CTEX_T1_MISS_FRM.fetch_add(1, AtomicOrdering::Relaxed);
     } else {
@@ -9336,13 +9803,15 @@ struct HandleUboEntry {
 /// - `uid_bloom == 0` (zero guest CB slots, e.g. pure Ampere root-table handles)
 ///   is immune to every `GLOBAL_FDG_UBO` bump.
 /// - When `cur_buf_removal_gen != *removal_gen`, soft-revalidates every tracked
-///   handle UBO via `entry.buffer.upgrade()` checking
-///   `!buf.is_disposed() && buf.force_dirty_gen() == entry.force_dirty_gen` and
-///   advances `*removal_gen = cur_buf_removal_gen` when all remain live and
-///   clean so unrelated buffer removals never cause `t1_miss[ubo]` churn.
-/// - Otherwise probes the lock-free 64-entry `UBO_DIRTY_RING` bloom first,
-///   falling back to per-buffer `Buffer::force_dirty_gen()` and range-disjoint
-///   ring checks on bloom collisions or >64 unrelated UBO dirties.
+///   handle UBO via `entry.buffer.upgrade()` checking `!buf.is_disposed()` and
+///   either `buf.force_dirty_gen() == entry.force_dirty_gen` or a range-disjoint
+///   `ubo_dirty_ring_overlaps_range(...) == Some(false)`, advancing
+///   `*removal_gen = cur_buf_removal_gen` when all remain live and unaffected
+///   so unrelated buffer removals + disjoint inline UBO writes never cause
+///   false-positive `t1_miss[ubo]` churn.
+/// - Otherwise probes the lock-free `UBO_DIRTY_RING` bloom first, falling back
+///   to per-buffer `Buffer::force_dirty_gen()` and range-disjoint ring checks
+///   on bloom collisions or >256 unrelated UBO dirties.
 #[inline]
 fn handle_ubos_tier1_clean(
     prev_ubo_fdg: u64,
@@ -9362,7 +9831,18 @@ fn handle_ubos_tier1_clean(
         let all_alive_and_clean = !handle_ubos.is_empty()
             && handle_ubos.iter().all(|entry| {
                 entry.buffer.upgrade().is_some_and(|buf| {
-                    !buf.is_disposed() && buf.force_dirty_gen() == entry.force_dirty_gen
+                    !buf.is_disposed()
+                        && (buf.force_dirty_gen() == entry.force_dirty_gen
+                            || matches!(
+                                crate::memory::buffer::ubo_dirty_ring_overlaps_range(
+                                    prev_ubo_fdg,
+                                    cur_ubo_fdg,
+                                    buf.uid(),
+                                    entry.pa_start,
+                                    entry.pa_end,
+                                ),
+                                Some(false)
+                            ))
                 })
             });
         if all_alive_and_clean {
@@ -10019,8 +10499,8 @@ struct SettledStage<R: Renderer + 'static> {
     /// Expected packed handles for Tier-2 verification when only constant buffer
     /// bindings / `sequence_number` / `force_dirty_gen` / `frame` advanced.
     handles: Vec<SettledHandleCheck>,
-    /// Compact 8-byte single-CB mirror of `handles` when `cb_slots[1] == i32::MIN`
-    /// and every handle is `CombinedSampler` or `SeparateConstantSamplerHandle`.
+    /// Compact 8-byte mirror of `handles` for `1..=SETTLED_CB_SLOTS` CB slots
+    /// when every handle is `CombinedSampler` or `SeparateConstantSamplerHandle`.
     compact_handles: Vec<CompactHandleCheck>,
     /// Ring-slot raw descriptor checks (empty on stages with no transient ring slots).
     ring_checks: Vec<SettledRingCheck<R>>,
@@ -10055,10 +10535,11 @@ struct SettledStage<R: Renderer + 'static> {
     /// Weak `Buffer` references, `force_dirty_gen` snapshots, and physical byte
     /// spans backing this stage's handle CB slots (zero VRAM pinning).
     handle_ubos: Vec<HandleUboEntry>,
-    /// 4-bit mask of which `cb_slots[0..4]` are covered by `handle_ubos`
-    /// (`0b1111` = full stage, subset = static CB slots only, `0` = untracked).
+    /// 8-bit mask of which `cb_slots[0..SETTLED_CB_SLOTS]` are covered by
+    /// `handle_ubos` (`0xFF` = full stage, subset = static CB slots only, `0` = untracked).
     handle_ubo_cb_mask: u8,
-    /// Up to 4 distinct CB slots shared by all entries in `handles` (`i32::MIN` = unused).
+    /// Up to `SETTLED_CB_SLOTS` (8) distinct CB slots shared by all entries in
+    /// `handles` (`i32::MIN` = unused).
     cb_slots: [i32; SETTLED_CB_SLOTS],
     /// Inclusive min/max 32-bit word offset read from each slot in `cb_slots`.
     cb_min_word: [i32; SETTLED_CB_SLOTS],
@@ -10262,6 +10743,17 @@ impl<R: Renderer + 'static> SettledStage<R> {
                     any_window |= windows[k].is_some();
                 }
                 if any_window {
+                    if self.compact_handles.len() == self.handles.len() {
+                        if let Some(matched) = check_compact_handles_in_windows(
+                            &self.compact_handles,
+                            self.cb_slots,
+                            self.cb_min_word,
+                            self.cb_max_word,
+                            windows,
+                        ) {
+                            return matched;
+                        }
+                    }
                     for h in &self.handles {
                         if h.read_packed_from_windows(
                             stage_index,
@@ -10835,8 +11327,8 @@ impl<R: Renderer + 'static> SettledStage<R> {
         build_compact_handles(
             &self.handles,
             cb_slots,
-            cb_min_word[0],
-            cb_max_word[0],
+            cb_min_word,
+            cb_max_word,
             &mut self.compact_handles,
         );
         self.cb_slot_gens = [u64::MAX; SETTLED_CB_SLOTS];
@@ -11465,6 +11957,19 @@ impl<R: Renderer + 'static> SettledStageCache<R> {
     }
 
     #[inline]
+    fn any_dram_cb_slot_dynamic(&self, cb_slots: [i32; SETTLED_CB_SLOTS]) -> bool {
+        let mut m = cb_slots_dram_mask(cb_slots);
+        while m != 0 {
+            let k = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if self.is_cb_slot_dynamic(cb_slots[k]) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
     fn all_dram_cb_slots_dynamic(&self, cb_slots: [i32; SETTLED_CB_SLOTS]) -> bool {
         if cb_slots[1] == i32::MIN {
             return true;
@@ -11485,9 +11990,9 @@ impl<R: Renderer + 'static> SettledStageCache<R> {
     }
 
     /// Updates per-CB-slot dynamic streaks for `cb_slots` (given their freshly
-    /// sampled `cb_slot_gens`) and returns the 4-bit mask of static DRAM CB
-    /// slots across `cb_slots[0..4]` (preserving static DRAM tracking even when
-    /// `dram_count == 1`, e.g. `[DRAM, RootTable]`).
+    /// sampled `cb_slot_gens`) and returns the 8-bit mask of static DRAM CB
+    /// slots across `cb_slots[0..SETTLED_CB_SLOTS]` (preserving static DRAM
+    /// tracking even when `dram_count == 1`, e.g. `[DRAM, RootTable]`).
     #[inline]
     fn update_static_dram_cb_mask(
         &mut self,
@@ -12374,26 +12879,74 @@ impl<R: Renderer + 'static> SettledStageCache<R> {
                             }
                         }
                     }
-                    if self.is_dynamic_cbuf()
-                        && prev.cbuf_bindings.0 != src.cbuf_bindings.0
-                        && self.ways[aw].handle_ubo_cb_mask == 0
-                        && self.ways[aw].handle_ubo_uid_bloom == u64::MAX
-                        && self.all_dram_cb_slots_dynamic(self.ways[aw].cb_slots)
+                    if prev.cbuf_bindings.0 != src.cbuf_bindings.0
+                        && (self.is_dynamic_cbuf()
+                            || self.any_dram_cb_slot_dynamic(self.ways[aw].cb_slots))
                     {
-                        // Fast dynamic-CB branch (single DRAM CB,
-                        // `[DynamicDRAM, AMPERE_ROOT_TABLE_SLOT]`, or multi-dynamic
-                        // DRAM CBs with zero static slots): jump straight to
-                        // `active_tier2_candidate` without evaluating futile
-                        // `tier1_base_matches_ignoring_dirty_gen` or
-                        // `cb_slots_dram_mask` loops.
+                        // Fast dynamic-CB branch covering both pure-dynamic and
+                        // mixed `(static + dynamic)` CB stages: skips wasted
+                        // `tier1_base_matches_ignoring_dirty_gen`,
+                        // `handle_ubos_tier1_clean` (`Weak::upgrade`), and
+                        // `can_promote_t1` work and jumps straight into Tier-2
+                        // window handle matching.
                         let dirty_clean =
                             prev.dirty_gen == src.dirty_gen || self.ways[aw].buckets_clean();
                         if dirty_clean
                             && prev.non_cbuf_matches_ignoring_dirty_gen(src, pool_has_volatile)
                         {
+                            let cb_slots = self.ways[aw].cb_slots;
                             let mut slot_unchanged = [false; SETTLED_CB_SLOTS];
-                            if self.ways[aw].cb_slots[1] != i32::MIN {
-                                let cb_slots = self.ways[aw].cb_slots;
+                            let can_skip_cbuf_refresh;
+                            if self.all_dram_cb_slots_dynamic(cb_slots) {
+                                if cb_slots[1] != i32::MIN
+                                    || cb_slots[0] == crate::constants::AMPERE_ROOT_TABLE_SLOT
+                                {
+                                    for k in 0..SETTLED_CB_SLOTS {
+                                        let slot = cb_slots[k];
+                                        if slot == i32::MIN {
+                                            break;
+                                        }
+                                        if slot == crate::constants::AMPERE_ROOT_TABLE_SLOT {
+                                            slot_unchanged[k] =
+                                                prev.cbuf_bindings.1 == src.cbuf_bindings.1;
+                                            break;
+                                        }
+                                    }
+                                }
+                                can_skip_cbuf_refresh = self.ways[aw].handle_ubo_cb_mask == 0
+                                    && self.ways[aw].handle_ubo_uid_bloom == u64::MAX;
+                            } else {
+                                // Mixed `(static + dynamic)` CB stage: only skip
+                                // static CB slots when pure-integer + lock-free
+                                // bloom checks prove them untouched; otherwise
+                                // leave `slot_unchanged[k] = false` so Tier-2
+                                // reads live handle words directly from windows.
+                                let cb_slot_gens = self.ways[aw].cb_slot_gens;
+                                let ubo_cb_mask = self.ways[aw].handle_ubo_cb_mask;
+                                let uid_bloom = self.ways[aw].handle_ubo_uid_bloom;
+                                let rem_same =
+                                    self.ways[aw].handle_ubo_removal_gen == cur_buf_removal_gen;
+                                let base_dram_clean = prev.pool_barrier_gen == src.pool_barrier_gen
+                                    && prev.tbo_fdg == src.tbo_fdg
+                                    && prev.cpu_write_gen == src.cpu_write_gen
+                                    && prev.sequence_number == src.sequence_number;
+                                let ubo_bloom_clean = prev.ubo_fdg == src.ubo_fdg
+                                    || (ubo_cb_mask != 0
+                                        && uid_bloom != 0
+                                        && uid_bloom != u64::MAX
+                                        && rem_same
+                                        && crate::memory::buffer::ubo_dirty_uid_bloom_since(
+                                            prev.ubo_fdg,
+                                            src.ubo_fdg,
+                                        )
+                                        .is_some_and(|dirty_bloom| (dirty_bloom & uid_bloom) == 0));
+                                let global_ubos_clean = base_dram_clean
+                                    && prev.ubo_fdg == src.ubo_fdg
+                                    && prev.buf_force_dirty_gen == src.buf_force_dirty_gen;
+                                let tracked_cheap_clean = base_dram_clean && ubo_bloom_clean;
+                                let mut any_tracked_dram = false;
+                                let mut all_tracked_unchanged = true;
+                                let mut all_untracked_dynamic = true;
                                 for k in 0..SETTLED_CB_SLOTS {
                                     let slot = cb_slots[k];
                                     if slot == i32::MIN {
@@ -12402,22 +12955,49 @@ impl<R: Renderer + 'static> SettledStageCache<R> {
                                     if slot == crate::constants::AMPERE_ROOT_TABLE_SLOT {
                                         slot_unchanged[k] =
                                             prev.cbuf_bindings.1 == src.cbuf_bindings.1;
-                                        break;
+                                        continue;
+                                    }
+                                    let slot_covered = (ubo_cb_mask & (1u8 << k)) != 0;
+                                    let slot_dyn = self.is_cb_slot_dynamic(slot);
+                                    if !slot_dyn
+                                        && cb_slot_gens[k] != u64::MAX
+                                        && ((slot_covered && tracked_cheap_clean)
+                                            || global_ubos_clean)
+                                        && read_cbuf_word.cb_slot_generation(stage_index, slot)
+                                            == Some(cb_slot_gens[k])
+                                    {
+                                        slot_unchanged[k] = true;
+                                    }
+                                    if slot_covered {
+                                        any_tracked_dram = true;
+                                        all_tracked_unchanged &= slot_unchanged[k];
+                                    } else {
+                                        all_untracked_dynamic &= slot_dyn;
                                     }
                                 }
+                                can_skip_cbuf_refresh = tracked_cheap_clean
+                                    && rem_same
+                                    && uid_bloom != 0
+                                    && uid_bloom != u64::MAX
+                                    && any_tracked_dram
+                                    && all_tracked_unchanged
+                                    && all_untracked_dynamic;
                             }
                             if ctex_diag_enabled() {
                                 record_t1_miss_diag(
                                     &prev,
                                     src,
-                                    self.ways[aw].handle_ubo_uid_bloom != 0,
+                                    self.ways[aw].handle_ubo_uid_bloom != 0
+                                        || !self.ways[aw].bound_buffers.is_empty(),
+                                    false,
                                 );
                             }
-                            active_tier2_candidate = Some((aw, slot_unchanged, false, false, true));
+                            active_tier2_candidate =
+                                Some((aw, slot_unchanged, false, false, can_skip_cbuf_refresh));
                         }
                     } else {
                         let has_buffers = !self.ways[aw].bound_buffers.is_empty();
-                        let check_tbo_fdg = self.ways[aw].handle_ubo_uid_bloom != 0;
+                        let check_tbo_fdg = self.ways[aw].handle_ubo_uid_bloom != 0 || has_buffers;
                         let full_ubos_tracked = self.ways[aw].handle_ubo_cb_mask
                             == SETTLED_ALL_CB_MASK
                             || self.ways[aw].handle_ubo_uid_bloom == 0;
@@ -12428,7 +13008,7 @@ impl<R: Renderer + 'static> SettledStageCache<R> {
                                 src,
                                 pool_has_volatile,
                                 check_tbo_fdg,
-                                has_buffers,
+                                false,
                             )
                             && (prev.ubo_fdg == src.ubo_fdg
                                 || (full_ubos_tracked && {
@@ -12516,7 +13096,7 @@ impl<R: Renderer + 'static> SettledStageCache<R> {
                                     }
                                 }
                                 if ctex_diag_enabled() {
-                                    record_t1_miss_diag(&prev, src, check_tbo_fdg);
+                                    record_t1_miss_diag(&prev, src, check_tbo_fdg, false);
                                 }
                                 can_skip_cbuf_refresh =
                                     self.ways[aw].handle_ubo_uid_bloom == u64::MAX;
@@ -12581,10 +13161,7 @@ impl<R: Renderer + 'static> SettledStageCache<R> {
                                 }
                                 let can_promote_t1 = all_slots_unchanged
                                     && prev.pool_barrier_gen == src.pool_barrier_gen
-                                    && (!has_buffers
-                                        || (seq_same
-                                            && prev.buf_force_dirty_gen
-                                                == src.buf_force_dirty_gen));
+                                    && (!has_buffers || (seq_same && prev.tbo_fdg == src.tbo_fdg));
                                 if can_promote_t1
                                     && settled_bufs_stable(&mut self.ways[aw].bound_buffers)
                                     && self.ways[aw].ring_checks_match(texture_pool.as_deref())
@@ -12646,7 +13223,7 @@ impl<R: Renderer + 'static> SettledStageCache<R> {
                                             == cur_buf_removal_gen;
                                 }
                                 if ctex_diag_enabled() {
-                                    record_t1_miss_diag(&prev, src, check_tbo_fdg);
+                                    record_t1_miss_diag(&prev, src, check_tbo_fdg, false);
                                 }
                                 active_tier2_candidate = Some((
                                     aw,
@@ -12788,30 +13365,28 @@ impl<R: Renderer + 'static> SettledStageCache<R> {
                             }
                         }
                     } else if any_unchanged || any_window {
-                        for (i, h) in self.ways[aw].handles.iter().enumerate() {
-                            let packed = if h.uses_only_unchanged_cb_slots(cb_slots, slot_unchanged)
-                            {
-                                h.expected_packed
-                            } else {
-                                h.read_packed_from_windows(
-                                    stage_index,
-                                    cb_slots,
-                                    windows,
-                                    read_cbuf_word,
-                                    &mut last_samp_word,
-                                )
-                            };
-                            prefetched[i] = packed;
-                            if packed != h.expected_packed {
-                                all_match = false;
-                                for (j, rem_h) in self.ways[aw].handles[i + 1..].iter().enumerate()
-                                {
-                                    prefetched[i + 1 + j] = if rem_h
-                                        .uses_only_unchanged_cb_slots(cb_slots, slot_unchanged)
-                                    {
-                                        rem_h.expected_packed
+                        let compact_match = if self.ways[aw].compact_handles.len() == handle_len {
+                            match_compact_handles_in_windows(
+                                &self.ways[aw].compact_handles,
+                                cb_slots,
+                                cb_min_word,
+                                cb_max_word,
+                                slot_unchanged,
+                                windows,
+                                prefetched,
+                            )
+                        } else {
+                            None
+                        };
+                        if let Some(matched) = compact_match {
+                            all_match = matched;
+                        } else {
+                            for (i, h) in self.ways[aw].handles.iter().enumerate() {
+                                let packed =
+                                    if h.uses_only_unchanged_cb_slots(cb_slots, slot_unchanged) {
+                                        h.expected_packed
                                     } else {
-                                        rem_h.read_packed_from_windows(
+                                        h.read_packed_from_windows(
                                             stage_index,
                                             cb_slots,
                                             windows,
@@ -12819,8 +13394,28 @@ impl<R: Renderer + 'static> SettledStageCache<R> {
                                             &mut last_samp_word,
                                         )
                                     };
+                                prefetched[i] = packed;
+                                if packed != h.expected_packed {
+                                    all_match = false;
+                                    for (j, rem_h) in
+                                        self.ways[aw].handles[i + 1..].iter().enumerate()
+                                    {
+                                        prefetched[i + 1 + j] = if rem_h
+                                            .uses_only_unchanged_cb_slots(cb_slots, slot_unchanged)
+                                        {
+                                            rem_h.expected_packed
+                                        } else {
+                                            rem_h.read_packed_from_windows(
+                                                stage_index,
+                                                cb_slots,
+                                                windows,
+                                                read_cbuf_word,
+                                                &mut last_samp_word,
+                                            )
+                                        };
+                                    }
+                                    break;
                                 }
-                                break;
                             }
                         }
                     } else {
@@ -13390,8 +13985,8 @@ struct SettledImageStage<R: Renderer + 'static> {
     expected_packed_len: u8,
     /// Expected unpacked texture IDs for Tier-2 verification.
     handles: Vec<SettledHandleCheck>,
-    /// Compact 8-byte single-CB mirror of `handles` when `cb_slots[1] == i32::MIN`
-    /// and every handle is `CombinedSampler` or `SeparateConstantSamplerHandle`.
+    /// Compact 8-byte mirror of `handles` for `1..=SETTLED_CB_SLOTS` CB slots
+    /// when every handle is `CombinedSampler` or `SeparateConstantSamplerHandle`.
     compact_handles: Vec<CompactHandleCheck>,
     /// Texture-pool IDs of storage-image slots that resolved empty on record.
     empty_tex_ids: Vec<i32>,
@@ -13417,9 +14012,11 @@ struct SettledImageStage<R: Renderer + 'static> {
     /// Weak `Buffer` references, `force_dirty_gen` snapshots, and physical byte
     /// spans for handle CBs.
     handle_ubos: Vec<HandleUboEntry>,
-    /// 4-bit mask of which `cb_slots[0..4]` are covered by `handle_ubos`.
+    /// 8-bit mask of which `cb_slots[0..SETTLED_CB_SLOTS]` are covered by
+    /// `handle_ubos`.
     handle_ubo_cb_mask: u8,
-    /// Up to 4 distinct CB slots shared by all entries in `handles` (`i32::MIN` = unused).
+    /// Up to `SETTLED_CB_SLOTS` (8) distinct CB slots shared by all entries in
+    /// `handles` (`i32::MIN` = unused).
     cb_slots: [i32; SETTLED_CB_SLOTS],
     /// Inclusive min/max 32-bit word offset read from each slot in `cb_slots`.
     cb_min_word: [i32; SETTLED_CB_SLOTS],
@@ -13619,6 +14216,17 @@ impl<R: Renderer + 'static> SettledImageStage<R> {
                     any_window |= windows[k].is_some();
                 }
                 if any_window {
+                    if self.compact_handles.len() == self.handles.len() {
+                        if let Some(matched) = check_compact_image_handles_in_windows(
+                            &self.compact_handles,
+                            self.cb_slots,
+                            self.cb_min_word,
+                            self.cb_max_word,
+                            windows,
+                        ) {
+                            return matched;
+                        }
+                    }
                     for h in &self.handles {
                         if unpack_texture_id(h.read_packed_from_windows(
                             stage_index,
@@ -14137,8 +14745,8 @@ impl<R: Renderer + 'static> SettledImageStage<R> {
         build_compact_handles(
             &self.handles,
             cb_slots,
-            cb_min_word[0],
-            cb_max_word[0],
+            cb_min_word,
+            cb_max_word,
             &mut self.compact_handles,
         );
         self.cb_slot_gens = [u64::MAX; SETTLED_CB_SLOTS];
@@ -14292,6 +14900,19 @@ impl<R: Renderer + 'static> SettledImageStageCache<R> {
     }
 
     #[inline]
+    fn any_dram_cb_slot_dynamic(&self, cb_slots: [i32; SETTLED_CB_SLOTS]) -> bool {
+        let mut m = cb_slots_dram_mask(cb_slots);
+        while m != 0 {
+            let k = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if self.is_cb_slot_dynamic(cb_slots[k]) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
     fn all_dram_cb_slots_dynamic(&self, cb_slots: [i32; SETTLED_CB_SLOTS]) -> bool {
         if cb_slots[1] == i32::MIN {
             return true;
@@ -14312,8 +14933,8 @@ impl<R: Renderer + 'static> SettledImageStageCache<R> {
     }
 
     /// Updates per-CB-slot dynamic streaks for `cb_slots` (given their freshly
-    /// sampled `cb_slot_gens`) and returns the 4-bit mask of static DRAM CB
-    /// slots across `cb_slots[0..4]`.
+    /// sampled `cb_slot_gens`) and returns the 8-bit mask of static DRAM CB
+    /// slots across `cb_slots[0..SETTLED_CB_SLOTS]`.
     #[inline]
     fn update_static_dram_cb_mask(
         &mut self,
@@ -14974,16 +15595,59 @@ impl<R: Renderer + 'static> SettledImageStageCache<R> {
             let aw = usize::from(self.active_way);
             if self.way_hashes[aw] == target_hash && self.ways[aw].host_bound {
                 if let Some(prev) = self.ways[aw].source {
-                    if self.is_dynamic_cbuf()
-                        && prev.cbuf_bindings.0 != src.cbuf_bindings.0
-                        && self.ways[aw].handle_ubo_cb_mask == 0
-                        && self.ways[aw].handle_ubo_uid_bloom == u64::MAX
-                        && self.all_dram_cb_slots_dynamic(self.ways[aw].cb_slots)
+                    if prev.cbuf_bindings.0 != src.cbuf_bindings.0
+                        && (self.is_dynamic_cbuf()
+                            || self.any_dram_cb_slot_dynamic(self.ways[aw].cb_slots))
                     {
                         if prev.non_cbuf_matches_ignoring_dirty_gen(src, pool_has_volatile) {
+                            let cb_slots = self.ways[aw].cb_slots;
                             let mut slot_unchanged = [false; SETTLED_CB_SLOTS];
-                            if self.ways[aw].cb_slots[1] != i32::MIN {
-                                let cb_slots = self.ways[aw].cb_slots;
+                            let can_skip_cbuf_refresh;
+                            if self.all_dram_cb_slots_dynamic(cb_slots) {
+                                if cb_slots[1] != i32::MIN
+                                    || cb_slots[0] == crate::constants::AMPERE_ROOT_TABLE_SLOT
+                                {
+                                    for k in 0..SETTLED_CB_SLOTS {
+                                        let slot = cb_slots[k];
+                                        if slot == i32::MIN {
+                                            break;
+                                        }
+                                        if slot == crate::constants::AMPERE_ROOT_TABLE_SLOT {
+                                            slot_unchanged[k] =
+                                                prev.cbuf_bindings.1 == src.cbuf_bindings.1;
+                                            break;
+                                        }
+                                    }
+                                }
+                                can_skip_cbuf_refresh = self.ways[aw].handle_ubo_cb_mask == 0
+                                    && self.ways[aw].handle_ubo_uid_bloom == u64::MAX;
+                            } else {
+                                let cb_slot_gens = self.ways[aw].cb_slot_gens;
+                                let ubo_cb_mask = self.ways[aw].handle_ubo_cb_mask;
+                                let uid_bloom = self.ways[aw].handle_ubo_uid_bloom;
+                                let rem_same =
+                                    self.ways[aw].handle_ubo_removal_gen == cur_buf_removal_gen;
+                                let base_dram_clean = prev.pool_barrier_gen == src.pool_barrier_gen
+                                    && prev.tbo_fdg == src.tbo_fdg
+                                    && prev.cpu_write_gen == src.cpu_write_gen
+                                    && prev.sequence_number == src.sequence_number;
+                                let ubo_bloom_clean = prev.ubo_fdg == src.ubo_fdg
+                                    || (ubo_cb_mask != 0
+                                        && uid_bloom != 0
+                                        && uid_bloom != u64::MAX
+                                        && rem_same
+                                        && crate::memory::buffer::ubo_dirty_uid_bloom_since(
+                                            prev.ubo_fdg,
+                                            src.ubo_fdg,
+                                        )
+                                        .is_some_and(|dirty_bloom| (dirty_bloom & uid_bloom) == 0));
+                                let global_ubos_clean = base_dram_clean
+                                    && prev.ubo_fdg == src.ubo_fdg
+                                    && prev.buf_force_dirty_gen == src.buf_force_dirty_gen;
+                                let tracked_cheap_clean = base_dram_clean && ubo_bloom_clean;
+                                let mut any_tracked_dram = false;
+                                let mut all_tracked_unchanged = true;
+                                let mut all_untracked_dynamic = true;
                                 for k in 0..SETTLED_CB_SLOTS {
                                     let slot = cb_slots[k];
                                     if slot == i32::MIN {
@@ -14992,20 +15656,44 @@ impl<R: Renderer + 'static> SettledImageStageCache<R> {
                                     if slot == crate::constants::AMPERE_ROOT_TABLE_SLOT {
                                         slot_unchanged[k] =
                                             prev.cbuf_bindings.1 == src.cbuf_bindings.1;
-                                        break;
+                                        continue;
+                                    }
+                                    let slot_covered = (ubo_cb_mask & (1u8 << k)) != 0;
+                                    let slot_dyn = self.is_cb_slot_dynamic(slot);
+                                    if !slot_dyn
+                                        && cb_slot_gens[k] != u64::MAX
+                                        && ((slot_covered && tracked_cheap_clean)
+                                            || global_ubos_clean)
+                                        && read_cbuf_word.cb_slot_generation(stage_index, slot)
+                                            == Some(cb_slot_gens[k])
+                                    {
+                                        slot_unchanged[k] = true;
+                                    }
+                                    if slot_covered {
+                                        any_tracked_dram = true;
+                                        all_tracked_unchanged &= slot_unchanged[k];
+                                    } else {
+                                        all_untracked_dynamic &= slot_dyn;
                                     }
                                 }
+                                can_skip_cbuf_refresh = tracked_cheap_clean
+                                    && rem_same
+                                    && uid_bloom != 0
+                                    && uid_bloom != u64::MAX
+                                    && any_tracked_dram
+                                    && all_tracked_unchanged
+                                    && all_untracked_dynamic;
                             }
-                            active_tier2_candidate = Some((aw, slot_unchanged, false, false, true));
+                            active_tier2_candidate =
+                                Some((aw, slot_unchanged, false, false, can_skip_cbuf_refresh));
                         }
                     } else {
                         let has_buffers = !self.ways[aw].bound_buffers.is_empty();
-                        let check_tbo_fdg = self.ways[aw].handle_ubo_uid_bloom != 0;
+                        let check_tbo_fdg = self.ways[aw].handle_ubo_uid_bloom != 0 || has_buffers;
                         let full_ubos_tracked = self.ways[aw].handle_ubo_cb_mask
                             == SETTLED_ALL_CB_MASK
                             || self.ways[aw].handle_ubo_uid_bloom == 0;
-                        let check_buf_fdg = has_buffers
-                            || !full_ubos_tracked
+                        let check_buf_fdg = !full_ubos_tracked
                             || self.ways[aw].handle_ubo_uid_bloom == u64::MAX
                             || cur_buf_removal_gen != self.ways[aw].handle_ubo_removal_gen;
                         if prev.tier1_base_matches_ignoring_dirty_gen(
@@ -15157,10 +15845,7 @@ impl<R: Renderer + 'static> SettledImageStageCache<R> {
                                 }
                                 let can_promote_t1 = all_slots_unchanged
                                     && prev.pool_barrier_gen == src.pool_barrier_gen
-                                    && (!has_buffers
-                                        || (seq_same
-                                            && prev.buf_force_dirty_gen
-                                                == src.buf_force_dirty_gen));
+                                    && (!has_buffers || (seq_same && prev.tbo_fdg == src.tbo_fdg));
                                 if can_promote_t1
                                     && settled_img_bufs_stable(&mut self.ways[aw].bound_buffers)
                                     && self.ways[aw].ring_checks_match(texture_pool)
@@ -15371,30 +16056,28 @@ impl<R: Renderer + 'static> SettledImageStageCache<R> {
                             }
                         }
                     } else if any_unchanged || any_window {
-                        for (i, h) in self.ways[aw].handles.iter().enumerate() {
-                            let packed = if h.uses_only_unchanged_cb_slots(cb_slots, slot_unchanged)
-                            {
-                                h.expected_packed
-                            } else {
-                                unpack_texture_id(h.read_packed_from_windows(
-                                    stage_index,
-                                    cb_slots,
-                                    windows,
-                                    read_cbuf_word,
-                                    &mut last_samp_word,
-                                ))
-                            };
-                            prefetched[i] = packed;
-                            if packed != h.expected_packed {
-                                all_match = false;
-                                for (j, rem_h) in self.ways[aw].handles[i + 1..].iter().enumerate()
-                                {
-                                    prefetched[i + 1 + j] = if rem_h
-                                        .uses_only_unchanged_cb_slots(cb_slots, slot_unchanged)
-                                    {
-                                        rem_h.expected_packed
+                        let compact_match = if self.ways[aw].compact_handles.len() == handle_len {
+                            match_compact_image_handles_in_windows(
+                                &self.ways[aw].compact_handles,
+                                cb_slots,
+                                cb_min_word,
+                                cb_max_word,
+                                slot_unchanged,
+                                windows,
+                                prefetched,
+                            )
+                        } else {
+                            None
+                        };
+                        if let Some(matched) = compact_match {
+                            all_match = matched;
+                        } else {
+                            for (i, h) in self.ways[aw].handles.iter().enumerate() {
+                                let packed =
+                                    if h.uses_only_unchanged_cb_slots(cb_slots, slot_unchanged) {
+                                        h.expected_packed
                                     } else {
-                                        unpack_texture_id(rem_h.read_packed_from_windows(
+                                        unpack_texture_id(h.read_packed_from_windows(
                                             stage_index,
                                             cb_slots,
                                             windows,
@@ -15402,8 +16085,28 @@ impl<R: Renderer + 'static> SettledImageStageCache<R> {
                                             &mut last_samp_word,
                                         ))
                                     };
+                                prefetched[i] = packed;
+                                if packed != h.expected_packed {
+                                    all_match = false;
+                                    for (j, rem_h) in
+                                        self.ways[aw].handles[i + 1..].iter().enumerate()
+                                    {
+                                        prefetched[i + 1 + j] = if rem_h
+                                            .uses_only_unchanged_cb_slots(cb_slots, slot_unchanged)
+                                        {
+                                            rem_h.expected_packed
+                                        } else {
+                                            unpack_texture_id(rem_h.read_packed_from_windows(
+                                                stage_index,
+                                                cb_slots,
+                                                windows,
+                                                read_cbuf_word,
+                                                &mut last_samp_word,
+                                            ))
+                                        };
+                                    }
+                                    break;
                                 }
-                                break;
                             }
                         }
                     } else {
@@ -17419,8 +18122,8 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
         );
         self.clear_host_bound_tex();
         self.clear_host_bound_img();
-        self.bound_texture_arrays.0.clear();
-        self.bound_image_arrays.0.clear();
+        self.bound_texture_arrays.clear();
+        self.bound_image_arrays.clear();
         for stage_cache in &mut self.cached_single_textures {
             for slot_cache in stage_cache {
                 slot_cache.deactivate();
@@ -17450,8 +18153,8 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
         );
         self.clear_host_bound_tex();
         self.clear_host_bound_img();
-        self.bound_texture_arrays.0.clear();
-        self.bound_image_arrays.0.clear();
+        self.bound_texture_arrays.clear();
+        self.bound_image_arrays.clear();
         for stage_cache in &mut self.cached_single_textures {
             stage_cache.clear();
         }
@@ -19091,9 +19794,6 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                                 tex.synchronize_memory();
                                                 all_synced_clean &= !tex.needs_synchronize();
                                             }
-                                            if !bound_tex_arrays.0.is_empty() {
-                                                bound_tex_arrays.replace_slot(stage, b.binding);
-                                            }
                                         } else {
                                             bufs_all_present = false;
                                             if needs_sync {
@@ -19123,12 +19823,21 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                     |binding| pipeline.unbind_texture(stage, binding),
                                 );
                                 all_bound &= bufs_all_present;
-                                if !bound_tex_arrays.0.is_empty() {
+                                if changed_mask != 0 && bound_tex_arrays.has_slot_arrays() {
                                     for s in &entry.bound_slots {
-                                        bound_tex_arrays.replace_slot(stage, s.binding);
+                                        if (changed_mask & slot_bit_for(s.binding)) != 0 {
+                                            bound_tex_arrays.replace_slot(stage, s.binding);
+                                        }
+                                    }
+                                    for b in &entry.bound_buffers {
+                                        if (changed_mask & slot_bit_for(b.binding)) != 0 {
+                                            bound_tex_arrays.replace_slot(stage, b.binding);
+                                        }
                                     }
                                     for &(binding, _) in &entry.empty_bindings {
-                                        bound_tex_arrays.replace_slot(stage, binding);
+                                        if (changed_mask & slot_bit_for(binding)) != 0 {
+                                            bound_tex_arrays.replace_slot(stage, binding);
+                                        }
                                     }
                                 }
                                 if !entry.bound_buffers.is_empty() && all_bound {
@@ -25721,7 +26430,6 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                     } else {
                                         0
                                     };
-                                    bound_img_arrays.replace_slot(stage, s.binding);
                                     let slot_idx = usize::try_from(s.binding)
                                         .ok()
                                         .filter(|&b| b < SINGLE_SLOT_COUNT);
@@ -25750,6 +26458,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                             all_bound = false;
                                             continue;
                                         };
+                                        bound_img_arrays.replace_slot(stage, s.binding);
                                         changed_mask |= slot_bit_for(s.binding);
                                         let ok = if let Some(host) =
                                             tex.try_target_host_guard(s.target, s.fmt_override)
@@ -25818,7 +26527,6 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                 }
                                 scratch_settled_tex.clear();
                                 for b in &entry.bound_buffers {
-                                    bound_img_arrays.replace_slot(stage, b.binding);
                                     let slot_idx = usize::try_from(b.binding)
                                         .ok()
                                         .filter(|&s| s < SINGLE_SLOT_COUNT);
@@ -25839,6 +26547,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                             all_bound = false;
                                             continue;
                                         };
+                                        bound_img_arrays.replace_slot(stage, b.binding);
                                         changed_mask |= slot_bit_for(b.binding);
                                         let ok = if let Some(host) =
                                             tex.try_target_host_guard(b.target, None)
@@ -41681,11 +42390,29 @@ pub(crate) mod tests {
         let aw = usize::from(mgr.settled_stages[5].active_way);
         assert_eq!(
             mgr.settled_stages[5].ways[aw].cb_slots,
-            [0, 1, i32::MIN, i32::MIN]
+            [
+                0,
+                1,
+                i32::MIN,
+                i32::MIN,
+                i32::MIN,
+                i32::MIN,
+                i32::MIN,
+                i32::MIN
+            ]
         );
         assert_eq!(
             mgr.settled_stages[5].ways[aw].cb_slot_gens,
-            [1, 1, u64::MAX, u64::MAX]
+            [
+                1,
+                1,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX
+            ]
         );
 
         // Bump ONLY CB 1 generation + bindings stamp while keeping CB 0 unchanged
@@ -41731,7 +42458,16 @@ pub(crate) mod tests {
         );
         assert_eq!(
             mgr.settled_stages[5].ways[aw].cb_slot_gens,
-            [1, 2, u64::MAX, u64::MAX]
+            [
+                1,
+                2,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX
+            ]
         );
 
         // Mutate CB 1 word 2 to `h3` and bump CB 1 gen again while CB 0 stays unchanged:
@@ -41965,7 +42701,7 @@ pub(crate) mod tests {
     fn settled_four_cb_slots_window_and_unchanged_slot_filtering() {
         use super::{SETTLED_CB_SLOTS, SettledHandleCheck, TextureHandleType, compute_cb_windows};
 
-        const { assert!(SETTLED_CB_SLOTS == 4) };
+        const { assert!(SETTLED_CB_SLOTS == 8) };
 
         let make_check = |slot: i32, off: i32, packed: i32| SettledHandleCheck {
             tex_slot: slot,
@@ -41985,22 +42721,37 @@ pub(crate) mod tests {
             make_check(2, 3, 15),
         ];
         let (slots, min_w, max_w) = compute_cb_windows(&handles_4);
-        assert_eq!(slots, [0, 1, 2, 3]);
-        assert_eq!(min_w, [1, 2, 3, 4]);
-        assert_eq!(max_w, [5, 2, 7, 4]);
-        assert!(handles_4[0].uses_only_unchanged_cb_slots(slots, [true, false, false, false]));
-        assert!(handles_4[3].uses_only_unchanged_cb_slots(slots, [false, false, false, true]));
-        assert!(!handles_4[2].uses_only_unchanged_cb_slots(slots, [true, true, false, true]));
+        assert_eq!(slots, [0, 1, 2, 3, i32::MIN, i32::MIN, i32::MIN, i32::MIN]);
+        assert_eq!(min_w, [1, 2, 3, 4, 0, 0, 0, 0]);
+        assert_eq!(max_w, [5, 2, 7, 4, 0, 0, 0, 0]);
+        assert!(handles_4[0].uses_only_unchanged_cb_slots(
+            slots,
+            [true, false, false, false, false, false, false, false]
+        ));
+        assert!(handles_4[3].uses_only_unchanged_cb_slots(
+            slots,
+            [false, false, false, true, false, false, false, false]
+        ));
+        assert!(!handles_4[2].uses_only_unchanged_cb_slots(
+            slots,
+            [true, true, false, true, false, false, false, false]
+        ));
 
-        // 5 distinct CB slots exceed `SETTLED_CB_SLOTS = 4` and cleanly fall back.
-        let handles_5 = [
-            make_check(0, 1, 1),
-            make_check(1, 1, 2),
-            make_check(2, 1, 3),
-            make_check(3, 1, 4),
-            make_check(4, 1, 5),
-        ];
-        assert_eq!(compute_cb_windows(&handles_5).0, [i32::MIN; 4]);
+        // 8 distinct CB slots fit within `SETTLED_CB_SLOTS = 8`.
+        let handles_8: [SettledHandleCheck; 8] =
+            std::array::from_fn(|i| make_check(i as i32, (i as i32) + 1, (i as i32) + 100));
+        let (slots8, min8, max8) = compute_cb_windows(&handles_8);
+        assert_eq!(slots8, [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(min8, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(max8, [1, 2, 3, 4, 5, 6, 7, 8]);
+
+        // 9 distinct CB slots exceed `SETTLED_CB_SLOTS = 8` and cleanly fall back.
+        let handles_9: [SettledHandleCheck; 9] =
+            std::array::from_fn(|i| make_check(i as i32, 1, (i as i32) + 1));
+        assert_eq!(
+            compute_cb_windows(&handles_9).0,
+            [i32::MIN; SETTLED_CB_SLOTS]
+        );
     }
 
     #[test]
@@ -42050,8 +42801,9 @@ pub(crate) mod tests {
         let dummy_reader = |_: usize, _: i32, _: i32| 0i32;
 
         // 1) `dram_count == 0` (pure Ampere root table): must keep
-        //    `uid_bloom == 0` and `cb_mask == SETTLED_ALL_CB_MASK` (`0b1111`).
-        let rt_only_slots = [AMPERE_ROOT_TABLE_SLOT, i32::MIN, i32::MIN, i32::MIN];
+        //    `uid_bloom == 0` and `cb_mask == SETTLED_ALL_CB_MASK` (`0xFF`).
+        let mut rt_only_slots = [i32::MIN; super::SETTLED_CB_SLOTS];
+        rt_only_slots[0] = AMPERE_ROOT_TABLE_SLOT;
         let mut bloom = u64::MAX;
         let mut rem_gen = u64::MAX;
         let mut cb_mask = 0u8;
@@ -42060,8 +42812,8 @@ pub(crate) mod tests {
             5,
             false,
             rt_only_slots,
-            [0; 4],
-            [4; 4],
+            [0; super::SETTLED_CB_SLOTS],
+            [4; super::SETTLED_CB_SLOTS],
             &dummy_reader,
             None,
             7,
@@ -42078,8 +42830,8 @@ pub(crate) mod tests {
         super::record_static_cb_slot_handle_ubos(
             5,
             rt_only_slots,
-            [0; 4],
-            [4; 4],
+            [0; super::SETTLED_CB_SLOTS],
+            [4; super::SETTLED_CB_SLOTS],
             0,
             &dummy_reader,
             None,
@@ -42100,22 +42852,30 @@ pub(crate) mod tests {
             super::SettledStageCache::<bind_recording::RecordingRenderer>::new_set_assoc(
                 super::SETTLED_GFX_SETS,
             );
-        let dram_and_rt = [2, AMPERE_ROOT_TABLE_SLOT, i32::MIN, i32::MIN];
+        let mut dram_and_rt = [i32::MIN; super::SETTLED_CB_SLOTS];
+        dram_and_rt[0] = 2;
+        dram_and_rt[1] = AMPERE_ROOT_TABLE_SLOT;
+        let gens = |g0: u64, g1: u64| {
+            let mut a = [u64::MAX; super::SETTLED_CB_SLOTS];
+            a[0] = g0;
+            a[1] = g1;
+            a
+        };
         assert_eq!(
-            cache.update_static_dram_cb_mask(dram_and_rt, [10, 1, u64::MAX, u64::MAX]),
+            cache.update_static_dram_cb_mask(dram_and_rt, gens(10, 1)),
             0b0001
         );
         assert_eq!(
-            cache.update_static_dram_cb_mask(dram_and_rt, [10, 2, u64::MAX, u64::MAX]),
+            cache.update_static_dram_cb_mask(dram_and_rt, gens(10, 2)),
             0b0001,
             "static DRAM slot paired with root table must remain tracked when dram_count == 1"
         );
         assert_eq!(
-            cache.update_static_dram_cb_mask(dram_and_rt, [11, 3, u64::MAX, u64::MAX]),
+            cache.update_static_dram_cb_mask(dram_and_rt, gens(11, 3)),
             0b0001
         );
         assert_eq!(
-            cache.update_static_dram_cb_mask(dram_and_rt, [12, 4, u64::MAX, u64::MAX]),
+            cache.update_static_dram_cb_mask(dram_and_rt, gens(12, 4)),
             0,
             "two consecutive generation advances mark DRAM slot 2 dynamic"
         );
@@ -42286,7 +43046,7 @@ pub(crate) mod tests {
         assert_eq!(cb_max[0], 9);
 
         let mut compact = Vec::new();
-        super::build_compact_handles(&handles, cb_slots, cb_min[0], cb_max[0], &mut compact);
+        super::build_compact_handles(&handles, cb_slots, cb_min, cb_max, &mut compact);
         assert_eq!(compact.len(), handles.len());
 
         // Populate a Dram window starting at non-zero `base_word = 2` and a RootTable window.
@@ -42375,13 +43135,7 @@ pub(crate) mod tests {
             },
         ];
         let mut img_compact = Vec::new();
-        super::build_compact_handles(
-            &img_handles,
-            cb_slots,
-            cb_min[0],
-            cb_max[0],
-            &mut img_compact,
-        );
+        super::build_compact_handles(&img_handles, cb_slots, cb_min, cb_max, &mut img_compact);
         let mut img_prefetched = [0i32; 3];
         assert_eq!(
             super::match_compact_image_handles_in_window(
@@ -42404,18 +43158,18 @@ pub(crate) mod tests {
             Some(true)
         );
 
-        // Unsupported `SeparateSamplerId` or multi-CB slots must leave `compact` empty.
+        // Unsupported `SeparateSamplerId` or empty `cb_slots` must leave `compact` empty.
         let sep_handles = [super::SettledHandleCheck {
             handle_type: super::TextureHandleType::SeparateSamplerId,
             ..handles[0]
         }];
-        super::build_compact_handles(&sep_handles, cb_slots, cb_min[0], cb_max[0], &mut compact);
+        super::build_compact_handles(&sep_handles, cb_slots, cb_min, cb_max, &mut compact);
         assert_eq!(compact.len(), 0);
         super::build_compact_handles(
             &handles,
-            [2, 3, i32::MIN, i32::MIN],
-            cb_min[0],
-            cb_max[0],
+            [i32::MIN; super::SETTLED_CB_SLOTS],
+            cb_min,
+            cb_max,
             &mut compact,
         );
         assert_eq!(compact.len(), 0);
@@ -43512,8 +44266,26 @@ pub(crate) mod tests {
             super::SettledStageCache::<MockRenderer>::new_set_assoc(super::SETTLED_COMPUTE_SETS);
         assert_eq!(cache.ways.len(), 2048);
         cache.active_way = 0;
-        cache.ways[0].cb_slots = [0, 1, i32::MIN, i32::MIN];
-        cache.ways[0].cb_slot_gens = [10, 20, u64::MAX, u64::MAX];
+        cache.ways[0].cb_slots = [
+            0,
+            1,
+            i32::MIN,
+            i32::MIN,
+            i32::MIN,
+            i32::MIN,
+            i32::MIN,
+            i32::MIN,
+        ];
+        cache.ways[0].cb_slot_gens = [
+            10,
+            20,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+        ];
         cache.ways[0].handle_ubo_cb_mask = 0b01; // static slot 0 tracked, slot 1 dynamic
         cache.ways[0].handle_ubo_uid_bloom = 1u64 << 3;
         cache.ways[0].handle_ubo_removal_gen = 7;
@@ -43643,8 +44415,21 @@ pub(crate) mod tests {
             crate::constants::AMPERE_ROOT_TABLE_SLOT,
             i32::MIN,
             i32::MIN,
+            i32::MIN,
+            i32::MIN,
+            i32::MIN,
+            i32::MIN,
         ];
-        cache.ways[0].cb_slot_gens = [10, u64::MAX, u64::MAX, u64::MAX];
+        cache.ways[0].cb_slot_gens = [
+            10,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+        ];
         cache.ways[0].handle_ubo_cb_mask = super::SETTLED_ALL_CB_MASK;
         cache.ways[0].handle_ubo_uid_bloom = 1u64 << 5;
         cache.ways[0].handle_ubo_removal_gen = 7;
@@ -44170,5 +44955,557 @@ pub(crate) mod tests {
             miss.is_none(),
             "mutating bound slot 2 must miss SettledStageCache"
         );
+    }
+
+    #[test]
+    fn wave_21_67_multi_cb_compact_handles_disjoint_removal_gen_and_fast_rebind_arrays() {
+        use crate::constants::AMPERE_ROOT_TABLE_SLOT;
+        use crate::memory::buffer::tests_support::{MockContextOps, MockRendererOps};
+        use crate::memory::buffer::{
+            BOUND_KIND_UBO, BufferRendererOps, global_buffer_fdg_for_kind,
+        };
+        use crate::memory::physical_memory::tests::make_test_physical_memory;
+        use crate::memory::{BufferCache, BufferStage};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        const { assert!(super::SETTLED_CB_SLOTS == 8) };
+        const { assert!(super::SETTLED_ALL_CB_MASK == 0xFF) };
+        const { assert!(std::mem::size_of::<super::CompactHandleCheck>() == 8) };
+
+        // 1) Multi-CB `CompactHandleCheck` across 2 CBs (DRAM + RootTable) and
+        //    8 CBs (up to `SETTLED_CB_SLOTS = 8`), including `slot_unchanged`
+        //    skipping, mismatch detection, and storage-image variants.
+        let handles_8 = [
+            super::SettledHandleCheck {
+                tex_slot: 0,
+                tex_off: 4,
+                samp_slot: 0,
+                samp_off: 0,
+                handle_type: super::TextureHandleType::CombinedSampler,
+                expected_packed: (1 << 20) | 0x0b,
+            },
+            super::SettledHandleCheck {
+                tex_slot: 1,
+                tex_off: 2,
+                samp_slot: 1,
+                samp_off: 5,
+                handle_type: super::TextureHandleType::SeparateConstantSamplerHandle,
+                expected_packed: (5 << 20) | 0x16,
+            },
+            super::SettledHandleCheck {
+                tex_slot: 2,
+                tex_off: 7,
+                samp_slot: 2,
+                samp_off: 0,
+                handle_type: super::TextureHandleType::CombinedSampler,
+                expected_packed: (2 << 20) | 0x21,
+            },
+            super::SettledHandleCheck {
+                tex_slot: 3,
+                tex_off: 3,
+                samp_slot: 3,
+                samp_off: 0x0FFF,
+                handle_type: super::TextureHandleType::SeparateConstantSamplerHandle,
+                expected_packed: (0x0FFF << 20) | 0x2c,
+            },
+            super::SettledHandleCheck {
+                tex_slot: 4,
+                tex_off: 6,
+                samp_slot: 4,
+                samp_off: 0,
+                handle_type: super::TextureHandleType::CombinedSampler,
+                expected_packed: (4 << 20) | 0x37,
+            },
+            super::SettledHandleCheck {
+                tex_slot: 5,
+                tex_off: 1,
+                samp_slot: 5,
+                samp_off: 9,
+                handle_type: super::TextureHandleType::SeparateConstantSamplerHandle,
+                expected_packed: (9 << 20) | 0x42,
+            },
+            super::SettledHandleCheck {
+                tex_slot: 6,
+                tex_off: 5,
+                samp_slot: 6,
+                samp_off: 0,
+                handle_type: super::TextureHandleType::CombinedSampler,
+                expected_packed: (6 << 20) | 0x4d,
+            },
+            super::SettledHandleCheck {
+                tex_slot: AMPERE_ROOT_TABLE_SLOT,
+                tex_off: 8,
+                samp_slot: AMPERE_ROOT_TABLE_SLOT,
+                samp_off: 3,
+                handle_type: super::TextureHandleType::SeparateConstantSamplerHandle,
+                expected_packed: (3 << 20) | 0x58,
+            },
+        ];
+        let (cb_slots, cb_min, cb_max) = super::compute_cb_windows(&handles_8);
+        assert_eq!(cb_slots, [0, 1, 2, 3, 4, 5, 6, AMPERE_ROOT_TABLE_SLOT]);
+        let mut compact = Vec::new();
+        super::build_compact_handles(&handles_8, cb_slots, cb_min, cb_max, &mut compact);
+        assert_eq!(compact.len(), 8);
+        for (idx, c) in compact.iter().enumerate() {
+            assert_eq!(c.cb_idx(), idx);
+        }
+
+        let make_dram = |off: usize, val: u32| -> [AtomicU32; 10] {
+            std::array::from_fn(|i| AtomicU32::new(if i == off { val.to_le() } else { 0 }))
+        };
+        let d0 = make_dram(4, (1u32 << 20) | 0x0b);
+        let d1 = make_dram(2, 0x16);
+        let d2 = make_dram(7, (2u32 << 20) | 0x21);
+        let d3 = make_dram(3, 0x2c);
+        let d4 = make_dram(6, (4u32 << 20) | 0x37);
+        let d5 = make_dram(1, 0x42);
+        let d6 = make_dram(5, (6u32 << 20) | 0x4d);
+        let mut rt = [0u8; crate::constants::AMPERE_ROOT_TABLE_BYTES];
+        rt[32..36].copy_from_slice(&0x58u32.to_le_bytes());
+
+        let windows_all = [
+            Some(super::CbufHostWindow::Dram(&d0, 0)),
+            Some(super::CbufHostWindow::Dram(&d1, 0)),
+            Some(super::CbufHostWindow::Dram(&d2, 0)),
+            Some(super::CbufHostWindow::Dram(&d3, 0)),
+            Some(super::CbufHostWindow::Dram(&d4, 0)),
+            Some(super::CbufHostWindow::Dram(&d5, 0)),
+            Some(super::CbufHostWindow::Dram(&d6, 0)),
+            Some(super::CbufHostWindow::RootTable(&rt)),
+        ];
+        let mut prefetched = [0i32; 8];
+        assert_eq!(
+            super::match_compact_handles_in_windows(
+                &compact,
+                cb_slots,
+                cb_min,
+                cb_max,
+                [false; 8],
+                windows_all,
+                &mut prefetched,
+            ),
+            Some(true)
+        );
+        for (i, h) in handles_8.iter().enumerate() {
+            assert_eq!(prefetched[i], h.expected_packed);
+        }
+        assert_eq!(
+            super::check_compact_handles_in_windows(
+                &compact,
+                cb_slots,
+                cb_min,
+                cb_max,
+                windows_all,
+            ),
+            Some(true)
+        );
+
+        // Unchanged slots (`0, 2, 4, 7`) must be skipped even when their windows are `None`
+        // (pure-DRAM fast path because RootTable slot 7 is unchanged!).
+        let mut windows_partial = windows_all;
+        windows_partial[0] = None;
+        windows_partial[2] = None;
+        windows_partial[4] = None;
+        windows_partial[7] = None;
+        let unchanged = [true, false, true, false, true, false, false, true];
+        let mut prefetched_partial = [0i32; 8];
+        assert_eq!(
+            super::match_compact_handles_in_windows(
+                &compact,
+                cb_slots,
+                cb_min,
+                cb_max,
+                unchanged,
+                windows_partial,
+                &mut prefetched_partial,
+            ),
+            Some(true)
+        );
+        assert_eq!(prefetched_partial, prefetched);
+
+        // Mutating slot 6 (`cb_idx == 6`) detects mismatch and returns exact updated `prefetched`.
+        d6[5].store(((6u32 << 20) | 0x63).to_le(), Ordering::Relaxed);
+        let mut prefetched_mismatch = [0i32; 8];
+        assert_eq!(
+            super::match_compact_handles_in_windows(
+                &compact,
+                cb_slots,
+                cb_min,
+                cb_max,
+                unchanged,
+                windows_partial,
+                &mut prefetched_mismatch,
+            ),
+            Some(false)
+        );
+        assert_eq!(prefetched_mismatch[6], (6 << 20) | 0x63);
+        assert_eq!(prefetched_mismatch[0], handles_8[0].expected_packed);
+        assert_eq!(
+            super::check_compact_handles_in_windows(
+                &compact,
+                cb_slots,
+                cb_min,
+                cb_max,
+                windows_all,
+            ),
+            Some(false)
+        );
+
+        // Storage-image multi-CB compact path strips sampler bits cleanly.
+        d6[5].store(((6u32 << 20) | 0x4d).to_le(), Ordering::Relaxed);
+        let img_handles: [super::SettledHandleCheck; 8] = std::array::from_fn(|i| {
+            let mut h = handles_8[i];
+            h.expected_packed &= super::TEXTURE_ID_MASK;
+            h
+        });
+        let mut img_compact = Vec::new();
+        super::build_compact_handles(&img_handles, cb_slots, cb_min, cb_max, &mut img_compact);
+        let mut img_pref = [0i32; 8];
+        assert_eq!(
+            super::match_compact_image_handles_in_windows(
+                &img_compact,
+                cb_slots,
+                cb_min,
+                cb_max,
+                [false; 8],
+                windows_all,
+                &mut img_pref,
+            ),
+            Some(true)
+        );
+        assert_eq!(img_pref, [11, 22, 33, 44, 55, 66, 77, 88]);
+        assert_eq!(
+            super::check_compact_image_handles_in_windows(
+                &img_compact,
+                cb_slots,
+                cb_min,
+                cb_max,
+                windows_all,
+            ),
+            Some(true)
+        );
+
+        // 2) `handle_ubos_tier1_clean` across `removal_gen` bump + disjoint dirty
+        //    range must revalidate and advance `removal_gen`, while an overlapping
+        //    dirty range must still invalidate Tier-1.
+        let renderer: Arc<dyn BufferRendererOps> = Arc::new(MockRendererOps::new());
+        let phys = Arc::new(make_test_physical_memory(0x10_000));
+        let mut bc = BufferCache::new(renderer, phys, Arc::new(MockContextOps::new()));
+        bc.create_buffer(0x4000, 0x1000, BufferStage::Compute);
+        let ubo_buf = bc.find_buffer_arc(0x4000, 0x1000).expect("ubo_buf");
+        ubo_buf.mark_bound_kind(BOUND_KIND_UBO);
+        let uid_bloom = 1u64 << (ubo_buf.uid() & 63);
+        let entries = [super::HandleUboEntry {
+            buffer: Arc::downgrade(&ubo_buf),
+            force_dirty_gen: ubo_buf.force_dirty_gen(),
+            pa_start: 0x4000,
+            pa_end: 0x4100,
+        }];
+        let mut removal_gen = 5u64;
+        let ubo_fdg_before = global_buffer_fdg_for_kind(BOUND_KIND_UBO);
+        ubo_buf.force_dirty(0x4200, 0x40); // disjoint from [0x4000, 0x4100)
+        let ubo_fdg_after_disjoint = global_buffer_fdg_for_kind(BOUND_KIND_UBO);
+        assert!(ubo_fdg_after_disjoint > ubo_fdg_before);
+        assert!(
+            super::handle_ubos_tier1_clean(
+                ubo_fdg_before,
+                ubo_fdg_after_disjoint,
+                6,
+                uid_bloom,
+                &mut removal_gen,
+                &entries,
+            ),
+            "disjoint inline UBO dirty + unrelated removal_gen bump must preserve Tier-1"
+        );
+        assert_eq!(removal_gen, 6);
+
+        ubo_buf.force_dirty(0x4040, 0x40); // overlaps [0x4000, 0x4100)
+        let ubo_fdg_after_overlap = global_buffer_fdg_for_kind(BOUND_KIND_UBO);
+        assert!(
+            !super::handle_ubos_tier1_clean(
+                ubo_fdg_after_disjoint,
+                ubo_fdg_after_overlap,
+                7,
+                uid_bloom,
+                &mut removal_gen,
+                &entries,
+            ),
+            "overlapping inline UBO dirty + removal_gen bump must reject Tier-1"
+        );
+        assert_eq!(removal_gen, 6);
+
+        // 3) `BoundArrays::has_slot_arrays()` stays false for separate-set arrays
+        //    and accurately tracks `ArrayPlace::Slots` insertion/replacement/clear.
+        let mut ba = super::BoundArrays::default();
+        assert!(!ba.has_slot_arrays());
+        let dummy_key = super::ArrayCacheKey {
+            is_direct: true,
+            stage_index: 5,
+            set: 2,
+            binding: 4,
+            handle: 0,
+            cbuf_slot: 0,
+            target: Target::Texture2D,
+            array_length: 4,
+            is_sampler_only: false,
+        };
+        assert!(ba.bind(super::BoundArray {
+            place: super::ArrayPlace::Set {
+                is_compute: false,
+                set: 2,
+            },
+            key: dummy_key,
+            content_gen: 1,
+        }));
+        assert!(
+            !ba.has_slot_arrays(),
+            "separate-set bindless arrays must not trigger slot replacement scans"
+        );
+        assert!(ba.bind(super::BoundArray {
+            place: super::ArrayPlace::Slots {
+                is_compute: false,
+                first: 4,
+                count: 4,
+            },
+            key: dummy_key,
+            content_gen: 2,
+        }));
+        assert!(ba.has_slot_arrays());
+        ba.replace_slot(ShaderStage::Fragment, 0); // disjoint slot
+        assert!(ba.has_slot_arrays());
+        ba.replace_slot(ShaderStage::Fragment, 5); // overlaps [4, 8)
+        assert!(!ba.has_slot_arrays());
+        assert_eq!(ba.0.len(), 1);
+        ba.clear();
+        assert!(ba.0.is_empty());
+        assert!(!ba.has_slot_arrays());
+
+        // 4) Mixed `(static + dynamic)` CB fast-path in `SettledStageCache::find`:
+        //    - Unrelated inline UBO write skips static CB 0 window hoist and
+        //      returns `ZeroBind { skip_cbuf_refresh: true }`.
+        //    - Inline UBO write mutating static CB 0's handle word reads live
+        //      words from both windows and detects the mismatch (100% sound!).
+        bc.create_buffer(0x6000, 0x1000, BufferStage::Compute);
+        let other_ubo = bc.find_buffer_arc(0x6000, 0x1000).expect("other_ubo");
+        other_ubo.mark_bound_kind(BOUND_KIND_UBO);
+
+        struct DynMixReader {
+            w0: [AtomicU32; 4],
+            w1: [AtomicU32; 4],
+            win_calls: [std::cell::Cell<usize>; 2],
+        }
+        impl super::CbufWordReader for DynMixReader {
+            fn read_word(&self, _stage: usize, slot: i32, off: i32) -> i32 {
+                let words = if slot == 0 { &self.w0 } else { &self.w1 };
+                words[off as usize].load(Ordering::Relaxed) as i32
+            }
+            fn cb_slot_generation(&self, _stage: usize, slot: i32) -> Option<u64> {
+                match slot {
+                    0 => Some(10),
+                    1 => Some(99),
+                    _ => None,
+                }
+            }
+            fn single_cb_host_window(
+                &self,
+                _stage: usize,
+                slot: i32,
+                _min_w: i32,
+                _max_w: i32,
+            ) -> Option<super::CbufHostWindow<'_>> {
+                match slot {
+                    0 => {
+                        self.win_calls[0].set(self.win_calls[0].get() + 1);
+                        Some(super::CbufHostWindow::Dram(&self.w0, 0))
+                    }
+                    1 => {
+                        self.win_calls[1].set(self.win_calls[1].get() + 1);
+                        Some(super::CbufHostWindow::Dram(&self.w1, 0))
+                    }
+                    _ => None,
+                }
+            }
+        }
+
+        let h_cb0 = (1 << 20) | 1;
+        let h_cb1 = (1 << 20) | 2;
+        let mix_reader = DynMixReader {
+            w0: [
+                AtomicU32::new(0),
+                AtomicU32::new((h_cb0 as u32).to_le()),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+            ],
+            w1: [
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new((h_cb1 as u32).to_le()),
+                AtomicU32::new(0),
+            ],
+            win_calls: [std::cell::Cell::new(0), std::cell::Cell::new(0)],
+        };
+        let mix_handles = [
+            super::SettledHandleCheck {
+                tex_slot: 0,
+                tex_off: 1,
+                samp_slot: 0,
+                samp_off: 0,
+                handle_type: super::TextureHandleType::CombinedSampler,
+                expected_packed: h_cb0,
+            },
+            super::SettledHandleCheck {
+                tex_slot: 1,
+                tex_off: 2,
+                samp_slot: 1,
+                samp_off: 0,
+                handle_type: super::TextureHandleType::CombinedSampler,
+                expected_packed: h_cb1,
+            },
+        ];
+        let (m_slots, m_min, m_max) = super::compute_cb_windows(&mix_handles);
+        let mut mix_fx = RecordingFx::new();
+        let mut mix_cache =
+            super::SettledStageCache::<bind_recording::RecordingRenderer>::new_set_assoc(
+                super::SETTLED_GFX_SETS,
+            );
+        mix_cache.ready_count = 1;
+        mix_cache.active_way = 0;
+        mix_cache.way_hashes[0] = 0xABCD;
+        mix_cache.shader_hash_bloom = 1u64 << (0xABCDu64 & 63);
+        mix_cache.last_note_is_dynamic = true;
+        mix_cache.cb_slot_dynamic_streak[0] = 0;
+        mix_cache.cb_slot_dynamic_streak[1] = 2;
+        let ubo0 = global_buffer_fdg_for_kind(BOUND_KIND_UBO);
+        let mut mix_src = super::StageTexturesSource {
+            bindings_hash: 0xABCD,
+            spec_ptr: 0,
+            texture_pool: (0x1000, 1, 1),
+            texture_pool_maximum_id: 15,
+            sampler_pool: (0x2000, 1, 1),
+            sampler_pool_maximum_id: 7,
+            pool_barrier_gen: 0,
+            sampler_via_header: false,
+            texture_buffer_index: 0,
+            cbuf_bindings: (1, 0),
+            sequence_number: 1,
+            cpu_write_gen: 0,
+            ubo_fdg: ubo0,
+            tbo_fdg: 0,
+            buf_force_dirty_gen: 0,
+            remap_gen: 0,
+            inv_gen: 1,
+            dirty_gen: 1,
+            frame: 1,
+            render_target_scale: 0,
+        };
+        {
+            let w = &mut mix_cache.ways[0];
+            w.source = Some(mix_src);
+            w.is_ready = true;
+            w.host_bound = true;
+            w.handles = mix_handles.to_vec();
+            w.cb_slots = m_slots;
+            w.cb_min_word = m_min;
+            w.cb_max_word = m_max;
+            w.cb_slot_gens = [
+                10,
+                20,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+            ];
+            super::build_compact_handles(&w.handles, m_slots, m_min, m_max, &mut w.compact_handles);
+            w.handle_ubo_cb_mask = 0b01;
+            w.handle_ubo_uid_bloom = uid_bloom;
+            w.handle_ubo_removal_gen = 7;
+            w.handle_ubos = entries.to_vec();
+        }
+        let mut backing_en: Option<bool> = None;
+        let mut cur_seq = 1i32;
+        let mut pool_mod = false;
+        let mut pref = [0i32; super::SETTLED_PREFETCH_CAP];
+        let mut pref_len = 0usize;
+
+        // 4a) Unrelated UBO dirty + dynamic CB 1 stamp advance: skips CB 0 window hoist!
+        other_ubo.force_dirty(0x6000, 0x40);
+        mix_src.cbuf_bindings = (2, 0);
+        mix_src.ubo_fdg = global_buffer_fdg_for_kind(BOUND_KIND_UBO);
+        let hit_clean = mix_cache.find(
+            5,
+            &mix_src,
+            super::SingleCbSpan::NONE,
+            &[],
+            &mix_reader,
+            None,
+            None,
+            &mut mix_fx.texture_cache,
+            false,
+            &mut backing_en,
+            None,
+            7,
+            0,
+            &mut cur_seq,
+            &mut pool_mod,
+            &mut pref,
+            &mut pref_len,
+        );
+        assert!(matches!(
+            hit_clean,
+            Some(super::SettledHit::ZeroBind {
+                tier1: false,
+                skip_cbuf_refresh: true,
+                ..
+            })
+        ));
+        assert_eq!(
+            mix_reader.win_calls[0].get(),
+            0,
+            "untouched static CB 0 must not hoist"
+        );
+        assert_eq!(
+            mix_reader.win_calls[1].get(),
+            1,
+            "dynamic CB 1 must hoist once"
+        );
+
+        // 4b) Inline UBO write mutating static CB 0's handle word + dynamic CB 1 advance:
+        //     must read live words from BOTH windows and reject the stale way!
+        mix_reader.win_calls[0].set(0);
+        mix_reader.win_calls[1].set(0);
+        mix_reader.w0[1].store(((1u32 << 20) | 9).to_le(), Ordering::Relaxed);
+        ubo_buf.force_dirty(0x4000, 0x40);
+        mix_src.cbuf_bindings = (3, 0);
+        mix_src.ubo_fdg = global_buffer_fdg_for_kind(BOUND_KIND_UBO);
+        let hit_dirty = mix_cache.find(
+            5,
+            &mix_src,
+            super::SingleCbSpan::NONE,
+            &[],
+            &mix_reader,
+            None,
+            None,
+            &mut mix_fx.texture_cache,
+            false,
+            &mut backing_en,
+            None,
+            7,
+            0,
+            &mut cur_seq,
+            &mut pool_mod,
+            &mut pref,
+            &mut pref_len,
+        );
+        assert!(
+            hit_dirty.is_none(),
+            "inline UBO write mutating static CB 0 handle must be caught by live window read"
+        );
+        assert_eq!(mix_reader.win_calls[0].get(), 1);
+        assert_eq!(mix_reader.win_calls[1].get(), 1);
+        assert_eq!(pref[0], (1 << 20) | 9);
+        assert_eq!(pref[1], h_cb1);
     }
 }

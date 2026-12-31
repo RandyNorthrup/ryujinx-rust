@@ -16229,7 +16229,10 @@ impl VulkanPipelineCore {
                 }
 
                 // Category 1: Viewports + Scissors.
-                if need_vp_sc {
+                // Also re-emit when `DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT` just toggled
+                // (even if `vp_sc_key` itself matched) so drivers that bake clip-range
+                // Z scaling into viewport state packets observe the updated clip range.
+                if need_vp_sc || neg1_changed {
                     let vp_count_changed =
                         force_all || neg1_changed || bound.vp_count != vp_count_u8;
                     let default_vp = vk::Viewport {
@@ -21026,6 +21029,15 @@ impl VulkanPipeline {
         state.bump_draw_dyn();
         if buf_usage_changed {
             state.buffers_gen = state.buffers_gen.wrapping_add(1);
+        }
+        if crate::pipeline_cache::pre_compile_dump_enabled()
+            && !crate::pipeline_cache::has_pre_compile_program_spirv(pid)
+        {
+            let bin = ryujinx_graphics_gal::Program::get_binary(program);
+            let stages = crate::program::deserialize_program_binary(&bin)
+                .into_iter()
+                .filter_map(|s| s.binary_code.map(|b| (s.stage, b)));
+            crate::pipeline_cache::record_pre_compile_program_spirv(pid, stages);
         }
         if state.program_uses_subgroups
             && device.compute_required_subgroup_size().is_some()
@@ -34009,5 +34021,118 @@ mod tests {
         // No active SSBO mirrors always returns `false`.
         resolved.ssbo_has_mirror = false;
         assert!(!resolved.set1_uses_mirrored_ssbo(&[ssbo(128, 1)]));
+    }
+
+    #[test]
+    fn neg1_clip_range_change_reemits_viewport_even_when_vp_sc_key_matches() {
+        use crate::shaders::{DEPTH_COLOR_VERT_SPV, VERTEX_COLOR_FRAG_SPV};
+        use ryujinx_graphics_gal::{DepthMode, Rectangle, Viewport, ViewportSwizzle};
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let buffers = Arc::new(BufferRegistry::default());
+
+        if !device.depth_clip_control_supported() {
+            eprintln!("skipping neg1 viewport re-emit test: lacks VK_EXT_depth_clip_control");
+            return;
+        }
+
+        let verts: [[f32; 6]; 3] = [
+            [-1.0, -1.0, -0.5, 0.0, 1.0, 0.0],
+            [3.0, -1.0, -0.5, 0.0, 1.0, 0.0],
+            [-1.0, 3.0, -0.5, 0.0, 1.0, 0.0],
+        ];
+        let vertex_data: Vec<u8> = verts
+            .iter()
+            .flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes()))
+            .collect();
+        let index_bytes: Vec<u8> = [0u16, 1, 2].iter().flat_map(|i| i.to_le_bytes()).collect();
+
+        let vb = buffers.create(&device, vertex_data.len()).expect("vb");
+        buffers.set_data(vb, 0, &vertex_data);
+        let ib = buffers.create(&device, index_bytes.len()).expect("ib");
+        buffers.set_data(ib, 0, &index_bytes);
+
+        let shaders = [
+            spirv_source(DEPTH_COLOR_VERT_SPV, ShaderStage::Vertex),
+            spirv_source(VERTEX_COLOR_FRAG_SPV, ShaderStage::Fragment),
+        ];
+        let program = VulkanProgram::new(Arc::clone(&device), &shaders).expect("program");
+        let rt = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("render target");
+
+        let setup = |p: &VulkanPipeline| {
+            p.set_program(&program);
+            p.set_render_targets(&[Some(&rt)], None);
+            p.set_vertex_attribs(&[
+                VertexAttribDescriptor {
+                    buffer_index: 0,
+                    offset: 0,
+                    is_zero: false,
+                    format: Format::R32G32B32Float,
+                },
+                VertexAttribDescriptor {
+                    buffer_index: 0,
+                    offset: 12,
+                    is_zero: false,
+                    format: Format::R32G32B32Float,
+                },
+            ]);
+            p.set_vertex_buffers(&[VertexBufferDescriptor {
+                buffer: BufferRange {
+                    handle: vb,
+                    offset: 0,
+                    size: i32::try_from(vertex_data.len()).unwrap(),
+                    write: false,
+                },
+                stride: 24,
+                divisor: 0,
+            }]);
+            p.set_index_buffer(
+                BufferRange {
+                    handle: ib,
+                    offset: 0,
+                    size: i32::try_from(index_bytes.len()).unwrap(),
+                    write: false,
+                },
+                IndexType::UShort,
+            );
+        };
+
+        // `pipe_a` advances `vp_sc_gen` to 1 with `ZeroToOne` (`negative_one_to_one = false`),
+        // while `pipe_b` advances `vp_sc_gen` to 1 + `rast_gen` to 1 via `set_depth_mode(MinusOneToOne)`.
+        // Drawing `pipe_a` then `pipe_b` in the same command buffer hits `need_vp_sc == false`,
+        // `need_rast == true`, `neg1_changed == true` on EDS3 dynamic-rendering devices,
+        // exercising the `if need_vp_sc || neg1_changed` Category 1 re-emission path.
+        let pipe_a = VulkanPipeline::new(Arc::clone(&device), Arc::clone(&buffers));
+        let pipe_b = VulkanPipeline::new(Arc::clone(&device), Arc::clone(&buffers));
+        setup(&pipe_a);
+        setup(&pipe_b);
+
+        let full_vp = Viewport::new(
+            Rectangle::new(0.0, 0.0, 8.0, 8.0),
+            ViewportSwizzle::PositiveX,
+            ViewportSwizzle::PositiveY,
+            ViewportSwizzle::PositiveZ,
+            ViewportSwizzle::PositiveW,
+            0.0,
+            1.0,
+        );
+        pipe_a.set_viewports(&[full_vp]);
+        pipe_b.set_depth_mode(DepthMode::MinusOneToOne);
+
+        pipe_a.clear_render_target_color(0, 0, 1, 0xF, BLACK);
+        pipe_a.draw_indexed(3, 1, 0, 0, 0);
+        pipe_b.draw_indexed(3, 1, 0, 0, 0);
+
+        let pixels = download_tex(&device, &rt, 8, 8);
+        assert!(
+            pixels.chunks_exact(4).all(|t| t == [0, 255, 0, 255]),
+            "pipe_b with MinusOneToOne must render z=-0.5 triangle even when vp_sc_key matches pipe_a"
+        );
+
+        buffers.clear(&device);
     }
 }

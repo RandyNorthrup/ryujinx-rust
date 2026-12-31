@@ -2070,7 +2070,13 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                                 || ((s1 & VERIFIED_SPAN_VOLATILE_BIT) != 0
                                     && verified_span_covers(self.buf_ranges[0], s1, addr, sync_sz));
                             if vol_hit {
-                                cache.insert(self.cached_buf_uid, page_base, cur_cpu_gen, true);
+                                cache.insert(
+                                    self.cached_buf_uid,
+                                    page_base,
+                                    cur_cpu_gen,
+                                    gfdg,
+                                    true,
+                                );
                             }
                         }
                     }
@@ -2096,9 +2102,6 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                 if !no_vdeps {
                     return Err(Self::P2_WHY_VDEPS);
                 }
-                // Classify granular ranges in one pass so clean UBOs skip
-                // `volatile_verified_ignoring_inline_span` and volatile ranges
-                // skip a duplicate `is_range_volatile_only_fast` bitmap scan.
                 let is_granular = buf.is_granular();
                 let page_inline_clean = |b: &Buffer| -> bool {
                     if !is_granular {
@@ -2114,21 +2117,36 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                         & !CONTIGUOUS_PAGE_MASK;
                     !b.has_inline_dirty_overlapping(p_start, p_end.saturating_sub(p_start))
                 };
-                let granular_clean = is_granular && buf.is_granular_bitmap_clean_fast();
-                let non_gran_clean = !is_granular && buf.is_non_granular_clean_fast();
-                let mut gran_class = None;
-                let fast_clean = if granular_clean
-                    || non_gran_clean
-                    || ((sync_covered || whole_buf_clean) && gfdg_same)
-                    || sync_sz == 0
-                {
-                    true
-                } else if is_granular {
-                    let cls = buf.classify_granular_range_fast(addr, sync_sz);
-                    gran_class = Some(cls);
-                    matches!(cls, RangeDirtyClass::Clean)
+                // Probe the persistent `(buf_uid, page_base, cur_cpu_gen, gfdg)`
+                // volatile page cache BEFORE `classify_granular_range_fast` and
+                // `volatile_verified_ignoring_inline_span` so consecutive draws
+                // in the same `cur_cpu_gen` skip all bitmap/page atomic walks.
+                let pre_cached_vol = single_vol_page.is_some_and(|page_base| {
+                    draw_vol_pages
+                        .as_deref()
+                        .and_then(|c| c.lookup(self.cached_buf_uid, page_base, cur_cpu_gen, gfdg))
+                        == Some(true)
+                });
+                let (granular_clean, non_gran_clean, gran_class, fast_clean) = if pre_cached_vol {
+                    (false, false, None, false)
                 } else {
-                    false
+                    let gc = is_granular && buf.is_granular_bitmap_clean_fast();
+                    let ngc = !is_granular && buf.is_non_granular_clean_fast();
+                    let mut cls_opt = None;
+                    let fc = if gc
+                        || ngc
+                        || ((sync_covered || whole_buf_clean) && gfdg_same)
+                        || sync_sz == 0
+                    {
+                        true
+                    } else if is_granular {
+                        let cls = buf.classify_granular_range_fast(addr, sync_sz);
+                        cls_opt = Some(cls);
+                        matches!(cls, RangeDirtyClass::Clean)
+                    } else {
+                        false
+                    };
+                    (gc, ngc, cls_opt, fc)
                 };
                 if fast_clean && (granular_clean || non_gran_clean) && !buf.has_dirty() {
                     if !aligned && ryujinx_common::performance_counter::perf_prof::enabled() {
@@ -2175,26 +2193,23 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                 if !fast_clean && bound_kind == BOUND_KIND_UBO && cur_cpu_gen != 0 {
                     // Volatile-only UBO pages (granular or non-granular) already
                     // verified on `Buffer` for `cur_cpu_gen` cannot contain new
-                    // CPU writes across GPU-internal sequence advances. Probe
-                    // the 2-entry same-draw volatile page cache first so sibling
-                    // stages on the same 4 KiB page skip atomic walks.
-                    let cached_vol = single_vol_page.and_then(|page_base| {
-                        draw_vol_pages
-                            .as_deref()
-                            .and_then(|c| c.lookup(self.cached_buf_uid, page_base, cur_cpu_gen))
-                    });
-                    let (volatile_cpu_gen_verified, vol_span_all_volatile) = if let Some(all_vol) =
-                        cached_vol
-                    {
-                        (true, all_vol)
+                    // CPU writes across GPU-internal sequence advances.
+                    let (volatile_cpu_gen_verified, vol_span_all_volatile) = if pre_cached_vol {
+                        (true, true)
                     } else {
                         let res =
                             buf.volatile_verified_ignoring_inline_span(addr, sync_sz, cur_cpu_gen);
-                        if res.0 {
+                        if res.0 && res.1 {
                             if let (Some(page_base), Some(cache)) =
                                 (single_vol_page, draw_vol_pages.as_deref_mut())
                             {
-                                cache.insert(self.cached_buf_uid, page_base, cur_cpu_gen, res.1);
+                                cache.insert(
+                                    self.cached_buf_uid,
+                                    page_base,
+                                    cur_cpu_gen,
+                                    gfdg,
+                                    true,
+                                );
                             }
                         }
                         res
@@ -2317,10 +2332,18 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                     } else if bound_kind == BOUND_KIND_UBO && cur_cpu_gen != 0 {
                         let (u, all_vol) =
                             buf.synchronize_volatile_ubo_exact_verified(addr, sync_sz, cur_cpu_gen);
-                        if let (Some(page_base), Some(cache)) =
-                            (single_vol_page, draw_vol_pages.as_deref_mut())
-                        {
-                            cache.insert(self.cached_buf_uid, page_base, cur_cpu_gen, all_vol);
+                        if all_vol {
+                            if let (Some(page_base), Some(cache)) =
+                                (single_vol_page, draw_vol_pages.as_deref_mut())
+                            {
+                                cache.insert(
+                                    self.cached_buf_uid,
+                                    page_base,
+                                    cur_cpu_gen,
+                                    gfdg,
+                                    true,
+                                );
+                            }
                         }
                         let whole_c = !buf.has_dirty();
                         let ic = if is_granular {
@@ -2426,40 +2449,45 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                 return Err(Self::P2_WHY_VDEPS);
             }
             let is_granular = buf.is_granular();
-            let granular_clean = is_granular && buf.is_granular_bitmap_clean_fast();
-            let non_gran_clean = !is_granular && buf.is_non_granular_clean_fast();
-            let mut gran_class = None;
-            let fast_clean = if granular_clean || non_gran_clean || sync_sz == 0 {
-                true
-            } else if is_granular {
-                let cls = buf.classify_granular_range_fast(addr, sync_sz);
-                gran_class = Some(cls);
-                matches!(cls, RangeDirtyClass::Clean)
+            let buf_uid = buf.uid();
+            let pre_cached_vol = single_vol_page.is_some_and(|page_base| {
+                draw_vol_pages
+                    .as_deref()
+                    .and_then(|c| c.lookup(buf_uid, page_base, cur_cpu_gen, gfdg))
+                    == Some(true)
+            });
+            let (granular_clean, non_gran_clean, gran_class, fast_clean) = if pre_cached_vol {
+                (false, false, None, false)
             } else {
-                false
+                let gc = is_granular && buf.is_granular_bitmap_clean_fast();
+                let ngc = !is_granular && buf.is_non_granular_clean_fast();
+                let mut cls_opt = None;
+                let fc = if gc || ngc || sync_sz == 0 {
+                    true
+                } else if is_granular {
+                    let cls = buf.classify_granular_range_fast(addr, sync_sz);
+                    cls_opt = Some(cls);
+                    matches!(cls, RangeDirtyClass::Clean)
+                } else {
+                    false
+                };
+                (gc, ngc, cls_opt, fc)
             };
             if !fast_clean && bound_kind == BOUND_KIND_UBO && cur_cpu_gen != 0 {
-                let buf_uid = buf.uid();
-                let cached_vol = single_vol_page.and_then(|page_base| {
-                    draw_vol_pages
-                        .as_deref()
-                        .and_then(|c| c.lookup(buf_uid, page_base, cur_cpu_gen))
-                });
-                let (volatile_cpu_gen_verified, vol_span_all_volatile) =
-                    if let Some(all_vol) = cached_vol {
-                        (true, all_vol)
-                    } else {
-                        let res =
-                            buf.volatile_verified_ignoring_inline_span(addr, sync_sz, cur_cpu_gen);
-                        if res.0 {
-                            if let (Some(page_base), Some(cache)) =
-                                (single_vol_page, draw_vol_pages.as_deref_mut())
-                            {
-                                cache.insert(buf_uid, page_base, cur_cpu_gen, res.1);
-                            }
+                let (volatile_cpu_gen_verified, vol_span_all_volatile) = if pre_cached_vol {
+                    (true, true)
+                } else {
+                    let res =
+                        buf.volatile_verified_ignoring_inline_span(addr, sync_sz, cur_cpu_gen);
+                    if res.0 && res.1 {
+                        if let (Some(page_base), Some(cache)) =
+                            (single_vol_page, draw_vol_pages.as_deref_mut())
+                        {
+                            cache.insert(buf_uid, page_base, cur_cpu_gen, gfdg, true);
                         }
-                        res
-                    };
+                    }
+                    res
+                };
                 if volatile_cpu_gen_verified {
                     buf.mark_bound_kind(bound_kind);
                     let (did_inline_upload, inline_clean) =
@@ -2554,8 +2582,10 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
             } else if bound_kind == BOUND_KIND_UBO && cur_cpu_gen != 0 {
                 let (u, all_vol) =
                     buf.synchronize_volatile_ubo_exact_verified(addr, sync_sz, cur_cpu_gen);
-                if let (Some(page_base), Some(cache)) = (single_vol_page, draw_vol_pages) {
-                    cache.insert(buf.uid(), page_base, cur_cpu_gen, all_vol);
+                if all_vol {
+                    if let (Some(page_base), Some(cache)) = (single_vol_page, draw_vol_pages) {
+                        cache.insert(buf_uid, page_base, cur_cpu_gen, gfdg, true);
+                    }
                 }
                 (u, !buf.has_dirty(), true, all_vol)
             } else {
@@ -5226,18 +5256,20 @@ const CLEAN_IB_WAYS: usize = 16;
 /// Number of per-`(stage, slot)` MRU ways in [`BufferManager::gp_ubo_pools`].
 const GP_UBO_POOL_WAYS: usize = 4;
 
-/// Capacity of the stack-local same-draw [`DrawVolPageCache`].
-const DRAW_VOL_PAGE_CACHE_LEN: usize = 8;
+/// Capacity of the persistent [`DrawVolPageCache`] ring on [`BufferManager`].
+const DRAW_VOL_PAGE_CACHE_LEN: usize = 32;
 
-/// 8-entry stack-local same-draw cache of 4 KiB volatile UBO pages already
-/// verified for `(buf_uid, page_base, cur_cpu_gen)` during one
-/// [`BufferManager::bind_buffers_multi`] call, skipping redundant
-/// `volatile_verified_ignoring_inline_span` atomic walks when sibling graphics
-/// stages bind different offsets on the same volatile pages.
+/// 32-entry persistent ring cache of 4 KiB volatile UBO pages already verified
+/// for `(buf_uid, page_base, cur_cpu_gen, gfdg)` across consecutive draws on
+/// [`BufferManager`], skipping redundant `classify_granular_range_fast` and
+/// `volatile_verified_ignoring_inline_span` atomic walks whenever `cur_cpu_gen`
+/// and `gfdg` match.
 #[derive(Clone, Copy)]
 struct DrawVolPageCache {
-    entries: [(u64, u64, u32); DRAW_VOL_PAGE_CACHE_LEN],
+    /// `(buf_uid, page_base, gfdg)` entries valid at `cpu_gen`.
+    entries: [(u64, u64, u64); DRAW_VOL_PAGE_CACHE_LEN],
     all_volatile: [bool; DRAW_VOL_PAGE_CACHE_LEN],
+    cpu_gen: u32,
     len: usize,
     next: usize,
 }
@@ -5246,16 +5278,26 @@ impl DrawVolPageCache {
     const EMPTY: Self = Self {
         entries: [(0, 0, 0); DRAW_VOL_PAGE_CACHE_LEN],
         all_volatile: [false; DRAW_VOL_PAGE_CACHE_LEN],
+        cpu_gen: 0,
         len: 0,
         next: 0,
     };
 
     #[inline]
-    const fn lookup(&self, buf_uid: u64, page_base: u64, cur_cpu_gen: u32) -> Option<bool> {
+    const fn lookup(
+        &self,
+        buf_uid: u64,
+        page_base: u64,
+        cur_cpu_gen: u32,
+        gfdg: u64,
+    ) -> Option<bool> {
+        if buf_uid == 0 || cur_cpu_gen == 0 || self.cpu_gen != cur_cpu_gen {
+            return None;
+        }
         let mut i = 0usize;
         while i < self.len {
             let (u, p, g) = self.entries[i];
-            if u == buf_uid && p == page_base && g == cur_cpu_gen {
+            if u == buf_uid && p == page_base && g == gfdg {
                 return Some(self.all_volatile[i]);
             }
             i += 1;
@@ -5264,15 +5306,32 @@ impl DrawVolPageCache {
     }
 
     #[inline]
-    const fn insert(&mut self, buf_uid: u64, page_base: u64, cur_cpu_gen: u32, all_vol: bool) {
+    const fn insert(
+        &mut self,
+        buf_uid: u64,
+        page_base: u64,
+        cur_cpu_gen: u32,
+        gfdg: u64,
+        all_vol: bool,
+    ) {
         if buf_uid == 0 || cur_cpu_gen == 0 {
             return;
+        }
+        if self.cpu_gen != cur_cpu_gen {
+            self.cpu_gen = cur_cpu_gen;
+            self.len = 0;
+            self.next = 0;
         }
         let mut i = 0usize;
         while i < self.len {
             let (u, p, g) = self.entries[i];
-            if u == buf_uid && p == page_base && g == cur_cpu_gen {
-                self.all_volatile[i] |= all_vol;
+            if u == buf_uid && p == page_base {
+                if g == gfdg {
+                    self.all_volatile[i] |= all_vol;
+                } else {
+                    self.entries[i] = (buf_uid, page_base, gfdg);
+                    self.all_volatile[i] = all_vol;
+                }
                 return;
             }
             i += 1;
@@ -5286,7 +5345,7 @@ impl DrawVolPageCache {
             self.next = (slot + 1) & (DRAW_VOL_PAGE_CACHE_LEN - 1);
             slot
         };
-        self.entries[idx] = (buf_uid, page_base, cur_cpu_gen);
+        self.entries[idx] = (buf_uid, page_base, gfdg);
         self.all_volatile[idx] = all_vol;
     }
 }
@@ -8253,6 +8312,9 @@ pub struct BufferManager {
     last_synced_cpu_gen: u32,
     /// Compact `guest_cpu_write_gen` tag last synchronized for compute UBOs.
     last_cp_ubo_cpu_gen: u32,
+    /// Persistent 32-entry cross-draw ring cache of verified 4 KiB volatile UBO
+    /// pages keyed by `(buf_uid, page_base, cur_cpu_gen, gfdg)`.
+    draw_vol_pages: DrawVolPageCache,
     /// Per-channel IB / VB / lazy-UBO hit-rate counters (`RYUJINX_DIAG_STATS=1`).
     diag_ib_vb: IbVbUboDiag,
 }
@@ -8426,6 +8488,7 @@ impl BufferManager {
             last_synced_fdg_tf: 0,
             last_synced_cpu_gen: 0,
             last_cp_ubo_cpu_gen: 0,
+            draw_vol_pages: DrawVolPageCache::EMPTY,
             diag_ib_vb: IbVbUboDiag::new(),
         }
     }
@@ -19568,6 +19631,7 @@ impl BufferManager {
                     &mut self.multi_buf_cache,
                     &mut self.recent_multi_bufs,
                     Some(&mut self.write_multi_buf_cache),
+                    None,
                     &mut self.gp_storage_buffers,
                     true,
                     cache_gen,
@@ -19635,6 +19699,7 @@ impl BufferManager {
                     &mut self.multi_buf_cache,
                     &mut self.recent_multi_bufs,
                     None,
+                    Some(&mut self.draw_vol_pages),
                     &mut self.gp_uniform_buffers,
                     false,
                     cache_gen,
@@ -19732,6 +19797,7 @@ impl BufferManager {
         multi_buf_cache: &mut [Option<CachedMultiSlot>; MULTI_BUF_CACHE_LEN],
         recent_multi_bufs: &mut [Option<CachedMultiBuf>; RECENT_MULTI_BUFS],
         mut write_multi_buf_cache: Option<&mut WriteMultiBufCache>,
+        mut draw_vol_pages: Option<&mut DrawVolPageCache>,
         bindings: &mut [BuffersPerStage],
         is_storage: bool,
         cache_gen: u64,
@@ -19764,7 +19830,6 @@ impl BufferManager {
         let mut ubo_p1_dedup_meta = [(0u64, 0u64, 0u32); 4];
         let mut ubo_p1_dedup_len = 0usize;
         let mut ubo_p1_dedup_next = 0usize;
-        let mut draw_vol_pages = DrawVolPageCache::EMPTY;
         let mut multi_clean_ctx: Option<(u64, i32)> = None;
         let t_p1 = ubo_diag.is_some().then(std::time::Instant::now);
 
@@ -19940,7 +20005,11 @@ impl BufferManager {
                         cur_seq,
                         cur_cpu_gen,
                         sync_limit,
-                        (!is_storage && cur_cpu_gen != 0).then_some(&mut draw_vol_pages),
+                        if !is_storage && cur_cpu_gen != 0 {
+                            draw_vol_pages.as_deref_mut()
+                        } else {
+                            None
+                        },
                     )
                 };
                 if matches!(res, Err(CachedSlot::P2_WHY_SLOT_MISS)) {
@@ -19962,7 +20031,11 @@ impl BufferManager {
                             cur_seq,
                             cur_cpu_gen,
                             sync_limit,
-                            (!is_storage && cur_cpu_gen != 0).then_some(&mut draw_vol_pages),
+                            if !is_storage && cur_cpu_gen != 0 {
+                                draw_vol_pages.as_deref_mut()
+                            } else {
+                                None
+                            },
                         );
                     }
                 } else if matches!(res, Err(CachedSlot::P2_WHY_MULTI)) {
@@ -24777,6 +24850,7 @@ mod tests {
             &mut bm.multi_buf_cache,
             &mut bm.recent_multi_bufs,
             None,
+            Some(&mut bm.draw_vol_pages),
             &mut bm.gp_uniform_buffers,
             false,
             cache.removal_generation(),
@@ -25336,6 +25410,7 @@ mod tests {
             &mut bm.multi_buf_cache,
             &mut bm.recent_multi_bufs,
             None,
+            Some(&mut bm.draw_vol_pages),
             &mut bm.gp_uniform_buffers,
             false,
             cache_gen,
@@ -25375,6 +25450,7 @@ mod tests {
             &mut bm.multi_buf_cache,
             &mut bm.recent_multi_bufs,
             None,
+            Some(&mut bm.draw_vol_pages),
             &mut bm.gp_uniform_buffers,
             false,
             cache_gen,
@@ -25409,6 +25485,7 @@ mod tests {
             &mut bm.multi_buf_cache,
             &mut bm.recent_multi_bufs,
             None,
+            Some(&mut bm.draw_vol_pages),
             &mut bm.gp_uniform_buffers,
             false,
             cache_gen,
@@ -25442,6 +25519,7 @@ mod tests {
             &mut bm.multi_buf_cache,
             &mut bm.recent_multi_bufs,
             None,
+            Some(&mut bm.draw_vol_pages),
             &mut bm.gp_uniform_buffers,
             false,
             cache_gen,
@@ -25558,6 +25636,7 @@ mod tests {
             &mut bm.multi_buf_cache,
             &mut bm.recent_multi_bufs,
             None,
+            Some(&mut bm.draw_vol_pages),
             &mut bm.gp_uniform_buffers,
             false,
             cache_gen,
@@ -25570,6 +25649,16 @@ mod tests {
         );
         assert_eq!(diag.ubo_bind_p1_vol_syncs, 2);
         assert_eq!(diag.ubo_bind_p2_cnt, 0);
+        assert_eq!(
+            bm.draw_vol_pages.lookup(
+                arena.uid(),
+                ARENA_PA,
+                compact_cpu_gen(1),
+                arena.granular_fdg()
+            ),
+            Some(true),
+            "persistent DrawVolPageCache must retain verified volatile page across draws"
+        );
         assert_eq!(
             renderer.get_buffer_data(arena.handle(), 0, 4),
             vec![0x11, 0x22, 0x33, 0x44]
@@ -25592,6 +25681,7 @@ mod tests {
             &mut bm.multi_buf_cache,
             &mut bm.recent_multi_bufs,
             None,
+            Some(&mut bm.draw_vol_pages),
             &mut bm.gp_uniform_buffers,
             false,
             cache_gen,
@@ -25625,6 +25715,7 @@ mod tests {
             &mut bm.multi_buf_cache,
             &mut bm.recent_multi_bufs,
             None,
+            Some(&mut bm.draw_vol_pages),
             &mut bm.gp_uniform_buffers,
             false,
             cache_gen,
@@ -25645,6 +25736,7 @@ mod tests {
             &mut bm.multi_buf_cache,
             &mut bm.recent_multi_bufs,
             None,
+            Some(&mut bm.draw_vol_pages),
             &mut bm.gp_uniform_buffers,
             false,
             cache_gen,
@@ -25658,6 +25750,16 @@ mod tests {
         assert_eq!(
             diag.ubo_bind_p1_vol_syncs, 3,
             "bouncing between non-adjacent verified volatile pages must not re-sync"
+        );
+        assert_eq!(
+            bm.draw_vol_pages.lookup(
+                arena.uid(),
+                ARENA_PA + 0x2000,
+                compact_cpu_gen(1),
+                arena.granular_fdg()
+            ),
+            Some(true),
+            "persistent DrawVolPageCache must retain page 2 alongside page 0 across draws"
         );
 
         // 4) Unrelated inline `force_dirty` on page 5 bumps `fdg`, yet page 0
@@ -25673,6 +25775,7 @@ mod tests {
             &mut bm.multi_buf_cache,
             &mut bm.recent_multi_bufs,
             None,
+            Some(&mut bm.draw_vol_pages),
             &mut bm.gp_uniform_buffers,
             false,
             cache_gen,
@@ -25692,6 +25795,7 @@ mod tests {
             &mut bm.multi_buf_cache,
             &mut bm.recent_multi_bufs,
             None,
+            Some(&mut bm.draw_vol_pages),
             &mut bm.gp_uniform_buffers,
             false,
             cache_gen,
@@ -25721,6 +25825,7 @@ mod tests {
             &mut bm.multi_buf_cache,
             &mut bm.recent_multi_bufs,
             None,
+            Some(&mut bm.draw_vol_pages),
             &mut bm.gp_uniform_buffers,
             false,
             cache_gen,
@@ -25749,6 +25854,7 @@ mod tests {
             &mut bm.multi_buf_cache,
             &mut bm.recent_multi_bufs,
             None,
+            Some(&mut bm.draw_vol_pages),
             &mut bm.gp_uniform_buffers,
             false,
             cache_gen,
@@ -27653,6 +27759,7 @@ mod tests {
             &mut bm.multi_buf_cache,
             &mut bm.recent_multi_bufs,
             Some(&mut bm.write_multi_buf_cache),
+            None,
             &mut bm.gp_storage_buffers,
             true,
             cache_gen,
@@ -27687,6 +27794,7 @@ mod tests {
             &mut bm.multi_buf_cache,
             &mut bm.recent_multi_bufs,
             Some(&mut bm.write_multi_buf_cache),
+            None,
             &mut bm.gp_storage_buffers,
             true,
             cache_gen,
@@ -27720,6 +27828,7 @@ mod tests {
             &mut bm.multi_buf_cache,
             &mut bm.recent_multi_bufs,
             None,
+            Some(&mut bm.draw_vol_pages),
             &mut bm.gp_uniform_buffers,
             false,
             cache_gen,
@@ -27815,6 +27924,7 @@ mod tests {
             &mut bm.multi_buf_cache,
             &mut bm.recent_multi_bufs,
             None,
+            Some(&mut bm.draw_vol_pages),
             &mut bm.gp_uniform_buffers,
             false,
             cache_gen,
@@ -27849,6 +27959,7 @@ mod tests {
             &mut bm.multi_buf_cache,
             &mut bm.recent_multi_bufs,
             None,
+            Some(&mut bm.draw_vol_pages),
             &mut bm.gp_uniform_buffers,
             false,
             cache_gen,
@@ -27878,6 +27989,7 @@ mod tests {
             &mut bm.multi_buf_cache,
             &mut bm.recent_multi_bufs,
             None,
+            Some(&mut bm.draw_vol_pages),
             &mut bm.gp_uniform_buffers,
             false,
             cache_gen,
@@ -28276,21 +28388,41 @@ mod tests {
     }
 
     #[test]
-    fn draw_vol_page_cache_holds_eight_distinct_pages_before_eviction() {
+    fn draw_vol_page_cache_persists_32_pages_and_invalidates_on_cpu_gen_or_gfdg() {
         let mut cache = DrawVolPageCache::EMPTY;
-        for i in 0u64..8 {
-            cache.insert(1, 0x1000 + i * 0x1000, 7, (i & 1) == 0);
+        for i in 0u64..DRAW_VOL_PAGE_CACHE_LEN as u64 {
+            cache.insert(1, 0x1000 + i * 0x1000, 7, 10, (i & 1) == 0);
         }
-        for i in 0u64..8 {
-            assert_eq!(cache.lookup(1, 0x1000 + i * 0x1000, 7), Some((i & 1) == 0));
+        for i in 0u64..DRAW_VOL_PAGE_CACHE_LEN as u64 {
+            assert_eq!(
+                cache.lookup(1, 0x1000 + i * 0x1000, 7, 10),
+                Some((i & 1) == 0)
+            );
+            // Mismatched `gfdg` or `cur_cpu_gen` automatically misses.
+            assert_eq!(cache.lookup(1, 0x1000 + i * 0x1000, 7, 11), None);
+            assert_eq!(cache.lookup(1, 0x1000 + i * 0x1000, 8, 10), None);
         }
-        // Inserting a 9th distinct page evicts only slot 0 (FIFO).
-        cache.insert(1, 0x9000, 7, true);
-        assert_eq!(cache.lookup(1, 0x1000, 7), None);
-        assert_eq!(cache.lookup(1, 0x9000, 7), Some(true));
-        for i in 1u64..8 {
-            assert_eq!(cache.lookup(1, 0x1000 + i * 0x1000, 7), Some((i & 1) == 0));
+        // Inserting a 33rd distinct page evicts only slot 0 (FIFO).
+        let extra = 0x1000 + (DRAW_VOL_PAGE_CACHE_LEN as u64) * 0x1000;
+        cache.insert(1, extra, 7, 10, true);
+        assert_eq!(cache.lookup(1, 0x1000, 7, 10), None);
+        assert_eq!(cache.lookup(1, extra, 7, 10), Some(true));
+        for i in 1u64..DRAW_VOL_PAGE_CACHE_LEN as u64 {
+            assert_eq!(
+                cache.lookup(1, 0x1000 + i * 0x1000, 7, 10),
+                Some((i & 1) == 0)
+            );
         }
+        // Updating an existing `(buf_uid, page_base)` with a newer `gfdg` updates
+        // in place without evicting other entries.
+        cache.insert(1, 0x2000, 7, 11, true);
+        assert_eq!(cache.lookup(1, 0x2000, 7, 10), None);
+        assert_eq!(cache.lookup(1, 0x2000, 7, 11), Some(true));
+        assert_eq!(cache.lookup(1, extra, 7, 10), Some(true));
+        // Inserting under a new `cur_cpu_gen` resets the ring cleanly in O(1).
+        cache.insert(1, 0x1000, 8, 10, true);
+        assert_eq!(cache.lookup(1, extra, 7, 10), None);
+        assert_eq!(cache.lookup(1, 0x1000, 8, 10), Some(true));
     }
 
     #[test]

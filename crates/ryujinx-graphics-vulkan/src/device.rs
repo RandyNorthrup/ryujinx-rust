@@ -384,11 +384,14 @@ fn force_no_astc() -> bool {
 /// supports pinning compute shaders to Maxwell's 32-lane warp size with at least
 /// 1024 invocations per workgroup.
 ///
-/// Skips forcing 32-lane compute subgroups on Intel's Windows Vulkan compiler
-/// (`igc64.dll`, `slow_compiler == true`) when the device's default `subgroup_size`
-/// is not already 32 (e.g. Intel Iris Xe SIMD16), because forcing SIMD32 triggers
-/// `STATUS_HEAP_CORRUPTION` (`0xC0000374`) inside `igc64.dll` on complex Switch 2
-/// compute shaders (e.g. Donkey Kong Bananza).
+/// Skips forcing 32-lane compute subgroups whenever the device's default
+/// `subgroup_size` is not already 32 (e.g. Intel Xe SIMD8/SIMD16 on both Linux
+/// Mesa ANV and Windows `igc64.dll`, or non-32-lane AMD GPUs): `device.rs`
+/// passes `caps.shader_subgroup_size = self.subgroup_size` to the shader
+/// translator, so forcing SIMD32 on a non-32-lane device both mismatches the
+/// translated compute shader assumptions (`VK_ERROR_DEVICE_LOST` on Intel Linux
+/// Mesa ANV) and triggers `STATUS_HEAP_CORRUPTION` (`0xC0000374`) inside Intel
+/// Windows `igc64.dll`.
 #[inline]
 const fn select_compute_required_subgroup_size(
     ssc_feature_avail: bool,
@@ -397,9 +400,8 @@ const fn select_compute_required_subgroup_size(
     ssc_req_stages: vk::ShaderStageFlags,
     ssc_max_wg_subgroups: u32,
     subgroup_size: u32,
-    slow_compiler: bool,
 ) -> Option<u32> {
-    if slow_compiler && subgroup_size != 32 {
+    if subgroup_size != 32 {
         return None;
     }
     let supports_compute = (ssc_req_stages.as_raw() & vk::ShaderStageFlags::COMPUTE.as_raw()) != 0;
@@ -413,6 +415,16 @@ const fn select_compute_required_subgroup_size(
     } else {
         None
     }
+}
+
+/// Whether `VK_EXT_graphics_pipeline_library` (+ `VK_KHR_pipeline_library`) may
+/// be enabled on `VkDevice`. Defaults to `true`; `RYUJINX_VK_GPL=0` or
+/// `RYUJINX_VK_GPL=false` (case-insensitive) skips enabling GPL so monolithic
+/// pipelines can be A/B tested cleanly against GPL.
+fn gpl_enabled_by_env(requested: Option<&std::ffi::OsStr>) -> bool {
+    !requested
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|value| value == "0" || value.eq_ignore_ascii_case("false"))
 }
 
 /// Whether shaders are compiled by a driver that takes a lot of time and RAM for it: the
@@ -2633,8 +2645,10 @@ impl VulkanDevice {
         };
         // Pin compute subgroup size to 32 whenever `VK_EXT_subgroup_size_control`
         // (or Vulkan 1.3 core) supports 32-lane compute subgroups with at least
-        // 1024 invocations/workgroup, except on Intel Windows `igc64.dll` where
-        // forcing SIMD32 on a native SIMD16 device corrupts the driver heap.
+        // 1024 invocations/workgroup and the device's default `subgroup_size` is
+        // already 32 (matching `caps.shader_subgroup_size` passed to the shader
+        // translator and avoiding `VK_ERROR_DEVICE_LOST` on Intel Linux Mesa ANV
+        // and heap corruption in Intel Windows `igc64.dll`).
         let compute_required_subgroup_size = select_compute_required_subgroup_size(
             ssc_feature_avail,
             ssc_min_size,
@@ -2642,7 +2656,6 @@ impl VulkanDevice {
             ssc_req_stages,
             ssc_max_wg_subgroups,
             subgroup_size,
-            slow_compiler,
         );
         let subgroup_size_ctrl_supported = compute_required_subgroup_size.is_some();
         let compute_full_subgroups_supported =
@@ -3558,9 +3571,13 @@ impl VulkanDevice {
         let shader_stencil_export =
             has_extension(&device_exts, ash::ext::shader_stencil_export::NAME);
         let viewport_array2 = has_extension(&device_exts, ash::nv::viewport_array2::NAME);
-        let graphics_pipeline_library =
-            has_extension(&device_exts, ash::khr::pipeline_library::NAME)
-                && has_extension(&device_exts, ash::ext::graphics_pipeline_library::NAME);
+        let gpl_env_allowed = gpl_enabled_by_env(std::env::var_os("RYUJINX_VK_GPL").as_deref());
+        let gpl_device_exts = has_extension(&device_exts, ash::khr::pipeline_library::NAME)
+            && has_extension(&device_exts, ash::ext::graphics_pipeline_library::NAME);
+        if gpl_device_exts && !gpl_env_allowed {
+            tracing::info!("VK_EXT_graphics_pipeline_library disabled via RYUJINX_VK_GPL");
+        }
+        let graphics_pipeline_library = gpl_env_allowed && gpl_device_exts;
         let extended_dynamic_state =
             has_extension(&device_exts, ash::ext::extended_dynamic_state::NAME);
         let extended_dynamic_state2 =
@@ -7641,6 +7658,9 @@ impl VulkanDevice {
 
     /// Defer destruction of `resource` until the current command buffer finishes.
     pub(crate) fn defer_drop(&self, resource: crate::cb_pool::DeferredResource, byte_weight: u64) {
+        if let crate::cb_pool::DeferredResource::ShaderModule(module) = &resource {
+            crate::pipeline_cache::forget_pre_compile_shader_module(*module);
+        }
         if let Some(resource) = self.defer_with_msaa_slices(resource, byte_weight) {
             self.recorder.lock().defer_drop(self, resource, byte_weight);
         }
@@ -7752,6 +7772,7 @@ impl VulkanDevice {
         self.pso_evict_gen
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.bump_draw_inval_epoch();
+        crate::pipeline_cache::forget_pre_compile_program_spirv(program_id);
         self.driver_cache.remove_program(program_id);
         let mut retired = self.pso_cache.lock().evict_program(program_id);
         retired.extend(
@@ -14867,11 +14888,14 @@ impl VulkanDevice {
     ) -> Result<vk::ShaderModule, VulkanError> {
         let info = vk::ShaderModuleCreateInfo::default().code(spirv);
         // SAFETY: valid create info; the module is owned by the caller.
-        Ok(unsafe { self.device.create_shader_module(&info, None) }?)
+        let module = unsafe { self.device.create_shader_module(&info, None) }?;
+        crate::pipeline_cache::record_pre_compile_shader_module(module, spirv);
+        Ok(module)
     }
 
     /// Destroy a shader module.
     pub(crate) fn destroy_shader_module(&self, module: vk::ShaderModule) {
+        crate::pipeline_cache::forget_pre_compile_shader_module(module);
         // SAFETY: `module` was created by this device and is destroyed once.
         unsafe { self.device.destroy_shader_module(module, None) };
     }
@@ -15643,6 +15667,31 @@ mod tests {
         assert_eq!(prewarm_live_caps(6145 * MIB, DISCRETE), (2048, 1024));
         assert_eq!(prewarm_live_caps(2048 * MIB, 0), (2048, 1024), "unified");
         assert_eq!(prewarm_live_caps(0, DISCRETE), (2048, 1024), "unknown");
+    }
+
+    #[test]
+    fn gpl_can_be_disabled_via_env() {
+        use super::gpl_enabled_by_env;
+        use std::ffi::OsStr;
+
+        assert!(gpl_enabled_by_env(None));
+        for (value, expected) in [
+            ("1", true),
+            ("true", true),
+            ("TRUE", true),
+            ("", true),
+            ("maybe", true),
+            ("0", false),
+            ("false", false),
+            ("FALSE", false),
+            ("False", false),
+        ] {
+            assert_eq!(
+                gpl_enabled_by_env(Some(OsStr::new(value))),
+                expected,
+                "{value}"
+            );
+        }
     }
 
     #[test]
@@ -16853,33 +16902,23 @@ mod tests {
         use super::select_compute_required_subgroup_size;
         use ash::vk;
 
-        // Pure unit checks covering Intel Xe (Mesa ANV Linux `slow_compiler=false`
-        // pins 32; Intel Windows `igc64.dll` `slow_compiler=true` with native
-        // `subgroup_size=16` skips 32 to avoid heap corruption) and boundary cases.
-        assert_eq!(
-            select_compute_required_subgroup_size(
-                true,
-                8,
-                32,
-                vk::ShaderStageFlags::COMPUTE,
-                32,
-                16,
-                false,
-            ),
-            Some(32)
-        );
-        assert_eq!(
-            select_compute_required_subgroup_size(
-                true,
-                8,
-                32,
-                vk::ShaderStageFlags::COMPUTE,
-                32,
-                16,
-                true,
-            ),
-            None
-        );
+        // Pure unit checks covering all non-32-lane GPUs across Windows & Linux
+        // (e.g. Intel Xe SIMD8/SIMD16 on Mesa ANV and `igc64.dll`, AMD Wave64)
+        // plus boundary cases for native 32-lane GPUs.
+        for non_32 in [8u32, 16, 64] {
+            assert_eq!(
+                select_compute_required_subgroup_size(
+                    true,
+                    8,
+                    64,
+                    vk::ShaderStageFlags::COMPUTE,
+                    32,
+                    non_32,
+                ),
+                None,
+                "non-32-lane default subgroup_size={non_32} must not pin 32"
+            );
+        }
         assert_eq!(
             select_compute_required_subgroup_size(
                 true,
@@ -16888,7 +16927,6 @@ mod tests {
                 vk::ShaderStageFlags::COMPUTE,
                 32,
                 32,
-                true,
             ),
             Some(32)
         );
@@ -16900,7 +16938,6 @@ mod tests {
                 vk::ShaderStageFlags::COMPUTE,
                 31,
                 32,
-                false,
             ),
             None
         );
@@ -16911,8 +16948,7 @@ mod tests {
                 16,
                 vk::ShaderStageFlags::COMPUTE,
                 64,
-                16,
-                false,
+                32,
             ),
             None
         );
@@ -16924,7 +16960,6 @@ mod tests {
                 vk::ShaderStageFlags::FRAGMENT,
                 64,
                 32,
-                false,
             ),
             None
         );
@@ -16936,7 +16971,6 @@ mod tests {
                 vk::ShaderStageFlags::COMPUTE,
                 64,
                 32,
-                false,
             ),
             None
         );
@@ -16961,6 +16995,10 @@ mod tests {
             assert_eq!(
                 req, 32,
                 "compute required subgroup size must match Maxwell 32-lane warp"
+            );
+            assert_eq!(
+                dev.subgroup_size, 32,
+                "compute required subgroup size must only be pinned on native 32-lane GPUs"
             );
         }
     }

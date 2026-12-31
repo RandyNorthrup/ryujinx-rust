@@ -20,11 +20,11 @@ use parking_lot::{Condvar, Mutex};
 use ryujinx_audio::integration::AudioMemoryManager;
 use ryujinx_common::performance_counter::PerformanceCounter;
 
-use crate::services::UNKNOWN_COMMAND;
 use crate::services::display::SharedDisplay;
 use crate::services::gpu_backend::{DisplayFrameRequest, GpuChannelBackend};
 use crate::services::nvdrv::NvDrvService;
 use crate::services::syncpoints::{GpuSyncpoints, MAX_SYNCPOINTS, WaiterHandle};
+use crate::services::{UNKNOWN_COMMAND, result};
 use crate::sf::event::ServiceEvent;
 use crate::sf::service::{IpcService, RequestMemory, ServiceContext, ServiceReply};
 
@@ -2830,6 +2830,49 @@ fn log_vdec_decoded(
     );
 }
 
+/// Commit an in-flight `WorkerAction::EmitEos` if `epoch` still matches
+/// `st.flush_gen` and the worker is not shutting down; otherwise return the
+/// unsignaled `(handle, thresh)` slot back to `queued_slots` without pushing
+/// a stale EOS frame or advancing the hardware syncpoint.
+fn commit_vdec_eos(
+    shared: &VDecWorkerShared,
+    handle: u32,
+    thresh: u32,
+    width: u32,
+    height: u32,
+    last_pts_us: u64,
+    epoch: u64,
+) -> bool {
+    let mut should_signal = false;
+    {
+        let mut st = shared.inner.lock();
+        if st.flush_gen == epoch && !st.shutdown {
+            st.completed_frames.push_back(CompletedVDecFrame {
+                handle,
+                width,
+                height,
+                pts_us: last_pts_us,
+                is_eos: true,
+            });
+            shared.cvar.notify_all();
+            should_signal = true;
+        } else if !st.shutdown {
+            // Flush/Stop occurred before EOS was signaled: return the
+            // unsignaled output slot so Flush/Stop never loses a bound slot.
+            st.queued_slots.push_front((handle, thresh));
+        }
+    }
+    if should_signal {
+        if vdec_trace_enabled() {
+            eprintln!(
+                "[gsv-vdec] EOS signaled on handle={handle:#x} thresh={thresh} last_pts_us={last_pts_us}"
+            );
+        }
+        advance_vdec_syncpt(&shared.gsv_state, shared.syncpt_id, thresh);
+    }
+    should_signal
+}
+
 /// Dedicated background decode worker emulating Switch 2 NVDEC hardware:
 /// `VDec::109 Decode` returns immediately without blocking guest threads for
 /// 30-45 ms per frame, and frame #1 syncpoint completion arrives asynchronously
@@ -2842,7 +2885,7 @@ fn vdec_worker_loop(shared: &VDecWorkerShared) {
         enum WorkerAction {
             DecodePacket(PendingVideoPacket, u64),
             EmitFrame(GsvDecodedFrame, u32, u32, u32, u64, u128),
-            EmitEos(u32, u32, u32, u32, u64),
+            EmitEos(u32, u32, u32, u32, u64, u64),
         }
 
         let action = {
@@ -2891,6 +2934,7 @@ fn vdec_worker_loop(shared: &VDecWorkerShared) {
                                 st.width,
                                 st.height,
                                 st.last_pts_us,
+                                st.flush_gen,
                             );
                         }
                     }
@@ -2988,6 +3032,7 @@ fn vdec_worker_loop(shared: &VDecWorkerShared) {
                                 pts_us: frame.pts_us,
                                 is_eos: false,
                             });
+                            shared.cvar.notify_all();
                             should_signal = true;
                             drop(st);
                             log_vdec_decoded(
@@ -3033,6 +3078,7 @@ fn vdec_worker_loop(shared: &VDecWorkerShared) {
                             pts_us: frame.pts_us,
                             is_eos: false,
                         });
+                        shared.cvar.notify_all();
                         should_signal = true;
                         drop(st);
                         log_vdec_decoded(
@@ -3051,23 +3097,8 @@ fn vdec_worker_loop(shared: &VDecWorkerShared) {
                     advance_vdec_syncpt(&shared.gsv_state, shared.syncpt_id, thresh);
                 }
             }
-            WorkerAction::EmitEos(handle, thresh, width, height, last_pts_us) => {
-                if vdec_trace_enabled() {
-                    eprintln!(
-                        "[gsv-vdec] EOS signaled on handle={handle:#x} thresh={thresh} last_pts_us={last_pts_us}"
-                    );
-                }
-                {
-                    let mut st = shared.inner.lock();
-                    st.completed_frames.push_back(CompletedVDecFrame {
-                        handle,
-                        width,
-                        height,
-                        pts_us: last_pts_us,
-                        is_eos: true,
-                    });
-                }
-                advance_vdec_syncpt(&shared.gsv_state, shared.syncpt_id, thresh);
+            WorkerAction::EmitEos(handle, thresh, width, height, last_pts_us, epoch) => {
+                commit_vdec_eos(shared, handle, thresh, width, height, last_pts_us, epoch);
             }
         }
     }
@@ -3124,6 +3155,13 @@ impl Drop for GsvVideoDecoderSession {
 /// (hardware backpressure matching NVDEC's shallow input FIFO so demuxer
 /// threads finish filling input slots and park in their event loop).
 const MAX_PENDING_VIDEO_PACKETS: usize = 4;
+
+/// Horizon result returned by `VDec::213 GetFrame` when neither a completed
+/// frame nor any bound output frame exists (`vi` module 114, `IllegalOperation`
+/// / no frame available). Returning `Result = 0` with `handle = 0` causes guest
+/// `yoshi_sdk` / `multimedia_compat_nx` to look up handle `0` (`NULL`) and
+/// crash in `memcpy(dst, NULL, 1)`.
+const VDEC_NO_FRAME_AVAILABLE: u32 = result(114, 1);
 
 impl GsvVideoDecoderSession {
     fn new(state: Arc<GsvSharedState>) -> Self {
@@ -3663,9 +3701,10 @@ impl IpcService for GsvVideoDecoderSession {
             //   +0x18: u64 timestamp_us (microseconds), +0x20: u8 flag.
             213 => {
                 let completed = if let Some((ref shared, _)) = self.worker {
-                    let popped = {
+                    let (popped, width, height, last_pts_us, eos_reached) = {
                         let mut st = shared.inner.lock();
                         if st.completed_frames.is_empty()
+                            && st.started
                             && !st.pending_packets.is_empty()
                             && !st.eos_reached
                         {
@@ -3676,72 +3715,90 @@ impl IpcService for GsvVideoDecoderSession {
                                 .cvar
                                 .wait_for(&mut st, std::time::Duration::from_millis(40));
                         }
-                        st.completed_frames.pop_front()
+                        (
+                            st.completed_frames.pop_front(),
+                            st.width,
+                            st.height,
+                            st.last_pts_us,
+                            st.eos_reached,
+                        )
                     };
                     if let Some(done) = popped {
-                        done
+                        Some(done)
+                    } else if self.bound_frames.is_empty() {
+                        if vdec_trace_enabled() {
+                            eprintln!(
+                                "[gsv-vdec] GetFrame (empty-async, no bound frames) last_pts_us={last_pts_us} pkts_rx={} eos={eos_reached}",
+                                self.packets_received
+                            );
+                        }
+                        None
                     } else {
-                        let st = shared.inner.lock();
-                        let handle = if self.bound_frames.is_empty() {
-                            0
+                        let handle =
+                            self.bound_frames[self.next_bound_cursor % self.bound_frames.len()];
+                        self.next_bound_cursor = self.next_bound_cursor.wrapping_add(1);
+                        if vdec_trace_enabled() {
+                            eprintln!(
+                                "[gsv-vdec] GetFrame (empty-async) handle={handle:#x} last_pts_us={last_pts_us} pkts_rx={} eos={eos_reached}",
+                                self.packets_received
+                            );
+                        }
+                        Some(CompletedVDecFrame {
+                            handle,
+                            width,
+                            height,
+                            pts_us: last_pts_us,
+                            is_eos: eos_reached,
+                        })
+                    }
+                } else if let Some(done) = self.completed_frames.pop_front() {
+                    Some(done)
+                } else {
+                    // Fallback for non-syncpoint (unit test) environments.
+                    let handle = self.queued_slots.pop_front().map(|(h, _)| h).or_else(|| {
+                        if self.bound_frames.is_empty() {
+                            None
                         } else {
                             let h =
                                 self.bound_frames[self.next_bound_cursor % self.bound_frames.len()];
                             self.next_bound_cursor = self.next_bound_cursor.wrapping_add(1);
-                            h
-                        };
-                        if vdec_trace_enabled() {
-                            eprintln!(
-                                "[gsv-vdec] GetFrame (empty-async) handle={handle:#x} last_pts_us={} pkts_rx={} eos={}",
-                                st.last_pts_us, self.packets_received, st.eos_reached
-                            );
+                            Some(h)
                         }
-                        CompletedVDecFrame {
-                            handle,
-                            width: st.width,
-                            height: st.height,
-                            pts_us: st.last_pts_us,
-                            is_eos: st.eos_reached,
-                        }
-                    }
-                } else if let Some(done) = self.completed_frames.pop_front() {
-                    done
-                } else {
-                    // Fallback for non-syncpoint (unit test) environments.
-                    let handle = self
-                        .queued_slots
-                        .pop_front()
-                        .map(|(h, _)| h)
-                        .unwrap_or_else(|| {
-                            if self.bound_frames.is_empty() {
-                                0
-                            } else {
-                                let h = self.bound_frames
-                                    [self.next_bound_cursor % self.bound_frames.len()];
-                                self.next_bound_cursor = self.next_bound_cursor.wrapping_add(1);
-                                h
+                    });
+                    if let Some(handle) = handle {
+                        let t0 = std::time::Instant::now();
+                        self.pump_until_frame();
+                        let decode_us = t0.elapsed().as_micros();
+                        if let Some(frame) = self.decoded_frames.pop_front() {
+                            Some(self.write_decoded_frame(handle, &frame, decode_us))
+                        } else {
+                            if vdec_trace_enabled() {
+                                eprintln!(
+                                    "[gsv-vdec] GetFrame (empty) handle={handle:#x} last_pts_us={} pkts_rx={} eos={}",
+                                    self.last_pts_us, self.packets_received, self.eos_reached
+                                );
                             }
-                        });
-                    let t0 = std::time::Instant::now();
-                    self.pump_until_frame();
-                    let decode_us = t0.elapsed().as_micros();
-                    if let Some(frame) = self.decoded_frames.pop_front() {
-                        self.write_decoded_frame(handle, &frame, decode_us)
+                            Some(CompletedVDecFrame {
+                                handle,
+                                width: self.width,
+                                height: self.height,
+                                pts_us: self.last_pts_us,
+                                is_eos: self.eos_reached,
+                            })
+                        }
                     } else {
                         if vdec_trace_enabled() {
                             eprintln!(
-                                "[gsv-vdec] GetFrame (empty) handle={handle:#x} last_pts_us={} pkts_rx={} eos={}",
+                                "[gsv-vdec] GetFrame (empty, no bound frames) last_pts_us={} pkts_rx={} eos={}",
                                 self.last_pts_us, self.packets_received, self.eos_reached
                             );
                         }
-                        CompletedVDecFrame {
-                            handle,
-                            width: self.width,
-                            height: self.height,
-                            pts_us: self.last_pts_us,
-                            is_eos: self.eos_reached,
-                        }
+                        None
                     }
+                };
+                let Some(completed) = completed.filter(|c| c.handle != 0) else {
+                    self.update_input_event();
+                    return ServiceReply::err(VDEC_NO_FRAME_AVAILABLE);
                 };
                 let mut out = vec![0u8; 64];
                 out[0..4].copy_from_slice(&completed.handle.to_le_bytes());
@@ -3809,7 +3866,7 @@ impl IpcService for GsvVideoDecoderSession {
                     }
                     self.pending_packets.clear();
                     self.decoded_frames.clear();
-                    self.completed_frames.clear();
+                    // Preserve any already-signaled `completed_frames` (matching async path).
                     self.eos_reached = false;
                     self.eos_signaled = false;
                     self.movie_frames = 0;
@@ -3846,13 +3903,17 @@ impl IpcService for GsvVideoDecoderSession {
                         st.reset_decoder = true;
                         st.pending_packets.clear();
                         st.decoded_frames.clear();
-                        st.completed_frames.clear();
+                        // Preserve any already-signaled `completed_frames` across `Stop`
+                        // (matching `Flush`) so a guest draining syncpoints signaled prior
+                        // to `Stop` via `GetFrame` pops the real frame metadata instead of
+                        // falling through to an empty fallback.
+                        if ctx.command_id == 115 {
+                            st.completed_frames.clear();
+                            st.queued_slots.clear();
+                        }
                         st.eos_reached = false;
                         st.eos_signaled = false;
                         st.movie_frames = 0;
-                        if ctx.command_id == 115 {
-                            st.queued_slots.clear();
-                        }
                         st.input_event.signal();
                         (fo, st.flush_gen)
                     };
@@ -3875,13 +3936,13 @@ impl IpcService for GsvVideoDecoderSession {
                     }
                     self.pending_packets.clear();
                     self.decoded_frames.clear();
-                    self.completed_frames.clear();
+                    if ctx.command_id == 115 {
+                        self.completed_frames.clear();
+                        self.queued_slots.clear();
+                    }
                     self.eos_reached = false;
                     self.eos_signaled = false;
                     self.movie_frames = 0;
-                    if ctx.command_id == 115 {
-                        self.queued_slots.clear();
-                    }
                     if let Some(ref mut dec) = self.sync_decoder {
                         dec.reset();
                     }
@@ -4724,5 +4785,281 @@ mod tests {
             elapsed >= Duration::from_millis(490),
             "{FRAMES} frames took {elapsed:?}"
         );
+    }
+
+    struct StubVideoDecoder;
+
+    impl GsvVideoDecoderBackend for StubVideoDecoder {
+        fn decode(&mut self, _data: &[u8], pts_us: u64) -> Vec<GsvDecodedFrame> {
+            vec![GsvDecodedFrame {
+                width: 1280,
+                height: 720,
+                nv12: vec![16; 64],
+                pts_us,
+                is_keyframe: true,
+            }]
+        }
+
+        fn flush(&mut self) -> Vec<GsvDecodedFrame> {
+            Vec::new()
+        }
+
+        fn reset(&mut self) {}
+    }
+
+    fn bind_vdec_frame(session: &mut GsvVideoDecoderSession, handle: u32) -> u32 {
+        let req = HipcMessage::default();
+        let reply = session.dispatch(&syncpt_ctx(311, &handle.to_le_bytes(), &req));
+        assert_eq!(reply.result, 0);
+        let thresh = u64::from_le_bytes(reply.output_bytes()[8..16].try_into().unwrap());
+        u32::try_from(thresh).unwrap()
+    }
+
+    #[test]
+    fn vdec_emit_eos_dropped_when_flush_gen_advances_during_flush_or_stop() {
+        let syncpoints = Arc::new(LocalSyncpoints::new());
+        let bridge = GsvBridge::new(
+            None,
+            Some(Arc::clone(&syncpoints) as Arc<dyn GpuSyncpoints>),
+            Arc::new(DummyMemory),
+            None,
+        );
+        let mut session = GsvVideoDecoderSession::new(GsvSharedState::new(Some(bridge)));
+        let empty_req = HipcMessage::default();
+
+        let thresh1 = bind_vdec_frame(&mut session, 0x11);
+        let _thresh2 = bind_vdec_frame(&mut session, 0x12);
+        assert_eq!(session.dispatch(&syncpt_ctx(6, &[], &empty_req)).result, 0);
+
+        let shared = Arc::clone(&session.worker.as_ref().expect("async worker").0);
+        let sp_id = session.syncpt_id;
+        assert_eq!(syncpoints.read(sp_id), Some(0));
+
+        // Simulate `WorkerAction::EmitEos` dequeued before `cmd 8 Flush` advances `flush_gen`.
+        let (slot_h, slot_t, stale_epoch) = {
+            let mut st = shared.inner.lock();
+            let (h, t) = st.queued_slots.pop_front().expect("bound slot");
+            st.eos_reached = true;
+            st.eos_signaled = true;
+            (h, t, st.flush_gen)
+        };
+        assert_eq!((slot_h, slot_t), (0x11, thresh1));
+        assert_eq!(session.dispatch(&syncpt_ctx(8, &[], &empty_req)).result, 0);
+        assert!(
+            !commit_vdec_eos(&shared, slot_h, slot_t, 1920, 1080, 123_456, stale_epoch),
+            "stale EmitEos must be dropped after Flush"
+        );
+        assert_eq!(syncpoints.read(sp_id), Some(0));
+        {
+            let st = shared.inner.lock();
+            assert!(st.completed_frames.is_empty());
+            assert_eq!(st.queued_slots.front().copied(), Some((0x11, thresh1)));
+        }
+
+        // Simulate `WorkerAction::EmitEos` dequeued before `cmd 207 Stop` advances `flush_gen`.
+        let (slot_h, slot_t, stale_epoch) = {
+            let mut st = shared.inner.lock();
+            let (h, t) = st.queued_slots.pop_front().expect("returned slot");
+            st.eos_reached = true;
+            st.eos_signaled = true;
+            (h, t, st.flush_gen)
+        };
+        assert_eq!(
+            session.dispatch(&syncpt_ctx(207, &[], &empty_req)).result,
+            0
+        );
+        assert!(
+            !commit_vdec_eos(&shared, slot_h, slot_t, 1920, 1080, 123_456, stale_epoch),
+            "stale EmitEos must be dropped after Stop"
+        );
+        assert_eq!(syncpoints.read(sp_id), Some(0));
+        {
+            let st = shared.inner.lock();
+            assert!(st.completed_frames.is_empty());
+            assert_eq!(st.queued_slots.front().copied(), Some((0x11, thresh1)));
+        }
+
+        // Matching epoch commits EOS and advances the syncpoint normally.
+        let (slot_h, slot_t, live_epoch) = {
+            let mut st = shared.inner.lock();
+            let (h, t) = st.queued_slots.pop_front().expect("returned slot");
+            (h, t, st.flush_gen)
+        };
+        assert!(commit_vdec_eos(
+            &shared, slot_h, slot_t, 1920, 1080, 123_456, live_epoch
+        ));
+        assert_eq!(syncpoints.read(sp_id), Some(thresh1));
+
+        let frame_rep = session.dispatch(&syncpt_ctx(213, &[], &empty_req));
+        assert_eq!(frame_rep.result, 0);
+        let out = frame_rep.output_bytes();
+        assert_eq!(u32::from_le_bytes(out[0..4].try_into().unwrap()), 0x11);
+        assert_eq!(
+            u64::from_le_bytes(out[24..32].try_into().unwrap()),
+            123_456_000
+        );
+        assert_eq!(out[32], 1);
+    }
+
+    #[test]
+    fn vdec_stop_preserves_already_signaled_completed_frames_for_get_frame() {
+        use std::time::{Duration, Instant};
+
+        let syncpoints = Arc::new(LocalSyncpoints::new());
+        let factory: GsvVideoDecoderFactory =
+            Arc::new(|_| Some(Box::new(StubVideoDecoder) as Box<dyn GsvVideoDecoderBackend>));
+        let bridge = GsvBridge::new(
+            None,
+            Some(Arc::clone(&syncpoints) as Arc<dyn GpuSyncpoints>),
+            Arc::new(DummyMemory),
+            Some(factory),
+        );
+        let mut session = GsvVideoDecoderSession::new(GsvSharedState::new(Some(bridge)));
+        let empty_req = HipcMessage::default();
+
+        // Initialize H.264 decoder (cmd 210), bind two frames, start, and decode one packet.
+        let init_in = [0u32, 0, 0, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            session
+                .dispatch(&syncpt_ctx(210, &init_in, &empty_req))
+                .result,
+            0
+        );
+        let thresh1 = bind_vdec_frame(&mut session, 0x21);
+        let thresh2 = bind_vdec_frame(&mut session, 0x22);
+        assert_eq!(session.dispatch(&syncpt_ctx(6, &[], &empty_req)).result, 0);
+
+        let mut decode_in = Vec::with_capacity(9);
+        decode_in.extend_from_slice(&33_333u64.to_le_bytes());
+        decode_in.push(0);
+        let pkt_req = HipcMessage {
+            send_data: vec![vec![0x00, 0x00, 0x00, 0x01, 0x65]],
+            ..HipcMessage::default()
+        };
+        assert_eq!(
+            session
+                .dispatch(&syncpt_ctx(109, &decode_in, &pkt_req))
+                .result,
+            0
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while syncpoints.read(session.syncpt_id).unwrap_or(0) < thresh1 {
+            assert!(
+                Instant::now() < deadline,
+                "decoded frame syncpt never fired"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Cutscene skip calls `cmd 207 Stop` after frame #1's syncpoint has already signaled.
+        assert_eq!(
+            session.dispatch(&syncpt_ctx(207, &[], &empty_req)).result,
+            0
+        );
+        assert!(!session.started);
+        {
+            let shared = &session.worker.as_ref().expect("async worker").0;
+            let st = shared.inner.lock();
+            assert_eq!(st.queued_slots.front().copied(), Some((0x22, thresh2)));
+        }
+
+        // Draining the already-signaled syncpoint via `GetFrame` must yield the real frame.
+        let reply = session.dispatch(&syncpt_ctx(213, &[], &empty_req));
+        assert_eq!(reply.result, 0);
+        let out = reply.output_bytes();
+        assert_eq!(u32::from_le_bytes(out[0..4].try_into().unwrap()), 0x21);
+        assert_eq!(u32::from_le_bytes(out[12..16].try_into().unwrap()), 1280);
+        assert_eq!(u32::from_le_bytes(out[16..20].try_into().unwrap()), 720);
+        assert_eq!(
+            u64::from_le_bytes(out[24..32].try_into().unwrap()),
+            33_333_000
+        );
+        assert_eq!(out[32], 0);
+
+        // `cmd 115 Finalize` still clears completed/queued/bound state on full teardown.
+        {
+            let shared = &session.worker.as_ref().expect("async worker").0;
+            shared
+                .inner
+                .lock()
+                .completed_frames
+                .push_back(CompletedVDecFrame {
+                    handle: 0x22,
+                    width: 1280,
+                    height: 720,
+                    pts_us: 66_666,
+                    is_eos: false,
+                });
+        }
+        assert_eq!(
+            session.dispatch(&syncpt_ctx(115, &[], &empty_req)).result,
+            0
+        );
+        assert_eq!(session.bound_frames, [] as [u32; 0]);
+        let (completed_len, queued_len) = {
+            let shared = &session.worker.as_ref().expect("async worker").0;
+            let st = shared.inner.lock();
+            (st.completed_frames.len(), st.queued_slots.len())
+        };
+        assert_eq!(completed_len, 0);
+        assert_eq!(queued_len, 0);
+    }
+
+    #[test]
+    fn vdec_get_frame_rejects_empty_bound_and_completed_instead_of_returning_null_handle() {
+        let empty_req = HipcMessage::default();
+
+        // Exercise both async (hardware syncpoints + worker) and sync (no syncpoints) modes.
+        let syncpoints = Arc::new(LocalSyncpoints::new());
+        let bridge = GsvBridge::new(
+            None,
+            Some(Arc::clone(&syncpoints) as Arc<dyn GpuSyncpoints>),
+            Arc::new(DummyMemory),
+            None,
+        );
+        let mut sessions = [
+            GsvVideoDecoderSession::new(GsvSharedState::new(Some(bridge))),
+            GsvVideoDecoderSession::new(GsvSharedState::new(None)),
+        ];
+
+        for session in &mut sessions {
+            // Uninitialized session with no bound frames must fail rather than return handle 0.
+            let empty_reply = session.dispatch(&syncpt_ctx(213, &[], &empty_req));
+            assert_eq!(empty_reply.result, VDEC_NO_FRAME_AVAILABLE);
+            assert_ne!(empty_reply.result, 0);
+
+            // Binding then unbinding all frames leaves no valid handle -> must return error.
+            let _ = bind_vdec_frame(session, 0x31);
+            assert_eq!(
+                session
+                    .dispatch(&syncpt_ctx(212, &0x31u32.to_le_bytes(), &empty_req))
+                    .result,
+                0
+            );
+            let after_unbind = session.dispatch(&syncpt_ctx(213, &[], &empty_req));
+            assert_eq!(after_unbind.result, VDEC_NO_FRAME_AVAILABLE);
+
+            // Binding then finalizing (`cmd 115`) clears bound frames -> must return error.
+            let _ = bind_vdec_frame(session, 0x32);
+            assert_eq!(
+                session.dispatch(&syncpt_ctx(115, &[], &empty_req)).result,
+                0
+            );
+            let after_finalize = session.dispatch(&syncpt_ctx(213, &[], &empty_req));
+            assert_eq!(after_finalize.result, VDEC_NO_FRAME_AVAILABLE);
+
+            // When a valid bound frame exists, fallback still returns a non-zero bound handle.
+            let _ = bind_vdec_frame(session, 0x33);
+            let bound_reply = session.dispatch(&syncpt_ctx(213, &[], &empty_req));
+            assert_eq!(bound_reply.result, 0);
+            assert_eq!(
+                u32::from_le_bytes(bound_reply.output_bytes()[0..4].try_into().unwrap()),
+                0x33
+            );
+        }
     }
 }

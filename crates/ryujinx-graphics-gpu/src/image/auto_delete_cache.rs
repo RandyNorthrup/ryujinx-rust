@@ -61,39 +61,109 @@ const MIN_PRESSURE_BYTES: u64 = 64 * 1024;
 /// waits for the GPU, which takes about 9 ms, and games have hundreds of them that are
 /// drawn again soon. The size limit of [`AutoDeleteCache`] still applies to them.
 const MIN_READ_BACK_BYTES: u64 = 1024 * 1024;
-/// Idle frames after which VRAM pressure evicts larger GPU-modified textures. Shadow maps
-/// that are not drawn in a menu, for example, would only be written back and loaded again.
+/// Idle frames after which normal VRAM headroom pressure evicts larger GPU-modified
+/// textures. Shadow maps that are not drawn in a menu, for example, would only be
+/// written back and loaded again.
 pub(crate) const READ_BACK_IDLE_FRAMES: u64 = 120;
+/// Idle frames after which severe VRAM pressure evicts larger GPU-modified textures.
+pub(crate) const SEVERE_READ_BACK_IDLE_FRAMES: u64 = 60;
 /// Idle frames after which live VRAM spill evicts larger GPU-modified textures.
-pub(crate) const SPILL_READ_BACK_IDLE_FRAMES: u64 = 120;
-/// Idle frames after which live VRAM spill may evict cold direct-bindless textures.
+pub(crate) const SPILL_READ_BACK_IDLE_FRAMES: u64 = 45;
+/// Idle frames after which an explicit caller policy may evict cold direct-bindless
+/// textures (`EvictionPolicy::SPILL` keeps `direct_bindless_min_idle: None` to avoid
+/// the `remove_from_pools()` -> immediate `scan_populated_direct_ref_presynced`
+/// reload death spiral).
 pub(crate) const SPILL_DIRECT_BINDLESS_IDLE_FRAMES: u64 = 180;
-/// GPU-modified bytes that one trim reads back, which stalls on the GPU.
+/// GPU-modified bytes that one `STANDARD` trim reads back.
 const MAX_FLUSH_BYTES_PER_TRIM: u64 = 32 * 1024 * 1024;
-/// GPU-modified textures that one trim reads back. Each of them waits for the GPU.
+/// GPU-modified textures that one `STANDARD` trim reads back.
 const MAX_FLUSH_COUNT_PER_TRIM: usize = 2;
+/// GPU-modified bytes that one `Headroom` trim may queue for async readback eviction.
+pub(crate) const HEADROOM_MAX_FLUSH_BYTES_PER_TRIM: u64 = 64 * 1024 * 1024;
+/// GPU-modified textures that one `Headroom` trim may queue for async readback eviction.
+pub(crate) const HEADROOM_MAX_FLUSH_COUNT_PER_TRIM: usize = 8;
+/// GPU-modified bytes that one `Severe` / `Spill` trim may queue for async readback eviction.
+pub(crate) const SEVERE_MAX_FLUSH_BYTES_PER_TRIM: u64 = 128 * 1024 * 1024;
+/// GPU-modified textures that one `Severe` / `Spill` trim may queue for async readback eviction.
+pub(crate) const SEVERE_MAX_FLUSH_COUNT_PER_TRIM: usize = 16;
+/// Default eviction score divisor for GPU-modified textures that require readback.
+const STANDARD_READBACK_SCORE_DIVISOR: u64 = 8;
+/// Reduced eviction score divisor for cold non-sampler render targets under
+/// `Severe` / `Spill` so stale unreferenced RTs drain before live sampled / ASTC
+/// world textures.
+pub(crate) const SEVERE_RT_READBACK_SCORE_DIVISOR: u64 = 2;
 
 /// Policy overrides controlling how aggressively [`select_coldest_with_policy`]
-/// evicts pooled GPU-modified render targets and cold direct-bindless textures.
+/// evicts pooled GPU-modified render targets, per-trim readback budgets, and
+/// cold direct-bindless textures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct EvictionPolicy {
     /// Minimum idle age before reading back a non-superseded GPU-modified texture.
     pub(crate) read_back_idle_frames: u64,
     /// Whether non-superseded pooled (`cache_node().is_none()`) GPU-modified
-    /// textures may be considered by policy (superseded pooled RTs drop with
-    /// zero readback under [`Self::STANDARD`] as well).
+    /// textures may be considered by policy (superseded RTs drop with zero
+    /// readback under [`Self::STANDARD`] as well).
     pub(crate) allow_pooled_modified: bool,
-    /// Base idle age for evicting cold `direct_bindless` textures under live
-    /// spill (`None` keeps them pinned).
+    /// Base idle age for evicting cold `direct_bindless` textures (`None` keeps
+    /// them pinned).
     pub(crate) direct_bindless_min_idle: Option<u64>,
+    /// Maximum number of non-superseded GPU-modified textures read back in one trim.
+    pub(crate) max_flush_count: usize,
+    /// Maximum total bytes of non-superseded GPU-modified textures read back in one
+    /// trim (a single larger texture is still allowed when `flush_count == 0`).
+    pub(crate) max_flush_bytes: u64,
+    /// Eviction score divisor applied to non-sampler GPU-modified render targets
+    /// requiring readback (`8` under `STANDARD` / `HEADROOM`, `2` under `SEVERE` / `SPILL`).
+    pub(crate) rt_readback_score_divisor: u64,
 }
 
 impl EvictionPolicy {
-    /// Default policy for normal headroom / sampler-budget trims.
+    /// Default policy for normal non-pressure / sampler-budget / reclaim trims.
     pub(crate) const STANDARD: Self = Self {
         read_back_idle_frames: READ_BACK_IDLE_FRAMES,
         allow_pooled_modified: false,
         direct_bindless_min_idle: None,
+        max_flush_count: MAX_FLUSH_COUNT_PER_TRIM,
+        max_flush_bytes: MAX_FLUSH_BYTES_PER_TRIM,
+        rt_readback_score_divisor: STANDARD_READBACK_SCORE_DIVISOR,
+    };
+
+    /// Policy for `Headroom` trims: clean and superseded drops still run first
+    /// (`clean_first = true`), while cold (`>= 120` frames) cached and pooled RTs
+    /// may drain asynchronously via `try_async_eviction_flush` up to `8` RTs / `64 MiB`.
+    pub(crate) const HEADROOM: Self = Self {
+        read_back_idle_frames: READ_BACK_IDLE_FRAMES,
+        allow_pooled_modified: true,
+        direct_bindless_min_idle: None,
+        max_flush_count: HEADROOM_MAX_FLUSH_COUNT_PER_TRIM,
+        max_flush_bytes: HEADROOM_MAX_FLUSH_BYTES_PER_TRIM,
+        rt_readback_score_divisor: STANDARD_READBACK_SCORE_DIVISOR,
+    };
+
+    /// Policy for `Severe` trims: drains cold (`>= 60` frames) cached and pooled
+    /// RTs up to `16` RTs / `128 MiB` per trim with a lighter (`/ 2`) non-sampler
+    /// RT readback penalty so stale RTs evict before live sampled / ASTC textures.
+    pub(crate) const SEVERE: Self = Self {
+        read_back_idle_frames: SEVERE_READ_BACK_IDLE_FRAMES,
+        allow_pooled_modified: true,
+        direct_bindless_min_idle: None,
+        max_flush_count: SEVERE_MAX_FLUSH_COUNT_PER_TRIM,
+        max_flush_bytes: SEVERE_MAX_FLUSH_BYTES_PER_TRIM,
+        rt_readback_score_divisor: SEVERE_RT_READBACK_SCORE_DIVISOR,
+    };
+
+    /// Policy for `Spill` trims: drains cold (`>= 45` frames) cached and pooled
+    /// RTs up to `16` RTs / `128 MiB` per trim with a `/ 2` non-sampler RT penalty,
+    /// while keeping `direct_bindless_min_idle: None` so live `direct_bindless_pinned`
+    /// slots are never force-evicted via `remove_from_pools()` into an immediate
+    /// `scan_populated_direct_ref_presynced` reload storm.
+    pub(crate) const SPILL: Self = Self {
+        read_back_idle_frames: SPILL_READ_BACK_IDLE_FRAMES,
+        allow_pooled_modified: true,
+        direct_bindless_min_idle: None,
+        max_flush_count: SEVERE_MAX_FLUSH_COUNT_PER_TRIM,
+        max_flush_bytes: SEVERE_MAX_FLUSH_BYTES_PER_TRIM,
+        rt_readback_score_divisor: SEVERE_RT_READBACK_SCORE_DIVISOR,
     };
 }
 
@@ -163,9 +233,6 @@ fn eviction_score<R: Renderer>(
     if needs_readback && !policy.allow_pooled_modified && texture.cache_node().is_none() {
         return None;
     }
-    if needs_readback && texture.cache_node().is_none() {
-        return None;
-    }
     if needs_readback && (bytes < MIN_READ_BACK_BYTES || age < policy.read_back_idle_frames) {
         return None;
     }
@@ -186,9 +253,16 @@ fn eviction_score<R: Renderer>(
     if direct_pinned {
         score = (score / 4).max(1);
     }
-    // Reading back GPU data stalls on the GPU, on top of loading it again later.
+    // Reading back GPU data is costlier than a clean drop; non-sampler cold RTs
+    // use async eviction flushes and carry a reduced divisor under Severe/Spill
+    // so stale RTs drain ahead of live sampled/ASTC world textures.
     Some(if needs_readback {
-        (score / 8).max(1)
+        let divisor = if texture.is_sampler_owned() {
+            STANDARD_READBACK_SCORE_DIVISOR
+        } else {
+            policy.rt_readback_score_divisor.max(1)
+        };
+        (score / divisor).max(1)
     } else {
         score
     })
@@ -279,8 +353,8 @@ pub(crate) fn select_coldest_with_policy<'a, R: Renderer + 'a>(
         let bytes = texture.cache_accounting_size();
         if needs_readback {
             // A single larger texture still has to be evictable.
-            if flush_count >= MAX_FLUSH_COUNT_PER_TRIM
-                || (flush_count > 0 && flush_bytes + bytes > MAX_FLUSH_BYTES_PER_TRIM)
+            if flush_count >= policy.max_flush_count
+                || (flush_count > 0 && flush_bytes + bytes > policy.max_flush_bytes)
             {
                 continue;
             }
@@ -1591,32 +1665,50 @@ mod tests {
         let (selected, _) = select_coldest(all.into_iter(), u64::MAX, 1_000, &SPILLING);
         assert_eq!(selected.len(), 1, "no longer bound");
 
-        // Under live spill policy, very cold direct-bindless textures become evictable.
-        let spill_policy = super::EvictionPolicy {
-            read_back_idle_frames: super::SPILL_READ_BACK_IDLE_FRAMES,
-            allow_pooled_modified: true,
-            direct_bindless_min_idle: Some(super::SPILL_DIRECT_BINDLESS_IDLE_FRAMES),
-        };
+        // `EvictionPolicy::SPILL` keeps `direct_bindless_min_idle: None` so live
+        // direct-bindless slots are never destructively evicted via `remove_from_pools()`
+        // into a 92.5% immediate reload death spiral in `scan_populated_direct_ref_presynced`.
+        assert_eq!(super::EvictionPolicy::SPILL.direct_bindless_min_idle, None);
         let (spill_sel, _) = super::select_coldest_with_policy(
+            [&bindless].into_iter(),
+            u64::MAX,
+            10_000,
+            std::slice::from_ref(&SPILLING),
+            false,
+            super::EvictionPolicy::SPILL,
+            |_| false,
+        );
+        assert!(
+            spill_sel.is_empty(),
+            "EvictionPolicy::SPILL must never evict direct_bindless_pinned textures"
+        );
+
+        // An explicit caller policy opting into `direct_bindless_min_idle` still
+        // respects the idle threshold.
+        let explicit_direct_policy = super::EvictionPolicy {
+            direct_bindless_min_idle: Some(super::SPILL_DIRECT_BINDLESS_IDLE_FRAMES),
+            ..super::EvictionPolicy::SPILL
+        };
+        let (direct_sel, _) = super::select_coldest_with_policy(
             [&bindless].into_iter(),
             u64::MAX,
             super::SPILL_DIRECT_BINDLESS_IDLE_FRAMES - 1,
             std::slice::from_ref(&SPILLING),
             false,
-            spill_policy,
+            explicit_direct_policy,
             |_| false,
         );
-        assert!(spill_sel.is_empty());
-        let (spill_sel, _) = super::select_coldest_with_policy(
+        assert!(direct_sel.is_empty());
+        let (direct_sel, _) = super::select_coldest_with_policy(
             [&bindless].into_iter(),
             u64::MAX,
             super::SPILL_DIRECT_BINDLESS_IDLE_FRAMES,
             std::slice::from_ref(&SPILLING),
             false,
-            spill_policy,
+            explicit_direct_policy,
             |_| false,
         );
-        assert_eq!(spill_sel.len(), 1);
+        assert_eq!(direct_sel.len(), 1);
 
         // Dropping the direct-bindless ref unpins it under standard policy too.
         bindless.dec_direct_bindless_ref();
@@ -1701,11 +1793,6 @@ mod tests {
         assert!(pooled_rt.cache_node().is_none());
         assert!(pooled_rt.is_gpu_modified());
 
-        let severe_policy = super::EvictionPolicy {
-            read_back_idle_frames: super::SPILL_READ_BACK_IDLE_FRAMES,
-            allow_pooled_modified: true,
-            direct_bindless_min_idle: None,
-        };
         let limits = IdleLimits {
             render_target: 12,
             sampled: 90,
@@ -1714,44 +1801,217 @@ mod tests {
         };
 
         // Superseded pooled GPU-modified RT waits MIN_PRESSURE_IDLE_FRAMES (4), then drops
-        // with zero readback without waiting for `limits.render_target` (12).
-        let (early, _) = super::select_coldest_with_policy(
-            [&pooled_rt].into_iter(),
-            u64::MAX,
-            100 + super::MIN_PRESSURE_IDLE_FRAMES - 1,
-            std::slice::from_ref(&limits),
-            false,
-            severe_policy,
-            |_| true,
-        );
-        assert!(early.is_empty());
+        // with zero readback without waiting for `limits.render_target` (12), under both
+        // `STANDARD` and `SEVERE`.
+        for policy in [
+            super::EvictionPolicy::STANDARD,
+            super::EvictionPolicy::SEVERE,
+        ] {
+            let (early, _) = super::select_coldest_with_policy(
+                [&pooled_rt].into_iter(),
+                u64::MAX,
+                100 + super::MIN_PRESSURE_IDLE_FRAMES - 1,
+                std::slice::from_ref(&limits),
+                false,
+                policy,
+                |_| true,
+            );
+            assert!(early.is_empty());
 
-        let (superseded_sel, bytes) = super::select_coldest_with_policy(
-            [&pooled_rt].into_iter(),
-            u64::MAX,
-            100 + super::MIN_PRESSURE_IDLE_FRAMES,
-            std::slice::from_ref(&limits),
-            false,
-            severe_policy,
-            |_| true,
-        );
-        assert_eq!(superseded_sel.len(), 1);
-        assert_eq!(bytes, 8 * MIB);
+            let (superseded_sel, bytes) = super::select_coldest_with_policy(
+                [&pooled_rt].into_iter(),
+                u64::MAX,
+                100 + super::MIN_PRESSURE_IDLE_FRAMES,
+                std::slice::from_ref(&limits),
+                false,
+                policy,
+                |_| true,
+            );
+            assert_eq!(superseded_sel.len(), 1);
+            assert_eq!(bytes, 8 * MIB);
+        }
 
-        // Non-superseded pooled GPU-modified RT is never read back even after long idle.
-        let (live_sel, _) = super::select_coldest_with_policy(
+        // Under `STANDARD` (`allow_pooled_modified: false`), a live (non-superseded)
+        // pooled GPU-modified RT skips readback even after long idle.
+        let (standard_live, _) = super::select_coldest_with_policy(
             [&pooled_rt].into_iter(),
             u64::MAX,
             10_000,
             std::slice::from_ref(&limits),
             false,
-            severe_policy,
+            super::EvictionPolicy::STANDARD,
             |_| false,
         );
         assert!(
-            live_sel.is_empty(),
-            "non-superseded pooled GPU-modified RT must never trigger a readback"
+            standard_live.is_empty(),
+            "STANDARD policy (`allow_pooled_modified: false`) must protect live pooled GPU-modified RT"
         );
+
+        // Under `HEADROOM`, `SEVERE`, and `SPILL` (`allow_pooled_modified: true`), a cold
+        // live pooled GPU-modified RT stays protected until its policy's `read_back_idle_frames`
+        // threshold and then becomes evictable for async readback (`FlushSource::VramEvict`).
+        for (policy, expected_idle) in [
+            (
+                super::EvictionPolicy::HEADROOM,
+                super::READ_BACK_IDLE_FRAMES,
+            ),
+            (
+                super::EvictionPolicy::SEVERE,
+                super::SEVERE_READ_BACK_IDLE_FRAMES,
+            ),
+            (
+                super::EvictionPolicy::SPILL,
+                super::SPILL_READ_BACK_IDLE_FRAMES,
+            ),
+        ] {
+            assert!(policy.allow_pooled_modified);
+            assert_eq!(policy.read_back_idle_frames, expected_idle);
+            let (before, _) = super::select_coldest_with_policy(
+                [&pooled_rt].into_iter(),
+                u64::MAX,
+                100 + expected_idle - 1,
+                std::slice::from_ref(&limits),
+                false,
+                policy,
+                |_| false,
+            );
+            assert!(
+                before.is_empty(),
+                "live pooled RT must wait {expected_idle} idle frames before readback"
+            );
+            let (ready, bytes) = super::select_coldest_with_policy(
+                [&pooled_rt].into_iter(),
+                u64::MAX,
+                100 + expected_idle,
+                std::slice::from_ref(&limits),
+                false,
+                policy,
+                |_| false,
+            );
+            assert_eq!(
+                ready.len(),
+                1,
+                "live pooled RT must become evictable at {expected_idle} idle frames"
+            );
+            assert_eq!(bytes, 8 * MIB);
+        }
+    }
+
+    #[test]
+    fn headroom_and_severe_policies_enforce_raised_async_flush_caps() {
+        let select_for = |policy: super::EvictionPolicy, sizes: &[u64], superseded: bool| {
+            let mut cache = AutoDeleteCache::<MockRenderer>::new();
+            for &bytes in sizes {
+                add_drawn_texture(&mut cache, bytes, 0);
+            }
+            let (selected, bytes) = super::select_coldest_with_policy(
+                cache.iter(),
+                u64::MAX,
+                1_000,
+                std::slice::from_ref(&SPILLING),
+                false,
+                policy,
+                |_| superseded,
+            );
+            (selected.len(), bytes)
+        };
+
+        // Headroom: up to 8 RTs / 64 MiB per trim.
+        assert_eq!(
+            select_for(super::EvictionPolicy::HEADROOM, &[4 * MIB; 12], false),
+            (super::HEADROOM_MAX_FLUSH_COUNT_PER_TRIM, 8 * 4 * MIB)
+        );
+        assert_eq!(
+            select_for(super::EvictionPolicy::HEADROOM, &[16 * MIB; 8], false),
+            (4, super::HEADROOM_MAX_FLUSH_BYTES_PER_TRIM)
+        );
+
+        // Severe & Spill: up to 16 RTs / 128 MiB per trim.
+        for policy in [super::EvictionPolicy::SEVERE, super::EvictionPolicy::SPILL] {
+            assert_eq!(
+                select_for(policy, &[4 * MIB; 24], false),
+                (super::SEVERE_MAX_FLUSH_COUNT_PER_TRIM, 16 * 4 * MIB)
+            );
+            assert_eq!(
+                select_for(policy, &[16 * MIB; 12], false),
+                (8, super::SEVERE_MAX_FLUSH_BYTES_PER_TRIM)
+            );
+            // Superseded RTs bypass the readback trim cap completely.
+            assert_eq!(select_for(policy, &[16 * MIB; 20], true), (20, 320 * MIB));
+        }
+    }
+
+    #[test]
+    fn severe_policy_reduces_readback_penalty_for_non_sampler_cold_rts() {
+        let mut cache = AutoDeleteCache::<MockRenderer>::new();
+        // Cold non-sampler RT (8 MiB, idle 200 frames).
+        let cold_rt = add_drawn_texture(&mut cache, 8 * MIB, 800);
+        assert!(!cold_rt.is_sampler_owned());
+
+        // Live sampled texture (8 MiB, idle 90 frames) -> score = 8 MiB * 90.
+        let sampled = make_used_texture(make_info(), 8 * MIB, 910);
+        sampled.mark_sampler_owned();
+
+        // ASTC texture (8 MiB, idle 600 frames) -> score = 8 MiB * 600 / 24 = 8 MiB * 25.
+        let mut astc_info = make_info();
+        astc_info.format_info = FormatInfo::new(Format::Astc8x8Unorm, 8, 8, 16, 4);
+        let astc = make_used_texture(astc_info, 8 * MIB, 400);
+        astc.mark_sampler_owned();
+
+        let limits = IdleLimits {
+            render_target: 12,
+            sampled: 90,
+            astc: 600,
+            max_reload_doublings: 3,
+        };
+
+        // Under STANDARD (`/ 8`), `cold_rt` scores `200 / 8 = 25` vs `sampled = 90`,
+        // so `sampled` evicts ahead of `cold_rt`.
+        let (std_sel, _) = super::select_coldest_with_policy(
+            [&cold_rt, &sampled].into_iter(),
+            8 * MIB,
+            1_000,
+            std::slice::from_ref(&limits),
+            false,
+            super::EvictionPolicy::STANDARD,
+            |_| false,
+        );
+        assert_eq!(std_sel.len(), 1);
+        assert!(Arc::ptr_eq(&std_sel[0], &sampled));
+
+        // Under SEVERE / SPILL (`/ 2`), `cold_rt` scores `200 / 2 = 100` > `sampled = 90`
+        // and `astc = 25`, so stale non-sampler RTs evict BEFORE live sampled & ASTC textures.
+        for policy in [super::EvictionPolicy::SEVERE, super::EvictionPolicy::SPILL] {
+            let (sel, _) = super::select_coldest_with_policy(
+                [&cold_rt, &sampled, &astc].into_iter(),
+                8 * MIB,
+                1_000,
+                std::slice::from_ref(&limits),
+                false,
+                policy,
+                |_| false,
+            );
+            assert_eq!(sel.len(), 1);
+            assert!(
+                Arc::ptr_eq(&sel[0], &cold_rt),
+                "stale non-sampler RT must evict ahead of live sampled/ASTC textures"
+            );
+        }
+
+        // A sampler-owned GPU-modified texture keeps the `/ 8` divisor under SEVERE.
+        let modified_sampled = add_drawn_texture(&mut cache, 8 * MIB, 800);
+        modified_sampled.mark_sampler_owned();
+        let (sel, _) = super::select_coldest_with_policy(
+            [&modified_sampled, &sampled].into_iter(),
+            8 * MIB,
+            1_000,
+            std::slice::from_ref(&limits),
+            false,
+            super::EvictionPolicy::SEVERE,
+            |_| false,
+        );
+        assert_eq!(sel.len(), 1);
+        assert!(Arc::ptr_eq(&sel[0], &sampled));
     }
 
     #[test]
@@ -1779,8 +2039,8 @@ mod tests {
             max_reload_doublings: 3,
         };
 
-        // Under `EvictionPolicy::STANDARD` (`Headroom`), a live (non-superseded)
-        // modified pooled RT stays protected even after long idle.
+        // Under `EvictionPolicy::STANDARD` (`SamplerBudget` / `Reclaim`), a live
+        // (non-superseded) modified pooled RT stays protected even after long idle.
         assert_eq!(
             super::eviction_score(
                 &pooled_rt,

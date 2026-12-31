@@ -3007,6 +3007,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
             Self::clear_invalid_slot(&mut self.invalid_map, idx);
             if was_invalid {
                 changed_mask |= 1u64 << (idx & 63);
+                any_changed = true;
             }
             self.clear_page_hash(idx);
             if let Some(old) = self.pool.items_mut()[idx].take() {
@@ -8956,6 +8957,49 @@ mod tests {
         assert_eq!(
             pool.slot_bucket_bloom_since(seqs[super::SLOT_BLOOM_RING_LEN], newest),
             Some(1u64 << (super::SLOT_BLOOM_RING_LEN & 63))
+        );
+    }
+
+    #[test]
+    fn drop_invalidated_slots_bumps_sequence_and_bloom_for_previously_invalid_empty_slot() {
+        use crate::gpu_context::tests::make_test_gpu_context;
+        use crate::image::texture_cache::TextureCache;
+        use crate::memory::physical_memory::tests::make_test_physical_memory;
+        use crate::memory::{MemoryManager, PteKind};
+        use std::sync::Arc;
+
+        const POOL: u64 = 0x1000;
+        const VA_BASE: u64 = 0x2000_0000;
+        let ctx = Arc::new(make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x8_0000));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&pm)));
+        mm.map(0x1_0000, VA_BASE, 0x4_0000, PteKind::Pitch);
+
+        let mut pool = super::TexturePool::new(Arc::clone(&ctx), Arc::clone(&pm), POOL, 255);
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+
+        // Mark all empty slots invalid via direct scan.
+        ctx.advance_sequence();
+        assert!(pool.scan_populated_direct(256, &mm, &mut cache).is_empty());
+        assert!(pool.is_invalid_slot(19));
+
+        let seq_before = pool.modified_sequence_number();
+        // Queue invalidation for empty previously-invalid slot 19 without any live texture in it.
+        pool.invalidator.push(19);
+        let disposed = pool.drop_invalidated_slots();
+        assert!(disposed.is_empty());
+        assert!(!pool.is_invalid_slot(19));
+
+        let seq_after = pool.modified_sequence_number();
+        assert!(
+            seq_after > seq_before,
+            "clearing a previously-invalid empty slot must bump modified_sequence_number"
+        );
+        assert_eq!(
+            pool.slot_bucket_bloom_since(seq_before, seq_after),
+            Some(1u64 << (0x13 & 0x3f)),
+            "clearing a previously-invalid empty slot must push its bucket bit into slot_bloom"
         );
     }
 }
