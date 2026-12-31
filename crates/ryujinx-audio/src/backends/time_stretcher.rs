@@ -86,8 +86,13 @@ pub struct AdaptiveTimeStretcher {
     /// True while `prev_tail` holds valid overlap-add state from WSOLA mode so
     /// transitions between unity passthrough and WSOLA crossfade seamlessly.
     wsola_active: bool,
-    /// True after a genuine underrun until `buffered_input_frames() >= prefill_frames`.
+    /// True after a genuine underrun until `buffered_input_frames() >= prefill_frames`
+    /// or the bounded recovery wait expires with non-empty input.
     in_underrun: bool,
+    /// Host output frames held silent while waiting for post-underrun prefill
+    /// with non-empty guest input queued (bounds wait so short guest buffers
+    /// still release cleanly).
+    underrun_prefill_wait_frames: usize,
 }
 
 impl AdaptiveTimeStretcher {
@@ -138,6 +143,7 @@ impl AdaptiveTimeStretcher {
             work_in: Vec::with_capacity((win_frames + search_frames * 3) * channels),
             wsola_active: false,
             in_underrun: false,
+            underrun_prefill_wait_frames: 0,
         }
     }
 
@@ -287,13 +293,27 @@ impl AdaptiveTimeStretcher {
         }
 
         // Underrun prefill hysteresis: hold silence until at least
-        // `prefill_frames` (~24 ms >= win) are queued before resuming.
+        // `prefill_frames` (~24 ms >= win) are queued before resuming, but
+        // bound the wait once non-empty guest data is queued so guests that
+        // submit <24 ms and block on buffer release cannot stall indefinitely.
         if self.in_underrun {
-            if self.buffered_input_frames() < self.prefill_frames {
+            let buffered = self.buffered_input_frames();
+            if buffered == 0 {
+                self.underrun_prefill_wait_frames = 0;
                 self.fill_underrun_decay(&mut out[..out_frames * ch]);
                 return 0;
             }
+            if buffered < self.prefill_frames {
+                let max_wait = self.prefill_max_wait_frames();
+                if self.underrun_prefill_wait_frames < max_wait {
+                    self.underrun_prefill_wait_frames =
+                        self.underrun_prefill_wait_frames.saturating_add(out_frames);
+                    self.fill_underrun_decay(&mut out[..out_frames * ch]);
+                    return 0;
+                }
+            }
             self.in_underrun = false;
+            self.underrun_prefill_wait_frames = 0;
         }
 
         let rate_match = self.guest_rate == self.host_rate;
@@ -757,12 +777,27 @@ impl AdaptiveTimeStretcher {
                 tail[base + c] = self.last_frame[c];
             }
         }
+        if !self.in_underrun {
+            self.underrun_prefill_wait_frames = 0;
+        }
         self.in_underrun = true;
         self.underrun_recovery_frames = self.recovery_ramp_total;
         self.wsola_active = false;
         self.history_tail.clear();
         self.ola_out.clear();
         self.resample_phase = 0.0;
+    }
+
+    /// Maximum host output frames to wait for post-underrun prefill once at
+    /// least one guest frame is queued (~`UNDERRUN_PREFILL_MS`).
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn prefill_max_wait_frames(&self) -> usize {
+        (((self.host_rate as f32) * UNDERRUN_PREFILL_MS / 1000.0).round() as usize)
+            .max(self.prefill_frames)
     }
 }
 
@@ -1126,5 +1161,38 @@ mod tests {
             drop_10ms > rise_10ms * 2.0,
             "attack ({drop_10ms}) must be substantially faster than release ({rise_10ms})"
         );
+    }
+
+    #[test]
+    fn underrun_prefill_wait_is_bounded_for_short_single_buffer_guests() {
+        // Reproduces a guest that triggers an underrun, then queues a single
+        // 10 ms (480-frame) buffer (< 24 ms prefill) and waits for its release
+        // before submitting more audio.
+        let mut st = AdaptiveTimeStretcher::new(48_000, 48_000, 2);
+        let mut cb_out = vec![0.0f32; 480 * 2];
+
+        // 1. Initial empty callback puts the stretcher into underrun.
+        assert_eq!(st.process(&mut cb_out, false), 0);
+        assert!(st.in_underrun);
+
+        // 2. Guest queues one 480-frame buffer (< 1152-frame prefill).
+        let buf_10ms = [0.6f32; 480 * 2];
+        st.push_input(&buf_10ms);
+
+        // 3. Within a small bounded number of callbacks (~30-40 ms), the
+        //    stretcher must exit prefill wait and consume all 480 frames so
+        //    the guest's buffer release event fires.
+        let mut consumed_total = 0usize;
+        for _ in 0..8 {
+            consumed_total += st.process(&mut cb_out, false);
+            if consumed_total == 480 {
+                break;
+            }
+        }
+        assert_eq!(
+            consumed_total, 480,
+            "short buffer must drain within bounded prefill wait"
+        );
+        assert!(!st.in_underrun);
     }
 }

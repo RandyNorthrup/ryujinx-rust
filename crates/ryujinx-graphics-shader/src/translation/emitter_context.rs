@@ -272,6 +272,9 @@ pub struct EmitterContext {
     /// Private `u32` `LocalMemory` loop-cursor slot used by `prepare_for_return`
     /// when iterating over set bits of an emulated `ViewportMask`.
     gp_passthrough_loop_mask_id: Option<i32>,
+    /// `(max_viewports_per_invocation, split_across_invocations)` plan computed
+    /// when `gp_passthrough_viewport_mask_id` is allocated.
+    gp_passthrough_vp_mask_plan: Option<(i32, bool)>,
 
     operations: Vec<IrNode>,
     labels: HashMap<u64, BlockLabel>,
@@ -306,6 +309,7 @@ impl EmitterContext {
             gp_passthrough_viewport_index_id: None,
             gp_passthrough_layer_id: None,
             gp_passthrough_loop_mask_id: None,
+            gp_passthrough_vp_mask_plan: None,
             operations: Vec::new(),
             labels: HashMap::new(),
         }
@@ -344,8 +348,10 @@ impl EmitterContext {
             let user_vecs = (self.attribute_usage.passthrough_attributes
                 | self.attribute_usage.used_output_attributes)
                 .count_ones();
-            self.definitions
+            let plan = self
+                .definitions
                 .expand_gp_passthrough_viewport_mask_vertices(user_vecs);
+            self.gp_passthrough_vp_mask_plan = Some(plan);
             new_id
         });
         self.store_binding(StorageKind::LocalMemory, id, value);
@@ -2170,8 +2176,27 @@ impl EmitterContext {
                         new_id
                     });
                     let raw_mask = self.load_binding(StorageKind::LocalMemory, mask_id);
+                    let (vp_per_inv, split_invocations) =
+                        self.gp_passthrough_vp_mask_plan.unwrap_or((16, false));
                     // Maxwell / Vulkan `gl_ViewportMask[0]` covers viewports `0..16`.
-                    let init_mask = self.bitwise_and(raw_mask, const_val(0xffff));
+                    // When 16 viewports exceed one invocation's 1024-component output
+                    // budget, partition `0..16` across `gl_InvocationID` slices so
+                    // each invocation emits at most `max_output_vertices` while still
+                    // broadcasting to every set viewport bit.
+                    let init_mask = if split_invocations {
+                        let inv_id =
+                            self.load_binding(StorageKind::Input, IoVariable::InvocationId as i32);
+                        let slice_start = self.i_multiply(inv_id, const_val(vp_per_inv));
+                        let slice_bits = (1i32 << vp_per_inv) - 1;
+                        let slice_mask = self.shift_left(const_val(slice_bits), slice_start);
+                        let mask16 = self.bitwise_and(raw_mask, const_val(0xffff));
+                        self.bitwise_and(mask16, slice_mask)
+                    } else if vp_per_inv < 16 {
+                        let cap_mask = (1i32 << vp_per_inv) - 1;
+                        self.bitwise_and(raw_mask, const_val(cap_mask))
+                    } else {
+                        self.bitwise_and(raw_mask, const_val(0xffff))
+                    };
                     self.store_binding(StorageKind::LocalMemory, loop_mask_id, init_mask);
 
                     let lbl_loop = label();
@@ -2959,7 +2984,10 @@ mod tests {
     /// Interprets emitted IR for a `gp_passthrough` shader and returns the list
     /// of emitted primitives, each as a vector of `(viewport_index, layer)` pairs
     /// observed at each `EMIT_VERTEX`.
-    fn run_gp_passthrough_ir(ops: &[IrNode]) -> Vec<Vec<(Option<i32>, Option<i32>)>> {
+    fn run_gp_passthrough_ir_invocation(
+        ops: &[IrNode],
+        invocation_id: i32,
+    ) -> Vec<Vec<(Option<i32>, Option<i32>)>> {
         use crate::ir::IoVariable;
 
         let mut label_pos: HashMap<i32, usize> = HashMap::new();
@@ -3016,7 +3044,13 @@ mod tests {
                     );
                 }
                 Instruction::LOAD if op.storage_kind == StorageKind::Input => {
-                    locals.insert(op.dest().expect("load dest").value, 0);
+                    let io_var = eval(op.sources[0], &locals);
+                    let val = if io_var == IoVariable::InvocationId as i32 {
+                        invocation_id
+                    } else {
+                        0
+                    };
+                    locals.insert(op.dest().expect("load dest").value, val);
                 }
                 Instruction::STORE if op.storage_kind == StorageKind::LocalMemory => {
                     let id = eval(op.sources[0], &locals);
@@ -3034,6 +3068,15 @@ mod tests {
                 }
                 Instruction::BITWISE_AND => {
                     let v = eval(op.sources[0], &locals) & eval(op.sources[1], &locals);
+                    locals.insert(op.dest().expect("dest").value, v);
+                }
+                Instruction::MULTIPLY => {
+                    let v = eval(op.sources[0], &locals).wrapping_mul(eval(op.sources[1], &locals));
+                    locals.insert(op.dest().expect("dest").value, v);
+                }
+                Instruction::SHIFT_LEFT => {
+                    let v = eval(op.sources[0], &locals)
+                        .wrapping_shl(eval(op.sources[1], &locals) as u32);
                     locals.insert(op.dest().expect("dest").value, v);
                 }
                 Instruction::SUBTRACT => {
@@ -3071,6 +3114,10 @@ mod tests {
             pc += 1;
         }
         prims
+    }
+
+    fn run_gp_passthrough_ir(ops: &[IrNode]) -> Vec<Vec<(Option<i32>, Option<i32>)>> {
+        run_gp_passthrough_ir_invocation(ops, 0)
     }
 
     #[test]
@@ -3143,5 +3190,40 @@ mod tests {
                 (Some(5), Some(2)),
             ]]
         );
+    }
+
+    #[test]
+    fn gp_passthrough_viewport_mask_splits_invocations_when_output_budget_caps_vertices() {
+        use crate::instructions::attribute_map;
+
+        // Triangle topology + 4 user vec4 outputs -> 15 + 16 = 31 comps/vert ->
+        // floor(1024 / 31) = 33 verts -> 11 viewports/invocation -> 2 invocations
+        // so all 16 viewports emit while each invocation stays <= 33 OutputVertices.
+        let mut ctx = make_emulated_gp_passthrough_context();
+        ctx.attribute_usage.used_output_attributes = 0b1111;
+        attribute_map::generate_attribute_store(&mut ctx, 0x3a0, false, const_val(0xffff));
+        assert!(ctx.prepare_for_return());
+        let max_output_vertices = ctx.definitions.max_output_vertices;
+        assert_eq!(max_output_vertices, 33);
+        assert_eq!(ctx.definitions.threads_per_input_primitive, 2);
+
+        let ops = ctx.get_operations();
+        let inv0 = run_gp_passthrough_ir_invocation(&ops, 0);
+        let inv1 = run_gp_passthrough_ir_invocation(&ops, 1);
+
+        assert_eq!(inv0.len(), 11);
+        assert_eq!(inv1.len(), 5);
+        assert!(
+            (inv0.len() * 3) as i32 <= max_output_vertices
+                && (inv1.len() * 3) as i32 <= max_output_vertices,
+            "no invocation may exceed declared OutputVertices"
+        );
+
+        let emitted_vps: Vec<i32> = inv0
+            .iter()
+            .chain(inv1.iter())
+            .map(|tri| tri[0].0.expect("viewport index"))
+            .collect();
+        assert_eq!(emitted_vps, (0..16).collect::<Vec<i32>>());
     }
 }

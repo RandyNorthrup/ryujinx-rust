@@ -11313,7 +11313,7 @@ impl CommandRecorder {
         } else if !gpu_idle
             && !self
                 .strict_flush_pending
-                .is_some_and(|sync| sync.is_readback_trailing)
+                .is_some_and(|sync| sync.is_readback_trailing || sync.allow_mid_pass_split)
         {
             self.clear_strict_deferral(device);
         }

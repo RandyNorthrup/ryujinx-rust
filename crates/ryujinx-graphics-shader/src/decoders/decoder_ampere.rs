@@ -857,18 +857,22 @@ fn find_brx_max_entries_ampere(
         None
     };
 
-    let mut visited: HashSet<usize> = HashSet::new();
+    let mut visited: HashSet<(usize, Option<(i32, bool)>)> = HashSet::new();
     let mut queue: VecDeque<CfgGuardState> = VecDeque::new();
-    visited.insert(shf_blk);
+    visited.insert((shf_blk, same_blk_guard));
     queue.push_back((shf_blk, shf_idx, same_blk_guard));
 
+    let mut max_entries: Option<u32> = None;
+
     while let Some((blk, scan_end, mut active_pred)) = queue.pop_front() {
-        let mut defined = false;
+        let mut bounded = false;
 
         for i in (0..scan_end).rev() {
             let op = AmpereOp::from_inst(&arena[blk].op_codes[i]);
             if let Some(entries) = extract_isetp_upper_bound(op, src_reg, uniform, active_pred) {
-                return Some(entries);
+                max_entries = Some(max_entries.map_or(entries, |cur| cur.max(entries)));
+                bounded = true;
+                break;
             }
             if active_pred
                 .is_some_and(|(pred_idx, _)| writes_predicate_ampere(op, pred_idx, uniform))
@@ -877,18 +881,23 @@ fn find_brx_max_entries_ampere(
             }
             if ampere_writes_reg(op, src_reg, uniform) {
                 if let Some(entries) = extract_imnmx_max_entries_ampere(op, uniform) {
-                    return Some(entries);
+                    max_entries = Some(max_entries.map_or(entries, |cur| cur.max(entries)));
+                    bounded = true;
+                    break;
                 }
-                defined = true;
-                break;
+                // An unbounded reaching definition can produce any index value.
+                return None;
             }
         }
 
-        if !defined {
+        if !bounded {
+            if arena[blk].predecessors.is_empty() {
+                // Reached shader entry along an unguarded path with no bound.
+                return None;
+            }
             for &pred in &arena[blk].predecessors {
-                if visited.insert(pred) {
-                    let pred_branch =
-                        branch_pred_to_child(&arena[pred], arena[blk].address, uniform);
+                let pred_branch = branch_pred_to_child(&arena[pred], arena[blk].address, uniform);
+                if visited.insert((pred, pred_branch)) {
                     let pred_scan_end = if pred_branch.is_some() {
                         arena[pred].op_codes.len().saturating_sub(1)
                     } else {
@@ -900,7 +909,7 @@ fn find_brx_max_entries_ampere(
         }
     }
 
-    None
+    max_entries
 }
 
 #[cfg(test)]
@@ -1167,5 +1176,90 @@ mod tests {
             .map(|b| b.address)
             .collect();
         assert_eq!(addrs_bad, vec![0x00, 0x20]);
+    }
+
+    #[test]
+    fn multi_predecessor_brx_uses_max_bound_and_rejects_unbounded_path() {
+        // Diamond CFG:
+        //   0x00: @P0 BRA 0x30         (two predecessor branches to merge 0x40)
+        //   0x10: IMNMX R0, R1, 3      (path A clamps R0 <= 3 -> 4 entries)
+        //   0x20: BRA 0x40
+        //   0x30: IMNMX R0, R1, 5      (path B clamps R0 <= 5 -> 6 entries)
+        //   0x40: SHF.L R2, R0, 2
+        //   0x50: LDC R2, c[1][R2 + 0x0]
+        //   0x60: BRX R2 (next = 0)
+        //   0x70..0xc0: 6 valid EXIT cases + 0xd0 trailing case (outside bound 6)
+        let (bra_p0_lo, bra_p0_hi) = encode_branch_offset(0x30 - 0x10);
+        let bra_p0 = [u64::from(ampere_opcodes::BRA) | bra_p0_lo, bra_p0_hi];
+        let (bra_merge_lo, bra_merge_hi) = encode_branch_offset(0x40 - 0x30);
+        let bra_merge = [
+            u64::from(ampere_opcodes::BRA) | (7u64 << 12) | bra_merge_lo,
+            bra_merge_hi,
+        ];
+
+        let mut code = Vec::new();
+        for inst in [
+            bra_p0,
+            enc_imnmx_u32(0, 1, 3),
+            bra_merge,
+            enc_imnmx_u32(0, 1, 5),
+            enc_shf_l_imm(false, 2, 0, 2),
+            enc_ldc_c1(false, 2, 2, 0),
+            enc_brx(false, 2, 0x60),
+            enc_exit(), // 0x70 (case 0)
+            enc_exit(), // 0x80 (case 1)
+            enc_exit(), // 0x90 (case 2)
+            enc_exit(), // 0xa0 (case 3)
+            enc_exit(), // 0xb0 (case 4)
+            enc_exit(), // 0xc0 (case 5)
+            enc_exit(), // 0xd0 (case 6 - out of bound!)
+        ] {
+            code.extend_from_slice(&inst);
+        }
+
+        let cb1 = vec![0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xd0];
+        let accessor = BrxTestAccessor {
+            code: code.clone(),
+            cb1: cb1.clone(),
+        };
+        let mut defs = ShaderDefinitions::compute(ShaderStage::Compute, 1, 1, 1);
+        let prog = decode_ampere(&mut defs, &accessor, 0);
+        let addrs: Vec<u64> = prog
+            .main_function()
+            .blocks
+            .as_ref()
+            .expect("blocks")
+            .iter()
+            .map(|b| b.address)
+            .collect();
+        // Must take the max across both predecessors (6 entries: 0x70..=0xc0),
+        // NOT stop at path A's 4 entries, and exclude 0xd0.
+        assert!(addrs.contains(&0xb0), "missing case 4 from second path");
+        assert!(addrs.contains(&0xc0), "missing case 5 from second path");
+        assert!(!addrs.contains(&0xd0), "decoded past combined max bound");
+
+        // Now replace path B's IMNMX with NOP so path B reaches entry unbounded:
+        // must fall back to unbounded scan (including 0xd0 until table ends).
+        let mut code_unbounded = code;
+        let nop = enc_nop();
+        code_unbounded[6] = nop[0];
+        code_unbounded[7] = nop[1];
+        let accessor2 = BrxTestAccessor {
+            code: code_unbounded,
+            cb1,
+        };
+        let mut defs2 = ShaderDefinitions::compute(ShaderStage::Compute, 1, 1, 1);
+        let prog2 = decode_ampere(&mut defs2, &accessor2, 0);
+        let has_0xd0 = prog2
+            .main_function()
+            .blocks
+            .as_ref()
+            .expect("blocks")
+            .iter()
+            .any(|b| b.address == 0xd0);
+        assert!(
+            has_0xd0,
+            "unbounded predecessor path must disable single-path clamp"
+        );
     }
 }
