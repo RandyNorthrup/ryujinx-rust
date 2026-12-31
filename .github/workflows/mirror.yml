@@ -34,15 +34,40 @@ jobs:
         env:
           FORGEJO_API_URL: ${{ secrets.FORGEJO_API_URL }}
           FORGEJO_MIRROR_TOKEN: ${{ secrets.FORGEJO_MIRROR_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           if [ -z "$FORGEJO_API_URL" ] || [ -z "$FORGEJO_MIRROR_TOKEN" ]; then
             echo "Forgejo mirror secrets not configured; skipping."
             exit 0
           fi
+          # Ensure Forgejo repository name matches GitHub repository name cleanly.
+          python3 - <<'PY'
+          import json, os, urllib.error, urllib.request
+          fj = os.environ["FORGEJO_API_URL"].rstrip("/")
+          tok = os.environ["FORGEJO_MIRROR_TOKEN"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          owner, name = repo.split("/", 1)
+          headers = {"Authorization": f"token {tok}", "Accept": "application/json", "Content-Type": "application/json"}
+          try:
+              urllib.request.urlopen(urllib.request.Request(f"{fj}/api/v1/repos/{repo}", headers=headers), timeout=30)
+          except urllib.error.HTTPError as e:
+              if e.code == 404 and name != "ryujinx-rust":
+                  req = urllib.request.Request(
+                      f"{fj}/api/v1/repos/{owner}/ryujinx-rust",
+                      data=json.dumps({"name": name}).encode("utf-8"),
+                      headers=headers,
+                      method="PATCH",
+                  )
+                  try:
+                      with urllib.request.urlopen(req, timeout=30):
+                          print(f"Renamed Forgejo mirror {owner}/ryujinx-rust -> {repo}")
+                  except Exception as err:
+                      print(f"Forgejo auto-rename skipped: {err}")
+          PY
           git fetch --prune --tags --force origin
           AUTH_B64=$(printf 'RandyNorthrup:%s' "$FORGEJO_MIRROR_TOKEN" | base64 -w0)
           git -c "http.extraHeader=Authorization: Basic ${AUTH_B64}" \
-            push --prune --force "${FORGEJO_API_URL}/RandyNorthrup/ryujinx-rust.git" \
+            push --prune --force "${FORGEJO_API_URL}/${GITHUB_REPOSITORY}.git" \
             'refs/remotes/origin/*:refs/heads/*' \
             'refs/tags/*:refs/tags/*'
           echo "Mirrored all branches and tags to Forgejo cleanly."
@@ -51,17 +76,18 @@ jobs:
         env:
           FORGEJO_API_URL: ${{ secrets.FORGEJO_API_URL }}
           FORGEJO_MIRROR_TOKEN: ${{ secrets.FORGEJO_MIRROR_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           if [ -z "$FORGEJO_API_URL" ] || [ -z "$FORGEJO_MIRROR_TOKEN" ]; then
             echo "Forgejo mirror secrets not configured; skipping wiki sync."
             exit 0
           fi
           rm -rf /tmp/wiki-mirror.git
-          if git clone --mirror "https://github.com/RandyNorthrup/ryujinx-rust.wiki.git" /tmp/wiki-mirror.git; then
+          if git clone --mirror "https://github.com/${GITHUB_REPOSITORY}.wiki.git" /tmp/wiki-mirror.git; then
             AUTH_B64=$(printf 'RandyNorthrup:%s' "$FORGEJO_MIRROR_TOKEN" | base64 -w0)
             git -C /tmp/wiki-mirror.git \
               -c "http.extraHeader=Authorization: Basic ${AUTH_B64}" \
-              push --force "${FORGEJO_API_URL}/RandyNorthrup/ryujinx-rust.wiki.git" \
+              push --force "${FORGEJO_API_URL}/${GITHUB_REPOSITORY}.wiki.git" \
               HEAD:refs/heads/main
             echo "Mirrored GitHub Wiki to Forgejo Wiki cleanly."
           else
@@ -277,13 +303,14 @@ jobs:
         env:
           CF_ARTIFACTS_WIKI_REMOTE: ${{ secrets.CF_ARTIFACTS_WIKI_REMOTE }}
           CF_ARTIFACTS_WIKI_TOKEN: ${{ secrets.CF_ARTIFACTS_WIKI_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           if [ -z "$CF_ARTIFACTS_WIKI_REMOTE" ] || [ -z "$CF_ARTIFACTS_WIKI_TOKEN" ]; then
             echo "Cloudflare Artifacts wiki backup secrets not configured; skipping."
             exit 0
           fi
           rm -rf /tmp/wiki-cf.git
-          if git clone --mirror "https://github.com/RandyNorthrup/ryujinx-rust.wiki.git" /tmp/wiki-cf.git; then
+          if git clone --mirror "https://github.com/${GITHUB_REPOSITORY}.wiki.git" /tmp/wiki-cf.git; then
             AUTH_B64=$(printf 'x-access-token:%s' "$CF_ARTIFACTS_WIKI_TOKEN" | base64 -w0)
             git -C /tmp/wiki-cf.git \
               -c "http.extraHeader=Authorization: Basic ${AUTH_B64}" \

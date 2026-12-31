@@ -6,6 +6,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "switchemu-shader-tools"
+path = "src/main.rs"
+
 [dependencies]
 ryujinx-common = { workspace = true }
 ryujinx-graphics-shader = { workspace = true }

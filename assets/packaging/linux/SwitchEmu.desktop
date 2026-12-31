@@ -1,14 +1,14 @@
 [Desktop Entry]
 Version=1.0
-Name=Ryujinx
+Name=SwitchEmu
 Type=Application
-Icon=Ryujinx
-Exec=ryujinx %f
-Comment=A Nintendo Switch Emulator written in Rust
-GenericName=Nintendo Switch Emulator
+Icon=SwitchEmu
+Exec=switchemu %f
+Comment=A Nintendo Switch & Switch 2 Emulator written in Rust
+GenericName=Nintendo Switch & Switch 2 Emulator
 Terminal=false
 Categories=Game;Emulator;
 MimeType=application/x-nx-nca;application/x-nx-nro;application/x-nx-nso;application/x-nx-nsp;application/x-nx-nsz;application/x-nx-xci;
-Keywords=Switch;Nintendo;Emulator;
-StartupWMClass=Ryujinx
+Keywords=Switch;Switch 2;Nintendo;Emulator;SwitchEmu;
+StartupWMClass=SwitchEmu
 PrefersNonDefaultGPU=true

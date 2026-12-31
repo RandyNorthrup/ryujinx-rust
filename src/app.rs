@@ -45,6 +45,10 @@ use crate::window::run_windowed;
 /// execution fails.
 #[allow(clippy::too_many_lines)]
 pub fn run() -> Result<()> {
+    // Attach to parent terminal on Windows only when invoked with CLI flags so
+    // double-clicking the executable opens straight into the GUI with no console.
+    ryujinx_common::system_interop::attach_parent_console_if_cli();
+
     // Before anything else: it needs a process without other threads, and the driver only
     // looks at the environment when Vulkan is loaded.
     let nvidia_cache_configured =
@@ -319,7 +323,7 @@ pub fn run() -> Result<()> {
                 })?;
                 println!("Verified SHA-256: {}", applied.verified_sha256);
                 println!(
-                    "Updated SwitchEmu v{} -> v{} successfully ({} file(s) installed). Restart ryujinx-rust to launch the new version.",
+                    "Updated SwitchEmu v{} -> v{} successfully ({} file(s) installed). Restart SwitchEmu to launch the new version.",
                     applied.previous_version,
                     applied.new_version,
                     applied.files_installed.len()
@@ -374,16 +378,24 @@ pub fn run() -> Result<()> {
         );
         let input_script_spec = args
             .input_script
+            .or_else(|| std::env::var("SWITCHEMU_INPUT_SCRIPT").ok())
             .or_else(|| std::env::var("RYUJINX_INPUT_SCRIPT").ok());
         let input_script = match input_script_spec {
             Some(ref spec) if !spec.trim().is_empty() => Some(InputScript::parse_spec(spec)?),
             _ => None,
         };
-        let record_input_script = args.record_input_script.or_else(|| {
-            std::env::var_os("RYUJINX_RECORD_INPUT_SCRIPT")
-                .filter(|v| !v.is_empty())
-                .map(std::path::PathBuf::from)
-        });
+        let record_input_script = args
+            .record_input_script
+            .or_else(|| {
+                std::env::var_os("SWITCHEMU_RECORD_INPUT_SCRIPT")
+                    .filter(|v| !v.is_empty())
+                    .map(std::path::PathBuf::from)
+            })
+            .or_else(|| {
+                std::env::var_os("RYUJINX_RECORD_INPUT_SCRIPT")
+                    .filter(|v| !v.is_empty())
+                    .map(std::path::PathBuf::from)
+            });
         let harness = TestHarnessConfig {
             screenshot_dir: args.screenshot_dir,
             screenshot_frames: args.screenshot_frames,

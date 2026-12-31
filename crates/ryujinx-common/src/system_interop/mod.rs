@@ -2,8 +2,40 @@
 // Copyright (c) 2026 Randy Northrup
 
 //! Platform-specific system interop helpers.
-//!
-//! Corresponds to C# `Ryujinx.Common.SystemInterop`.
+
+/// Attaches to the parent console on Windows when launched with CLI arguments.
+///
+/// Only applies to GUI-subsystem binaries (`windows_subsystem = "windows"`)
+/// when stdout/stderr are not already redirected to a pipe or file.
+/// Double-clicking the executable in Windows Explorer passes zero arguments,
+/// so no console window is ever created or attached. On non-Windows hosts
+/// this is a no-op.
+#[allow(clippy::missing_const_for_fn)]
+pub fn attach_parent_console_if_cli() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Console::{
+            ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+        };
+
+        if std::env::args_os().len() <= 1 {
+            return;
+        }
+        // SAFETY: `GetStdHandle` and `AttachConsole` are standard Win32 FFI
+        // functions taking plain integer constants with no pointer aliasing.
+        #[allow(unsafe_code)]
+        unsafe {
+            let out = GetStdHandle(STD_OUTPUT_HANDLE);
+            let err = GetStdHandle(STD_ERROR_HANDLE);
+            let has_out = !out.is_null() && out != INVALID_HANDLE_VALUE;
+            let has_err = !err.is_null() && err != INVALID_HANDLE_VALUE;
+            if !has_out && !has_err {
+                let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+        }
+    }
+}
 
 /// Prevent the display from sleeping or dimming.
 ///
@@ -31,7 +63,7 @@ const NVIDIA_SHADER_CACHE_PATH_ENV: &str = "__GL_SHADER_DISK_CACHE_PATH";
 ///
 /// The driver keeps `~/.cache/nvidia/GLCache` below 1 GiB for all programs together and evicts
 /// what does not fit without a word — and other desktop processes (Xorg, browsers) sharing that
-/// directory still trigger the 1 GiB cleanup unless Ryujinx isolates its own path. The shaders
+/// directory still trigger the 1 GiB cleanup unless `SwitchEmu` isolates its own path. The shaders
 /// of a single game can need more than that: with 4 GiB and no cleanup, Kirby Air Riders went
 /// from 2.4 to 6.8 FPS, and its 95th percentile frame time from 2,608 to 304 ms.
 #[cfg(any(test, target_os = "linux"))]
@@ -42,7 +74,7 @@ const NVIDIA_SHADER_CACHE_DEFAULTS: [(&str, &str); 2] = [
     ("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1"),
 ];
 
-/// Dedicated Ryujinx shader disk cache directory for NVIDIA's Linux driver, derived from
+/// Dedicated `SwitchEmu` shader disk cache directory for NVIDIA's Linux driver, derived from
 /// `XDG_CACHE_HOME` (falling back to `$HOME/.cache`), or `None` if neither is set.
 #[cfg(any(test, target_os = "linux"))]
 fn default_nvidia_shader_cache_path(
@@ -56,7 +88,7 @@ fn default_nvidia_shader_cache_path(
                 .filter(|value| !value.is_empty())
                 .map(|home| std::path::PathBuf::from(home).join(".cache"))
         })?;
-    Some(base.join("ryujinx").join("nvidia_glcache"))
+    Some(base.join("switchemu").join("nvidia_glcache"))
 }
 
 /// The NVIDIA shader cache environment variables that are not set according to `get_var`,
@@ -1004,7 +1036,7 @@ mod tests {
         let xdg_path = (
             PATH,
             PathBuf::from("/xdg_cache")
-                .join("ryujinx")
+                .join("switchemu")
                 .join("nvidia_glcache")
                 .into_os_string(),
         );
@@ -1012,7 +1044,7 @@ mod tests {
             PATH,
             PathBuf::from("/home/tester")
                 .join(".cache")
-                .join("ryujinx")
+                .join("switchemu")
                 .join("nvidia_glcache")
                 .into_os_string(),
         );
@@ -1081,11 +1113,11 @@ mod tests {
     #[test]
     fn nvidia_shader_cache_env_is_populated_or_preserved() {
         let temp_cache = std::env::temp_dir().join(format!(
-            "ryujinx_nvidia_glcache_test_{}",
+            "switchemu_nvidia_glcache_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&temp_cache);
-        let expected_dir = temp_cache.join("ryujinx").join("nvidia_glcache");
+        let expected_dir = temp_cache.join("switchemu").join("nvidia_glcache");
         let expected_path = expected_dir.to_string_lossy().into_owned();
         let vars = [
             NVIDIA_SHADER_CACHE_DEFAULTS[0].0,

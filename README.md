@@ -8,39 +8,37 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/RandyNorthrup/ryujinx-rust/stargazers"><img src="https://img.shields.io/github/stars/RandyNorthrup/ryujinx-rust?style=for-the-badge&logo=github&color=FF3B5C" alt="GitHub Stars" /></a>
-  <a href="https://github.com/RandyNorthrup/ryujinx-rust/releases"><img src="https://img.shields.io/github/downloads/RandyNorthrup/ryujinx-rust/total?style=for-the-badge&logo=github&color=00D8FF" alt="Total Downloads" /></a>
-  <a href="https://github.com/RandyNorthrup/ryujinx-rust/releases/latest"><img src="https://img.shields.io/github/v/release/RandyNorthrup/ryujinx-rust?style=for-the-badge&color=00D8FF" alt="Latest Stable Release" /></a>
-  <a href="https://github.com/RandyNorthrup/ryujinx-rust/releases/tag/nightly"><img src="https://img.shields.io/badge/Nightly-Pre--Release-7C3AED?style=for-the-badge&logo=github" alt="Nightly Pre-Release" /></a>
+  <a href="https://github.com/RandyNorthrup/switchemu/stargazers"><img src="https://img.shields.io/github/stars/RandyNorthrup/switchemu?style=for-the-badge&logo=github&color=FF3B5C" alt="GitHub Stars" /></a>
+  <a href="https://github.com/RandyNorthrup/switchemu/releases"><img src="https://img.shields.io/github/downloads/RandyNorthrup/switchemu/total?style=for-the-badge&logo=github&color=00D8FF" alt="Total Downloads" /></a>
+  <a href="https://github.com/RandyNorthrup/switchemu/releases/latest"><img src="https://img.shields.io/github/v/release/RandyNorthrup/switchemu?style=for-the-badge&color=00D8FF" alt="Latest Release" /></a>
   <a href="https://compat.switchemu.dev"><img src="https://img.shields.io/badge/Compat_DB-25%2C394_Catalog_%7C_119_Tested-00E676?style=for-the-badge" alt="Live Compatibility Portal" /></a>
   <a href="https://discord.gg/UJwzDaa5aY"><img src="https://img.shields.io/badge/Discord-Join_Community-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="SwitchEmu Discord Community" /></a>
-  <a href="https://github.com/RandyNorthrup/ryujinx-rust/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-1f6feb?style=for-the-badge" alt="MIT License" /></a>
+  <a href="https://github.com/RandyNorthrup/switchemu/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-1f6feb?style=for-the-badge" alt="MIT License" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.85%2B-orange?style=for-the-badge&logo=rust" alt="Rust 1.85+" /></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/RandyNorthrup/ryujinx-rust/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RandyNorthrup/ryujinx-rust/ci.yml?branch=main&style=flat-square&logo=githubactions&label=CI" alt="CI Status" /></a>
-  <a href="https://github.com/RandyNorthrup/ryujinx-rust/actions/workflows/codeql.yml"><img src="https://img.shields.io/github/actions/workflow/status/RandyNorthrup/ryujinx-rust/codeql.yml?branch=main&style=flat-square&logo=github&label=CodeQL" alt="CodeQL" /></a>
-  <a href="https://securityscorecards.dev/viewer/?uri=github.com/RandyNorthrup/ryujinx-rust"><img src="https://api.scorecard.dev/projects/github.com/RandyNorthrup/ryujinx-rust/badge" alt="OpenSSF Scorecard" /></a>
+  <a href="https://github.com/RandyNorthrup/switchemu/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RandyNorthrup/switchemu/ci.yml?branch=main&style=flat-square&logo=githubactions&label=CI" alt="CI Status" /></a>
+  <a href="https://github.com/RandyNorthrup/switchemu/actions/workflows/codeql.yml"><img src="https://img.shields.io/github/actions/workflow/status/RandyNorthrup/switchemu/codeql.yml?branch=main&style=flat-square&logo=github&label=CodeQL" alt="CodeQL" /></a>
+  <a href="https://securityscorecards.dev/viewer/?uri=github.com/RandyNorthrup/switchemu"><img src="https://api.scorecard.dev/projects/github.com/RandyNorthrup/switchemu/badge" alt="OpenSSF Scorecard" /></a>
   <a href="https://www.bestpractices.dev/projects/18269"><img src="https://www.bestpractices.dev/projects/18269/badge" alt="OpenSSF Best Practices" /></a>
-  <a href="https://git.switchemu.dev/RandyNorthrup/ryujinx-rust"><img src="https://img.shields.io/badge/Self--Hosted_Mirror-git.switchemu.dev-FF3B5C?style=flat-square&logo=forgejo" alt="Forgejo Mirror" /></a>
+  <a href="https://git.switchemu.dev/RandyNorthrup/switchemu"><img src="https://img.shields.io/badge/Self--Hosted_Mirror-git.switchemu.dev-FF3B5C?style=flat-square&logo=forgejo" alt="Forgejo Mirror" /></a>
 </p>
 
 <p align="center">
   <a href="https://discord.gg/UJwzDaa5aY"><strong>Discord Community</strong></a> •
   <a href="https://compat.switchemu.dev"><strong>Compatibility Portal</strong></a> •
   <a href="https://switchemu.dev"><strong>Website</strong></a> •
-  <a href="https://github.com/RandyNorthrup/ryujinx-rust/wiki"><strong>GitHub Wiki</strong></a> •
-  <a href="https://git.switchemu.dev/RandyNorthrup/ryujinx-rust/wiki"><strong>Forgejo Wiki</strong></a> •
-  <a href="https://github.com/RandyNorthrup/ryujinx-rust/releases"><strong>Downloads</strong></a> •
-  <a href="https://github.com/RandyNorthrup/ryujinx-rust/releases/tag/nightly"><strong>Nightly Builds</strong></a> •
+  <a href="https://github.com/RandyNorthrup/switchemu/wiki"><strong>GitHub Wiki</strong></a> •
+  <a href="https://git.switchemu.dev/RandyNorthrup/switchemu/wiki"><strong>Forgejo Wiki</strong></a> •
+  <a href="https://github.com/RandyNorthrup/switchemu/releases"><strong>Downloads</strong></a> •
   <a href="docs/ARCHITECTURE.md"><strong>Architecture</strong></a> •
   <a href="SECURITY.md"><strong>Security</strong></a> •
   <a href="CONTRIBUTING.md"><strong>Contributing</strong></a>
 </p>
 
 <p align="center">
-  ⭐ Like SwitchEmu? <a href="https://github.com/RandyNorthrup/ryujinx-rust"><strong>Star it on GitHub</strong></a>. Stars help other people find it.
+  ⭐ Like SwitchEmu? <a href="https://github.com/RandyNorthrup/switchemu"><strong>Star it on GitHub</strong></a>. Stars help other people find it.
 </p>
 
 ---
@@ -170,9 +168,9 @@ All screenshots below are captured directly inside active live 3D in-game gamepl
 - **Nintendo Switch 2 (`Ounce` / Tegra T239) Full-Stack Native 4K & `120 Hz` Support (`17 / 17` Playable)**: Native `.nup` & `zbic` compressed container loader (with Linux `/var/tmp` disk-backed extent caching), Switch 2 firmware/keyset derivation with symmetric Switch 1/2 fallback, true **Native 4K (`3840×2160`)** `--native-4k` display/GSV/shader-scale pipeline, **`120 Hz` (`8.33 ms`)** Switch 2 refresh pacing + `120/144/240 Hz` display presets, **Ampere (`SM_86`/GA10B) SASS shader decoder & translator**, compute-emulated Ampere **Mesh/Task shaders**, **`HMMA` Tensor Core lowering**, **MME2** macro interpreter, 64-bit **BDA GPU page tables**, **sparse virtual textures**, Switch 2 HOS services (`switch2`, `gsv`), streaming NVDEC video decode (including AV1/`libdav1d`), and **Joy-Con 2 Optical Mouse Mode (`F12`)**.
 - **Hardware-Aware Auto-Performance Tuning & Per-Refresh-Rate Benchmarks (`--auto-tune`, `--auto-target-fps <HZ>`)**: Probes host GPU, `DEVICE_LOCAL` VRAM budget, `VK_EXT_graphics_pipeline_library`, and CPU threads at launch (or via one-click **Auto-Tune Now** in Settings / Big Picture) to adapt resolution scale with hysteresis and VRAM-pressure protection toward `30`, `60`, `120`, or `144 Hz`. Paired with interactive per-refresh-rate (`30 / 60 / 120 / 144 Hz`) quality-tier benchmark tables on **[compat.switchemu.dev](https://compat.switchemu.dev)** so users can pick the highest preset that hits their display refresh rate.
 - **CPU JIT (`armeilleure`)**: Full AArch64 + AArch32/Thumb decoders (including full ARM32/Thumb-2 VFP/NEON & `IT`-block exactness), SSA IR, two-tier Cranelift backend (compact Tier-0 for instant cold boot + low-priority Tier-1 background promotion), direct `CallConv::Tail` JIT-to-JIT chaining, lock-free `FastJitTable`, zero-cost default IEEE-754 FPCR sync, and periodic background-checkpointed ASLR-independent **PPTC** disk caching (`RYUPPTC7`, merge-on-save, dirty skip & stale-code invalidation).
-- **Maxwell & Ampere GPU & Shader Compiler (`ryujinx-graphics-*`)**: Maxwell/Ampere 3D/2D/Compute/DMA/I2M engines with lock-free 3D register batching, monomorphized `GPFifoProcessor`, batched multithreaded GAL command streaming, `guest_write_journal` BDA sweep skipping & native MME2 `slot=0x3b` HLE (`-58%` *Mario Kart World* compute cost), non-contiguous multi-range VB/IB/UBO translation (`translate_buffer_range`) + `1024`-entry physical buffer cache, `O(log N)` zero-alloc interval lookups; **Vulkan** (`ash`, `VK_EXT_graphics_pipeline_library` parallel dual-stage fast-link, `VK_EXT_conditional_rendering`, `VK_NV_viewport_array2`, `VK_KHR_push_descriptor`, `EDS1`/`EDS2`, cross-frame persistent Set 1/2/3 descriptor sets — **`0.33` allocs/frame**, presented-frame low-VRAM RT/texture eviction, automatic VRAM-pressure ASTC→BC7 recompression, non-blocking LTO pipeline cache drain & `ThreadedRenderer::begin_shutdown()` fast-skip, discrete cached host buffers delivering **`31×` faster `vk_bset`** & **`0/17` OOMs on 4 GiB GPUs**, persistently-mapped `StagingRing`, `gpu-allocator`, persistent `vulkan_pso.bin`) and **OpenGL 4.6** GAL backends, Host1x, NVDEC (FFmpeg 8.1 H.264/VP8/VP9/HEVC/AV1), hardware-accurate VIC, **5.1× AVX2 ASTC decoder** & **13–18× bit-exact AVX2 BC7 encoder**, and Maxwell/Ampere-to-SPIR-V/GLSL compiler (**47,793 S1+S2 retail shaders verified**).
-- **Horizon OS & Kernel (`ryujinx-kernel`, `ryujinx-horizon`, `ryujinx-hle`)**: Preemptive 4-core scheduler with Horizon-exact `IDEAL_CORE_DONT_CARE` affinity masks, handle-validated `KAddressArbiter` condvar/mutex arbitration, `KPageTable`/`KTimeManager`/SVCs, **115+ registered HOS service ports** (up to Switch 1 Firmware **23.6.0** & Switch 2 Ounce Firmware), 7 HLE library applets, native `.nsp`, `.xci` (including automatic bundled `Patch` CNMT layering on revised retail cartridges like `Rev 1`–`Rev 9`), `.nsz`/`.ncz`, `.nup`, `.nro`, 2-level BucketTree BKTR/Sparse updates, DLC, Atmosphère ExeFS IPS / LayeredFS mods, live `F2`-reloadable Switch 1 & Switch 2 `dmnt:cht` cheats + downloadable **SwitchEmu Cheat Archive**, real save `--import-save`/`--inspect-save` tooling, and built-in `--verify-rom` package integrity verification.
-- **Switch 2 Big Picture Mode, Desktop GUI, Crash Dumps & Compatibility Portal**: Controller-first **Switch 2 Big Picture Mode** (`--big-picture` / `F11`) with `"DOCKED 4K"` & `120/144/240 Hz` Quick Settings alongside the classic `iced` 0.14 Desktop Library, 7-tab settings, per-title overrides, save ZIP backup & one-click external emulator migration (Ryujinx/Yuzu/Eden/Citron/Sudachi), Virtual Amiibo, all **20 locales (996 keys)**, live Vulkan performance HUD (`F3`), automatic privacy-sanitized **crash & app diagnostic dumps** with one-click upload (`Support` tab / `--export-dump` / `--upload-dump`) + pre-filled GitHub Issue filing, and built-in community links to **[compat.switchemu.dev](https://compat.switchemu.dev)** and our **[Discord Community](https://discord.gg/UJwzDaa5aY)**.
+- **Maxwell & Ampere GPU & Shader Compiler**: Maxwell/Ampere 3D/2D/Compute/DMA/I2M engines with lock-free 3D register batching, monomorphized `GPFifoProcessor`, batched multithreaded GAL command streaming, `guest_write_journal` BDA sweep skipping & native MME2 `slot=0x3b` HLE (`-58%` *Mario Kart World* compute cost), non-contiguous multi-range VB/IB/UBO translation (`translate_buffer_range`) + `1024`-entry physical buffer cache, `O(log N)` zero-alloc interval lookups; **Vulkan** (`ash`, `VK_EXT_graphics_pipeline_library` parallel dual-stage fast-link, `VK_EXT_conditional_rendering`, `VK_NV_viewport_array2`, `VK_KHR_push_descriptor`, `EDS1`/`EDS2`, cross-frame persistent Set 1/2/3 descriptor sets — **`0.33` allocs/frame**, presented-frame low-VRAM RT/texture eviction, automatic VRAM-pressure ASTC→BC7 recompression, non-blocking LTO pipeline cache drain & `ThreadedRenderer::begin_shutdown()` fast-skip, discrete cached host buffers delivering **`31×` faster `vk_bset`** & **`0/17` OOMs on 4 GiB GPUs**, persistently-mapped `StagingRing`, `gpu-allocator`, persistent `vulkan_pso.bin`) and **OpenGL 4.6** GAL backends, Host1x, NVDEC (FFmpeg 8.1 H.264/VP8/VP9/HEVC/AV1), hardware-accurate VIC, **5.1× AVX2 ASTC decoder** & **13–18× bit-exact AVX2 BC7 encoder**, and Maxwell/Ampere-to-SPIR-V/GLSL compiler (**47,793 S1+S2 retail shaders verified**).
+- **Horizon OS & Kernel**: Preemptive 4-core scheduler with Horizon-exact `IDEAL_CORE_DONT_CARE` affinity masks, handle-validated `KAddressArbiter` condvar/mutex arbitration, `KPageTable`/`KTimeManager`/SVCs, **115+ registered HOS service ports** (up to Switch 1 Firmware **23.6.0** & Switch 2 Ounce Firmware), 7 HLE library applets, native `.nsp`, `.xci` (including automatic bundled `Patch` CNMT layering on revised retail cartridges like `Rev 1`–`Rev 9`), `.nsz`/`.ncz`, `.nup`, `.nro`, 2-level BucketTree BKTR/Sparse updates, DLC, Atmosphère ExeFS IPS / LayeredFS mods, live `F2`-reloadable Switch 1 & Switch 2 `dmnt:cht` cheats + downloadable **SwitchEmu Cheat Archive**, real save `--import-save`/`--inspect-save` tooling, and built-in `--verify-rom` package integrity verification.
+- **Switch 2 Big Picture Mode, Desktop GUI, Crash Dumps & Compatibility Portal**: Controller-first **Switch 2 Big Picture Mode** (`--big-picture` / `F11`) with `"DOCKED 4K"` & `120/144/240 Hz` Quick Settings alongside the classic `iced` 0.14 Desktop Library, 7-tab settings, per-title overrides, save ZIP backup & one-click external emulator migration (Eden/Yuzu/Citron/Sudachi), Virtual Amiibo, all **20 locales (996 keys)**, live Vulkan performance HUD (`F3`), automatic privacy-sanitized **crash & app diagnostic dumps** with one-click upload (`Support` tab / `--export-dump` / `--upload-dump`) + pre-filled GitHub Issue filing, and built-in community links to **[compat.switchemu.dev](https://compat.switchemu.dev)** and our **[Discord Community](https://discord.gg/UJwzDaa5aY)**.
 - **Audio, Input & Supply-Chain Security**: `cpal` native audio + WSOLA time-stretching + `libopus` (`hwopus`), `gilrs` P1–P8 gamepads + DSU/SDL3 motion + Joy-Con 2 Optical Mouse Mode (`F12`) + camera mouse-panning (`F7`), OS CSPRNG (`rustls`/`ring`), `rustls` TLS 1.2/1.3, zero-dependency UTC clock (0 RustSec advisories via `cargo deny`), SSH-signed release tags, and LAN LDN multiplayer.
 
 ---
@@ -242,23 +240,24 @@ Measured sequentially on the identical i9-12900HK + Intel Iris Xe system (`1× D
 - **Retail Shader Corpus**: **47,793 Switch 1 & Switch 2 retail shaders** (`37,347` Switch 1 + `10,446` Switch 2 Ampere) verified via `shader_translator_corpus` integration tests (`2/2` pass, `0` failed).
 - **Workspace Unit Tests**: **3,277 / 3,277 (100.0%, 0 failed)** passing locally on Windows (+ full `armeilleure` suite on Linux CI).
 - **Dependency Security**: `cargo deny check bans licenses sources advisories` passes with **0 advisories, 0 unmaintained crates, and 0 license violations**.
-- **Full Compatibility Catalog**: **25,394 Switch 1 & Switch 2 titles** with official box art (`99.06%` overall, `100%` on tested titles), Lichii-style status tiers (`Playable`, `In-Game`, `Menus`, `Boots`, `Nothing`, `Untested`), **119 tested titles** (**102 Switch 1 + 17 / 17 Switch 2 Playable**), dual-GPU native 4K reports, plus the downloadable **SwitchEmu Switch 1 & Switch 2 Cheat Archive** at **[compat.switchemu.dev](https://compat.switchemu.dev)** and in our **[Compatibility & Benchmarks Wiki](https://github.com/RandyNorthrup/ryujinx-rust/wiki/Compatibility-and-Benchmarks)**.
+- **Full Compatibility Catalog**: **25,394 Switch 1 & Switch 2 titles** with official box art (`99.06%` overall, `100%` on tested titles), Lichii-style status tiers (`Playable`, `In-Game`, `Menus`, `Boots`, `Nothing`, `Untested`), **119 tested titles** (**102 Switch 1 + 17 / 17 Switch 2 Playable**), dual-GPU native 4K reports, plus the downloadable **SwitchEmu Switch 1 & Switch 2 Cheat Archive** at **[compat.switchemu.dev](https://compat.switchemu.dev)** and in our **[Compatibility & Benchmarks Wiki](https://github.com/RandyNorthrup/switchemu/wiki/Compatibility-and-Benchmarks)**.
 
 ---
 
 ## Quick Start
 
-### 1. Download a Release (Stable or Nightly)
+### 1. Download a Release (Stable or Rolling Nightly)
 
-- **Stable Releases (`v*.*.*`)**: Download the latest certified **Linux (`x86_64`)** or **Windows (`x86_64`)** release from [GitHub Releases (Latest)](https://github.com/RandyNorthrup/ryujinx-rust/releases/latest) or [Forgejo Releases](https://git.switchemu.dev/RandyNorthrup/ryujinx-rust/releases). New stable tags are cut only after full multi-GPU & compatibility floor gates pass ([Issue #17](https://github.com/RandyNorthrup/ryujinx-rust/issues/17) & [Issue #18](https://github.com/RandyNorthrup/ryujinx-rust/issues/18)).
-- **Nightly Pre-Releases (`nightly` branch)**: Automated rolling pre-release builds synced from `main` after CI passes (`.github/workflows/nightly.yml`), available for **Linux (`x86_64`)**, **Windows (`x86_64`)**, and **macOS (`arm64` & `x86_64` via MoltenVK, experimental)** at [GitHub Nightly Pre-Release](https://github.com/RandyNorthrup/ryujinx-rust/releases/tag/nightly) (also mirrored to [Forgejo](https://git.switchemu.dev/RandyNorthrup/ryujinx-rust/releases)). Use Nightly to test the latest Switch 1 & Switch 2 optimizations before the next stable release is cut. (The built-in `--check-update` / `--self-update` updater tracks stable releases only and never silently upgrades stable installs to nightly.)
+- **Rolling Nightly Pre-Release (`nightly` branch)**: Automatically synced from `main` after CI passes, publishing 4-platform immutable builds for **Windows (`x86_64`)**, **Linux (`x86_64`)**, and **macOS (`arm64` Apple Silicon & `x86_64` Intel via MoltenVK)** with SPDX SBOMs, SHA-256 checksums, and Sigstore attestations: **[Nightly Pre-Releases](https://github.com/RandyNorthrup/switchemu/releases?q=nightly&expanded=true)**.
+- **Stable Tagged Releases (`v*.*.*`)**: Cut only after full multi-title verification milestones pass (see [Issue #17](https://github.com/RandyNorthrup/switchemu/issues/17) & [Issue #18](https://github.com/RandyNorthrup/switchemu/issues/18)): **[GitHub Releases](https://github.com/RandyNorthrup/switchemu/releases)** or **[Forgejo Releases](https://git.switchemu.dev/RandyNorthrup/switchemu/releases)**.
 
-Verify checksums + Sigstore build provenance for either channel:
+Verify checksums + Sigstore provenance on any stable or nightly archive:
 
 ```bash
 sha256sum -c SHA256SUMS.txt
-gh attestation verify ryujinx-rust-linux-x86_64.tar.gz --owner RandyNorthrup
-gh attestation verify ryujinx-rust-windows-x86_64.zip --owner RandyNorthrup
+gh attestation verify switchemu-linux-x86_64.tar.gz --owner RandyNorthrup
+gh attestation verify switchemu-windows-x86_64.zip --owner RandyNorthrup
+gh attestation verify switchemu-macos-arm64.tar.gz --owner RandyNorthrup
 ```
 
 ### 2. Build from Source
@@ -278,13 +277,13 @@ sudo apt-get install -y \
 </details>
 
 ```bash
-# Clone from GitHub (or self-hosted mirror: https://git.switchemu.dev/RandyNorthrup/ryujinx-rust.git)
-git clone https://github.com/RandyNorthrup/ryujinx-rust.git
-cd ryujinx-rust
+# Clone from GitHub (or self-hosted mirror: https://git.switchemu.dev/RandyNorthrup/switchemu.git)
+git clone https://github.com/RandyNorthrup/switchemu.git
+cd switchemu
 
-# Build optimized release binaries (fat LTO, stripped)
-cargo build --release --locked -p ryujinx --bin ryujinx-rust
-cargo build --release --locked -p ryujinx-shader-tools --bin ryujinx-shader-tools
+# Build optimized release binaries (thin LTO, stripped)
+cargo build --release --locked --bin switchemu
+cargo build --release --locked --bin switchemu-shader-tools
 
 # Or install directly to ~/.cargo/bin
 cargo install --path . --locked
@@ -294,33 +293,33 @@ cargo install --path . --locked
 
 ```bash
 # Launch the iced desktop GUI
-./target/release/ryujinx-rust
+./target/release/switchemu
 
 # Launch Switch 2 Big Picture Mode (controller-first 10-foot UI)
-./target/release/ryujinx-rust --big-picture
+./target/release/switchemu --big-picture
 
 # Boot with automatic hardware performance tuning targeting 60 Hz or 120 Hz
-./target/release/ryujinx-rust --auto-tune --auto-target-fps 60 /path/to/game.nup
+./target/release/switchemu --auto-tune --auto-target-fps 60 /path/to/game.nup
 
 # Boot a Switch 1 (.nsp/.xci/.nsz/.nro) or Switch 2 (.nup) title directly in Vulkan (or true Native 4K & 120 Hz)
-./target/release/ryujinx-rust /path/to/game.nsp
-./target/release/ryujinx-rust --native-4k --vsync-mode custom --custom-refresh-rate 120 /path/to/game.nup
+./target/release/switchemu /path/to/game.nsp
+./target/release/switchemu --native-4k --vsync-mode custom --custom-refresh-rate 120 /path/to/game.nup
 
 # Verify ROM / NCA SHA-256 & container integrity before launching
-./target/release/ryujinx-rust --verify-rom /path/to/game.nsp
+./target/release/switchemu --verify-rom /path/to/game.nsp
 
 # Export or upload a privacy-sanitized crash / app diagnostic dump bundle
-./target/release/ryujinx-rust --export-dump
-./target/release/ryujinx-rust --upload-dump
+./target/release/switchemu --export-dump
+./target/release/switchemu --upload-dump
 
 # Boot with explicit keys, firmware, and BKTR update NSP
-./target/release/ryujinx-rust --keys /path/to/keys --firmware /path/to/firmware --update /path/to/update.nsp /path/to/game.nsp
+./target/release/switchemu --keys /path/to/keys --firmware /path/to/firmware --update /path/to/update.nsp /path/to/game.nsp
 
 # Headless automated verification
-./target/release/ryujinx-rust --headless --exec-cap-ms 15000 /path/to/game.nsp
+./target/release/switchemu --headless --exec-cap-ms 15000 /path/to/game.nsp
 
 # Standalone Maxwell/Ampere shader compiler CLI
-./target/release/ryujinx-shader-tools --help
+./target/release/switchemu-shader-tools --help
 ```
 
 ### 4. Verify Locally (Tests & Quality Gates)
@@ -341,9 +340,9 @@ Every commit, branch, release tag, and wiki edit is mirrored automatically acros
 | Service / Provider | URL / Repository | Role |
 |---|---|---|
 | **Compatibility Portal** | https://compat.switchemu.dev (`web/compat-portal/`) | Cloudflare Workers + D1 live database of Switch 1 & 2 titles, project test results & community reports |
-| **GitHub** | https://github.com/RandyNorthrup/ryujinx-rust ([Wiki](https://github.com/RandyNorthrup/ryujinx-rust/wiki)) | Primary development, CI/CD, Issues, Discussions, Releases |
-| **Self-Hosted Forgejo (`git.switchemu.dev`)** | https://git.switchemu.dev/RandyNorthrup/ryujinx-rust ([Wiki](https://git.switchemu.dev/RandyNorthrup/ryujinx-rust/wiki)) | Independent Railway-hosted Forgejo mirror, linked from the project site at https://switchemu.dev |
-| **Cloudflare Artifacts** | `switchemu/ryujinx-rust` & `switchemu/ryujinx-rust-wiki` | 3rd independent edge Git backup synced on every push + every 6 hours |
+| **GitHub** | https://github.com/RandyNorthrup/switchemu ([Wiki](https://github.com/RandyNorthrup/switchemu/wiki)) | Primary development, CI/CD, Issues, Discussions, Releases |
+| **Self-Hosted Forgejo (`git.switchemu.dev`)** | https://git.switchemu.dev/RandyNorthrup/switchemu ([Wiki](https://git.switchemu.dev/RandyNorthrup/switchemu/wiki)) | Independent Railway-hosted Forgejo mirror, linked from the project site at https://switchemu.dev |
+| **Cloudflare Artifacts** | `switchemu/switchemu` & `switchemu/switchemu-wiki` | 3rd independent edge Git backup synced on every push + every 6 hours |
 
 ---
 
@@ -351,10 +350,10 @@ Every commit, branch, release tag, and wiki edit is mirrored automatically acros
 
 - **[Discord Community](https://discord.gg/UJwzDaa5aY)** — Live setup help (`#support`), Switch 2 discussion (`#switch-2-discussion`), compatibility chat, `#bug-reports`, `#crash-dumps`, and `#development`
 - **[Compatibility Portal](https://compat.switchemu.dev)** — Search the Switch 1 & Switch 2 catalog, inspect live screenshots, view uploaded diagnostic dumps, and submit community test results
-- **[Report a Bug or Crash Dump](https://github.com/RandyNorthrup/ryujinx-rust/issues/new/choose)** — Or click **Support** inside SwitchEmu (or `BUG` in Big Picture Mode) to upload a privacy-sanitized diagnostic bundle and open a pre-filled GitHub Issue
-- **[Wiki Home](https://github.com/RandyNorthrup/ryujinx-rust/wiki)** ([Self-Hosted Mirror](https://git.switchemu.dev/RandyNorthrup/ryujinx-rust/wiki)) — Setup, Controls, Tuning, Compatibility & Troubleshooting
+- **[Report a Bug or Crash Dump](https://github.com/RandyNorthrup/switchemu/issues/new/choose)** — Or click **Support** inside SwitchEmu (or `BUG` in Big Picture Mode) to upload a privacy-sanitized diagnostic bundle and open a pre-filled GitHub Issue
+- **[Wiki Home](https://github.com/RandyNorthrup/switchemu/wiki)** ([Self-Hosted Mirror](https://git.switchemu.dev/RandyNorthrup/switchemu/wiki)) — Setup, Controls, Tuning, Compatibility & Troubleshooting
 - **[Architecture](docs/ARCHITECTURE.md)** & **[Assurance Case](docs/ASSURANCE_CASE.md)** — Crate topology, trust boundaries, threat model & security review log
-- **[Contributing Guide](CONTRIBUTING.md)** — DCO 1.1 (`git commit -s`), testing, code review, SPDX headers & [`good first issue`](https://github.com/RandyNorthrup/ryujinx-rust/labels/good%20first%20issue) starter tasks
+- **[Contributing Guide](CONTRIBUTING.md)** — DCO 1.1 (`git commit -s`), testing, code review, SPDX headers & [`good first issue`](https://github.com/RandyNorthrup/switchemu/labels/good%20first%20issue) starter tasks
 - **[Security Policy](SECURITY.md)** — Private vulnerability reporting, SLAs & hardening posture
 - **[Governance](GOVERNANCE.md)**, **[Code of Conduct](CODE_OF_CONDUCT.md)** & **[Changelog](CHANGELOG.md)**
 
@@ -364,9 +363,4 @@ Every commit, branch, release tag, and wiki edit is mirrored automatically acros
 
 This repository contains **zero** copyrighted Nintendo code, firmware, cryptographic keys, or game files. Users must provide legally dumped system keys, firmware, and software from their own Nintendo Switch / Switch 2 hardware.
 
-### Where the Code Comes From
-
-- **Ported**: The Switch 1 core is a Rust port of Ryujinx, the MIT-licensed emulator written in C#. Ryujinx was also the reference for testing and debugging. [FAITHFULNESS_AUDIT.md](FAITHFULNESS_AUDIT.md) records how the port compares with the original.
-- **Clean-room**: Switch 2 support, native 4K mode, Big Picture mode, and the cheat engine were added on top of that core and were not ported from Ryujinx. The Switch 2 GPU code follows public NVIDIA documentation and the MIT-licensed Mesa drivers.
-
-Licensed under the **[MIT License](LICENSE)** (`SPDX-License-Identifier: MIT`), which carries the Ryujinx copyright notice.
+Licensed under the **[MIT License](LICENSE)** (`SPDX-License-Identifier: MIT`).

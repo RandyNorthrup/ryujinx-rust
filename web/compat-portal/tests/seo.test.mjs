@@ -330,7 +330,7 @@ test("homepage is server-rendered with live numbers, links and structured data",
     assert.ok(node(html, "Dataset").description.includes(stats.tested_games.toLocaleString("en-US")));
     assert.equal(node(html, "SoftwareApplication").offers.price, "0");
     const faq = node(html, "FAQPage").mainEntity;
-    assert.equal(faq.length, 6);
+    assert.equal(faq.length, 5);
     const visible = html.replace(/<script[\s\S]*?<\/script>/g, "");
     for (const q of faq) assert.ok(visible.includes(`<h3>${q.name}</h3>`), "FAQ markup must match visible text");
 });
@@ -360,7 +360,7 @@ test("llms.txt follows the llmstxt.org layout with live numbers", async () => {
     assert.equal(count(body, "\n# "), 0);
     assert.ok(body.includes(`${stats.tested_games} of ${stats.total_games.toLocaleString("en-US")} catalog titles`));
     for (const url of [
-        "https://github.com/RandyNorthrup/ryujinx-rust", "https://git.switchemu.dev/RandyNorthrup/ryujinx-rust",
+        "https://github.com/RandyNorthrup/switchemu", "https://git.switchemu.dev/RandyNorthrup/switchemu",
         "https://discord.gg/UJwzDaa5aY", "https://www.bestpractices.dev/projects/18269", `${ORIGIN}/openapi.json`,
         `${ORIGIN}/llms-full.txt`,
     ]) {

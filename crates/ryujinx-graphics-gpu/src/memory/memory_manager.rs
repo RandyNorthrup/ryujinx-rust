@@ -142,6 +142,20 @@ pub trait PhysicalMemoryOps: Send + Sync {
         false
     }
 
+    /// Returns `true` when `[backing_pa, backing_pa + size)` in the linear
+    /// DRAM backing contains at least one allocated data byte (`false` when
+    /// the entire range is untouched Linux `memfd` sparse holes).
+    fn backing_range_has_data(&self, _backing_pa: u64, _size: usize) -> bool {
+        true
+    }
+
+    /// Returns `true` when `[backing_pa, backing_pa + size)` in the linear
+    /// DRAM backing contains at least one sparse/unallocated OS hole (Linux
+    /// `memfd`).
+    fn backing_range_has_hole(&self, _backing_pa: u64, _size: usize) -> bool {
+        false
+    }
+
     /// Runs `f` on `size` bytes at `pa` right where the host keeps them, see
     /// [`PhysicalMemory::with_backing_slice`](super::PhysicalMemory::with_backing_slice).
     ///
@@ -156,6 +170,13 @@ pub trait PhysicalMemoryOps: Send + Sync {
     /// [`Self::untracked_write_generation`].
     fn begin_code_tracking(&self, _pa: u64, _size: u64) -> Option<RegionHandle> {
         None
+    }
+
+    /// Optionally starts write-only tracking on `[pa, pa + size)` for skipped
+    /// all-hole Linux BDA slabs without polluting the untracked-code-write
+    /// bloom filter.
+    fn begin_hole_write_tracking(&self, pa: u64, size: u64) -> Option<RegionHandle> {
+        self.begin_code_tracking(pa, size)
     }
 
     /// Generation of writes to tracked guest code that bypassed its handles.
@@ -214,11 +235,20 @@ impl<T: PhysicalMemoryOps + ?Sized> PhysicalMemoryOps for Arc<T> {
     fn commit_backing_range(&self, backing_offset: usize, len: usize) -> bool {
         (**self).commit_backing_range(backing_offset, len)
     }
+    fn backing_range_has_data(&self, backing_pa: u64, size: usize) -> bool {
+        (**self).backing_range_has_data(backing_pa, size)
+    }
+    fn backing_range_has_hole(&self, backing_pa: u64, size: usize) -> bool {
+        (**self).backing_range_has_hole(backing_pa, size)
+    }
     fn with_backing_words(&self, pa: u64, size: usize, f: &mut dyn FnMut(&[AtomicU64])) -> bool {
         (**self).with_backing_words(pa, size, f)
     }
     fn begin_code_tracking(&self, pa: u64, size: u64) -> Option<RegionHandle> {
         (**self).begin_code_tracking(pa, size)
+    }
+    fn begin_hole_write_tracking(&self, pa: u64, size: u64) -> Option<RegionHandle> {
+        (**self).begin_hole_write_tracking(pa, size)
     }
     fn untracked_write_generation(&self) -> u64 {
         (**self).untracked_write_generation()

@@ -1,20 +1,20 @@
-# Contributing to ryujinx-rust
+# Contributing to SwitchEmu
 
-Thank you for your interest in contributing to **SwitchEmu (`ryujinx-rust`)**, an open-source Nintendo Switch & Switch 2 emulator written in Rust. This document outlines how to report issues, propose enhancements, submit pull requests, and meet the project's quality, testing, licensing, and security standards.
+Thank you for your interest in contributing to **SwitchEmu**, an open-source Nintendo Switch & Switch 2 emulator written in Rust. This document outlines how to report issues, propose enhancements, submit pull requests, and meet the project's quality, testing, licensing, and security standards.
 
 ## Ways to Contribute
 
 - **Discord Community**: Join our official **[SwitchEmu Discord](https://discord.gg/UJwzDaa5aY)** for live development chat (`#development`), compatibility testing, and bug/crash dump triage (`#bug-reports`, `#crash-dumps`).
-- **Bug reports & Crash Dumps**: Open **SwitchEmu → Support → Upload Dump & Get Ref ID** (or run `ryujinx-rust --upload-dump`) to attach a privacy-sanitized diagnostic dump automatically, then file via the [Bug Report](https://github.com/RandyNorthrup/ryujinx-rust/issues/new?template=bug_report.yml) or [Crash Dump](https://github.com/RandyNorthrup/ryujinx-rust/issues/new?template=crash_dump.yml) form.
+- **Bug reports & Crash Dumps**: Open **SwitchEmu → Support → Upload Dump & Get Ref ID** (or run `switchemu --upload-dump`) to attach a privacy-sanitized diagnostic dump automatically, then file via the [Bug Report](https://github.com/RandyNorthrup/switchemu/issues/new?template=bug_report.yml) or [Crash Dump](https://github.com/RandyNorthrup/switchemu/issues/new?template=crash_dump.yml) form.
 - **Compatibility reports**: Submit verified Switch 1 / Switch 2 results at [compat.switchemu.dev](https://compat.switchemu.dev) or directly from the app.
-- **Feature requests & enhancements**: Open an issue using the [Feature Request template](https://github.com/RandyNorthrup/ryujinx-rust/issues/new?template=feature_request.yml) or start a thread in [GitHub Discussions](https://github.com/RandyNorthrup/ryujinx-rust/discussions).
-- **Good first issues (small tasks)**: New contributors looking for well-scoped starter tasks can browse issues labeled [`good first issue`](https://github.com/RandyNorthrup/ryujinx-rust/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) or [`help wanted`](https://github.com/RandyNorthrup/ryujinx-rust/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22).
+- **Feature requests & enhancements**: Open an issue using the [Feature Request template](https://github.com/RandyNorthrup/switchemu/issues/new?template=feature_request.yml) or start a thread in [GitHub Discussions](https://github.com/RandyNorthrup/switchemu/discussions).
+- **Good first issues (small tasks)**: New contributors looking for well-scoped starter tasks can browse issues labeled [`good first issue`](https://github.com/RandyNorthrup/switchemu/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) or [`help wanted`](https://github.com/RandyNorthrup/switchemu/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22).
 - **Code, documentation, and test pull requests**: Fork the repository, create a feature branch, verify all quality gates locally, and open a pull request against `main`.
 
 ## Branching, Nightly Pre-Releases & Stable Releases
 
 - **`main`**: Primary integration branch. Every pull request targeting `main` runs the full automated scan suite: DCO sign-off, `rustfmt`, `clippy --workspace --all-targets --locked`, workspace unit/integration tests, `cargo doc` (`-D warnings`), `cargo-deny`, CodeQL (Rust/Python/Actions), AddressSanitizer + `proptest` fuzzing, and statement coverage.
-- **`nightly` branch & rolling `nightly` pre-release**: Whenever `CI` succeeds on `main` (and daily at 05:00 UTC via [`.github/workflows/nightly.yml`](.github/workflows/nightly.yml)), automation fast-forwards the `nightly` branch to the verified `main` commit and publishes an updated rolling `nightly` GitHub Pre-Release (`prerelease: true`, `make_latest: false`) with Linux, Windows, and macOS archives, SPDX 2.3 SBOM, `SHA256SUMS.txt`, and Sigstore provenance attestations. This gives users access to recent work ahead of stable releases without altering the stable `Latest` release or `--self-update` channel.
+- **`nightly` branch & immutable dated Nightly pre-releases**: Whenever `CI` succeeds on `main` (and daily at 05:00 UTC via [`.github/workflows/nightly.yml`](.github/workflows/nightly.yml)), automation fast-forwards the `nightly` branch to the verified `main` commit and publishes an immutable dated `nightly-YYYY-MM-DD-<shortsha>` GitHub Pre-Release (`--prerelease`, `--latest=false`) with `switchemu-*` Linux, Windows, and macOS (arm64 & x86_64) archives, SPDX 2.3 SBOM (`switchemu.spdx.json`), `SHA256SUMS.txt`, and Sigstore provenance attestations. This gives users access to recent work ahead of stable releases without altering the stable `Latest` release or `--self-update` channel.
 - **Stable releases (`v*.*.*` tags)**: Tagged and signed only after milestone performance and compatibility gates are cleared (see open roadmap issues on GitHub).
 
 ## Legal Clean-Room & Copyright Policy
@@ -54,7 +54,7 @@ Thank you for your interest in contributing to **SwitchEmu (`ryujinx-rust`)**, a
 All workspace crates enforce strict static standards verified automatically on every push and pull request in [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
 
 - **Formatting**: Configured in [`rustfmt.toml`](rustfmt.toml); enforced via `cargo fmt --all --check`.
-- **Linting**: Configured in [`clippy.toml`](clippy.toml) with `#![deny(warnings)]`, `#![deny(clippy::all)]`, `#![deny(clippy::pedantic)]`, `#![deny(clippy::nursery)]`, and `#![deny(missing_docs)]` (except low-level swizzle tables in `ryujinx-graphics-texture`); enforced via `cargo clippy --workspace --all-targets --locked`.
+- **Linting**: Configured in [`clippy.toml`](clippy.toml) with `#![deny(warnings)]`, `#![deny(clippy::all)]`, `#![deny(clippy::pedantic)]`, `#![deny(clippy::nursery)]`, and `#![deny(missing_docs)]` (except low-level texture swizzle tables); enforced via `cargo clippy --workspace --all-targets --locked`.
 - **Documentation**: Every public item must carry clear rustdoc comments; enforced via `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`.
 - **MSRV Compatibility**: Keep code compatible with Rust `1.91` (avoid newer stabilized APIs without bumping `rust-version`).
 - **Dependency Hygiene**: Enforced via [`deny.toml`](deny.toml) (`cargo deny check bans licenses sources advisories`). Only OSI-approved, MIT-compatible crates from `crates.io` are permitted.
@@ -78,7 +78,7 @@ Every pull request is reviewed against the following criteria before merge:
 
 ## Accessibility & Internationalization Guidelines
 
-- **Localization**: All user-facing launcher strings must use the `ryujinx-locale-macros` key table so all 20 supported languages remain synchronized.
+- **Localization**: All user-facing launcher strings must use the localization key table in `assets/locales/` so all 20 supported languages remain synchronized.
 - **Accessibility**: UI additions in `src/gui.rs` and `src/big_picture.rs` must support full keyboard and gamepad navigation, avoid conveying status solely through color, respect scalable font sizes, and maintain clear contrast across light and dark themes.
 
 ## Community Conduct

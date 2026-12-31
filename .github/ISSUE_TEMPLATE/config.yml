@@ -7,8 +7,8 @@ contact_links:
     url: https://compat.switchemu.dev
     about: Browse 25,394 Switch 1 & Switch 2 catalog titles (119 tested), inspect live benchmarks, and submit game test results.
   - name: Security Vulnerability (Private Report)
-    url: https://github.com/RandyNorthrup/ryujinx-rust/security/advisories/new
+    url: https://github.com/RandyNorthrup/switchemu/security/advisories/new
     about: Privately report a security vulnerability directly to the maintainers.
   - name: Questions & General Discussion
-    url: https://github.com/RandyNorthrup/ryujinx-rust/discussions
+    url: https://github.com/RandyNorthrup/switchemu/discussions
     about: Ask questions, share compatibility results, or discuss architecture ideas.

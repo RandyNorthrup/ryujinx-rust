@@ -65,12 +65,12 @@ impl CliTargetApi {
     }
 }
 
-/// Ryujinx offline Maxwell/Turing shader compiler & inspector.
+/// `SwitchEmu` offline Maxwell/Ampere shader compiler & inspector.
 #[derive(Debug, Parser)]
 #[command(
-    name = "ryujinx-shader-tools",
+    name = "switchemu-shader-tools",
     version,
-    about = "Offline Maxwell shader translator"
+    about = "SwitchEmu offline Maxwell/Ampere shader translator"
 )]
 #[allow(clippy::struct_excessive_bools)]
 struct Cli {

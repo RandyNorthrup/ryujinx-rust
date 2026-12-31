@@ -2201,8 +2201,24 @@ impl LinearReadbackPacer {
     }
 }
 
+impl LinearReadbackPacer {
+    /// Clears `readback_written_since_submit` when a strict sync submits the
+    /// active command buffer so an unrelated subsequent sync does not spend a token.
+    fn note_submitted(&self) {
+        if self.readback_written_since_submit.load(Ordering::Relaxed) {
+            self.readback_written_since_submit
+                .store(false, Ordering::Release);
+        }
+    }
+}
+
 /// Shared by all textures, as they also share the command buffer.
 static LINEAR_READBACK_PACER: LinearReadbackPacer = LinearReadbackPacer::new();
+
+/// Clears the linear-texture readback pacer's pending flag after a strict sync submits.
+pub(crate) fn note_linear_readback_submitted() {
+    LINEAR_READBACK_PACER.note_submitted();
+}
 
 /// Counts toward [`Texture::in_flight_snapshots`] for as long as it exists.
 ///
@@ -9441,10 +9457,24 @@ impl<R: Renderer> Texture<R> {
     where
         R: 'static,
     {
-        if size > MAX_LINEAR_SNAPSHOT_SIZE || !self.readback.lock().is_read_often() {
+        if !self.readback.lock().is_read_often() {
             return;
         }
         let sync = self.context.sync_number();
+        if size > MAX_LINEAR_SNAPSHOT_SIZE {
+            // Mirror `Buffer::request_direct_readback_tier`: oversized linear
+            // readbacks (>4 MiB, e.g. 1080p/4K targets) cannot fit in the
+            // snapshot ring, but the renderer still needs `note_direct_readback`
+            // so strict syncs submit immediately instead of deferring up to 4ms.
+            self.context.renderer().snapshot_buffer_for_readback(
+                buffer,
+                0,
+                0,
+                sync,
+                Box::new(|_| {}),
+            );
+            return;
+        }
         // The number of snapshots cannot grow meanwhile, as only the GPU thread gets
         // here.
         if self.in_flight_snapshots.load(Ordering::Acquire) >= MAX_IN_FLIGHT_LINEAR_SNAPSHOTS {

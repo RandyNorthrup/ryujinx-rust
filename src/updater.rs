@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Randy Northrup
 
 //! Built-in application update checker and cryptographically verified in-place
-//! self-updater for `SwitchEmu` (`ryujinx-rust`).
+//! self-updater for `SwitchEmu`.
 //!
 //! Security and reliability guarantees:
 //! - Strict HTTPS host allowlist ([`validate_release_url`]) covering GitHub
@@ -35,14 +35,14 @@ use sha2::{Digest, Sha256};
 
 /// Primary GitHub Releases API endpoint for the latest stable `SwitchEmu` release.
 pub const GITHUB_LATEST_RELEASE_API_URL: &str =
-    "https://api.github.com/repos/RandyNorthrup/ryujinx-rust/releases/latest";
+    "https://api.github.com/repos/RandyNorthrup/switchemu/releases/latest";
 
 /// Fallback self-hosted Forgejo API endpoint (GitHub-compatible JSON schema).
 pub const FORGEJO_LATEST_RELEASE_API_URL: &str =
-    "https://git.switchemu.dev/api/v1/repos/RandyNorthrup/ryujinx-rust/releases/latest";
+    "https://git.switchemu.dev/api/v1/repos/RandyNorthrup/switchemu/releases/latest";
 
 /// Canonical web page listing all `SwitchEmu` releases.
-pub const RELEASES_PAGE_URL: &str = "https://github.com/RandyNorthrup/ryujinx-rust/releases";
+pub const RELEASES_PAGE_URL: &str = "https://github.com/RandyNorthrup/switchemu/releases";
 
 /// Required release checksum manifest asset filename.
 pub const SHA256SUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
@@ -342,8 +342,10 @@ pub fn current_version() -> AppVersion {
 #[must_use]
 pub fn platform_asset_name_for(os: &str, arch: &str) -> Option<&'static str> {
     match (os, arch) {
-        ("windows", "x86_64") => Some("ryujinx-rust-windows-x86_64.zip"),
-        ("linux", "x86_64") => Some("ryujinx-rust-linux-x86_64.tar.gz"),
+        ("windows", "x86_64") => Some("switchemu-windows-x86_64.zip"),
+        ("linux", "x86_64") => Some("switchemu-linux-x86_64.tar.gz"),
+        ("macos", "aarch64") => Some("switchemu-macos-arm64.tar.gz"),
+        ("macos", "x86_64") => Some("switchemu-macos-x86_64.tar.gz"),
         _ => None,
     }
 }
@@ -359,11 +361,11 @@ pub fn expected_platform_asset_name() -> Option<&'static str> {
 pub const fn current_primary_exe_name() -> &'static str {
     #[cfg(windows)]
     {
-        "ryujinx-rust.exe"
+        "switchemu.exe"
     }
     #[cfg(not(windows))]
     {
-        "ryujinx-rust"
+        "switchemu"
     }
 }
 
@@ -486,7 +488,7 @@ impl UpdateTransport for CurlTransport {
 /// Downloadable release artifact metadata from GitHub or Forgejo.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseAsset {
-    /// Asset filename (e.g., `ryujinx-rust-windows-x86_64.zip`).
+    /// Asset filename (e.g., `switchemu-windows-x86_64.zip`).
     pub name: String,
     /// Validated `https://` download URL on an allowlisted host.
     pub download_url: String,
@@ -865,10 +867,8 @@ pub fn check_for_updates_with_transport<T: UpdateTransport>(
                     };
                     if name == SHA256SUMS_ASSET_NAME {
                         checksums_asset = Some(asset);
-                    } else if let Some(expected_name) = platform_asset_name {
-                        if name == expected_name {
-                            matched_asset = Some(asset);
-                        }
+                    } else if platform_asset_name.is_some_and(|expected| name == expected) {
+                        matched_asset = Some(asset);
                     }
                 }
 
@@ -2192,7 +2192,7 @@ pub fn download_and_apply_update<F>(info: &ReleaseUpdateInfo, on_stage: F) -> Re
 where
     F: FnMut(UpdateStage),
 {
-    let exe_path = std::env::current_exe().context("locate running ryujinx-rust binary")?;
+    let exe_path = std::env::current_exe().context("locate running switchemu binary")?;
     let install_dir = exe_path
         .parent()
         .ok_or_else(|| anyhow!("running binary has no parent install directory"))?;
@@ -2249,8 +2249,8 @@ mod tests {
         UpdateCheckOutcome, UpdateTransport, apply_extracted_update,
         check_for_updates_with_transport, cleanup_previous_update_artifacts,
         cleanup_update_artifacts_with, discard_backups, download_and_apply_update_with_transport,
-        extract_tar_gz_archive, extract_zip_archive, parse_sha256sums, probe_install_writability,
-        sha256_file_hex, validate_release_url,
+        extract_tar_gz_archive, extract_zip_archive, parse_sha256sums, platform_asset_name_for,
+        probe_install_writability, sha256_file_hex, validate_release_url,
     };
     use crate::config::EmulatorConfig;
 
@@ -2458,10 +2458,10 @@ mod tests {
         for good in [
             GITHUB_LATEST_RELEASE_API_URL,
             FORGEJO_LATEST_RELEASE_API_URL,
-            "https://github.com/RandyNorthrup/ryujinx-rust/releases/download/v0.6.0/ryujinx-rust-windows-x86_64.zip",
+            "https://github.com/RandyNorthrup/switchemu/releases/download/v0.6.0/switchemu-windows-x86_64.zip",
             "https://objects.githubusercontent.com/github-production-release-asset/123",
             "https://release-assets.githubusercontent.com/github-production-release-asset/456",
-            "https://git.switchemu.dev/RandyNorthrup/ryujinx-rust/releases/download/v0.6.0/SHA256SUMS.txt",
+            "https://git.switchemu.dev/RandyNorthrup/switchemu/releases/download/v0.6.0/SHA256SUMS.txt",
         ] {
             assert!(
                 validate_release_url(good).is_ok(),
@@ -2471,13 +2471,13 @@ mod tests {
 
         for bad in [
             "",
-            "http://api.github.com/repos/RandyNorthrup/ryujinx-rust/releases/latest",
-            "https://evil.example.com/ryujinx.zip",
+            "http://api.github.com/repos/RandyNorthrup/switchemu/releases/latest",
+            "https://evil.example.com/switchemu.zip",
             "https://api.github.com.evil.com/releases/latest",
-            "https://user@api.github.com/repos/RandyNorthrup/ryujinx-rust/releases/latest",
+            "https://user@api.github.com/repos/RandyNorthrup/switchemu/releases/latest",
             "https://api.github.com@evil.com/payload.zip",
-            "https://api.github.com:8443/repos/RandyNorthrup/ryujinx-rust/releases/latest",
-            "https://api.github.com/repos/RandyNorthrup/ryujinx-rust/releases/latest\n--evil",
+            "https://api.github.com:8443/repos/RandyNorthrup/switchemu/releases/latest",
+            "https://api.github.com/repos/RandyNorthrup/switchemu/releases/latest\n--evil",
             "https://api.github.com/with space",
             "https://api.github.com\\@evil.com/x",
         ] {
@@ -2495,8 +2495,8 @@ mod tests {
         let input = format!(
             "# SwitchEmu checksums\r\n\
              \r\n\
-             {windows_hash}  ryujinx-rust-windows-x86_64.zip\r\n\
-             {linux_hash} *./ryujinx-rust-linux-x86_64.tar.gz\n\
+             {windows_hash}  switchemu-windows-x86_64.zip\r\n\
+             {linux_hash} *./switchemu-linux-x86_64.tar.gz\n\
              deadbeef  too-short.zip\n\
              {}  nonhex.zip\n\
              {windows_hash}  ../traversal.zip\n",
@@ -2505,14 +2505,28 @@ mod tests {
         let map = parse_sha256sums(&input);
         assert_eq!(map.len(), 2);
         assert_eq!(
-            map.get("ryujinx-rust-windows-x86_64.zip")
-                .map(String::as_str),
+            map.get("switchemu-windows-x86_64.zip").map(String::as_str),
             Some("a".repeat(64).as_str())
         );
         assert_eq!(
-            map.get("ryujinx-rust-linux-x86_64.tar.gz")
-                .map(String::as_str),
+            map.get("switchemu-linux-x86_64.tar.gz").map(String::as_str),
             Some(linux_hash.as_str())
+        );
+        assert_eq!(
+            platform_asset_name_for("windows", "x86_64"),
+            Some("switchemu-windows-x86_64.zip")
+        );
+        assert_eq!(
+            platform_asset_name_for("linux", "x86_64"),
+            Some("switchemu-linux-x86_64.tar.gz")
+        );
+        assert_eq!(
+            platform_asset_name_for("macos", "aarch64"),
+            Some("switchemu-macos-arm64.tar.gz")
+        );
+        assert_eq!(
+            platform_asset_name_for("macos", "x86_64"),
+            Some("switchemu-macos-x86_64.tar.gz")
         );
     }
 
@@ -2524,19 +2538,19 @@ mod tests {
                     "tag_name": "{tag}",
                     "name": "SwitchEmu {tag}",
                     "body": "Release notes for {tag}",
-                    "html_url": "https://{host}/RandyNorthrup/ryujinx-rust/releases/tag/{tag}",
+                    "html_url": "https://{host}/RandyNorthrup/switchemu/releases/tag/{tag}",
                     "published_at": "2026-12-26T00:00:00Z",
                     "draft": {draft},
                     "prerelease": {pre},
                     "assets": [
                         {{
-                            "name": "ryujinx-rust-windows-x86_64.zip",
-                            "browser_download_url": "https://{host}/RandyNorthrup/ryujinx-rust/releases/download/{tag}/ryujinx-rust-windows-x86_64.zip",
+                            "name": "switchemu-windows-x86_64.zip",
+                            "browser_download_url": "https://{host}/RandyNorthrup/switchemu/releases/download/{tag}/switchemu-windows-x86_64.zip",
                             "size": 12345
                         }},
                         {{
                             "name": "SHA256SUMS.txt",
-                            "browser_download_url": "https://{host}/RandyNorthrup/ryujinx-rust/releases/download/{tag}/SHA256SUMS.txt",
+                            "browser_download_url": "https://{host}/RandyNorthrup/switchemu/releases/download/{tag}/SHA256SUMS.txt",
                             "size": 256
                         }}
                     ]
@@ -2555,7 +2569,7 @@ mod tests {
         let out1 = check_for_updates_with_transport(
             &t1,
             &cur,
-            Some("ryujinx-rust-windows-x86_64.zip"),
+            Some("switchemu-windows-x86_64.zip"),
             InstallWritability::Writable,
         )
         .expect("github check");
@@ -2566,7 +2580,7 @@ mod tests {
                 assert!(info.can_self_update());
                 assert_eq!(
                     info.asset.as_ref().map(|a| a.name.as_str()),
-                    Some("ryujinx-rust-windows-x86_64.zip")
+                    Some("switchemu-windows-x86_64.zip")
                 );
                 assert_eq!(
                     info.checksums_asset.as_ref().map(|a| a.name.as_str()),
@@ -2585,7 +2599,7 @@ mod tests {
         let out2 = check_for_updates_with_transport(
             &t2,
             &cur,
-            Some("ryujinx-rust-windows-x86_64.zip"),
+            Some("switchemu-windows-x86_64.zip"),
             InstallWritability::Writable,
         )
         .expect("up to date check");
@@ -2604,7 +2618,7 @@ mod tests {
         let out3 = check_for_updates_with_transport(
             &t3,
             &cur,
-            Some("ryujinx-rust-windows-x86_64.zip"),
+            Some("switchemu-windows-x86_64.zip"),
             InstallWritability::Writable,
         )
         .expect("forgejo fallback");
@@ -2630,7 +2644,7 @@ mod tests {
         let out4 = check_for_updates_with_transport(
             &t4,
             &cur,
-            Some("ryujinx-rust-windows-x86_64.zip"),
+            Some("switchemu-windows-x86_64.zip"),
             InstallWritability::Writable,
         )
         .expect("skip draft/prerelease");
@@ -2641,25 +2655,25 @@ mod tests {
     fn end_to_end_verified_zip_and_tar_gz_updates_and_cleanup() {
         // --- Part A: ZIP end-to-end ---
         let install_zip = TempTestDir::new("e2e_zip");
-        fs::write(install_zip.path().join("ryujinx-rust.exe"), b"OLD_EXE_V050").unwrap();
+        fs::write(install_zip.path().join("switchemu.exe"), b"OLD_EXE_V050").unwrap();
         fs::write(install_zip.path().join("avcodec-62.dll"), b"OLD_DLL").unwrap();
         fs::write(install_zip.path().join("user_notes.txt"), b"KEEP_ME").unwrap();
 
         let zip_bytes = build_zip_bytes(&[
-            ("ryujinx-rust.exe", b"NEW_EXE_V060_VERIFIED"),
+            ("switchemu.exe", b"NEW_EXE_V060_VERIFIED"),
             ("avcodec-62.dll", b"NEW_DLL_V060"),
             ("LICENSE", b"MIT License"),
         ]);
         let zip_sha = sha256_bytes_hex(&zip_bytes);
 
-        let asset_url = "https://github.com/RandyNorthrup/ryujinx-rust/releases/download/v0.6.0/ryujinx-rust-windows-x86_64.zip";
+        let asset_url = "https://github.com/RandyNorthrup/switchemu/releases/download/v0.6.0/switchemu-windows-x86_64.zip";
         let sums_url =
-            "https://github.com/RandyNorthrup/ryujinx-rust/releases/download/v0.6.0/SHA256SUMS.txt";
+            "https://github.com/RandyNorthrup/switchemu/releases/download/v0.6.0/SHA256SUMS.txt";
 
         let mut transport = MockTransport::default();
         transport.text_responses.insert(
             sums_url.to_owned(),
-            Ok(format!("{zip_sha}  ryujinx-rust-windows-x86_64.zip\n")),
+            Ok(format!("{zip_sha}  switchemu-windows-x86_64.zip\n")),
         );
         transport
             .binary_responses
@@ -2671,12 +2685,11 @@ mod tests {
             tag_name: "v0.6.0".to_owned(),
             title: "SwitchEmu v0.6.0".to_owned(),
             release_notes: String::new(),
-            html_url: "https://github.com/RandyNorthrup/ryujinx-rust/releases/tag/v0.6.0"
-                .to_owned(),
+            html_url: "https://github.com/RandyNorthrup/switchemu/releases/tag/v0.6.0".to_owned(),
             published_at: "2026-12-26T00:00:00Z".to_owned(),
             source_label: "GitHub".to_owned(),
             asset: Some(ReleaseAsset {
-                name: "ryujinx-rust-windows-x86_64.zip".to_owned(),
+                name: "switchemu-windows-x86_64.zip".to_owned(),
                 download_url: asset_url.to_owned(),
                 size: 0,
             }),
@@ -2692,7 +2705,7 @@ mod tests {
         let applied = download_and_apply_update_with_transport(
             &info,
             install_zip.path(),
-            "ryujinx-rust.exe",
+            "switchemu.exe",
             &transport,
             |s| stages.push(s),
         )
@@ -2701,7 +2714,7 @@ mod tests {
         assert_eq!(stages.len(), 5);
         assert_eq!(applied.verified_sha256, zip_sha);
         assert_eq!(
-            fs::read(install_zip.path().join("ryujinx-rust.exe")).unwrap(),
+            fs::read(install_zip.path().join("switchemu.exe")).unwrap(),
             b"NEW_EXE_V060_VERIFIED"
         );
         assert_eq!(
@@ -2716,7 +2729,7 @@ mod tests {
         // Windows leaves the backups to the next startup. Unix has nothing left to do.
         for leftover in [
             CLEANUP_MANIFEST_NAME,
-            "ryujinx-rust.exe.old",
+            "switchemu.exe.old",
             "avcodec-62.dll.old",
         ] {
             assert_eq!(
@@ -2728,7 +2741,7 @@ mod tests {
 
         // Startup cleanup removes ONLY `.old` backups and manifest while leaving user files untouched.
         let _ = cleanup_previous_update_artifacts(install_zip.path());
-        assert!(!install_zip.path().join("ryujinx-rust.exe.old").exists());
+        assert!(!install_zip.path().join("switchemu.exe.old").exists());
         assert!(!install_zip.path().join("avcodec-62.dll.old").exists());
         assert!(!install_zip.path().join(CLEANUP_MANIFEST_NAME).exists());
         assert_eq!(
@@ -2738,23 +2751,23 @@ mod tests {
 
         // --- Part B: TAR.GZ end-to-end (including optional gzip headers) ---
         let install_tar = TempTestDir::new("e2e_targz");
-        fs::write(install_tar.path().join("ryujinx-rust"), b"OLD_LINUX_BIN").unwrap();
+        fs::write(install_tar.path().join("switchemu"), b"OLD_LINUX_BIN").unwrap();
         fs::write(install_tar.path().join("portable_data.txt"), b"KEEP_USER").unwrap();
 
         let tar_raw = build_tar_bytes(&[
-            ("./ryujinx-rust", b'0', 0o755, b"NEW_LINUX_BIN_V060"),
-            ("./ryujinx-shader-tools", b'0', 0o755, b"NEW_SHADER_TOOLS"),
+            ("./switchemu", b'0', 0o755, b"NEW_LINUX_BIN_V060"),
+            ("./switchemu-shader-tools", b'0', 0o755, b"NEW_SHADER_TOOLS"),
         ]);
         let targz_bytes = compress_gzip_rfc1952(&tar_raw, true);
         let targz_sha = sha256_bytes_hex(&targz_bytes);
 
-        let tar_asset_url = "https://git.switchemu.dev/RandyNorthrup/ryujinx-rust/releases/download/v0.6.0/ryujinx-rust-linux-x86_64.tar.gz";
-        let tar_sums_url = "https://git.switchemu.dev/RandyNorthrup/ryujinx-rust/releases/download/v0.6.0/SHA256SUMS.txt";
+        let tar_asset_url = "https://git.switchemu.dev/RandyNorthrup/switchemu/releases/download/v0.6.0/switchemu-linux-x86_64.tar.gz";
+        let tar_sums_url = "https://git.switchemu.dev/RandyNorthrup/switchemu/releases/download/v0.6.0/SHA256SUMS.txt";
 
         let mut t_tar = MockTransport::default();
         t_tar.text_responses.insert(
             tar_sums_url.to_owned(),
-            Ok(format!("{targz_sha}  ryujinx-rust-linux-x86_64.tar.gz\n")),
+            Ok(format!("{targz_sha}  switchemu-linux-x86_64.tar.gz\n")),
         );
         t_tar
             .binary_responses
@@ -2762,7 +2775,7 @@ mod tests {
 
         let info_tar = ReleaseUpdateInfo {
             asset: Some(ReleaseAsset {
-                name: "ryujinx-rust-linux-x86_64.tar.gz".to_owned(),
+                name: "switchemu-linux-x86_64.tar.gz".to_owned(),
                 download_url: tar_asset_url.to_owned(),
                 size: 0,
             }),
@@ -2778,18 +2791,18 @@ mod tests {
         let applied_tar = download_and_apply_update_with_transport(
             &info_tar,
             install_tar.path(),
-            "ryujinx-rust",
+            "switchemu",
             &t_tar,
             |_| {},
         )
         .expect("tar.gz self-update succeeds");
         assert_eq!(applied_tar.verified_sha256, targz_sha);
         assert_eq!(
-            fs::read(install_tar.path().join("ryujinx-rust")).unwrap(),
+            fs::read(install_tar.path().join("switchemu")).unwrap(),
             b"NEW_LINUX_BIN_V060"
         );
         assert_eq!(
-            fs::read(install_tar.path().join("ryujinx-shader-tools")).unwrap(),
+            fs::read(install_tar.path().join("switchemu-shader-tools")).unwrap(),
             b"NEW_SHADER_TOOLS"
         );
         let _ = cleanup_previous_update_artifacts(install_tar.path());
@@ -2802,22 +2815,22 @@ mod tests {
     #[test]
     fn tampered_archive_and_missing_checksum_are_refused() {
         let dir = TempTestDir::new("tampered");
-        fs::write(dir.path().join("ryujinx-rust.exe"), b"LIVE_ORIGINAL").unwrap();
+        fs::write(dir.path().join("switchemu.exe"), b"LIVE_ORIGINAL").unwrap();
 
-        let mut zip_bytes = build_zip_bytes(&[("ryujinx-rust.exe", b"TAMPERED_BIN")]);
+        let mut zip_bytes = build_zip_bytes(&[("switchemu.exe", b"TAMPERED_BIN")]);
         let legit_sha = sha256_bytes_hex(&zip_bytes);
         // Flip one byte in the archive after hashing.
         let last = zip_bytes.len() - 1;
         zip_bytes[last] ^= 0xFF;
 
-        let asset_url = "https://github.com/RandyNorthrup/ryujinx-rust/releases/download/v0.6.0/ryujinx-rust-windows-x86_64.zip";
+        let asset_url = "https://github.com/RandyNorthrup/switchemu/releases/download/v0.6.0/switchemu-windows-x86_64.zip";
         let sums_url =
-            "https://github.com/RandyNorthrup/ryujinx-rust/releases/download/v0.6.0/SHA256SUMS.txt";
+            "https://github.com/RandyNorthrup/switchemu/releases/download/v0.6.0/SHA256SUMS.txt";
 
         let mut transport = MockTransport::default();
         transport.text_responses.insert(
             sums_url.to_owned(),
-            Ok(format!("{legit_sha}  ryujinx-rust-windows-x86_64.zip\n")),
+            Ok(format!("{legit_sha}  switchemu-windows-x86_64.zip\n")),
         );
         transport
             .binary_responses
@@ -2829,12 +2842,11 @@ mod tests {
             tag_name: "v0.6.0".to_owned(),
             title: "v0.6.0".to_owned(),
             release_notes: String::new(),
-            html_url: "https://github.com/RandyNorthrup/ryujinx-rust/releases/tag/v0.6.0"
-                .to_owned(),
+            html_url: "https://github.com/RandyNorthrup/switchemu/releases/tag/v0.6.0".to_owned(),
             published_at: String::new(),
             source_label: "GitHub".to_owned(),
             asset: Some(ReleaseAsset {
-                name: "ryujinx-rust-windows-x86_64.zip".to_owned(),
+                name: "switchemu-windows-x86_64.zip".to_owned(),
                 download_url: asset_url.to_owned(),
                 size: 0,
             }),
@@ -2849,7 +2861,7 @@ mod tests {
         let err = download_and_apply_update_with_transport(
             &info,
             dir.path(),
-            "ryujinx-rust.exe",
+            "switchemu.exe",
             &transport,
             |_| {},
         )
@@ -2859,7 +2871,7 @@ mod tests {
             "unexpected error: {err}"
         );
         assert_eq!(
-            fs::read(dir.path().join("ryujinx-rust.exe")).unwrap(),
+            fs::read(dir.path().join("switchemu.exe")).unwrap(),
             b"LIVE_ORIGINAL"
         );
         assert!(!dir.path().join(STAGING_DIR_NAME).exists());
@@ -2872,7 +2884,7 @@ mod tests {
         let err_missing = download_and_apply_update_with_transport(
             &info,
             dir.path(),
-            "ryujinx-rust.exe",
+            "switchemu.exe",
             &transport,
             |_| {},
         )
@@ -2882,7 +2894,7 @@ mod tests {
             "unexpected error: {err_missing}"
         );
         assert_eq!(
-            fs::read(dir.path().join("ryujinx-rust.exe")).unwrap(),
+            fs::read(dir.path().join("switchemu.exe")).unwrap(),
             b"LIVE_ORIGINAL"
         );
     }
@@ -2958,26 +2970,26 @@ mod tests {
         fs::create_dir_all(&extracted_dir).unwrap();
 
         // Live installation has original binary + a non-empty directory colliding with `z_conflict.dll`.
-        fs::write(install_dir.join("ryujinx-rust.exe"), b"ORIGINAL_SAFE_BIN").unwrap();
+        fs::write(install_dir.join("switchemu.exe"), b"ORIGINAL_SAFE_BIN").unwrap();
         fs::create_dir_all(install_dir.join("z_conflict.dll")).unwrap();
         fs::write(install_dir.join("z_conflict.dll/blocker"), b"x").unwrap();
 
-        // Extracted release has `a_new.dll`, updated `ryujinx-rust.exe`, and `z_conflict.dll` (file).
+        // Extracted release has `a_new.dll`, updated `switchemu.exe`, and `z_conflict.dll` (file).
         fs::write(extracted_dir.join("a_new.dll"), b"NEW_DLL").unwrap();
-        fs::write(extracted_dir.join("ryujinx-rust.exe"), b"NEW_BIN").unwrap();
+        fs::write(extracted_dir.join("switchemu.exe"), b"NEW_BIN").unwrap();
         fs::write(extracted_dir.join("z_conflict.dll"), b"CONFLICTING_FILE").unwrap();
 
-        let err = apply_extracted_update(&install_dir, &extracted_dir, "ryujinx-rust.exe")
+        let err = apply_extracted_update(&install_dir, &extracted_dir, "switchemu.exe")
             .expect_err("Phase B must fail on directory collision");
         assert!(err.to_string().contains("rolled back cleanly"));
 
         // Verify rollback restored the original binary and removed newly placed files & `.old`.
         assert_eq!(
-            fs::read(install_dir.join("ryujinx-rust.exe")).unwrap(),
+            fs::read(install_dir.join("switchemu.exe")).unwrap(),
             b"ORIGINAL_SAFE_BIN"
         );
         assert!(!install_dir.join("a_new.dll").exists());
-        assert!(!install_dir.join("ryujinx-rust.exe.old").exists());
+        assert!(!install_dir.join("switchemu.exe.old").exists());
     }
 
     #[test]
@@ -3110,16 +3122,16 @@ mod tests {
         assert!(!probe_install_writability(&missing).is_writable());
 
         // Cleanup must ignore traversal/non-.old entries and delete only listed `.old` files.
-        fs::write(dir.path().join("ryujinx-rust.exe.old"), b"old").unwrap();
+        fs::write(dir.path().join("switchemu.exe.old"), b"old").unwrap();
         fs::write(dir.path().join("keep.txt"), b"keep").unwrap();
         fs::write(
             dir.path().join(CLEANUP_MANIFEST_NAME),
-            r#"["ryujinx-rust.exe.old", "../outside.old", "keep.txt"]"#,
+            r#"["switchemu.exe.old", "../outside.old", "keep.txt"]"#,
         )
         .unwrap();
         let removed = cleanup_previous_update_artifacts(dir.path());
         assert_eq!(removed, 1);
-        assert!(!dir.path().join("ryujinx-rust.exe.old").exists());
+        assert!(!dir.path().join("switchemu.exe.old").exists());
         assert!(dir.path().join("keep.txt").is_file());
         assert!(!dir.path().join(CLEANUP_MANIFEST_NAME).exists());
 

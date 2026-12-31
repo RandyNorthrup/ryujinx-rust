@@ -2,17 +2,17 @@
 
 ## Supported Versions
 
-**ryujinx-rust** is under active development on the `main` branch. Security fixes are always landed on `main` and shipped in the next minor or patch release.
+**SwitchEmu** is under active development on the `main` branch. Security fixes are always landed on `main` and shipped in the next nightly and stable release.
 
 | Version | Supported |
 | ------- | --------- |
-| `0.4.x` / `main` | Yes |
-| `< 0.4.0` | No |
+| `0.5.x` / `main` / `nightly` | Yes |
+| `< 0.5.0` | No |
 
 ## Reporting a Vulnerability Privately
 
 Please report suspected security vulnerabilities **privately** using GitHub's
-[Private Vulnerability Reporting](https://github.com/RandyNorthrup/ryujinx-rust/security/advisories/new)
+[Private Vulnerability Reporting](https://github.com/RandyNorthrup/switchemu/security/advisories/new)
 for this repository rather than opening a public GitHub issue.
 
 When submitting a report, please include:
@@ -37,7 +37,7 @@ For the complete threat model, trust boundaries, and security assurance case, se
 
 ### Memory Safety & Sandboxing
 - The frontend binary (`src/main.rs`) and untrusted-input parser crates enforce `#![deny(unsafe_code)]`.
-- Guest memory is isolated inside dedicated mapped address spaces (`ryujinx-memory` / `ryujinx-cpu`); guest virtual paths in `fsp-srv` and save-data services are normalized and confined to configured per-title data directories to prevent path traversal (`..` / symlink escapes).
+- Guest memory is isolated inside dedicated mapped address spaces; guest virtual paths in `fsp-srv` and save-data services are normalized and confined to configured per-title data directories to prevent path traversal (`..` / symlink escapes).
 - All `unsafe` blocks required for JIT code mapping, Vulkan/OpenGL FFI, or OS interop are audited and accompanied by explicit `// SAFETY:` invariants.
 - JIT frames emit inline 4 KiB stack probes (`enable_probestack`) to prevent guard-page bypass on Windows and Unix hosts.
 
@@ -54,6 +54,6 @@ For the complete threat model, trust boundaries, and security assurance case, se
 
 ## Secure Configuration Guidance for Users
 
-- Obtain `prod.keys`, `title.keys`, and firmware exclusively from your own Nintendo Switch / Switch 2 hardware and keep your data directory (`~/.config/Ryujinx` or `%APPDATA%\Ryujinx`) readable only by your OS user account.
-- Download release binaries only over HTTPS from official [GitHub Releases](https://github.com/RandyNorthrup/ryujinx-rust/releases) or our [Self-Hosted Forgejo Mirror](https://git.switchemu.dev/RandyNorthrup/ryujinx-rust/releases) and verify their `SHA256SUMS.txt` digest and GitHub Artifact Attestation (`gh attestation verify`).
+- Obtain `prod.keys`, `title.keys`, and firmware exclusively from your own Nintendo Switch / Switch 2 hardware and keep your data directory (`~/.config/SwitchEmu` or `%APPDATA%\SwitchEmu`) readable only by your OS user account.
+- Download release binaries only over HTTPS from official [GitHub Releases](https://github.com/RandyNorthrup/switchemu/releases) or our [Self-Hosted Forgejo Mirror](https://git.switchemu.dev/RandyNorthrup/switchemu/releases) and verify their `SHA256SUMS.txt` digest and GitHub Artifact Attestation (`gh attestation verify`).
 - Only install mods, cheats, or LAN LDN rooms from trusted sources.

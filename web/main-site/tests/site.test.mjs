@@ -60,7 +60,7 @@ test("home page has unique metadata, one h1 and valid structured data", () => {
     for (const f of nodes.find((n) => n["@type"] === "FAQPage").mainEntity) {
         assert.ok(visible.includes(f.acceptedAnswer.text), f.name);
     }
-    assert.match(html, /<a class="star" href="https:\/\/github\.com\/RandyNorthrup\/ryujinx-rust"><svg .*?<\/svg>Star on GitHub<\/a>/);
+    assert.match(html, /<a class="star" href="https:\/\/github\.com\/RandyNorthrup\/switchemu"><svg .*?<\/svg>Star on GitHub<\/a>/);
     const app = nodes.find((n) => n["@type"] === "SoftwareApplication");
     assert.ok(!("aggregateRating" in app), "no invented ratings");
 });
@@ -71,7 +71,7 @@ test("numbers on the page come from the portal", async () => {
     assert.match(html, /119 are rated Playable and 1 Perfect/);
     assert.equal(html.match(/<th scope="row"><a href="https:\/\/compat\.switchemu\.dev\/game\//g).length, 17);
     assert.match(html, /Mario Kart World<\/a><\/th><td class="tier">Playable<\/td><td class="num">29\.69 FPS/);
-    assert.ok(html.includes('href="https://github.com/RandyNorthrup/ryujinx-rust/releases/tag/nightly"'));
+    assert.ok(html.includes('href="https://github.com/RandyNorthrup/switchemu/releases?q=nightly&expanded=true"'));
     assert.ok(!html.includes(COMMUNITY_ID));
 
     const sources = ["src/page.ts", "src/facts.ts"].map((f) => fs.readFileSync(path.join(dir, f), "utf8")).join("\n");
@@ -140,7 +140,10 @@ test("unknown paths are 404, shortcuts redirect, and writes are refused", async 
     assert.equal(discord.headers.get("location"), "https://discord.gg/UJwzDaa5aY");
     const nightly = await get("/nightly");
     assert.equal(nightly.status, 302);
-    assert.equal(nightly.headers.get("location"), "https://github.com/RandyNorthrup/ryujinx-rust/releases/tag/nightly");
+    assert.equal(
+        nightly.headers.get("location"),
+        "https://github.com/RandyNorthrup/switchemu/releases?q=nightly&expanded=true",
+    );
     assert.equal((await get("/", { method: "POST" })).status, 405);
     const etag = (await get("/")).headers.get("etag");
     assert.equal((await get("/", { headers: { "If-None-Match": etag } })).status, 304);

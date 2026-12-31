@@ -6,9 +6,9 @@ body:
     attributes:
       value: |
         Thank you for reporting a bug!
-        - **Tip:** Open **SwitchEmu → Support → Upload Dump & Get Ref ID** (or run `ryujinx-rust --upload-dump`) to attach a privacy-sanitized diagnostic bundle automatically.
+        - **Tip:** Open **SwitchEmu → Support → Upload Dump & Get Ref ID** (or run `switchemu --upload-dump`) to attach a privacy-sanitized diagnostic bundle automatically.
         - **Need live help?** Join our [SwitchEmu Discord Community](https://discord.gg/UJwzDaa5aY) (`#bug-reports`).
-        - **Security vulnerabilities:** Please use [Private Vulnerability Reporting](https://github.com/RandyNorthrup/ryujinx-rust/security/advisories/new) instead of a public issue.
+        - **Security vulnerabilities:** Please use [Private Vulnerability Reporting](https://github.com/RandyNorthrup/switchemu/security/advisories/new) instead of a public issue.
   - type: input
     id: title_info
     attributes:
@@ -36,7 +36,7 @@ body:
     attributes:
       label: Steps to Reproduce
       placeholder: |
-        1. Launch ryujinx-rust with ...
+        1. Launch switchemu with ...
         2. Navigate to ...
         3. Observe ...
     validations:
@@ -47,8 +47,8 @@ body:
       label: Environment
       description: OS, CPU, GPU + Vulkan/OpenGL driver version, SwitchEmu version, and graphics/VSync settings.
       placeholder: |
-        - SwitchEmu Version: v0.4.0
-        - OS: Windows 11 / Ubuntu 24.04
+        - SwitchEmu Version: v0.5.0 / nightly
+        - OS: Windows 11 / Ubuntu 24.04 / macOS 15
         - CPU / GPU:
         - Graphics Backend: Vulkan
     validations:

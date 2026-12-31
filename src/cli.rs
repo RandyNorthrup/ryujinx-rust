@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Randy Northrup
 
-//! Command-line argument parsing for Ryujinx (desktop GUI, windowed game
+//! Command-line argument parsing for `SwitchEmu` (desktop GUI, windowed game
 //! launch, headless execution, and content management utilities).
 
 #![deny(unsafe_code)]
@@ -88,12 +88,12 @@ pub enum CliVSyncMode {
     Custom,
 }
 
-/// Ryujinx -- Nintendo Switch emulator written in Rust.
+/// `SwitchEmu` — Open-Source Nintendo Switch & Switch 2 emulator written in Rust.
 #[derive(Debug, Clone, Parser)]
 #[command(
-    name = "ryujinx",
+    name = "switchemu",
     version,
-    about = "Ryujinx Nintendo Switch emulator (Rust port)"
+    about = "SwitchEmu — Open-Source Nintendo Switch & Switch 2 Emulator"
 )]
 #[allow(clippy::struct_excessive_bools)]
 pub struct CliArgs {
@@ -212,7 +212,7 @@ pub struct CliArgs {
     pub list_saves: bool,
 
     /// Import a Switch 1 / Switch 2 save `.zip` archive or folder (JKSV, Checkpoint,
-    /// `EdiZon`, Ryujinx, Yuzu/Eden, BAI-Gaming, `GBAtemp`) into Horizon's `SaveDataStore` and exit.
+    /// `EdiZon`, Yuzu/Eden, BAI-Gaming, `GBAtemp`) into Horizon's `SaveDataStore` and exit.
     /// Specify the target Title ID via `--save-title <HEX_OR_ROM>` (or positional `ROM`).
     #[arg(long)]
     pub import_save: Option<PathBuf>,
@@ -361,7 +361,7 @@ mod tests {
     #[test]
     fn parses_cli_flags_and_rom_path() {
         let args = CliArgs::try_parse_from([
-            "ryujinx",
+            "switchemu",
             "/games/mario.nsp",
             "--headless",
             "--docked",
@@ -380,14 +380,14 @@ mod tests {
 
     #[test]
     fn rejects_conflicting_docked_and_handheld() {
-        let res = CliArgs::try_parse_from(["ryujinx", "--docked", "--handheld"]);
+        let res = CliArgs::try_parse_from(["switchemu", "--docked", "--handheld"]);
         assert!(res.is_err());
     }
 
     #[test]
     fn parses_resolution_scale_hud_and_async_shader_flags() {
         let args = CliArgs::try_parse_from([
-            "ryujinx",
+            "switchemu",
             "/games/totk.nsp",
             "--resolution-scale",
             "1.5",
@@ -425,33 +425,34 @@ mod tests {
 
     #[test]
     fn parses_verify_rom_and_big_picture_flags() {
-        let verify = CliArgs::try_parse_from(["ryujinx", "--verify-rom", "/games/nssr.nup"])
+        let verify = CliArgs::try_parse_from(["switchemu", "--verify-rom", "/games/nssr.nup"])
             .expect("parse verify-rom");
         assert_eq!(verify.verify_rom.unwrap().to_str(), Some("/games/nssr.nup"));
         assert!(!verify.big_picture);
 
-        let bp = CliArgs::try_parse_from(["ryujinx", "--big-picture"]).expect("parse big-picture");
+        let bp =
+            CliArgs::try_parse_from(["switchemu", "--big-picture"]).expect("parse big-picture");
         assert!(bp.big_picture);
         assert!(bp.rom.is_none());
 
-        let dump = CliArgs::try_parse_from(["ryujinx", "--export-dump", "--upload-dump"])
+        let dump = CliArgs::try_parse_from(["switchemu", "--export-dump", "--upload-dump"])
             .expect("parse dump flags");
         assert_eq!(dump.export_dump, Some(None));
         assert!(dump.upload_dump);
 
-        let dump_custom = CliArgs::try_parse_from(["ryujinx", "--export-dump=/tmp/out.zip"])
+        let dump_custom = CliArgs::try_parse_from(["switchemu", "--export-dump=/tmp/out.zip"])
             .expect("parse explicit export-dump path");
         assert_eq!(
             dump_custom.export_dump,
             Some(Some(std::path::PathBuf::from("/tmp/out.zip")))
         );
 
-        let native4k = CliArgs::try_parse_from(["ryujinx", "/games/starfox.nup", "--native-4k"])
+        let native4k = CliArgs::try_parse_from(["switchemu", "/games/starfox.nup", "--native-4k"])
             .expect("parse native-4k flag");
         assert!(native4k.native_4k);
 
         let rec = CliArgs::try_parse_from([
-            "ryujinx",
+            "switchemu",
             "/games/starfox.nup",
             "--record-input-script",
             "/tmp/starfox_replay.txt",
@@ -465,7 +466,7 @@ mod tests {
         );
         assert_eq!(rec.input_script.as_deref(), Some("@/tmp/existing.txt"));
 
-        let upd = CliArgs::try_parse_from(["ryujinx", "--check-update", "--self-update"])
+        let upd = CliArgs::try_parse_from(["switchemu", "--check-update", "--self-update"])
             .expect("parse update flags");
         assert!(upd.check_update);
         assert!(upd.self_update);

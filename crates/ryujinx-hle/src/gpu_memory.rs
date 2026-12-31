@@ -508,6 +508,14 @@ impl CpuMemoryBackend for GuestCpuMemory {
         Some(self.inner.view.is_range_zero_backing(va, len))
     }
 
+    fn backing_range_has_hole(&self, backing_pa: u64, size: usize) -> bool {
+        self.inner.view.backing_range_has_hole(backing_pa, size)
+    }
+
+    fn backing_range_has_data(&self, backing_pa: u64, size: usize) -> bool {
+        self.inner.view.backing_range_has_data(backing_pa, size)
+    }
+
     fn write(&self, va: u64, data: &[u8]) {
         signal_overwrite(&self.inner, va, data.len() as u64);
         self.inner.view.write_backing(va, data);

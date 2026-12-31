@@ -18,7 +18,6 @@ import {
     gameMdUrl,
     gameUrl,
     LEGAL_NOTE,
-    LINEAGE,
     ORIGIN as COMPAT,
     STAR_ICON,
     TIERS,
@@ -34,8 +33,11 @@ import {
     TITLE,
 } from "./facts.ts";
 import type { LiveData } from "./live.ts";
-import rawStyles from "./styles.css";
-const styles = rawStyles.replace(/\r\n?/g, "\n");
+import styles from "./styles.css";
+
+// HTML parsers normalize CRLF inside <style> to LF before verifying CSP sha256 hashes,
+// so normalize here so Windows deploys match browser hash verification byte-for-byte.
+const CSS = styles.replace(/\r\n?/g, "\n");
 
 const NOT_NINTENDO =
     "SwitchEmu is not affiliated with or endorsed by Nintendo. Nintendo Switch is a trademark of Nintendo. Game names and images belong to their owners.";
@@ -63,10 +65,6 @@ function buildFaq(live: LiveData | null): Faq[] {
             a: `Yes, some of them.${s2} Playable means live gameplay works. It does not mean full speed, so check the measured frame rate for the game you want.`,
         },
         {
-            q: "Is SwitchEmu the same as Ryujinx?",
-            a: `No. SwitchEmu (repository name ryujinx-rust) is a separate project, and the Ryujinx team does not run or support it. ${LINEAGE}`,
-        },
-        {
             q: "Is it free?",
             a: "Yes. The source code and the builds are free under the MIT license. No account is needed.",
         },
@@ -75,12 +73,12 @@ function buildFaq(live: LiveData | null): Faq[] {
             a: "From your own console. SwitchEmu contains no Nintendo code, firmware, keys, or games, and the project does not link to places that offer them. Rules on copying software you own differ between countries, so check the law where you live.",
         },
         {
-            q: "What is the difference between Stable and Nightly builds?",
-            a: "Stable releases are tagged versions cut after major compatibility and performance milestones. Nightly builds are rolling pre-releases built automatically from main (and tracked on the nightly branch) after CI passes, so you can try recent improvements before the next stable release.",
+            q: "Does it run on macOS, Android, or Steam Deck?",
+            a: "Rolling Nightly pre-releases are built automatically from main for 64-bit Windows, Linux, and macOS (Apple Silicon arm64 and Intel x86_64 via MoltenVK). Stable tagged releases currently target Windows and Linux; there are no Android builds. Steam Deck runs x86_64 Linux, but the project has not published test results for it.",
         },
         {
-            q: "Does it run on macOS, Android, or Steam Deck?",
-            a: "Stable releases target 64-bit Windows and Linux PCs, and experimental macOS builds (Apple Silicon and Intel, using MoltenVK) are published on the Nightly channel. There are no Android builds. Steam Deck runs x86_64 Linux, but the project has not published test results for it.",
+            q: "What is the difference between Stable and Nightly builds?",
+            a: "Nightly builds track the rolling nightly branch, which fast-forwards from main after CI passes and publishes signed 4-platform pre-releases with the newest performance and compatibility fixes. Stable versioned releases are cut only after full multi-title verification milestones pass.",
         },
         {
             q: "How do I report a game that works or breaks?",
@@ -99,7 +97,7 @@ async function contentSecurityPolicy(): Promise<string> {
     return [
         "default-src 'none'",
         "img-src 'self' data:",
-        `style-src 'sha256-${await sha256(styles)}'`,
+        `style-src 'sha256-${await sha256(CSS)}'`,
         // Cloudflare Web Analytics, injected by the zone. It reports to /cdn-cgi/rum on this host.
         "script-src https://static.cloudflareinsights.com",
         "connect-src 'self'",
@@ -115,7 +113,6 @@ const HEADER = `<a class="skip" href="#main">Skip to content</a>
     <nav aria-label="Main">
         <a href="${COMPAT}/">Compatibility</a>
         <a href="${LINKS.releases}">Download</a>
-        <a href="${LINKS.nightly}">Nightly</a>
         <a href="${LINKS.wiki}">Wiki</a>
         <a href="${LINKS.discord}">Discord</a>
         <a class="star" href="${LINKS.github}">${STAR_ICON}Star on GitHub</a>
@@ -180,7 +177,6 @@ function structuredData(live: LiveData | null, faq: Faq[]): unknown {
                 "@type": "WebSite",
                 "@id": `${SITE_ORIGIN}/#website`,
                 name: "SwitchEmu",
-                alternateName: "ryujinx-rust",
                 url: `${SITE_ORIGIN}/`,
                 inLanguage: "en",
                 publisher: { "@id": `${SITE_ORIGIN}/#organization` },
@@ -240,7 +236,7 @@ export async function renderHome(live: LiveData | null): Promise<Page> {
 <meta name="twitter:image" content="${SOCIAL_IMAGE.url}" />
 <link rel="icon" type="image/png" href="/favicon.png" />
 <link rel="alternate" type="text/markdown" href="${SITE_ORIGIN}/llms.txt" title="llms.txt" />
-<style>${styles}</style>
+<style>${CSS}</style>
 ${jsonLdScript(structuredData(live, faq))}
 </head>
 <body>
@@ -249,13 +245,13 @@ ${HEADER}
 <div class="wrap hero">
     <div class="hero-copy">
         <h1>An open-source Nintendo Switch and Switch 2 emulator</h1>
-        <p>SwitchEmu is written in Rust and runs games dumped from your own console on Windows and Linux PCs. It is a young project: speed varies a lot from game to game, and every test result is public.</p>
+        <p>SwitchEmu is written in Rust and runs games dumped from your own console on Windows, Linux, and macOS (MoltenVK). It is a young project: speed varies a lot from game to game, and every test result is public.</p>
         <div class="actions">
-            <a class="btn btn-red" href="${LINKS.releases}/latest">Download SwitchEmu</a>
-            <a class="btn btn-line" href="${LINKS.nightly}">Nightly builds</a>
+            <a class="btn btn-red" href="${LINKS.releases}/latest">Download Stable</a>
+            <a class="btn btn-cyan" href="${LINKS.nightly}">Nightly Pre-Release</a>
             <a class="btn btn-line" href="${LINKS.gettingStarted}">Setup guide</a>
         </div>
-        <p class="small">${version}Windows, Linux, and experimental macOS (Nightly). Free under the MIT license.</p>
+        <p class="small">${version}Windows, Linux &amp; macOS (Nightly). Free under the MIT license.</p>
     </div>
     <figure class="shot">
         <picture>
@@ -286,7 +282,7 @@ ${switch2Section(live)}
     <div>
         <h2 id="start">Set it up</h2>
         <ol class="steps">
-            <li><h3>Download a build</h3><p>Get the latest stable archive from <a href="${LINKS.releases}/latest">GitHub Releases</a>, try rolling <a href="${LINKS.nightly}">Nightly builds</a> built from <code>main</code> (<a href="${LINKS.nightlyBranch}">nightly branch</a>), or use the <a href="${LINKS.forgejoReleases}">Forgejo mirror</a>.</p></li>
+            <li><h3>Download a build</h3><p>Get the latest stable build or the rolling <a href="${LINKS.nightly}">Nightly Pre-Release</a> (Windows, Linux, and macOS MoltenVK) from <a href="${LINKS.releases}">GitHub Releases</a> or the <a href="${LINKS.forgejoReleases}">Forgejo mirror</a>.</p></li>
             <li><h3>Add your keys and firmware</h3><p>Dump them from your own console, then install both under Settings, System.</p></li>
             <li><h3>Point it at your games</h3><p>Choose Add Folder in the library and select the folder with your dumped titles.</p></li>
             <li><h3>Tune it for your PC</h3><p>Start at 1080p and raise the resolution from there. The <a href="${LINKS.tuning}">graphics guide</a> explains each setting.</p></li>
@@ -300,7 +296,7 @@ ${switch2Section(live)}
         </table></div>
         <p class="note small muted">Check that a download is genuine:</p>
         <pre tabindex="0" aria-label="Verification commands"><code>sha256sum -c SHA256SUMS.txt
-gh attestation verify ryujinx-rust-windows-x86_64.zip --owner RandyNorthrup</code></pre>
+gh attestation verify switchemu-windows-x86_64.zip --owner RandyNorthrup</code></pre>
     </div>
 </div></section>
 
@@ -336,7 +332,7 @@ export async function renderNotFound(): Promise<Page> {
 <title>Page not found | SwitchEmu</title>
 <meta name="robots" content="noindex, follow" />
 <link rel="icon" type="image/png" href="/favicon.png" />
-<style>${styles}</style>
+<style>${CSS}</style>
 </head>
 <body>
 ${HEADER}
@@ -403,12 +399,11 @@ Live counts are unavailable right now. Read them from ${COMPAT}/api/stats.
 `;
     return `# SwitchEmu
 
-> SwitchEmu (repository name: ryujinx-rust) is a free, MIT-licensed emulator for Nintendo Switch and Nintendo Switch 2 software. It is written in Rust and runs on 64-bit Windows and Linux PCs.
+> SwitchEmu is a free, MIT-licensed emulator for Nintendo Switch and Nintendo Switch 2 software. It is written in Rust and runs on 64-bit Windows, Linux, and macOS (via MoltenVK).
 
-- ${m(LINEAGE)}
-- Not affiliated with Nintendo or the Ryujinx team
+- Not affiliated with Nintendo
 - ${m(LEGAL_NOTE)}
-- Experimental macOS (MoltenVK) builds are published on the rolling Nightly pre-release channel; there are no Android builds
+- Rolling Nightly builds track main (Windows x86_64, Linux x86_64, macOS arm64 & x86_64); there are no Android builds
 
 ${status}## System requirements
 
@@ -422,8 +417,8 @@ ${REQUIREMENTS.map(([k, min, rec]) => `- ${m(k)}: ${m(min)} (recommended: ${m(re
 
 ## Project
 
-- [Stable downloads](${LINKS.releases}/latest): tagged Windows and Linux x86_64 releases with checksums and attestations
-- [Nightly pre-releases](${LINKS.nightly}): automated rolling builds synced from main (nightly branch) for Windows, Linux, and experimental macOS (MoltenVK)
+- [Downloads (Stable)](${LINKS.releases}): Windows and Linux x86_64 builds with checksums and attestations
+- [Downloads (Nightly)](${LINKS.nightly}): Rolling 4-platform pre-releases synced from main (Windows, Linux, macOS arm64 & x86_64)
 - [Setup guide](${LINKS.gettingStarted}): keys, firmware, and first launch
 - [Wiki](${LINKS.wiki}): controls, graphics settings, and troubleshooting
 - [GitHub repository](${LINKS.github}): source code and issues

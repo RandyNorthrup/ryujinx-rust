@@ -3,10 +3,10 @@
 
 //! Production desktop graphical user interface built with `iced` 0.14.
 //!
-//! Provides the full Ryujinx desktop shell:
+//! Provides the full `SwitchEmu` desktop shell:
 //! - **Library**: Grid and List views with real decoded Control-NCA / NRO JPEG
 //!   icons, search filtering, format & favorites filters, playtime, badges
-//!   (`NSP`/`XCI`/`NSZ`/`NRO`, `+Update`, `+DLC`, `+Mod`), and one-click launch.
+//!   (`NSP`/`XCI`/`NSZ`/`NUP`/`NRO`, `+Update`, `+DLC`, `+Mod`), and one-click launch.
 //! - **Settings**: Tabbed configuration (`General`, `System`, `CPU`, `Graphics`,
 //!   `Audio`, `Network`, `Logging`) covering Vulkan/OpenGL backend selection,
 //!   `VSync`, resolution scale, anisotropic filtering, aspect ratio, AA, FSR,
@@ -15,7 +15,7 @@
 //! - **Input**: Player 1--8 selector, live `gilrs` gamepad detection,
 //!   keyboard-as-P1 toggle, editable Pro Controller bindings, and defaults reset.
 //! - **Content / Properties**: Per-title BKTR update `.nsp`, DLC `.nsp`
-//!   packages, Atmosphere/Ryujinx `ExeFS` IPS mod toggles, save/mods directory
+//!   packages, Atmosphère `ExeFS` IPS mod toggles, save/mods directory
 //!   launchers, and PPTC/shader cache purge controls.
 //! - **Profiles**: Active Switch user profile, system/firmware/keys diagnostics,
 //!   and data/screenshot directory shortcuts.
@@ -717,6 +717,7 @@ enum Message {
     OpenUpdateReleasePage,
     ToggleCheckUpdatesOnStartup(bool),
     PollUpdateTasks,
+    PollBackgroundTasks,
 }
 
 #[derive(Debug, Clone)]
@@ -752,8 +753,13 @@ struct RunningGameProcess {
     control_file: PathBuf,
 }
 
+struct StartupProbeResult {
+    audio_output_devices: Vec<String>,
+    external_emulators: Vec<ExternalEmulatorInstall>,
+}
+
 #[allow(clippy::struct_excessive_bools)]
-struct RyujinxGui {
+struct SwitchEmuGui {
     data_dir: PathBuf,
     cli_keys: Option<PathBuf>,
     cli_firmware: Option<PathBuf>,
@@ -805,10 +811,13 @@ struct RyujinxGui {
     silent_startup_check: bool,
     update_check_rx: Option<mpsc::Receiver<std::result::Result<UpdateCheckOutcome, String>>>,
     update_install_rx: Option<mpsc::Receiver<UpdateInstallEvent>>,
+    library_scanning: bool,
+    library_scan_rx: Option<mpsc::Receiver<Vec<LibraryEntry>>>,
+    startup_probe_rx: Option<mpsc::Receiver<StartupProbeResult>>,
     status: String,
 }
 
-impl RyujinxGui {
+impl SwitchEmuGui {
     fn new(
         data_dir: PathBuf,
         mut config: EmulatorConfig,
@@ -824,12 +833,7 @@ impl RyujinxGui {
             }
         }
         let locale = LocaleManager::load(&config.language_code);
-        let mut audio_output_devices = vec!["Auto (System Default)".to_owned()];
-        for dev in ryujinx_audio::backends::cpal::CpalHardwareDeviceDriver::list_output_devices() {
-            if !audio_output_devices.contains(&dev) {
-                audio_output_devices.push(dev);
-            }
-        }
+        let audio_output_devices = vec!["Auto (System Default)".to_owned()];
         let pending_crash = load_pending_crash_dump(&data_dir);
         let has_crash = pending_crash.is_some();
         let local_dumps = list_local_dumps(&data_dir);
@@ -885,11 +889,14 @@ impl RyujinxGui {
             silent_startup_check: false,
             update_check_rx: None,
             update_install_rx: None,
+            library_scanning: false,
+            library_scan_rx: None,
+            startup_probe_rx: None,
             status: "Ready".to_owned(),
         };
-        gui.refresh_library();
         gui.refresh_gamepads();
-        gui.external_emulators = detect_external_emulators(&gui.data_dir);
+        gui.start_library_scan();
+        gui.start_startup_probe();
         if gui.config.check_updates_on_startup {
             gui.start_update_check(true);
         }
@@ -917,7 +924,132 @@ impl RyujinxGui {
                 iced::time::every(Duration::from_millis(150)).map(|_| Message::PollUpdateTasks),
             );
         }
+        if self.library_scan_rx.is_some() || self.startup_probe_rx.is_some() {
+            subs.push(
+                iced::time::every(Duration::from_millis(100)).map(|_| Message::PollBackgroundTasks),
+            );
+        }
         Subscription::batch(subs)
+    }
+
+    fn start_startup_probe(&mut self) {
+        let data_dir = self.data_dir.clone();
+        let (tx, rx) = mpsc::channel();
+        if std::thread::Builder::new()
+            .name("switchemu-startup-probe".to_owned())
+            .spawn(move || {
+                let mut audio_output_devices = vec!["Auto (System Default)".to_owned()];
+                for dev in
+                    ryujinx_audio::backends::cpal::CpalHardwareDeviceDriver::list_output_devices()
+                {
+                    if !audio_output_devices.contains(&dev) {
+                        audio_output_devices.push(dev);
+                    }
+                }
+                let external_emulators = detect_external_emulators(&data_dir);
+                let _ = tx.send(StartupProbeResult {
+                    audio_output_devices,
+                    external_emulators,
+                });
+            })
+            .is_ok()
+        {
+            self.startup_probe_rx = Some(rx);
+        }
+    }
+
+    fn start_library_scan(&mut self) {
+        if self.config.game_dirs.is_empty() {
+            self.games.clear();
+            self.icons.clear();
+            self.selected_game = None;
+            self.library_scanning = false;
+            self.library_scan_rx = None;
+            "Ready — click 'Add Folder' or 'Open ROM...' to get started"
+                .clone_into(&mut self.status);
+            return;
+        }
+        let dirs = self.config.game_dirs.clone();
+        let keys_dir = self
+            .config
+            .resolve_keys_dir(&self.data_dir, self.cli_keys.as_deref());
+        let (tx, rx) = mpsc::channel();
+        if std::thread::Builder::new()
+            .name("switchemu-library-scan".to_owned())
+            .spawn(move || {
+                let games = scan_game_library(&dirs, keys_dir.as_deref());
+                let _ = tx.send(games);
+            })
+            .is_ok()
+        {
+            self.library_scanning = true;
+            self.library_scan_rx = Some(rx);
+            self.status = format!(
+                "Scanning {} game directory(ies)...",
+                self.config.game_dirs.len()
+            );
+        } else {
+            let keys_dir = self
+                .config
+                .resolve_keys_dir(&self.data_dir, self.cli_keys.as_deref());
+            let games = scan_game_library(&self.config.game_dirs, keys_dir.as_deref());
+            self.apply_scanned_games(games);
+        }
+    }
+
+    fn apply_scanned_games(&mut self, games: Vec<LibraryEntry>) {
+        self.library_scanning = false;
+        self.games = games;
+        self.icons = self
+            .games
+            .iter()
+            .map(|g| {
+                g.meta
+                    .icon_jpeg
+                    .as_ref()
+                    .map(|bytes| image::Handle::from_bytes(bytes.clone()))
+            })
+            .collect();
+        if self.selected_game.is_some_and(|i| i >= self.games.len()) {
+            self.selected_game = None;
+        }
+        self.status = format!(
+            "Loaded {} title(s) from {} directory(ies)",
+            self.games.len(),
+            self.config.game_dirs.len()
+        );
+        if self.big_picture_mode {
+            self.big_picture.banner = Some(self.status.clone());
+        }
+    }
+
+    fn poll_background_tasks(&mut self) {
+        if let Some(ref rx) = self.library_scan_rx {
+            match rx.try_recv() {
+                Ok(games) => {
+                    self.library_scan_rx = None;
+                    self.apply_scanned_games(games);
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.library_scan_rx = None;
+                    self.library_scanning = false;
+                }
+            }
+        }
+        if let Some(ref rx) = self.startup_probe_rx {
+            match rx.try_recv() {
+                Ok(probe) => {
+                    self.startup_probe_rx = None;
+                    self.audio_output_devices = probe.audio_output_devices;
+                    self.external_emulators = probe.external_emulators;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.startup_probe_rx = None;
+                }
+            }
+        }
     }
 
     fn start_update_check(&mut self, silent: bool) {
@@ -1328,34 +1460,17 @@ impl RyujinxGui {
     }
 
     fn refresh_library(&mut self) {
-        let keys_dir = self
-            .config
-            .resolve_keys_dir(&self.data_dir, self.cli_keys.as_deref());
-        self.games = scan_game_library(&self.config.game_dirs, keys_dir.as_deref());
-        self.icons = self
-            .games
-            .iter()
-            .map(|g| {
-                g.meta
-                    .icon_jpeg
-                    .as_ref()
-                    .map(|bytes| image::Handle::from_bytes(bytes.clone()))
-            })
-            .collect();
-        if self.selected_game.is_some_and(|i| i >= self.games.len()) {
-            self.selected_game = None;
-        }
-        self.status = format!(
-            "Loaded {} title(s) from {} directory(ies)",
-            self.games.len(),
-            self.config.game_dirs.len()
-        );
+        self.start_library_scan();
     }
 
     fn refresh_gamepads(&mut self) {
-        self.connected_gamepads = GilrsGamepadDriver::new().map_or_else(
-            |_| Vec::new(),
-            |driver| {
+        if self.gamepad_driver.is_none() {
+            self.gamepad_driver = GilrsGamepadDriver::new().ok();
+        }
+        self.connected_gamepads = self
+            .gamepad_driver
+            .as_ref()
+            .map_or_else(Vec::new, |driver| {
                 driver
                     .gamepad_ids()
                     .into_iter()
@@ -1365,8 +1480,7 @@ impl RyujinxGui {
                             .map_or_else(|| id.clone(), |pad| format!("{} ({id})", pad.name()))
                     })
                     .collect()
-            },
-        );
+            });
     }
 
     fn poll_running_game(&mut self) {
@@ -1393,7 +1507,7 @@ impl RyujinxGui {
         let exe = match std::env::current_exe() {
             Ok(p) => p,
             Err(err) => {
-                self.status = format!("Failed to locate ryujinx binary: {err}");
+                self.status = format!("Failed to locate switchemu binary: {err}");
                 return;
             }
         };
@@ -1746,7 +1860,7 @@ impl RyujinxGui {
                             self.config.keys_dir = Some(dest);
                             let _ = self.config.save(&self.data_dir);
                             self.refresh_library();
-                            "Installed keys and rescanned library".clone_into(&mut self.status);
+                            "Installed keys — scanning library...".clone_into(&mut self.status);
                         }
                         Err(err) => self.status = format!("Keys install failed: {err}"),
                     }
@@ -2508,6 +2622,9 @@ impl RyujinxGui {
             }
             Message::PollUpdateTasks => {
                 return self.poll_update_tasks();
+            }
+            Message::PollBackgroundTasks => {
+                self.poll_background_tasks();
             }
         }
         Task::none()
@@ -3318,7 +3435,24 @@ impl RyujinxGui {
         .align_y(Alignment::Center);
 
         let indices = self.filtered_indices();
-        let body: Element<'_, Message> = if indices.is_empty() {
+        let body: Element<'_, Message> = if indices.is_empty() && self.library_scanning {
+            container(
+                column![
+                    image(self.brand_logo.clone()).width(96).height(96),
+                    text("Scanning game library...").size(17),
+                    text("SwitchEmu is indexing your configured ROM folders in the background.")
+                        .size(13)
+                        .color(self.muted_text_color()),
+                ]
+                .spacing(10)
+                .align_x(Alignment::Center),
+            )
+            .padding(40)
+            .width(Length::Fill)
+            .center_x(Length::Fill)
+            .style(Self::card_style)
+            .into()
+        } else if indices.is_empty() {
             container(
                 column![
                     image(self.brand_logo.clone()).width(96).height(96),
@@ -3988,7 +4122,7 @@ impl RyujinxGui {
                 text("Local Wireless (LDN)").size(18),
                 row![
                     text("LDN Passphrase:").width(180),
-                    text_input("Ryujinx-00000000", &self.config.ldn_passphrase)
+                    text_input("SwitchEmu-00000000", &self.config.ldn_passphrase)
                         .on_input(Message::LdnPassphraseChanged)
                         .width(280),
                 ]
@@ -5181,7 +5315,7 @@ impl RyujinxGui {
                 text("User Profile").size(18),
                 row![
                     text("Active User Name:").width(160),
-                    text_input("RyuPlayer", &self.config.active_profile)
+                    text_input("Player 1", &self.config.active_profile)
                         .on_input(Message::ProfileNameChanged)
                         .width(240),
                     button(text("Save Profile").size(13))
@@ -5288,7 +5422,7 @@ impl RyujinxGui {
 
         let mut sync_col = column![
             row![
-                text("Cross-Emulator Sync (Ryubing / Eden / Yuzu / Citron / Sudachi)").size(18),
+                text("Cross-Emulator Sync (Eden / Yuzu / Citron / Sudachi)").size(18),
                 button(text("Rescan").size(12))
                     .style(button::secondary)
                     .on_press(Message::RescanExternalEmulators),
@@ -5377,7 +5511,7 @@ impl RyujinxGui {
             row![
                 image(self.brand_logo.clone()).width(88).height(88),
                 column![
-                    text(format!("SwitchEmu (ryujinx-rust) v{}", env!("CARGO_PKG_VERSION"))).size(18),
+                    text(format!("SwitchEmu v{}", env!("CARGO_PKG_VERSION"))).size(18),
                     text("High-performance Nintendo Switch & Switch 2 (Ounce) emulator written in Rust -- ARMeilleure AArch64/AArch32 JIT with PPTC, Maxwell & Ampere (T239) GPU + SPIR-V/GLSL shader translator, Vulkan (GPL fast-link & persistent descriptors) & OpenGL GAL backends, Switch 2 Big Picture UI, Horizon HOS kernel/services, Atmosphère cheats/PCHTXT, Virtual Amiibo, Joy-Con 2 Optical Mouse, and native NSP/XCI/NSZ/NUP/NRO/BKTR loader.")
                         .size(13)
                         .color(self.muted_text_color()),
@@ -5772,7 +5906,7 @@ pub fn run_gui(
 ) -> Result<()> {
     iced::application(
         move || {
-            RyujinxGui::new(
+            SwitchEmuGui::new(
                 data_dir.clone(),
                 config.clone(),
                 &extra_rom_dirs,
@@ -5782,12 +5916,12 @@ pub fn run_gui(
                 relaunch_args.clone(),
             )
         },
-        RyujinxGui::update,
-        RyujinxGui::view,
+        SwitchEmuGui::update,
+        SwitchEmuGui::view,
     )
-    .title("SwitchEmu (ryujinx-rust)")
-    .subscription(RyujinxGui::subscription)
-    .theme(RyujinxGui::theme)
+    .title("SwitchEmu")
+    .subscription(SwitchEmuGui::subscription)
+    .theme(SwitchEmuGui::theme)
     .window(iced::window::Settings {
         size: iced::Size::new(1280.0, 820.0),
         icon: load_app_window_icon(),
@@ -5801,7 +5935,7 @@ pub fn run_gui(
 mod tests {
     use std::process::{Command, Stdio};
 
-    use super::{GuiUpdateState, RunningGameProcess, RyujinxGui};
+    use super::{GuiUpdateState, RunningGameProcess, SwitchEmuGui};
     use crate::config::EmulatorConfig;
     use crate::updater::{AppVersion, InstallWritability, ReleaseAsset, ReleaseUpdateInfo};
 
@@ -5832,10 +5966,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("switchemu_gui_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create test dir");
         let config = EmulatorConfig {
+            game_dirs: Vec::new(),
             check_updates_on_startup: false,
             ..EmulatorConfig::default()
         };
-        let mut gui = RyujinxGui::new(dir.clone(), config, &[], None, None, false, Vec::new());
+        let mut gui = SwitchEmuGui::new(dir.clone(), config, &[], None, None, false, Vec::new());
         gui.update_state = GuiUpdateState::Available(Box::new(refused_update()));
 
         // Stands in for the game: both run until their input ends.

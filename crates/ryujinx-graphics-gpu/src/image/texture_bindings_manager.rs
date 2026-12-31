@@ -17842,9 +17842,9 @@ impl SamplerMicroCache {
     }
 }
 
-/// 1-entry fast-skip stamp caching the most recently validated, host-bound
-/// clean direct non-buffer bindless texture array so repeat draws return O(1)
-/// without rebuilding [`ArrayCacheKey`] or scanning [`BoundArrays`].
+/// Fast-skip stamp caching a recently validated, host-bound clean direct
+/// non-buffer bindless texture array so repeat draws return O(1) without
+/// rebuilding [`ArrayCacheKey`] or scanning [`BoundArrays`].
 #[derive(Clone, Copy)]
 struct LastCleanDirectTexArray {
     array_index: usize,
@@ -17861,6 +17861,86 @@ struct LastCleanDirectTexArray {
     db_dirty_gen: u64,
     pool_barrier_gen: u64,
     content_gen: u64,
+}
+
+/// Number of concurrent direct bindless texture/sampler arrays cached inline
+/// per draw context (eliminates 100% thrash on shaders binding 2+ direct
+/// bindless arrays such as `textures2D[]` + `samplers[]` or VS + FS arrays).
+const CLEAN_DIRECT_TEX_ARRAY_SLOTS: usize = 8;
+
+/// Fixed 8-entry inline fast-skip cache of recently validated clean direct
+/// bindless texture arrays.
+#[derive(Clone, Copy)]
+struct CleanDirectTexArrayCache {
+    entries: [Option<LastCleanDirectTexArray>; CLEAN_DIRECT_TEX_ARRAY_SLOTS],
+    len: u8,
+    next_evict: u8,
+}
+
+impl CleanDirectTexArrayCache {
+    const fn new() -> Self {
+        Self {
+            entries: [None; CLEAN_DIRECT_TEX_ARRAY_SLOTS],
+            len: 0,
+            next_evict: 0,
+        }
+    }
+
+    #[inline]
+    const fn clear(&mut self) {
+        if self.len != 0 {
+            self.entries = [None; CLEAN_DIRECT_TEX_ARRAY_SLOTS];
+            self.len = 0;
+            self.next_evict = 0;
+        }
+    }
+
+    #[inline]
+    fn find(&self, stage: ShaderStage, set: i32, binding: i32) -> Option<LastCleanDirectTexArray> {
+        let count = usize::from(self.len);
+        self.entries[..count]
+            .iter()
+            .flatten()
+            .find(|&&stamp| stamp.stage == stage && stamp.set == set && stamp.binding == binding)
+            .copied()
+    }
+
+    #[inline]
+    fn insert(&mut self, stamp: LastCleanDirectTexArray) {
+        let count = usize::from(self.len);
+        for existing in self.entries[..count].iter_mut().flatten() {
+            if existing.stage == stamp.stage
+                && existing.set == stamp.set
+                && existing.binding == stamp.binding
+            {
+                *existing = stamp;
+                return;
+            }
+        }
+        if count < CLEAN_DIRECT_TEX_ARRAY_SLOTS {
+            self.entries[count] = Some(stamp);
+            self.len = (count + 1) as u8;
+        } else {
+            let idx = usize::from(self.next_evict) % CLEAN_DIRECT_TEX_ARRAY_SLOTS;
+            self.entries[idx] = Some(stamp);
+            self.next_evict = ((idx + 1) % CLEAN_DIRECT_TEX_ARRAY_SLOTS) as u8;
+        }
+    }
+
+    #[cfg(test)]
+    const fn is_none(&self) -> bool {
+        self.len == 0
+    }
+
+    #[cfg(test)]
+    const fn is_some(&self) -> bool {
+        self.len != 0
+    }
+
+    #[cfg(test)]
+    fn expect(&self, msg: &str) -> LastCleanDirectTexArray {
+        self.entries[0].expect(msg)
+    }
 }
 
 /// Cold periodic sweep releasing `textures` / `direct_bindless_refs` on direct
@@ -17881,7 +17961,7 @@ fn prune_idle_direct_arrays<R: Renderer + 'static>(
     prune_pending: &mut bool,
     cached_tex_arrays: &mut ArrayCache<R, R::TextureArray>,
     cached_img_arrays: &mut ArrayCache<R, R::ImageArray>,
-    last_clean_direct_tex_array: &mut Option<LastCleanDirectTexArray>,
+    last_clean_direct_tex_array: &mut CleanDirectTexArrayCache,
 ) {
     *last_prune_frame = cur_frame;
     if *prune_pending || texture_pool_address != *last_prune_pool_addr {
@@ -17919,7 +17999,7 @@ fn prune_idle_direct_arrays<R: Renderer + 'static>(
         }
         *prune_pending = still_pending;
         if pruned_tex {
-            *last_clean_direct_tex_array = None;
+            last_clean_direct_tex_array.clear();
         }
     }
 }
@@ -18229,7 +18309,7 @@ pub struct TextureBindingsManager<R: Renderer + 'static> {
     bound_image_arrays: BoundArrays,
     /// 1-entry O(1) fast-skip stamp for the most recently validated clean
     /// direct non-buffer bindless texture array.
-    last_clean_direct_tex_array: Option<LastCleanDirectTexArray>,
+    last_clean_direct_tex_array: CleanDirectTexArrayCache,
     /// Last presented frame at which idle direct bindless array entries were
     /// checked for stale pool release (runs at most once per 60 frames).
     last_direct_array_prune_frame: u64,
@@ -18440,7 +18520,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
             array_content_gen: 0,
             bound_texture_arrays: BoundArrays::default(),
             bound_image_arrays: BoundArrays::default(),
-            last_clean_direct_tex_array: None,
+            last_clean_direct_tex_array: CleanDirectTexArrayCache::new(),
             last_direct_array_prune_frame: 0,
             last_direct_array_prune_pool_addr: None,
             direct_array_prune_pending: false,
@@ -18907,7 +18987,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
         self.clear_host_bound_img();
         self.bound_texture_arrays.clear();
         self.bound_image_arrays.clear();
-        self.last_clean_direct_tex_array = None;
+        self.last_clean_direct_tex_array.clear();
         for stage_cache in &mut self.cached_single_textures {
             for slot_cache in stage_cache {
                 slot_cache.deactivate();
@@ -18939,7 +19019,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
         self.clear_host_bound_img();
         self.bound_texture_arrays.clear();
         self.bound_image_arrays.clear();
-        self.last_clean_direct_tex_array = None;
+        self.last_clean_direct_tex_array.clear();
         for stage_cache in &mut self.cached_single_textures {
             stage_cache.clear();
         }
@@ -19123,7 +19203,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
             self.sampler_pool_maximum_id = maximum_id;
             self.sampler_pool = None;
             self.sampler_micro_cache.clear();
-            self.last_clean_direct_tex_array = None;
+            self.last_clean_direct_tex_array.clear();
             self.last_sync_frame = u64::MAX;
         }
         self.sampler_index = sampler_index;
@@ -19141,7 +19221,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
             self.texture_pool_gpu_va = gpu_va;
             self.texture_pool_maximum_id = maximum_id;
             self.texture_pool = None;
-            self.last_clean_direct_tex_array = None;
+            self.last_clean_direct_tex_array.clear();
             self.direct_array_prune_pending = true;
             self.last_sync_frame = u64::MAX;
         }
@@ -19158,7 +19238,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
         self.last_tex_pool_va_cache = [(POOL_ADDR_NONE, u64::MAX, PTE_UNMAPPED); 2];
         self.last_samp_pool_va_cache = [(POOL_ADDR_NONE, u64::MAX, PTE_UNMAPPED); 2];
         self.sampler_micro_cache.clear();
-        self.last_clean_direct_tex_array = None;
+        self.last_clean_direct_tex_array.clear();
         self.direct_array_prune_pending = true;
         self.last_sync_frame = u64::MAX;
     }
@@ -19344,7 +19424,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                 .forget_texture_pools(|addr| evicted_tex_pools.contains(addr));
             self.cached_image_arrays
                 .forget_texture_pools(|addr| evicted_tex_pools.contains(addr));
-            self.last_clean_direct_tex_array = None;
+            self.last_clean_direct_tex_array.clear();
             self.l15_tex_cache.clear();
             self.l15_img_cache.clear();
             self.l2_tex_cache.evict_evicted_pools(&evicted_tex_pools);
@@ -19374,7 +19454,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
             self.clear_host_bound_tex();
             self.cached_texture_arrays
                 .forget_sampler_pools(|addr| evicted_samp_pools.contains(addr));
-            self.last_clean_direct_tex_array = None;
+            self.last_clean_direct_tex_array.clear();
             self.sampler_micro_cache.clear();
             self.l15_tex_cache.clear();
             for stage_cache in &mut self.cached_single_textures {
@@ -19740,7 +19820,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                 .forget_texture_pools(|addr| addr == texture_pool_addr);
             self.cached_image_arrays
                 .forget_texture_pools(|addr| addr == texture_pool_addr);
-            self.last_clean_direct_tex_array = None;
+            self.last_clean_direct_tex_array.clear();
             self.l15_tex_cache.clear();
             self.l15_img_cache.clear();
             self.l2_tex_cache.evict_pool_addr(texture_pool_addr);
@@ -19771,7 +19851,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
             self.l15_tex_cache.clear();
             self.cached_texture_arrays
                 .forget_sampler_pools(|addr| addr == sampler_pool_addr);
-            self.last_clean_direct_tex_array = None;
+            self.last_clean_direct_tex_array.clear();
             self.sampler_micro_cache.clear();
             for stage_cache in &mut self.cached_single_textures {
                 for slot_cache in stage_cache {
@@ -20112,7 +20192,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
         let spec_ptr = std::ptr::from_ref(spec_state) as usize;
         if cached_tex_arrays.len() > MAX_CACHED_ARRAYS {
             cached_tex_arrays.evict_cold(EVICTED_ARRAYS);
-            *last_clean_direct_tex_array = None;
+            last_clean_direct_tex_array.clear();
         }
         if cached_img_arrays.len() > MAX_CACHED_ARRAYS {
             cached_img_arrays.evict_cold(EVICTED_ARRAYS);
@@ -20611,21 +20691,21 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                         if scratch_changed_mask.contains_binding(s.binding)
                                             && bound_tex_arrays.replace_slot(stage, s.binding)
                                         {
-                                            *last_clean_direct_tex_array = None;
+                                            last_clean_direct_tex_array.clear();
                                         }
                                     }
                                     for b in &entry.bound_buffers {
                                         if scratch_changed_mask.contains_binding(b.binding)
                                             && bound_tex_arrays.replace_slot(stage, b.binding)
                                         {
-                                            *last_clean_direct_tex_array = None;
+                                            last_clean_direct_tex_array.clear();
                                         }
                                     }
                                     for &(binding, _) in &entry.empty_bindings {
                                         if scratch_changed_mask.contains_binding(binding)
                                             && bound_tex_arrays.replace_slot(stage, binding)
                                         {
-                                            *last_clean_direct_tex_array = None;
+                                            last_clean_direct_tex_array.clear();
                                         }
                                     }
                                 }
@@ -21013,7 +21093,9 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                             && !dump_active
                             && pending_tex_array_commits.is_empty()
                         {
-                            if let Some(stamp) = *last_clean_direct_tex_array {
+                            if let Some(stamp) =
+                                last_clean_direct_tex_array.find(stage, info.set, info.binding)
+                            {
                                 let cur_pool_addr = if info.is_sampler_only {
                                     sampler_pool_addr
                                 } else {
@@ -22123,7 +22205,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                 } else {
                                     self.texture_pool_sequence
                                 };
-                                *last_clean_direct_tex_array = Some(LastCleanDirectTexArray {
+                                last_clean_direct_tex_array.insert(LastCleanDirectTexArray {
                                     array_index,
                                     stage,
                                     set: info.set,
@@ -23052,8 +23134,8 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                                                     stage,
                                                                     info.binding,
                                                                 ) {
-                                                                    *last_clean_direct_tex_array =
-                                                                        None;
+                                                                    last_clean_direct_tex_array
+                                                                        .clear();
                                                                 }
                                                                 let ok = if let Some(host) = cached
                                                                     .texture
@@ -23300,7 +23382,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                         SingleTexLookup::LruImageHit(way) => {
                             if let Some(slot) = cache_slot {
                                 if bound_tex_arrays.replace_slot(stage, info.binding) {
-                                    *last_clean_direct_tex_array = None;
+                                    last_clean_direct_tex_array.clear();
                                 }
                                 cached_singles[stage_index][slot].activate(way);
                                 clear_other_graphics_single_slot(
@@ -23358,7 +23440,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                 );
                             }
                             if bound_tex_arrays.replace_slot(stage, info.binding) {
-                                *last_clean_direct_tex_array = None;
+                                last_clean_direct_tex_array.clear();
                             }
                             pipeline.unbind_texture(stage, info.binding);
                             if let Some(slot) = cache_slot {
@@ -24027,8 +24109,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                                                                     info.binding,
                                                                                 )
                                                                             {
-                                                                                *last_clean_direct_tex_array =
-                                                                                    None;
+                                                                                last_clean_direct_tex_array.clear();
                                                                             }
                                                                             clear_other_graphics_single_slot(
                                                                                 cached_singles,
@@ -24234,7 +24315,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                                             if bound_tex_arrays
                                                                 .replace_slot(stage, info.binding)
                                                             {
-                                                                *last_clean_direct_tex_array = None;
+                                                                last_clean_direct_tex_array.clear();
                                                             }
                                                             let ok = if let Some(host) = cached
                                                                 .texture
@@ -24555,7 +24636,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                                 scratch_changed_mask
                                             );
                                             if bound_tex_arrays.replace_slot(stage, info.binding) {
-                                                *last_clean_direct_tex_array = None;
+                                                last_clean_direct_tex_array.clear();
                                             }
                                             clear_other_graphics_single_slot(
                                                 cached_singles,
@@ -24608,7 +24689,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                         }
                                     } else {
                                         if bound_tex_arrays.replace_slot(stage, info.binding) {
-                                            *last_clean_direct_tex_array = None;
+                                            last_clean_direct_tex_array.clear();
                                         }
                                         clear_host_bound_packed_slot(
                                             &mut host_bound_packed[host_set],
@@ -24829,7 +24910,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                             .map(|s| s.get_host_sampler(false))
                                     });
                                     if bound_tex_arrays.replace_slot(stage, info.binding) {
-                                        *last_clean_direct_tex_array = None;
+                                        last_clean_direct_tex_array.clear();
                                     }
                                     let did_bind = pool_tex.with_target_and_format_host_texture(
                                         info.target,
@@ -25410,7 +25491,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                             );
                                             let t_bind = diag.then(std::time::Instant::now);
                                             if bound_tex_arrays.replace_slot(stage, info.binding) {
-                                                *last_clean_direct_tex_array = None;
+                                                last_clean_direct_tex_array.clear();
                                             }
                                             let ok = if let Some(host) = cached
                                                 .texture
@@ -25689,7 +25770,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                         scratch_changed_mask
                                     );
                                     if bound_tex_arrays.replace_slot(stage, info.binding) {
-                                        *last_clean_direct_tex_array = None;
+                                        last_clean_direct_tex_array.clear();
                                     }
                                     clear_other_graphics_single_slot(
                                         cached_singles,
@@ -25747,7 +25828,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                 }
                             } else {
                                 if bound_tex_arrays.replace_slot(stage, info.binding) {
-                                    *last_clean_direct_tex_array = None;
+                                    last_clean_direct_tex_array.clear();
                                 }
                                 clear_host_bound_packed_slot(
                                     &mut host_bound_packed[host_set],
@@ -25843,7 +25924,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                     .map(|s| s.get_host_sampler(false))
                             });
                             if bound_tex_arrays.replace_slot(stage, info.binding) {
-                                *last_clean_direct_tex_array = None;
+                                last_clean_direct_tex_array.clear();
                             }
                             let did_bind = l2_tex.with_target_and_format_host_texture(
                                 info.target,
@@ -25958,7 +26039,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                             );
                         }
                         if bound_tex_arrays.replace_slot(stage, info.binding) {
-                            *last_clean_direct_tex_array = None;
+                            last_clean_direct_tex_array.clear();
                         }
                         pipeline.unbind_texture(stage, info.binding);
                         if let Some(slot) = cache_slot {
@@ -26292,7 +26373,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                         );
                                         let t_bind = diag.then(std::time::Instant::now);
                                         if bound_tex_arrays.replace_slot(stage, info.binding) {
-                                            *last_clean_direct_tex_array = None;
+                                            last_clean_direct_tex_array.clear();
                                         }
                                         let ok = if let Some(host) =
                                             cached.texture.try_target_host_guard(info.target, None)
@@ -26681,7 +26762,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                         bound += 1;
                     } else if let Some(slot) = cache_slot {
                         if bound_tex_arrays.replace_slot(stage, info.binding) {
-                            *last_clean_direct_tex_array = None;
+                            last_clean_direct_tex_array.clear();
                         }
                         clear_host_bound_packed_slot(
                             &mut host_bound_packed[host_set],
@@ -26765,7 +26846,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                 .map(|s| s.get_host_sampler(false))
                         });
                         if bound_tex_arrays.replace_slot(stage, info.binding) {
-                            *last_clean_direct_tex_array = None;
+                            last_clean_direct_tex_array.clear();
                         }
                         let did_bind = texture.with_target_and_format_host_texture(
                             info.target,
@@ -33420,7 +33501,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                     }
                                 } else {
                                     if bound_tex_arrays.replace_slot(stage, binding) {
-                                        *last_clean_direct_tex_array = None;
+                                        last_clean_direct_tex_array.clear();
                                     }
                                     pipeline.set_texture_and_sampler(stage, binding, host, None);
                                     if let Some(slot) = cache_slot {
@@ -33442,7 +33523,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                         } else {
                             if !is_image {
                                 if bound_tex_arrays.replace_slot(stage, binding) {
-                                    *last_clean_direct_tex_array = None;
+                                    last_clean_direct_tex_array.clear();
                                 }
                                 pipeline.unbind_texture(stage, binding);
                                 if let Some(slot) = cache_slot {
@@ -33731,7 +33812,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                             host.set_storage(br);
                                         }
                                         if bound_tex_arrays.replace_slot(stage, b.binding) {
-                                            *last_clean_direct_tex_array = None;
+                                            last_clean_direct_tex_array.clear();
                                         }
                                         pipeline
                                             .set_texture_and_sampler(stage, b.binding, host, None);
@@ -33933,7 +34014,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                         host.set_storage(br);
                                     }
                                     if bound_tex_arrays.replace_slot(stage, binding) {
-                                        *last_clean_direct_tex_array = None;
+                                        last_clean_direct_tex_array.clear();
                                     }
                                     pipeline.set_texture_and_sampler(stage, binding, host, None);
                                     host_bound_tex[hs][slot] = HostBoundTex::tbo(
@@ -34071,7 +34152,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                         host.set_storage(br);
                                     }
                                     if bound_tex_arrays.replace_slot(stage, binding) {
-                                        *last_clean_direct_tex_array = None;
+                                        last_clean_direct_tex_array.clear();
                                     }
                                     pipeline.set_texture_and_sampler(stage, binding, host, None);
                                     if let Some(s) = slot_opt {
@@ -34085,7 +34166,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                     true
                                 } else {
                                     if bound_tex_arrays.replace_slot(stage, binding) {
-                                        *last_clean_direct_tex_array = None;
+                                        last_clean_direct_tex_array.clear();
                                     }
                                     pipeline.unbind_texture(stage, binding);
                                     if let Some(s) = slot_opt {
@@ -34421,7 +34502,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                         content_gen: entry.content_gen,
                     });
                     if is_new {
-                        *last_clean_direct_tex_array = None;
+                        last_clean_direct_tex_array.clear();
                     }
                     if !is_new && !dump_active {
                         continue;
@@ -47229,7 +47310,7 @@ pub(crate) mod tests {
         let mut last_prune_frame = 0u64;
         let mut last_prune_pool_addr = None;
         let mut prune_pending = true;
-        let dummy_stamp = Some(super::LastCleanDirectTexArray {
+        let dummy_stamp = super::LastCleanDirectTexArray {
             array_index: 0,
             stage: ShaderStage::Fragment,
             set: 2,
@@ -47244,8 +47325,9 @@ pub(crate) mod tests {
             db_dirty_gen: 1,
             pool_barrier_gen: 0,
             content_gen: 1,
-        });
-        let mut last_clean = dummy_stamp;
+        };
+        let mut last_clean = super::CleanDirectTexArrayCache::new();
+        last_clean.insert(dummy_stamp);
 
         // 4a) Active pool address matches (`Some(pool_pa)`), idle 490 >= 120 frames,
         //     `texture_pool_seq` stale (1 vs 99): MUST NOT unpin live active pool!
@@ -47360,5 +47442,58 @@ pub(crate) mod tests {
         let (c4, ops4) = fx.commit(&mut mgr, |_, _, _| 0);
         assert_eq!(c4.bound, 1);
         assert_eq!(ops4, []);
+    }
+
+    #[test]
+    fn clean_direct_tex_array_cache_holds_multiple_concurrent_arrays_without_thrash() {
+        let mut cache = super::CleanDirectTexArrayCache::new();
+        assert!(cache.is_none());
+        let make = |stage, set, binding, array_index| super::LastCleanDirectTexArray {
+            array_index,
+            stage,
+            set,
+            binding,
+            array_length: 64,
+            target: Target::Texture2D,
+            is_sampler_only: binding == 1,
+            tex_pool_addr: 0x1000,
+            tex_pool_seq: 1,
+            elem_count: 16,
+            db_inv_gen: 2,
+            db_dirty_gen: 3,
+            pool_barrier_gen: 4,
+            content_gen: 5,
+        };
+        // Insert 4 distinct direct bindless arrays across VS/FS and texture/sampler bindings.
+        cache.insert(make(ShaderStage::Vertex, 2, 0, 10));
+        cache.insert(make(ShaderStage::Vertex, 2, 1, 11));
+        cache.insert(make(ShaderStage::Fragment, 2, 0, 12));
+        cache.insert(make(ShaderStage::Fragment, 2, 1, 13));
+        assert!(cache.is_some());
+        assert_eq!(
+            cache.find(ShaderStage::Vertex, 2, 0).unwrap().array_index,
+            10
+        );
+        assert_eq!(
+            cache.find(ShaderStage::Vertex, 2, 1).unwrap().array_index,
+            11
+        );
+        assert_eq!(
+            cache.find(ShaderStage::Fragment, 2, 0).unwrap().array_index,
+            12
+        );
+        assert_eq!(
+            cache.find(ShaderStage::Fragment, 2, 1).unwrap().array_index,
+            13
+        );
+        // Updating an existing key replaces in-place without consuming extra slots.
+        cache.insert(make(ShaderStage::Fragment, 2, 0, 99));
+        assert_eq!(
+            cache.find(ShaderStage::Fragment, 2, 0).unwrap().array_index,
+            99
+        );
+        assert_eq!(cache.len, 4);
+        cache.clear();
+        assert!(cache.is_none());
     }
 }

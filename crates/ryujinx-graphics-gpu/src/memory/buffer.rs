@@ -26,7 +26,7 @@ use super::buffer_backing_state::BufferBackingState;
 use super::buffer_migration::{BufferFlushAction, BufferMigration};
 use super::buffer_modified_range_list::{BufferModifiedRangeList, SubPageRangeState};
 use super::memory_manager::{PAGE_MASK, PhysicalMemoryOps};
-use super::physical_memory::{PhysicalMemory, is_overwriting};
+use super::physical_memory::{BackingSliceOutcome, PhysicalMemory, is_overwriting};
 
 /// Trait for virtual buffer dependencies on physical buffers.
 ///
@@ -3932,6 +3932,10 @@ impl BdaDirtyQueue {
         if offset.checked_add(total_bytes)? > backing_size {
             return None;
         }
+        #[cfg(target_os = "linux")]
+        if total_bytes >= 16 * 1024 && phys.backing_range_has_hole(backing_start, total_bytes) {
+            return None;
+        }
         let words = (base + offset) as *const AtomicU64;
         if !words.is_aligned() {
             return None;
@@ -3957,6 +3961,7 @@ impl BdaDirtyQueue {
         let total_bytes = chunk.page_count * (PAGE_SIZE as usize);
         if chunk.copy_byte_offset == usize::MAX {
             let mut hashed_all = false;
+            let mut sparse_hole = false;
             if let Some(all_words) = Self::resolve_hoisted_backing_words(
                 phys.as_ref(),
                 hoisted_backing,
@@ -3972,8 +3977,8 @@ impl BdaDirtyQueue {
                     ok[dst].store(1, Ordering::Relaxed);
                 }
                 hashed_all = true;
-            } else if phys
-                .with_backing_slice(chunk.start_addr, total_bytes, |all_words| {
+            } else {
+                match phys.with_backing_slice_checked(chunk.start_addr, total_bytes, |all_words| {
                     for p in 0..chunk.page_count {
                         let w0 = p * 512;
                         let (h0, h1) = hash_words_128(&all_words[w0..w0 + 512]);
@@ -3982,31 +3987,48 @@ impl BdaDirtyQueue {
                         hi[dst].store(h1, Ordering::Relaxed);
                         ok[dst].store(1, Ordering::Relaxed);
                     }
-                })
-                .is_some()
-            {
-                hashed_all = true;
+                }) {
+                    BackingSliceOutcome::Ok(()) => hashed_all = true,
+                    BackingSliceOutcome::SparseHole => sparse_hole = true,
+                    BackingSliceOutcome::Unavailable => {}
+                }
             }
             if !hashed_all {
-                for p in 0..chunk.page_count {
-                    let page_addr = chunk.start_addr + (p as u64) * PAGE_SIZE;
-                    let dst = chunk.out_offset + p;
-                    let hash_opt = Self::resolve_hoisted_backing_words(
-                        phys.as_ref(),
-                        hoisted_backing,
-                        page_addr,
-                        1,
-                    )
-                    .map(hash_words_128)
-                    .or_else(|| {
-                        phys.with_backing_slice(page_addr, PAGE_SIZE as usize, hash_words_128)
-                    });
-                    if let Some((h0, h1)) = hash_opt {
+                if sparse_hole {
+                    // On Linux `memfd`, avoid falling back to per-page 4 KiB
+                    // `with_backing_slice` reads that would fault sparse holes
+                    // into `Shmem`; read via lock-free `pread` instead.
+                    let mut page_buf = [0u8; PAGE_SIZE as usize];
+                    for p in 0..chunk.page_count {
+                        let page_addr = chunk.start_addr + (p as u64) * PAGE_SIZE;
+                        phys.read_bytes(page_addr, &mut page_buf);
+                        let (h0, h1) = hash_bytes_128(&page_buf);
+                        let dst = chunk.out_offset + p;
                         lo[dst].store(h0, Ordering::Relaxed);
                         hi[dst].store(h1, Ordering::Relaxed);
                         ok[dst].store(1, Ordering::Relaxed);
-                    } else {
-                        ok[dst].store(0, Ordering::Relaxed);
+                    }
+                } else {
+                    for p in 0..chunk.page_count {
+                        let page_addr = chunk.start_addr + (p as u64) * PAGE_SIZE;
+                        let dst = chunk.out_offset + p;
+                        let hash_opt = Self::resolve_hoisted_backing_words(
+                            phys.as_ref(),
+                            hoisted_backing,
+                            page_addr,
+                            1,
+                        )
+                        .map(hash_words_128)
+                        .or_else(|| {
+                            phys.with_backing_slice(page_addr, PAGE_SIZE as usize, hash_words_128)
+                        });
+                        if let Some((h0, h1)) = hash_opt {
+                            lo[dst].store(h0, Ordering::Relaxed);
+                            hi[dst].store(h1, Ordering::Relaxed);
+                            ok[dst].store(1, Ordering::Relaxed);
+                        } else {
+                            ok[dst].store(0, Ordering::Relaxed);
+                        }
                     }
                 }
             }
@@ -4054,6 +4076,7 @@ impl BdaDirtyQueue {
         };
 
         let mut copied_all = false;
+        let mut sparse_hole = false;
         if let Some(all_words) = Self::resolve_hoisted_backing_words(
             phys.as_ref(),
             hoisted_backing,
@@ -4070,8 +4093,8 @@ impl BdaDirtyQueue {
                 );
             }
             copied_all = true;
-        } else if phys
-            .with_backing_slice(chunk.start_addr, total_bytes, |all_words| {
+        } else {
+            match phys.with_backing_slice_checked(chunk.start_addr, total_bytes, |all_words| {
                 for p in 0..chunk.page_count {
                     let w0 = p * 512;
                     let b0 = p * (PAGE_SIZE as usize);
@@ -4081,35 +4104,50 @@ impl BdaDirtyQueue {
                         &mut dst_bytes[b0..b0 + PAGE_SIZE as usize],
                     );
                 }
-            })
-            .is_some()
-        {
-            copied_all = true;
+            }) {
+                BackingSliceOutcome::Ok(()) => copied_all = true,
+                BackingSliceOutcome::SparseHole => sparse_hole = true,
+                BackingSliceOutcome::Unavailable => {}
+            }
         }
         if !copied_all {
-            for p in 0..chunk.page_count {
-                let page_addr = chunk.start_addr + (p as u64) * PAGE_SIZE;
-                let b0 = p * (PAGE_SIZE as usize);
-                let page_dst = &mut dst_bytes[b0..b0 + PAGE_SIZE as usize];
-                if let Some(page_words) = Self::resolve_hoisted_backing_words(
-                    phys.as_ref(),
-                    hoisted_backing,
-                    page_addr,
-                    1,
-                ) {
-                    process_page_words(p, page_words, page_dst);
-                } else if phys
-                    .with_backing_slice(page_addr, PAGE_SIZE as usize, |words| {
-                        process_page_words(p, words, page_dst);
-                    })
-                    .is_none()
-                {
-                    phys.read_bytes(page_addr, page_dst);
-                    let (h0, h1) = hash_bytes_128(page_dst);
+            if sparse_hole {
+                // Single `read_bytes` (`SEEK_DATA`/`SEEK_HOLE` + `pread`) skips
+                // sparse holes without faulting Linux `memfd` pages into `Shmem`.
+                phys.read_bytes(chunk.start_addr, dst_bytes);
+                for p in 0..chunk.page_count {
+                    let b0 = p * (PAGE_SIZE as usize);
+                    let (h0, h1) = hash_bytes_128(&dst_bytes[b0..b0 + PAGE_SIZE as usize]);
                     let dst = chunk.out_offset + p;
                     lo[dst].store(h0, Ordering::Relaxed);
                     hi[dst].store(h1, Ordering::Relaxed);
                     ok[dst].store(2, Ordering::Relaxed);
+                }
+            } else {
+                for p in 0..chunk.page_count {
+                    let page_addr = chunk.start_addr + (p as u64) * PAGE_SIZE;
+                    let b0 = p * (PAGE_SIZE as usize);
+                    let page_dst = &mut dst_bytes[b0..b0 + PAGE_SIZE as usize];
+                    if let Some(page_words) = Self::resolve_hoisted_backing_words(
+                        phys.as_ref(),
+                        hoisted_backing,
+                        page_addr,
+                        1,
+                    ) {
+                        process_page_words(p, page_words, page_dst);
+                    } else if phys
+                        .with_backing_slice(page_addr, PAGE_SIZE as usize, |words| {
+                            process_page_words(p, words, page_dst);
+                        })
+                        .is_none()
+                    {
+                        phys.read_bytes(page_addr, page_dst);
+                        let (h0, h1) = hash_bytes_128(page_dst);
+                        let dst = chunk.out_offset + p;
+                        lo[dst].store(h0, Ordering::Relaxed);
+                        hi[dst].store(h1, Ordering::Relaxed);
+                        ok[dst].store(2, Ordering::Relaxed);
+                    }
                 }
             }
         }
@@ -6502,6 +6540,7 @@ impl Buffer {
                 }
             }
 
+            let mut skip_direct_backing_run = false;
             if cur_addr < end_address && check.volatile && self.starts_page(cur_addr) {
                 let mut prefix_checked = false;
                 if let Some(pre) = run_prehash {
@@ -6535,15 +6574,18 @@ impl Buffer {
                         }
                     }
                 }
+                let mut skip_direct_backing_prefix = false;
                 if cur_addr < end_address
                     && !prefix_checked
                     && !precopy_had_collision
                     && !vh.are_changes_likely()
                 {
                     let total_len = (end_address - cur_addr) as usize;
-                    let _ =
-                        self.physical_memory
-                            .with_backing_slice(cur_addr, total_len, |all_words| {
+                    if matches!(
+                        self.physical_memory.with_backing_slice_checked(
+                            cur_addr,
+                            total_len,
+                            |all_words| {
                                 prefix_checked = true;
                                 let mut byte_off = 0usize;
                                 while cur_addr < end_address {
@@ -6579,7 +6621,12 @@ impl Buffer {
                                     cur_addr = page_end;
                                     byte_off += page_len;
                                 }
-                            });
+                            }
+                        ),
+                        BackingSliceOutcome::SparseHole
+                    ) {
+                        skip_direct_backing_prefix = true;
+                    }
                 }
                 if cur_addr == end_address {
                     continue;
@@ -6587,6 +6634,7 @@ impl Buffer {
                 if prefix_checked {
                     first_miss_addr = cur_addr;
                 }
+                skip_direct_backing_run = skip_direct_backing_prefix;
             }
 
             let target_spans: &mut Vec<SyncSpan> = if cpu_sync {
@@ -6595,12 +6643,19 @@ impl Buffer {
                 copied_gpu_spans
             };
             let allow_pre_hash = !precopy_had_collision;
-            if cur_addr < end_address && (cur_addr & 7) == 0 && (end_address & 7) == 0 {
+            let mut skip_direct_backing = skip_direct_backing_run;
+            if !skip_direct_backing
+                && cur_addr < end_address
+                && (cur_addr & 7) == 0
+                && (end_address & 7) == 0
+            {
                 let base_addr = cur_addr;
                 let total_len = (end_address - cur_addr) as usize;
-                let _ =
-                    self.physical_memory
-                        .with_backing_slice(base_addr, total_len, |all_words| {
+                if matches!(
+                    self.physical_memory.with_backing_slice_checked(
+                        base_addr,
+                        total_len,
+                        |all_words| {
                             while cur_addr < end_address {
                                 let page_end = end_address.min((cur_addr & !PAGE_MASK) + PAGE_SIZE);
                                 let page_len = (page_end - cur_addr) as usize;
@@ -6705,7 +6760,12 @@ impl Buffer {
                                 }
                                 cur_addr = page_end;
                             }
-                        });
+                        }
+                    ),
+                    BackingSliceOutcome::SparseHole
+                ) {
+                    skip_direct_backing = true;
+                }
             }
             while cur_addr < end_address {
                 let page_end = end_address.min((cur_addr & !PAGE_MASK) + PAGE_SIZE);
@@ -6718,6 +6778,7 @@ impl Buffer {
                         pre_for_page,
                         &mut vh,
                         &mut check,
+                        !skip_direct_backing,
                     )
                 {
                     checked_pages += 1;
@@ -6753,7 +6814,7 @@ impl Buffer {
                         self.physical_memory.read_bytes(cur_addr, page);
                         hash
                     } else {
-                        self.copy_and_hash_guest(cur_addr, page)
+                        self.copy_and_hash_guest_checked(cur_addr, page, !skip_direct_backing)
                     };
                 if self.check_page(
                     cur_addr,
@@ -7794,51 +7855,55 @@ impl Buffer {
                         rem_vec.push(p);
                     }
                 };
-                let mut try_fast_page = |p: usize, words_opt: Option<&[AtomicU64]>| {
-                    let page_addr = self.address + (p as u64) * PAGE_SIZE;
-                    let page_len = (buf_end - page_addr).min(PAGE_SIZE) as usize;
-                    let prev_val = pages[p].load(Ordering::Relaxed);
-                    let prev_streak = Self::volatile_page_streak(prev_val);
-                    let fast_tag = fast_hashes.get(p).map_or(0, |s| s.load(Ordering::Acquire));
-                    if fast_tag != 0 && prev_streak <= 1 && (page_len & 7) == 0 {
-                        let hash = match words_opt {
-                            Some(words) => Some(hash_words_128(words)),
-                            None => self.physical_memory.with_backing_slice(
-                                page_addr,
-                                page_len,
-                                hash_words_128,
-                            ),
-                        };
-                        if let Some((h_lo, _)) = hash {
-                            if Self::fast_hash_tag_matches(
-                                fast_tag,
-                                h_lo,
-                                cur_bda_epoch,
-                                may_have_bda_writes,
-                            ) {
-                                let cleared_bit = prev_val & Self::VOLATILE_HASH_CLEARED_BIT;
-                                if prev_val != cleared_bit {
-                                    pages[p].store(cleared_bit, Ordering::Release);
+                let mut try_fast_page =
+                    |p: usize, words_opt: Option<&[AtomicU64]>, allow_direct: bool| {
+                        let page_addr = self.address + (p as u64) * PAGE_SIZE;
+                        let page_len = (buf_end - page_addr).min(PAGE_SIZE) as usize;
+                        let prev_val = pages[p].load(Ordering::Relaxed);
+                        let prev_streak = Self::volatile_page_streak(prev_val);
+                        let fast_tag = fast_hashes.get(p).map_or(0, |s| s.load(Ordering::Acquire));
+                        if fast_tag != 0 && prev_streak <= 1 && (page_len & 7) == 0 {
+                            let hash =
+                                match words_opt {
+                                    Some(words) => Some(hash_words_128(words)),
+                                    None if allow_direct => self
+                                        .physical_memory
+                                        .with_backing_slice(page_addr, page_len, hash_words_128),
+                                    None => None,
+                                };
+                            if let Some((h_lo, _)) = hash {
+                                if Self::fast_hash_tag_matches(
+                                    fast_tag,
+                                    h_lo,
+                                    cur_bda_epoch,
+                                    may_have_bda_writes,
+                                ) {
+                                    let cleared_bit = prev_val & Self::VOLATILE_HASH_CLEARED_BIT;
+                                    if prev_val != cleared_bit {
+                                        pages[p].store(cleared_bit, Ordering::Release);
+                                    }
+                                    fast_checked += 1;
+                                    fast_unchanged += 1;
+                                    return;
                                 }
-                                fast_checked += 1;
-                                fast_unchanged += 1;
-                                return;
                             }
                         }
-                    }
-                    push_rem(p);
-                };
+                        push_rem(p);
+                    };
 
                 let first_p = check_slice[0];
                 let last_p = check_slice[check_slice.len() - 1];
                 let is_contiguous = last_p - first_p + 1 == check_slice.len();
+                let mut fast_sparse_hole = false;
                 let hoisted_fast = if is_contiguous {
                     let first_addr = self.address + (first_p as u64) * PAGE_SIZE;
                     let last_end = (self.address + ((last_p + 1) as u64) * PAGE_SIZE).min(buf_end);
                     let total_len = (last_end - first_addr) as usize;
                     if (total_len & 7) == 0 {
-                        self.physical_memory
-                            .with_backing_slice(first_addr, total_len, |all_words| {
+                        match self.physical_memory.with_backing_slice_checked(
+                            first_addr,
+                            total_len,
+                            |all_words| {
                                 for &p in check_slice {
                                     let page_addr = self.address + (p as u64) * PAGE_SIZE;
                                     let page_len = (buf_end - page_addr).min(PAGE_SIZE) as usize;
@@ -7847,10 +7912,18 @@ impl Buffer {
                                     try_fast_page(
                                         p,
                                         Some(&all_words[word_start..word_start + word_len]),
+                                        true,
                                     );
                                 }
-                            })
-                            .is_some()
+                            },
+                        ) {
+                            BackingSliceOutcome::Ok(()) => true,
+                            BackingSliceOutcome::SparseHole => {
+                                fast_sparse_hole = true;
+                                false
+                            }
+                            BackingSliceOutcome::Unavailable => false,
+                        }
                     } else {
                         false
                     }
@@ -7859,7 +7932,7 @@ impl Buffer {
                 };
                 if !hoisted_fast {
                     for &p in check_slice {
-                        try_fast_page(p, None);
+                        try_fast_page(p, None, !fast_sparse_hole);
                     }
                 }
             }
@@ -7905,6 +7978,7 @@ impl Buffer {
             let mut process_page =
                 |p: usize,
                  words_opt: Option<&[AtomicU64]>,
+                 allow_direct: bool,
                  vh: &mut parking_lot::MutexGuard<'_, VolatilePageHashes>| {
                     let page_addr = self.address + (p as u64) * PAGE_SIZE;
                     let page_len = (buf_end - page_addr).min(PAGE_SIZE) as usize;
@@ -7924,11 +7998,12 @@ impl Buffer {
                     if can_try_in_place {
                         let in_place_hash = match words_opt {
                             Some(words) => Some(hash_words_128(words)),
-                            None => self.physical_memory.with_backing_slice(
+                            None if allow_direct => self.physical_memory.with_backing_slice(
                                 page_addr,
                                 page_len,
                                 hash_words_128,
                             ),
+                            None => None,
                         };
                         if in_place_hash == Some((last.1, last.2)) {
                             vh.note_volatile_check(false);
@@ -7965,7 +8040,7 @@ impl Buffer {
                     let page = &mut scratch[packed_len..packed_len + page_len];
                     let hash = match words_opt {
                         Some(words) => copy_and_hash_128(words, page),
-                        None => self.copy_and_hash_guest(page_addr, page),
+                        None => self.copy_and_hash_guest_checked(page_addr, page, allow_direct),
                     };
                     if self.check_page(
                         page_addr,
@@ -8007,13 +8082,16 @@ impl Buffer {
             let first_p = active_slice[0];
             let last_p = active_slice[active_slice.len() - 1];
             let is_contiguous = last_p - first_p + 1 == active_slice.len();
+            let mut active_sparse_hole = false;
             let hoisted = if is_contiguous {
                 let first_addr = self.address + (first_p as u64) * PAGE_SIZE;
                 let last_end = (self.address + ((last_p + 1) as u64) * PAGE_SIZE).min(buf_end);
                 let total_len = (last_end - first_addr) as usize;
                 if (total_len & 7) == 0 {
-                    self.physical_memory
-                        .with_backing_slice(first_addr, total_len, |all_words| {
+                    match self.physical_memory.with_backing_slice_checked(
+                        first_addr,
+                        total_len,
+                        |all_words| {
                             for &p in active_slice {
                                 let page_addr = self.address + (p as u64) * PAGE_SIZE;
                                 let page_len = (buf_end - page_addr).min(PAGE_SIZE) as usize;
@@ -8022,11 +8100,19 @@ impl Buffer {
                                 process_page(
                                     p,
                                     Some(&all_words[word_start..word_start + word_len]),
+                                    true,
                                     &mut vh,
                                 );
                             }
-                        })
-                        .is_some()
+                        },
+                    ) {
+                        BackingSliceOutcome::Ok(()) => true,
+                        BackingSliceOutcome::SparseHole => {
+                            active_sparse_hole = true;
+                            false
+                        }
+                        BackingSliceOutcome::Unavailable => false,
+                    }
                 } else {
                     false
                 }
@@ -8036,7 +8122,7 @@ impl Buffer {
 
             if !hoisted {
                 for &p in active_slice {
-                    process_page(p, None, &mut vh);
+                    process_page(p, None, !active_sparse_hole, &mut vh);
                 }
             }
 
@@ -8215,38 +8301,44 @@ impl Buffer {
             let first_p = active_cands[0];
             let last_p = active_cands[cand_len - 1];
             let is_contiguous = last_p >= first_p && last_p - first_p + 1 == cand_len;
-            let mut check_one = |idx: usize, p: usize, words_opt: Option<&[AtomicU64]>| {
-                let bit = 1u32 << idx;
-                if (precheck_mask & bit) == 0 {
-                    return;
-                }
-                let page_base = self.address + (p as u64) * PAGE_SIZE;
-                let page_len = (buf_end - page_base).min(PAGE_SIZE) as usize;
-                let hash = match words_opt {
-                    Some(words) => Some(hash_words_128(words)),
-                    None => {
-                        self.physical_memory
-                            .with_backing_slice(page_base, page_len, hash_words_128)
+            let mut check_one =
+                |idx: usize, p: usize, words_opt: Option<&[AtomicU64]>, allow_direct: bool| {
+                    let bit = 1u32 << idx;
+                    if (precheck_mask & bit) == 0 {
+                        return;
+                    }
+                    let page_base = self.address + (p as u64) * PAGE_SIZE;
+                    let page_len = (buf_end - page_base).min(PAGE_SIZE) as usize;
+                    let hash = match words_opt {
+                        Some(words) => Some(hash_words_128(words)),
+                        None if allow_direct => self.physical_memory.with_backing_slice(
+                            page_base,
+                            page_len,
+                            hash_words_128,
+                        ),
+                        None => None,
+                    };
+                    if hash.is_some_and(|(h_lo, _)| {
+                        Self::fast_hash_tag_matches(
+                            prev_tags[idx],
+                            h_lo,
+                            cur_bda_epoch,
+                            may_have_bda_writes,
+                        )
+                    }) {
+                        unchanged_mask |= bit;
                     }
                 };
-                if hash.is_some_and(|(h_lo, _)| {
-                    Self::fast_hash_tag_matches(
-                        prev_tags[idx],
-                        h_lo,
-                        cur_bda_epoch,
-                        may_have_bda_writes,
-                    )
-                }) {
-                    unchanged_mask |= bit;
-                }
-            };
+            let mut pre_sparse_hole = false;
             let hoisted_pre = if is_contiguous {
                 let first_addr = self.address + (first_p as u64) * PAGE_SIZE;
                 let last_end = (self.address + ((last_p + 1) as u64) * PAGE_SIZE).min(buf_end);
                 let total_len = (last_end - first_addr) as usize;
                 if (total_len & 7) == 0 {
-                    self.physical_memory
-                        .with_backing_slice(first_addr, total_len, |all_words| {
+                    match self.physical_memory.with_backing_slice_checked(
+                        first_addr,
+                        total_len,
+                        |all_words| {
                             for (idx, &p) in active_cands.iter().enumerate() {
                                 if (precheck_mask & (1u32 << idx)) == 0 {
                                     continue;
@@ -8259,10 +8351,18 @@ impl Buffer {
                                     idx,
                                     p,
                                     Some(&all_words[word_start..word_start + word_len]),
+                                    true,
                                 );
                             }
-                        })
-                        .is_some()
+                        },
+                    ) {
+                        BackingSliceOutcome::Ok(()) => true,
+                        BackingSliceOutcome::SparseHole => {
+                            pre_sparse_hole = true;
+                            false
+                        }
+                        BackingSliceOutcome::Unavailable => false,
+                    }
                 } else {
                     false
                 }
@@ -8271,7 +8371,7 @@ impl Buffer {
             };
             if !hoisted_pre {
                 for (idx, &p) in active_cands.iter().enumerate() {
-                    check_one(idx, p, None);
+                    check_one(idx, p, None, !pre_sparse_hole);
                 }
             }
         }
@@ -8304,48 +8404,57 @@ impl Buffer {
                     &mut |staging, out_spans| {
                         let dst = staging.tail_mut(fc_len);
                         let mut any_changed = false;
-                        let mut copy_page = |p: usize, words_opt: Option<&[AtomicU64]>| {
-                            let page_base = self.address + (p as u64) * PAGE_SIZE;
-                            let page_len = (fc_end - page_base).min(PAGE_SIZE) as usize;
-                            let rel_byte = (p - fc_first) * (PAGE_SIZE as usize);
-                            let page_dst = &mut dst[rel_byte..rel_byte + page_len];
-                            let (h_lo, _) = match words_opt {
-                                Some(words) => copy_and_hash_128(words, page_dst),
-                                None => self.copy_and_hash_guest(page_base, page_dst),
-                            };
-                            if let Some(orig_idx) = active_cands.iter().position(|&cp| cp == p) {
-                                let bit = 1u32 << orig_idx;
-                                if (unchanged_mask & bit) == 0 {
-                                    let prev_tag = prev_tags[orig_idx];
-                                    if (force_upload_mask & bit) == 0
-                                        && Self::fast_hash_tag_matches(
-                                            prev_tag,
-                                            h_lo,
-                                            cur_bda_epoch,
-                                            may_have_bda_writes,
-                                        )
-                                    {
-                                        unchanged_mask |= bit;
-                                    } else {
-                                        any_changed = true;
-                                        new_tags[orig_idx] =
-                                            Self::pack_fast_hash_tag(h_lo, cur_bda_epoch);
-                                        uploaded_mask |= bit;
-                                        if (pages[p].load(Ordering::Relaxed)
-                                            & Self::VOLATILE_HASH_CLEARED_BIT)
-                                            == 0
+                        let mut copy_page =
+                            |p: usize, words_opt: Option<&[AtomicU64]>, allow_direct: bool| {
+                                let page_base = self.address + (p as u64) * PAGE_SIZE;
+                                let page_len = (fc_end - page_base).min(PAGE_SIZE) as usize;
+                                let rel_byte = (p - fc_first) * (PAGE_SIZE as usize);
+                                let page_dst = &mut dst[rel_byte..rel_byte + page_len];
+                                let (h_lo, _) = match words_opt {
+                                    Some(words) => copy_and_hash_128(words, page_dst),
+                                    None => self.copy_and_hash_guest_checked(
+                                        page_base,
+                                        page_dst,
+                                        allow_direct,
+                                    ),
+                                };
+                                if let Some(orig_idx) = active_cands.iter().position(|&cp| cp == p)
+                                {
+                                    let bit = 1u32 << orig_idx;
+                                    if (unchanged_mask & bit) == 0 {
+                                        let prev_tag = prev_tags[orig_idx];
+                                        if (force_upload_mask & bit) == 0
+                                            && Self::fast_hash_tag_matches(
+                                                prev_tag,
+                                                h_lo,
+                                                cur_bda_epoch,
+                                                may_have_bda_writes,
+                                            )
                                         {
-                                            needs_vh_invalidate = true;
-                                            inv_start = inv_start.min(page_base);
-                                            inv_end = inv_end.max(page_base + page_len as u64);
+                                            unchanged_mask |= bit;
+                                        } else {
+                                            any_changed = true;
+                                            new_tags[orig_idx] =
+                                                Self::pack_fast_hash_tag(h_lo, cur_bda_epoch);
+                                            uploaded_mask |= bit;
+                                            if (pages[p].load(Ordering::Relaxed)
+                                                & Self::VOLATILE_HASH_CLEARED_BIT)
+                                                == 0
+                                            {
+                                                needs_vh_invalidate = true;
+                                                inv_start = inv_start.min(page_base);
+                                                inv_end = inv_end.max(page_base + page_len as u64);
+                                            }
                                         }
                                     }
                                 }
-                            }
-                        };
+                            };
+                        let mut fc_sparse_hole = false;
                         let hoisted = if (fc_len & 7) == 0 {
-                            self.physical_memory
-                                .with_backing_slice(fc_start, fc_len, |all_words| {
+                            match self.physical_memory.with_backing_slice_checked(
+                                fc_start,
+                                fc_len,
+                                |all_words| {
                                     for p in fc_first..=fc_last {
                                         let page_base = self.address + (p as u64) * PAGE_SIZE;
                                         let page_len = (fc_end - page_base).min(PAGE_SIZE) as usize;
@@ -8354,16 +8463,24 @@ impl Buffer {
                                         copy_page(
                                             p,
                                             Some(&all_words[word_start..word_start + word_len]),
+                                            true,
                                         );
                                     }
-                                })
-                                .is_some()
+                                },
+                            ) {
+                                BackingSliceOutcome::Ok(()) => true,
+                                BackingSliceOutcome::SparseHole => {
+                                    fc_sparse_hole = true;
+                                    false
+                                }
+                                BackingSliceOutcome::Unavailable => false,
+                            }
                         } else {
                             false
                         };
                         if !hoisted {
                             for p in fc_first..=fc_last {
-                                copy_page(p, None);
+                                copy_page(p, None, !fc_sparse_hole);
                             }
                         }
                         if any_changed {
@@ -8392,13 +8509,20 @@ impl Buffer {
                     &mut |staging, out_spans| {
                         let mut span_count = 0usize;
                         let mut handle_page =
-                            |orig_idx: usize, p: usize, words_opt: Option<&[AtomicU64]>| {
+                            |orig_idx: usize,
+                             p: usize,
+                             words_opt: Option<&[AtomicU64]>,
+                             allow_direct: bool| {
                                 let page_base = self.address + (p as u64) * PAGE_SIZE;
                                 let page_len = (buf_end - page_base).min(PAGE_SIZE) as usize;
                                 let dst = staging.tail_mut(page_len);
                                 let (h_lo, _) = match words_opt {
                                     Some(words) => copy_and_hash_128(words, dst),
-                                    None => self.copy_and_hash_guest(page_base, dst),
+                                    None => self.copy_and_hash_guest_checked(
+                                        page_base,
+                                        dst,
+                                        allow_direct,
+                                    ),
                                 };
                                 let tag = Self::pack_fast_hash_tag(h_lo, cur_bda_epoch);
                                 let bit = 1u32 << orig_idx;
@@ -8437,14 +8561,17 @@ impl Buffer {
                                 span_count += 1;
                             };
 
+                        let mut u_sparse_hole = false;
                         let hoisted = if u_is_contiguous {
                             let first_addr = self.address + (u_first_p as u64) * PAGE_SIZE;
                             let last_end =
                                 (self.address + ((u_last_p + 1) as u64) * PAGE_SIZE).min(buf_end);
                             let total_len = (last_end - first_addr) as usize;
                             if (total_len & 7) == 0 {
-                                self.physical_memory
-                                    .with_backing_slice(first_addr, total_len, |all_words| {
+                                match self.physical_memory.with_backing_slice_checked(
+                                    first_addr,
+                                    total_len,
+                                    |all_words| {
                                         for &(orig_idx, p) in u_slice {
                                             let page_base = self.address + (p as u64) * PAGE_SIZE;
                                             let page_len =
@@ -8456,10 +8583,18 @@ impl Buffer {
                                                 orig_idx,
                                                 p,
                                                 Some(&all_words[word_start..word_start + word_len]),
+                                                true,
                                             );
                                         }
-                                    })
-                                    .is_some()
+                                    },
+                                ) {
+                                    BackingSliceOutcome::Ok(()) => true,
+                                    BackingSliceOutcome::SparseHole => {
+                                        u_sparse_hole = true;
+                                        false
+                                    }
+                                    BackingSliceOutcome::Unavailable => false,
+                                }
                             } else {
                                 false
                             }
@@ -8468,7 +8603,7 @@ impl Buffer {
                         };
                         if !hoisted {
                             for &(orig_idx, p) in u_slice {
-                                handle_page(orig_idx, p, None);
+                                handle_page(orig_idx, p, None, !u_sparse_hole);
                             }
                         }
                         for (dst_span, &(offset, _, len)) in
@@ -11346,6 +11481,7 @@ impl Buffer {
                 }
             }
         }
+        let mut skip_direct_backing = false;
         if check.volatile && self.starts_page(cur_addr) {
             let base_page = self.address >> 12;
             let mut prefix_checked = false;
@@ -11380,42 +11516,49 @@ impl Buffer {
             }
             if cur_addr < end_address && !prefix_checked && !vh.are_changes_likely() {
                 let total_len = (end_address - cur_addr) as usize;
-                let _ = self
-                    .physical_memory
-                    .with_backing_slice(cur_addr, total_len, |all_words| {
-                        prefix_checked = true;
-                        let mut byte_off = 0usize;
-                        while cur_addr < end_address {
-                            let page_end = end_address.min((cur_addr & !PAGE_MASK) + PAGE_SIZE);
-                            let page_len = (page_end - cur_addr) as usize;
-                            if (page_len & 7) != 0 || (byte_off & 7) != 0 {
-                                break;
+                if matches!(
+                    self.physical_memory.with_backing_slice_checked(
+                        cur_addr,
+                        total_len,
+                        |all_words| {
+                            prefix_checked = true;
+                            let mut byte_off = 0usize;
+                            while cur_addr < end_address {
+                                let page_end = end_address.min((cur_addr & !PAGE_MASK) + PAGE_SIZE);
+                                let page_len = (page_end - cur_addr) as usize;
+                                if (page_len & 7) != 0 || (byte_off & 7) != 0 {
+                                    break;
+                                }
+                                let index = ((cur_addr >> 12) - base_page) as usize;
+                                let last = vh.hashes.get(index).copied().unwrap_or(NO_PAGE_HASH);
+                                if last == NO_PAGE_HASH
+                                    || last.0 != page_len as u32
+                                    || !check.is_current(vh, index)
+                                {
+                                    break;
+                                }
+                                let word_start = byte_off >> 3;
+                                let word_len = page_len >> 3;
+                                let hash =
+                                    hash_words_128(&all_words[word_start..word_start + word_len]);
+                                if hash != (last.1, last.2) {
+                                    break;
+                                }
+                                vh.note_volatile_check(false);
+                                if page_len as u64 == PAGE_SIZE {
+                                    check.record(vh, index, true, false);
+                                }
+                                checked_pages += 1;
+                                unchanged_pages += 1;
+                                cur_addr = page_end;
+                                byte_off += page_len;
                             }
-                            let index = ((cur_addr >> 12) - base_page) as usize;
-                            let last = vh.hashes.get(index).copied().unwrap_or(NO_PAGE_HASH);
-                            if last == NO_PAGE_HASH
-                                || last.0 != page_len as u32
-                                || !check.is_current(vh, index)
-                            {
-                                break;
-                            }
-                            let word_start = byte_off >> 3;
-                            let word_len = page_len >> 3;
-                            let hash =
-                                hash_words_128(&all_words[word_start..word_start + word_len]);
-                            if hash != (last.1, last.2) {
-                                break;
-                            }
-                            vh.note_volatile_check(false);
-                            if page_len as u64 == PAGE_SIZE {
-                                check.record(vh, index, true, false);
-                            }
-                            checked_pages += 1;
-                            unchanged_pages += 1;
-                            cur_addr = page_end;
-                            byte_off += page_len;
                         }
-                    });
+                    ),
+                    BackingSliceOutcome::SparseHole
+                ) {
+                    skip_direct_backing = true;
+                }
             }
             if cur_addr == end_address {
                 return (unchanged_pages, checked_pages);
@@ -11431,13 +11574,19 @@ impl Buffer {
             // tells where they go. The next one is copied behind them, and simply
             // overwritten if it turns out to be unchanged.
             let mut packed_len = 0;
-            if cur_addr < end_address && (cur_addr & 7) == 0 && (end_address & 7) == 0 {
+            if !skip_direct_backing
+                && cur_addr < end_address
+                && (cur_addr & 7) == 0
+                && (end_address & 7) == 0
+            {
                 let base_addr = cur_addr;
                 let base_page = self.address >> 12;
                 let total_len = (end_address - cur_addr) as usize;
-                let _ =
-                    self.physical_memory
-                        .with_backing_slice(base_addr, total_len, |all_words| {
+                if matches!(
+                    self.physical_memory.with_backing_slice_checked(
+                        base_addr,
+                        total_len,
+                        |all_words| {
                             while cur_addr < end_address {
                                 let page_end = end_address.min((cur_addr & !PAGE_MASK) + PAGE_SIZE);
                                 let page_len = (page_end - cur_addr) as usize;
@@ -11526,7 +11675,12 @@ impl Buffer {
                                 }
                                 cur_addr = page_end;
                             }
-                        });
+                        }
+                    ),
+                    BackingSliceOutcome::SparseHole
+                ) {
+                    skip_direct_backing = true;
+                }
             }
             while cur_addr < end_address {
                 // Split at page boundaries: only a page that is seen whole can be
@@ -11535,7 +11689,14 @@ impl Buffer {
                 let page_len = (page_end - cur_addr) as usize;
                 checked_pages += 1;
                 if cur_addr != first_miss_addr
-                    && self.is_unchanged_in_place(cur_addr, page_len, prehashed, vh, &mut check)
+                    && self.is_unchanged_in_place(
+                        cur_addr,
+                        page_len,
+                        prehashed,
+                        vh,
+                        &mut check,
+                        !skip_direct_backing,
+                    )
                 {
                     unchanged_pages += 1;
                     cur_addr = page_end;
@@ -11554,7 +11715,7 @@ impl Buffer {
                     self.physical_memory.read_bytes(cur_addr, page);
                     hash
                 } else {
-                    self.copy_and_hash_guest(cur_addr, page)
+                    self.copy_and_hash_guest_checked(cur_addr, page, !skip_direct_backing)
                 };
                 if self.check_page(
                     cur_addr,
@@ -11601,6 +11762,7 @@ impl Buffer {
         prehashed: Option<PrehashedRun<'_>>,
         vh: &mut VolatilePageHashes,
         check: &mut PageCheck<'_>,
+        allow_direct_backing: bool,
     ) -> bool {
         if !check.volatile
             || !self.starts_page(address)
@@ -11614,8 +11776,12 @@ impl Buffer {
             return false;
         }
         let hash = prehashed.and_then(|pre| pre.get(address, len)).or_else(|| {
-            self.physical_memory
-                .with_backing_slice(address, len, hash_words_128)
+            allow_direct_backing
+                .then(|| {
+                    self.physical_memory
+                        .with_backing_slice(address, len, hash_words_128)
+                })
+                .flatten()
         });
         if hash != Some((last.1, last.2)) {
             return false;
@@ -11628,11 +11794,23 @@ impl Buffer {
     }
 
     /// Copy the guest memory at `address` to `to`, and hash the copy.
+    ///
+    /// When `allow_direct_backing` is `false` (after a multi-page `>= 16 KiB`
+    /// Linux `memfd` sparse-hole bailout), skips the 4 KiB direct `mmap`
+    /// `with_backing_slice` read and goes directly to `read_bytes` (`pread`).
     #[inline]
-    fn copy_and_hash_guest(&self, address: u64, to: &mut [u8]) -> (u64, u64) {
-        let hash = self
-            .physical_memory
-            .with_backing_slice(address, to.len(), |from| copy_and_hash_128(from, to));
+    fn copy_and_hash_guest_checked(
+        &self,
+        address: u64,
+        to: &mut [u8],
+        allow_direct_backing: bool,
+    ) -> (u64, u64) {
+        let hash = if allow_direct_backing {
+            self.physical_memory
+                .with_backing_slice(address, to.len(), |from| copy_and_hash_128(from, to))
+        } else {
+            None
+        };
         hash.unwrap_or_else(|| {
             self.physical_memory.read_bytes(address, to);
             hash_bytes_128(to)
@@ -13216,12 +13394,22 @@ impl Buffer {
             }
             return;
         }
-        let bda_epoch = self.last_signal_bda_epoch.load(Ordering::Acquire);
-        // `write_back_current` is not going to accept the data, so there is no point in
-        // reading it. As in there, writes after the completed sync do not matter.
-        if self.may_have_bda_writes_since_at(bda_epoch, self.bda_epoch_of_sync(completed_sync)) {
-            return;
-        }
+        let sealed_bda_epoch = self.bda_epoch_of_sync(completed_sync);
+        let bda_epoch = if may_lift {
+            let last_sig = self.last_signal_bda_epoch.load(Ordering::Acquire);
+            // `write_back_current` is not going to accept the data, so there is no point in
+            // reading it. As in there, writes after the completed sync do not matter.
+            if self.may_have_bda_writes_since_at(last_sig, sealed_bda_epoch) {
+                return;
+            }
+            last_sig
+        } else {
+            // `get_buffer_data_synced` reads post-`completed_sync` host memory
+            // (which already includes all GPU + BDA writes `<= completed_sync`),
+            // and `!may_lift` keeps pages `PROT_NONE` so any post-`completed_sync`
+            // BDA write remains trapped.
+            sealed_bda_epoch
+        };
         let raw_spans = ranges.completed_spans(address, size, completed_sync);
         if raw_spans.is_empty() {
             if whole_buffer {
@@ -23621,6 +23809,40 @@ pub(crate) mod tests {
         );
         assert_eq!(s.host_data(0, 16), [0x33; 16]);
         assert_eq!(s.host_data((7 * PAGE_SIZE) as i32, 16), [8; 16]);
+    }
+
+    #[test]
+    fn write_back_retired_at_not_lifting_drains_under_bda_epoch_advance() {
+        let f = DeviceBackedFixture::small_read_back();
+        f.buf.host_backed.store(true, Ordering::Release);
+        assert!(f.buf.expose_to_bda(&Arc::new(BdaDirtyQueue::default())));
+
+        // Record a GPU write at sync 1 while `bda_write_epoch == 0`.
+        f.record_gpu_write(0x1000, 0x100, 0x5A);
+        f.ctx.run_sync_actions();
+        assert!(f.is_armed(0));
+        assert_eq!(f.buf.last_signal_bda_epoch.load(Ordering::Acquire), 0);
+
+        // Simulate a BDA shader write advancing `bda_write_epoch` past `last_signal_bda_epoch`,
+        // then retire sync 1.
+        f.ctx.bda_write_epoch.store(7, Ordering::Release);
+        f.renderer.current_sync.store(1, Ordering::Relaxed);
+        assert!(
+            f.buf
+                .may_have_bda_writes_since_at(0, f.buf.bda_epoch_of_sync(1))
+        );
+
+        // `may_lift = true` remains conservative and skips under BDA epoch advance.
+        f.buf.write_back_retired_at(0x1000, 0x100, true, 1);
+        assert!(f.buf.is_modified(0x1000, 0x100));
+        assert!(f.is_armed(0));
+
+        // `may_lift = false` reads post-`completed_sync` host memory directly and
+        // drains sync 1's retired bytes into guest RAM while keeping page 0 `PROT_NONE`.
+        f.buf.write_back_retired_at(0x1000, 0x100, false, 1);
+        assert!(!f.buf.is_modified(0x1000, 0x100));
+        assert_eq!(f.guest(0x1000, 0x100), [0x5A; 0x100]);
+        assert!(f.is_armed(0));
     }
 
     #[test]

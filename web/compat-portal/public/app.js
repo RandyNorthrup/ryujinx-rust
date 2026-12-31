@@ -852,7 +852,7 @@
                 } else {
                     fb.textContent = `Report published! ID: ${body.id.slice(0, 8)}… Thank you for contributing to SwitchEmu. Untested games get a community rating once 3 separate reporters have tried them.`;
                     const star = document.createElement("a");
-                    star.href = "https://github.com/RandyNorthrup/ryujinx-rust";
+                    star.href = "https://github.com/RandyNorthrup/switchemu";
                     star.target = "_blank";
                     star.rel = "noopener";
                     star.textContent = "Star it on GitHub";
@@ -922,7 +922,7 @@
             $("dumpModalTitle").textContent = `${d.id} — ${d.kind.replace(/_/g, " ").toUpperCase()}`;
             $("dumpModalSub").textContent = `SwitchEmu v${d.emulator_version} • ${d.os} (${d.cpu_arch || "x86_64"}) • ${d.gpu_model} • Created ${d.created_at} • Expires ${d.expires_at}`;
 
-            const issueUrl = `https://github.com/RandyNorthrup/ryujinx-rust/issues/new?template=${encodeURIComponent(d.kind === "crash_dump" ? "crash_dump.yml" : "bug_report.yml")}&dump_id=${encodeURIComponent(`${d.id} (${window.location.origin}/?dump=${d.id})`)}&title_info=${encodeURIComponent(d.title_name ? `${d.title_name} (${d.title_id})` : "SwitchEmu Application")}`;
+            const issueUrl = `https://github.com/RandyNorthrup/switchemu/issues/new?template=${encodeURIComponent(d.kind === "crash_dump" ? "crash_dump.yml" : "bug_report.yml")}&dump_id=${encodeURIComponent(`${d.id} (${window.location.origin}/?dump=${d.id})`)}&title_info=${encodeURIComponent(d.title_name ? `${d.title_name} (${d.title_id})` : "SwitchEmu Application")}`;
 
             $("dumpModalBody").innerHTML = `
                 <div class="telemetry-grid">

@@ -1139,7 +1139,7 @@ fn write_screenshot_png(
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let out_path = screenshots_dir.join(format!("ryujinx_{title_id:016x}_{ts}.png"));
+    let out_path = screenshots_dir.join(format!("switchemu_{title_id:016x}_{ts}.png"));
     image::save_buffer(&out_path, &rgba, width, height, image::ColorType::Rgba8)
         .with_context(|| format!("encode PNG {}", out_path.display()))?;
     tracing::info!(path = %out_path.display(), width, height, "saved screenshot");
@@ -1355,7 +1355,7 @@ mod tests {
 
     #[test]
     fn writes_bgra_screenshot_as_valid_png() {
-        let dir = std::env::temp_dir().join(format!("ryujinx_shot_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("switchemu_shot_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let cap = ScreenCaptureImageInfo {
             width: 4,

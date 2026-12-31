@@ -1318,6 +1318,10 @@ struct HostReservation {
     /// `map_write_lock`.
     #[cfg(unix)]
     unix_mappings: parking_lot::RwLock<UnixMappingState>,
+    /// Serializes `lseek(SEEK_DATA / SEEK_HOLE)` queries on `backing_fd`
+    /// (Linux `memfd` file offset is shared across threads).
+    #[cfg(target_os = "linux")]
+    backing_seek_lock: parking_lot::Mutex<()>,
     /// Current host protection of every page, readable without any lock.
     prot_table: AtomicProtTable,
     /// Serializes protection changes to the same `1 MiB` slot of guest VA, so
@@ -1447,6 +1451,8 @@ impl HostReservation {
                 chunk_pool_base,
                 total_backing_u64,
             )),
+            #[cfg(target_os = "linux")]
+            backing_seek_lock: parking_lot::Mutex::new(()),
             prot_table: AtomicProtTable::new(size),
             prot_stripes: std::array::from_fn(|_| parking_lot::Mutex::new(())),
             backing_size: total_backing,
@@ -1469,6 +1475,8 @@ impl HostReservation {
         state: &mut UnixMappingState,
         pages: &[(u64, u64, bool)],
     ) {
+        #[cfg(target_os = "linux")]
+        let mut punch_pas: Vec<u64> = Vec::new();
         for &(host_pa, kpa, in_chunk) in pages {
             let zero_and_remove = state.kpa_to_host.get_mut(&kpa).is_some_and(|(_, refcnt)| {
                 *refcnt = refcnt.saturating_sub(1);
@@ -1476,6 +1484,11 @@ impl HostReservation {
             });
             if zero_and_remove {
                 state.kpa_to_host.remove(&kpa);
+                #[cfg(target_os = "linux")]
+                {
+                    punch_pas.push(host_pa);
+                }
+                #[cfg(not(target_os = "linux"))]
                 // SAFETY: `[backing_base + host_pa, +PAGE)` is a mapped RW page
                 // inside `backing_size`, now with zero remaining references.
                 unsafe {
@@ -1485,6 +1498,25 @@ impl HostReservation {
             if !in_chunk {
                 state.dec_chunk_ext_ref(host_pa);
             }
+        }
+        #[cfg(target_os = "linux")]
+        if !punch_pas.is_empty() {
+            // Coalesce contiguous freed chunk-pool pages and punch holes in the
+            // `memfd` (`FALLOC_FL_PUNCH_HOLE`) so unmapped pages release `Shmem`
+            // RAM immediately instead of faulting/pinning zero pages.
+            punch_pas.sort_unstable();
+            let mut run_start = punch_pas[0];
+            let mut run_pages = 1u64;
+            for &pa in &punch_pas[1..] {
+                if pa == run_start + run_pages * PAGE_SIZE {
+                    run_pages += 1;
+                } else {
+                    self.decommit_physical(run_start, run_pages);
+                    run_start = pa;
+                    run_pages = 1;
+                }
+            }
+            self.decommit_physical(run_start, run_pages);
         }
     }
 
@@ -2173,6 +2205,229 @@ impl HostReservation {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (pa, pages_count);
+        }
+    }
+
+    /// Reads `[pa, pa + dst.len())` directly from the Linux `memfd` via
+    /// lock-free `pread(2)` so sparse/unwritten pages return zeros without
+    /// triggering `shmem_fault` (`SGP_CACHE`) physical RAM allocation.
+    #[cfg(target_os = "linux")]
+    fn pread_backing_exact(&self, pa: u64, dst: &mut [u8]) {
+        let mut done = 0usize;
+        while done < dst.len() {
+            let cur_pa = pa + done as u64;
+            let remaining = dst.len() - done;
+            let Ok(off) = libc::off_t::try_from(cur_pa) else {
+                dst[done..].fill(0);
+                return;
+            };
+            // SAFETY: `self.backing_fd` is a valid `memfd` and `dst[done..]`
+            // is a valid writable buffer of `remaining` bytes.
+            let rc = unsafe {
+                libc::pread(
+                    self.backing_fd,
+                    dst.as_mut_ptr().add(done).cast(),
+                    remaining,
+                    off,
+                )
+            };
+            match rc.cmp(&0) {
+                std::cmp::Ordering::Greater => {
+                    #[allow(clippy::cast_sign_loss)]
+                    {
+                        done += rc as usize;
+                    }
+                }
+                std::cmp::Ordering::Equal => {
+                    dst[done..].fill(0);
+                    return;
+                }
+                std::cmp::Ordering::Less => {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    // SAFETY: `[cur_pa, cur_pa + remaining)` is within `backing_size`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            self.backing_base.add(cur_pa as usize),
+                            dst.as_mut_ptr().add(done),
+                            remaining,
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Checks whether every byte in `[run_pa, run_pa + run_len)` is zero on
+    /// Linux without faulting sparse `memfd` holes into physical `Shmem` RAM.
+    ///
+    /// Uses `lseek(SEEK_DATA / SEEK_HOLE)` under `backing_seek_lock` (note that
+    /// Linux `shmem_seek_hole_data` treats both resident and swapped-out pages
+    /// as data and skips only truly unallocated zero holes), then releases the
+    /// lock before scanning each allocated sub-range.
+    #[cfg(target_os = "linux")]
+    fn is_backing_run_zero(&self, run_pa: u64, run_len: usize) -> bool {
+        if run_len == 0 {
+            return true;
+        }
+        let Some(run_end) = run_pa.checked_add(run_len as u64) else {
+            return false;
+        };
+        let mut pos = run_pa;
+        while pos < run_end {
+            let Ok(pos_off) = libc::off_t::try_from(pos) else {
+                // SAFETY: `[pos, run_end)` is committed in `backing_base`.
+                return unsafe {
+                    raw_slice_is_zero_atomic(
+                        self.backing_base.add(pos as usize),
+                        (run_end - pos) as usize,
+                    )
+                };
+            };
+            let span: Option<(u64, u64)> = {
+                let _seek_guard = self.backing_seek_lock.lock();
+                // SAFETY: `self.backing_fd` is a valid `memfd` and the lock
+                // serializes its file offset across threads.
+                let data_off = unsafe { libc::lseek(self.backing_fd, pos_off, libc::SEEK_DATA) };
+                if data_off < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::ENXIO) {
+                        return true;
+                    }
+                    None
+                } else {
+                    #[allow(clippy::cast_sign_loss)]
+                    let data_u64 = data_off as u64;
+                    if data_u64 >= run_end {
+                        return true;
+                    }
+                    // SAFETY: `data_off >= 0` is a valid data offset in `backing_fd`.
+                    let hole_off =
+                        unsafe { libc::lseek(self.backing_fd, data_off, libc::SEEK_HOLE) };
+                    if hole_off < 0 {
+                        None
+                    } else {
+                        #[allow(clippy::cast_sign_loss)]
+                        let hole_u64 = hole_off as u64;
+                        Some((data_u64.max(pos), hole_u64.min(run_end)))
+                    }
+                }
+            };
+            let Some((seg_start, seg_end)) = span else {
+                // SAFETY: `[pos, run_end)` lies inside `backing_base`.
+                return unsafe {
+                    raw_slice_is_zero_atomic(
+                        self.backing_base.add(pos as usize),
+                        (run_end - pos) as usize,
+                    )
+                };
+            };
+            if seg_end <= seg_start {
+                // SAFETY: `[pos, run_end)` lies inside `backing_base`.
+                return unsafe {
+                    raw_slice_is_zero_atomic(
+                        self.backing_base.add(pos as usize),
+                        (run_end - pos) as usize,
+                    )
+                };
+            }
+            // SAFETY: `[seg_start, seg_end)` is a live allocated data segment
+            // within `backing_base`.
+            if !unsafe {
+                raw_slice_is_zero_atomic(
+                    self.backing_base.add(seg_start as usize),
+                    (seg_end - seg_start) as usize,
+                )
+            } {
+                return false;
+            }
+            pos = seg_end;
+        }
+        true
+    }
+
+    /// Returns `true` if `[pa, pa + len)` contains any sparse hole in the Linux
+    /// `memfd` backing (always `false` on non-Linux Unix).
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(clippy::unused_self, clippy::missing_const_for_fn)
+    )]
+    fn backing_range_has_hole(&self, pa: u64, len: usize) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let Some(end) = pa.checked_add(len as u64) else {
+                return false;
+            };
+            if len == 0 || end > self.backing_size as u64 {
+                return false;
+            }
+            let Ok(off) = libc::off_t::try_from(pa) else {
+                return false;
+            };
+            let _seek_guard = self.backing_seek_lock.lock();
+            // SAFETY: `self.backing_fd` is a valid `memfd` and the lock
+            // serializes its file offset across threads.
+            let hole = unsafe { libc::lseek(self.backing_fd, off, libc::SEEK_HOLE) };
+            if hole < 0 {
+                return false;
+            }
+            #[allow(clippy::cast_sign_loss)]
+            {
+                (hole as u64) < end
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (pa, len);
+            false
+        }
+    }
+
+    /// Returns `true` if `[pa, pa + len)` contains at least one allocated data
+    /// byte in the Linux `memfd` backing (`false` when the entire range is an
+    /// untouched sparse hole). Returns `true` conservatively on error or on
+    /// non-Linux Unix.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(clippy::unused_self, clippy::missing_const_for_fn)
+    )]
+    fn backing_range_has_data(&self, pa: u64, len: usize) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            if len == 0 {
+                return false;
+            }
+            let Some(end) = pa.checked_add(len as u64) else {
+                return true;
+            };
+            if end > self.backing_size as u64 {
+                return true;
+            }
+            let Ok(off) = libc::off_t::try_from(pa) else {
+                return true;
+            };
+            let _seek_guard = self.backing_seek_lock.lock();
+            // SAFETY: `self.backing_fd` is a valid `memfd` and the lock
+            // serializes its file offset across threads.
+            let data_off = unsafe { libc::lseek(self.backing_fd, off, libc::SEEK_DATA) };
+            if data_off < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO) {
+                    return false;
+                }
+                return true;
+            }
+            #[allow(clippy::cast_sign_loss)]
+            {
+                (data_off as u64) < end
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (pa, len);
+            true
         }
     }
 }
@@ -3626,6 +3881,103 @@ impl HostReservation {
     }
 }
 
+#[cfg(windows)]
+impl HostReservation {
+    /// Sparse-hole check is only needed for Linux `memfd` (`MAP_SHARED`).
+    #[allow(clippy::unused_self)]
+    const fn backing_range_has_hole(&self, _pa: u64, _len: usize) -> bool {
+        false
+    }
+
+    /// Sparse-data check is only needed for Linux `memfd` (`MAP_SHARED`).
+    #[allow(clippy::unused_self)]
+    const fn backing_range_has_data(&self, _pa: u64, _len: usize) -> bool {
+        true
+    }
+}
+
+/// Fast 8-byte-word zero check over a host byte slice (exits immediately on
+/// the first non-zero word so non-zero multi-page writes pay negligible cost).
+#[cfg(target_os = "linux")]
+#[inline]
+fn slice_is_all_zero(src: &[u8]) -> bool {
+    let mut chunks = src.chunks_exact(8);
+    for chunk in chunks.by_ref() {
+        if u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]) != 0
+        {
+            return false;
+        }
+    }
+    chunks.remainder().iter().all(|&b| b == 0)
+}
+
+/// Lock-free atomic zero-scan over `[ptr, ptr + len)` in the unprotected
+/// linear DRAM backing view.
+///
+/// # Safety
+/// `[ptr, ptr + len)` must lie within a live mapped backing range.
+#[inline]
+unsafe fn raw_slice_is_zero_atomic(mut ptr: *const u8, mut len: usize) -> bool {
+    use std::sync::atomic::{AtomicU8, AtomicU64};
+    // Align `ptr` to 8 bytes via relaxed `AtomicU8` loads.
+    while len > 0 && ((ptr as usize) & 7) != 0 {
+        // SAFETY: `ptr` lies within a committed backing run.
+        let b = unsafe { (*ptr.cast::<AtomicU8>()).load(Ordering::Relaxed) };
+        if b != 0 {
+            return false;
+        }
+        // SAFETY: advancing within `[ptr, ptr + len)`.
+        ptr = unsafe { ptr.add(1) };
+        len -= 1;
+    }
+    // 64-byte unrolled relaxed `AtomicU64` scan (8 words / cache line).
+    while len >= 64 {
+        // SAFETY: `ptr` is 8-byte aligned with at least 64 committed bytes.
+        #[allow(clippy::cast_ptr_alignment)]
+        let p = ptr.cast::<AtomicU64>();
+        let w = unsafe {
+            (*p).load(Ordering::Relaxed)
+                | (*p.add(1)).load(Ordering::Relaxed)
+                | (*p.add(2)).load(Ordering::Relaxed)
+                | (*p.add(3)).load(Ordering::Relaxed)
+                | (*p.add(4)).load(Ordering::Relaxed)
+                | (*p.add(5)).load(Ordering::Relaxed)
+                | (*p.add(6)).load(Ordering::Relaxed)
+                | (*p.add(7)).load(Ordering::Relaxed)
+        };
+        if w != 0 {
+            return false;
+        }
+        // SAFETY: advancing within `[ptr, ptr + len)`.
+        ptr = unsafe { ptr.add(64) };
+        len -= 64;
+    }
+    while len >= 8 {
+        // SAFETY: `ptr` is 8-byte aligned with at least 8 committed bytes.
+        #[allow(clippy::cast_ptr_alignment)]
+        let w = unsafe { (*ptr.cast::<AtomicU64>()).load(Ordering::Relaxed) };
+        if w != 0 {
+            return false;
+        }
+        // SAFETY: advancing within `[ptr, ptr + len)`.
+        ptr = unsafe { ptr.add(8) };
+        len -= 8;
+    }
+    while len > 0 {
+        // SAFETY: `ptr` lies within a committed backing run.
+        let b = unsafe { (*ptr.cast::<AtomicU8>()).load(Ordering::Relaxed) };
+        if b != 0 {
+            return false;
+        }
+        // SAFETY: advancing within `[ptr, ptr + len)`.
+        ptr = unsafe { ptr.add(1) };
+        len -= 1;
+    }
+    true
+}
+
 impl HostReservation {
     /// Checks whether all pages covering `[va, va + len)` are mapped, returning
     /// `Ok(())` on the zero-allocation fast path or `Err(runs)` with contiguous
@@ -3677,6 +4029,36 @@ impl HostReservation {
     /// faults even on `PAGE_NOACCESS` pages; unmapped pages read as zeros.
     /// Completely lock-free and zero-allocation via `backing_table`.
     #[inline]
+    fn copy_backing_run(&self, run_pa: u64, dst: &mut [u8]) {
+        #[cfg(target_os = "linux")]
+        {
+            self.pread_backing_exact(run_pa, dst);
+        }
+        #[cfg(not(target_os = "linux"))]
+        // SAFETY: `[run_pa, run_pa + dst.len())` is committed in `backing_base`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.backing_base.add(run_pa as usize),
+                dst.as_mut_ptr(),
+                dst.len(),
+            );
+        }
+    }
+
+    #[inline]
+    fn check_backing_run_zero(&self, run_pa: u64, run_len: usize) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.is_backing_run_zero(run_pa, run_len)
+        }
+        #[cfg(not(target_os = "linux"))]
+        // SAFETY: `[run_pa, run_pa + run_len)` is committed in `backing_base`.
+        unsafe {
+            raw_slice_is_zero_atomic(self.backing_base.add(run_pa as usize), run_len)
+        }
+    }
+
+    #[inline]
     fn read_bytes_backing(&self, va: u64, buf: &mut [u8]) {
         let len = buf.len();
         if len == 0 {
@@ -3687,6 +4069,11 @@ impl HostReservation {
             if self.contains(va) {
                 let pa = self.backing_table.get_page((va >> 12) as usize);
                 if pa != UNMAPPED_PA {
+                    #[cfg(target_os = "linux")]
+                    if len == PAGE {
+                        self.pread_backing_exact(pa + page_off as u64, buf);
+                        return;
+                    }
                     // SAFETY: `[pa, pa + PAGE)` is committed in `backing_base`.
                     unsafe {
                         std::ptr::copy_nonoverlapping(
@@ -3717,14 +4104,7 @@ impl HostReservation {
             };
             if pa_page == UNMAPPED_PA {
                 if run_len != 0 {
-                    // SAFETY: `[run_pa, run_pa + run_len)` is committed in `backing_base`.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            self.backing_base.add(run_pa as usize),
-                            buf.as_mut_ptr().add(run_off),
-                            run_len,
-                        );
-                    }
+                    self.copy_backing_run(run_pa, &mut buf[run_off..run_off + run_len]);
                     run_len = 0;
                     run_pa = UNMAPPED_PA;
                 }
@@ -3738,14 +4118,7 @@ impl HostReservation {
                     run_len += chunk;
                 } else {
                     if run_len != 0 {
-                        // SAFETY: `[run_pa, run_pa + run_len)` is committed in `backing_base`.
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                self.backing_base.add(run_pa as usize),
-                                buf.as_mut_ptr().add(run_off),
-                                run_len,
-                            );
-                        }
+                        self.copy_backing_run(run_pa, &mut buf[run_off..run_off + run_len]);
                     }
                     run_off = off;
                     run_pa = pa;
@@ -3755,14 +4128,7 @@ impl HostReservation {
             off += chunk;
         }
         if run_len != 0 {
-            // SAFETY: `[run_pa, run_pa + run_len)` is committed in `backing_base`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    self.backing_base.add(run_pa as usize),
-                    buf.as_mut_ptr().add(run_off),
-                    run_len,
-                );
-            }
+            self.copy_backing_run(run_pa, &mut buf[run_off..run_off + run_len]);
         }
     }
 
@@ -3772,66 +4138,6 @@ impl HostReservation {
     /// count as zero, matching [`Self::read_bytes_backing`]).
     #[inline]
     fn is_range_zero_backing(&self, va: u64, len: usize) -> bool {
-        #[inline]
-        unsafe fn raw_slice_is_zero_atomic(mut ptr: *const u8, mut len: usize) -> bool {
-            use std::sync::atomic::{AtomicU8, AtomicU64};
-            // Align `ptr` to 8 bytes via relaxed `AtomicU8` loads.
-            while len > 0 && ((ptr as usize) & 7) != 0 {
-                // SAFETY: `ptr` lies within a committed backing run.
-                let b = unsafe { (*ptr.cast::<AtomicU8>()).load(Ordering::Relaxed) };
-                if b != 0 {
-                    return false;
-                }
-                // SAFETY: advancing within `[ptr, ptr + len)`.
-                ptr = unsafe { ptr.add(1) };
-                len -= 1;
-            }
-            // 64-byte unrolled relaxed `AtomicU64` scan (8 words / cache line).
-            while len >= 64 {
-                // SAFETY: `ptr` is 8-byte aligned with at least 64 committed bytes.
-                #[allow(clippy::cast_ptr_alignment)]
-                let p = ptr.cast::<AtomicU64>();
-                let w = unsafe {
-                    (*p).load(Ordering::Relaxed)
-                        | (*p.add(1)).load(Ordering::Relaxed)
-                        | (*p.add(2)).load(Ordering::Relaxed)
-                        | (*p.add(3)).load(Ordering::Relaxed)
-                        | (*p.add(4)).load(Ordering::Relaxed)
-                        | (*p.add(5)).load(Ordering::Relaxed)
-                        | (*p.add(6)).load(Ordering::Relaxed)
-                        | (*p.add(7)).load(Ordering::Relaxed)
-                };
-                if w != 0 {
-                    return false;
-                }
-                // SAFETY: advancing within `[ptr, ptr + len)`.
-                ptr = unsafe { ptr.add(64) };
-                len -= 64;
-            }
-            while len >= 8 {
-                // SAFETY: `ptr` is 8-byte aligned with at least 8 committed bytes.
-                #[allow(clippy::cast_ptr_alignment)]
-                let w = unsafe { (*ptr.cast::<AtomicU64>()).load(Ordering::Relaxed) };
-                if w != 0 {
-                    return false;
-                }
-                // SAFETY: advancing within `[ptr, ptr + len)`.
-                ptr = unsafe { ptr.add(8) };
-                len -= 8;
-            }
-            while len > 0 {
-                // SAFETY: `ptr` lies within a committed backing run.
-                let b = unsafe { (*ptr.cast::<AtomicU8>()).load(Ordering::Relaxed) };
-                if b != 0 {
-                    return false;
-                }
-                // SAFETY: advancing within `[ptr, ptr + len)`.
-                ptr = unsafe { ptr.add(1) };
-                len -= 1;
-            }
-            true
-        }
-
         if len == 0 {
             return true;
         }
@@ -3840,13 +4146,7 @@ impl HostReservation {
             if self.contains(va) {
                 let pa = self.backing_table.get_page((va >> 12) as usize);
                 if pa != UNMAPPED_PA {
-                    // SAFETY: `[pa, pa + PAGE)` is committed in `backing_base`.
-                    return unsafe {
-                        raw_slice_is_zero_atomic(
-                            self.backing_base.add((pa as usize) + page_off),
-                            len,
-                        )
-                    };
+                    return self.check_backing_run_zero(pa + page_off as u64, len);
                 }
             }
             return true;
@@ -3866,10 +4166,7 @@ impl HostReservation {
             };
             if pa_page == UNMAPPED_PA {
                 if run_len != 0 {
-                    // SAFETY: `[run_pa, run_pa + run_len)` is committed in `backing_base`.
-                    if !unsafe {
-                        raw_slice_is_zero_atomic(self.backing_base.add(run_pa as usize), run_len)
-                    } {
+                    if !self.check_backing_run_zero(run_pa, run_len) {
                         return false;
                     }
                     run_len = 0;
@@ -3880,16 +4177,8 @@ impl HostReservation {
                 if run_pa != UNMAPPED_PA && run_pa + run_len as u64 == pa {
                     run_len += chunk;
                 } else {
-                    if run_len != 0 {
-                        // SAFETY: `[run_pa, run_pa + run_len)` is committed in `backing_base`.
-                        if !unsafe {
-                            raw_slice_is_zero_atomic(
-                                self.backing_base.add(run_pa as usize),
-                                run_len,
-                            )
-                        } {
-                            return false;
-                        }
+                    if run_len != 0 && !self.check_backing_run_zero(run_pa, run_len) {
+                        return false;
                     }
                     run_pa = pa;
                     run_len = chunk;
@@ -3897,14 +4186,32 @@ impl HostReservation {
             }
             off += chunk;
         }
-        if run_len != 0 {
-            // SAFETY: `[run_pa, run_pa + run_len)` is committed in `backing_base`.
-            if !unsafe { raw_slice_is_zero_atomic(self.backing_base.add(run_pa as usize), run_len) }
-            {
-                return false;
-            }
+        run_len == 0 || self.check_backing_run_zero(run_pa, run_len)
+    }
+
+    /// Writes a contiguous backing run `src` into `[run_pa, run_pa + src.len())`
+    /// in `self.backing_base`.
+    ///
+    /// On Linux `memfd`, multi-page (`>= 16 KiB`) all-zero writes over untouched
+    /// sparse holes are skipped so GPU zero-writebacks and buffer clears do not
+    /// fault untouched holes into `Shmem`.
+    #[inline]
+    fn write_backing_run(&self, run_pa: u64, src: &[u8]) {
+        #[cfg(target_os = "linux")]
+        if src.len() >= 16 * 1024
+            && slice_is_all_zero(src)
+            && !self.backing_range_has_data(run_pa, src.len())
+        {
+            return;
         }
-        true
+        // SAFETY: `[run_pa, run_pa + src.len())` is committed in `backing_base`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src.as_ptr(),
+                self.backing_base.add(run_pa as usize),
+                src.len(),
+            );
+        }
     }
 
     /// Writes `data` at guest `va` through the unprotected backing RW view
@@ -3957,42 +4264,21 @@ impl HostReservation {
                     run_len += chunk;
                 } else {
                     if run_len != 0 {
-                        // SAFETY: `[run_pa, run_pa + run_len)` is committed in `backing_base`.
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                data.as_ptr().add(run_off),
-                                self.backing_base.add(run_pa as usize),
-                                run_len,
-                            );
-                        }
+                        self.write_backing_run(run_pa, &data[run_off..run_off + run_len]);
                     }
                     run_off = off;
                     run_pa = pa;
                     run_len = chunk;
                 }
             } else if run_len != 0 {
-                // SAFETY: `[run_pa, run_pa + run_len)` is committed in `backing_base`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        data.as_ptr().add(run_off),
-                        self.backing_base.add(run_pa as usize),
-                        run_len,
-                    );
-                }
+                self.write_backing_run(run_pa, &data[run_off..run_off + run_len]);
                 run_len = 0;
                 run_pa = UNMAPPED_PA;
             }
             off += chunk;
         }
         if run_len != 0 {
-            // SAFETY: `[run_pa, run_pa + run_len)` is committed in `backing_base`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    data.as_ptr().add(run_off),
-                    self.backing_base.add(run_pa as usize),
-                    run_len,
-                );
-            }
+            self.write_backing_run(run_pa, &data[run_off..run_off + run_len]);
         }
     }
 
@@ -4359,6 +4645,21 @@ impl GuestMemoryView {
     #[must_use]
     pub fn is_range_zero_backing(&self, va: u64, len: usize) -> bool {
         self.reservation.is_range_zero_backing(va, len)
+    }
+
+    /// Returns `true` when `[backing_pa, backing_pa + len)` contains at least
+    /// one sparse hole in the Linux `memfd` backing (always `false` elsewhere).
+    #[must_use]
+    pub fn backing_range_has_hole(&self, backing_pa: u64, len: usize) -> bool {
+        self.reservation.backing_range_has_hole(backing_pa, len)
+    }
+
+    /// Returns `true` when `[backing_pa, backing_pa + len)` contains at least
+    /// one allocated data byte in the Linux `memfd` backing (`false` when the
+    /// entire range is untouched sparse holes; always `true` elsewhere).
+    #[must_use]
+    pub fn backing_range_has_data(&self, backing_pa: u64, len: usize) -> bool {
+        self.reservation.backing_range_has_data(backing_pa, len)
     }
 
     /// Read `size` bytes at guest `va` through the unprotected physical backing
@@ -6831,6 +7132,89 @@ mod tests {
         // Clear the byte back to zero and verify all-zero again.
         view.write_backing(va + 2 * PAGE_SIZE + 4093, &[0]);
         assert!(view.is_range_zero_backing(va, (3 * PAGE_SIZE) as usize));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_backing_reads_and_zero_scans_do_not_allocate_memfd_holes() {
+        use super::{GuestMemoryView, KPageList};
+        use std::sync::Arc;
+
+        let mut space = HostMappedAddressSpace::new(4);
+        let va = (space.page_table().layout().alias_region_start + 0x40_0000) & !0xF_FFFF;
+        let pa = 0x8800_0000u64;
+        let pages = 4096u64; // 16 MiB
+        let byte_len = (pages * PAGE_SIZE) as usize;
+        let mut list = KPageList::new();
+        list.add_range(pa, pages);
+        space
+            .page_table_mut()
+            .map_physical_memory(va, pages * PAGE_SIZE, &list)
+            .expect("map 16 MiB");
+
+        let view = GuestMemoryView {
+            reservation: Arc::clone(&space.reservation),
+        };
+        let blocks_of = |fd: libc::c_int| -> i64 {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::fstat(fd, &raw mut st) }, 0);
+            st.st_blocks
+        };
+        let before = blocks_of(space.reservation.backing_fd);
+
+        // Reading, zero-scanning, zero-writing, and write-protecting
+        // (`mprotect(PROT_READ)`) 16 MiB of untouched sparse pages must
+        // allocate zero additional Shmem blocks on Linux.
+        assert!(view.backing_range_has_hole(pa, byte_len));
+        assert!(!view.backing_range_has_data(pa, byte_len));
+        assert!(view.is_range_zero_backing(va, byte_len));
+        let mut dst = vec![0xFFu8; byte_len];
+        view.read_backing(va, &mut dst);
+        assert!(dst.iter().all(|&b| b == 0));
+        view.write_backing(va, &vec![0u8; 65536]);
+        assert!(!view.backing_range_has_data(pa, byte_len));
+        let _ = view.reprotect(va, byte_len as u64, ryujinx_memory::MemoryPermission::READ);
+        let after_reprotect = blocks_of(space.reservation.backing_fd);
+        assert_eq!(
+            after_reprotect, before,
+            "mprotect(PROT_READ) on untouched memfd holes must allocate 0 Shmem blocks (before={before}, after={after_reprotect})"
+        );
+        let _ = view.reprotect(
+            va,
+            byte_len as u64,
+            ryujinx_memory::MemoryPermission::READ_WRITE,
+        );
+        let after_sparse = blocks_of(space.reservation.backing_fd);
+        assert_eq!(
+            after_sparse, before,
+            "sparse backing reads/zero-scans/zero-writes must not fault memfd holes into Shmem (before={before}, after={after_sparse})"
+        );
+
+        // Writing 1 page at +8 MiB must be detected accurately while leaving
+        // the rest of the 16 MiB range unallocated.
+        let mid_off = 8 * 1024 * 1024;
+        view.write_backing(va + mid_off as u64 + 17, &[0x7E]);
+        assert!(view.backing_range_has_data(pa, byte_len));
+        assert!(!view.backing_range_has_data(pa, mid_off));
+        assert!(!view.backing_range_has_data(
+            pa + mid_off as u64 + PAGE_SIZE,
+            mid_off - PAGE_SIZE as usize
+        ));
+        assert!(!view.is_range_zero_backing(va, byte_len));
+        assert!(view.is_range_zero_backing(va, mid_off));
+        assert!(view.is_range_zero_backing(
+            va + mid_off as u64 + PAGE_SIZE,
+            mid_off - PAGE_SIZE as usize
+        ));
+        view.read_backing(va, &mut dst);
+        assert_eq!(dst[mid_off + 17], 0x7E);
+        assert!(dst[..mid_off].iter().all(|&b| b == 0));
+        let after_one_page = blocks_of(space.reservation.backing_fd);
+        assert!(
+            after_one_page - before <= 64,
+            "expected <= 64 512B blocks after 1 written page, got {}",
+            after_one_page - before
+        );
     }
 
     #[test]

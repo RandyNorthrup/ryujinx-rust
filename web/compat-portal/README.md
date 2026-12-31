@@ -1,6 +1,6 @@
 # SwitchEmu Compatibility Database & Community Report Portal
 
-Full-stack Switch 1 & Switch 2 compatibility database and zero-account community report portal for **SwitchEmu (`ryujinx-rust`)**, deployed on Cloudflare Workers + D1 (`https://compat.switchemu.dev`).
+Full-stack Switch 1 & Switch 2 compatibility database and zero-account community report portal for **SwitchEmu**, deployed on Cloudflare Workers + D1 (`https://compat.switchemu.dev`).
 
 ## Architecture
 

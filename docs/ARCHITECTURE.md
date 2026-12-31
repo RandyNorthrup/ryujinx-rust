@@ -1,14 +1,14 @@
-# SwitchEmu (`ryujinx-rust`) Architecture & Roadmap
+# SwitchEmu Architecture & Roadmap
 
 ## Overview
 
-**SwitchEmu (`ryujinx-rust`)** is a modular, **31-crate** Rust workspace (the root `ryujinx` application crate plus 30 library/tooling crates under `crates/`, Rust Edition 2024, MSRV `1.91`) implementing the **Nintendo Switch (`NX` / Tegra X1 + Horizon OS)** and **Nintendo Switch 2 (`Ounce` / Tegra T239 + Ampere GPU)** hardware and software stack, paired with the edge-hosted compatibility portal (`web/compat-portal/`, deployed at `https://compat.switchemu.dev`). Every crate exposes explicit trait boundaries and strict static lints (`#![deny(warnings)]`, `clippy::pedantic`, `clippy::nursery`, `missing_docs`; `ryujinx-graphics-texture` relaxes pedantic/nursery/missing_docs for low-level swizzle tables).
+**SwitchEmu** is a modular, **31-crate** Rust workspace (the root application crate plus 30 library/tooling crates under `crates/`, Rust Edition 2024, MSRV `1.91`) implementing the **Nintendo Switch (`NX` / Tegra X1 + Horizon OS)** and **Nintendo Switch 2 (`Ounce` / Tegra T239 + Ampere GPU)** hardware and software stack, paired with the edge-hosted compatibility portal (`web/compat-portal/`, deployed at `https://compat.switchemu.dev`). Every crate exposes explicit trait boundaries and strict static lints (`#![deny(warnings)]`, `clippy::pedantic`, `clippy::nursery`, `missing_docs`; `ryujinx-graphics-texture` relaxes pedantic/nursery/missing_docs for low-level swizzle tables).
 
 ## Workspace Architecture
 
 ```mermaid
 flowchart TD
-    UI["ryujinx-rust binary (src/main.rs)\nCLI, iced 0.14 Desktop GUI, Switch 2 Big Picture Mode, winit Window, Crash/Compat Reporters"]
+    UI["switchemu binary (src/main.rs)\nCLI, iced 0.14 Desktop GUI, Switch 2 Big Picture Mode, winit Window, Crash/Compat Reporters"]
     PORTAL["Compatibility Portal (web/compat-portal)\nCloudflare Workers + D1 • compat.switchemu.dev"]
     HLE["ryujinx-hle\nBoot, Program Loader, SysmoduleExecutor, IPC Bridge, GSV Video, Cheats, GPU Executor"]
     HORIZON["ryujinx-horizon & ryujinx-horizon-common\n167 Registered HOS & Switch 2 Services (am, vi, gsv, switch2, hid, nvdrv, fsp-srv, audren, ssl, ldn), 7 Applets"]
@@ -60,8 +60,8 @@ flowchart TD
 
 ## External Interfaces
 
-1. **Command-Line Interface (`ryujinx-rust`)**: CLI flags documented via `ryujinx-rust --help` (including `--backend`, `--vsync-mode`, `--resolution-scale`, `--native-4k`, `--big-picture`, `--headless`, `--root-data-dir`, `--keys`, `--firmware`, `--update`, `--dlc`, `--verify-rom`, `--import-save`, `--inspect-save`, `--import-cheats`, `--export-dump`, `--upload-dump`, `--list-games`).
-2. **Configuration & Data Directory**: JSON `Config.json` + per-title overrides, save-data directories, PPTC/shader caches, crash dumps, and mods rooted under the configured data directory (`~/.config/Ryujinx` on Linux/macOS, `%APPDATA%\Ryujinx` on Windows).
+1. **Command-Line Interface (`switchemu`)**: CLI flags documented via `switchemu --help` (including `--backend`, `--vsync-mode`, `--resolution-scale`, `--native-4k`, `--big-picture`, `--headless`, `--root-data-dir`, `--keys`, `--firmware`, `--update`, `--dlc`, `--verify-rom`, `--import-save`, `--inspect-save`, `--import-cheats`, `--export-dump`, `--upload-dump`, `--list-games`).
+2. **Configuration & Data Directory**: JSON `Config.json` + per-title overrides, save-data directories, PPTC/shader caches, crash dumps, and mods rooted under the configured data directory (`~/.config/SwitchEmu` on Linux/macOS, `%APPDATA%\SwitchEmu` on Windows).
 3. **Host OS Boundaries**: Vulkan / OpenGL GPU drivers, `cpal` audio devices, `gilrs` HID controllers, optional BSD sockets / `rustls` TLS networking, optional user-triggered HTTPS report/dump uploads to `https://compat.switchemu.dev`, and user-provided local ROM/key/firmware files.
 4. **Rust Crate APIs**: Generated and checked in CI via `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`.
 
@@ -71,6 +71,5 @@ Detailed historical port phases live in [`PLANNING.md`](../PLANNING.md) and rele
 
 - **v0.1.0 – v0.2.2 (Shipped)**: Full AArch64/AArch32 two-tier Cranelift JIT, Vulkan GPL/EDS1/2 + OpenGL backends, `20,732/20,732` retail shader corpus, live 3D in-game stress harness, atomic Linux + Windows CI releases, 3-provider mirrors, and OpenSSF Best Practices `#18269`.
 - **v0.3.0 (Shipped)**: Full-stack Nintendo Switch 2 (`Ounce` / `.nup` / Ampere `SM_86` / MME2 / Mesh / `HMMA` / BDA / Sparse Textures), Switch 2 Big Picture Mode (`--big-picture`), live Compatibility Portal (`https://compat.switchemu.dev`), and Vulkan persistent descriptor cache overhaul (`115×` fewer allocations).
-- **v0.4.0 (Shipped)**: End-to-end Native 4K (`3840×2160`) pipeline & Switch 2 `120 Hz` pacing, *Kirby Air Riders* track-loading & shader-cache memory overhaul, *Pokémon Legends: Z-A* multi-range VB/IB/UBO geometry fix, dual-GPU (Intel Iris Xe + 4 GiB NVIDIA GTX 1650 Linux) optimizations (`VK_NV_viewport_array2`, Linux `.nup` disk temp cache, `31×` faster discrete `vk_bset`, deterministic GPU teardown), zero-advisory dependency refresh (`utc_time.rs` replacing `chrono`), and SSH-signed releases.
-- **v0.5.0 (Current Stable Release)**: 4-wave dual-PC performance overhaul, hardware-aware `--auto-tune`, and per-refresh-rate (`30/60/120/144 Hz`) quality-tier benchmarks on `compat.switchemu.dev`.
-- **Nightly Channel & Post-v0.5.0 Roadmap (In Progress)**: Rolling CI-verified pre-release builds published automatically from `main` to the `nightly` branch and `nightly` GitHub Pre-Release (`.github/workflows/nightly.yml`) for Linux, Windows, and macOS (MoltenVK) while pushing all 17 Switch 2 + Switch 1 titles past the steady ≥ 30 FPS floor and onward toward 4K 120 FPS (tracked in GitHub Issues `#17`–`#22`).
+- **v0.4.0 (Current Release)**: End-to-end Native 4K (`3840×2160`) pipeline & Switch 2 `120 Hz` pacing, *Kirby Air Riders* track-loading & shader-cache memory overhaul, *Pokémon Legends: Z-A* multi-range VB/IB/UBO geometry fix, dual-GPU (Intel Iris Xe + 4 GiB NVIDIA GTX 1650 Linux) optimizations (`VK_NV_viewport_array2`, Linux `.nup` disk temp cache, `31×` faster discrete `vk_bset`, deterministic GPU teardown), zero-advisory dependency refresh (`utc_time.rs` replacing `chrono`), and SSH-signed releases.
+- **Post-v0.4.0 (In Progress)**: Closing remaining native-4K performance gaps across heavy Switch 1 & Switch 2 titles on both integrated and discrete GPUs, expanding automated unit-test coverage toward OpenSSF Silver `80%`, macOS MoltenVK parity, and deeper end-to-end title verification across the Switch 1 & Switch 2 libraries.

@@ -103,9 +103,13 @@ const PARALLEL_SLAB_IMPORT_MIN: usize = 4;
 /// (`MmProbeAndLockPages` / `vkAllocateMemory`) on 4 GiB GPUs.
 #[cfg(windows)]
 const PARALLEL_SLAB_IMPORT_MAX_WORKERS: usize = 2;
-/// Upper bound on concurrent slab-import workers on non-Windows hosts where
-/// host-pointer imports avoid WDDM page-pinning serialization.
-#[cfg(not(windows))]
+/// Upper bound on concurrent slab-import workers on Linux to bound concurrent
+/// NVIDIA `pin_user_pages(FOLL_WRITE)` bursts during cold init.
+#[cfg(target_os = "linux")]
+const PARALLEL_SLAB_IMPORT_MAX_WORKERS: usize = 4;
+/// Upper bound on concurrent slab-import workers on other non-Windows hosts
+/// where host-pointer imports avoid WDDM page-pinning serialization.
+#[cfg(all(not(windows), not(target_os = "linux")))]
 const PARALLEL_SLAB_IMPORT_MAX_WORKERS: usize = 6;
 
 /// Entries in the Level-1 directory (top 14 bits of 40-bit GPU VA, 64 MiB per slot).
@@ -115,19 +119,25 @@ const L1_ENTRIES: usize = 1 << 14;
 /// Byte size of one L1 or L2 table buffer (`16,384 * 8 = 128 KiB`).
 const TABLE_BYTES: i32 = (L1_ENTRIES * 8) as i32;
 /// Granularity of zero-copy `VK_EXT_external_memory_host` DRAM slabs:
-/// 4 MiB on Windows so WDDM `MmProbeAndLockPages` does not pin huge untouched
-/// surrounding regions for sparse Switch 2 allocations, 32 MiB on Linux where
-/// host-pointer imports avoid WDDM pinning and larger slabs halve cold and
-/// remap `vkAllocateMemory` ioctl overhead, and 16 MiB on other non-Windows
-/// hosts.
-#[cfg(windows)]
+/// - 4 MiB on Windows so WDDM `MmProbeAndLockPages` does not pin huge
+///   untouched surrounding regions for sparse Switch 2 allocations;
+/// - 4 MiB on Linux because NVIDIA `VK_EXT_external_memory_host` calls
+///   `pin_user_pages(FOLL_WRITE)`, which faults and pins every page of each
+///   imported slab into non-swappable `Shmem`;
+/// - 16 MiB on other non-Windows hosts.
+#[cfg(any(windows, target_os = "linux"))]
 const HOST_SLAB_BYTES: usize = 4 * 1024 * 1024;
-/// Granularity of zero-copy `VK_EXT_external_memory_host` DRAM slabs on Linux (32 MiB).
-#[cfg(target_os = "linux")]
-const HOST_SLAB_BYTES: usize = 32 * 1024 * 1024;
 /// Granularity of zero-copy `VK_EXT_external_memory_host` DRAM slabs on other non-Windows hosts (16 MiB).
 #[cfg(all(not(windows), not(target_os = "linux")))]
 const HOST_SLAB_BYTES: usize = 16 * 1024 * 1024;
+/// Linux `MemAvailable` safety floor (2.5 GiB) below which even 100%-all-hole
+/// `Pitch` slabs are skipped instead of pinned into `Shmem`.
+#[cfg(target_os = "linux")]
+const LINUX_HOLE_SKIP_PITCH_MEM_FLOOR_BYTES: u64 = 2560 * 1024 * 1024;
+/// Linux `MemAvailable` hard safety floor (1.5 GiB) below which any slab
+/// containing sparse holes is refused before `create_buffer_from_host_memory`.
+#[cfg(target_os = "linux")]
+const LINUX_SPARSE_SLAB_HARD_MEM_FLOOR_BYTES: u64 = 1536 * 1024 * 1024;
 /// Maximum size of one fallback auto-created backing chunk when host import is unavailable.
 const AUTO_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
 /// Safety ceiling on fallback auto-created backing bytes when host import is unavailable (1 GiB).
@@ -239,6 +249,10 @@ struct L2Table {
     /// Whether buffers were overlaid over any of `host_entries` since those were built, so
     /// that some of `used_slabs` may not be needed anymore.
     hides_slabs: bool,
+    /// Write-watch tracking handles over skipped 100%-all-hole Linux slabs in
+    /// this L0 slot so guest CPU writes lazily wake up and import the slab.
+    #[cfg(target_os = "linux")]
+    hole_watch_handles: Vec<ryujinx_memory::tracking::RegionHandle>,
 }
 
 /// A buffer whose address is in an [`L2Table`].
@@ -449,6 +463,16 @@ pub struct BdaPageTable {
     /// Whether a `writes_raw == true` sync has occurred on a non-zero frame since
     /// creation or [`Self::dispose`].
     has_seen_writes_raw: bool,
+    /// Monotonic generation bumped when any skipped all-hole Linux slab
+    /// observes a CPU write.
+    #[cfg(target_os = "linux")]
+    hole_slab_dirty_gen: Arc<std::sync::atomic::AtomicU64>,
+    /// Last processed [`Self::hole_slab_dirty_gen`] value.
+    #[cfg(target_os = "linux")]
+    last_hole_slab_dirty_gen: u64,
+    /// L0 slots woken by write-watch callbacks on skipped all-hole Linux slabs.
+    #[cfg(target_os = "linux")]
+    dirty_hole_l0s: Arc<parking_lot::Mutex<Vec<usize>>>,
     /// Records whether the most recent `sync` bumped `BDA_UNOVERLAID_GEN_BY_MM`.
     #[cfg(test)]
     last_sync_bumped_unoverlaid_gen: bool,
@@ -512,6 +536,12 @@ impl BdaPageTable {
             is_promote_prune_owed: false,
             last_writes_raw_frame: 0,
             has_seen_writes_raw: false,
+            #[cfg(target_os = "linux")]
+            hole_slab_dirty_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(target_os = "linux")]
+            last_hole_slab_dirty_gen: 0,
+            #[cfg(target_os = "linux")]
+            dirty_hole_l0s: Arc::new(parking_lot::Mutex::new(Vec::new())),
             #[cfg(test)]
             last_sync_bumped_unoverlaid_gen: false,
         }
@@ -642,6 +672,15 @@ impl BdaPageTable {
         // are still overlaid immediately via `overlay_policy.needs_overlay(buf)`.
         let promote_for_write = writes_raw && self.has_unoverlaid_buffers;
         let prune_slabs = self.is_slab_prune_due(cur_frame, promote_for_write);
+        #[cfg(target_os = "linux")]
+        let (cur_hole_dirty_gen, hole_slabs_dirty) = {
+            let g = self
+                .hole_slab_dirty_gen
+                .load(std::sync::atomic::Ordering::Acquire);
+            (g, g != self.last_hole_slab_dirty_gen)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let hole_slabs_dirty = false;
         #[cfg(test)]
         {
             self.last_sync_bumped_unoverlaid_gen = false;
@@ -653,8 +692,17 @@ impl BdaPageTable {
             || prune_slabs
             || self.overlay_queue.has_pending()
             || promote_for_write
+            || hole_slabs_dirty
         {
             let t0 = std::time::Instant::now();
+            #[cfg(target_os = "linux")]
+            let was_initialized = self.initialized;
+            #[cfg(target_os = "linux")]
+            let avail_mem_bytes = ryujinx_common::system_interop::available_physical_memory_bytes();
+            #[cfg(target_os = "linux")]
+            let mut cold_candidate_slabs: HashSet<usize> = HashSet::new();
+            #[cfg(target_os = "linux")]
+            let mut cold_skipped_slabs: HashSet<usize> = HashSet::new();
             // Before looking at any buffer: those that diverge from now on may have been
             // left out already, and are up to the next sync.
             let diverged = self.overlay_queue.take();
@@ -673,37 +721,88 @@ impl BdaPageTable {
                     }
                 }
             }
+            #[cfg(target_os = "linux")]
+            if hole_slabs_dirty {
+                self.last_hole_slab_dirty_gen = cur_hole_dirty_gen;
+                let mut woken = self.dirty_hole_l0s.lock();
+                for l0 in woken.drain(..) {
+                    if self.l2_tables.contains_key(&l0) && !dirty_l0.contains(&l0) {
+                        dirty_l0.push(l0);
+                    }
+                }
+                dirty_l0.sort_unstable();
+            }
 
-            // Probe zero-copy `VK_EXT_external_memory_host` once on the first mapped page.
+            // Probe zero-copy `VK_EXT_external_memory_host` once on the first
+            // eligible non-skipped mapped page.
+            #[cfg(target_os = "linux")]
+            let mut probe_skipped_all_hole = false;
             if let Some((backing_base, backing_size)) = host_backing {
                 if !self.host_import_checked {
                     'probe: for &l0 in &dirty_l0 {
-                        let mut first_cpu = 0u64;
-                        memory_manager.for_each_mapped_run_in_l0(l0, |_, cpu_va, size, _| {
-                            if first_cpu == 0 && cpu_va != 0 && size > 0 {
-                                first_cpu = cpu_va;
+                        let mut probe_slab: Option<usize> = None;
+                        memory_manager.for_each_mapped_run_in_l0(
+                            l0,
+                            |_, cpu_va, size, kind_raw| {
+                                if probe_slab.is_some()
+                                    || cpu_va == 0
+                                    || size == 0
+                                    || !is_bda_eligible_kind(kind_raw)
+                                {
+                                    return;
+                                }
+                                let mut off = 0u64;
+                                while off < size {
+                                    let cva = cpu_va.wrapping_add(off);
+                                    if let Some(dram_pa) = phys.translate_to_backing_pa(cva) {
+                                        let slab_idx = (dram_pa as usize) / HOST_SLAB_BYTES;
+                                        #[cfg(target_os = "linux")]
+                                        if should_skip_linux_all_hole_slab(
+                                            phys,
+                                            backing_size,
+                                            slab_idx,
+                                            kind_raw,
+                                            avail_mem_bytes,
+                                        ) {
+                                            probe_skipped_all_hole = true;
+                                            let rem_in_slab = (HOST_SLAB_BYTES as u64)
+                                                - (dram_pa % (HOST_SLAB_BYTES as u64));
+                                            off = off.saturating_add(rem_in_slab.max(PAGE_SIZE));
+                                            continue;
+                                        }
+                                        probe_slab = Some(slab_idx);
+                                        return;
+                                    }
+                                    off = off.saturating_add(PAGE_SIZE);
+                                }
+                            },
+                        );
+                        if let Some(slab_idx) = probe_slab {
+                            #[cfg(target_os = "linux")]
+                            if !was_initialized {
+                                cold_candidate_slabs.insert(slab_idx);
                             }
-                        });
-                        if first_cpu != 0 {
-                            if let Some(dram_pa) = phys.translate_to_backing_pa(first_cpu) {
-                                let slab_idx = (dram_pa as usize) / HOST_SLAB_BYTES;
-                                let _ = ensure_host_slab(
-                                    renderer,
-                                    phys,
-                                    backing_base,
-                                    backing_size,
-                                    &mut self.host_slabs,
-                                    &mut self.host_import_checked,
-                                    &mut self.host_import_supported,
-                                    slab_idx,
-                                );
-                                break 'probe;
-                            }
+                            let _ = ensure_host_slab(
+                                renderer,
+                                phys,
+                                backing_base,
+                                backing_size,
+                                &mut self.host_slabs,
+                                &mut self.host_import_checked,
+                                &mut self.host_import_supported,
+                                slab_idx,
+                            );
+                            break 'probe;
                         }
                     }
                 }
             }
 
+            #[cfg(target_os = "linux")]
+            let mut use_zero_copy = (self.host_import_supported
+                || (!self.host_import_checked && probe_skipped_all_hole))
+                && host_backing.is_some();
+            #[cfg(not(target_os = "linux"))]
             let mut use_zero_copy = self.host_import_supported && host_backing.is_some();
 
             // Tables have no host slab addresses for pages that were overlaid when they were
@@ -850,6 +949,8 @@ impl BdaPageTable {
                         unoverlaid_ranges: Vec::new(),
                         unoverlaid_overflow: false,
                         hides_slabs: false,
+                        #[cfg(target_os = "linux")]
+                        hole_watch_handles: Vec::new(),
                     }
                 });
                 let prev_min_pa = table.min_pa;
@@ -886,6 +987,20 @@ impl BdaPageTable {
                         large_bl_slice,
                         overlay_policy,
                         &mut self.scratch_buffers,
+                        #[cfg(target_os = "linux")]
+                        avail_mem_bytes,
+                        #[cfg(target_os = "linux")]
+                        if was_initialized {
+                            None
+                        } else {
+                            Some(&mut cold_candidate_slabs)
+                        },
+                        #[cfg(target_os = "linux")]
+                        if was_initialized {
+                            None
+                        } else {
+                            Some(&mut cold_skipped_slabs)
+                        },
                     );
                     if missing_slabs.len() >= PARALLEL_SLAB_IMPORT_MIN {
                         ensure_host_slabs_parallel(
@@ -906,7 +1021,16 @@ impl BdaPageTable {
             // determined host-pointer import is unsupported; auto-back unbacked
             // runs before Step 1c so no mapped page is left with a null L2 entry.
             let prev_use_zero_copy = use_zero_copy;
-            use_zero_copy = self.host_import_supported && host_backing.is_some();
+            #[cfg(target_os = "linux")]
+            {
+                use_zero_copy = (self.host_import_supported
+                    || (!self.host_import_checked && probe_skipped_all_hole))
+                    && host_backing.is_some();
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                use_zero_copy = self.host_import_supported && host_backing.is_some();
+            }
             if prev_use_zero_copy && !use_zero_copy && self.auto_backed_bytes < AUTO_TOTAL_CAP_BYTES
             {
                 for &(l0, _) in &active_dirty_l0 {
@@ -962,6 +1086,12 @@ impl BdaPageTable {
                 // Populate `table.host_entries` for non-texture, non-overlaid pages.
                 table.host_entries.fill(0);
                 table.used_slabs.clear();
+                #[cfg(target_os = "linux")]
+                table.hole_watch_handles.clear();
+                #[cfg(target_os = "linux")]
+                let mut skipped_hole_ranges: Vec<(u64, u64)> = Vec::new();
+                #[cfg(target_os = "linux")]
+                let mut skipped_pa_ranges: Vec<(u64, u64)> = Vec::new();
                 let mut failed_slab_gaps: Vec<(u64, u64)> = Vec::new();
                 if let Some((backing_base, backing_size)) = host_backing.filter(|_| use_zero_copy) {
                     let large_bl_slice: &[(u64, u64)] = large_bl_ranges
@@ -969,7 +1099,8 @@ impl BdaPageTable {
                             collect_large_bl.take().map_or_else(Vec::new, |f| f())
                         })
                         .as_slice();
-                    let mut cached_slab: (usize, u64) = (usize::MAX, 0);
+                    let mut cached_slab: (usize, u8, CachedSlabState) =
+                        (usize::MAX, u8::MAX, CachedSlabState::Failed);
                     let mut slab_seen_last = usize::MAX;
                     for &(va_start, cpu_va_start, len, kind_raw) in &table.runs {
                         if !is_bda_eligible_kind(kind_raw)
@@ -1010,44 +1141,115 @@ impl BdaPageTable {
                                 continue;
                             };
                             let slab_idx = (dram_pa as usize) / HOST_SLAB_BYTES;
-                            let slab_bda = if slab_idx == cached_slab.0 {
-                                cached_slab.1
+                            let slab_state = if slab_idx == cached_slab.0
+                                && kind_raw == cached_slab.1
+                            {
+                                cached_slab.2
                             } else {
-                                let bda = ensure_host_slab(
-                                    renderer,
-                                    phys,
-                                    backing_base,
-                                    backing_size,
-                                    &mut self.host_slabs,
-                                    &mut self.host_import_checked,
-                                    &mut self.host_import_supported,
-                                    slab_idx,
-                                )
-                                .unwrap_or(0);
-                                cached_slab = (slab_idx, bda);
-                                bda
-                            };
-                            if slab_bda != 0 {
-                                if slab_idx != slab_seen_last {
-                                    if !table.used_slabs.contains(&slab_idx) {
-                                        table.used_slabs.push(slab_idx);
+                                let state = if let Some(&(_, bda)) = self.host_slabs.get(&slab_idx)
+                                {
+                                    CachedSlabState::Imported(bda)
+                                } else {
+                                    #[cfg(target_os = "linux")]
+                                    let skip_hole = should_skip_linux_all_hole_slab(
+                                        phys,
+                                        backing_size,
+                                        slab_idx,
+                                        kind_raw,
+                                        avail_mem_bytes,
+                                    );
+                                    #[cfg(not(target_os = "linux"))]
+                                    let skip_hole = false;
+                                    #[cfg(target_os = "linux")]
+                                    if !was_initialized {
+                                        cold_candidate_slabs.insert(slab_idx);
                                     }
-                                    slab_seen_last = slab_idx;
+                                    if skip_hole {
+                                        #[cfg(target_os = "linux")]
+                                        {
+                                            if !was_initialized {
+                                                cold_skipped_slabs.insert(slab_idx);
+                                            }
+                                            CachedSlabState::SkippedAllHole
+                                        }
+                                        #[cfg(not(target_os = "linux"))]
+                                        {
+                                            unreachable!()
+                                        }
+                                    } else {
+                                        match ensure_host_slab(
+                                            renderer,
+                                            phys,
+                                            backing_base,
+                                            backing_size,
+                                            &mut self.host_slabs,
+                                            &mut self.host_import_checked,
+                                            &mut self.host_import_supported,
+                                            slab_idx,
+                                        ) {
+                                            Some(bda) if bda != 0 => CachedSlabState::Imported(bda),
+                                            _ => CachedSlabState::Failed,
+                                        }
+                                    }
+                                };
+                                cached_slab = (slab_idx, kind_raw, state);
+                                state
+                            };
+                            match slab_state {
+                                CachedSlabState::Imported(slab_bda) => {
+                                    if slab_idx != slab_seen_last {
+                                        if !table.used_slabs.contains(&slab_idx) {
+                                            table.used_slabs.push(slab_idx);
+                                        }
+                                        slab_seen_last = slab_idx;
+                                    }
+                                    let in_slab = dram_pa - ((slab_idx * HOST_SLAB_BYTES) as u64);
+                                    let addr = slab_bda.wrapping_add(in_slab);
+                                    table.host_entries[idx] = addr;
+                                    self.scratch_l2[idx] = addr;
                                 }
-                                let in_slab = dram_pa - ((slab_idx * HOST_SLAB_BYTES) as u64);
-                                let addr = slab_bda.wrapping_add(in_slab);
-                                table.host_entries[idx] = addr;
-                                self.scratch_l2[idx] = addr;
-                            } else {
-                                let page_end = cva.saturating_add(PAGE_SIZE);
-                                match failed_slab_gaps.last_mut() {
-                                    Some(last) if last.1 == cva => last.1 = page_end,
-                                    _ => failed_slab_gaps.push((cva, page_end)),
+                                #[cfg(target_os = "linux")]
+                                CachedSlabState::SkippedAllHole => {
+                                    let page_end = cva.saturating_add(PAGE_SIZE);
+                                    match skipped_hole_ranges.last_mut() {
+                                        Some(last) if last.1 == cva => last.1 = page_end,
+                                        _ => skipped_hole_ranges.push((cva, page_end)),
+                                    }
+                                    if let Some(slab_off) = slab_idx.checked_mul(HOST_SLAB_BYTES) {
+                                        if slab_off < backing_size {
+                                            let slab_len =
+                                                (backing_size - slab_off).min(HOST_SLAB_BYTES);
+                                            let pa_s = slab_off as u64;
+                                            let pa_e = pa_s.saturating_add(slab_len as u64);
+                                            if skipped_pa_ranges.last() != Some(&(pa_s, pa_e)) {
+                                                skipped_pa_ranges.push((pa_s, pa_e));
+                                            }
+                                        }
+                                    }
+                                }
+                                CachedSlabState::Failed => {
+                                    let page_end = cva.saturating_add(PAGE_SIZE);
+                                    match failed_slab_gaps.last_mut() {
+                                        Some(last) if last.1 == cva => last.1 = page_end,
+                                        _ => failed_slab_gaps.push((cva, page_end)),
+                                    }
                                 }
                             }
                             p += 1;
                         }
                     }
+                }
+                #[cfg(target_os = "linux")]
+                if !skipped_hole_ranges.is_empty() {
+                    arm_hole_write_watches(
+                        phys,
+                        l0,
+                        &mut skipped_hole_ranges,
+                        &mut skipped_pa_ranges,
+                        &self.hole_slab_dirty_gen,
+                        &self.dirty_hole_l0s,
+                        &mut table.hole_watch_handles,
+                    );
                 }
                 // If any individual host slab failed to import transiently while
                 // zero-copy remains active, back only its unbacked PA gaps via
@@ -1447,6 +1649,25 @@ impl BdaPageTable {
                 });
             }
 
+            #[cfg(target_os = "linux")]
+            if !was_initialized && bda_diag_stats_enabled() {
+                cold_skipped_slabs.retain(|slab_idx| !self.host_slabs.contains_key(slab_idx));
+                let imported = self.host_slabs.len();
+                let skipped_all_hole = cold_skipped_slabs.len();
+                let candidates = cold_candidate_slabs.len().max(imported + skipped_all_hole);
+                let watched_ranges: usize = self
+                    .l2_tables
+                    .values()
+                    .map(|t| t.hole_watch_handles.len())
+                    .sum();
+                let mem_avail_mib =
+                    ryujinx_common::system_interop::available_physical_memory_bytes()
+                        / (1024 * 1024);
+                eprintln!(
+                    "[diag-bda-slabs] candidates={candidates} imported={imported} skipped_all_hole={skipped_all_hole} watched_ranges={watched_ranges} mem_avail_mib={mem_avail_mib}"
+                );
+            }
+
             static GTS_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *GTS_TRACE.get_or_init(|| std::env::var_os("RYUJINX_GTS_TRACE").is_some()) {
                 static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1573,6 +1794,13 @@ impl BdaPageTable {
         self.is_promote_prune_owed = false;
         self.last_writes_raw_frame = 0;
         self.has_seen_writes_raw = false;
+        #[cfg(target_os = "linux")]
+        {
+            self.dirty_hole_l0s.lock().clear();
+            self.last_hole_slab_dirty_gen = self
+                .hole_slab_dirty_gen
+                .load(std::sync::atomic::Ordering::Acquire);
+        }
         self.initialized = false;
         #[cfg(test)]
         {
@@ -2196,6 +2424,122 @@ fn upload_l2_diff<R: Renderer>(
     renderer.set_buffer_data(table.handle, (min_d * 8) as i32, as_u8_slice(slice));
 }
 
+/// Per-slab resolution state cached across contiguous pages in Step 1c.
+#[derive(Clone, Copy)]
+enum CachedSlabState {
+    Imported(u64),
+    #[cfg(target_os = "linux")]
+    SkippedAllHole,
+    Failed,
+}
+
+/// Returns `true` on Linux when `slab_idx` is 100% unallocated sparse holes
+/// (`!backing_range_has_data`) and should be skipped instead of pinned into
+/// `Shmem` (`kind_raw != Pitch` or `MemAvailable < 2.5 GiB`).
+#[cfg(target_os = "linux")]
+#[inline]
+fn should_skip_linux_all_hole_slab(
+    phys: &dyn PhysicalMemoryOps,
+    backing_size: usize,
+    slab_idx: usize,
+    kind_raw: u8,
+    avail_mem_bytes: u64,
+) -> bool {
+    let skip_eligible = kind_raw != PteKind::Pitch as u8
+        || (avail_mem_bytes > 0 && avail_mem_bytes < LINUX_HOLE_SKIP_PITCH_MEM_FLOOR_BYTES);
+    if !skip_eligible {
+        return false;
+    }
+    let Some(slab_off) = slab_idx.checked_mul(HOST_SLAB_BYTES) else {
+        return false;
+    };
+    if slab_off >= backing_size {
+        return false;
+    }
+    let slab_len = (backing_size - slab_off).min(HOST_SLAB_BYTES);
+    !phys.backing_range_has_data(slab_off as u64, slab_len)
+}
+
+/// Returns `true` on Linux when `[slab_off, slab_off + slab_len)` contains any
+/// sparse hole and live host `MemAvailable` is below the 1.5 GiB hard safety floor.
+#[cfg(target_os = "linux")]
+#[inline]
+fn linux_sparse_slab_mem_blocked(
+    phys: &dyn PhysicalMemoryOps,
+    slab_off: usize,
+    slab_len: usize,
+) -> bool {
+    if !phys.backing_range_has_hole(slab_off as u64, slab_len) {
+        return false;
+    }
+    let avail = ryujinx_common::system_interop::available_physical_memory_bytes();
+    avail > 0 && avail < LINUX_SPARSE_SLAB_HARD_MEM_FLOOR_BYTES
+}
+
+/// Registers write-only `MemoryTracking` handles over skipped 100%-all-hole
+/// Linux ranges in `l0` so guest CPU writes lazily wake up `BdaPageTable::sync`
+/// to import only the newly populated slab(s).
+#[cfg(target_os = "linux")]
+fn arm_hole_write_watches(
+    phys: &dyn PhysicalMemoryOps,
+    l0: usize,
+    skipped_hole_ranges: &mut Vec<(u64, u64)>,
+    skipped_pa_ranges: &mut Vec<(u64, u64)>,
+    hole_slab_dirty_gen: &Arc<std::sync::atomic::AtomicU64>,
+    dirty_hole_l0s: &Arc<parking_lot::Mutex<Vec<usize>>>,
+    out_handles: &mut Vec<ryujinx_memory::tracking::RegionHandle>,
+) {
+    out_handles.clear();
+    if skipped_hole_ranges.is_empty() {
+        return;
+    }
+    merge_ranges(skipped_hole_ranges);
+    for &(start, end) in skipped_hole_ranges.iter() {
+        let len = end.saturating_sub(start);
+        if len == 0 {
+            continue;
+        }
+        if let Some(handle) = phys.begin_hole_write_tracking(start, len) {
+            let dirty_gen = Arc::clone(hole_slab_dirty_gen);
+            let dirty_l0s = Arc::clone(dirty_hole_l0s);
+            let fired = std::sync::atomic::AtomicBool::new(false);
+            handle.register_dirty_event(Box::new(move || {
+                if !fired.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    {
+                        let mut list = dirty_l0s.lock();
+                        if !list.contains(&l0) {
+                            list.push(l0);
+                        }
+                    }
+                    dirty_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
+            }));
+            handle.reprotect(false);
+            out_handles.push(handle);
+        }
+    }
+    // Close the TOCTOU window between `backing_range_has_data == false` and
+    // `handle.reprotect(false)` (`mprotect(PROT_READ)`): if a guest CPU write
+    // populated a skipped slab before the write-watch armed, wake `l0` on the
+    // next sync.
+    if !out_handles.is_empty() && !skipped_pa_ranges.is_empty() {
+        merge_ranges(skipped_pa_ranges);
+        let raced = skipped_pa_ranges.iter().any(|&(pa_start, pa_end)| {
+            let pa_len = usize::try_from(pa_end.saturating_sub(pa_start)).unwrap_or(0);
+            pa_len > 0 && phys.backing_range_has_data(pa_start, pa_len)
+        });
+        if raced {
+            {
+                let mut list = dirty_hole_l0s.lock();
+                if !list.contains(&l0) {
+                    list.push(l0);
+                }
+            }
+            hole_slab_dirty_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 /// Outcome of importing a single DRAM slab on a worker thread.
 #[derive(Clone, Copy)]
 enum SlabImportOutcome {
@@ -2279,6 +2623,9 @@ fn collect_missing_host_slabs(
     large_bl_slice: &[(u64, u64)],
     overlay_policy: WritesRawOverlayPolicy,
     scratch_buffers: &mut Vec<Arc<Buffer>>,
+    #[cfg(target_os = "linux")] avail_mem_bytes: u64,
+    #[cfg(target_os = "linux")] mut cold_candidates: Option<&mut HashSet<usize>>,
+    #[cfg(target_os = "linux")] mut cold_skipped: Option<&mut HashSet<usize>>,
 ) -> Vec<usize> {
     let mut missing: Vec<usize> = Vec::new();
     let mut overlaid_pa: Vec<(u64, u64)> = Vec::new();
@@ -2293,12 +2640,12 @@ fn collect_missing_host_slabs(
             scratch_buffers,
             &mut overlaid_pa,
         );
-        let mut last_slab = usize::MAX;
         for &(_, cpu_va_start, len, kind_raw) in &table.runs {
             if !is_bda_eligible_kind(kind_raw) || cpu_va_start == 0 || !phys.is_mapped(cpu_va_start)
             {
                 continue;
             }
+            let mut last_slab = usize::MAX;
             let pages = (len >> 12) as usize;
             let run_end_cva = cpu_va_start.saturating_add(len);
             let mut bl_idx = large_bl_slice.partition_point(|&(_, e)| e <= cpu_va_start);
@@ -2337,6 +2684,25 @@ fn collect_missing_host_slabs(
                                 .checked_mul(HOST_SLAB_BYTES)
                                 .is_some_and(|off| off < backing_size)
                         {
+                            #[cfg(target_os = "linux")]
+                            {
+                                if let Some(cands) = cold_candidates.as_deref_mut() {
+                                    cands.insert(slab_idx);
+                                }
+                                if should_skip_linux_all_hole_slab(
+                                    phys,
+                                    backing_size,
+                                    slab_idx,
+                                    kind_raw,
+                                    avail_mem_bytes,
+                                ) {
+                                    if let Some(skipped) = cold_skipped.as_deref_mut() {
+                                        skipped.insert(slab_idx);
+                                    }
+                                    p += 1;
+                                    continue;
+                                }
+                            }
                             missing.push(slab_idx);
                         }
                     }
@@ -2366,6 +2732,10 @@ fn import_single_host_slab<R: Renderer>(
     }
     let slab_len = (backing_size - slab_off).min(HOST_SLAB_BYTES);
     let slab_len_i32 = i32::try_from(slab_len).ok()?;
+    #[cfg(target_os = "linux")]
+    if linux_sparse_slab_mem_blocked(phys, slab_off, slab_len) {
+        return None;
+    }
     if !phys.commit_backing_range(slab_off, slab_len) {
         return None;
     }
@@ -2560,6 +2930,10 @@ fn ensure_host_slab<R: Renderer>(
     }
     let slab_len = (backing_size - slab_off).min(HOST_SLAB_BYTES);
     let slab_len_i32 = i32::try_from(slab_len).ok()?;
+    #[cfg(target_os = "linux")]
+    if linux_sparse_slab_mem_blocked(phys, slab_off, slab_len) {
+        return None;
+    }
     if !phys.commit_backing_range(slab_off, slab_len) {
         return None;
     }
@@ -4525,5 +4899,219 @@ pub(crate) mod tests {
             address_at(&s.table, 2 * PAGE_SIZE),
             device_address(ubo_buf2.handle())
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    struct SparseWatchDram {
+        populated_slabs: Mutex<HashSet<usize>>,
+        tracking: ryujinx_memory::tracking::MemoryTracking,
+    }
+
+    #[cfg(target_os = "linux")]
+    struct NoopTrackable;
+
+    #[cfg(target_os = "linux")]
+    impl ryujinx_memory::tracking::TrackableMemory for NoopTrackable {
+        fn is_range_mapped(&self, _va: u64, _size: u64) -> bool {
+            true
+        }
+        fn tracking_reprotect(
+            &self,
+            _va: u64,
+            _size: u64,
+            _perm: ryujinx_memory::MemoryPermission,
+            _guest: bool,
+        ) {
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl SparseWatchDram {
+        fn new(populated: &[usize]) -> Arc<Self> {
+            let tracking = ryujinx_memory::tracking::MemoryTracking::new(
+                Box::new(NoopTrackable),
+                PAGE_SIZE as usize,
+                false,
+            );
+            tracking.map(PA, 64 * PAGE_SIZE);
+            Arc::new(Self {
+                populated_slabs: Mutex::new(populated.iter().copied().collect()),
+                tracking,
+            })
+        }
+
+        fn slab_for_page(page: u64) -> usize {
+            ((PA / PAGE_SIZE) + page) as usize
+        }
+
+        fn simulate_guest_write(&self, page: u64) {
+            let slab = Self::slab_for_page(page);
+            self.populated_slabs.lock().unwrap().insert(slab);
+            let va = PA + page * PAGE_SIZE;
+            let _ = self
+                .tracking
+                .virtual_memory_event(va, PAGE_SIZE, true, false, None, true);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl PhysicalMemoryOps for SparseWatchDram {
+        fn read(&self, pa: u64, data: &mut [u8]) {
+            ImportedDram.read(pa, data);
+        }
+        fn read_tracked(&self, pa: u64, data: &mut [u8]) {
+            ImportedDram.read_tracked(pa, data);
+        }
+        fn get_span(&self, pa: u64, size: usize, tracked: bool) -> Vec<u8> {
+            ImportedDram.get_span(pa, size, tracked)
+        }
+        fn write(&self, _pa: u64, _data: &[u8]) {}
+        fn write_tracked_resource(&self, _pa: u64, _data: &[u8]) {}
+        fn write_untracked(&self, _pa: u64, _data: &[u8]) {}
+        fn write_with_redundancy_check(&self, _pa: u64, _data: &[u8]) -> bool {
+            false
+        }
+        fn is_mapped(&self, _pa: u64) -> bool {
+            true
+        }
+        fn backing_host_info(&self) -> Option<(usize, usize)> {
+            Some((HOST_SLAB_BYTES, SCATTERED_SLABS * HOST_SLAB_BYTES))
+        }
+        fn translate_to_backing_pa(&self, pa: u64) -> Option<u64> {
+            Some((pa / PAGE_SIZE) * HOST_SLAB_BYTES as u64 + pa % PAGE_SIZE)
+        }
+        fn commit_backing_range(&self, _backing_offset: usize, _len: usize) -> bool {
+            true
+        }
+        fn backing_range_has_data(&self, backing_pa: u64, size: usize) -> bool {
+            if size == 0 {
+                return false;
+            }
+            let first = (backing_pa as usize) / HOST_SLAB_BYTES;
+            let last = ((backing_pa as usize).saturating_add(size - 1)) / HOST_SLAB_BYTES;
+            let populated = self.populated_slabs.lock().unwrap();
+            (first..=last).any(|s| populated.contains(&s))
+        }
+        fn backing_range_has_hole(&self, backing_pa: u64, size: usize) -> bool {
+            !self.backing_range_has_data(backing_pa, size)
+        }
+        fn begin_hole_write_tracking(
+            &self,
+            pa: u64,
+            size: u64,
+        ) -> Option<ryujinx_memory::tracking::RegionHandle> {
+            Some(self.tracking.begin_tracking(
+                pa,
+                size,
+                0,
+                ryujinx_memory::tracking::RegionFlags::NONE,
+            ))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_all_hole_generic_slabs_are_skipped_while_populated_slabs_import() {
+        let generic_kind = PteKind::Z16MS162C; // raw 0x06 == AMPERE_GENERIC_KIND
+        assert_eq!(generic_kind as u8, AMPERE_GENERIC_KIND);
+
+        let slab_0 = SparseWatchDram::slab_for_page(0);
+        let slab_1 = SparseWatchDram::slab_for_page(1);
+        let slab_2 = SparseWatchDram::slab_for_page(2);
+        let slab_3 = SparseWatchDram::slab_for_page(3);
+        let dram = SparseWatchDram::new(&[slab_1, slab_3]);
+
+        let (buf_renderer, phys, ctx) = make_test_deps(0x40_0000);
+        let mut cache = BufferCache::new(buf_renderer, phys, ctx);
+        let mm = MemoryManager::new(Box::new(Arc::clone(&dram)));
+        mm.map(PA, VA, 4 * PAGE_SIZE, generic_kind);
+
+        let renderer = HostPtrKeyedRenderer::new();
+        let mut table = BdaPageTable::new();
+        let l1_bda = table.sync(&renderer, &mut cache, &mm, 0, 0, false, Vec::new);
+        assert_ne!(l1_bda, 0);
+        assert!(table.host_import_supported);
+
+        // Only populated slabs (pages 1 & 3) are imported; all-hole 0x06 slabs
+        // (pages 0 & 2) are skipped and NOT auto-backed via `failed_slab_gaps`.
+        assert_eq!(table.host_slabs.len(), 2);
+        assert!(!table.host_slabs.contains_key(&slab_0));
+        assert!(table.host_slabs.contains_key(&slab_1));
+        assert!(!table.host_slabs.contains_key(&slab_2));
+        assert!(table.host_slabs.contains_key(&slab_3));
+        assert_eq!(table.auto_backed_bytes, 0);
+        assert!(
+            cache
+                .find_physical_buffer_overlaps(PA, 4 * PAGE_SIZE)
+                .is_empty(),
+            "skipped all-hole slabs must not be pushed into failed_slab_gaps auto-backing"
+        );
+
+        assert_eq!(address_at(&table, 0), 0);
+        assert_eq!(address_at(&table, PAGE_SIZE), table.host_slabs[&slab_1].1);
+        assert_eq!(address_at(&table, 2 * PAGE_SIZE), 0);
+        assert_eq!(
+            address_at(&table, 3 * PAGE_SIZE),
+            table.host_slabs[&slab_3].1
+        );
+
+        let l0 = (VA >> 26) as usize;
+        assert!(
+            !table.l2_tables[&l0].hole_watch_handles.is_empty(),
+            "skipped all-hole slabs must register write-watch handles"
+        );
+        table.dispose(&renderer);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_skipped_hole_slab_write_watch_wakes_and_imports_slab() {
+        let generic_kind = PteKind::Z16MS162C; // raw 0x06 == AMPERE_GENERIC_KIND
+        assert_eq!(generic_kind as u8, AMPERE_GENERIC_KIND);
+
+        let slab_0 = SparseWatchDram::slab_for_page(0);
+        let slab_1 = SparseWatchDram::slab_for_page(1);
+        let slab_2 = SparseWatchDram::slab_for_page(2);
+        let dram = SparseWatchDram::new(&[slab_1]);
+
+        let (buf_renderer, phys, ctx) = make_test_deps(0x40_0000);
+        let mut cache = BufferCache::new(buf_renderer, phys, ctx);
+        let mm = MemoryManager::new(Box::new(Arc::clone(&dram)));
+        mm.map(PA, VA, 3 * PAGE_SIZE, generic_kind);
+
+        let renderer = HostPtrKeyedRenderer::new();
+        let mut table = BdaPageTable::new();
+        assert_ne!(
+            table.sync(&renderer, &mut cache, &mm, 0, 0, false, Vec::new),
+            0
+        );
+        assert_eq!(table.host_slabs.len(), 1);
+        assert_eq!(address_at(&table, 0), 0);
+        assert_eq!(address_at(&table, PAGE_SIZE), table.host_slabs[&slab_1].1);
+        assert_eq!(address_at(&table, 2 * PAGE_SIZE), 0);
+
+        // Idle sync with no CPU writes keeps all-hole slabs skipped.
+        table.sync(&renderer, &mut cache, &mm, 0, 0, false, Vec::new);
+        assert_eq!(table.host_slabs.len(), 1);
+        assert_eq!(address_at(&table, 0), 0);
+
+        // Simulate a guest CPU write landing on skipped page 0 (slab_0):
+        // its write-watch fires and the next sync imports ONLY slab_0 while
+        // keeping untouched slab_2 skipped.
+        let gen_before = table.hole_slab_dirty_gen.load(Ordering::Acquire);
+        dram.simulate_guest_write(0);
+        assert!(table.hole_slab_dirty_gen.load(Ordering::Acquire) > gen_before);
+
+        table.sync(&renderer, &mut cache, &mm, 0, 0, false, Vec::new);
+        assert_eq!(table.host_slabs.len(), 2);
+        assert!(table.host_slabs.contains_key(&slab_0));
+        assert!(table.host_slabs.contains_key(&slab_1));
+        assert!(!table.host_slabs.contains_key(&slab_2));
+        assert_eq!(address_at(&table, 0), table.host_slabs[&slab_0].1);
+        assert_eq!(address_at(&table, PAGE_SIZE), table.host_slabs[&slab_1].1);
+        assert_eq!(address_at(&table, 2 * PAGE_SIZE), 0);
+        assert_eq!(table.auto_backed_bytes, 0);
+
+        table.dispose(&renderer);
     }
 }

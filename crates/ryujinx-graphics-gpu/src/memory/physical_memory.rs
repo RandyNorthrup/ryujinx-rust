@@ -108,6 +108,21 @@ pub trait CpuMemoryBackend: Send + Sync {
     fn is_range_zero(&self, _va: u64, _len: usize) -> Option<bool> {
         None
     }
+    /// Returns `true` when `[backing_pa, backing_pa + size)` in the linear
+    /// DRAM backing contains at least one sparse/unallocated OS hole (Linux
+    /// `memfd`), so callers avoid faulting zero-filled physical `Shmem` pages
+    /// through direct `mmap` reads.
+    fn backing_range_has_hole(&self, _backing_pa: u64, _size: usize) -> bool {
+        false
+    }
+    /// Returns `true` when `[backing_pa, backing_pa + size)` in the linear
+    /// DRAM backing contains at least one allocated data byte (`false` when
+    /// the entire range is untouched Linux `memfd` sparse holes).
+    ///
+    /// Defaults conservatively to `true` when unsupported.
+    fn backing_range_has_data(&self, _backing_pa: u64, _size: usize) -> bool {
+        true
+    }
     /// Lock-free check for whether any host tracking region overlaps the 4 KiB
     /// page containing `va`.
     ///
@@ -537,6 +552,21 @@ unsafe fn write_report_bytes_direct(dst_addr: usize, data: &[u8]) {
 // PhysicalMemory (non-generic)
 // ---------------------------------------------------------------------------
 
+/// Outcome of [`PhysicalMemory::with_backing_slice_checked`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackingSliceOutcome<R> {
+    /// Direct linear-DRAM backing word slice succeeded and returned `R`.
+    Ok(R),
+    /// Range is mapped and contiguous in linear DRAM backing, but on Linux
+    /// `memfd` (`size >= 16 KiB`) it contains at least one sparse hole —
+    /// callers should fall back to `read_bytes` (`pread`) rather than per-page
+    /// `4 KiB` `with_backing_slice` calls.
+    SparseHole,
+    /// Linear backing is unavailable, or the range is empty, unmapped,
+    /// non-contiguous, or unaligned.
+    Unavailable,
+}
+
 /// Physical memory accessible from the GPU.
 ///
 /// Backed by CPU virtual addresses via a [`CpuMemoryBackend`] trait object.
@@ -617,6 +647,74 @@ impl PhysicalMemory {
     }
 
     /// Runs `f` on `size` bytes at `address` right where the host keeps them,
+    /// without copying them or triggering read tracking, reporting whether a
+    /// miss was caused by a Linux `memfd` sparse hole (`>= 16 KiB`) or by an
+    /// unavailable/non-contiguous/unaligned backing range.
+    ///
+    /// Hot `< 16 KiB` callers pay zero syscalls or locks.
+    pub fn with_backing_slice_checked<R, F: FnOnce(&[AtomicU64]) -> R>(
+        &self,
+        address: u64,
+        size: usize,
+        f: F,
+    ) -> BackingSliceOutcome<R> {
+        const WORD_SIZE: usize = std::mem::size_of::<AtomicU64>();
+
+        let Some((base, backing_size)) = self.cpu_memory.backing_host_info() else {
+            return BackingSliceOutcome::Unavailable;
+        };
+        if base == 0 || size == 0 || size % WORD_SIZE != 0 {
+            return BackingSliceOutcome::Unavailable;
+        }
+
+        let Some(last) = address.checked_add(size as u64 - 1) else {
+            return BackingSliceOutcome::Unavailable;
+        };
+        let Some(backing_start) = self.cpu_memory.translate_to_backing_pa(address) else {
+            return BackingSliceOutcome::Unavailable;
+        };
+        let mut page_end = address | PAGE_MASK;
+        while page_end < last {
+            let page = page_end + 1;
+            let Some(expected) = backing_start.checked_add(page - address) else {
+                return BackingSliceOutcome::Unavailable;
+            };
+            if self.cpu_memory.translate_to_backing_pa(page) != Some(expected) {
+                return BackingSliceOutcome::Unavailable;
+            }
+            page_end = page | PAGE_MASK;
+        }
+
+        let Ok(offset) = usize::try_from(backing_start) else {
+            return BackingSliceOutcome::Unavailable;
+        };
+        if offset
+            .checked_add(size)
+            .is_none_or(|end| end > backing_size)
+        {
+            return BackingSliceOutcome::Unavailable;
+        }
+        // On Linux `memfd` (`MAP_SHARED`), reading untouched sparse holes via
+        // the `mmap` alias permanently allocates zero-filled `Shmem` pages.
+        // For multi-page reads (`>= 16 KiB`), bail out to the `pread`-backed
+        // `read_bytes` fallback whenever the range contains any sparse hole.
+        #[cfg(target_os = "linux")]
+        if size >= 16 * 1024 && self.cpu_memory.backing_range_has_hole(backing_start, size) {
+            return BackingSliceOutcome::SparseHole;
+        }
+        let words = (base + offset) as *const AtomicU64;
+        if !words.is_aligned() {
+            return BackingSliceOutcome::Unavailable;
+        }
+        // SAFETY: `words` is aligned, and all `size` bytes from it on belong to
+        // mapped guest pages, which are committed in the backing view. That view
+        // is unprotected and lives as long as `self.cpu_memory`. Any bit pattern
+        // is valid, and atomics may be written to by others.
+        let words = unsafe { std::slice::from_raw_parts(words, size / WORD_SIZE) };
+        BackingSliceOutcome::Ok(f(words))
+    }
+
+    /// Runs `f` on `size` bytes at `address` right where the host keeps them,
     /// without copying them or triggering read tracking.
     ///
     /// The guest may write to them meanwhile, hence the atomic words: load them
@@ -631,39 +729,28 @@ impl PhysicalMemory {
         size: usize,
         f: impl FnOnce(&[AtomicU64]) -> R,
     ) -> Option<R> {
-        const WORD_SIZE: usize = std::mem::size_of::<AtomicU64>();
+        match self.with_backing_slice_checked(address, size, f) {
+            BackingSliceOutcome::Ok(r) => Some(r),
+            BackingSliceOutcome::SparseHole | BackingSliceOutcome::Unavailable => None,
+        }
+    }
 
-        let (base, backing_size) = self.cpu_memory.backing_host_info()?;
-        if base == 0 || size == 0 || size % WORD_SIZE != 0 {
-            return None;
-        }
+    /// Returns `true` when `[backing_pa, backing_pa + size)` in the linear
+    /// DRAM backing contains at least one allocated data byte (`false` when
+    /// the entire range is untouched Linux `memfd` sparse holes).
+    #[inline]
+    #[must_use]
+    pub fn backing_range_has_data(&self, backing_pa: u64, size: usize) -> bool {
+        self.cpu_memory.backing_range_has_data(backing_pa, size)
+    }
 
-        let last = address.checked_add(size as u64 - 1)?;
-        let backing_start = self.cpu_memory.translate_to_backing_pa(address)?;
-        let mut page_end = address | PAGE_MASK;
-        while page_end < last {
-            let page = page_end + 1;
-            let expected = backing_start.checked_add(page - address)?;
-            if self.cpu_memory.translate_to_backing_pa(page)? != expected {
-                return None;
-            }
-            page_end = page | PAGE_MASK;
-        }
-
-        let offset = usize::try_from(backing_start).ok()?;
-        if offset.checked_add(size)? > backing_size {
-            return None;
-        }
-        let words = (base + offset) as *const AtomicU64;
-        if !words.is_aligned() {
-            return None;
-        }
-        // SAFETY: `words` is aligned, and all `size` bytes from it on belong to
-        // mapped guest pages, which are committed in the backing view. That view
-        // is unprotected and lives as long as `self.cpu_memory`. Any bit pattern
-        // is valid, and atomics may be written to by others.
-        let words = unsafe { std::slice::from_raw_parts(words, size / WORD_SIZE) };
-        Some(f(words))
+    /// Returns `true` when `[backing_pa, backing_pa + size)` in the linear
+    /// DRAM backing contains at least one sparse/unallocated OS hole (Linux
+    /// `memfd`).
+    #[inline]
+    #[must_use]
+    pub fn backing_range_has_hole(&self, backing_pa: u64, size: usize) -> bool {
+        self.cpu_memory.backing_range_has_hole(backing_pa, size)
     }
 
     /// Reads a `Copy` struct from physical memory without triggering read
@@ -1196,6 +1283,10 @@ impl super::memory_manager::PhysicalMemoryOps for PhysicalMemory {
         Some(self.begin_tracking(pa, size, ResourceKind::None, RegionFlags::NONE))
     }
 
+    fn begin_hole_write_tracking(&self, pa: u64, size: u64) -> Option<RegionHandle> {
+        Some(self.begin_tracking(pa, size, ResourceKind::None, RegionFlags::NONE))
+    }
+
     fn untracked_write_generation(&self) -> u64 {
         self.code_writes.generation.load(Ordering::Acquire)
     }
@@ -1214,6 +1305,14 @@ impl super::memory_manager::PhysicalMemoryOps for PhysicalMemory {
 
     fn commit_backing_range(&self, backing_offset: usize, len: usize) -> bool {
         self.cpu_memory.commit_backing_range(backing_offset, len)
+    }
+
+    fn backing_range_has_data(&self, backing_pa: u64, size: usize) -> bool {
+        self.cpu_memory.backing_range_has_data(backing_pa, size)
+    }
+
+    fn backing_range_has_hole(&self, backing_pa: u64, size: usize) -> bool {
+        self.cpu_memory.backing_range_has_hole(backing_pa, size)
     }
 
     fn with_backing_words(&self, pa: u64, size: usize, f: &mut dyn FnMut(&[AtomicU64])) -> bool {

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-**ryujinx-rust** aims to maintain an open, respectful, technically rigorous, and welcoming environment for everyone who participates in our issues, discussions, pull requests, and reviews.
+**SwitchEmu** aims to maintain an open, respectful, technically rigorous, and welcoming environment for everyone who participates in our issues, discussions, pull requests, and reviews.
 
 ## Expected Behavior
 
