@@ -11303,10 +11303,8 @@ impl CommandRecorder {
             && self.slots[idx].cmd_count >= IDLE_KICK_MIN_CMDS;
         let submit = if has_readbacks {
             gpu_idle
-                || (!in_pass
-                    && (device.waiting_sync_threads_fast() > 0
-                        || self.last_flush_instant.elapsed() >= READBACK_IDLE_FLUSH_INTERVAL))
-                || (in_pass && self.last_flush_instant.elapsed() >= STRICT_DEFER_MAX_TIME)
+                || (!in_pass && device.waiting_sync_threads_fast() > 0)
+                || self.last_flush_instant.elapsed() >= READBACK_IDLE_FLUSH_INTERVAL
         } else {
             gpu_idle && has_idle_work
         };

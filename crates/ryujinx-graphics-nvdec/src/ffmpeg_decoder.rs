@@ -73,7 +73,7 @@ struct FFCodecV60 {
 /// # Safety
 ///
 /// `codec` must be a valid non-null pointer returned by `avcodec_find_decoder`.
-unsafe fn resolve_direct_decode_cb(codec: *const ffi::AVCodec) -> Option<AvCodecDecodeFn> {
+unsafe fn resolve_direct_decode_cb(codec: ptr::NonNull<ffi::AVCodec>) -> Option<AvCodecDecodeFn> {
     // SAFETY: `avcodec_version` is a pure library version query.
     let raw_version = unsafe { ffi::avcodec_version() };
     let major = raw_version >> 16;
@@ -82,7 +82,7 @@ unsafe fn resolve_direct_decode_cb(codec: *const ffi::AVCodec) -> Option<AvCodec
     if major == 62 {
         // SAFETY: In libavcodec 62 (FFmpeg 8.x), every static `AVCodec` returned
         // by `avcodec_find_decoder` is the first field `p` of an `FFCodec`.
-        let ff = unsafe { &*codec.cast::<FFCodecV62>() };
+        let ff = unsafe { codec.cast::<FFCodecV62>().as_ref() };
         // `cb_type` sits at bits 24..26 of `caps_internal_and_cb_type`.
         let cb_type = (ff.caps_internal_and_cb_type >> 24) & 0x7;
         if cb_type == FF_CODEC_CB_TYPE_DECODE && ff.priv_data_size > 0 {
@@ -97,7 +97,7 @@ unsafe fn resolve_direct_decode_cb(codec: *const ffi::AVCodec) -> Option<AvCodec
     } else if major == 60 || major == 61 || (major == 59 && minor > 24) {
         // SAFETY: In libavcodec 59.25..=61, `FFCodec` embeds `AVCodec` as its
         // first field followed by `FFCodecV60`'s internal header.
-        let ff = unsafe { &*codec.cast::<FFCodecV60>() };
+        let ff = unsafe { codec.cast::<FFCodecV60>().as_ref() };
         if ff.priv_data_size > 0 {
             return ff.cb_decode;
         }
@@ -171,31 +171,30 @@ impl FfmpegDecoder {
         // Prefer lookup by canonical decoder name so numeric `AVCodecID` enum
         // shifts across libavcodec versions never open the wrong codec (e.g.
         // `aic` instead of `vp9`).
-        let mut codec = canonical_decoder_name(codec_id)
-            // SAFETY: `name.as_ptr()` is a static NUL-terminated ASCII string;
-            // `avcodec_find_decoder_by_name` returns a static immutable
-            // `AVCodec` descriptor or null.
-            .map_or(ptr::null(), |name| unsafe {
-                ffi::avcodec_find_decoder_by_name(name.as_ptr())
-            });
-        if codec.is_null() {
-            let raw_id: ffi::AVCodecID = codec_id.into();
-            // SAFETY: `avcodec_find_decoder` returns a static immutable `AVCodec`
-            // descriptor or null when unsupported.
-            codec = unsafe { ffi::avcodec_find_decoder(raw_id) };
-        }
-        if codec.is_null() {
-            return Err(FfmpegError::Unavailable(format!(
-                "{codec_name}: decoder not found"
-            )));
-        }
+        let codec_nn = canonical_decoder_name(codec_id)
+            .and_then(|name| {
+                // SAFETY: `name.as_ptr()` is a static NUL-terminated ASCII string;
+                // `avcodec_find_decoder_by_name` returns a static immutable
+                // `AVCodec` descriptor or null.
+                let raw = unsafe { ffi::avcodec_find_decoder_by_name(name.as_ptr()) };
+                ptr::NonNull::new(raw.cast_mut())
+            })
+            .or_else(|| {
+                let raw_id: ffi::AVCodecID = codec_id.into();
+                // SAFETY: `avcodec_find_decoder` returns a static immutable `AVCodec`
+                // descriptor or null when unsupported.
+                let raw = unsafe { ffi::avcodec_find_decoder(raw_id) };
+                ptr::NonNull::new(raw.cast_mut())
+            })
+            .ok_or_else(|| FfmpegError::Unavailable(format!("{codec_name}: decoder not found")))?;
+        let codec: *const ffi::AVCodec = codec_nn.as_ptr().cast_const();
 
         // Only H.264 uses direct decode-order callback dispatch; VP8/VP9 have
         // no B-frame POC reordering and VP9 relies on `send_packet_only` for
         // invisible alt-ref frames.
-        // SAFETY: `codec` is non-null and points to libavcodec's static `FFCodec`.
+        // SAFETY: `codec_nn` is non-null and points to libavcodec's static `FFCodec`.
         let direct_decode = if codec_id == ffmpeg::codec::Id::H264 {
-            unsafe { resolve_direct_decode_cb(codec) }
+            unsafe { resolve_direct_decode_cb(codec_nn) }
         } else {
             None
         };
