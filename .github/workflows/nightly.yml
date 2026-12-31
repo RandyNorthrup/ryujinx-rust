@@ -318,10 +318,11 @@ jobs:
           # (e.g. `python@3.15` `bin/idle3.15` on `macos-15-intel`); we then verify
           # every required native library explicitly via `pkg-config` and `test -f`.
           brew install --overwrite pkg-config cmake opus zstd ffmpeg@8 molten-vk || true
+          brew link --overwrite pkg-config opus zstd molten-vk || true
           BREW_PREFIX="$(brew --prefix)"
           FFMPEG_PREFIX="$(brew --prefix ffmpeg@8)"
           PKG_CONFIG_PATH="${FFMPEG_PREFIX}/lib/pkgconfig:${BREW_PREFIX}/lib/pkgconfig" \
-            pkg-config --exists libavcodec libavformat libavutil libswscale opus zstd
+            pkg-config --exists --print-errors libavcodec libavformat libavutil libswscale opus libzstd
           test -f "${BREW_PREFIX}/opt/molten-vk/lib/libMoltenVK.dylib"
           {
             echo "FFMPEG_DIR=${FFMPEG_PREFIX}"
