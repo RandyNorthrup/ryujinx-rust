@@ -1400,6 +1400,7 @@ impl<R: Renderer> GpuContext<R> {
                 if let Some(ref tex) = found {
                     tex.touch_used_frame(cur_frame);
                 }
+                tc.proactive_frame_boundary_demote();
                 found
             };
             if trace {
@@ -1876,7 +1877,7 @@ pub(crate) mod tests {
     }
 
     impl MockRenderer {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 syncs_created: Mutex::new(Vec::new()),
                 is_compressing: AtomicBool::new(false),
@@ -1925,6 +1926,7 @@ pub(crate) mod tests {
     const ALL_CAPS: TextureHostCaps = TextureHostCaps {
         force_storage_usage: true,
         force_unrestricted_mutable: true,
+        prefer_system_memory: false,
     };
 
     impl Default for MockTexture {
@@ -2192,6 +2194,9 @@ pub(crate) mod tests {
         fn has_unrestricted_views(&self) -> bool {
             self.caps.force_unrestricted_mutable
         }
+        fn is_system_memory(&self) -> bool {
+            self.caps.prefer_system_memory
+        }
         fn copy_to(&self, dest: &Self, _first_layer: i32, _first_level: i32) {
             assert_eq!(self.samples, dest.samples);
             let data = self.get_data();
@@ -2387,7 +2392,15 @@ pub(crate) mod tests {
             let is_restricted = self.is_compressing.load(Ordering::Relaxed)
                 && info.block_width == 1
                 && !info.format.is_depth_or_stencil();
-            MockTexture::from_info(&info, if is_restricted { caps } else { ALL_CAPS })
+            let eff_caps = if is_restricted {
+                caps
+            } else {
+                TextureHostCaps {
+                    prefer_system_memory: caps.prefer_system_memory,
+                    ..ALL_CAPS
+                }
+            };
+            MockTexture::from_info(&info, eff_caps)
         }
         fn create_texture_array(&self, _size: i32, _is_buffer: bool) -> Self::TextureArray {
             MockTextureArray

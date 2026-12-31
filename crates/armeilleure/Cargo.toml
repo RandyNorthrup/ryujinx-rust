@@ -22,7 +22,6 @@ cranelift-module = { workspace = true }
 cranelift-jit = { workspace = true }
 cranelift-frontend = { workspace = true }
 cranelift-native = { workspace = true }
-dynasmrt = { workspace = true }
 region = { workspace = true }
 
 [dev-dependencies]

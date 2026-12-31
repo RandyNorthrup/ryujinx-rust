@@ -22,33 +22,69 @@ pub const fn force_dpi_aware() {
     // No-op on platforms that handle DPI natively.
 }
 
-/// Settings of NVIDIA's shader disk cache (`~/.cache/nvidia/GLCache`) that
-/// [`configure_nvidia_shader_cache_env`] makes the default.
+/// Environment variable name NVIDIA's Linux driver uses for the shader disk cache folder.
+#[cfg(any(test, target_os = "linux"))]
+const NVIDIA_SHADER_CACHE_PATH_ENV: &str = "__GL_SHADER_DISK_CACHE_PATH";
+
+/// Settings of NVIDIA's shader disk cache that [`configure_nvidia_shader_cache_env`] makes the
+/// default.
 ///
-/// The driver keeps it below 1 GiB for all programs together and evicts what does not fit
-/// without a word. The shaders of a single game can need more than that: with 4 GiB and no
-/// cleanup, Kirby Air Riders went from 2.4 to 6.8 FPS, and its 95th percentile frame time
-/// from 2,608 to 304 ms.
+/// The driver keeps `~/.cache/nvidia/GLCache` below 1 GiB for all programs together and evicts
+/// what does not fit without a word — and other desktop processes (Xorg, browsers) sharing that
+/// directory still trigger the 1 GiB cleanup unless Ryujinx isolates its own path. The shaders
+/// of a single game can need more than that: with 4 GiB and no cleanup, Kirby Air Riders went
+/// from 2.4 to 6.8 FPS, and its 95th percentile frame time from 2,608 to 304 ms.
 #[cfg(any(test, target_os = "linux"))]
 const NVIDIA_SHADER_CACHE_DEFAULTS: [(&str, &str); 2] = [
-    // Bytes the cache may take (4 GiB).
-    ("__GL_SHADER_DISK_CACHE_SIZE", "4294967296"),
+    // Bytes the cache may take (8 GiB).
+    ("__GL_SHADER_DISK_CACHE_SIZE", "8589934592"),
     // Keeps the driver from evicting anything. Without this, it cleans up to its own limit.
     ("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1"),
 ];
 
-/// The [`NVIDIA_SHADER_CACHE_DEFAULTS`] whose variables are not set according to `is_set`.
+/// Dedicated Ryujinx shader disk cache directory for NVIDIA's Linux driver, derived from
+/// `XDG_CACHE_HOME` (falling back to `$HOME/.cache`), or `None` if neither is set.
 #[cfg(any(test, target_os = "linux"))]
-fn missing_nvidia_shader_cache_defaults(
-    is_set: impl Fn(&str) -> bool,
-) -> impl Iterator<Item = (&'static str, &'static str)> {
-    NVIDIA_SHADER_CACHE_DEFAULTS
-        .into_iter()
-        .filter(move |(name, _)| !is_set(name))
+fn default_nvidia_shader_cache_path(
+    get_var: &impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    let base = get_var("XDG_CACHE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            get_var("HOME")
+                .filter(|value| !value.is_empty())
+                .map(|home| std::path::PathBuf::from(home).join(".cache"))
+        })?;
+    Some(base.join("ryujinx").join("nvidia_glcache"))
 }
 
-/// Have NVIDIA's Linux driver keep up to 4 GiB of compiled shaders on disk, instead of
-/// evicting them beyond 1 GiB. Does nothing on other systems.
+/// The NVIDIA shader cache environment variables that are not set according to `get_var`,
+/// paired with their default values.
+///
+/// Each variable is only included when `get_var(name)` returns `None`, so even an empty user
+/// override is preserved.
+#[cfg(any(test, target_os = "linux"))]
+fn missing_nvidia_shader_cache_defaults(
+    get_var: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<(&'static str, std::ffi::OsString)> {
+    let mut missing: Vec<(&'static str, std::ffi::OsString)> = NVIDIA_SHADER_CACHE_DEFAULTS
+        .into_iter()
+        .filter(|(name, _)| get_var(name).is_none())
+        .map(|(name, value)| (name, std::ffi::OsString::from(value)))
+        .collect();
+    if get_var(NVIDIA_SHADER_CACHE_PATH_ENV).is_none() {
+        if let Some(dir) = default_nvidia_shader_cache_path(&get_var) {
+            missing.push((NVIDIA_SHADER_CACHE_PATH_ENV, dir.into_os_string()));
+        }
+    }
+    missing
+}
+
+/// Configure NVIDIA's Linux shader disk cache defaults (8 GiB, no cleanup, dedicated directory).
+///
+/// Isolating the cache path avoids sharing `~/.cache/nvidia/GLCache` with desktop processes that
+/// trigger NVIDIA's 1 GiB cleanup. Does nothing on non-Linux systems.
 ///
 /// Each variable is only set if the environment does not have it yet, not even with an empty
 /// value, so whatever the user has configured stays as it is. Other drivers ignore them.
@@ -78,7 +114,7 @@ pub fn configure_nvidia_shader_cache_env() -> bool {
     }
 }
 
-/// Set the [`NVIDIA_SHADER_CACHE_DEFAULTS`] that the environment does not have.
+/// Set missing NVIDIA shader cache defaults and create the dedicated cache dir best-effort.
 ///
 /// # Safety
 ///
@@ -87,9 +123,10 @@ pub fn configure_nvidia_shader_cache_env() -> bool {
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 unsafe fn set_nvidia_shader_cache_defaults() {
-    for (name, value) in
-        missing_nvidia_shader_cache_defaults(|name| std::env::var_os(name).is_some())
-    {
+    for (name, value) in missing_nvidia_shader_cache_defaults(|name| std::env::var_os(name)) {
+        if name == NVIDIA_SHADER_CACHE_PATH_ENV {
+            let _ = std::fs::create_dir_all(std::path::Path::new(&value));
+        }
         // SAFETY: the caller guarantees that nothing else uses the environment.
         unsafe { std::env::set_var(name, value) };
     }
@@ -868,28 +905,156 @@ pub fn total_physical_memory_bytes() -> u64 {
     }
 }
 
+/// Returns the host system's currently available physical RAM in bytes
+/// (`MemAvailable` from `/proc/meminfo` on Linux, `ullAvailPhys` from
+/// `GlobalMemoryStatusEx` on Windows, or `0` if unavailable).
+///
+/// Unlike [`process_resident_memory_mib`], this accounts for memory consumed
+/// by other processes, OS caches, `zram`, and unswappable GPU-driver pinned
+/// DMA allocations that do not appear in process `VmRSS`.
+#[must_use]
+pub fn available_physical_memory_bytes() -> u64 {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        #[link(name = "kernel32")]
+        #[allow(unsafe_code)]
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut status = MemoryStatusEx {
+            dw_length: u32::try_from(core::mem::size_of::<MemoryStatusEx>()).unwrap_or(0),
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        #[allow(unsafe_code)]
+        // SAFETY: `status.dw_length` is initialized to `size_of::<MemoryStatusEx>()`.
+        let ok = unsafe { GlobalMemoryStatusEx(&raw mut status) };
+        if ok != 0 {
+            return status.ull_avail_phys;
+        }
+        0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+            for line in meminfo.lines() {
+                if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                    if let Some(kib) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        return kib.saturating_mul(1024);
+                    }
+                }
+            }
+        }
+        0
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "linux")]
-    use super::NVIDIA_SHADER_CACHE_DEFAULTS;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
     use super::{
-        HighResSleepTimer, TimerResolutionGuard, missing_nvidia_shader_cache_defaults,
-        process_resident_memory_mib, total_physical_memory_bytes,
+        HighResSleepTimer, TimerResolutionGuard, available_physical_memory_bytes,
+        missing_nvidia_shader_cache_defaults, process_resident_memory_mib,
+        total_physical_memory_bytes,
     };
+    #[cfg(target_os = "linux")]
+    use super::{NVIDIA_SHADER_CACHE_DEFAULTS, NVIDIA_SHADER_CACHE_PATH_ENV};
 
     #[test]
     fn nvidia_shader_cache_defaults_only_fill_gaps() {
         const SIZE: &str = "__GL_SHADER_DISK_CACHE_SIZE";
         const SKIP_CLEANUP: &str = "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP";
-        let missing = |set: &[&str]| -> Vec<_> {
-            missing_nvidia_shader_cache_defaults(|name| set.contains(&name)).collect()
+        const PATH: &str = "__GL_SHADER_DISK_CACHE_PATH";
+        let missing = |env: &[(&str, &str)]| -> Vec<(&'static str, OsString)> {
+            missing_nvidia_shader_cache_defaults(|name| {
+                env.iter()
+                    .find_map(|&(key, value)| (key == name).then(|| OsString::from(value)))
+            })
         };
-        let size = (SIZE, "4294967296");
-        let skip_cleanup = (SKIP_CLEANUP, "1");
-        assert_eq!(missing(&[]), [size, skip_cleanup]);
-        assert_eq!(missing(&[SIZE]), [skip_cleanup]);
-        assert_eq!(missing(&[SKIP_CLEANUP]), [size]);
-        assert_eq!(missing(&[SIZE, SKIP_CLEANUP]), []);
+        let size = (SIZE, OsString::from("8589934592"));
+        let skip_cleanup = (SKIP_CLEANUP, OsString::from("1"));
+        let xdg_path = (
+            PATH,
+            PathBuf::from("/xdg_cache")
+                .join("ryujinx")
+                .join("nvidia_glcache")
+                .into_os_string(),
+        );
+        let home_path = (
+            PATH,
+            PathBuf::from("/home/tester")
+                .join(".cache")
+                .join("ryujinx")
+                .join("nvidia_glcache")
+                .into_os_string(),
+        );
+
+        assert_eq!(
+            missing(&[("XDG_CACHE_HOME", "/xdg_cache"), ("HOME", "/home/tester")]),
+            vec![size.clone(), skip_cleanup.clone(), xdg_path.clone()]
+        );
+        assert_eq!(
+            missing(&[("XDG_CACHE_HOME", ""), ("HOME", "/home/tester")]),
+            vec![size.clone(), skip_cleanup.clone(), home_path.clone()]
+        );
+        assert_eq!(
+            missing(&[("HOME", "/home/tester")]),
+            vec![size.clone(), skip_cleanup.clone(), home_path]
+        );
+        assert_eq!(missing(&[]), vec![size.clone(), skip_cleanup.clone()]);
+        assert_eq!(
+            missing(&[("XDG_CACHE_HOME", "/xdg_cache"), (SIZE, "1000")]),
+            vec![skip_cleanup.clone(), xdg_path.clone()]
+        );
+        assert_eq!(
+            missing(&[("XDG_CACHE_HOME", "/xdg_cache"), (SKIP_CLEANUP, "0")]),
+            vec![size.clone(), xdg_path.clone()]
+        );
+        assert_eq!(
+            missing(&[("XDG_CACHE_HOME", "/xdg_cache"), (PATH, "/custom/glcache")]),
+            vec![size.clone(), skip_cleanup.clone()]
+        );
+        assert_eq!(
+            missing(&[("XDG_CACHE_HOME", "/xdg_cache"), (PATH, "")]),
+            vec![size, skip_cleanup]
+        );
+        assert_eq!(
+            missing(&[
+                ("XDG_CACHE_HOME", "/xdg_cache"),
+                (SIZE, "1000"),
+                (SKIP_CLEANUP, "0"),
+                (PATH, "/custom/glcache"),
+            ]),
+            Vec::new()
+        );
     }
 
     /// Runs in a process of its own for the test below, because the environment is shared by
@@ -903,7 +1068,11 @@ mod tests {
         unsafe {
             super::set_nvidia_shader_cache_defaults();
         }
-        for (name, _) in NVIDIA_SHADER_CACHE_DEFAULTS {
+        for name in NVIDIA_SHADER_CACHE_DEFAULTS
+            .into_iter()
+            .map(|(name, _)| name)
+            .chain([NVIDIA_SHADER_CACHE_PATH_ENV])
+        {
             println!("<{name}={}>", std::env::var(name).expect("set"));
         }
     }
@@ -911,12 +1080,25 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn nvidia_shader_cache_env_is_populated_or_preserved() {
-        let environment_after = |before: [Option<&str>; 2]| -> [String; 2] {
+        let temp_cache = std::env::temp_dir().join(format!(
+            "ryujinx_nvidia_glcache_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_cache);
+        let expected_dir = temp_cache.join("ryujinx").join("nvidia_glcache");
+        let expected_path = expected_dir.to_string_lossy().into_owned();
+        let vars = [
+            NVIDIA_SHADER_CACHE_DEFAULTS[0].0,
+            NVIDIA_SHADER_CACHE_DEFAULTS[1].0,
+            NVIDIA_SHADER_CACHE_PATH_ENV,
+        ];
+        let environment_after = |before: [Option<&str>; 3]| -> [String; 3] {
             let mut helper =
                 std::process::Command::new(std::env::current_exe().expect("test binary"));
             helper.args(["--ignored", "--nocapture", "--exact"]);
             helper.arg("system_interop::tests::nvidia_shader_cache_env_helper");
-            for ((name, _), value) in NVIDIA_SHADER_CACHE_DEFAULTS.into_iter().zip(before) {
+            helper.env("XDG_CACHE_HOME", &temp_cache);
+            for (name, value) in vars.into_iter().zip(before) {
                 match value {
                     Some(value) => helper.env(name, value),
                     None => helper.env_remove(name),
@@ -925,23 +1107,45 @@ mod tests {
             let output = helper.output().expect("helper runs");
             assert!(output.status.success(), "{output:?}");
             let output = String::from_utf8(output.stdout).expect("UTF-8");
-            NVIDIA_SHADER_CACHE_DEFAULTS.map(|(name, _)| {
+            vars.map(|name| {
                 let value = output.split(&format!("<{name}=")).nth(1);
                 let value = value.and_then(|rest| rest.split('>').next());
                 value.expect("printed").to_owned()
             })
         };
-        assert_eq!(environment_after([None, None]), ["4294967296", "1"]);
-        assert_eq!(environment_after([Some("1000"), Some("0")]), ["1000", "0"]);
-        assert_eq!(environment_after([Some("1000"), None]), ["1000", "1"]);
-        assert_eq!(environment_after([None, Some("")]), ["4294967296", ""]);
+        assert_eq!(
+            environment_after([None, None, None]),
+            ["8589934592", "1", expected_path.as_str()]
+        );
+        assert!(
+            expected_dir.is_dir(),
+            "dedicated NVIDIA cache directory should be created"
+        );
+        assert_eq!(
+            environment_after([Some("1000"), Some("0"), Some("/custom/glcache")]),
+            ["1000", "0", "/custom/glcache"]
+        );
+        assert_eq!(
+            environment_after([Some("1000"), None, None]),
+            ["1000", "1", expected_path.as_str()]
+        );
+        assert_eq!(
+            environment_after([None, Some(""), Some("")]),
+            ["8589934592", "", ""]
+        );
+        let _ = std::fs::remove_dir_all(&temp_cache);
     }
 
     /// Changing the environment would be undefined behavior then.
     #[cfg(target_os = "linux")]
     #[test]
     fn nvidia_shader_cache_env_is_left_alone_once_there_are_threads() {
-        let read = || NVIDIA_SHADER_CACHE_DEFAULTS.map(|(name, _)| std::env::var_os(name));
+        let vars = [
+            NVIDIA_SHADER_CACHE_DEFAULTS[0].0,
+            NVIDIA_SHADER_CACHE_DEFAULTS[1].0,
+            NVIDIA_SHADER_CACHE_PATH_ENV,
+        ];
+        let read = || vars.map(std::env::var_os);
         let before = read();
         let configured = std::thread::spawn(super::configure_nvidia_shader_cache_env).join();
         assert!(!configured.expect("no panic"));
@@ -1046,5 +1250,21 @@ mod tests {
         );
         #[cfg(not(any(windows, target_os = "linux")))]
         let _ = bytes;
+    }
+
+    #[test]
+    fn available_physical_memory_reports_within_total() {
+        let total = total_physical_memory_bytes();
+        let avail = available_physical_memory_bytes();
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            assert!(avail > 0, "expected available host RAM > 0, got {avail}");
+            assert!(
+                avail <= total,
+                "expected available RAM ({avail}) <= total RAM ({total})"
+            );
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let _ = (total, avail);
     }
 }

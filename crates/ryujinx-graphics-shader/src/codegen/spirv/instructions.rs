@@ -1117,36 +1117,56 @@ fn gen_ballot(ctx: &mut CodeGenContext<'_>, sources: &[NodeId], index: i32) -> O
 }
 
 fn emit_divergent_barrier_memory_fallback(ctx: &mut CodeGenContext<'_>, label: &str) {
-    if ctx.definitions.stage == crate::enums::ShaderStage::TessellationControl {
-        // Vulkan forbids `WorkgroupMemory` semantics in TessellationControl
-        // (`VUID-StandaloneSpirv-OpControlBarrier-04650` /
-        // `VUID-StandaloneSpirv-OpMemoryBarrier-04732`).
-        return;
-    }
-
-    let u32_ty = ctx.type_u32();
-    if ctx.shared_mem_bda_stride_bytes > 0 {
-        let dev = ctx
-            .module
-            .constant_bit32(u32_ty, spirv::Scope::Device as u32);
-        let sem = ctx.module.constant_bit32(
-            u32_ty,
-            (spirv::MemorySemantics::WORKGROUP_MEMORY
-                | spirv::MemorySemantics::UNIFORM_MEMORY
-                | spirv::MemorySemantics::ACQUIRE_RELEASE)
-                .bits(),
-        );
-        ctx.module.memory_barrier(dev, sem).expect(label);
-    } else {
-        let wg = ctx
-            .module
-            .constant_bit32(u32_ty, spirv::Scope::Workgroup as u32);
-        let sem = ctx.module.constant_bit32(
-            u32_ty,
-            (spirv::MemorySemantics::WORKGROUP_MEMORY | spirv::MemorySemantics::ACQUIRE_RELEASE)
-                .bits(),
-        );
-        ctx.module.memory_barrier(wg, sem).expect(label);
+    match ctx.definitions.stage {
+        crate::enums::ShaderStage::Compute => {
+            let u32_ty = ctx.type_u32();
+            if ctx.shared_mem_bda_stride_bytes > 0 {
+                let dev = ctx
+                    .module
+                    .constant_bit32(u32_ty, spirv::Scope::Device as u32);
+                let sem = ctx.module.constant_bit32(
+                    u32_ty,
+                    (spirv::MemorySemantics::WORKGROUP_MEMORY
+                        | spirv::MemorySemantics::UNIFORM_MEMORY
+                        | spirv::MemorySemantics::ACQUIRE_RELEASE)
+                        .bits(),
+                );
+                ctx.module.memory_barrier(dev, sem).expect(label);
+            } else {
+                let wg = ctx
+                    .module
+                    .constant_bit32(u32_ty, spirv::Scope::Workgroup as u32);
+                let sem = ctx.module.constant_bit32(
+                    u32_ty,
+                    (spirv::MemorySemantics::WORKGROUP_MEMORY
+                        | spirv::MemorySemantics::ACQUIRE_RELEASE)
+                        .bits(),
+                );
+                ctx.module.memory_barrier(wg, sem).expect(label);
+            }
+        }
+        crate::enums::ShaderStage::TessellationControl => {
+            // Vulkan forbids `WorkgroupMemory` semantics in TessellationControl
+            // (`VUID-StandaloneSpirv-OpControlBarrier-04650` /
+            // `VUID-StandaloneSpirv-OpMemoryBarrier-04732`).
+        }
+        crate::enums::ShaderStage::Vertex
+        | crate::enums::ShaderStage::Geometry
+        | crate::enums::ShaderStage::TessellationEvaluation
+        | crate::enums::ShaderStage::Fragment => {
+            // Non-compute graphics stages have no workgroup storage class:
+            // `Scope::Workgroup` (`VUID-StandaloneSpirv-None-07321`) and
+            // `WorkgroupMemory` (`VUID-StandaloneSpirv-OpMemoryBarrier-04732`)
+            // are illegal. Use a device-scoped memory barrier with
+            // `UNIFORM_MEMORY | IMAGE_MEMORY | ACQUIRE_RELEASE` (no
+            // `Scope::Subgroup`, so `GroupNonUniform` capability is not needed).
+            let u32_ty = ctx.type_u32();
+            let dev = ctx
+                .module
+                .constant_bit32(u32_ty, spirv::Scope::Device as u32);
+            let sem = ctx.module.constant_bit32(u32_ty, DEFAULT_MEMORY_SEMANTICS);
+            ctx.module.memory_barrier(dev, sem).expect(label);
+        }
     }
 }
 
@@ -1162,44 +1182,73 @@ fn gen_barrier(ctx: &mut CodeGenContext<'_>, node: NodeId) -> OperationResult {
     }
 
     let u32_ty = ctx.type_u32();
-    let wg = ctx
-        .module
-        .constant_bit32(u32_ty, spirv::Scope::Workgroup as u32);
-    if ctx.definitions.stage == crate::enums::ShaderStage::TessellationControl {
-        // Vulkan forbids `WorkgroupMemory` semantics in TessellationControl
-        // (`VUID-StandaloneSpirv-OpControlBarrier-04650`).
-        let inv = ctx
-            .module
-            .constant_bit32(u32_ty, spirv::Scope::Invocation as u32);
-        let none = ctx
-            .module
-            .constant_bit32(u32_ty, spirv::MemorySemantics::NONE.bits());
-        ctx.module
-            .control_barrier(wg, inv, none)
-            .expect("control_barrier");
-    } else if ctx.shared_mem_bda_stride_bytes > 0 {
-        let dev = ctx
-            .module
-            .constant_bit32(u32_ty, spirv::Scope::Device as u32);
-        let sem = ctx.module.constant_bit32(
-            u32_ty,
-            (spirv::MemorySemantics::WORKGROUP_MEMORY
-                | spirv::MemorySemantics::UNIFORM_MEMORY
-                | spirv::MemorySemantics::ACQUIRE_RELEASE)
-                .bits(),
-        );
-        ctx.module
-            .control_barrier(wg, dev, sem)
-            .expect("control_barrier");
-    } else {
-        let sem = ctx.module.constant_bit32(
-            u32_ty,
-            (spirv::MemorySemantics::WORKGROUP_MEMORY | spirv::MemorySemantics::ACQUIRE_RELEASE)
-                .bits(),
-        );
-        ctx.module
-            .control_barrier(wg, wg, sem)
-            .expect("control_barrier");
+    match ctx.definitions.stage {
+        crate::enums::ShaderStage::Compute => {
+            let wg = ctx
+                .module
+                .constant_bit32(u32_ty, spirv::Scope::Workgroup as u32);
+            if ctx.shared_mem_bda_stride_bytes > 0 {
+                let dev = ctx
+                    .module
+                    .constant_bit32(u32_ty, spirv::Scope::Device as u32);
+                let sem = ctx.module.constant_bit32(
+                    u32_ty,
+                    (spirv::MemorySemantics::WORKGROUP_MEMORY
+                        | spirv::MemorySemantics::UNIFORM_MEMORY
+                        | spirv::MemorySemantics::ACQUIRE_RELEASE)
+                        .bits(),
+                );
+                ctx.module
+                    .control_barrier(wg, dev, sem)
+                    .expect("control_barrier");
+            } else {
+                let sem = ctx.module.constant_bit32(
+                    u32_ty,
+                    (spirv::MemorySemantics::WORKGROUP_MEMORY
+                        | spirv::MemorySemantics::ACQUIRE_RELEASE)
+                        .bits(),
+                );
+                ctx.module
+                    .control_barrier(wg, wg, sem)
+                    .expect("control_barrier");
+            }
+        }
+        crate::enums::ShaderStage::TessellationControl => {
+            // Vulkan allows `Scope::Workgroup` execution control barriers in
+            // TessellationControl but forbids `WorkgroupMemory` semantics
+            // (`VUID-StandaloneSpirv-OpControlBarrier-04650`).
+            let wg = ctx
+                .module
+                .constant_bit32(u32_ty, spirv::Scope::Workgroup as u32);
+            let inv = ctx
+                .module
+                .constant_bit32(u32_ty, spirv::Scope::Invocation as u32);
+            let none = ctx
+                .module
+                .constant_bit32(u32_ty, spirv::MemorySemantics::NONE.bits());
+            ctx.module
+                .control_barrier(wg, inv, none)
+                .expect("control_barrier");
+        }
+        crate::enums::ShaderStage::Vertex
+        | crate::enums::ShaderStage::Geometry
+        | crate::enums::ShaderStage::TessellationEvaluation
+        | crate::enums::ShaderStage::Fragment => {
+            // `OpControlBarrier` with `Scope::Workgroup` is illegal in
+            // Vertex/Geometry/TessellationEvaluation/Fragment
+            // (`VUID-StandaloneSpirv-None-04637` /
+            // `VUID-StandaloneSpirv-OpControlBarrier-04682`), and
+            // `WorkgroupMemory` is illegal outside Compute. Emit a
+            // device-scoped memory barrier with `UNIFORM_MEMORY | IMAGE_MEMORY`
+            // (which does not require `GroupNonUniform` capability).
+            let dev = ctx
+                .module
+                .constant_bit32(u32_ty, spirv::Scope::Device as u32);
+            let sem = ctx.module.constant_bit32(u32_ty, DEFAULT_MEMORY_SEMANTICS);
+            ctx.module
+                .memory_barrier(dev, sem)
+                .expect("non_compute_barrier_memory_fallback");
+        }
     }
     OperationResult::INVALID
 }
@@ -1219,42 +1268,62 @@ fn gen_subgroup_barrier(ctx: &mut CodeGenContext<'_>, node: NodeId) -> Operation
     let sg = ctx
         .module
         .constant_bit32(u32_ty, spirv::Scope::Subgroup as u32);
-    if ctx.definitions.stage == crate::enums::ShaderStage::TessellationControl {
-        let inv = ctx
-            .module
-            .constant_bit32(u32_ty, spirv::Scope::Invocation as u32);
-        let none = ctx
-            .module
-            .constant_bit32(u32_ty, spirv::MemorySemantics::NONE.bits());
-        ctx.module
-            .control_barrier(sg, inv, none)
-            .expect("subgroup_control_barrier");
-    } else if ctx.shared_mem_bda_stride_bytes > 0 {
-        let dev = ctx
-            .module
-            .constant_bit32(u32_ty, spirv::Scope::Device as u32);
-        let sem = ctx.module.constant_bit32(
-            u32_ty,
-            (spirv::MemorySemantics::WORKGROUP_MEMORY
-                | spirv::MemorySemantics::UNIFORM_MEMORY
-                | spirv::MemorySemantics::ACQUIRE_RELEASE)
-                .bits(),
-        );
-        ctx.module
-            .control_barrier(sg, dev, sem)
-            .expect("subgroup_control_barrier");
-    } else {
-        let wg = ctx
-            .module
-            .constant_bit32(u32_ty, spirv::Scope::Workgroup as u32);
-        let sem = ctx.module.constant_bit32(
-            u32_ty,
-            (spirv::MemorySemantics::WORKGROUP_MEMORY | spirv::MemorySemantics::ACQUIRE_RELEASE)
-                .bits(),
-        );
-        ctx.module
-            .control_barrier(sg, wg, sem)
-            .expect("subgroup_control_barrier");
+    match ctx.definitions.stage {
+        crate::enums::ShaderStage::Compute => {
+            if ctx.shared_mem_bda_stride_bytes > 0 {
+                let dev = ctx
+                    .module
+                    .constant_bit32(u32_ty, spirv::Scope::Device as u32);
+                let sem = ctx.module.constant_bit32(
+                    u32_ty,
+                    (spirv::MemorySemantics::WORKGROUP_MEMORY
+                        | spirv::MemorySemantics::UNIFORM_MEMORY
+                        | spirv::MemorySemantics::ACQUIRE_RELEASE)
+                        .bits(),
+                );
+                ctx.module
+                    .control_barrier(sg, dev, sem)
+                    .expect("subgroup_control_barrier");
+            } else {
+                let wg = ctx
+                    .module
+                    .constant_bit32(u32_ty, spirv::Scope::Workgroup as u32);
+                let sem = ctx.module.constant_bit32(
+                    u32_ty,
+                    (spirv::MemorySemantics::WORKGROUP_MEMORY
+                        | spirv::MemorySemantics::ACQUIRE_RELEASE)
+                        .bits(),
+                );
+                ctx.module
+                    .control_barrier(sg, wg, sem)
+                    .expect("subgroup_control_barrier");
+            }
+        }
+        crate::enums::ShaderStage::TessellationControl => {
+            let inv = ctx
+                .module
+                .constant_bit32(u32_ty, spirv::Scope::Invocation as u32);
+            let none = ctx
+                .module
+                .constant_bit32(u32_ty, spirv::MemorySemantics::NONE.bits());
+            ctx.module
+                .control_barrier(sg, inv, none)
+                .expect("subgroup_control_barrier");
+        }
+        crate::enums::ShaderStage::Vertex
+        | crate::enums::ShaderStage::Geometry
+        | crate::enums::ShaderStage::TessellationEvaluation
+        | crate::enums::ShaderStage::Fragment => {
+            // `OpControlBarrier` in Vertex/Geometry/TessellationEvaluation/Fragment
+            // must use `Scope::Subgroup` execution scope (`04682`), must not use
+            // `Scope::Workgroup` memory scope (`07321`), and must omit
+            // `WorkgroupMemory` semantics (`04650`). `generator.rs` already
+            // declares `GroupNonUniform` for `Instruction::SUBGROUP_BARRIER`.
+            let sem = ctx.module.constant_bit32(u32_ty, DEFAULT_MEMORY_SEMANTICS);
+            ctx.module
+                .control_barrier(sg, sg, sem)
+                .expect("subgroup_control_barrier");
+        }
     }
     OperationResult::INVALID
 }
@@ -4037,5 +4106,172 @@ mod tests {
         assert!(has_cap(
             spirv::Capability::StorageTexelBufferArrayNonUniformIndexing
         ));
+    }
+
+    fn emit_single_barrier_inst_ops(
+        stage: ShaderStage,
+        inst: Instruction,
+        is_uniform: bool,
+        supports_divergence: bool,
+    ) -> Vec<(u32, Vec<u32>)> {
+        let mut arena = AstArena::new();
+        let node = arena.alloc_operation(inst, StorageKind::None, false, 0, vec![], 0);
+        let info = StructuredProgramInfo::new();
+        let usage = AttributeUsage::new();
+        let defs = if stage == ShaderStage::Compute {
+            ShaderDefinitions::compute(stage, 1, 1, 1)
+        } else {
+            ShaderDefinitions::graphics(
+                stage,
+                crate::program::GpuGraphicsState::default(),
+                false,
+                1,
+                crate::enums::OutputTopology::PointList,
+                0,
+            )
+        };
+        let host = HostCapabilities {
+            supports_shader_barrier_divergence: supports_divergence,
+            ..HostCapabilities::default()
+        };
+        let props = ShaderProperties::new();
+        let params = CodeGenParameters {
+            attribute_usage: &usage,
+            definitions: &defs,
+            properties: &props,
+            host_capabilities: &host,
+            target_api: TargetApi::Vulkan,
+        };
+        let mut ctx = CodeGenContext::new(&info, &arena, &params);
+        ctx.is_main_function = true;
+        if is_uniform {
+            ctx.uniform_barriers.insert(node);
+        }
+
+        let void_ty = ctx.module.type_void();
+        let fn_ty = ctx.module.type_function(void_ty, []);
+        ctx.module
+            .begin_function(void_ty, None, spirv::FunctionControl::NONE, fn_ty)
+            .expect("begin_function");
+        ctx.module.begin_block(None).expect("begin_block");
+        let _ = generate(&mut ctx, node);
+        ctx.module.ret().expect("ret");
+        ctx.module.end_function().expect("end_function");
+
+        decode_spirv_ops(&ctx.module.generate_words())
+    }
+
+    #[test]
+    fn non_compute_barriers_never_emit_workgroup_scope_or_workgroup_memory() {
+        let non_wg_stages = [
+            ShaderStage::Vertex,
+            ShaderStage::Geometry,
+            ShaderStage::TessellationEvaluation,
+            ShaderStage::Fragment,
+        ];
+
+        for stage in non_wg_stages {
+            // `Instruction::BARRIER` in both uniform/divergence-supported and
+            // divergent fallback paths must emit Device `OpMemoryBarrier` with
+            // `DEFAULT_MEMORY_SEMANTICS` (no `OpControlBarrier`, no `Workgroup`,
+            // no `WorkgroupMemory`).
+            for (is_uniform, supports_div) in [(true, false), (false, true), (false, false)] {
+                let ops = emit_single_barrier_inst_ops(
+                    stage,
+                    Instruction::BARRIER,
+                    is_uniform,
+                    supports_div,
+                );
+                assert!(
+                    !ops.iter()
+                        .any(|(op, _)| *op == spirv::Op::ControlBarrier as u32),
+                    "{stage:?} BARRIER must not emit OpControlBarrier (VUID-04682)"
+                );
+                let mem_barriers: Vec<&[u32]> = ops
+                    .iter()
+                    .filter_map(|(op, args)| {
+                        (*op == spirv::Op::MemoryBarrier as u32).then_some(args.as_slice())
+                    })
+                    .collect();
+                assert_eq!(mem_barriers.len(), 1, "{stage:?} BARRIER memory barrier");
+                assert_eq!(
+                    const_u32(&ops, mem_barriers[0][0]),
+                    spirv::Scope::Device as u32
+                );
+                let sem = const_u32(&ops, mem_barriers[0][1]);
+                assert_eq!(sem, DEFAULT_MEMORY_SEMANTICS);
+                assert_eq!(sem & spirv::MemorySemantics::WORKGROUP_MEMORY.bits(), 0);
+            }
+
+            // Uniform `Instruction::SUBGROUP_BARRIER` must emit
+            // `OpControlBarrier(Subgroup, Subgroup, DEFAULT_MEMORY_SEMANTICS)`.
+            let sg_ops =
+                emit_single_barrier_inst_ops(stage, Instruction::SUBGROUP_BARRIER, true, false);
+            let ctrl_barriers: Vec<&[u32]> = sg_ops
+                .iter()
+                .filter_map(|(op, args)| {
+                    (*op == spirv::Op::ControlBarrier as u32).then_some(args.as_slice())
+                })
+                .collect();
+            assert_eq!(ctrl_barriers.len(), 1, "{stage:?} uniform SUBGROUP_BARRIER");
+            assert_eq!(
+                const_u32(&sg_ops, ctrl_barriers[0][0]),
+                spirv::Scope::Subgroup as u32
+            );
+            assert_eq!(
+                const_u32(&sg_ops, ctrl_barriers[0][1]),
+                spirv::Scope::Subgroup as u32
+            );
+            let sem = const_u32(&sg_ops, ctrl_barriers[0][2]);
+            assert_eq!(sem, DEFAULT_MEMORY_SEMANTICS);
+            assert_eq!(sem & spirv::MemorySemantics::WORKGROUP_MEMORY.bits(), 0);
+
+            // Divergent `Instruction::SUBGROUP_BARRIER` fallback must emit
+            // Device `OpMemoryBarrier` without `Workgroup` / `WorkgroupMemory`.
+            let sg_div_ops =
+                emit_single_barrier_inst_ops(stage, Instruction::SUBGROUP_BARRIER, false, false);
+            assert!(
+                !sg_div_ops
+                    .iter()
+                    .any(|(op, _)| *op == spirv::Op::ControlBarrier as u32)
+            );
+            let mem_barriers: Vec<&[u32]> = sg_div_ops
+                .iter()
+                .filter_map(|(op, args)| {
+                    (*op == spirv::Op::MemoryBarrier as u32).then_some(args.as_slice())
+                })
+                .collect();
+            assert_eq!(mem_barriers.len(), 1);
+            assert_eq!(
+                const_u32(&sg_div_ops, mem_barriers[0][0]),
+                spirv::Scope::Device as u32
+            );
+            assert_eq!(
+                const_u32(&sg_div_ops, mem_barriers[0][1]),
+                DEFAULT_MEMORY_SEMANTICS
+            );
+        }
+
+        // TessellationControl allows `Scope::Workgroup` control barrier with
+        // `Invocation` memory scope and `NONE` semantics (no `WorkgroupMemory`).
+        let tcs_ops = emit_single_barrier_inst_ops(
+            ShaderStage::TessellationControl,
+            Instruction::BARRIER,
+            true,
+            false,
+        );
+        let (_, args) = tcs_ops
+            .iter()
+            .find(|(op, _)| *op == spirv::Op::ControlBarrier as u32)
+            .expect("TCS OpControlBarrier");
+        assert_eq!(const_u32(&tcs_ops, args[0]), spirv::Scope::Workgroup as u32);
+        assert_eq!(
+            const_u32(&tcs_ops, args[1]),
+            spirv::Scope::Invocation as u32
+        );
+        assert_eq!(
+            const_u32(&tcs_ops, args[2]),
+            spirv::MemorySemantics::NONE.bits()
+        );
     }
 }

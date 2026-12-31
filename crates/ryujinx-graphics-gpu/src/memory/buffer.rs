@@ -2688,8 +2688,22 @@ fn copy_words_to_bytes(from: &[AtomicU64], to: &mut [u8]) {
 const BDA_SEARCH_BATCH: usize = 512;
 
 /// Minimum pages in a single [`BdaDirtyQueue::sync_tracked_batch`] before
-/// waking [`BdaHashPool`] workers to pre-hash or copy-and-hash in parallel.
+/// waking [`BdaHashPool`] workers to pre-hash or copy-and-hash in parallel
+/// on larger hosts (`worker_count > 3`, i.e., `>= 5` hardware threads).
 const BDA_PREHASH_MIN_PAGES: usize = 32;
+
+/// Minimum pages on small hosts (`<= 4` hardware threads, `worker_count <= 3`)
+/// before waking [`BdaHashPool`] workers to pre-hash or copy-and-hash in parallel.
+const BDA_PREHASH_SMALL_HOST_MIN_PAGES: usize = 128;
+
+#[inline]
+const fn bda_prehash_min_pages(worker_count: usize) -> usize {
+    if worker_count <= 3 {
+        BDA_PREHASH_SMALL_HOST_MIN_PAGES
+    } else {
+        BDA_PREHASH_MIN_PAGES
+    }
+}
 
 /// Minimum demoted pages across a batch in [`BdaDirtyQueue::apply_batched_demotions`]
 /// before pre-hashing post-demotion re-check spans in parallel on [`BdaHashPool`].
@@ -3111,6 +3125,12 @@ struct ParallelFinishResult {
     /// fall back sequentially to [`Buffer::finish_bda_tracked`].
     handled: bool,
     any_volatile: bool,
+    /// `guest_cpu_write_gen` (compact), `force_dirty_gen`, and `granular_fdg`
+    /// sampled BEFORE reading guest RAM so the GPU thread can stamp
+    /// `volatile_page_verified_cpu_gen` safely after host uploads finish.
+    sampled_cpu_gen: u32,
+    sampled_fdg: u64,
+    sampled_gfdg: u64,
     findings: PageFindings,
     /// Changed spans backed directly by `PrehashScratch::active_copy_buf`
     /// with `cpu_sync == true`.
@@ -3135,6 +3155,9 @@ impl ParallelFinishResult {
     fn reset_into(&mut self, pool: &mut Vec<Arc<Vec<u8>>>) {
         self.handled = false;
         self.any_volatile = false;
+        self.sampled_cpu_gen = 0;
+        self.sampled_fdg = 0;
+        self.sampled_gfdg = 0;
         self.findings.settled.clear();
         self.findings.rewritten.clear();
         self.findings.unpinned.clear();
@@ -3293,6 +3316,9 @@ struct PrehashScratch {
     active_copy_buf: Option<Arc<Vec<u8>>>,
     /// Recycled `Arc<Vec<u8>>` copy buffers reused once `Arc::strong_count == 1`.
     copy_buf_pool: Vec<Arc<Vec<u8>>>,
+    /// Compact `guest_cpu_write_gen` sampled at the start of `prehash_batch`
+    /// BEFORE any worker reads guest RAM.
+    sampled_cpu_gen: u32,
 }
 
 impl PrehashScratch {
@@ -3685,6 +3711,9 @@ impl BdaDirtyQueue {
         prehash.chunks.clear();
         prehash.run_meta.clear();
         prehash.recycle_active_copy_buf();
+        prehash.sampled_cpu_gen = buffers
+            .first()
+            .map_or(0, |(b, _)| compact_cpu_gen(b.context.guest_cpu_write_gen()));
         let mut total_pages = 0usize;
         let mut total_copy_bytes = 0usize;
         for &(owner, run) in runs {
@@ -3766,10 +3795,10 @@ impl BdaDirtyQueue {
             prehash.run_meta.push(meta);
         }
 
-        if total_pages < BDA_PREHASH_MIN_PAGES {
+        let pool = bda_hash_pool();
+        if total_pages < bda_prehash_min_pages(pool.worker_count) {
             return false;
         }
-        let pool = bda_hash_pool();
         let workers = pool.worker_count.saturating_add(1);
         let chunk_pages = (total_pages / workers).clamp(8, BDA_PREHASH_CHUNK_PAGES);
         for (&(owner, run), &meta) in runs.iter().zip(prehash.run_meta.iter()) {
@@ -4459,6 +4488,14 @@ impl BdaDirtyQueue {
                                 &mut res.findings,
                             );
                         }
+                    }
+                    if res.any_volatile && res.sampled_cpu_gen != 0 {
+                        buffer.stamp_bda_volatile_runs_verified(
+                            &runs[r_start..r_end],
+                            res.sampled_cpu_gen,
+                            res.sampled_fdg,
+                            res.sampled_gfdg,
+                        );
                     }
                     let any_vol = res.any_volatile | skipped_verified;
                     if !res.findings.is_empty() {
@@ -6200,6 +6237,12 @@ impl Buffer {
         }
         self.whole_clean_probe_seq
             .store(i32::MIN, Ordering::Release);
+        let cur_cpu_gen = match prehash {
+            Some((scratch, _)) => scratch.sampled_cpu_gen,
+            None => compact_cpu_gen(self.context.guest_cpu_write_gen()),
+        };
+        let fdg = self.force_dirty_gen.load(Ordering::Acquire);
+        let gfdg = self.granular_fdg();
         let mut any_volatile = skipped_verified_volatile;
         let findings = self.load_modified_collect_findings(false, |load| {
             for (local_idx, &(_, run)) in own.iter().enumerate() {
@@ -6210,6 +6253,9 @@ impl Buffer {
                 load(run.address, run.size, run.was_volatile, run_prehash);
             }
         });
+        if any_volatile && cur_cpu_gen != 0 {
+            self.stamp_bda_volatile_runs_verified(own, cur_cpu_gen, fdg, gfdg);
+        }
         if !findings.is_empty() {
             pending_demotions.push(PendingDemotion {
                 owner,
@@ -6219,6 +6265,86 @@ impl Buffer {
             return false;
         }
         self.finalize_bda_tracked(false, any_volatile, false)
+    }
+
+    /// Lazily initializes and stamps `volatile_page_verified_cpu_gen` (or
+    /// `non_granular_verified_cpu_gen`) for volatile runs verified/uploaded by
+    /// `BdaDirtyQueue::sync_tracked` at `cur_cpu_gen` (`!= 0`), strictly guarded
+    /// by unchanged `force_dirty_gen` / `granular_fdg` and zero overlapping
+    /// inline dirties or GPU-modified ranges.
+    fn stamp_bda_volatile_runs_verified(
+        &self,
+        own: &[(usize, ModifiedRun)],
+        cur_cpu_gen: u32,
+        fdg: u64,
+        gfdg: u64,
+    ) {
+        if cur_cpu_gen == 0
+            || self.force_dirty_gen.load(Ordering::Acquire) != fdg
+            || self.granular_fdg() != gfdg
+        {
+            return;
+        }
+        let has_mod = self.has_modified_ranges.load(Ordering::Acquire);
+        let cur_gen_u64 = u64::from(cur_cpu_gen);
+        if !self.use_granular {
+            if own.iter().any(|&(_, run)| run.was_volatile)
+                && self.is_non_granular_volatile_only()
+                && !(has_mod && self.is_modified(self.address, self.size()))
+                && !self.has_inline_dirty_overlapping(self.address, self.size())
+            {
+                let streak_bits = self.non_granular_verified_cpu_gen.load(Ordering::Relaxed)
+                    & Self::VOLATILE_STREAK_MASK;
+                self.non_granular_verified_cpu_gen
+                    .store(cur_gen_u64 | streak_bits, Ordering::Release);
+            }
+            return;
+        }
+        if (self.address & PAGE_MASK) != 0 {
+            return;
+        }
+        let Some(ref granular) = self.memory_tracking_granular else {
+            return;
+        };
+        let buf_end = self.end_address();
+        let mut pages_opt: Option<&[AtomicU64]> = None;
+        for &(_, run) in own {
+            if !run.was_volatile || run.size == 0 {
+                continue;
+            }
+            if (has_mod && self.is_modified(run.address, run.size))
+                || self.has_inline_dirty_overlapping(run.address, run.size)
+                || !granular.is_range_volatile_only_fast(run.address, run.size)
+                || granular.is_range_clean_fast(run.address, run.size)
+            {
+                continue;
+            }
+            let Some((first, last)) = self.volatile_verified_page_bounds(run.address, run.size)
+            else {
+                continue;
+            };
+            let pages = *pages_opt.get_or_insert_with(|| {
+                self.volatile_page_verified_cpu_gen.get_or_init(|| {
+                    (0..self.page_count())
+                        .map(|_| AtomicU64::new(0))
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice()
+                })
+            });
+            if last >= pages.len() {
+                continue;
+            }
+            for (offset, page) in pages[first..=last].iter().enumerate() {
+                let p = first + offset;
+                let page_addr = self.address + (p as u64) * PAGE_SIZE;
+                let page_len = (buf_end - page_addr).min(PAGE_SIZE);
+                if granular.is_range_clean_fast(page_addr, page_len) {
+                    continue;
+                }
+                let streak_bits = page.load(Ordering::Relaxed) & Self::VOLATILE_STREAK_MASK;
+                page.store(cur_gen_u64 | streak_bits, Ordering::Release);
+            }
+        }
     }
 
     /// Worker-safe per-buffer hash verification + `PageFindings` + changed-span
@@ -6259,6 +6385,12 @@ impl Buffer {
 
         self.whole_clean_probe_seq
             .store(i32::MIN, Ordering::Release);
+        let cur_cpu_gen = match prehash {
+            Some((scratch, _)) => scratch.sampled_cpu_gen,
+            None => compact_cpu_gen(self.context.guest_cpu_write_gen()),
+        };
+        let fdg = self.force_dirty_gen.load(Ordering::Acquire);
+        let gfdg = self.granular_fdg();
         let may_have_bda_writes = self.may_hold_bda_writes();
         let bda_epoch = self.context.bda_write_epoch();
         let frame = self.context.frame_number() as u32;
@@ -6664,6 +6796,9 @@ impl Buffer {
             PAGES_UNCHANGED.fetch_add(u64::from(unchanged_pages), Ordering::Relaxed);
         }
         out.any_volatile = any_volatile;
+        out.sampled_cpu_gen = cur_cpu_gen;
+        out.sampled_fdg = fdg;
+        out.sampled_gfdg = gfdg;
         out.handled = true;
     }
 
@@ -10177,12 +10312,60 @@ impl Buffer {
     /// constants. As in [`BdaDirtyQueue::sync_tracked`], all pages are write-protected at
     /// once, rather than one after the other.
     pub fn synchronize_bda_written_ranges(ranges: &[(Arc<Self>, u64, u64)]) {
-        let mut runs = SYNC_BATCH_RUNS_SCRATCH.take();
-        for ranges in ranges.chunks(BDA_SEARCH_BATCH) {
-            for (buffer, address, size) in ranges {
-                buffer.invalidate_volatile_hashes_range(*address, *size);
+        if ranges.is_empty() {
+            return;
+        }
+        // Lock-free inline fast path: when a range is granular-clean (pure
+        // engine/inline write with zero tracked dirty or volatile pages), skip
+        // `ReprotectBatch`, `tracking_lock`, and redundant
+        // `invalidate_volatile_hashes_range`, flushing inline dirty spans directly.
+        let mut first_dirty = None;
+        for (idx, (buffer, address, size)) in ranges.iter().enumerate() {
+            if buffer.is_range_granular_clean_fast(*address, *size) {
+                buffer.sync_inline_dirty_only(*address, *size);
+            } else {
+                first_dirty = Some(idx);
+                break;
             }
-            Self::synchronize_batch(ranges, false, &mut runs);
+        }
+        let Some(start_idx) = first_dirty else {
+            return;
+        };
+
+        let mut runs = SYNC_BATCH_RUNS_SCRATCH.take();
+        for chunk in ranges[start_idx..].chunks(BDA_SEARCH_BATCH) {
+            runs.clear();
+            let mut reprotects = ReprotectBatch::new();
+            for (index, (buffer, address, size)) in chunk.iter().enumerate() {
+                if buffer.is_range_granular_clean_fast(*address, *size) {
+                    continue;
+                }
+                buffer.invalidate_volatile_hashes_range(*address, *size);
+                let whole = *address == buffer.address && *size == buffer.size();
+                buffer.find_modified(*address, *size, !whole, &mut reprotects, &mut |run| {
+                    runs.push((index, run));
+                });
+            }
+            // Nothing may be read before that, nor uploaded with the tracking lock held.
+            drop(reprotects);
+
+            let mut rest = runs.as_slice();
+            for (index, (buffer, address, size)) in chunk.iter().enumerate() {
+                let count = rest.iter().take_while(|(owner, _)| *owner == index).count();
+                let (own, others) = rest.split_at(count);
+                rest = others;
+                if !own.is_empty() {
+                    buffer
+                        .whole_clean_probe_seq
+                        .store(i32::MIN, Ordering::Release);
+                    let _ = buffer.load_modified(false, |load| {
+                        for (_, run) in own {
+                            load(run.address, run.size, run.was_volatile);
+                        }
+                    });
+                }
+                buffer.sync_inline_dirty_only(*address, *size);
+            }
         }
         runs.clear();
         if runs.capacity() <= 4096 {
@@ -12611,6 +12794,14 @@ impl Buffer {
                 };
                 let buf_addr = self.address;
                 let buf_size = self.size();
+                // Normal page-fault path (`MemoryTracking::virtual_memory_event`
+                // lifts protection for the entire 4 KiB page once this callback
+                // returns): flush the full page-aligned span so any sibling
+                // modified ranges on the same page are flushed before protection
+                // is lifted. Exact-range zero-wait draining for
+                // `HitCompletedOnDirtyPage` runs exclusively in
+                // `subpage_drain_hit_read_unlocked`, which keeps `PROT_NONE`
+                // armed on the page.
                 let (removed_spans, has_newer) = ranges.wait_for_and_flush_ranges_coalesced(
                     aligned_addr,
                     aligned_size,
@@ -19249,8 +19440,10 @@ pub(crate) mod tests {
 
     #[test]
     fn bda_parallel_copy_and_hash_uploads_active_volatile_and_partial_tail() {
-        // 100 full 4 KiB pages (>= BDA_PREHASH_MIN_PAGES = 96) + 2 KiB trailing partial page.
-        let size = 100 * PAGE_SIZE + 0x800;
+        // `>= BDA_PREHASH_SMALL_HOST_MIN_PAGES` full 4 KiB pages + 2 KiB trailing partial page
+        // so parallel `BdaHashPool` execution runs even on <=4-thread CI hosts.
+        let pages = BDA_PREHASH_SMALL_HOST_MIN_PAGES as u64 + 4;
+        let size = pages * PAGE_SIZE + 0x800;
         let f = HashedFixture::new(size, 8);
         let queue = f.expose();
         // Mark `volatile_changes_likely = true` AFTER `expose()` so `sync_tracked_batch`
@@ -19262,14 +19455,14 @@ pub(crate) mod tests {
         f.phys.write_untracked(0x1000 + 4 * PAGE_SIZE, &[0xA2; 64]);
         f.phys.write_untracked(0x1000 + 97 * PAGE_SIZE, &[0xB7; 64]);
         f.phys
-            .write_untracked(0x1000 + 100 * PAGE_SIZE + 16, &[0xCC; 32]);
+            .write_untracked(0x1000 + pages * PAGE_SIZE + 16, &[0xCC; 32]);
 
         f.next_sequence();
         f.search(&queue);
         assert_eq!(f.host_data((3 * PAGE_SIZE) as i32, 64), [0xA1; 64]);
         assert_eq!(f.host_data((4 * PAGE_SIZE) as i32, 64), [0xA2; 64]);
         assert_eq!(f.host_data((97 * PAGE_SIZE) as i32, 64), [0xB7; 64]);
-        assert_eq!(f.host_data((100 * PAGE_SIZE + 16) as i32, 32), [0xCC; 32]);
+        assert_eq!(f.host_data((pages * PAGE_SIZE + 16) as i32, 32), [0xCC; 32]);
 
         // Subsequent search with no writes uploads 0 bytes (stored hashes match!).
         f.next_sequence();
@@ -19282,7 +19475,7 @@ pub(crate) mod tests {
         // `set_buffer_data_batch_cpu_sync_owned` and recycles the same
         // `Arc<Vec<u8>>` allocation across consecutive searches once
         // `Arc::strong_count == 1`.
-        let size = 100 * PAGE_SIZE;
+        let size = (BDA_PREHASH_SMALL_HOST_MIN_PAGES as u64 + 4) * PAGE_SIZE;
         let f = HashedFixture::new(size, 8);
         let queue = f.expose();
         f.buf.volatile_changes_likely.store(true, Ordering::Relaxed);
@@ -20585,7 +20778,7 @@ pub(crate) mod tests {
 
     #[test]
     fn prehash_batch_skips_guest_stale_and_oversized_non_volatile_runs() {
-        let size = 100 * PAGE_SIZE;
+        let size = (BDA_PREHASH_SMALL_HOST_MIN_PAGES as u64 + 4) * PAGE_SIZE;
         let f = HashedFixture::new(size, 8);
         let _queue = f.expose();
         f.buf.volatile_changes_likely.store(true, Ordering::Relaxed);
@@ -22600,19 +22793,26 @@ pub(crate) mod tests {
 
     #[test]
     fn bda_prehash_min_pages_32_and_parallel_finish_copy_budget_overflow() {
-        // Part A: `BDA_PREHASH_MIN_PAGES == 32` populates chunks at 32 pages
-        // and skips at 31 pages.
-        let f32 = HashedFixture::volatile(32 * PAGE_SIZE);
-        f32.has_backing.store(true, Ordering::Relaxed);
-        let _q32 = f32.expose();
-        let buffers = vec![(Arc::clone(&f32.buf), Arc::downgrade(&f32.buf))];
+        // Verify host-size scaling: small hosts (`worker_count <= 3`, e.g. 4C/4T)
+        // raise the threshold to 128 pages (512 KiB), while >= 5-thread hosts keep 32.
+        assert_eq!(bda_prehash_min_pages(0), 128);
+        assert_eq!(bda_prehash_min_pages(3), 128);
+        assert_eq!(bda_prehash_min_pages(4), 32);
+        assert_eq!(bda_prehash_min_pages(6), 32);
+
+        // Part A: `prehash_batch` populates chunks at `min_pages` and skips at `min_pages - 1`.
+        let min_pages = bda_prehash_min_pages(bda_hash_pool().worker_count);
+        let f_min = HashedFixture::volatile((min_pages as u64) * PAGE_SIZE);
+        f_min.has_backing.store(true, Ordering::Relaxed);
+        let _q_min = f_min.expose();
+        let buffers = vec![(Arc::clone(&f_min.buf), Arc::downgrade(&f_min.buf))];
         let mut scratch = PrehashScratch::default();
 
         let small_runs = vec![(
             0usize,
             ModifiedRun {
                 address: 0x1000,
-                size: 31 * PAGE_SIZE,
+                size: ((min_pages - 1) as u64) * PAGE_SIZE,
                 was_volatile: true,
             },
         )];
@@ -22628,30 +22828,33 @@ pub(crate) mod tests {
             0usize,
             ModifiedRun {
                 address: 0x1000,
-                size: 32 * PAGE_SIZE,
+                size: (min_pages as u64) * PAGE_SIZE,
                 was_volatile: true,
             },
         )];
         let _ = BdaDirtyQueue::prehash_batch(&buffers, &min_runs, &mut scratch, false);
         assert!(
             !scratch.chunks.is_empty(),
-            "32-page volatile run must reach BDA_PREHASH_MIN_PAGES"
+            "volatile run at host bda_prehash_min_pages ({min_pages}) must populate chunks"
         );
 
         // Part B: When the shared parallel-finish copy budget leaves room for
         // only 1 page, the first changed page copies into `copied_arc` while
         // the remaining run overflows cleanly to `overflow_runs` without
         // mutating hashes or dropping subsequent changed pages.
-        f32.phys.write_untracked(0x1000 + PAGE_SIZE, &[0xE1; 64]);
-        f32.phys
+        f_min.phys.write_untracked(0x1000 + PAGE_SIZE, &[0xE1; 64]);
+        f_min
+            .phys
             .write_untracked(0x1000 + 5 * PAGE_SIZE, &[0xE5; 64]);
-        f32.phys
+        f_min
+            .phys
             .write_untracked(0x1000 + 10 * PAGE_SIZE, &[0xEA; 64]);
 
         let tight_budget =
             AtomicUsize::new(BDA_PARALLEL_FINISH_COPY_MAX_TOTAL - PAGE_SIZE as usize);
         let mut out = ParallelFinishResult::default();
-        f32.buf
+        f_min
+            .buf
             .finish_bda_tracked_parallel_check(&min_runs, None, &tight_budget, &mut out);
         assert!(out.handled);
         assert_eq!(
@@ -22662,10 +22865,11 @@ pub(crate) mod tests {
         assert_eq!(out.overflow_runs[0].address, 0x1000 + 5 * PAGE_SIZE);
 
         let copy_arc = out.copied_arc.as_ref().expect("first changed page copied");
-        f32.buf
+        f_min
+            .buf
             .upload_spans_owned(&out.copied_cpu_sync_spans, copy_arc);
         for &ov in &out.overflow_runs {
-            f32.buf.load_region_hashed_inner(
+            f_min.buf.load_region_hashed_inner(
                 ov.address,
                 ov.size,
                 !ov.was_volatile,
@@ -22675,15 +22879,16 @@ pub(crate) mod tests {
                 &mut out.findings,
             );
         }
-        assert_eq!(f32.host_data(PAGE_SIZE as i32, 64), [0xE1; 64]);
-        assert_eq!(f32.host_data((5 * PAGE_SIZE) as i32, 64), [0xE5; 64]);
-        assert_eq!(f32.host_data((10 * PAGE_SIZE) as i32, 64), [0xEA; 64]);
+        assert_eq!(f_min.host_data(PAGE_SIZE as i32, 64), [0xE1; 64]);
+        assert_eq!(f_min.host_data((5 * PAGE_SIZE) as i32, 64), [0xE5; 64]);
+        assert_eq!(f_min.host_data((10 * PAGE_SIZE) as i32, 64), [0xEA; 64]);
 
-        // Follow-up check finds all 32 pages unchanged (stored hashes match!).
+        // Follow-up check finds all pages unchanged (stored hashes match!).
         let fresh_budget = AtomicUsize::new(0);
         let mut pool = Vec::new();
         out.reset_into(&mut pool);
-        f32.buf
+        f_min
+            .buf
             .finish_bda_tracked_parallel_check(&min_runs, None, &fresh_budget, &mut out);
         assert!(out.handled);
         assert_eq!(out.copied_cpu_sync_spans, [] as [(i32, usize, usize); 0]);
@@ -23416,6 +23621,146 @@ pub(crate) mod tests {
         );
         assert_eq!(s.host_data(0, 16), [0x33; 16]);
         assert_eq!(s.host_data((7 * PAGE_SIZE) as i32, 16), [8; 16]);
+    }
+
+    #[test]
+    fn external_flush_guest_read_flushes_sibling_ranges_before_lifting_page_protection() {
+        // Case 1: Slot A (`0x1000..0x1040`) completed at sync 1, Slot B (`0x1100..0x1140`)
+        // still in flight at sync 2 on the same 4 KiB page. On the normal page-fault path
+        // (`external_flush`), `MemoryTracking::virtual_memory_event` lifts protection for
+        // the entire 4 KiB page on return, so sibling Slot B MUST be flushed as well rather
+        // than left stale on an unprotected page (exact-range zero-wait draining lives in
+        // `subpage_drain_hit_read_unlocked`, which keeps `PROT_NONE` armed).
+        let f = DeviceBackedFixture::new(0x4000);
+        // Advance past sync 0 so GPU writes land at sync 1 and sync 2.
+        f.ctx.run_sync_actions();
+        f.record_gpu_write(0x1000, 0x40, 0x42);
+        f.ctx.run_sync_actions();
+        f.record_gpu_write(0x1100, 0x40, 0x99);
+        f.ctx.run_sync_actions();
+        assert!(f.is_armed(0));
+
+        f.renderer.current_sync.store(1, Ordering::Relaxed);
+        let waits_before = f.waits();
+        assert_eq!(f.guest_read(), 0x42);
+        assert_eq!(
+            f.waits(),
+            waits_before + 1,
+            "normal page-fault external_flush must wait and flush sibling Slot B before page protection lifts"
+        );
+        assert_eq!(f.buf.last_external_flush_sync.load(Ordering::Acquire), 2);
+        assert!(!f.buf.is_modified(0x1000, 0x40));
+        assert!(!f.buf.is_modified(0x1100, 0x40));
+        assert_eq!(f.guest(0x1100, 0x40), [0x99; 0x40]);
+
+        // Case 2: Slot A at sync 1 is NOT yet completed (`current_sync == 0`), while
+        // sibling Slot B is at sync 2. A waiting guest read coalesces the full 4 KiB
+        // page in ONE wait (`sync 2`) instead of splitting into 2 waits.
+        let f2 = DeviceBackedFixture::new(0x4000);
+        f2.ctx.run_sync_actions();
+        f2.record_gpu_write(0x1000, 0x40, 0x51);
+        f2.ctx.run_sync_actions();
+        f2.record_gpu_write(0x1100, 0x40, 0x77);
+        f2.ctx.run_sync_actions();
+        assert_eq!(f2.guest_read(), 0x51);
+        assert_eq!(f2.waits(), 1);
+        assert_eq!(f2.buf.last_external_flush_sync.load(Ordering::Acquire), 2);
+        assert!(!f2.buf.is_modified(0x1000, 0x40));
+        assert!(!f2.buf.is_modified(0x1100, 0x40));
+        assert_eq!(f2.guest(0x1100, 0x40), [0x77; 0x40]);
+    }
+
+    #[test]
+    fn finish_bda_tracked_stamps_volatile_verified_cpu_gen_for_next_search() {
+        let f = HashedFixture::volatile(4 * PAGE_SIZE);
+        f.has_backing.store(true, Ordering::Relaxed);
+        // Expose while `guest_cpu_write_gen == 0` so `volatile_page_verified_cpu_gen`
+        // starts uninitialized (`None`).
+        let queue = f.expose();
+        assert!(f.buf.volatile_page_verified_cpu_gen.get().is_none());
+
+        // Enable `guest_cpu_write_gen = 21`: first `sync_tracked` checks & uploads
+        // the mutated volatile page and lazily initializes + stamps all 4 volatile
+        // pages verified at `g21`.
+        f.ctx.guest_cpu_write_gen.store(21, Ordering::Release);
+        let g21 = compact_cpu_gen(21);
+        f.phys.write_untracked(0x1000 + PAGE_SIZE, &[0x7B; 32]);
+        f.next_sequence();
+        let seq1 = f.ctx.sequence_number.load(Ordering::Relaxed);
+        assert_eq!(f.uploads(|_| queue.sync_tracked(seq1)), 1);
+        assert_eq!(f.host_data(PAGE_SIZE as i32, 32), [0x7B; 32]);
+        assert!(
+            f.buf
+                .is_volatile_run_verified_for_cpu_gen(0x1000, 4 * PAGE_SIZE, g21),
+            "finish_bda_tracked must lazily init and stamp volatile_page_verified_cpu_gen"
+        );
+
+        // Second `find_bda_tracked` at the SAME `cur_cpu_gen` (`g21`) skips every
+        // verified volatile page in O(1) (0 reported runs, `skipped == true`).
+        f.next_sequence();
+        let seq2 = f.ctx.sequence_number.load(Ordering::Relaxed);
+        let mut reported = Vec::new();
+        let skipped = {
+            let mut reprotects = ReprotectBatch::new();
+            let skipped = f
+                .buf
+                .find_bda_tracked(seq2, 2, &mut reprotects, &mut |run| {
+                    reported.push((run.address, run.size, run.was_volatile));
+                });
+            reprotects.flush();
+            skipped
+        };
+        assert!(skipped);
+        assert!(
+            reported.is_empty(),
+            "second find_bda_tracked at same cur_cpu_gen must skip verified volatile pages"
+        );
+
+        // Bumping `guest_cpu_write_gen` invalidates the skip and uploads fresh bytes.
+        f.phys.write_untracked(0x1000 + 2 * PAGE_SIZE, &[0x9C; 32]);
+        f.ctx.guest_cpu_write_gen.store(22, Ordering::Release);
+        f.next_sequence();
+        let seq3 = f.ctx.sequence_number.load(Ordering::Relaxed);
+        assert_eq!(f.uploads(|_| queue.sync_tracked(seq3)), 1);
+        assert_eq!(f.host_data((2 * PAGE_SIZE) as i32, 32), [0x9C; 32]);
+        assert!(f.buf.is_volatile_run_verified_for_cpu_gen(
+            0x1000,
+            4 * PAGE_SIZE,
+            compact_cpu_gen(22)
+        ));
+    }
+
+    #[test]
+    fn synchronize_bda_written_ranges_granular_clean_inline_fast_path() {
+        let f = HashedFixture::new(4 * PAGE_SIZE, 1);
+        let queue = f.expose();
+
+        // Granular buffer is clean; inline engine write dirties `[0x2040, 0x2080)`.
+        assert!(f.buf.is_range_granular_clean_fast(0x2040, 0x40));
+        f.phys.write_untracked(0x2040, &[0x5C; 0x40]);
+        f.buf.force_dirty(0x2040, 0x40);
+        assert!(f.buf.is_range_granular_clean_fast(0x2040, 0x40));
+        assert!(f.buf.has_dirty());
+
+        let reprotects_before = f.reprotects.load(Ordering::Relaxed);
+        assert_eq!(
+            f.uploads(|_| Buffer::synchronize_bda_written_ranges(&[(
+                Arc::clone(&f.buf),
+                0x2040,
+                0x40
+            )])),
+            1
+        );
+        assert_eq!(
+            f.reprotects.load(Ordering::Relaxed),
+            reprotects_before,
+            "granular-clean inline fast path must skip ReprotectBatch / tracking_lock"
+        );
+        assert_eq!(f.host_data(0x1040, 0x40), [0x5C; 0x40]);
+        assert!(!f.buf.has_dirty());
+
+        // Subsequent `BdaDirtyQueue::drain` finds the inline span already cleared (0 uploads).
+        assert_eq!(f.uploads(|_| queue.drain()), 0);
     }
 }
 

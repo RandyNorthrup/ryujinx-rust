@@ -11,9 +11,10 @@
 //! changing dynamic parameters never causes a pipeline-cache miss.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,247 @@ use crate::device::{
 use crate::driver_cache::{CacheLease, DriverPipelineCache, PsoWork, VramPressure};
 use crate::graphics_prewarm::GraphicsGplPrewarmer;
 use crate::render_pass::{MAX_COLOR_ATTACHMENTS, RenderPassKey};
+
+/// Optional directory env var for pre-compile SPIR-V + metadata crash dumps.
+///
+/// When set to a non-empty path, every graphics pipeline creation writes and
+/// `sync_all()`s `<dir>/pre_compile_<seq>_<kind>.txt` and `.spv` immediately
+/// before invoking `vkCreateGraphicsPipelines`, so a driver crash inside the
+/// compiler leaves the exact offending SPIR-V binary on disk for `spirv-val`.
+const DUMP_PRE_COMPILE_DIR_ENV: &str = "RYUJINX_VK_DUMP_PRE_COMPILE_DIR";
+
+type PreCompileProgramSpirvEntries = Vec<(vk::ShaderStageFlags, Arc<[u8]>)>;
+type PreCompileProgramSpirvMap = HashMap<u64, PreCompileProgramSpirvEntries>;
+
+static PRE_COMPILE_MODULE_SPIRV: OnceLock<Mutex<HashMap<u64, Arc<[u8]>>>> = OnceLock::new();
+static PRE_COMPILE_PROGRAM_SPIRV: OnceLock<Mutex<PreCompileProgramSpirvMap>> = OnceLock::new();
+static PRE_COMPILE_DUMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn dump_pre_compile_dir() -> Option<&'static Path> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let path = std::env::var_os(DUMP_PRE_COMPILE_DIR_ENV)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)?;
+        if let Err(err) = std::fs::create_dir_all(&path) {
+            tracing::warn!(
+                dir = %path.display(),
+                %err,
+                "failed to create RYUJINX_VK_DUMP_PRE_COMPILE_DIR"
+            );
+        }
+        Some(path)
+    })
+    .as_deref()
+}
+
+/// Whether `RYUJINX_VK_DUMP_PRE_COMPILE_DIR` is enabled (cached in `OnceLock`
+/// for zero overhead when unset).
+#[inline]
+pub(crate) fn pre_compile_dump_enabled() -> bool {
+    dump_pre_compile_dir().is_some()
+}
+
+fn pre_compile_module_spirv_map() -> &'static Mutex<HashMap<u64, Arc<[u8]>>> {
+    PRE_COMPILE_MODULE_SPIRV.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn pre_compile_program_spirv_map() -> &'static Mutex<PreCompileProgramSpirvMap> {
+    PRE_COMPILE_PROGRAM_SPIRV.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record the SPIR-V words backing `module` when `RYUJINX_VK_DUMP_PRE_COMPILE_DIR`
+/// is enabled. No-op with zero allocation/locking when unset.
+pub(crate) fn record_pre_compile_shader_module(module: vk::ShaderModule, spirv_words: &[u32]) {
+    if !pre_compile_dump_enabled() {
+        return;
+    }
+    record_pre_compile_shader_module_unconditional(module, spirv_words);
+}
+
+fn record_pre_compile_shader_module_unconditional(module: vk::ShaderModule, spirv_words: &[u32]) {
+    let mut bytes = Vec::with_capacity(spirv_words.len().saturating_mul(4));
+    for &word in spirv_words {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    pre_compile_module_spirv_map()
+        .lock()
+        .insert(vk::Handle::as_raw(module), Arc::from(bytes));
+}
+
+/// Forget the cached SPIR-V bytes for a destroyed/retired `VkShaderModule`.
+pub(crate) fn forget_pre_compile_shader_module(module: vk::ShaderModule) {
+    if !pre_compile_dump_enabled() {
+        return;
+    }
+    if let Some(map) = PRE_COMPILE_MODULE_SPIRV.get() {
+        map.lock().remove(&vk::Handle::as_raw(module));
+    }
+}
+
+/// Whether fallback per-program SPIR-V bytes are already cached for `program_id`.
+pub(crate) fn has_pre_compile_program_spirv(program_id: u64) -> bool {
+    PRE_COMPILE_PROGRAM_SPIRV
+        .get()
+        .is_some_and(|map| map.lock().contains_key(&program_id))
+}
+
+/// Record per-stage SPIR-V bytes for `program_id` as a fallback lookup when
+/// `RYUJINX_VK_DUMP_PRE_COMPILE_DIR` is enabled. No-op when unset.
+pub(crate) fn record_pre_compile_program_spirv(
+    program_id: u64,
+    stages: impl IntoIterator<Item = (ShaderStage, Vec<u8>)>,
+) {
+    if !pre_compile_dump_enabled() {
+        return;
+    }
+    let mut map = pre_compile_program_spirv_map().lock();
+    map.entry(program_id).or_insert_with(|| {
+        stages
+            .into_iter()
+            .map(|(stage, bytes)| (shader_stage_to_vk(stage), Arc::from(bytes)))
+            .collect()
+    });
+}
+
+/// Drop any cached per-program SPIR-V bytes when `program_id` is evicted.
+pub(crate) fn forget_pre_compile_program_spirv(program_id: u64) {
+    if !pre_compile_dump_enabled() {
+        return;
+    }
+    if let Some(map) = PRE_COMPILE_PROGRAM_SPIRV.get() {
+        map.lock().remove(&program_id);
+    }
+}
+
+const fn pre_compile_stage_short_name(stage: vk::ShaderStageFlags) -> &'static str {
+    match stage {
+        vk::ShaderStageFlags::VERTEX => "vert",
+        vk::ShaderStageFlags::TESSELLATION_CONTROL => "tesc",
+        vk::ShaderStageFlags::TESSELLATION_EVALUATION => "tese",
+        vk::ShaderStageFlags::GEOMETRY => "geom",
+        vk::ShaderStageFlags::FRAGMENT => "frag",
+        vk::ShaderStageFlags::COMPUTE => "comp",
+        _ => "stage",
+    }
+}
+
+fn write_and_sync_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    file.sync_all()
+}
+
+fn lookup_pre_compile_stage_spirv(
+    program_id: u64,
+    stage: vk::ShaderStageFlags,
+    module: vk::ShaderModule,
+) -> Option<Arc<[u8]>> {
+    let raw = vk::Handle::as_raw(module);
+    if let Some(bytes) = PRE_COMPILE_MODULE_SPIRV
+        .get()
+        .and_then(|map| map.lock().get(&raw).cloned())
+    {
+        return Some(bytes);
+    }
+    PRE_COMPILE_PROGRAM_SPIRV.get().and_then(|map| {
+        map.lock().get(&program_id).and_then(|entries| {
+            entries
+                .iter()
+                .find(|(flag, _)| *flag == stage)
+                .map(|(_, bytes)| Arc::clone(bytes))
+        })
+    })
+}
+
+fn dump_pre_compile_to_dir(
+    dir: &Path,
+    seq: u64,
+    kind: &str,
+    program_id: u64,
+    flags: vk::PipelineCreateFlags,
+    stages: &[vk::PipelineShaderStageCreateInfo<'_>],
+    extra_meta: &str,
+) {
+    use std::fmt::Write as _;
+
+    let prefix = format!("pre_compile_{seq:06}_{kind}");
+    let mut meta = String::with_capacity(256);
+    let _ = writeln!(meta, "seq={seq}");
+    let _ = writeln!(meta, "kind={kind}");
+    let _ = writeln!(meta, "program_id={program_id}");
+    let _ = writeln!(meta, "thread={:?}", std::thread::current().id());
+    let _ = writeln!(meta, "flags={flags:?}");
+    if !extra_meta.is_empty() {
+        let _ = writeln!(meta, "{extra_meta}");
+    }
+    let _ = writeln!(meta, "stage_count={}", stages.len());
+
+    for (idx, stage_info) in stages.iter().enumerate() {
+        let flag = stage_info.stage;
+        let module = stage_info.module;
+        let stage_name = pre_compile_stage_short_name(flag);
+        let spv_name = if stages.len() == 1 {
+            format!("{prefix}.spv")
+        } else {
+            format!("{prefix}_{idx}_{stage_name}.spv")
+        };
+        if let Some(bytes) = lookup_pre_compile_stage_spirv(program_id, flag, module) {
+            let spv_path = dir.join(&spv_name);
+            match write_and_sync_file(&spv_path, &bytes) {
+                Ok(()) => {
+                    let _ = writeln!(
+                        meta,
+                        "stage[{idx}]={stage_name} vk_stage={flag:?} module=0x{:x} spv_file={spv_name} bytes={}",
+                        vk::Handle::as_raw(module),
+                        bytes.len(),
+                    );
+                }
+                Err(err) => {
+                    let _ = writeln!(
+                        meta,
+                        "stage[{idx}]={stage_name} vk_stage={flag:?} module=0x{:x} spv_file=WRITE_ERR({err}) bytes={}",
+                        vk::Handle::as_raw(module),
+                        bytes.len(),
+                    );
+                }
+            }
+        } else {
+            let _ = writeln!(
+                meta,
+                "stage[{idx}]={stage_name} vk_stage={flag:?} module=0x{:x} spv_file=MISSING",
+                vk::Handle::as_raw(module),
+            );
+        }
+    }
+
+    let txt_path = dir.join(format!("{prefix}.txt"));
+    if let Err(err) = write_and_sync_file(&txt_path, meta.as_bytes()) {
+        tracing::warn!(
+            path = %txt_path.display(),
+            %err,
+            "failed to write pre-compile dump metadata"
+        );
+    }
+}
+
+#[inline]
+fn maybe_dump_pre_compile(
+    kind: &str,
+    program_id: u64,
+    flags: vk::PipelineCreateFlags,
+    stages: &[vk::PipelineShaderStageCreateInfo<'_>],
+    extra_meta: impl FnOnce() -> String,
+) {
+    let Some(dir) = dump_pre_compile_dir() else {
+        return;
+    };
+    let seq = PRE_COMPILE_DUMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    dump_pre_compile_to_dir(dir, seq, kind, program_id, flags, stages, &extra_meta());
+}
 
 /// One binding declaration inside a descriptor set layout key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -3877,6 +4119,17 @@ fn build_graphics_monolithic_pipeline(
     }
 
     let infos = [gp_info];
+    maybe_dump_pre_compile("monolithic", key.program_id, flags, &stages, || {
+        format!(
+            "topology={topology:?} color_count={} has_ds={} vbindings={} vattribs={} \
+             dyn_rendering={use_dynamic_rendering} use_vids={use_vids} pcp={}",
+            key.render_pass_key.color_count,
+            key.render_pass_key.has_depth_stencil(),
+            key.vertex_bindings.len(),
+            key.vertex_attribs.len(),
+            key.patch_control_points,
+        )
+    });
     // SAFETY: all referenced handles (`stages`, `layout`, `render_pass`) are live.
     let pipeline = unsafe { dev.create_graphics_pipelines(cache, &infos, None) }
         .map_err(|(_, e)| VulkanError::Vk(e))
@@ -4330,6 +4583,21 @@ pub(crate) fn build_gpl_pre_rast_library_formatless(
     if has_tess {
         pipe_info = pipe_info.tessellation_state(&tess_state);
     }
+    maybe_dump_pre_compile(
+        "gpl_pre_rast",
+        pre_key.program_id,
+        lib_flags,
+        &stages,
+        || {
+            format!(
+                "formatless=true patch_list={} pcp={} neg1={} dyn_discard={} vp_count={vp_count}",
+                pre_key.is_patch_list,
+                pre_key.patch_control_points,
+                pre_key.negative_one_to_one,
+                pre_key.dynamic_rasterizer_discard,
+            )
+        },
+    );
     // SAFETY: valid formatless GPL pre-rasterization library create info.
     let lib = unsafe { dev.create_graphics_pipelines(cache, &[pipe_info], None) }
         .map_err(|(_, e)| VulkanError::Vk(e))?[0];
@@ -4420,6 +4688,12 @@ pub(crate) fn build_gpl_frag_shader_library_formatless(
         .subpass(0)
         .push_next(&mut gpl_info)
         .push_next(&mut rendering_info);
+    maybe_dump_pre_compile("gpl_frag", fs_key.program_id, lib_flags, &stages, || {
+        format!(
+            "formatless=true samples={:?} depth_test={} depth_write={} stencil_test={}",
+            fs_key.samples, fs_key.depth_test, fs_key.depth_write, fs_key.stencil_test,
+        )
+    });
     // SAFETY: valid formatless GPL fragment-shader library create info.
     let lib = unsafe { dev.create_graphics_pipelines(cache, &[pipe_info], None) }
         .map_err(|(_, e)| VulkanError::Vk(e))?[0];
@@ -4521,6 +4795,18 @@ fn build_gpl_pre_rast_library_legacy(
     if has_tess {
         pipe_info = pipe_info.tessellation_state(&tess_state);
     }
+    maybe_dump_pre_compile(
+        "gpl_pre_rast_legacy",
+        pre_key.program_id,
+        lib_flags,
+        &stages,
+        || {
+            format!(
+                "formatless=false patch_list={} pcp={} neg1={} vp_count={vp_count}",
+                pre_key.is_patch_list, pre_key.patch_control_points, pre_key.negative_one_to_one,
+            )
+        },
+    );
     // SAFETY: valid GPL pre-rasterization library create info referencing live handles.
     let lib = unsafe { dev.create_graphics_pipelines(cache, &[pipe_info], None) }
         .map_err(|(_, e)| VulkanError::Vk(e))?[0];
@@ -4601,6 +4887,18 @@ fn build_gpl_frag_shader_library_legacy(
         .render_pass(render_pass)
         .subpass(0)
         .push_next(&mut gpl_info);
+    maybe_dump_pre_compile(
+        "gpl_frag_legacy",
+        fs_key.program_id,
+        lib_flags,
+        &stages,
+        || {
+            format!(
+                "formatless=false samples={:?} has_ds={has_ds} depth_test={} depth_write={} stencil_test={}",
+                fs_key.samples, fs_key.depth_test, fs_key.depth_write, fs_key.stencil_test,
+            )
+        },
+    );
     // SAFETY: valid GPL fragment-shader library create info referencing live handles.
     let lib = unsafe { dev.create_graphics_pipelines(cache, &[pipe_info], None) }
         .map_err(|(_, e)| VulkanError::Vk(e))?[0];
@@ -5428,6 +5726,97 @@ mod tests {
             5,
         ];
         assert_eq!(parse_spirv_compute_local_size(&spec_spv), None);
+    }
+
+    #[test]
+    fn dump_pre_compile_writes_metadata_and_exact_stage_spirv() {
+        use super::{
+            PRE_COMPILE_MODULE_SPIRV, dump_pre_compile_to_dir,
+            record_pre_compile_shader_module_unconditional,
+        };
+        use ash::vk::Handle as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ryujinx_vk_pre_compile_dump_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dump dir");
+
+        let vert_mod = vk::ShaderModule::from_raw(0xDEAD_BEEF_0000_0001);
+        let frag_mod = vk::ShaderModule::from_raw(0xDEAD_BEEF_0000_0002);
+        let vert_words: [u32; 5] = [0x0723_0203, 0x0001_0000, 0, 1, 0];
+        let frag_words: [u32; 5] = [0x0723_0203, 0x0001_0300, 0, 2, 0];
+        record_pre_compile_shader_module_unconditional(vert_mod, &vert_words);
+        record_pre_compile_shader_module_unconditional(frag_mod, &frag_words);
+
+        // Multi-stage monolithic dump writes per-stage `.spv` + `.txt`.
+        let mono_stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(vert_mod)
+                .name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(frag_mod)
+                .name(c"main"),
+        ];
+        dump_pre_compile_to_dir(
+            &dir,
+            7,
+            "monolithic",
+            42,
+            vk::PipelineCreateFlags::empty(),
+            &mono_stages,
+            "topology=TRIANGLE_LIST",
+        );
+
+        let expected_vert: Vec<u8> = vert_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let expected_frag: Vec<u8> = frag_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(
+            std::fs::read(dir.join("pre_compile_000007_monolithic_0_vert.spv")).unwrap(),
+            expected_vert
+        );
+        assert_eq!(
+            std::fs::read(dir.join("pre_compile_000007_monolithic_1_frag.spv")).unwrap(),
+            expected_frag
+        );
+        let mono_txt =
+            std::fs::read_to_string(dir.join("pre_compile_000007_monolithic.txt")).unwrap();
+        assert!(mono_txt.contains("program_id=42"));
+        assert!(mono_txt.contains("kind=monolithic"));
+        assert!(mono_txt.contains("topology=TRIANGLE_LIST"));
+        assert!(mono_txt.contains("pre_compile_000007_monolithic_0_vert.spv"));
+        assert!(mono_txt.contains("pre_compile_000007_monolithic_1_frag.spv"));
+
+        // Single-stage GPL frag dump writes `<prefix>.spv` + `<prefix>.txt`.
+        let frag_stages = [vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(frag_mod)
+            .name(c"main")];
+        dump_pre_compile_to_dir(
+            &dir,
+            8,
+            "gpl_frag",
+            42,
+            vk::PipelineCreateFlags::LIBRARY_KHR,
+            &frag_stages,
+            "formatless=true",
+        );
+        assert_eq!(
+            std::fs::read(dir.join("pre_compile_000008_gpl_frag.spv")).unwrap(),
+            expected_frag
+        );
+        let frag_txt =
+            std::fs::read_to_string(dir.join("pre_compile_000008_gpl_frag.txt")).unwrap();
+        assert!(frag_txt.contains("spv_file=pre_compile_000008_gpl_frag.spv"));
+
+        if let Some(map) = PRE_COMPILE_MODULE_SPIRV.get() {
+            let mut guard = map.lock();
+            guard.remove(&vert_mod.as_raw());
+            guard.remove(&frag_mod.as_raw());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

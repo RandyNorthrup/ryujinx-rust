@@ -756,10 +756,14 @@ impl ComputePrewarmer {
     }
 
     /// Whether VRAM is too tight for more than one worker. Pipelines that are not kept alive
-    /// hardly need any.
+    /// (transient mode, empty `ready`, or once `ready` has reached `max_live_programs`) hardly
+    /// need any, so spilled textures alone must not permanently throttle calm prewarming.
     fn is_vram_tight(&self, state: &PrewarmState) -> bool {
         let vram = self.file.vram();
-        if state.max_live_programs == 0 {
+        if state.max_live_programs == 0
+            || state.ready.is_empty()
+            || state.ready.len() >= state.max_live_programs
+        {
             vram.is_tight_for_transient(Instant::now(), state.promoted > 0)
         } else {
             vram.is_tight(Instant::now())
@@ -2637,7 +2641,25 @@ mod tests {
             prewarm.file.vram().report_usage(3099, 3299, 512);
             assert_eq!(limit(), expected, "nothing is kept alive");
             prewarm.state.lock().max_live_programs = 8;
-            assert_eq!(limit(), 1, "something is");
+            assert_eq!(
+                limit(),
+                expected,
+                "empty ready uses transient check despite spill"
+            );
+            prewarm.state.lock().ready.insert(key(1), pipeline(1));
+            assert_eq!(limit(), 1, "something is kept alive below cap");
+            {
+                let mut state = prewarm.state.lock();
+                for id in 2..=8 {
+                    state.ready.insert(key(id), pipeline(id));
+                }
+            }
+            assert_eq!(
+                limit(),
+                expected,
+                "at cap, new compiles are transient despite spill"
+            );
+            prewarm.state.lock().ready.clear();
         }
     }
 

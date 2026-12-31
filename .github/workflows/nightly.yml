@@ -308,20 +308,48 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.sync-nightly-branch.outputs.sha }}
-      - name: Install native macOS dependencies (Homebrew)
+      - name: Install native macOS dependencies (Homebrew + minimal LGPL FFmpeg on Intel)
         env:
+          ARCH: ${{ matrix.arch }}
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: |
           set -euo pipefail
-          # `--overwrite` avoids runner symlink collisions on transitive formulas
-          # (e.g. `python@3.15` `bin/idle3.15` on `macos-15-intel`); we then verify
-          # every required native library explicitly via `pkg-config` and `test -f`.
-          brew install --overwrite pkg-config cmake opus zstd ffmpeg@8 molten-vk || true
           BREW_PREFIX="$(brew --prefix)"
-          FFMPEG_PREFIX="$(brew --prefix ffmpeg@8)"
+          if [ "$ARCH" = "arm64" ]; then
+            brew install --overwrite pkg-config cmake opus zstd ffmpeg@8 molten-vk || true
+            brew link --overwrite pkg-config opus zstd molten-vk || true
+            FFMPEG_PREFIX="$(brew --prefix ffmpeg@8)"
+          else
+            # Homebrew dropped Intel x86_64 bottles (Sept 2026); building the
+            # full `ffmpeg@8` Homebrew formula pulls 50+ encoder deps from source
+            # (~77 min). Build minimal LGPL FFmpeg 8.1 shared libraries directly (~2 min).
+            brew install --overwrite pkg-config cmake opus zstd molten-vk || true
+            brew link --overwrite pkg-config opus zstd molten-vk || true
+            FFMPEG_PREFIX="${BREW_PREFIX}/opt/ffmpeg@8"
+            mkdir -p "${FFMPEG_PREFIX}" "${RUNNER_TEMP}/ffmpeg-src"
+            FFMPEG_SHA256="b072aed6871998cce9b36e7774033105ca29e33632be5b6347f3206898e0756a"
+            curl -fsSL "https://ffmpeg.org/releases/ffmpeg-8.1.tar.xz" -o "${RUNNER_TEMP}/ffmpeg-8.1.tar.xz"
+            printf '%s  %s\n' "${FFMPEG_SHA256}" "${RUNNER_TEMP}/ffmpeg-8.1.tar.xz" | shasum -a 256 -c -
+            tar -xJf "${RUNNER_TEMP}/ffmpeg-8.1.tar.xz" -C "${RUNNER_TEMP}/ffmpeg-src" --strip-components=1
+            (
+              cd "${RUNNER_TEMP}/ffmpeg-src"
+              ./configure \
+                --prefix="${FFMPEG_PREFIX}" \
+                --enable-shared \
+                --disable-static \
+                --disable-programs \
+                --disable-doc \
+                --disable-debug \
+                --disable-x86asm \
+                --disable-autodetect
+              make -j"$(sysctl -n hw.ncpu)"
+              make install
+            )
+          fi
           PKG_CONFIG_PATH="${FFMPEG_PREFIX}/lib/pkgconfig:${BREW_PREFIX}/lib/pkgconfig" \
-            pkg-config --exists libavcodec libavformat libavutil libswscale opus zstd
+            pkg-config --exists --print-errors \
+              libavcodec libavformat libavutil libswscale libavfilter libavdevice libswresample opus libzstd
           test -f "${BREW_PREFIX}/opt/molten-vk/lib/libMoltenVK.dylib"
           {
             echo "FFMPEG_DIR=${FFMPEG_PREFIX}"
@@ -379,7 +407,12 @@ jobs:
   publish-nightly:
     name: Publish Rolling Nightly Pre-Release
     needs: [sync-nightly-branch, build-linux, build-windows, build-macos]
-    if: needs.sync-nightly-branch.outputs.should_build == 'true'
+    if: >-
+      always() &&
+      needs.sync-nightly-branch.result == 'success' &&
+      needs.sync-nightly-branch.outputs.should_build == 'true' &&
+      needs.build-linux.result == 'success' &&
+      needs.build-windows.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -394,12 +427,14 @@ jobs:
         with:
           name: nightly-windows
           path: dist
-      - name: Download macOS arm64 nightly artifacts
+      - name: Download macOS arm64 nightly artifacts (if built)
+        continue-on-error: true
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: nightly-macos-arm64
           path: dist
-      - name: Download macOS x86_64 nightly artifacts
+      - name: Download macOS x86_64 nightly artifacts (if built)
+        continue-on-error: true
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: nightly-macos-x86_64
@@ -452,9 +487,6 @@ jobs:
 
             Built automatically after passing CI on `main`. Report issues or upload diagnostic dumps (`--upload-dump`) via [GitHub Issues](https://github.com/${{ github.repository }}/issues/new/choose).
           files: |
-            dist/ryujinx-rust-linux-x86_64.tar.gz
-            dist/ryujinx-rust-windows-x86_64.zip
-            dist/ryujinx-rust-macos-arm64.tar.gz
-            dist/ryujinx-rust-macos-x86_64.tar.gz
+            dist/ryujinx-rust-*
             dist/ryujinx-rust.spdx.json
             dist/SHA256SUMS.txt

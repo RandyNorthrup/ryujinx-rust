@@ -265,8 +265,9 @@ fn visit_ssa_expr(
 /// Declare all global resources and I/O variables.
 pub fn declare_all(context: &mut CodeGenContext<'_>) {
     // Buffers
-    declare_constant_buffers(context);
-    declare_storage_buffers(context);
+    let mut decorated_array_types: HashSet<Word> = HashSet::new();
+    declare_constant_buffers(context, &mut decorated_array_types);
+    declare_storage_buffers(context, &mut decorated_array_types);
 
     // Memories
     declare_memories(context, MemoryKind::Local, spirv::StorageClass::Private);
@@ -332,7 +333,10 @@ fn declare_memories(
 // Buffer declarations (constant + storage)
 // -----------------------------------------------------------------------
 
-fn declare_constant_buffers(context: &mut CodeGenContext<'_>) {
+fn declare_constant_buffers(
+    context: &mut CodeGenContext<'_>,
+    decorated_array_types: &mut HashSet<Word>,
+) {
     let mut buffers: Vec<_> = context
         .properties
         .constant_buffers()
@@ -340,10 +344,13 @@ fn declare_constant_buffers(context: &mut CodeGenContext<'_>) {
         .cloned()
         .collect();
     buffers.sort_unstable_by(|a, b| (a.set, a.binding, &a.name).cmp(&(b.set, b.binding, &b.name)));
-    declare_buffers(context, &buffers, false);
+    declare_buffers(context, &buffers, false, decorated_array_types);
 }
 
-fn declare_storage_buffers(context: &mut CodeGenContext<'_>) {
+fn declare_storage_buffers(
+    context: &mut CodeGenContext<'_>,
+    decorated_array_types: &mut HashSet<Word>,
+) {
     let mut buffers: Vec<_> = context
         .properties
         .storage_buffers()
@@ -351,15 +358,20 @@ fn declare_storage_buffers(context: &mut CodeGenContext<'_>) {
         .cloned()
         .collect();
     buffers.sort_unstable_by(|a, b| (a.set, a.binding, &a.name).cmp(&(b.set, b.binding, &b.name)));
-    declare_buffers(context, &buffers, true);
+    declare_buffers(context, &buffers, true, decorated_array_types);
 }
 
 fn declare_buffers(
     context: &mut CodeGenContext<'_>,
     buffers: &[BufferDefinition],
     is_buffer: bool,
+    decorated_array_types: &mut HashSet<Word>,
 ) {
-    let mut decorated_types: HashSet<Word> = HashSet::new();
+    // Cache struct types per storage kind (`Block` vs `BufferBlock`), keyed by
+    // `(field_types, field_offsets)`, and allocate new structs with
+    // `type_struct_unique` so a UBO (`Block`) and an SSBO (`BufferBlock`) with
+    // identical member types never deduplicate onto the same `OpTypeStruct` ID.
+    let mut struct_types: HashMap<(Vec<Word>, Vec<i32>), Word> = HashMap::new();
 
     for buffer in buffers {
         let set_index = if context.target_api == crate::translation::target::TargetApi::Vulkan {
@@ -387,7 +399,7 @@ fn declare_buffers(
 
             if field.field_type.contains(AggregateType::ARRAY) {
                 let ft = struct_field_types[field_index];
-                if decorated_types.insert(ft) {
+                if decorated_array_types.insert(ft) {
                     context.module.decorate(
                         ft,
                         spirv::Decoration::ArrayStride,
@@ -400,9 +412,11 @@ fn declare_buffers(
             }
         }
 
-        let struct_type = context.module.type_struct(&struct_field_types);
-
-        if decorated_types.insert(struct_type) {
+        let key = (struct_field_types, struct_field_offsets);
+        let struct_type = if let Some(&existing) = struct_types.get(&key) {
+            existing
+        } else {
+            let struct_type = context.module.type_struct_unique(&key.0);
             let block_decoration = if is_buffer {
                 spirv::Decoration::BufferBlock
             } else {
@@ -410,7 +424,7 @@ fn declare_buffers(
             };
             context.module.decorate(struct_type, block_decoration, &[]);
 
-            for (field_index, &field_offset) in struct_field_offsets.iter().enumerate() {
+            for (field_index, &field_offset) in key.1.iter().enumerate() {
                 context.module.member_decorate(
                     struct_type,
                     field_index as u32,
@@ -420,7 +434,9 @@ fn declare_buffers(
                     )],
                 );
             }
-        }
+            struct_types.insert(key, struct_type);
+            struct_type
+        };
 
         let ptr_type = context
             .module
@@ -879,7 +895,14 @@ fn create_per_vertex_struct_type(context: &mut CodeGenContext<'_>) -> Word {
     // Maxwell/Ampere shaders never emit `BuiltIn::CullDistance` and Vulkan's
     // `maxCombinedClipAndCullDistances` is 8 on Intel/baseline GPUs
     // (`VUID-RuntimeSpirv-maxCombinedClipAndCullDistances-00710`).
-    let struct_type = context.module.type_struct([vec4_fp32, fp32_ty, arr8]);
+    //
+    // Allocate a unique `OpTypeStruct` ID so input `gl_in` and output
+    // `gl_PerVertex` in Geometry / TCS / TES stages never alias onto the same
+    // ID (which would emit duplicate `OpDecorate <id> Block` and leak
+    // `PassthroughNV` / `XfbBuffer` decorations across input and output).
+    let struct_type = context
+        .module
+        .type_struct_unique([vec4_fp32, fp32_ty, arr8]);
 
     context.module.name(struct_type, "gl_PerVertex");
     context.module.member_name(struct_type, 0, "gl_Position");
@@ -1247,5 +1270,361 @@ const fn get_image_format(format: TextureFormat) -> spirv::ImageFormat {
         TextureFormat::R10G10B10A2Unorm => spirv::ImageFormat::Rgb10A2,
         TextureFormat::R10G10B10A2Uint => spirv::ImageFormat::Rgb10a2ui,
         TextureFormat::R11G11B10Float => spirv::ImageFormat::R11fG11fB10f,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codegen::parameters::CodeGenParameters;
+    use crate::codegen::spirv::generate;
+    use crate::enums::OutputTopology;
+    use crate::program::GpuGraphicsState;
+    use crate::structured_ir::definitions::{StructureField, StructureType};
+    use crate::structured_ir::shader_properties::ShaderProperties;
+    use crate::structured_ir::structured_program_info::StructuredProgramInfo;
+    use crate::translation::attribute_usage::AttributeUsage;
+    use crate::translation::host_capabilities::HostCapabilities;
+    use crate::translation::shader_definitions::ShaderDefinitions;
+    use crate::translation::target::TargetApi;
+    use crate::translation::transform_feedback_output::TransformFeedbackOutput;
+
+    struct ParsedSpirv {
+        names: HashMap<Word, String>,
+        structs: HashMap<Word, Vec<Word>>,
+        arrays: HashMap<Word, Word>,
+        pointers: HashMap<Word, (u32, Word)>,
+        variables: Vec<(Word, Word, u32)>,
+        decorations: Vec<(Word, u32, Vec<u32>)>,
+        member_decorations: Vec<(Word, u32, u32, Vec<u32>)>,
+    }
+
+    fn parse_spirv(bytes: &[u8]) -> ParsedSpirv {
+        assert_eq!(bytes.len() % 4, 0);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(words[0], 0x0723_0203, "invalid SPIR-V magic");
+
+        let mut parsed = ParsedSpirv {
+            names: HashMap::new(),
+            structs: HashMap::new(),
+            arrays: HashMap::new(),
+            pointers: HashMap::new(),
+            variables: Vec::new(),
+            decorations: Vec::new(),
+            member_decorations: Vec::new(),
+        };
+
+        let mut i = 5;
+        while i < words.len() {
+            let op = words[i] & 0xFFFF;
+            let len = (words[i] >> 16) as usize;
+            let args = &words[i + 1..i + len];
+            match op {
+                x if x == spirv::Op::Name as u32 => {
+                    let target = args[0];
+                    let mut raw = Vec::new();
+                    for &w in &args[1..] {
+                        for b in w.to_le_bytes() {
+                            if b == 0 {
+                                break;
+                            }
+                            raw.push(b);
+                        }
+                    }
+                    parsed
+                        .names
+                        .insert(target, String::from_utf8_lossy(&raw).into_owned());
+                }
+                x if x == spirv::Op::TypeStruct as u32 => {
+                    parsed.structs.insert(args[0], args[1..].to_vec());
+                }
+                x if x == spirv::Op::TypeArray as u32 => {
+                    parsed.arrays.insert(args[0], args[1]);
+                }
+                x if x == spirv::Op::TypePointer as u32 => {
+                    parsed.pointers.insert(args[0], (args[1], args[2]));
+                }
+                x if x == spirv::Op::Variable as u32 => {
+                    parsed.variables.push((args[1], args[0], args[2]));
+                }
+                x if x == spirv::Op::Decorate as u32 => {
+                    parsed
+                        .decorations
+                        .push((args[0], args[1], args[2..].to_vec()));
+                }
+                x if x == spirv::Op::MemberDecorate as u32 => {
+                    parsed
+                        .member_decorations
+                        .push((args[0], args[1], args[2], args[3..].to_vec()));
+                }
+                _ => {}
+            }
+            i += len;
+        }
+        parsed
+    }
+
+    fn generate_empty_stage(
+        defs: &ShaderDefinitions,
+        props: &ShaderProperties,
+        host: &HostCapabilities,
+    ) -> ParsedSpirv {
+        let mut arena = AstArena::new();
+        let main_block = arena.alloc_block(AstBlockType::Main, None);
+        let main_fn = StructuredFunction::new(
+            main_block,
+            "main".to_owned(),
+            AggregateType::VOID,
+            vec![],
+            vec![],
+        );
+        let mut info = StructuredProgramInfo::new();
+        info.functions.push(main_fn);
+
+        let usage = AttributeUsage::new();
+        let params = CodeGenParameters {
+            attribute_usage: &usage,
+            definitions: defs,
+            properties: props,
+            host_capabilities: host,
+            target_api: TargetApi::Vulkan,
+        };
+        let bytes = generate(&mut info, &arena, &params);
+        parse_spirv(&bytes)
+    }
+
+    fn assert_no_duplicate_block_decorations(parsed: &ParsedSpirv) {
+        let mut seen_blocks: HashMap<Word, Vec<u32>> = HashMap::new();
+        for &(target, dec, _) in &parsed.decorations {
+            if dec == spirv::Decoration::Block as u32
+                || dec == spirv::Decoration::BufferBlock as u32
+            {
+                seen_blocks.entry(target).or_default().push(dec);
+            }
+        }
+        for (id, decs) in seen_blocks {
+            assert_eq!(
+                decs.len(),
+                1,
+                "ID %{id} received duplicate/conflicting Block/BufferBlock decorations: {decs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn geometry_and_tessellation_per_vertex_structs_are_distinct_and_never_duplicate_block() {
+        for (stage, gp_passthrough, with_xfb) in [
+            (ShaderStage::Geometry, false, false),
+            (ShaderStage::Geometry, true, true),
+            (ShaderStage::TessellationControl, false, false),
+            (ShaderStage::TessellationEvaluation, false, false),
+        ] {
+            let mut defs = ShaderDefinitions::graphics(
+                stage,
+                GpuGraphicsState::default(),
+                gp_passthrough,
+                1,
+                OutputTopology::TriangleStrip,
+                3,
+            );
+            if with_xfb {
+                defs.last_in_vertex_pipeline = true;
+                // Position lives at Maxwell attribute byte offset 0x70 (word 28, vec 7).
+                let mut tf_outputs = vec![TransformFeedbackOutput::default(); 32];
+                tf_outputs[28] = TransformFeedbackOutput::new(0, 0, 16);
+                defs.set_transform_feedback(1u64 << 7, tf_outputs);
+            }
+
+            let props = ShaderProperties::new();
+            let host = HostCapabilities {
+                supports_geometry_shader_passthrough: gp_passthrough,
+                ..HostCapabilities::default()
+            };
+
+            let parsed = generate_empty_stage(&defs, &props, &host);
+            assert_no_duplicate_block_decorations(&parsed);
+
+            // Identify all `gl_PerVertex` OpTypeStruct IDs.
+            let per_vertex_structs: Vec<Word> = parsed
+                .structs
+                .keys()
+                .copied()
+                .filter(|id| parsed.names.get(id).map(String::as_str) == Some("gl_PerVertex"))
+                .collect();
+            assert_eq!(
+                per_vertex_structs.len(),
+                2,
+                "stage {stage:?} (passthrough={gp_passthrough}) must emit 2 distinct gl_PerVertex OpTypeStruct IDs, got {per_vertex_structs:?}"
+            );
+            assert_ne!(per_vertex_structs[0], per_vertex_structs[1]);
+
+            // Resolve the struct IDs referenced by input `gl_in` and output `gl_PerVertex`.
+            let mut input_struct = None;
+            let mut output_struct = None;
+            for &(var_id, ptr_ty, storage) in &parsed.variables {
+                let &(_, pointee) = parsed.pointers.get(&ptr_ty).expect("var pointer type");
+                let struct_ty = parsed.arrays.get(&pointee).copied().unwrap_or(pointee);
+                if !per_vertex_structs.contains(&struct_ty) {
+                    continue;
+                }
+                if storage == spirv::StorageClass::Input as u32 {
+                    assert_eq!(parsed.names.get(&var_id).map(String::as_str), Some("gl_in"));
+                    input_struct = Some(struct_ty);
+                } else if storage == spirv::StorageClass::Output as u32 {
+                    output_struct = Some(struct_ty);
+                }
+            }
+            let in_ty = input_struct.expect("input gl_in per-vertex struct");
+            let out_ty = output_struct.expect("output gl_PerVertex struct");
+            assert_ne!(
+                in_ty, out_ty,
+                "input gl_in and output gl_PerVertex must use distinct OpTypeStruct IDs"
+            );
+
+            // Each per-vertex struct must have exactly 1 Block decoration and 1 BuiltIn per member.
+            for ty in [in_ty, out_ty] {
+                let block_count = parsed
+                    .decorations
+                    .iter()
+                    .filter(|&&(t, d, _)| t == ty && d == spirv::Decoration::Block as u32)
+                    .count();
+                assert_eq!(block_count, 1, "struct %{ty} must have exactly one Block");
+
+                for member in 0..3u32 {
+                    let builtin_count = parsed
+                        .member_decorations
+                        .iter()
+                        .filter(|&&(t, m, d, _)| {
+                            t == ty && m == member && d == spirv::Decoration::BuiltIn as u32
+                        })
+                        .count();
+                    assert_eq!(
+                        builtin_count, 1,
+                        "struct %{ty} member {member} must have exactly one BuiltIn"
+                    );
+                }
+            }
+
+            // PassthroughNV must only decorate input `gl_in` and never leak onto output.
+            let in_passthrough: Vec<u32> = parsed
+                .member_decorations
+                .iter()
+                .filter(|&&(t, _, d, _)| t == in_ty && d == spirv::Decoration::PassthroughNV as u32)
+                .map(|&(_, m, _, _)| m)
+                .collect();
+            let out_passthrough_count = parsed
+                .member_decorations
+                .iter()
+                .filter(|&&(t, _, d, _)| {
+                    t == out_ty && d == spirv::Decoration::PassthroughNV as u32
+                })
+                .count();
+            assert_eq!(
+                out_passthrough_count, 0,
+                "PassthroughNV must never leak onto output gl_PerVertex"
+            );
+            if gp_passthrough {
+                assert_eq!(in_passthrough, vec![0, 1, 2]);
+            } else {
+                assert_eq!(in_passthrough, Vec::<u32>::new());
+            }
+
+            // Transform feedback decorations must only decorate output and never leak onto input.
+            let xfb_decs = [
+                spirv::Decoration::XfbBuffer as u32,
+                spirv::Decoration::XfbStride as u32,
+                spirv::Decoration::Offset as u32,
+            ];
+            let in_xfb_count = parsed
+                .member_decorations
+                .iter()
+                .filter(|&&(t, _, d, _)| t == in_ty && xfb_decs.contains(&d))
+                .count();
+            let out_xfb_count = parsed
+                .member_decorations
+                .iter()
+                .filter(|&&(t, m, d, _)| t == out_ty && m == 0 && xfb_decs.contains(&d))
+                .count();
+            assert_eq!(
+                in_xfb_count, 0,
+                "XfbBuffer/XfbStride/Offset must never leak onto input gl_in"
+            );
+            if with_xfb {
+                assert_eq!(out_xfb_count, 3);
+            } else {
+                assert_eq!(out_xfb_count, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn ubo_and_ssbo_with_identical_members_do_not_collide_decorations() {
+        let defs = ShaderDefinitions::compute(ShaderStage::Compute, 1, 1, 1);
+        let mut props = ShaderProperties::new();
+        let shared_layout = StructureType::new(vec![StructureField::new(
+            AggregateType::ARRAY | AggregateType::VECTOR4 | AggregateType::FP32,
+            "data".to_owned(),
+            4,
+        )]);
+        props.add_or_update_constant_buffer(BufferDefinition::new(
+            BufferLayout::Std140,
+            0,
+            0,
+            "ubo0".to_owned(),
+            shared_layout.clone(),
+        ));
+        props.add_or_update_constant_buffer(BufferDefinition::new(
+            BufferLayout::Std140,
+            0,
+            1,
+            "ubo1".to_owned(),
+            shared_layout.clone(),
+        ));
+        props.add_or_update_storage_buffer(BufferDefinition::new(
+            BufferLayout::Std430,
+            1,
+            0,
+            "ssbo0".to_owned(),
+            shared_layout,
+        ));
+
+        let host = HostCapabilities::default();
+        let parsed = generate_empty_stage(&defs, &props, &host);
+        assert_no_duplicate_block_decorations(&parsed);
+
+        let struct_for_var = |name: &str| -> Word {
+            let &(var_id, ptr_ty, _) = parsed
+                .variables
+                .iter()
+                .find(|&&(id, _, _)| parsed.names.get(&id).map(String::as_str) == Some(name))
+                .expect("buffer variable");
+            let _ = var_id;
+            parsed.pointers[&ptr_ty].1
+        };
+
+        let ubo0_ty = struct_for_var("ubo0");
+        let ubo1_ty = struct_for_var("ubo1");
+        let ssbo0_ty = struct_for_var("ssbo0");
+        assert_eq!(ubo0_ty, ubo1_ty, "identical UBOs should share one struct");
+        assert_ne!(
+            ubo0_ty, ssbo0_ty,
+            "UBO (Block) and SSBO (BufferBlock) must use distinct struct IDs"
+        );
+
+        let array_strides: Vec<Word> = parsed
+            .decorations
+            .iter()
+            .filter(|&&(_, d, _)| d == spirv::Decoration::ArrayStride as u32)
+            .map(|&(t, _, _)| t)
+            .collect();
+        let unique_arrays: HashSet<Word> = array_strides.iter().copied().collect();
+        assert_eq!(
+            array_strides.len(),
+            unique_arrays.len(),
+            "ArrayStride must not be emitted twice for the same array type"
+        );
     }
 }

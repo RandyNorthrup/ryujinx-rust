@@ -168,6 +168,10 @@ impl<R: BackendRenderer + 'static> Texture for ThreadedTexture<R> {
         self.inner().has_unrestricted_views()
     }
 
+    fn is_system_memory(&self) -> bool {
+        self.inner().is_system_memory()
+    }
+
     fn supports_clear_zero(&self) -> bool {
         self.inner().supports_clear_zero()
     }
@@ -1461,10 +1465,11 @@ mod tests {
         rt.invoke(|_| {});
         let entries = log.lock().expect("drop log");
         assert_eq!(entries.len(), 6, "all 6 backend resources dropped");
-        for (kind, tid) in entries.iter() {
+        for &(kind, tid) in entries.iter() {
             assert_eq!(
-                *tid, render_tid,
-                "{kind} must drop on the render thread, not the caller thread"
+                (kind, tid),
+                (kind, render_tid),
+                "backend resource must drop on the render thread, not the caller thread"
             );
         }
     }

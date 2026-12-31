@@ -1023,6 +1023,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
             if !already_synced {
                 color.synchronize_memory();
             }
+            color.ensure_vram_resident(false);
             if color.bind_modifying_deferred() {
                 self.pending_rt_bind_readbacks.push(Arc::clone(color));
             }
@@ -1189,6 +1190,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
             if !already_synced {
                 depth_stencil.synchronize_memory();
             }
+            depth_stencil.ensure_vram_resident(false);
             if depth_stencil.bind_modifying_deferred() {
                 self.pending_rt_bind_readbacks
                     .push(Arc::clone(depth_stencil));
@@ -1629,6 +1631,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
 
         let mut host_ds_id = None;
         if let Some(ds_texture) = &self.rt_depth_stencil {
+            ds_texture.ensure_vram_resident(false);
             host_ds_id = Self::host_texture_id(ds_texture);
             all_present &= host_ds_id.is_some();
             scale_mismatch |= ds_texture.is_disposed();
@@ -1655,6 +1658,9 @@ impl<R: Renderer + 'static> TextureManager<R> {
             let index = color_mask.trailing_zeros() as usize;
             color_mask &= color_mask - 1;
             let texture = self.rt_colors[index].as_ref();
+            if let Some(texture) = texture {
+                texture.ensure_vram_resident(false);
+            }
             let host_id = texture.and_then(Self::host_texture_id);
             all_present &= texture.is_none() || host_id.is_some();
 
@@ -1700,6 +1706,9 @@ impl<R: Renderer + 'static> TextureManager<R> {
         self.rt_settled_gen = None;
         self.rt_host_colors = [None; TOTAL_RENDER_TARGETS];
         self.rt_host_color_mask = 0;
+        if let Some(ds_texture) = &self.rt_depth_stencil {
+            ds_texture.ensure_vram_resident(false);
+        }
         self.rt_host_ds = self
             .rt_depth_stencil
             .as_ref()

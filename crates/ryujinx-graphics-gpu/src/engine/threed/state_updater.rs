@@ -164,12 +164,32 @@ pub(crate) mod draw_diag {
     pub const UPDATE_TOTAL: usize = 11;
 
     const STAGE_COUNT: usize = 12;
+    /// Single-sample durations exceeding 20 ms (e.g. one-time cold `tex_arr[full]`
+    /// or cold PSO compile) are added at 1x actual duration instead of 64x so a
+    /// one-time cold-init spike cannot inject phantom seconds into totals.
+    const OUTLIER_THRESHOLD_NS: u64 = 20_000_000;
 
     static ENABLED: OnceLock<bool> = OnceLock::new();
     static STAGE_CALLS: [AtomicU64; STAGE_COUNT] = [const { AtomicU64::new(0) }; STAGE_COUNT];
     static STAGE_NS: [AtomicU64; STAGE_COUNT] = [const { AtomicU64::new(0) }; STAGE_COUNT];
+    static OUTLIER_CNT: [AtomicU64; STAGE_COUNT] = [const { AtomicU64::new(0) }; STAGE_COUNT];
+    static OUTLIER_NS: [AtomicU64; STAGE_COUNT] = [const { AtomicU64::new(0) }; STAGE_COUNT];
     static GP_SB_SNAP_HITS: AtomicU64 = AtomicU64::new(0);
     static GP_SB_SNAP_MISSES: AtomicU64 = AtomicU64::new(0);
+
+    /// Scales a 1-in-64 sampled duration `ns` by `64x` for normal draws, or
+    /// keeps `1x` actual `ns` when `ns > OUTLIER_THRESHOLD_NS` (recording it in
+    /// `OUTLIER_CNT` / `OUTLIER_NS`).
+    #[inline]
+    pub(super) fn scale_sampled_ns(stage: usize, ns: u64) -> u64 {
+        if ns > OUTLIER_THRESHOLD_NS {
+            OUTLIER_CNT[stage].fetch_add(1, Ordering::Relaxed);
+            OUTLIER_NS[stage].fetch_add(ns, Ordering::Relaxed);
+            ns
+        } else {
+            ns.saturating_mul(64)
+        }
+    }
 
     /// Returns `true` when `RYUJINX_DIAG_STATS` is enabled in the environment.
     #[inline]
@@ -177,30 +197,33 @@ pub(crate) mod draw_diag {
         *ENABLED.get_or_init(|| std::env::var_os("RYUJINX_DIAG_STATS").is_some())
     }
 
-    /// Starts a 1-in-64 sampled timer for `stage` when diagnostics are enabled.
+    /// Starts a 1-in-64 sampled timer for `stage` when diagnostics are enabled
+    /// (offset to call #31 so call #0's cold init is never amplified 64x).
     #[inline]
     pub fn sample_start(stage: usize) -> Option<Instant> {
         if !enabled() {
             return None;
         }
         let n = STAGE_CALLS[stage].fetch_add(1, Ordering::Relaxed);
-        ((n & 63) == 0).then(Instant::now)
+        ((n & 63) == 31).then(Instant::now)
     }
 
-    /// Records a sampled timer started by [`sample_start`], scaling by 64x.
+    /// Records a sampled timer started by [`sample_start`], scaling normal
+    /// samples by 64x and cold outliers (> 20 ms) by 1x.
     #[inline]
     pub fn sample_end(stage: usize, t0: Option<Instant>) {
         if let Some(t0) = t0 {
             let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            STAGE_NS[stage].fetch_add(ns.saturating_mul(64), Ordering::Relaxed);
+            STAGE_NS[stage].fetch_add(scale_sampled_ns(stage, ns), Ordering::Relaxed);
         }
     }
 
-    /// Records an already-sampled 1-in-64 draw duration `ns` for `stage`.
+    /// Records an already-sampled 1-in-64 draw duration `ns` for `stage`,
+    /// scaling normal samples by 64x and cold outliers (> 20 ms) by 1x.
     #[inline]
     pub fn record_sampled_ns(stage: usize, ns: u64) {
         STAGE_CALLS[stage].fetch_add(64, Ordering::Relaxed);
-        STAGE_NS[stage].fetch_add(ns.saturating_mul(64), Ordering::Relaxed);
+        STAGE_NS[stage].fetch_add(scale_sampled_ns(stage, ns), Ordering::Relaxed);
     }
 
     /// Records a 1-in-64 sampled timer started at `t0` for `stage`.
@@ -247,8 +270,12 @@ pub(crate) mod draw_diag {
         let update_other = update_total.saturating_sub(accounted);
         let sb_hits = GP_SB_SNAP_HITS.load(Ordering::Relaxed);
         let sb_misses = GP_SB_SNAP_MISSES.load(Ordering::Relaxed);
+        let ctex_out_cnt = OUTLIER_CNT[CTEX].load(Ordering::Relaxed);
+        let ctex_out_ms = OUTLIER_NS[CTEX].load(Ordering::Relaxed) as f64 / 1e6;
+        let total_out_cnt = OUTLIER_CNT[UPDATE_TOTAL].load(Ordering::Relaxed);
+        let total_out_ms = OUTLIER_NS[UPDATE_TOTAL].load(Ordering::Relaxed) as f64 / 1e6;
         eprintln!(
-            "[diag-draw-break] draws={draws} gal_draws={gal_draws} | ind_resolve={:.1}ms flush_ubo={:.1}ms rt_spec={:.1}ms groups={:.1}ms ssbo={:.1}ms ctex={:.1}ms resolve_ubo={:.1}ms cbuf={:.1}ms post_spec={:.1}ms bda={:.1}ms gal_draw={:.1}ms | update_total={:.1}ms update_other={:.1}ms | gp_sb_snap={sb_hits}/{sb_misses}",
+            "[diag-draw-break] draws={draws} gal_draws={gal_draws} | ind_resolve={:.1}ms flush_ubo={:.1}ms rt_spec={:.1}ms groups={:.1}ms ssbo={:.1}ms ctex={:.1}ms resolve_ubo={:.1}ms cbuf={:.1}ms post_spec={:.1}ms bda={:.1}ms gal_draw={:.1}ms | update_total={:.1}ms update_other={:.1}ms | gp_sb_snap={sb_hits}/{sb_misses} | outliers=ctex:{ctex_out_cnt}({ctex_out_ms:.1}ms),total:{total_out_cnt}({total_out_ms:.1}ms)",
             ms(IND_RESOLVE),
             ms(FLUSH_UBO),
             ms(RT_SPEC),
@@ -3632,7 +3659,7 @@ where
             is_ampere: false,
             last_shader_vas: (0, 0),
             last_res_scale_bits: 0.0f32.to_bits(),
-            diag_draw_sample: 0,
+            diag_draw_sample: 31,
             diag_group_ns: [0; STATE_GROUP_COUNT],
             diag_group_calls: [0; STATE_GROUP_COUNT],
             diag_rt: Box::default(),
@@ -10649,11 +10676,20 @@ const PERSISTENT_CBUF_PAGE_SLOTS: usize = SHADER_STAGES * TOTAL_GP_UNIFORM_BUFFE
 const PERSISTENT_CBUF_PAGE_WAYS: usize = 2;
 /// Number of direct-mapped 4 KiB CPU-VA page entries in [`PersistentCbufPageCache::tlb`].
 const CBUF_BACKING_TLB_LEN: usize = 64;
+/// Number of direct-mapped contiguous multi-page VA span entries in
+/// [`PersistentCbufPageCache::multi_page_spans`].
+const CBUF_MULTI_PAGE_SPAN_LEN: usize = 32;
 
 #[inline]
 const fn cbuf_backing_tlb_slot(cpu_va_page: u64) -> usize {
     const { assert!(CBUF_BACKING_TLB_LEN == 64) };
     (((cpu_va_page >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58) as usize
+}
+
+#[inline]
+const fn cbuf_multi_page_span_slot(first_va_page: u64) -> usize {
+    const { assert!(CBUF_MULTI_PAGE_SPAN_LEN == 32) };
+    (((first_va_page >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 59) as usize
 }
 
 /// Page-keyed `(cpu_va_page -> page_host_addr)` TLB entry valid for
@@ -10668,6 +10704,28 @@ impl CbufBackingTlbEntry {
     const EMPTY: Self = Self {
         cpu_va_page: u64::MAX,
         page_host_addr: 0,
+    };
+}
+
+/// Verified contiguous multi-page linear-DRAM backing span
+/// `[first_va_page, first_va_page + num_pages * CBUF_PAGE_SIZE)`, keyed by
+/// `(first_va_page, num_pages, remap_gen)` so consecutive dynamic ring-UBO
+/// advances within the same multi-page VA span resolve in O(1) without
+/// per-page TLB/translate loops.
+#[derive(Clone, Copy)]
+struct MultiPageSpanEntry {
+    first_va_page: u64,
+    remap_gen: u64,
+    first_page_host_addr: usize,
+    num_pages: u8,
+}
+
+impl MultiPageSpanEntry {
+    const EMPTY: Self = Self {
+        first_va_page: u64::MAX,
+        remap_gen: 0,
+        first_page_host_addr: 0,
+        num_pages: 0,
     };
 }
 
@@ -10714,6 +10772,7 @@ struct PersistentCbufPageCache {
     cached_mm_id: u64,
     slots: Box<[PersistentCbufPage; PERSISTENT_CBUF_PAGE_SLOTS * PERSISTENT_CBUF_PAGE_WAYS]>,
     tlb: Box<[CbufBackingTlbEntry; CBUF_BACKING_TLB_LEN]>,
+    multi_page_spans: Box<[MultiPageSpanEntry; CBUF_MULTI_PAGE_SPAN_LEN]>,
 }
 
 impl PersistentCbufPageCache {
@@ -10723,6 +10782,7 @@ impl PersistentCbufPageCache {
             cached_mm_id: u64::MAX,
             slots: boxed_array_with(|| PersistentCbufPage::EMPTY),
             tlb: Box::new([CbufBackingTlbEntry::EMPTY; CBUF_BACKING_TLB_LEN]),
+            multi_page_spans: Box::new([MultiPageSpanEntry::EMPTY; CBUF_MULTI_PAGE_SPAN_LEN]),
         }
     }
 
@@ -10731,12 +10791,14 @@ impl PersistentCbufPageCache {
         if self.cached_remap_gen != 0 {
             self.slots.fill(PersistentCbufPage::EMPTY);
             self.tlb.fill(CbufBackingTlbEntry::EMPTY);
+            self.multi_page_spans.fill(MultiPageSpanEntry::EMPTY);
             self.cached_remap_gen = 0;
             self.cached_mm_id = u64::MAX;
         }
     }
 
-    /// Validates `(mm_id, cpu_remap_gen)`, clearing cached pages and TLB entries if either changed.
+    /// Validates `(mm_id, cpu_remap_gen)`, clearing cached pages, TLB entries,
+    /// and multi-page VA spans if either changed.
     #[inline]
     fn sync_remap(&mut self, mm_id: u64, cpu_remap_gen: u64) {
         if cpu_remap_gen == 0 {
@@ -10745,6 +10807,7 @@ impl PersistentCbufPageCache {
             if self.cached_remap_gen != 0 {
                 self.slots.fill(PersistentCbufPage::EMPTY);
                 self.tlb.fill(CbufBackingTlbEntry::EMPTY);
+                self.multi_page_spans.fill(MultiPageSpanEntry::EMPTY);
             }
             self.cached_remap_gen = cpu_remap_gen;
             self.cached_mm_id = mm_id;
@@ -10866,6 +10929,12 @@ struct GraphicsCbufReader<'a> {
     /// Optional 64-entry page-keyed `(cpu_va_page -> page_host_addr)` TLB from
     /// [`StateUpdater::cbuf_page_cache`], valid for the current `cpu_remap_gen`.
     backing_tlb: Option<&'a [std::cell::Cell<CbufBackingTlbEntry>]>,
+    /// Optional 32-entry verified multi-page contiguous VA span cache from
+    /// [`StateUpdater::cbuf_page_cache`], keyed by `(first_va_page, num_pages,
+    /// cached_remap_gen)`.
+    multi_page_spans: Option<&'a [std::cell::Cell<MultiPageSpanEntry>]>,
+    /// Validated `cpu_remap_gen` from [`PersistentCbufPageCache`] (`0` when unavailable).
+    cached_remap_gen: u64,
     /// 4-entry host-page cache (handles multi-CB-slot and multi-page handle
     /// reads while keeping slot 0 a single compare for 1-CB games and staying
     /// compact at 96 bytes).
@@ -11087,6 +11156,8 @@ impl<'a> GraphicsCbufReader<'a> {
             image_rt_stamps: default_rt_stamps,
             persistent_pages: None,
             backing_tlb: None,
+            multi_page_spans: None,
+            cached_remap_gen: 0,
             cached_pages: [const { std::cell::Cell::new(CachedCbufPage::EMPTY) }; 4],
             filled: std::cell::Cell::new(0),
             next_evict: std::cell::Cell::new(0),
@@ -11178,6 +11249,9 @@ impl<'a> GraphicsCbufReader<'a> {
         self.persistent_pages =
             Some(std::cell::Cell::from_mut(&mut cache.slots[..]).as_slice_of_cells());
         self.backing_tlb = Some(std::cell::Cell::from_mut(&mut cache.tlb[..]).as_slice_of_cells());
+        self.multi_page_spans =
+            Some(std::cell::Cell::from_mut(&mut cache.multi_page_spans[..]).as_slice_of_cells());
+        self.cached_remap_gen = cache.cached_remap_gen;
         self
     }
 
@@ -11228,6 +11302,55 @@ impl<'a> GraphicsCbufReader<'a> {
             tlb[cbuf_backing_tlb_slot(cpu_va_page)].set(CbufBackingTlbEntry {
                 cpu_va_page,
                 page_host_addr,
+            });
+        }
+    }
+
+    #[inline]
+    fn lookup_multi_page_span(&self, first_va_page: u64, num_pages: u8) -> usize {
+        let remap_gen = self.cached_remap_gen;
+        if remap_gen == 0 {
+            return 0;
+        }
+        let Some(spans) = self.multi_page_spans else {
+            return 0;
+        };
+        let entry = spans[cbuf_multi_page_span_slot(first_va_page)].get();
+        if entry.first_va_page == first_va_page
+            && entry.remap_gen == remap_gen
+            && entry.num_pages >= num_pages
+        {
+            entry.first_page_host_addr
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn insert_multi_page_span(
+        &self,
+        first_va_page: u64,
+        num_pages: u8,
+        first_page_host_addr: usize,
+    ) {
+        let remap_gen = self.cached_remap_gen;
+        if remap_gen == 0 {
+            return;
+        }
+        if let Some(spans) = self.multi_page_spans {
+            let slot = cbuf_multi_page_span_slot(first_va_page);
+            let prev = spans[slot].get();
+            if prev.first_va_page == first_va_page
+                && prev.remap_gen == remap_gen
+                && prev.num_pages >= num_pages
+            {
+                return;
+            }
+            spans[slot].set(MultiPageSpanEntry {
+                first_va_page,
+                remap_gen,
+                first_page_host_addr,
+                num_pages,
             });
         }
     }
@@ -11784,35 +11907,58 @@ impl<'a> GraphicsCbufReader<'a> {
                 }
             }
         }
-        if self
-            .buffer_manager
-            .get_graphics_uniform_buffer_use_mask(stage)
-            & (1u32 << cbuf_slot)
-            == 0
-        {
-            return None;
-        }
         let (backing_base, backing_size) = self.backing_host()?;
-        let bounds = self
-            .buffer_manager
-            .get_uniform_buffer_bounds(false, stage, cbuf_slot);
-
-        let mut sub_cbuf_start = 0u64;
-        let mut cpu_va_start = None;
-        for i in 0..bounds.range.count() {
-            let sub = bounds.range.get_sub_range(i);
-            let sub_cbuf_end = sub_cbuf_start.saturating_add(sub.size());
-            if min_off >= sub_cbuf_start && max_end <= sub_cbuf_end {
+        let tag = ((stage as u16) << 8) | (cbuf_slot as u16);
+        let cached_bounds = self.last_slot_bounds.get();
+        let cpu_va_start = if cached_bounds.0 == tag {
+            let (sub_addr, sub_size) = (cached_bounds.1, cached_bounds.2);
+            if sub_addr == crate::memory::memory_manager::PTE_UNMAPPED || max_end > sub_size {
+                return None;
+            }
+            sub_addr.checked_add(min_off)?
+        } else {
+            if self
+                .buffer_manager
+                .get_graphics_uniform_buffer_use_mask(stage)
+                & (1u32 << cbuf_slot)
+                == 0
+            {
+                return None;
+            }
+            let bounds = self
+                .buffer_manager
+                .get_uniform_buffer_bounds(false, stage, cbuf_slot);
+            if bounds.range.count() == 1 {
+                let sub = bounds.range.get_sub_range(0);
                 let sub_addr = sub.address();
+                let sub_size = sub.size();
                 if sub_addr == crate::memory::memory_manager::PTE_UNMAPPED {
                     return None;
                 }
-                cpu_va_start = sub_addr.checked_add(min_off - sub_cbuf_start);
-                break;
+                self.last_slot_bounds.set((tag, sub_addr, sub_size));
+                if max_end > sub_size {
+                    return None;
+                }
+                sub_addr.checked_add(min_off)?
+            } else {
+                let mut sub_cbuf_start = 0u64;
+                let mut found = None;
+                for i in 0..bounds.range.count() {
+                    let sub = bounds.range.get_sub_range(i);
+                    let sub_cbuf_end = sub_cbuf_start.saturating_add(sub.size());
+                    if min_off >= sub_cbuf_start && max_end <= sub_cbuf_end {
+                        let sub_addr = sub.address();
+                        if sub_addr == crate::memory::memory_manager::PTE_UNMAPPED {
+                            return None;
+                        }
+                        found = sub_addr.checked_add(min_off - sub_cbuf_start);
+                        break;
+                    }
+                    sub_cbuf_start = sub_cbuf_end;
+                }
+                found?
             }
-            sub_cbuf_start = sub_cbuf_end;
-        }
-        let cpu_va_start = cpu_va_start?;
+        };
         let cpu_va_end = cpu_va_start.checked_add(span_bytes)?;
         let first_va_page = cpu_va_start & !(CBUF_PAGE_SIZE - 1);
         let last_va_page = (cpu_va_end - 1) & !(CBUF_PAGE_SIZE - 1);
@@ -11821,43 +11967,51 @@ impl<'a> GraphicsCbufReader<'a> {
             return None;
         }
 
-        let mut first_page_host_addr = 0usize;
-        for p in 0..num_pages {
-            let va_page = first_va_page + p * CBUF_PAGE_SIZE;
-            let page_host_addr = {
-                let tlb_addr = self.lookup_page_tlb(va_page);
-                if tlb_addr == 0 {
-                    let page_pa = self
-                        .memory_manager
-                        .physical()
-                        .translate_to_backing_pa(va_page)
-                        .filter(|&pa| {
-                            (pa & (CBUF_PAGE_SIZE - 1)) == 0
-                                && usize::try_from(pa)
-                                    .ok()
-                                    .and_then(|off| off.checked_add(CBUF_PAGE_SIZE as usize))
-                                    .is_some_and(|end| end <= backing_size)
-                        })?;
-                    // SAFETY: `[backing_base + page_pa, +CBUF_PAGE_SIZE)` is a
-                    // committed 4 KiB page of the linear DRAM backing view.
-                    let addr =
-                        unsafe { (backing_base as *const u8).add(page_pa as usize) as usize };
-                    self.insert_page_tlb(va_page, addr);
-                    addr
+        let num_pages_u8 = num_pages as u8;
+        let cached_first_host = self.lookup_multi_page_span(first_va_page, num_pages_u8);
+        let first_page_host_addr = if cached_first_host != 0 {
+            cached_first_host
+        } else {
+            let mut first_host = 0usize;
+            for p in 0..num_pages {
+                let va_page = first_va_page + p * CBUF_PAGE_SIZE;
+                let page_host_addr = {
+                    let tlb_addr = self.lookup_page_tlb(va_page);
+                    if tlb_addr == 0 {
+                        let page_pa = self
+                            .memory_manager
+                            .physical()
+                            .translate_to_backing_pa(va_page)
+                            .filter(|&pa| {
+                                (pa & (CBUF_PAGE_SIZE - 1)) == 0
+                                    && usize::try_from(pa)
+                                        .ok()
+                                        .and_then(|off| off.checked_add(CBUF_PAGE_SIZE as usize))
+                                        .is_some_and(|end| end <= backing_size)
+                            })?;
+                        // SAFETY: `[backing_base + page_pa, +CBUF_PAGE_SIZE)` is a
+                        // committed 4 KiB page of the linear DRAM backing view.
+                        let addr =
+                            unsafe { (backing_base as *const u8).add(page_pa as usize) as usize };
+                        self.insert_page_tlb(va_page, addr);
+                        addr
+                    } else {
+                        tlb_addr
+                    }
+                };
+                if p == 0 {
+                    first_host = page_host_addr;
                 } else {
-                    tlb_addr
-                }
-            };
-            if p == 0 {
-                first_page_host_addr = page_host_addr;
-            } else {
-                let expected =
-                    first_page_host_addr.checked_add((p as usize) * (CBUF_PAGE_SIZE as usize))?;
-                if page_host_addr != expected {
-                    return None;
+                    let expected =
+                        first_host.checked_add((p as usize) * (CBUF_PAGE_SIZE as usize))?;
+                    if page_host_addr != expected {
+                        return None;
+                    }
                 }
             }
-        }
+            self.insert_multi_page_span(first_va_page, num_pages_u8, first_host);
+            first_host
+        };
 
         let start_page_off = (cpu_va_start & (CBUF_PAGE_SIZE - 1)) as usize;
         let host_addr = first_page_host_addr.checked_add(start_page_off)?;
@@ -12002,6 +12156,16 @@ impl crate::image::texture_bindings_manager::CbufWordReader for GraphicsCbufRead
         let cbuf_slot_usize = cbuf_slot as usize;
         let min_off = u64::from(min_word as u32) * 4;
         let max_off = u64::from(max_word as u32) * 4;
+        if (max_off - min_off) >= CBUF_PAGE_SIZE {
+            return self.single_cb_multi_page_host_window(
+                stage,
+                cbuf_slot_usize,
+                min_word,
+                max_word,
+                min_off,
+                max_off,
+            );
+        }
         let tag = ((stage as u16) << 8) | (cbuf_slot_usize as u16);
         let page = self.lookup_or_resolve_page::<false>(stage, cbuf_slot_usize, tag, min_off)?;
         if min_off < page.cbuf_min_off
@@ -19544,6 +19708,69 @@ mod tests {
             translates_after_cold,
             "2-way persistent page cache must serve both page 0 and cached multi-page window with zero TLB/translate probes"
         );
+
+        // Commit 3: dynamic ring-UBO advances (+256B, bumping `slot_gen` on every draw)
+        // across the same contiguous 2-page VA span must hit `multi_page_spans` in O(1)
+        // with ZERO extra `translate_to_backing_pa` calls even when `tlb` is empty!
+        mm.map(0x2000, 0x50_0000, 0x4000, PteKind::Pitch);
+        bm.set_graphics_uniform_buffer(&mut bc, &mm, 4, 0, 0x50_0000, 0x3000);
+        {
+            let r_span_cold =
+                GraphicsCbufReader::new(&bm, &mm, None, 0, &[], [u32::MAX; SHADER_STAGES])
+                    .with_cached_backing(base, size)
+                    .with_persistent_page_cache(&mut updater.cbuf_page_cache);
+            let win = r_span_cold
+                .single_cb_host_window(5, 0, 0, 1100)
+                .expect("3-page/2-page span >= 4 KiB");
+            assert_eq!(win.read_word(0), 3 << 20);
+            assert_eq!(win.read_word(1024), 4 << 20);
+            assert_eq!(win.read_word(1100), (4 << 20) | 0x4c);
+        }
+        let translates_after_span = mem.translate_calls.load(Ordering::Relaxed);
+        updater.cbuf_page_cache.tlb.fill(CbufBackingTlbEntry::EMPTY);
+
+        // Advance dynamic ring base by +0x100 and +0x200 (new `slot_gen` each draw)
+        // inside the same 2-page VA span `[0x2000, 0x4000)`.
+        for step in 1u64..=2 {
+            let delta_bytes = step * 0x100;
+            let delta_words = (delta_bytes / 4) as i32;
+            bm.set_graphics_uniform_buffer(&mut bc, &mm, 4, 0, 0x50_0000 + delta_bytes, 0x3000);
+            let r_dyn = GraphicsCbufReader::new(&bm, &mm, None, 0, &[], [u32::MAX; SHADER_STAGES])
+                .with_cached_backing(base, size)
+                .with_persistent_page_cache(&mut updater.cbuf_page_cache);
+            let win = r_dyn
+                .single_cb_host_window(5, 0, 0, 1100)
+                .expect("dynamic ring multi-page hit");
+            assert_eq!(win.read_word(0), (3 << 20) | delta_words);
+            assert_eq!(win.read_word(1024), (4 << 20) | delta_words);
+        }
+        assert_eq!(
+            mem.translate_calls.load(Ordering::Relaxed),
+            translates_after_span,
+            "dynamic ring-UBO advances within cached multi-page VA span must hit multi_page_spans with zero translates"
+        );
+
+        // Remapping page 3 to a non-contiguous backing page bumps `cpu_remap_gen`
+        // and MUST invalidate `multi_page_spans` cleanly.
+        {
+            let mut map = mem.page_map.write();
+            map[3] = 7; // non-contiguous with page 2 -> backing 2!
+        }
+        mem.cpu_remap_gen.fetch_add(1, Ordering::Release);
+        let (base_remap, size_remap) = updater
+            .cached_cbuf_backing(&mm, &pm)
+            .expect("backing after remap");
+        {
+            let r_remap =
+                GraphicsCbufReader::new(&bm, &mm, None, 0, &[], [u32::MAX; SHADER_STAGES])
+                    .with_cached_backing(base_remap, size_remap)
+                    .with_persistent_page_cache(&mut updater.cbuf_page_cache);
+            assert!(
+                r_remap.single_cb_host_window(5, 0, 0, 1100).is_none(),
+                "cpu_remap_gen bump must invalidate stale multi_page_spans and reject non-contiguous pages"
+            );
+            assert_eq!(r_remap.read_word(5, 0, 1024), (8 << 20) | 128);
+        }
     }
 
     #[test]
@@ -19577,5 +19804,32 @@ mod tests {
         fx.updater.note_register_writes();
         assert!(fx.updater.rare_shader_regs_dirty);
         assert!(fx.updater.is_group_dirty(SHADER_STATE_INDEX));
+    }
+
+    #[test]
+    fn draw_diag_avoids_draw0_amplification_and_caps_cold_outliers() {
+        let fx = make_fx();
+        // Draw #0 starts at sample index 31 so `(31 & 63) != 0` and one-time
+        // Draw #0 cold initialization is never deterministically amplified 64x.
+        assert_eq!(fx.updater.diag_draw_sample, 31);
+        assert_ne!(fx.updater.diag_draw_sample & 63, 0);
+
+        // Normal draws (<= 20 ms) scale 64x; cold outliers (> 20 ms) keep 1x.
+        assert_eq!(
+            draw_diag::scale_sampled_ns(draw_diag::CTEX, 100_000),
+            6_400_000
+        );
+        assert_eq!(
+            draw_diag::scale_sampled_ns(draw_diag::CTEX, 20_000_000),
+            20_000_000 * 64
+        );
+        assert_eq!(
+            draw_diag::scale_sampled_ns(draw_diag::CTEX, 25_000_000),
+            25_000_000
+        );
+        assert_eq!(
+            draw_diag::scale_sampled_ns(draw_diag::UPDATE_TOTAL, 2_000_000_000),
+            2_000_000_000
+        );
     }
 }

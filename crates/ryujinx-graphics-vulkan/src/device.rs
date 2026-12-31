@@ -372,23 +372,45 @@ fn checkpoints_requested() -> bool {
     crate::checkpoints::is_requested(std::env::var_os(crate::checkpoints::ENV_VAR).as_deref())
 }
 
-/// Whether `RYUJINX_FORCE_NO_ASTC=1` hides the ASTC support of the host, to debug the
-/// software decoder on a GPU that has native ASTC.
-fn force_no_astc() -> bool {
-    static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FORCED
-        .get_or_init(|| std::env::var_os("RYUJINX_FORCE_NO_ASTC").is_some_and(|value| value == "1"))
+/// Whether native hardware ASTC decoding may be advertised for this Vulkan device.
+///
+/// - `RYUJINX_FORCE_NO_ASTC=1` disables native ASTC on any GPU (forces software decode).
+/// - `RYUJINX_FORCE_NO_ASTC=0` explicitly allows native ASTC even on quirked drivers.
+/// - Default: disabled on Intel Linux (`cfg!(target_os = "linux") && vendor_id == 0x8086`).
+///   Only Intel Gen9/Gen9.5/Gen11 (Skylake–Comet Lake / Ice Lake) expose hardware
+///   `textureCompressionASTC_LDR` on Mesa ANV (Gen12+ Iris Xe / Arc dropped HW ASTC),
+///   and Mesa ANV 26.0.8 on Comet Lake (`CML GT2`) deterministically triggers
+///   `VK_ERROR_DEVICE_LOST` on Switch ASTC workloads (e.g. `Donkey Kong Country:
+///   Tropical Freeze`) unless ASTC falls back to the software decoder.
+fn allow_native_astc(vendor_id: u32, requested: Option<&std::ffi::OsStr>) -> bool {
+    match requested.and_then(std::ffi::OsStr::to_str) {
+        Some("1") => false,
+        Some("0") => true,
+        _ => !(cfg!(target_os = "linux") && vendor_id == 0x8086),
+    }
+}
+
+/// Cached result of `RYUJINX_FORCE_NO_ASTC` combined with the vendor quirk.
+fn host_allows_native_astc(vendor_id: u32) -> bool {
+    static ENV: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+    let requested = ENV
+        .get_or_init(|| std::env::var_os("RYUJINX_FORCE_NO_ASTC"))
+        .as_deref();
+    allow_native_astc(vendor_id, requested)
 }
 
 /// Returns `Some(32)` when `VK_EXT_subgroup_size_control` (or Vulkan 1.3 core)
 /// supports pinning compute shaders to Maxwell's 32-lane warp size with at least
 /// 1024 invocations per workgroup.
 ///
-/// Skips forcing 32-lane compute subgroups on Intel's Windows Vulkan compiler
-/// (`igc64.dll`, `slow_compiler == true`) when the device's default `subgroup_size`
-/// is not already 32 (e.g. Intel Iris Xe SIMD16), because forcing SIMD32 triggers
-/// `STATUS_HEAP_CORRUPTION` (`0xC0000374`) inside `igc64.dll` on complex Switch 2
-/// compute shaders (e.g. Donkey Kong Bananza).
+/// Skips forcing 32-lane compute subgroups whenever the device's default
+/// `subgroup_size` is not already 32 (e.g. Intel Xe SIMD8/SIMD16 on both Linux
+/// Mesa ANV and Windows `igc64.dll`, or non-32-lane AMD GPUs): `device.rs`
+/// passes `caps.shader_subgroup_size = self.subgroup_size` to the shader
+/// translator, so forcing SIMD32 on a non-32-lane device both mismatches the
+/// translated compute shader assumptions (`VK_ERROR_DEVICE_LOST` on Intel Linux
+/// Mesa ANV) and triggers `STATUS_HEAP_CORRUPTION` (`0xC0000374`) inside Intel
+/// Windows `igc64.dll`.
 #[inline]
 const fn select_compute_required_subgroup_size(
     ssc_feature_avail: bool,
@@ -397,9 +419,8 @@ const fn select_compute_required_subgroup_size(
     ssc_req_stages: vk::ShaderStageFlags,
     ssc_max_wg_subgroups: u32,
     subgroup_size: u32,
-    slow_compiler: bool,
 ) -> Option<u32> {
-    if slow_compiler && subgroup_size != 32 {
+    if subgroup_size != 32 {
         return None;
     }
     let supports_compute = (ssc_req_stages.as_raw() & vk::ShaderStageFlags::COMPUTE.as_raw()) != 0;
@@ -413,6 +434,16 @@ const fn select_compute_required_subgroup_size(
     } else {
         None
     }
+}
+
+/// Whether `VK_EXT_graphics_pipeline_library` (+ `VK_KHR_pipeline_library`) may
+/// be enabled on `VkDevice`. Defaults to `true`; `RYUJINX_VK_GPL=0` or
+/// `RYUJINX_VK_GPL=false` (case-insensitive) skips enabling GPL so monolithic
+/// pipelines can be A/B tested cleanly against GPL.
+fn gpl_enabled_by_env(requested: Option<&std::ffi::OsStr>) -> bool {
+    !requested
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|value| value == "0" || value.eq_ignore_ascii_case("false"))
 }
 
 /// Whether shaders are compiled by a driver that takes a lot of time and RAM for it: the
@@ -2633,8 +2664,10 @@ impl VulkanDevice {
         };
         // Pin compute subgroup size to 32 whenever `VK_EXT_subgroup_size_control`
         // (or Vulkan 1.3 core) supports 32-lane compute subgroups with at least
-        // 1024 invocations/workgroup, except on Intel Windows `igc64.dll` where
-        // forcing SIMD32 on a native SIMD16 device corrupts the driver heap.
+        // 1024 invocations/workgroup and the device's default `subgroup_size` is
+        // already 32 (matching `caps.shader_subgroup_size` passed to the shader
+        // translator and avoiding `VK_ERROR_DEVICE_LOST` on Intel Linux Mesa ANV
+        // and heap corruption in Intel Windows `igc64.dll`).
         let compute_required_subgroup_size = select_compute_required_subgroup_size(
             ssc_feature_avail,
             ssc_min_size,
@@ -2642,7 +2675,6 @@ impl VulkanDevice {
             ssc_req_stages,
             ssc_max_wg_subgroups,
             subgroup_size,
-            slow_compiler,
         );
         let subgroup_size_ctrl_supported = compute_required_subgroup_size.is_some();
         let compute_full_subgroups_supported =
@@ -3558,9 +3590,13 @@ impl VulkanDevice {
         let shader_stencil_export =
             has_extension(&device_exts, ash::ext::shader_stencil_export::NAME);
         let viewport_array2 = has_extension(&device_exts, ash::nv::viewport_array2::NAME);
-        let graphics_pipeline_library =
-            has_extension(&device_exts, ash::khr::pipeline_library::NAME)
-                && has_extension(&device_exts, ash::ext::graphics_pipeline_library::NAME);
+        let gpl_env_allowed = gpl_enabled_by_env(std::env::var_os("RYUJINX_VK_GPL").as_deref());
+        let gpl_device_exts = has_extension(&device_exts, ash::khr::pipeline_library::NAME)
+            && has_extension(&device_exts, ash::ext::graphics_pipeline_library::NAME);
+        if gpl_device_exts && !gpl_env_allowed {
+            tracing::info!("VK_EXT_graphics_pipeline_library disabled via RYUJINX_VK_GPL");
+        }
+        let graphics_pipeline_library = gpl_env_allowed && gpl_device_exts;
         let extended_dynamic_state =
             has_extension(&device_exts, ash::ext::extended_dynamic_state::NAME);
         let extended_dynamic_state2 =
@@ -6923,6 +6959,7 @@ impl VulkanDevice {
         dedicated: gpu_allocator::vulkan::AllocationScheme,
         fallback_location: Option<gpu_allocator::MemoryLocation>,
         proactive_routable: bool,
+        prefer_system_memory: bool,
     ) -> Result<crate::memory::Allocation, VulkanError> {
         let mut alloc = self.allocate_resilient_inner(
             name,
@@ -6932,6 +6969,7 @@ impl VulkanDevice {
             dedicated,
             fallback_location,
             proactive_routable,
+            prefer_system_memory,
         )?;
         if name == "texture"
             && proactive_routable
@@ -6958,6 +6996,7 @@ impl VulkanDevice {
         dedicated: gpu_allocator::vulkan::AllocationScheme,
         fallback_location: Option<gpu_allocator::MemoryLocation>,
         proactive_routable: bool,
+        prefer_system_memory: bool,
     ) -> Result<crate::memory::Allocation, VulkanError> {
         use gpu_allocator::vulkan::{AllocationCreateDesc, AllocationScheme};
 
@@ -7043,6 +7082,41 @@ impl VulkanDevice {
         } else {
             0
         };
+        // Explicit Layer-2 in-place demotion to GPU-accessible system RAM
+        // (valid for `VK_IMAGE_TILING_OPTIMAL` on discrete NVIDIA/AMD GPUs).
+        // Share suballocator blocks below `dedicated_threshold` so demoting
+        // 1,500+ cold RTs frees both VRAM and `VkDeviceMemory` slots under
+        // `maxMemoryAllocationCount == 4096`, and track as routed (never
+        // spilled) so `vram_spill_bytes()` stays 0.
+        if prefer_system_memory && spill_bits != 0 {
+            let mut sys_reqs = requirements;
+            sys_reqs.memory_type_bits = spill_bits;
+            let sys_alloc = if requirements.size < dedicated_threshold {
+                try_alloc(
+                    sys_reqs,
+                    gpu_allocator::MemoryLocation::Unknown,
+                    AllocationScheme::GpuAllocatorManaged,
+                )
+                .or_else(|_| try_alloc(sys_reqs, gpu_allocator::MemoryLocation::Unknown, dedicated))
+            } else {
+                try_alloc(sys_reqs, gpu_allocator::MemoryLocation::Unknown, dedicated)
+            };
+            if let Ok(alloc) = sys_alloc {
+                let (cnt, live_bytes) = self.record_routed_allocation(&alloc);
+                if cnt == 1 {
+                    let (used_mib, budget_mib) = self.vram_usage_mib();
+                    tracing::info!(
+                        name,
+                        req_bytes = requirements.size,
+                        used_mib,
+                        budget_mib,
+                        live_routed_mib = live_bytes / (1024 * 1024),
+                        "demoting cold texture to GPU-accessible system memory"
+                    );
+                }
+                return Ok(alloc);
+            }
+        }
         if !is_high_prio_rt
             && name == "texture"
             && spill_bits != 0
@@ -7641,6 +7715,9 @@ impl VulkanDevice {
 
     /// Defer destruction of `resource` until the current command buffer finishes.
     pub(crate) fn defer_drop(&self, resource: crate::cb_pool::DeferredResource, byte_weight: u64) {
+        if let crate::cb_pool::DeferredResource::ShaderModule(module) = &resource {
+            crate::pipeline_cache::forget_pre_compile_shader_module(*module);
+        }
         if let Some(resource) = self.defer_with_msaa_slices(resource, byte_weight) {
             self.recorder.lock().defer_drop(self, resource, byte_weight);
         }
@@ -7752,6 +7829,7 @@ impl VulkanDevice {
         self.pso_evict_gen
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.bump_draw_inval_epoch();
+        crate::pipeline_cache::forget_pre_compile_program_spirv(program_id);
         self.driver_cache.remove_program(program_id);
         let mut retired = self.pso_cache.lock().evict_program(program_id);
         retired.extend(
@@ -8116,7 +8194,7 @@ impl VulkanDevice {
         caps.has_front_facing_bug = cfg!(target_os = "windows") && is_intel;
         caps.supports_astc_compression = features.texture_compression_astc_ldr == vk::TRUE
             && supports_astc_formats
-            && !force_no_astc();
+            && host_allows_native_astc(props.vendor_id);
         caps.supports_bc123_compression = supports_bc123;
         caps.supports_bc45_compression = supports_bc45;
         caps.supports_bc67_compression = supports_bc67;
@@ -8220,6 +8298,7 @@ impl VulkanDevice {
         caps.supports_buffer_device_address = self.buffer_device_address_supported();
         caps.supports_sparse_buffer = self.sparse_buffer_supported();
         caps.supports_sparse_image_2d = self.sparse_image_2d_supported();
+        caps.supports_system_memory_textures = self.non_device_local_type_mask != 0;
         // Descriptor set indices matching C# `PipelineBase` (sets 0..3, extra at 4+).
         caps.uniform_buffer_set_index = 0;
         caps.storage_buffer_set_index = 1;
@@ -10602,13 +10681,15 @@ impl VulkanDevice {
             flags,
             &[],
             false,
+            false,
         )
     }
 
     /// Like [`Self::create_image_2d`]. If `flags` have `MUTABLE_FORMAT`, `view_formats` are
     /// all the formats of its views, or empty if they can have any compatible format.
     /// `is_sampler_hint` tells that the image is created to be sampled, even if `usage`
-    /// would allow drawing to it.
+    /// would allow drawing to it. When `prefer_system_memory` is `true`, discrete GPUs
+    /// allocate directly from GPU-accessible non-`DEVICE_LOCAL` system RAM.
     ///
     /// # Errors
     ///
@@ -10628,6 +10709,7 @@ impl VulkanDevice {
         flags: vk::ImageCreateFlags,
         view_formats: &[vk::Format],
         is_sampler_hint: bool,
+        prefer_system_memory: bool,
     ) -> Result<(vk::Image, crate::memory::Allocation), VulkanError> {
         use gpu_allocator::MemoryLocation;
         use gpu_allocator::vulkan::AllocationScheme;
@@ -10708,6 +10790,7 @@ impl VulkanDevice {
                 layers,
                 is_sampler_hint,
             ),
+            prefer_system_memory,
         ) {
             Ok(alloc) => alloc,
             Err(e) => {
@@ -13894,6 +13977,7 @@ impl VulkanDevice {
             dedicated_scheme,
             fallback,
             false,
+            false,
         ) {
             Ok(alloc) => alloc,
             Err(e) => {
@@ -14867,11 +14951,14 @@ impl VulkanDevice {
     ) -> Result<vk::ShaderModule, VulkanError> {
         let info = vk::ShaderModuleCreateInfo::default().code(spirv);
         // SAFETY: valid create info; the module is owned by the caller.
-        Ok(unsafe { self.device.create_shader_module(&info, None) }?)
+        let module = unsafe { self.device.create_shader_module(&info, None) }?;
+        crate::pipeline_cache::record_pre_compile_shader_module(module, spirv);
+        Ok(module)
     }
 
     /// Destroy a shader module.
     pub(crate) fn destroy_shader_module(&self, module: vk::ShaderModule) {
+        crate::pipeline_cache::forget_pre_compile_shader_module(module);
         // SAFETY: `module` was created by this device and is destroyed once.
         unsafe { self.device.destroy_shader_module(module, None) };
     }
@@ -15646,6 +15733,31 @@ mod tests {
     }
 
     #[test]
+    fn gpl_can_be_disabled_via_env() {
+        use super::gpl_enabled_by_env;
+        use std::ffi::OsStr;
+
+        assert!(gpl_enabled_by_env(None));
+        for (value, expected) in [
+            ("1", true),
+            ("true", true),
+            ("TRUE", true),
+            ("", true),
+            ("maybe", true),
+            ("0", false),
+            ("false", false),
+            ("FALSE", false),
+            ("False", false),
+        ] {
+            assert_eq!(
+                gpl_enabled_by_env(Some(OsStr::new(value))),
+                expected,
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
     fn libraries_take_turns_on_nvidia_or_on_request() {
         use super::serializes_gpl;
         use std::ffi::OsStr;
@@ -15663,6 +15775,24 @@ mod tests {
                 let requested = Some(OsStr::new(value));
                 assert_eq!(serializes_gpl(vendor_id, requested), expected, "{value}");
             }
+        }
+    }
+
+    #[test]
+    fn intel_linux_disables_native_astc_by_default_with_env_override() {
+        use super::allow_native_astc;
+        use std::ffi::OsStr;
+
+        const INTEL: u32 = 0x8086;
+        assert_eq!(allow_native_astc(INTEL, None), !cfg!(target_os = "linux"));
+        assert!(allow_native_astc(0x10de, None));
+        assert!(allow_native_astc(0x1002, None));
+        assert!(allow_native_astc(0x106b, None));
+
+        let (one, zero) = (Some(OsStr::new("1")), Some(OsStr::new("0")));
+        for vendor in [INTEL, 0x10de, 0x1002, 0x106b] {
+            assert!(!allow_native_astc(vendor, one));
+            assert!(allow_native_astc(vendor, zero));
         }
     }
 
@@ -16112,6 +16242,7 @@ mod tests {
                 vk::ImageCreateFlags::empty(),
                 &[],
                 is_sampler_hint,
+                false,
             )
             .expect("image")
         };
@@ -16250,6 +16381,7 @@ mod tests {
                 vk::ImageCreateFlags::empty(),
                 &[],
                 true,
+                false,
             )
             .expect("image")
         };
@@ -16853,33 +16985,23 @@ mod tests {
         use super::select_compute_required_subgroup_size;
         use ash::vk;
 
-        // Pure unit checks covering Intel Xe (Mesa ANV Linux `slow_compiler=false`
-        // pins 32; Intel Windows `igc64.dll` `slow_compiler=true` with native
-        // `subgroup_size=16` skips 32 to avoid heap corruption) and boundary cases.
-        assert_eq!(
-            select_compute_required_subgroup_size(
-                true,
-                8,
-                32,
-                vk::ShaderStageFlags::COMPUTE,
-                32,
-                16,
-                false,
-            ),
-            Some(32)
-        );
-        assert_eq!(
-            select_compute_required_subgroup_size(
-                true,
-                8,
-                32,
-                vk::ShaderStageFlags::COMPUTE,
-                32,
-                16,
-                true,
-            ),
-            None
-        );
+        // Pure unit checks covering all non-32-lane GPUs across Windows & Linux
+        // (e.g. Intel Xe SIMD8/SIMD16 on Mesa ANV and `igc64.dll`, AMD Wave64)
+        // plus boundary cases for native 32-lane GPUs.
+        for non_32 in [8u32, 16, 64] {
+            assert_eq!(
+                select_compute_required_subgroup_size(
+                    true,
+                    8,
+                    64,
+                    vk::ShaderStageFlags::COMPUTE,
+                    32,
+                    non_32,
+                ),
+                None,
+                "non-32-lane default subgroup_size={non_32} must not pin 32"
+            );
+        }
         assert_eq!(
             select_compute_required_subgroup_size(
                 true,
@@ -16888,7 +17010,6 @@ mod tests {
                 vk::ShaderStageFlags::COMPUTE,
                 32,
                 32,
-                true,
             ),
             Some(32)
         );
@@ -16900,7 +17021,6 @@ mod tests {
                 vk::ShaderStageFlags::COMPUTE,
                 31,
                 32,
-                false,
             ),
             None
         );
@@ -16911,8 +17031,7 @@ mod tests {
                 16,
                 vk::ShaderStageFlags::COMPUTE,
                 64,
-                16,
-                false,
+                32,
             ),
             None
         );
@@ -16924,7 +17043,6 @@ mod tests {
                 vk::ShaderStageFlags::FRAGMENT,
                 64,
                 32,
-                false,
             ),
             None
         );
@@ -16936,7 +17054,6 @@ mod tests {
                 vk::ShaderStageFlags::COMPUTE,
                 64,
                 32,
-                false,
             ),
             None
         );
@@ -16961,6 +17078,10 @@ mod tests {
             assert_eq!(
                 req, 32,
                 "compute required subgroup size must match Maxwell 32-lane warp"
+            );
+            assert_eq!(
+                dev.subgroup_size, 32,
+                "compute required subgroup size must only be pinned on native 32-lane GPUs"
             );
         }
     }

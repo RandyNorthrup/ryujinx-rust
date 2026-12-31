@@ -31,6 +31,7 @@ use super::bda::{self, BdaGlobalKind, BdaHelperControls};
 use super::context::CodeGenContext;
 use super::declarations;
 use super::enum_conversion;
+use super::single_return;
 
 use spv_generator::spirv;
 
@@ -112,6 +113,31 @@ pub fn generate(
             IoVariable::SubgroupLaneId,
         ));
     }
+
+    // Intel Windows `igc64.dll` corrupts the heap during pipeline creation when
+    // a Geometry Shader `OpEntryPoint` (`main`) has multiple `OpReturn`s. Lower
+    // any nested `RETURN`s in GS `main` to structured control flow with a single
+    // unified `OpReturn` at the end of `main` (zero overhead when unnecessary).
+    let mut lowered_gs_main = if parameters.definitions.stage == ShaderStage::Geometry
+        && info
+            .functions
+            .first()
+            .is_some_and(|f| single_return::needs_single_return_lowering(arena, f.main_block))
+    {
+        let mut lowered_info = info.clone();
+        let mut lowered_arena = arena.clone();
+        single_return::lower_geometry_main_single_return(
+            &mut lowered_arena,
+            &mut lowered_info.functions[0],
+        );
+        Some((lowered_info, lowered_arena))
+    } else {
+        None
+    };
+    let (info, arena) = match lowered_gs_main.as_mut() {
+        Some((lowered_info, lowered_arena)) => (lowered_info, &*lowered_arena),
+        None => (info, arena),
+    };
 
     let mut hints = SpirvHints {
         call_counts: vec![0; info.functions.len()],
@@ -1809,7 +1835,7 @@ fn add_execution_modes(context: &mut CodeGenContext<'_>, spv_func: spv_generator
             context.module.add_execution_mode_with(
                 spv_func,
                 spirv::ExecutionMode::Invocations,
-                [context.definitions.threads_per_input_primitive as u32],
+                [context.definitions.threads_per_input_primitive.max(1) as u32],
             );
 
             let output_mode = match context.definitions.output_topology {
@@ -4864,5 +4890,136 @@ mod tests {
         };
         let bytes = generate(&mut info, &arena, &params);
         assert_single_block_terminators(&bytes);
+    }
+
+    #[test]
+    fn gp_passthrough_geometry_emits_valid_invocations_and_output_topology() {
+        use crate::enums::InputTopology;
+        use crate::gpu_accessor::GpuAccessor;
+        use crate::translation::shader_header::ShaderHeader;
+
+        struct RawHeaderAccessor {
+            words: Vec<u64>,
+        }
+
+        impl GpuAccessor for RawHeaderAccessor {
+            fn get_code(&self, _address: u64, _minimum_size: i32) -> &[u64] {
+                &self.words
+            }
+
+            fn create_constant_buffer_binding(&self, index: i32) -> SetBindingPair {
+                SetBindingPair::new(0, index)
+            }
+
+            fn create_image_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+                SetBindingPair::new(3, 0)
+            }
+
+            fn create_storage_buffer_binding(&self, index: i32) -> SetBindingPair {
+                SetBindingPair::new(1, index)
+            }
+
+            fn create_texture_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+                SetBindingPair::new(2, 0)
+            }
+
+            fn query_sampler_array_length_from_pool(&self) -> i32 {
+                1
+            }
+
+            fn query_texture_array_length_from_buffer(&self, _slot: i32) -> i32 {
+                1
+            }
+
+            fn query_texture_array_length_from_pool(&self) -> i32 {
+                1
+            }
+        }
+
+        // Construct a Maxwell/Ampere Geometry passthrough SPH where cw2[24..32]
+        // (threads_per_input_primitive) == 0 and cw3[24..28] (output_topology) == 0.
+        let cw0: u32 = (4u32 << 10) | (1u32 << 24); // stage=Geometry (4), gp_passthrough=1
+        let cw1: u32 = 0;
+        let cw2: u32 = 0; // threads_per_input_primitive = 0
+        let cw3: u32 = 0; // output_topology = 0 -> parsed as PointList
+        let mut header_qwords = vec![0u64; 10];
+        header_qwords[0] = u64::from(cw0) | (u64::from(cw1) << 32);
+        header_qwords[1] = u64::from(cw2) | (u64::from(cw3) << 32);
+
+        let accessor = RawHeaderAccessor {
+            words: header_qwords,
+        };
+        let header = ShaderHeader::new(&accessor, 0);
+        assert_eq!(header.stage, ShaderStage::Geometry);
+        assert!(header.gp_passthrough);
+        assert_eq!(header.threads_per_input_primitive, 0);
+        assert_eq!(header.output_topology, OutputTopology::PointList);
+
+        let gs = crate::program::GpuGraphicsState {
+            topology: InputTopology::Triangles,
+            ..crate::program::GpuGraphicsState::default()
+        };
+        let defs = ShaderDefinitions::graphics(
+            header.stage,
+            gs,
+            header.stage == ShaderStage::Geometry && header.gp_passthrough,
+            header.threads_per_input_primitive as i32,
+            header.output_topology,
+            header.max_output_vertex_count as i32,
+        );
+
+        let collect_exec_modes = |defs: &ShaderDefinitions| -> Vec<(u32, Vec<u32>)> {
+            let bytes = gen_spirv(defs);
+            validate_spirv(&bytes);
+            let words: Vec<u32> = bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let mut modes = Vec::new();
+            let mut i = 5;
+            while i < words.len() {
+                let len = (words[i] >> 16) as usize;
+                let op = words[i] & 0xFFFF;
+                if op == spirv::Op::ExecutionMode as u32 && len >= 3 {
+                    modes.push((words[i + 2], words[i + 3..i + len].to_vec()));
+                }
+                i += len;
+            }
+            modes
+        };
+
+        let modes = collect_exec_modes(&defs);
+        assert!(
+            modes.contains(&(spirv::ExecutionMode::Triangles as u32, vec![])),
+            "expected InputTriangles execution mode, got {modes:?}"
+        );
+        assert!(
+            modes.contains(&(spirv::ExecutionMode::Invocations as u32, vec![1])),
+            "gp_passthrough with cw2 invocations=0 must emit Invocations 1, got {modes:?}"
+        );
+        assert!(
+            modes.contains(&(spirv::ExecutionMode::OutputTriangleStrip as u32, vec![])),
+            "gp_passthrough with Triangles input must emit OutputTriangleStrip, got {modes:?}"
+        );
+        assert!(
+            !modes
+                .iter()
+                .any(|(m, _)| *m == spirv::ExecutionMode::OutputPoints as u32),
+            "gp_passthrough with Triangles input must not emit OutputPoints, got {modes:?}"
+        );
+        assert!(
+            modes.contains(&(spirv::ExecutionMode::OutputVertices as u32, vec![3])),
+            "gp_passthrough with Triangles input must emit OutputVertices 3, got {modes:?}"
+        );
+
+        // Defensive codegen clamp: even if `threads_per_input_primitive` is mutated to 0,
+        // `add_execution_modes` must still never emit `Invocations 0`.
+        let mut zero_inv_defs = defs;
+        zero_inv_defs.threads_per_input_primitive = 0;
+        let zero_modes = collect_exec_modes(&zero_inv_defs);
+        assert!(
+            zero_modes.contains(&(spirv::ExecutionMode::Invocations as u32, vec![1])),
+            "generator must clamp Invocations to >= 1, got {zero_modes:?}"
+        );
     }
 }

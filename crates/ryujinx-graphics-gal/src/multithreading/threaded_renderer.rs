@@ -1774,6 +1774,7 @@ mod tests {
         let caps = TextureHostCaps {
             force_storage_usage: true,
             force_unrestricted_mutable: false,
+            prefer_system_memory: false,
         };
         let forced = renderer.create_texture_with_caps(texture_info(), true, caps);
         assert_eq!(forced.inner().kind, "sampled texture");

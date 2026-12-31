@@ -227,10 +227,20 @@ impl ShaderDefinitions {
         output_topology: OutputTopology,
         max_output_vertices: i32,
     ) -> Self {
-        let effective_max_vertices = if gp_passthrough {
-            graphics_state.topology.input_vertex_count_no_adjacency() as i32
+        let (effective_output_topology, effective_max_vertices) = if gp_passthrough {
+            let derived_topology = match graphics_state.topology {
+                InputTopology::Points => OutputTopology::PointList,
+                InputTopology::Lines | InputTopology::LinesAdjacency => OutputTopology::LineStrip,
+                InputTopology::Triangles | InputTopology::TrianglesAdjacency => {
+                    OutputTopology::TriangleStrip
+                }
+            };
+            (
+                derived_topology,
+                graphics_state.topology.input_vertex_count_no_adjacency() as i32,
+            )
         } else {
-            max_output_vertices
+            (output_topology, max_output_vertices)
         };
         Self {
             graphics_state,
@@ -240,8 +250,8 @@ impl ShaderDefinitions {
             compute_local_size_z: 0,
             gp_passthrough,
             last_in_vertex_pipeline: (stage as u8) < (ShaderStage::Fragment as u8),
-            threads_per_input_primitive,
-            output_topology,
+            threads_per_input_primitive: threads_per_input_primitive.max(1),
+            output_topology: effective_output_topology,
             max_output_vertices: effective_max_vertices,
             omap_targets: 0,
             omap_sample_mask: false,
@@ -306,6 +316,7 @@ impl ShaderDefinitions {
             self.threads_per_input_primitive = invocations;
             true
         } else {
+            self.threads_per_input_primitive = self.threads_per_input_primitive.max(1);
             false
         };
         (max_viewports_per_inv, split_across_invocations)
@@ -623,5 +634,75 @@ mod tests {
             fs.get_fragment_output_color_type(2),
             AggregateType::VECTOR4 | AggregateType::FP32
         );
+    }
+
+    #[test]
+    fn gp_passthrough_clamps_invocations_and_derives_output_topology() {
+        use crate::enums::InputTopology;
+
+        let cases = [
+            (InputTopology::Points, OutputTopology::PointList, 1),
+            (InputTopology::Lines, OutputTopology::LineStrip, 2),
+            (InputTopology::LinesAdjacency, OutputTopology::LineStrip, 2),
+            (InputTopology::Triangles, OutputTopology::TriangleStrip, 3),
+            (
+                InputTopology::TrianglesAdjacency,
+                OutputTopology::TriangleStrip,
+                3,
+            ),
+        ];
+
+        for (in_topo, expected_out_topo, expected_verts) in cases {
+            let gs = GpuGraphicsState {
+                topology: in_topo,
+                ..GpuGraphicsState::default()
+            };
+            // Simulate Maxwell/Ampere passthrough GS SPH where cw2 invocations == 0
+            // and cw3 output_topology == 0 (parsed as PointList).
+            let defs = ShaderDefinitions::graphics(
+                ShaderStage::Geometry,
+                gs,
+                true,
+                0,
+                OutputTopology::PointList,
+                0,
+            );
+            assert_eq!(defs.threads_per_input_primitive, 1);
+            assert_eq!(defs.output_topology, expected_out_topo);
+            assert_eq!(defs.max_output_vertices, expected_verts);
+        }
+
+        // Verify viewport-mask expansion still splits invocations cleanly from clamped 1.
+        let gs = GpuGraphicsState {
+            topology: InputTopology::Triangles,
+            ..GpuGraphicsState::default()
+        };
+        let mut defs_single = ShaderDefinitions::graphics(
+            ShaderStage::Geometry,
+            gs.clone(),
+            true,
+            0,
+            OutputTopology::PointList,
+            0,
+        );
+        let (vp_per_inv_0, split_0) = defs_single.expand_gp_passthrough_viewport_mask_vertices(0);
+        assert_eq!(vp_per_inv_0, 16);
+        assert!(!split_0);
+        assert_eq!(defs_single.threads_per_input_primitive, 1);
+        assert_eq!(defs_single.max_output_vertices, 48);
+
+        let mut defs_split = ShaderDefinitions::graphics(
+            ShaderStage::Geometry,
+            gs,
+            true,
+            0,
+            OutputTopology::PointList,
+            0,
+        );
+        let (vp_per_inv_4, split_4) = defs_split.expand_gp_passthrough_viewport_mask_vertices(4);
+        assert_eq!(vp_per_inv_4, 11);
+        assert!(split_4);
+        assert_eq!(defs_split.threads_per_input_primitive, 2);
+        assert_eq!(defs_split.max_output_vertices, 33);
     }
 }

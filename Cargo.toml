@@ -160,7 +160,6 @@ cranelift-module = "0.130"
 cranelift-jit = "0.130"
 cranelift-frontend = "0.130"
 cranelift-native = "0.130"
-dynasmrt = "2"
 
 # Video
 ffmpeg-next = "8"

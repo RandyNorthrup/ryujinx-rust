@@ -2621,6 +2621,13 @@ pub struct Texture<R: Renderer> {
     /// Whether views of the host texture can have any format with texels of the same
     /// size, see [`Self::ensure_host_capabilities`]. Also the same for views.
     has_unrestricted_mutable: AtomicBool,
+    /// Whether the current host texture backing resides in GPU-accessible
+    /// non-`DEVICE_LOCAL` system memory (mirrored from `Texture::is_system_memory`).
+    in_system_memory: AtomicBool,
+    /// Set when [`Self::demote_to_system_memory`] demoted this texture with
+    /// `discard_contents == true`, so a later [`Self::promote_to_vram_slow`]
+    /// skips the unnecessary `PCIe` copy from system RAM back into VRAM.
+    sysram_contents_discarded: AtomicBool,
 }
 
 impl<R: Renderer> Drop for Texture<R> {
@@ -2678,6 +2685,12 @@ pub(crate) struct TexturePoolInvalidator {
     /// without scanning every entry in `direct_populated`.
     pending_disposed: Mutex<Vec<i32>>,
     has_pending_disposed: AtomicBool,
+    /// Slots whose live texture replaced its host backing image in-place (e.g.
+    /// system-RAM demotion/promotion), so `TexturePool` can emit O(swapped)
+    /// `direct_deltas` without dropping the pool slot or bumping
+    /// `DIRECT_BINDLESS_OOB_DISPOSE_GEN`.
+    pending_host_swaps: Mutex<Vec<i32>>,
+    has_pending_host_swaps: AtomicBool,
 }
 
 impl TexturePoolInvalidator {
@@ -2739,6 +2752,32 @@ impl TexturePoolInvalidator {
             return Vec::new();
         }
         std::mem::take(&mut *self.pending_disposed.lock())
+    }
+
+    /// Queue pool entry `id` whose live texture replaced its host backing image
+    /// in-place without changing the pool slot's `Arc<Texture>`.
+    pub(crate) fn push_host_swap(&self, id: i32) {
+        let mut guard = self.pending_host_swaps.lock();
+        guard.push(id);
+        self.has_pending_host_swaps.store(true, Ordering::Release);
+    }
+
+    /// Fast-path lock-free check for pending in-place host texture swaps.
+    #[inline]
+    pub(crate) fn has_pending_host_swaps(&self) -> bool {
+        self.has_pending_host_swaps.load(Ordering::Acquire)
+    }
+
+    /// Drain all slot IDs queued by in-place host texture swaps into `out`.
+    /// Fast-path returns immediately without locking when none are pending.
+    pub(crate) fn drain_host_swaps(&self, out: &mut Vec<i32>) {
+        out.clear();
+        if !self.has_pending_host_swaps.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.pending_host_swaps.lock();
+        self.has_pending_host_swaps.store(false, Ordering::Release);
+        out.append(&mut *guard);
     }
 }
 
@@ -2884,6 +2923,8 @@ impl<R: Renderer> Texture<R> {
             sampler_owned: AtomicBool::new(false),
             has_host_storage: AtomicBool::new(true),
             has_unrestricted_mutable: AtomicBool::new(true),
+            in_system_memory: AtomicBool::new(false),
+            sysram_contents_discarded: AtomicBool::new(false),
         });
 
         // Self-referential: storage points to self.
@@ -3021,6 +3062,8 @@ impl<R: Renderer> Texture<R> {
             sampler_owned: AtomicBool::new(false),
             has_host_storage: AtomicBool::new(true),
             has_unrestricted_mutable: AtomicBool::new(true),
+            in_system_memory: AtomicBool::new(false),
+            sysram_contents_discarded: AtomicBool::new(false),
         });
 
         *tex.self_weak.write() = Arc::downgrade(&tex);
@@ -3161,6 +3204,8 @@ impl<R: Renderer> Texture<R> {
             sampler_owned: AtomicBool::new(false),
             has_host_storage: AtomicBool::new(true),
             has_unrestricted_mutable: AtomicBool::new(true),
+            in_system_memory: AtomicBool::new(false),
+            sysram_contents_discarded: AtomicBool::new(false),
         });
 
         *tex.self_weak.write() = Arc::downgrade(&tex);
@@ -3425,6 +3470,26 @@ impl<R: Renderer> Texture<R> {
         if host > 0 { host } else { self.size() }
     }
 
+    /// Whether the current host texture backing resides in GPU-accessible
+    /// non-`DEVICE_LOCAL` system memory rather than dedicated GPU VRAM.
+    #[inline]
+    #[must_use]
+    pub fn is_in_system_memory(&self) -> bool {
+        self.in_system_memory.load(Ordering::Acquire)
+    }
+
+    /// Byte size currently occupying `DEVICE_LOCAL` VRAM (`0` once the texture
+    /// has been demoted in-place to GPU-accessible system memory).
+    #[inline]
+    #[must_use]
+    pub fn vram_accounting_size(&self) -> u64 {
+        if self.is_in_system_memory() {
+            0
+        } else {
+            self.cache_accounting_size()
+        }
+    }
+
     #[inline]
     pub(crate) fn set_cached_accounting_size(&self, bytes: u64) {
         self.cached_accounting_bytes.store(bytes, Ordering::Release);
@@ -3569,6 +3634,7 @@ impl<R: Renderer> Texture<R> {
         TextureHostCaps {
             force_storage_usage: self.has_host_storage.load(Ordering::Relaxed),
             force_unrestricted_mutable: self.has_unrestricted_mutable.load(Ordering::Relaxed),
+            prefer_system_memory: false,
         }
     }
 
@@ -3578,6 +3644,181 @@ impl<R: Renderer> Texture<R> {
             .store(host.has_storage_usage(), Ordering::Relaxed);
         self.has_unrestricted_mutable
             .store(host.has_unrestricted_views(), Ordering::Relaxed);
+        self.in_system_memory
+            .store(host.is_system_memory(), Ordering::Release);
+    }
+
+    /// Demotes this root texture's backing host image in-place from `DEVICE_LOCAL`
+    /// VRAM to GPU-accessible system memory while keeping the texture live in all
+    /// pools and bindless descriptor tables (updating views and notifying owning
+    /// pools via O(swapped) host-swap deltas so descriptors point at the
+    /// system-RAM `VkImageView`).
+    ///
+    /// - When `discard_contents` is `true`, skips the GPU-to-GPU copy (contents
+    ///   are provably dead), records `sysram_contents_discarded` so a later
+    ///   promotion back to VRAM skips the `PCIe` copy as well, and — only if
+    ///   `downscale_to_1x` is `true` and currently scaled (`scale_factor > 1.0 &&
+    ///   scale_mode == Scaled`) — allocates the replacement at `1.0x`.
+    /// - When `discard_contents` is `false`, preserves all mip levels and layers
+    ///   via async GPU-to-GPU `old_host.copy_to(&new_host, 0, 0)` with zero CPU
+    ///   stall, and never changes `scale_factor` or `scale_mode`.
+    ///
+    /// Returns the number of `DEVICE_LOCAL` VRAM bytes freed, or `0` if skipped
+    /// or unsupported by the backend.
+    pub fn demote_to_system_memory(&self, discard_contents: bool, downscale_to_1x: bool) -> u64 {
+        if self.is_view_texture
+            || self.is_disposed()
+            || self.is_buffer_texture()
+            || self.is_sparse_virtual()
+            || self.is_actively_bound()
+            || self.is_in_system_memory()
+        {
+            return 0;
+        }
+        let vram_bytes = self.vram_accounting_size();
+        if vram_bytes == 0 {
+            return 0;
+        }
+
+        let (old_textures, scale_mode, scale) = {
+            let mut state = self.state.write();
+            if self.is_disposed() || self.is_actively_bound() || self.is_in_system_memory() {
+                return 0;
+            }
+            let Some(old_host) = state.host_texture.as_ref() else {
+                return 0;
+            };
+            let downscale = discard_contents
+                && downscale_to_1x
+                && state.scale_factor > 1.0
+                && state.scale_mode == TextureScaleMode::Scaled;
+            let target_scale = if downscale { 1.0 } else { state.scale_factor };
+            let create_info = self.host_create_info(&state.info, target_scale);
+            let caps = TextureHostCaps {
+                prefer_system_memory: true,
+                ..self.host_caps()
+            };
+            let new_host = self.context.renderer().create_texture_with_caps(
+                create_info,
+                self.is_sampler_owned(),
+                caps,
+            );
+            if !new_host.is_system_memory() {
+                drop(state);
+                ryujinx_graphics_gal::Texture::release(&new_host);
+                return 0;
+            }
+            if discard_contents {
+                self.set_current_data(&mut state, None);
+                self.set_last_written_format(&mut state, None);
+            } else {
+                old_host.copy_to(&new_host, 0, 0);
+            }
+            self.sysram_contents_discarded
+                .store(discard_contents, Ordering::Release);
+            if downscale {
+                self.store_scale_factor(&mut state, 1.0);
+                self.store_scale_mode(&mut state, TextureScaleMode::Eligible);
+                self.host_memory_bytes
+                    .store(compute_host_memory_bytes(&create_info), Ordering::Release);
+            }
+            let old_textures = self.replace_host_texture(&mut state, new_host);
+            (old_textures, state.scale_mode, state.scale_factor)
+        };
+        if discard_contents {
+            self.forget_whole_upload();
+            self.discard_superseded_gpu_modified();
+        }
+        for old in old_textures {
+            ryujinx_graphics_gal::Texture::release(&old);
+        }
+        self.update_views(scale_mode, scale, true);
+        vram_bytes
+    }
+
+    /// Clears `sysram_contents_discarded` on this texture's backing storage
+    /// (propagating to `parent_storage` for views) once fresh pixel contents
+    /// are written while in system memory, ensuring a later promotion back to
+    /// VRAM copies those newly written contents.
+    #[inline]
+    pub(crate) fn clear_sysram_contents_discarded(&self) {
+        if !self.is_view_texture {
+            if self.sysram_contents_discarded.load(Ordering::Relaxed) {
+                self.sysram_contents_discarded
+                    .store(false, Ordering::Release);
+            }
+            return;
+        }
+        if let Some(storage) = self.parent_storage.read().as_deref() {
+            if storage.sysram_contents_discarded.load(Ordering::Relaxed) {
+                storage
+                    .sysram_contents_discarded
+                    .store(false, Ordering::Release);
+            }
+        }
+    }
+
+    /// Promotes a texture currently backed by GPU-accessible system memory back
+    /// into `DEVICE_LOCAL` VRAM (e.g. before binding as an active color or depth
+    /// render target). Fast lock-free exit when already VRAM-resident.
+    ///
+    /// When `discard` is `true`, skips copying contents from the old image.
+    /// Returns `true` if the host backing image was promoted back to VRAM.
+    #[inline]
+    pub fn ensure_vram_resident(&self, discard: bool) -> bool {
+        if !self.is_in_system_memory() {
+            return false;
+        }
+        self.promote_to_vram_slow(discard)
+    }
+
+    #[cold]
+    fn promote_to_vram_slow(&self, discard: bool) -> bool {
+        if self.is_view_texture {
+            if let Some(parent) = self.parent_storage.read().clone() {
+                return parent.ensure_vram_resident(discard);
+            }
+            return false;
+        }
+        if self.is_disposed()
+            || self.is_buffer_texture()
+            || self.is_sparse_virtual()
+            || !self.is_in_system_memory()
+        {
+            return false;
+        }
+
+        let (old_textures, scale_mode, scale) = {
+            let mut state = self.state.write();
+            if self.is_disposed() || !self.is_in_system_memory() {
+                return false;
+            }
+            let Some(old_host) = state.host_texture.as_ref() else {
+                return false;
+            };
+            let caps = self.host_caps();
+            let create_info = self.host_create_info(&state.info, state.scale_factor);
+            let new_host =
+                self.context
+                    .renderer()
+                    .create_texture_with_caps(create_info, false, caps);
+            if new_host.is_system_memory() {
+                drop(state);
+                ryujinx_graphics_gal::Texture::release(&new_host);
+                return false;
+            }
+            let skip_copy = discard || self.sysram_contents_discarded.swap(false, Ordering::AcqRel);
+            if !skip_copy {
+                old_host.copy_to(&new_host, 0, 0);
+            }
+            let old_textures = self.replace_host_texture(&mut state, new_host);
+            (old_textures, state.scale_mode, state.scale_factor)
+        };
+        for old in old_textures {
+            ryujinx_graphics_gal::Texture::release(&old);
+        }
+        self.update_views(scale_mode, scale, true);
+        true
     }
 
     /// Make sure that the host texture can be bound as a storage image if
@@ -3615,6 +3856,7 @@ impl<R: Renderer> Texture<R> {
                 force_storage_usage: old_caps.force_storage_usage || need_storage,
                 force_unrestricted_mutable: old_caps.force_unrestricted_mutable
                     || need_unrestricted_mutable,
+                prefer_system_memory: false,
             };
             let Some(old_host) = state.host_texture.as_ref().filter(|_| caps != old_caps) else {
                 return;
@@ -3625,7 +3867,11 @@ impl<R: Renderer> Texture<R> {
                 self.is_sampler_owned(),
                 caps,
             );
-            old_host.copy_to(&new_host, 0, 0);
+            if !self.is_in_system_memory()
+                || !self.sysram_contents_discarded.swap(false, Ordering::AcqRel)
+            {
+                old_host.copy_to(&new_host, 0, 0);
+            }
             let old_textures = self.replace_host_texture(&mut state, new_host);
             (old_textures, state.scale_mode, state.scale_factor)
         };
@@ -3643,7 +3889,12 @@ impl<R: Renderer> Texture<R> {
         state: &mut TextureState<R>,
         new_host: R::Texture,
     ) -> Vec<R::Texture> {
+        let is_sysram = new_host.is_system_memory();
         self.store_host_caps(&new_host);
+        if !is_sysram {
+            self.sysram_contents_discarded
+                .store(false, Ordering::Release);
+        }
         let mut old_textures: Vec<R::Texture> = Vec::new();
         old_textures.extend(state.host_texture.replace(new_host));
         self.host_texture_present_fast
@@ -3661,7 +3912,29 @@ impl<R: Renderer> Texture<R> {
         }
         self.advance_invalidated_sequence(state);
         bump_texture_invalidate_gen_for_bucket(self.dirty_bucket());
-        if self.in_direct_bindless.load(Ordering::Acquire) {
+        let (has_owners, any_dead_owner) = {
+            let owners = self.pool_owners.read();
+            let mut any_dead = false;
+            for owner in owners.iter() {
+                if let Some(inv) = owner.invalidator.upgrade() {
+                    inv.push_host_swap(owner.id);
+                } else {
+                    any_dead = true;
+                }
+            }
+            (!owners.is_empty(), any_dead)
+        };
+        let needs_oob_gen = if has_owners {
+            any_dead_owner
+        } else {
+            // Root textures never directly installed in a pool only carry
+            // `in_direct_bindless` because a child view is pooled; `update_views`
+            // notifies every child view's live pool owners via `push_host_swap`.
+            self.is_view_texture
+                || *self.had_pool_owner.read()
+                || !self.has_live_pool_owner_in_family()
+        };
+        if self.is_direct_bindless() && needs_oob_gen {
             bump_direct_bindless_oob_dispose_gen();
         }
         old_textures
@@ -4374,15 +4647,24 @@ impl<R: Renderer> Texture<R> {
     pub fn remove_from_pools(&self) {
         let owners = std::mem::take(&mut *self.pool_owners.write());
         let was_direct = self.in_direct_bindless.swap(false, Ordering::AcqRel);
+        let owners_empty = owners.is_empty();
+        let mut any_dead_owner = false;
         for owner in owners {
             if let Some(inv) = owner.invalidator.upgrade() {
                 inv.push(owner.id);
+            } else {
+                any_dead_owner = true;
             }
         }
         let mut state = self.state.write();
         self.advance_invalidated_sequence(&mut state);
         bump_texture_invalidate_gen_for_bucket(self.dirty_bucket());
-        if was_direct {
+        let needs_oob_gen = any_dead_owner
+            || (owners_empty
+                && (self.is_view_texture
+                    || *self.had_pool_owner.read()
+                    || self.views.read().is_empty()));
+        if was_direct && needs_oob_gen {
             bump_direct_bindless_oob_dispose_gen();
         }
     }
@@ -4399,6 +4681,24 @@ impl<R: Renderer> Texture<R> {
     /// The views created over this storage texture.
     pub(crate) fn child_views(&self) -> Vec<Arc<Self>> {
         self.views.read().clone()
+    }
+
+    /// Returns `true` if this texture or any live child view currently has at
+    /// least one live `TexturePool` owner.
+    #[must_use]
+    pub fn has_live_pool_owner_in_family(&self) -> bool {
+        if self.is_view_texture {
+            if let Some(parent) = self.parent_storage.read().clone() {
+                return parent.has_live_pool_owner_in_family();
+            }
+        }
+        if !self.pool_owners.read().is_empty() {
+            return true;
+        }
+        self.views
+            .read()
+            .iter()
+            .any(|v| !v.is_disposed() && !v.pool_owners.read().is_empty())
     }
 
     /// Release the 1x staging textures of a resolution-scaled texture if they were
@@ -4510,6 +4810,9 @@ impl<R: Renderer> Texture<R> {
         let (host, array_view, format_views, flush_tex, set_tex) = {
             let mut state = self.state.write();
             self.host_texture_present_fast
+                .store(false, Ordering::Release);
+            self.in_system_memory.store(false, Ordering::Release);
+            self.sysram_contents_discarded
                 .store(false, Ordering::Release);
             self.advance_invalidated_sequence(&mut state);
             self.set_current_data(&mut state, None);
@@ -5127,6 +5430,7 @@ impl<R: Renderer> Texture<R> {
             })
         });
         if copied {
+            dest.clear_sysram_contents_discarded();
             dest.forget_whole_upload();
             {
                 let mut ds = dest.state.write();
@@ -6245,6 +6549,7 @@ impl<R: Renderer> Texture<R> {
                         }
                     }
                     if any_copied {
+                        self.clear_sysram_contents_discarded();
                         self.state.write().has_data = true;
                         self.with_group(TextureGroup::reprotect_all);
                         return;
@@ -6429,6 +6734,8 @@ impl<R: Renderer> Texture<R> {
                 return false;
             };
             host_texture.set_data_layer_level(host_data, layer, level);
+            drop(state);
+            self.clear_sysram_contents_discarded();
             return true;
         }
         if state.host_texture.is_none() || !can_scale_blit_info(&info) {
@@ -6469,6 +6776,8 @@ impl<R: Renderer> Texture<R> {
             linear_filter,
             None,
         );
+        drop(state);
+        self.clear_sysram_contents_discarded();
         true
     }
 
@@ -6485,6 +6794,8 @@ impl<R: Renderer> Texture<R> {
         if (scale - 1.0).abs() <= f32::EPSILON {
             if let Some(host_texture) = state.host_texture.as_ref() {
                 host_texture.set_data(host_data);
+                drop(state);
+                self.clear_sysram_contents_discarded();
                 return true;
             }
             return false;
@@ -6507,6 +6818,8 @@ impl<R: Renderer> Texture<R> {
             if can_scale_blit_info(&info) {
                 blit_host_texture_scaled(staging, &src_ci, host_tex, &dst_ci, &info, None);
             }
+            drop(state);
+            self.clear_sysram_contents_discarded();
             true
         } else {
             false
@@ -6544,6 +6857,8 @@ impl<R: Renderer> Texture<R> {
         if (scale - 1.0).abs() <= f32::EPSILON {
             if let Some(host_texture) = state.host_texture.as_ref() {
                 host_texture.set_data_slice(host_data);
+                drop(state);
+                self.clear_sysram_contents_discarded();
                 return true;
             }
             return false;
@@ -6566,6 +6881,8 @@ impl<R: Renderer> Texture<R> {
             if can_scale_blit_info(&info) {
                 blit_host_texture_scaled(staging, &src_ci, host_tex, &dst_ci, &info, None);
             }
+            drop(state);
+            self.clear_sysram_contents_discarded();
             true
         } else {
             false
@@ -6635,6 +6952,7 @@ impl<R: Renderer> Texture<R> {
         state.has_data = true;
         self.set_current_data(&mut state, None);
         drop(state);
+        self.clear_sysram_contents_discarded();
         self.invalidate_linear_readback_seq();
         true
     }
@@ -6699,6 +7017,7 @@ impl<R: Renderer> Texture<R> {
             state.has_data = true;
             self.set_current_data(&mut state, None);
         }
+        self.clear_sysram_contents_discarded();
         self.invalidate_linear_readback_seq();
         // Guest writes are compared with what the storage was last loaded from, which the
         // host texture no longer holds.
@@ -6923,6 +7242,7 @@ impl<R: Renderer> Texture<R> {
                     }
                 };
                 if let Some(info) = cleared_info {
+                    self.clear_sysram_contents_discarded();
                     self.invalidate_linear_readback_seq();
                     if let Some(t0) = diag_t0 {
                         let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(0);
@@ -7080,6 +7400,8 @@ impl<R: Renderer> Texture<R> {
                                 host_texture.set_data_region(band, 0, 0, region);
                                 state.has_data = true;
                                 self.set_current_data(&mut state, Some(std::mem::take(&mut prev)));
+                                drop(state);
+                                self.clear_sysram_contents_discarded();
                                 uploaded_bytes = band_bytes as u64;
                                 did_partial_or_skip = true;
                             }
@@ -7239,6 +7561,7 @@ impl<R: Renderer> Texture<R> {
         state.has_data = true;
         self.set_current_data(&mut state, Some(current));
         drop(state);
+        self.clear_sysram_contents_discarded();
         self.invalidate_linear_readback_seq();
         Some(bytes)
     }
@@ -7987,6 +8310,7 @@ impl<R: Renderer> Texture<R> {
         let caps = TextureHostCaps {
             force_storage_usage: false,
             force_unrestricted_mutable: true,
+            prefer_system_memory: false,
         };
         self.context
             .renderer()
@@ -8091,6 +8415,7 @@ impl<R: Renderer> Texture<R> {
     where
         R: 'static,
     {
+        self.clear_sysram_contents_discarded();
         if !self.is_view_texture {
             // Buffer textures have no `TextureGroup` (`with_group == None`), so
             // once clean and free of cached data/links they need no lock.
@@ -8270,6 +8595,7 @@ impl<R: Renderer> Texture<R> {
     where
         R: 'static,
     {
+        self.clear_sysram_contents_discarded();
         self.forget_whole_upload();
         let info = {
             let mut state = self.state.write();
@@ -8292,6 +8618,7 @@ impl<R: Renderer> Texture<R> {
     where
         R: 'static,
     {
+        self.clear_sysram_contents_discarded();
         self.forget_whole_upload();
         if self.has_current_data.load(Ordering::Acquire)
             || (!self.is_view_texture && self.has_written_format.load(Ordering::Acquire))
@@ -8500,6 +8827,7 @@ impl<R: Renderer> Texture<R> {
     pub(crate) fn is_store_signal_noop(&self) -> bool {
         !self.is_view_texture
             && self.gpu_modified_fast.load(Ordering::Acquire)
+            && !self.sysram_contents_discarded.load(Ordering::Acquire)
             && (self.sync_flags.load(Ordering::Acquire) & SYNC_FLAG_DIRTY) == 0
             && !self.has_copy_links.load(Ordering::Acquire)
             && !self.is_linear_hint
@@ -8906,6 +9234,7 @@ impl<R: Renderer> Texture<R> {
         state.has_data = true;
         self.set_current_data(&mut state, None);
         drop(state);
+        self.clear_sysram_contents_discarded();
         self.invalidate_linear_readback_seq();
         if self.is_view_texture {
             if let Some(storage) = self.parent_storage.read().as_deref() {
@@ -11237,6 +11566,7 @@ mod tests {
     const NO_CAPS: TextureHostCaps = TextureHostCaps {
         force_storage_usage: false,
         force_unrestricted_mutable: false,
+        prefer_system_memory: false,
     };
 
     /// Textures of a renderer that only makes them support what is asked for.
@@ -11312,6 +11642,7 @@ mod tests {
         let caps = TextureHostCaps {
             force_storage_usage: has_storage,
             force_unrestricted_mutable: is_unrestricted,
+            prefer_system_memory: false,
         };
         assert_eq!(texture.host_caps(), caps);
         texture.with_host_texture(|host| {
@@ -13726,5 +14057,270 @@ mod tests {
             tex_cpu_dirty_bucket_bloom_since(d_pre_ovf, d_post_ovf),
             None
         );
+    }
+
+    #[test]
+    fn sysram_contents_discarded_skips_pcie_copy_on_promote_to_vram() {
+        use crate::gpu_context::tests::MockRenderer;
+        use ryujinx_graphics_gal::Texture as GalTexture;
+
+        struct SysramTestRenderer {
+            inner: MockRenderer,
+        }
+
+        impl ryujinx_graphics_gal::BackendRenderer for SysramTestRenderer {
+            type Pipeline = <MockRenderer as ryujinx_graphics_gal::BackendRenderer>::Pipeline;
+            type Window = <MockRenderer as ryujinx_graphics_gal::BackendRenderer>::Window;
+            type Texture = <MockRenderer as ryujinx_graphics_gal::BackendRenderer>::Texture;
+            type Program = <MockRenderer as ryujinx_graphics_gal::BackendRenderer>::Program;
+            type Sampler = <MockRenderer as ryujinx_graphics_gal::BackendRenderer>::Sampler;
+            type CounterEvent =
+                <MockRenderer as ryujinx_graphics_gal::BackendRenderer>::CounterEvent;
+            type ImageArray = <MockRenderer as ryujinx_graphics_gal::BackendRenderer>::ImageArray;
+            type TextureArray =
+                <MockRenderer as ryujinx_graphics_gal::BackendRenderer>::TextureArray;
+            type InterruptAction =
+                <MockRenderer as ryujinx_graphics_gal::BackendRenderer>::InterruptAction;
+
+            fn prefer_threading(&self) -> bool {
+                self.inner.prefer_threading()
+            }
+            fn pipeline(&self) -> &Self::Pipeline {
+                self.inner.pipeline()
+            }
+            fn window(&self) -> &Self::Window {
+                self.inner.window()
+            }
+            fn program_count(&self) -> u32 {
+                self.inner.program_count()
+            }
+            fn initialize(&mut self, log_level: ryujinx_graphics_gal::GraphicsDebugLevel) {
+                self.inner.initialize(log_level);
+            }
+            fn background_context_action(
+                &self,
+                action: Box<dyn FnOnce() + Send>,
+                always_background: bool,
+            ) {
+                self.inner
+                    .background_context_action(action, always_background);
+            }
+            fn create_buffer(
+                &self,
+                size: i32,
+                access: ryujinx_graphics_gal::BufferAccess,
+            ) -> ryujinx_graphics_gal::BufferHandle {
+                self.inner.create_buffer(size, access)
+            }
+            fn create_buffer_from_host(
+                &self,
+                pointer: *const u8,
+                size: i32,
+            ) -> ryujinx_graphics_gal::BufferHandle {
+                self.inner.create_buffer_from_host(pointer, size)
+            }
+            fn create_buffer_sparse(
+                &self,
+                storage_buffers: &[ryujinx_graphics_gal::BufferRange],
+            ) -> ryujinx_graphics_gal::BufferHandle {
+                self.inner.create_buffer_sparse(storage_buffers)
+            }
+            fn create_image_array(&self, size: i32, is_buffer: bool) -> Self::ImageArray {
+                self.inner.create_image_array(size, is_buffer)
+            }
+            fn create_program(
+                &self,
+                shaders: &[ryujinx_graphics_gal::ShaderSource],
+                info: ryujinx_graphics_gal::ShaderInfo,
+            ) -> Self::Program {
+                self.inner.create_program(shaders, info)
+            }
+            fn create_sampler(
+                &self,
+                info: ryujinx_graphics_gal::SamplerCreateInfo,
+            ) -> Self::Sampler {
+                self.inner.create_sampler(info)
+            }
+            fn create_texture(
+                &self,
+                info: ryujinx_graphics_gal::TextureCreateInfo,
+            ) -> Self::Texture {
+                self.inner.create_texture(info)
+            }
+            fn create_texture_with_caps(
+                &self,
+                info: ryujinx_graphics_gal::TextureCreateInfo,
+                is_sampled: bool,
+                caps: ryujinx_graphics_gal::TextureHostCaps,
+            ) -> Self::Texture {
+                self.inner.create_texture_with_caps(info, is_sampled, caps)
+            }
+            fn create_texture_array(&self, size: i32, is_buffer: bool) -> Self::TextureArray {
+                self.inner.create_texture_array(size, is_buffer)
+            }
+            fn prepare_host_mapping(&self, address: usize, size: u64) -> bool {
+                self.inner.prepare_host_mapping(address, size)
+            }
+            fn create_sync(&self, id: u64, strict: bool) {
+                self.inner.create_sync(id, strict);
+            }
+            fn delete_buffer(&self, buffer: ryujinx_graphics_gal::BufferHandle) {
+                self.inner.delete_buffer(buffer);
+            }
+            fn get_buffer_data(
+                &self,
+                buffer: ryujinx_graphics_gal::BufferHandle,
+                offset: i32,
+                size: i32,
+            ) -> Vec<u8> {
+                self.inner.get_buffer_data(buffer, offset, size)
+            }
+            fn get_capabilities(&self) -> ryujinx_graphics_gal::Capabilities {
+                ryujinx_graphics_gal::Capabilities {
+                    supports_system_memory_textures: true,
+                    ..self.inner.get_capabilities()
+                }
+            }
+            fn get_current_sync(&self) -> u64 {
+                self.inner.get_current_sync()
+            }
+            fn get_hardware_info(&self) -> ryujinx_graphics_gal::HardwareInfo {
+                self.inner.get_hardware_info()
+            }
+            fn load_program_binary(
+                &self,
+                program_binary: &[u8],
+                has_fragment_shader: bool,
+                info: ryujinx_graphics_gal::ShaderInfo,
+            ) -> Self::Program {
+                self.inner
+                    .load_program_binary(program_binary, has_fragment_shader, info)
+            }
+            fn set_buffer_data(
+                &self,
+                buffer: ryujinx_graphics_gal::BufferHandle,
+                offset: i32,
+                data: &[u8],
+            ) {
+                self.inner.set_buffer_data(buffer, offset, data);
+            }
+            fn update_counters(&self) {
+                self.inner.update_counters();
+            }
+            fn pre_frame(&self) {
+                self.inner.pre_frame();
+            }
+            fn report_counter(
+                &self,
+                counter_type: ryujinx_graphics_gal::CounterType,
+                divisor: f32,
+                host_reserved: bool,
+            ) -> Self::CounterEvent {
+                self.inner
+                    .report_counter(counter_type, divisor, host_reserved)
+            }
+            fn reset_counter(&self, counter_type: ryujinx_graphics_gal::CounterType) {
+                self.inner.reset_counter(counter_type);
+            }
+            fn wait_sync(&self, id: u64) {
+                self.inner.wait_sync(id);
+            }
+            fn set_interrupt_action(&self, action: Box<Self::InterruptAction>) {
+                self.inner.set_interrupt_action(action);
+            }
+            fn screenshot(&self) -> Option<ryujinx_graphics_gal::ScreenCaptureImageInfo> {
+                self.inner.screenshot()
+            }
+        }
+
+        let ctx = Arc::new(crate::gpu_context::GpuContext::new(
+            SysramTestRenderer {
+                inner: MockRenderer::new(),
+            },
+            crate::graphics_config::GraphicsConfig::default(),
+            ryujinx_common::configuration::DirtyHacks::default(),
+        ));
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x10_0000));
+        let mut tex_info = make_info(256, 256, Target::Texture2D);
+        tex_info.gpu_address = 0x1000;
+        tex_info.format_info = FormatInfo::new(Format::R16G16B16A16Float, 1, 1, 8, 4);
+        let tex = Texture::new(
+            Arc::clone(&ctx),
+            Arc::clone(&pm),
+            tex_info,
+            SizeInfo::new_linear(256 * 256 * 8),
+            MultiRange::single(0x1000, 0x1000),
+            TextureScaleMode::Eligible,
+        );
+        tex.create_default_host_texture();
+        tex.set_scale(2.0);
+        tex.with_host_texture(|h| h.unwrap().set_data(vec![0xAA; 64]));
+
+        // 1. Demote with `discard_contents = true, downscale_to_1x = false`:
+        //    - Skips GPU copy on demotion (sysram payload stays empty).
+        //    - Sets `sysram_contents_discarded = true`.
+        //    - Preserves `scale_factor == 2.0` and `scale_mode == Scaled`.
+        let freed = tex.demote_to_system_memory(true, false);
+        assert!(freed > 0);
+        assert!(tex.is_in_system_memory());
+        assert!(tex.sysram_contents_discarded.load(Ordering::Acquire));
+        assert_eq!(tex.scale_factor(), 2.0);
+        assert_eq!(tex.scale_mode(), TextureScaleMode::Scaled);
+        tex.with_host_texture(|h| assert_eq!(h.unwrap().get_data(), Vec::<u8>::new()));
+
+        // Even if the sysram backing had bytes, promoting with `discard = false`
+        // skips the PCIe `old_host.copy_to(&new_host)` because
+        // `sysram_contents_discarded` is set, and clears the flag upon returning
+        // to VRAM.
+        tex.with_host_texture(|h| h.unwrap().set_data(vec![0xBB; 32]));
+        assert!(tex.ensure_vram_resident(false));
+        assert!(!tex.is_in_system_memory());
+        assert!(!tex.sysram_contents_discarded.load(Ordering::Acquire));
+        tex.with_host_texture(|h| {
+            assert_eq!(
+                h.unwrap().get_data(),
+                Vec::<u8>::new(),
+                "promote_to_vram_slow must skip PCIe copy when sysram_contents_discarded was set"
+            );
+        });
+
+        // 2. Demote with `discard_contents = false`: copies to sysram AND copies
+        //    back to VRAM on `ensure_vram_resident(false)`.
+        let payload = vec![0x5A_u8; 48];
+        tex.with_host_texture(|h| h.unwrap().set_data(payload.clone()));
+        assert!(tex.demote_to_system_memory(false, false) > 0);
+        assert!(!tex.sysram_contents_discarded.load(Ordering::Acquire));
+        tex.with_host_texture(|h| assert_eq!(h.unwrap().get_data(), payload));
+        assert!(tex.ensure_vram_resident(false));
+        tex.with_host_texture(|h| assert_eq!(h.unwrap().get_data(), payload));
+
+        // 3. Discard demotion clears GPU-modified tracking so a later removal
+        //    cannot read back uninitialized sysram pixels into guest RAM, and
+        //    uploading fresh data (`set_data_linear`) while demoted invalidates
+        //    `sysram_contents_discarded` so VRAM promotion preserves it.
+        tex.gpu_modified_fast.store(true, Ordering::Release);
+        assert!(tex.demote_to_system_memory(true, true) > 0);
+        assert!(tex.is_in_system_memory());
+        assert!(tex.sysram_contents_discarded.load(Ordering::Acquire));
+        assert!(
+            !tex.gpu_modified_fast.load(Ordering::Acquire),
+            "discard demotion must retire GPU-modified tracking"
+        );
+        let fresh = vec![0x3C_u8; 64];
+        assert!(tex.set_data_linear(fresh.clone()));
+        assert!(
+            !tex.sysram_contents_discarded.load(Ordering::Acquire),
+            "fresh upload to demoted texture must clear sysram_contents_discarded"
+        );
+        assert!(tex.ensure_vram_resident(false));
+        assert!(!tex.is_in_system_memory());
+        tex.with_host_texture(|h| {
+            assert_eq!(
+                h.unwrap().get_data(),
+                fresh,
+                "promote_to_vram_slow must preserve data uploaded after discard demotion"
+            );
+        });
     }
 }

@@ -1076,9 +1076,12 @@ impl GraphicsGplPrewarmer {
         fs_key: Option<GplFragShaderKey>,
         fs_pipe: Option<vk::Pipeline>,
     ) {
-        // The driver cache has the libraries either way, so little is lost by not keeping
-        // them, or any other unused ones, in VRAM that something else needs more.
-        let keep_alive = !self.file.vram().is_tight(Instant::now());
+        // The driver cache has the libraries either way, so drop live handles only when free
+        // VRAM is genuinely low or an allocation failed — not permanently after texture spill.
+        let keep_alive = !self
+            .file
+            .vram()
+            .is_tight_for_transient(Instant::now(), false);
         let unused = state.finish(dedup_key, pre_key, pre_pipe, fs_key, fs_pipe, keep_alive);
         state.pending_destroy.extend(unused);
         self.sync_live_handles(state);
@@ -1955,10 +1958,20 @@ mod tests {
         assert_eq!(fake_device::destroyed(DEVICE), [2, 3]);
         assert!(prewarm.has_live_handles());
 
-        // What was kept until then goes together with the next one.
-        prewarm.file.vram().report_usage(3111, 3299, 0);
+        // Spilled textures alone do not discard live GPL handles while free VRAM remains ample
+        // (live count stays bounded by `max_live_programs`).
+        prewarm.file.vram().report_usage(2000, 3299, 512);
         finish_fake(&prewarm, 4);
-        assert_eq!(fake_device::destroyed(DEVICE), [2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(fake_device::destroyed(DEVICE), [2, 3]);
+        assert!(prewarm.has_live_handles());
+
+        // What was kept until then goes together with the next one once free VRAM gets low.
+        prewarm.file.vram().report_usage(3111, 3299, 0);
+        finish_fake(&prewarm, 5);
+        assert_eq!(
+            fake_device::destroyed(DEVICE),
+            [2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        );
         assert!(!prewarm.has_live_handles());
         assert_eq!(prewarm.trim_live_handles(), 0);
     }

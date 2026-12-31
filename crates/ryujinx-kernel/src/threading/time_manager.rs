@@ -937,25 +937,37 @@ mod tests {
             move |tid, wait_gen| tid == 1 && gen_stale.load(Ordering::Acquire) != wait_gen,
             |_, _| {},
         );
-        // Wait for worker to settle into its initial idle sleep.
-        std::thread::sleep(Duration::from_millis(15));
-        let before = tm.shared.notify_count.load(Ordering::Relaxed);
-        // Schedule first 20 ms wait, immediately mark stale so worker wakes and
+        // Wait deterministically for the worker to settle into its initial idle sleep.
+        let idle_deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while tm.shared.worker_sleeping_until_ns.load(Ordering::Acquire) != NO_DEADLINE
+            && std::time::Instant::now() < idle_deadline
+        {
+            std::thread::yield_now();
+        }
+        // Schedule first 100 ms wait and mark it stale so the worker wakes and
         // enters its 16 ms stale-horizon sleep.
-        tm.schedule_future_invocation_gen(1, 1, Duration::from_millis(20));
+        tm.schedule_future_invocation_gen(1, 1, Duration::from_millis(100));
         cur_gen.store(2, Ordering::Release);
-        std::thread::sleep(Duration::from_millis(3));
-        // Now fire 100 rapid 20 ms timed waits that all become stale immediately:
+        let horizon_deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while std::time::Instant::now() < horizon_deadline {
+            let w = tm.shared.worker_sleeping_until_ns.load(Ordering::Acquire);
+            if w > 0 && w < NO_DEADLINE {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let before = tm.shared.notify_count.load(Ordering::Relaxed);
+        // Now fire 100 rapid 100 ms timed waits that all become stale immediately:
         // their deadlines exceed the worker's 16 ms stale horizon, so they must
         // NOT storm `cvar.notify_one()`.
         for g in 2..=101u64 {
-            tm.schedule_future_invocation_gen(1, g, Duration::from_millis(20));
+            tm.schedule_future_invocation_gen(1, g, Duration::from_millis(100));
             cur_gen.store(g + 1, Ordering::Release);
         }
         let notifies = tm.shared.notify_count.load(Ordering::Relaxed) - before;
         assert!(
             notifies < 20,
-            "stale-horizon hysteresis should suppress notify storms (got {notifies} notifies for 101 rapid schedules)"
+            "stale-horizon hysteresis should suppress notify storms (got {notifies} notifies for 100 rapid schedules)"
         );
     }
 

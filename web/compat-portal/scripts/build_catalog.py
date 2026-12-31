@@ -17,7 +17,6 @@ Sources:
 import json
 import os
 import re
-import sys
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -371,10 +370,14 @@ S2_ALG_QUERIES = {
 
 def main():
     print('Loading cached TitleDB (US, GB, JP) & Algolia Switch 2 catalogs...')
-    us = json.load(open(os.path.join(SCRATCH, 'US.en.json'), encoding='utf-8'))
-    gb = json.load(open(os.path.join(SCRATCH, 'GB.en.json'), encoding='utf-8'))
-    jp = json.load(open(os.path.join(SCRATCH, 'JP.ja.json'), encoding='utf-8'))
-    alg_s2 = json.load(open(os.path.join(SCRATCH, 'algolia_switch2.json'), encoding='utf-8'))
+    with open(os.path.join(SCRATCH, 'US.en.json'), encoding='utf-8') as f:
+        us = json.load(f)
+    with open(os.path.join(SCRATCH, 'GB.en.json'), encoding='utf-8') as f:
+        gb = json.load(f)
+    with open(os.path.join(SCRATCH, 'JP.ja.json'), encoding='utf-8') as f:
+        jp = json.load(f)
+    with open(os.path.join(SCRATCH, 'algolia_switch2.json'), encoding='utf-8') as f:
+        alg_s2 = json.load(f)
     existing_verified = parse_0002_seed()
     print(f'Parsed {len(existing_verified)} existing verified rows from 0002_seed.sql')
 
