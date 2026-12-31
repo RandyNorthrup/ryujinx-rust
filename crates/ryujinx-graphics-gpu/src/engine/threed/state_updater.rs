@@ -1382,6 +1382,8 @@ impl GraphicsSpecKey {
             | (u32::from(graphics_state.has_unaligned_storage_buffer) << 5)
             | (u32::from(graphics_state.dual_source_blend_enable) << 6)
             | (u32::from(graphics_state.y_negate_enabled) << 7)
+            | ((graphics_state.tessellation_mode.packed & 0x133) << 8)
+            | ((graphics_state.patch_control_points.clamp(1, 32) & 0x3F) << 18)
     }
 
     fn new(
@@ -5754,12 +5756,18 @@ where
 
         self.pipeline.patch_control_points = patch_vertices as u32;
 
+        deps.support_buffer_updater
+            .set_tessellation_levels(outer, inner);
+
         deps.context
             .renderer()
             .pipeline()
             .set_patch_parameters(patch_vertices, &outer, &inner);
 
-        spec.set_tessellation_mode(ShaderTessMode { packed: tess_mode });
+        self.change_spec(spec, |spec| {
+            spec.set_tessellation_mode(ShaderTessMode { packed: tess_mode });
+            spec.set_patch_control_points(patch_vertices.clamp(1, 32) as u32);
+        });
     }
 
     /// Updates transform feedback buffer state based on the guest GPU state.
@@ -15786,7 +15794,8 @@ mod tests {
                 attribute_type,
                 true,
             ),
-            (offset_of!(ThreedClassState, patch_vertices), 4, false),
+            (offset_of!(ThreedClassState, patch_vertices), 4, true),
+            (offset_of!(ThreedClassState, tess_mode), 1, true),
             (offset_of!(ThreedClassState, line_width_smooth), 4, false),
             (offset_of!(ThreedClassState, blend_enable), 1, false),
         ] {

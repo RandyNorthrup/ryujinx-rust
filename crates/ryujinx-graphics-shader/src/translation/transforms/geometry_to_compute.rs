@@ -18,6 +18,7 @@ use crate::translation::target::TargetLanguage;
 
 /// C# `VertexInfoBufferField` indices -- must match struct field order.
 const VERTEX_COUNTS: i32 = 0;
+const GEOMETRY_COUNTS: i32 = 1;
 
 /// Returns `true` if this pass should run.
 #[must_use]
@@ -491,23 +492,23 @@ fn generate_primitive_id(resource_manager: &ResourceManager, ops: &mut Vec<IrNod
     let reservations = resource_manager.reservations.as_ref().unwrap();
     let vertex_info_cb_binding = reservations.vertex_info_constant_buffer_binding;
 
-    let vertex_count = local();
+    let primitives_count = local();
     ops.push(IrNode::Op(Operation::with_storage(
         Instruction::LOAD,
         StorageKind::ConstantBuffer,
-        Some(vertex_count),
+        Some(primitives_count),
         vec![
             Operand::constant(vertex_info_cb_binding),
-            Operand::constant(VERTEX_COUNTS),
+            Operand::constant(GEOMETRY_COUNTS),
             Operand::constant(0),
         ],
     )));
 
-    let vertex_index = local();
+    let primitive_index = local();
     ops.push(IrNode::Op(Operation::with_storage(
         Instruction::LOAD,
         StorageKind::Input,
-        Some(vertex_index),
+        Some(primitive_index),
         vec![
             Operand::constant(IoVariable::GlobalId as i32),
             Operand::constant(0),
@@ -525,17 +526,17 @@ fn generate_primitive_id(resource_manager: &ResourceManager, ops: &mut Vec<IrNod
         ],
     )));
 
-    let base_vertex = local();
+    let base_primitive = local();
     ops.push(IrNode::Op(Operation::with_dest(
         Instruction::MULTIPLY,
-        Some(base_vertex),
-        vec![instance_index, vertex_count],
+        Some(base_primitive),
+        vec![instance_index, primitives_count],
     )));
 
     ops.push(IrNode::Op(Operation::with_dest(
         Instruction::ADD,
         Some(dest),
-        vec![base_vertex, vertex_index],
+        vec![base_primitive, primitive_index],
     )));
 }
 
@@ -711,5 +712,65 @@ mod tests {
         };
         assert_eq!(pos_store.inst, Instruction::STORE);
         assert_eq!(pos_store.storage_kind, StorageKind::LocalMemory);
+    }
+
+    #[test]
+    fn primitive_id_loads_geometry_counts_not_vertex_counts() {
+        let accessor = Arc::new(TestGpuAccessor);
+        let reservations = ResourceReservations::with_io(
+            accessor.as_ref(),
+            false,
+            true,
+            None,
+            IoUsage::new(FeatureFlags::NONE, 0, 0),
+        );
+        let vb_info_binding = reservations.vertex_info_constant_buffer_binding;
+        let accessor_dyn: Arc<dyn GpuAccessor> = Arc::clone(&accessor) as Arc<dyn GpuAccessor>;
+        let mut rm = ResourceManager::new(ShaderStage::Geometry, accessor_dyn, Some(reservations));
+        let defs = ShaderDefinitions::graphics(
+            ShaderStage::Geometry,
+            GpuGraphicsState::default(),
+            false,
+            1,
+            OutputTopology::TriangleStrip,
+            3,
+        );
+        rm.set_vertex_as_compute_local_memories(defs.stage, defs.input_topology());
+
+        let prim_id_dest = local();
+        let mut block = BasicBlock::new();
+        block.operations.push(IrNode::Op(Operation::with_storage(
+            Instruction::LOAD,
+            StorageKind::Input,
+            Some(prim_id_dest),
+            vec![Operand::constant(IoVariable::PrimitiveId as i32)],
+        )));
+
+        run_pass(&defs, &rm, accessor.as_ref(), &mut block);
+
+        // Must load GEOMETRY_COUNTS (field 1, elem 0) from the vertex info CB.
+        let cb_load = block
+            .operations
+            .iter()
+            .find_map(|n| match n {
+                IrNode::Op(op)
+                    if op.inst == Instruction::LOAD
+                        && op.storage_kind == StorageKind::ConstantBuffer =>
+                {
+                    Some(op)
+                }
+                _ => None,
+            })
+            .expect("expected ConstantBuffer load for primitives_count");
+        assert_eq!(cb_load.source(0).value, vb_info_binding);
+        assert_eq!(cb_load.source(1).value, super::GEOMETRY_COUNTS);
+        assert_eq!(cb_load.source(2).value, 0);
+
+        // Final op writes `prim_id_dest = base_primitive + primitive_index`.
+        let Some(IrNode::Op(last_op)) = block.operations.last() else {
+            panic!("expected ADD op writing primitive_id");
+        };
+        assert_eq!(last_op.inst, Instruction::ADD);
+        assert_eq!(last_op.dest().copied(), Some(prim_id_dest));
     }
 }

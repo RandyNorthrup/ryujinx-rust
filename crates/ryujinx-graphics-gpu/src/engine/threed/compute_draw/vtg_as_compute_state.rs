@@ -147,7 +147,7 @@ impl<'a, R: Renderer> VtgAsComputeState<'a, R> {
 
         if let Some(geometry) = geometry_as_compute {
             let total_primitives_count =
-                get_primitives_count(topology, count.wrapping_mul(instance_count));
+                get_primitives_count(topology, count).wrapping_mul(instance_count);
             let max_complete_strips = get_max_complete_strips(
                 geometry.info.geometry_vertices_per_primitive,
                 geometry.info.geometry_max_output_vertices,
@@ -551,10 +551,14 @@ impl<'a, R: Renderer> VtgAsComputeState<'a, R> {
             pipeline
                 .set_storage_buffers(&[BufferAssignment::new(vertex_data_binding, vertex_buffer)]);
 
-            pipeline.set_primitive_restart(true, -1);
-            pipeline.set_primitive_topology(get_geometry_output_topology(
+            let output_topology = get_geometry_output_topology(
                 geometry_as_compute.info.geometry_vertices_per_primitive,
-            ));
+            );
+            // Vulkan core forbids primitive restart on `POINT_LIST` without
+            // `VK_EXT_primitive_topology_list_restart`; the geometry
+            // passthrough VS explicitly guards `gl_VertexIndex == 0xFFFFFFFFu`.
+            pipeline.set_primitive_restart(output_topology != PrimitiveTopology::Points, -1);
+            pipeline.set_primitive_topology(output_topology);
 
             pipeline.draw_indexed(self.geometry_index_data_count, 1, 0, 0, 0);
 
@@ -660,15 +664,17 @@ impl<'a, R: Renderer> VtgAsComputeState<'a, R> {
 
         let (shift, format) = index_shift_and_format(index_type_raw);
 
-        let index_offset = (first_index as u64) << shift;
-        let size = (count as u64) << shift;
-
-        let misalign = address & (self.capabilities.texture_buffer_offset_alignment as u64 - 1);
-
-        let physical_regions = self.memory_manager.get_physical_regions(
-            address.wrapping_add(index_offset) - misalign,
-            size + misalign,
+        let (aligned_start, aligned_size, misaligned_offset) = compute_index_buffer_aligned_range(
+            address,
+            first_index,
+            count,
+            shift,
+            self.capabilities.texture_buffer_offset_alignment as u64,
         );
+
+        let physical_regions = self
+            .memory_manager
+            .get_physical_regions(aligned_start, aligned_size);
         self.buffer_cache
             .create_buffer_from_range(&physical_regions, BufferStage::IndexBuffer);
         let range = self.buffer_cache.get_buffer_range_from_multi(
@@ -676,8 +682,6 @@ impl<'a, R: Renderer> VtgAsComputeState<'a, R> {
             BufferStage::IndexBuffer,
             false,
         );
-
-        let misaligned_offset = (misalign as i32) >> shift;
 
         self.bind_index_buffer_texture(reservations, range, format);
 
@@ -905,6 +909,26 @@ const fn align(size: u64, alignment: i32) -> u64 {
     let size = size.wrapping_add(align - 1);
 
     (size / align) * align
+}
+
+/// Computes the texel-buffer-aligned start address, byte size, and shader element
+/// offset for an indexed draw starting at `address + (first_index << shift)`.
+const fn compute_index_buffer_aligned_range(
+    address: u64,
+    first_index: i32,
+    count: i32,
+    shift: u32,
+    alignment: u64,
+) -> (u64, u64, i32) {
+    let index_offset = (first_index as u32 as u64) << shift;
+    let size = (count as u32 as u64) << shift;
+    let align = if alignment == 0 { 1 } else { alignment };
+    let start = address.wrapping_add(index_offset);
+    let misalign = start & (align - 1);
+    let aligned_start = start - misalign;
+    let aligned_size = size + misalign;
+    let misaligned_offset = (misalign as i32) >> shift;
+    (aligned_start, aligned_size, misaligned_offset)
 }
 
 #[cfg(test)]
@@ -1170,5 +1194,68 @@ mod tests {
         // index count = 24 + 4 * 2 = 32; 4 bytes each.
         assert_eq!(state.geometry_index_data_count, 32);
         assert_eq!(state.geometry_index_data_size, 32 * 4);
+    }
+
+    #[test]
+    fn constructor_computes_instanced_strip_primitives_per_instance() {
+        let renderer = MockRenderer;
+        let capabilities = renderer.get_capabilities();
+        let device_state = DeviceStateWithShadow::<ThreedClassState>::new();
+        let memory_manager = make_memory_manager();
+        let mut buffer_cache = make_buffer_cache();
+        let mut vac_context = VtgAsComputeContext::<MockRenderer>::new();
+
+        let vertex = make_vertex_shader(4);
+        // Triangles out, up to 3 output vertices, 1 thread per primitive,
+        // 2 words (8 bytes) per output invocation.
+        let geometry = make_geometry_shader(2, 3, 3, 1);
+
+        // TriangleStrip with count=5 has 3 primitives per instance; with
+        // instance_count=2 that is 3 * 2 = 6 primitives (not (5*2)-2 = 8).
+        let state = VtgAsComputeState::new(
+            &renderer,
+            &capabilities,
+            &device_state,
+            &memory_manager,
+            &mut buffer_cache,
+            &mut vac_context,
+            &vertex,
+            &MockProgram,
+            Some(&geometry),
+            Some(&MockProgram),
+            &MockProgram,
+            PrimitiveTopology::TriangleStrip,
+            5,
+            2,
+            0,
+            0,
+            0,
+            false,
+        );
+
+        // total primitives = 3 * 2 = 6; max complete strips = 3 / 3 = 1;
+        // total vertices = 6 * 3 * 1 = 18; index count = 18 + 6 * 1 = 24.
+        assert_eq!(state.geometry_vertex_data_size, 18 * 8);
+        assert_eq!(state.geometry_index_data_count, 24);
+        assert_eq!(state.geometry_index_data_size, 24 * 4);
+    }
+
+    #[test]
+    fn index_buffer_alignment_includes_first_index_offset() {
+        // Aligned base (0x1000) + first_index=3 (UShort -> +6 bytes) with 256B align:
+        // start = 0x1006 -> misalign = 6 -> aligned_start = 0x1000, size = 20 + 6, offset = 3.
+        let (aligned_start, aligned_size, offset) =
+            compute_index_buffer_aligned_range(0x1000, 3, 10, 1, 256);
+        assert_eq!(aligned_start, 0x1000);
+        assert_eq!(aligned_size, 26);
+        assert_eq!(offset, 3);
+
+        // Unaligned base (0x10F8) + first_index=4 (UInt -> +16 bytes) crosses 0x1100 boundary:
+        // start = 0x1108 -> misalign = 8 -> aligned_start = 0x1100, size = 40 + 8, offset = 2.
+        let (aligned_start2, aligned_size2, offset2) =
+            compute_index_buffer_aligned_range(0x10F8, 4, 10, 2, 256);
+        assert_eq!(aligned_start2, 0x1100);
+        assert_eq!(aligned_size2, 48);
+        assert_eq!(offset2, 2);
     }
 }

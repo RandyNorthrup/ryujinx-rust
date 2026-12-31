@@ -1142,7 +1142,7 @@ impl TranslatorContext {
             BufferDefinition, BufferLayout, StructureField, StructureType,
         };
         use crate::translation::aggregate_type::AggregateType;
-        use crate::translation::emitter_context::{EmitterContext, const_val};
+        use crate::translation::emitter_context::{EmitterContext, const_f, const_val, label};
         use crate::translation::target::TargetApi;
 
         let mut attribute_usage = AttributeUsage::new();
@@ -1208,6 +1208,30 @@ impl TranslatorContext {
 
             let inst_offset = ctx.i_multiply(instance_id, vertex_count);
             vertex_index = ctx.i_add(inst_offset, vertex_index);
+        } else if self.stage() == ShaderStage::Geometry {
+            // Geometry-as-compute pads unused index slots with `0xFFFFFFFF`
+            // (primitive restart sentinel). Hosts without list primitive
+            // restart (e.g. MoltenVK `POINT_LIST`) pass `0xFFFFFFFF` straight
+            // to the vertex shader as `gl_VertexIndex`, so emit a clipped
+            // position and return before indexing into the output SSBO.
+            let lbl_valid = label();
+            let is_restart = ctx.i_compare_equal(vertex_index, const_val(-1));
+            ctx.branch_if_false(lbl_valid, is_restart);
+            for (comp, val) in [const_f(0.0), const_f(0.0), const_f(2.0), const_f(1.0)]
+                .into_iter()
+                .enumerate()
+            {
+                ctx.store_io_indexed(
+                    StorageKind::Output,
+                    &[
+                        const_val(IoVariable::Position as i32),
+                        const_val(comp as i32),
+                        val,
+                    ],
+                );
+            }
+            ctx.return_void();
+            ctx.mark_label(lbl_valid);
         }
 
         let base_offset = ctx.i_multiply(
@@ -1411,6 +1435,192 @@ impl TranslatorContext {
             0,
         )
     }
+
+    /// Generates a passthrough tessellation control shader when a guest binds a
+    /// tessellation evaluation shader without a tessellation control shader.
+    ///
+    /// Forwards per-vertex `Position` (plus `PointSize` and any `ClipDistance`
+    /// slots written by the vertex shader) and the intersection of vertex
+    /// outputs and tessellation evaluation inputs
+    /// (`vs_used_outputs & tes_used_inputs`), and populates
+    /// `TessellationLevelOuter[0..4]` and `TessellationLevelInner[0..2]` from
+    /// `SupportBuffer`.
+    #[must_use]
+    pub fn generate_tessellation_control_passthrough(
+        &self,
+        patch_vertices: i32,
+        tes_used_inputs: u32,
+    ) -> ShaderProgram {
+        use crate::constants::{SUPPORT_BUFFER_BINDING, support_buffer_field};
+        use crate::enums::OutputTopology;
+        use crate::ir::{IoVariable, StorageKind};
+        use crate::translation::emitter_context::{EmitterContext, const_val, label};
+
+        let output_vertices = patch_vertices.clamp(1, 32);
+        let mut attribute_usage = AttributeUsage::new();
+        let mut resource_manager = ResourceManager::new(
+            ShaderStage::TessellationControl,
+            Arc::clone(&self.gpu_accessor),
+            None,
+        );
+
+        let mut ctx = EmitterContext::new();
+        let invocation_id = ctx.load_io(StorageKind::Input, IoVariable::InvocationId as i32, None);
+
+        for c in 0..4i32 {
+            let value = ctx.load_io_indexed(
+                StorageKind::Input,
+                &[
+                    const_val(IoVariable::Position as i32),
+                    invocation_id,
+                    const_val(c),
+                ],
+            );
+            ctx.store_io_indexed(
+                StorageKind::Output,
+                &[
+                    const_val(IoVariable::Position as i32),
+                    invocation_id,
+                    const_val(c),
+                    value,
+                ],
+            );
+        }
+
+        if self
+            .program
+            .used_features
+            .contains(FeatureFlags::POINT_SIZE)
+        {
+            let point_size = ctx.load_io(
+                StorageKind::Input,
+                IoVariable::PointSize as i32,
+                Some(invocation_id),
+            );
+            ctx.store_io(
+                StorageKind::Output,
+                IoVariable::PointSize as i32,
+                Some(invocation_id),
+                point_size,
+            );
+        }
+
+        let mut clip_mask = self.program.clip_distances_written;
+        while clip_mask != 0 {
+            let clip_idx = clip_mask.trailing_zeros() as i32;
+            clip_mask &= !(1u8 << clip_idx);
+            let clip_val = ctx.load_io_indexed(
+                StorageKind::Input,
+                &[
+                    const_val(IoVariable::ClipDistance as i32),
+                    invocation_id,
+                    const_val(clip_idx),
+                ],
+            );
+            ctx.store_io_indexed(
+                StorageKind::Output,
+                &[
+                    const_val(IoVariable::ClipDistance as i32),
+                    invocation_id,
+                    const_val(clip_idx),
+                    clip_val,
+                ],
+            );
+        }
+
+        let mut attr_mask = self.program.attribute_usage.used_output_attributes & tes_used_inputs;
+        while attr_mask != 0 {
+            let attr_index = attr_mask.trailing_zeros() as i32;
+            attr_mask &= !(1u32 << attr_index);
+            attribute_usage.set_output_user_attribute(attr_index as u32);
+
+            for c in 0..4i32 {
+                let value = ctx.load_io_indexed(
+                    StorageKind::Input,
+                    &[
+                        const_val(IoVariable::UserDefined as i32),
+                        const_val(attr_index),
+                        invocation_id,
+                        const_val(c),
+                    ],
+                );
+                ctx.store_io_indexed(
+                    StorageKind::Output,
+                    &[
+                        const_val(IoVariable::UserDefined as i32),
+                        const_val(attr_index),
+                        invocation_id,
+                        const_val(c),
+                        value,
+                    ],
+                );
+            }
+        }
+
+        let is_inv0 = ctx.i_compare_equal(invocation_id, const_val(0));
+        let lbl_done = label();
+        ctx.branch_if_false(lbl_done, is_inv0);
+
+        for i in 0..4i32 {
+            let outer_level = ctx.load_binding_2(
+                StorageKind::ConstantBuffer,
+                SUPPORT_BUFFER_BINDING as i32,
+                const_val(support_buffer_field::TESS_OUTER_LEVEL),
+                const_val(i),
+            );
+            ctx.store_io_indexed(
+                StorageKind::OutputPerPatch,
+                &[
+                    const_val(IoVariable::TessellationLevelOuter as i32),
+                    const_val(i),
+                    outer_level,
+                ],
+            );
+        }
+
+        for i in 0..2i32 {
+            let inner_level = ctx.load_binding_2(
+                StorageKind::ConstantBuffer,
+                SUPPORT_BUFFER_BINDING as i32,
+                const_val(support_buffer_field::TESS_INNER_LEVEL),
+                const_val(i),
+            );
+            ctx.store_io_indexed(
+                StorageKind::OutputPerPatch,
+                &[
+                    const_val(IoVariable::TessellationLevelInner as i32),
+                    const_val(i),
+                    inner_level,
+                ],
+            );
+        }
+
+        ctx.mark_label(lbl_done);
+
+        let operations = ctx.get_operations();
+        let cfg = ControlFlowGraph::create(operations);
+        let mut funcs = vec![IrFunction::new(cfg.blocks, "main".to_owned(), false, 0, 0)];
+
+        let mut definitions = ShaderDefinitions::graphics(
+            ShaderStage::TessellationControl,
+            self.gpu_accessor.query_graphics_state(),
+            false,
+            output_vertices,
+            OutputTopology::PointList,
+            0,
+        );
+        definitions.last_in_vertex_pipeline = false;
+
+        self.generate(
+            &mut funcs,
+            &attribute_usage,
+            &definitions,
+            &definitions,
+            &mut resource_manager,
+            FeatureFlags::NONE,
+            self.program.clip_distances_written,
+        )
+    }
 }
 
 /// Computes the fragment shader GPR index holding `oDepth` (`gl_FragDepth`).
@@ -1549,5 +1759,192 @@ mod tests {
             .as_ref()
             .expect("normal reservations present");
         assert!(res_normal.offsets().is_empty());
+    }
+
+    fn decode_spirv_words(bytes: &[u8]) -> Vec<(u32, Vec<u32>)> {
+        assert!(bytes.len() >= 20 && bytes.len().is_multiple_of(4));
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(words[0], 0x0723_0203, "invalid SPIR-V magic");
+        let mut ops = Vec::new();
+        let mut i = 5;
+        while i < words.len() {
+            let len = (words[i] >> 16) as usize;
+            assert!(len >= 1 && i + len <= words.len());
+            ops.push((words[i] & 0xFFFF, words[i + 1..i + len].to_vec()));
+            i += len;
+        }
+        assert_eq!(i, words.len());
+        ops
+    }
+
+    #[test]
+    fn generate_tessellation_control_passthrough_emits_valid_spirv() {
+        use crate::translation::target::{TargetApi, TargetLanguage, TranslationFlags};
+        use spv_generator::spirv;
+
+        let mut attr_usage = AttributeUsage::new();
+        attr_usage.set_output_user_attribute(0);
+        attr_usage.set_output_user_attribute(2);
+        attr_usage.set_output_user_attribute(5);
+        let mut funcs = HashMap::new();
+        funcs.insert(0, DecodedFunction::new(0));
+        let program = DecodedProgram::new(
+            0,
+            funcs,
+            attr_usage,
+            FeatureFlags::POINT_SIZE,
+            0b0000_0101,
+            0,
+        );
+        let definitions = ShaderDefinitions::graphics(
+            ShaderStage::Vertex,
+            GpuGraphicsState::default(),
+            false,
+            1,
+            OutputTopology::PointList,
+            0,
+        );
+        let options = TranslationOptions {
+            target_language: TargetLanguage::Spirv,
+            target_api: TargetApi::Vulkan,
+            flags: TranslationFlags::NONE,
+        };
+        let ctx = TranslatorContext::new(
+            0,
+            0,
+            0,
+            definitions,
+            Box::new(TestGpuAccessor),
+            options,
+            program,
+        );
+
+        let tes_inputs = (1u32 << 0) | (1u32 << 2) | (1u32 << 7);
+        let tcs = ctx.generate_tessellation_control_passthrough(3, tes_inputs);
+        assert_eq!(tcs.info.stage, ShaderStage::TessellationControl);
+        assert_eq!(tcs.info.threads_per_input_primitive, 3);
+
+        let bytes = tcs.binary_code.as_deref().expect("SPIR-V binary expected");
+        let ops = decode_spirv_words(bytes);
+
+        // EntryPoint must use ExecutionModel::TessellationControl.
+        assert!(ops.iter().any(|(op, args)| {
+            *op == spirv::Op::EntryPoint as u32
+                && args.first().copied() == Some(spirv::ExecutionModel::TessellationControl as u32)
+        }));
+
+        // ExecutionMode OutputVertices == 3.
+        assert!(ops.iter().any(|(op, args)| {
+            *op == spirv::Op::ExecutionMode as u32
+                && args.len() >= 3
+                && args[1] == spirv::ExecutionMode::OutputVertices as u32
+                && args[2] == 3
+        }));
+
+        // Collect all OpDecorate BuiltIn, Patch, and Location decorations.
+        let mut builtin_ids: HashMap<u32, u32> = HashMap::new();
+        let mut patch_ids = std::collections::HashSet::new();
+        let mut location_ids: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (op, args) in &ops {
+            if *op == spirv::Op::Decorate as u32 && args.len() >= 2 {
+                let target = args[0];
+                let dec = args[1];
+                if dec == spirv::Decoration::BuiltIn as u32 && args.len() >= 3 {
+                    builtin_ids.insert(args[2], target);
+                } else if dec == spirv::Decoration::Patch as u32 {
+                    patch_ids.insert(target);
+                } else if dec == spirv::Decoration::Location as u32 && args.len() >= 3 {
+                    location_ids.entry(args[2]).or_default().push(target);
+                }
+            }
+        }
+
+        // InvocationId, TessLevelOuter (Patch), TessLevelInner (Patch).
+        assert!(builtin_ids.contains_key(&(spirv::BuiltIn::InvocationId as u32)));
+        let outer_id = *builtin_ids
+            .get(&(spirv::BuiltIn::TessLevelOuter as u32))
+            .expect("TessLevelOuter must be declared");
+        assert!(
+            patch_ids.contains(&outer_id),
+            "TessLevelOuter must be decorated with Patch"
+        );
+        let inner_id = *builtin_ids
+            .get(&(spirv::BuiltIn::TessLevelInner as u32))
+            .expect("TessLevelInner must be declared");
+        assert!(
+            patch_ids.contains(&inner_id),
+            "TessLevelInner must be decorated with Patch"
+        );
+
+        // Only intersection of VS outputs {0, 2, 5} and TES inputs {0, 2, 7} => {0, 2} forwarded (input + output each).
+        assert_eq!(location_ids.get(&0).map(Vec::len), Some(2));
+        assert_eq!(location_ids.get(&2).map(Vec::len), Some(2));
+        assert!(!location_ids.contains_key(&5));
+        assert!(!location_ids.contains_key(&7));
+
+        // Clamping patch_vertices to [1, 32].
+        let tcs_min = ctx.generate_tessellation_control_passthrough(0, 0);
+        assert_eq!(tcs_min.info.threads_per_input_primitive, 1);
+        let tcs_max = ctx.generate_tessellation_control_passthrough(64, 0);
+        assert_eq!(tcs_max.info.threads_per_input_primitive, 32);
+    }
+
+    #[test]
+    fn generate_vertex_passthrough_for_compute_guards_restart_index_for_geometry() {
+        use crate::translation::target::{TargetApi, TargetLanguage, TranslationFlags};
+        use spv_generator::spirv;
+
+        let mut attr_usage = AttributeUsage::new();
+        attr_usage.set_output_user_attribute(0);
+        let mut funcs = HashMap::new();
+        funcs.insert(0, DecodedFunction::new(0));
+        let program = DecodedProgram::new(0, funcs, attr_usage, FeatureFlags::NONE, 0, 0);
+        let definitions = ShaderDefinitions::graphics(
+            ShaderStage::Geometry,
+            GpuGraphicsState::default(),
+            false,
+            1,
+            OutputTopology::PointList,
+            4,
+        );
+        let options = TranslationOptions {
+            target_language: TargetLanguage::Spirv,
+            target_api: TargetApi::Vulkan,
+            flags: TranslationFlags::NONE,
+        };
+        let ctx = TranslatorContext::new(
+            0,
+            0,
+            0,
+            definitions,
+            Box::new(TestGpuAccessor),
+            options,
+            program,
+        );
+
+        let vs = ctx.generate_vertex_passthrough_for_compute();
+        let bytes = vs.binary_code.as_deref().expect("SPIR-V binary expected");
+        let ops = decode_spirv_words(bytes);
+
+        // Must compare gl_VertexIndex == 0xFFFFFFFF and branch around the SSBO load.
+        assert!(ops.iter().any(|(op, _)| *op == spirv::Op::IEqual as u32));
+        assert!(
+            ops.iter()
+                .any(|(op, _)| *op == spirv::Op::SelectionMerge as u32)
+        );
+        assert!(
+            ops.iter()
+                .any(|(op, _)| *op == spirv::Op::BranchConditional as u32)
+        );
+        // Constant 0xFFFF_FFFF (-1) and clipped Z = 2.0f32 must appear in the module.
+        assert!(ops.iter().any(|(op, args)| {
+            *op == spirv::Op::Constant as u32 && args.get(2).copied() == Some(u32::MAX)
+        }));
+        assert!(ops.iter().any(|(op, args)| {
+            *op == spirv::Op::Constant as u32 && args.get(2).copied() == Some(2.0f32.to_bits())
+        }));
     }
 }

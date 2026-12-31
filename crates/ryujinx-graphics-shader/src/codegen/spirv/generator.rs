@@ -391,26 +391,20 @@ pub fn generate(
         .supports_shader_non_uniform_indexing
         && (needs_uniform_tb_non_uniform || needs_storage_tb_non_uniform);
     if needs_runtime_array || needs_tb_non_uniform {
-        context.module.add_extension("SPV_EXT_descriptor_indexing");
+        context.require_extension("SPV_EXT_descriptor_indexing");
     }
     if needs_runtime_array {
-        context
-            .module
-            .add_capability(spirv::Capability::RuntimeDescriptorArray);
+        context.require_capability(spirv::Capability::RuntimeDescriptorArray);
     }
     if needs_tb_non_uniform {
-        context
-            .module
-            .add_capability(spirv::Capability::ShaderNonUniform);
+        context.require_capability(spirv::Capability::ShaderNonUniform);
         if needs_uniform_tb_non_uniform {
             context
-                .module
-                .add_capability(spirv::Capability::UniformTexelBufferArrayNonUniformIndexing);
+                .require_capability(spirv::Capability::UniformTexelBufferArrayNonUniformIndexing);
         }
         if needs_storage_tb_non_uniform {
             context
-                .module
-                .add_capability(spirv::Capability::StorageTexelBufferArrayNonUniformIndexing);
+                .require_capability(spirv::Capability::StorageTexelBufferArrayNonUniformIndexing);
         }
     }
 
@@ -926,24 +920,13 @@ fn generate_function(
         None
     };
 
-    generate_block(context, function.main_block);
+    let main_terminated = generate_block(context, function.main_block);
     context.hmma_batch_scratch = None;
     context.current_shared_mem_bda_base = None;
 
-    // Ensure function ends with a return
-    let children = context.arena.block_children(function.main_block);
-    let needs_return = if let Some(&last) = children.last() {
-        if let AstNodeData::Operation { inst, .. } = context.arena.get(last) {
-            let op = inst.opcode();
-            op != Instruction::RETURN.bits() && op != Instruction::DISCARD.bits()
-        } else {
-            true
-        }
-    } else {
-        true
-    };
-
-    if needs_return {
+    // Ensure function ends with a return unless the main block already emitted
+    // a terminator (`RETURN` / `DISCARD`).
+    if !main_terminated {
         context.module.ret().expect("return");
     }
 
@@ -2206,7 +2189,18 @@ fn flush_hmma_batch(
     }
 }
 
-fn generate_block(context: &mut CodeGenContext<'_>, block: NodeId) {
+fn is_block_terminator(arena: &AstArena, node: NodeId) -> bool {
+    if let AstNodeData::Operation { inst, .. } = arena.get(node) {
+        let op = inst.opcode();
+        return op == Instruction::DISCARD.bits()
+            || op == Instruction::LOOP_BREAK.bits()
+            || op == Instruction::LOOP_CONTINUE.bits()
+            || op == Instruction::RETURN.bits();
+    }
+    false
+}
+
+fn generate_block(context: &mut CodeGenContext<'_>, block: NodeId) -> bool {
     enum ChildKind {
         Assign(NodeId, NodeId),
         Op,
@@ -2219,6 +2213,7 @@ fn generate_block(context: &mut CodeGenContext<'_>, block: NodeId) {
     let mut pending_func: Option<usize> = None;
     let mut pending_calls: Vec<PendingHmmaCall> = Vec::new();
     let mut pending_dests: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+    let mut block_terminated = false;
 
     for child in children {
         if let Some((dest_id, dest_var_type, func_index, arg_nodes)) =
@@ -2353,6 +2348,10 @@ fn generate_block(context: &mut CodeGenContext<'_>, block: NodeId) {
             }
             ChildKind::Op => {
                 super::instructions::generate(context, child);
+                if is_block_terminator(context.arena, child) {
+                    block_terminated = true;
+                    break;
+                }
             }
             ChildKind::Noop => {
                 // Operand/comment nodes need no codegen.
@@ -2369,11 +2368,14 @@ fn generate_block(context: &mut CodeGenContext<'_>, block: NodeId) {
                     AstBlockType::Else | AstBlockType::ElseIf => {
                         // Handled as part of the if block
                         context.enter_block(child);
-                        generate_block(context, child);
-                        finish_child_block(context, child, block);
+                        let child_terminated = generate_block(context, child);
+                        finish_child_block(context, child, block, child_terminated);
                     }
                     AstBlockType::Main => {
-                        generate_block(context, child);
+                        if generate_block(context, child) {
+                            block_terminated = true;
+                            break;
+                        }
                     }
                     AstBlockType::While => {
                         // While loops use the same pattern as do-while.
@@ -2391,6 +2393,7 @@ fn generate_block(context: &mut CodeGenContext<'_>, block: NodeId) {
         &mut pending_dests,
     );
     context.pop_value_scope();
+    block_terminated
 }
 
 fn generate_if_block(context: &mut CodeGenContext<'_>, if_block: NodeId, merge_block: NodeId) {
@@ -2423,8 +2426,8 @@ fn generate_if_block(context: &mut CodeGenContext<'_>, if_block: NodeId, merge_b
         .expect("branch conditional");
 
     context.enter_block(if_block);
-    generate_block(context, if_block);
-    finish_child_block(context, if_block, merge_block);
+    let child_terminated = generate_block(context, if_block);
+    finish_child_block(context, if_block, merge_block, child_terminated);
 }
 
 fn generate_do_while_block(
@@ -2458,11 +2461,11 @@ fn generate_do_while_block(
     context.module.branch(first_label).expect("branch");
 
     context.enter_block(loop_block);
-    generate_block(context, loop_block);
+    let body_terminated = generate_block(context, loop_block);
 
     // Branch to continue target unless the loop body already ended with a
     // control-flow terminator (`break`, `continue`, `return`, `discard`).
-    if !context.is_last_cf(loop_block) {
+    if !body_terminated {
         context.module.branch(continue_target).expect("branch");
     }
     context
@@ -2488,21 +2491,23 @@ fn generate_do_while_block(
     context.pop_value_scope();
 
     // Re-enter the parent merge block (mirrors C# `BlockLeft` after DoWhile).
-    finish_child_block(context, loop_block, merge_block);
+    finish_child_block(context, loop_block, merge_block, body_terminated);
 }
 
-fn finish_child_block(context: &mut CodeGenContext<'_>, child: NodeId, parent: NodeId) {
+fn finish_child_block(
+    context: &mut CodeGenContext<'_>,
+    child: NodeId,
+    parent: NodeId,
+    child_terminated: bool,
+) {
     let is_loop = matches!(
         context.arena.block_type(child),
         AstBlockType::DoWhile | AstBlockType::While
     );
 
-    if !is_loop {
-        let last_is_cf = context.is_last_cf(child);
-        if !last_is_cf {
-            let next_label = context.get_next_label(parent);
-            context.module.branch(next_label).expect("branch");
-        }
+    if !is_loop && !child_terminated {
+        let next_label = context.get_next_label(parent);
+        context.module.branch(next_label).expect("branch");
     }
 
     let has_else = context.has_else_sibling(child);
@@ -4730,5 +4735,132 @@ mod tests {
                 "SPIR-V output must be byte-identical across runs (run={run}, reverse={reverse})",
             );
         }
+    }
+
+    #[test]
+    fn generate_block_stops_emitting_after_terminator_in_same_block() {
+        let assert_single_block_terminators = |bytes: &[u8]| {
+            validate_spirv(bytes);
+            let words: Vec<u32> = bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let mut in_block = false;
+            let mut terminated = false;
+            let mut i = 5;
+            while i < words.len() {
+                let len = (words[i] >> 16) as usize;
+                let op = words[i] & 0xFFFF;
+                if op == spirv::Op::Label as u32 {
+                    if in_block {
+                        assert!(
+                            terminated,
+                            "previous SPIR-V block lacked a terminator before OpLabel"
+                        );
+                    }
+                    in_block = true;
+                    terminated = false;
+                } else if op == spirv::Op::FunctionEnd as u32 {
+                    if in_block {
+                        assert!(
+                            terminated,
+                            "final SPIR-V block lacked a terminator before OpFunctionEnd"
+                        );
+                    }
+                    in_block = false;
+                    terminated = false;
+                } else if in_block {
+                    assert!(
+                        !terminated,
+                        "SPIR-V instruction (op={op}) emitted after block terminator"
+                    );
+                    if [
+                        spirv::Op::Branch as u32,
+                        spirv::Op::BranchConditional as u32,
+                        spirv::Op::Return as u32,
+                        spirv::Op::ReturnValue as u32,
+                        spirv::Op::Kill as u32,
+                        spirv::Op::Unreachable as u32,
+                    ]
+                    .contains(&op)
+                    {
+                        terminated = true;
+                    }
+                }
+                i += len;
+            }
+        };
+
+        // Case 1: While loops containing LOOP_CONTINUE (inside an If) and
+        // LOOP_BREAK followed by dead arithmetic, plus main containing RETURN
+        // followed by dead arithmetic.
+        let mut arena = AstArena::new();
+        let mut func = new_main(&mut arena);
+        let cond = arena.alloc_operand(OperandType::Constant, 1);
+        arena.operand_mut(cond).var_type = AggregateType::BOOL;
+        let while_block = arena.alloc_block(AstBlockType::While, Some(cond));
+
+        let if_cond = arena.alloc_operand(OperandType::Constant, 0);
+        arena.operand_mut(if_cond).var_type = AggregateType::BOOL;
+        let if_block = arena.alloc_block(AstBlockType::If, Some(if_cond));
+        let cont_op = alloc_op(
+            &mut arena,
+            Instruction::LOOP_CONTINUE,
+            StorageKind::None,
+            vec![],
+        );
+        arena.block_add(if_block, cont_op);
+        let dead_after_cont = alloc_const(&mut arena, 99);
+        let dead_loc = arena.alloc_operand(OperandType::LocalVariable, 1);
+        arena.operand_mut(dead_loc).var_type = AggregateType::S32;
+        func.locals.insert(dead_loc);
+        let dead_cont_asg = arena.alloc_assignment(dead_loc, dead_after_cont);
+        arena.block_add(if_block, dead_cont_asg);
+        arena.block_add(while_block, if_block);
+
+        let break_op = alloc_op(
+            &mut arena,
+            Instruction::LOOP_BREAK,
+            StorageKind::None,
+            vec![],
+        );
+        arena.block_add(while_block, break_op);
+
+        // Trailing dead assignment after LOOP_BREAK inside the While block.
+        let dead_a = alloc_const(&mut arena, 11);
+        let dead_b = alloc_const(&mut arena, 22);
+        let dead_add = alloc_op(
+            &mut arena,
+            Instruction::ADD,
+            StorageKind::None,
+            vec![dead_a, dead_b],
+        );
+        let dead_asg = arena.alloc_assignment(dead_loc, dead_add);
+        arena.block_add(while_block, dead_asg);
+
+        arena.block_add(func.main_block, while_block);
+
+        // Trailing RETURN followed by another dead assignment in main_block.
+        let ret_op = alloc_op(&mut arena, Instruction::RETURN, StorageKind::None, vec![]);
+        arena.block_add(func.main_block, ret_op);
+        let dead_c = alloc_const(&mut arena, 33);
+        let dead_asg2 = arena.alloc_assignment(dead_loc, dead_c);
+        arena.block_add(func.main_block, dead_asg2);
+
+        let mut info = StructuredProgramInfo::new();
+        info.functions.push(func);
+        let defs = ShaderDefinitions::compute(ShaderStage::Compute, 1, 1, 1);
+        let usage = AttributeUsage::new();
+        let host = HostCapabilities::default();
+        let props = ShaderProperties::new();
+        let params = CodeGenParameters {
+            attribute_usage: &usage,
+            definitions: &defs,
+            properties: &props,
+            host_capabilities: &host,
+            target_api: TargetApi::Vulkan,
+        };
+        let bytes = generate(&mut info, &arena, &params);
+        assert_single_block_terminators(&bytes);
     }
 }

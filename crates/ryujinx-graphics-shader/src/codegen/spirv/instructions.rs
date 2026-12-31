@@ -40,10 +40,21 @@ use super::types::SamplerDeclaration;
 // ---------------------------------------------------------------------------
 
 const DEFAULT_MEMORY_SEMANTICS: u32 = spirv::MemorySemantics::IMAGE_MEMORY.bits()
-    | spirv::MemorySemantics::ATOMIC_COUNTER_MEMORY.bits()
-    | spirv::MemorySemantics::WORKGROUP_MEMORY.bits()
     | spirv::MemorySemantics::UNIFORM_MEMORY.bits()
     | spirv::MemorySemantics::ACQUIRE_RELEASE.bits();
+
+/// Returns Vulkan-valid memory barrier semantics for `stage`.
+///
+/// Omits `AtomicCounterMemory` (requires OpenGL-only `AtomicStorage`
+/// capability) and only includes `WorkgroupMemory` in `Compute` stages
+/// (`VUID-StandaloneSpirv-OpMemoryBarrier-04732`).
+const fn memory_barrier_semantics(stage: crate::enums::ShaderStage) -> u32 {
+    if matches!(stage, crate::enums::ShaderStage::Compute) {
+        DEFAULT_MEMORY_SEMANTICS | spirv::MemorySemantics::WORKGROUP_MEMORY.bits()
+    } else {
+        DEFAULT_MEMORY_SEMANTICS
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Public entry point
@@ -484,10 +495,15 @@ fn dispatch(
         })
     } else if op == Instruction::GROUP_MEMORY_BARRIER.opcode() {
         let u32_ty = ctx.type_u32();
-        let scope = ctx
+        let scope_val = if ctx.definitions.stage == crate::enums::ShaderStage::Compute {
+            spirv::Scope::Workgroup as u32
+        } else {
+            spirv::Scope::Device as u32
+        };
+        let scope = ctx.module.constant_bit32(u32_ty, scope_val);
+        let sem = ctx
             .module
-            .constant_bit32(u32_ty, spirv::Scope::Workgroup as u32);
-        let sem = ctx.module.constant_bit32(u32_ty, DEFAULT_MEMORY_SEMANTICS);
+            .constant_bit32(u32_ty, memory_barrier_semantics(ctx.definitions.stage));
         ctx.module
             .memory_barrier(scope, sem)
             .expect("memory_barrier");
@@ -528,7 +544,9 @@ fn dispatch(
         let scope = ctx
             .module
             .constant_bit32(u32_ty, spirv::Scope::Device as u32);
-        let sem = ctx.module.constant_bit32(u32_ty, DEFAULT_MEMORY_SEMANTICS);
+        let sem = ctx
+            .module
+            .constant_bit32(u32_ty, memory_barrier_semantics(ctx.definitions.stage));
         ctx.module
             .memory_barrier(scope, sem)
             .expect("memory_barrier");
@@ -1357,7 +1375,10 @@ fn gen_is_nan(
 fn gen_loop_break(ctx: &mut CodeGenContext<'_>) -> OperationResult {
     let mut block = ctx.current_block.expect("current_block");
     loop {
-        if ctx.arena.block_type(block) == AstBlockType::DoWhile {
+        if matches!(
+            ctx.arena.block_type(block),
+            AstBlockType::DoWhile | AstBlockType::While
+        ) {
             break;
         }
         block = ctx.arena.parent(block).expect("parent");
@@ -1371,7 +1392,10 @@ fn gen_loop_break(ctx: &mut CodeGenContext<'_>) -> OperationResult {
 fn gen_loop_continue(ctx: &mut CodeGenContext<'_>) -> OperationResult {
     let mut block = ctx.current_block.expect("current_block");
     loop {
-        if ctx.arena.block_type(block) == AstBlockType::DoWhile {
+        if matches!(
+            ctx.arena.block_type(block),
+            AstBlockType::DoWhile | AstBlockType::While
+        ) {
             break;
         }
         block = ctx.arena.parent(block).expect("parent");
@@ -2327,17 +2351,27 @@ fn get_scalar_input(ctx: &mut CodeGenContext<'_>, io_variable: IoVariable) -> Wo
 /// Decorates a descriptor-array access or load with `NonUniform` when the host
 /// supports `SPV_EXT_descriptor_indexing` (mirrors Ryubing 1.4.8
 /// `Instructions.MarkNonUniform`).
-fn mark_non_uniform(ctx: &mut CodeGenContext<'_>, inst: Word) {
+fn mark_non_uniform(
+    ctx: &mut CodeGenContext<'_>,
+    inst: Word,
+    is_texel_buffer: bool,
+    is_storage: bool,
+) {
     if ctx.host_capabilities.supports_shader_non_uniform_indexing {
         if !ctx.was_non_uniform_access_declared {
-            ctx.module.add_extension("SPV_EXT_descriptor_indexing");
-            ctx.module
-                .add_capability(spirv::Capability::ShaderNonUniform);
-            ctx.module
-                .add_capability(spirv::Capability::SampledImageArrayNonUniformIndexing);
-            ctx.module
-                .add_capability(spirv::Capability::StorageImageArrayNonUniformIndexing);
+            ctx.require_extension("SPV_EXT_descriptor_indexing");
+            ctx.require_capability(spirv::Capability::ShaderNonUniform);
+            ctx.require_capability(spirv::Capability::SampledImageArrayNonUniformIndexing);
+            ctx.require_capability(spirv::Capability::StorageImageArrayNonUniformIndexing);
             ctx.was_non_uniform_access_declared = true;
+        }
+        if is_texel_buffer {
+            let cap = if is_storage {
+                spirv::Capability::StorageTexelBufferArrayNonUniformIndexing
+            } else {
+                spirv::Capability::UniformTexelBufferArrayNonUniformIndexing
+            };
+            ctx.require_capability(cap);
         }
         ctx.module.decorate(inst, spirv::Decoration::NonUniform, []);
     }
@@ -2347,11 +2381,16 @@ fn mark_non_uniform(ctx: &mut CodeGenContext<'_>, inst: Word) {
 /// `SPV_EXT_descriptor_indexing` consumers (such as Intel's SPIR-V compiler)
 /// treat both the index operand and resulting pointer/image as dynamically
 /// non-uniform without mutating a shared SSA value.
-fn make_non_uniform_index(ctx: &mut CodeGenContext<'_>, idx: Word) -> Word {
+fn make_non_uniform_index(
+    ctx: &mut CodeGenContext<'_>,
+    idx: Word,
+    is_texel_buffer: bool,
+    is_storage: bool,
+) -> Word {
     if ctx.host_capabilities.supports_shader_non_uniform_indexing {
         let s32_ty = ctx.type_s32();
         let copy = ctx.module.copy_object(s32_ty, idx).expect("copy_object");
-        mark_non_uniform(ctx, copy);
+        mark_non_uniform(ctx, copy, is_texel_buffer, is_storage);
         copy
     } else {
         idx
@@ -2461,7 +2500,10 @@ fn gen_descriptor_index(
         }
         return (index, false);
     }
-    (make_non_uniform_index(ctx, index), true)
+    (
+        make_non_uniform_index(ctx, index, is_texel_buffer, is_storage),
+        true,
+    )
 }
 
 fn gen_image_atomic(
@@ -2472,6 +2514,7 @@ fn gen_image_atomic(
 ) -> OperationResult {
     let component_type: AggregateType = tex_data.format.component_type().into();
     let is_array = tex_data.sampler_type.is_array();
+    let is_texel_buffer = tex_data.sampler_type.base_type() == SamplerType::TEXTURE_BUFFER.bits();
     let mut si: usize = 0;
 
     let pair = SetBindingPair::new(tex_data.set, tex_data.binding);
@@ -2491,7 +2534,7 @@ fn gen_image_atomic(
             .access_chain(declaration.image_pointer_type, image, [tex_index])
             .expect("ac");
         if non_uniform {
-            mark_non_uniform(ctx, image);
+            mark_non_uniform(ctx, image, is_texel_buffer, true);
         }
     }
 
@@ -2592,6 +2635,7 @@ fn gen_image_load(
 ) -> OperationResult {
     let component_type: AggregateType = tex_data.format.component_type().into();
     let is_array = tex_data.sampler_type.is_array();
+    let is_texel_buffer = tex_data.sampler_type.base_type() == SamplerType::TEXTURE_BUFFER.bits();
     let mut si: usize = 0;
 
     let pair = SetBindingPair::new(tex_data.set, tex_data.binding);
@@ -2609,7 +2653,7 @@ fn gen_image_load(
             .access_chain(declaration.image_pointer_type, image, [tex_index])
             .expect("ac");
         if non_uniform {
-            mark_non_uniform(ctx, image);
+            mark_non_uniform(ctx, image, is_texel_buffer, true);
         }
     }
 
@@ -2618,7 +2662,7 @@ fn gen_image_load(
         .load(declaration.image_type, image, None)
         .expect("load");
     if non_uniform {
-        mark_non_uniform(ctx, image);
+        mark_non_uniform(ctx, image, is_texel_buffer, true);
     }
 
     let coords_count = tex_data.sampler_type.dimensions() as usize;
@@ -2651,6 +2695,7 @@ fn gen_image_store(
     tex_data: &AstTextureOperationData,
 ) -> OperationResult {
     let is_array = tex_data.sampler_type.is_array();
+    let is_texel_buffer = tex_data.sampler_type.base_type() == SamplerType::TEXTURE_BUFFER.bits();
     let mut si: usize = 0;
 
     let pair = SetBindingPair::new(tex_data.set, tex_data.binding);
@@ -2668,7 +2713,7 @@ fn gen_image_store(
             .access_chain(declaration.image_pointer_type, image, [tex_index])
             .expect("ac");
         if non_uniform {
-            mark_non_uniform(ctx, image);
+            mark_non_uniform(ctx, image, is_texel_buffer, true);
         }
     }
 
@@ -2677,7 +2722,7 @@ fn gen_image_store(
         .load(declaration.image_type, image, None)
         .expect("load");
     if non_uniform {
-        mark_non_uniform(ctx, image);
+        mark_non_uniform(ctx, image, is_texel_buffer, true);
     }
 
     let coords_count = tex_data.sampler_type.dimensions() as usize;
@@ -3214,7 +3259,9 @@ fn gen_texture_sample(
             .image(declaration.image_type, image)
             .expect("image");
         if non_uniform_image {
-            mark_non_uniform(ctx, image);
+            let is_texel_buffer =
+                tex_data.sampler_type.base_type() == SamplerType::TEXTURE_BUFFER.bits();
+            mark_non_uniform(ctx, image, is_texel_buffer, false);
         }
     }
 
@@ -3320,7 +3367,9 @@ fn gen_texture_query_samples(
             .image(declaration.image_type, image)
             .expect("image");
         if non_uniform_image {
-            mark_non_uniform(ctx, image);
+            let is_texel_buffer =
+                tex_data.sampler_type.base_type() == SamplerType::TEXTURE_BUFFER.bits();
+            mark_non_uniform(ctx, image, is_texel_buffer, false);
         }
     }
     ctx.require_capability(spirv::Capability::ImageQuery);
@@ -3408,7 +3457,9 @@ fn gen_texture_query_size(
             .image(declaration.image_type, image)
             .expect("image");
         if non_uniform_image {
-            mark_non_uniform(ctx, image);
+            let is_texel_buffer =
+                tex_data.sampler_type.base_type() == SamplerType::TEXTURE_BUFFER.bits();
+            mark_non_uniform(ctx, image, is_texel_buffer, false);
         }
     }
 
@@ -3470,6 +3521,7 @@ fn load_sampled_image(
 ) -> (Word, bool) {
     let mut image = declaration.image;
     let mut non_uniform_image = false;
+    let is_texel_buffer = tex_data.sampler_type.base_type() == SamplerType::TEXTURE_BUFFER.bits();
 
     if declaration.is_indexed {
         let (tex_index, needs_decoration) =
@@ -3481,7 +3533,7 @@ fn load_sampled_image(
             .access_chain(declaration.sampled_image_pointer_type, image, [tex_index])
             .expect("ac");
         if non_uniform_image {
-            mark_non_uniform(ctx, image);
+            mark_non_uniform(ctx, image, is_texel_buffer, false);
         }
     }
 
@@ -3493,7 +3545,7 @@ fn load_sampled_image(
             .load(declaration.image_type, image, None)
             .expect("load");
         if non_uniform_image {
-            mark_non_uniform(ctx, image);
+            mark_non_uniform(ctx, image, is_texel_buffer, false);
         }
 
         let sampler_pair = SetBindingPair::new(tex_data.sampler_set, tex_data.sampler_binding);
@@ -3515,7 +3567,7 @@ fn load_sampled_image(
                 )
                 .expect("ac");
             if non_uniform_sampler {
-                mark_non_uniform(ctx, sampler);
+                mark_non_uniform(ctx, sampler, false, false);
             }
         }
 
@@ -3524,14 +3576,14 @@ fn load_sampled_image(
             .load(sampler_decl.image_type, sampler, None)
             .expect("load");
         if non_uniform_sampler {
-            mark_non_uniform(ctx, sampler);
+            mark_non_uniform(ctx, sampler, false, false);
         }
         image = ctx
             .module
             .sampled_image(declaration.sampled_image_type, image, sampler)
             .expect("sampled_image");
         if non_uniform_image || non_uniform_sampler {
-            mark_non_uniform(ctx, image);
+            mark_non_uniform(ctx, image, is_texel_buffer, false);
         }
     } else {
         let load_ty = if declaration.is_plain_image {
@@ -3541,7 +3593,7 @@ fn load_sampled_image(
         };
         image = ctx.module.load(load_ty, image, None).expect("load");
         if non_uniform_image {
-            mark_non_uniform(ctx, image);
+            mark_non_uniform(ctx, image, is_texel_buffer, false);
         }
     }
 
@@ -3833,5 +3885,157 @@ mod tests {
                 .any(|(op, _)| *op == spirv::Op::MemoryBarrier as u32),
             "uniform BARRIER must emit OpControlBarrier directly, not fallback OpMemoryBarrier"
         );
+    }
+
+    fn emit_single_mem_barrier_ops(stage: ShaderStage, inst: Instruction) -> Vec<(u32, Vec<u32>)> {
+        let mut arena = AstArena::new();
+        let node = arena.alloc_operation(inst, StorageKind::None, false, 0, vec![], 0);
+        let info = StructuredProgramInfo::new();
+        let usage = AttributeUsage::new();
+        let defs = if stage == ShaderStage::Compute {
+            ShaderDefinitions::compute(stage, 1, 1, 1)
+        } else {
+            ShaderDefinitions::graphics(
+                stage,
+                crate::program::GpuGraphicsState::default(),
+                false,
+                1,
+                crate::enums::OutputTopology::PointList,
+                0,
+            )
+        };
+        let host = HostCapabilities::default();
+        let props = ShaderProperties::new();
+        let params = CodeGenParameters {
+            attribute_usage: &usage,
+            definitions: &defs,
+            properties: &props,
+            host_capabilities: &host,
+            target_api: TargetApi::Vulkan,
+        };
+        let mut ctx = CodeGenContext::new(&info, &arena, &params);
+        let void_ty = ctx.module.type_void();
+        let fn_ty = ctx.module.type_function(void_ty, []);
+        ctx.module
+            .begin_function(void_ty, None, spirv::FunctionControl::NONE, fn_ty)
+            .expect("begin_function");
+        ctx.module.begin_block(None).expect("begin_block");
+        let _ = generate(&mut ctx, node);
+        ctx.module.ret().expect("ret");
+        ctx.module.end_function().expect("end_function");
+
+        decode_spirv_ops(&ctx.module.generate_words())
+    }
+
+    #[test]
+    fn memory_barrier_semantics_omit_atomic_counter_and_gate_workgroup_to_compute() {
+        let gfx_sem = memory_barrier_semantics(ShaderStage::Fragment);
+        assert_eq!(gfx_sem, DEFAULT_MEMORY_SEMANTICS);
+        assert_eq!(
+            gfx_sem & spirv::MemorySemantics::ATOMIC_COUNTER_MEMORY.bits(),
+            0,
+            "DEFAULT_MEMORY_SEMANTICS must omit ATOMIC_COUNTER_MEMORY"
+        );
+        assert_eq!(
+            gfx_sem & spirv::MemorySemantics::WORKGROUP_MEMORY.bits(),
+            0,
+            "DEFAULT_MEMORY_SEMANTICS must omit WORKGROUP_MEMORY for graphics stages"
+        );
+        let compute_sem = memory_barrier_semantics(ShaderStage::Compute);
+        assert_eq!(
+            compute_sem & spirv::MemorySemantics::ATOMIC_COUNTER_MEMORY.bits(),
+            0,
+            "compute memory barrier semantics must omit ATOMIC_COUNTER_MEMORY"
+        );
+        assert_ne!(
+            compute_sem & spirv::MemorySemantics::WORKGROUP_MEMORY.bits(),
+            0,
+            "compute memory barrier semantics must include WORKGROUP_MEMORY"
+        );
+
+        // Compute stage: GROUP_MEMORY_BARRIER uses Scope::Workgroup + WORKGROUP_MEMORY,
+        // MEMORY_BARRIER uses Scope::Device + WORKGROUP_MEMORY, both without ATOMIC_COUNTER_MEMORY.
+        for (inst, expected_scope) in [
+            (Instruction::GROUP_MEMORY_BARRIER, spirv::Scope::Workgroup),
+            (Instruction::MEMORY_BARRIER, spirv::Scope::Device),
+        ] {
+            let ops = emit_single_mem_barrier_ops(ShaderStage::Compute, inst);
+            let (_, args) = ops
+                .iter()
+                .find(|(op, _)| *op == spirv::Op::MemoryBarrier as u32)
+                .expect("OpMemoryBarrier");
+            assert_eq!(const_u32(&ops, args[0]), expected_scope as u32);
+            let sem = const_u32(&ops, args[1]);
+            assert_eq!(
+                sem & spirv::MemorySemantics::ATOMIC_COUNTER_MEMORY.bits(),
+                0
+            );
+            assert_ne!(sem & spirv::MemorySemantics::WORKGROUP_MEMORY.bits(), 0);
+        }
+
+        // Graphics stages: both barriers use Scope::Device and omit WORKGROUP_MEMORY & ATOMIC_COUNTER_MEMORY.
+        for stage in [
+            ShaderStage::Vertex,
+            ShaderStage::TessellationControl,
+            ShaderStage::Fragment,
+        ] {
+            for inst in [
+                Instruction::GROUP_MEMORY_BARRIER,
+                Instruction::MEMORY_BARRIER,
+            ] {
+                let ops = emit_single_mem_barrier_ops(stage, inst);
+                let (_, args) = ops
+                    .iter()
+                    .find(|(op, _)| *op == spirv::Op::MemoryBarrier as u32)
+                    .expect("OpMemoryBarrier");
+                assert_eq!(const_u32(&ops, args[0]), spirv::Scope::Device as u32);
+                let sem = const_u32(&ops, args[1]);
+                assert_eq!(
+                    sem & spirv::MemorySemantics::ATOMIC_COUNTER_MEMORY.bits(),
+                    0
+                );
+                assert_eq!(sem & spirv::MemorySemantics::WORKGROUP_MEMORY.bits(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn mark_non_uniform_emits_texel_buffer_capabilities_when_requested() {
+        let arena = AstArena::new();
+        let info = StructuredProgramInfo::new();
+        let usage = AttributeUsage::new();
+        let defs = ShaderDefinitions::compute(ShaderStage::Compute, 1, 1, 1);
+        let host = HostCapabilities {
+            supports_shader_non_uniform_indexing: true,
+            ..HostCapabilities::default()
+        };
+        let props = ShaderProperties::new();
+        let params = CodeGenParameters {
+            attribute_usage: &usage,
+            definitions: &defs,
+            properties: &props,
+            host_capabilities: &host,
+            target_api: TargetApi::Vulkan,
+        };
+        let mut ctx = CodeGenContext::new(&info, &arena, &params);
+        let u32_ty = ctx.type_u32();
+        let c0 = ctx.module.constant_bit32(u32_ty, 0);
+        let c1 = ctx.module.constant_bit32(u32_ty, 1);
+
+        mark_non_uniform(&mut ctx, c0, true, false);
+        mark_non_uniform(&mut ctx, c1, true, true);
+
+        let ops = decode_spirv_ops(&ctx.module.generate_words());
+        let has_cap = |cap: spirv::Capability| {
+            ops.iter().any(|(op, args)| {
+                *op == spirv::Op::Capability as u32 && args.first().copied() == Some(cap as u32)
+            })
+        };
+        assert!(has_cap(
+            spirv::Capability::UniformTexelBufferArrayNonUniformIndexing
+        ));
+        assert!(has_cap(
+            spirv::Capability::StorageTexelBufferArrayNonUniformIndexing
+        ));
     }
 }

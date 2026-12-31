@@ -131,6 +131,14 @@ impl<R: Renderer + 'static> SpecializationStateUpdater<R> {
         }
     }
 
+    /// Sets tessellation patch control points count.
+    pub const fn set_patch_control_points(&mut self, value: u32) {
+        if value != self.graphics.patch_control_points {
+            self.graphics.patch_control_points = value;
+            self.signal();
+        }
+    }
+
     /// Updates alpha-to-coverage state.
     pub const fn set_alpha_to_coverage_enable(&mut self, enable: bool, dither_enable: bool) {
         self.graphics.alpha_to_coverage_enable = enable;

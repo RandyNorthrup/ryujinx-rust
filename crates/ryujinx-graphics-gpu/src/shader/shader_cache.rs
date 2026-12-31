@@ -1898,6 +1898,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
     ) -> TranslatedGraphics {
         let GraphicsTranslation {
             ref capabilities,
+            ref graphics_state,
             addresses,
             pipeline,
             ref transform_feedback_descriptors,
@@ -1957,6 +1958,10 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             translator_contexts[4] = geo_ctx;
         }
 
+        if translator_contexts[3].is_some() {
+            spec_state_arc.lock().record_tessellation_mode();
+        }
+
         let mut vertex_as_compute: Option<ShaderAsCompute> = None;
         let mut geometry_as_compute: Option<ShaderAsCompute> = None;
         let last_in_vertex_index = if geometry_to_compute { 4 } else { 1 };
@@ -1973,6 +1978,18 @@ impl<R: Renderer + 'static> ShaderCache<R> {
                     // Dual vertex (Vertex A + B).
                     let mut vertex_a = translator_contexts[0].take().unwrap();
                     let current = translator_contexts[1].as_mut().unwrap();
+
+                    let used_attrs = if vertex_a.definitions().ia_indexing
+                        || current.definitions().ia_indexing
+                    {
+                        u32::MAX
+                    } else {
+                        vertex_a.attribute_usage().used_input_attributes
+                            | current.attribute_usage().used_input_attributes
+                    };
+                    spec_state_arc
+                        .lock()
+                        .record_used_vertex_attributes(used_attrs);
 
                     let translated = current.translate_dual(&mut vertex_a, as_compute);
 
@@ -2003,6 +2020,16 @@ impl<R: Renderer + 'static> ShaderCache<R> {
                     program = translated;
                 } else {
                     let current = translator_contexts[stage_index + 1].as_mut().unwrap();
+                    if stage_index == 0 {
+                        let used_attrs = if current.definitions().ia_indexing {
+                            u32::MAX
+                        } else {
+                            current.attribute_usage().used_input_attributes
+                        };
+                        spec_state_arc
+                            .lock()
+                            .record_used_vertex_attributes(used_attrs);
+                    }
                     let translated = current.translate(as_compute);
 
                     let cb1_addr =
@@ -2069,6 +2096,25 @@ impl<R: Renderer + 'static> ShaderCache<R> {
                     info_builder.add_stage_info(&program.info, vertex_to_compute);
                 }
                 previous_stage_index = Some(stage_index + 1);
+            } else if stage_index == 1 && translator_contexts[3].is_some() {
+                // TES without TCS: synthesize a passthrough TCS that forwards
+                // VS outputs to TES and writes tessellation levels from
+                // SupportBuffer.
+                if let (Some(vs_ctx), Some(tes_ctx)) = (
+                    translator_contexts[1].as_ref(),
+                    translator_contexts[3].as_ref(),
+                ) {
+                    let patch_vertices = graphics_state.patch_control_points.clamp(1, 32) as i32;
+                    let tes_used_inputs = if tes_ctx.definitions().ia_indexing {
+                        u32::MAX
+                    } else {
+                        tes_ctx.attribute_usage().used_input_attributes
+                    };
+                    spec_state_arc.lock().record_patch_control_points();
+                    let tcs_passthrough = vs_ctx
+                        .generate_tessellation_control_passthrough(patch_vertices, tes_used_inputs);
+                    shader_sources.push(Self::create_shader_source(&tcs_passthrough));
+                }
             } else if stage_index == 3 && !capabilities.supports_layer_vertex_tessellation {
                 // If the previous stage wrote `gl_Layer` and the host cannot emit
                 // layer outputs from vertex/tessellation stages, synthesize a

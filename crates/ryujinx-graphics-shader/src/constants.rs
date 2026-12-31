@@ -49,6 +49,10 @@ pub mod support_buffer_field {
     pub const BDA_PAGE_TABLE_ADDR: i32 = 8;
     /// 64-bit host `VkDeviceAddress` of the compute shared-memory overflow scratch buffer `(lo, hi, max_wgs, 0)`.
     pub const SHARED_MEM_SCRATCH_ADDR: i32 = 9;
+    /// Default outer tessellation levels `(outer[0], outer[1], outer[2], outer[3])` for passthrough TCS.
+    pub const TESS_OUTER_LEVEL: i32 = 10;
+    /// Default inner tessellation levels `(inner[0], inner[1], 0.0, 0.0)` for passthrough TCS.
+    pub const TESS_INNER_LEVEL: i32 = 11;
 }
 
 /// Number of `FragmentIsBgra` entries.
@@ -98,6 +102,10 @@ pub struct SupportBuffer {
     pub bda_page_table_addr: Vector4<u32>,
     /// Host `VkDeviceAddress` of the compute shared-memory overflow scratch buffer (`x=lo, y=hi, z=max_wgs`).
     pub shared_mem_scratch_addr: Vector4<u32>,
+    /// Default outer tessellation levels (`outer[0..4]`) for passthrough TCS.
+    pub tess_outer_level: Vector4<f32>,
+    /// Default inner tessellation levels (`inner[0..2], 0, 0`) for passthrough TCS.
+    pub tess_inner_level: Vector4<f32>,
 }
 
 /// Byte offset constants for [`SupportBuffer`] fields.
@@ -129,6 +137,10 @@ impl SupportBuffer {
     /// Byte offset of `shared_mem_scratch_addr`.
     pub const SHARED_MEM_SCRATCH_ADDR_OFFSET: usize =
         core::mem::offset_of!(Self, shared_mem_scratch_addr);
+    /// Byte offset of `tess_outer_level`.
+    pub const TESS_OUTER_LEVEL_OFFSET: usize = core::mem::offset_of!(Self, tess_outer_level);
+    /// Byte offset of `tess_inner_level`.
+    pub const TESS_INNER_LEVEL_OFFSET: usize = core::mem::offset_of!(Self, tess_inner_level);
 }
 
 impl SupportBuffer {
@@ -174,6 +186,16 @@ impl SupportBuffer {
             StructureField::new(
                 AggregateType::VECTOR4.union(AggregateType::U32),
                 "shared_mem_scratch_addr".to_owned(),
+                1,
+            ),
+            StructureField::new(
+                AggregateType::VECTOR4.union(AggregateType::FP32),
+                "tess_outer_level".to_owned(),
+                1,
+            ),
+            StructureField::new(
+                AggregateType::VECTOR4.union(AggregateType::FP32),
+                "tess_inner_level".to_owned(),
                 1,
             ),
         ])
@@ -240,5 +262,38 @@ impl VertexInfoBuffer {
                 MAX_VERTEX_BUFFER_TEXTURES,
             ),
         ])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn support_buffer_layout_and_tess_level_offsets() {
+        assert_eq!(core::mem::size_of::<SupportBuffer>(), 1456);
+        assert_eq!(SupportBuffer::FRAGMENT_ALPHA_TEST_OFFSET, 0);
+        assert_eq!(SupportBuffer::FRAGMENT_IS_BGRA_OFFSET, 16);
+        assert_eq!(SupportBuffer::VIEWPORT_INVERSE_OFFSET, 144);
+        assert_eq!(SupportBuffer::VIEWPORT_SIZE_OFFSET, 160);
+        assert_eq!(SupportBuffer::FRAGMENT_RENDER_SCALE_COUNT_OFFSET, 176);
+        assert_eq!(SupportBuffer::GRAPHICS_RENDER_SCALE_OFFSET, 192);
+        assert_eq!(SupportBuffer::TFE_OFFSET_OFFSET, 1360);
+        assert_eq!(SupportBuffer::TFE_VERTEX_COUNT_OFFSET, 1376);
+        assert_eq!(SupportBuffer::BDA_PAGE_TABLE_ADDR_OFFSET, 1392);
+        assert_eq!(SupportBuffer::SHARED_MEM_SCRATCH_ADDR_OFFSET, 1408);
+        assert_eq!(SupportBuffer::TESS_OUTER_LEVEL_OFFSET, 1424);
+        assert_eq!(SupportBuffer::TESS_INNER_LEVEL_OFFSET, 1440);
+
+        let st = SupportBuffer::get_structure_type();
+        assert_eq!(st.fields.len(), 12);
+        assert_eq!(
+            st.fields[support_buffer_field::TESS_OUTER_LEVEL as usize].name,
+            "tess_outer_level"
+        );
+        assert_eq!(
+            st.fields[support_buffer_field::TESS_INNER_LEVEL as usize].name,
+            "tess_inner_level"
+        );
     }
 }

@@ -82,6 +82,8 @@ pub struct GpuChannelGraphicsState {
     pub dual_source_blend_enable: bool,
     /// Whether Y negate of fragment coordinates is enabled.
     pub y_negate_enabled: bool,
+    /// Number of patch control points (`1..=32`) for tessellation.
+    pub patch_control_points: u32,
 }
 
 impl Default for GpuChannelGraphicsState {
@@ -105,6 +107,7 @@ impl Default for GpuChannelGraphicsState {
             fragment_output_types: [AttributeType::empty(); 8],
             dual_source_blend_enable: false,
             y_negate_enabled: false,
+            patch_control_points: 0,
         }
     }
 }
@@ -172,7 +175,8 @@ const fn convert_to_input_topology(
         }
         PrimitiveTopology::Triangles
         | PrimitiveTopology::TriangleStrip
-        | PrimitiveTopology::TriangleFan => InputTopology::Triangles,
+        | PrimitiveTopology::TriangleFan
+        | PrimitiveTopology::Polygon => InputTopology::Triangles,
         PrimitiveTopology::TrianglesAdjacency | PrimitiveTopology::TriangleStripAdjacency => {
             InputTopology::TrianglesAdjacency
         }
@@ -195,5 +199,18 @@ const fn convert_compare_op_to_alpha(op: CompareOp) -> AlphaTestOp {
         CompareOp::NotEqual | CompareOp::NotEqualGl => AlphaTestOp::NotEqual,
         CompareOp::GreaterOrEqual | CompareOp::GreaterOrEqualGl => AlphaTestOp::GreaterOrEqual,
         _ => AlphaTestOp::Always,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polygon_maps_to_triangles_input_topology() {
+        assert_eq!(
+            convert_to_input_topology(PrimitiveTopology::Polygon, TessMode::default()),
+            InputTopology::Triangles
+        );
     }
 }

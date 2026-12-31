@@ -621,6 +621,9 @@ pub(super) fn set_user_attribute_uses_raw(
                             context.set_used_feature(FeatureFlags::VIEWPORT_INDEX);
                         }
                     }
+                    attribute_consts::POINT_SIZE if definitions.stage.is_vtg() => {
+                        context.set_used_feature(FeatureFlags::POINT_SIZE);
+                    }
                     attribute_consts::CLIP_DISTANCE_0
                     | attribute_consts::CLIP_DISTANCE_1
                     | attribute_consts::CLIP_DISTANCE_2
