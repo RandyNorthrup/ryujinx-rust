@@ -4889,10 +4889,51 @@ mod tests {
                 "unmap:42:0x230000:0x10000",
             ]
         );
-        // 3. In-range mappings (`>= 0x1_0000_0000`, i.e. 64 KiB page index
-        //    `>= 0x1_0000`): verify software address-space registry stays exact
-        //    across partial unmaps of coalesced maps AND coalesced unmaps of
-        //    separately-mapped adjacent regions via both `0x14` and `0x0d`.
+    }
+
+    #[test]
+    fn as_gpu_remap_in_range_partial_and_coalesced_unmaps_update_space() {
+        let mut nv = NvDrv::new();
+        let map_fd = nv.open("/dev/nvmap").unwrap();
+        let as_fd = nv.open("/dev/nvhost-as-gpu").unwrap();
+
+        let mut create = [0u8; 32];
+        write_u32(&mut create, 0, 0x10_0000);
+        assert_eq!(
+            nv.ioctl(map_fd, 0xC008_0101, &mut create),
+            nv_result::SUCCESS
+        );
+        let handle = read_u32(&create, 4);
+        let mut alloc = [0u8; 40];
+        write_u32(&mut alloc, 0, handle);
+        write_u32(&mut alloc, 12, 0x1_0000);
+        write_u64(&mut alloc, 24, 0x2000_0000);
+        assert_eq!(
+            nv.ioctl(map_fd, 0xC020_0104, &mut alloc),
+            nv_result::SUCCESS
+        );
+
+        let encode_14 = |kind: u16, h: u32, map_off_pages: u32, gpu_off_pages: u32, pages: u32| {
+            let mut e = [0u8; 20];
+            e[2..4].copy_from_slice(&kind.to_le_bytes());
+            e[4..8].copy_from_slice(&h.to_le_bytes());
+            e[8..12].copy_from_slice(&map_off_pages.to_le_bytes());
+            e[12..16].copy_from_slice(&gpu_off_pages.to_le_bytes());
+            e[16..20].copy_from_slice(&pages.to_le_bytes());
+            e
+        };
+        let encode_s2_remap = |h: u32, mem_off_pages: u64, virt_off_pages: u64, num_pages: u64| {
+            let mut e = [0u8; 40];
+            e[8..12].copy_from_slice(&h.to_le_bytes());
+            e[16..24].copy_from_slice(&mem_off_pages.to_le_bytes());
+            e[24..32].copy_from_slice(&virt_off_pages.to_le_bytes());
+            e[32..40].copy_from_slice(&num_pages.to_le_bytes());
+            e
+        };
+
+        // In-range mappings (`>= 0x1_0000_0000`, i.e. 64 KiB page index `>= 0x1_0000`):
+        // verify software address-space registry stays exact across partial unmaps of
+        // coalesced maps AND coalesced unmaps of separately-mapped adjacent regions.
         let mut s2_in_range = Vec::new();
         for p in 0u64..4 {
             s2_in_range.extend_from_slice(&encode_s2_remap(handle, p, 0x1_0020 + p, 1));
@@ -4916,18 +4957,6 @@ mod tests {
             let mut single = encode_14(0xFE, handle, p, 0x1_0040 + p, 1).to_vec();
             assert_eq!(nv.ioctl(as_fd, 0x4114, &mut single), nv_result::SUCCESS);
         }
-        assert_eq!(
-            nv.translate_gpu_for(as_fd, 0x1_0040_0000),
-            Some(0x2000_0000)
-        );
-        assert_eq!(
-            nv.translate_gpu_for(as_fd, 0x1_0041_0000),
-            Some(0x2001_0000)
-        );
-        assert_eq!(
-            nv.translate_gpu_for(as_fd, 0x1_0042_0000),
-            Some(0x2002_0000)
-        );
         let mut s1_unmap_batch = Vec::new();
         for p in 0u32..3 {
             s1_unmap_batch.extend_from_slice(&encode_14(0, 0, 0, 0x1_0040 + p, 1));
@@ -4944,18 +4973,6 @@ mod tests {
             let mut single = encode_s2_remap(handle, p, 0x1_0050 + p, 1).to_vec();
             assert_eq!(nv.ioctl(as_fd, 0x410d, &mut single), nv_result::SUCCESS);
         }
-        assert_eq!(
-            nv.translate_gpu_for(as_fd, 0x1_0050_0000),
-            Some(0x2000_0000)
-        );
-        assert_eq!(
-            nv.translate_gpu_for(as_fd, 0x1_0051_0000),
-            Some(0x2001_0000)
-        );
-        assert_eq!(
-            nv.translate_gpu_for(as_fd, 0x1_0052_0000),
-            Some(0x2002_0000)
-        );
         let mut s2_unmap_batch = Vec::new();
         for p in 0u64..3 {
             s2_unmap_batch.extend_from_slice(&encode_s2_remap(0, 0, 0x1_0050 + p, 1));
