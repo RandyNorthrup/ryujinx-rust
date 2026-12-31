@@ -170,6 +170,16 @@ pub trait KernelSyncHooks {
         0
     }
 
+    /// Extra pre-kernel `spin_loop` iterations granted once when a
+    /// `WAIT_STATE_CONDVAR` waiter observes `wait_state` transition to
+    /// `WAIT_STATE_TRANSIT` or `WAIT_STATE_CONDVAR_MUTEX` (proving `0x1D`
+    /// already transferred it onto the mutex and an `0x1B` handoff is
+    /// imminent).
+    #[inline]
+    fn pre_kernel_transit_bonus_iters(&self) -> u32 {
+        0
+    }
+
     /// Returns `true` if pre-kernel spinning should abort immediately (e.g.,
     /// the calling thread was deselected/preempted or the process is stopping).
     #[inline]
@@ -182,6 +192,12 @@ pub trait KernelSyncHooks {
     /// stay armed.
     #[inline]
     fn on_pre_kernel_wake(&mut self) {}
+
+    /// Notifies the caller that a non-empty pre-kernel spin exhausted its
+    /// budget and committed `BS_IN_KERNEL`, allowing adaptive spin-credit
+    /// decay on oversubscribed hosts.
+    #[inline]
+    fn on_pre_kernel_spin_miss(&mut self) {}
 }
 
 /// Parameters for [`SyncTable::condvar_wait`] (`svcWaitProcessWideKeyAtomic`).
@@ -349,11 +365,18 @@ impl ThreadSyncSlot {
     /// `BS_PRE_BLOCK -> BS_IN_KERNEL`. Returns `Some(result)` iff a concurrent
     /// waker won `BS_PRE_BLOCK -> BS_WOKEN_PRE`, or `None` once `BS_IN_KERNEL`
     /// is committed and the caller must block in `KernelContext`.
+    ///
+    /// When `entered_condvar` is `true` (`WAIT_STATE_CONDVAR`) and `wait_state`
+    /// transitions to `WAIT_STATE_TRANSIT` or `WAIT_STATE_CONDVAR_MUTEX` during
+    /// the spin, extends the remaining spin budget once by
+    /// [`KernelSyncHooks::pre_kernel_transit_bonus_iters`] so an imminent
+    /// `0x1B` handoff completes lock-free.
     fn try_finish_pre_kernel_wait<H: KernelSyncHooks>(
         &self,
         hooks: &mut H,
         wait_gen: u64,
         allow_spin: bool,
+        entered_condvar: bool,
     ) -> Option<u32> {
         let pre = pack_block_state(wait_gen, BS_PRE_BLOCK);
         let in_kernel = pack_block_state(wait_gen, BS_IN_KERNEL);
@@ -364,16 +387,37 @@ impl ThreadSyncSlot {
             return Some(self.pending_wake_result.load(Ordering::Acquire));
         }
 
+        let mut spun = false;
         if allow_spin {
-            let max_spins = hooks.pre_kernel_spin_iters();
-            for _ in 0..max_spins {
-                std::hint::spin_loop();
-                if self.block_state.load(Ordering::Acquire) == woken_pre {
-                    hooks.on_pre_kernel_wake();
-                    return Some(self.pending_wake_result.load(Ordering::Acquire));
+            let mut remaining = hooks.pre_kernel_spin_iters();
+            let mut granted_transit_bonus = false;
+            if entered_condvar && remaining == 0 {
+                let state = self.wait_state.load(Ordering::Relaxed);
+                if state == WAIT_STATE_TRANSIT || state == WAIT_STATE_CONDVAR_MUTEX {
+                    granted_transit_bonus = true;
+                    remaining = hooks.pre_kernel_transit_bonus_iters();
                 }
-                if hooks.should_abort_pre_kernel_spin() {
-                    break;
+            }
+            if remaining > 0 {
+                spun = true;
+                while remaining > 0 {
+                    remaining -= 1;
+                    std::hint::spin_loop();
+                    if self.block_state.load(Ordering::Acquire) == woken_pre {
+                        hooks.on_pre_kernel_wake();
+                        return Some(self.pending_wake_result.load(Ordering::Acquire));
+                    }
+                    if hooks.should_abort_pre_kernel_spin() {
+                        break;
+                    }
+                    if entered_condvar && !granted_transit_bonus {
+                        let state = self.wait_state.load(Ordering::Relaxed);
+                        if state == WAIT_STATE_TRANSIT || state == WAIT_STATE_CONDVAR_MUTEX {
+                            granted_transit_bonus = true;
+                            remaining =
+                                remaining.saturating_add(hooks.pre_kernel_transit_bonus_iters());
+                        }
+                    }
                 }
             }
         }
@@ -383,6 +427,9 @@ impl ThreadSyncSlot {
             .compare_exchange(pre, in_kernel, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
+            if spun {
+                hooks.on_pre_kernel_spin_miss();
+            }
             None
         } else {
             hooks.on_pre_kernel_wake();
@@ -1165,7 +1212,7 @@ impl SyncTable {
         drop(shard);
 
         if slot
-            .try_finish_pre_kernel_wait(hooks, wait_gen, true)
+            .try_finish_pre_kernel_wait(hooks, wait_gen, true, false)
             .is_some()
         {
             return false;
@@ -1304,7 +1351,7 @@ impl SyncTable {
         drop(two);
 
         let allow_spin = !unlock_action.needs_kernel();
-        if let Some(result) = slot.try_finish_pre_kernel_wait(hooks, wait_gen, allow_spin) {
+        if let Some(result) = slot.try_finish_pre_kernel_wait(hooks, wait_gen, allow_spin, true) {
             if unlock_action.needs_kernel() {
                 hooks.with_kernel(|kernel| {
                     unlock_action.apply_in_kernel(kernel, Some(tid));
@@ -1465,7 +1512,7 @@ impl SyncTable {
         slot.wait_state.store(WAIT_STATE_ARBITER, Ordering::Release);
         drop(shard);
 
-        if let Some(result) = slot.try_finish_pre_kernel_wait(hooks, wait_gen, true) {
+        if let Some(result) = slot.try_finish_pre_kernel_wait(hooks, wait_gen, true, false) {
             return ArbiterWaitOutcome {
                 result_x0: u64::from(result),
                 blocked: false,
@@ -1817,8 +1864,12 @@ impl SyncTable {
         slot.waiting_owner.store(0, Ordering::Release);
         slot.wait_state.store(WAIT_STATE_NONE, Ordering::Release);
         let wake_gen = self.advance_wake_gen(tid);
-        std::sync::atomic::fence(Ordering::SeqCst);
-        let deboost_owner = old_owner.filter(|&o| self.may_be_pi_boosted(o));
+        let deboost_owner = old_owner.filter(|&o| {
+            // PI Dekker fence paired with `KernelContext::update_priority_inheritance`
+            // and `reconcile_unboosted_lock_pi` (only needed when an old PI owner exists).
+            std::sync::atomic::fence(Ordering::SeqCst);
+            self.may_be_pi_boosted(o)
+        });
         let woke_fast = slot.try_wake_pre_kernel(wake_gen - 1);
         drop(shard);
         if woke_fast {
@@ -2138,8 +2189,12 @@ impl SyncTable {
                 self.slot(old).remove_all_for_mutex(address);
             }
             guest.atomic_store_u32(address, 0);
-            std::sync::atomic::fence(Ordering::SeqCst);
-            let deboost_old_owner = old_pi_owner.filter(|&old| self.may_be_pi_boosted(old));
+            let deboost_old_owner = old_pi_owner.filter(|&old| {
+                // PI Dekker fence paired with `KernelContext::update_priority_inheritance`
+                // and `reconcile_unboosted_lock_pi` (skipped when `old_pi_owner` is `None`).
+                std::sync::atomic::fence(Ordering::SeqCst);
+                self.may_be_pi_boosted(old)
+            });
             return MutexUnlockAction {
                 deboost_old_owner,
                 ..MutexUnlockAction::EMPTY
@@ -2206,12 +2261,17 @@ impl SyncTable {
         };
         guest.atomic_store_u32(address, word);
 
-        // Single atomic release point for `best`, followed by the Dekker fence
-        // paired with unboosted `arbitrate_lock`'s `reconcile_unboosted_lock_pi`
-        // and the generation-tagged `BS_PRE_BLOCK -> BS_WOKEN_PRE` handoff.
+        // Single atomic release point for `best`, followed by the PI Dekker
+        // fence (only needed when `old_pi_owner` is `Some`, pairing
+        // `remove_all_for_mutex` + `waiting_owner = 0` + `advance_wake_gen`
+        // with `KernelContext::update_priority_inheritance` and unboosted
+        // `arbitrate_lock`'s `reconcile_unboosted_lock_pi`) and the
+        // generation-tagged `BS_PRE_BLOCK -> BS_WOKEN_PRE` handoff.
         let wake_gen = self.advance_wake_gen(best);
-        std::sync::atomic::fence(Ordering::SeqCst);
-        let deboost_old_owner = old_pi_owner.filter(|&old| self.may_be_pi_boosted(old));
+        let deboost_old_owner = old_pi_owner.filter(|&old| {
+            std::sync::atomic::fence(Ordering::SeqCst);
+            self.may_be_pi_boosted(old)
+        });
         let woken_needs_kernel = !best_slot.try_wake_pre_kernel(wake_gen - 1);
 
         MutexUnlockAction {
@@ -3348,7 +3408,7 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn arbitrate_lock_unboosted_shard_drop_concurrent_prio_raise_and_unlock() {
         const MUTEX_ADDR: u64 = 0x7000;
-        const ROUNDS: u32 = 200;
+        const ROUNDS: u32 = 500;
 
         let mut caps = KProcessCapabilities::default();
         caps.svc_access_mask.fill(0xFF);
@@ -3796,5 +3856,167 @@ mod tests {
             }
         }
         w_thread.join().expect("regression waiter finished");
+    }
+
+    /// Verifies `try_finish_pre_kernel_wait` extends its spin budget once by
+    /// `pre_kernel_transit_bonus_iters()` when a `WAIT_STATE_CONDVAR` wait
+    /// observes `wait_state` transition to `WAIT_STATE_TRANSIT` or
+    /// `WAIT_STATE_CONDVAR_MUTEX`, while still aborting immediately on
+    /// `should_abort_pre_kernel_spin()` and reporting spin misses cleanly.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn pre_kernel_condvar_transit_bonus_extends_spin_once_and_respects_abort() {
+        use super::{
+            BS_IN_KERNEL, BS_PRE_BLOCK, BS_WOKEN_PRE, ThreadSyncSlot, WAIT_STATE_CONDVAR,
+            WAIT_STATE_CONDVAR_MUTEX, WAIT_STATE_NONE, WAIT_STATE_TRANSIT, pack_block_state,
+        };
+        use std::cell::Cell;
+
+        struct ScriptedTransitHooks<'a> {
+            slot: &'a ThreadSyncSlot,
+            wait_gen: u64,
+            base_iters: u32,
+            bonus_iters: u32,
+            transit_at_poll: Option<u32>,
+            transit_state: u8,
+            wake_at_poll: Option<u32>,
+            abort_at_poll: Option<u32>,
+            polls: Cell<u32>,
+            bonus_queries: Cell<u32>,
+            wakes: u32,
+            misses: u32,
+        }
+
+        impl KernelSyncHooks for ScriptedTransitHooks<'_> {
+            fn with_kernel(&mut self, _f: impl FnOnce(&mut KernelContext)) {}
+            fn pre_kernel_spin_iters(&self) -> u32 {
+                self.base_iters
+            }
+            fn pre_kernel_transit_bonus_iters(&self) -> u32 {
+                self.bonus_queries.set(self.bonus_queries.get() + 1);
+                self.bonus_iters
+            }
+            fn should_abort_pre_kernel_spin(&self) -> bool {
+                let p = self.polls.get() + 1;
+                self.polls.set(p);
+                if self.transit_at_poll == Some(p) {
+                    self.slot
+                        .wait_state
+                        .store(self.transit_state, Ordering::Release);
+                }
+                if self.wake_at_poll == Some(p) {
+                    self.slot.pending_wake_result.store(0, Ordering::Release);
+                    self.slot
+                        .wait_state
+                        .store(WAIT_STATE_NONE, Ordering::Release);
+                    self.slot.block_state.store(
+                        pack_block_state(self.wait_gen, BS_WOKEN_PRE),
+                        Ordering::Release,
+                    );
+                }
+                self.abort_at_poll.is_some_and(|limit| p >= limit)
+            }
+            fn on_pre_kernel_wake(&mut self) {
+                self.wakes += 1;
+            }
+            fn on_pre_kernel_spin_miss(&mut self) {
+                self.misses += 1;
+            }
+        }
+
+        // 1. Without transit, spin stops at `base_iters` and records a miss.
+        let slot = ThreadSyncSlot::new();
+        let gen1 = 10u64;
+        slot.wait_state.store(WAIT_STATE_CONDVAR, Ordering::Release);
+        slot.block_state
+            .store(pack_block_state(gen1, BS_PRE_BLOCK), Ordering::Release);
+        let mut h1 = ScriptedTransitHooks {
+            slot: &slot,
+            wait_gen: gen1,
+            base_iters: 4,
+            bonus_iters: 12,
+            transit_at_poll: None,
+            transit_state: WAIT_STATE_CONDVAR_MUTEX,
+            wake_at_poll: None,
+            abort_at_poll: None,
+            polls: Cell::new(0),
+            bonus_queries: Cell::new(0),
+            wakes: 0,
+            misses: 0,
+        };
+        assert_eq!(
+            slot.try_finish_pre_kernel_wait(&mut h1, gen1, true, true),
+            None
+        );
+        assert_eq!(h1.polls.get(), 4);
+        assert_eq!(h1.bonus_queries.get(), 0);
+        assert_eq!(h1.wakes, 0);
+        assert_eq!(h1.misses, 1);
+        assert_eq!(
+            slot.block_state.load(Ordering::Acquire),
+            pack_block_state(gen1, BS_IN_KERNEL)
+        );
+
+        // 2. Transition `WAIT_STATE_CONDVAR -> WAIT_STATE_CONDVAR_MUTEX` on poll 3
+        // extends budget once by `bonus_iters` (12), catching a wake at poll 10.
+        let gen2 = 11u64;
+        slot.wait_state.store(WAIT_STATE_CONDVAR, Ordering::Release);
+        slot.block_state
+            .store(pack_block_state(gen2, BS_PRE_BLOCK), Ordering::Release);
+        let mut h2 = ScriptedTransitHooks {
+            slot: &slot,
+            wait_gen: gen2,
+            base_iters: 4,
+            bonus_iters: 12,
+            transit_at_poll: Some(3),
+            transit_state: WAIT_STATE_CONDVAR_MUTEX,
+            wake_at_poll: Some(10),
+            abort_at_poll: None,
+            polls: Cell::new(0),
+            bonus_queries: Cell::new(0),
+            wakes: 0,
+            misses: 0,
+        };
+        assert_eq!(
+            slot.try_finish_pre_kernel_wait(&mut h2, gen2, true, true),
+            Some(0)
+        );
+        assert_eq!(h2.polls.get(), 10);
+        assert_eq!(
+            h2.bonus_queries.get(),
+            1,
+            "transit bonus is granted at most once"
+        );
+        assert_eq!(h2.wakes, 1);
+        assert_eq!(h2.misses, 0);
+
+        // 3. Transition to `WAIT_STATE_TRANSIT` grants bonus once, and
+        // `should_abort_pre_kernel_spin()` still aborts immediately.
+        let gen3 = 12u64;
+        slot.wait_state.store(WAIT_STATE_CONDVAR, Ordering::Release);
+        slot.block_state
+            .store(pack_block_state(gen3, BS_PRE_BLOCK), Ordering::Release);
+        let mut h3 = ScriptedTransitHooks {
+            slot: &slot,
+            wait_gen: gen3,
+            base_iters: 4,
+            bonus_iters: 32,
+            transit_at_poll: Some(2),
+            transit_state: WAIT_STATE_TRANSIT,
+            wake_at_poll: None,
+            abort_at_poll: Some(6),
+            polls: Cell::new(0),
+            bonus_queries: Cell::new(0),
+            wakes: 0,
+            misses: 0,
+        };
+        assert_eq!(
+            slot.try_finish_pre_kernel_wait(&mut h3, gen3, true, true),
+            None
+        );
+        assert_eq!(h3.polls.get(), 6, "abort stops extended spin immediately");
+        assert_eq!(h3.bonus_queries.get(), 1);
+        assert_eq!(h3.wakes, 0);
+        assert_eq!(h3.misses, 1);
     }
 }

@@ -39,5 +39,7 @@ bitflags! {
         const STORE = 1 << 12;
         /// Vertex/tessellation/geometry stage running as compute.
         const VTG_AS_COMPUTE = 1 << 13;
+        /// Writes `gl_PointSize` from a VTG stage.
+        const POINT_SIZE = 1 << 14;
     }
 }

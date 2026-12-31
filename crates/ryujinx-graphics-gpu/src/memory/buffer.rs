@@ -2902,11 +2902,111 @@ unsafe impl Sync for DisjointCopyBuf {}
 /// [`BdaHashPool`].
 const BDA_PARALLEL_FINISH_MIN_ACTIVE: usize = 2;
 
+/// Minimum active buffers with dirty runs on small hosts (`<= 4` hardware
+/// threads, i.e. `worker_count <= 3`) before waking [`BdaHashPool`] workers
+/// for parallel `finish`, keeping small active sets lock-free inline.
+const BDA_PARALLEL_FINISH_SMALL_HOST_MIN_ACTIVE: usize = 6;
+
 /// Minimum total dirty-run pages in [`BdaDirtyQueue::sync_tracked_batch`] before
 /// using [`Buffer::finish_bda_tracked_parallel_check`] even when fewer than
 /// [`BDA_PARALLEL_FINISH_MIN_ACTIVE`] buffers have runs (e.g. a single large pool
 /// buffer), enabling zero-copy owned-`Arc` submission.
 const BDA_PARALLEL_FINISH_MIN_PAGES: usize = 64;
+
+/// Minimum total dirty-run pages on small hosts (`<= 4` hardware threads)
+/// before waking [`BdaHashPool`] workers for parallel `finish`.
+const BDA_PARALLEL_FINISH_SMALL_HOST_MIN_PAGES: usize = 128;
+
+/// Maximum bound UBO size (`16 KiB`) on a `bda_exposed` buffer that expands
+/// partial mid-pass dirty/volatile uploads to one contiguous full-cover
+/// `set_buffer_data_cpu_sync` call so Vulkan mirror lookups hit full cover.
+const BDA_UBO_FULL_COVER_MAX_SIZE: u64 = 16_384;
+
+/// Maximum disjoint page-aligned spans retained in [`BdaTrackedDirtySpans`]
+/// before collapsing to a single bounding box.
+const BDA_TRACKED_DIRTY_MAX_SPANS: usize = 8;
+
+/// Inline sorted container of up to [`BDA_TRACKED_DIRTY_MAX_SPANS`] disjoint
+/// page-aligned `(start, end)` spans whose page tracking must be checked on
+/// the next BDA dirty drain without widening across unrelated clean pages.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct BdaTrackedDirtySpans {
+    spans: [(u64, u64); BDA_TRACKED_DIRTY_MAX_SPANS],
+    len: usize,
+}
+
+impl BdaTrackedDirtySpans {
+    #[inline]
+    const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(u64, u64)] {
+        &self.spans[..self.len]
+    }
+
+    #[inline]
+    const fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline]
+    fn take(&mut self) -> Self {
+        let out = self.clone();
+        self.len = 0;
+        out
+    }
+
+    /// Inserts `[start, end)` page-aligned and clamped to `[buf_start, buf_end)`,
+    /// merging overlapping or adjacent spans and collapsing to a single bounding
+    /// box only if inserting would exceed [`BDA_TRACKED_DIRTY_MAX_SPANS`].
+    fn insert_clamped(&mut self, start: u64, end: u64, buf_start: u64, buf_end: u64) {
+        if start >= end {
+            return;
+        }
+        let s = (start & !PAGE_MASK).max(buf_start);
+        let e = (end.saturating_add(PAGE_MASK) & !PAGE_MASK).min(buf_end);
+        if s >= e {
+            return;
+        }
+        self.insert_aligned(s, e);
+    }
+
+    fn insert_aligned(&mut self, mut s: u64, mut e: u64) {
+        // Maintain `spans[..len]` sorted by `start` and strictly disjoint +
+        // non-adjacent (`spans[i].1 < spans[i + 1].0`).
+        let mut first = 0usize;
+        while first < self.len && self.spans[first].1 < s {
+            first += 1;
+        }
+        let mut last = first;
+        while last < self.len && self.spans[last].0 <= e {
+            s = s.min(self.spans[last].0);
+            e = e.max(self.spans[last].1);
+            last += 1;
+        }
+        if last > first {
+            self.spans[first] = (s, e);
+            let remove = last - first - 1;
+            if remove > 0 {
+                self.spans.copy_within(last..self.len, first + 1);
+                self.len -= remove;
+            }
+            return;
+        }
+        if self.len < BDA_TRACKED_DIRTY_MAX_SPANS {
+            self.spans.copy_within(first..self.len, first + 1);
+            self.spans[first] = (s, e);
+            self.len += 1;
+        } else {
+            let lo = self.spans[0].0.min(s);
+            let hi = self.spans[self.len - 1].1.max(e);
+            self.spans[0] = (lo, hi);
+            self.len = 1;
+        }
+    }
+}
 
 /// Maximum changed-page payload bytes copied per buffer inside
 /// [`Buffer::finish_bda_tracked_parallel_check`] into an owned `Arc<Vec<u8>>`
@@ -3381,10 +3481,80 @@ impl BdaDirtyQueue {
             self.has_pending.store(false, Ordering::Release);
             std::mem::take(&mut *buffers)
         };
-        #[allow(clippy::iter_with_drain)]
-        for buffer in dirtied.drain(..) {
-            if let Some(buffer) = buffer.upgrade() {
-                buffer.sync_bda_dirty();
+        if dirtied.len() <= 1 {
+            #[allow(clippy::iter_with_drain)]
+            for buffer in dirtied.drain(..) {
+                if let Some(buffer) = buffer.upgrade() {
+                    buffer.sync_bda_dirty();
+                }
+            }
+        } else {
+            // Collect live BDA-exposed buffers and their tracked dirty spans first
+            // so when >= 2 buffers have tracked dirty spans we coalesce all tracking
+            // reprotects through one shared `ReprotectBatch` before uploading.
+            let mut live: Vec<(Arc<Buffer>, BdaTrackedDirtySpans)> =
+                Vec::with_capacity(dirtied.len());
+            let mut tracked_buf_count = 0usize;
+            #[allow(clippy::iter_with_drain)]
+            for weak in dirtied.drain(..) {
+                if let Some((buffer, tracked)) = weak
+                    .upgrade()
+                    .and_then(|b| b.take_bda_dirty_tracked().map(|t| (b, t)))
+                {
+                    if !tracked.is_empty() {
+                        tracked_buf_count += 1;
+                    }
+                    live.push((buffer, tracked));
+                }
+            }
+            if tracked_buf_count >= 2 {
+                let mut runs = SYNC_BATCH_RUNS_SCRATCH.take();
+                runs.clear();
+                let mut reprotects = ReprotectBatch::new();
+                for (index, (buffer, tracked)) in live.iter().enumerate() {
+                    for &(start, end) in tracked.as_slice() {
+                        buffer.find_modified(
+                            start,
+                            end - start,
+                            false,
+                            &mut reprotects,
+                            &mut |run| {
+                                runs.push((index, run));
+                            },
+                        );
+                    }
+                }
+                // Release tracking lock and apply all coalesced reprotects before uploading.
+                drop(reprotects);
+
+                let mut rest = runs.as_slice();
+                for (index, (buffer, _)) in live.iter().enumerate() {
+                    let count = rest.iter().take_while(|(owner, _)| *owner == index).count();
+                    let (own, others) = rest.split_at(count);
+                    rest = others;
+                    if !own.is_empty() {
+                        buffer
+                            .whole_clean_probe_seq
+                            .store(i32::MIN, Ordering::Release);
+                        let _ = buffer.load_modified(false, |load| {
+                            for (_, run) in own {
+                                load(run.address, run.size, run.was_volatile);
+                            }
+                        });
+                    }
+                    buffer.sync_inline_dirty_only(buffer.address, buffer.size());
+                }
+                runs.clear();
+                if runs.capacity() <= 4096 {
+                    SYNC_BATCH_RUNS_SCRATCH.set(runs);
+                }
+            } else {
+                for (buffer, tracked) in &live {
+                    for &(start, end) in tracked.as_slice() {
+                        let _ = buffer.synchronize_memory_inner(start, end - start, false, false);
+                    }
+                    buffer.sync_inline_dirty_only(buffer.address, buffer.size());
+                }
             }
         }
         // Hand the allocation back for the next batch.
@@ -4135,7 +4305,19 @@ impl BdaDirtyQueue {
 
         let t_finish = diag.then(std::time::Instant::now);
         let mut own_empty_cnt = 0u64;
-        let has_workers = bda_hash_pool().worker_count > 0;
+        let worker_count = bda_hash_pool().worker_count;
+        let has_workers = worker_count > 0;
+        let (min_active, min_pages) = if worker_count <= 3 {
+            (
+                BDA_PARALLEL_FINISH_SMALL_HOST_MIN_ACTIVE,
+                BDA_PARALLEL_FINISH_SMALL_HOST_MIN_PAGES,
+            )
+        } else {
+            (
+                BDA_PARALLEL_FINISH_MIN_ACTIVE,
+                BDA_PARALLEL_FINISH_MIN_PAGES,
+            )
+        };
         let use_parallel_finish = if runs.is_empty() {
             false
         } else {
@@ -4157,8 +4339,7 @@ impl BdaDirtyQueue {
                     finish_active.push(index);
                 }
             }
-            (has_workers && finish_active.len() >= BDA_PARALLEL_FINISH_MIN_ACTIVE)
-                || total_run_pages >= BDA_PARALLEL_FINISH_MIN_PAGES
+            has_workers && (finish_active.len() >= min_active || total_run_pages >= min_pages)
         };
 
         if use_parallel_finish {
@@ -4618,12 +4799,13 @@ pub struct Buffer {
     bda_queue: Arc<OnceLock<Arc<BdaDirtyQueue>>>,
     /// Whether this buffer currently sits in `bda_queue`.
     bda_queued: AtomicBool,
-    /// Lock-free mirror of `bda_tracked_dirty.is_some()` so clean visits in
+    /// Lock-free mirror of `!bda_tracked_dirty.is_empty()` so clean visits in
     /// [`Self::find_bda_tracked`] avoid locking `bda_tracked_dirty`.
     has_bda_tracked_dirty: AtomicBool,
-    /// Span `(start, end)` whose page tracking has to be checked by the next
-    /// [`Self::sync_bda_dirty`], on top of the inline dirty span.
-    bda_tracked_dirty: Mutex<Option<(u64, u64)>>,
+    /// Disjoint page-aligned `(start, end)` spans whose page tracking has to be
+    /// checked by the next [`Self::sync_bda_dirty`], on top of the inline dirty
+    /// span.
+    bda_tracked_dirty: Mutex<BdaTrackedDirtySpans>,
     /// Whether this buffer currently sits in [`BdaDirtyQueue::tracked`]. Shared with
     /// the callback that puts it there.
     bda_tracked_queued: Arc<AtomicBool>,
@@ -5189,7 +5371,7 @@ impl Buffer {
                 bda_queue,
                 bda_queued: AtomicBool::new(false),
                 has_bda_tracked_dirty: AtomicBool::new(false),
-                bda_tracked_dirty: Mutex::new(None),
+                bda_tracked_dirty: Mutex::new(BdaTrackedDirtySpans::default()),
                 bda_tracked_queued,
                 dirty_watch_gen,
                 clean_at_watch_gen: AtomicU64::new(0),
@@ -5714,7 +5896,12 @@ impl Buffer {
         drop(self.dirty_lock.lock());
         // Most buffers are clean, and stay so. Those are reported once they are not.
         if self.has_pending_cpu_sync() || !self.watch_tracked_dirty() {
-            *self.bda_tracked_dirty.lock() = Some((self.address, self.end_address()));
+            self.bda_tracked_dirty.lock().insert_clamped(
+                self.address,
+                self.end_address(),
+                self.address,
+                self.end_address(),
+            );
             self.has_bda_tracked_dirty.store(true, Ordering::Release);
             self.enqueue_bda_dirty(queue);
             // The first search finds out whether there are any dirty pages.
@@ -5816,7 +6003,7 @@ impl Buffer {
         // This covers all of it, so there is nothing left for `sync_bda_dirty` to check.
         // Before looking at the pages, as those may be forced dirty again from then on.
         if self.has_bda_tracked_dirty.swap(false, Ordering::AcqRel) {
-            *self.bda_tracked_dirty.lock() = None;
+            self.bda_tracked_dirty.lock().clear();
         }
         self.find_modified(self.address, self.size(), false, reprotects, report);
     }
@@ -6397,21 +6584,30 @@ impl Buffer {
         }
     }
 
-    /// Upload everything that was reported dirty since the last call.
-    fn sync_bda_dirty(&self) {
+    /// Clear `bda_queued` and take any queued BDA tracked dirty spans.
+    /// Returns `None` if this buffer is no longer exposed to BDA.
+    fn take_bda_dirty_tracked(&self) -> Option<BdaTrackedDirtySpans> {
         // Cleared before looking at the dirty state, so that a write arriving
         // from here on queues this buffer again.
         self.bda_queued.swap(false, Ordering::AcqRel);
         if !self.is_bda_exposed() {
-            return;
+            return None;
         }
         let tracked = if self.has_bda_tracked_dirty.swap(false, Ordering::AcqRel) {
             self.bda_tracked_dirty.lock().take()
         } else {
-            None
+            BdaTrackedDirtySpans::default()
         };
-        if let Some((start, end)) = tracked {
-            self.synchronize_memory_inner(start, end - start, false, true);
+        Some(tracked)
+    }
+
+    /// Upload everything that was reported dirty since the last call.
+    fn sync_bda_dirty(&self) {
+        let Some(tracked) = self.take_bda_dirty_tracked() else {
+            return;
+        };
+        for &(start, end) in tracked.as_slice() {
+            let _ = self.synchronize_memory_inner(start, end - start, false, false);
         }
         self.sync_inline_dirty_only(self.address, self.size());
     }
@@ -7186,13 +7382,13 @@ impl Buffer {
     ///
     /// Overwrites buffer data if CPU writes were detected since last sync.
     pub fn synchronize_memory(&self, address: u64, size: u64) {
-        self.synchronize_memory_inner(address, size, true, true);
+        let _ = self.synchronize_memory_inner(address, size, true, true);
     }
 
     /// Synchronize guest-to-host memory for `[address, address + size)` without
     /// read-ahead into adjacent pages of a larger arena.
     pub fn synchronize_memory_exact(&self, address: u64, size: u64) {
-        self.synchronize_memory_inner(address, size, true, false);
+        let _ = self.synchronize_memory_inner(address, size, true, false);
     }
 
     /// Checks and uploads the subset of unverified volatile pages in
@@ -7218,6 +7414,7 @@ impl Buffer {
         check_slice: &[usize],
         pages: &[AtomicU64],
         buf_end: u64,
+        full_cover_pages: Option<(usize, usize)>,
     ) -> (bool, PageFindings) {
         let mut findings = PageFindings::default();
         if check_slice.is_empty() {
@@ -7515,7 +7712,28 @@ impl Buffer {
             }
             drop(vh);
             if !spans.is_empty() {
-                self.upload_spans(&spans, &scratch[..packed_len], true);
+                if let Some((fc_first, fc_last)) = full_cover_pages {
+                    let fc_start = self.address + (fc_first as u64) * PAGE_SIZE;
+                    let fc_end = (self.address + ((fc_last + 1) as u64) * PAGE_SIZE).min(buf_end);
+                    let fc_len = fc_end.saturating_sub(fc_start);
+                    let already_full = spans.len() == 1
+                        && spans[0].0 == (fc_start - self.address) as i32
+                        && spans[0].2 == fc_len as usize;
+                    if already_full {
+                        self.upload_spans(&spans, &scratch[..packed_len], true);
+                    } else if fc_len > 0 {
+                        with_sync_bytes(
+                            &self.physical_memory,
+                            fc_start,
+                            fc_len as usize,
+                            |bytes| {
+                                self.upload_copied(fc_start, bytes, true);
+                            },
+                        );
+                    }
+                } else {
+                    self.upload_spans(&spans, &scratch[..packed_len], true);
+                }
                 spans.clear();
                 uploaded = true;
             }
@@ -7591,16 +7809,18 @@ impl Buffer {
         }
     }
 
-    /// Full-4 KiB-page single-pass streaming filter + upload for `streak >= 2`
-    /// volatile UBO pages (`<= 17` pages = `<= 64 KiB`).
+    /// Full-4 KiB-page streaming filter + upload for `streak >= 2` volatile UBO
+    /// pages (`<= 17` pages = `<= 64 KiB`).
     ///
-    /// Streams every candidate page straight into `BatchStream` staging via one
-    /// AVX2 `copy_and_hash_128` pass per 4 KiB page (zero redundant pre-filter
-    /// read on `streak == 2` pages and zero scratch double-copy even when
-    /// `has_virtual_deps` is set): unchanged pages skip `staging.commit` (zero
-    /// upload!) and decay `3 -> 2`, while changed pages commit full coalesced
-    /// 4 KiB spans and notify any overlapping dependant virtual buffers right
-    /// after staging returns.
+    /// Runs a lock-free `hash_words_128` pre-check against `prev_tags` outside
+    /// `set_buffer_data_cpu_sync_with` when `streak == 2` (or `cand_len <= 4`
+    /// or `full_cover_pages.is_some()` when `!force_upload`), only entering
+    /// `BatchStream` for pages whose hash actually changed. When
+    /// `full_cover_pages` is `Some((fc_first, fc_last))` (a multi-page UBO
+    /// binding `<= 16 KiB` on a `bda_exposed` buffer) and any candidate page
+    /// changed, uploads `[fc_first..=fc_last]` as one contiguous full-cover
+    /// `set_buffer_data_cpu_sync` span so Vulkan mirror lookups hit full cover.
+    /// Unchanged pages decay `streak` immediately `3 -> 0`.
     ///
     /// Returns `uploaded_mask` (bit `idx` set when `cand_slice[idx]` changed
     /// and was uploaded as a full 4 KiB page).
@@ -7616,6 +7836,7 @@ impl Buffer {
         may_have_bda_writes: bool,
         claimed_pages: Option<(usize, usize)>,
         has_unclaimed_inline: bool,
+        full_cover_pages: Option<(usize, usize)>,
     ) -> u32 {
         let cand_len = cand_slice.len().min(17);
         if cand_len == 0 {
@@ -7626,11 +7847,8 @@ impl Buffer {
         let fast_hashes_opt = self.volatile_fast_hashes.get();
         let mut prev_tags = [0u64; 17];
         let mut force_upload_mask = 0u32;
+        let mut precheck_mask = 0u32;
 
-        // Every page in `active_cands` already has `streak >= 2`: skip any
-        // separate 1st `hash_words_128` pre-filter read and go straight to
-        // single-pass `copy_and_hash_128` into `BatchStream` staging, skipping
-        // `staging.commit` (zero upload) if the copied hash matches `prev_tags`.
         for (idx, &p) in active_cands.iter().enumerate() {
             let page_base = self.address + (p as u64) * PAGE_SIZE;
             let page_len = (buf_end - page_base).min(PAGE_SIZE);
@@ -7639,111 +7857,290 @@ impl Buffer {
             if force_upload {
                 force_upload_mask |= 1u32 << idx;
             }
-            if let Some(fast_hashes) = fast_hashes_opt {
-                prev_tags[idx] = fast_hashes.get(p).map_or(0, |s| s.load(Ordering::Acquire));
+            let prev_tag = fast_hashes_opt
+                .and_then(|fh| fh.get(p))
+                .map_or(0, |s| s.load(Ordering::Acquire));
+            prev_tags[idx] = prev_tag;
+            if !force_upload && prev_tag != 0 && (page_len & 7) == 0 {
+                let cur_streak = Self::volatile_page_streak(pages[p].load(Ordering::Relaxed));
+                if cur_streak == 2 || cand_len <= 4 || full_cover_pages.is_some() {
+                    precheck_mask |= 1u32 << idx;
+                }
+            }
+        }
+
+        let mut unchanged_mask = 0u32;
+        if precheck_mask != 0 {
+            let first_p = active_cands[0];
+            let last_p = active_cands[cand_len - 1];
+            let is_contiguous = last_p >= first_p && last_p - first_p + 1 == cand_len;
+            let mut check_one = |idx: usize, p: usize, words_opt: Option<&[AtomicU64]>| {
+                let bit = 1u32 << idx;
+                if (precheck_mask & bit) == 0 {
+                    return;
+                }
+                let page_base = self.address + (p as u64) * PAGE_SIZE;
+                let page_len = (buf_end - page_base).min(PAGE_SIZE) as usize;
+                let hash = match words_opt {
+                    Some(words) => Some(hash_words_128(words)),
+                    None => {
+                        self.physical_memory
+                            .with_backing_slice(page_base, page_len, hash_words_128)
+                    }
+                };
+                if hash.is_some_and(|(h_lo, _)| {
+                    Self::fast_hash_tag_matches(
+                        prev_tags[idx],
+                        h_lo,
+                        cur_bda_epoch,
+                        may_have_bda_writes,
+                    )
+                }) {
+                    unchanged_mask |= bit;
+                }
+            };
+            let hoisted_pre = if is_contiguous {
+                let first_addr = self.address + (first_p as u64) * PAGE_SIZE;
+                let last_end = (self.address + ((last_p + 1) as u64) * PAGE_SIZE).min(buf_end);
+                let total_len = (last_end - first_addr) as usize;
+                if (total_len & 7) == 0 {
+                    self.physical_memory
+                        .with_backing_slice(first_addr, total_len, |all_words| {
+                            for (idx, &p) in active_cands.iter().enumerate() {
+                                if (precheck_mask & (1u32 << idx)) == 0 {
+                                    continue;
+                                }
+                                let page_base = self.address + (p as u64) * PAGE_SIZE;
+                                let page_len = (buf_end - page_base).min(PAGE_SIZE) as usize;
+                                let word_start = (p - first_p) * (PAGE_SIZE as usize / 8);
+                                let word_len = page_len >> 3;
+                                check_one(
+                                    idx,
+                                    p,
+                                    Some(&all_words[word_start..word_start + word_len]),
+                                );
+                            }
+                        })
+                        .is_some()
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !hoisted_pre {
+                for (idx, &p) in active_cands.iter().enumerate() {
+                    check_one(idx, p, None);
+                }
+            }
+        }
+
+        let mut upload_cands = [(0usize, 0usize); 17];
+        let mut upload_cands_len = 0usize;
+        for (idx, &p) in active_cands.iter().enumerate() {
+            if (unchanged_mask & (1u32 << idx)) == 0 {
+                upload_cands[upload_cands_len] = (idx, p);
+                upload_cands_len += 1;
             }
         }
 
         let mut new_tags = [0u64; 17];
         let mut uploaded_spans = [(0_i32, 0_usize); 17];
         let mut uploaded_mask = 0u32;
-        let mut unchanged_mask = 0u32;
         let mut needs_vh_invalidate = false;
         let mut inv_start = u64::MAX;
         let mut inv_end = 0u64;
         let mut span_count_out = 0usize;
 
-        let first_p = active_cands[0];
-        let last_p = active_cands[cand_len - 1];
-        let is_contiguous = last_p - first_p + 1 == cand_len;
-
-        self.renderer.set_buffer_data_cpu_sync_with(
-            self.handle(),
-            cand_len,
-            &mut |staging, out_spans| {
-                let mut span_count = 0usize;
-                let mut handle_page = |idx: usize, p: usize, words_opt: Option<&[AtomicU64]>| {
-                    let page_base = self.address + (p as u64) * PAGE_SIZE;
-                    let page_len = (buf_end - page_base).min(PAGE_SIZE) as usize;
-                    let dst = staging.tail_mut(page_len);
-                    let (h_lo, _) = match words_opt {
-                        Some(words) => copy_and_hash_128(words, dst),
-                        None => self.copy_and_hash_guest(page_base, dst),
-                    };
-                    let tag = Self::pack_fast_hash_tag(h_lo, cur_bda_epoch);
-                    let bit = 1u32 << idx;
-                    let prev_tag = prev_tags[idx];
-                    if (force_upload_mask & bit) == 0
-                        && Self::fast_hash_tag_matches(
-                            prev_tag,
-                            h_lo,
-                            cur_bda_epoch,
-                            may_have_bda_writes,
-                        )
-                    {
-                        unchanged_mask |= bit;
-                        return;
-                    }
-                    let rel = staging.commit(page_len);
-                    new_tags[idx] = tag;
-                    uploaded_mask |= bit;
-                    if (pages[p].load(Ordering::Relaxed) & Self::VOLATILE_HASH_CLEARED_BIT) == 0 {
-                        needs_vh_invalidate = true;
-                        inv_start = inv_start.min(page_base);
-                        inv_end = inv_end.max(page_base + page_len as u64);
-                    }
-                    let offset = (page_base - self.address) as i32;
-                    if span_count > 0 {
-                        let last = &mut out_spans[span_count - 1];
-                        if last.0 + last.2 as i32 == offset && last.1 + last.2 == rel {
-                            last.2 += page_len;
-                            return;
-                        }
-                    }
-                    out_spans[span_count] = (offset, rel, page_len);
-                    span_count += 1;
-                };
-
-                let hoisted = if is_contiguous {
-                    let first_addr = self.address + (first_p as u64) * PAGE_SIZE;
-                    let last_end = (self.address + ((last_p + 1) as u64) * PAGE_SIZE).min(buf_end);
-                    let total_len = (last_end - first_addr) as usize;
-                    if (total_len & 7) == 0 {
-                        self.physical_memory
-                            .with_backing_slice(first_addr, total_len, |all_words| {
-                                for (idx, &p) in active_cands.iter().enumerate() {
-                                    let page_base = self.address + (p as u64) * PAGE_SIZE;
-                                    let page_len = (buf_end - page_base).min(PAGE_SIZE) as usize;
-                                    let word_start = (p - first_p) * (PAGE_SIZE as usize / 8);
-                                    let word_len = page_len >> 3;
-                                    handle_page(
-                                        idx,
-                                        p,
-                                        Some(&all_words[word_start..word_start + word_len]),
-                                    );
+        if upload_cands_len != 0 {
+            if let Some((fc_first, fc_last)) = full_cover_pages {
+                let fc_start = self.address + (fc_first as u64) * PAGE_SIZE;
+                let fc_end = (self.address + ((fc_last + 1) as u64) * PAGE_SIZE).min(buf_end);
+                let fc_len = (fc_end - fc_start) as usize;
+                self.renderer.set_buffer_data_cpu_sync_with(
+                    self.handle(),
+                    1,
+                    &mut |staging, out_spans| {
+                        let dst = staging.tail_mut(fc_len);
+                        let mut any_changed = false;
+                        let mut copy_page = |p: usize, words_opt: Option<&[AtomicU64]>| {
+                            let page_base = self.address + (p as u64) * PAGE_SIZE;
+                            let page_len = (fc_end - page_base).min(PAGE_SIZE) as usize;
+                            let rel_byte = (p - fc_first) * (PAGE_SIZE as usize);
+                            let page_dst = &mut dst[rel_byte..rel_byte + page_len];
+                            let (h_lo, _) = match words_opt {
+                                Some(words) => copy_and_hash_128(words, page_dst),
+                                None => self.copy_and_hash_guest(page_base, page_dst),
+                            };
+                            if let Some(orig_idx) = active_cands.iter().position(|&cp| cp == p) {
+                                let bit = 1u32 << orig_idx;
+                                if (unchanged_mask & bit) == 0 {
+                                    let prev_tag = prev_tags[orig_idx];
+                                    if (force_upload_mask & bit) == 0
+                                        && Self::fast_hash_tag_matches(
+                                            prev_tag,
+                                            h_lo,
+                                            cur_bda_epoch,
+                                            may_have_bda_writes,
+                                        )
+                                    {
+                                        unchanged_mask |= bit;
+                                    } else {
+                                        any_changed = true;
+                                        new_tags[orig_idx] =
+                                            Self::pack_fast_hash_tag(h_lo, cur_bda_epoch);
+                                        uploaded_mask |= bit;
+                                        if (pages[p].load(Ordering::Relaxed)
+                                            & Self::VOLATILE_HASH_CLEARED_BIT)
+                                            == 0
+                                        {
+                                            needs_vh_invalidate = true;
+                                            inv_start = inv_start.min(page_base);
+                                            inv_end = inv_end.max(page_base + page_len as u64);
+                                        }
+                                    }
                                 }
-                            })
-                            .is_some()
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                if !hoisted {
-                    for (idx, &p) in active_cands.iter().enumerate() {
-                        handle_page(idx, p, None);
-                    }
-                }
-                for (dst_span, &(offset, _, len)) in
-                    uploaded_spans.iter_mut().zip(&out_spans[..span_count])
-                {
-                    *dst_span = (offset, len);
-                }
-                span_count_out = span_count;
-                span_count
-            },
-        );
+                            }
+                        };
+                        let hoisted = if (fc_len & 7) == 0 {
+                            self.physical_memory
+                                .with_backing_slice(fc_start, fc_len, |all_words| {
+                                    for p in fc_first..=fc_last {
+                                        let page_base = self.address + (p as u64) * PAGE_SIZE;
+                                        let page_len = (fc_end - page_base).min(PAGE_SIZE) as usize;
+                                        let word_start = (p - fc_first) * (PAGE_SIZE as usize / 8);
+                                        let word_len = page_len >> 3;
+                                        copy_page(
+                                            p,
+                                            Some(&all_words[word_start..word_start + word_len]),
+                                        );
+                                    }
+                                })
+                                .is_some()
+                        } else {
+                            false
+                        };
+                        if !hoisted {
+                            for p in fc_first..=fc_last {
+                                copy_page(p, None);
+                            }
+                        }
+                        if any_changed {
+                            let rel = staging.commit(fc_len);
+                            let offset = (fc_start - self.address) as i32;
+                            out_spans[0] = (offset, rel, fc_len);
+                            uploaded_spans[0] = (offset, fc_len);
+                            span_count_out = 1;
+                            1
+                        } else {
+                            span_count_out = 0;
+                            0
+                        }
+                    },
+                );
+            } else {
+                let u_slice = &upload_cands[..upload_cands_len];
+                let u_first_p = u_slice[0].1;
+                let u_last_p = u_slice[upload_cands_len - 1].1;
+                let u_is_contiguous =
+                    u_last_p >= u_first_p && u_last_p - u_first_p + 1 == upload_cands_len;
+
+                self.renderer.set_buffer_data_cpu_sync_with(
+                    self.handle(),
+                    upload_cands_len,
+                    &mut |staging, out_spans| {
+                        let mut span_count = 0usize;
+                        let mut handle_page =
+                            |orig_idx: usize, p: usize, words_opt: Option<&[AtomicU64]>| {
+                                let page_base = self.address + (p as u64) * PAGE_SIZE;
+                                let page_len = (buf_end - page_base).min(PAGE_SIZE) as usize;
+                                let dst = staging.tail_mut(page_len);
+                                let (h_lo, _) = match words_opt {
+                                    Some(words) => copy_and_hash_128(words, dst),
+                                    None => self.copy_and_hash_guest(page_base, dst),
+                                };
+                                let tag = Self::pack_fast_hash_tag(h_lo, cur_bda_epoch);
+                                let bit = 1u32 << orig_idx;
+                                let prev_tag = prev_tags[orig_idx];
+                                if (force_upload_mask & bit) == 0
+                                    && Self::fast_hash_tag_matches(
+                                        prev_tag,
+                                        h_lo,
+                                        cur_bda_epoch,
+                                        may_have_bda_writes,
+                                    )
+                                {
+                                    unchanged_mask |= bit;
+                                    return;
+                                }
+                                let rel = staging.commit(page_len);
+                                new_tags[orig_idx] = tag;
+                                uploaded_mask |= bit;
+                                if (pages[p].load(Ordering::Relaxed)
+                                    & Self::VOLATILE_HASH_CLEARED_BIT)
+                                    == 0
+                                {
+                                    needs_vh_invalidate = true;
+                                    inv_start = inv_start.min(page_base);
+                                    inv_end = inv_end.max(page_base + page_len as u64);
+                                }
+                                let offset = (page_base - self.address) as i32;
+                                if span_count > 0 {
+                                    let last = &mut out_spans[span_count - 1];
+                                    if last.0 + last.2 as i32 == offset && last.1 + last.2 == rel {
+                                        last.2 += page_len;
+                                        return;
+                                    }
+                                }
+                                out_spans[span_count] = (offset, rel, page_len);
+                                span_count += 1;
+                            };
+
+                        let hoisted = if u_is_contiguous {
+                            let first_addr = self.address + (u_first_p as u64) * PAGE_SIZE;
+                            let last_end =
+                                (self.address + ((u_last_p + 1) as u64) * PAGE_SIZE).min(buf_end);
+                            let total_len = (last_end - first_addr) as usize;
+                            if (total_len & 7) == 0 {
+                                self.physical_memory
+                                    .with_backing_slice(first_addr, total_len, |all_words| {
+                                        for &(orig_idx, p) in u_slice {
+                                            let page_base = self.address + (p as u64) * PAGE_SIZE;
+                                            let page_len =
+                                                (buf_end - page_base).min(PAGE_SIZE) as usize;
+                                            let word_start =
+                                                (p - u_first_p) * (PAGE_SIZE as usize / 8);
+                                            let word_len = page_len >> 3;
+                                            handle_page(
+                                                orig_idx,
+                                                p,
+                                                Some(&all_words[word_start..word_start + word_len]),
+                                            );
+                                        }
+                                    })
+                                    .is_some()
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !hoisted {
+                            for &(orig_idx, p) in u_slice {
+                                handle_page(orig_idx, p, None);
+                            }
+                        }
+                        for (dst_span, &(offset, _, len)) in
+                            uploaded_spans.iter_mut().zip(&out_spans[..span_count])
+                        {
+                            *dst_span = (offset, len);
+                        }
+                        span_count_out = span_count;
+                        span_count
+                    },
+                );
+            }
+        }
         if span_count_out != 0 {
             if self.can_swap_backing
                 && !self.host_backed.load(Ordering::Relaxed)
@@ -7765,14 +8162,11 @@ impl Buffer {
             PAGES_UNCHANGED.fetch_add(skipped, Ordering::Relaxed);
         }
 
-        // Update per-page streaming streak (including unchanged `streak >= 2`
-        // pages that skipped committing an upload and must decay `3 -> 2 -> 0`):
-        // - `streak == 2` that changed promotes `2 -> 3` so subsequent frames
-        //   skip the wasted 1st pre-filter read.
-        // - `streak == 3` whose copied hash equals its prior `fast_hash_tag`
-        //   decays `3 -> 2`; a second consecutive unchanged check at `streak == 2`
-        //   decays `2 -> 0` so steady pages immediately re-enter the lock-free
-        //   `fast_hashes` pre-filter without touching `BatchStream`.
+        // Update per-page streaming streak:
+        // - `streak == 2` that changed promotes `2 -> 3`.
+        // - Any unchanged check (`streak == 2` or `3`) decays immediately to `0`
+        //   so steady pages return immediately to the lock-free `fast_hashes`
+        //   pre-filter without touching `BatchStream`.
         if (uploaded_mask | unchanged_mask) != 0 {
             for (idx, &p) in cand_slice.iter().enumerate() {
                 let bit = 1u32 << idx;
@@ -7784,7 +8178,7 @@ impl Buffer {
                 let cur_val = pages[p].load(Ordering::Relaxed);
                 let cur_streak = Self::volatile_page_streak(cur_val);
                 let next_streak = if was_unchanged {
-                    if cur_streak >= 3 { 2 } else { 0 }
+                    0
                 } else {
                     let tag = new_tags.get(idx).copied().unwrap_or(0);
                     let prev_tag = prev_tags.get(idx).copied().unwrap_or(0);
@@ -7904,8 +8298,42 @@ impl Buffer {
         }
         let fdg = self.force_dirty_gen.load(Ordering::Acquire);
         let gfdg = self.granular_fdg();
+        let bda_full_cover = self.is_bda_exposed() && size <= BDA_UBO_FULL_COVER_MAX_SIZE;
         let fallback = || {
-            self.synchronize_memory_exact(address, size);
+            let did_upload = self.synchronize_memory_inner(address, size, true, false);
+            if did_upload && bda_full_cover {
+                let req_mod = self.has_modified_ranges.load(Ordering::Acquire)
+                    && self.is_modified(address, size);
+                if !req_mod {
+                    let buf_end = self.end_address();
+                    let clamped_start = address.max(self.address);
+                    let clamped_end = address.saturating_add(size).min(buf_end);
+                    if clamped_end > clamped_start {
+                        let page_start = (clamped_start & !PAGE_MASK).max(self.address);
+                        let page_end =
+                            (clamped_end.saturating_add(PAGE_MASK) & !PAGE_MASK).min(buf_end);
+                        let multi_page = page_end.saturating_sub(page_start) > PAGE_SIZE;
+                        let sibling_mod = self.has_modified_ranges.load(Ordering::Acquire)
+                            && self.is_modified(page_start, page_end - page_start);
+                        if sibling_mod {
+                            let cov_len = (clamped_end - clamped_start) as usize;
+                            with_sync_bytes(
+                                &self.physical_memory,
+                                clamped_start,
+                                cov_len,
+                                |bytes| {
+                                    self.upload_copied(clamped_start, bytes, true);
+                                },
+                            );
+                        } else if multi_page {
+                            let cov_len = (page_end - page_start) as usize;
+                            with_sync_bytes(&self.physical_memory, page_start, cov_len, |bytes| {
+                                self.upload_copied(page_start, bytes, true);
+                            });
+                        }
+                    }
+                }
+            }
             if cur_cpu_gen != 0
                 && self.force_dirty_gen.load(Ordering::Acquire) == fdg
                 && self.granular_fdg() == gfdg
@@ -7913,7 +8341,7 @@ impl Buffer {
             {
                 self.mark_range_volatile_verified_for_cpu_gen(address, size, cur_cpu_gen);
             }
-            (true, false)
+            (did_upload, false)
         };
         if cur_cpu_gen == 0 || self.has_pending_virtual_writes_fast() {
             return fallback();
@@ -7968,7 +8396,7 @@ impl Buffer {
             };
             let (mut uploaded_any, findings) = if (self.address & PAGE_MASK) == 0 {
                 let ng_pages = std::slice::from_ref(&self.non_granular_verified_cpu_gen);
-                self.check_and_upload_volatile_ubo_pages(&[0], ng_pages, buf_end)
+                self.check_and_upload_volatile_ubo_pages(&[0], ng_pages, buf_end, None)
             } else {
                 let mut findings = PageFindings::default();
                 let (unchanged_pages, checked_pages) = self.load_region_hashed_inner(
@@ -8041,8 +8469,7 @@ impl Buffer {
         let sync_end = (self.address + ((last_page + 1) as u64) * PAGE_SIZE).min(buf_end);
         let sync_len = sync_end.saturating_sub(sync_start);
         if sync_len == 0
-            || (self.has_modified_ranges.load(Ordering::Acquire)
-                && self.is_modified(sync_start, sync_len))
+            || (self.has_modified_ranges.load(Ordering::Acquire) && self.is_modified(address, size))
         {
             return fallback();
         }
@@ -8180,6 +8607,17 @@ impl Buffer {
             return (inline_up, all_volatile);
         }
 
+        // Guard against clobbering a sibling GPU-modified sub-range on the same
+        // 4 KiB page before doing any full-4 KiB page check/upload.
+        if self.has_modified_ranges.load(Ordering::Acquire)
+            && self.is_modified(sync_start, sync_len)
+        {
+            return fallback();
+        }
+
+        let full_cover_pages =
+            (bda_full_cover && first_page < last_page).then_some((first_page, last_page));
+
         // Claim any overlapping inline dirty span whose pages are ALL covered
         // by `cand_slice ∪ check_slice` BEFORE reading guest RAM, so the
         // single-pass full-page upload carries the inline write in one upload
@@ -8223,6 +8661,7 @@ impl Buffer {
                 may_have_bda_writes,
                 claimed_pages,
                 has_unclaimed_inline,
+                full_cover_pages,
             );
             let mut uploaded = uploaded_mask != 0;
             if claimed_inline.is_some() {
@@ -8307,11 +8746,12 @@ impl Buffer {
                 may_have_bda_writes,
                 claimed_pages,
                 has_unclaimed_inline,
+                full_cover_pages,
             )
         };
         let streamed_any = uploaded_mask != 0;
         let (hashed_any, findings) =
-            self.check_and_upload_volatile_ubo_pages(check_slice, pages, buf_end);
+            self.check_and_upload_volatile_ubo_pages(check_slice, pages, buf_end, full_cover_pages);
         if claimed_inline.is_some() {
             self.release_claimed_inline_dirty(fdg);
         }
@@ -8922,9 +9362,10 @@ impl Buffer {
     }
 
     /// Resolves the slice of spans to arm for an incremental or full pass on a
-    /// pure GPU-only granular buffer (`!is_active_guest_readback &&
-    /// !had_guest_shared_page_wait && !is_written_beside_gpu_data &&
-    /// !has_volatile_pages`):
+    /// non-readback granular buffer (`!is_active_guest_readback &&
+    /// !had_guest_shared_page_wait && !is_written_beside_gpu_data`);
+    /// [`Self::extend_arm_ahead_span`] and `extend_clean_arm_ahead_bounds`
+    /// stop strictly before any dirty, volatile, or unmapped page:
     /// - On arm #1 with `spans.len() >= 2` (and total `< 16 KiB`), bridges
     ///   clean sibling gaps strictly within `[spans.first..spans.last]`.
     /// - On arm #1 with total `>= 16 KiB` or once
@@ -8958,8 +9399,7 @@ impl Buffer {
             && self.arm_ahead_bytes() != 0
             && !self.is_active_guest_readback()
             && !self.had_guest_shared_page_wait.load(Ordering::Acquire)
-            && !self.is_written_beside_gpu_data()
-            && !self.has_volatile_pages();
+            && !self.is_written_beside_gpu_data();
         if !pure_gpu_only {
             return ArmedSpans::Borrowed(spans);
         }
@@ -9653,43 +10093,48 @@ impl Buffer {
 
     /// With `read_ahead`, up to [`SYNC_READ_AHEAD_PAGES`] dirty pages following the
     /// range are uploaded along with it.
+    ///
+    /// Returns `true` if any bytes were actually uploaded to the host buffer.
     fn synchronize_memory_inner(
         &self,
         address: u64,
         size: u64,
         honor_bda_epoch: bool,
         read_ahead: bool,
-    ) {
+    ) -> bool {
         let fdg = self.force_dirty_gen.load(Ordering::Acquire);
         let ctx_seq = self.context.sequence_number();
         let any_loaded = std::cell::Cell::new(false);
-        let _ = self.load_modified(honor_bda_epoch, |region_modified| {
-            let tracked = |addr: u64, sz: u64, was_volatile: bool| {
-                any_loaded.set(true);
-                region_modified(addr, sz, was_volatile);
-            };
-            if let Some(ref granular) = self.memory_tracking_granular {
-                let query = if read_ahead {
-                    MultiRegionHandle::query_modified_seq_with_volatility
-                } else {
-                    MultiRegionHandle::query_modified_seq_with_volatility_exact
+        let uploaded_any = std::cell::Cell::new(false);
+        let _ =
+            self.load_modified_with_prehash_tracked(honor_bda_epoch, Some(&uploaded_any), |load| {
+                let tracked = |addr: u64, sz: u64, was_volatile: bool| {
+                    any_loaded.set(true);
+                    load(addr, sz, was_volatile, None);
                 };
-                query(granular, address, size, &tracked, ctx_seq);
-            } else if let Some(ref tracking) = self.memory_tracking {
-                if let Some(was_volatile) =
-                    self.take_ungranular_dirty(tracking, ctx_seq, |consecutive_check| {
-                        tracking.reprotect_with_check(false, consecutive_check);
-                    })
-                {
-                    tracked(self.address, self.size(), was_volatile);
+                if let Some(ref granular) = self.memory_tracking_granular {
+                    let query = if read_ahead {
+                        MultiRegionHandle::query_modified_seq_with_volatility
+                    } else {
+                        MultiRegionHandle::query_modified_seq_with_volatility_exact
+                    };
+                    query(granular, address, size, &tracked, ctx_seq);
+                } else if let Some(ref tracking) = self.memory_tracking {
+                    if let Some(was_volatile) =
+                        self.take_ungranular_dirty(tracking, ctx_seq, |consecutive_check| {
+                            tracking.reprotect_with_check(false, consecutive_check);
+                        })
+                    {
+                        tracked(self.address, self.size(), was_volatile);
+                    }
                 }
-            }
-        });
+            });
         if any_loaded.get() {
             self.whole_clean_probe_seq
                 .store(i32::MIN, Ordering::Release);
         }
-        let _ = self.sync_inline_dirty_with_fdg(address, size, fdg);
+        let (inline_up, _) = self.sync_inline_dirty_with_fdg(address, size, fdg);
+        uploaded_any.get() || inline_up
     }
 
     /// Consumes the dirty flag of a buffer that is tracked as a whole by calling
@@ -9744,6 +10189,15 @@ impl Buffer {
         honor_bda_epoch: bool,
         find: impl FnOnce(&dyn Fn(u64, u64, bool, Option<PrehashedRun<'a>>)),
     ) -> PageFindings {
+        self.load_modified_collect_findings_tracked(honor_bda_epoch, None, find)
+    }
+
+    fn load_modified_collect_findings_tracked<'a>(
+        &self,
+        honor_bda_epoch: bool,
+        uploaded_any: Option<&std::cell::Cell<bool>>,
+        find: impl FnOnce(&dyn Fn(u64, u64, bool, Option<PrehashedRun<'a>>)),
+    ) -> PageFindings {
         let findings = std::cell::RefCell::new(PageFindings::default());
         let region_modified =
             |m_addr: u64, m_size: u64, was_volatile: bool, prehashed: Option<PrehashedRun<'a>>| {
@@ -9754,7 +10208,7 @@ impl Buffer {
                 };
                 if was_volatile {
                     let load_volatile = |addr: u64, sz: u64, cpu_sync: bool| {
-                        self.load_region_hashed_inner(
+                        let (unchanged, checked) = self.load_region_hashed_inner(
                             addr,
                             sz,
                             honor_bda_epoch,
@@ -9763,17 +10217,23 @@ impl Buffer {
                             prehashed,
                             &mut findings.borrow_mut(),
                         );
+                        if let Some(flag) = uploaded_any.filter(|_| unchanged < checked) {
+                            flag.set(true);
+                        }
                     };
                     self.region_modified_inner(m_addr, m_size, ranges, &load_volatile);
                 } else {
                     let load_direct = |addr: u64, sz: u64, cpu_sync: bool| {
-                        self.load_region_tracked(
+                        let did_up = self.load_region_tracked(
                             addr,
                             sz,
                             cpu_sync,
                             prehashed,
                             &mut findings.borrow_mut(),
                         );
+                        if let Some(flag) = uploaded_any.filter(|_| did_up) {
+                            flag.set(true);
+                        }
                     };
                     self.region_modified_inner(m_addr, m_size, ranges, &load_direct);
                 }
@@ -9788,7 +10248,17 @@ impl Buffer {
         honor_bda_epoch: bool,
         find: impl FnOnce(&dyn Fn(u64, u64, bool, Option<PrehashedRun<'a>>)),
     ) -> bool {
-        let findings = self.load_modified_collect_findings(honor_bda_epoch, find);
+        self.load_modified_with_prehash_tracked(honor_bda_epoch, None, find)
+    }
+
+    fn load_modified_with_prehash_tracked<'a>(
+        &self,
+        honor_bda_epoch: bool,
+        uploaded_any: Option<&std::cell::Cell<bool>>,
+        find: impl FnOnce(&dyn Fn(u64, u64, bool, Option<PrehashedRun<'a>>)),
+    ) -> bool {
+        let findings =
+            self.load_modified_collect_findings_tracked(honor_bda_epoch, uploaded_any, find);
         let any_demoted = !findings.settled.is_empty() || !findings.rewritten.is_empty();
         if !findings.is_empty() {
             self.apply_findings(findings, &|m_addr, m_size| {
@@ -9799,7 +10269,7 @@ impl Buffer {
                 };
                 let load_volatile = |addr: u64, sz: u64, cpu_sync: bool| {
                     let mut ignored = PageFindings::default();
-                    self.load_region_hashed_inner(
+                    let (unchanged, checked) = self.load_region_hashed_inner(
                         addr,
                         sz,
                         honor_bda_epoch,
@@ -9808,6 +10278,9 @@ impl Buffer {
                         None,
                         &mut ignored,
                     );
+                    if let Some(flag) = uploaded_any.filter(|_| unchanged < checked) {
+                        flag.set(true);
+                    }
                 };
                 self.region_modified_inner(m_addr, m_size, ranges, &load_volatile);
             });
@@ -10211,6 +10684,8 @@ impl Buffer {
 
     /// Upload a guest region that write tracking reported dirty, skipping
     /// unchanged pages while that pays off for this buffer.
+    ///
+    /// Returns `true` if any bytes were uploaded.
     fn load_region_tracked(
         &self,
         m_address: u64,
@@ -10218,7 +10693,7 @@ impl Buffer {
         cpu_sync: bool,
         prehashed: Option<PrehashedRun<'_>>,
         findings: &mut PageFindings,
-    ) {
+    ) -> bool {
         // Shaders may write to an exposed buffer unnoticed, so it matters whether the
         // guest keeps writing the same to a page, see `PageFindings::rewritten`.
         // Compared to the fault that led here, finding out costs next to nothing.
@@ -10233,7 +10708,7 @@ impl Buffer {
             if !self.try_upload_precopied_raw(m_address, m_size, cpu_sync, prehashed) {
                 self.load_region(m_address, m_size, cpu_sync);
             }
-            return;
+            return m_size > 0;
         }
         // Unlike volatile pages, these were written for certain. If the guest wrote
         // the same as before, e.g. to reset a counter, that has to replace what a
@@ -10244,6 +10719,7 @@ impl Buffer {
         if !is_exposed {
             self.upload_dedup.record(unchanged, pages);
         }
+        unchanged < pages
     }
 
     /// Uploads a large unhashed non-volatile run directly from a pre-copied
@@ -11559,7 +12035,12 @@ impl Buffer {
             widen_span(&mut self.far_dirty.lock(), m_address, end);
             self.force_tracking_dirty(m_address, m_size);
             if self.is_bda_exposed() {
-                widen_span(&mut self.bda_tracked_dirty.lock(), m_address, end);
+                self.bda_tracked_dirty.lock().insert_clamped(
+                    m_address,
+                    end,
+                    self.address,
+                    self.end_address(),
+                );
                 self.has_bda_tracked_dirty.store(true, Ordering::Release);
             }
         } else {
@@ -18455,7 +18936,7 @@ pub(crate) mod tests {
             for _ in 0..3 {
                 assert_eq!(queue.tracked_len(), 0);
                 assert!(!queue.has_pending());
-                assert_eq!(*f.buf.bda_tracked_dirty.lock(), None);
+                assert!(f.buf.bda_tracked_dirty.lock().is_empty());
                 assert_eq!(search(), 0);
             }
 
@@ -18492,14 +18973,16 @@ pub(crate) mod tests {
             let queue = Arc::new(BdaDirtyQueue::default());
             f.guest_write(0x1004, &[0x55]);
             assert!(f.buf.expose_to_bda(&queue));
-            let all = Some((0x1000, 0x1000 + size));
-            assert_eq!(*f.buf.bda_tracked_dirty.lock(), all);
+            assert_eq!(
+                f.buf.bda_tracked_dirty.lock().as_slice(),
+                &[(0x1000, 0x1000 + size)]
+            );
 
             f.next_sequence();
             let sync_tracked = |_: &Buffer| queue.sync_tracked(f.ctx.sequence_number());
             assert_eq!(f.uploads(sync_tracked), 1);
             assert_eq!(f.host_data(4, 1), [0x55]);
-            assert_eq!(*f.buf.bda_tracked_dirty.lock(), None);
+            assert!(f.buf.bda_tracked_dirty.lock().is_empty());
 
             // Another look at the pages would find this one.
             f.guest_write(0x1004, &[0x66]);
@@ -21166,7 +21649,7 @@ pub(crate) mod tests {
             (true, true)
         );
         // Unchanged `streak == 3` page at `cpu_gen = 10` matches `volatile_fast_hashes`,
-        // skips blind uploading completely (zero uploads), and decays `3 -> 2`.
+        // skips blind uploading completely (zero uploads), and decays `3 -> 0`.
         assert_eq!(
             f.uploads(|buf| {
                 assert_eq!(
@@ -21177,7 +21660,7 @@ pub(crate) mod tests {
             0
         );
         // Mutating page 0 at `cpu_gen = 11` mismatches fast hash, streams full page 0,
-        // and promotes `2 -> 3`.
+        // and advances `0 -> 1`.
         f.phys.write_untracked(0x1000, &[0x33; 16]);
         assert_eq!(
             f.uploads(|buf| {
@@ -21191,7 +21674,7 @@ pub(crate) mod tests {
         let pages = f.buf.volatile_page_verified_cpu_gen.get().unwrap();
         assert_eq!(
             Buffer::volatile_page_streak(pages[0].load(Ordering::Acquire)),
-            3
+            1
         );
         assert!(
             f.buf
@@ -21219,7 +21702,7 @@ pub(crate) mod tests {
         // `cur_cpu_gen` and `streak` stay preserved on page 0.
         let packed0 = pages[0].load(Ordering::Acquire);
         assert_eq!(packed0 & !Buffer::VOLATILE_META_MASK, 11);
-        assert_eq!(Buffer::volatile_page_streak(packed0), 3);
+        assert_eq!(Buffer::volatile_page_streak(packed0), 1);
 
         let fdg_after = f.buf.force_dirty_gen();
         f.bytes_read.store(0, Ordering::Relaxed);
@@ -21463,58 +21946,13 @@ pub(crate) mod tests {
         );
 
         // Steady (unchanged) page at `streak == 3` skips committing the staging
-        // upload (`uploads == 0`, returns `(false, true)`) and decays `streak` 3 -> 2.
+        // upload (`uploads == 0`, returns `(false, true)`) and immediately decays
+        // `streak` 3 -> 0 so subsequent unchanged checks stay on the zero-lock
+        // `fast_hashes` pre-filter without touching `BatchStream`.
         assert_eq!(
             f.uploads(|buf| {
                 assert_eq!(
                     buf.synchronize_volatile_ubo_exact(0x1000, 0x1000, 5),
-                    (false, true)
-                );
-            }),
-            0
-        );
-        assert_eq!(
-            Buffer::volatile_page_streak(pages[0].load(Ordering::Acquire)),
-            2
-        );
-
-        // Mutation right after `3 -> 2` promotes back `2 -> 3` immediately.
-        f.phys.write_untracked(0x1000, &[0x55; 16]);
-        assert_eq!(
-            f.uploads(|buf| {
-                assert_eq!(
-                    buf.synchronize_volatile_ubo_exact(0x1000, 0x1000, 6),
-                    (true, true)
-                );
-            }),
-            1
-        );
-        assert_eq!(f.host_data(0, 4), [0x55; 4]);
-        assert_eq!(
-            Buffer::volatile_page_streak(pages[0].load(Ordering::Acquire)),
-            3
-        );
-
-        // Two consecutive unchanged checks decay `3 -> 2 -> 0` so steady pages
-        // immediately re-enter the lock-free `fast_hashes` pre-filter without
-        // locking `BatchStream`.
-        assert_eq!(
-            f.uploads(|buf| {
-                assert_eq!(
-                    buf.synchronize_volatile_ubo_exact(0x1000, 0x1000, 7),
-                    (false, true)
-                );
-            }),
-            0
-        );
-        assert_eq!(
-            Buffer::volatile_page_streak(pages[0].load(Ordering::Acquire)),
-            2
-        );
-        assert_eq!(
-            f.uploads(|buf| {
-                assert_eq!(
-                    buf.synchronize_volatile_ubo_exact(0x1000, 0x1000, 8),
                     (false, true)
                 );
             }),
@@ -21531,7 +21969,57 @@ pub(crate) mod tests {
         assert_eq!(
             f.uploads(|buf| {
                 assert_eq!(
-                    buf.synchronize_volatile_ubo_exact(0x1000, 0x1000, 9),
+                    buf.synchronize_volatile_ubo_exact(0x1000, 0x1000, 6),
+                    (false, true)
+                );
+            }),
+            0
+        );
+        assert_eq!(
+            f.buf.volatile_page_hashes.lock().history[0].unchanged_checks,
+            vh_checks_before
+        );
+
+        // Re-mutating promotes `0 -> 1 -> 2 -> 3` again cleanly.
+        for (cpu_gen, byte, expected_streak) in [(7, 0x55u8, 1), (8, 0x66u8, 2), (9, 0x77u8, 3)] {
+            f.phys.write_untracked(0x1000, &[byte; 16]);
+            assert_eq!(
+                f.uploads(|buf| {
+                    assert_eq!(
+                        buf.synchronize_volatile_ubo_exact(0x1000, 0x1000, cpu_gen),
+                        (true, true)
+                    );
+                }),
+                1
+            );
+            assert_eq!(f.host_data(0, 4), [byte; 4]);
+            assert_eq!(
+                Buffer::volatile_page_streak(pages[0].load(Ordering::Acquire)),
+                expected_streak
+            );
+        }
+
+        // Unchanged check at `streak == 3` decays immediately `3 -> 0` in 1 step.
+        assert_eq!(
+            f.uploads(|buf| {
+                assert_eq!(
+                    buf.synchronize_volatile_ubo_exact(0x1000, 0x1000, 10),
+                    (false, true)
+                );
+            }),
+            0
+        );
+        assert_eq!(
+            Buffer::volatile_page_streak(pages[0].load(Ordering::Acquire)),
+            0
+        );
+
+        // Follow-up unchanged check at `streak == 0` stays on zero-lock pre-filter.
+        let vh_checks_before = f.buf.volatile_page_hashes.lock().history[0].unchanged_checks;
+        assert_eq!(
+            f.uploads(|buf| {
+                assert_eq!(
+                    buf.synchronize_volatile_ubo_exact(0x1000, 0x1000, 11),
                     (false, true)
                 );
             }),
@@ -21549,17 +22037,17 @@ pub(crate) mod tests {
         // Single mutation promotes `0 -> 1`; next unchanged check at `streak == 1`
         // ALSO hits the lock-free `fast_hashes` pre-filter and resets `1 -> 0`
         // without locking `volatile_page_hashes`.
-        f.phys.write_untracked(0x1000, &[0x66; 16]);
+        f.phys.write_untracked(0x1000, &[0x88; 16]);
         assert_eq!(
             f.uploads(|buf| {
                 assert_eq!(
-                    buf.synchronize_volatile_ubo_exact(0x1000, 0x1000, 10),
+                    buf.synchronize_volatile_ubo_exact(0x1000, 0x1000, 12),
                     (true, true)
                 );
             }),
             1
         );
-        assert_eq!(f.host_data(0, 4), [0x66; 4]);
+        assert_eq!(f.host_data(0, 4), [0x88; 4]);
         assert_eq!(
             Buffer::volatile_page_streak(pages[0].load(Ordering::Acquire)),
             1
@@ -21568,7 +22056,7 @@ pub(crate) mod tests {
         assert_eq!(
             f.uploads(|buf| {
                 assert_eq!(
-                    buf.synchronize_volatile_ubo_exact(0x1000, 0x1000, 11),
+                    buf.synchronize_volatile_ubo_exact(0x1000, 0x1000, 13),
                     (false, true)
                 );
             }),
@@ -21650,9 +22138,10 @@ pub(crate) mod tests {
 
     #[test]
     fn bda_parallel_finish_gpu_written_non_overlapping_cleared_and_excludes_overlap() {
-        // 72 volatile pages (>= BDA_PARALLEL_FINISH_MIN_PAGES = 64) in a single
-        // GPU-written pool buffer (sticky `has_modified_ranges == true`).
-        let pages = 72u64;
+        // 136 volatile pages (>= BDA_PARALLEL_FINISH_SMALL_HOST_MIN_PAGES = 128)
+        // in a single GPU-written pool buffer (sticky `has_modified_ranges == true`)
+        // so both standard and `<= 4`-core hosts exercise the parallel finish path.
+        let pages = 136u64;
         let f = HashedFixture::volatile(pages * PAGE_SIZE);
         f.has_backing.store(true, Ordering::Relaxed);
         let queue = f.expose();
@@ -21737,7 +22226,7 @@ pub(crate) mod tests {
         );
 
         // 4) Once modified ranges are cleared (`is_empty_fast() == true`, sticky
-        //    `has_modified_ranges` still `true`), a single 72-page buffer in
+        //    `has_modified_ranges` still `true`), a single 136-page buffer in
         //    read-only hash mode (`volatile_changes_likely == false`) takes the
         //    parallel finish path and submits zero-copy via `set_buffer_data_batch_cpu_sync_owned`.
         let ranges = f.buf.modified_ranges.get().expect("range list exists");
@@ -21975,7 +22464,7 @@ pub(crate) mod tests {
         vbuf.add_physical_dependency(Arc::clone(&f.buf), 0x1000, 0x100, 0x400);
         assert!(f.buf.has_virtual_deps());
 
-        // Prime page 0 (`0x1000`) to `streak == 3` and page 2 (`0x3000`) to `streak == 2`.
+        // Prime page 0 (`0x1000`) and page 2 (`0x3000`) to `streak == 2`.
         f.phys.write_untracked(0x1000, &[0x11; 16]);
         f.phys.write_untracked(0x3000, &[0xA1; 16]);
         assert_eq!(
@@ -21996,24 +22485,43 @@ pub(crate) mod tests {
             f.buf.synchronize_volatile_ubo_exact(0x3000, 0x1000, 2),
             (true, true)
         );
-        f.phys.write_untracked(0x1000, &[0x2B; 16]);
-        assert_eq!(
-            f.buf.synchronize_volatile_ubo_exact(0x1000, 0x1000, 3),
-            (true, true)
-        );
         let pages = f.buf.volatile_page_verified_cpu_gen.get().unwrap();
         assert_eq!(
             Buffer::volatile_page_streak(pages[0].load(Ordering::Acquire)),
-            3
+            2
         );
         assert_eq!(
             Buffer::volatile_page_streak(pages[2].load(Ordering::Acquire)),
             2
         );
 
-        // Unchanged page 0 at `streak == 3` goes straight through single-pass
-        // streaming without committing (`uploads == 0`, zero virtual copy) and
-        // decays `3 -> 2`.
+        // Mutating page 0 at `streak == 2` streams directly via
+        // `set_buffer_data_cpu_sync_with` (`uploads == 1`), advances `2 -> 3`,
+        // AND notifies `vbuf` at `virt_off = 0x100` via `copy_buffer`.
+        f.renderer.copy_log.lock().unwrap().clear();
+        f.phys.write_untracked(0x1000, &[0x33; 16]);
+        assert_eq!(
+            f.uploads(|buf| {
+                assert_eq!(
+                    buf.synchronize_volatile_ubo_exact(0x1000, 0x1000, 3),
+                    (true, true)
+                );
+            }),
+            1
+        );
+        assert_eq!(
+            Buffer::volatile_page_streak(pages[0].load(Ordering::Acquire)),
+            3
+        );
+        assert_eq!(f.host_data(0, 16), [0x33; 16]);
+        assert_eq!(
+            f.renderer.get_buffer_data(vbuf.handle(), 0x100, 16),
+            [0x33; 16]
+        );
+        assert_eq!(f.renderer.copy_log.lock().unwrap().len(), 1);
+
+        // Unchanged page 0 at `streak == 3` skips committing via lock-free
+        // pre-check (`uploads == 0`, zero virtual copy) and decays `3 -> 0`.
         f.renderer.copy_log.lock().unwrap().clear();
         assert_eq!(
             f.uploads(|buf| {
@@ -22027,27 +22535,8 @@ pub(crate) mod tests {
         assert_eq!(f.renderer.copy_log.lock().unwrap().len(), 0);
         assert_eq!(
             Buffer::volatile_page_streak(pages[0].load(Ordering::Acquire)),
-            2
+            0
         );
-
-        // Mutating page 0 at `streak == 2` streams directly via
-        // `set_buffer_data_cpu_sync_with` AND notifies `vbuf` at `virt_off = 0x100`.
-        f.phys.write_untracked(0x1000, &[0x33; 16]);
-        assert_eq!(
-            f.uploads(|buf| {
-                assert_eq!(
-                    buf.synchronize_volatile_ubo_exact(0x1000, 0x1000, 5),
-                    (true, true)
-                );
-            }),
-            1
-        );
-        assert_eq!(f.host_data(0, 16), [0x33; 16]);
-        assert_eq!(
-            f.renderer.get_buffer_data(vbuf.handle(), 0x100, 16),
-            [0x33; 16]
-        );
-        assert_eq!(f.renderer.copy_log.lock().unwrap().len(), 1);
 
         // Mutating disjoint page 2 (`0x3000`, outside `vbuf`) uploads with ZERO
         // virtual-dependency copies.
@@ -22204,6 +22693,232 @@ pub(crate) mod tests {
             (81..=90).all(|p| desc.is_armed(p)),
             "descending scratch writer must arm clean pages backward up to blocker"
         );
+    }
+
+    #[test]
+    fn bda_tracked_dirty_multi_span_preserves_disjoint_spans_and_coalesces_drain() {
+        // 1) Unit check of `BdaTrackedDirtySpans`: disjoint spans stay separate
+        //    up to 8, adjacent/overlapping spans merge, and >8 collapses to bbox.
+        let buf_start = 0x1000u64;
+        let buf_end = buf_start + 32 * PAGE_SIZE;
+        let mut spans = BdaTrackedDirtySpans::default();
+        for i in 0..8u64 {
+            let p = buf_start + (i * 3) * PAGE_SIZE;
+            spans.insert_clamped(p + 0x10, p + 0x20, buf_start, buf_end);
+        }
+        assert_eq!(spans.as_slice().len(), 8);
+        assert_eq!(spans.as_slice()[0], (buf_start, buf_start + PAGE_SIZE));
+        assert_eq!(
+            spans.as_slice()[7],
+            (buf_start + 21 * PAGE_SIZE, buf_start + 22 * PAGE_SIZE)
+        );
+        // Adjacent span merges with span[0] without increasing count or collapsing.
+        spans.insert_clamped(
+            buf_start + PAGE_SIZE + 4,
+            buf_start + PAGE_SIZE + 8,
+            buf_start,
+            buf_end,
+        );
+        assert_eq!(spans.as_slice().len(), 8);
+        assert_eq!(spans.as_slice()[0], (buf_start, buf_start + 2 * PAGE_SIZE));
+        // 9th disjoint span overflows -> collapses cleanly to bounding box.
+        let ninth = buf_start + 28 * PAGE_SIZE;
+        spans.insert_clamped(ninth + 4, ninth + 8, buf_start, buf_end);
+        assert_eq!(spans.as_slice(), &[(buf_start, buf_start + 29 * PAGE_SIZE)]);
+
+        // 2) End-to-end on a 16-page BDA-exposed buffer: inline write on page 0
+        //    + two far-dirty writes on page 4 and page 12 must record disjoint
+        //    tracked spans without widening across clean pages 5..12.
+        let f = HashedFixture::new(16 * PAGE_SIZE, 1);
+        let queue = Arc::new(BdaDirtyQueue::default());
+        assert!(f.buf.expose_to_bda(&queue));
+        f.phys.write_untracked(0x1004, &[0xA0; 4]);
+        f.buf.force_dirty(0x1004, 4);
+        f.phys
+            .write_untracked(0x1000 + 4 * PAGE_SIZE + 8, &[0xA4; 4]);
+        f.buf.force_dirty(0x1000 + 4 * PAGE_SIZE + 8, 4);
+        f.phys
+            .write_untracked(0x1000 + 12 * PAGE_SIZE + 8, &[0xAC; 4]);
+        f.buf.force_dirty(0x1000 + 12 * PAGE_SIZE + 8, 4);
+        assert_eq!(
+            f.buf.bda_tracked_dirty.lock().as_slice(),
+            &[
+                (0x1000 + 4 * PAGE_SIZE, 0x1000 + 5 * PAGE_SIZE),
+                (0x1000 + 12 * PAGE_SIZE, 0x1000 + 13 * PAGE_SIZE),
+            ],
+            "disjoint far-dirty BDA spans must not widen across unrelated clean pages"
+        );
+        // Dirty page 8 via raw guest RAM only (not force_dirty'd and not tracked);
+        // draining must sync ONLY the disjoint spans + inline page 0 without
+        // scanning unrelated page 8.
+        f.next_sequence();
+        queue.drain();
+        assert!(f.buf.bda_tracked_dirty.lock().is_empty());
+        assert_eq!(f.host_data(4, 4), [0xA0; 4]);
+        assert_eq!(f.host_data((4 * PAGE_SIZE + 8) as i32, 4), [0xA4; 4]);
+        assert_eq!(f.host_data((12 * PAGE_SIZE + 8) as i32, 4), [0xAC; 4]);
+
+        // 3) Coalesced `BdaDirtyQueue::drain()` with >= 2 buffers having tracked
+        //    dirty spans uploads both cleanly via a shared `ReprotectBatch`.
+        let f2 = HashedFixture::new(8 * PAGE_SIZE, 2);
+        assert!(f2.buf.expose_to_bda(&queue));
+        f.phys.write_untracked(0x1008, &[0xB0; 4]);
+        f.buf.force_dirty(0x1008, 4);
+        f.phys.write_untracked(0x1000 + 6 * PAGE_SIZE, &[0xB6; 4]);
+        f.buf.force_dirty(0x1000 + 6 * PAGE_SIZE, 4);
+        f2.phys.write_untracked(0x1008, &[0xC0; 4]);
+        f2.buf.force_dirty(0x1008, 4);
+        f2.phys.write_untracked(0x1000 + 5 * PAGE_SIZE, &[0xC5; 4]);
+        f2.buf.force_dirty(0x1000 + 5 * PAGE_SIZE, 4);
+        f.next_sequence();
+        f2.next_sequence();
+        queue.drain();
+        assert_eq!(f.host_data((6 * PAGE_SIZE) as i32, 4), [0xB6; 4]);
+        assert_eq!(f2.host_data((5 * PAGE_SIZE) as i32, 4), [0xC5; 4]);
+    }
+
+    #[test]
+    fn resolve_arm_ahead_spans_arms_clean_pages_in_mixed_arena_and_stops_before_volatile() {
+        let f = DeviceBackedFixture::new(32 * PAGE_SIZE);
+        f.buf.synchronize_memory(0x1000, 32 * PAGE_SIZE);
+
+        // Promote page 10 to volatile while leaving all other pages clean.
+        let vol_addr = 0x1000 + 10 * PAGE_SIZE;
+        for step in 1..=8u8 {
+            f.guest_write(vol_addr, &[step; 8]);
+            f.ctx.sequence_number.fetch_add(1, Ordering::Relaxed);
+            f.buf.synchronize_memory(vol_addr, PAGE_SIZE);
+        }
+        assert!(
+            f.buf.has_volatile_pages(),
+            "arena must contain a volatile page to exercise mixed-arena arm-ahead"
+        );
+        let granular = f.buf.memory_tracking_granular.as_ref().unwrap();
+        assert!(granular.handles()[10].is_volatile());
+
+        // Arm #1 with multi-span GPU writes on pages 2, 6, and 15 MUST bridge
+        // clean sibling gap 3..6 even though page 10 is volatile, while NEVER
+        // arming volatile page 10.
+        f.record_gpu_write(0x1000 + 2 * PAGE_SIZE, 0x100, 1);
+        f.record_gpu_write(0x1000 + 6 * PAGE_SIZE, 0x100, 2);
+        f.record_gpu_write(0x1000 + 15 * PAGE_SIZE, 0x100, 3);
+        f.ctx.run_sync_actions();
+        assert!(
+            (2..=6).all(|p| f.is_armed(p)),
+            "clean sibling gap 3..6 must be bridged in a mixed volatile arena"
+        );
+        assert!(
+            !f.is_armed(10),
+            "volatile page 10 must NEVER be armed ahead"
+        );
+        assert!(f.is_armed(15));
+
+        // Arm #2 at page 7 qualifies for forward arm-ahead: clean pages 8..=9
+        // are armed ahead, stopping strictly before volatile page 10.
+        f.record_gpu_write(0x1000 + 7 * PAGE_SIZE, 0x100, 4);
+        f.ctx.run_sync_actions();
+        assert!(
+            (7..=9).all(|p| f.is_armed(p)),
+            "forward arm-ahead must arm clean pages 8..=9 in mixed arena"
+        );
+        assert!(
+            !f.is_armed(10),
+            "forward arm-ahead must stop strictly before volatile page 10"
+        );
+    }
+
+    #[test]
+    fn synchronize_volatile_ubo_exact_range_is_modified_and_bda_full_cover() {
+        // 1) F2.3: exact-range `is_modified` + `fallback` returning `did_upload = false`
+        //    when bytes are unchanged, while preserving sibling GPU-modified bytes.
+        let f = HashedFixture::volatile(0x2000);
+        f.has_backing.store(true, Ordering::Relaxed);
+        f.ctx.frame_number.store(2, Ordering::Relaxed);
+        // Seed initial hash on page 0.
+        f.phys.write_untracked(0x1000, &[0x11; 16]);
+        assert_eq!(
+            f.buf.synchronize_volatile_ubo_exact(0x1000, PAGE_SIZE, 1),
+            (true, true)
+        );
+        // Record a GPU write on the tail of page 0 `[0x1E00, 0x2000)` (clears
+        // `verified_cpu_gen` on page 0).
+        f.renderer
+            .set_buffer_data(f.buf.handle(), 0xE00, &[0xEE; 0x200]);
+        f.buf.signal_modified(0x1E00, 0x200, BufferStage::Compute);
+        // First bind of disjoint sub-range `[0x1000, 0x1100)` after GPU write:
+        // fallback runs `exclude_modified_regions` on `[0x1000, 0x1E00)` (seeding
+        // the `0xE00`-byte hash while preserving GPU bytes at `0x1E00..0x2000`),
+        // and stamps `cpu_gen = 2`.
+        f.next_sequence();
+        assert_eq!(
+            f.buf.synchronize_volatile_ubo_exact(0x1000, 0x100, 2),
+            (true, false)
+        );
+        assert_eq!(f.host_data(0xE00, 0x200), [0xEE; 0x200]);
+        // Repeat bind at the same `cpu_gen = 2` hits the fast path (exact
+        // `is_modified(0x1000, 0x100)` is false, `pages[0]` already stamped at 2).
+        assert_eq!(
+            f.uploads(|buf| {
+                assert_eq!(
+                    buf.synchronize_volatile_ubo_exact(0x1000, 0x100, 2),
+                    (false, true)
+                );
+            }),
+            0
+        );
+        // Next sequence + `cpu_gen = 3` with UNCHANGED guest bytes: fallback checks
+        // `[0x1000, 0x1E00)` against the stored `0xE00`-byte hash, uploads 0 bytes,
+        // and returns `did_upload == false`!
+        f.next_sequence();
+        assert_eq!(
+            f.uploads(|buf| {
+                assert_eq!(
+                    buf.synchronize_volatile_ubo_exact(0x1000, 0x100, 3),
+                    (false, false)
+                );
+            }),
+            0
+        );
+        assert_eq!(f.host_data(0xE00, 0x200), [0xEE; 0x200]);
+
+        // 2) F6.1: multi-page UBO (`sync_sz = 0x2000 <= 16_384`) on a `bda_exposed`
+        //    buffer uploads ONE contiguous full-cover span covering `[0x1000, 0x3000)`
+        //    even when only page 1 changed!
+        let bda = HashedFixture::volatile(0x2000);
+        bda.has_backing.store(true, Ordering::Relaxed);
+        bda.ctx.frame_number.store(2, Ordering::Relaxed);
+        let queue = Arc::new(BdaDirtyQueue::default());
+        assert!(bda.buf.expose_to_bda(&queue));
+        // Seed both pages (streak 0 -> 1 -> 2).
+        bda.phys.write_untracked(0x1000, &[0x11; 16]);
+        bda.phys.write_untracked(0x2000, &[0x21; 16]);
+        assert_eq!(
+            bda.buf.synchronize_volatile_ubo_exact(0x1000, 0x2000, 1),
+            (true, true)
+        );
+        bda.phys.write_untracked(0x1000, &[0x12; 16]);
+        bda.phys.write_untracked(0x2000, &[0x22; 16]);
+        assert_eq!(
+            bda.buf.synchronize_volatile_ubo_exact(0x1000, 0x2000, 2),
+            (true, true)
+        );
+        // Mutate ONLY page 1 (`0x2000`) while page 0 (`0x1000`) is unchanged;
+        // overwrite host page 0 with a sentinel to prove full-cover upload
+        // refreshes BOTH pages in ONE contiguous `set_buffer_data_cpu_sync` call.
+        bda.renderer
+            .set_buffer_data(bda.buf.handle(), 0, &[0xAA; 16]);
+        bda.phys.write_untracked(0x2000, &[0x23; 16]);
+        assert_eq!(
+            bda.uploads(|buf| {
+                assert_eq!(
+                    buf.synchronize_volatile_ubo_exact(0x1000, 0x2000, 3),
+                    (true, true)
+                );
+            }),
+            1
+        );
+        assert_eq!(bda.host_data(0, 16), [0x12; 16]);
+        assert_eq!(bda.host_data(PAGE_SIZE as i32, 16), [0x23; 16]);
     }
 }
 

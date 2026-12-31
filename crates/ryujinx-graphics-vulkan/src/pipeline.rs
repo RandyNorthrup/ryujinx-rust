@@ -344,8 +344,34 @@ const fn layout_sets_has(sets_mask: u64, set: u32) -> bool {
 const STAGE_BIT_VERTEX: u8 = 1 << 0;
 const STAGE_BIT_FRAGMENT: u8 = 1 << 1;
 const STAGE_BIT_GEOMETRY: u8 = 1 << 2;
-const STAGE_BIT_TESS: u8 = 1 << 3;
+const STAGE_BIT_TCS: u8 = 1 << 3;
 const STAGE_BIT_COMPUTE: u8 = 1 << 4;
+const STAGE_BIT_TES: u8 = 1 << 5;
+const STAGE_BITS_TESS: u8 = STAGE_BIT_TCS | STAGE_BIT_TES;
+
+/// Enforce Vulkan's strict `PATCH_LIST <-> (TCS && TES)` invariant for a draw.
+///
+/// Whenever `raw_vk_topology == PATCH_LIST` without both tessellation control
+/// and evaluation stages active in `stage_mask`, coerces the effective topology
+/// to `POINT_LIST` with `has_active_tess = false` so `PATCH_LIST` never reaches
+/// pipeline creation, `vkCmdSetPrimitiveTopology`, or
+/// `vkCmdSetPatchControlPointsEXT` without a complete tessellation stage pair.
+#[inline]
+const fn effective_draw_topology_and_tess(
+    raw_vk_topology: vk::PrimitiveTopology,
+    stage_mask: u8,
+) -> (vk::PrimitiveTopology, bool) {
+    let has_tcs_tes = (stage_mask & STAGE_BITS_TESS) == STAGE_BITS_TESS;
+    if raw_vk_topology.as_raw() == vk::PrimitiveTopology::PATCH_LIST.as_raw() {
+        if has_tcs_tes {
+            (vk::PrimitiveTopology::PATCH_LIST, true)
+        } else {
+            (vk::PrimitiveTopology::POINT_LIST, false)
+        }
+    } else {
+        (raw_vk_topology, false)
+    }
+}
 
 /// Rarely used features of a draw, as a bitmask so that all others can skip their handling
 /// with a single check. A set bit means that the draw may use the feature.
@@ -355,6 +381,13 @@ const DRAW_BDA: u8 = 1 << 2;
 const DRAW_UPDATE_AFTER_BIND: u8 = 1 << 3;
 const DRAW_QUERIES: u8 = 1 << 4;
 const DRAW_PREDICATE: u8 = 1 << 5;
+const DRAW_TRIANGLE_FAN: u8 = 1 << 6;
+
+/// Topology discriminator stored in [`QuadCacheKey`] so `QuadIndexRing` can
+/// share one persistent ring across indexed `Quads` and `TriangleFan`/`Polygon`
+/// draws without key collisions.
+const QUAD_CACHE_TOPO_QUAD: u8 = 0;
+const QUAD_CACHE_TOPO_FAN: u8 = 1;
 
 /// Inline sampled texture/sampler binding with layout tracking metadata.
 #[derive(Clone)]
@@ -1445,10 +1478,18 @@ impl PipelineState {
 
     /// The `DRAW_*` features that follow from the bound state.
     #[inline]
-    fn draw_features(&self, layout_entry: &PipelineLayoutEntry) -> u8 {
+    fn draw_features(&self, layout_entry: &PipelineLayoutEntry, supports_triangle_fan: bool) -> u8 {
         let mut features = 0;
         if self.raw_topology == Some(PrimitiveTopology::Quads) {
             features |= DRAW_QUADS;
+        }
+        if !supports_triangle_fan
+            && matches!(
+                self.raw_topology,
+                Some(PrimitiveTopology::TriangleFan | PrimitiveTopology::Polygon)
+            )
+        {
+            features |= DRAW_TRIANGLE_FAN;
         }
         if self.tf_active {
             features |= DRAW_TRANSFORM_FEEDBACK;
@@ -2342,21 +2383,20 @@ struct SlotRepackPlan {
     attribs_hash: (u64, u64),
 }
 
-/// Cached transient vertex buffer produced by repacking an unaligned vertex
-/// buffer on `VK_KHR_portability_subset` devices with
-/// `minVertexInputBindingStrideAlignment > 1`.
+/// Metadata for an active vertex buffer slot currently bound to a repacked
+/// slice in [`VbRepackRing`] (or a large transient buffer), enabling O(1)
+/// `write_gen` + draw-bounds validation without re-resolving all vertex buffers
+/// on consecutive draws.
 #[derive(Clone, Copy)]
-struct RepackedVbEntry {
-    sub_id: u64,
+struct ActiveRepackedVb {
     handle: BufferHandle,
-    offset: usize,
-    len: usize,
+    repacked_len: usize,
+    eff_len: usize,
     stride: u32,
-    aligned_stride: u32,
-    attribs_hash: (u64, u64),
-    bgen: u64,
+    instance_divisor: u32,
+    tail_bytes: usize,
     write_gen: u64,
-    buf: vk::Buffer,
+    ring_gen: u64,
 }
 
 /// Deferred vertex-buffer repack request collected under `BufferRegistryGuard`
@@ -2366,12 +2406,15 @@ struct PendingVbRepack {
     handle: BufferHandle,
     offset: usize,
     len: usize,
+    eff_len: usize,
     stride: u32,
     aligned_stride: u32,
     vertex_bytes: u32,
     attribs: Vec<RepackAttribCopy>,
     attribs_hash: (u64, u64),
-    bgen: u64,
+    instance_divisor: u32,
+    tail_bytes: usize,
+    write_gen: u64,
 }
 
 /// Number of direct-mapped slots in [`StagingMirrorViewCache`].
@@ -2812,11 +2855,17 @@ struct ResolvedBindings {
     cached_ssbos: BindingMap<CachedSsboEntry>,
     /// Per-slot resolved VB cache (`(range, bucket_gen, buf, off, eff_len)`).
     cached_vbs: Vec<Option<CachedVbEntry>>,
-    /// Per-submission cache of stride-repacked vertex buffers for
-    /// `VK_KHR_portability_subset` GPUs with `minVertexInputBindingStrideAlignment > 1`.
-    repacked_vbs: Vec<RepackedVbEntry>,
-    /// Submission id that owns every `VkBuffer` currently cached in `repacked_vbs`.
-    repacked_vbs_sub_id: u64,
+    /// Active repacked vertex buffer slot metadata for O(1) `write_gen` and
+    /// draw-bounds validation on `VK_KHR_portability_subset` GPUs with
+    /// `minVertexInputBindingStrideAlignment > 1`.
+    active_repacked_vbs: Vec<ActiveRepackedVb>,
+    /// True when `index_buffer` holds an expanded 8-bit -> 16-bit slice starting
+    /// at the draw's `first_index`, so `cmd_draw_indexed` must pass `0` for
+    /// `first_index` while preserving `vertex_offset`.
+    ib_first_index_zeroed: bool,
+    /// Reusable CPU scratch buffer for `BufferRegistry::read_cpu_shadowed_data`
+    /// during vertex buffer repacking and `UByte` index expansion.
+    cpu_read_scratch: Vec<u8>,
     /// Cached resolved index buffer (`(range, idx_ty, bucket_gen, buf, off, eff_len)`).
     cached_ib: Option<CachedIbEntry>,
     /// Buffers whose UBO, VB and IB ranges may resolve without the registry lock.
@@ -2831,6 +2880,10 @@ struct ResolvedBindings {
     /// Per-group fast-skip validity & generation stamps.
     ubo_valid: bool,
     ubo_has_mirror: bool,
+    /// Bitmask of UBO bindings (`0..128`) currently bound to a staging mirror.
+    ubo_mirrored_mask: u128,
+    /// True if any UBO binding `>= 128` is currently bound to a staging mirror.
+    ubo_mirrored_overflow: bool,
     fast_ubo_gen: u64,
     fast_ubo_mirror_gen: u64,
     fast_ubo_usage: u128,
@@ -2915,13 +2968,17 @@ struct ResolvedBindings {
     /// (`ubos`, `ssbos`, `texels`) covered by `last_comp_fast_key`.
     last_comp_fast_buckets: (u64, u64),
     /// Transient host-visible Vulkan buffers allocated during buffer resolution
-    /// outside the recorder lock.
+    /// outside the recorder lock, plus retired backing rings/caches replaced
+    /// while resolving bindings for the current draw.
     ///
-    /// Covers temporary buffers such as expanded uint8 index buffers or
-    /// stride-repacked vertex buffers, attached to the active submission's
-    /// deferred-drop list once the draw's render pass is open (or destroyed
-    /// directly if the draw bails or re-resolves before recording).
-    pending_transient_buffers: Vec<(vk::Buffer, crate::memory::Allocation, u64)>,
+    /// Each entry is `(buffer, allocation, byte_weight, may_be_in_flight)`:
+    /// attached to the active submission's deferred-drop list once the draw's
+    /// render pass is open. If the draw bails before recording, never-bound
+    /// transient buffers (`!may_be_in_flight`) are destroyed immediately while
+    /// retired rings/caches (`may_be_in_flight`) are deferred via
+    /// [`VulkanDevice::defer_drop`] so any earlier in-flight submission still
+    /// referencing them remains valid.
+    pending_transient_buffers: Vec<(vk::Buffer, crate::memory::Allocation, u64, bool)>,
 }
 
 impl ResolvedBindings {
@@ -2947,6 +3004,37 @@ impl ResolvedBindings {
         self.vb_resolved_gen = if next == 0 { 1 } else { next };
     }
 
+    #[inline]
+    const fn has_any_mirror(&self) -> bool {
+        self.ubo_has_mirror
+            || self.ssbo_has_mirror
+            || self.texel_has_mirror
+            || self.vb_has_mirror
+            || self.ib_has_mirror
+    }
+
+    /// When only UBO bindings hold staging mirrors (all tracked within
+    /// `ubo_mirrored_mask`), returns that mask so a `mirror_epoch` drain can
+    /// re-resolve only those slots without invalidating canonical UBOs or
+    /// other buffer groups.
+    #[inline]
+    const fn ubo_only_mirrored_mask(&self) -> Option<u128> {
+        if self.ubo_has_mirror
+            && !self.ssbo_has_mirror
+            && !self.texel_has_mirror
+            && !self.vb_has_mirror
+            && !self.ib_has_mirror
+            && !self.ubo_mirrored_overflow
+            && self.ubo_mirrored_mask != 0
+            && self.ubo_valid
+            && !self.ubo_has_sparse
+        {
+            Some(self.ubo_mirrored_mask)
+        } else {
+            None
+        }
+    }
+
     fn invalidate_groups(&mut self) {
         self.ubo_valid = false;
         self.ubo_dirty_bindings = u64::MAX;
@@ -2956,6 +3044,8 @@ impl ResolvedBindings {
         self.vb_valid = false;
         self.ib_valid = false;
         self.ubo_has_mirror = false;
+        self.ubo_mirrored_mask = 0;
+        self.ubo_mirrored_overflow = false;
         self.ssbo_has_mirror = false;
         self.texel_has_mirror = false;
         if !self.mirrored_texels.is_empty() {
@@ -2967,8 +3057,8 @@ impl ResolvedBindings {
         self.ib_has_mirror = false;
         self.vertex_buffers.clear();
         self.bump_vb_resolved_gen();
-        self.repacked_vbs.clear();
-        self.repacked_vbs_sub_id = 0;
+        self.active_repacked_vbs.clear();
+        self.ib_first_index_zeroed = false;
         self.index_buffer = None;
         self.indirect_buffer = None;
         self.count_buffer = None;
@@ -3257,7 +3347,7 @@ type CachedSsboEntry = (BufferRange, u64, (vk::Buffer, u64, u64), usize, bool, u
 type CachedVbEntry = (BufferRange, u64, vk::Buffer, u64, usize, u64);
 /// `(range, idx_ty, bgen, vk_buf, off, eff_len, mirrored_epoch)` (`0` = canonical).
 type CachedIbEntry = (BufferRange, IndexType, u64, vk::Buffer, u64, usize, u64);
-type QuadCacheKey = (u64, usize, usize, u8, bool, u64);
+type QuadCacheKey = (u64, usize, usize, u8, bool, u8, u64);
 type IndexedQuadBuffer = (
     vk::Buffer,
     u64,
@@ -4764,16 +4854,305 @@ impl MaskedClearCache {
     }
 }
 
-/// Persistent 4 MiB ring + static-conversion cache for indexed `Quads` ->
-/// `TriangleList` index buffer expansion (eliminates per-draw `vkCreateBuffer`,
-/// `vkDestroyBuffer`, and repeated CPU index conversion).
+/// Persistent 4 MiB ring + `write_gen`-keyed cache for indexed `Quads` and
+/// `TriangleFan` / `Polygon` -> `TriangleList` index buffer expansion
+/// (eliminates per-draw `vkCreateBuffer`, `vkDestroyBuffer`, and repeated CPU
+/// index conversion across submissions and frames).
 struct QuadIndexRing {
     buffer: vk::Buffer,
     allocation: Option<crate::memory::Allocation>,
     capacity: usize,
     cursor: usize,
-    /// `(handle_raw, byte_offset, byte_len, idx_ty_discrim, primitive_restart, write_gen) -> (ring_offset, out_indices)`
+    /// `(handle_raw, byte_offset, byte_len, idx_ty_discrim, primitive_restart, topo_kind, write_gen) -> (ring_offset, out_indices)`
     cache: HashMap<QuadCacheKey, (u64, u32)>,
+}
+
+impl QuadIndexRing {
+    fn invalidate_handle(&mut self, handle_raw: u64) -> bool {
+        let before = self.cache.len();
+        self.cache.retain(|k, _| k.0 != handle_raw);
+        self.cache.len() != before
+    }
+
+    fn invalidate_all(&mut self) -> bool {
+        if self.cache.is_empty() {
+            return false;
+        }
+        self.cache.clear();
+        true
+    }
+}
+
+/// Capacity of [`VbRepackRing`] (`32 MiB`) so unaligned vertex buffers up to
+/// `16 MiB` (`VB_REPACK_RING_BYTES / 2`) stay inside the persistent ring cache
+/// across draws and frames without allocating transient host buffers.
+const VB_REPACK_RING_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum cached large (`> 16 MiB`) repacked vertex buffers retained in
+/// [`LargeVbRepackCache`] before LRU eviction.
+const LARGE_VB_REPACK_MAX_ENTRIES: usize = 4;
+
+/// Maximum aggregate host-visible byte footprint retained by
+/// [`LargeVbRepackCache`] (`128 MiB`).
+const LARGE_VB_REPACK_MAX_BYTES: usize = 128 * 1024 * 1024;
+
+/// Cache key for a repacked vertex buffer prefix in [`VbRepackRing`] or
+/// [`LargeVbRepackCache`]:
+/// `(handle_raw, offset, stride, aligned_stride, attribs_hash, write_gen)`.
+///
+/// Repacking is per-vertex prefix-invariant: any cached entry whose `cached_len`
+/// covers `needed_len` for the same key is a valid O(1) hit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct VbRepackCacheKey {
+    handle_raw: u64,
+    offset: usize,
+    stride: u32,
+    aligned_stride: u32,
+    attribs_hash: (u64, u64),
+    write_gen: u64,
+}
+
+/// Result of allocating a CPU-derived buffer slice in a persistent ring buffer
+/// (`None` for the third field) or a one-off transient host buffer (`Some((alloc, bytes))`).
+type RingOrTransientSlice = (vk::Buffer, u64, Option<(crate::memory::Allocation, u64)>);
+
+/// Persistent 32 MiB ring + `write_gen`-keyed prefix cache for repacked vertex
+/// buffers on `VK_KHR_portability_subset` devices with
+/// `minVertexInputBindingStrideAlignment > 1`.
+///
+/// Entries survive across command-buffer submissions and frames until
+/// `write_gen` changes, a GPU shader/TF/compute write invalidates the backing
+/// handle, or the ring wraps (defer-dropping the old backing buffer on wrap).
+struct VbRepackRing {
+    buffer: vk::Buffer,
+    allocation: Option<crate::memory::Allocation>,
+    capacity: usize,
+    cursor: usize,
+    /// Cache key -> `(cached_src_len, ring_byte_offset)`.
+    cache: HashMap<VbRepackCacheKey, (usize, u64)>,
+}
+
+impl VbRepackRing {
+    fn next_offset(&self, out_len: usize, align: usize) -> Option<usize> {
+        let aligned = self.cursor.checked_next_multiple_of(align.max(1))?;
+        (aligned.checked_add(out_len)? <= self.capacity).then_some(aligned)
+    }
+
+    /// Return `(cached_src_len, ring_byte_offset)` if `key` is cached with at
+    /// least `needed_len` source bytes repacked.
+    fn lookup(&self, key: &VbRepackCacheKey, needed_len: usize) -> Option<(usize, u64)> {
+        let &(cached_len, ring_off) = self.cache.get(key)?;
+        (cached_len >= needed_len).then_some((cached_len, ring_off))
+    }
+
+    /// Return the currently cached source prefix length for `key`, if any.
+    fn cached_len(&self, key: &VbRepackCacheKey) -> Option<usize> {
+        self.cache.get(key).map(|&(len, _)| len)
+    }
+
+    fn invalidate_handle(&mut self, handle_raw: u64) -> bool {
+        let before = self.cache.len();
+        self.cache.retain(|k, _| k.handle_raw != handle_raw);
+        self.cache.len() != before
+    }
+
+    fn invalidate_all(&mut self) -> bool {
+        if self.cache.is_empty() {
+            return false;
+        }
+        self.cache.clear();
+        true
+    }
+}
+
+/// One cached large (`> VB_REPACK_RING_BYTES / 2`) repacked vertex buffer owned
+/// by [`LargeVbRepackCache`].
+struct LargeVbRepackEntry {
+    key: VbRepackCacheKey,
+    cached_len: usize,
+    buffer: vk::Buffer,
+    allocation: Option<crate::memory::Allocation>,
+    out_len: usize,
+    last_used_tick: u64,
+}
+
+/// Persistent `write_gen`-keyed LRU cache for large (`> 16 MiB`, up to `128 MiB`)
+/// repacked vertex buffers that exceed `VB_REPACK_RING_BYTES / 2`.
+///
+/// Evicted and GPU-invalidated entries are returned or staged in `retired` so
+/// callers defer-drop them outside `CommandRecorder` locks (zero lock nesting).
+#[derive(Default)]
+struct LargeVbRepackCache {
+    entries: Vec<LargeVbRepackEntry>,
+    retired: Vec<(vk::Buffer, crate::memory::Allocation, usize)>,
+    total_bytes: usize,
+    tick: u64,
+}
+
+impl LargeVbRepackCache {
+    /// Return `(cached_src_len, vk_buffer)` if `key` is cached with at least
+    /// `needed_len` source bytes repacked, updating its LRU timestamp.
+    fn lookup(&mut self, key: &VbRepackCacheKey, needed_len: usize) -> Option<(usize, vk::Buffer)> {
+        let idx = self
+            .entries
+            .iter()
+            .position(|e| e.key == *key && e.cached_len >= needed_len)?;
+        self.tick = self.tick.wrapping_add(1);
+        let entry = &mut self.entries[idx];
+        entry.last_used_tick = self.tick;
+        Some((entry.cached_len, entry.buffer))
+    }
+
+    fn cached_len(&self, key: &VbRepackCacheKey) -> Option<usize> {
+        self.entries
+            .iter()
+            .find(|e| e.key == *key)
+            .map(|e| e.cached_len)
+    }
+
+    /// Insert a large repacked vertex buffer, returning any superseded or LRU-evicted
+    /// buffers for the caller to defer-drop outside the cache lock.
+    fn insert(
+        &mut self,
+        key: VbRepackCacheKey,
+        cached_len: usize,
+        buffer: vk::Buffer,
+        allocation: Option<crate::memory::Allocation>,
+        out_len: usize,
+    ) -> Vec<(vk::Buffer, crate::memory::Allocation, usize)> {
+        let mut evicted = Vec::new();
+        if let Some(idx) = self.entries.iter().position(|e| e.key == key) {
+            let mut old = self.entries.swap_remove(idx);
+            self.total_bytes = self.total_bytes.saturating_sub(old.out_len);
+            if let Some(alloc) = old.allocation.take() {
+                evicted.push((old.buffer, alloc, old.out_len));
+            }
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= LARGE_VB_REPACK_MAX_ENTRIES
+                || self.total_bytes.saturating_add(out_len) > LARGE_VB_REPACK_MAX_BYTES)
+        {
+            let Some((lru_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used_tick)
+            else {
+                break;
+            };
+            let mut old = self.entries.swap_remove(lru_idx);
+            self.total_bytes = self.total_bytes.saturating_sub(old.out_len);
+            if let Some(alloc) = old.allocation.take() {
+                evicted.push((old.buffer, alloc, old.out_len));
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(out_len);
+        self.entries.push(LargeVbRepackEntry {
+            key,
+            cached_len,
+            buffer,
+            allocation,
+            out_len,
+            last_used_tick: self.tick,
+        });
+        evicted
+    }
+
+    fn invalidate_handle(&mut self, handle_raw: u64) -> bool {
+        let mut evicted = false;
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].key.handle_raw == handle_raw {
+                let mut old = self.entries.swap_remove(i);
+                self.total_bytes = self.total_bytes.saturating_sub(old.out_len);
+                if let Some(alloc) = old.allocation.take() {
+                    self.retired.push((old.buffer, alloc, old.out_len));
+                }
+                evicted = true;
+            } else {
+                i += 1;
+            }
+        }
+        evicted
+    }
+
+    fn invalidate_all(&mut self) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        for mut old in self.entries.drain(..) {
+            if let Some(alloc) = old.allocation.take() {
+                self.retired.push((old.buffer, alloc, old.out_len));
+            }
+        }
+        self.total_bytes = 0;
+        true
+    }
+
+    fn take_retired(&mut self) -> Vec<(vk::Buffer, crate::memory::Allocation, usize)> {
+        std::mem::take(&mut self.retired)
+    }
+
+    fn take_all_buffers(&mut self) -> Vec<(vk::Buffer, crate::memory::Allocation)> {
+        let mut all = Vec::with_capacity(self.entries.len() + self.retired.len());
+        for mut old in self.entries.drain(..) {
+            if let Some(alloc) = old.allocation.take() {
+                all.push((old.buffer, alloc));
+            }
+        }
+        for (buf, alloc, _) in self.retired.drain(..) {
+            all.push((buf, alloc));
+        }
+        self.total_bytes = 0;
+        all
+    }
+}
+
+/// Cache key for an expanded 8-bit -> 16-bit index buffer slice in
+/// [`Uint8IndexRing`]:
+/// `(handle_raw, offset, count, restart_enabled, restart_idx, write_gen)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Uint8IndexCacheKey {
+    handle_raw: u64,
+    offset: usize,
+    count: usize,
+    restart_enabled: bool,
+    restart_idx: u8,
+    write_gen: u64,
+}
+
+/// Persistent 4 MiB ring + `write_gen`-keyed cache for expanding `UByte` index
+/// buffers to `UINT16` on Vulkan devices lacking both `VK_KHR_index_type_uint8`
+/// and `VK_EXT_index_type_uint8`.
+struct Uint8IndexRing {
+    buffer: vk::Buffer,
+    allocation: Option<crate::memory::Allocation>,
+    capacity: usize,
+    cursor: usize,
+    /// Cache key -> `ring_byte_offset`.
+    cache: HashMap<Uint8IndexCacheKey, u64>,
+}
+
+impl Uint8IndexRing {
+    fn next_offset(&self, out_len: usize) -> Option<usize> {
+        let aligned = self.cursor.checked_next_multiple_of(4)?;
+        (aligned.checked_add(out_len)? <= self.capacity).then_some(aligned)
+    }
+
+    fn invalidate_handle(&mut self, handle_raw: u64) -> bool {
+        let before = self.cache.len();
+        self.cache.retain(|k, _| k.handle_raw != handle_raw);
+        self.cache.len() != before
+    }
+
+    fn invalidate_all(&mut self) -> bool {
+        if self.cache.is_empty() {
+            return false;
+        }
+        self.cache.clear();
+        true
+    }
 }
 
 /// Number of reduced multi-slot occlusion predicate ring slots appended after
@@ -4915,8 +5294,34 @@ struct VulkanPipelineCore {
     /// Cached repeating `u32` quad-to-triangle index buffer (`(max_quads, handle)`)
     /// for emulating non-indexed `PrimitiveTopology::Quads` draws on Vulkan.
     quad_ib: Mutex<Option<(u32, BufferHandle)>>,
-    /// Persistent ring buffer + cache for indexed `PrimitiveTopology::Quads` draws.
+    /// Cached repeating `u32` triangle-fan-to-triangle-list index buffer
+    /// (`(max_tris, handle)`) for emulating non-indexed `TriangleFan` / `Polygon`
+    /// draws on devices without native triangle-fan support (e.g. `MoltenVK`).
+    fan_ib: Mutex<Option<(u32, BufferHandle)>>,
+    /// Persistent ring buffer + cache for indexed `Quads` and `TriangleFan`/`Polygon` draws.
     indexed_quad_ring: Mutex<Option<QuadIndexRing>>,
+    /// Lock-free hint indicating `indexed_quad_ring` has cached entries.
+    indexed_quad_ring_nonempty: AtomicBool,
+    /// Persistent 32 MiB ring buffer + `write_gen`-keyed prefix cache for repacked
+    /// unaligned vertex buffers on `VK_KHR_portability_subset` devices.
+    vb_repack_ring: Mutex<Option<VbRepackRing>>,
+    /// Persistent `write_gen`-keyed LRU cache for large (`> 16 MiB`) repacked
+    /// vertex buffers exceeding `VB_REPACK_RING_BYTES / 2`.
+    large_vb_repack_cache: Mutex<LargeVbRepackCache>,
+    /// Lock-free hint indicating `large_vb_repack_cache` holds invalidated buffers
+    /// awaiting `defer_drop` outside `CommandRecorder` locks.
+    large_vb_repack_retired: AtomicBool,
+    /// Lock-free hint indicating `vb_repack_ring` or `large_vb_repack_cache` has
+    /// cached entries.
+    vb_repack_ring_nonempty: AtomicBool,
+    /// Monotonic invalidation generation bumped whenever `vb_repack_ring` or
+    /// `large_vb_repack_cache` evicts entries due to GPU writes.
+    vb_repack_ring_gen: AtomicU64,
+    /// Persistent 4 MiB ring buffer + `write_gen`-keyed cache for expanding
+    /// 8-bit index buffers to 16-bit when `index_type_uint8` is unavailable.
+    uint8_index_ring: Mutex<Option<Uint8IndexRing>>,
+    /// Lock-free hint indicating `uint8_index_ring` has cached entries.
+    uint8_index_ring_nonempty: AtomicBool,
     /// Cached helper pipelines for component-masked color & partial-stencil clears.
     masked_clear: Mutex<MaskedClearCache>,
     /// Persistent 4-slot transform-feedback counter buffer (`64` bytes, 16-byte stride)
@@ -4957,7 +5362,7 @@ impl Drop for VulkanPipeline {
                 .resolved
                 .pending_transient_buffers,
         );
-        for (buf, alloc, _) in pending {
+        for (buf, alloc, _, _) in pending {
             self.core.device.destroy_buffer_alloc(buf, alloc);
         }
         if let Ok(mut cache) = self.core.masked_clear.lock() {
@@ -4977,6 +5382,32 @@ impl Drop for VulkanPipeline {
             self.core.device.destroy_buffer_alloc(buf, alloc);
         }
         if let Ok(mut ring) = self.core.indexed_quad_ring.lock() {
+            if let Some(mut r) = ring.take() {
+                if let Some(alloc) = r.allocation.take() {
+                    let _ = self.core.device.flush_and_wait();
+                    self.core.device.destroy_buffer_alloc(r.buffer, alloc);
+                }
+            }
+        }
+        if let Ok(mut ring) = self.core.vb_repack_ring.lock() {
+            if let Some(mut r) = ring.take() {
+                if let Some(alloc) = r.allocation.take() {
+                    let _ = self.core.device.flush_and_wait();
+                    self.core.device.destroy_buffer_alloc(r.buffer, alloc);
+                }
+            }
+        }
+        if let Ok(mut cache) = self.core.large_vb_repack_cache.lock() {
+            let buffers = cache.take_all_buffers();
+            drop(cache);
+            if !buffers.is_empty() {
+                let _ = self.core.device.flush_and_wait();
+                for (buf, alloc) in buffers {
+                    self.core.device.destroy_buffer_alloc(buf, alloc);
+                }
+            }
+        }
+        if let Ok(mut ring) = self.core.uint8_index_ring.lock() {
             if let Some(mut r) = ring.take() {
                 if let Some(alloc) = r.allocation.take() {
                     let _ = self.core.device.flush_and_wait();
@@ -5055,7 +5486,16 @@ impl VulkanPipeline {
                 buffers,
                 counters,
                 quad_ib: Mutex::new(None),
+                fan_ib: Mutex::new(None),
                 indexed_quad_ring: Mutex::new(None),
+                indexed_quad_ring_nonempty: AtomicBool::new(false),
+                vb_repack_ring: Mutex::new(None),
+                large_vb_repack_cache: Mutex::new(LargeVbRepackCache::default()),
+                large_vb_repack_retired: AtomicBool::new(false),
+                vb_repack_ring_nonempty: AtomicBool::new(false),
+                vb_repack_ring_gen: AtomicU64::new(1),
+                uint8_index_ring: Mutex::new(None),
+                uint8_index_ring_nonempty: AtomicBool::new(false),
                 masked_clear: Mutex::new(MaskedClearCache::default()),
                 tf_counter_buf,
                 cond_pred_buf,
@@ -5255,6 +5695,7 @@ impl VulkanPipeline {
             mirror_epoch,
             mirror_write_gen,
             false,
+            0,
             resolved,
         )
     }
@@ -5360,17 +5801,48 @@ impl VulkanPipelineCore {
             .map(|(b, _)| b)
     }
 
+    /// Ensure the cached repeating triangle-fan-to-triangle-list `u32` index
+    /// buffer covers at least `tri_count` triangles
+    /// (`[1, 2, 0, 2, 3, 0, ..., n-2, n-1, 0]` for `vertex_count = tri_count + 2`,
+    /// preserving the first-vertex provoking convention `[t + 1, t + 2, 0]` to
+    /// match `expand_indexed_triangle_fan_into`).
+    fn ensure_fan_index_buffer(&self, tri_count: u32, sub_id: u64) -> Option<vk::Buffer> {
+        if tri_count == 0 {
+            return None;
+        }
+        let mut guard = self.fan_ib.lock().expect("fan_ib lock");
+        if let Some((cap, handle)) = *guard {
+            if cap >= tri_count {
+                return self
+                    .buffers
+                    .vk_buffer_marked(handle, sub_id)
+                    .map(|(b, _)| b);
+            }
+            self.buffers.delete(&self.device, handle);
+            *guard = None;
+        }
+        let cap = tri_count.max(1024).next_power_of_two();
+        let index_count = (cap as usize).checked_mul(3)?;
+        let byte_size = index_count.checked_mul(4)?;
+        let mut bytes = Vec::with_capacity(byte_size);
+        for t in 0..cap {
+            for idx in [t + 1, t + 2, 0u32] {
+                bytes.extend_from_slice(&idx.to_le_bytes());
+            }
+        }
+        let handle = self.buffers.create(&self.device, byte_size).ok()?;
+        self.buffers.set_data(handle, 0, &bytes);
+        *guard = Some((cap, handle));
+        drop(guard);
+        self.buffers
+            .vk_buffer_marked(handle, sub_id)
+            .map(|(b, _)| b)
+    }
+
     /// Expand an indexed `PrimitiveTopology::Quads` draw into a `u32`
     /// triangle-list index buffer (`[a, b, c, a, c, d]` per 4-index quad),
     /// serving repeated draws of unchanged index buffers from a persistent 4 MiB
     /// ring cache with zero per-draw buffer allocation or GPU fence stalls.
-    ///
-    /// When `primitive_restart` is enabled, restart sentinels (`0xFF`, `0xFFFF`,
-    /// `0xFFFFFFFF`) reset the partial quad accumulator instead of widening the
-    /// sentinel into an out-of-bounds `u32` vertex index.
-    ///
-    /// Returns `(vk_buf, byte_offset, out_indices, optional_transient_alloc)`.
-    #[allow(clippy::significant_drop_tightening)]
     fn build_indexed_quad_buffer(
         &self,
         range: BufferRange,
@@ -5380,26 +5852,89 @@ impl VulkanPipelineCore {
         primitive_restart: bool,
         raw_scratch: &mut Vec<u8>,
     ) -> Option<IndexedQuadBuffer> {
+        self.build_indexed_emulated_buffer(
+            range,
+            idx_ty,
+            first_index,
+            index_count,
+            primitive_restart,
+            QUAD_CACHE_TOPO_QUAD,
+            raw_scratch,
+        )
+    }
+
+    /// Expand an indexed `TriangleFan` / `Polygon` draw into a `u32`
+    /// triangle-list index buffer on devices without native triangle-fan
+    /// support, sharing [`QuadIndexRing`] via `topo_kind = QUAD_CACHE_TOPO_FAN`.
+    fn build_indexed_fan_buffer(
+        &self,
+        range: BufferRange,
+        idx_ty: IndexType,
+        first_index: u32,
+        index_count: u32,
+        primitive_restart: bool,
+        raw_scratch: &mut Vec<u8>,
+    ) -> Option<IndexedQuadBuffer> {
+        self.build_indexed_emulated_buffer(
+            range,
+            idx_ty,
+            first_index,
+            index_count,
+            primitive_restart,
+            QUAD_CACHE_TOPO_FAN,
+            raw_scratch,
+        )
+    }
+
+    /// Shared `QuadIndexRing` + `read_cpu_shadowed_data` implementation for
+    /// indexed `Quads` (`topo_kind == 0`) and `TriangleFan`/`Polygon`
+    /// (`topo_kind == 1`) expansion into `u32` `TRIANGLE_LIST` indices.
+    ///
+    /// Returns `(vk_buf, byte_offset, out_indices, optional_transient_alloc)`.
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::significant_drop_tightening
+    )]
+    fn build_indexed_emulated_buffer(
+        &self,
+        range: BufferRange,
+        idx_ty: IndexType,
+        first_index: u32,
+        index_count: u32,
+        primitive_restart: bool,
+        topo_kind: u8,
+        raw_scratch: &mut Vec<u8>,
+    ) -> Option<IndexedQuadBuffer> {
         const QUAD_RING_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_RING_CACHE_ENTRIES: usize = 4096;
         let (elem_size, idx_discrim): (usize, u8) = match idx_ty {
             IndexType::UByte => (1, 0),
             IndexType::UShort => (2, 1),
             IndexType::UInt => (4, 2),
         };
-        let quads = index_count / 4;
-        if quads == 0 {
-            return None;
-        }
+        let (src_indices, max_out_indices) = if topo_kind == QUAD_CACHE_TOPO_FAN {
+            if index_count < 3 {
+                return None;
+            }
+            let tris = index_count - 2;
+            (index_count as usize, tris.checked_mul(3)?)
+        } else {
+            let quads = index_count / 4;
+            if quads == 0 {
+                return None;
+            }
+            let src = if primitive_restart {
+                index_count as usize
+            } else {
+                (quads as usize) * 4
+            };
+            (src, quads.checked_mul(6)?)
+        };
         let byte_offset = usize::try_from(range.offset)
             .ok()?
             .checked_add((first_index as usize).checked_mul(elem_size)?)?;
-        let src_indices = if primitive_restart {
-            index_count as usize
-        } else {
-            (quads as usize) * 4
-        };
         let byte_len = src_indices.checked_mul(elem_size)?;
-        let max_out_indices = quads.checked_mul(6)?;
         let max_out_bytes_len = (max_out_indices as usize).checked_mul(4)?;
         let write_gen = self.buffers.write_generation(range.handle)?;
         let cache_key = (
@@ -5408,6 +5943,7 @@ impl VulkanPipelineCore {
             byte_len,
             idx_discrim,
             primitive_restart,
+            topo_kind,
             write_gen,
         );
 
@@ -5422,8 +5958,22 @@ impl VulkanPipelineCore {
         }
 
         self.buffers
-            .read_quad_index_data(range.handle, byte_offset, byte_len, raw_scratch);
+            .read_cpu_shadowed_data(range.handle, byte_offset, byte_len, raw_scratch);
         let raw = raw_scratch.as_slice();
+        let expand_into = |dst: &mut [u32]| -> u32 {
+            if topo_kind == QUAD_CACHE_TOPO_FAN {
+                expand_indexed_triangle_fan_into(
+                    raw,
+                    idx_ty,
+                    index_count,
+                    primitive_restart,
+                    false,
+                    dst,
+                )
+            } else {
+                expand_indexed_quads_into(raw, idx_ty, index_count, primitive_restart, dst)
+            }
+        };
 
         if max_out_bytes_len <= QUAD_RING_BYTES / 2 {
             let mut guard = self.indexed_quad_ring.lock().expect("quad ring lock");
@@ -5467,10 +6017,14 @@ impl VulkanPipelineCore {
                     max_out_indices as usize,
                 )
             };
-            let out_indices =
-                expand_indexed_quads_into(raw, idx_ty, index_count, primitive_restart, dst);
+            let out_indices = expand_into(dst);
+            if ring.cache.len() >= MAX_RING_CACHE_ENTRIES {
+                ring.cache.clear();
+            }
             if out_indices == 0 {
                 ring.cache.insert(cache_key, (0, 0));
+                self.indexed_quad_ring_nonempty
+                    .store(true, Ordering::Release);
                 return None;
             }
             let out_bytes_len = (out_indices as usize) * 4;
@@ -5478,6 +6032,8 @@ impl VulkanPipelineCore {
                 .flush_allocation(alloc, ring_off as u64, out_bytes_len as u64);
             ring.cursor += out_bytes_len;
             ring.cache.insert(cache_key, (ring_off as u64, out_indices));
+            self.indexed_quad_ring_nonempty
+                .store(true, Ordering::Release);
             return Some((ring.buffer, ring_off as u64, out_indices, None));
         }
 
@@ -5497,8 +6053,7 @@ impl VulkanPipelineCore {
         let dst = unsafe {
             std::slice::from_raw_parts_mut(mapped.as_ptr().cast::<u32>(), max_out_indices as usize)
         };
-        let out_indices =
-            expand_indexed_quads_into(raw, idx_ty, index_count, primitive_restart, dst);
+        let out_indices = expand_into(dst);
         if out_indices == 0 {
             self.device.destroy_buffer_alloc(buf, alloc);
             return None;
@@ -5507,6 +6062,217 @@ impl VulkanPipelineCore {
         self.device
             .flush_allocation(&alloc, 0, out_bytes_len as u64);
         Some((buf, 0, out_indices, Some((alloc, max_out_bytes_len as u64))))
+    }
+
+    /// Invalidate cached entries in the persistent CPU-derived rings
+    /// (`vb_repack_ring`, `uint8_index_ring`, and `indexed_quad_ring`) for
+    /// buffers written by a GPU shader, transform feedback, or compute
+    /// dispatch without resetting ring cursors or dropping in-flight buffers.
+    fn invalidate_cpu_derived_rings_for_writes(
+        &self,
+        written_handles: &[BufferHandle],
+        opaque_write: bool,
+    ) {
+        if !opaque_write && written_handles.is_empty() {
+            return;
+        }
+        if self.vb_repack_ring_nonempty.load(Ordering::Acquire) {
+            let (ring_evicted, ring_empty) = {
+                let mut guard = self.vb_repack_ring.lock().expect("vb repack ring lock");
+                guard.as_mut().map_or((false, true), |ring| {
+                    let evicted = if opaque_write {
+                        ring.invalidate_all()
+                    } else {
+                        let mut any = false;
+                        for &h in written_handles {
+                            any |= ring.invalidate_handle(h.as_raw());
+                        }
+                        any
+                    };
+                    (evicted, ring.cache.is_empty())
+                })
+            };
+            let (large_evicted, large_empty) = {
+                let mut guard = self
+                    .large_vb_repack_cache
+                    .lock()
+                    .expect("large vb repack cache lock");
+                let evicted = if opaque_write {
+                    guard.invalidate_all()
+                } else {
+                    let mut any = false;
+                    for &h in written_handles {
+                        any |= guard.invalidate_handle(h.as_raw());
+                    }
+                    any
+                };
+                if !guard.retired.is_empty() {
+                    self.large_vb_repack_retired.store(true, Ordering::Release);
+                }
+                (evicted, guard.entries.is_empty())
+            };
+            if ring_empty && large_empty {
+                self.vb_repack_ring_nonempty.store(false, Ordering::Release);
+            }
+            if ring_evicted || large_evicted || opaque_write {
+                self.vb_repack_ring_gen.fetch_add(1, Ordering::Release);
+            }
+        } else if opaque_write {
+            self.vb_repack_ring_gen.fetch_add(1, Ordering::Release);
+        }
+        if self.uint8_index_ring_nonempty.load(Ordering::Acquire) {
+            let now_empty = {
+                let mut guard = self.uint8_index_ring.lock().expect("uint8 index ring lock");
+                guard.as_mut().is_none_or(|ring| {
+                    if opaque_write {
+                        ring.invalidate_all();
+                    } else {
+                        for &h in written_handles {
+                            ring.invalidate_handle(h.as_raw());
+                        }
+                    }
+                    ring.cache.is_empty()
+                })
+            };
+            if now_empty {
+                self.uint8_index_ring_nonempty
+                    .store(false, Ordering::Release);
+            }
+        }
+        if self.indexed_quad_ring_nonempty.load(Ordering::Acquire) {
+            let now_empty = {
+                let mut guard = self.indexed_quad_ring.lock().expect("quad ring lock");
+                guard.as_mut().is_none_or(|ring| {
+                    if opaque_write {
+                        ring.invalidate_all();
+                    } else {
+                        for &h in written_handles {
+                            ring.invalidate_handle(h.as_raw());
+                        }
+                    }
+                    ring.cache.is_empty()
+                })
+            };
+            if now_empty {
+                self.indexed_quad_ring_nonempty
+                    .store(false, Ordering::Release);
+            }
+        }
+    }
+
+    /// Collect all explicitly GPU-written buffer handles from `resolved` and
+    /// invalidate matching entries in the CPU-derived rings (or all entries on
+    /// `opaque_write`, e.g., BDA or sparse alias writes).
+    fn invalidate_cpu_derived_rings_from_resolved(
+        &self,
+        resolved: &ResolvedBindings,
+        opaque_write: bool,
+    ) {
+        let has_ring = self.vb_repack_ring_nonempty.load(Ordering::Relaxed)
+            || self.uint8_index_ring_nonempty.load(Ordering::Relaxed)
+            || self.indexed_quad_ring_nonempty.load(Ordering::Relaxed);
+        if !has_ring && !opaque_write {
+            return;
+        }
+        if opaque_write {
+            self.invalidate_cpu_derived_rings_for_writes(&[], true);
+            return;
+        }
+        let total = resolved.ssbo_written.len()
+            + resolved.texel_written.len()
+            + resolved.extra_written.len();
+        if total == 0 {
+            return;
+        }
+        let mut handles: Vec<BufferHandle> = Vec::with_capacity(total);
+        for &(h, _, _) in resolved
+            .ssbo_written
+            .iter()
+            .chain(&resolved.texel_written)
+            .chain(&resolved.extra_written)
+        {
+            if !handles.contains(&h) {
+                handles.push(h);
+            }
+        }
+        self.invalidate_cpu_derived_rings_for_writes(&handles, false);
+    }
+
+    /// Verify that all currently bound repacked vertex-buffer slices in
+    /// `resolved.active_repacked_vbs` are still valid for `kind` (matching
+    /// `write_gen`, `vb_repack_ring_gen`, and covering the draw's required
+    /// vertex/instance byte range).
+    #[inline]
+    fn active_repacked_vbs_valid(&self, kind: &DrawKind, resolved: &ResolvedBindings) -> bool {
+        if resolved.active_repacked_vbs.is_empty() {
+            return true;
+        }
+        let cur_ring_gen = self.vb_repack_ring_gen.load(Ordering::Acquire);
+        for entry in &resolved.active_repacked_vbs {
+            if entry.ring_gen != cur_ring_gen {
+                return false;
+            }
+            let needed = needed_repack_src_len(
+                kind,
+                entry.eff_len,
+                entry.stride,
+                entry.instance_divisor,
+                entry.tail_bytes,
+            );
+            if needed > entry.repacked_len {
+                return false;
+            }
+            if self.buffers.write_generation(entry.handle) != Some(entry.write_gen) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Compute the maximum `src_offset + byte_size` accessed by active vertex
+    /// attributes bound to `slot` (`buffer_index + 1`), or `0` if any attribute
+    /// uses an unknown format byte size (telling `needed_repack_src_len` to
+    /// preserve the full `eff_len`).
+    fn slot_attrib_max_src_end(
+        &self,
+        state: &PipelineState,
+        slot: u32,
+        plan_attribs: &[RepackAttribCopy],
+    ) -> usize {
+        if !plan_attribs.is_empty() {
+            return plan_attribs
+                .iter()
+                .map(|a| (a.src_offset as usize).saturating_add(a.copy_bytes as usize))
+                .max()
+                .unwrap_or(0);
+        }
+        let mut max_end = 0usize;
+        for (loc, a) in state.vertex_attribs.iter().enumerate() {
+            if a.is_zero || !reads_input(state.vertex_input_mask, loc) {
+                continue;
+            }
+            let Some(s) = u32::try_from(a.buffer_index)
+                .ok()
+                .and_then(|idx| idx.checked_add(1))
+            else {
+                continue;
+            };
+            if s != slot {
+                continue;
+            }
+            let vk_fmt = self.device.vertex_vk_format(a.format);
+            if vk_fmt == vk::Format::UNDEFINED {
+                continue;
+            }
+            let Some(fmt_bytes) = vk_format_byte_size(vk_fmt) else {
+                return 0;
+            };
+            let attr_end = usize::try_from(a.offset)
+                .unwrap_or(0)
+                .saturating_add(fmt_bytes as usize);
+            max_end = max_end.max(attr_end);
+        }
+        max_end
     }
 
     /// Ends the current counter span for `counter_type` asynchronously with
@@ -6004,6 +6770,7 @@ impl VulkanPipelineCore {
         let mut stale_unused = changed & !usage & resolved.fast_ubo_usage;
         if stale_unused != 0 {
             resolved.fast_ubo_usage &= !stale_unused;
+            resolved.ubo_mirrored_mask &= !stale_unused;
             while stale_unused != 0 {
                 let binding = stale_unused.trailing_zeros();
                 stale_unused &= stale_unused - 1;
@@ -6018,12 +6785,12 @@ impl VulkanPipelineCore {
         let mut to_resolve = (changed & usage) | missing;
         let mut buckets = 0u64;
         let mut has_sparse = false;
-        let mut has_mirror = false;
         let mut updated = false;
         while to_resolve != 0 {
             let binding = to_resolve.trailing_zeros();
             to_resolve &= to_resolve - 1;
-            let was_missing = (missing & (1u128 << binding)) != 0;
+            let bit = 1u128 << binding;
+            let was_missing = (missing & bit) != 0;
             let previous = resolved.ubos.get(&binding).copied();
             let Some(range) = state.uniform_buffers.get(&binding) else {
                 resolved.ubos.remove(binding);
@@ -6032,6 +6799,7 @@ impl VulkanPipelineCore {
                     &mut resolved.ubo_used_bindings,
                     binding,
                 );
+                resolved.ubo_mirrored_mask &= !bit;
                 if previous.is_some() || was_missing {
                     if binding < 64 {
                         resolved.ubo_dirty_bindings |= 1u64 << binding;
@@ -6073,9 +6841,13 @@ impl VulkanPipelineCore {
                         }
                         updated = true;
                     }
+                    if mirrored {
+                        resolved.ubo_mirrored_mask |= bit;
+                    } else {
+                        resolved.ubo_mirrored_mask &= !bit;
+                    }
                     buckets |= VulkanDevice::mirror_bucket_bit(range.handle);
                     has_sparse |= sparse;
-                    has_mirror |= mirrored;
                 }
                 ResolvedBuffer::Unbound => {
                     resolved.ubos.remove(binding);
@@ -6084,6 +6856,7 @@ impl VulkanPipelineCore {
                         &mut resolved.ubo_used_bindings,
                         binding,
                     );
+                    resolved.ubo_mirrored_mask &= !bit;
                     if previous.is_some() || was_missing {
                         if binding < 64 {
                             resolved.ubo_dirty_bindings |= 1u64 << binding;
@@ -6100,6 +6873,7 @@ impl VulkanPipelineCore {
         if updated {
             resolved.ubo_resolved_gen = resolved.ubo_resolved_gen.wrapping_add(1);
         }
+        let has_mirror = resolved.ubo_mirrored_mask != 0 || resolved.ubo_mirrored_overflow;
         Some((buckets, has_sparse, has_mirror))
     }
 
@@ -6675,39 +7449,222 @@ impl VulkanPipelineCore {
         resolved.vids_needs_zero = needs_zero;
     }
 
-    /// Repacks a vertex buffer slice whose byte `stride`, bind `offset`, or
-    /// attribute offsets violate `VK_KHR_portability_subset`'s
-    /// `minVertexInputBindingStrideAlignment` (e.g., `stride = 6` or
-    /// `offset = 2` on AMD Polaris / Intel Mac Metal where alignment is `4`)
-    /// into a 0-offset host-visible `VERTEX_BUFFER`.
-    ///
-    /// Returns `(buf, alloc, byte_weight)` for the caller to attach to
-    /// `ResolvedBindings::pending_transient_buffers` so its lifetime is tied to
-    /// the draw's open recording submission (or destroyed immediately on bail).
-    fn repack_unaligned_vertex_buffer(
+    /// Defer-drop any invalidated [`LargeVbRepackCache`] buffers outside
+    /// `CommandRecorder` locks (called from buffer resolution and repack paths).
+    fn drain_retired_large_vb_repacks(&self) {
+        if !self.large_vb_repack_retired.load(Ordering::Acquire) {
+            return;
+        }
+        let retired = {
+            let mut guard = self
+                .large_vb_repack_cache
+                .lock()
+                .expect("large vb repack cache lock");
+            self.large_vb_repack_retired.store(false, Ordering::Release);
+            guard.take_retired()
+        };
+        for (buf, alloc, bytes) in retired {
+            self.device.defer_drop(
+                crate::cb_pool::DeferredResource::Buffer(buf, Some(alloc)),
+                bytes as u64,
+            );
+        }
+    }
+
+    /// Read `[first_index .. first_index + index_count]` from the bound index
+    /// buffer into `out` when `kind` is `DrawKind::Indexed` and valid for scanning.
+    fn read_indexed_repack_ib_slice(
+        &self,
+        state: &PipelineState,
+        kind: &DrawKind,
+        out: &mut Vec<u8>,
+    ) -> Option<(IndexType, u32, i32)> {
+        const MAX_REPACK_IB_SCAN_BYTES: usize = 4 * 1024 * 1024;
+        let DrawKind::Indexed {
+            index_count,
+            first_index,
+            vertex_offset,
+            ..
+        } = *kind
+        else {
+            return None;
+        };
+        let (ib_range, idx_ty) = state.index_buffer?;
+        if ib_range.handle == BufferHandle::NULL {
+            return None;
+        }
+        let elem_size: usize = match idx_ty {
+            IndexType::UByte => 1,
+            IndexType::UShort => 2,
+            IndexType::UInt => 4,
+        };
+        let ib_base = usize::try_from(ib_range.offset).ok()?;
+        let slice_off = (first_index as usize).checked_mul(elem_size)?;
+        let byte_off = ib_base.checked_add(slice_off)?;
+        let byte_len = (index_count as usize).checked_mul(elem_size)?;
+        if byte_len > MAX_REPACK_IB_SCAN_BYTES {
+            return None;
+        }
+        if ib_range.size > 0 {
+            let bound_len = usize::try_from(ib_range.size).ok()?;
+            if slice_off
+                .checked_add(byte_len)
+                .is_none_or(|end| end > bound_len)
+            {
+                return None;
+            }
+        }
+        if byte_len > 0 {
+            self.buffers
+                .read_cpu_shadowed_data(ib_range.handle, byte_off, byte_len, out);
+        } else {
+            out.clear();
+        }
+        Some((idx_ty, index_count, vertex_offset))
+    }
+
+    /// For `DrawKind::Indexed` draws referencing large (`> 64 KiB`) per-vertex
+    /// unaligned vertex buffers, scan `[first_index .. first_index + index_count]`
+    /// from the bound index buffer once (outside `buffers_guard`) and tighten
+    /// each `PendingVbRepack::len` to `[0 ..= max_vertex]` instead of repacking
+    /// the entire multi-MiB vertex buffer arena.
+    fn tighten_indexed_vb_repacks(
+        &self,
+        state: &PipelineState,
+        kind: &DrawKind,
+        resolved: &mut ResolvedBindings,
+        repacks: &mut [PendingVbRepack],
+    ) {
+        const INDEXED_REPACK_SCAN_THRESHOLD: usize = 64 * 1024;
+        let needs_scan = repacks.iter().any(|req| {
+            resolved.vids_used_slots & (1u64 << req.slot) != 0
+                && req.instance_divisor == 0
+                && req.stride > 0
+                && req.tail_bytes > 0
+                && req.len > INDEXED_REPACK_SCAN_THRESHOLD
+        });
+        if !needs_scan {
+            return;
+        }
+        let Some((idx_ty, index_count, vertex_offset)) =
+            self.read_indexed_repack_ib_slice(state, kind, &mut resolved.cpu_read_scratch)
+        else {
+            return;
+        };
+        for req in repacks {
+            if resolved.vids_used_slots & (1u64 << req.slot) == 0
+                || req.instance_divisor != 0
+                || req.len <= INDEXED_REPACK_SCAN_THRESHOLD
+            {
+                continue;
+            }
+            if let Some(tight_len) = indexed_needed_repack_src_len(
+                resolved.cpu_read_scratch.as_slice(),
+                idx_ty,
+                index_count,
+                vertex_offset,
+                state.primitive_restart,
+                req.eff_len,
+                req.stride,
+                req.tail_bytes,
+            ) {
+                req.len = tight_len;
+            }
+        }
+    }
+
+    /// Write a repacked vertex buffer prefix into the persistent 32 MiB
+    /// [`VbRepackRing`] (`out_len <= VB_REPACK_RING_BYTES / 2`), appending any
+    /// wrapped backing ring to `retired_rings` so it stays alive until the
+    /// consuming draw is recorded.
+    // `ring` mutably borrows `guard` across the entire write + cache-insert sequence.
+    #[allow(clippy::significant_drop_tightening)]
+    fn repack_into_vb_ring(
         &self,
         req: &PendingVbRepack,
-    ) -> Option<(vk::Buffer, crate::memory::Allocation, u64)> {
-        const MAX_REPACK_SRC_BYTES: usize = 64 * 1024 * 1024;
-        const MAX_REPACK_DST_BYTES: usize = 128 * 1024 * 1024;
-        if req.len == 0 {
-            return None;
+        raw: &[u8],
+        cache_key: VbRepackCacheKey,
+        clamped_len: usize,
+        out_len: usize,
+        retired_rings: &mut Vec<(vk::Buffer, crate::memory::Allocation, u64, bool)>,
+    ) -> Option<(RingOrTransientSlice, usize)> {
+        const MAX_RING_CACHE_ENTRIES: usize = 4096;
+        let align = usize::try_from(self.device.min_vertex_input_binding_stride_alignment())
+            .unwrap_or(1)
+            .max(16);
+        let mut old_ring_drop = None;
+        let ring_result = (|| {
+            let mut guard = self.vb_repack_ring.lock().expect("vb repack ring lock");
+            let needs_new_ring = guard
+                .as_ref()
+                .is_none_or(|r| r.next_offset(out_len, align).is_none());
+            if needs_new_ring {
+                let (buf, alloc) = self
+                    .device
+                    .create_host_buffer(
+                        VB_REPACK_RING_BYTES,
+                        vk::BufferUsageFlags::VERTEX_BUFFER,
+                        gpu_allocator::MemoryLocation::CpuToGpu,
+                    )
+                    .ok()?;
+                if let Some(mut old) = guard.replace(VbRepackRing {
+                    buffer: buf,
+                    allocation: Some(alloc),
+                    capacity: VB_REPACK_RING_BYTES,
+                    cursor: 0,
+                    cache: HashMap::new(),
+                }) {
+                    old_ring_drop = old
+                        .allocation
+                        .take()
+                        .map(|a| (old.buffer, a, old.capacity as u64));
+                }
+            }
+            let ring = guard.as_mut()?;
+            let ring_off = ring.next_offset(out_len, align)?;
+            let alloc = ring.allocation.as_ref()?;
+            let base_ptr = alloc.mapped_ptr()?.as_ptr().cast::<u8>();
+            // SAFETY: `ring_off + out_len <= ring.capacity` and allocation is persistently mapped.
+            let dst = unsafe { std::slice::from_raw_parts_mut(base_ptr.add(ring_off), out_len) };
+            repack_vertex_bytes_into(
+                raw,
+                clamped_len,
+                req.stride,
+                req.aligned_stride,
+                &req.attribs,
+                dst,
+            );
+            self.device
+                .flush_allocation(alloc, ring_off as u64, out_len as u64);
+            ring.cursor = ring_off + out_len;
+            if ring.cache.len() >= MAX_RING_CACHE_ENTRIES {
+                ring.cache.clear();
+            }
+            self.vb_repack_ring_nonempty.store(true, Ordering::Release);
+            ring.cache.insert(cache_key, (clamped_len, ring_off as u64));
+            Some((ring.buffer, ring_off as u64))
+        })();
+        if let Some((old_buf, old_alloc, old_cap)) = old_ring_drop {
+            retired_rings.push((old_buf, old_alloc, old_cap, true));
         }
-        let clamped_len = req.len.min(MAX_REPACK_SRC_BYTES);
-        let out_len = repacked_vertex_buffer_len(
-            clamped_len,
-            req.stride,
-            req.aligned_stride,
-            req.vertex_bytes,
-            !req.attribs.is_empty(),
-        )?;
-        if out_len == 0 || out_len > MAX_REPACK_DST_BYTES {
-            return None;
-        }
-        let raw = self.buffers.get_data(req.handle, req.offset, clamped_len);
-        if raw.is_empty() {
-            return None;
-        }
+        let (buf, off) = ring_result?;
+        Some(((buf, off, None), clamped_len))
+    }
+
+    /// Allocate and cache a large (`> VB_REPACK_RING_BYTES / 2`) repacked vertex
+    /// buffer in [`LargeVbRepackCache`], appending any LRU-evicted buffers to
+    /// `retired_rings` so they stay alive until the consuming draw is recorded.
+    #[allow(clippy::too_many_arguments)]
+    fn repack_into_large_vb_cache(
+        &self,
+        req: &PendingVbRepack,
+        raw: &[u8],
+        cache_key: VbRepackCacheKey,
+        clamped_len: usize,
+        out_len: usize,
+        evict_small_ring_key: bool,
+        retired_rings: &mut Vec<(vk::Buffer, crate::memory::Allocation, u64, bool)>,
+    ) -> Option<(RingOrTransientSlice, usize)> {
         let (stg, alloc) = self
             .device
             .create_host_buffer(
@@ -6716,20 +7673,274 @@ impl VulkanPipelineCore {
                 gpu_allocator::MemoryLocation::CpuToGpu,
             )
             .ok()?;
-        if let Some(ptr) = alloc.mapped_ptr() {
-            // SAFETY: `alloc` is persistently mapped for at least `out_len` bytes.
-            let dst = unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr().cast::<u8>(), out_len) };
-            repack_vertex_bytes_into(
-                &raw,
-                clamped_len,
+        let Some(ptr) = alloc.mapped_ptr() else {
+            self.device.destroy_buffer_alloc(stg, alloc);
+            return None;
+        };
+        // SAFETY: `alloc` is persistently mapped for at least `out_len` bytes.
+        let dst = unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr().cast::<u8>(), out_len) };
+        repack_vertex_bytes_into(
+            raw,
+            clamped_len,
+            req.stride,
+            req.aligned_stride,
+            &req.attribs,
+            dst,
+        );
+        self.device.flush_allocation(&alloc, 0, out_len as u64);
+        if evict_small_ring_key {
+            let mut ring_guard = self.vb_repack_ring.lock().expect("vb repack ring lock");
+            if let Some(ring) = ring_guard.as_mut() {
+                ring.cache.remove(&cache_key);
+            }
+        }
+        let evicted = {
+            let mut guard = self
+                .large_vb_repack_cache
+                .lock()
+                .expect("large vb repack cache lock");
+            self.vb_repack_ring_nonempty.store(true, Ordering::Release);
+            guard.insert(cache_key, clamped_len, stg, Some(alloc), out_len)
+        };
+        for (ev_buf, ev_alloc, ev_bytes) in evicted {
+            retired_rings.push((ev_buf, ev_alloc, ev_bytes as u64, true));
+        }
+        Some(((stg, 0, None), clamped_len))
+    }
+
+    /// Repacks a vertex buffer slice whose byte `stride`, bind `offset`, or
+    /// attribute offsets violate `VK_KHR_portability_subset`'s
+    /// `minVertexInputBindingStrideAlignment` (e.g., `stride = 6` or
+    /// `offset = 2` on AMD Polaris / Intel Mac Metal where alignment is `4`)
+    /// into the persistent 32 MiB `CpuToGpu` [`VbRepackRing`] (`<= 16 MiB`) or
+    /// [`LargeVbRepackCache`] (`16..=128 MiB`), both keyed by `write_gen` with
+    /// prefix-coverage reuse.
+    ///
+    /// Uses [`BufferRegistry::read_cpu_shadowed_data`] so dynamic CPU-uploaded
+    /// vertex buffers never break the open render pass or wait on GPU fences.
+    ///
+    /// Returns `((vk_buf, byte_offset, optional_transient_alloc), cached_src_len)`.
+    #[allow(clippy::significant_drop_tightening)]
+    fn repack_unaligned_vertex_buffer(
+        &self,
+        req: &PendingVbRepack,
+        raw_scratch: &mut Vec<u8>,
+        retired_rings: &mut Vec<(vk::Buffer, crate::memory::Allocation, u64, bool)>,
+    ) -> Option<(RingOrTransientSlice, usize)> {
+        const MAX_REPACK_SRC_BYTES: usize = 64 * 1024 * 1024;
+        const MAX_REPACK_DST_BYTES: usize = LARGE_VB_REPACK_MAX_BYTES;
+        if req.len == 0 {
+            return None;
+        }
+        self.drain_retired_large_vb_repacks();
+        let min_src_len = req.len.min(MAX_REPACK_SRC_BYTES);
+        let max_src_len = req.eff_len.min(MAX_REPACK_SRC_BYTES).max(min_src_len);
+        let cache_key = VbRepackCacheKey {
+            handle_raw: req.handle.as_raw(),
+            offset: req.offset,
+            stride: req.stride,
+            aligned_stride: req.aligned_stride,
+            attribs_hash: req.attribs_hash,
+            write_gen: req.write_gen,
+        };
+        let mut prev_ring_len = None;
+        {
+            let guard = self.vb_repack_ring.lock().expect("vb repack ring lock");
+            if let Some(ring) = guard.as_ref() {
+                if let Some((cached_len, ring_off)) = ring.lookup(&cache_key, min_src_len) {
+                    return Some(((ring.buffer, ring_off, None), cached_len));
+                }
+                prev_ring_len = ring.cached_len(&cache_key);
+            }
+        }
+        let prev_large_len = {
+            let mut guard = self
+                .large_vb_repack_cache
+                .lock()
+                .expect("large vb repack cache lock");
+            if let Some((cached_len, buf)) = guard.lookup(&cache_key, min_src_len) {
+                return Some(((buf, 0, None), cached_len));
+            }
+            guard.cached_len(&cache_key)
+        };
+        let prev_cached_len = match (prev_ring_len, prev_large_len) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        // If this exact static `(handle, offset, stride, attribs, write_gen)`
+        // already cached a smaller prefix and is now queried at a larger range,
+        // grow exponentially (snapping to `max_src_len` past half) so multi-submesh
+        // static arenas amortize into one cached full-VB repack in O(log N) steps.
+        let desired_len = prev_cached_len.map_or(min_src_len, |prev| {
+            let grown = min_src_len.max(prev.saturating_mul(4));
+            if grown >= max_src_len / 2 {
+                max_src_len
+            } else {
+                grown.min(max_src_len)
+            }
+        });
+        let (clamped_len, out_len) = if let Some(out) = repacked_vertex_buffer_len(
+            desired_len,
+            req.stride,
+            req.aligned_stride,
+            req.vertex_bytes,
+            !req.attribs.is_empty(),
+        )
+        .filter(|&n| n > 0 && n <= MAX_REPACK_DST_BYTES)
+        {
+            (desired_len, out)
+        } else {
+            let out = repacked_vertex_buffer_len(
+                min_src_len,
                 req.stride,
                 req.aligned_stride,
-                &req.attribs,
-                dst,
-            );
-            self.device.flush_allocation(&alloc, 0, out_len as u64);
+                req.vertex_bytes,
+                !req.attribs.is_empty(),
+            )?;
+            if out == 0 || out > MAX_REPACK_DST_BYTES {
+                return None;
+            }
+            (min_src_len, out)
+        };
+
+        self.buffers
+            .read_cpu_shadowed_data(req.handle, req.offset, clamped_len, raw_scratch);
+        if raw_scratch.is_empty() {
+            return None;
         }
-        Some((stg, alloc, out_len as u64))
+
+        if out_len <= VB_REPACK_RING_BYTES / 2 {
+            self.repack_into_vb_ring(
+                req,
+                raw_scratch.as_slice(),
+                cache_key,
+                clamped_len,
+                out_len,
+                retired_rings,
+            )
+        } else {
+            self.repack_into_large_vb_cache(
+                req,
+                raw_scratch.as_slice(),
+                cache_key,
+                clamped_len,
+                out_len,
+                prev_ring_len.is_some(),
+                retired_rings,
+            )
+        }
+    }
+
+    /// Expands `count` 8-bit indices at `(handle, byte_off)` into 16-bit
+    /// indices in the persistent 4 MiB `CpuToGpu` [`Uint8IndexRing`] keyed by
+    /// `write_gen`, serving dynamic CPU-uploaded index buffers via
+    /// [`BufferRegistry::read_cpu_shadowed_data`] with zero GPU stalls.
+    ///
+    /// Returns `(vk_buf, byte_offset, optional_transient_alloc)`.
+    #[allow(clippy::significant_drop_tightening, clippy::too_many_arguments)]
+    fn expand_uint8_index_slice(
+        &self,
+        handle: BufferHandle,
+        byte_off: usize,
+        count: usize,
+        primitive_restart: bool,
+        write_gen: u64,
+        raw_scratch: &mut Vec<u8>,
+        retired_rings: &mut Vec<(vk::Buffer, crate::memory::Allocation, u64, bool)>,
+    ) -> Option<RingOrTransientSlice> {
+        const UINT8_RING_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_RING_CACHE_ENTRIES: usize = 4096;
+        if count == 0 {
+            return None;
+        }
+        let out_bytes = count.checked_mul(2)?;
+        let cache_key = Uint8IndexCacheKey {
+            handle_raw: handle.as_raw(),
+            offset: byte_off,
+            count,
+            restart_enabled: primitive_restart,
+            restart_idx: if primitive_restart { u8::MAX } else { 0 },
+            write_gen,
+        };
+        let use_ring = out_bytes <= UINT8_RING_BYTES / 2;
+        if use_ring {
+            let guard = self.uint8_index_ring.lock().expect("uint8 index ring lock");
+            if let Some(ring) = guard.as_ref() {
+                if let Some(&ring_off) = ring.cache.get(&cache_key) {
+                    return Some((ring.buffer, ring_off, None));
+                }
+            }
+        }
+
+        self.buffers
+            .read_cpu_shadowed_data(handle, byte_off, count, raw_scratch);
+
+        if use_ring {
+            let mut guard = self.uint8_index_ring.lock().expect("uint8 index ring lock");
+            let needs_new_ring = guard
+                .as_ref()
+                .is_none_or(|r| r.next_offset(out_bytes).is_none());
+            if needs_new_ring {
+                if let Some(mut old) = guard.take() {
+                    if let Some(alloc) = old.allocation.take() {
+                        retired_rings.push((old.buffer, alloc, old.capacity as u64, true));
+                    }
+                }
+                let (buf, alloc) = self
+                    .device
+                    .create_host_buffer(
+                        UINT8_RING_BYTES,
+                        vk::BufferUsageFlags::INDEX_BUFFER,
+                        gpu_allocator::MemoryLocation::CpuToGpu,
+                    )
+                    .ok()?;
+                *guard = Some(Uint8IndexRing {
+                    buffer: buf,
+                    allocation: Some(alloc),
+                    capacity: UINT8_RING_BYTES,
+                    cursor: 0,
+                    cache: HashMap::new(),
+                });
+            }
+            let ring = guard.as_mut()?;
+            let ring_off = ring.next_offset(out_bytes)?;
+            let alloc = ring.allocation.as_ref()?;
+            let base_ptr = alloc.mapped_ptr()?.as_ptr().cast::<u8>();
+            // SAFETY: `ring_off` is 4-byte aligned and `ring_off + out_bytes <= ring.capacity`.
+            #[allow(clippy::cast_ptr_alignment)]
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(base_ptr.add(ring_off).cast::<u16>(), count)
+            };
+            expand_uint8_indices_to_u16_into(raw_scratch.as_slice(), primitive_restart, dst);
+            self.device
+                .flush_allocation(alloc, ring_off as u64, out_bytes as u64);
+            ring.cursor = ring_off + out_bytes;
+            if ring.cache.len() >= MAX_RING_CACHE_ENTRIES {
+                ring.cache.clear();
+            }
+            ring.cache.insert(cache_key, ring_off as u64);
+            self.uint8_index_ring_nonempty
+                .store(true, Ordering::Release);
+            return Some((ring.buffer, ring_off as u64, None));
+        }
+
+        let (stg, alloc) = self
+            .device
+            .create_host_buffer(
+                out_bytes,
+                vk::BufferUsageFlags::INDEX_BUFFER,
+                gpu_allocator::MemoryLocation::CpuToGpu,
+            )
+            .ok()?;
+        let Some(ptr) = alloc.mapped_ptr() else {
+            self.device.destroy_buffer_alloc(stg, alloc);
+            return None;
+        };
+        // SAFETY: `alloc` is persistently mapped for at least `count` u16 elements.
+        let dst = unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr().cast::<u16>(), count) };
+        expand_uint8_indices_to_u16_into(raw_scratch.as_slice(), primitive_restart, dst);
+        self.device.flush_allocation(&alloc, 0, out_bytes as u64);
+        Some((stg, 0, Some((alloc, out_bytes as u64))))
     }
 
     /// Pre-resolve all buffer handles from `BufferRegistry` under a single mutex
@@ -6769,6 +7980,7 @@ impl VulkanPipelineCore {
             && self.device.vertex_input_dynamic_state_supported();
         let build_vb_keys = build_pso_keys && !use_vids;
 
+        let mut drained_mirrored_ubos = 0u128;
         if resolved.fast_sub_id != sub_id || resolved.fast_buf_resolve_gen != buf_resolve_gen {
             resolved.fast_sub_id = sub_id;
             resolved.fast_buf_resolve_gen = buf_resolve_gen;
@@ -6779,8 +7991,18 @@ impl VulkanPipelineCore {
             // staging mirror; unaffected canonical groups stay warm!
             resolved.fast_mirror_epoch = mirror_epoch;
             if resolved.ubo_has_mirror {
-                resolved.ubo_valid = false;
-                resolved.ubo_has_mirror = false;
+                if !resolved.ubo_mirrored_overflow && resolved.ubo_mirrored_mask != 0 {
+                    // Only re-resolve the exact UBO slots that held staging
+                    // mirrors, keeping all canonical UBO slots warm.
+                    drained_mirrored_ubos = resolved.ubo_mirrored_mask;
+                    resolved.ubo_mirrored_mask = 0;
+                    resolved.ubo_has_mirror = false;
+                } else {
+                    resolved.ubo_valid = false;
+                    resolved.ubo_has_mirror = false;
+                    resolved.ubo_mirrored_mask = 0;
+                    resolved.ubo_mirrored_overflow = false;
+                }
             }
             if resolved.ssbo_has_mirror {
                 resolved.ssbo_valid = false;
@@ -6790,6 +8012,7 @@ impl VulkanPipelineCore {
                 resolved.vb_valid = false;
                 resolved.vb_has_mirror = false;
                 resolved.vertex_buffers.clear();
+                resolved.active_repacked_vbs.clear();
                 resolved.bump_vb_resolved_gen();
             }
             if resolved.ib_has_mirror {
@@ -6812,14 +8035,10 @@ impl VulkanPipelineCore {
             resolved.cached_ubos.clear();
             resolved.cached_ssbos.clear();
             resolved.cached_vbs.clear();
-            resolved.repacked_vbs.clear();
-            resolved.repacked_vbs_sub_id = sub_id;
+            resolved.active_repacked_vbs.clear();
             resolved.cached_ib = None;
             resolved.canonical_bufs.clear();
             resolved.staging_mirror_views.clear();
-        } else if resolved.repacked_vbs_sub_id != sub_id {
-            resolved.repacked_vbs.clear();
-            resolved.repacked_vbs_sub_id = sub_id;
         }
 
         // A mirrored write leaves a group intact unless it hit one of the buckets
@@ -6834,6 +8053,7 @@ impl VulkanPipelineCore {
         let missing_ubos = usage.uniform_buffers & !resolved.fast_ubo_usage;
         let ubo_unmirrored = unmirrored(resolved.fast_ubo_mirror_gen, resolved.ubo_buckets);
         let need_ubos = !(resolved.ubo_valid
+            && drained_mirrored_ubos == 0
             && resolved.fast_ubo_gen == state.ubo_gen
             && missing_ubos == 0
             && ubo_usage_ok
@@ -6861,11 +8081,11 @@ impl VulkanPipelineCore {
             && resolved.fast_vids_inputs == state.vertex_input_mask;
         let need_vbs = !(is_compute
             || (!build_vb_keys
-                && resolved.repacked_vbs.is_empty()
                 && resolved.vb_valid
                 && same_vertex_layout
                 && resolved.fast_vb_buf_gen == state.vb_buf_gen
-                && unmirrored(resolved.fast_vb_mirror_gen, resolved.vb_buckets)));
+                && unmirrored(resolved.fast_vb_mirror_gen, resolved.vb_buckets)
+                && self.active_repacked_vbs_valid(kind, resolved)));
         let need_ib = !(is_compute
             || (resolved.ib_valid
                 && resolved.fast_ib_gen == state.ib_gen
@@ -6926,14 +8146,11 @@ impl VulkanPipelineCore {
             resolved.extra_has_sparse = false;
             resolved.any_sparse_bound =
                 resolved.ubo_has_sparse || resolved.ssbo_has_sparse || resolved.texel_has_sparse;
-            if !resolved.repacked_vbs.is_empty()
-                && (!resolved.ssbo_written.is_empty()
-                    || !resolved.texel_written.is_empty()
-                    || state.program_writes_bda)
+            if !resolved.ssbo_written.is_empty()
+                || !resolved.texel_written.is_empty()
+                || state.program_writes_bda
             {
-                resolved.repacked_vbs.clear();
-                resolved.repacked_vbs_sub_id = 0;
-                resolved.vb_valid = false;
+                self.invalidate_cpu_derived_rings_from_resolved(resolved, state.program_writes_bda);
             }
             return true;
         }
@@ -6941,9 +8158,10 @@ impl VulkanPipelineCore {
         let dummy_buf = self.device.dummy_buffer();
         let mut buffers_guard: Option<crate::buffer::BufferRegistryGuard<'_>> = None;
 
-        // 1a. Uniform buffers. When only a few were rebound or a shader switch
-        //     needs additional bindings on top of the resolved superset, update
-        //     just the delta and keep the rest of the group.
+        // 1a. Uniform buffers. When only a few were rebound, previously-mirrored
+        //     slots drained, or a shader switch needs additional bindings on top
+        //     of the resolved superset, update just the delta and keep the rest
+        //     of the group.
         let changed_ubos = if need_ubos
             && resolved.ubo_valid
             && !resolved.ubo_has_sparse
@@ -6951,15 +8169,17 @@ impl VulkanPipelineCore {
             && ubo_unmirrored
         {
             if resolved.fast_ubo_gen == state.ubo_gen {
-                Some(0u128)
+                Some(drained_mirrored_ubos)
             } else {
-                state.ubos_changed_since(resolved.fast_ubo_gen)
+                state
+                    .ubos_changed_since(resolved.fast_ubo_gen)
+                    .map(|mask| mask | drained_mirrored_ubos)
             }
         } else {
             None
         };
-        let updated_ubos = changed_ubos.and_then(|changed| {
-            self.update_changed_ubos(
+        if let Some(changed) = changed_ubos {
+            let Some((buckets, has_sparse, has_mirror)) = self.update_changed_ubos(
                 state,
                 changed,
                 missing_ubos,
@@ -6968,9 +8188,15 @@ impl VulkanPipelineCore {
                 mirror_epoch,
                 &mut buffers_guard,
                 resolved,
-            )
-        });
-        if let Some((buckets, has_sparse, has_mirror)) = updated_ubos {
+            ) else {
+                resolved.ubo_resolved_gen = resolved.ubo_resolved_gen.wrapping_add(1);
+                resolved.ubo_dirty_bindings = u64::MAX;
+                resolved.ubo_dirty_overflow = true;
+                resolved.drain_cause = MirrorDrainCause::Uniform;
+                resolved.cached_sub_id = 0;
+                resolved.invalidate_groups();
+                return false;
+            };
             let next_mask = resolved.ubo_buckets.0 | buckets;
             resolved.ubo_buckets = bucket_stamp_or_reuse(
                 next_mask,
@@ -6980,7 +8206,7 @@ impl VulkanPipelineCore {
             resolved.fast_ubo_gen = state.ubo_gen;
             resolved.fast_ubo_mirror_gen = mirror_write_gen;
             resolved.ubo_has_sparse = has_sparse;
-            resolved.ubo_has_mirror |= has_mirror;
+            resolved.ubo_has_mirror = has_mirror;
         } else if need_ubos {
             let diff_preserve = resolved.ubo_valid;
             let prev_mask = if diff_preserve {
@@ -6999,13 +8225,16 @@ impl VulkanPipelineCore {
                 }
             }
             resolved.ubo_valid = false;
+            resolved.ubo_mirrored_mask = 0;
+            resolved.ubo_mirrored_overflow = false;
             resolved.ubos.clear();
             resolved.ubo_used.clear();
             resolved.ubo_used_bindings.clear();
             resolved.ubo_used_index.clear();
             let mut buckets = 0u64;
             let mut ubo_has_sparse = false;
-            let mut ubo_has_mirror = false;
+            let mut ubo_mirrored_mask = 0u128;
+            let mut ubo_mirrored_overflow = false;
             for (binding, range) in state.uniform_buffers.iter() {
                 if !LayoutUsage::has_binding(usage.uniform_buffers, binding) {
                     continue;
@@ -7033,7 +8262,13 @@ impl VulkanPipelineCore {
                             used,
                         );
                         ubo_has_sparse |= sparse;
-                        ubo_has_mirror |= mirrored;
+                        if mirrored {
+                            if binding < 128 {
+                                ubo_mirrored_mask |= 1u128 << binding;
+                            } else {
+                                ubo_mirrored_overflow = true;
+                            }
+                        }
                     }
                     ResolvedBuffer::Unbound => {}
                     ResolvedBuffer::NeedsMirrorFlush => {
@@ -7074,7 +8309,9 @@ impl VulkanPipelineCore {
                 resolved.ubo_dirty_overflow = true;
             }
             resolved.ubo_valid = true;
-            resolved.ubo_has_mirror = ubo_has_mirror;
+            resolved.ubo_mirrored_mask = ubo_mirrored_mask;
+            resolved.ubo_mirrored_overflow = ubo_mirrored_overflow;
+            resolved.ubo_has_mirror = ubo_mirrored_mask != 0 || ubo_mirrored_overflow;
             resolved.ubo_buckets =
                 bucket_stamp_or_reuse(buckets, resolved.ubo_buckets, resolved.fast_ubo_mirror_gen);
             resolved.fast_ubo_gen = state.ubo_gen;
@@ -7480,11 +8717,13 @@ impl VulkanPipelineCore {
         }
 
         // 2. Vertex buffers and attributes.
+        let bda_write_gen = self.device.bda_write_gen_fast();
         let mut vb_stride_repacks: Vec<PendingVbRepack> = Vec::new();
         if need_vbs {
             resolved.vb_valid = false;
             resolved.vertex_buffers.clear();
             resolved.vb_used.clear();
+            resolved.active_repacked_vbs.clear();
             let vids_slot = VidsLayoutCache::slot(
                 state.attrib_layout_hash,
                 state.vb_layout_hash,
@@ -7570,14 +8809,8 @@ impl VulkanPipelineCore {
                     let req_usize = usize::try_from(vb.buffer.size).unwrap_or(0);
                     let bg = buffers_guard
                         .get_or_insert_with(|| self.buffers.lock_guard(retired, mirror_epoch));
-                    if bg.needs_mirror_flush_range(vb.buffer.handle, off_usize, req_usize) {
-                        resolved.drain_cause = MirrorDrainCause::Vertex;
-                        resolved.cached_sub_id = 0;
-                        resolved.invalidate_groups();
-                        return false;
-                    }
-                    let Some((_, buf_size, _)) =
-                        bg.vk_buffer_marked_range(vb.buffer.handle, sub_id, off_usize, req_usize)
+                    let Some((buf_size, write_gen)) =
+                        bg.buffer_size_and_write_gen(vb.buffer.handle, bda_write_gen)
                     else {
                         unresolved = true;
                         continue;
@@ -7587,21 +8820,34 @@ impl VulkanPipelineCore {
                     } else {
                         req_usize.min(buf_size.saturating_sub(off_usize))
                     };
-                    resolved
-                        .vb_used
-                        .push((vb.buffer.handle, off_usize, eff_len));
+                    let instance_divisor = if vb.divisor != 0 {
+                        if self.device.vertex_attribute_divisor_supported() {
+                            let max_div = self.device.max_vertex_attrib_divisor().max(1);
+                            u32::try_from(vb.divisor).unwrap_or(1).clamp(1, max_div)
+                        } else {
+                            1
+                        }
+                    } else {
+                        0
+                    };
+                    let tail_bytes = self.slot_attrib_max_src_end(state, slot, &plan.attribs);
+                    let clamped_len =
+                        needed_repack_src_len(kind, eff_len, stride, instance_divisor, tail_bytes);
                     resolved.vertex_buffers.push((slot, dummy_buf, 0));
                     vb_stride_repacks.push(PendingVbRepack {
                         slot,
                         handle: vb.buffer.handle,
                         offset: off_usize,
-                        len: eff_len,
+                        len: clamped_len,
+                        eff_len,
                         stride,
                         aligned_stride: plan.aligned_stride,
                         vertex_bytes: plan.vertex_bytes,
                         attribs: plan.attribs,
                         attribs_hash: plan.attribs_hash,
-                        bgen,
+                        instance_divisor,
+                        tail_bytes,
+                        write_gen,
                     });
                     bound_slots |= 1u64 << slot;
                     continue;
@@ -7728,10 +8974,11 @@ impl VulkanPipelineCore {
         }
 
         // 3. Index buffer.
-        let mut uint8_expand: Option<(BufferHandle, u64, u64)> = None;
+        let mut uint8_expand: Option<(BufferHandle, usize, usize, u64, bool)> = None;
         if need_ib {
             resolved.ib_valid = false;
             resolved.ib_has_mirror = false;
+            resolved.ib_first_index_zeroed = false;
             resolved.ib_used.clear();
             resolved.index_buffer = None;
             let mut buckets = 0u64;
@@ -7755,27 +9002,48 @@ impl VulkanPipelineCore {
                 if needs_u8_cpu {
                     let bg = buffers_guard
                         .get_or_insert_with(|| self.buffers.lock_guard(retired, mirror_epoch));
-                    if bg.needs_mirror_flush_range(range.handle, off_usize, req_usize) {
-                        resolved.drain_cause = MirrorDrainCause::Index;
-                        resolved.cached_sub_id = 0;
-                        resolved.invalidate_groups();
-                        return false;
-                    }
-                    if let Some((_, buf_size, _)) =
-                        bg.vk_buffer_marked_range(range.handle, sub_id, off_usize, req_usize)
+                    if let Some((buf_size, write_gen)) =
+                        bg.buffer_size_and_write_gen(range.handle, bda_write_gen)
                     {
-                        let eff_len = if req_usize == 0 {
-                            buf_size.saturating_sub(off_usize)
-                        } else {
-                            req_usize
-                        };
-                        resolved.ib_used.push((range.handle, off_usize, eff_len));
-                        let off = off_usize as u64;
-                        if off < buf_size as u64 {
-                            let byte_len = u64::try_from(range.size)
-                                .unwrap_or(0)
-                                .min((buf_size as u64) - off);
-                            uint8_expand = Some((range.handle, off, byte_len));
+                        match *kind {
+                            DrawKind::Indexed {
+                                index_count,
+                                first_index,
+                                ..
+                            } => {
+                                let first_idx = first_index as usize;
+                                if let Some(slice_off) =
+                                    off_usize.checked_add(first_idx).filter(|&o| o < buf_size)
+                                {
+                                    let avail = buf_size - slice_off;
+                                    let range_avail = if req_usize == 0 {
+                                        avail
+                                    } else {
+                                        req_usize.saturating_sub(first_idx).min(avail)
+                                    };
+                                    let count = (index_count as usize).min(range_avail);
+                                    if count > 0 {
+                                        uint8_expand =
+                                            Some((range.handle, slice_off, count, write_gen, true));
+                                    }
+                                }
+                            }
+                            DrawKind::IndexedIndirect { .. }
+                            | DrawKind::IndexedIndirectCount { .. }
+                                if off_usize < buf_size =>
+                            {
+                                let avail = buf_size - off_usize;
+                                let count = if req_usize == 0 {
+                                    avail
+                                } else {
+                                    req_usize.min(avail)
+                                };
+                                if count > 0 {
+                                    uint8_expand =
+                                        Some((range.handle, off_usize, count, write_gen, false));
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 } else if let Some((_, _, _, buf, off, eff_len, c_epoch)) = hit_ib {
@@ -7976,106 +9244,96 @@ impl VulkanPipelineCore {
         }
         drop(buffers_guard);
 
+        self.drain_retired_large_vb_repacks();
+        if !vb_stride_repacks.is_empty() {
+            self.tighten_indexed_vb_repacks(state, kind, resolved, &mut vb_stride_repacks);
+        }
+
         // Repack active vertex buffers whose stride, bind offset, or attribute
         // offsets violate `VK_KHR_portability_subset`'s
         // `minVertexInputBindingStrideAlignment` (zero cost on devices with
-        // alignment `<= 1`).
+        // alignment `<= 1`), caching across submissions/frames in `vb_repack_ring`
+        // (`<= 16 MiB`) and `large_vb_repack_cache` (`16..=128 MiB`).
         for req in vb_stride_repacks {
             if resolved.vids_used_slots & (1u64 << req.slot) == 0 {
                 continue;
             }
-            let write_gen = self.buffers.write_generation(req.handle).unwrap_or(0);
-            let repacked_buf = if let Some(hit) = resolved.repacked_vbs.iter().find(|e| {
-                e.sub_id == sub_id
-                    && e.handle == req.handle
-                    && e.offset == req.offset
-                    && e.len == req.len
-                    && e.stride == req.stride
-                    && e.aligned_stride == req.aligned_stride
-                    && e.attribs_hash == req.attribs_hash
-                    && e.bgen == req.bgen
-                    && e.write_gen == write_gen
-            }) {
-                Some(hit.buf)
-            } else if let Some((stg, alloc, weight)) = self.repack_unaligned_vertex_buffer(&req) {
-                resolved
-                    .pending_transient_buffers
-                    .push((stg, alloc, weight));
-                if resolved.repacked_vbs.len() >= 32 {
-                    resolved.repacked_vbs.clear();
+            let ring_gen = self.vb_repack_ring_gen.load(Ordering::Acquire);
+            if let Some(((buf, off, transient), cached_len)) = self.repack_unaligned_vertex_buffer(
+                &req,
+                &mut resolved.cpu_read_scratch,
+                &mut resolved.pending_transient_buffers,
+            ) {
+                if let Some((alloc, weight)) = transient {
+                    resolved
+                        .pending_transient_buffers
+                        .push((buf, alloc, weight, false));
                 }
-                resolved.repacked_vbs_sub_id = sub_id;
-                resolved.repacked_vbs.push(RepackedVbEntry {
-                    sub_id,
-                    handle: req.handle,
-                    offset: req.offset,
-                    len: req.len,
-                    stride: req.stride,
-                    aligned_stride: req.aligned_stride,
-                    attribs_hash: req.attribs_hash,
-                    bgen: req.bgen,
-                    write_gen,
-                    buf: stg,
-                });
-                Some(stg)
-            } else {
-                None
-            };
-            if let Some(stg) = repacked_buf {
                 if let Some(entry) = resolved.vertex_buffers.iter_mut().find(|e| e.0 == req.slot) {
-                    entry.1 = stg;
-                    entry.2 = 0;
+                    entry.1 = buf;
+                    entry.2 = off;
                     resolved.bump_vb_resolved_gen();
                 }
+                resolved.active_repacked_vbs.push(ActiveRepackedVb {
+                    handle: req.handle,
+                    repacked_len: cached_len,
+                    eff_len: req.eff_len,
+                    stride: req.stride,
+                    instance_divisor: req.instance_divisor,
+                    tail_bytes: req.tail_bytes,
+                    write_gen: req.write_gen,
+                    ring_gen,
+                });
+            } else {
+                // Keep `dummy_buf` bound for zero-length / degenerate slices,
+                // recording `repacked_len = 0` so a subsequent draw needing
+                // vertices does not falsely reuse `dummy_buf`.
+                resolved.active_repacked_vbs.push(ActiveRepackedVb {
+                    handle: req.handle,
+                    repacked_len: 0,
+                    eff_len: req.eff_len,
+                    stride: req.stride,
+                    instance_divisor: req.instance_divisor,
+                    tail_bytes: req.tail_bytes,
+                    write_gen: req.write_gen,
+                    ring_gen,
+                });
             }
-        }
-        if !resolved.repacked_vbs.is_empty()
-            && (!resolved.ssbo_written.is_empty()
-                || !resolved.texel_written.is_empty()
-                || !resolved.extra_written.is_empty()
-                || state.program_writes_bda)
-        {
-            // This draw or dispatch may overwrite a buffer backing a cached
-            // repacked VB; keep the binding for the current draw but force
-            // subsequent draws to re-read fresh GPU bytes.
-            resolved.repacked_vbs.clear();
-            resolved.repacked_vbs_sub_id = 0;
-            resolved.vb_valid = false;
         }
 
-        // Rare fallback when host Vulkan lacks `VK_EXT_index_type_uint8`:
-        // expand 8-bit indices into a deferred 16-bit staging buffer.
-        if let Some((handle, off, byte_len)) = uint8_expand {
-            let raw = self.buffers.get_data(
+        // Rare fallback when host Vulkan lacks `VK_KHR_index_type_uint8` and
+        // `VK_EXT_index_type_uint8`: expand only `[first_index..first_index + index_count]`
+        // (or the bound range for indirect draws) into the persistent 4 MiB
+        // `uint8_index_ring` keyed by `write_gen`.
+        if let Some((handle, byte_off, count, write_gen, zero_first_index)) = uint8_expand {
+            if let Some((buf, off, transient)) = self.expand_uint8_index_slice(
                 handle,
-                usize::try_from(off).unwrap_or(0),
-                usize::try_from(byte_len).unwrap_or(0),
-            );
-            let expanded = expand_uint8_indices_to_u16(&raw, state.primitive_restart);
-            if let Ok((stg, alloc)) = self.device.create_host_buffer(
-                expanded.len().max(2),
-                vk::BufferUsageFlags::INDEX_BUFFER,
-                gpu_allocator::MemoryLocation::CpuToGpu,
+                byte_off,
+                count,
+                state.primitive_restart,
+                write_gen,
+                &mut resolved.cpu_read_scratch,
+                &mut resolved.pending_transient_buffers,
             ) {
-                if let Some(ptr) = alloc.mapped_ptr() {
-                    // SAFETY: staging allocation covers `expanded.len()` bytes.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            expanded.as_ptr(),
-                            ptr.as_ptr().cast::<u8>(),
-                            expanded.len(),
-                        );
-                    }
-                    if !expanded.is_empty() {
-                        self.device
-                            .flush_allocation(&alloc, 0, expanded.len() as u64);
-                    }
+                if let Some((alloc, weight)) = transient {
+                    resolved
+                        .pending_transient_buffers
+                        .push((buf, alloc, weight, false));
                 }
-                resolved
-                    .pending_transient_buffers
-                    .push((stg, alloc, expanded.len() as u64));
-                resolved.index_buffer = Some((stg, 0, vk::IndexType::UINT16));
+                resolved.index_buffer = Some((buf, off, vk::IndexType::UINT16));
+                resolved.ib_first_index_zeroed = zero_first_index;
             }
+        }
+
+        if !resolved.ssbo_written.is_empty()
+            || !resolved.texel_written.is_empty()
+            || !resolved.extra_written.is_empty()
+            || state.program_writes_bda
+        {
+            // This draw or dispatch may overwrite a buffer backing a cached
+            // CPU-derived ring entry; keep the current draw's bindings intact
+            // while invalidating matching ring cache keys for subsequent draws.
+            self.invalidate_cpu_derived_rings_from_resolved(resolved, state.program_writes_bda);
         }
 
         true
@@ -8273,6 +9531,7 @@ impl VulkanPipelineCore {
         mirror_epoch: u64,
         mirror_write_gen: u64,
         ubo_mirror_dirty: bool,
+        ubo_drained_mirrors: u128,
         resolved: &mut ResolvedBindings,
     ) -> bool {
         use crate::buffer::ResolvedBufferRange;
@@ -8290,7 +9549,7 @@ impl VulkanPipelineCore {
             && resolved.cached_buf_resolve_gen == buf_resolve_gen
             && resolved.fast_sub_id == sub_id
             && resolved.fast_buf_resolve_gen == buf_resolve_gen
-            && resolved.fast_mirror_epoch == mirror_epoch
+            && (resolved.fast_mirror_epoch == mirror_epoch || ubo_drained_mirrors != 0)
             && (!ubo_has_overflow
                 || resolved.fast_ubo_usage == state.program_usage.uniform_buffers)
             && (!ssbo_has_overflow
@@ -8352,47 +9611,48 @@ impl VulkanPipelineCore {
             resolved.fast_ib_gen != state.ib_gen || resolved.fast_ib_is_indexed != is_indexed;
         if (vb_changed || vids_changed)
             && (self.device.min_vertex_input_binding_stride_alignment() > 1
-                || !resolved.repacked_vbs.is_empty())
+                || !resolved.active_repacked_vbs.is_empty())
         {
             resolved.last_gfx_fast_key = None;
             return false;
         }
-        let changed_ubos = if ubo_changed || missing_ubos != 0 || ubo_mirror_dirty {
-            if resolved.ubo_has_sparse {
-                resolved.last_gfx_fast_key = None;
-                return false;
-            }
-            let state_changed = if ubo_changed {
-                let Some(mask) = state.ubos_changed_since(resolved.fast_ubo_gen) else {
+        let changed_ubos =
+            if ubo_changed || missing_ubos != 0 || ubo_mirror_dirty || ubo_drained_mirrors != 0 {
+                if resolved.ubo_has_sparse {
                     resolved.last_gfx_fast_key = None;
                     return false;
+                }
+                let state_changed = if ubo_changed {
+                    let Some(mask) = state.ubos_changed_since(resolved.fast_ubo_gen) else {
+                        resolved.last_gfx_fast_key = None;
+                        return false;
+                    };
+                    mask
+                } else {
+                    0u128
                 };
-                mask
-            } else {
-                0u128
-            };
-            let mut mirrored_ubos = 0u128;
-            if ubo_mirror_dirty {
-                let mut m = resolved.ubos.active_mask;
-                while m != 0 {
-                    let binding = m.trailing_zeros();
-                    m &= m - 1;
-                    let is_mirrored = state.uniform_buffers.get(&binding).is_none_or(|range| {
-                        let bgen = resolved.mirror_bucket_cache.get(&self.device, range.handle);
-                        resolved
-                            .cached_ubos
-                            .get(&binding)
-                            .is_none_or(|c| c.1 != bgen)
-                    });
-                    if is_mirrored {
-                        mirrored_ubos |= 1u128 << binding;
+                let mut mirrored_ubos = 0u128;
+                if ubo_mirror_dirty {
+                    let mut m = resolved.ubos.active_mask;
+                    while m != 0 {
+                        let binding = m.trailing_zeros();
+                        m &= m - 1;
+                        let is_mirrored = state.uniform_buffers.get(&binding).is_none_or(|range| {
+                            let bgen = resolved.mirror_bucket_cache.get(&self.device, range.handle);
+                            resolved
+                                .cached_ubos
+                                .get(&binding)
+                                .is_none_or(|c| c.1 != bgen)
+                        });
+                        if is_mirrored {
+                            mirrored_ubos |= 1u128 << binding;
+                        }
                     }
                 }
-            }
-            Some(state_changed | mirrored_ubos)
-        } else {
-            None
-        };
+                Some(state_changed | mirrored_ubos | ubo_drained_mirrors)
+            } else {
+                None
+            };
         let changed_ssbos = if ssbo_changed || missing_ssbos != 0 {
             if resolved.ssbo_has_sparse {
                 resolved.last_gfx_fast_key = None;
@@ -8427,6 +9687,9 @@ impl VulkanPipelineCore {
 
         let mut buffers_guard: Option<crate::buffer::BufferRegistryGuard<'_>> = None;
         if let Some(changed) = changed_ubos {
+            if ubo_drained_mirrors != 0 {
+                resolved.ubo_mirrored_mask &= !ubo_drained_mirrors;
+            }
             let Some((buckets, has_sparse, has_mirror)) = self.update_changed_ubos(
                 state,
                 changed,
@@ -8438,6 +9701,9 @@ impl VulkanPipelineCore {
                 resolved,
             ) else {
                 resolved.ubo_valid = false;
+                resolved.ubo_has_mirror = false;
+                resolved.ubo_mirrored_mask = 0;
+                resolved.ubo_mirrored_overflow = false;
                 resolved.last_gfx_fast_key = None;
                 return false;
             };
@@ -8450,7 +9716,10 @@ impl VulkanPipelineCore {
             );
             resolved.fast_ubo_gen = state.ubo_gen;
             resolved.ubo_has_sparse = has_sparse;
-            resolved.ubo_has_mirror |= has_mirror;
+            resolved.ubo_has_mirror = has_mirror;
+            if ubo_drained_mirrors != 0 {
+                resolved.fast_mirror_epoch = mirror_epoch;
+            }
         }
         if let Some(changed) = changed_ssbos {
             let Some((buckets, has_sparse, has_mirror)) = self.update_changed_ssbos(
@@ -8720,6 +9989,7 @@ impl VulkanPipelineCore {
                 resolved.last_gfx_fast_buckets = (mask, sum);
                 if let Some(ref mut last) = resolved.last_gfx_fast_key {
                     last.buffers_gen = state.buffers_gen;
+                    last.mirror_epoch = mirror_epoch;
                     last.mirror_write_gen = mirror_write_gen;
                     last.is_indexed = is_indexed;
                 }
@@ -8827,6 +10097,9 @@ impl VulkanPipelineCore {
                 resolved,
             ) else {
                 resolved.ubo_valid = false;
+                resolved.ubo_has_mirror = false;
+                resolved.ubo_mirrored_mask = 0;
+                resolved.ubo_mirrored_overflow = false;
                 resolved.last_comp_fast_key = None;
                 return false;
             };
@@ -8839,7 +10112,7 @@ impl VulkanPipelineCore {
             );
             resolved.fast_ubo_gen = state.ubo_gen;
             resolved.ubo_has_sparse = has_sparse;
-            resolved.ubo_has_mirror |= has_mirror;
+            resolved.ubo_has_mirror = has_mirror;
         }
         if let Some(changed) = changed_ssbos {
             let Some((buckets, has_sparse, has_mirror)) = self.update_changed_ssbos(
@@ -8956,6 +10229,9 @@ impl VulkanPipelineCore {
         };
         let mut fast_hit = false;
         let mut can_incremental = false;
+        let fast_mirror_epoch = resolved.fast_mirror_epoch;
+        let has_any_mirror = resolved.has_any_mirror();
+        let mut advance_fast_mirror_epoch = false;
         if let Some(ref mut last) = resolved.last_comp_fast_key {
             if *last == key {
                 fast_hit = true;
@@ -8964,9 +10240,14 @@ impl VulkanPipelineCore {
                 && (!state.storage_buffers.has_overflow() || last.ssbo_usage == key.ssbo_usage)
                 && last.texel_usage == key.texel_usage
                 && last.buf_resolve_gen == key.buf_resolve_gen
-                && last.mirror_epoch == key.mirror_epoch
                 && last.sub_id == key.sub_id
+                && fast_mirror_epoch == last.mirror_epoch
+                && (last.mirror_epoch == key.mirror_epoch || !has_any_mirror)
             {
+                if last.mirror_epoch != key.mirror_epoch {
+                    advance_fast_mirror_epoch = true;
+                    last.mirror_epoch = mirror_epoch;
+                }
                 let (mask, sum) = resolved.last_comp_fast_buckets;
                 let mirror_ok = (mirror_write_gen & 1) == 0
                     && (last.mirror_write_gen == mirror_write_gen
@@ -8984,6 +10265,9 @@ impl VulkanPipelineCore {
                     }
                 }
             }
+        }
+        if advance_fast_mirror_epoch {
+            resolved.fast_mirror_epoch = mirror_epoch;
         }
         if !fast_hit && can_incremental {
             fast_hit = self.try_incremental_comp_resolve(
@@ -9061,7 +10345,11 @@ impl VulkanPipelineCore {
                 | DrawKind::Indirect { .. }
                 | DrawKind::IndexedIndirect { .. }
         );
-        if is_simple_draw && !state.tf_active && (!build_pso_keys || use_vids) {
+        if is_simple_draw
+            && !state.tf_active
+            && (!build_pso_keys || use_vids)
+            && self.active_repacked_vbs_valid(kind, resolved)
+        {
             let buf_resolve_gen = self.device.buf_resolve_gen_fast();
             let mirror_epoch = self.device.mirror_epoch_fast();
             let mirror_write_gen = self.device.mirror_write_gen_fast();
@@ -9081,46 +10369,70 @@ impl VulkanPipelineCore {
             let mut fast_hit = false;
             let mut can_incremental = false;
             let mut ubo_mirror_dirty = false;
+            let mut ubo_drained_mirrors = 0u128;
+            let fast_mirror_epoch = resolved.fast_mirror_epoch;
+            let has_any_mirror = resolved.has_any_mirror();
+            let ubo_only_mirrored_mask = resolved.ubo_only_mirrored_mask();
+            let mut advance_fast_mirror_epoch = false;
             if let Some(ref mut last) = resolved.last_gfx_fast_key {
                 if *last == key {
                     fast_hit = true;
                 } else if last.texel_gen == key.texel_gen
                     && last.buf_resolve_gen == key.buf_resolve_gen
-                    && last.mirror_epoch == key.mirror_epoch
                     && last.sub_id == key.sub_id
+                    && fast_mirror_epoch == last.mirror_epoch
                 {
-                    let (mask, sum) = resolved.last_gfx_fast_buckets;
-                    let mirror_ok = (mirror_write_gen & 1) == 0
-                        && (last.mirror_write_gen == mirror_write_gen
-                            || (sum != u64::MAX
-                                && self.device.mirror_bucket_sum_fast(mask) == sum));
-                    if mirror_ok {
-                        if last.buffers_gen == key.buffers_gen && last.is_indexed == key.is_indexed
-                        {
-                            last.mirror_write_gen = mirror_write_gen;
-                            fast_hit = true;
-                        } else {
-                            can_incremental = true;
+                    let mut epoch_ok = last.mirror_epoch == key.mirror_epoch;
+                    if !epoch_ok && !has_any_mirror {
+                        advance_fast_mirror_epoch = true;
+                        last.mirror_epoch = mirror_epoch;
+                        epoch_ok = true;
+                    } else if !epoch_ok && (mirror_write_gen & 1) == 0 {
+                        if let Some(mask) = ubo_only_mirrored_mask {
+                            ubo_drained_mirrors = mask;
+                            epoch_ok = true;
                         }
-                    } else if (mirror_write_gen & 1) == 0
-                        && resolved.ubo_valid
-                        && !resolved.ubo_has_sparse
-                        && !state.uniform_buffers.has_overflow()
-                        && resolved.ubos.overflow.is_empty()
-                    {
-                        let bucket_ok = |(m, s): (u64, u64)| {
-                            s != u64::MAX && (m == 0 || self.device.mirror_bucket_sum_fast(m) == s)
-                        };
-                        if bucket_ok(resolved.ssbo_buckets)
-                            && bucket_ok(resolved.texel_buckets)
-                            && bucket_ok(resolved.vb_buckets)
-                            && bucket_ok(resolved.ib_buckets)
+                    }
+                    if epoch_ok {
+                        let (mask, sum) = resolved.last_gfx_fast_buckets;
+                        let mirror_ok = (mirror_write_gen & 1) == 0
+                            && (last.mirror_write_gen == mirror_write_gen
+                                || (sum != u64::MAX
+                                    && self.device.mirror_bucket_sum_fast(mask) == sum));
+                        if mirror_ok {
+                            if ubo_drained_mirrors == 0
+                                && last.buffers_gen == key.buffers_gen
+                                && last.is_indexed == key.is_indexed
+                            {
+                                last.mirror_write_gen = mirror_write_gen;
+                                fast_hit = true;
+                            } else {
+                                can_incremental = true;
+                            }
+                        } else if (mirror_write_gen & 1) == 0
+                            && resolved.ubo_valid
+                            && !resolved.ubo_has_sparse
+                            && !state.uniform_buffers.has_overflow()
+                            && resolved.ubos.overflow.is_empty()
                         {
-                            can_incremental = true;
-                            ubo_mirror_dirty = true;
+                            let bucket_ok = |(m, s): (u64, u64)| {
+                                s != u64::MAX
+                                    && (m == 0 || self.device.mirror_bucket_sum_fast(m) == s)
+                            };
+                            if bucket_ok(resolved.ssbo_buckets)
+                                && bucket_ok(resolved.texel_buckets)
+                                && bucket_ok(resolved.vb_buckets)
+                                && bucket_ok(resolved.ib_buckets)
+                            {
+                                can_incremental = true;
+                                ubo_mirror_dirty = true;
+                            }
                         }
                     }
                 }
+            }
+            if advance_fast_mirror_epoch {
+                resolved.fast_mirror_epoch = mirror_epoch;
             }
             if !fast_hit && can_incremental {
                 fast_hit = self.try_incremental_gfx_resolve(
@@ -9132,6 +10444,7 @@ impl VulkanPipelineCore {
                     mirror_epoch,
                     mirror_write_gen,
                     ubo_mirror_dirty,
+                    ubo_drained_mirrors,
                     resolved,
                 );
             }
@@ -9223,7 +10536,6 @@ impl VulkanPipelineCore {
                     && !state.tf_active
                     && resolved.vb_valid
                     && resolved.ib_valid
-                    && resolved.repacked_vbs.is_empty()
                 {
                     let mask = resolved.ubo_buckets.0
                         | resolved.ssbo_buckets.0
@@ -13993,11 +15305,7 @@ impl VulkanPipelineCore {
         rec.current_submission_id() != sub_id
             || device.buf_resolve_gen_fast() != resolved.fast_buf_resolve_gen
             || (device.mirror_epoch_fast() != resolved.fast_mirror_epoch
-                && (resolved.ubo_has_mirror
-                    || resolved.ssbo_has_mirror
-                    || resolved.texel_has_mirror
-                    || resolved.vb_has_mirror
-                    || resolved.ib_has_mirror))
+                && resolved.has_any_mirror())
     }
 
     /// Whether `resolved` is missing an index, indirect, or count buffer
@@ -14073,6 +15381,19 @@ impl VulkanPipelineCore {
                 };
                 *direct_quad_ib = Some((ib, quads * 6));
             }
+        } else if features & DRAW_TRIANGLE_FAN != 0 {
+            if let DrawKind::Direct { vertex_count, .. } = *kind {
+                if vertex_count < 3 {
+                    self.discard_pending_transient_buffers(resolved);
+                    return None;
+                }
+                let tris = vertex_count - 2;
+                let Some(ib) = self.ensure_fan_index_buffer(tris, new_sub) else {
+                    self.discard_pending_transient_buffers(resolved);
+                    return None;
+                };
+                *direct_quad_ib = Some((ib, tris * 3));
+            }
         }
         Some(new_sub)
     }
@@ -14091,7 +15412,7 @@ impl VulkanPipelineCore {
         if resolved.pending_transient_buffers.is_empty() {
             return;
         }
-        for (buf, alloc, weight) in resolved.pending_transient_buffers.drain(..) {
+        for (buf, alloc, weight, _) in resolved.pending_transient_buffers.drain(..) {
             rec.defer_drop(
                 &self.device,
                 crate::cb_pool::DeferredResource::Buffer(buf, Some(alloc)),
@@ -14100,18 +15421,30 @@ impl VulkanPipelineCore {
         }
     }
 
-    /// Destroys transient buffers created during buffer resolution that were
-    /// never bound into any command buffer.
+    /// Releases transient buffers and retired backing rings created or replaced
+    /// during buffer resolution that were never bound into the current command
+    /// buffer.
     ///
-    /// Invalidates cached buffer groups whenever any buffer is discarded so a
-    /// destroyed `VkBuffer` handle can never be reused by a subsequent fast-skip.
+    /// Never-bound transient allocations (`!may_be_in_flight`) are destroyed
+    /// directly, whereas retired rings/caches (`may_be_in_flight`) are deferred
+    /// via [`VulkanDevice::defer_drop`] in case an earlier in-flight submission
+    /// still references them. Invalidates cached buffer groups whenever any
+    /// entry is released so a destroyed or retired `VkBuffer` handle can never
+    /// be reused by a subsequent fast-skip.
     #[inline]
     fn discard_pending_transient_buffers(&self, resolved: &mut ResolvedBindings) {
         if resolved.pending_transient_buffers.is_empty() {
             return;
         }
-        for (buf, alloc, _) in resolved.pending_transient_buffers.drain(..) {
-            self.device.destroy_buffer_alloc(buf, alloc);
+        for (buf, alloc, weight, may_be_in_flight) in resolved.pending_transient_buffers.drain(..) {
+            if may_be_in_flight {
+                self.device.defer_drop(
+                    crate::cb_pool::DeferredResource::Buffer(buf, Some(alloc)),
+                    weight,
+                );
+            } else {
+                self.device.destroy_buffer_alloc(buf, alloc);
+            }
         }
         resolved.invalidate_groups();
     }
@@ -14233,7 +15566,7 @@ impl VulkanPipelineCore {
         topology: vk::PrimitiveTopology,
         primitive_restart: bool,
         has_fragment: bool,
-        has_tess: bool,
+        has_active_tess: bool,
         dynamic_rasterizer_discard: bool,
     ) {
         let vp_count_u8 = u8::try_from(vp_count).unwrap_or(1);
@@ -14246,7 +15579,7 @@ impl VulkanPipelineCore {
             topology,
             primitive_restart,
             has_fragment,
-            has_tess,
+            has_active_tess,
         );
         let ds_key = (state.ds_gen, has_ds, static_discard);
         let blend_key = (
@@ -14422,10 +15755,7 @@ impl VulkanPipelineCore {
                         {
                             e2.cmd_set_rasterizer_discard_enable(cmd, cur_discard);
                         }
-                        if use_dr
-                            && caps.eds2_patch_control_points
-                            && (topology == vk::PrimitiveTopology::PATCH_LIST || has_tess)
-                        {
+                        if use_dr && caps.eds2_patch_control_points && has_active_tess {
                             let max_patch = self.device.max_tessellation_patch_size().max(1);
                             let eff_cp = state.patch_control_points.clamp(1, max_patch);
                             if force_all || bound.patch_control_points != eff_cp {
@@ -14834,6 +16164,11 @@ impl VulkanPipelineCore {
         if !is_simple_draw
             || state.tf_active
             || state.raw_topology == Some(PrimitiveTopology::Quads)
+            || (!self.device.supports_triangle_fan()
+                && matches!(
+                    state.raw_topology,
+                    Some(PrimitiveTopology::TriangleFan | PrimitiveTopology::Polygon)
+                ))
             || state.layout_entry.is_none()
             || state.program_id == 0
             || state.target_gen == 0
@@ -14897,9 +16232,11 @@ impl VulkanPipelineCore {
             (false, last_ref.vk_pipeline, None)
         } else {
             // Tier-1: resolve graphics pipeline from `cached_pso` or `pso_fast_ring`.
-            let topology = state
+            let raw_vk_topology = state
                 .topology
                 .unwrap_or(vk::PrimitiveTopology::TRIANGLE_LIST);
+            let (topology, has_active_tess) =
+                effective_draw_topology_and_tess(raw_vk_topology, state.stage_mask);
             let primitive_restart = state.primitive_restart && is_indexed;
             let vp_count = if state.program_uses_viewport_index {
                 state.viewports.len().max(state.scissors.len()).clamp(1, 16)
@@ -14909,7 +16246,6 @@ impl VulkanPipelineCore {
             let vp_count_u32 = u32::try_from(vp_count).unwrap_or(1);
             let has_fragment = (state.stage_mask & STAGE_BIT_FRAGMENT) != 0;
             let has_geometry = (state.stage_mask & STAGE_BIT_GEOMETRY) != 0;
-            let has_tess = (state.stage_mask & STAGE_BIT_TESS) != 0;
             let dynamic_rasterizer_discard = use_dr && caps.eds2 && has_fragment;
             let topo_key = Self::compute_topo_key(caps, use_dr, topology, has_geometry);
             let restart_key = if caps.eds2 { false } else { primitive_restart };
@@ -14964,7 +16300,7 @@ impl VulkanPipelineCore {
                     topology,
                     primitive_restart,
                     has_fragment,
-                    has_tess,
+                    has_active_tess,
                     dynamic_rasterizer_discard,
                 )),
             )
@@ -15005,11 +16341,11 @@ impl VulkanPipelineCore {
                 && !scratch.resolved.ssbo_written.is_empty())
             || !scratch.resolved.extra_written.is_empty()
             || state.program_writes_bda;
-        if shader_writes && !scratch.resolved.repacked_vbs.is_empty() {
-            scratch.resolved.repacked_vbs.clear();
-            scratch.resolved.repacked_vbs_sub_id = 0;
-            scratch.resolved.vb_valid = false;
-            scratch.resolved.last_gfx_fast_key = None;
+        if shader_writes {
+            self.invalidate_cpu_derived_rings_from_resolved(
+                &scratch.resolved,
+                state.program_writes_bda,
+            );
         }
         let (set0_is_direct_single_ubo, cur_uab_set_mask) = if program_changed {
             Self::compute_fast_descriptor_flags(
@@ -15229,7 +16565,7 @@ impl VulkanPipelineCore {
             topology,
             primitive_restart,
             has_fragment,
-            has_tess,
+            has_active_tess,
             dynamic_rasterizer_discard,
         )) = tier1_dyn
         {
@@ -15274,7 +16610,7 @@ impl VulkanPipelineCore {
                 topology,
                 primitive_restart,
                 has_fragment,
-                has_tess,
+                has_active_tess,
                 dynamic_rasterizer_discard,
             );
         }
@@ -15378,11 +16714,16 @@ impl VulkanPipelineCore {
                     vertex_offset,
                     first_instance,
                 } => {
+                    let eff_first_index = if resolved.ib_first_index_zeroed {
+                        0
+                    } else {
+                        first_index
+                    };
                     dev.cmd_draw_indexed(
                         cmd,
                         index_count,
                         instance_count,
-                        first_index,
+                        eff_first_index,
                         vertex_offset,
                         first_instance,
                     );
@@ -15561,10 +16902,12 @@ impl VulkanPipelineCore {
         }
         let sub_id = self.device.current_submission_id_fast();
         let retired = self.device.retired_submission_id_fast();
-        let mut features = state.draw_features(layout_entry);
-        let topology = state
+        let mut features = state.draw_features(layout_entry, self.device.supports_triangle_fan());
+        let raw_vk_topology = state
             .topology
             .unwrap_or(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let (topology, has_active_tess) =
+            effective_draw_topology_and_tess(raw_vk_topology, state.stage_mask);
         let primitive_restart = state.primitive_restart
             && matches!(
                 kind,
@@ -15609,7 +16952,6 @@ impl VulkanPipelineCore {
         }
         let has_fragment = (state.stage_mask & STAGE_BIT_FRAGMENT) != 0;
         let has_geometry = (state.stage_mask & STAGE_BIT_GEOMETRY) != 0;
-        let has_tess = (state.stage_mask & STAGE_BIT_TESS) != 0;
         let dynamic_rasterizer_discard = use_dr && caps.eds2 && has_fragment;
         let topo_key = Self::compute_topo_key(caps, use_dr, topology, has_geometry);
         let restart_key = if caps.eds2 { false } else { primitive_restart };
@@ -15801,8 +17143,9 @@ impl VulkanPipelineCore {
         }
         let initial_vb_bound_slots = scratch.resolved.vids_bound_slots;
 
-        // 4b. Pre-build quad-to-triangle index buffer (outside recorder lock)
-        //     when emulating Vulkan-unsupported `PrimitiveTopology::Quads`.
+        // 4b. Pre-build quad/fan-to-triangle index buffer (outside recorder lock)
+        //     when emulating Vulkan-unsupported `PrimitiveTopology::Quads` or
+        //     `TriangleFan` / `Polygon` on devices without native triangle-fan support.
         let mut direct_quad_ib: Option<(vk::Buffer, u32)> = None;
         let mut indexed_quad_ib: Option<IndexedQuadBuffer> = None;
         if features & DRAW_QUADS != 0 {
@@ -15829,6 +17172,48 @@ impl VulkanPipelineCore {
                         return;
                     };
                     let Some(conv) = self.build_indexed_quad_buffer(
+                        range,
+                        idx_ty,
+                        first_index,
+                        index_count,
+                        primitive_restart,
+                        &mut scratch.quad_raw_scratch,
+                    ) else {
+                        self.discard_pending_transient_buffers(&mut scratch.resolved);
+                        return;
+                    };
+                    indexed_quad_ib = Some(conv);
+                }
+                _ => {}
+            }
+        } else if features & DRAW_TRIANGLE_FAN != 0 {
+            match *kind {
+                DrawKind::Direct { vertex_count, .. } => {
+                    if vertex_count < 3 {
+                        self.discard_pending_transient_buffers(&mut scratch.resolved);
+                        return;
+                    }
+                    let tris = vertex_count - 2;
+                    let Some(ib) = self.ensure_fan_index_buffer(tris, sub_id) else {
+                        self.discard_pending_transient_buffers(&mut scratch.resolved);
+                        return;
+                    };
+                    direct_quad_ib = Some((ib, tris * 3));
+                }
+                DrawKind::Indexed {
+                    index_count,
+                    first_index,
+                    ..
+                } => {
+                    if index_count < 3 {
+                        self.discard_pending_transient_buffers(&mut scratch.resolved);
+                        return;
+                    }
+                    let Some((range, idx_ty)) = state.index_buffer else {
+                        self.discard_pending_transient_buffers(&mut scratch.resolved);
+                        return;
+                    };
+                    let Some(conv) = self.build_indexed_fan_buffer(
                         range,
                         idx_ty,
                         first_index,
@@ -16085,11 +17470,11 @@ impl VulkanPipelineCore {
                 && !scratch.resolved.ssbo_written.is_empty())
             || !scratch.resolved.extra_written.is_empty()
             || state.program_writes_bda;
-        if shader_writes && !scratch.resolved.repacked_vbs.is_empty() {
-            scratch.resolved.repacked_vbs.clear();
-            scratch.resolved.repacked_vbs_sub_id = 0;
-            scratch.resolved.vb_valid = false;
-            scratch.resolved.last_gfx_fast_key = None;
+        if shader_writes {
+            self.invalidate_cpu_derived_rings_from_resolved(
+                &scratch.resolved,
+                state.program_writes_bda,
+            );
         }
         let use_tf = features & DRAW_TRANSFORM_FEEDBACK != 0
             && !scratch.resolved.tf_buffers.is_empty()
@@ -16339,7 +17724,7 @@ impl VulkanPipelineCore {
             topology,
             primitive_restart,
             has_fragment,
-            has_tess,
+            has_active_tess,
             dynamic_rasterizer_discard,
         );
 
@@ -16514,11 +17899,16 @@ impl VulkanPipelineCore {
                             first_instance,
                         );
                     } else {
+                        let eff_first_index = if resolved.ib_first_index_zeroed {
+                            0
+                        } else {
+                            first_index
+                        };
                         dev.cmd_draw_indexed(
                             cmd,
                             index_count,
                             instance_count,
-                            first_index,
+                            eff_first_index,
                             vertex_offset,
                             first_instance,
                         );
@@ -16630,7 +18020,9 @@ impl VulkanPipelineCore {
                 | DrawKind::Indirect { .. }
                 | DrawKind::IndexedIndirect { .. }
         ) && !state.tf_active
-            && features & (DRAW_QUADS | DRAW_TRANSFORM_FEEDBACK | DRAW_PREDICATE) == 0
+            && features
+                & (DRAW_QUADS | DRAW_TRIANGLE_FAN | DRAW_TRANSFORM_FEEDBACK | DRAW_PREDICATE)
+                == 0
             && state.layout_entry.is_some()
             && (use_vids || !resolved.vb_unresolved)
             && final_lto_cd == 0
@@ -16645,13 +18037,24 @@ impl VulkanPipelineCore {
         if actual_sub_id != sub_id {
             resolved.mark_all_used(&self.buffers, actual_sub_id, actual_retired);
             if direct_quad_ib.is_some() {
-                let quad_ib = *self.quad_ib.lock().expect("quad_ib lock");
-                if let Some((_, handle)) = quad_ib {
-                    self.buffers.mark_ranges_used(
-                        &[(handle, 0, usize::MAX)],
-                        actual_sub_id,
-                        actual_retired,
-                    );
+                if features & DRAW_QUADS != 0 {
+                    let quad_ib = *self.quad_ib.lock().expect("quad_ib lock");
+                    if let Some((_, handle)) = quad_ib {
+                        self.buffers.mark_ranges_used(
+                            &[(handle, 0, usize::MAX)],
+                            actual_sub_id,
+                            actual_retired,
+                        );
+                    }
+                } else if features & DRAW_TRIANGLE_FAN != 0 {
+                    let fan_ib = *self.fan_ib.lock().expect("fan_ib lock");
+                    if let Some((_, handle)) = fan_ib {
+                        self.buffers.mark_ranges_used(
+                            &[(handle, 0, usize::MAX)],
+                            actual_sub_id,
+                            actual_retired,
+                        );
+                    }
                 }
             }
         }
@@ -16848,8 +18251,13 @@ const fn blend_op_to_vk(op: BlendOp) -> vk::BlendOp {
     }
 }
 
-/// Map a GAL [`PrimitiveTopology`] to its Vulkan topology.
-const fn topology_to_vk(topology: PrimitiveTopology) -> vk::PrimitiveTopology {
+/// Map a GAL [`PrimitiveTopology`] to its Vulkan topology, substituting
+/// `TRIANGLE_LIST` for `TriangleFan` / `Polygon` when `!supports_triangle_fan`
+/// (e.g. `MoltenVK` / Metal portability subset).
+const fn topology_to_vk(
+    topology: PrimitiveTopology,
+    supports_triangle_fan: bool,
+) -> vk::PrimitiveTopology {
     match topology {
         PrimitiveTopology::Points => vk::PrimitiveTopology::POINT_LIST,
         PrimitiveTopology::Lines => vk::PrimitiveTopology::LINE_LIST,
@@ -16863,7 +18271,11 @@ const fn topology_to_vk(topology: PrimitiveTopology) -> vk::PrimitiveTopology {
             vk::PrimitiveTopology::TRIANGLE_STRIP
         }
         PrimitiveTopology::TriangleFan | PrimitiveTopology::Polygon => {
-            vk::PrimitiveTopology::TRIANGLE_FAN
+            if supports_triangle_fan {
+                vk::PrimitiveTopology::TRIANGLE_FAN
+            } else {
+                vk::PrimitiveTopology::TRIANGLE_LIST
+            }
         }
         PrimitiveTopology::LinesAdjacency => vk::PrimitiveTopology::LINE_LIST_WITH_ADJACENCY,
         PrimitiveTopology::LineStripAdjacency => vk::PrimitiveTopology::LINE_STRIP_WITH_ADJACENCY,
@@ -17084,12 +18496,13 @@ impl VulkanPipelineCore {
         clippy::significant_drop_tightening
     )]
     fn try_execute_compute_fast_direct(
-        device: &VulkanDevice,
-        buffers: &BufferRegistry,
+        &self,
         draw_state: &mut DrawState,
         direct: Option<(u32, u32, u32)>,
         indirect: Option<BufferRange>,
     ) -> bool {
+        let device = &self.device;
+        let buffers = &self.buffers;
         if device.is_shutting_down() {
             return true;
         }
@@ -17194,6 +18607,9 @@ impl VulkanPipelineCore {
                 resolved,
             ) else {
                 resolved.ubo_valid = false;
+                resolved.ubo_has_mirror = false;
+                resolved.ubo_mirrored_mask = 0;
+                resolved.ubo_mirrored_overflow = false;
                 resolved.last_comp_fast_key = None;
                 return false;
             };
@@ -17208,7 +18624,7 @@ impl VulkanPipelineCore {
             );
             resolved.fast_ubo_gen = state.ubo_gen;
             resolved.ubo_has_sparse = has_sparse;
-            resolved.ubo_has_mirror |= has_mirror;
+            resolved.ubo_has_mirror = has_mirror;
             resolved.fast_ubo_mirror_gen = mirror_write_gen;
             resolved.fast_ssbo_mirror_gen = mirror_write_gen;
             resolved.fast_texel_mirror_gen = mirror_write_gen;
@@ -17418,13 +18834,15 @@ impl VulkanPipelineCore {
             .expect("note compute dispatch");
         drop(rec);
 
-        if !resolved.repacked_vbs.is_empty() {
-            // Compute dispatches may overwrite buffers backing cached repacked
-            // vertex buffers; force subsequent draws to re-read fresh GPU bytes.
-            resolved.repacked_vbs.clear();
-            resolved.repacked_vbs_sub_id = 0;
-            resolved.vb_valid = false;
-            resolved.last_gfx_fast_key = None;
+        if !resolved.ssbo_written.is_empty()
+            || !resolved.texel_written.is_empty()
+            || state.program_writes_bda
+            || resolved.any_sparse_bound
+        {
+            self.invalidate_cpu_derived_rings_from_resolved(
+                resolved,
+                state.program_writes_bda || resolved.any_sparse_bound,
+            );
         }
         last.ubo_gen = state.ubo_gen;
         scratch.last_compute_fast = Some(last);
@@ -17672,11 +19090,15 @@ impl VulkanPipelineCore {
             .expect("note compute dispatch");
         drop(rec);
 
-        if !scratch.resolved.repacked_vbs.is_empty() {
-            scratch.resolved.repacked_vbs.clear();
-            scratch.resolved.repacked_vbs_sub_id = 0;
-            scratch.resolved.vb_valid = false;
-            scratch.resolved.last_gfx_fast_key = None;
+        if !scratch.resolved.ssbo_written.is_empty()
+            || !scratch.resolved.texel_written.is_empty()
+            || state.program_writes_bda
+            || scratch.resolved.any_sparse_bound
+        {
+            self.invalidate_cpu_derived_rings_from_resolved(
+                &scratch.resolved,
+                state.program_writes_bda || scratch.resolved.any_sparse_bound,
+            );
         }
         last.ubo_gen = state.ubo_gen;
         last.ssbo_gen = state.ssbo_gen;
@@ -18030,13 +19452,15 @@ impl VulkanPipelineCore {
             .expect("note compute dispatch");
         drop(rec);
 
-        if !scratch.resolved.repacked_vbs.is_empty() {
-            // Compute dispatches may write buffers backing cached repacked
-            // vertex buffers; invalidate so the next draw reads fresh GPU data.
-            scratch.resolved.repacked_vbs.clear();
-            scratch.resolved.repacked_vbs_sub_id = 0;
-            scratch.resolved.vb_valid = false;
-            scratch.resolved.last_gfx_fast_key = None;
+        if !scratch.resolved.ssbo_written.is_empty()
+            || !scratch.resolved.texel_written.is_empty()
+            || state.program_writes_bda
+            || scratch.resolved.any_sparse_bound
+        {
+            self.invalidate_cpu_derived_rings_from_resolved(
+                &scratch.resolved,
+                state.program_writes_bda || scratch.resolved.any_sparse_bound,
+            );
         }
         if actual_sub_id != sub_id {
             scratch
@@ -18047,21 +19471,303 @@ impl VulkanPipelineCore {
     }
 }
 
-/// Expand 8-bit index bytes to little-endian 16-bit indices for Vulkan devices
-/// lacking `VK_EXT_index_type_uint8`. When `primitive_restart` is enabled, the
-/// 8-bit restart sentinel `0xFF` maps to the 16-bit Vulkan restart sentinel
-/// `0xFFFF` instead of vertex index `255`.
-fn expand_uint8_indices_to_u16(raw: &[u8], primitive_restart: bool) -> Vec<u8> {
-    let mut expanded = Vec::with_capacity(raw.len().saturating_mul(2));
-    for &b in raw {
-        let idx = if primitive_restart && b == u8::MAX {
+/// Expand 8-bit index bytes into `dst` (little-endian `u16` indices) for Vulkan
+/// devices lacking `VK_KHR_index_type_uint8` and `VK_EXT_index_type_uint8`.
+/// When `primitive_restart` is enabled, the 8-bit restart sentinel `0xFF` maps
+/// to the 16-bit Vulkan restart sentinel `0xFFFF` instead of vertex index `255`.
+/// Any tail elements in `dst` beyond `raw.len()` are zero-filled.
+fn expand_uint8_indices_to_u16_into(raw: &[u8], primitive_restart: bool, dst: &mut [u16]) {
+    let n = raw.len().min(dst.len());
+    for (&b, out) in raw[..n].iter().zip(&mut dst[..n]) {
+        *out = if primitive_restart && b == u8::MAX {
             u16::MAX
         } else {
             u16::from(b)
         };
+    }
+    if n < dst.len() {
+        dst[n..].fill(0);
+    }
+}
+
+/// Expand 8-bit index bytes to little-endian 16-bit indices for Vulkan devices
+/// lacking `VK_KHR_index_type_uint8` and `VK_EXT_index_type_uint8`.
+#[cfg(test)]
+fn expand_uint8_indices_to_u16(raw: &[u8], primitive_restart: bool) -> Vec<u8> {
+    let mut u16s = vec![0u16; raw.len()];
+    expand_uint8_indices_to_u16_into(raw, primitive_restart, &mut u16s);
+    let mut expanded = Vec::with_capacity(raw.len().saturating_mul(2));
+    for idx in u16s {
         expanded.extend_from_slice(&idx.to_le_bytes());
     }
     expanded
+}
+
+/// Expand `index_count` packed `idx_ty` triangle-fan indices from `raw` into
+/// `TriangleList` `u32` indices, writing into `dst` (which must hold at least
+/// `index_count.saturating_sub(2) * 3` elements) and returning the number of
+/// `u32` indices written.
+///
+/// For a fan `[v0, v1, v2, ..., v_{n-1}]` (`n >= 3`), triangle `i` (`0..n-2`)
+/// preserves the `(v0, v_{i+1}, v_{i+2})` winding order:
+/// - `provoking_last == true` (`LAST_VERTEX` convention): emits
+///   `[v0, v_{i+1}, v_{i+2}]` (provoking vertex = `v_{i+2}`).
+/// - `provoking_last == false` (Vulkan default `FIRST_VERTEX` convention):
+///   emits `[v_{i+1}, v_{i+2}, v0]` (same cyclic winding, provoking vertex =
+///   `v_{i+1}`).
+///
+/// When `primitive_restart` is enabled, restart sentinels (`0xFF` for `UByte`,
+/// `0xFFFF` for `UShort`, `0xFFFFFFFF` for `UInt`) end the current fan
+/// (discarding fans with fewer than 3 vertices) and start a new fan at the
+/// following index.
+fn expand_indexed_triangle_fan_into(
+    raw: &[u8],
+    idx_ty: IndexType,
+    index_count: u32,
+    primitive_restart: bool,
+    provoking_last: bool,
+    dst: &mut [u32],
+) -> u32 {
+    if index_count < 3 {
+        return 0;
+    }
+    let elem_size: usize = match idx_ty {
+        IndexType::UByte => 1,
+        IndexType::UShort => 2,
+        IndexType::UInt => 4,
+    };
+    let read_idx = |i: usize| -> u32 {
+        let off = i * elem_size;
+        match idx_ty {
+            IndexType::UByte => u32::from(*raw.get(off).unwrap_or(&0)),
+            IndexType::UShort => u32::from(u16::from_le_bytes([
+                *raw.get(off).unwrap_or(&0),
+                *raw.get(off + 1).unwrap_or(&0),
+            ])),
+            IndexType::UInt => u32::from_le_bytes([
+                *raw.get(off).unwrap_or(&0),
+                *raw.get(off + 1).unwrap_or(&0),
+                *raw.get(off + 2).unwrap_or(&0),
+                *raw.get(off + 3).unwrap_or(&0),
+            ]),
+        }
+    };
+    if !primitive_restart {
+        let tris = (index_count - 2) as usize;
+        let v0 = read_idx(0);
+        let mut prev = read_idx(1);
+        for t in 0..tris {
+            let cur = read_idx(t + 2);
+            let out = &mut dst[t * 3..t * 3 + 3];
+            if provoking_last {
+                out[0] = v0;
+                out[1] = prev;
+                out[2] = cur;
+            } else {
+                out[0] = prev;
+                out[1] = cur;
+                out[2] = v0;
+            }
+            prev = cur;
+        }
+        return (index_count - 2) * 3;
+    }
+    let sentinel = match idx_ty {
+        IndexType::UByte => u32::from(u8::MAX),
+        IndexType::UShort => u32::from(u16::MAX),
+        IndexType::UInt => u32::MAX,
+    };
+    let mut fan_len = 0usize;
+    let mut v0 = 0u32;
+    let mut prev = 0u32;
+    let mut written = 0usize;
+    for i in 0..(index_count as usize) {
+        let idx = read_idx(i);
+        if idx == sentinel {
+            fan_len = 0;
+            continue;
+        }
+        match fan_len {
+            0 => {
+                v0 = idx;
+                fan_len = 1;
+            }
+            1 => {
+                prev = idx;
+                fan_len = 2;
+            }
+            _ => {
+                let out = &mut dst[written..written + 3];
+                if provoking_last {
+                    out[0] = v0;
+                    out[1] = prev;
+                    out[2] = idx;
+                } else {
+                    out[0] = prev;
+                    out[1] = idx;
+                    out[2] = v0;
+                }
+                written += 3;
+                prev = idx;
+            }
+        }
+    }
+    u32::try_from(written).unwrap_or(u32::MAX)
+}
+
+/// Compute the minimum source byte span (starting from the vertex buffer's bind
+/// `offset`) that `kind` can fetch from a vertex binding with `stride`,
+/// `instance_divisor` (`0` = per-vertex, `>= 1` = per-instance), and per-element
+/// `tail_bytes` (`max_attrib_end`), clamped to `eff_len`.
+#[must_use]
+fn needed_repack_src_len(
+    kind: &DrawKind,
+    eff_len: usize,
+    stride: u32,
+    instance_divisor: u32,
+    tail_bytes: usize,
+) -> usize {
+    if eff_len == 0 {
+        return 0;
+    }
+    let stride_usize = stride as usize;
+    if stride_usize == 0 {
+        return if tail_bytes > 0 {
+            eff_len.min(tail_bytes)
+        } else {
+            eff_len
+        };
+    }
+    if tail_bytes == 0 {
+        return eff_len;
+    }
+    let tail = tail_bytes.max(stride_usize);
+    let elem_count: Option<usize> = if instance_divisor == 0 {
+        match *kind {
+            DrawKind::Direct {
+                vertex_count,
+                first_vertex,
+                ..
+            } => {
+                if vertex_count == 0 {
+                    Some(0)
+                } else {
+                    (first_vertex as usize).checked_add(vertex_count as usize)
+                }
+            }
+            _ => None,
+        }
+    } else {
+        match *kind {
+            DrawKind::Direct {
+                instance_count,
+                first_instance,
+                ..
+            }
+            | DrawKind::Indexed {
+                instance_count,
+                first_instance,
+                ..
+            } => {
+                if instance_count == 0 {
+                    Some(0)
+                } else {
+                    (instance_count - 1)
+                        .checked_div(instance_divisor)
+                        .and_then(|span| (first_instance as usize).checked_add(span as usize))
+                        .and_then(|last| last.checked_add(1))
+                }
+            }
+            _ => None,
+        }
+    };
+    let Some(count) = elem_count else {
+        return eff_len;
+    };
+    if count == 0 {
+        return 0;
+    }
+    let needed = (count - 1)
+        .saturating_mul(stride_usize)
+        .saturating_add(tail);
+    eff_len.min(needed)
+}
+
+/// Scan `index_count` packed `idx_ty` indices in `raw` to compute the tight
+/// source byte span `[0 .. needed]` required from a per-vertex unaligned vertex
+/// buffer with `stride` and `tail_bytes` under `vertex_offset`, ignoring
+/// primitive-restart sentinels (`0xFF` / `0xFFFF` / `0xFFFF_FFFF`) when
+/// `primitive_restart` is enabled.
+///
+/// Returns `None` if `raw` is shorter than `index_count` indices (signaling
+/// fallback to full `eff_len`), or `Some(0)` if `index_count == 0`, every index
+/// is a restart sentinel, or `max_idx + vertex_offset < 0`.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+fn indexed_needed_repack_src_len(
+    raw: &[u8],
+    idx_ty: IndexType,
+    index_count: u32,
+    vertex_offset: i32,
+    primitive_restart: bool,
+    eff_len: usize,
+    stride: u32,
+    tail_bytes: usize,
+) -> Option<usize> {
+    if eff_len == 0 || index_count == 0 {
+        return Some(0);
+    }
+    let stride_usize = stride as usize;
+    if stride_usize == 0 {
+        return Some(if tail_bytes > 0 {
+            eff_len.min(tail_bytes)
+        } else {
+            eff_len
+        });
+    }
+    if tail_bytes == 0 {
+        return Some(eff_len);
+    }
+    let elem_size: usize = match idx_ty {
+        IndexType::UByte => 1,
+        IndexType::UShort => 2,
+        IndexType::UInt => 4,
+    };
+    let needed_ib_bytes = (index_count as usize).checked_mul(elem_size)?;
+    if raw.len() < needed_ib_bytes {
+        return None;
+    }
+    let bytes = &raw[..needed_ib_bytes];
+    let max_idx: Option<u32> = match idx_ty {
+        IndexType::UByte => bytes
+            .iter()
+            .copied()
+            .filter(|&v| !primitive_restart || v != u8::MAX)
+            .max()
+            .map(u32::from),
+        IndexType::UShort => bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .filter(|&v| !primitive_restart || v != u16::MAX)
+            .max()
+            .map(u32::from),
+        IndexType::UInt => bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .filter(|&v| !primitive_restart || v != u32::MAX)
+            .max(),
+    };
+    let Some(max_idx) = max_idx else {
+        return Some(0);
+    };
+    let max_vertex_i64 = i64::from(max_idx) + i64::from(vertex_offset);
+    if max_vertex_i64 < 0 {
+        return Some(0);
+    }
+    let max_vertex = usize::try_from(max_vertex_i64).ok()?;
+    let tail = tail_bytes.max(stride_usize);
+    let needed = max_vertex.saturating_mul(stride_usize).saturating_add(tail);
+    Some(eff_len.min(needed))
 }
 
 /// Expand `index_count` packed `idx_ty` quad indices from `raw` into
@@ -18491,9 +20197,8 @@ impl VulkanPipeline {
                 ShaderStage::Vertex => stage_mask |= STAGE_BIT_VERTEX,
                 ShaderStage::Fragment => stage_mask |= STAGE_BIT_FRAGMENT,
                 ShaderStage::Geometry => stage_mask |= STAGE_BIT_GEOMETRY,
-                ShaderStage::TessellationControl | ShaderStage::TessellationEvaluation => {
-                    stage_mask |= STAGE_BIT_TESS;
-                }
+                ShaderStage::TessellationControl => stage_mask |= STAGE_BIT_TCS,
+                ShaderStage::TessellationEvaluation => stage_mask |= STAGE_BIT_TES,
                 ShaderStage::Compute => stage_mask |= STAGE_BIT_COMPUTE,
             }
         }
@@ -18619,8 +20324,12 @@ impl VulkanPipeline {
     }
 
     /// [`Pipeline::set_primitive_topology`] with the state already borrowed.
-    fn set_primitive_topology_inner(draw_state: &mut DrawState, topology: PrimitiveTopology) {
-        let vk_topo = topology_to_vk(topology);
+    fn set_primitive_topology_inner(
+        device: &VulkanDevice,
+        draw_state: &mut DrawState,
+        topology: PrimitiveTopology,
+    ) {
+        let vk_topo = topology_to_vk(topology, device.supports_triangle_fan());
         let state = &mut draw_state.state;
         if state.raw_topology == Some(topology) && state.topology == Some(vk_topo) {
             return;
@@ -20607,13 +22316,10 @@ impl Pipeline for VulkanPipeline {
         if gx == 0 || gy == 0 || gz == 0 {
             return;
         }
-        if VulkanPipelineCore::try_execute_compute_fast_direct(
-            &self.core.device,
-            &self.core.buffers,
-            self.state.get_mut(),
-            Some((gx, gy, gz)),
-            None,
-        ) {
+        if self
+            .core
+            .try_execute_compute_fast_direct(self.state.get_mut(), Some((gx, gy, gz)), None)
+        {
             return;
         }
         self.core
@@ -20635,9 +22341,7 @@ impl Pipeline for VulkanPipeline {
         if indirect_buffer.handle == BufferHandle::NULL {
             return;
         }
-        if VulkanPipelineCore::try_execute_compute_fast_direct(
-            &self.core.device,
-            &self.core.buffers,
+        if self.core.try_execute_compute_fast_direct(
             self.state.get_mut(),
             None,
             Some(indirect_buffer),
@@ -20657,7 +22361,7 @@ impl Pipeline for VulkanPipeline {
     }
 
     fn set_primitive_topology(&self, topology: PrimitiveTopology) {
-        Self::set_primitive_topology_inner(&mut self.state.lock(), topology);
+        Self::set_primitive_topology_inner(&self.core.device, &mut self.state.lock(), topology);
     }
 
     fn set_blend_state(&self, index: i32, blend: BlendDescriptor) {
@@ -21126,7 +22830,7 @@ impl Pipeline for VulkanPipeline {
     }
 
     fn set_primitive_topology_mut(&mut self, topology: PrimitiveTopology) {
-        Self::set_primitive_topology_inner(self.state.get_mut(), topology);
+        Self::set_primitive_topology_inner(&self.core.device, self.state.get_mut(), topology);
     }
 
     fn set_scissors_mut(&mut self, regions: &[Rectangle<i32>]) {
@@ -30571,5 +32275,844 @@ mod tests {
         let mut dst = vec![0xAAu8; len];
         repack_vertex_bytes_into(&const_src, const_src.len(), 0, 0, &const_attribs, &mut dst);
         assert_eq!(dst, [10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn indexed_triangle_fan_expansion_handles_restart_provoking_and_index_types() {
+        use super::{expand_indexed_triangle_fan_into, topology_to_vk};
+        use ash::vk;
+        use ryujinx_graphics_gal::PrimitiveTopology;
+
+        // Topology mapping respects `supports_triangle_fan`.
+        assert_eq!(
+            topology_to_vk(PrimitiveTopology::TriangleFan, true),
+            vk::PrimitiveTopology::TRIANGLE_FAN
+        );
+        assert_eq!(
+            topology_to_vk(PrimitiveTopology::TriangleFan, false),
+            vk::PrimitiveTopology::TRIANGLE_LIST
+        );
+        assert_eq!(
+            topology_to_vk(PrimitiveTopology::Polygon, true),
+            vk::PrimitiveTopology::TRIANGLE_FAN
+        );
+        assert_eq!(
+            topology_to_vk(PrimitiveTopology::Polygon, false),
+            vk::PrimitiveTopology::TRIANGLE_LIST
+        );
+
+        // 1. Fewer than 3 vertices produces 0 output indices.
+        let mut out = [0u32; 18];
+        let two_u8 = [0u8, 1];
+        assert_eq!(
+            expand_indexed_triangle_fan_into(&two_u8, IndexType::UByte, 0, false, false, &mut out),
+            0
+        );
+        assert_eq!(
+            expand_indexed_triangle_fan_into(&two_u8, IndexType::UByte, 1, false, false, &mut out),
+            0
+        );
+        assert_eq!(
+            expand_indexed_triangle_fan_into(&two_u8, IndexType::UByte, 2, false, true, &mut out),
+            0
+        );
+
+        // 2. Non-restart UShort fan `[10, 20, 30, 40, 50]` preserves winding and
+        //    provoking vertex under both `FIRST_VERTEX` (`provoking_last = false`)
+        //    and `LAST_VERTEX` (`provoking_last = true`).
+        let fan_u16: Vec<u8> = [10u16, 20, 30, 40, 50]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let n = expand_indexed_triangle_fan_into(
+            &fan_u16,
+            IndexType::UShort,
+            5,
+            false,
+            false,
+            &mut out[..9],
+        );
+        assert_eq!(n, 9);
+        assert_eq!(&out[..9], &[20, 30, 10, 30, 40, 10, 40, 50, 10]);
+
+        let n = expand_indexed_triangle_fan_into(
+            &fan_u16,
+            IndexType::UShort,
+            5,
+            false,
+            true,
+            &mut out[..9],
+        );
+        assert_eq!(n, 9);
+        assert_eq!(&out[..9], &[10, 20, 30, 10, 30, 40, 10, 40, 50]);
+
+        // Without primitive restart, `0xFFFF` is an ordinary vertex index `65535`.
+        let non_restart_u16: Vec<u8> = [0u16, 1, 0xFFFF, 3]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let n = expand_indexed_triangle_fan_into(
+            &non_restart_u16,
+            IndexType::UShort,
+            4,
+            false,
+            true,
+            &mut out[..6],
+        );
+        assert_eq!(n, 6);
+        assert_eq!(&out[..6], &[0, 1, 65535, 0, 65535, 3]);
+
+        // 3. UByte restart with partial fans, multiple valid fans, and consecutive sentinels.
+        let restart_u8 = [0u8, 1, 0xFF, 2, 3, 4, 5, 0xFF, 0xFF, 6, 7, 8, 0xFF, 9];
+        let n = expand_indexed_triangle_fan_into(
+            &restart_u8,
+            IndexType::UByte,
+            14,
+            true,
+            true,
+            &mut out,
+        );
+        assert_eq!(n, 9);
+        assert_eq!(&out[..9], &[2, 3, 4, 2, 4, 5, 6, 7, 8]);
+
+        let n = expand_indexed_triangle_fan_into(
+            &restart_u8,
+            IndexType::UByte,
+            14,
+            true,
+            false,
+            &mut out,
+        );
+        assert_eq!(n, 9);
+        assert_eq!(&out[..9], &[3, 4, 2, 4, 5, 2, 7, 8, 6]);
+
+        // 4. UShort restart across two fans.
+        let restart_u16: Vec<u8> = [100u16, 101, 102, 0xFFFF, 200, 201, 202, 203]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let n = expand_indexed_triangle_fan_into(
+            &restart_u16,
+            IndexType::UShort,
+            8,
+            true,
+            false,
+            &mut out,
+        );
+        assert_eq!(n, 9);
+        assert_eq!(&out[..9], &[101, 102, 100, 201, 202, 200, 202, 203, 200]);
+
+        // 5. UInt restart discards partial leading fan and expands trailing fan.
+        let restart_u32: Vec<u8> = [1000u32, 1001, u32::MAX, 2000, 2001, 2002, 2003]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let n = expand_indexed_triangle_fan_into(
+            &restart_u32,
+            IndexType::UInt,
+            7,
+            true,
+            true,
+            &mut out,
+        );
+        assert_eq!(n, 6);
+        assert_eq!(&out[..6], &[2000, 2001, 2002, 2000, 2002, 2003]);
+    }
+
+    #[test]
+    fn patch_list_tessellation_invariant_requires_both_tcs_and_tes() {
+        use super::{
+            STAGE_BIT_COMPUTE, STAGE_BIT_FRAGMENT, STAGE_BIT_GEOMETRY, STAGE_BIT_TCS,
+            STAGE_BIT_TES, STAGE_BIT_VERTEX, effective_draw_topology_and_tess,
+        };
+        use ash::vk;
+
+        // Every stage bit is a distinct power-of-two mask.
+        let all_bits = [
+            STAGE_BIT_VERTEX,
+            STAGE_BIT_FRAGMENT,
+            STAGE_BIT_GEOMETRY,
+            STAGE_BIT_TCS,
+            STAGE_BIT_COMPUTE,
+            STAGE_BIT_TES,
+        ];
+        let mut combined = 0u8;
+        for bit in all_bits {
+            assert_eq!(bit.count_ones(), 1);
+            assert_eq!(combined & bit, 0, "stage bit collision");
+            combined |= bit;
+        }
+
+        // PATCH_LIST without any tessellation stage coerces to POINT_LIST.
+        assert_eq!(
+            effective_draw_topology_and_tess(
+                vk::PrimitiveTopology::PATCH_LIST,
+                STAGE_BIT_VERTEX | STAGE_BIT_FRAGMENT
+            ),
+            (vk::PrimitiveTopology::POINT_LIST, false)
+        );
+        // PATCH_LIST with TCS only coerces to POINT_LIST.
+        assert_eq!(
+            effective_draw_topology_and_tess(
+                vk::PrimitiveTopology::PATCH_LIST,
+                STAGE_BIT_VERTEX | STAGE_BIT_TCS | STAGE_BIT_FRAGMENT
+            ),
+            (vk::PrimitiveTopology::POINT_LIST, false)
+        );
+        // PATCH_LIST with TES only coerces to POINT_LIST.
+        assert_eq!(
+            effective_draw_topology_and_tess(
+                vk::PrimitiveTopology::PATCH_LIST,
+                STAGE_BIT_VERTEX | STAGE_BIT_TES | STAGE_BIT_FRAGMENT
+            ),
+            (vk::PrimitiveTopology::POINT_LIST, false)
+        );
+        // PATCH_LIST with BOTH TCS and TES keeps PATCH_LIST with active tessellation.
+        assert_eq!(
+            effective_draw_topology_and_tess(
+                vk::PrimitiveTopology::PATCH_LIST,
+                STAGE_BIT_VERTEX | STAGE_BIT_TCS | STAGE_BIT_TES | STAGE_BIT_FRAGMENT
+            ),
+            (vk::PrimitiveTopology::PATCH_LIST, true)
+        );
+        // Non-patch topology with both TCS and TES never reports active tessellation.
+        assert_eq!(
+            effective_draw_topology_and_tess(
+                vk::PrimitiveTopology::TRIANGLE_LIST,
+                STAGE_BIT_VERTEX | STAGE_BIT_TCS | STAGE_BIT_TES | STAGE_BIT_FRAGMENT
+            ),
+            (vk::PrimitiveTopology::TRIANGLE_LIST, false)
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn persistent_cpu_derived_rings_reuse_across_submissions_and_invalidate_on_write_gen() {
+        use super::{
+            DrawKind, QUAD_CACHE_TOPO_FAN, QUAD_CACHE_TOPO_QUAD, QuadIndexRing, Uint8IndexCacheKey,
+            Uint8IndexRing, VbRepackCacheKey, VbRepackRing, needed_repack_src_len,
+        };
+        use ash::vk;
+        use std::collections::HashMap;
+
+        // 1. `QuadIndexRing` separates Quad vs Fan via `topo_kind`, survives
+        //    across submission changes (no `sub_id` in key), misses on `write_gen`
+        //    bump, and evicts per-handle without resetting `cursor`.
+        let mut quad_ring = QuadIndexRing {
+            buffer: vk::Buffer::null(),
+            allocation: None,
+            capacity: 4096,
+            cursor: 48,
+            cache: HashMap::new(),
+        };
+        let quad_k1 = (
+            1u64,
+            0usize,
+            16usize,
+            1u8,
+            false,
+            QUAD_CACHE_TOPO_QUAD,
+            1u64,
+        );
+        let fan_k1 = (1u64, 0usize, 16usize, 1u8, false, QUAD_CACHE_TOPO_FAN, 1u64);
+        let quad_k2 = (
+            2u64,
+            0usize,
+            16usize,
+            1u8,
+            false,
+            QUAD_CACHE_TOPO_QUAD,
+            1u64,
+        );
+        quad_ring.cache.insert(quad_k1, (0, 6));
+        quad_ring.cache.insert(fan_k1, (24, 9));
+        quad_ring.cache.insert(quad_k2, (36, 6));
+        assert_eq!(quad_ring.cache.get(&quad_k1), Some(&(0, 6)));
+        assert_eq!(quad_ring.cache.get(&fan_k1), Some(&(24, 9)));
+        let quad_k1_gen2 = (
+            1u64,
+            0usize,
+            16usize,
+            1u8,
+            false,
+            QUAD_CACHE_TOPO_QUAD,
+            2u64,
+        );
+        assert_eq!(quad_ring.cache.get(&quad_k1_gen2), None);
+        assert!(quad_ring.invalidate_handle(1));
+        assert_eq!(quad_ring.cache.get(&quad_k1), None);
+        assert_eq!(quad_ring.cache.get(&fan_k1), None);
+        assert_eq!(quad_ring.cache.get(&quad_k2), Some(&(36, 6)));
+        assert_eq!(quad_ring.cursor, 48);
+
+        // 2. `VbRepackRing` aligns offsets, reuses prefix slices across submissions,
+        //    misses on `write_gen` bump or larger prefix, and invalidates per-handle
+        //    or globally without resetting `cursor`.
+        let mut vb_ring = VbRepackRing {
+            buffer: vk::Buffer::null(),
+            allocation: None,
+            capacity: 256,
+            cursor: 10,
+            cache: HashMap::new(),
+        };
+        assert_eq!(vb_ring.next_offset(32, 16), Some(16));
+        assert_eq!(vb_ring.next_offset(250, 16), None);
+        vb_ring.cursor = 48;
+        let vb_k1 = VbRepackCacheKey {
+            handle_raw: 10,
+            offset: 2,
+            stride: 6,
+            aligned_stride: 8,
+            attribs_hash: (0x1234, 0x5678),
+            write_gen: 1,
+        };
+        let vb_k2 = VbRepackCacheKey {
+            handle_raw: 20,
+            ..vb_k1
+        };
+        vb_ring.cache.insert(vb_k1, (24, 16));
+        vb_ring.cache.insert(vb_k2, (24, 48));
+        assert_eq!(vb_ring.lookup(&vb_k1, 24), Some((24, 16)));
+        assert_eq!(vb_ring.lookup(&vb_k1, 18), Some((24, 16)));
+        assert_eq!(vb_ring.lookup(&vb_k1, 25), None);
+        assert_eq!(
+            vb_ring.lookup(
+                &VbRepackCacheKey {
+                    write_gen: 2,
+                    ..vb_k1
+                },
+                24
+            ),
+            None
+        );
+        assert!(vb_ring.invalidate_handle(10));
+        assert_eq!(vb_ring.lookup(&vb_k1, 24), None);
+        assert_eq!(vb_ring.lookup(&vb_k2, 24), Some((24, 48)));
+        assert_eq!(vb_ring.cursor, 48);
+        assert!(vb_ring.invalidate_all());
+        assert!(vb_ring.cache.is_empty());
+        assert_eq!(vb_ring.cursor, 48);
+
+        // 3. `Uint8IndexRing` aligns to 4 bytes, separates restart flags/indices,
+        //    survives across submissions, misses on `write_gen` bump, and
+        //    invalidates per-handle without resetting `cursor`.
+        let mut u8_ring = Uint8IndexRing {
+            buffer: vk::Buffer::null(),
+            allocation: None,
+            capacity: 128,
+            cursor: 6,
+            cache: HashMap::new(),
+        };
+        assert_eq!(u8_ring.next_offset(16), Some(8));
+        assert_eq!(u8_ring.next_offset(124), None);
+        u8_ring.cursor = 24;
+        let u8_k1 = Uint8IndexCacheKey {
+            handle_raw: 30,
+            offset: 4,
+            count: 8,
+            restart_enabled: false,
+            restart_idx: 0,
+            write_gen: 1,
+        };
+        let u8_k1_restart = Uint8IndexCacheKey {
+            restart_enabled: true,
+            restart_idx: u8::MAX,
+            ..u8_k1
+        };
+        let u8_k2 = Uint8IndexCacheKey {
+            handle_raw: 40,
+            ..u8_k1
+        };
+        u8_ring.cache.insert(u8_k1, 8);
+        u8_ring.cache.insert(u8_k1_restart, 24);
+        u8_ring.cache.insert(u8_k2, 40);
+        assert_eq!(u8_ring.cache.get(&u8_k1), Some(&8));
+        assert_eq!(u8_ring.cache.get(&u8_k1_restart), Some(&24));
+        assert_eq!(
+            u8_ring.cache.get(&Uint8IndexCacheKey {
+                write_gen: 2,
+                ..u8_k1
+            }),
+            None
+        );
+        assert!(u8_ring.invalidate_handle(30));
+        assert_eq!(u8_ring.cache.get(&u8_k1), None);
+        assert_eq!(u8_ring.cache.get(&u8_k1_restart), None);
+        assert_eq!(u8_ring.cache.get(&u8_k2), Some(&40));
+        assert_eq!(u8_ring.cursor, 24);
+
+        // 4. `needed_repack_src_len` clamps Direct/instanced/zero-stride slices
+        //    accurately while keeping Indexed per-vertex slices unclamped.
+        let ring_size = 16 * 1024 * 1024;
+        let direct_0 = DrawKind::Direct {
+            vertex_count: 4,
+            instance_count: 1,
+            first_vertex: 0,
+            first_instance: 0,
+        };
+        assert_eq!(needed_repack_src_len(&direct_0, ring_size, 6, 0, 6), 24);
+        // Wide attribute extending beyond stride (`tail_bytes = 8 > stride = 6`).
+        assert_eq!(needed_repack_src_len(&direct_0, ring_size, 6, 0, 8), 26);
+        let direct_offset = DrawKind::Direct {
+            vertex_count: 4,
+            instance_count: 1,
+            first_vertex: 10,
+            first_instance: 0,
+        };
+        assert_eq!(
+            needed_repack_src_len(&direct_offset, ring_size, 6, 0, 6),
+            84
+        );
+        // Per-instance divisor on both Direct and Indexed draws.
+        let indexed_inst = DrawKind::Indexed {
+            index_count: 36,
+            instance_count: 10,
+            first_index: 0,
+            vertex_offset: 0,
+            first_instance: 3,
+        };
+        assert_eq!(
+            needed_repack_src_len(&indexed_inst, ring_size, 12, 2, 12),
+            96
+        );
+        // Per-vertex on Indexed draw keeps full `eff_len`.
+        assert_eq!(
+            needed_repack_src_len(&indexed_inst, ring_size, 6, 0, 6),
+            ring_size
+        );
+        // Zero-stride constant binding clamps to `tail_bytes` on any draw kind.
+        assert_eq!(
+            needed_repack_src_len(&indexed_inst, ring_size, 0, 0, 12),
+            12
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn incremental_dirty_slot_ubo_rbuf_matches_full_resolve_and_handles_mirrors() {
+        use super::{DrawKind, ResolvedBindings};
+        use ash::vk::{self, Handle as _};
+        use ryujinx_graphics_gal::BufferAssignment;
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let buffers = Arc::new(BufferRegistry::default());
+        buffers.attach_device(&device);
+        let ubo_ring = buffers.create(&device, 4096).expect("ubo_ring");
+        let ubo_static = buffers.create(&device, 4096).expect("ubo_static");
+        let ubo_alt = buffers.create(&device, 4096).expect("ubo_alt");
+        let vk_ring = buffers.vk_buffer(ubo_ring).expect("vk ring");
+        let vk_static = buffers.vk_buffer(ubo_static).expect("vk static");
+
+        // Open a render pass so mid-pass writes to in-use UBO ranges produce staging mirrors.
+        let prog = VulkanProgram::new(
+            Arc::clone(&device),
+            &[
+                spirv_source(crate::shaders::TRIANGLE_VERT_SPV, ShaderStage::Vertex),
+                spirv_source(crate::shaders::TRIANGLE_FRAG_SPV, ShaderStage::Fragment),
+            ],
+        )
+        .expect("prog");
+        let rt = VulkanTexture::new(Arc::clone(&device), 16, 16).expect("rt");
+        let drawing = VulkanPipeline::new(Arc::clone(&device), Arc::clone(&buffers));
+        drawing.set_program(&prog);
+        drawing.set_render_targets(&[Some(&rt)], None);
+        drawing.draw(3, 1, 0, 0);
+        assert!(device.recorder().has_active_render_pass());
+
+        let pipeline = VulkanPipeline::new(Arc::clone(&device), Arc::clone(&buffers));
+        let direct = DrawKind::Direct {
+            vertex_count: 3,
+            instance_count: 1,
+            first_vertex: 0,
+            first_instance: 0,
+        };
+        pipeline.set_uniform_buffers(&[
+            BufferAssignment::new(0, BufferRange::new(ubo_ring, 0, 256)),
+            BufferAssignment::new(1, BufferRange::new(ubo_static, 0, 256)),
+            BufferAssignment::new(2, BufferRange::new(ubo_static, 256, 256)),
+            BufferAssignment::new(3, BufferRange::new(ubo_alt, 0, 256)),
+        ]);
+
+        let mut resolved = ResolvedBindings::default();
+        let resolve_fast = |resolved: &mut ResolvedBindings| {
+            let sub_id = device.current_submission_id_fast();
+            let retired = device.retired_submission_id_fast();
+            let mut state = pipeline.state.lock();
+            let pair = pipeline.resolve_buffers_fast_or_drain(
+                &mut state, &direct, sub_id, retired, false, true, resolved,
+            );
+            drop(state);
+            pair
+        };
+        let sorted_ubos_and_used = |r: &ResolvedBindings| {
+            let mut bound: Vec<_> = r.ubos.iter().map(|(b, &v)| (b, v)).collect();
+            bound.sort_unstable_by_key(|&(b, _)| b);
+            let mut used: Vec<_> = r
+                .ubo_used_bindings
+                .iter()
+                .copied()
+                .zip(r.ubo_used.iter().copied())
+                .collect();
+            used.sort_unstable_by_key(|&(b, _)| b);
+            (bound, used)
+        };
+
+        // 1. Initial full resolve establishes warm `last_gfx_fast_key`.
+        let _ = resolve_fast(&mut resolved);
+        assert!(resolved.last_gfx_fast_key.is_some());
+        assert_eq!(resolved.ubos.get(&0), Some(&(vk_ring, 0, 256)));
+        assert_eq!(resolved.ubos.get(&1), Some(&(vk_static, 0, 256)));
+        assert!(!resolved.ubo_has_mirror);
+
+        // 2. Single-slot dynamic UBO offset step patches ONLY slot 0, leaving
+        //    sentinel on untouched slot 1 intact, and matches a fresh full resolve.
+        let marker = (vk::Buffer::from_raw(0xBEEF), 7, 16);
+        resolved.ubos.insert(1, marker);
+        pipeline.set_uniform_buffers(&[BufferAssignment::new(
+            0,
+            BufferRange::new(ubo_ring, 256, 256),
+        )]);
+        let _ = resolve_fast(&mut resolved);
+        assert_eq!(resolved.ubos.get(&0), Some(&(vk_ring, 256, 256)));
+        assert_eq!(
+            resolved.ubos.get(&1),
+            Some(&marker),
+            "single-slot UBO step must not clear or re-resolve untouched slots"
+        );
+        // Restore canonical slot 1 and compare exact `ubos` + `ubo_used` with full resolve.
+        resolved.ubos.insert(1, (vk_static, 0, 256));
+        let mut full = ResolvedBindings::default();
+        let _ = resolve_fast(&mut full);
+        assert_eq!(sorted_ubos_and_used(&resolved), sorted_ubos_and_used(&full));
+
+        // 3. Mirror-write in-use `ubo_ring[256..512)` (slot 0): `ubo_mirrored_mask`
+        //    tracks ONLY slot 0; rebinding slot 0 to a canonical range clears
+        //    `ubo_has_mirror`, and rebinding back restores it.
+        buffers.set_data(ubo_ring, 256, &[0x3Cu8; 256]);
+        let _ = resolve_fast(&mut resolved);
+        assert!(resolved.ubo_has_mirror);
+        assert_eq!(resolved.ubo_mirrored_mask, 1);
+        assert_ne!(resolved.ubos.get(&0).expect("mirrored slot 0").0, vk_ring);
+
+        pipeline.set_uniform_buffers(&[BufferAssignment::new(
+            0,
+            BufferRange::new(ubo_ring, 512, 256),
+        )]);
+        let _ = resolve_fast(&mut resolved);
+        assert!(!resolved.ubo_has_mirror);
+        assert_eq!(resolved.ubo_mirrored_mask, 0);
+        assert_eq!(resolved.ubos.get(&0), Some(&(vk_ring, 512, 256)));
+
+        pipeline.set_uniform_buffers(&[BufferAssignment::new(
+            0,
+            BufferRange::new(ubo_ring, 256, 256),
+        )]);
+        let _ = resolve_fast(&mut resolved);
+        assert!(resolved.ubo_has_mirror);
+        assert_eq!(resolved.ubo_mirrored_mask, 1);
+
+        // 4. Draining mirrors advances `mirror_epoch`: ONLY mirrored slot 0
+        //    re-resolves back to canonical `vk_ring`, leaving untouched slot 1
+        //    warm (sentinel preserved) and matching full resolution identically.
+        resolved.ubos.insert(1, marker);
+        device.end_render_pass_reason(5);
+        let _ = resolve_fast(&mut resolved);
+        assert!(!resolved.ubo_has_mirror);
+        assert_eq!(resolved.ubo_mirrored_mask, 0);
+        assert_eq!(resolved.ubos.get(&0), Some(&(vk_ring, 256, 256)));
+        assert_eq!(
+            resolved.ubos.get(&1),
+            Some(&marker),
+            "draining a single mirrored UBO must not clear untouched canonical UBO slots"
+        );
+        resolved.ubos.insert(1, (vk_static, 0, 256));
+        let mut full_after_drain = ResolvedBindings::default();
+        let _ = resolve_fast(&mut full_after_drain);
+        assert_eq!(
+            sorted_ubos_and_used(&resolved),
+            sorted_ubos_and_used(&full_after_drain)
+        );
+
+        // 5. Full invalidation (`invalidate_groups`) cleanly falls back to full
+        //    UBO resolution (replacing the sentinel on slot 1).
+        resolved.ubos.insert(1, marker);
+        resolved.invalidate_groups();
+        let _ = resolve_fast(&mut resolved);
+        assert_eq!(resolved.ubos.get(&1), Some(&(vk_static, 0, 256)));
+        assert_eq!(
+            sorted_ubos_and_used(&resolved),
+            sorted_ubos_and_used(&full_after_drain)
+        );
+
+        device.flush_and_wait().expect("drain");
+        drop(pipeline);
+        drop(drawing);
+        buffers.clear(&device);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn indexed_vb_repack_tight_bounds_and_large_write_gen_cache() {
+        use super::{
+            LARGE_VB_REPACK_MAX_BYTES, LARGE_VB_REPACK_MAX_ENTRIES, LargeVbRepackCache,
+            PendingVbRepack, VB_REPACK_RING_BYTES, VbRepackCacheKey, VbRepackRing,
+            indexed_needed_repack_src_len, repacked_vertex_buffer_len,
+        };
+        use ash::vk::{self, Handle as _};
+        use std::collections::HashMap;
+
+        let arena_14m = 14 * 1024 * 1024;
+        assert_eq!(VB_REPACK_RING_BYTES, 32 * 1024 * 1024);
+        assert_eq!(LARGE_VB_REPACK_MAX_ENTRIES, 4);
+        assert_eq!(LARGE_VB_REPACK_MAX_BYTES, 128 * 1024 * 1024);
+
+        // 1. Tight `DrawKind::Indexed` bounds across UByte/UShort/UInt, ignoring
+        //    primitive-restart sentinels only when `primitive_restart` is enabled.
+        let u8_ib = [0u8, 1, 2, u8::MAX, 4];
+        assert_eq!(
+            indexed_needed_repack_src_len(&u8_ib, IndexType::UByte, 5, 0, true, arena_14m, 6, 6),
+            Some(30)
+        );
+        assert_eq!(
+            indexed_needed_repack_src_len(&u8_ib, IndexType::UByte, 5, 0, false, arena_14m, 6, 6),
+            Some(255 * 6 + 6)
+        );
+
+        let u16_ib: Vec<u8> = [10u16, 15, u16::MAX, 12]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        // `max_idx = 15`, `vertex_offset = 5` -> `max_vertex = 20`, wide `tail_bytes = 8`.
+        assert_eq!(
+            indexed_needed_repack_src_len(&u16_ib, IndexType::UShort, 4, 5, true, arena_14m, 6, 8),
+            Some(20 * 6 + 8)
+        );
+        let all_restart: Vec<u8> = [u16::MAX, u16::MAX]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(
+            indexed_needed_repack_src_len(
+                &all_restart,
+                IndexType::UShort,
+                2,
+                0,
+                true,
+                arena_14m,
+                6,
+                6
+            ),
+            Some(0)
+        );
+        // Truncated index buffer falls back cleanly (`None`).
+        assert_eq!(
+            indexed_needed_repack_src_len(
+                &u16_ib[..4],
+                IndexType::UShort,
+                4,
+                0,
+                true,
+                arena_14m,
+                6,
+                6
+            ),
+            None
+        );
+
+        let u32_ib: Vec<u8> = [40u32, 100, u32::MAX]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        assert_eq!(
+            indexed_needed_repack_src_len(&u32_ib, IndexType::UInt, 3, -50, true, arena_14m, 6, 6),
+            Some(50 * 6 + 6)
+        );
+
+        // 2. 32 MiB `VbRepackRing` fits a 14 MiB -> 16 MiB unaligned VB (`stride = 7 -> 8`)
+        //    within `VB_REPACK_RING_BYTES / 2` and serves prefix/exact hits across draws.
+        let out_16m = repacked_vertex_buffer_len(arena_14m, 7, 8, 8, false).expect("16 MiB");
+        assert_eq!(out_16m, 16 * 1024 * 1024);
+        assert!(out_16m <= VB_REPACK_RING_BYTES / 2);
+        let mut ring = VbRepackRing {
+            buffer: vk::Buffer::from_raw(0x5555),
+            allocation: None,
+            capacity: VB_REPACK_RING_BYTES,
+            cursor: 0,
+            cache: HashMap::new(),
+        };
+        let key_14m = VbRepackCacheKey {
+            handle_raw: 77,
+            offset: 0,
+            stride: 7,
+            aligned_stride: 8,
+            attribs_hash: (0, 0),
+            write_gen: 1,
+        };
+        let off = ring.next_offset(out_16m, 16).expect("fits in 32 MiB ring");
+        ring.cursor = off + out_16m;
+        ring.cache.insert(key_14m, (arena_14m, off as u64));
+        assert_eq!(ring.lookup(&key_14m, arena_14m), Some((arena_14m, 0)));
+        assert_eq!(ring.lookup(&key_14m, 64 * 1024), Some((arena_14m, 0)));
+
+        // 3. `LargeVbRepackCache` caches > 16 MiB repacks (e.g. 14 MiB stride 6 -> ~19 MiB),
+        //    enforces LRU + 128 MiB cap, and invalidates per-handle / globally.
+        let out_19m = repacked_vertex_buffer_len(arena_14m, 6, 8, 8, false).expect("~19 MiB");
+        assert!(out_19m > VB_REPACK_RING_BYTES / 2);
+        let mut large_cache = LargeVbRepackCache::default();
+        for i in 1..=5u64 {
+            let k = VbRepackCacheKey {
+                handle_raw: i,
+                stride: 6,
+                ..key_14m
+            };
+            let _ = large_cache.insert(
+                k,
+                arena_14m,
+                vk::Buffer::from_raw(0x8000 + i),
+                None,
+                out_19m,
+            );
+            if i == 4 {
+                // Touch entry 1 after filling all 4 slots so entry 2 is LRU when entry 5 arrives.
+                let k1 = VbRepackCacheKey {
+                    handle_raw: 1,
+                    stride: 6,
+                    ..key_14m
+                };
+                assert_eq!(
+                    large_cache.lookup(&k1, 64 * 1024),
+                    Some((arena_14m, vk::Buffer::from_raw(0x8001)))
+                );
+            }
+        }
+        assert_eq!(large_cache.entries.len(), LARGE_VB_REPACK_MAX_ENTRIES);
+        assert!(large_cache.total_bytes <= LARGE_VB_REPACK_MAX_BYTES);
+        assert!(
+            large_cache
+                .lookup(
+                    &VbRepackCacheKey {
+                        handle_raw: 1,
+                        stride: 6,
+                        ..key_14m
+                    },
+                    1024
+                )
+                .is_some(),
+            "recently touched entry 1 must survive 5th insert"
+        );
+        assert!(
+            large_cache
+                .lookup(
+                    &VbRepackCacheKey {
+                        handle_raw: 2,
+                        stride: 6,
+                        ..key_14m
+                    },
+                    1024
+                )
+                .is_none(),
+            "LRU entry 2 must be evicted on 5th insert"
+        );
+        assert!(large_cache.invalidate_handle(3));
+        assert!(large_cache.invalidate_all());
+        assert!(large_cache.entries.is_empty());
+        assert_eq!(large_cache.total_bytes, 0);
+
+        // 4. End-to-end `repack_unaligned_vertex_buffer` caches both 14 MiB -> 16 MiB
+        //    (ring) and 14 MiB -> ~19 MiB (large LRU) with zero extra allocations on
+        //    repeated draws with identical `write_gen`.
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping Vulkan allocation part: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let buffers = Arc::new(BufferRegistry::default());
+        buffers.attach_device(&device);
+        let pipeline = VulkanPipeline::new(Arc::clone(&device), Arc::clone(&buffers));
+        let vb = buffers.create(&device, arena_14m).expect("14 MiB vb");
+        let write_gen = buffers.write_generation(vb).expect("write_gen");
+        let mut scratch = Vec::new();
+
+        // 14 MiB stride 7 -> 16 MiB fits inside 32 MiB `VbRepackRing` (0 transient allocs).
+        let req_ring = PendingVbRepack {
+            slot: 1,
+            handle: vb,
+            offset: 0,
+            len: arena_14m,
+            eff_len: arena_14m,
+            stride: 7,
+            aligned_stride: 8,
+            vertex_bytes: 8,
+            attribs: Vec::new(),
+            attribs_hash: (0, 0),
+            instance_divisor: 0,
+            tail_bytes: 7,
+            write_gen,
+        };
+        let mut retired = Vec::new();
+        let ((b1, off1, tr1), len1) = pipeline
+            .core
+            .repack_unaligned_vertex_buffer(&req_ring, &mut scratch, &mut retired)
+            .expect("ring repack 1");
+        assert!(tr1.is_none());
+        assert_eq!(len1, arena_14m);
+        let ((b2, off2, tr2), len2) = pipeline
+            .core
+            .repack_unaligned_vertex_buffer(&req_ring, &mut scratch, &mut retired)
+            .expect("ring repack 2");
+        assert!(tr2.is_none());
+        assert_eq!((b2, off2, len2), (b1, off1, arena_14m));
+        let req_ring_prefix = PendingVbRepack {
+            len: 32 * 1024,
+            ..req_ring
+        };
+        let ((b3, off3, tr3), len3) = pipeline
+            .core
+            .repack_unaligned_vertex_buffer(&req_ring_prefix, &mut scratch, &mut retired)
+            .expect("ring prefix hit");
+        assert!(tr3.is_none());
+        assert_eq!((b3, off3, len3), (b1, off1, arena_14m));
+
+        // 14 MiB stride 6 -> ~19 MiB hits `LargeVbRepackCache` (0 extra allocs).
+        let req_large = PendingVbRepack {
+            slot: 1,
+            handle: vb,
+            offset: 0,
+            len: arena_14m,
+            eff_len: arena_14m,
+            stride: 6,
+            aligned_stride: 8,
+            vertex_bytes: 8,
+            attribs: Vec::new(),
+            attribs_hash: (0, 0),
+            instance_divisor: 0,
+            tail_bytes: 6,
+            write_gen,
+        };
+        let ((large_buf1, large_off1, large_tr1), large_len1) = pipeline
+            .core
+            .repack_unaligned_vertex_buffer(&req_large, &mut scratch, &mut retired)
+            .expect("large repack 1");
+        assert!(large_tr1.is_none());
+        assert_eq!((large_off1, large_len1), (0, arena_14m));
+        let ((large_buf2, large_off2, large_tr2), large_len2) = pipeline
+            .core
+            .repack_unaligned_vertex_buffer(&req_large, &mut scratch, &mut retired)
+            .expect("large repack 2");
+        assert!(large_tr2.is_none());
+        assert_eq!(
+            (large_buf2, large_off2, large_len2),
+            (large_buf1, 0, arena_14m)
+        );
+        for (buf, alloc, _, _) in retired {
+            device.destroy_buffer_alloc(buf, alloc);
+        }
+
+        drop(pipeline);
+        buffers.clear(&device);
     }
 }

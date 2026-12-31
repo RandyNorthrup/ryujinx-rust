@@ -1553,6 +1553,11 @@ pub struct VulkanDevice {
     /// `VK_KHR_portability_subset` (`1` on conformant Vulkan and Apple Silicon;
     /// `4` on non-Apple macOS Metal GPUs like AMD Polaris and Intel Macs).
     min_vb_stride_alignment: u32,
+    /// Whether `VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN` is supported natively
+    /// (`true` on conformant Vulkan; queried from
+    /// `VkPhysicalDevicePortabilitySubsetFeaturesKHR::triangleFans` on
+    /// `VK_KHR_portability_subset` devices such as `MoltenVK`).
+    supports_triangle_fan: bool,
     /// Whether `VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT` is supported
     /// for creating uncompressed raw-texel views over compressed 2D block images.
     block_texel_view_compatible_supported: bool,
@@ -1840,7 +1845,7 @@ bitflags::bitflags! {
         const SAMPLER_ANISOTROPY = 1 << 5;
         /// `independentBlend` — per-attachment blend states in MRT rendering.
         const INDEPENDENT_BLEND = 1 << 6;
-        /// `VK_EXT_index_type_uint8` — 8-bit unsigned index buffers (`UINT8_KHR`).
+        /// `VK_KHR_index_type_uint8` / `VK_EXT_index_type_uint8` — 8-bit unsigned index buffers (`UINT8_KHR`).
         const INDEX_TYPE_UINT8 = 1 << 7;
         /// Vulkan 1.2 `drawIndirectCount` (`vkCmdDrawIndirectCount` / `Indexed`).
         const DRAW_INDIRECT_COUNT = 1 << 8;
@@ -2285,7 +2290,7 @@ impl VulkanDevice {
         let swapchain_supported = exts.swapchain;
         let tf_supported = exts.transform_feedback;
         let depth_clip_supported = exts.depth_clip_control;
-        let uint8_idx = exts.uint8_index;
+        let uint8_idx_ext = exts.uint8_index;
         let robustness2_supported = exts.robustness2;
         let custom_border_ext = exts.custom_border_color;
         let list_restart_ext = exts.primitive_topology_list_restart;
@@ -2335,8 +2340,7 @@ impl VulkanDevice {
         }
         let mut depth_clip_features =
             vk::PhysicalDeviceDepthClipControlFeaturesEXT::default().depth_clip_control(true);
-        let mut uint8_idx_features =
-            vk::PhysicalDeviceIndexTypeUint8FeaturesEXT::default().index_type_uint8(true);
+        let mut uint8_idx_query = vk::PhysicalDeviceIndexTypeUint8FeaturesKHR::default();
 
         // Query Vulkan 1.1, 1.2, and (when supported) 1.3 core features plus
         // optional extension features.
@@ -2439,11 +2443,17 @@ impl VulkanDevice {
         if cond_render_ext {
             feats2_query = feats2_query.push_next(&mut cond_render_query);
         }
+        if uint8_idx_ext {
+            feats2_query = feats2_query.push_next(&mut uint8_idx_query);
+        }
         if portability_subset_ext {
             feats2_query = feats2_query.push_next(&mut portability_subset_query);
         }
         // SAFETY: `physical_device` came from `instance`.
         unsafe { instance.get_physical_device_features2(physical_device, &mut feats2_query) };
+        let uint8_idx = uint8_idx_ext && uint8_idx_query.index_type_uint8 != 0;
+        let mut uint8_idx_features =
+            vk::PhysicalDeviceIndexTypeUint8FeaturesKHR::default().index_type_uint8(true);
         let mut tf_features = vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default()
             .transform_feedback(tf_query.transform_feedback != 0)
             .geometry_streams(tf_query.geometry_streams != 0);
@@ -2499,6 +2509,8 @@ impl VulkanDevice {
         } else {
             1
         };
+        let supports_triangle_fan =
+            !portability_subset_ext || portability_subset_query.triangle_fans != 0;
         // Probe `VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT` on compressed
         // 2D images (unsupported on non-Apple macOS Metal GPUs like AMD Polaris).
         // SAFETY: `physical_device` came from `instance`.
@@ -3386,6 +3398,7 @@ impl VulkanDevice {
             max_vertex_attrib_divisor,
             max_vertex_input_binding_stride,
             min_vb_stride_alignment,
+            supports_triangle_fan,
             block_texel_view_compatible_supported,
             max_tessellation_patch_size,
             non_coherent_atom_size,
@@ -3494,7 +3507,10 @@ impl VulkanDevice {
             headless_supported && has_extension(&device_exts, ash::khr::swapchain::NAME);
         let transform_feedback = has_extension(&device_exts, ash::ext::transform_feedback::NAME);
         let depth_clip_control = has_extension(&device_exts, ash::ext::depth_clip_control::NAME);
-        let uint8_index = has_extension(&device_exts, ash::ext::index_type_uint8::NAME);
+        let uint8_index_khr = has_extension(&device_exts, ash::khr::index_type_uint8::NAME);
+        let uint8_index_ext =
+            !uint8_index_khr && has_extension(&device_exts, ash::ext::index_type_uint8::NAME);
+        let uint8_index = uint8_index_khr || uint8_index_ext;
         let robustness2 = has_extension(&device_exts, ash::ext::robustness2::NAME);
         let custom_border_color = has_extension(&device_exts, ash::ext::custom_border_color::NAME);
         let primitive_topology_list_restart = has_extension(
@@ -3570,7 +3586,9 @@ impl VulkanDevice {
         if depth_clip_control {
             ptrs.push(ash::ext::depth_clip_control::NAME.as_ptr());
         }
-        if uint8_index {
+        if uint8_index_khr {
+            ptrs.push(ash::khr::index_type_uint8::NAME.as_ptr());
+        } else if uint8_index_ext {
             ptrs.push(ash::ext::index_type_uint8::NAME.as_ptr());
         }
         if robustness2 {
@@ -4088,7 +4106,7 @@ impl VulkanDevice {
         self.features.contains(DeviceFeatures::DUAL_SRC_BLEND)
     }
 
-    /// Whether `VK_EXT_index_type_uint8` is enabled.
+    /// Whether `VK_KHR_index_type_uint8` or `VK_EXT_index_type_uint8` is enabled.
     #[must_use]
     pub(crate) const fn index_type_uint8_supported(&self) -> bool {
         self.features.contains(DeviceFeatures::INDEX_TYPE_UINT8)
@@ -4405,6 +4423,16 @@ impl VulkanDevice {
     #[must_use]
     pub const fn min_vertex_input_binding_stride_alignment(&self) -> u32 {
         self.min_vb_stride_alignment
+    }
+
+    /// Whether `VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN` is supported natively by
+    /// the physical device (`true` on conformant Vulkan; queried from
+    /// `VK_KHR_portability_subset::triangleFans` on portability drivers such as
+    /// `MoltenVK`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn supports_triangle_fan(&self) -> bool {
+        self.supports_triangle_fan
     }
 
     /// Whether the physical device supports

@@ -2608,6 +2608,11 @@ impl<R: Renderer> Drop for Texture<R> {
             if *self.ever_settled.get_mut() {
                 bump_texture_invalidate_gen_for_bucket(self.dirty_bucket());
             }
+            for owner in self.pool_owners.get_mut().drain(..) {
+                if let Some(inv) = owner.invalidator.upgrade() {
+                    inv.push_disposed(owner.id);
+                }
+            }
             if self.in_direct_bindless.load(Ordering::Relaxed) {
                 bump_direct_bindless_oob_dispose_gen();
             }
@@ -2647,6 +2652,11 @@ pub(crate) struct TexturePoolInvalidator {
     /// the texture's physical range before deciding whether to drop it.
     pending_remaps: Mutex<Vec<i32>>,
     has_pending_remaps: AtomicBool,
+    /// Slots whose previously installed texture was disposed out-of-band, so
+    /// `TexturePool::scan_populated_direct_ref` can patch them in O(disposed)
+    /// without scanning every entry in `direct_populated`.
+    pending_disposed: Mutex<Vec<i32>>,
+    has_pending_disposed: AtomicBool,
 }
 
 impl TexturePoolInvalidator {
@@ -2688,6 +2698,26 @@ impl TexturePoolInvalidator {
             return Vec::new();
         }
         std::mem::take(&mut *self.pending_remaps.lock())
+    }
+
+    /// Queue pool entry `id` whose texture was disposed out-of-band.
+    pub(crate) fn push_disposed(&self, id: i32) {
+        self.pending_disposed.lock().push(id);
+        self.has_pending_disposed.store(true, Ordering::Release);
+    }
+
+    /// Fast-path lock-free check for pending out-of-band slot disposals.
+    #[inline]
+    pub(crate) fn has_pending_disposed(&self) -> bool {
+        self.has_pending_disposed.load(Ordering::Acquire)
+    }
+
+    /// Drain all slot IDs queued by out-of-band texture disposals.
+    pub(crate) fn take_pending_disposed(&self) -> Vec<i32> {
+        if !self.has_pending_disposed.swap(false, Ordering::AcqRel) {
+            return Vec::new();
+        }
+        std::mem::take(&mut *self.pending_disposed.lock())
     }
 }
 
@@ -4523,7 +4553,12 @@ impl<R: Renderer> Texture<R> {
             return;
         }
         self.set_cache_node(None);
-        self.pool_owners.write().clear();
+        let remaining_owners = std::mem::take(&mut *self.pool_owners.write());
+        for owner in remaining_owners {
+            if let Some(inv) = owner.invalidator.upgrade() {
+                inv.push_disposed(owner.id);
+            }
+        }
         if let Some(ref sparse_mtx) = self.sparse_vt {
             sparse_mtx.lock().clear_all_handles();
         }
@@ -4569,12 +4604,18 @@ impl<R: Renderer> Texture<R> {
         let new_count = self.reference_count.fetch_sub(1, Ordering::AcqRel) - 1;
         debug_assert!(new_count >= 0, "texture reference count underflow");
         if new_count <= 0 {
-            if !self.is_view() && !self.check_modified(false) {
+            if !self.is_view() && (!self.has_tracking_dirty_fast() || !self.check_modified(false)) {
                 self.synchronize_dependents();
             }
             self.disposed.store(true, Ordering::Release);
             let direct_exposed =
                 was_direct || self.in_direct_bindless.swap(false, Ordering::AcqRel);
+            let remaining_owners = std::mem::take(&mut *self.pool_owners.write());
+            for owner in remaining_owners {
+                if let Some(inv) = owner.invalidator.upgrade() {
+                    inv.push_disposed(owner.id);
+                }
+            }
             let standalone_tbo = from_pool_sync && self.is_buffer_hint && !self.is_view_texture;
             let bump_global = !standalone_tbo
                 && (!from_pool_sync
@@ -4914,6 +4955,172 @@ impl<R: Renderer> Texture<R> {
             let mut ds = dest.state.write();
             if ds.last_written_format != dst_written {
                 dest.set_last_written_format(&mut ds, dst_written);
+            }
+        }
+        copied
+    }
+
+    /// Copies a 1:1 rectangular subregion from `(src_layer, src_level)` of
+    /// `self`'s host texture to `(dst_layer, dst_level)` of `dest`'s host
+    /// texture on the GPU.
+    ///
+    /// Returns `false` without mutating `dest` if either texture is disposed,
+    /// scaled, compressed, depth/stencil, multisampled, has dropped mips, has
+    /// incompatible overlaps on `dest`, has mismatched host formats, or has
+    /// out-of-bounds coordinates.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_slice_region_to(
+        &self,
+        dest: &Self,
+        src_layer: i32,
+        src_level: i32,
+        src_region: Rectangle<i32>,
+        dst_layer: i32,
+        dst_level: i32,
+        dst_region: Rectangle<i32>,
+    ) -> bool {
+        if std::ptr::eq(self, dest)
+            || self.is_disposed()
+            || dest.is_disposed()
+            || self.dropped_mips() > 0
+            || dest.dropped_mips() > 0
+            || dest.has_deferred_copies()
+            || dest
+                .with_group(TextureGroup::has_incompatible_overlaps)
+                .unwrap_or(true)
+        {
+            return false;
+        }
+        if src_region.width <= 0
+            || src_region.height <= 0
+            || src_region.width != dst_region.width
+            || src_region.height != dst_region.height
+        {
+            return false;
+        }
+        let src_scale = self.scale_factor();
+        let dst_scale = dest.scale_factor();
+        if (src_scale - 1.0).abs() > f32::EPSILON || (dst_scale - 1.0).abs() > f32::EPSILON {
+            return false;
+        }
+        let src_info = self.info();
+        let dst_info = dest.info();
+        let src_fmt = src_info.format_info;
+        let dst_fmt = dst_info.format_info;
+        if src_fmt.format != dst_fmt.format
+            || src_fmt.is_compressed()
+            || dst_fmt.is_compressed()
+            || src_fmt.format.is_depth_or_stencil()
+            || dst_fmt.format.is_depth_or_stencil()
+            || src_info.samples_in_x != 1
+            || src_info.samples_in_y != 1
+            || dst_info.samples_in_x != 1
+            || dst_info.samples_in_y != 1
+            || !matches!(
+                src_info.target,
+                Target::Texture2D | Target::Texture2DArray | Target::Cubemap | Target::CubemapArray
+            )
+            || !matches!(
+                dst_info.target,
+                Target::Texture2D | Target::Texture2DArray | Target::Cubemap | Target::CubemapArray
+            )
+            || !(0..src_info.get_slices()).contains(&src_layer)
+            || !(0..src_info.levels).contains(&src_level)
+            || !(0..dst_info.get_slices()).contains(&dst_layer)
+            || !(0..dst_info.levels).contains(&dst_level)
+        {
+            return false;
+        }
+        let caps = self.context.capabilities();
+        if needs_host_format_conversion(src_fmt.format, src_info.target, caps)
+            || needs_host_format_conversion(dst_fmt.format, dst_info.target, caps)
+        {
+            return false;
+        }
+        let src_w = (src_info.width >> src_level).max(1);
+        let src_h = (src_info.height >> src_level).max(1);
+        let dst_w = (dst_info.width >> dst_level).max(1);
+        let dst_h = (dst_info.height >> dst_level).max(1);
+        if !is_region_of(&src_region, src_w, src_h) || !is_region_of(&dst_region, dst_w, dst_h) {
+            return false;
+        }
+        let src_ci = self.host_create_info(&src_info, 1.0);
+        let dst_ci = dest.host_create_info(&dst_info, 1.0);
+        if src_ci.format != dst_ci.format {
+            return false;
+        }
+        let src_ext = Extents2D::new(
+            src_region.x,
+            src_region.y,
+            src_region.x + src_region.width,
+            src_region.y + src_region.height,
+        );
+        let dst_ext = Extents2D::new(
+            dst_region.x,
+            dst_region.y,
+            dst_region.x + dst_region.width,
+            dst_region.y + dst_region.height,
+        );
+        let need_src_view = src_layer != 0 || src_level != 0;
+        let need_dst_view = dst_layer != 0 || dst_level != 0;
+        let copied = self.with_host_texture(|src_host| {
+            let Some(src_host) = src_host else {
+                return false;
+            };
+            dest.with_host_texture(|dst_host| {
+                let Some(dst_host) = dst_host else {
+                    return false;
+                };
+                if !need_src_view && !need_dst_view {
+                    src_host.copy_to_region(dst_host, src_ext, dst_ext, false);
+                    return true;
+                }
+                let s_view = need_src_view.then(|| {
+                    let mut s_info = src_ci;
+                    s_info.target = Target::Texture2D;
+                    s_info.width = src_w;
+                    s_info.height = src_h;
+                    s_info.depth = 1;
+                    s_info.levels = 1;
+                    src_host.create_view(s_info, src_layer, src_level)
+                });
+                let d_view = need_dst_view.then(|| {
+                    let mut d_info = dst_ci;
+                    d_info.target = Target::Texture2D;
+                    d_info.width = dst_w;
+                    d_info.height = dst_h;
+                    d_info.depth = 1;
+                    d_info.levels = 1;
+                    dst_host.create_view(d_info, dst_layer, dst_level)
+                });
+                let s_ref = s_view.as_ref().unwrap_or(src_host);
+                let d_ref = d_view.as_ref().unwrap_or(dst_host);
+                s_ref.copy_to_region(d_ref, src_ext, dst_ext, false);
+                if let Some(v) = s_view {
+                    v.release();
+                }
+                if let Some(v) = d_view {
+                    v.release();
+                }
+                true
+            })
+        });
+        if copied {
+            dest.forget_whole_upload();
+            {
+                let mut ds = dest.state.write();
+                ds.has_data = true;
+                dest.set_current_data(&mut ds, None);
+                dest.set_last_written_format(&mut ds, None);
+            }
+            dest.invalidate_linear_readback_seq();
+            if dest.is_view_texture {
+                if let Some(storage) = dest.parent_storage.read().as_deref() {
+                    let mut ss = storage.state.write();
+                    storage.set_current_data(&mut ss, None);
+                    drop(ss);
+                    storage.invalidate_linear_readback_seq();
+                }
             }
         }
         copied
@@ -5863,13 +6070,24 @@ impl<R: Renderer> Texture<R> {
         }
     }
 
+    /// Lock-free check of whether guest-memory write tracking has flagged this
+    /// texture's storage as potentially dirty (`SYNC_FLAG_DIRTY != 0`).
+    ///
+    /// When `false`, [`Self::check_modified`] is guaranteed to return `false`
+    /// without acquiring `self.group` or `tracking_lock`.
+    #[inline]
+    #[must_use]
+    pub fn has_tracking_dirty_fast(&self) -> bool {
+        (self.sync_flags.load(Ordering::Acquire) & SYNC_FLAG_DIRTY) != 0
+    }
+
     /// Whether the storage has been modified (the group's dirty state). When
     /// `consume` is set, observed dirty handles are reprotected. Returns `false`
     /// if no group is attached (e.g. a view, which defers to its storage).
     /// Mirrors C# `Texture.CheckModified`.
     #[inline]
     pub fn check_modified(&self, consume: bool) -> bool {
-        if (self.sync_flags.load(Ordering::Acquire) & SYNC_FLAG_DIRTY) == 0 {
+        if !self.has_tracking_dirty_fast() {
             return false;
         }
         self.with_group(|g| g.check_dirty_all(consume))
@@ -8615,18 +8833,20 @@ impl<R: Renderer> Texture<R> {
     }
 
     /// Whether [`Self::copy_from_buffer`] can copy a host linear buffer directly into
-    /// this texture (single-slice, 1x-scaled, non-depth/stencil 2D texture whose host
-    /// format has the same layout as the one of the guest).
+    /// a layer/level slice of this texture (1x-scaled, non-depth/stencil 2D/array/cubemap
+    /// texture whose host format has the same layout as the one of the guest).
     #[must_use]
     pub fn supports_copy_from_buffer(&self) -> bool {
-        if self.is_disposed() {
+        if self.is_disposed() || self.dropped_mips() > 0 {
             return false;
         }
         let state = self.state.read();
         let info = state.info;
         (state.scale_factor - 1.0).abs() <= f32::EPSILON
-            && info.target == Target::Texture2D
-            && info.get_slices() == 1
+            && matches!(
+                info.target,
+                Target::Texture2D | Target::Texture2DArray | Target::Cubemap | Target::CubemapArray
+            )
             && info.samples_in_x == 1
             && info.samples_in_y == 1
             && !info.format_info.format.is_depth_or_stencil()
@@ -8648,6 +8868,7 @@ impl<R: Renderer> Texture<R> {
     /// Has to be followed by [`Self::signal_modified`]. Does nothing if there is no host
     /// texture (see [`Self::supports_copy_from_buffer`]).
     pub fn copy_from_buffer(&self, src: BufferRange, layer: i32, level: i32, row_stride: i32) {
+        self.forget_whole_upload();
         let mut state = self.state.write();
         let Some(host_texture) = state.host_texture.as_ref() else {
             return;
@@ -8658,6 +8879,14 @@ impl<R: Renderer> Texture<R> {
         self.set_current_data(&mut state, None);
         drop(state);
         self.invalidate_linear_readback_seq();
+        if self.is_view_texture {
+            if let Some(storage) = self.parent_storage.read().as_deref() {
+                let mut ss = storage.state.write();
+                storage.set_current_data(&mut ss, None);
+                drop(ss);
+                storage.invalidate_linear_readback_seq();
+            }
+        }
     }
 
     /// The level of the first layer that starts at the physical `address`, if any.

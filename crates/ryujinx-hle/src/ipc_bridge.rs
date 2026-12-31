@@ -754,7 +754,8 @@ const SEND_BUFFER_POOL_MAX_CAPACITY: usize = 64 * 1024;
 struct RequestPool {
     /// The last decoded request, kept for what its fields allocated.
     message: HipcMessage,
-    /// Emptied send buffers.
+    /// Recycled send buffers retaining their initialized high-water lengths so
+    /// steady-state reuse skips zero-filling before `GuestMemoryView::read`.
     send_buffers: Vec<Vec<u8>>,
 }
 
@@ -763,23 +764,47 @@ thread_local! {
 }
 
 impl RequestPool {
-    /// A zeroed buffer of `len` bytes, recycled if one is available.
+    /// Returns a `len`-byte buffer recycled without zero-filling when an
+    /// initialized buffer is available; callers must overwrite all `len` bytes
+    /// before reading (as [`ryujinx_cpu::GuestMemoryView::read`] guarantees).
     fn take_send_buffer(&mut self, len: usize) -> Vec<u8> {
         if len == 0 || len > SEND_BUFFER_POOL_MAX_CAPACITY {
             return vec![0; len];
         }
-        let mut buffer = self.send_buffers.pop().unwrap_or_default();
-        // `resize` alone may over-allocate past what the pool accepts back.
-        buffer.reserve_exact(len);
-        buffer.resize(len, 0);
+        // Best-fit reuse: pick the smallest buffer with `len() >= len` so
+        // steady-state IPCs do zero memset without shrinking larger buffers;
+        // otherwise pick the buffer with the largest initialized length to
+        // minimize tail zero-fill on growth.
+        let best_fit = self
+            .send_buffers
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.len() >= len)
+            .min_by_key(|(_, b)| b.len())
+            .map(|(i, _)| i);
+        let chosen = best_fit.or_else(|| {
+            self.send_buffers
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, b)| (b.len(), b.capacity()))
+                .map(|(i, _)| i)
+        });
+        let mut buffer = chosen.map_or_else(Vec::new, |i| self.send_buffers.swap_remove(i));
+        if len <= buffer.len() {
+            buffer.truncate(len);
+        } else {
+            // `reserve_exact` takes additional elements beyond `buffer.len()`,
+            // preventing `resize` from over-allocating past the pool cap.
+            buffer.reserve_exact(len - buffer.len());
+            buffer.resize(len, 0);
+        }
         buffer
     }
 
-    fn recycle_send_buffer(&mut self, mut buffer: Vec<u8>) {
+    fn recycle_send_buffer(&mut self, buffer: Vec<u8>) {
         if (1..=SEND_BUFFER_POOL_MAX_CAPACITY).contains(&buffer.capacity())
             && self.send_buffers.len() < SEND_BUFFER_POOL_LEN
         {
-            buffer.clear();
             self.send_buffers.push(buffer);
         }
     }
@@ -1189,7 +1214,11 @@ mod tests {
         REQUEST_POOL.set(RequestPool::default());
         let pooled_capacities = || {
             REQUEST_POOL.with_borrow(|pool| {
-                assert!(pool.send_buffers.iter().all(Vec::is_empty));
+                assert!(
+                    pool.send_buffers
+                        .iter()
+                        .all(|b| (1..=SEND_BUFFER_POOL_MAX_CAPACITY).contains(&b.capacity()))
+                );
                 pool.send_buffers
                     .iter()
                     .map(Vec::capacity)
@@ -1264,6 +1293,26 @@ mod tests {
         // So does a packet that fails to decode.
         assert!(PooledRequest::parse(&packet[..32]).is_err());
         assert_eq!(pooled_capacities().len(), SEND_BUFFER_POOL_LEN);
+    }
+
+    #[test]
+    fn request_pool_reuses_buffers_without_zero_fill_and_best_fit() {
+        let mut pool = RequestPool::default();
+        pool.recycle_send_buffer(vec![0x5Au8; 0x100]);
+        pool.recycle_send_buffer(vec![0xA5u8; 0x1000]);
+
+        // Best-fit picks the 0x100 buffer for a 0x80 request without zero-fill,
+        // leaving the 0x1000 buffer intact for the larger request.
+        let small = pool.take_send_buffer(0x80);
+        assert_eq!(small.len(), 0x80);
+        assert!(small.iter().all(|&b| b == 0x5A), "reused without zero-fill");
+
+        let large = pool.take_send_buffer(0x1000);
+        assert_eq!(large.len(), 0x1000);
+        assert!(
+            large.iter().all(|&b| b == 0xA5),
+            "best-fit preserved large buffer without zero-fill"
+        );
     }
 
     #[test]

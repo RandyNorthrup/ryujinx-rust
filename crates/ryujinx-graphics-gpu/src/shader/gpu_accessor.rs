@@ -70,6 +70,10 @@ impl GpuAccessor {
             if let Some(ref spec) = specialization_state {
                 spec.lock().record_primitive_topology();
             }
+        } else if stage_index == (ShaderStage::TessellationEvaluation as i32) - 1 {
+            if let Some(ref spec) = specialization_state {
+                spec.lock().record_tessellation_mode();
+            }
         }
 
         Self {

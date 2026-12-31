@@ -2291,13 +2291,13 @@ impl EmitterContext {
                     self.load_io_indexed(StorageKind::Input, &[gid_io, const_val(1)]);
                 let invocation_id =
                     self.load_io_indexed(StorageKind::Input, &[gid_io, const_val(2)]);
-                let vertex_count = self.load_binding_2(
+                let primitives_count = self.load_binding_2(
                     StorageKind::ConstantBuffer,
                     vertex_info_cb,
-                    const_val(0),
+                    const_val(1),
                     const_val(0),
                 );
-                let inst_prims = self.i_multiply(instance_index, vertex_count);
+                let inst_prims = self.i_multiply(instance_index, primitives_count);
                 let primitive_id = self.i_add(inst_prims, primitive_index);
                 let mut ib_offset = self.i_multiply(primitive_id, const_val(max_indices_per_prim));
                 let inv_off = self.i_multiply(invocation_id, const_val(max_indices_per_inv));

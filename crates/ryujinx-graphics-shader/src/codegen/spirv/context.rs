@@ -288,6 +288,8 @@ pub struct CodeGenContext<'a> {
     pub dynamic_indexing_caps: Vec<spv_generator::spirv::Capability>,
     /// On-demand capabilities already emitted via [`Self::require_capability`].
     emitted_capabilities: Vec<spv_generator::spirv::Capability>,
+    /// On-demand extensions already emitted via [`Self::require_extension`].
+    emitted_extensions: Vec<&'static str>,
     /// Whether the shader indexes descriptor arrays, making it worthwhile to
     /// track which SSA locals are dynamically uniform.
     pub tracks_uniform_locals: bool,
@@ -406,6 +408,7 @@ impl<'a> CodeGenContext<'a> {
             was_non_uniform_access_declared: false,
             dynamic_indexing_caps: Vec::new(),
             emitted_capabilities: Vec::new(),
+            emitted_extensions: Vec::new(),
             tracks_uniform_locals: false,
             writes_buffers: false,
             written_storage_buffers: HashSet::new(),
@@ -646,6 +649,14 @@ impl<'a> CodeGenContext<'a> {
         if !self.emitted_capabilities.contains(&cap) {
             self.emitted_capabilities.push(cap);
             self.module.add_capability(cap);
+        }
+    }
+
+    /// Emit a SPIR-V extension at most once in the module header.
+    pub fn require_extension(&mut self, ext: &'static str) {
+        if !self.emitted_extensions.contains(&ext) {
+            self.emitted_extensions.push(ext);
+            self.module.add_extension(ext);
         }
     }
 
@@ -1314,22 +1325,7 @@ impl<'a> CodeGenContext<'a> {
         self.get(AggregateType::U32, node)
     }
 
-    // -- Helpers for checking last instruction ------------------------------
-
-    /// Check if a block's last child is a control-flow terminator.
-    #[must_use]
-    pub fn is_last_cf(&self, block: NodeId) -> bool {
-        if let Some(last) = self.arena.block_last_child(block) {
-            if let AstNodeData::Operation { inst, .. } = self.arena.get(last) {
-                let op = inst.opcode();
-                return op == Instruction::DISCARD.bits()
-                    || op == Instruction::LOOP_BREAK.bits()
-                    || op == Instruction::LOOP_CONTINUE.bits()
-                    || op == Instruction::RETURN.bits();
-            }
-        }
-        false
-    }
+    // -- Helpers for block siblings -----------------------------------------
 
     /// Check if a block has a sibling that is an `Else` or `ElseIf`.
     #[must_use]

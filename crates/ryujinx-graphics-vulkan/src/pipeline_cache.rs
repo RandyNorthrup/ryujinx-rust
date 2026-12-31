@@ -2691,14 +2691,14 @@ impl PipelineCacheStore {
             .stages
             .iter()
             .any(|&(s, _)| s == ShaderStage::TessellationEvaluation);
-        if has_eval_stage && (!is_patch_list || !has_tcs) {
+        if (has_tcs || has_eval_stage) && (!is_patch_list || !has_tcs || !has_eval_stage) {
             tracing::warn!(
-                "stripping inactive/incomplete tessellation stages in GPL PSO (program_id={}, topology={topology:?}, has_tcs={has_tcs}, pcp={})",
+                "stripping inactive/incomplete tessellation stages in GPL PSO (program_id={}, topology={topology:?}, has_tcs={has_tcs}, has_tes={has_eval_stage}, pcp={})",
                 key.program_id,
                 key.patch_control_points,
             );
         }
-        let allow_tess = is_patch_list && has_tcs;
+        let allow_tess = is_patch_list && has_tcs && has_eval_stage;
         // Skip repeated synchronous GPL driver retries for libraries that already
         // failed non-OOM compilation; caller falls back cleanly to monolithic.
         if !allow_skip_draw
@@ -3554,14 +3554,14 @@ fn build_graphics_monolithic_pipeline(
     let has_eval_stage = input_stages
         .iter()
         .any(|&(s, _)| s == ShaderStage::TessellationEvaluation);
-    if has_eval_stage && (!is_patch_list || !has_tcs) {
+    if (has_tcs || has_eval_stage) && (!is_patch_list || !has_tcs || !has_eval_stage) {
         tracing::warn!(
-            "stripping inactive/incomplete tessellation stages in monolithic PSO (program_id={}, topology={topology:?}, has_tcs={has_tcs}, pcp={})",
+            "stripping inactive/incomplete tessellation stages in monolithic PSO (program_id={}, topology={topology:?}, has_tcs={has_tcs}, has_tes={has_eval_stage}, pcp={})",
             key.program_id,
             key.patch_control_points,
         );
     }
-    let allow_tess = is_patch_list && has_tcs;
+    let allow_tess = is_patch_list && has_tcs && has_eval_stage;
     let stages: Vec<vk::PipelineShaderStageCreateInfo> = input_stages
         .iter()
         .filter_map(|&(stage, module)| {
@@ -3743,13 +3743,7 @@ fn build_graphics_monolithic_pipeline(
         .logic_op(vk::LogicOp::from_raw(key.logic_op_raw))
         .attachments(&blend_attachments);
 
-    let has_tess = allow_tess
-        && input_stages.iter().any(|&(s, _)| {
-            matches!(
-                s,
-                ShaderStage::TessellationControl | ShaderStage::TessellationEvaluation
-            )
-        });
+    let has_tess = allow_tess;
     let mut dynamic_states = Vec::with_capacity(32);
     if use_vp_with_count {
         dynamic_states.extend_from_slice(&[
@@ -3778,7 +3772,7 @@ fn build_graphics_monolithic_pipeline(
         if dynamic_rasterizer_discard {
             dynamic_states.push(vk::DynamicState::RASTERIZER_DISCARD_ENABLE);
         }
-        if use_dynamic_rendering && d.eds2_patch_control_points && (is_patch_list || has_tess) {
+        if use_dynamic_rendering && d.eds2_patch_control_points && has_tess {
             dynamic_states.push(vk::DynamicState::PATCH_CONTROL_POINTS_EXT);
         }
     }
@@ -3871,7 +3865,7 @@ fn build_graphics_monolithic_pipeline(
     } else {
         gp_info = gp_info.render_pass(render_pass);
     }
-    if topology == vk::PrimitiveTopology::PATCH_LIST || has_tess {
+    if has_tess {
         gp_info = gp_info.tessellation_state(&tess_state);
     }
 
@@ -4202,10 +4196,12 @@ pub(crate) fn build_gpl_pre_rast_library_formatless(
                 .name(c"main")
         })
         .collect();
-    let has_tess = pre_stages.iter().any(|&(f, _)| {
-        f == vk::ShaderStageFlags::TESSELLATION_CONTROL
-            || f == vk::ShaderStageFlags::TESSELLATION_EVALUATION
-    });
+    let has_tess = pre_stages
+        .iter()
+        .any(|&(f, _)| f == vk::ShaderStageFlags::TESSELLATION_CONTROL)
+        && pre_stages
+            .iter()
+            .any(|&(f, _)| f == vk::ShaderStageFlags::TESSELLATION_EVALUATION);
     let tess_state = vk::PipelineTessellationStateCreateInfo::default()
         .patch_control_points(pre_key.patch_control_points.max(1));
     let vp_count = if caps.eds1 {
@@ -4260,7 +4256,7 @@ pub(crate) fn build_gpl_pre_rast_library_formatless(
         if pre_key.dynamic_rasterizer_discard {
             pre_dyn.push(vk::DynamicState::RASTERIZER_DISCARD_ENABLE);
         }
-        if caps.eds2_patch_control_points && (pre_key.is_patch_list || has_tess) {
+        if caps.eds2_patch_control_points && has_tess {
             pre_dyn.push(vk::DynamicState::PATCH_CONTROL_POINTS_EXT);
         }
     }
@@ -4288,7 +4284,7 @@ pub(crate) fn build_gpl_pre_rast_library_formatless(
         .subpass(0)
         .push_next(&mut gpl_info)
         .push_next(&mut rendering_info);
-    if pre_key.is_patch_list || has_tess {
+    if has_tess {
         pipe_info = pipe_info.tessellation_state(&tess_state);
     }
     // SAFETY: valid formatless GPL pre-rasterization library create info.
@@ -4473,11 +4469,13 @@ fn build_gpl_pre_rast_library_legacy(
         .render_pass(render_pass)
         .subpass(0)
         .push_next(&mut gpl_info);
-    let has_tess = pre_stages.iter().any(|&(f, _)| {
-        f == vk::ShaderStageFlags::TESSELLATION_CONTROL
-            || f == vk::ShaderStageFlags::TESSELLATION_EVALUATION
-    });
-    if pre_key.is_patch_list || has_tess {
+    let has_tess = pre_stages
+        .iter()
+        .any(|&(f, _)| f == vk::ShaderStageFlags::TESSELLATION_CONTROL)
+        && pre_stages
+            .iter()
+            .any(|&(f, _)| f == vk::ShaderStageFlags::TESSELLATION_EVALUATION);
+    if has_tess {
         pipe_info = pipe_info.tessellation_state(&tess_state);
     }
     // SAFETY: valid GPL pre-rasterization library create info referencing live handles.

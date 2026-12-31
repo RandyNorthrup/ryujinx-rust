@@ -464,6 +464,75 @@ impl EmptyCounterDrainStamp {
     };
 }
 
+#[derive(Clone, Copy)]
+struct LiveCounterDrainStamp {
+    mm_id: u64,
+    resolved_gen: u64,
+    immediate_gen: u64,
+    insert_gen: u64,
+    remap_gen: u64,
+}
+
+impl LiveCounterDrainStamp {
+    const EMPTY: Self = Self {
+        mm_id: u64::MAX,
+        resolved_gen: u64::MAX,
+        immediate_gen: u64::MAX,
+        insert_gen: u64::MAX,
+        remap_gen: u64::MAX,
+    };
+}
+
+/// Returns `true` when at least one of `(mm_id, resolved_gen, immediate_gen,
+/// insert_gen, remap_gen)` advanced since the last live-counter drain on this
+/// thread, or when the backend reports `u64::MAX` (generation tracking
+/// disabled), letting `increment_syncpoint` skip
+/// [`flush_counter_writebacks_to_journal`] in O(1) when nothing changed.
+#[inline]
+fn should_drain_live_counter_writebacks(
+    mm_id: u64,
+    resolved_gen: u64,
+    immediate_gen: u64,
+    insert_gen: u64,
+    remap_gen: u64,
+) -> bool {
+    if resolved_gen == u64::MAX || immediate_gen == u64::MAX {
+        return true;
+    }
+    std::thread_local! {
+        static LIVE_DRAIN_STAMPS: [std::cell::Cell<LiveCounterDrainStamp>; EMPTY_COUNTER_DRAIN_SLOTS] = const {
+            [
+                std::cell::Cell::new(LiveCounterDrainStamp::EMPTY),
+                std::cell::Cell::new(LiveCounterDrainStamp::EMPTY),
+                std::cell::Cell::new(LiveCounterDrainStamp::EMPTY),
+                std::cell::Cell::new(LiveCounterDrainStamp::EMPTY),
+            ]
+        };
+    }
+    let slot = (mm_id as usize) & (EMPTY_COUNTER_DRAIN_SLOTS - 1);
+    LIVE_DRAIN_STAMPS.with(|stamps| {
+        let cell = &stamps[slot];
+        let cur = cell.get();
+        if cur.mm_id == mm_id
+            && cur.resolved_gen == resolved_gen
+            && cur.immediate_gen == immediate_gen
+            && cur.insert_gen == insert_gen
+            && cur.remap_gen == remap_gen
+        {
+            false
+        } else {
+            cell.set(LiveCounterDrainStamp {
+                mm_id,
+                resolved_gen,
+                immediate_gen,
+                insert_gen,
+                remap_gen,
+            });
+            true
+        }
+    })
+}
+
 /// Returns `true` at most once per `(mm_id, insert_gen, remap_gen)` transition
 /// when `CounterCache` has previously accepted hardware counter events
 /// (`insert_gen != 0`) and now holds zero live events (e.g. after
@@ -631,16 +700,24 @@ pub fn increment_syncpoint<R: Renderer>(
         if let (Some(ts), Some(te)) = (t1, t_after_upd) {
             upd_ns = u64::try_from(te.saturating_duration_since(ts).as_nanos()).unwrap_or(u64::MAX);
         }
-        flush_counter_writebacks_to_journal(
-            memory_manager,
-            guest_writes,
+        if should_drain_live_counter_writebacks(
+            memory_manager.id(),
             resolved_gen,
             immediate_gen,
-            diag.then_some(&mut drain_ns),
-        );
-        if let Some(ts) = t_after_upd {
-            let flush_ns = u64::try_from(ts.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            wr_ns = flush_ns.saturating_sub(drain_ns);
+            counter_cache.event_insert_gen(),
+            memory_manager.remap_generation(),
+        ) {
+            flush_counter_writebacks_to_journal(
+                memory_manager,
+                guest_writes,
+                resolved_gen,
+                immediate_gen,
+                diag.then_some(&mut drain_ns),
+            );
+            if let Some(ts) = t_after_upd {
+                let flush_ns = u64::try_from(ts.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                wr_ns = flush_ns.saturating_sub(drain_ns);
+            }
         }
     } else {
         let insert_gen = counter_cache.event_insert_gen();
@@ -1815,5 +1892,45 @@ mod tests {
         gapped.sort_unstable();
         let n = coalesce_sorted_pa_spans(&gapped, 16, &mut out);
         assert_eq!(&out[..n], [(0x2000, 32), (0x2050, 16), (0x3000, 16)]);
+    }
+
+    #[test]
+    fn live_counter_drain_cache_skips_when_gens_unchanged_and_drains_on_advance() {
+        let mm_a = 0x7700_0001u64;
+        let mm_b = 0x7700_0002u64;
+
+        // First observation drains; identical tuple skips in O(1).
+        assert!(should_drain_live_counter_writebacks(mm_a, 10, 2, 1, 5));
+        assert!(!should_drain_live_counter_writebacks(mm_a, 10, 2, 1, 5));
+
+        // Advancing any of `(resolved_gen, immediate_gen, insert_gen, remap_gen)` triggers drain once.
+        assert!(should_drain_live_counter_writebacks(mm_a, 11, 2, 1, 5));
+        assert!(!should_drain_live_counter_writebacks(mm_a, 11, 2, 1, 5));
+        assert!(should_drain_live_counter_writebacks(mm_a, 11, 3, 1, 5));
+        assert!(!should_drain_live_counter_writebacks(mm_a, 11, 3, 1, 5));
+        assert!(should_drain_live_counter_writebacks(mm_a, 11, 3, 2, 5));
+        assert!(!should_drain_live_counter_writebacks(mm_a, 11, 3, 2, 5));
+        assert!(should_drain_live_counter_writebacks(mm_a, 11, 3, 2, 6));
+        assert!(!should_drain_live_counter_writebacks(mm_a, 11, 3, 2, 6));
+
+        // Distinct `mm_id` in another slot does not evict `mm_a`.
+        assert!(should_drain_live_counter_writebacks(mm_b, 1, 1, 1, 1));
+        assert!(!should_drain_live_counter_writebacks(mm_a, 11, 3, 2, 6));
+
+        // `u64::MAX` (non-generation backends) always drains.
+        assert!(should_drain_live_counter_writebacks(
+            mm_a,
+            u64::MAX,
+            3,
+            2,
+            6
+        ));
+        assert!(should_drain_live_counter_writebacks(
+            mm_a,
+            11,
+            u64::MAX,
+            2,
+            6
+        ));
     }
 }

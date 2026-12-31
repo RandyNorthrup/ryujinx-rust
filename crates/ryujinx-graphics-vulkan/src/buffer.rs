@@ -387,18 +387,22 @@ fn push_composite_part(
     plan.push((start, stop, source));
 }
 
-/// Whether `len` bytes are worth compositing from the sources in `plan`, given whether
-/// the CPU caches what it reads from the mapped buffer.
-fn is_composite_affordable(
-    len: usize,
-    is_host_cached: bool,
-    plan: &[(usize, usize, CompositeSource)],
-) -> bool {
-    len <= MAX_UNCACHED_COMPOSITE_BYTES
-        || is_host_cached
-        || !plan
-            .iter()
-            .any(|&(_, _, source)| source == CompositeSource::Mapped)
+/// Whether `plan` is worth compositing given whether the CPU caches what it reads from
+/// the mapped buffer. Uncached reads from [`CompositeSource::Mapped`] are capped at
+/// [`MAX_UNCACHED_COMPOSITE_BYTES`], while [`CompositeSource::Mirror`],
+/// [`CompositeSource::Shadow`], and [`CompositeSource::Prologue`] slices are allowed
+/// up to [`MAX_COMPOSITE_BYTES`].
+fn is_composite_affordable(is_host_cached: bool, plan: &[(usize, usize, CompositeSource)]) -> bool {
+    if is_host_cached {
+        return true;
+    }
+    let mapped_bytes: usize = plan
+        .iter()
+        .filter(|&&(_, _, source)| source == CompositeSource::Mapped)
+        .fold(0usize, |acc, &(start, stop, _)| {
+            acc.saturating_add(stop.saturating_sub(start))
+        });
+    mapped_bytes <= MAX_UNCACHED_COMPOSITE_BYTES
 }
 
 /// Page granularity for lazy sparse CPU shadows enabling zero-split mid-pass
@@ -2286,7 +2290,7 @@ impl VulkanBuffer {
         raw: RawWrites,
         start: usize,
         end: usize,
-        total_len: usize,
+        mapped_bytes: &mut usize,
         plan: &mut Vec<(usize, usize, CompositeSource)>,
     ) -> Option<()> {
         let unmapped = self.is_unmapped_vram();
@@ -2310,9 +2314,11 @@ impl VulkanBuffer {
             {
                 CompositeSource::Shadow
             } else if !unmapped
-                && (self.is_host_cached || total_len <= MAX_UNCACHED_COMPOSITE_BYTES)
+                && (self.is_host_cached
+                    || mapped_bytes.saturating_add(len) <= MAX_UNCACHED_COMPOSITE_BYTES)
                 && self.is_settled(retired, raw, pos, len)
             {
+                *mapped_bytes = mapped_bytes.saturating_add(len);
                 CompositeSource::Mapped
             } else if self.is_untouched_since_prologue(sub_id, retired, raw, pos, len) {
                 CompositeSource::Prologue
@@ -2366,6 +2372,7 @@ impl VulkanBuffer {
             plan.push((offset, end, CompositeSource::Shadow));
         }
         let mut pos = if plan.is_empty() { offset } else { end };
+        let mut mapped_bytes = 0usize;
         while pos < end {
             let mirror = self.first_overlapping_mirror(pos, end - pos);
             let stop = match mirror {
@@ -2378,13 +2385,21 @@ impl VulkanBuffer {
                 }
                 next => {
                     let stop = next.map_or(end, |m| m.offset);
-                    self.plan_composite_gap(sub_id, retired, raw, pos, stop, len, &mut plan)?;
+                    self.plan_composite_gap(
+                        sub_id,
+                        retired,
+                        raw,
+                        pos,
+                        stop,
+                        &mut mapped_bytes,
+                        &mut plan,
+                    )?;
                     stop
                 }
             };
             pos = stop;
         }
-        if !is_composite_affordable(len, self.is_host_cached, &plan) {
+        if !is_composite_affordable(self.is_host_cached, &plan) {
             return None;
         }
 
@@ -2868,7 +2883,7 @@ impl VulkanBuffer {
             }
         }
         self.write_gen = self.write_gen.wrapping_add(1);
-        if self.is_quad_index_source && !self.is_unmapped_vram() {
+        if self.is_quad_index_source && (!self.is_unmapped_vram() || self.host_shadow.is_none()) {
             self.prune_pending_updates(retired);
             if !self.pending_overflow {
                 if self.pending_bytes.saturating_add(data.len()) <= MAX_PENDING_BYTES {
@@ -3296,6 +3311,52 @@ impl VulkanBuffer {
         unsafe {
             let src = ptr.as_ptr().cast::<u8>().add(offset);
             std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), len);
+        }
+    }
+
+    /// Check whether the newest overlapping unretired CPU upload in
+    /// `pending_gpu_updates` completely covers `[offset..end]`, copying those
+    /// bytes directly into `out` without touching mapped (possibly uncached WC)
+    /// memory. Returns `true` if covered.
+    fn read_covering_pending_update(&self, offset: usize, end: usize, out: &mut Vec<u8>) -> bool {
+        let len = end - offset;
+        for &(_, p_off, ref p_data) in self.pending_gpu_updates.iter().rev() {
+            let p_end = p_off.saturating_add(p_data.len());
+            if p_off < end && p_end > offset {
+                if p_off <= offset && p_end >= end {
+                    let rel = offset - p_off;
+                    out.extend_from_slice(&p_data[rel..rel + len]);
+                    return true;
+                }
+                break;
+            }
+        }
+        false
+    }
+
+    /// Read `[offset..offset + len)` from mapped memory (invalidating non-coherent
+    /// caches when needed) and overlay any unretired `pending_gpu_updates` in order.
+    fn read_mapped_with_pending_overlay(
+        &self,
+        device: Option<&VulkanDevice>,
+        offset: usize,
+        len: usize,
+        out: &mut Vec<u8>,
+    ) {
+        let end = offset + len;
+        if let (Some(dev), Some(alloc)) = (device, self.allocation.as_ref()) {
+            dev.invalidate_allocation(alloc, offset as u64, len as u64);
+        }
+        self.read_into(offset, len, out);
+        for &(_, p_off, ref p_data) in &self.pending_gpu_updates {
+            let p_end = p_off.saturating_add(p_data.len());
+            let ov_start = offset.max(p_off);
+            let ov_end = end.min(p_end);
+            if ov_start < ov_end {
+                let ov_len = ov_end - ov_start;
+                out[ov_start - offset..ov_start - offset + ov_len]
+                    .copy_from_slice(&p_data[ov_start - p_off..ov_start - p_off + ov_len]);
+            }
         }
     }
 
@@ -5270,142 +5331,211 @@ impl BufferRegistry {
     }
 
     /// Returns the buffer's current monotonic write generation (used to validate
-    /// CPU-cached derived views such as expanded quad index buffers).
+    /// CPU-cached derived views such as expanded quad/fan/uint8 index buffers
+    /// and stride-repacked vertex buffers). Folds `bda_write_gen` when the
+    /// buffer is BDA-exposed so raw device address writes invalidate caches.
     #[must_use]
     pub(crate) fn write_generation(&self, handle: BufferHandle) -> Option<u64> {
-        self.buffers.lock().get(handle).map(|b| b.write_gen)
+        let bda_write_gen = self.attached_device().map_or(0, |d| d.bda_write_gen_fast());
+        self.buffers.lock().get(handle).map(|b| {
+            if b.bda_exposed {
+                b.write_gen ^ bda_write_gen.rotate_left(17)
+            } else {
+                b.write_gen
+            }
+        })
     }
 
-    /// Read `size` bytes at `offset` into `out` for CPU-side `Quads` index
-    /// buffer expansion without stalling on CPU-sourced GPU updates.
+    /// Read `size` bytes at `offset` into `out` for CPU-side derived buffers
+    /// (`Quads` / `TriangleFan` index expansion, `UByte` index expansion, and
+    /// unaligned vertex buffer repacking) without stalling on CPU-sourced GPU
+    /// updates.
     ///
-    /// Lazily enables per-buffer unretired CPU update shadowing on the first
-    /// call for `handle`, so subsequent dynamic `set_data` -> `draw_indexed`
-    /// sequences read the latest CPU-uploaded indices with zero GPU flushes or
-    /// fence waits.
-    #[allow(clippy::significant_drop_tightening)]
-    pub(crate) fn read_quad_index_data(
+    /// - Unmapped VRAM buffers serve directly from [`HostShadow`] whenever the
+    ///   requested bytes are CPU-populated and not invalidated by a subsequent
+    ///   GPU shader/TF/BDA/copy write, and check recent pending CPU upload
+    ///   overlays for buffers larger than `MAX_HOST_SHADOW_BYTES`, falling back
+    ///   to [`Self::get_data`] only when real GPU writes overlap or bytes are
+    ///   absent from CPU shadow state.
+    /// - Host-mapped buffers lazily enable unretired CPU update shadowing so
+    ///   dynamic `set_data` -> draw sequences read the latest CPU-uploaded bytes
+    ///   with zero GPU flushes or fence waits, syncing only when real GPU writes
+    ///   (`real_gpu_written`, `storage_write_reach`, or `bda_exposed`) overlap
+    ///   `[offset, offset + size)`.
+    #[allow(clippy::significant_drop_tightening, clippy::too_many_lines)]
+    pub(crate) fn read_cpu_shadowed_data(
         &self,
         handle: BufferHandle,
         offset: usize,
         size: usize,
         out: &mut Vec<u8>,
     ) {
+        enum ReadOutcome {
+            Done,
+            ReadVramFallback,
+            ReadSparse,
+            SyncMapped(u64),
+        }
         out.clear();
+        if size == 0 {
+            return;
+        }
         let attached = self.attached_device();
-        let (is_sparse, is_vram) = self
-            .buffers
-            .lock()
-            .get(handle)
-            .map_or((false, false), |b| (b.is_sparse(), b.is_unmapped_vram()));
-        if is_vram {
-            *out = self.get_data(handle, offset, size);
-            return;
-        }
-        if is_sparse {
-            if let Some(device) = attached.as_ref() {
-                *out = self.read_unmapped(device, handle, offset, size);
-            }
-            return;
-        }
-        let sync_target = {
-            let retired = attached
-                .as_ref()
-                .map_or(u64::MAX, |d| d.retired_submission_id_fast());
+        let bda_write_gen = attached.as_ref().map_or(0, |d| d.bda_write_gen_fast());
+        let retired = attached
+            .as_ref()
+            .map_or(u64::MAX, |d| d.retired_submission_id_fast());
+        let cur_epoch = attached.as_ref().map_or(0, |d| d.mirror_epoch_fast());
+        let outcome = {
             let mut buffers = self.buffers.lock();
-            let last_bda_write_sub = attached
-                .as_ref()
-                .map_or(0, |d| self.raw_writes_locked(&mut buffers, d).last_sub);
+            let raw = attached.as_ref().map_or_else(RawWrites::default, |d| {
+                self.raw_writes_locked(&mut buffers, d)
+            });
+            let last_bda_write_sub = raw.last_sub;
             let Some(buffer) = buffers.get_mut(handle) else {
                 return;
             };
-            let was_tracked = buffer.is_quad_index_source;
-            buffer.is_quad_index_source = true;
-            let mut real_sub = buffer
-                .real_gpu_written_sub_for_range(retired, offset, size)
-                .max(buffer.storage_write_sub_for_range(retired, offset, size));
-            if buffer.bda_exposed && last_bda_write_sub > retired {
-                real_sub = real_sub.max(last_bda_write_sub);
-            }
-            let upd_sub = buffer.gpu_update_sub_for_range(retired, offset, size);
-            let need_sync = if real_sub > retired {
-                Some(real_sub.max(upd_sub))
-            } else if (!was_tracked || buffer.pending_overflow) && upd_sub > retired {
-                Some(upd_sub)
-            } else {
-                None
-            };
-            if need_sync.is_none() {
-                buffer.prune_pending_updates(retired);
+            if buffer.is_sparse() {
+                ReadOutcome::ReadSparse
+            } else if buffer.is_unmapped_vram() {
                 let end = offset.saturating_add(size).min(buffer.size);
                 if offset >= end {
                     return;
                 }
                 let len = end - offset;
-                // Ultra-fast path: latest unretired CPU update completely covers
-                // `[offset..end]` — copy directly from CPU RAM without touching
-                // mapped GPU memory.
-                if let Some((_, p_off, p_data)) = buffer.pending_gpu_updates.last() {
-                    if *p_off <= offset && p_off.saturating_add(p_data.len()) >= end {
-                        let rel = offset - *p_off;
-                        out.extend_from_slice(&p_data[rel..rel + len]);
-                        return;
+                if let Some(bytes) = buffer.shadowed(bda_write_gen, offset, len) {
+                    out.extend_from_slice(bytes);
+                    ReadOutcome::Done
+                } else if buffer.host_shadow.is_none() {
+                    buffer.is_quad_index_source = true;
+                    let mut real_sub = buffer
+                        .real_gpu_written_sub_for_range(retired, offset, len)
+                        .max(buffer.storage_write_sub_for_range(retired, offset, len));
+                    if buffer.bda_exposed && last_bda_write_sub > retired {
+                        real_sub = real_sub.max(last_bda_write_sub);
                     }
-                }
-                if let (Some(device), Some(alloc)) = (attached.as_ref(), buffer.allocation.as_ref())
-                {
-                    device.invalidate_allocation(alloc, offset as u64, len as u64);
-                }
-                buffer.read_into(offset, len, out);
-                for &(_, p_off, ref p_data) in &buffer.pending_gpu_updates {
-                    let p_end = p_off.saturating_add(p_data.len());
-                    let ov_start = offset.max(p_off);
-                    let ov_end = end.min(p_end);
-                    if ov_start < ov_end {
-                        let ov_len = ov_end - ov_start;
-                        out[ov_start - offset..ov_start - offset + ov_len]
-                            .copy_from_slice(&p_data[ov_start - p_off..ov_start - p_off + ov_len]);
+                    if real_sub <= retired
+                        && !buffer.pending_overflow
+                        && !buffer.has_sparse_alias_overlap(offset, len)
+                    {
+                        buffer.prune_pending_updates(retired);
+                        if buffer.read_covering_pending_update(offset, end, out) {
+                            ReadOutcome::Done
+                        } else {
+                            ReadOutcome::ReadVramFallback
+                        }
+                    } else {
+                        ReadOutcome::ReadVramFallback
                     }
+                } else {
+                    ReadOutcome::ReadVramFallback
                 }
-                return;
+            } else {
+                let end = offset.saturating_add(size).min(buffer.size);
+                if offset >= end {
+                    return;
+                }
+                let len = end - offset;
+                let was_tracked = buffer.is_quad_index_source;
+                buffer.is_quad_index_source = true;
+                let mut real_sub = buffer
+                    .real_gpu_written_sub_for_range(retired, offset, len)
+                    .max(buffer.storage_write_sub_for_range(retired, offset, len));
+                if buffer.bda_exposed && last_bda_write_sub > retired {
+                    real_sub = real_sub.max(last_bda_write_sub);
+                }
+                let sparse_aliased = buffer.has_sparse_alias_overlap(offset, len);
+                let upd_sub = buffer.gpu_update_sub_for_range(retired, offset, len);
+                let need_sync = if real_sub > retired {
+                    Some(real_sub.max(upd_sub))
+                } else if sparse_aliased && upd_sub > retired {
+                    Some(upd_sub)
+                } else if (!was_tracked || buffer.pending_overflow) && upd_sub > retired {
+                    // Before stalling on a first-time read of a cached host buffer,
+                    // serve from sparse `shadow_pages` when they already cover the
+                    // unretired CPU upload cleanly.
+                    buffer.sync_shadow_pages(raw);
+                    if buffer.is_host_cached
+                        && !buffer.shadow_pages.is_empty()
+                        && buffer.can_read_host_shadow(retired, cur_epoch, offset, len)
+                    {
+                        if let Some(alloc) = buffer.allocation.as_ref() {
+                            if let Some(base_ptr) = alloc.mapped_ptr() {
+                                if let Some(device) = attached.as_ref() {
+                                    device.invalidate_allocation(alloc, offset as u64, len as u64);
+                                }
+                                out.resize(len, 0);
+                                // SAFETY: `can_read_host_shadow` verified every page is
+                                // backed by `shadow_pages` or clean mapped memory; `out`
+                                // has `len` freshly resized bytes disjoint from the buffer.
+                                unsafe {
+                                    buffer.copy_host_shadow_into(
+                                        base_ptr.as_ptr().cast::<u8>().cast_const(),
+                                        offset,
+                                        out.as_mut_ptr(),
+                                        len,
+                                    );
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    Some(upd_sub)
+                } else {
+                    None
+                };
+                need_sync.map_or_else(
+                    || {
+                        buffer.prune_pending_updates(retired);
+                        if !buffer.read_covering_pending_update(offset, end, out) {
+                            buffer.read_mapped_with_pending_overlay(
+                                attached.as_deref(),
+                                offset,
+                                len,
+                                out,
+                            );
+                        }
+                        ReadOutcome::Done
+                    },
+                    ReadOutcome::SyncMapped,
+                )
             }
-            need_sync
         };
 
-        if let (Some(sync_sub), Some(device)) = (sync_target, attached.as_ref()) {
-            let mut retired = device.retired_submission_id_fast();
-            if sync_sub > retired {
-                retired = device.reclaim_nonblocking();
+        match outcome {
+            ReadOutcome::Done => {}
+            ReadOutcome::ReadVramFallback => {
+                *out = self.get_data(handle, offset, size);
             }
-            if sync_sub > retired {
-                let _ = device.wait_or_flush_submission(sync_sub);
+            ReadOutcome::ReadSparse => {
+                if let Some(device) = attached.as_ref() {
+                    *out = self.read_unmapped(device, handle, offset, size);
+                }
             }
-        }
-        let retired = attached
-            .as_ref()
-            .map_or(u64::MAX, |d| d.retired_submission_id_fast());
-        let mut buffers = self.buffers.lock();
-        let Some(buffer) = buffers.get_mut(handle) else {
-            return;
-        };
-        buffer.prune_pending_updates(retired);
-        let end = offset.saturating_add(size).min(buffer.size);
-        if offset >= end {
-            return;
-        }
-        let len = end - offset;
-        if let (Some(device), Some(alloc)) = (attached.as_ref(), buffer.allocation.as_ref()) {
-            device.invalidate_allocation(alloc, offset as u64, len as u64);
-        }
-        buffer.read_into(offset, len, out);
-        for &(_, p_off, ref p_data) in &buffer.pending_gpu_updates {
-            let p_end = p_off.saturating_add(p_data.len());
-            let ov_start = offset.max(p_off);
-            let ov_end = end.min(p_end);
-            if ov_start < ov_end {
-                let ov_len = ov_end - ov_start;
-                out[ov_start - offset..ov_start - offset + ov_len]
-                    .copy_from_slice(&p_data[ov_start - p_off..ov_start - p_off + ov_len]);
+            ReadOutcome::SyncMapped(sync_sub) => {
+                if let Some(device) = attached.as_ref() {
+                    let mut cur_retired = device.retired_submission_id_fast();
+                    if sync_sub > cur_retired {
+                        cur_retired = device.reclaim_nonblocking();
+                    }
+                    if sync_sub > cur_retired {
+                        let _ = device.wait_or_flush_submission(sync_sub);
+                    }
+                }
+                let post_retired = attached
+                    .as_ref()
+                    .map_or(u64::MAX, |d| d.retired_submission_id_fast());
+                let mut buffers = self.buffers.lock();
+                let Some(buffer) = buffers.get_mut(handle) else {
+                    return;
+                };
+                buffer.prune_pending_updates(post_retired);
+                let end = offset.saturating_add(size).min(buffer.size);
+                if offset >= end {
+                    return;
+                }
+                let len = end - offset;
+                buffer.read_mapped_with_pending_overlay(attached.as_deref(), offset, len, out);
             }
         }
     }
@@ -6798,6 +6928,27 @@ impl BufferRegistryGuard<'_> {
         self.guard
             .get_mut(handle)
             .is_some_and(|buf| buf.has_active_mirrors(self.mirror_epoch))
+    }
+
+    /// Look up the byte size and current write generation of `handle` without
+    /// marking it used on the GPU (for CPU-shadowed derived bindings such as
+    /// stride-repacked vertex buffers or expanded 8-bit index buffers whose
+    /// canonical `VkBuffer` is never bound to the GPU).
+    #[inline]
+    #[must_use]
+    pub(crate) fn buffer_size_and_write_gen(
+        &self,
+        handle: BufferHandle,
+        bda_write_gen: u64,
+    ) -> Option<(usize, u64)> {
+        self.guard.get(handle).map(|b| {
+            let wg = if b.bda_exposed {
+                b.write_gen ^ bda_write_gen.rotate_left(17)
+            } else {
+                b.write_gen
+            };
+            (b.size, wg)
+        })
     }
 
     /// Look up `(vk::Buffer, size_bytes, is_sparse)` for `handle` and mark
@@ -8544,17 +8695,60 @@ mod tests {
         };
 
         let mirror = CompositeSource::Mirror(ash::vk::Buffer::null(), 0);
+        let mapped = CompositeSource::Mapped;
         let is_affordable = |len: usize, is_host_cached: bool, rest: CompositeSource| {
             let plan = [(0, 64, mirror), (64, len, rest)];
-            is_composite_affordable(len, is_host_cached, &plan)
+            is_composite_affordable(is_host_cached, &plan)
         };
         for rest in [mirror, CompositeSource::Shadow, CompositeSource::Prologue] {
             assert!(is_affordable(MAX_COMPOSITE_BYTES, false, rest));
         }
-        let mapped = CompositeSource::Mapped;
-        assert!(is_affordable(MAX_UNCACHED_COMPOSITE_BYTES, false, mapped));
+
+        // Uncached composites cap ONLY actual `CompositeSource::Mapped` gap bytes
+        // against `MAX_UNCACHED_COMPOSITE_BYTES` (8_192), allowing 32 KiB composites
+        // whose non-mapped regions come from `Mirror`/`Shadow`/`Prologue`.
+        let total_32k = 32_768usize;
+        let exact_mapped_32k = [
+            (0, total_32k - MAX_UNCACHED_COMPOSITE_BYTES, mirror),
+            (total_32k - MAX_UNCACHED_COMPOSITE_BYTES, total_32k, mapped),
+        ];
+        assert!(is_composite_affordable(false, &exact_mapped_32k));
+
+        let split_mapped_32k = [
+            (0, 4_096, mapped),
+            (4_096, 16_384, mirror),
+            (16_384, 24_576, CompositeSource::Shadow),
+            (24_576, 28_672, CompositeSource::Prologue),
+            (28_672, 32_768, mapped),
+        ];
+        assert!(is_composite_affordable(false, &split_mapped_32k));
+
+        let over_mapped_32k = [
+            (0, total_32k - MAX_UNCACHED_COMPOSITE_BYTES - 1, mirror),
+            (
+                total_32k - MAX_UNCACHED_COMPOSITE_BYTES - 1,
+                total_32k,
+                mapped,
+            ),
+        ];
+        assert!(!is_composite_affordable(false, &over_mapped_32k));
+        assert!(is_composite_affordable(true, &over_mapped_32k));
+
+        let split_over_32k = [
+            (0, 4_096, mapped),
+            (4_096, 28_671, mirror),
+            (28_671, 32_768, mapped),
+        ];
+        assert!(!is_composite_affordable(false, &split_over_32k));
+        assert!(is_composite_affordable(true, &split_over_32k));
+
+        assert!(is_affordable(
+            64 + MAX_UNCACHED_COMPOSITE_BYTES,
+            false,
+            mapped
+        ));
         assert!(!is_affordable(
-            MAX_UNCACHED_COMPOSITE_BYTES + 1,
+            64 + MAX_UNCACHED_COMPOSITE_BYTES + 1,
             false,
             mapped
         ));

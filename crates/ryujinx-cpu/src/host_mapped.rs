@@ -747,6 +747,7 @@ impl FlatKpaTable {
         Some((l0, l1))
     }
 
+    #[cfg(test)]
     #[inline]
     #[allow(clippy::trivially_copy_pass_by_ref)]
     fn contains_key(&self, kpa: &u64) -> bool {
@@ -772,6 +773,7 @@ impl FlatKpaTable {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     fn insert(&mut self, kpa: u64, value: (u64, u32)) {
         debug_assert!(value.1 > 0);
@@ -790,6 +792,89 @@ impl FlatKpaTable {
             }
             #[cfg(not(any(unix, test)))]
             let _ = prev;
+        }
+    }
+
+    /// Checks and inserts `count` contiguous 4 KiB KPA pages starting at
+    /// `(kpa_start, host_pa_start)` with refcount `1` in a single leaf-hoisted
+    /// pass (one `l0[l0]` lookup per 4 MiB leaf).
+    ///
+    /// Returns `true` if all pages were vacant and inserted; if any page
+    /// collides with an existing entry, rolls back every page inserted earlier
+    /// in this run and returns `false`.
+    fn try_insert_if_vacant_run(&mut self, kpa_start: u64, host_pa_start: u64, count: u64) -> bool {
+        let mut inserted = 0u64;
+        while inserted < count {
+            let kpa = kpa_start + inserted * PAGE_SIZE;
+            let host_pa = host_pa_start + inserted * PAGE_SIZE;
+            if let Some((l0, l1_start)) = Self::flat_indices(kpa) {
+                let rem = (count - inserted) as usize;
+                let run_in_leaf = rem.min(Self::L1_LEN - l1_start);
+                let leaf = self.l0[l0].get_or_insert_with(|| Box::new([(0, 0); Self::L1_LEN]));
+                let slice = &mut leaf[l1_start..l1_start + run_in_leaf];
+                for (i, slot) in slice.iter_mut().enumerate() {
+                    if slot.1 != 0 {
+                        for prev in &mut slice[..i] {
+                            *prev = (0, 0);
+                        }
+                        self.remove_run(kpa_start, inserted);
+                        return false;
+                    }
+                    *slot = (host_pa + (i as u64) * PAGE_SIZE, 1);
+                }
+                #[cfg(any(unix, test))]
+                {
+                    self.len += run_in_leaf;
+                }
+                inserted += run_in_leaf as u64;
+            } else {
+                if self.overflow.contains_key(&kpa) {
+                    self.remove_run(kpa_start, inserted);
+                    return false;
+                }
+                self.overflow.insert(kpa, (host_pa, 1));
+                #[cfg(any(unix, test))]
+                {
+                    self.len += 1;
+                }
+                inserted += 1;
+            }
+        }
+        true
+    }
+
+    /// Removes `count` contiguous 4 KiB KPA pages starting at `kpa_start` in a
+    /// leaf-hoisted pass (used to roll back committed runs on collision).
+    fn remove_run(&mut self, kpa_start: u64, count: u64) {
+        let mut done = 0u64;
+        while done < count {
+            let kpa = kpa_start + done * PAGE_SIZE;
+            if let Some((l0, l1_start)) = Self::flat_indices(kpa) {
+                let rem = (count - done) as usize;
+                let run_in_leaf = rem.min(Self::L1_LEN - l1_start);
+                if let Some(leaf) = self.l0[l0].as_mut() {
+                    let slice = &mut leaf[l1_start..l1_start + run_in_leaf];
+                    for slot in slice {
+                        if slot.1 != 0 {
+                            *slot = (0, 0);
+                            #[cfg(any(unix, test))]
+                            {
+                                self.len = self.len.saturating_sub(1);
+                            }
+                        }
+                    }
+                }
+                done += run_in_leaf as u64;
+            } else {
+                let removed = self.overflow.remove(&kpa);
+                #[cfg(any(unix, test))]
+                if removed.is_some() {
+                    self.len = self.len.saturating_sub(1);
+                }
+                #[cfg(not(any(unix, test)))]
+                let _ = removed;
+                done += 1;
+            }
         }
     }
 
@@ -1560,16 +1645,6 @@ impl HostReservation {
                 cursor = sub_e;
             }
 
-            for node in page_list.nodes() {
-                for i in 0..node.pages_count {
-                    let kpa = node.address + i * PAGE_SIZE;
-                    if state.kpa_to_host.contains_key(&kpa) {
-                        drop(state);
-                        return self.map(va, page_list, permission);
-                    }
-                }
-            }
-
             // Materialize missing `1 MiB` `PROT_NONE` shared views.
             let mut newly_created: SpanList<u64, 4> = SpanList::new();
             for (c_start, c_size) in chunks_to_create.iter() {
@@ -1598,29 +1673,63 @@ impl HostReservation {
                     }
                 });
                 if mapped_host_pa.is_none() {
-                    for cva in newly_created.iter() {
-                        if let Some(c) = state.chunks.remove(&cva) {
-                            // SAFETY: restores anonymous `PROT_NONE` hole over rolled-back chunk.
-                            unsafe {
-                                libc::mmap(
-                                    self.base.add(cva as usize).cast(),
-                                    c.size as usize,
-                                    libc::PROT_NONE,
-                                    libc::MAP_ANONYMOUS
-                                        | libc::MAP_PRIVATE
-                                        | libc::MAP_FIXED
-                                        | libc::MAP_NORESERVE,
-                                    -1,
-                                    0,
-                                );
-                            }
-                            state.retire_or_free_chunk_pa(c.host_pa_base);
-                        }
-                    }
+                    self.rollback_unix_chunks_locked(&mut state, &newly_created);
                     drop(state);
                     return self.map(va, page_list, permission);
                 }
                 newly_created.push(c_start);
+            }
+
+            // Single-pass leaf-hoisted check + insert into `kpa_to_host` BEFORE
+            // flipping protections or publishing page tables. On any duplicate
+            // KPA collision, roll back committed KPA runs and newly created
+            // chunks cleanly and fall back to `self.map(...)`.
+            let kpa_inserted = {
+                let UnixMappingState {
+                    chunks,
+                    kpa_to_host,
+                    ..
+                } = &mut *state;
+                let mut cur_va = va;
+                let mut committed_pages = 0u64;
+                let mut ok = true;
+                'insert: for node in page_list.nodes() {
+                    let mut rem = node.pages_count;
+                    let mut kpa = node.address;
+                    while rem > 0 {
+                        let cva = cur_va & !(CHUNK_SIZE - 1);
+                        let chunk = chunks.get(&cva).expect("UnixChunk materialized for cur_va");
+                        let chunk_end = cva + chunk.size;
+                        let pages_in_chunk = ((chunk_end - cur_va) / PAGE_SIZE).min(rem);
+                        let start_idx = ((cur_va - cva) / PAGE_SIZE) as usize;
+                        let host_pa = chunk.host_pa_base + (start_idx as u64) * PAGE_SIZE;
+                        if !kpa_to_host.try_insert_if_vacant_run(kpa, host_pa, pages_in_chunk) {
+                            ok = false;
+                            break 'insert;
+                        }
+                        committed_pages += pages_in_chunk;
+                        kpa += pages_in_chunk * PAGE_SIZE;
+                        cur_va += pages_in_chunk * PAGE_SIZE;
+                        rem -= pages_in_chunk;
+                    }
+                }
+                if !ok {
+                    let mut to_rollback = committed_pages;
+                    for rb_node in page_list.nodes() {
+                        if to_rollback == 0 {
+                            break;
+                        }
+                        let n = rb_node.pages_count.min(to_rollback);
+                        kpa_to_host.remove_run(rb_node.address, n);
+                        to_rollback -= n;
+                    }
+                }
+                ok
+            };
+            if !kpa_inserted {
+                self.rollback_unix_chunks_locked(&mut state, &newly_created);
+                drop(state);
+                return self.map(va, page_list, permission);
             }
 
             // Flip protections on the newly mapped sub-range(s).
@@ -1630,14 +1739,9 @@ impl HostReservation {
                 let _ = self.protect_span_locked(sub_s, sub_e, prot);
             }
 
-            // Record live bits, `kpa_to_host`, and lock-free page tables with
-            // hoisted per-chunk lookup.
+            // Record live bits and lock-free page tables with hoisted per-chunk lookup.
             let _table_guard = self.map_write_lock.lock().expect("map_write_lock poisoned");
-            let UnixMappingState {
-                chunks,
-                kpa_to_host,
-                ..
-            } = &mut *state;
+            let UnixMappingState { chunks, .. } = &mut *state;
             let mut cur_va = va;
             for node in page_list.nodes() {
                 let mut rem = node.pages_count;
@@ -1655,7 +1759,6 @@ impl HostReservation {
                     for p in 0..pages_in_chunk as usize {
                         let va_page = base_va_page + p;
                         chunk.set_live(start_idx + p);
-                        kpa_to_host.insert(kpa, (host_pa, 1));
                         self.backing_table.set_page_locked(va_page, host_pa);
                         self.kpa_table.set_page_locked(va_page, kpa);
                         kpa += PAGE_SIZE;
@@ -1670,6 +1773,34 @@ impl HostReservation {
 
         self.notify_mapping(va, total_len, true);
         Ok(())
+    }
+
+    /// Rolls back newly materialized empty `UnixChunk` views when `map_fresh`
+    /// falls back to `self.map(...)`.
+    fn rollback_unix_chunks_locked(
+        &self,
+        state: &mut UnixMappingState,
+        newly_created: &SpanList<u64, 4>,
+    ) {
+        for cva in newly_created.iter() {
+            if let Some(c) = state.chunks.remove(&cva) {
+                // SAFETY: restores anonymous `PROT_NONE` hole over rolled-back chunk.
+                unsafe {
+                    libc::mmap(
+                        self.base.add(cva as usize).cast(),
+                        c.size as usize,
+                        libc::PROT_NONE,
+                        libc::MAP_ANONYMOUS
+                            | libc::MAP_PRIVATE
+                            | libc::MAP_FIXED
+                            | libc::MAP_NORESERVE,
+                        -1,
+                        0,
+                    );
+                }
+                state.retire_or_free_chunk_pa(c.host_pa_base);
+            }
+        }
     }
 
     /// Unmaps `pages_count` pages at `va`, restoring `PROT_NONE` holes (via
@@ -2771,10 +2902,7 @@ impl HostReservation {
         page_list: &KPageList,
         permission: KMemoryPermission,
     ) -> Result<(), ryujinx_horizon_common::Result> {
-        use windows_sys::Win32::System::Memory::{
-            MEM_PRESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_NOACCESS, UnmapViewOfFile2,
-        };
-        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        use windows_sys::Win32::System::Memory::PAGE_NOACCESS;
 
         let total_pages: u64 = page_list.nodes().iter().map(|n| n.pages_count).sum();
         if total_pages == 0 {
@@ -2869,17 +2997,6 @@ impl HostReservation {
                 }
             }
 
-            // Ensure no incoming `kpa` is already tracked in `kpa_to_host`.
-            for node in page_list.nodes() {
-                for i in 0..node.pages_count {
-                    let kpa = node.address + i * PAGE_SIZE;
-                    if state.kpa_to_host.contains_key(&kpa) {
-                        drop(state);
-                        return self.map(va, page_list, permission);
-                    }
-                }
-            }
-
             // Materialize any missing chunk(s).
             let mut newly_created: SpanList<u64, 4> = SpanList::new();
             for (c_start, c_size) in chunks_to_create.iter() {
@@ -2888,36 +3005,66 @@ impl HostReservation {
                     .is_none()
                 {
                     // Roll back any newly-created empty chunks before falling back.
-                    for cva in newly_created.iter() {
-                        if let Some(c) = state.chunks.remove(&cva) {
-                            state.segments.remove(&cva);
-                            // SAFETY: `base + cva` is the newly created chunk view.
-                            unsafe {
-                                UnmapViewOfFile2(
-                                    GetCurrentProcess(),
-                                    MEMORY_MAPPED_VIEW_ADDRESS {
-                                        Value: self.base.add(cva as usize).cast(),
-                                    },
-                                    MEM_PRESERVE_PLACEHOLDER,
-                                );
-                            }
-                            let c_end = cva + c.size;
-                            state.segments.insert(
-                                cva,
-                                WinSegment {
-                                    end: c_end,
-                                    backing_pa: None,
-                                    is_chunk: false,
-                                },
-                            );
-                            self.coalesce_around_locked(&mut state.segments, cva, c_end);
-                            state.retire_or_free_chunk_pa(c.host_pa_base);
-                        }
-                    }
+                    self.rollback_win_chunks_locked(&mut state, &newly_created);
                     drop(state);
                     return self.map(va, page_list, permission);
                 }
                 newly_created.push(c_start);
+            }
+
+            // Single-pass leaf-hoisted check + insert into `kpa_to_host` BEFORE
+            // flipping protections or publishing page tables. On any duplicate
+            // KPA collision, roll back committed KPA runs and newly created
+            // chunks cleanly and fall back to `self.map(...)`.
+            let kpa_inserted = {
+                let WinMappingState {
+                    chunks,
+                    kpa_to_host,
+                    ..
+                } = &mut *state;
+                let mut cur_va = va;
+                let mut committed_pages = 0u64;
+                let mut ok = true;
+                'insert: for node in page_list.nodes() {
+                    let mut rem = node.pages_count;
+                    let mut kpa = node.address;
+                    while rem > 0 {
+                        let (&cva, chunk) = chunks
+                            .range(..=cur_va)
+                            .next_back()
+                            .filter(|(&cva, c)| cur_va < cva + c.size)
+                            .expect("chunk materialized for cur_va");
+                        let chunk_end = cva + chunk.size;
+                        let pages_in_chunk = ((chunk_end - cur_va) / PAGE_SIZE).min(rem);
+                        let start_idx = ((cur_va - cva) / PAGE_SIZE) as usize;
+                        let host_pa = chunk.host_pa_base + (start_idx as u64) * PAGE_SIZE;
+                        if !kpa_to_host.try_insert_if_vacant_run(kpa, host_pa, pages_in_chunk) {
+                            ok = false;
+                            break 'insert;
+                        }
+                        committed_pages += pages_in_chunk;
+                        kpa += pages_in_chunk * PAGE_SIZE;
+                        cur_va += pages_in_chunk * PAGE_SIZE;
+                        rem -= pages_in_chunk;
+                    }
+                }
+                if !ok {
+                    let mut to_rollback = committed_pages;
+                    for rb_node in page_list.nodes() {
+                        if to_rollback == 0 {
+                            break;
+                        }
+                        let n = rb_node.pages_count.min(to_rollback);
+                        kpa_to_host.remove_run(rb_node.address, n);
+                        to_rollback -= n;
+                    }
+                }
+                ok
+            };
+            if !kpa_inserted {
+                self.rollback_win_chunks_locked(&mut state, &newly_created);
+                drop(state);
+                return self.map(va, page_list, permission);
             }
 
             // Flip protections on the live sub-range(s) inside the chunk(s).
@@ -2927,15 +3074,10 @@ impl HostReservation {
                 self.settle_protection_locked(sub_s, sub_e, PAGE_NOACCESS, prot);
             }
 
-            // Record live bits, `kpa_to_host`, and lock-free page tables with
-            // hoisted per-chunk `BTreeMap` lookup (one lookup per chunk instead
-            // of one per 4 KiB page).
+            // Record live bits and lock-free page tables with hoisted per-chunk
+            // `BTreeMap` lookup (one lookup per chunk instead of one per 4 KiB page).
             let _table_guard = self.map_write_lock.lock().expect("map_write_lock poisoned");
-            let WinMappingState {
-                chunks,
-                kpa_to_host,
-                ..
-            } = &mut *state;
+            let WinMappingState { chunks, .. } = &mut *state;
             let mut cur_va = va;
             for node in page_list.nodes() {
                 let mut rem = node.pages_count;
@@ -2954,7 +3096,6 @@ impl HostReservation {
                     for p in 0..pages_in_chunk as usize {
                         let va_page = base_va_page + p;
                         chunk.set_live(start_idx + p);
-                        kpa_to_host.insert(kpa, (host_pa, 1));
                         self.backing_table.set_page_locked(va_page, host_pa);
                         self.kpa_table.set_page_locked(va_page, kpa);
                         kpa += PAGE_SIZE;
@@ -2971,6 +3112,46 @@ impl HostReservation {
 
         self.notify_mapping(va, total_len, true);
         Ok(())
+    }
+
+    /// Rolls back newly materialized empty `WinChunk` views when `map_fresh`
+    /// falls back to `self.map(...)`.
+    fn rollback_win_chunks_locked(
+        &self,
+        state: &mut WinMappingState,
+        newly_created: &SpanList<u64, 4>,
+    ) {
+        use windows_sys::Win32::System::Memory::{
+            MEM_PRESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile2,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        for cva in newly_created.iter() {
+            if let Some(c) = state.chunks.remove(&cva) {
+                state.segments.remove(&cva);
+                // SAFETY: `base + cva` is the newly created chunk view.
+                unsafe {
+                    UnmapViewOfFile2(
+                        GetCurrentProcess(),
+                        MEMORY_MAPPED_VIEW_ADDRESS {
+                            Value: self.base.add(cva as usize).cast(),
+                        },
+                        MEM_PRESERVE_PLACEHOLDER,
+                    );
+                }
+                let c_end = cva + c.size;
+                state.segments.insert(
+                    cva,
+                    WinSegment {
+                        end: c_end,
+                        backing_pa: None,
+                        is_chunk: false,
+                    },
+                );
+                self.coalesce_around_locked(&mut state.segments, cva, c_end);
+                state.retire_or_free_chunk_pa(c.host_pa_base);
+            }
+        }
     }
 
     /// Maps the physical pages of `page_list` at virtual address `va`, with the
@@ -6508,5 +6689,164 @@ mod tests {
         let g3 = space.cpu_remap_generation();
         assert!(g3 > g2);
         assert_eq!(view.cpu_remap_generation(), g3);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn flat_kpa_table_contiguous_run_insert_and_collision_rollback_parity() {
+        use super::FlatKpaTable;
+
+        // Reference helper mirroring the old two-pass `contains_key` + `insert`.
+        let ref_try_insert_run =
+            |tbl: &mut FlatKpaTable, kpa_start: u64, host_start: u64, count: u64| -> bool {
+                for i in 0..count {
+                    if tbl.contains_key(&(kpa_start + i * PAGE_SIZE)) {
+                        return false;
+                    }
+                }
+                for i in 0..count {
+                    tbl.insert(kpa_start + i * PAGE_SIZE, (host_start + i * PAGE_SIZE, 1));
+                }
+                true
+            };
+
+        let mut fast = FlatKpaTable::new();
+        let mut reference = FlatKpaTable::new();
+        assert!(fast.is_empty());
+
+        // 1) Multi-leaf contiguous run crossing a 4 MiB L0 leaf boundary (0x40_0000).
+        let leaf_boundary = (FlatKpaTable::L1_LEN as u64) * PAGE_SIZE;
+        let run1_kpa = leaf_boundary - 3 * PAGE_SIZE;
+        let run1_host_addr = 0x1000_0000u64;
+        assert!(fast.try_insert_if_vacant_run(run1_kpa, run1_host_addr, 8));
+        assert!(ref_try_insert_run(
+            &mut reference,
+            run1_kpa,
+            run1_host_addr,
+            8
+        ));
+        assert_eq!(fast.len, reference.len);
+        assert_eq!(fast.len, 8);
+        for i in 0..8u64 {
+            let kpa = run1_kpa + i * PAGE_SIZE;
+            assert_eq!(fast.get_mut(&kpa), reference.get_mut(&kpa));
+            assert_eq!(
+                fast.get_mut(&kpa),
+                Some(&mut (run1_host_addr + i * PAGE_SIZE, 1))
+            );
+        }
+
+        // 2) Collision in the second leaf of a cross-leaf run: must roll back the
+        //    entire first-leaf prefix and partial second-leaf prefix, leaving the
+        //    pre-existing colliding entry and `len` completely intact.
+        let collide_kpa = leaf_boundary - 6 * PAGE_SIZE; // 0..3 vacant, 3..8 collide!
+        assert!(!fast.try_insert_if_vacant_run(collide_kpa, 0x2000_0000, 10));
+        assert!(!ref_try_insert_run(
+            &mut reference,
+            collide_kpa,
+            0x2000_0000,
+            10
+        ));
+        assert_eq!(fast.len, 8);
+        for i in 0..3u64 {
+            let kpa = collide_kpa + i * PAGE_SIZE;
+            assert!(
+                !fast.contains_key(&kpa),
+                "rolled-back prefix must be vacant"
+            );
+            assert_eq!(fast.contains_key(&kpa), reference.contains_key(&kpa));
+        }
+        for i in 0..8u64 {
+            let kpa = run1_kpa + i * PAGE_SIZE;
+            assert_eq!(
+                fast.get_mut(&kpa),
+                Some(&mut (run1_host_addr + i * PAGE_SIZE, 1))
+            );
+        }
+
+        // 3) Cross-leaf rollback when collision happens AFTER crossing into leaf 1:
+        //    occupy `leaf_boundary + 10 * PAGE_SIZE`, then try inserting across
+        //    `leaf_boundary - 10 * PAGE_SIZE` for 25 pages (first leaf has 0..7 vacant,
+        //    actually place colliding entry at `2 * leaf_boundary + 2 * PAGE_SIZE` and
+        //    insert starting at `2 * leaf_boundary - 4 * PAGE_SIZE` for 8 pages).
+        let second_leaf_edge = 2 * leaf_boundary;
+        let sentinel_kpa = second_leaf_edge + 2 * PAGE_SIZE;
+        let sentinel_host_addr = 0x5555_0000u64;
+        assert!(fast.try_insert_if_vacant_run(sentinel_kpa, sentinel_host_addr, 1));
+        assert!(ref_try_insert_run(
+            &mut reference,
+            sentinel_kpa,
+            sentinel_host_addr,
+            1
+        ));
+        assert_eq!(fast.len, 9);
+
+        let cross_kpa = second_leaf_edge - 4 * PAGE_SIZE;
+        assert!(!fast.try_insert_if_vacant_run(cross_kpa, 0x3000_0000, 8));
+        assert!(!ref_try_insert_run(
+            &mut reference,
+            cross_kpa,
+            0x3000_0000,
+            8
+        ));
+        assert_eq!(fast.len, 9);
+        for i in 0..8u64 {
+            let kpa = cross_kpa + i * PAGE_SIZE;
+            assert_eq!(fast.get_mut(&kpa), reference.get_mut(&kpa));
+        }
+        assert_eq!(
+            fast.get_mut(&sentinel_kpa),
+            Some(&mut (sentinel_host_addr, 1))
+        );
+
+        // 4) Run crossing the 16 GiB flat-table limit into `overflow`, plus
+        //    collision rollback inside `overflow`.
+        let flat_limit = (FlatKpaTable::L0_LEN as u64) * leaf_boundary;
+        let ovf_sentinel = flat_limit + 2 * PAGE_SIZE;
+        assert!(fast.try_insert_if_vacant_run(ovf_sentinel, 0x7777_0000, 1));
+        assert!(ref_try_insert_run(
+            &mut reference,
+            ovf_sentinel,
+            0x7777_0000,
+            1
+        ));
+        assert_eq!(fast.len, 10);
+
+        let ovf_run_kpa = flat_limit - 2 * PAGE_SIZE;
+        assert!(!fast.try_insert_if_vacant_run(ovf_run_kpa, 0x4000_0000, 5));
+        assert!(!ref_try_insert_run(
+            &mut reference,
+            ovf_run_kpa,
+            0x4000_0000,
+            5
+        ));
+        assert_eq!(fast.len, 10);
+        for i in 0..5u64 {
+            let kpa = ovf_run_kpa + i * PAGE_SIZE;
+            assert_eq!(fast.get_mut(&kpa), reference.get_mut(&kpa));
+        }
+
+        // Now remove the sentinel and verify the 16 GiB boundary-crossing run succeeds.
+        fast.remove(&ovf_sentinel);
+        reference.remove(&ovf_sentinel);
+        assert!(fast.try_insert_if_vacant_run(ovf_run_kpa, 0x4000_0000, 5));
+        assert!(ref_try_insert_run(
+            &mut reference,
+            ovf_run_kpa,
+            0x4000_0000,
+            5
+        ));
+        assert_eq!(fast.len, reference.len);
+        for i in 0..5u64 {
+            let kpa = ovf_run_kpa + i * PAGE_SIZE;
+            assert_eq!(fast.get_mut(&kpa), reference.get_mut(&kpa));
+        }
+
+        // 5) Clean removal brings both tables back to empty.
+        fast.remove_run(run1_kpa, 8);
+        fast.remove_run(sentinel_kpa, 1);
+        fast.remove_run(ovf_run_kpa, 5);
+        assert!(fast.is_empty());
+        assert_eq!(fast.len, 0);
     }
 }

@@ -48,6 +48,10 @@ bitflags::bitflags! {
         const TEXTURE_ARRAY_FROM_BUFFER = 1 << 4;
         /// Texture array length from pool was queried.
         const TEXTURE_ARRAY_FROM_POOL   = 1 << 5;
+        /// Tessellation mode was queried (TES stage present).
+        const TESSELLATION_MODE         = 1 << 6;
+        /// Patch control points were queried (passthrough TCS synthesized).
+        const PATCH_CONTROL_POINTS      = 1 << 7;
     }
 }
 
@@ -130,6 +134,9 @@ pub struct ShaderSpecializationState {
     pub pipeline_state: Option<ProgramPipelineState>,
     /// Transform feedback descriptors active at shader compilation time.
     pub transform_feedback_descriptors: Option<Vec<TransformFeedbackDescriptor>>,
+    /// Bitmask of vertex input attributes consumed by the vertex stage
+    /// (`u32::MAX` when unknown / all attributes must be checked).
+    used_vertex_attributes: u32,
 
     // Texture specialization tracking
     texture_specialization: HashMap<TextureKey, Box<TextureSpecializationState>>,
@@ -160,6 +167,7 @@ impl ShaderSpecializationState {
             constant_buffer_use: [0; 5],
             pipeline_state: None,
             transform_feedback_descriptors: None,
+            used_vertex_attributes: u32::MAX,
             texture_specialization: HashMap::new(),
             texture_array_from_buffer_specialization: HashMap::new(),
             texture_array_from_pool_specialization: HashMap::new(),
@@ -298,6 +306,21 @@ impl ShaderSpecializationState {
     /// Records that the shader accesses the primitive topology state.
     pub fn record_primitive_topology(&mut self) {
         self.queried_state |= QueriedStateFlags::PRIMITIVE_TOPOLOGY;
+    }
+
+    /// Records that the shader depends on the tessellation mode (TES present).
+    pub fn record_tessellation_mode(&mut self) {
+        self.queried_state |= QueriedStateFlags::TESSELLATION_MODE;
+    }
+
+    /// Records that the shader depends on `patch_control_points` (passthrough TCS active).
+    pub fn record_patch_control_points(&mut self) {
+        self.queried_state |= QueriedStateFlags::PATCH_CONTROL_POINTS;
+    }
+
+    /// Records the bitmask of vertex input attributes actually read by the vertex stage.
+    pub const fn record_used_vertex_attributes(&mut self, mask: u32) {
+        self.used_vertex_attributes = mask;
     }
 
     /// Records that the shader accesses the constant buffer use state.
@@ -515,6 +538,23 @@ impl ShaderSpecializationState {
             return false;
         }
 
+        if self
+            .queried_state
+            .contains(QueriedStateFlags::TESSELLATION_MODE)
+            && graphics_state.tessellation_mode != self.graphics_state.tessellation_mode
+        {
+            return false;
+        }
+
+        if self
+            .queried_state
+            .contains(QueriedStateFlags::PATCH_CONTROL_POINTS)
+            && graphics_state.patch_control_points.clamp(1, 32)
+                != self.graphics_state.patch_control_points.clamp(1, 32)
+        {
+            return false;
+        }
+
         if may_convert_vtg_to_compute && !vertex_as_compute {
             for index in 0..graphics_state.attribute_types.len() {
                 let l_type =
@@ -524,6 +564,17 @@ impl ShaderSpecializationState {
                 if l_type != r_type {
                     return false;
                 }
+            }
+        } else if vertex_as_compute {
+            let mut mask = self.used_vertex_attributes;
+            while mask != 0 {
+                let index = mask.trailing_zeros() as usize;
+                if graphics_state.attribute_types[index]
+                    != self.graphics_state.attribute_types[index]
+                {
+                    return false;
+                }
+                mask &= !(1u32 << index);
             }
         } else if graphics_state.attribute_types != self.graphics_state.attribute_types {
             return false;
@@ -1312,6 +1363,124 @@ mod tests {
         ));
         assert!(!ShaderSpecializationState::matches_texture_state(
             &state, &different
+        ));
+    }
+
+    #[test]
+    fn matches_graphics_checks_tess_mode_and_patch_control_points_when_recorded() {
+        use crate::shader::TessMode;
+
+        let mut gs = make_default_graphics_state();
+        gs.tessellation_mode = TessMode { packed: 0x01 };
+        gs.patch_control_points = 3;
+
+        let mut spec = ShaderSpecializationState::new_graphics(&gs, None, None);
+        let caps = Capabilities::default();
+        let pool_state = GpuChannelPoolState::new(0, 0, 0);
+
+        // Before recording flags, tess mode and patch count differences are ignored.
+        let mut other = gs;
+        other.tessellation_mode = TessMode { packed: 0x12 };
+        other.patch_control_points = 4;
+        assert!(spec.matches_graphics(
+            &caps,
+            &pool_state,
+            &other,
+            false,
+            false,
+            false,
+            false,
+            &|_, _| 0,
+        ));
+
+        // Recording tessellation mode rejects mismatched tessellation_mode.
+        spec.record_tessellation_mode();
+        assert!(!spec.matches_graphics(
+            &caps,
+            &pool_state,
+            &other,
+            false,
+            false,
+            false,
+            false,
+            &|_, _| 0,
+        ));
+
+        // Matching tessellation_mode passes until patch_control_points is recorded.
+        let mut only_patch_diff = gs;
+        only_patch_diff.patch_control_points = 4;
+        assert!(spec.matches_graphics(
+            &caps,
+            &pool_state,
+            &only_patch_diff,
+            false,
+            false,
+            false,
+            false,
+            &|_, _| 0,
+        ));
+
+        spec.record_patch_control_points();
+        assert!(!spec.matches_graphics(
+            &caps,
+            &pool_state,
+            &only_patch_diff,
+            false,
+            false,
+            false,
+            false,
+            &|_, _| 0,
+        ));
+        assert!(spec.matches_graphics(
+            &caps,
+            &pool_state,
+            &gs,
+            false,
+            false,
+            false,
+            false,
+            &|_, _| 0,
+        ));
+    }
+
+    #[test]
+    fn matches_graphics_vertex_as_compute_ignores_unused_attribute_slots() {
+        let mut gs = make_default_graphics_state();
+        gs.attribute_types[0] = AttributeType::FLOAT;
+        gs.attribute_types[5] = AttributeType::FLOAT;
+
+        let mut spec = ShaderSpecializationState::new_graphics(&gs, None, None);
+        spec.record_used_vertex_attributes(1u32 << 0);
+
+        let caps = Capabilities::default();
+        let pool_state = GpuChannelPoolState::new(0, 0, 0);
+
+        // Changing unused attribute slot 5 must still match when vertex_as_compute is true.
+        let mut unused_changed = gs;
+        unused_changed.attribute_types[5] = AttributeType::UINT;
+        assert!(spec.matches_graphics(
+            &caps,
+            &pool_state,
+            &unused_changed,
+            true,
+            false,
+            false,
+            true,
+            &|_, _| 0,
+        ));
+
+        // Changing used attribute slot 0 must reject.
+        let mut used_changed = gs;
+        used_changed.attribute_types[0] = AttributeType::SINT;
+        assert!(!spec.matches_graphics(
+            &caps,
+            &pool_state,
+            &used_changed,
+            true,
+            false,
+            false,
+            true,
+            &|_, _| 0,
         ));
     }
 }

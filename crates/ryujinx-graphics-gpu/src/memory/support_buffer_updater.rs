@@ -279,6 +279,18 @@ impl SupportBufferUpdater {
                 tfe_vertex_count: Vector4::default(),
                 bda_page_table_addr: Vector4::default(),
                 shared_mem_scratch_addr: Vector4::default(),
+                tess_outer_level: Vector4 {
+                    x: 1.0,
+                    y: 1.0,
+                    z: 1.0,
+                    w: 1.0,
+                },
+                tess_inner_level: Vector4 {
+                    x: 1.0,
+                    y: 1.0,
+                    z: 0.0,
+                    w: 0.0,
+                },
             },
             bda_page_tables: BdaPageTables::default(),
             bda_known_mm_ids: [0; MAX_TRACKED_BDA_ADDRESS_SPACES],
@@ -300,6 +312,10 @@ impl SupportBufferUpdater {
             shared_mem_scratch_size: 0,
         };
         me.dirty_render_scale(0, RENDER_SCALE_MAX_COUNT as i32);
+        me.updater.mark_dirty(
+            SupportBuffer::TESS_OUTER_LEVEL_OFFSET as i32,
+            (FIELD_SIZE * 2) as i32,
+        );
         me
     }
 
@@ -491,6 +507,38 @@ impl SupportBufferUpdater {
             self.data.bda_page_table_addr.z = mask;
             self.updater.mark_dirty(
                 SupportBuffer::BDA_PAGE_TABLE_ADDR_OFFSET as i32,
+                FIELD_SIZE as i32,
+            );
+        }
+    }
+
+    /// Sets the default outer and inner tessellation levels used by synthesized
+    /// passthrough tessellation control shaders.
+    pub fn set_tessellation_levels(&mut self, outer: [f32; 4], inner: [f32; 2]) {
+        let new_outer = Vector4 {
+            x: outer[0],
+            y: outer[1],
+            z: outer[2],
+            w: outer[3],
+        };
+        if self.data.tess_outer_level != new_outer {
+            self.data.tess_outer_level = new_outer;
+            self.updater.mark_dirty(
+                SupportBuffer::TESS_OUTER_LEVEL_OFFSET as i32,
+                FIELD_SIZE as i32,
+            );
+        }
+
+        let new_inner = Vector4 {
+            x: inner[0],
+            y: inner[1],
+            z: 0.0,
+            w: 0.0,
+        };
+        if self.data.tess_inner_level != new_inner {
+            self.data.tess_inner_level = new_inner;
+            self.updater.mark_dirty(
+                SupportBuffer::TESS_INNER_LEVEL_OFFSET as i32,
                 FIELD_SIZE as i32,
             );
         }
@@ -1148,8 +1196,9 @@ mod tests {
         // + viewport_size(16) + fragment_render_scale_count(16)
         // + render_scale(73*16=1168) + tfe_offset(16) + tfe_vertex_count(16)
         // + bda_page_table_addr(16) + shared_mem_scratch_addr(16)
-        // = 16 + 128 + 16 + 16 + 16 + 1168 + 16 + 16 + 16 + 16 = 1424
-        assert_eq!(mem::size_of::<SupportBuffer>(), 1424);
+        // + tess_outer_level(16) + tess_inner_level(16)
+        // = 16 + 128 + 16 + 16 + 16 + 1168 + 16 + 16 + 16 + 16 + 16 + 16 = 1456
+        assert_eq!(mem::size_of::<SupportBuffer>(), 1456);
     }
 
     #[test]
@@ -1178,6 +1227,50 @@ mod tests {
             SupportBuffer::BDA_PAGE_TABLE_ADDR_OFFSET,
             16 + 128 + 16 + 16 + 16 + 73 * 16 + 16 + 16
         );
+        assert_eq!(
+            SupportBuffer::SHARED_MEM_SCRATCH_ADDR_OFFSET,
+            16 + 128 + 16 + 16 + 16 + 73 * 16 + 16 + 16 + 16
+        );
+        assert_eq!(
+            SupportBuffer::TESS_OUTER_LEVEL_OFFSET,
+            16 + 128 + 16 + 16 + 16 + 73 * 16 + 16 + 16 + 16 + 16
+        );
+        assert_eq!(
+            SupportBuffer::TESS_INNER_LEVEL_OFFSET,
+            16 + 128 + 16 + 16 + 16 + 73 * 16 + 16 + 16 + 16 + 16 + 16
+        );
+    }
+
+    #[test]
+    fn set_tessellation_levels_updates_fields_and_marks_dirty() {
+        let mut u = SupportBufferUpdater::new();
+        u.updater.clear_dirty();
+
+        u.set_tessellation_levels([2.0, 3.0, 4.0, 5.0], [6.0, 7.0]);
+        assert!(u.updater.is_dirty());
+        assert_eq!(
+            u.data.tess_outer_level,
+            Vector4 {
+                x: 2.0,
+                y: 3.0,
+                z: 4.0,
+                w: 5.0,
+            }
+        );
+        assert_eq!(
+            u.data.tess_inner_level,
+            Vector4 {
+                x: 6.0,
+                y: 7.0,
+                z: 0.0,
+                w: 0.0,
+            }
+        );
+
+        u.updater.clear_dirty();
+        // Repeating the identical values must not mark dirty.
+        u.set_tessellation_levels([2.0, 3.0, 4.0, 5.0], [6.0, 7.0]);
+        assert!(!u.updater.is_dirty());
     }
 
     #[test]

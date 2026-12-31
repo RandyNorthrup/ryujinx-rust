@@ -10694,11 +10694,13 @@ impl<R: Renderer + 'static> SettledStage<R> {
 const SETTLED_WAY_NONE: u16 = u16::MAX;
 /// Set-associative [`SettledStageCache`] geometry:
 /// - Graphics stages (`1..=5`): `256 sets x 4 ways = 1024` entries.
-/// - Compute stage (`0`): `256 sets x 4 ways = 1024` entries.
+/// - Compute stage (`0`): `512 sets x 4 ways = 2048` entries.
 const SETTLED_ASSOC_WAYS: usize = 4;
 const SETTLED_GFX_SETS: usize = 256;
-const SETTLED_COMPUTE_SETS: usize = 256;
+const SETTLED_COMPUTE_SETS: usize = 512;
 const SETTLED_MAX_TOTAL_WAYS: usize = SETTLED_GFX_SETS * SETTLED_ASSOC_WAYS;
+const SETTLED_COMPUTE_MAX_WAYS: usize = SETTLED_COMPUTE_SETS * SETTLED_ASSOC_WAYS;
+const SETTLED_HOST_BOUND_WORDS: usize = SETTLED_COMPUTE_MAX_WAYS / 64;
 /// Number of guest constant-buffer slots tracked per stage for per-CB-slot
 /// dynamic vs static classification (`TOTAL_GP_UNIFORM_BUFFERS = 18`, covering
 /// both graphics `0..18` and compute `0..8`).
@@ -10744,7 +10746,9 @@ const SETTLED_IMG_COMPUTE_SETS: usize = 256;
 const SETTLED_IMG_MAX_TOTAL_WAYS: usize = SETTLED_IMG_COMPUTE_SETS * SETTLED_ASSOC_WAYS;
 
 const _: () = assert!(SETTLED_GFX_SETS * SETTLED_ASSOC_WAYS <= SETTLED_MAX_TOTAL_WAYS);
-const _: () = assert!(SETTLED_COMPUTE_SETS * SETTLED_ASSOC_WAYS <= SETTLED_MAX_TOTAL_WAYS);
+const _: () = assert!(SETTLED_COMPUTE_SETS * SETTLED_ASSOC_WAYS <= SETTLED_COMPUTE_MAX_WAYS);
+const _: () = assert!(SETTLED_COMPUTE_MAX_WAYS <= 2048);
+const _: () = assert!(SETTLED_HOST_BOUND_WORDS <= 32);
 const _: () = assert!(SETTLED_MAX_TOTAL_WAYS <= 1024);
 const _: () = assert!(SETTLED_IMG_GFX_SETS * SETTLED_ASSOC_WAYS <= SETTLED_IMG_MAX_TOTAL_WAYS);
 const _: () = assert!(SETTLED_IMG_MAX_TOTAL_WAYS <= 1024);
@@ -10753,7 +10757,7 @@ const _: () = assert!(SETTLED_IMG_MAX_TOTAL_WAYS <= 1024);
 const fn settled_assoc_set(bindings_hash: u64, handle_hash: u64, set_mask: usize) -> usize {
     let mixed = bindings_hash ^ handle_hash.rotate_left(17);
     let folded = (mixed ^ (mixed >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    ((folded >> 56) as usize) & set_mask
+    ((folded >> 55) as usize) & set_mask
 }
 
 /// Prefetches packed single-slot texture handles directly from `bindings` into
@@ -11030,13 +11034,17 @@ struct SettledStageCache<R: Renderer + 'static> {
     /// Most recently hit or recorded way index (`0..ways.len()`), or
     /// [`SETTLED_WAY_NONE`] when empty/invalidated.
     active_way: u16,
-    /// 1024-bit bitmask of way indices `w` currently having `ways[w].host_bound == true`
+    /// Second-most-recently hit or recorded way index (`0..ways.len()`), or
+    /// [`SETTLED_WAY_NONE`], probed ahead of `hash_i32_slice` + 4-way set
+    /// indexing so alternating A/B material draws hit in O(1).
+    prev_active_way: u16,
+    /// 2048-bit bitmask of way indices `w` currently having `ways[w].host_bound == true`
     /// so `mark_host_unbound_all` / `mark_host_unbound_mask` run in O(popcount).
-    host_bound_ways: [u64; 16],
-    /// 16-bit summary mask: bit `i` is set iff `host_bound_ways[i] != 0`, so
+    host_bound_ways: [u64; SETTLED_HOST_BOUND_WORDS],
+    /// 32-bit summary mask: bit `i` is set iff `host_bound_ways[i] != 0`, so
     /// `mark_host_unbound_all` and `mark_host_unbound_mask` iterate only non-zero
     /// words via `trailing_zeros()`.
-    host_bound_words_mask: u16,
+    host_bound_words_mask: u32,
     /// Conservative 64-bit bloom filter over recorded `bindings_hash` values so
     /// unseen shaders skip CB prefetching in 1 instruction.
     shader_hash_bloom: u64,
@@ -11151,11 +11159,11 @@ impl SettledWarmupFilter {
 
 impl<R: Renderer + 'static> SettledStageCache<R> {
     /// Creates a `set_count x 4`-way hash-indexed settled cache (`set_count`
-    /// must be a power of two with `set_count * 4 <= 1024`).
+    /// must be a power of two with `set_count * 4 <= SETTLED_COMPUTE_MAX_WAYS`).
     fn new_set_assoc(set_count: usize) -> Self {
         debug_assert!(set_count.is_power_of_two());
         let total_ways = set_count * SETTLED_ASSOC_WAYS;
-        debug_assert!(total_ways <= SETTLED_MAX_TOTAL_WAYS);
+        debug_assert!(total_ways <= SETTLED_COMPUTE_MAX_WAYS);
         let mut vec = Vec::with_capacity(total_ways);
         vec.resize_with(total_ways, SettledStage::default);
         let warmup = SettledWarmupFilter::new_two_way();
@@ -11170,7 +11178,8 @@ impl<R: Renderer + 'static> SettledStageCache<R> {
             set_mask: set_count - 1,
             ready_count: 0,
             active_way: SETTLED_WAY_NONE,
-            host_bound_ways: [0; 16],
+            prev_active_way: SETTLED_WAY_NONE,
+            host_bound_ways: [0; SETTLED_HOST_BOUND_WORDS],
             host_bound_words_mask: 0,
             shader_hash_bloom: 0,
             warmup_shader_bloom: 0,
@@ -11489,10 +11498,123 @@ impl<R: Renderer + 'static> SettledStageCache<R> {
         }
     }
 
+    /// Fast-path check for [`SettledHit::FastRebind`] that skips
+    /// [`Self::refresh_mru_cbuf_state`] (updating only `entry.source`) when:
+    /// - the stage uses only pure root-table / zero DRAM CB slots,
+    /// - the stage is dynamic with zero tracked static DRAM slots (preserving
+    ///   [`Self::all_dram_cb_slots_dynamic`] for mixed `[StaticCB, DynamicCB]`), or
+    /// - the stage tracks static CB slots (`handle_ubo_cb_mask != 0`),
+    ///   `prev.ubo_fdg == cur_raw_ubo_fdg`, `handle_ubo_removal_gen == live_buf_rem_gen`,
+    ///   untracked DRAM slots are all dynamic, and all tracked static CB slot
+    ///   generations are verified unchanged on this hit.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn try_skip_fast_rebind_cbuf_refresh(
+        &mut self,
+        stage_index: usize,
+        source: Option<StageTexturesSource>,
+        is_dynamic_cbuf: bool,
+        cur_raw_ubo_fdg: u64,
+        read_cbuf_word: &impl CbufWordReader,
+        live_buf_rem_gen: u64,
+    ) -> bool {
+        let w = if self.active_way == SETTLED_WAY_NONE {
+            0
+        } else {
+            usize::from(self.active_way)
+        };
+        let cb_slots = self.ways[w].cb_slots;
+        let dram_mask = cb_slots_dram_mask(cb_slots);
+        let has_root_table = cb_slots_has_root_table(cb_slots);
+        let ubo_cb_mask = self.ways[w].handle_ubo_cb_mask;
+        let ubo_uid_bloom = self.ways[w].handle_ubo_uid_bloom;
+
+        if cb_slots[0] != i32::MIN && dram_mask == 0 {
+            let entry = &mut self.ways[w];
+            entry.source = source;
+            if ubo_uid_bloom != 0
+                || ubo_cb_mask != SETTLED_ALL_CB_MASK
+                || entry.handle_ubo_removal_gen != live_buf_rem_gen
+            {
+                entry.handle_ubo_uid_bloom = 0;
+                entry.handle_ubo_removal_gen = live_buf_rem_gen;
+                entry.handle_ubo_cb_mask = SETTLED_ALL_CB_MASK;
+                entry.handle_ubos.clear();
+            }
+            return true;
+        }
+
+        if is_dynamic_cbuf
+            && ubo_cb_mask == 0
+            && ubo_uid_bloom == u64::MAX
+            && ((dram_mask.count_ones() <= 1 && !has_root_table)
+                || self.all_dram_cb_slots_dynamic(cb_slots))
+        {
+            self.ways[w].source = source;
+            return true;
+        }
+
+        if source.is_some()
+            && ubo_cb_mask != 0
+            && ubo_uid_bloom != u64::MAX
+            && self.ways[w].handle_ubo_removal_gen == live_buf_rem_gen
+        {
+            let prev_source = self.ways[w].source;
+            let prev_ubo_fdg = prev_source.map_or(u64::MAX, |s| s.ubo_fdg);
+            if prev_ubo_fdg == cur_raw_ubo_fdg {
+                let tracked_dram = dram_mask & ubo_cb_mask;
+                let untracked_ok = if is_dynamic_cbuf {
+                    let mut u = dram_mask & !ubo_cb_mask;
+                    let mut all_untracked_dyn = true;
+                    while u != 0 {
+                        let k = u.trailing_zeros() as usize;
+                        u &= u - 1;
+                        if !self.is_cb_slot_dynamic(cb_slots[k]) {
+                            all_untracked_dyn = false;
+                            break;
+                        }
+                    }
+                    all_untracked_dyn
+                } else {
+                    tracked_dram == dram_mask && ubo_cb_mask == SETTLED_ALL_CB_MASK
+                };
+                if untracked_ok && tracked_dram != 0 {
+                    let cbuf_same = !is_dynamic_cbuf
+                        && prev_source
+                            .zip(source)
+                            .is_some_and(|(p, s)| p.cbuf_bindings.0 == s.cbuf_bindings.0);
+                    let static_gens_unchanged = cbuf_same || {
+                        let cb_slot_gens = self.ways[w].cb_slot_gens;
+                        let mut ok = true;
+                        let mut m = tracked_dram;
+                        while m != 0 {
+                            let k = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            let saved = cb_slot_gens[k];
+                            if saved == u64::MAX
+                                || read_cbuf_word.cb_slot_generation(stage_index, cb_slots[k])
+                                    != Some(saved)
+                            {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        ok
+                    };
+                    if static_gens_unchanged {
+                        self.ways[w].source = source;
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     #[inline]
     const fn set_host_bound_bit(
-        host_bound_ways: &mut [u64; 16],
-        host_bound_words_mask: &mut u16,
+        host_bound_ways: &mut [u64; SETTLED_HOST_BOUND_WORDS],
+        host_bound_words_mask: &mut u32,
         w: usize,
         bound: bool,
     ) {
@@ -11500,11 +11622,11 @@ impl<R: Renderer + 'static> SettledStageCache<R> {
         let bit = 1u64 << (w & 63);
         if bound {
             host_bound_ways[word] |= bit;
-            *host_bound_words_mask |= 1u16 << word;
+            *host_bound_words_mask |= 1u32 << word;
         } else {
             host_bound_ways[word] &= !bit;
             if host_bound_ways[word] == 0 {
-                *host_bound_words_mask &= !(1u16 << word);
+                *host_bound_words_mask &= !(1u32 << word);
             }
         }
     }
@@ -11532,6 +11654,9 @@ impl<R: Renderer + 'static> SettledStageCache<R> {
         );
         if usize::from(self.active_way) == w {
             self.active_way = SETTLED_WAY_NONE;
+        }
+        if usize::from(self.prev_active_way) == w {
+            self.prev_active_way = SETTLED_WAY_NONE;
         }
         let set = w >> 2;
         let lw = (w & 3) as u8;
@@ -11568,7 +11693,8 @@ impl<R: Renderer + 'static> SettledStageCache<R> {
             }
             cache.ready_count = 0;
             cache.active_way = SETTLED_WAY_NONE;
-            cache.host_bound_ways = [0; 16];
+            cache.prev_active_way = SETTLED_WAY_NONE;
+            cache.host_bound_ways = [0; SETTLED_HOST_BOUND_WORDS];
             cache.host_bound_words_mask = 0;
             cache.shader_hash_bloom = 0;
             cache.warmup_shader_bloom = 0;
@@ -11640,7 +11766,7 @@ impl<R: Renderer + 'static> SettledStageCache<R> {
                 continue;
             }
             let cache = &mut stages[s];
-            let mut remaining_words_mask = 0u16;
+            let mut remaining_words_mask = 0u32;
             let mut remaining_slot_mask = 0u64;
             let mut wmask = cache.host_bound_words_mask;
             while wmask != 0 {
@@ -11664,7 +11790,7 @@ impl<R: Renderer + 'static> SettledStageCache<R> {
                 }
                 *word &= !cleared;
                 if *word != 0 {
-                    remaining_words_mask |= 1u16 << word_idx;
+                    remaining_words_mask |= 1u32 << word_idx;
                 }
             }
             cache.host_bound_words_mask = remaining_words_mask;
@@ -11687,7 +11813,7 @@ impl<R: Renderer + 'static> SettledStageCache<R> {
         if self.ready_count == 0 {
             return;
         }
-        let mut stale = [0u16; SETTLED_MAX_TOTAL_WAYS];
+        let mut stale = [0u16; SETTLED_COMPUTE_MAX_WAYS];
         let mut stale_len = 0usize;
         for set in 0..self.set_count {
             let count = usize::from(self.set_ready[set]);
@@ -11706,7 +11832,15 @@ impl<R: Renderer + 'static> SettledStageCache<R> {
 
     #[inline]
     fn promote(&mut self, way: usize) {
-        self.active_way = way as u16;
+        let new_active = way as u16;
+        if self.active_way != new_active {
+            if self.active_way != SETTLED_WAY_NONE {
+                self.prev_active_way = self.active_way;
+            } else if self.prev_active_way == new_active {
+                self.prev_active_way = SETTLED_WAY_NONE;
+            }
+            self.active_way = new_active;
+        }
         let set = way >> 2;
         let lw = (way & 3) as u8;
         if self.set_order[set][0] == lw {
@@ -12304,7 +12438,7 @@ impl<R: Renderer + 'static> SettledStageCache<R> {
             return None;
         }
         let mut already_prefetched = false;
-        let mut prefetched_hash = 0u64;
+        let mut prefetched_overflow = false;
         if let Some((
             aw,
             slot_unchanged,
@@ -12341,7 +12475,6 @@ impl<R: Renderer + 'static> SettledStageCache<R> {
                         prefetched[i] = h.expected_packed;
                     }
                     *prefetched_len = handle_len;
-                    prefetched_hash = hash_i32_slice(&prefetched[..handle_len]);
                     already_prefetched = true;
                 } else {
                     let mut last_samp_word = (i32::MIN, i32::MIN, 0);
@@ -12505,14 +12638,14 @@ impl<R: Renderer + 'static> SettledStageCache<R> {
                         });
                     }
                     *prefetched_len = handle_len;
-                    prefetched_hash = hash_i32_slice(&prefetched[..handle_len]);
                     already_prefetched = true;
                 }
             }
         }
         if !already_prefetched {
             // Single-pass CBUF prefetch shared across `active_way` (> CAP)
-            // Tier-2, the 4-way set probe, and the unsettled stage loop on miss.
+            // Tier-2, the 2nd-MRU probe, the 4-way set probe, and the unsettled
+            // stage loop on miss.
             let n = prefetch_stage_bindings(
                 stage_index,
                 src.texture_buffer_index,
@@ -12521,19 +12654,17 @@ impl<R: Renderer + 'static> SettledStageCache<R> {
                 read_cbuf_word,
                 prefetched,
             )?;
-            prefetched_hash = if n == usize::MAX {
+            if n == usize::MAX {
                 *prefetched_len = 0;
-                u64::MAX
+                prefetched_overflow = true;
             } else {
                 *prefetched_len = n;
-                hash_i32_slice(&prefetched[..n])
-            };
+            }
             if let Some((aw, _, _, _, can_skip_cbuf_refresh)) = active_tier2_candidate {
-                let handles_ok = if prefetched_hash == u64::MAX {
+                let handles_ok = if prefetched_overflow {
                     self.ways[aw].handles_match(stage_index, read_cbuf_word)
                 } else {
-                    self.way_handle_hashes[aw] == prefetched_hash
-                        && self.ways[aw].prefetched_handles_match(&prefetched[..*prefetched_len])
+                    self.ways[aw].prefetched_handles_match(&prefetched[..*prefetched_len])
                 };
                 if handles_ok
                     && settled_bufs_stable(&mut self.ways[aw].bound_buffers)
@@ -12553,6 +12684,73 @@ impl<R: Renderer + 'static> SettledStageCache<R> {
                 }
             }
         }
+
+        // 2nd-MRU (`prev_active_way`) shortcut right ahead of `hash_i32_slice`
+        // + 4-way set probe so alternating A/B material draws hit directly.
+        if self.prev_active_way != SETTLED_WAY_NONE && self.prev_active_way != self.active_way {
+            let pw = usize::from(self.prev_active_way);
+            if self.ways[pw].is_ready && self.way_hashes[pw] == target_hash {
+                if let Some(prev) = self.ways[pw].source {
+                    if prev.static_matches(src)
+                        && settled_bufs_stable(&mut self.ways[pw].bound_buffers)
+                    {
+                        let handles_ok = if prefetched_overflow {
+                            self.ways[pw].handles_match(stage_index, read_cbuf_word)
+                        } else {
+                            self.ways[pw].prefetched_handles_match(&prefetched[..*prefetched_len])
+                        };
+                        if handles_ok {
+                            match Self::validate_matched_way(
+                                &self.ways[pw],
+                                &prev,
+                                src,
+                                &mut texture_pool,
+                                sampler_pool,
+                                texture_cache,
+                                pool_has_volatile,
+                                backing_cache_enabled,
+                                cur_tex_pool_seq,
+                                pool_modified,
+                            ) {
+                                WayCheckResult::Hit {
+                                    is_zero_bind,
+                                    frame_changed,
+                                    needs_sync,
+                                    skip_live_check,
+                                } => {
+                                    return Some(if is_zero_bind {
+                                        SettledHit::ZeroBind {
+                                            pos: pw,
+                                            tier1: false,
+                                            frame_changed,
+                                            needs_sync,
+                                            skip_cbuf_refresh: false,
+                                        }
+                                    } else {
+                                        SettledHit::FastRebind {
+                                            pos: pw,
+                                            frame_changed,
+                                            needs_sync,
+                                            skip_live_check,
+                                        }
+                                    });
+                                }
+                                WayCheckResult::Miss => {}
+                                WayCheckResult::Dead => {
+                                    self.deactivate_way(pw);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let prefetched_hash = if prefetched_overflow {
+            u64::MAX
+        } else {
+            hash_i32_slice(&prefetched[..*prefetched_len])
+        };
         let set = settled_assoc_set(target_hash, prefetched_hash, self.set_mask);
         let mut local_pos = 0usize;
         loop {
@@ -12816,7 +13014,15 @@ impl<R: Renderer + 'static> SettledStageCache<R> {
         self.way_hashes[way] = source.bindings_hash;
         self.way_handle_hashes[way] = new_hh;
         self.way_slot_masks[way] = self.ways[way].slot_mask;
-        self.active_way = way as u16;
+        let new_active = way as u16;
+        if self.active_way != new_active {
+            if self.active_way != SETTLED_WAY_NONE {
+                self.prev_active_way = self.active_way;
+            } else if self.prev_active_way == new_active {
+                self.prev_active_way = SETTLED_WAY_NONE;
+            }
+            self.active_way = new_active;
+        }
         Self::set_host_bound_bit(
             &mut self.host_bound_ways,
             &mut self.host_bound_words_mask,
@@ -18698,12 +18904,16 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                 }
                                 if changed_mask != 0 {
                                     settled_dirty_singles_mask[host_set] |= changed_mask;
-                                    clear_host_bound_packed_mask(
-                                        &mut host_bound_packed[host_set],
-                                        &mut host_bound_packed_live_lo[host_set],
-                                        &mut host_bound_packed_live_hi[host_set],
-                                        changed_mask,
-                                    );
+                                    if host_bound_packed_live_lo[host_set] != 0
+                                        || host_bound_packed_live_hi[host_set]
+                                    {
+                                        clear_host_bound_packed_mask(
+                                            &mut host_bound_packed[host_set],
+                                            &mut host_bound_packed_live_lo[host_set],
+                                            &mut host_bound_packed_live_hi[host_set],
+                                            changed_mask,
+                                        );
+                                    }
                                 }
                                 bound += rebound;
                                 if needs_sync {
@@ -18741,22 +18951,19 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                 }
                                 (all_bound, changed_mask)
                             };
-                            let skip_fast_rebind_refresh = {
-                                let entry = settled_stages[stage_index].mru_mut();
-                                if is_dynamic_cbuf
-                                    && entry.handle_ubo_cb_mask == 0
-                                    && entry.handle_ubo_uid_bloom == u64::MAX
-                                {
-                                    entry.source = source;
-                                    true
-                                } else {
-                                    false
-                                }
-                            };
+                            let live_buf_rem_gen = buffer_cache
+                                .as_deref()
+                                .map_or(cur_buf_removal_gen, BufferCache::removal_generation);
+                            let skip_fast_rebind_refresh = settled_stages[stage_index]
+                                .try_skip_fast_rebind_cbuf_refresh(
+                                    stage_index,
+                                    source,
+                                    is_dynamic_cbuf,
+                                    cur_raw_ubo_fdg,
+                                    read_cbuf_word,
+                                    live_buf_rem_gen,
+                                );
                             if !skip_fast_rebind_refresh {
-                                let live_buf_rem_gen = buffer_cache
-                                    .as_deref()
-                                    .map_or(cur_buf_removal_gen, BufferCache::removal_generation);
                                 settled_stages[stage_index].refresh_mru_cbuf_state(
                                     stage_index,
                                     source,
@@ -18767,7 +18974,9 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                     live_buf_rem_gen,
                                 );
                             }
-                            if changed_mask != 0 {
+                            if changed_mask != 0
+                                && (*any_host_bound_stage_mask & stage_share_mask(stage_index)) != 0
+                            {
                                 SettledStageCache::mark_host_unbound_mask(
                                     settled_stages,
                                     stage_share_mask(stage_index),
@@ -19308,11 +19517,13 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                     let prev_seq = entry.texture_pool_seq;
                                     let pool_delta_ok = if need_pool_scan {
                                         let t_scan = diag.then(std::time::Instant::now);
-                                        let _ = pool.scan_populated_direct_ref(
+                                        let _ = pool.scan_populated_direct_ref_presynced(
                                             elem_count,
                                             super::texture_pool::direct_wanted_mask_for_array(
                                                 info.target,
                                             ),
+                                            cur_pool_barrier_gen,
+                                            cur_remap_gen,
                                             memory_manager,
                                             texture_cache,
                                         );
@@ -19553,11 +19764,13 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                         entry.last_dirty_gen != arr_db_dirty_gen;
                                     if let Some(pool) = texture_pool.as_deref_mut() {
                                         let t_scan = diag.then(std::time::Instant::now);
-                                        let populated = pool.scan_populated_direct_ref(
+                                        let populated = pool.scan_populated_direct_ref_presynced(
                                             elem_count,
                                             super::texture_pool::direct_wanted_mask_for_array(
                                                 info.target,
                                             ),
+                                            cur_pool_barrier_gen,
+                                            cur_remap_gen,
                                             memory_manager,
                                             texture_cache,
                                         );
@@ -21351,7 +21564,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                     let cur_bgen_lo =
                                         super::texture::bucket_dirty_gen(usize::from(l15_bucket))
                                             as u32;
-                                    let cpu_dirty = l15.bucket_dirty_gen_lo == 0
+                                    let mut cpu_dirty = l15.bucket_dirty_gen_lo == 0
                                         || l15.bucket_dirty_gen_lo != cur_bgen_lo;
                                     let bl_need_check = blacklist_scale
                                         && !defer_blacklist
@@ -21405,17 +21618,62 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                             }
                                         }
                                     }
+                                    // Lock-free per-texture dirty-bucket revalidation: when
+                                    // only `cpu_dirty` fired (bucket collision or settled
+                                    // deferred copy), check `!pool_tex.needs_synchronize()`
+                                    // before running `binding_state()` / `synchronize_memory()`
+                                    // or counting a dirty miss.
+                                    if l15_reval_ok
+                                        && !inv_dirty
+                                        && !bl_need_check
+                                        && cpu_dirty
+                                        && cur_bgen_lo != 0
+                                    {
+                                        if let Some(pool_tex) = pool.get_cached_texture(texture_id)
+                                        {
+                                            if pool_tex.uid() == l15.tex_uid
+                                                && !pool_tex.is_disposed()
+                                            {
+                                                if !pool_tex.needs_synchronize() {
+                                                    l15_was_reval = true;
+                                                    l15.set_has_copy_links(
+                                                        pool_tex.has_copy_links_fast(),
+                                                    );
+                                                    l15.bucket_dirty_gen_lo = cur_bgen_lo;
+                                                    if blacklist_scale
+                                                        && !l15.already_blacklisted()
+                                                        && defer_blacklist
+                                                        && !blacklist_or_defer(
+                                                            pool_tex,
+                                                            true,
+                                                            deferred_blacklist,
+                                                        )
+                                                    {
+                                                        l15.set_already_blacklisted();
+                                                    }
+                                                    if l15.touch_seq != cur_seq {
+                                                        l15.touch_seq = cur_seq;
+                                                        pool_tex.touch_used_seq(cur_seq);
+                                                    }
+                                                    if l15.touch_frame_lo != cur_frame_u16 {
+                                                        l15.touch_frame_lo = cur_frame_u16;
+                                                        pool_tex.touch_used_frame(cur_frame);
+                                                    }
+                                                    l15_touched_pool_tex = true;
+                                                    cpu_dirty = false;
+                                                }
+                                            } else {
+                                                l15_reval_ok = false;
+                                            }
+                                        } else {
+                                            l15_reval_ok = false;
+                                        }
+                                    }
                                     if l15_reval_ok && (inv_dirty || cpu_dirty || bl_need_check) {
                                         l15_was_reval = true;
-                                        if diag {
-                                            if inv_dirty {
-                                                CTEX_TEX_SINGLE_L15_MISS_INV
-                                                    .fetch_add(1, AtomicOrdering::Relaxed);
-                                            }
-                                            if cpu_dirty {
-                                                CTEX_TEX_SINGLE_L15_MISS_DIRTY
-                                                    .fetch_add(1, AtomicOrdering::Relaxed);
-                                            }
+                                        if diag && inv_dirty {
+                                            CTEX_TEX_SINGLE_L15_MISS_INV
+                                                .fetch_add(1, AtomicOrdering::Relaxed);
                                         }
                                         if let Some(pool_tex) = pool.get_cached_texture(texture_id)
                                         {
@@ -21450,30 +21708,50 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                                         l15.scale_factor = cur_scale;
                                                         l15.tex_inv_gen_lo = cur_inv_bgen_lo;
                                                         if cpu_dirty {
-                                                            let t_sync =
-                                                                diag.then(std::time::Instant::now);
-                                                            let bg_before =
-                                                                super::texture::bucket_dirty_gen(
-                                                                    usize::from(l15_bucket),
+                                                            if pool_tex.needs_synchronize()
+                                                                || cur_bgen_lo == 0
+                                                            {
+                                                                if diag {
+                                                                    CTEX_TEX_SINGLE_L15_MISS_DIRTY
+                                                                        .fetch_add(
+                                                                            1,
+                                                                            AtomicOrdering::Relaxed,
+                                                                        );
+                                                                }
+                                                                let t_sync = diag
+                                                                    .then(std::time::Instant::now);
+                                                                let bg_before =
+                                                                    super::texture::bucket_dirty_gen(
+                                                                        usize::from(l15_bucket),
+                                                                    );
+                                                                pool_tex.synchronize_memory();
+                                                                l15.set_has_copy_links(
+                                                                    pool_tex.has_copy_links_fast(),
                                                                 );
-                                                            pool_tex.synchronize_memory();
-                                                            l15.set_has_copy_links(
-                                                                pool_tex.has_copy_links_fast(),
-                                                            );
-                                                            l15.bucket_dirty_gen_lo =
-                                                                if pool_tex.needs_synchronize() {
-                                                                    0
-                                                                } else {
-                                                                    bg_before as u32
-                                                                };
-                                                            if let Some(t0) = t_sync {
-                                                                CTEX_TEX_SINGLE_SYNC_NS.fetch_add(
-                                                                    u64::try_from(
-                                                                        t0.elapsed().as_nanos(),
-                                                                    )
-                                                                    .unwrap_or(u64::MAX),
-                                                                    AtomicOrdering::Relaxed,
+                                                                l15.bucket_dirty_gen_lo =
+                                                                    if pool_tex.needs_synchronize()
+                                                                    {
+                                                                        0
+                                                                    } else {
+                                                                        bg_before as u32
+                                                                    };
+                                                                if let Some(t0) = t_sync {
+                                                                    CTEX_TEX_SINGLE_SYNC_NS
+                                                                        .fetch_add(
+                                                                            u64::try_from(
+                                                                                t0.elapsed()
+                                                                                    .as_nanos(),
+                                                                            )
+                                                                            .unwrap_or(u64::MAX),
+                                                                            AtomicOrdering::Relaxed,
+                                                                        );
+                                                                }
+                                                            } else {
+                                                                l15.set_has_copy_links(
+                                                                    pool_tex.has_copy_links_fast(),
                                                                 );
+                                                                l15.bucket_dirty_gen_lo =
+                                                                    cur_bgen_lo;
                                                             }
                                                         }
                                                         if blacklist_scale
@@ -25725,9 +26003,11 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                 && entry.texture_pool_seq != i32::MIN;
                             let mut patched_via_delta = false;
                             if can_delta {
-                                let _ = pool.scan_populated_direct_ref(
+                                let _ = pool.scan_populated_direct_ref_presynced(
                                     elem_count,
                                     super::texture_pool::direct_wanted_mask_for_array(info.target),
+                                    cur_pool_barrier_gen,
+                                    cur_remap_gen,
                                     memory_manager,
                                     texture_cache,
                                 );
@@ -25899,11 +26179,13 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                 let need_store_unchanged =
                                     is_store && entry.last_store_seq != cur_seq;
                                 if is_direct {
-                                    let populated = pool.scan_populated_direct_ref(
+                                    let populated = pool.scan_populated_direct_ref_presynced(
                                         elem_count,
                                         super::texture_pool::direct_wanted_mask_for_array(
                                             info.target,
                                         ),
+                                        cur_pool_barrier_gen,
+                                        cur_remap_gen,
                                         memory_manager,
                                         texture_cache,
                                     );
@@ -27755,13 +28037,54 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                     let cur_bgen_lo = super::texture::bucket_dirty_gen(usize::from(
                                         l15.dirty_bucket,
                                     )) as u32;
-                                    let cpu_dirty = l15.bucket_dirty_gen_lo == 0
+                                    let mut cpu_dirty = l15.bucket_dirty_gen_lo == 0
                                         || l15.bucket_dirty_gen_lo != cur_bgen_lo;
                                     let bl_need_check = blacklist_scale
                                         && !defer_blacklist
                                         && (!l15.already_blacklisted()
                                             || (l15.scale_factor - 1.0).abs() > f32::EPSILON);
-                                    if inv_dirty || cpu_dirty || bl_need_check {
+                                    if !inv_dirty && !bl_need_check && cpu_dirty && cur_bgen_lo != 0
+                                    {
+                                        if let Some(pool_tex) = pool.get_cached_texture(texture_id)
+                                        {
+                                            if pool_tex.uid() == l15.tex_uid
+                                                && !pool_tex.is_disposed()
+                                            {
+                                                if !pool_tex.needs_synchronize() {
+                                                    l15.set_has_copy_links(
+                                                        pool_tex.has_copy_links_fast(),
+                                                    );
+                                                    l15.bucket_dirty_gen_lo = cur_bgen_lo;
+                                                    if blacklist_scale
+                                                        && !l15.already_blacklisted()
+                                                        && defer_blacklist
+                                                        && !blacklist_or_defer(
+                                                            pool_tex,
+                                                            true,
+                                                            deferred_blacklist,
+                                                        )
+                                                    {
+                                                        l15.set_already_blacklisted();
+                                                    }
+                                                    if l15.touch_seq != cur_seq {
+                                                        l15.touch_seq = cur_seq;
+                                                        pool_tex.touch_used_seq(cur_seq);
+                                                    }
+                                                    if l15.touch_frame_lo != cur_frame_u16 {
+                                                        l15.touch_frame_lo = cur_frame_u16;
+                                                        pool_tex.touch_used_frame(cur_frame);
+                                                    }
+                                                    l15_touched_pool_tex = true;
+                                                    cpu_dirty = false;
+                                                }
+                                            } else {
+                                                l15_reval_ok = false;
+                                            }
+                                        } else {
+                                            l15_reval_ok = false;
+                                        }
+                                    }
+                                    if l15_reval_ok && (inv_dirty || cpu_dirty || bl_need_check) {
                                         if let Some(pool_tex) = pool.get_cached_texture(texture_id)
                                         {
                                             if pool_tex.uid() == l15.tex_uid
@@ -27795,33 +28118,48 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                                         l15.scale_factor = cur_scale;
                                                         l15.tex_inv_gen_lo = cur_inv_bgen_lo;
                                                         if cpu_dirty {
-                                                            let t_sync = sample_img_diag
-                                                                .then(std::time::Instant::now);
-                                                            let bg_before =
-                                                                super::texture::bucket_dirty_gen(
-                                                                    usize::from(l15.dirty_bucket),
+                                                            if pool_tex.needs_synchronize()
+                                                                || cur_bgen_lo == 0
+                                                            {
+                                                                let t_sync = sample_img_diag
+                                                                    .then(std::time::Instant::now);
+                                                                let bg_before =
+                                                                    super::texture::bucket_dirty_gen(
+                                                                        usize::from(
+                                                                            l15.dirty_bucket,
+                                                                        ),
+                                                                    );
+                                                                pool_tex.synchronize_memory();
+                                                                l15.set_has_copy_links(
+                                                                    pool_tex.has_copy_links_fast(),
                                                                 );
-                                                            pool_tex.synchronize_memory();
-                                                            l15.set_has_copy_links(
-                                                                pool_tex.has_copy_links_fast(),
-                                                            );
-                                                            l15.bucket_dirty_gen_lo =
-                                                                if pool_tex.needs_synchronize() {
-                                                                    0
-                                                                } else {
-                                                                    bg_before as u32
-                                                                };
-                                                            if let Some(t0) = t_sync {
-                                                                CTEX_IMG_SINGLE_SYNC_NS.fetch_add(
-                                                                    u64::try_from(
-                                                                        t0.elapsed().as_nanos(),
-                                                                    )
-                                                                    .unwrap_or(u64::MAX)
-                                                                    .saturating_mul(
-                                                                        CTEX_SINGLE_DIAG_SAMPLE_SCALE,
-                                                                    ),
-                                                                    AtomicOrdering::Relaxed,
+                                                                l15.bucket_dirty_gen_lo =
+                                                                    if pool_tex.needs_synchronize()
+                                                                    {
+                                                                        0
+                                                                    } else {
+                                                                        bg_before as u32
+                                                                    };
+                                                                if let Some(t0) = t_sync {
+                                                                    CTEX_IMG_SINGLE_SYNC_NS
+                                                                        .fetch_add(
+                                                                            u64::try_from(
+                                                                                t0.elapsed()
+                                                                                    .as_nanos(),
+                                                                            )
+                                                                            .unwrap_or(u64::MAX)
+                                                                            .saturating_mul(
+                                                                                CTEX_SINGLE_DIAG_SAMPLE_SCALE,
+                                                                            ),
+                                                                            AtomicOrdering::Relaxed,
+                                                                        );
+                                                                }
+                                                            } else {
+                                                                l15.set_has_copy_links(
+                                                                    pool_tex.has_copy_links_fast(),
                                                                 );
+                                                                l15.bucket_dirty_gen_lo =
+                                                                    cur_bgen_lo;
                                                             }
                                                         }
                                                         if blacklist_scale
@@ -37920,7 +38258,10 @@ pub(crate) mod tests {
         let count_before_deact = mgr.settled_stages[5].ready_count;
         mgr.deactivate_binding_cache();
         assert_eq!(mgr.settled_stages[5].ready_count, count_before_deact);
-        assert_eq!(mgr.settled_stages[5].host_bound_ways, [0; 16]);
+        assert_eq!(
+            mgr.settled_stages[5].host_bound_ways,
+            [0; super::SETTLED_HOST_BOUND_WORDS]
+        );
 
         mgr.invalidate_binding_cache();
         assert_eq!(mgr.settled_stages[5].ready_count, 0);
@@ -42433,11 +42774,20 @@ pub(crate) mod tests {
     #[test]
     fn settled_caches_host_bound_words_mask_tracks_sparse_ways_exact() {
         use super::{
-            SETTLED_COMPUTE_SETS, SETTLED_IMG_COMPUTE_SETS, STAGE_COUNT, SettledImageStageCache,
-            SettledStageCache,
+            SETTLED_COMPUTE_SETS, SETTLED_HOST_BOUND_WORDS, SETTLED_IMG_COMPUTE_SETS, STAGE_COUNT,
+            SettledImageStageCache, SettledStageCache,
         };
 
-        let expected_mask = |ways: &[u64; 16]| -> u16 {
+        let expected_mask_tex = |ways: &[u64; SETTLED_HOST_BOUND_WORDS]| -> u32 {
+            let mut m = 0u32;
+            for (i, &w) in ways.iter().enumerate() {
+                if w != 0 {
+                    m |= 1u32 << i;
+                }
+            }
+            m
+        };
+        let expected_mask_img = |ways: &[u64; 16]| -> u16 {
             let mut m = 0u16;
             for (i, &w) in ways.iter().enumerate() {
                 if w != 0 {
@@ -42446,15 +42796,22 @@ pub(crate) mod tests {
             }
             m
         };
-        let sparse_ways: [(usize, u64); 4] =
+        let sparse_tex_ways: [(usize, u64); 5] = [
+            (3, 1u64),
+            (70, 1u64 << 1),
+            (515, 1u64),
+            (1020, 1u64 << 2),
+            (2044, 1u64 << 3),
+        ];
+        let sparse_img_ways: [(usize, u64); 4] =
             [(3, 1u64), (70, 1u64 << 1), (515, 1u64), (1020, 1u64 << 2)];
 
-        // 1) SettledStageCache
+        // 1) SettledStageCache (512 sets x 4 ways = 2048 compute ways -> 32 words)
         let mut tex_stages: [SettledStageCache<MockRenderer>; STAGE_COUNT] =
             std::array::from_fn(|_| SettledStageCache::new_set_assoc(SETTLED_COMPUTE_SETS));
         let mut any_stage_mask = 1u8;
         let mut stage_slot_mask = [0u64; STAGE_COUNT];
-        for &(w, smask) in &sparse_ways {
+        for &(w, smask) in &sparse_tex_ways {
             tex_stages[0].ways[w].host_bound = true;
             tex_stages[0].way_slot_masks[w] = smask;
             stage_slot_mask[0] |= smask;
@@ -42467,14 +42824,14 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 cache.host_bound_words_mask,
-                expected_mask(&cache.host_bound_ways)
+                expected_mask_tex(&cache.host_bound_ways)
             );
         }
         assert_eq!(
             tex_stages[0].host_bound_words_mask,
-            1u16 | (1u16 << 1) | (1u16 << 8) | (1u16 << 15)
+            1u32 | (1u32 << 1) | (1u32 << 8) | (1u32 << 15) | (1u32 << 31)
         );
-        // Clear slot 0 -> clears ways 3 (word 0) and 515 (word 8), leaves words 1 & 15.
+        // Clear slot 0 -> clears ways 3 (word 0) and 515 (word 8), leaves words 1, 15, 31.
         SettledStageCache::mark_host_unbound_mask(
             &mut tex_stages,
             1u8,
@@ -42484,22 +42841,26 @@ pub(crate) mod tests {
         );
         assert_eq!(
             tex_stages[0].host_bound_words_mask,
-            expected_mask(&tex_stages[0].host_bound_ways)
+            expected_mask_tex(&tex_stages[0].host_bound_ways)
         );
         assert_eq!(
             tex_stages[0].host_bound_words_mask,
-            (1u16 << 1) | (1u16 << 15)
+            (1u32 << 1) | (1u32 << 15) | (1u32 << 31)
         );
         assert!(!tex_stages[0].ways[3].host_bound);
         assert!(!tex_stages[0].ways[515].host_bound);
         assert!(tex_stages[0].ways[70].host_bound);
         assert!(tex_stages[0].ways[1020].host_bound);
+        assert!(tex_stages[0].ways[2044].host_bound);
 
         tex_stages[0].deactivate_way(70);
-        assert_eq!(tex_stages[0].host_bound_words_mask, 1u16 << 15);
         assert_eq!(
             tex_stages[0].host_bound_words_mask,
-            expected_mask(&tex_stages[0].host_bound_ways)
+            (1u32 << 15) | (1u32 << 31)
+        );
+        assert_eq!(
+            tex_stages[0].host_bound_words_mask,
+            expected_mask_tex(&tex_stages[0].host_bound_ways)
         );
 
         SettledStageCache::mark_host_unbound_all(
@@ -42509,17 +42870,18 @@ pub(crate) mod tests {
             &mut stage_slot_mask,
         );
         assert_eq!(tex_stages[0].host_bound_words_mask, 0);
-        assert_eq!(tex_stages[0].host_bound_ways, [0; 16]);
+        assert_eq!(tex_stages[0].host_bound_ways, [0; SETTLED_HOST_BOUND_WORDS]);
         assert!(!tex_stages[0].ways[1020].host_bound);
+        assert!(!tex_stages[0].ways[2044].host_bound);
 
-        // 2) SettledImageStageCache
+        // 2) SettledImageStageCache (256 sets x 4 ways = 1024 ways -> 16 words)
         let mut img_stages: [SettledImageStageCache<MockRenderer>; STAGE_COUNT] =
             std::array::from_fn(|_| {
                 SettledImageStageCache::new_set_assoc(SETTLED_IMG_COMPUTE_SETS)
             });
         let mut any_img_stage_mask = 1u8;
         let mut img_stage_slot_mask = [0u64; STAGE_COUNT];
-        for &(w, smask) in &sparse_ways {
+        for &(w, smask) in &sparse_img_ways {
             img_stages[0].ways[w].host_bound = true;
             img_stages[0].way_slot_masks[w] = smask;
             img_stage_slot_mask[0] |= smask;
@@ -42532,7 +42894,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 cache.host_bound_words_mask,
-                expected_mask(&cache.host_bound_ways)
+                expected_mask_img(&cache.host_bound_ways)
             );
         }
         SettledImageStageCache::mark_host_unbound_mask(
@@ -42548,7 +42910,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             img_stages[0].host_bound_words_mask,
-            expected_mask(&img_stages[0].host_bound_ways)
+            expected_mask_img(&img_stages[0].host_bound_ways)
         );
         SettledImageStageCache::reset_all(
             &mut img_stages,
@@ -42623,5 +42985,209 @@ pub(crate) mod tests {
             slot.should_stay_direct(11),
             "different packed handle must stay direct"
         );
+    }
+
+    #[test]
+    fn wave_21_63_settled_prev_active_way_compute_512_sets_and_fast_rebind_skip() {
+        use crate::engine::types::SamplerIndex;
+
+        // Hard geometry invariants: compute raised to 512 sets (2048 ways)
+        // while graphics settled max ways & L1.5 layouts stay untouched.
+        const { assert!(super::SETTLED_COMPUTE_SETS == 512) };
+        const { assert!(super::SETTLED_COMPUTE_MAX_WAYS == 2048) };
+        const { assert!(super::SETTLED_MAX_TOTAL_WAYS == 1024) };
+        const { assert!(super::SETTLED_IMG_MAX_TOTAL_WAYS == 1024) };
+        const { assert!(super::L15_TEX_CACHE_SETS == 4096) };
+        const { assert!(super::L15_IMG_CACHE_SETS == 512) };
+        const { assert!(std::mem::size_of::<super::L15ImgEntry>() == 64) };
+
+        // `settled_assoc_set` must address the upper half (`256..512`) of the
+        // 512-set compute table.
+        let compute_mask = super::SETTLED_COMPUTE_SETS - 1;
+        let mut saw_upper_compute = false;
+        for h in 1..=1024u64 {
+            let set = super::settled_assoc_set(0xFEED_FACE_CAFE_BABE, h, compute_mask);
+            assert!(set < super::SETTLED_COMPUTE_SETS);
+            if set >= 256 {
+                saw_upper_compute = true;
+            }
+        }
+        assert!(
+            saw_upper_compute,
+            "settled_assoc_set must reach sets 256..512 for SETTLED_COMPUTE_SETS == 512"
+        );
+
+        // 1) Alternating A/B material draws hit `prev_active_way` directly ahead
+        //    of `hash_i32_slice` + 4-way set probe and swap active/prev_active.
+        let mut fx = RecordingFx::new();
+        fx.write_texture(1, 1);
+        fx.write_texture(2, 2);
+        fx.write_sampler(1, 0);
+
+        let mut mgr = TextureBindingsManager::<bind_recording::RecordingRenderer>::new();
+        mgr.set_texture_pool(RecordingFx::VA_BASE + 0x1000, 15);
+        mgr.set_sampler_pool(
+            RecordingFx::VA_BASE + 0x2000,
+            7,
+            SamplerIndex::Independently,
+        );
+        mgr.set_texture_bindings(5, vec![single_tex_binding(0)]);
+
+        struct StaticStamped(i32, (u64, u64));
+        impl super::CbufWordReader for StaticStamped {
+            fn read_word(&self, _stage: usize, _slot: i32, _off: i32) -> i32 {
+                self.0
+            }
+            fn bindings_stamp(&self) -> Option<(u64, u64)> {
+                Some(self.1)
+            }
+        }
+
+        let ha = (1 << 20) | 1;
+        let hb = (1 << 20) | 2;
+        for _ in 0..2 {
+            let (c, _) = fx.commit_reader(&mut mgr, StaticStamped(ha, (1, 1)));
+            assert_eq!(c.bound, 1);
+        }
+        let way_a = mgr.settled_stages[5].active_way;
+        assert_ne!(way_a, super::SETTLED_WAY_NONE);
+
+        for _ in 0..2 {
+            let (c, _) = fx.commit_reader(&mut mgr, StaticStamped(hb, (2, 1)));
+            assert_eq!(c.bound, 1);
+        }
+        let way_b = mgr.settled_stages[5].active_way;
+        assert_ne!(way_b, super::SETTLED_WAY_NONE);
+        assert_ne!(way_a, way_b);
+        assert_eq!(mgr.settled_stages[5].prev_active_way, way_a);
+
+        // Corrupt `way_handle_hashes[way_a]` so ONLY the 2nd-MRU (`prev_active_way`)
+        // check can match material A (the 4-way set probe would miss).
+        let saved_hh_a = mgr.settled_stages[5].way_handle_hashes[usize::from(way_a)];
+        mgr.settled_stages[5].way_handle_hashes[usize::from(way_a)] = 0;
+        let (c, ops) = fx.commit_reader(&mut mgr, StaticStamped(ha, (1, 1)));
+        assert_eq!(c.bound, 1);
+        assert_eq!(ops.len(), 1);
+        assert_eq!(
+            mgr.settled_stages[5].active_way, way_a,
+            "material A must hit via prev_active_way ahead of 4-way set probe"
+        );
+        assert_eq!(mgr.settled_stages[5].prev_active_way, way_b);
+        mgr.settled_stages[5].way_handle_hashes[usize::from(way_a)] = saved_hh_a;
+
+        // Switching back to B swaps active_way / prev_active_way cleanly again.
+        let (c, ops) = fx.commit_reader(&mut mgr, StaticStamped(hb, (2, 1)));
+        assert_eq!(c.bound, 1);
+        assert_eq!(ops.len(), 1);
+        assert_eq!(mgr.settled_stages[5].active_way, way_b);
+        assert_eq!(mgr.settled_stages[5].prev_active_way, way_a);
+
+        // 2) `try_skip_fast_rebind_cbuf_refresh` skips refresh for multi-CB stages
+        //    when `prev.ubo_fdg == cur_raw_ubo_fdg` & static CB slot gens match,
+        //    and upholds `all_dram_cb_slots_dynamic` on mixed `[StaticCB, DynamicCB]`.
+        struct GenReader([u64; 2]);
+        impl super::CbufWordReader for GenReader {
+            fn read_word(&self, _stage: usize, _slot: i32, _off: i32) -> i32 {
+                0
+            }
+            fn cb_slot_generation(&self, _stage: usize, cbuf_slot: i32) -> Option<u64> {
+                match cbuf_slot {
+                    0 => Some(self.0[0]),
+                    1 => Some(self.0[1]),
+                    _ => None,
+                }
+            }
+        }
+
+        let mut cache =
+            super::SettledStageCache::<MockRenderer>::new_set_assoc(super::SETTLED_COMPUTE_SETS);
+        assert_eq!(cache.ways.len(), 2048);
+        cache.active_way = 0;
+        cache.ways[0].cb_slots = [0, 1, i32::MIN, i32::MIN];
+        cache.ways[0].cb_slot_gens = [10, 20, u64::MAX, u64::MAX];
+        cache.ways[0].handle_ubo_cb_mask = 0b01; // static slot 0 tracked, slot 1 dynamic
+        cache.ways[0].handle_ubo_uid_bloom = 1u64 << 3;
+        cache.ways[0].handle_ubo_removal_gen = 7;
+        cache.cb_slot_dynamic_streak[0] = 0; // slot 0 = static
+        cache.cb_slot_dynamic_streak[1] = 2; // slot 1 = dynamic
+
+        let mut src = super::StageTexturesSource {
+            bindings_hash: 1,
+            spec_ptr: 0,
+            texture_pool: (0x1000, 1, 1),
+            texture_pool_maximum_id: 15,
+            sampler_pool: (0x2000, 1, 1),
+            sampler_pool_maximum_id: 7,
+            pool_barrier_gen: 0,
+            sampler_via_header: false,
+            texture_buffer_index: 0,
+            cbuf_bindings: (1, 0),
+            sequence_number: 1,
+            cpu_write_gen: 0,
+            ubo_fdg: 42,
+            tbo_fdg: 0,
+            buf_force_dirty_gen: 0,
+            remap_gen: 0,
+            inv_gen: 1,
+            dirty_gen: 1,
+            frame: 1,
+            render_target_scale: 0,
+        };
+        cache.ways[0].source = Some(src);
+        src.cbuf_bindings = (2, 0);
+
+        // Unchanged static slot 0 gen + matching ubo_fdg -> skips refresh!
+        assert!(cache.try_skip_fast_rebind_cbuf_refresh(
+            0,
+            Some(src),
+            true,
+            42,
+            &GenReader([10, 21]),
+            7,
+        ));
+        assert_eq!(cache.ways[0].source.expect("updated").cbuf_bindings.0, 2);
+
+        // Static slot 0 gen changed -> must NOT skip refresh.
+        assert!(!cache.try_skip_fast_rebind_cbuf_refresh(
+            0,
+            Some(src),
+            true,
+            42,
+            &GenReader([11, 21]),
+            7,
+        ));
+
+        // `ubo_fdg` changed -> must NOT skip refresh.
+        assert!(!cache.try_skip_fast_rebind_cbuf_refresh(
+            0,
+            Some(src),
+            true,
+            43,
+            &GenReader([10, 21]),
+            7,
+        ));
+
+        // Mixed `[StaticCB=0, DynamicCB=1]` with untracked mask (`0`, `u64::MAX`)
+        // must NOT skip while slot 0 is static (`all_dram_cb_slots_dynamic == false`),
+        // and MAY skip only once all DRAM slots are proven dynamic.
+        cache.ways[0].handle_ubo_cb_mask = 0;
+        cache.ways[0].handle_ubo_uid_bloom = u64::MAX;
+        assert!(!cache.try_skip_fast_rebind_cbuf_refresh(
+            0,
+            Some(src),
+            true,
+            42,
+            &GenReader([10, 22]),
+            7,
+        ));
+        cache.cb_slot_dynamic_streak[0] = 2;
+        assert!(cache.try_skip_fast_rebind_cbuf_refresh(
+            0,
+            Some(src),
+            true,
+            42,
+            &GenReader([10, 22]),
+            7,
+        ));
     }
 }

@@ -13,6 +13,8 @@ pub const PRIMITIVE_ID: u32 = 0x060;
 pub const LAYER: u32 = 0x064;
 /// Viewport index selector.
 pub const VIEWPORT_INDEX: u32 = 0x068;
+/// Point size output.
+pub const POINT_SIZE: u32 = 0x06c;
 
 /// Position.x output.
 pub const POSITION_X: u32 = 0x070;

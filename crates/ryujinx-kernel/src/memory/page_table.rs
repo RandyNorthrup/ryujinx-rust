@@ -1565,6 +1565,23 @@ impl KPageTableInner {
         }
 
         let page_list = allocate(total_unmapped_pages).map_err(|err| (err, None))?;
+        if inline_len == 1 && overflow_spans.is_empty() {
+            let (va, chunk_pages) = inline_spans[0];
+            if let Err(err) =
+                self.backend
+                    .map_fresh_pages(va, &page_list, KMemoryPermission::READ_AND_WRITE)
+            {
+                return Err((err, Some(page_list)));
+            }
+            self.block_manager.set_block_state(
+                va,
+                chunk_pages,
+                KMemoryPermission::READ_AND_WRITE,
+                MemoryState::HEAP,
+                MemoryAttribute::NONE,
+            );
+            return Ok(total_unmapped_pages);
+        }
         let mut cursor = PageListCursor::new(&page_list);
         let all_spans = inline_spans[..inline_len]
             .iter()

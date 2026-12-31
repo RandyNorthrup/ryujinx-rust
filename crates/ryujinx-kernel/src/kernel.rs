@@ -2580,6 +2580,76 @@ impl KernelContext {
         self.update_priority_inheritance(start_tid, prepend_tid);
     }
 
+    /// Computes `tid`'s effective dynamic priority across `base_prio`, any
+    /// kernel-owned `held_contended_mutexes`, and all sharded mutex waiters
+    /// currently held by `tid`.
+    fn compute_effective_priority(&self, tid: ThreadId, base_prio: usize) -> usize {
+        let mut highest = base_prio;
+        if let Some(thread) = self.threads.get(&tid) {
+            if !thread.held_contended_mutexes.is_empty() {
+                for addr in thread.held_contended_mutexes.iter() {
+                    if let Some(lock) = self.mutex_locks.get(&addr) {
+                        for &waiter in lock.waiters.iter() {
+                            if let Some(wp) = self.threads.get(&waiter).map(|w| w.priority) {
+                                if wp < highest {
+                                    highest = wp;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.sync_table.for_each_held_waiter(tid, |waiter| {
+            if let Some(wp) = self.threads.get(&waiter).map(|w| w.priority) {
+                if wp < highest {
+                    highest = wp;
+                }
+            }
+        });
+        highest
+    }
+
+    /// Updates `tid`'s dynamic priority in the thread table, scheduler queues,
+    /// low-priority accounting, and lock-free [`SyncTable`] priority mirror.
+    fn apply_thread_priority_change(
+        &mut self,
+        tid: ThreadId,
+        old_prio: usize,
+        highest: usize,
+        prepend_tid: Option<ThreadId>,
+    ) {
+        let Some((base_prio, is_pinned, runnable, terminated, core, valid, mask)) =
+            self.threads.get(&tid).map(|t| {
+                (
+                    t.base_priority,
+                    t.is_pinned,
+                    t.is_runnable(),
+                    t.terminated,
+                    t.active_core,
+                    t.active_core_valid,
+                    t.affinity_mask,
+                )
+            })
+        else {
+            return;
+        };
+        if runnable {
+            self.dequeue_thread_from_scheduler(tid, old_prio, core, valid, mask);
+        }
+        if let Some(thread) = self.threads.get_mut(&tid) {
+            thread.priority = highest;
+        }
+        if !terminated {
+            self.adjust_low_prio_count(old_prio, highest);
+        }
+        self.sync_table
+            .sync_thread_priority(tid, highest, base_prio, is_pinned);
+        if runnable {
+            self.enqueue_thread_in_scheduler(tid, prepend_tid == Some(tid));
+        }
+    }
+
     /// Recompute dynamic priority for `start_tid` and any upstream mutex owners
     /// it blocks on (Horizon OS mutex priority inheritance, mirroring C#
     /// `KThread.UpdatePriorityInheritance`) in O(deg) using per-thread
@@ -2590,61 +2660,48 @@ impl KernelContext {
             let Some(tid) = current else {
                 break;
             };
-            let Some((base_prio, old_prio, is_pinned, runnable, terminated, core, valid, mask)) =
-                self.threads.get(&tid).map(|t| {
-                    (
-                        t.base_priority,
-                        t.priority,
-                        t.is_pinned,
-                        t.is_runnable(),
-                        t.terminated,
-                        t.active_core,
-                        t.active_core_valid,
-                        t.affinity_mask,
-                    )
-                })
+            let Some((base_prio, initial_prio, runnable)) = self
+                .threads
+                .get(&tid)
+                .map(|t| (t.base_priority, t.priority, t.is_runnable()))
             else {
                 break;
             };
-            let mut highest = base_prio;
-            if let Some(thread) = self.threads.get(&tid) {
-                if !thread.held_contended_mutexes.is_empty() {
-                    for addr in thread.held_contended_mutexes.iter() {
-                        if let Some(lock) = self.mutex_locks.get(&addr) {
-                            for &waiter in lock.waiters.iter() {
-                                if let Some(wp) = self.threads.get(&waiter).map(|w| w.priority) {
-                                    if wp < highest {
-                                        highest = wp;
-                                    }
-                                }
-                            }
-                        }
+            let mut old_prio = initial_prio;
+            let mut highest = self.compute_effective_priority(tid, base_prio);
+            if highest != old_prio {
+                self.apply_thread_priority_change(tid, old_prio, highest, prepend_tid);
+                old_prio = highest;
+            }
+            // Dekker barrier paired with `SyncTable`'s shard-only waiter
+            // removals (`pop_mutex_handoff`, `assign_mutex_pi_owner`,
+            // `timeout_mutex_in_shard`): each removal clears `tid`'s held
+            // waiters (`inline_ctrl` / `overflow_count`) before `fence(SeqCst)`
+            // and then calls `may_be_pi_boosted(tid)` (`priority`/`base_priority`
+            // `SeqCst` loads). Whenever `tid` remains PI-boosted (`highest <
+            // base_prio`), `sync_thread_priority` has already published the
+            // boosted pair; executing `fence(SeqCst)` and re-scanning
+            // `for_each_held_waiter(tid)` ensures that either the unlock
+            // observes `may_be_pi_boosted(tid) == true` and schedules a kernel
+            // deboost, or we observe the removal here and drop the stale boost
+            // immediately.
+            if highest < base_prio {
+                for _ in 0..4 {
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                    let recheck = self.compute_effective_priority(tid, base_prio);
+                    if recheck == highest {
+                        break;
+                    }
+                    self.apply_thread_priority_change(tid, old_prio, recheck, prepend_tid);
+                    old_prio = recheck;
+                    highest = recheck;
+                    if highest >= base_prio {
+                        break;
                     }
                 }
             }
-            self.sync_table.for_each_held_waiter(tid, |waiter| {
-                if let Some(wp) = self.threads.get(&waiter).map(|w| w.priority) {
-                    if wp < highest {
-                        highest = wp;
-                    }
-                }
-            });
-            if highest == old_prio {
+            if highest == initial_prio {
                 break;
-            }
-            if runnable {
-                self.dequeue_thread_from_scheduler(tid, old_prio, core, valid, mask);
-            }
-            if let Some(thread) = self.threads.get_mut(&tid) {
-                thread.priority = highest;
-            }
-            if !terminated {
-                self.adjust_low_prio_count(old_prio, highest);
-            }
-            self.sync_table
-                .sync_thread_priority(tid, highest, base_prio, is_pinned);
-            if runnable {
-                self.enqueue_thread_in_scheduler(tid, prepend_tid == Some(tid));
             }
             // A runnable thread cannot be blocked in any mutex waiter queue.
             if runnable {

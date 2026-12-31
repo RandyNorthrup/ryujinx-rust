@@ -95,19 +95,35 @@ impl KMemoryBlockManager {
     }
 
     /// Splits the block covering `address` so a block boundary falls on `address`.
+    ///
+    /// Mutates the existing left half's `pages_count` in place and inserts only
+    /// the right half (1 `BTreeMap::insert` instead of `remove` + `2x insert`).
     fn split_at_address(&mut self, address: u64) {
         if address <= self.addr_space_start || address >= self.addr_space_end {
             return;
         }
-        let Some((&key, block)) = self.blocks.range(..=address).next_back() else {
-            return;
+        let right = {
+            let Some((&key, block)) = self.blocks.range_mut(..=address).next_back() else {
+                return;
+            };
+            if key >= address || address >= block.end_address() {
+                return;
+            }
+            let left_pages = (address - block.base_address) / PAGE_SIZE;
+            let right_pages = block.pages_count - left_pages;
+            block.pages_count = left_pages;
+            KMemoryBlock {
+                base_address: address,
+                pages_count: right_pages,
+                state: block.state,
+                permission: block.permission,
+                attribute: block.attribute,
+                source_permission: block.source_permission,
+                ipc_ref_count: block.ipc_ref_count,
+                device_ref_count: block.device_ref_count,
+            }
         };
-        if key < address && address < block.end_address() {
-            let mut right = self.blocks.remove(&key).expect("block exists");
-            let left = right.split_right_at_address(address);
-            self.blocks.insert(left.base_address, left);
-            self.blocks.insert(right.base_address, right);
-        }
+        self.blocks.insert(right.base_address, right);
     }
 
     /// Applies `mutate` to every block in `[base_address, base_address + pages)`,
@@ -357,5 +373,42 @@ mod tests {
         assert_eq!(mgr.block_count(), 2);
         assert_eq!(mgr.find_block(0).unwrap().pages_count, 40_000);
         assert!(mgr.is_consistent());
+    }
+
+    #[test]
+    fn split_at_address_in_place_preserves_metadata_and_boundaries() {
+        let mut mgr = KMemoryBlockManager::new(START, END);
+        mgr.insert_block_with(0x2000, 6, |block| {
+            block.set_state(
+                KMemoryPermission::READ_AND_WRITE,
+                MemoryState::NORMAL,
+                MemoryAttribute::DEVICE_MAPPED,
+            );
+            block.set_ipc_mapping_permission(KMemoryPermission::READ);
+            block.device_ref_count = 3;
+        });
+        assert_eq!(mgr.block_count(), 3);
+
+        // Splitting at address-space bounds or an existing block boundary is a no-op.
+        mgr.split_at_address(START);
+        mgr.split_at_address(END);
+        mgr.split_at_address(0x2000);
+        mgr.split_at_address(0x8000);
+        assert_eq!(mgr.block_count(), 3);
+
+        // Split strictly inside `[0x2000, 0x8000)` at `0x4000` (2 left + 4 right pages).
+        let mut expected_right = mgr.find_block(0x2000).unwrap().clone();
+        let expected_left = expected_right.split_right_at_address(0x4000);
+
+        mgr.split_at_address(0x4000);
+        assert_eq!(mgr.block_count(), 4);
+        assert!(mgr.is_consistent());
+
+        let left = mgr.find_block(0x2000).unwrap();
+        let right = mgr.find_block(0x4000).unwrap();
+        assert_eq!(*left, expected_left);
+        assert_eq!(*right, expected_right);
+        assert_eq!(mgr.find_block(0x3FFF), Some(left));
+        assert_eq!(mgr.find_block(0x7FFF), Some(right));
     }
 }
