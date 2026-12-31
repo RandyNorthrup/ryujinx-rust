@@ -19440,8 +19440,10 @@ pub(crate) mod tests {
 
     #[test]
     fn bda_parallel_copy_and_hash_uploads_active_volatile_and_partial_tail() {
-        // 100 full 4 KiB pages (>= BDA_PREHASH_MIN_PAGES = 96) + 2 KiB trailing partial page.
-        let size = 100 * PAGE_SIZE + 0x800;
+        // `>= BDA_PREHASH_SMALL_HOST_MIN_PAGES` full 4 KiB pages + 2 KiB trailing partial page
+        // so parallel `BdaHashPool` execution runs even on <=4-thread CI hosts.
+        let pages = BDA_PREHASH_SMALL_HOST_MIN_PAGES as u64 + 4;
+        let size = pages * PAGE_SIZE + 0x800;
         let f = HashedFixture::new(size, 8);
         let queue = f.expose();
         // Mark `volatile_changes_likely = true` AFTER `expose()` so `sync_tracked_batch`
@@ -19453,14 +19455,14 @@ pub(crate) mod tests {
         f.phys.write_untracked(0x1000 + 4 * PAGE_SIZE, &[0xA2; 64]);
         f.phys.write_untracked(0x1000 + 97 * PAGE_SIZE, &[0xB7; 64]);
         f.phys
-            .write_untracked(0x1000 + 100 * PAGE_SIZE + 16, &[0xCC; 32]);
+            .write_untracked(0x1000 + pages * PAGE_SIZE + 16, &[0xCC; 32]);
 
         f.next_sequence();
         f.search(&queue);
         assert_eq!(f.host_data((3 * PAGE_SIZE) as i32, 64), [0xA1; 64]);
         assert_eq!(f.host_data((4 * PAGE_SIZE) as i32, 64), [0xA2; 64]);
         assert_eq!(f.host_data((97 * PAGE_SIZE) as i32, 64), [0xB7; 64]);
-        assert_eq!(f.host_data((100 * PAGE_SIZE + 16) as i32, 32), [0xCC; 32]);
+        assert_eq!(f.host_data((pages * PAGE_SIZE + 16) as i32, 32), [0xCC; 32]);
 
         // Subsequent search with no writes uploads 0 bytes (stored hashes match!).
         f.next_sequence();
@@ -19473,7 +19475,7 @@ pub(crate) mod tests {
         // `set_buffer_data_batch_cpu_sync_owned` and recycles the same
         // `Arc<Vec<u8>>` allocation across consecutive searches once
         // `Arc::strong_count == 1`.
-        let size = 100 * PAGE_SIZE;
+        let size = (BDA_PREHASH_SMALL_HOST_MIN_PAGES as u64 + 4) * PAGE_SIZE;
         let f = HashedFixture::new(size, 8);
         let queue = f.expose();
         f.buf.volatile_changes_likely.store(true, Ordering::Relaxed);
@@ -20776,7 +20778,7 @@ pub(crate) mod tests {
 
     #[test]
     fn prehash_batch_skips_guest_stale_and_oversized_non_volatile_runs() {
-        let size = 100 * PAGE_SIZE;
+        let size = (BDA_PREHASH_SMALL_HOST_MIN_PAGES as u64 + 4) * PAGE_SIZE;
         let f = HashedFixture::new(size, 8);
         let _queue = f.expose();
         f.buf.volatile_changes_likely.store(true, Ordering::Relaxed);
@@ -23622,11 +23624,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn external_flush_guest_read_completed_hit_avoids_sibling_inflight_stall() {
+    fn external_flush_guest_read_flushes_sibling_ranges_before_lifting_page_protection() {
         // Case 1: Slot A (`0x1000..0x1040`) completed at sync 1, Slot B (`0x1100..0x1140`)
-        // still in flight at sync 2 on the same 4 KiB page. A guest read hitting Slot A
-        // through `external_flush` drains Slot A with ZERO GPU waits while leaving Slot B
-        // modified and registering a sync action to re-arm Slot B.
+        // still in flight at sync 2 on the same 4 KiB page. On the normal page-fault path
+        // (`external_flush`), `MemoryTracking::virtual_memory_event` lifts protection for
+        // the entire 4 KiB page on return, so sibling Slot B MUST be flushed as well rather
+        // than left stale on an unprotected page (exact-range zero-wait draining lives in
+        // `subpage_drain_hit_read_unlocked`, which keeps `PROT_NONE` armed).
         let f = DeviceBackedFixture::new(0x4000);
         // Advance past sync 0 so GPU writes land at sync 1 and sync 2.
         f.ctx.run_sync_actions();
@@ -23641,19 +23645,13 @@ pub(crate) mod tests {
         assert_eq!(f.guest_read(), 0x42);
         assert_eq!(
             f.waits(),
-            waits_before,
-            "guest read of completed Slot A must NOT stall on sibling Slot B's in-flight sync"
+            waits_before + 1,
+            "normal page-fault external_flush must wait and flush sibling Slot B before page protection lifts"
         );
-        assert_eq!(f.buf.last_external_flush_sync.load(Ordering::Acquire), 1);
+        assert_eq!(f.buf.last_external_flush_sync.load(Ordering::Acquire), 2);
         assert!(!f.buf.is_modified(0x1000, 0x40));
-        assert!(
-            f.buf.is_modified(0x1100, 0x40),
-            "sibling Slot B must stay modified in BufferModifiedRangeList"
-        );
-        assert!(
-            f.buf.sync_action_registered.load(Ordering::Acquire),
-            "sync action must remain registered to re-arm sibling Slot B"
-        );
+        assert!(!f.buf.is_modified(0x1100, 0x40));
+        assert_eq!(f.guest(0x1100, 0x40), [0x99; 0x40]);
 
         // Case 2: Slot A at sync 1 is NOT yet completed (`current_sync == 0`), while
         // sibling Slot B is at sync 2. A waiting guest read coalesces the full 4 KiB

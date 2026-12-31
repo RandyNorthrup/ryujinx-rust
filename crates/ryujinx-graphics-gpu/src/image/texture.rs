@@ -3711,7 +3711,6 @@ impl<R: Renderer> Texture<R> {
             if discard_contents {
                 self.set_current_data(&mut state, None);
                 self.set_last_written_format(&mut state, None);
-                state.has_data = false;
             } else {
                 old_host.copy_to(&new_host, 0, 0);
             }

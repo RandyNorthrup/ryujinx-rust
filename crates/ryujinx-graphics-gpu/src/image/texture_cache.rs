@@ -8296,7 +8296,7 @@ mod tests {
             ryujinx_common::configuration::DirtyHacks::default(),
         ));
         ctx.set_gpu_thread();
-        let pm = Arc::new(make_test_physical_memory(0x10_0000));
+        let pm = Arc::new(make_test_physical_memory(0x80_0000));
         let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
 
         let make_rt = |cache: &mut TextureCache<SysramMockRenderer>,
@@ -8314,7 +8314,7 @@ mod tests {
                 Arc::clone(&pm),
                 tex_info,
                 SizeInfo::new_linear(size_bytes as i32),
-                MultiRange::single(address, 0x1000),
+                MultiRange::single(address, size_bytes),
                 scale_mode,
             );
             tex.create_default_host_texture();
@@ -8325,7 +8325,7 @@ mod tests {
 
         // 1. Superseded scaled `db=1` RGBA16F RT with live pool owner (2 MiB at 1x -> 8 MiB at 2x).
         let rgba16f = FormatInfo::new(Format::R16G16B16A16Float, 1, 1, 8, 4);
-        let superseded_rt = make_rt(&mut cache, 0x1000, rgba16f, TextureScaleMode::Eligible);
+        let superseded_rt = make_rt(&mut cache, 0x00_0000, rgba16f, TextureScaleMode::Eligible);
         superseded_rt.set_scale(2.0);
         assert_eq!(superseded_rt.scale_factor(), 2.0);
         assert_eq!(superseded_rt.vram_accounting_size(), 8 * MIB);
@@ -8336,13 +8336,13 @@ mod tests {
         superseded_rt.touch_used_frame(0);
         cache.track_pooled(&superseded_rt);
 
-        let newer_at_1000 = make_rt(&mut cache, 0x1000, rgba16f, TextureScaleMode::Undesired);
+        let newer_at_1000 = make_rt(&mut cache, 0x00_0000, rgba16f, TextureScaleMode::Undesired);
         newer_at_1000.signal_modified();
         cache.lift(&newer_at_1000);
 
         // 2. Cold live `db=1` D32Float RT (1 MiB) with sentinel pixel payload.
         let d32f = FormatInfo::new(Format::D32Float, 1, 1, 4, 1);
-        let cold_depth_rt = make_rt(&mut cache, 0x3000, d32f, TextureScaleMode::Undesired);
+        let cold_depth_rt = make_rt(&mut cache, 0x20_0000, d32f, TextureScaleMode::Undesired);
         let payload = vec![0x5A_u8; 128];
         cold_depth_rt.with_host_texture(|h| h.unwrap().set_data(payload.clone()));
         cold_depth_rt.signal_modified();
@@ -8379,6 +8379,7 @@ mod tests {
         );
         assert_eq!(freed_12, 8 * MIB);
         assert!(superseded_rt.is_in_system_memory());
+        assert!(!superseded_rt.is_gpu_modified());
         assert_eq!(superseded_rt.vram_accounting_size(), 0);
         assert!(!superseded_rt.is_disposed());
         assert!(superseded_rt.has_live_pool_owner_in_family());
@@ -8442,13 +8443,13 @@ mod tests {
 
         // 3. Unowned superseded scaled texture (`!has_live_pool_owner_in_family()`)
         //    at `age >= 120` DOES downscale to 1.0x upon demotion.
-        let orphan_superseded = make_rt(&mut cache, 0x5000, rgba16f, TextureScaleMode::Eligible);
+        let orphan_superseded = make_rt(&mut cache, 0x40_0000, rgba16f, TextureScaleMode::Eligible);
         orphan_superseded.set_scale(2.0);
         orphan_superseded.signal_modified();
         orphan_superseded.inc_direct_bindless_ref();
         orphan_superseded.touch_used_frame(0);
         cache.track_pooled(&orphan_superseded);
-        let newer_at_5000 = make_rt(&mut cache, 0x5000, rgba16f, TextureScaleMode::Undesired);
+        let newer_at_5000 = make_rt(&mut cache, 0x40_0000, rgba16f, TextureScaleMode::Undesired);
         newer_at_5000.signal_modified();
         newer_at_5000.touch_used_frame(120);
         cache.lift(&newer_at_5000);
