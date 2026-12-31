@@ -289,10 +289,10 @@ pub enum Sub0AdvanceStep {
     /// Already advanced to the next entry (prefetched, `skip_flush`, or
     /// `flush_skips > 0`).
     Advanced,
-    /// Already advanced to the next lazy entry on the caller's pre-validated
-    /// single 4 KiB pushbuffer page (words copied directly from the cached
-    /// linear-DRAM host page pointer in one call).
-    AdvancedSamePage,
+    /// Already advanced to the next lazy entry on one of the caller's
+    /// pre-validated 4 KiB pushbuffer pages (`0` or `1`), copying words
+    /// directly from its linear-DRAM host page pointer in one call.
+    AdvancedSamePage(u8),
     /// Next entry is lazy and requires clean-range verification over
     /// `[entry_address, entry_address + entry_count * 4)` before calling
     /// [`FifoEntryFeed::commit_advance_sub0_lazy`].
@@ -356,21 +356,21 @@ pub trait FifoEntryFeed {
     }
 
     /// Combined fast-path subchannel-0 advance using a caller-validated
-    /// single-page clean pushbuffer `(cached_va_page, cached_host_page_ptr)`.
+    /// 2-entry MRU pair of clean pushbuffer pages `[(va_page, host_page_ptr); 2]`.
     ///
-    /// If the next queued lazy entry fits completely within
-    /// `[cached_va_page, cached_va_page + 0x1000)`, is 4-byte aligned, and all
+    /// If the next queued lazy entry fits completely within either validated
+    /// 4 KiB page (`host_page_ptr != 0`), is 4-byte aligned, and all
     /// queue/interrupt/urgent/batch guards pass, copies its words directly from
-    /// `cached_host_page_ptr` and returns [`Sub0AdvanceStep::AdvancedSamePage`]
-    /// in one call; otherwise behaves like [`Self::try_advance_sub0_step`].
+    /// that page's `host_page_ptr` and returns [`Sub0AdvanceStep::AdvancedSamePage`]
+    /// with the matched index (`0` or `1`) in one call; otherwise behaves like
+    /// [`Self::try_advance_sub0_step`].
     fn try_advance_sub0_step_same_page(
         &mut self,
         skip_flush: bool,
         min_words: usize,
-        cached_va_page: u64,
-        cached_host_page_ptr: usize,
+        cached_pages: [(u64, usize); 2],
     ) -> Sub0AdvanceStep {
-        let _ = (cached_va_page, cached_host_page_ptr);
+        let _ = cached_pages;
         self.try_advance_sub0_step(skip_flush, min_words)
     }
 
@@ -601,8 +601,7 @@ const SEMAPHORE_FORCE_TIMEOUT: Duration = Duration::from_millis(50);
 ///
 /// Nothing signals the device when a semaphore is written, and most of them are
 /// within microseconds.
-const BLOCKED_BACKOFF: [Duration; 5] = [
-    Duration::ZERO,
+const BLOCKED_BACKOFF: [Duration; 4] = [
     Duration::ZERO,
     Duration::from_micros(50),
     Duration::from_micros(200),
@@ -727,7 +726,7 @@ enum ResumePass {
 }
 
 /// Command buffers run before letting go of what the channel shares with others.
-const MAX_BATCH_ENTRIES: usize = 1024;
+const MAX_BATCH_ENTRIES: usize = 4096;
 /// Command words run before letting go of what the channel shares with others.
 const MAX_BATCH_WORDS: usize = 32768;
 
@@ -1331,7 +1330,7 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
     ) -> bool {
         match self.try_advance_sub0_step(skip_flush, min_words) {
             Sub0AdvanceStep::Stop => false,
-            Sub0AdvanceStep::Advanced | Sub0AdvanceStep::AdvancedSamePage => true,
+            Sub0AdvanceStep::Advanced | Sub0AdvanceStep::AdvancedSamePage(_) => true,
             Sub0AdvanceStep::NeedsCleanCheck {
                 entry_address,
                 entry_count,
@@ -1348,7 +1347,7 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
 
     #[inline]
     fn try_advance_sub0_step(&mut self, skip_flush: bool, min_words: usize) -> Sub0AdvanceStep {
-        self.try_advance_sub0_step_same_page(skip_flush, min_words, u64::MAX, 0)
+        self.try_advance_sub0_step_same_page(skip_flush, min_words, [(u64::MAX, 0); 2])
     }
 
     #[inline]
@@ -1356,8 +1355,7 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
         &mut self,
         skip_flush: bool,
         min_words: usize,
-        cached_va_page: u64,
-        cached_host_page_ptr: usize,
+        cached_pages: [(u64, usize); 2],
     ) -> Sub0AdvanceStep {
         if self.pb_trace || self.vdec_trace {
             return Sub0AdvanceStep::Stop;
@@ -1392,21 +1390,30 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
         let entry_address = front.entry_address;
         let entry_count = front.entry_count;
         let off = entry_address & 0xFFF;
-        let same_page_fast = is_lazy
-            && cached_host_page_ptr != 0
-            && (entry_address & !0xFFF) == cached_va_page
-            && off.trailing_zeros() >= 2
-            && off + u64::from(entry_count) * 4 <= 0x1000;
-        let mut hit_same_page = false;
+        let entry_page = entry_address & !0xFFF;
+        let aligned_single_page =
+            is_lazy && off.trailing_zeros() >= 2 && off + u64::from(entry_count) * 4 <= 0x1000;
+        let matched_page = if aligned_single_page {
+            if cached_pages[0].1 != 0 && entry_page == cached_pages[0].0 {
+                Some((0u8, cached_pages[0].1))
+            } else if cached_pages[1].1 != 0 && entry_page == cached_pages[1].0 {
+                Some((1u8, cached_pages[1].1))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut hit_same_page: Option<u8> = None;
         if is_lazy && !skip_flush {
             if skips == 0 {
-                if !same_page_fast {
+                let Some((page_idx, _)) = matched_page else {
                     return Sub0AdvanceStep::NeedsCleanCheck {
                         entry_address,
                         entry_count,
                     };
-                }
-                hit_same_page = true;
+                };
+                hit_same_page = Some(page_idx);
             } else {
                 self.device.flush_skips.fetch_sub(1, Ordering::AcqRel);
             }
@@ -1422,7 +1429,7 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
         self.entries_in_window += 1;
         self.words_in_window += word_count;
         if is_lazy {
-            if same_page_fast {
+            if let Some((_, cached_host_page_ptr)) = matched_page {
                 if self.scratch_words.len() < word_count {
                     self.scratch_words.resize(word_count, 0);
                 }
@@ -1430,7 +1437,7 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
                     let words = &mut self.scratch_words[..word_count];
                     // SAFETY: Caller verified `cached_host_page_ptr` is a live
                     // 4-byte-aligned 4 KiB linear-DRAM backing page for
-                    // `cached_va_page`, `(off & 3) == 0`, and
+                    // `entry_page`, `(off & 3) == 0`, and
                     // `off + word_count * 4 <= 0x1000`.
                     unsafe {
                         Self::copy_words_from_backing_ptr(
@@ -1445,11 +1452,7 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
             }
         }
         self.current = Some(next);
-        if hit_same_page {
-            Sub0AdvanceStep::AdvancedSamePage
-        } else {
-            Sub0AdvanceStep::Advanced
-        }
+        hit_same_page.map_or(Sub0AdvanceStep::Advanced, Sub0AdvanceStep::AdvancedSamePage)
     }
 
     #[inline]
@@ -2259,10 +2262,10 @@ impl GPFifoDevice {
         }
         on_blocked();
         for channel in blocked.iter().filter(|b| b.semaphore.is_some()) {
-            channel
-                .processor
-                .memory_manager()
-                .flush_counter_writebacks();
+            let mm = channel.processor.memory_manager();
+            if mm.counter_cache().has_pending_writebacks() {
+                mm.flush_counter_writebacks();
+            }
         }
     }
 
@@ -3808,13 +3811,13 @@ mod tests {
             guest.dispatch_with(&on_blocked);
             after_each_poll.push(calls.get());
         }
-        assert_eq!(after_each_poll, [1, 1, 1, 2, 3, 4, 5]);
+        assert_eq!(after_each_poll, [1, 1, 2, 3, 4, 5, 6]);
 
         // Something happened, so there may be new commands to submit.
         guest.device.signal_new_entries();
         assert!(guest.device.wait_for_commands());
         guest.dispatch_with(&on_blocked);
-        assert_eq!(calls.get(), 6);
+        assert_eq!(calls.get(), 7);
     }
 
     /// The release takes a few polls to arrive, like the result of a GPU query.
@@ -3863,16 +3866,16 @@ mod tests {
         };
         consumer.push(acquire(SEM, 0x154));
         guest.dispatch();
-        // Exercise the full 5-step backoff ramp (0, 0, 50us, 200us, 1ms) plus
+        // Exercise the full 4-step backoff ramp (0, 50us, 200us, 1ms) plus
         // repeated saturation without exceeding the 50ms force-step deadline on
         // Windows hosts with default 15.6ms timer granularity.
-        poll(5);
-        assert_eq!(guest.blocked_polls(), 5);
+        poll(4);
+        assert_eq!(guest.blocked_polls(), 4);
         for _ in 0..2 {
             assert!(guest.device.wait_for_commands_timeout(Duration::ZERO));
             guest.dispatch();
         }
-        assert_eq!(guest.blocked_polls(), 7);
+        assert_eq!(guest.blocked_polls(), 6);
 
         // A wakeup without commands, as from a syncpoint.
         guest.device.signal_new_entries();

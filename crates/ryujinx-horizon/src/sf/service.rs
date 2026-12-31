@@ -122,6 +122,24 @@ pub trait RequestMemory {
         false
     }
 
+    /// Invoke `writer` with a direct mutable slice over guest memory
+    /// `[address, address + len)` when the target range is mapped, contiguous
+    /// in host memory, and currently writable without bypassing write-tracking
+    /// (zero `RO`/`NONE` tracked pages).
+    ///
+    /// Returns `Some(true)` if `writer` succeeded in place, `Some(false)` if
+    /// `writer` ran and returned `false`, or `None` if direct in-place access
+    /// is unsupported or unsafe for `[address, address + len)` (in which case
+    /// the caller must fall back to a scratch buffer + [`write`](Self::write)).
+    fn with_write_slice(
+        &self,
+        _address: u64,
+        _len: usize,
+        _writer: &mut dyn FnMut(&mut [u8]) -> bool,
+    ) -> Option<bool> {
+        None
+    }
+
     /// Resolve a guest `KTransferMemory` handle (`CopyHandle`) in the calling
     /// process to its `(guest_va, byte_size)` backing region, returning `None`
     /// if the handle does not reference a valid transfer memory.

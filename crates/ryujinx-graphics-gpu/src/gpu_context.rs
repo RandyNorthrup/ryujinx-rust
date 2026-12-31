@@ -1587,6 +1587,14 @@ impl<R: Renderer> GpuContext<R> {
         self.pending_sync.load(Ordering::Acquire)
     }
 
+    /// Lock-free check for whether any buffer migrations are waiting for
+    /// cleanup on the next host sync.
+    #[inline]
+    #[must_use]
+    pub fn has_buffer_migrations(&self) -> bool {
+        self.has_buffer_migrations.load(Ordering::Acquire)
+    }
+
     /// Registers a sync action to run the next time a syncpoint or barrier fires.
     ///
     /// If `syncpoint_only` is true, the action only runs on syncpoint increments.

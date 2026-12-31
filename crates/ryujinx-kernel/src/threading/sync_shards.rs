@@ -55,7 +55,7 @@
 
 #![allow(clippy::significant_drop_tightening)]
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::{Mutex, MutexGuard};
@@ -98,17 +98,33 @@ const INLINE_FULL_BIT: u32 = 1 << 1;
 const INLINE_STATE_MASK: u32 = INLINE_BUSY_BIT | INLINE_FULL_BIT;
 const INLINE_SEQ_STEP: u32 = 1 << 2;
 
-/// Pre-kernel wait handshake tags packed in the low 2 bits of
-/// `ThreadSyncSlot::block_state` as `(wait_gen << 2) | tag`:
-/// - `BS_PRE_BLOCK`: waiter is queued in a shard and has not yet committed to
-///   entering `KernelContext`.
+/// Wait-handshake tag width and tags packed in the low 3 bits of
+/// `ThreadSyncSlot::block_state` as `(wait_gen << 3) | tag` (61-bit `wait_gen`):
+/// - `BS_PRE_BLOCK`: waiter is queued in a shard and has not yet parked or
+///   committed to entering `KernelContext`.
 /// - `BS_IN_KERNEL`: waiter has committed to entering `KernelContext` (waker
 ///   must wake it through `KernelContext`).
 /// - `BS_WOKEN_PRE`: waker won the pre-kernel handoff lock-free (waiter skips
 ///   `KernelContext`, `park()`, and `KTimeManager`).
+/// - `BS_PARKED_SHARD`: waiter lent its virtual `CoreSlot` and parked directly
+///   on its OS thread outside `KernelContext` (zero `kernel.lock()`, zero
+///   scheduler dequeue).
+/// - `BS_WOKEN_SHARD`: waker transitioned `BS_PARKED_SHARD -> BS_WOKEN_SHARD`
+///   lock-free and directly unparked the waiter's OS thread without acquiring
+///   `KernelContext`.
+const BS_TAG_BITS: u32 = 3;
+const BS_TAG_MASK: u64 = (1u64 << BS_TAG_BITS) - 1;
 const BS_PRE_BLOCK: u64 = 0;
 const BS_IN_KERNEL: u64 = 1;
 const BS_WOKEN_PRE: u64 = 2;
+const BS_PARKED_SHARD: u64 = 3;
+const BS_WOKEN_SHARD: u64 = 4;
+
+/// Option flags for `ThreadSyncSlot::try_finish_pre_kernel_wait`.
+const WAIT_OPT_ALLOW_SPIN: u8 = 1 << 0;
+const WAIT_OPT_CONDVAR: u8 = 1 << 1;
+const WAIT_OPT_SHARD_PARK: u8 = 1 << 2;
+const WAIT_OPT_HAS_TIMEOUT: u8 = 1 << 3;
 
 /// Inline `(address, value)` entries stored per shard map before spilling to a
 /// boxed [`FastIntMap`].
@@ -116,7 +132,155 @@ const SMALL_ADDR_MAP_CAP: usize = 4;
 
 #[inline]
 const fn pack_block_state(wait_gen: u64, tag: u64) -> u64 {
-    (wait_gen << 2) | tag
+    (wait_gen << BS_TAG_BITS) | (tag & BS_TAG_MASK)
+}
+
+#[inline]
+#[allow(clippy::cast_lossless)]
+const fn pack_priorities(priority: u8, base_priority: u8) -> u16 {
+    ((base_priority as u16) << 8) | (priority as u16)
+}
+
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+const fn unpack_priorities(packed: u16) -> (u8, u8) {
+    (packed as u8, (packed >> 8) as u8)
+}
+
+/// Outcome of a waker's lock-free [`ThreadSyncSlot::try_wake_fast`] attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FastWake {
+    /// Waiter was in `BS_PRE_BLOCK` and transitioned to `BS_WOKEN_PRE` (zero
+    /// `KernelContext`, zero OS unpark).
+    PreKernel,
+    /// Waiter was directly shard-parked (`BS_PARKED_SHARD`) and transitioned to
+    /// `BS_WOKEN_SHARD` (zero `KernelContext`; caller must unpark `wtid` after
+    /// dropping the `SyncShard`).
+    ShardParked,
+    /// Waiter committed `BS_IN_KERNEL` and must be woken via `KernelContext`.
+    NeedKernel,
+}
+
+/// Result returned by [`KernelSyncHooks::try_direct_shard_park`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShardParkOutcome {
+    /// Direct shard-park was ineligible or aborted before entering
+    /// `BS_PARKED_SHARD`; caller should fall through to `BS_IN_KERNEL`.
+    Fallthrough,
+    /// A concurrent waker completed the wait via `BS_PRE_BLOCK -> BS_WOKEN_PRE`
+    /// or `BS_PARKED_SHARD -> BS_WOKEN_SHARD`; caller returns
+    /// `pending_wake_result` directly to guest userspace with zero kernel locks.
+    Woken,
+    /// Waiter entered `BS_PARKED_SHARD` and was evicted via
+    /// [`ShardParkSlot::try_evict_to_kernel`] (`BS_PARKED_SHARD -> BS_IN_KERNEL`);
+    /// caller proceeds to `KernelContext` without re-attempting
+    /// `BS_PRE_BLOCK -> BS_IN_KERNEL`.
+    Evicted,
+}
+
+/// Safe handle passed to [`KernelSyncHooks::try_direct_shard_park`].
+///
+/// Enables `SeqCst` Dekker `BS_PRE_BLOCK -> BS_PARKED_SHARD` transitions, wake
+/// detection, PI re-validation, and `BS_PARKED_SHARD -> BS_IN_KERNEL` eviction
+/// without exposing internal `ThreadSyncSlot` fields.
+pub struct ShardParkSlot<'a> {
+    table: &'a SyncTable,
+    slot: &'a ThreadSyncSlot,
+    tid: ThreadId,
+    wait_gen: u64,
+    has_timeout: bool,
+}
+
+impl ShardParkSlot<'_> {
+    /// Monotonic wait generation allocated for this wait (used to arm
+    /// `KTimeManager` when [`Self::has_timeout`] is `true`).
+    #[inline]
+    #[must_use]
+    pub const fn wait_gen(&self) -> u64 {
+        self.wait_gen
+    }
+
+    /// `true` iff this wait has a finite timeout needing `KTimeManager`.
+    #[inline]
+    #[must_use]
+    pub const fn has_timeout(&self) -> bool {
+        self.has_timeout
+    }
+
+    /// Returns `true` iff `tid`'s `wake_gen` still equals [`Self::wait_gen`].
+    #[inline]
+    #[must_use]
+    pub fn is_wait_gen_live(&self) -> bool {
+        self.table.current_wake_gen(self.tid) == self.wait_gen
+    }
+
+    /// Re-verifies with `SeqCst` ordering that any mutex owner this thread
+    /// awaits still has `waiter_prio >= owner_prio` and is not preemption-pinned
+    /// (`base_priority != u8::MAX`). Always `true` when not waiting on a mutex.
+    ///
+    /// Pairs via `SeqCst` with `svcSetThreadPriority`'s `sync_thread_priority`
+    /// (`SeqCst`) + `shard_parked.load(SeqCst)` so a concurrent priority raise
+    /// never leaves an unboosted mutex owner un-propagated.
+    #[inline]
+    #[must_use]
+    pub fn pi_still_unboosted_seqcst(&self) -> bool {
+        let owner_tid = self.slot.waiting_owner.load(Ordering::SeqCst);
+        if owner_tid == 0 {
+            return true;
+        }
+        let (waiter_prio, _) = self.slot.load_priorities(Ordering::SeqCst);
+        let (owner_prio, owner_base) = self.table.slot(owner_tid).load_priorities(Ordering::SeqCst);
+        waiter_prio >= owner_prio && owner_base != u8::MAX
+    }
+
+    /// Atomically transitions `block_state` from `(wait_gen, BS_PRE_BLOCK)` to
+    /// `(wait_gen, BS_PARKED_SHARD)` (`SeqCst`/`SeqCst`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(true)` iff a concurrent waker already won
+    /// `BS_PRE_BLOCK -> BS_WOKEN_PRE`, or `Err(false)` otherwise.
+    #[inline]
+    pub fn try_enter_parked(&self) -> Result<(), bool> {
+        let pre = pack_block_state(self.wait_gen, BS_PRE_BLOCK);
+        let parked = pack_block_state(self.wait_gen, BS_PARKED_SHARD);
+        let woken_pre = pack_block_state(self.wait_gen, BS_WOKEN_PRE);
+        match self.slot.block_state.compare_exchange(
+            pre,
+            parked,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => Ok(()),
+            Err(observed) => Err(observed == woken_pre),
+        }
+    }
+
+    /// Returns `true` iff `block_state` is still `(wait_gen, BS_PARKED_SHARD)`
+    /// (`SeqCst` load for the park-loop Dekker barrier).
+    #[inline]
+    #[must_use]
+    pub fn is_still_parked_seqcst(&self) -> bool {
+        self.slot.block_state.load(Ordering::SeqCst)
+            == pack_block_state(self.wait_gen, BS_PARKED_SHARD)
+    }
+
+    /// Attempts to evict this wait from `(wait_gen, BS_PARKED_SHARD)` to
+    /// `(wait_gen, BS_IN_KERNEL)` (`SeqCst`/`SeqCst`).
+    ///
+    /// Returns `true` iff eviction won (caller must commit the wait in
+    /// `KernelContext`), or `false` iff a concurrent waker already won
+    /// `BS_PARKED_SHARD -> BS_WOKEN_SHARD` (caller returns as woken).
+    #[inline]
+    #[must_use]
+    pub fn try_evict_to_kernel(&self) -> bool {
+        let parked = pack_block_state(self.wait_gen, BS_PARKED_SHARD);
+        let in_kernel = pack_block_state(self.wait_gen, BS_IN_KERNEL);
+        self.slot
+            .block_state
+            .compare_exchange(parked, in_kernel, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
 }
 
 #[inline]
@@ -198,6 +362,21 @@ pub trait KernelSyncHooks {
     /// decay on oversubscribed hosts.
     #[inline]
     fn on_pre_kernel_spin_miss(&mut self) {}
+
+    /// Directly unparks a sharded waiter woken via
+    /// `BS_PARKED_SHARD -> BS_WOKEN_SHARD` without acquiring [`KernelContext`].
+    ///
+    /// Always invoked strictly AFTER all `SyncShard` guards have been dropped.
+    #[inline]
+    fn unpark_shard_waiter(&mut self, _tid: ThreadId) {}
+
+    /// Attempts to lend the calling thread's virtual core and park directly in
+    /// `BS_PARKED_SHARD` (zero `KernelContext`, zero scheduler dequeue) before
+    /// falling back to `BS_IN_KERNEL`.
+    #[inline]
+    fn try_direct_shard_park(&mut self, _park: &ShardParkSlot<'_>) -> ShardParkOutcome {
+        ShardParkOutcome::Fallthrough
+    }
 }
 
 /// Parameters for [`SyncTable::condvar_wait`] (`svcWaitProcessWideKeyAtomic`).
@@ -276,10 +455,10 @@ struct HeldWaiter {
 /// Per-thread synchronization metadata indexed lock-free by [`ThreadId`].
 #[repr(align(64))]
 struct ThreadSyncSlot {
-    /// Current dynamic priority mirrored from `KThread::priority`.
-    priority: AtomicU8,
-    /// Base priority mirrored from `KThread::base_priority` (`u8::MAX` if pinned).
-    base_priority: AtomicU8,
+    /// Packed `(priority: u8, base_priority: u8)` mirrored atomically from
+    /// `KThread` (`low byte = priority`, `high byte = base_priority`, `u8::MAX`
+    /// if preemption-pinned). Eliminates torn `(priority, base_priority)` reads.
+    priorities: AtomicU16,
     /// Current sharded wait state (`WAIT_STATE_*`).
     wait_state: AtomicU8,
     /// `true` iff the thread's active sharded condvar / transferred-mutex wait
@@ -303,7 +482,7 @@ struct ThreadSyncSlot {
     overflow_count: AtomicU32,
     /// Monotonic generation incremented on every wait start and wake.
     wake_gen: AtomicU64,
-    /// Pre-kernel wait handshake word packed as `(wait_gen << 2) | BS_*`.
+    /// Wait handshake word packed as `(wait_gen << 3) | BS_*`.
     block_state: AtomicU64,
     /// Guest address of the condvar (`WAIT_STATE_CONDVAR`) or mutex
     /// (`WAIT_STATE_MUTEX` / `WAIT_STATE_CONDVAR_MUTEX`) this thread awaits.
@@ -322,8 +501,7 @@ struct ThreadSyncSlot {
 impl ThreadSyncSlot {
     fn new() -> Self {
         Self {
-            priority: AtomicU8::new(44),
-            base_priority: AtomicU8::new(44),
+            priorities: AtomicU16::new(pack_priorities(44, 44)),
             wait_state: AtomicU8::new(WAIT_STATE_NONE),
             wait_has_timeout: AtomicBool::new(false),
             user_mutex_tag: AtomicU32::new(0),
@@ -341,43 +519,92 @@ impl ThreadSyncSlot {
         }
     }
 
+    #[inline]
+    fn load_priorities(&self, order: Ordering) -> (u8, u8) {
+        unpack_priorities(self.priorities.load(order))
+    }
+
+    #[inline]
+    fn priority_acquire(&self) -> u8 {
+        self.load_priorities(Ordering::Acquire).0
+    }
+
+    #[inline]
+    fn base_priority_acquire(&self) -> u8 {
+        self.load_priorities(Ordering::Acquire).1
+    }
+
     fn lock_held(&self) -> MutexGuard<'_, InlineWaiters<HeldWaiter>> {
         self.held_mutex_waiters.lock()
     }
 
-    /// Attempts to claim the waiter's pre-kernel `BS_PRE_BLOCK -> BS_WOKEN_PRE`
-    /// handoff for `prev_gen`. Caller MUST have already published
-    /// `pending_wake_result`, advanced `wake_gen`, cleared `wait_state`, and
-    /// written any guest lock word before invoking this.
+    /// Attempts to claim the waiter's lock-free wake handoff for `prev_gen`:
+    /// - `BS_PRE_BLOCK -> BS_WOKEN_PRE` (`FastWake::PreKernel`)
+    /// - `BS_PARKED_SHARD -> BS_WOKEN_SHARD` (`FastWake::ShardParked`)
+    /// - Otherwise (`FastWake::NeedKernel`)
+    ///
+    /// Caller MUST have already published `pending_wake_result`, cleared
+    /// `wait_state` / `waiting_owner`, written any guest lock word, and
+    /// advanced `wake_gen` strictly BEFORE invoking this.
     #[inline]
-    fn try_wake_pre_kernel(&self, prev_gen: u64) -> bool {
-        self.block_state
-            .compare_exchange(
-                pack_block_state(prev_gen, BS_PRE_BLOCK),
-                pack_block_state(prev_gen, BS_WOKEN_PRE),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
+    fn try_wake_fast(&self, prev_gen: u64) -> FastWake {
+        let pre = pack_block_state(prev_gen, BS_PRE_BLOCK);
+        let woken_pre = pack_block_state(prev_gen, BS_WOKEN_PRE);
+        let parked_shard = pack_block_state(prev_gen, BS_PARKED_SHARD);
+        let woken_shard = pack_block_state(prev_gen, BS_WOKEN_SHARD);
+        let mut cur = self.block_state.load(Ordering::Acquire);
+        loop {
+            if cur == pre {
+                match self.block_state.compare_exchange_weak(
+                    pre,
+                    woken_pre,
+                    Ordering::SeqCst,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return FastWake::PreKernel,
+                    Err(next) => cur = next,
+                }
+            } else if cur == parked_shard {
+                match self.block_state.compare_exchange_weak(
+                    parked_shard,
+                    woken_shard,
+                    Ordering::SeqCst,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return FastWake::ShardParked,
+                    Err(next) => cur = next,
+                }
+            } else {
+                return FastWake::NeedKernel;
+            }
+        }
     }
 
-    /// Runs a bounded adaptive pre-kernel spin (zero locks held) and commits
-    /// `BS_PRE_BLOCK -> BS_IN_KERNEL`. Returns `Some(result)` iff a concurrent
-    /// waker won `BS_PRE_BLOCK -> BS_WOKEN_PRE`, or `None` once `BS_IN_KERNEL`
-    /// is committed and the caller must block in `KernelContext`.
+    /// Runs a bounded adaptive pre-kernel spin (zero locks held), optionally
+    /// attempts direct shard-park (`BS_PARKED_SHARD`), and commits
+    /// `BS_PRE_BLOCK -> BS_IN_KERNEL` when falling through to `KernelContext`.
+    /// Returns `Some(result)` iff a concurrent waker won `BS_WOKEN_PRE` or
+    /// `BS_WOKEN_SHARD`, or `None` once `BS_IN_KERNEL` is committed and the
+    /// caller must block in `KernelContext`.
     ///
-    /// When `entered_condvar` is `true` (`WAIT_STATE_CONDVAR`) and `wait_state`
-    /// transitions to `WAIT_STATE_TRANSIT` or `WAIT_STATE_CONDVAR_MUTEX` during
-    /// the spin, extends the remaining spin budget once by
+    /// When `WAIT_OPT_CONDVAR` is set and `wait_state` transitions to
+    /// `WAIT_STATE_TRANSIT` or `WAIT_STATE_CONDVAR_MUTEX` during the spin,
+    /// extends the remaining spin budget once by
     /// [`KernelSyncHooks::pre_kernel_transit_bonus_iters`] so an imminent
     /// `0x1B` handoff completes lock-free.
     fn try_finish_pre_kernel_wait<H: KernelSyncHooks>(
         &self,
+        table: &SyncTable,
         hooks: &mut H,
+        tid: ThreadId,
         wait_gen: u64,
-        allow_spin: bool,
-        entered_condvar: bool,
+        opts: u8,
     ) -> Option<u32> {
+        let allow_spin = (opts & WAIT_OPT_ALLOW_SPIN) != 0;
+        let entered_condvar = (opts & WAIT_OPT_CONDVAR) != 0;
+        let allow_shard_park = (opts & WAIT_OPT_SHARD_PARK) != 0;
+        let has_timeout = (opts & WAIT_OPT_HAS_TIMEOUT) != 0;
+
         let pre = pack_block_state(wait_gen, BS_PRE_BLOCK);
         let in_kernel = pack_block_state(wait_gen, BS_IN_KERNEL);
         let woken_pre = pack_block_state(wait_gen, BS_WOKEN_PRE);
@@ -419,6 +646,28 @@ impl ThreadSyncSlot {
                         }
                     }
                 }
+            }
+        }
+
+        if allow_shard_park {
+            let park_slot = ShardParkSlot {
+                table,
+                slot: self,
+                tid,
+                wait_gen,
+                has_timeout,
+            };
+            match hooks.try_direct_shard_park(&park_slot) {
+                ShardParkOutcome::Woken => {
+                    return Some(self.pending_wake_result.load(Ordering::Acquire));
+                }
+                ShardParkOutcome::Evicted => {
+                    if spun {
+                        hooks.on_pre_kernel_spin_miss();
+                    }
+                    return None;
+                }
+                ShardParkOutcome::Fallthrough => {}
             }
         }
 
@@ -841,6 +1090,12 @@ const fn invalid_enum_value_code() -> u32 {
 /// Evaluates the Horizon `svcWaitForAddress` guest-memory predicate for
 /// `arb_type` (`0..=3`), applying the conditional atomic decrement for
 /// `DecrementAndWaitIfLessThan` (`1`) only when `*address < value`.
+///
+/// Uses `SeqCst` guest loads (`atomic_load_u32_seqcst` / `atomic_load_u64_seqcst`)
+/// so the preceding `arbiter_bucket_counts[bucket].fetch_add(1, SeqCst)` +
+/// guest load directly form a C++20/Rust `SeqCst` Dekker pair with lock-free
+/// `svcSignalToAddress` (`store -> fence(SeqCst) -> bucket.load(SeqCst)`) with
+/// zero redundant `MFENCE`/`DMB ISH`.
 fn eval_arbiter_condition<G: GuestContext>(
     guest: &mut G,
     address: u64,
@@ -848,7 +1103,7 @@ fn eval_arbiter_condition<G: GuestContext>(
     raw_value: u64,
 ) -> bool {
     if arb_type == 3 {
-        let current = guest.atomic_load_u64(address).unwrap_or(0);
+        let current = guest.atomic_load_u64_seqcst(address).unwrap_or(0);
         return current == raw_value;
     }
     #[allow(clippy::cast_possible_truncation)]
@@ -858,7 +1113,7 @@ fn eval_arbiter_condition<G: GuestContext>(
         // `*address` ONLY when `cur < value`, returning the pre-decrement
         // value. When `cur >= value`, leave `*address` untouched.
         loop {
-            let raw = guest.atomic_load_u32(address).unwrap_or(0);
+            let raw = guest.atomic_load_u32_seqcst(address).unwrap_or(0);
             let cur = i32::from_ne_bytes(raw.to_ne_bytes());
             if cur >= value {
                 break cur;
@@ -871,7 +1126,7 @@ fn eval_arbiter_condition<G: GuestContext>(
             }
         }
     } else {
-        let raw = guest.atomic_load_u32(address).unwrap_or(0);
+        let raw = guest.atomic_load_u32_seqcst(address).unwrap_or(0);
         i32::from_ne_bytes(raw.to_ne_bytes())
     };
     if arb_type == 2 {
@@ -924,9 +1179,7 @@ impl SyncTable {
 
     #[inline]
     fn may_be_pi_boosted(&self, tid: ThreadId) -> bool {
-        let slot = self.slot(tid);
-        let prio = slot.priority.load(Ordering::SeqCst);
-        let base = slot.base_priority.load(Ordering::SeqCst);
+        let (prio, base) = self.slot(tid).load_priorities(Ordering::SeqCst);
         prio != base || base == u8::MAX
     }
 
@@ -1038,8 +1291,8 @@ impl SyncTable {
         } else {
             u8::try_from(base_priority).unwrap_or(u8::MAX)
         };
-        slot.priority.store(p, Ordering::Release);
-        slot.base_priority.store(bp, Ordering::Release);
+        slot.priorities
+            .store(pack_priorities(p, bp), Ordering::SeqCst);
     }
 
     /// Returns `tid`'s cached unpinned base priority (`0..PRIORITIES_COUNT`),
@@ -1047,7 +1300,7 @@ impl SyncTable {
     #[inline]
     #[must_use]
     pub fn cached_base_priority(&self, tid: ThreadId) -> Option<u8> {
-        let bp = self.slot(tid).base_priority.load(Ordering::Acquire);
+        let bp = self.slot(tid).base_priority_acquire();
         #[allow(clippy::cast_possible_truncation)]
         (bp < PRIORITIES_COUNT as u8).then_some(bp)
     }
@@ -1171,9 +1424,10 @@ impl SyncTable {
         slot.wait_addr.store(address, Ordering::Release);
         slot.wait_state.store(WAIT_STATE_MUTEX, Ordering::Release);
 
-        let waiter_prio = slot.priority.load(Ordering::Acquire);
-        let mirrored_need_pi = owner_tid
-            .is_some_and(|owner| waiter_prio < self.slot(owner).priority.load(Ordering::Acquire));
+        let waiter_prio = slot.priority_acquire();
+        let owner_prios =
+            owner_tid.map(|owner| self.slot(owner).load_priorities(Ordering::Acquire));
+        let mirrored_need_pi = owner_prios.is_some_and(|(owner_prio, _)| waiter_prio < owner_prio);
 
         if mirrored_need_pi || deboost_old_owner.is_some() {
             // Strict lock order: `SyncShard` -> `KernelContext`. Hold `shard`
@@ -1205,14 +1459,24 @@ impl SyncTable {
         }
 
         // Unboosted path: publish `BS_PRE_BLOCK` and drop `shard` BEFORE
-        // spinning / acquiring `KernelContext` so concurrent `0x1B` unlocks
-        // never convoy behind `kernel.lock()` and can hand off lock-free.
+        // spinning, direct shard-parking, or acquiring `KernelContext` so
+        // concurrent `0x1B` unlocks never convoy behind `kernel.lock()` and
+        // can hand off lock-free.
+        let allow_shard_park = owner_prios.is_some_and(|(owner_prio, owner_base)| {
+            waiter_prio >= owner_prio && owner_base != u8::MAX
+        });
         slot.block_state
             .store(pack_block_state(wait_gen, BS_PRE_BLOCK), Ordering::Release);
         drop(shard);
 
+        let opts = WAIT_OPT_ALLOW_SPIN
+            | if allow_shard_park {
+                WAIT_OPT_SHARD_PARK
+            } else {
+                0
+            };
         if slot
-            .try_finish_pre_kernel_wait(hooks, wait_gen, true, false)
+            .try_finish_pre_kernel_wait(self, hooks, tid, wait_gen, opts)
             .is_some()
         {
             return false;
@@ -1284,6 +1548,9 @@ impl SyncTable {
         let mut shard = self.shards[shard_idx].lock();
         let unlock_action = self.pop_mutex_handoff(guest, &mut shard, address);
         drop(shard);
+        if let Some(wtid) = unlock_action.shard_unpark_tid() {
+            hooks.unpark_shard_waiter(wtid);
+        }
         if unlock_action.needs_kernel() {
             hooks.with_kernel(|kernel| {
                 unlock_action.apply_in_kernel(kernel, Some(current_tid));
@@ -1346,12 +1613,23 @@ impl SyncTable {
         let unlock_action = self.pop_mutex_handoff(guest, two.shard_a_mut(), mutex);
 
         // Release BOTH `shard_a` (mutex) and `shard_b` (condvar) BEFORE
-        // pre-kernel spinning or acquiring `KernelContext` so concurrent `0x1D`
-        // signals on `cond_var` never stall behind the global kernel lock.
+        // unparking any shard-parked mutex successor, pre-kernel spinning,
+        // direct shard-parking, or acquiring `KernelContext` so concurrent
+        // `0x1D` signals on `cond_var` never stall behind the global kernel lock.
         drop(two);
+        if let Some(wtid) = unlock_action.shard_unpark_tid() {
+            hooks.unpark_shard_waiter(wtid);
+        }
 
-        let allow_spin = !unlock_action.needs_kernel();
-        if let Some(result) = slot.try_finish_pre_kernel_wait(hooks, wait_gen, allow_spin, true) {
+        let allow_fast = !unlock_action.needs_kernel();
+        let opts = WAIT_OPT_CONDVAR
+            | if allow_fast {
+                WAIT_OPT_ALLOW_SPIN | WAIT_OPT_SHARD_PARK
+            } else {
+                0
+            }
+            | if has_timeout { WAIT_OPT_HAS_TIMEOUT } else { 0 };
+        if let Some(result) = slot.try_finish_pre_kernel_wait(self, hooks, tid, wait_gen, opts) {
             if unlock_action.needs_kernel() {
                 hooks.with_kernel(|kernel| {
                     unlock_action.apply_in_kernel(kernel, Some(tid));
@@ -1370,6 +1648,9 @@ impl SyncTable {
             blocked =
                 kernel.block_sharded_waiter_for_gen(tid, has_timeout, WaitKind::CondVar, wait_gen);
             unlock_action.apply_in_kernel(kernel, Some(tid));
+            if blocked && self.waiting_owner(tid).is_some() {
+                self.reconcile_unboosted_lock_pi(kernel, tid, wait_gen);
+            }
         });
 
         if !blocked {
@@ -1475,12 +1756,12 @@ impl SyncTable {
         let bucket = arbiter_bucket_index(address);
         let mut shard = self.shards[shard_idx].lock();
 
-        // Dekker `SeqCst` entry: announce this waiter BEFORE reading/CASing
-        // guest memory so a concurrent lock-free `svcSignalToAddress` (`Signal`
-        // or `SignalAndIncrementIfEqual`) cannot observe `bucket == 0` after
-        // modifying `*address`.
+        // Dekker `SeqCst` entry: announce this waiter (`fetch_add(1, SeqCst)`)
+        // BEFORE reading/CASing guest memory via `atomic_load_u{32,64}_seqcst`
+        // so a concurrent lock-free `svcSignalToAddress` (`store -> fence(SeqCst)
+        // -> bucket.load(SeqCst)`) cannot observe `bucket == 0` after modifying
+        // `*address` (C++20 31.11p6; avoids redundant `MFENCE`/`DMB ISH`).
         self.arbiter_bucket_counts[bucket].fetch_add(1, Ordering::SeqCst);
-        std::sync::atomic::fence(Ordering::SeqCst);
 
         if !eval_arbiter_condition(guest, address, arb_type, raw_value) {
             self.arbiter_bucket_counts[bucket].fetch_sub(1, Ordering::Release);
@@ -1512,7 +1793,10 @@ impl SyncTable {
         slot.wait_state.store(WAIT_STATE_ARBITER, Ordering::Release);
         drop(shard);
 
-        if let Some(result) = slot.try_finish_pre_kernel_wait(hooks, wait_gen, true, false) {
+        let opts = WAIT_OPT_ALLOW_SPIN
+            | WAIT_OPT_SHARD_PARK
+            | if has_timeout { WAIT_OPT_HAS_TIMEOUT } else { 0 };
+        if let Some(result) = slot.try_finish_pre_kernel_wait(self, hooks, tid, wait_gen, opts) {
             return ArbiterWaitOutcome {
                 result_x0: u64::from(result),
                 blocked: false,
@@ -1556,6 +1840,7 @@ impl SyncTable {
     /// `SignalAndModifyIfEqual`) and pops up to `count` (`<= 0` = all)
     /// highest-priority waiters under a single `SyncShard`, drops the shard,
     /// and skips `KernelContext` completely when zero waiters were popped.
+    #[allow(clippy::too_many_lines)]
     pub fn arbiter_signal<G: GuestContext, H: KernelSyncHooks>(
         &self,
         guest: &mut G,
@@ -1628,25 +1913,52 @@ impl SyncTable {
         let mut stack_buf = [(0 as ThreadId, 0u64); 8];
         let mut stack_len = 0usize;
         let mut overflow: Vec<(ThreadId, u64)> = Vec::new();
+        let mut shard_unpark_stack = [0 as ThreadId; 8];
+        let mut shard_unpark_len = 0usize;
+        let mut shard_unpark_overflow: Vec<ThreadId> = Vec::new();
         if popped > 0 {
             self.arbiter_bucket_counts[arbiter_bucket_index(address)]
                 .fetch_sub(popped, Ordering::Release);
             for &wtid in &popped_stack[..popped_len] {
                 let wgen = self.advance_wake_gen(wtid);
-                if !self.slot(wtid).try_wake_pre_kernel(wgen - 1) {
-                    stack_buf[stack_len] = (wtid, wgen);
-                    stack_len += 1;
+                match self.slot(wtid).try_wake_fast(wgen - 1) {
+                    FastWake::PreKernel => {}
+                    FastWake::ShardParked => {
+                        shard_unpark_stack[shard_unpark_len] = wtid;
+                        shard_unpark_len += 1;
+                    }
+                    FastWake::NeedKernel => {
+                        stack_buf[stack_len] = (wtid, wgen);
+                        stack_len += 1;
+                    }
                 }
             }
             for wtid in popped_overflow {
                 let wgen = self.advance_wake_gen(wtid);
-                if !self.slot(wtid).try_wake_pre_kernel(wgen - 1) {
-                    overflow.push((wtid, wgen));
+                match self.slot(wtid).try_wake_fast(wgen - 1) {
+                    FastWake::PreKernel => {}
+                    FastWake::ShardParked => {
+                        if shard_unpark_len < shard_unpark_stack.len() {
+                            shard_unpark_stack[shard_unpark_len] = wtid;
+                            shard_unpark_len += 1;
+                        } else {
+                            shard_unpark_overflow.push(wtid);
+                        }
+                    }
+                    FastWake::NeedKernel => {
+                        overflow.push((wtid, wgen));
+                    }
                 }
             }
         }
         drop(shard);
 
+        for &wtid in &shard_unpark_stack[..shard_unpark_len] {
+            hooks.unpark_shard_waiter(wtid);
+        }
+        for wtid in shard_unpark_overflow {
+            hooks.unpark_shard_waiter(wtid);
+        }
         if stack_len == 0 && overflow.is_empty() {
             return 0;
         }
@@ -1770,10 +2082,15 @@ impl SyncTable {
             .store(timed_out_code(), Ordering::Release);
         slot.wait_state.store(WAIT_STATE_NONE, Ordering::Release);
         let wake_gen = self.advance_wake_gen(tid);
-        let woke_fast = slot.try_wake_pre_kernel(wake_gen - 1);
+        let fast = slot.try_wake_fast(wake_gen - 1);
         drop(shard);
-        if woke_fast {
-            return true;
+        match fast {
+            FastWake::PreKernel => return true,
+            FastWake::ShardParked => {
+                hooks.unpark_shard_waiter(tid);
+                return true;
+            }
+            FastWake::NeedKernel => {}
         }
         let mut woke = false;
         hooks.with_kernel(|kernel| {
@@ -1813,10 +2130,15 @@ impl SyncTable {
             .store(timed_out_code(), Ordering::Release);
         slot.wait_state.store(WAIT_STATE_NONE, Ordering::Release);
         let wake_gen = self.advance_wake_gen(tid);
-        let woke_fast = slot.try_wake_pre_kernel(wake_gen - 1);
+        let fast = slot.try_wake_fast(wake_gen - 1);
         drop(shard);
-        if woke_fast {
-            return true;
+        match fast {
+            FastWake::PreKernel => return true,
+            FastWake::ShardParked => {
+                hooks.unpark_shard_waiter(tid);
+                return true;
+            }
+            FastWake::NeedKernel => {}
         }
         let mut woke = false;
         hooks.with_kernel(|kernel| {
@@ -1870,15 +2192,27 @@ impl SyncTable {
             std::sync::atomic::fence(Ordering::SeqCst);
             self.may_be_pi_boosted(o)
         });
-        let woke_fast = slot.try_wake_pre_kernel(wake_gen - 1);
+        let fast = slot.try_wake_fast(wake_gen - 1);
         drop(shard);
-        if woke_fast {
-            if let Some(owner) = deboost_owner {
-                hooks.with_kernel(|kernel| {
-                    kernel.update_priority_inheritance_pub(owner, None);
-                });
+        match fast {
+            FastWake::PreKernel => {
+                if let Some(owner) = deboost_owner {
+                    hooks.with_kernel(|kernel| {
+                        kernel.update_priority_inheritance_pub(owner, None);
+                    });
+                }
+                return true;
             }
-            return true;
+            FastWake::ShardParked => {
+                hooks.unpark_shard_waiter(tid);
+                if let Some(owner) = deboost_owner {
+                    hooks.with_kernel(|kernel| {
+                        kernel.update_priority_inheritance_pub(owner, None);
+                    });
+                }
+                return true;
+            }
+            FastWake::NeedKernel => {}
         }
         let mut woke = false;
         hooks.with_kernel(|kernel| {
@@ -2035,8 +2369,8 @@ impl SyncTable {
                         // `owner` or de-boost a replaced PI owner. Keep `shard`
                         // held across PI updates so `pop_mutex_handoff` sees
                         // the boosted priority before checking `may_be_pi_boosted`.
-                        let waiter_prio = slot_w.priority.load(Ordering::Acquire);
-                        let owner_prio = self.slot(owner).priority.load(Ordering::Acquire);
+                        let waiter_prio = slot_w.priority_acquire();
+                        let owner_prio = self.slot(owner).priority_acquire();
                         let need_boost = waiter_prio < owner_prio;
                         if need_boost || deboost_old_owner.is_some() {
                             hooks.with_kernel(|kernel| {
@@ -2065,12 +2399,16 @@ impl SyncTable {
             slot_w.pending_wake_result.store(result, Ordering::Release);
             slot_w.wait_state.store(WAIT_STATE_NONE, Ordering::Release);
             let wake_gen = self.advance_wake_gen(waiter_tid);
-            let woke_fast = slot_w.try_wake_pre_kernel(wake_gen - 1);
+            let fast = slot_w.try_wake_fast(wake_gen - 1);
             drop(shard);
-            if !woke_fast {
-                hooks.with_kernel(|kernel| {
-                    kernel.wake_sharded_waiter_with_gen(waiter_tid, result, wake_gen);
-                });
+            match fast {
+                FastWake::PreKernel => {}
+                FastWake::ShardParked => hooks.unpark_shard_waiter(waiter_tid),
+                FastWake::NeedKernel => {
+                    hooks.with_kernel(|kernel| {
+                        kernel.wake_sharded_waiter_with_gen(waiter_tid, result, wake_gen);
+                    });
+                }
             }
         } else {
             drop(shard);
@@ -2123,9 +2461,9 @@ impl SyncTable {
         // Use live dynamic priority for each queued waiter in case PI changed it.
         if count == 1 {
             let mut best_idx = 0usize;
-            let mut best_prio = self.slot(queue.get(0)).priority.load(Ordering::Acquire);
+            let mut best_prio = self.slot(queue.get(0)).priority_acquire();
             for (i, &wtid) in queue.iter().enumerate().skip(1) {
-                let p = self.slot(wtid).priority.load(Ordering::Acquire);
+                let p = self.slot(wtid).priority_acquire();
                 if p < best_prio {
                     best_prio = p;
                     best_idx = i;
@@ -2149,16 +2487,16 @@ impl SyncTable {
         if take == queue.len() {
             let mut drained = queues.remove(address).unwrap_or_default();
             drained.drain_sorted_by_key(
-                |&wtid| usize::from(self.slot(wtid).priority.load(Ordering::Acquire)),
+                |&wtid| usize::from(self.slot(wtid).priority_acquire()),
                 on_pop,
             );
             return;
         }
         for _ in 0..take {
             let mut best_idx = 0usize;
-            let mut best_prio = self.slot(queue.get(0)).priority.load(Ordering::Acquire);
+            let mut best_prio = self.slot(queue.get(0)).priority_acquire();
             for (i, &wtid) in queue.iter().enumerate().skip(1) {
-                let p = self.slot(wtid).priority.load(Ordering::Acquire);
+                let p = self.slot(wtid).priority_acquire();
                 if p < best_prio {
                     best_prio = p;
                     best_idx = i;
@@ -2205,12 +2543,9 @@ impl SyncTable {
             (lock.waiters.pop_front().expect("len == 1"), u8::MAX)
         } else {
             let mut best_idx = 0usize;
-            let mut best_prio = self
-                .slot(lock.waiters.get(0))
-                .priority
-                .load(Ordering::Acquire);
+            let mut best_prio = self.slot(lock.waiters.get(0)).priority_acquire();
             for (i, &wtid) in lock.waiters.iter().enumerate().skip(1) {
-                let p = self.slot(wtid).priority.load(Ordering::Acquire);
+                let p = self.slot(wtid).priority_acquire();
                 if p < best_prio {
                     best_prio = p;
                     best_idx = i;
@@ -2245,7 +2580,7 @@ impl SyncTable {
             for &wtid in lock.waiters.iter() {
                 let wslot = self.slot(wtid);
                 wslot.waiting_owner.store(best, Ordering::Release);
-                min_p = min_p.min(wslot.priority.load(Ordering::Acquire));
+                min_p = min_p.min(wslot.priority_acquire());
             }
             min_p
         } else {
@@ -2266,18 +2601,19 @@ impl SyncTable {
         // `remove_all_for_mutex` + `waiting_owner = 0` + `advance_wake_gen`
         // with `KernelContext::update_priority_inheritance` and unboosted
         // `arbitrate_lock`'s `reconcile_unboosted_lock_pi`) and the
-        // generation-tagged `BS_PRE_BLOCK -> BS_WOKEN_PRE` handoff.
+        // generation-tagged `try_wake_fast` handoff (`BS_PRE_BLOCK -> BS_WOKEN_PRE`
+        // or `BS_PARKED_SHARD -> BS_WOKEN_SHARD`).
         let wake_gen = self.advance_wake_gen(best);
         let deboost_old_owner = old_pi_owner.filter(|&old| {
             std::sync::atomic::fence(Ordering::SeqCst);
             self.may_be_pi_boosted(old)
         });
-        let woken_needs_kernel = !best_slot.try_wake_pre_kernel(wake_gen - 1);
+        let woken_wake = best_slot.try_wake_fast(wake_gen - 1);
 
         MutexUnlockAction {
             deboost_old_owner,
             woken: Some(best),
-            woken_needs_kernel,
+            woken_wake,
             woken_prio: best_prio,
             wake_gen,
             more_waiters,
@@ -2290,7 +2626,7 @@ impl SyncTable {
 struct MutexUnlockAction {
     deboost_old_owner: Option<ThreadId>,
     woken: Option<ThreadId>,
-    woken_needs_kernel: bool,
+    woken_wake: FastWake,
     woken_prio: u8,
     wake_gen: u64,
     more_waiters: bool,
@@ -2301,15 +2637,23 @@ impl MutexUnlockAction {
     const EMPTY: Self = Self {
         deboost_old_owner: None,
         woken: None,
-        woken_needs_kernel: false,
+        woken_wake: FastWake::PreKernel,
         woken_prio: u8::MAX,
         wake_gen: 0,
         more_waiters: false,
         min_remaining_prio: u8::MAX,
     };
 
+    const fn shard_unpark_tid(&self) -> Option<ThreadId> {
+        if matches!(self.woken_wake, FastWake::ShardParked) {
+            self.woken
+        } else {
+            None
+        }
+    }
+
     const fn needs_kernel(&self) -> bool {
-        self.woken_needs_kernel
+        (self.woken.is_some() && matches!(self.woken_wake, FastWake::NeedKernel))
             || self.deboost_old_owner.is_some()
             || (self.woken.is_some()
                 && self.more_waiters
@@ -2317,7 +2661,7 @@ impl MutexUnlockAction {
     }
 
     fn apply_in_kernel(self, kernel: &mut KernelContext, current_tid: Option<ThreadId>) {
-        if self.woken_needs_kernel {
+        if matches!(self.woken_wake, FastWake::NeedKernel) {
             if let Some(next) = self.woken {
                 kernel.wake_sharded_waiter_with_gen(next, 0, self.wake_gen);
             }
@@ -2651,7 +2995,7 @@ mod tests {
         assert!(sync_table.shards[shard_idx].inner.try_lock().is_some());
         assert!(!kernel.thread(waiter).unwrap().is_runnable());
         assert_eq!(kernel.thread(owner).unwrap().priority, 20);
-        assert_eq!(sync_table.slot(owner).priority.load(Ordering::Acquire), 20);
+        assert_eq!(sync_table.slot(owner).priority_acquire(), 20);
 
         let mut unlock_hooks = ShardCheckHooks {
             kernel: &mut kernel,
@@ -2661,7 +3005,7 @@ mod tests {
         };
         sync_table.arbitrate_unlock(&mut guest, &mut unlock_hooks, owner, mutex_addr);
         assert_eq!(kernel.thread(owner).unwrap().priority, 40);
-        assert_eq!(sync_table.slot(owner).priority.load(Ordering::Acquire), 40);
+        assert_eq!(sync_table.slot(owner).priority_acquire(), 40);
         assert!(kernel.thread(waiter).unwrap().is_runnable());
 
         // 2. When mirrored priority DOES require PI (`20 < 40`), `arbitrate_lock`
@@ -2870,6 +3214,9 @@ mod tests {
         }
         fn atomic_load_u32(&self, address: u64) -> Option<u32> {
             self.word(address).map(|w| w.load(Ordering::Acquire))
+        }
+        fn atomic_load_u32_seqcst(&self, address: u64) -> Option<u32> {
+            self.word(address).map(|w| w.load(Ordering::SeqCst))
         }
         fn atomic_store_u32(&mut self, address: u64, value: u32) -> bool {
             self.word(address).is_some_and(|w| {
@@ -3540,7 +3887,7 @@ mod tests {
                 "owner must never remain permanently boosted after unlock on round {r}"
             );
             assert_eq!(
-                sync_table.slot(owner).priority.load(Ordering::SeqCst),
+                sync_table.slot(owner).load_priorities(Ordering::SeqCst).0,
                 40,
                 "mirrored owner priority must match base 40 after unlock on round {r}"
             );
@@ -3867,8 +4214,9 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn pre_kernel_condvar_transit_bonus_extends_spin_once_and_respects_abort() {
         use super::{
-            BS_IN_KERNEL, BS_PRE_BLOCK, BS_WOKEN_PRE, ThreadSyncSlot, WAIT_STATE_CONDVAR,
-            WAIT_STATE_CONDVAR_MUTEX, WAIT_STATE_NONE, WAIT_STATE_TRANSIT, pack_block_state,
+            BS_IN_KERNEL, BS_PRE_BLOCK, BS_WOKEN_PRE, ThreadSyncSlot, WAIT_OPT_ALLOW_SPIN,
+            WAIT_OPT_CONDVAR, WAIT_STATE_CONDVAR, WAIT_STATE_CONDVAR_MUTEX, WAIT_STATE_NONE,
+            WAIT_STATE_TRANSIT, pack_block_state,
         };
         use std::cell::Cell;
 
@@ -3924,6 +4272,9 @@ mod tests {
             }
         }
 
+        let dummy_table = SyncTable::new(new_test_buckets(), new_test_buckets());
+        let opts = WAIT_OPT_ALLOW_SPIN | WAIT_OPT_CONDVAR;
+
         // 1. Without transit, spin stops at `base_iters` and records a miss.
         let slot = ThreadSyncSlot::new();
         let gen1 = 10u64;
@@ -3945,7 +4296,7 @@ mod tests {
             misses: 0,
         };
         assert_eq!(
-            slot.try_finish_pre_kernel_wait(&mut h1, gen1, true, true),
+            slot.try_finish_pre_kernel_wait(&dummy_table, &mut h1, 1, gen1, opts),
             None
         );
         assert_eq!(h1.polls.get(), 4);
@@ -3978,7 +4329,7 @@ mod tests {
             misses: 0,
         };
         assert_eq!(
-            slot.try_finish_pre_kernel_wait(&mut h2, gen2, true, true),
+            slot.try_finish_pre_kernel_wait(&dummy_table, &mut h2, 1, gen2, opts),
             Some(0)
         );
         assert_eq!(h2.polls.get(), 10);
@@ -4011,12 +4362,613 @@ mod tests {
             misses: 0,
         };
         assert_eq!(
-            slot.try_finish_pre_kernel_wait(&mut h3, gen3, true, true),
+            slot.try_finish_pre_kernel_wait(&dummy_table, &mut h3, 1, gen3, opts),
             None
         );
         assert_eq!(h3.polls.get(), 6, "abort stops extended spin immediately");
         assert_eq!(h3.bonus_queries.get(), 1);
         assert_eq!(h3.wakes, 0);
         assert_eq!(h3.misses, 1);
+    }
+
+    /// Exercises direct shard-park (`BS_PARKED_SHARD -> BS_WOKEN_SHARD` and
+    /// `BS_PARKED_SHARD -> BS_IN_KERNEL` eviction) across `0x34/0x35`,
+    /// `0x1C/0x1D/0x1B`, and unboosted `0x1A/0x1B`, plus a 4-thread concurrent
+    /// wake + eviction + timeout race stress test.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn shard_park_concurrent_wake_eviction_and_timeout_races() {
+        use super::{BS_IN_KERNEL, ShardParkOutcome, ShardParkSlot, ThreadId, pack_block_state};
+        use crate::threading::WaitResultSlot;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+
+        const ARB_ADDR: u64 = 0x8000;
+        const MUTEX_ADDR: u64 = 0x8040;
+        const CV_ADDR: u64 = 0x8044;
+        const ROUNDS: u32 = 200;
+
+        struct ParkState {
+            parked: AtomicBool,
+            evict: AtomicBool,
+            thread: std::sync::OnceLock<std::thread::Thread>,
+        }
+
+        impl ParkState {
+            const fn new() -> Self {
+                Self {
+                    parked: AtomicBool::new(false),
+                    evict: AtomicBool::new(false),
+                    thread: std::sync::OnceLock::new(),
+                }
+            }
+            fn unpark(&self) {
+                if let Some(h) = self.thread.get() {
+                    h.unpark();
+                }
+            }
+        }
+
+        struct ShardParkHooks<'a> {
+            kernel: &'a Arc<parking_lot::Mutex<KernelContext>>,
+            wake_cv: &'a Arc<parking_lot::Condvar>,
+            table: &'a SyncTable,
+            check_shard_unlocked: Option<usize>,
+            self_park: Option<&'a ParkState>,
+            target_park: Option<&'a ParkState>,
+            kernel_calls: usize,
+            shard_unparks: usize,
+            shard_wakes: usize,
+            evictions: usize,
+        }
+
+        impl KernelSyncHooks for ShardParkHooks<'_> {
+            fn with_kernel(&mut self, f: impl FnOnce(&mut KernelContext)) {
+                self.kernel_calls += 1;
+                let mut k = self.kernel.lock();
+                f(&mut k);
+                self.wake_cv.notify_all();
+            }
+
+            fn unpark_shard_waiter(&mut self, _tid: ThreadId) {
+                if let Some(idx) = self.check_shard_unlocked {
+                    assert!(
+                        self.table.shards[idx].inner.try_lock().is_some(),
+                        "unpark_shard_waiter must be called strictly AFTER dropping SyncShard"
+                    );
+                }
+                self.shard_unparks += 1;
+                if let Some(p) = self.target_park {
+                    p.unpark();
+                }
+            }
+
+            fn try_direct_shard_park(&mut self, park: &ShardParkSlot<'_>) -> ShardParkOutcome {
+                let Some(state) = self.self_park else {
+                    return ShardParkOutcome::Fallthrough;
+                };
+                if state.evict.load(Ordering::SeqCst) || !park.pi_still_unboosted_seqcst() {
+                    return ShardParkOutcome::Fallthrough;
+                }
+                state.parked.store(true, Ordering::SeqCst);
+                if state.evict.load(Ordering::SeqCst) {
+                    state.parked.store(false, Ordering::SeqCst);
+                    return ShardParkOutcome::Fallthrough;
+                }
+                if let Err(woken_pre) = park.try_enter_parked() {
+                    state.parked.store(false, Ordering::SeqCst);
+                    return if woken_pre {
+                        ShardParkOutcome::Woken
+                    } else {
+                        ShardParkOutcome::Fallthrough
+                    };
+                }
+                loop {
+                    if !park.is_still_parked_seqcst() {
+                        state.parked.store(false, Ordering::SeqCst);
+                        self.shard_wakes += 1;
+                        return ShardParkOutcome::Woken;
+                    }
+                    if state.evict.load(Ordering::SeqCst) || !park.pi_still_unboosted_seqcst() {
+                        break;
+                    }
+                    std::thread::park();
+                }
+                let evicted = park.try_evict_to_kernel();
+                state.parked.store(false, Ordering::SeqCst);
+                if evicted {
+                    self.evictions += 1;
+                    ShardParkOutcome::Evicted
+                } else {
+                    self.shard_wakes += 1;
+                    ShardParkOutcome::Woken
+                }
+            }
+        }
+
+        let mut k = KernelContext::new(4);
+        let pid = k
+            .create_process(1, "shard_park", KProcessCapabilities::default())
+            .unwrap();
+        let owner = k.create_thread(pid, "owner", 0, 0, 0, 40, 0);
+        let waiter = k.create_thread(pid, "waiter", 0, 0, 0, 44, 1);
+        k.start_thread(owner);
+        k.start_thread(waiter);
+        let waiter_slot = Arc::new(WaitResultSlot::new());
+        k.attach_wait_result_slot(waiter, Arc::clone(&waiter_slot));
+        let owner_tag =
+            u32::from_ne_bytes(k.generate_thread_handle(pid, owner).unwrap().to_ne_bytes());
+        let waiter_tag =
+            u32::from_ne_bytes(k.generate_thread_handle(pid, waiter).unwrap().to_ne_bytes());
+        let sync_table = k.sync_table();
+        let arbiter_buckets = k.arbiter_bucket_counts();
+        let arb_bucket = arbiter_bucket_index(ARB_ADDR);
+        let kernel = Arc::new(parking_lot::Mutex::new(k));
+        let wake_cv = Arc::new(parking_lot::Condvar::new());
+
+        // 1. Deterministic `0x34 <-> 0x35`, `0x1C -> 0x1D -> 0x1B`, and unboosted
+        //    `0x1A <-> 0x1B` direct `BS_PARKED_SHARD -> BS_WOKEN_SHARD` wakes:
+        //    ZERO `KernelContext` locks on both waiter and waker!
+        let arb_guest = AtomicPairGuest::new(ARB_ADDR, 0, 0);
+        let park_state = Arc::new(ParkState::new());
+        {
+            let w_table = Arc::clone(&sync_table);
+            let w_kernel = Arc::clone(&kernel);
+            let w_cv = Arc::clone(&wake_cv);
+            let w_park = Arc::clone(&park_state);
+            let mut w_guest = arb_guest.clone();
+            let handle = std::thread::spawn(move || {
+                let _ = w_park.thread.set(std::thread::current());
+                let mut hooks = ShardParkHooks {
+                    kernel: &w_kernel,
+                    wake_cv: &w_cv,
+                    table: &w_table,
+                    check_shard_unlocked: None,
+                    self_park: Some(&w_park),
+                    target_park: None,
+                    kernel_calls: 0,
+                    shard_unparks: 0,
+                    shard_wakes: 0,
+                    evictions: 0,
+                };
+                let out = w_table.arbiter_wait(
+                    &mut w_guest,
+                    &mut hooks,
+                    waiter,
+                    ArbiterWaitRequest {
+                        address: ARB_ADDR,
+                        arb_type: 2,
+                        raw_value: 0,
+                        timeout: -1,
+                    },
+                );
+                (out, hooks.kernel_calls, hooks.shard_wakes)
+            });
+            while !park_state.parked.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            // Wait until `block_state` has entered `BS_PARKED_SHARD`.
+            while sync_table.slot(waiter).block_state.load(Ordering::Acquire) & super::BS_TAG_MASK
+                != super::BS_PARKED_SHARD
+            {
+                std::thread::yield_now();
+            }
+            let mut s_guest = arb_guest.clone();
+            assert!(s_guest.atomic_store_u32(ARB_ADDR, 1));
+            let mut s_hooks = ShardParkHooks {
+                kernel: &kernel,
+                wake_cv: &wake_cv,
+                table: &sync_table,
+                check_shard_unlocked: Some(sync_shard_index(ARB_ADDR)),
+                self_park: None,
+                target_park: Some(&park_state),
+                kernel_calls: 0,
+                shard_unparks: 0,
+                shard_wakes: 0,
+                evictions: 0,
+            };
+            assert_eq!(
+                sync_table.arbiter_signal(&mut s_guest, &mut s_hooks, ARB_ADDR, 0, 0, 1),
+                0
+            );
+            let (out, w_kcalls, w_swakes) = handle.join().expect("arb shard-park waiter");
+            assert_eq!(
+                out,
+                ArbiterWaitOutcome {
+                    result_x0: 0,
+                    blocked: false,
+                    wait_gen: 0,
+                }
+            );
+            assert_eq!(
+                w_kcalls, 0,
+                "0x34 shard-park waiter must skip KernelContext"
+            );
+            assert_eq!(
+                s_hooks.kernel_calls, 0,
+                "0x35 waker of shard-parked waiter must skip KernelContext"
+            );
+            assert_eq!(s_hooks.shard_unparks, 1);
+            assert_eq!(w_swakes, 1);
+            assert_eq!(arbiter_buckets[arb_bucket].load(Ordering::SeqCst), 0);
+        }
+
+        // Unboosted `0x1A <-> 0x1B` direct shard-park with zero kernel locks.
+        let mutex_guest = AtomicPairGuest::new(MUTEX_ADDR, owner_tag | MUTEX_HAS_LISTENERS_MASK, 0);
+        let park_state_1a = Arc::new(ParkState::new());
+        {
+            let w_table = Arc::clone(&sync_table);
+            let w_kernel = Arc::clone(&kernel);
+            let w_cv = Arc::clone(&wake_cv);
+            let w_park = Arc::clone(&park_state_1a);
+            let w_guest = mutex_guest.clone();
+            let handle = std::thread::spawn(move || {
+                let _ = w_park.thread.set(std::thread::current());
+                let mut hooks = ShardParkHooks {
+                    kernel: &w_kernel,
+                    wake_cv: &w_cv,
+                    table: &w_table,
+                    check_shard_unlocked: None,
+                    self_park: Some(&w_park),
+                    target_park: None,
+                    kernel_calls: 0,
+                    shard_unparks: 0,
+                    shard_wakes: 0,
+                    evictions: 0,
+                };
+                let blocked = w_table.arbitrate_lock(
+                    &w_guest, &mut hooks, waiter, owner_tag, MUTEX_ADDR, waiter_tag,
+                );
+                (blocked, hooks.kernel_calls, hooks.shard_wakes)
+            });
+            while sync_table.slot(waiter).block_state.load(Ordering::Acquire) & super::BS_TAG_MASK
+                != super::BS_PARKED_SHARD
+            {
+                std::thread::yield_now();
+            }
+            let mut u_guest = mutex_guest.clone();
+            let mut u_hooks = ShardParkHooks {
+                kernel: &kernel,
+                wake_cv: &wake_cv,
+                table: &sync_table,
+                check_shard_unlocked: Some(sync_shard_index(MUTEX_ADDR)),
+                self_park: None,
+                target_park: Some(&park_state_1a),
+                kernel_calls: 0,
+                shard_unparks: 0,
+                shard_wakes: 0,
+                evictions: 0,
+            };
+            sync_table.arbitrate_unlock(&mut u_guest, &mut u_hooks, owner, MUTEX_ADDR);
+            let (blocked, w_kcalls, w_swakes) = handle.join().expect("1a shard-park waiter");
+            assert!(!blocked);
+            assert_eq!(w_kcalls, 0);
+            assert_eq!(u_hooks.kernel_calls, 0);
+            assert_eq!(u_hooks.shard_unparks, 1);
+            assert_eq!(w_swakes, 1);
+            assert_eq!(mutex_guest.atomic_load_u32(MUTEX_ADDR), Some(waiter_tag));
+        }
+
+        // `0x1C -> 0x1D (held mutex) -> 0x1B` direct shard-park with zero kernel locks.
+        let cv_guest = AtomicPairGuest::new(MUTEX_ADDR, waiter_tag, 0);
+        let condvar_park_state = Arc::new(ParkState::new());
+        {
+            let w_table = Arc::clone(&sync_table);
+            let w_kernel = Arc::clone(&kernel);
+            let w_cv = Arc::clone(&wake_cv);
+            let w_park = Arc::clone(&condvar_park_state);
+            let mut w_guest = cv_guest.clone();
+            let handle = std::thread::spawn(move || {
+                let _ = w_park.thread.set(std::thread::current());
+                let mut hooks = ShardParkHooks {
+                    kernel: &w_kernel,
+                    wake_cv: &w_cv,
+                    table: &w_table,
+                    check_shard_unlocked: None,
+                    self_park: Some(&w_park),
+                    target_park: None,
+                    kernel_calls: 0,
+                    shard_unparks: 0,
+                    shard_wakes: 0,
+                    evictions: 0,
+                };
+                let out = w_table.condvar_wait(
+                    &mut w_guest,
+                    &mut hooks,
+                    waiter,
+                    CondVarWaitRequest {
+                        mutex: MUTEX_ADDR,
+                        cond_var: CV_ADDR,
+                        tag: waiter_tag,
+                        timeout: -1,
+                    },
+                );
+                (out, hooks.kernel_calls, hooks.shard_wakes)
+            });
+            while sync_table.slot(waiter).block_state.load(Ordering::Acquire) & super::BS_TAG_MASK
+                != super::BS_PARKED_SHARD
+            {
+                std::thread::yield_now();
+            }
+            let mut s_guest = cv_guest.clone();
+            assert!(s_guest.atomic_store_u32(MUTEX_ADDR, owner_tag));
+            let mut s_hooks = ShardParkHooks {
+                kernel: &kernel,
+                wake_cv: &wake_cv,
+                table: &sync_table,
+                check_shard_unlocked: Some(sync_shard_index(MUTEX_ADDR)),
+                self_park: None,
+                target_park: Some(&condvar_park_state),
+                kernel_calls: 0,
+                shard_unparks: 0,
+                shard_wakes: 0,
+                evictions: 0,
+            };
+            sync_table.condvar_signal(&mut s_guest, &mut s_hooks, owner, CV_ADDR, 1);
+            assert_eq!(s_hooks.kernel_calls, 0);
+            assert_eq!(s_hooks.shard_unparks, 0);
+            sync_table.arbitrate_unlock(&mut s_guest, &mut s_hooks, owner, MUTEX_ADDR);
+            let (out, w_kcalls, w_swakes) = handle.join().expect("1c shard-park waiter");
+            assert_eq!(out.result_x0, 0);
+            assert!(!out.blocked);
+            assert_eq!(w_kcalls, 0);
+            assert_eq!(s_hooks.kernel_calls, 0);
+            assert_eq!(s_hooks.shard_unparks, 1);
+            assert_eq!(w_swakes, 1);
+            assert_eq!(cv_guest.atomic_load_u32(MUTEX_ADDR), Some(waiter_tag));
+        }
+
+        // 2. Deterministic eviction (`BS_PARKED_SHARD -> BS_IN_KERNEL`) then wake via kernel.
+        let park_state_ev = Arc::new(ParkState::new());
+        {
+            assert!(arb_guest.clone().atomic_store_u32(ARB_ADDR, 0));
+            let w_table = Arc::clone(&sync_table);
+            let w_kernel = Arc::clone(&kernel);
+            let w_cv = Arc::clone(&wake_cv);
+            let w_park = Arc::clone(&park_state_ev);
+            let mut w_guest = arb_guest.clone();
+            let handle = std::thread::spawn(move || {
+                let _ = w_park.thread.set(std::thread::current());
+                let mut hooks = ShardParkHooks {
+                    kernel: &w_kernel,
+                    wake_cv: &w_cv,
+                    table: &w_table,
+                    check_shard_unlocked: None,
+                    self_park: Some(&w_park),
+                    target_park: None,
+                    kernel_calls: 0,
+                    shard_unparks: 0,
+                    shard_wakes: 0,
+                    evictions: 0,
+                };
+                let out = w_table.arbiter_wait(
+                    &mut w_guest,
+                    &mut hooks,
+                    waiter,
+                    ArbiterWaitRequest {
+                        address: ARB_ADDR,
+                        arb_type: 2,
+                        raw_value: 0,
+                        timeout: -1,
+                    },
+                );
+                if out.blocked {
+                    wait_until_runnable(&w_kernel, &w_cv, waiter);
+                }
+                (out, hooks.kernel_calls, hooks.evictions)
+            });
+            while sync_table.slot(waiter).block_state.load(Ordering::Acquire) & super::BS_TAG_MASK
+                != super::BS_PARKED_SHARD
+            {
+                std::thread::yield_now();
+            }
+            let ev_gen = sync_table.current_wake_gen(waiter);
+            park_state_ev.evict.store(true, Ordering::SeqCst);
+            park_state_ev.unpark();
+            while sync_table.slot(waiter).block_state.load(Ordering::Acquire)
+                != pack_block_state(ev_gen, BS_IN_KERNEL)
+            {
+                std::thread::yield_now();
+            }
+            while kernel.lock().thread(waiter).unwrap().is_runnable() {
+                std::thread::yield_now();
+            }
+            let mut s_guest = arb_guest;
+            assert!(s_guest.atomic_store_u32(ARB_ADDR, 1));
+            let mut s_hooks = ShardParkHooks {
+                kernel: &kernel,
+                wake_cv: &wake_cv,
+                table: &sync_table,
+                check_shard_unlocked: None,
+                self_park: None,
+                target_park: Some(&park_state_ev),
+                kernel_calls: 0,
+                shard_unparks: 0,
+                shard_wakes: 0,
+                evictions: 0,
+            };
+            assert_eq!(
+                sync_table.arbiter_signal(&mut s_guest, &mut s_hooks, ARB_ADDR, 0, 0, 1),
+                0
+            );
+            let (out, w_kcalls, evictions) = handle.join().expect("evicted waiter");
+            assert!(out.blocked);
+            assert_eq!(evictions, 1);
+            assert_eq!(w_kcalls, 1);
+            assert_eq!(s_hooks.kernel_calls, 1);
+            assert_eq!(s_hooks.shard_unparks, 0);
+        }
+
+        // 3. Concurrent 4-thread stress: `0x34` direct shard-park waiter vs
+        //    `0x35` signaler vs evictor vs `try_timeout_for_generation` across 200 rounds.
+        let round_ready = Arc::new(AtomicU32::new(0));
+        let waiter_done = Arc::new(AtomicU32::new(0));
+        let signaler_done = Arc::new(AtomicU32::new(0));
+        let evictor_done = Arc::new(AtomicU32::new(0));
+        let timeout_done = Arc::new(AtomicU32::new(0));
+        let expected_gen = Arc::new(AtomicU64::new(0));
+        let stress_park = Arc::new(ParkState::new());
+        let stress_guest = AtomicPairGuest::new(ARB_ADDR, 0, 0);
+
+        let w_table = Arc::clone(&sync_table);
+        let w_kernel = Arc::clone(&kernel);
+        let w_cv = Arc::clone(&wake_cv);
+        let w_park = Arc::clone(&stress_park);
+        let mut w_guest = stress_guest.clone();
+        let w_slot = Arc::clone(&waiter_slot);
+        let w_ready = Arc::clone(&round_ready);
+        let w_done = Arc::clone(&waiter_done);
+        let w_thread = std::thread::spawn(move || {
+            let _ = w_park.thread.set(std::thread::current());
+            for r in 1..=ROUNDS {
+                while w_ready.load(Ordering::Acquire) < r {
+                    std::hint::spin_loop();
+                }
+                let mut hooks = ShardParkHooks {
+                    kernel: &w_kernel,
+                    wake_cv: &w_cv,
+                    table: &w_table,
+                    check_shard_unlocked: None,
+                    self_park: Some(&w_park),
+                    target_park: None,
+                    kernel_calls: 0,
+                    shard_unparks: 0,
+                    shard_wakes: 0,
+                    evictions: 0,
+                };
+                let out = w_table.arbiter_wait(
+                    &mut w_guest,
+                    &mut hooks,
+                    waiter,
+                    ArbiterWaitRequest {
+                        address: ARB_ADDR,
+                        arb_type: 2,
+                        raw_value: 0,
+                        timeout: 1_000_000,
+                    },
+                );
+                let code = if out.blocked {
+                    wait_until_runnable(&w_kernel, &w_cv, waiter);
+                    w_slot.take().map_or(0, |(c, _)| c)
+                } else {
+                    u32::try_from(out.result_x0).unwrap_or(u32::MAX)
+                };
+                assert!(
+                    code == 0 || code == timed_out_code() || code == invalid_state_code(),
+                    "unexpected arbiter shard-park result {code:#x} on round {r}"
+                );
+                w_done.store(r, Ordering::Release);
+            }
+        });
+
+        let s_table = Arc::clone(&sync_table);
+        let s_kernel = Arc::clone(&kernel);
+        let s_cv = Arc::clone(&wake_cv);
+        let s_park = Arc::clone(&stress_park);
+        let mut s_guest = stress_guest.clone();
+        let s_ready = Arc::clone(&round_ready);
+        let s_done = Arc::clone(&signaler_done);
+        let s_thread = std::thread::spawn(move || {
+            let mut hooks = ShardParkHooks {
+                kernel: &s_kernel,
+                wake_cv: &s_cv,
+                table: &s_table,
+                check_shard_unlocked: None,
+                self_park: None,
+                target_park: Some(&s_park),
+                kernel_calls: 0,
+                shard_unparks: 0,
+                shard_wakes: 0,
+                evictions: 0,
+            };
+            for r in 1..=ROUNDS {
+                while s_ready.load(Ordering::Acquire) < r {
+                    std::hint::spin_loop();
+                }
+                if r % 3 == 0 {
+                    std::thread::yield_now();
+                }
+                assert!(s_guest.atomic_store_u32(ARB_ADDR, 1));
+                assert_eq!(
+                    s_table.arbiter_signal(&mut s_guest, &mut hooks, ARB_ADDR, 0, 0, 1),
+                    0
+                );
+                s_done.store(r, Ordering::Release);
+            }
+        });
+
+        let e_park = Arc::clone(&stress_park);
+        let e_ready = Arc::clone(&round_ready);
+        let e_done = Arc::clone(&evictor_done);
+        let e_thread = std::thread::spawn(move || {
+            for r in 1..=ROUNDS {
+                while e_ready.load(Ordering::Acquire) < r {
+                    std::hint::spin_loop();
+                }
+                if r % 2 == 0 {
+                    if r % 4 == 0 {
+                        std::thread::yield_now();
+                    }
+                    e_park.evict.store(true, Ordering::SeqCst);
+                    if e_park.parked.load(Ordering::SeqCst) {
+                        e_park.unpark();
+                    }
+                }
+                e_done.store(r, Ordering::Release);
+            }
+        });
+
+        let t_table = Arc::clone(&sync_table);
+        let t_kernel = Arc::clone(&kernel);
+        let t_cv = Arc::clone(&wake_cv);
+        let t_park = Arc::clone(&stress_park);
+        let t_ready = Arc::clone(&round_ready);
+        let t_done = Arc::clone(&timeout_done);
+        let t_gen = Arc::clone(&expected_gen);
+        let t_thread = std::thread::spawn(move || {
+            let mut hooks = ShardParkHooks {
+                kernel: &t_kernel,
+                wake_cv: &t_cv,
+                table: &t_table,
+                check_shard_unlocked: None,
+                self_park: None,
+                target_park: Some(&t_park),
+                kernel_calls: 0,
+                shard_unparks: 0,
+                shard_wakes: 0,
+                evictions: 0,
+            };
+            for r in 1..=ROUNDS {
+                while t_ready.load(Ordering::Acquire) < r {
+                    std::hint::spin_loop();
+                }
+                let target_gen = t_gen.load(Ordering::Acquire);
+                if r % 5 == 0 {
+                    std::thread::yield_now();
+                }
+                let _ = t_table.try_timeout_for_generation(&mut hooks, waiter, target_gen);
+                t_done.store(r, Ordering::Release);
+            }
+        });
+
+        let mut m_guest = stress_guest;
+        for r in 1..=ROUNDS {
+            stress_park.evict.store(false, Ordering::SeqCst);
+            assert!(m_guest.atomic_store_u32(ARB_ADDR, 0));
+            expected_gen.store(sync_table.current_wake_gen(waiter) + 1, Ordering::Release);
+            round_ready.store(r, Ordering::Release);
+            while waiter_done.load(Ordering::Acquire) < r
+                || signaler_done.load(Ordering::Acquire) < r
+                || evictor_done.load(Ordering::Acquire) < r
+                || timeout_done.load(Ordering::Acquire) < r
+            {
+                std::hint::spin_loop();
+            }
+            assert!(kernel.lock().thread(waiter).unwrap().is_runnable());
+            assert_eq!(arbiter_buckets[arb_bucket].load(Ordering::SeqCst), 0);
+        }
+        w_thread.join().expect("stress waiter");
+        s_thread.join().expect("stress signaler");
+        e_thread.join().expect("stress evictor");
+        t_thread.join().expect("stress timeout");
     }
 }

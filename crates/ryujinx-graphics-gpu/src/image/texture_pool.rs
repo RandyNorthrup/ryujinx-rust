@@ -1531,6 +1531,43 @@ const fn fold_page_hash128(low: u64, high: u64) -> u64 {
     if raw == 0 { 1 } else { raw }
 }
 
+/// Combines the 8 folded 512-byte sub-page hashes of a 4 KiB pool page into a
+/// single non-zero 64-bit whole-page stamp, eliminating redundant 4 KiB
+/// double-hashing while staying identical across `seed_page_hashes_from_shadow`,
+/// the zero-copy backing path, and the fallback byte-read path.
+#[inline]
+const fn combine_subpage_hashes(sub_hashes: &[u64; 8]) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h = sub_hashes[0].wrapping_mul(K);
+    h = (h.rotate_left(7) ^ sub_hashes[1]).wrapping_mul(K);
+    h = (h.rotate_left(7) ^ sub_hashes[2]).wrapping_mul(K);
+    h = (h.rotate_left(7) ^ sub_hashes[3]).wrapping_mul(K);
+    h = (h.rotate_left(7) ^ sub_hashes[4]).wrapping_mul(K);
+    h = (h.rotate_left(7) ^ sub_hashes[5]).wrapping_mul(K);
+    h = (h.rotate_left(7) ^ sub_hashes[6]).wrapping_mul(K);
+    h = (h.rotate_left(7) ^ sub_hashes[7]).wrapping_mul(K);
+    h ^= h >> 32;
+    if h == 0 { 1 } else { h }
+}
+
+/// Returns `true` iff every byte in `bytes` is `0`, scanning 32 bytes
+/// (one TIC descriptor) per iteration with early exit on the first non-zero word.
+#[inline]
+fn bytes_all_zero(bytes: &[u8]) -> bool {
+    let chunks = bytes.chunks_exact(32);
+    let rem = chunks.remainder();
+    for c in chunks {
+        let w0 = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        let w1 = u64::from_ne_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]);
+        let w2 = u64::from_ne_bytes([c[16], c[17], c[18], c[19], c[20], c[21], c[22], c[23]]);
+        let w3 = u64::from_ne_bytes([c[24], c[25], c[26], c[27], c[28], c[29], c[30], c[31]]);
+        if (w0 | w1 | w2 | w3) != 0 {
+            return false;
+        }
+    }
+    rem.iter().all(|&b| b == 0)
+}
+
 /// Seeds `full_page_hashes[p]` and `page_hashes[p * 8 .. p * 8 + 8]` directly
 /// from the up-to-date 4 KiB volatile `shadow` prior to freeing it on demotion,
 /// allowing subsequent non-volatile faults to hash-skip unchanged 512 B sub-pages.
@@ -1544,19 +1581,19 @@ fn seed_page_hashes_from_shadow(
     for (dst, &word) in bytes.chunks_exact_mut(8).zip(shadow.iter()) {
         dst.copy_from_slice(&word.to_le_bytes());
     }
-    if let Some(slot) = full_page_hashes.get_mut(p) {
-        let (lo, hi) = crate::memory::buffer::hash_bytes_128(&bytes);
-        *slot = fold_page_hash128(lo, hi);
-    }
     let first_subpage = p * 8;
-    let end_subpage = (first_subpage + 8).min(page_hashes.len());
-    for (sub_i, slot) in page_hashes[first_subpage..end_subpage]
-        .iter_mut()
-        .enumerate()
-    {
+    let mut sub_hashes = [0u64; 8];
+    for (sub_i, sh_slot) in sub_hashes.iter_mut().enumerate() {
         let off = sub_i * 512;
         let (lo, hi) = crate::memory::buffer::hash_bytes_128(&bytes[off..off + 512]);
-        *slot = fold_page_hash128(lo, hi);
+        let sh = fold_page_hash128(lo, hi);
+        *sh_slot = sh;
+        if let Some(slot) = page_hashes.get_mut(first_subpage + sub_i) {
+            *slot = sh;
+        }
+    }
+    if let Some(slot) = full_page_hashes.get_mut(p) {
+        *slot = combine_subpage_hashes(&sub_hashes);
     }
 }
 
@@ -1885,34 +1922,52 @@ impl<R: Renderer + 'static> TexturePool<R> {
         }
     }
 
+    /// Marks an empty all-zero TIC slot invalid directly without invoking
+    /// `resolve_slot_from_descriptor`, keeping `descriptor_cache`, any active
+    /// volatile shadow, and `slot_checked_gen` synchronized.
+    #[inline]
+    fn set_invalid_slot_zero(&mut self, idx: usize, pre_read_vol_gen: Option<(u32, u32)>) {
+        self.set_invalid_slot(idx);
+        self.pool.descriptor_cache_mut()[idx] = TextureDescriptor::default();
+        self.sync_volatile_shadow_slot(idx, &[0u64; 4]);
+        if let Some((epoch, low_gen)) = pre_read_vol_gen {
+            if self.slot_checked_epoch == epoch && idx < self.slot_checked_gen.len() {
+                self.slot_checked_gen[idx] = low_gen;
+            }
+        }
+    }
+
+    /// Batch-marks an aligned 64-slot all-zero word (`base_slot..base_slot + 64`)
+    /// invalid when every slot in the word has `items()[s].is_none()` and raw
+    /// guest memory is all zeros.
+    #[inline]
+    fn mark_invalid_zero_word(
+        &mut self,
+        word: usize,
+        base_slot: usize,
+        pre_read_vol_gen: Option<(u32, u32)>,
+    ) {
+        self.invalid_map[word] = u64::MAX;
+        self.pool.descriptor_cache_mut()[base_slot..base_slot + 64]
+            .fill(TextureDescriptor::default());
+        let full_page = base_slot >> 7;
+        if let Some(shadow) = self.volatile_shadows.get_mut(full_page) {
+            let base = (base_slot & 127) * 4;
+            shadow[base..base + 256].fill(0);
+        }
+        if let Some((epoch, low_gen)) = pre_read_vol_gen {
+            if self.slot_checked_epoch == epoch && base_slot < self.slot_checked_gen.len() {
+                let end = (base_slot + 64).min(self.slot_checked_gen.len());
+                self.slot_checked_gen[base_slot..end].fill(low_gen);
+            }
+        }
+    }
+
     #[inline]
     fn clear_invalid_slot(invalid_map: &mut [u64], idx: usize) {
         let word = idx >> 6;
         if let Some(bits) = invalid_map.get_mut(word) {
             *bits &= !(1u64 << (idx & 63));
-        }
-    }
-
-    /// Decode a 32-byte little-endian descriptor slice into a [`TextureDescriptor`].
-    #[inline]
-    fn decode_descriptor_bytes(bytes: &[u8]) -> TextureDescriptor {
-        let w = |i: usize| -> u32 {
-            u32::from_le_bytes([
-                bytes[i * 4],
-                bytes[i * 4 + 1],
-                bytes[i * 4 + 2],
-                bytes[i * 4 + 3],
-            ])
-        };
-        TextureDescriptor {
-            word0: w(0),
-            word1: w(1),
-            word2: w(2),
-            word3: w(3),
-            word4: w(4),
-            word5: w(5),
-            word6: w(6),
-            word7: w(7),
         }
     }
 
@@ -4466,7 +4521,11 @@ impl<R: Renderer + 'static> TexturePool<R> {
                                         None
                                     } else {
                                         let desc = self.read_direct_descriptor_fast(slot);
-                                        if (wanted_mask
+                                        let words = descriptor_words(&desc);
+                                        if (words[0] | words[1] | words[2] | words[3]) == 0 {
+                                            self.set_invalid_slot_with_descriptor(slot, desc);
+                                            None
+                                        } else if (wanted_mask
                                             & direct_target_bit(descriptor_host_target(&desc)))
                                             != 0
                                         {
@@ -4491,7 +4550,12 @@ impl<R: Renderer + 'static> TexturePool<R> {
                                 None
                             } else {
                                 let desc = self.read_direct_descriptor_fast(slot);
-                                if (wanted_mask & direct_target_bit(descriptor_host_target(&desc)))
+                                let words = descriptor_words(&desc);
+                                if (words[0] | words[1] | words[2] | words[3]) == 0 {
+                                    self.set_invalid_slot_with_descriptor(slot, desc);
+                                    None
+                                } else if (wanted_mask
+                                    & direct_target_bit(descriptor_host_target(&desc)))
                                     != 0
                                 {
                                     self.resolve_direct_slot(slot, desc, memory_manager, cache)
@@ -4653,6 +4717,16 @@ impl<R: Renderer + 'static> TexturePool<R> {
             }
 
             // Bulk-read the chunk's guest descriptors in a single call.
+            // Sample the barrier generation *before* `read_bytes` so any
+            // concurrent guest write + barrier arriving after the read stays
+            // strictly newer than `slot_checked_gen`.
+            let pre_read_vol_gen = if self.slot_checked_gen.is_empty() {
+                None
+            } else {
+                Some(compact_vol_gen(
+                    self.pool.context().guest_tex_pool_barrier_gen(),
+                ))
+            };
             let byte_len = (chunk_end - chunk_start) * DESC_BYTES;
             if chunk_buf.len() < byte_len {
                 chunk_buf.resize(byte_len, 0);
@@ -4663,34 +4737,61 @@ impl<R: Renderer + 'static> TexturePool<R> {
                 .read_bytes(chunk_addr, &mut chunk_buf[..byte_len]);
 
             let wanted_mask = self.direct_wanted_targets_mask;
-            for slot in chunk_start..chunk_end {
-                if let Some(tex) = &self.pool.items()[slot] {
-                    if !tex.is_disposed() {
-                        if (wanted_mask & direct_target_bit(tex.info().target)) != 0 {
-                            tex.mark_direct_bindless();
-                            let new_pos = self.direct_populated.len() as u32;
-                            self.direct_populated.push((slot as i32, Arc::clone(tex)));
-                            self.direct_slot_to_pos[slot] = new_pos;
-                        }
+            let mut slot = chunk_start;
+            while slot < chunk_end {
+                if (slot & 63) == 0 && slot + 64 <= chunk_end {
+                    let word = slot >> 6;
+                    if self.invalid_map[word] == u64::MAX {
+                        slot += 64;
                         continue;
                     }
-                    self.pool.items_mut()[slot] = None;
-                    self.slot_meta[slot] = PoolSlotHotMeta::RESET;
-                    self.bump_slot_version(slot);
+                    let word_off = (slot - chunk_start) * DESC_BYTES;
+                    if self.pool.items()[slot..slot + 64]
+                        .iter()
+                        .all(Option::is_none)
+                        && bytes_all_zero(&chunk_buf[word_off..word_off + 64 * DESC_BYTES])
+                    {
+                        self.mark_invalid_zero_word(word, slot, pre_read_vol_gen);
+                        slot += 64;
+                        continue;
+                    }
                 }
-                if self.is_invalid_slot(slot) {
-                    continue;
+                let word_end = ((slot + 64) & !63).min(chunk_end);
+                for s in slot..word_end {
+                    if let Some(tex) = &self.pool.items()[s] {
+                        if !tex.is_disposed() {
+                            if (wanted_mask & direct_target_bit(tex.info().target)) != 0 {
+                                tex.mark_direct_bindless();
+                                let new_pos = self.direct_populated.len() as u32;
+                                self.direct_populated.push((s as i32, Arc::clone(tex)));
+                                self.direct_slot_to_pos[s] = new_pos;
+                            }
+                            continue;
+                        }
+                        self.pool.items_mut()[s] = None;
+                        self.slot_meta[s] = PoolSlotHotMeta::RESET;
+                        self.bump_slot_version(s);
+                    }
+                    if self.is_invalid_slot(s) {
+                        continue;
+                    }
+                    let off = (s - chunk_start) * DESC_BYTES;
+                    let words = descriptor_words_from_bytes(&chunk_buf[off..off + DESC_BYTES]);
+                    if (words[0] | words[1] | words[2] | words[3]) == 0 {
+                        self.set_invalid_slot_zero(s, pre_read_vol_gen);
+                        continue;
+                    }
+                    let desc = descriptor_from_words(&words);
+                    if (wanted_mask & direct_target_bit(descriptor_host_target(&desc))) == 0 {
+                        continue;
+                    }
+                    if let Some(tex) = self.resolve_direct_slot(s, desc, memory_manager, cache) {
+                        let new_pos = self.direct_populated.len() as u32;
+                        self.direct_populated.push((s as i32, tex));
+                        self.direct_slot_to_pos[s] = new_pos;
+                    }
                 }
-                let off = (slot - chunk_start) * DESC_BYTES;
-                let desc = Self::decode_descriptor_bytes(&chunk_buf[off..off + DESC_BYTES]);
-                if (wanted_mask & direct_target_bit(descriptor_host_target(&desc))) == 0 {
-                    continue;
-                }
-                if let Some(tex) = self.resolve_direct_slot(slot, desc, memory_manager, cache) {
-                    let new_pos = self.direct_populated.len() as u32;
-                    self.direct_populated.push((slot as i32, tex));
-                    self.direct_slot_to_pos[slot] = new_pos;
-                }
+                slot = word_end;
             }
 
             chunk_start = chunk_end;
@@ -4849,7 +4950,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
 
         enum BackingPageCheck {
             Unchanged,
-            CopiedHashed(u64),
+            CopiedHashed(u64, [u64; 8]),
             CopiedUnhashed,
         }
 
@@ -5015,9 +5116,9 @@ impl<R: Renderer + 'static> TexturePool<R> {
                 }
             }
 
-            // Zero-copy whole-page + 8x512B subpage hashing and slot decode
-            // directly on guest DRAM backing (eliminating the 4 KiB copy into
-            // `sync_chunk_buf` on non-volatile page changes).
+            // Zero-copy 8x512B subpage hashing (combined into the 4 KiB page
+            // stamp) and slot decode directly on guest DRAM backing — hashes
+            // each 4 KiB page once instead of twice on first-touch and dirty pages.
             if is_full_aligned_page && backing_cache_enabled {
                 // SAFETY: `pool.physical_memory()` owns the linear DRAM backing
                 // view cached in `backing_pages`, synchronized via `sync_generation`
@@ -5026,39 +5127,45 @@ impl<R: Renderer + 'static> TexturePool<R> {
                     backing_pages.ensure_page_synced(pool.physical_memory(), full_page_idx, addr)
                 } {
                     let prev_hash = full_page_hashes[full_page_idx];
-                    let (lo, hi) = crate::memory::buffer::hash_words_128(&words[..]);
-                    let full_h = fold_hash128(lo, hi);
+                    let mut sub_hashes = [0u64; 8];
+                    for (sub, sh_slot) in sub_hashes.iter_mut().enumerate() {
+                        let sub_words = &words[sub * 64..(sub + 1) * 64];
+                        let (slo, shi) = crate::memory::buffer::hash_words_128(sub_words);
+                        *sh_slot = fold_hash128(slo, shi);
+                    }
+                    let full_h = combine_subpage_hashes(&sub_hashes);
                     if prev_hash != 0 && full_h == prev_hash {
                         addr += byte_len as u64;
                         continue;
                     }
                     let first_subpage = base_id >> 4;
-                    for sub in 0..8usize {
+                    for (sub, &sh) in sub_hashes.iter().enumerate() {
                         let subpage_idx = first_subpage + sub;
+                        let has_subpage_slot = subpage_idx < page_hashes.len();
+                        if has_subpage_slot && page_hashes[subpage_idx] == sh {
+                            continue;
+                        }
                         let sub_words = &words[sub * 64..(sub + 1) * 64];
-                        let subpage_hash = if subpage_idx < page_hashes.len() {
-                            let (slo, shi) = crate::memory::buffer::hash_words_128(sub_words);
-                            let sh = fold_hash128(slo, shi);
-                            if page_hashes[subpage_idx] == sh {
-                                continue;
-                            }
-                            Some((subpage_idx, sh))
-                        } else {
-                            None
-                        };
                         let sub_base_id = base_id + sub * SUBPAGE_SLOTS;
                         for j in 0..SUBPAGE_SLOTS {
                             let base = j * 4;
-                            let slot_words = [
-                                u64::from_le(sub_words[base].load(AtomicOrdering::Relaxed)),
-                                u64::from_le(sub_words[base + 1].load(AtomicOrdering::Relaxed)),
-                                u64::from_le(sub_words[base + 2].load(AtomicOrdering::Relaxed)),
-                                u64::from_le(sub_words[base + 3].load(AtomicOrdering::Relaxed)),
-                            ];
-                            invalidate_slot(pool, sub_base_id + j, slot_words);
+                            let w0 = u64::from_le(sub_words[base].load(AtomicOrdering::Relaxed));
+                            let w1 =
+                                u64::from_le(sub_words[base + 1].load(AtomicOrdering::Relaxed));
+                            let w2 =
+                                u64::from_le(sub_words[base + 2].load(AtomicOrdering::Relaxed));
+                            let w3 =
+                                u64::from_le(sub_words[base + 3].load(AtomicOrdering::Relaxed));
+                            let id = sub_base_id + j;
+                            if (w0 | w1 | w2 | w3) == 0
+                                && pool.items().get(id).is_none_or(Option::is_none)
+                            {
+                                continue;
+                            }
+                            invalidate_slot(pool, id, [w0, w1, w2, w3]);
                         }
-                        if let Some((idx, sh)) = subpage_hash {
-                            page_hashes[idx] = sh;
+                        if has_subpage_slot {
+                            page_hashes[subpage_idx] = sh;
                         }
                     }
                     full_page_hashes[full_page_idx] = full_h;
@@ -5182,7 +5289,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
 
             // Fallback path for non-full-page ranges or backends without a
             // cached linear DRAM backing view (`backing_cache_enabled == false`).
-            let mut prefetched_full_hash: Option<u64> = None;
+            let mut prefetched_full_hash: Option<(u64, [u64; 8])> = None;
             let chunk_buf: &[u8] = if is_full_aligned_page {
                 let mut copied_from_backing = false;
                 let prev_hash = full_page_hashes[full_page_idx];
@@ -5197,8 +5304,14 @@ impl<R: Renderer + 'static> TexturePool<R> {
                         backing_cache_enabled,
                         |words| {
                             if prev_hash != 0 {
-                                let (lo, hi) = crate::memory::buffer::hash_words_128(&words[..]);
-                                let h = fold_hash128(lo, hi);
+                                let mut sub_hashes = [0u64; 8];
+                                for (sub, sh_slot) in sub_hashes.iter_mut().enumerate() {
+                                    let sub_words = &words[sub * 64..(sub + 1) * 64];
+                                    let (slo, shi) =
+                                        crate::memory::buffer::hash_words_128(sub_words);
+                                    *sh_slot = fold_hash128(slo, shi);
+                                }
+                                let h = combine_subpage_hashes(&sub_hashes);
                                 if h == prev_hash {
                                     BackingPageCheck::Unchanged
                                 } else {
@@ -5213,7 +5326,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
                                             &w.load(AtomicOrdering::Relaxed).to_ne_bytes(),
                                         );
                                     }
-                                    BackingPageCheck::CopiedHashed(h)
+                                    BackingPageCheck::CopiedHashed(h, sub_hashes)
                                 }
                             } else {
                                 if sync_chunk_buf.len() < byte_len {
@@ -5237,8 +5350,8 @@ impl<R: Renderer + 'static> TexturePool<R> {
                             addr += byte_len as u64;
                             continue;
                         }
-                        BackingPageCheck::CopiedHashed(h) => {
-                            prefetched_full_hash = Some(h);
+                        BackingPageCheck::CopiedHashed(h, sub_hashes) => {
+                            prefetched_full_hash = Some((h, sub_hashes));
                             copied_from_backing = true;
                         }
                         BackingPageCheck::CopiedUnhashed => {
@@ -5263,19 +5376,26 @@ impl<R: Renderer + 'static> TexturePool<R> {
                 &sync_chunk_buf[..byte_len]
             };
 
-            let full_page_hash = if is_full_aligned_page {
-                let h = if let Some(h) = prefetched_full_hash {
-                    h
+            let (full_page_hash, full_sub_hashes) = if is_full_aligned_page {
+                let (h, sub_hashes) = if let Some(pair) = prefetched_full_hash {
+                    pair
                 } else {
-                    let (lo, hi) = crate::memory::buffer::hash_bytes_128(chunk_buf);
-                    let h = fold_hash128(lo, hi);
+                    let mut sub_hashes = [0u64; 8];
+                    for (sub, sh_slot) in sub_hashes.iter_mut().enumerate() {
+                        let off = sub * SUBPAGE_BYTES;
+                        let (lo, hi) = crate::memory::buffer::hash_bytes_128(
+                            &chunk_buf[off..off + SUBPAGE_BYTES],
+                        );
+                        *sh_slot = fold_hash128(lo, hi);
+                    }
+                    let h = combine_subpage_hashes(&sub_hashes);
                     if full_page_hashes[full_page_idx] == h {
                         addr += byte_len as u64;
                         continue;
                     }
-                    h
+                    (h, sub_hashes)
                 };
-                Some((full_page_idx, h))
+                (Some((full_page_idx, h)), Some(sub_hashes))
             } else {
                 let first_full_page = (offset_from_pool / CHUNK_BYTES as u64) as usize;
                 let last_full_page =
@@ -5286,7 +5406,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
                     }
                     volatile_shadows.clear_page(p);
                 }
-                None
+                (None, None)
             };
 
             if desc_aligned {
@@ -5302,10 +5422,14 @@ impl<R: Renderer + 'static> TexturePool<R> {
                         && sub_slots == SUBPAGE_SLOTS
                         && subpage_idx < page_hashes.len()
                     {
-                        let (lo, hi) = crate::memory::buffer::hash_bytes_128(
-                            &chunk_buf[sub_off..sub_off + SUBPAGE_BYTES],
-                        );
-                        let h = fold_hash128(lo, hi);
+                        let h = if let Some(sub_hashes) = full_sub_hashes.as_ref() {
+                            sub_hashes[i >> 4]
+                        } else {
+                            let (lo, hi) = crate::memory::buffer::hash_bytes_128(
+                                &chunk_buf[sub_off..sub_off + SUBPAGE_BYTES],
+                            );
+                            fold_hash128(lo, hi)
+                        };
                         if page_hashes[subpage_idx] == h {
                             i += SUBPAGE_SLOTS;
                             continue;
@@ -5322,6 +5446,11 @@ impl<R: Renderer + 'static> TexturePool<R> {
                         let id = sub_base_id + j;
                         let off = (i + j) * DESC_BYTES;
                         let words = descriptor_words_from_bytes(&chunk_buf[off..off + DESC_BYTES]);
+                        if (words[0] | words[1] | words[2] | words[3]) == 0
+                            && pool.items().get(id).is_none_or(Option::is_none)
+                        {
+                            continue;
+                        }
                         invalidate_slot(pool, id, words);
                     }
                     if let Some((idx, h)) = subpage_hash {
@@ -8454,5 +8583,106 @@ mod tests {
         assert!(pool.get_cached_texture(3).is_none());
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].0, 3);
+    }
+
+    #[test]
+    fn wave_21_64_zero_slot_direct_scan_and_combined_page_hash() {
+        use crate::gpu_context::tests::make_test_gpu_context;
+        use crate::image::texture_cache::TextureCache;
+        use crate::memory::physical_memory::tests::make_test_physical_memory;
+        use crate::memory::{MemoryManager, PteKind};
+        use std::sync::Arc;
+
+        // 1) `bytes_all_zero` covers aligned 32B chunks and tail remainders.
+        let mut buf = [0u8; 71];
+        assert!(super::bytes_all_zero(&buf));
+        buf[0] = 1;
+        assert!(!super::bytes_all_zero(&buf));
+        buf[0] = 0;
+        buf[63] = 0x80;
+        assert!(!super::bytes_all_zero(&buf));
+        buf[63] = 0;
+        buf[70] = 0x01;
+        assert!(!super::bytes_all_zero(&buf));
+
+        // 2) `scan_populated_direct_ref` batch-marks whole-zero 64-slot words
+        //    and single zero slots in `invalid_map`, still invalidates live
+        //    slots transitioning non-zero -> zero, and clears invalid bits when
+        //    a valid descriptor is later written into a previously zero word.
+        const POOL: u64 = 0x1000;
+        const VA_BASE: u64 = 0x2000_0000;
+        let ctx = Arc::new(make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x8_0000));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&pm)));
+        mm.map(0x1_0000, VA_BASE, 0x4_0000, PteKind::Pitch);
+
+        let desc_2d = |va: u64| TextureDescriptor {
+            word0: 0x08 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16),
+            word1: va as u32,
+            word2: ((va >> 32) as u32) | (3 << 21),
+            word4: 7 | (1 << 23),
+            word5: 7,
+            ..make_descriptor()
+        };
+        let write_slot = |slot: u64, d: TextureDescriptor| {
+            let words = super::descriptor_words(&d);
+            pm.write(POOL + slot * 0x20, &words.map(u64::to_le_bytes).concat());
+            ctx.advance_sequence();
+        };
+
+        let mut pool = super::TexturePool::new(Arc::clone(&ctx), Arc::clone(&pm), POOL, 255);
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+        let mask_2d = super::direct_wanted_mask_for_array(Target::Texture2D);
+
+        write_slot(70, desc_2d(VA_BASE));
+        let populated = pool.scan_populated_direct_ref(256, mask_2d, &mm, &mut cache);
+        assert_eq!(populated.iter().map(|(s, _)| *s).collect::<Vec<_>>(), [70]);
+        assert_eq!(
+            pool.invalid_map[0],
+            u64::MAX,
+            "all-zero 64-slot word 0 must be batch-marked invalid"
+        );
+        assert_eq!(
+            pool.invalid_map[1],
+            !(1u64 << (70 - 64)),
+            "word 1 must mark all 63 zero slots invalid while leaving populated slot 70 valid"
+        );
+        assert_eq!(pool.invalid_map[2], u64::MAX);
+        assert_eq!(pool.invalid_map[3], u64::MAX);
+
+        // Non-volatile full-page invalidation combines the 8 subpage hashes into
+        // `full_page_hashes[0]` without double-hashing the 4 KiB page.
+        assert_ne!(pool.full_page_hashes[0], 0);
+        let sub_arr: [u64; 8] = pool.page_hashes[0..8]
+            .try_into()
+            .expect("8 subpages for page 0");
+        assert_eq!(
+            pool.full_page_hashes[0],
+            super::combine_subpage_hashes(&sub_arr),
+            "full_page_hashes[0] must equal combine_subpage_hashes(&page_hashes[0..8])"
+        );
+
+        // Transitioning a live slot from non-zero -> zero must drop the cached
+        // texture and mark the cleared slot invalid on rescan.
+        write_slot(70, TextureDescriptor::default());
+        let _ = pool.check_modified(&mut cache);
+        assert!(
+            pool.get_cached_texture(70).is_none(),
+            "live slot overwritten with all zeros must be invalidated"
+        );
+        assert!(
+            pool.scan_populated_direct_ref(256, mask_2d, &mm, &mut cache)
+                .is_empty()
+        );
+        assert!(pool.is_invalid_slot(70));
+
+        // Writing a new valid descriptor into a previously batch-invalidated
+        // zero word must clear its invalid bit and resolve cleanly.
+        write_slot(5, desc_2d(VA_BASE + 0x4000));
+        let _ = pool.check_modified(&mut cache);
+        assert!(!pool.is_invalid_slot(5));
+        let after = pool.scan_populated_direct_ref(256, mask_2d, &mm, &mut cache);
+        assert_eq!(after.iter().map(|(s, _)| *s).collect::<Vec<_>>(), [5]);
     }
 }

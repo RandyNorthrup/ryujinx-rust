@@ -1390,6 +1390,20 @@ fn compute_pass_expected_scale<R: Renderer + 'static>(
     }
 }
 
+/// One entry in [`StateUpdater`]'s 2-entry MRU shader-switch cache.
+///
+/// Holds recently active shaders displaced from `current_shader` so
+/// alternating A/B shader passes move `Arc<CachedShaderProgram>` directly
+/// without `program_cache` hashing or atomic `Arc::clone`/`Arc::drop`.
+struct ShaderMruEntry {
+    addresses: [u64; 6],
+    spec_gen: u64,
+    mesh_control: u32,
+    mesh_regs: (u32, u32, u32),
+    ubo_spec_stages: u8,
+    program: Arc<CachedShaderProgram>,
+}
+
 /// All of the state that graphics programs are specialized for (see
 /// [`ShaderSpecializationState::matches_graphics`]). Programs found for equal
 /// keys are interchangeable.
@@ -2970,7 +2984,7 @@ pub struct StateUpdater<R: Renderer + 'static> {
     /// Render target lookups when `RYUJINX_DIAG_STATS=1`.
     diag_rt: Box<RtDiag>,
     diag_vb: VbDiag,
-    diag_shader: ShaderDiag,
+    diag_shader: Box<ShaderDiag>,
     /// Direct-mapped cache for color render target lookups (avoids per-clear/per-pass
     /// page-table walks and `TextureCache` range searches when rebinding RTs).
     /// Heap-boxed so `StateUpdater` stays compact in L1.
@@ -3003,6 +3017,20 @@ pub struct StateUpdater<R: Renderer + 'static> {
     prev_rt_count: usize,
     /// The most recent graphics programs.
     program_cache: ProgramLookupCache,
+    /// 2-entry MRU shader-switch cache holding recently displaced programs
+    /// directly on `StateUpdater` (zero `program_cache` hash and zero
+    /// `Arc::clone`/`Arc::drop` on alternating A/B shader passes).
+    shader_mru: Box<[Option<ShaderMruEntry>; 2]>,
+    /// Specialization generation paired with `current_shader` when lookup
+    /// caching was active (`None` for TF/dumping or after spec-cache clear).
+    current_shader_spec_gen: Option<u64>,
+    /// Precomputed graphics buffer-bindings layout hash last installed into
+    /// `BufferManager` via `set_graphics_program_buffer_bindings_precomputed`.
+    prev_gp_buf_layout_hash: (u64, u64),
+    /// `BufferManager::rebind_generation()` paired with `prev_gp_buf_layout_hash`.
+    prev_gp_buf_rebind_gen: u64,
+    /// Address of the `BufferManager` paired with `prev_gp_buf_layout_hash`.
+    prev_gp_buf_bm_ptr: usize,
     /// Advances with every change to what programs are specialized for, other than
     /// what [`Self::base_spec_stamp`] adds to it.
     spec_state_gen: u64,
@@ -3098,6 +3126,16 @@ pub struct StateUpdater<R: Renderer + 'static> {
     /// and inline index overrides bump `index_buffer_source.ib_override_gen`
     /// without wiping valid guest VA->PA bindings cached here).
     ib_l0_cache_gens: (u64, u64),
+    /// Last `BufferCache::removal_generation()` observed by `ib_l0_cache`
+    /// revalidation so `try_set_index_buffer_pool_inline` hits skip scanning
+    /// `ib_l0_cache` whenever `cache_gen` is unchanged and the set is clean.
+    ib_l0_cache_last_cache_gen: u64,
+    /// Bitmask of `ib_l0_cache` sets (`0..IB_L0_CACHE_SETS == 32`) that hold
+    /// at least one occupied entry.
+    ib_l0_populated_sets: u32,
+    /// Bitmask of `ib_l0_cache` sets (`0..32`) that may contain an entry with
+    /// `entry.cache_gen != ib_l0_cache_last_cache_gen`.
+    ib_l0_stale_sets: u32,
     /// What the storage buffer bindings of `current_shader` were last set from.
     storage_buffers_source: Option<StorageBuffersSource>,
     /// Last programmed `(sb_va, explicit_raw_size, remap_gen, is_write)` per
@@ -3123,6 +3161,15 @@ pub struct StateUpdater<R: Renderer + 'static> {
     /// Last `(cb_masks, ubo_gen, buf_cache_gen)` where `collect_ssbo_cb_track_bufs`
     /// returned `false`, preventing repeated failed collection retries.
     ssbo_cb_track_failed: Option<([u32; SHADER_STAGES], u64, u64)>,
+    /// Previous `graphics_ssbo_cb_slot_mask` observed by the 2-draw dynamic-CB
+    /// detector in `update_storage_buffers`.
+    ssbo_cb_last_masks: [u32; SHADER_STAGES],
+    /// Previous `ubo_gen` observed by the 2-draw dynamic-CB detector.
+    ssbo_cb_last_ubo_gen: u64,
+    /// Consecutive `update_storage_buffers` misses with the same CB slot masks
+    /// where `ubo_gen` changed every draw (saturates at `2` to skip futile CB
+    /// tracking and jump straight to `resolve_sb_direct_span` + `last_gp_sb_snaps`).
+    ssbo_cb_ubo_churn_streak: u8,
     /// Cached folded graphics-SSBO Ampere root-table stamp keyed on
     /// `(cached_ssbo_rt_program, cached_ssbo_rt_gen)`.
     cached_ssbo_rt_program: Option<Weak<CachedShaderProgram>>,
@@ -3590,7 +3637,7 @@ where
             diag_group_calls: [0; STATE_GROUP_COUNT],
             diag_rt: Box::default(),
             diag_vb: VbDiag::default(),
-            diag_shader: ShaderDiag::default(),
+            diag_shader: Box::default(),
             rt_color_cache: boxed_none_array(),
             rt_ds_cache: boxed_none_array(),
             rt_passes: RtPassCache::new(),
@@ -3603,6 +3650,11 @@ where
             prev_rt_spec: None,
             prev_rt_count: TOTAL_RENDER_TARGETS,
             program_cache: ProgramLookupCache::new(),
+            shader_mru: Box::new([None, None]),
+            current_shader_spec_gen: None,
+            prev_gp_buf_layout_hash: (0, 0),
+            prev_gp_buf_rebind_gen: u64::MAX,
+            prev_gp_buf_bm_ptr: 0,
             spec_state_gen: 1,
             #[cfg(test)]
             spec_ubo_masks: [0; SHADER_STAGES],
@@ -3639,6 +3691,9 @@ where
             index_buffer_source: None,
             ib_l0_cache: boxed_array_with(|| [None, None]),
             ib_l0_cache_gens: (u64::MAX, u64::MAX),
+            ib_l0_cache_last_cache_gen: u64::MAX,
+            ib_l0_populated_sets: 0,
+            ib_l0_stale_sets: 0,
             storage_buffers_source: None,
             ssbo_slot_cache: [[SSBO_SLOT_EMPTY; TOTAL_GP_STORAGE_BUFFERS]; SHADER_STAGES],
             ssbo_slot_cache_buf_gen: u64::MAX,
@@ -3650,6 +3705,9 @@ where
             ssbo_cb_track_ubo_gen: u64::MAX,
             ssbo_cb_track_buf_gen: u64::MAX,
             ssbo_cb_track_failed: None,
+            ssbo_cb_last_masks: [0; SHADER_STAGES],
+            ssbo_cb_last_ubo_gen: u64::MAX,
+            ssbo_cb_ubo_churn_streak: 0,
             cached_ssbo_rt_program: None,
             cached_ssbo_rt_gen: u64::MAX,
             cached_ssbo_rt_stamp: 0,
@@ -3760,6 +3818,11 @@ where
         // re-installs shader texture/buffer bindings after a channel switch or
         // `TextureManager::rebind` / `BufferManager::rebind` cleared them.
         self.current_shader = None;
+        self.current_shader_spec_gen = None;
+        *self.shader_mru = [None, None];
+        self.prev_gp_buf_layout_hash = (0, 0);
+        self.prev_gp_buf_rebind_gen = u64::MAX;
+        self.prev_gp_buf_bm_ptr = 0;
         self.current_shader_ubo_spec_stages = 0;
         self.current_tex_cb_program = None;
         self.current_tex_cb_tbi = i32::MIN;
@@ -3776,6 +3839,9 @@ where
         self.ssbo_cb_track_valid = false;
         self.ssbo_cb_track_cb_masks = [0; SHADER_STAGES];
         self.ssbo_cb_track_failed = None;
+        self.ssbo_cb_last_masks = [0; SHADER_STAGES];
+        self.ssbo_cb_last_ubo_gen = u64::MAX;
+        self.ssbo_cb_ubo_churn_streak = 0;
         self.cached_ssbo_rt_program = None;
         self.cached_ssbo_rt_gen = u64::MAX;
         self.ssbo_slot_cache = [[SSBO_SLOT_EMPTY; TOTAL_GP_STORAGE_BUFFERS]; SHADER_STAGES];
@@ -3783,6 +3849,9 @@ where
         self.index_buffer_source = None;
         self.ib_l0_cache.fill([None, None]);
         self.ib_l0_cache_gens = (u64::MAX, u64::MAX);
+        self.ib_l0_cache_last_cache_gen = u64::MAX;
+        self.ib_l0_populated_sets = 0;
+        self.ib_l0_stale_sets = 0;
         self.vb_slot_cache = [None; TOTAL_VERTEX_BUFFERS];
         self.vb_cache_l0_inv_gen = u64::MAX;
         self.vb_slot_buf_gen = [u64::MAX; TOTAL_VERTEX_BUFFERS];
@@ -3833,6 +3902,11 @@ where
     pub fn force_shader_update(&mut self) {
         self.update_tracker.force_dirty(SHADER_STATE_INDEX);
         self.current_shader = None;
+        self.current_shader_spec_gen = None;
+        *self.shader_mru = [None, None];
+        self.prev_gp_buf_layout_hash = (0, 0);
+        self.prev_gp_buf_rebind_gen = u64::MAX;
+        self.prev_gp_buf_bm_ptr = 0;
         self.current_shader_ubo_spec_stages = 0;
         self.current_tex_cb_program = None;
         self.current_tex_cb_tbi = i32::MIN;
@@ -3850,6 +3924,9 @@ where
         self.ssbo_cb_track_valid = false;
         self.ssbo_cb_track_cb_masks = [0; SHADER_STAGES];
         self.ssbo_cb_track_failed = None;
+        self.ssbo_cb_last_masks = [0; SHADER_STAGES];
+        self.ssbo_cb_last_ubo_gen = u64::MAX;
+        self.ssbo_cb_ubo_churn_streak = 0;
         self.cached_ssbo_rt_program = None;
         self.cached_ssbo_rt_gen = u64::MAX;
         self.ssbo_slot_cache = [[SSBO_SLOT_EMPTY; TOTAL_GP_STORAGE_BUFFERS]; SHADER_STAGES];
@@ -4557,6 +4634,8 @@ where
                 // Shader must be reloaded. vtg_writes_rt_layer should not change.
                 if !commit.spec_state_matches {
                     self.program_cache.clear_spec_caches();
+                    *self.shader_mru = [None, None];
+                    self.current_shader_spec_gen = None;
                     if diag_groups_enabled() {
                         self.diag_shader.clear_spec += 1;
                     }
@@ -5186,83 +5265,107 @@ where
         // `cached_graphics_ubo_buffer`) so CPU-only descriptor CBs immediately
         // qualify for Tier-1 `guest_cpu_write_gen` skips across GPU-internal
         // sequence advances and ignore unrelated buffer `force_dirty` bumps.
+        //
+        // When a 2-draw dynamic-CB detector sees the SSBO-descriptor CB's
+        // `ubo_gen` changing every draw (streaming ring-buffer CB), skip the
+        // futile tracking/signature block and jump straight to
+        // `resolve_sb_direct_span` + `last_gp_sb_snaps`.
         let mut resolved_all_cb_masks = false;
         if uses_cb && !shader.graphics_ssbo_has_overflow_cb_slot {
-            let track_current = self.ssbo_cb_track_valid
-                && self.ssbo_cb_track_ubo_gen == ubo_gen
-                && self.ssbo_cb_track_buf_gen == cur_buf_gen
-                && self.ssbo_cb_track_cb_masks == shader.graphics_ssbo_cb_slot_mask;
-            if !track_current {
-                let already_failed = self.ssbo_cb_track_failed
-                    == Some((shader.graphics_ssbo_cb_slot_mask, ubo_gen, cur_buf_gen));
-                if !already_failed {
-                    deps.buffer_manager.resolve_pending_gp_ubo_masks(
-                        deps.buffer_cache,
-                        deps.memory_manager,
-                        &shader.graphics_ssbo_cb_slot_mask,
-                    );
-                    resolved_all_cb_masks = true;
-                    let resolved_ubo_gen = deps
-                        .buffer_manager
-                        .graphics_ubo_slots_signature(&shader.graphics_ssbo_cb_slot_mask);
-                    source.ubo_gen = resolved_ubo_gen;
-                    let post_resolve_gen = deps.buffer_cache.removal_generation();
-                    if post_resolve_gen != cur_buf_gen {
-                        cur_buf_gen = post_resolve_gen;
-                        self.ssbo_slot_cache =
-                            [[SSBO_SLOT_EMPTY; TOTAL_GP_STORAGE_BUFFERS]; SHADER_STAGES];
-                        self.ssbo_slot_cache_buf_gen = cur_buf_gen;
-                        self.last_gp_sb_snaps[0].clear();
-                        self.last_gp_sb_snaps[1].clear();
-                        self.ssbo_cb_track_bufs.clear();
-                        self.ssbo_cb_track_valid = false;
-                        self.ssbo_cb_track_failed = None;
-                    }
-                    let reused_track = self.ssbo_cb_track_valid
-                        && self.ssbo_cb_track_buf_gen == cur_buf_gen
-                        && self.ssbo_cb_track_cb_masks == shader.graphics_ssbo_cb_slot_mask
-                        && Self::ssbo_cb_track_bufs_cover_masks(
-                            deps.buffer_manager,
-                            &shader.graphics_ssbo_cb_slot_mask,
-                            &self.ssbo_cb_track_bufs,
-                        );
-                    let ok = reused_track
-                        || Self::collect_ssbo_cb_track_bufs(
-                            deps.buffer_manager,
+            let same_masks = self.ssbo_cb_last_masks == shader.graphics_ssbo_cb_slot_mask;
+            if same_masks {
+                if ubo_gen == self.ssbo_cb_last_ubo_gen {
+                    self.ssbo_cb_ubo_churn_streak = 0;
+                } else {
+                    self.ssbo_cb_ubo_churn_streak =
+                        self.ssbo_cb_ubo_churn_streak.saturating_add(1).min(2);
+                }
+            } else {
+                self.ssbo_cb_last_masks = shader.graphics_ssbo_cb_slot_mask;
+                self.ssbo_cb_ubo_churn_streak = 0;
+            }
+            self.ssbo_cb_last_ubo_gen = ubo_gen;
+            let is_dynamic_cb = self.ssbo_cb_ubo_churn_streak >= 2;
+            if is_dynamic_cb {
+                self.ssbo_cb_track_valid = false;
+            } else {
+                let track_current = self.ssbo_cb_track_valid
+                    && self.ssbo_cb_track_ubo_gen == ubo_gen
+                    && self.ssbo_cb_track_buf_gen == cur_buf_gen
+                    && self.ssbo_cb_track_cb_masks == shader.graphics_ssbo_cb_slot_mask;
+                if !track_current {
+                    let already_failed = self.ssbo_cb_track_failed
+                        == Some((shader.graphics_ssbo_cb_slot_mask, ubo_gen, cur_buf_gen));
+                    if !already_failed {
+                        deps.buffer_manager.resolve_pending_gp_ubo_masks(
                             deps.buffer_cache,
-                            cur_buf_gen,
+                            deps.memory_manager,
                             &shader.graphics_ssbo_cb_slot_mask,
-                            &mut self.ssbo_cb_track_bufs,
                         );
-                    if ok {
-                        self.ssbo_cb_track_valid = true;
-                        self.ssbo_cb_track_cb_masks = shader.graphics_ssbo_cb_slot_mask;
-                        self.ssbo_cb_track_ubo_gen = resolved_ubo_gen;
-                        self.ssbo_cb_track_buf_gen = cur_buf_gen;
-                        self.ssbo_cb_track_failed = None;
-                        let all_cpu_only = self
-                            .ssbo_cb_track_bufs
-                            .iter()
-                            .all(|b| !b.has_non_ubo_gpu_write());
-                        source.force_dirty_gen = fold_tracked_buf_fdg(&self.ssbo_cb_track_bufs);
-                        source.force_dirty_exact = true;
-                        source.uses_cpu_write_gen = all_cpu_only;
-                        source.write_seq = if all_cpu_only {
-                            deps.context.guest_cpu_write_gen()
+                        resolved_all_cb_masks = true;
+                        let resolved_ubo_gen = deps
+                            .buffer_manager
+                            .graphics_ubo_slots_signature(&shader.graphics_ssbo_cb_slot_mask);
+                        source.ubo_gen = resolved_ubo_gen;
+                        self.ssbo_cb_last_ubo_gen = resolved_ubo_gen;
+                        let post_resolve_gen = deps.buffer_cache.removal_generation();
+                        if post_resolve_gen != cur_buf_gen {
+                            cur_buf_gen = post_resolve_gen;
+                            self.ssbo_slot_cache =
+                                [[SSBO_SLOT_EMPTY; TOTAL_GP_STORAGE_BUFFERS]; SHADER_STAGES];
+                            self.ssbo_slot_cache_buf_gen = cur_buf_gen;
+                            self.last_gp_sb_snaps[0].clear();
+                            self.last_gp_sb_snaps[1].clear();
+                            self.ssbo_cb_track_bufs.clear();
+                            self.ssbo_cb_track_valid = false;
+                            self.ssbo_cb_track_failed = None;
+                        }
+                        let reused_track = self.ssbo_cb_track_valid
+                            && self.ssbo_cb_track_buf_gen == cur_buf_gen
+                            && self.ssbo_cb_track_cb_masks == shader.graphics_ssbo_cb_slot_mask
+                            && Self::ssbo_cb_track_bufs_cover_masks(
+                                deps.buffer_manager,
+                                &shader.graphics_ssbo_cb_slot_mask,
+                                &self.ssbo_cb_track_bufs,
+                            );
+                        let ok = reused_track
+                            || Self::collect_ssbo_cb_track_bufs(
+                                deps.buffer_manager,
+                                deps.buffer_cache,
+                                cur_buf_gen,
+                                &shader.graphics_ssbo_cb_slot_mask,
+                                &mut self.ssbo_cb_track_bufs,
+                            );
+                        if ok {
+                            self.ssbo_cb_track_valid = true;
+                            self.ssbo_cb_track_cb_masks = shader.graphics_ssbo_cb_slot_mask;
+                            self.ssbo_cb_track_ubo_gen = resolved_ubo_gen;
+                            self.ssbo_cb_track_buf_gen = cur_buf_gen;
+                            self.ssbo_cb_track_failed = None;
+                            let all_cpu_only = self
+                                .ssbo_cb_track_bufs
+                                .iter()
+                                .all(|b| !b.has_non_ubo_gpu_write());
+                            source.force_dirty_gen = fold_tracked_buf_fdg(&self.ssbo_cb_track_bufs);
+                            source.force_dirty_exact = true;
+                            source.uses_cpu_write_gen = all_cpu_only;
+                            source.write_seq = if all_cpu_only {
+                                deps.context.guest_cpu_write_gen()
+                            } else {
+                                deps.context.sequence_number() as u64
+                            };
                         } else {
-                            deps.context.sequence_number() as u64
-                        };
-                    } else {
-                        self.ssbo_cb_track_valid = false;
-                        self.ssbo_cb_track_failed = Some((
-                            shader.graphics_ssbo_cb_slot_mask,
-                            resolved_ubo_gen,
-                            cur_buf_gen,
-                        ));
-                        source.force_dirty_gen = global_force_dirty_gen();
-                        source.force_dirty_exact = false;
-                        source.uses_cpu_write_gen = false;
-                        source.write_seq = deps.context.sequence_number() as u64;
+                            self.ssbo_cb_track_valid = false;
+                            self.ssbo_cb_track_failed = Some((
+                                shader.graphics_ssbo_cb_slot_mask,
+                                resolved_ubo_gen,
+                                cur_buf_gen,
+                            ));
+                            source.force_dirty_gen = global_force_dirty_gen();
+                            source.force_dirty_exact = false;
+                            source.uses_cpu_write_gen = false;
+                            source.write_seq = deps.context.sequence_number() as u64;
+                        }
                     }
                 }
             }
@@ -5482,8 +5585,9 @@ where
                     match (entry.source_kind, s0_direct, s1_direct) {
                         (0, Some(ptr), _) => {
                             let desc_off = u64::from(entry.sb_cb_offset) * 4;
-                            // SAFETY: `s0_direct` covers `[s0_min, s0_end)` inside one
-                            // validated 4 KiB DRAM backing page and `desc_off + 16 <= s0_end`.
+                            // SAFETY: `s0_direct` covers `[s0_min, s0_end)` inside
+                            // validated contiguous 4 KiB DRAM backing page(s) and
+                            // `desc_off + 16 <= s0_end`.
                             unsafe {
                                 decode_sb_pair_direct(
                                     ptr,
@@ -5503,8 +5607,9 @@ where
                         }
                         (1, _, Some(ptr)) => {
                             let desc_off = u64::from(entry.sb_cb_offset) * 4;
-                            // SAFETY: `s1_direct` covers `[s1_min, s1_end)` inside one
-                            // validated 4 KiB DRAM backing page and `desc_off + 16 <= s1_end`.
+                            // SAFETY: `s1_direct` covers `[s1_min, s1_end)` inside
+                            // validated contiguous 4 KiB DRAM backing page(s) and
+                            // `desc_off + 16 <= s1_end`.
                             unsafe {
                                 decode_sb_pair_direct(
                                     ptr,
@@ -5570,8 +5675,8 @@ where
                                     )
                                 },
                                 |ptr| {
-                                    // SAFETY: `direct_ptr` covers 16 bytes inside one validated
-                                    // 4 KiB DRAM backing page.
+                                    // SAFETY: `direct_ptr` covers 16 bytes inside validated
+                                    // contiguous 4 KiB DRAM backing page(s).
                                     unsafe { decode_sb_pair_direct(ptr, 0, entry.cb_slot) }
                                 },
                             )
@@ -6722,27 +6827,47 @@ where
                 deps.buffer_cache.guest_cpu_write_gen(),
                 cur_frame,
             ) {
-                let l0_gens = (ib_epoch, deps.buffer_manager.ib_l0_invalidation_gen());
-                if self.ib_l0_cache_gens == l0_gens {
-                    let set = &mut self.ib_l0_cache[ib_l0_set(gpu_va)];
-                    for slot in set.iter_mut() {
-                        if let Some(entry) = slot.as_mut()
-                            && entry.gpu_va == gpu_va
-                            && entry.index_type == index_type
-                            && entry.cache_gen != cache_gen
-                            && entry.binding.covers(size, max_limit)
-                        {
-                            if let Some(valid_gen) =
-                                deps.buffer_manager.try_revalidate_ib_l0_binding(
-                                    deps.buffer_cache,
-                                    &entry.binding,
-                                    cache_gen,
-                                    cur_frame,
-                                )
-                            {
-                                entry.cache_gen = valid_gen;
-                            } else {
-                                *slot = None;
+                if self.ib_l0_cache_last_cache_gen != cache_gen {
+                    self.ib_l0_stale_sets = self.ib_l0_populated_sets;
+                    self.ib_l0_cache_last_cache_gen = cache_gen;
+                }
+                if self.ib_l0_stale_sets != 0 {
+                    let set_idx = ib_l0_set(gpu_va);
+                    if (self.ib_l0_stale_sets & (1u32 << set_idx)) != 0 {
+                        let l0_gens = (ib_epoch, deps.buffer_manager.ib_l0_invalidation_gen());
+                        if self.ib_l0_cache_gens == l0_gens {
+                            let set = &mut self.ib_l0_cache[set_idx];
+                            let mut any_stale = false;
+                            for slot in set.iter_mut() {
+                                if let Some(entry) = slot.as_mut()
+                                    && entry.cache_gen != cache_gen
+                                {
+                                    if entry.gpu_va == gpu_va
+                                        && entry.index_type == index_type
+                                        && entry.binding.covers(size, max_limit)
+                                    {
+                                        if let Some(valid_gen) =
+                                            deps.buffer_manager.try_revalidate_ib_l0_binding(
+                                                deps.buffer_cache,
+                                                &entry.binding,
+                                                cache_gen,
+                                                cur_frame,
+                                            )
+                                        {
+                                            entry.cache_gen = valid_gen;
+                                        } else {
+                                            *slot = None;
+                                        }
+                                    } else {
+                                        any_stale = true;
+                                    }
+                                }
+                            }
+                            if !any_stale {
+                                self.ib_l0_stale_sets &= !(1u32 << set_idx);
+                            }
+                            if set[0].is_none() && set[1].is_none() {
+                                self.ib_l0_populated_sets &= !(1u32 << set_idx);
                             }
                         }
                     }
@@ -6763,7 +6888,8 @@ where
             let ib_l0_inv_gen = deps.buffer_manager.ib_l0_invalidation_gen();
             let l0_gens = (ib_epoch, ib_l0_inv_gen);
             if self.ib_l0_cache_gens == l0_gens {
-                let set = &mut self.ib_l0_cache[ib_l0_set(gpu_va)];
+                let set_idx = ib_l0_set(gpu_va);
+                let set = &mut self.ib_l0_cache[set_idx];
                 let hit_way = if set[0].as_ref().is_some_and(|e| {
                     e.gpu_va == gpu_va
                         && e.index_type == index_type
@@ -6783,6 +6909,7 @@ where
                     if way != 0 {
                         set.swap(0, 1);
                     }
+                    let mut hit_valid = None;
                     if let Some(ref mut entry) = set[0] {
                         let valid_gen = if entry.cache_gen == cache_gen {
                             Some(cache_gen)
@@ -6804,24 +6931,37 @@ where
                                 ib_epoch,
                                 valid_gen,
                             );
-                            self.index_buffer_source = Some(IndexBufferSource {
-                                gpu_va,
-                                first_index: draw_state.first_index,
-                                index_count: draw_state.index_count,
-                                index_type,
-                                remap_gen,
-                                ib_epoch,
-                                buf_cache_gen: valid_gen,
-                                covered_size: entry.binding.covered_size(),
-                                ib_override_gen,
-                            });
-                            return;
+                            hit_valid = Some((valid_gen, entry.binding.covered_size()));
                         }
+                    }
+                    if let Some((valid_gen, covered_size)) = hit_valid {
+                        if self.ib_l0_cache_last_cache_gen != valid_gen {
+                            self.ib_l0_stale_sets = self.ib_l0_populated_sets;
+                            self.ib_l0_cache_last_cache_gen = valid_gen;
+                        }
+                        if set[1].as_ref().is_none_or(|e| e.cache_gen == valid_gen) {
+                            self.ib_l0_stale_sets &= !(1u32 << set_idx);
+                        }
+                        self.index_buffer_source = Some(IndexBufferSource {
+                            gpu_va,
+                            first_index: draw_state.first_index,
+                            index_count: draw_state.index_count,
+                            index_type,
+                            remap_gen,
+                            ib_epoch,
+                            buf_cache_gen: valid_gen,
+                            covered_size,
+                            ib_override_gen,
+                        });
+                        return;
                     }
                 }
             } else {
                 self.ib_l0_cache.fill([None, None]);
                 self.ib_l0_cache_gens = l0_gens;
+                self.ib_l0_populated_sets = 0;
+                self.ib_l0_stale_sets = 0;
+                self.ib_l0_cache_last_cache_gen = u64::MAX;
             }
         }
 
@@ -6852,8 +6992,16 @@ where
                 if self.ib_l0_cache_gens != post_gens {
                     self.ib_l0_cache.fill([None, None]);
                     self.ib_l0_cache_gens = post_gens;
+                    self.ib_l0_populated_sets = 0;
+                    self.ib_l0_stale_sets = 0;
+                    self.ib_l0_cache_last_cache_gen = u64::MAX;
                 }
-                let set = &mut self.ib_l0_cache[ib_l0_set(gpu_va)];
+                if self.ib_l0_cache_last_cache_gen != post_cache_gen {
+                    self.ib_l0_stale_sets = self.ib_l0_populated_sets;
+                    self.ib_l0_cache_last_cache_gen = post_cache_gen;
+                }
+                let set_idx = ib_l0_set(gpu_va);
+                let set = &mut self.ib_l0_cache[set_idx];
                 let entry = Some(IbL0CacheEntry {
                     gpu_va,
                     index_type,
@@ -6868,6 +7016,15 @@ where
                 } else {
                     set[1] = set[0].take();
                     set[0] = entry;
+                }
+                self.ib_l0_populated_sets |= 1u32 << set_idx;
+                if set[1]
+                    .as_ref()
+                    .is_some_and(|e| e.cache_gen != post_cache_gen)
+                {
+                    self.ib_l0_stale_sets |= 1u32 << set_idx;
+                } else {
+                    self.ib_l0_stale_sets &= !(1u32 << set_idx);
                 }
             }
         }
@@ -9184,6 +9341,9 @@ where
                 if matches {
                     if spec.is_changed() {
                         self.last_base_spec_stamp = 0;
+                        if self.program_cache.last_pool_state != Some(*spec.pool_state()) {
+                            self.current_shader_spec_gen = None;
+                        }
                     }
                     spec.set_shader(cur);
                     self.last_spec_state_gen = self.spec_state_gen;
@@ -9238,6 +9398,8 @@ where
                 if self.program_cache.last_pool_state != Some(cur_pool_state) {
                     if self.program_cache.last_pool_state.is_some() {
                         self.program_cache.clear_spec_caches();
+                        *self.shader_mru = [None, None];
+                        self.current_shader_spec_gen = None;
                         if diag_sh {
                             self.diag_shader.clear_spec += 1;
                         }
@@ -9266,38 +9428,94 @@ where
                 (key.mesh_va, key.frag_va)
             });
 
-        let recent_ref = spec_gen.and_then(|generation| {
-            if vs_fs_only {
-                self.program_cache.find_vs_fs_direct_with_ubo_spec::<R>(
-                    addresses_array[1],
-                    addresses_array[5],
-                    generation,
-                    deps.buffer_manager,
-                )
-            } else if let Some(key) = &mesh_key {
-                self.program_cache.find_mesh_with_ubo_spec::<R>(
-                    key,
-                    generation,
-                    deps.buffer_manager,
-                )
-            } else {
-                let addresses = ShaderAddresses {
-                    vertex_a: addresses_array[0],
-                    vertex_b: addresses_array[1],
-                    tess_control: addresses_array[2],
-                    tess_evaluation: addresses_array[3],
-                    geometry: addresses_array[4],
-                    fragment: addresses_array[5],
-                };
-                self.program_cache.find_with_ubo_spec::<R>(
-                    &addresses,
-                    generation,
-                    deps.buffer_manager,
-                )
-            }
-        });
+        // Probe the 2-entry MRU shader-switch cache ahead of `program_cache`
+        // when `use_lookup_cache && !self.program_replaced`, moving the matched
+        // `Arc<CachedShaderProgram>` directly (zero hash, zero `Arc::clone`).
+        let mru_hit = if self.program_replaced {
+            None
+        } else {
+            spec_gen.and_then(|generation| {
+                self.shader_mru.iter().position(|slot| {
+                    slot.as_ref().is_some_and(|entry| {
+                        entry.addresses == addresses_array
+                            && entry.spec_gen == generation
+                            && entry.mesh_control == mesh_control
+                            && entry.mesh_regs == mesh_regs
+                            && (entry.ubo_spec_stages == 0
+                                || ubo_masks_match(
+                                    &entry.program,
+                                    entry.ubo_spec_stages,
+                                    deps.buffer_manager,
+                                ))
+                    })
+                })
+            })
+        };
 
-        let (gs, ubo_spec_stages) =
+        let (gs, ubo_spec_stages) = if let Some(hit_idx) = mru_hit {
+            if diag_sh {
+                self.diag_shader.direct_hit += 1;
+            }
+            let same_cur = self.current_shader.as_ref().is_some_and(|cur| {
+                self.shader_mru[hit_idx]
+                    .as_ref()
+                    .is_some_and(|entry| Arc::ptr_eq(cur, &entry.program))
+            });
+            if same_cur {
+                if let Some(cur) = &self.current_shader {
+                    spec.set_shader(cur);
+                }
+                #[cfg(test)]
+                {
+                    self.shader_fast_hits += 1;
+                }
+                self.last_shader_vas_all = addresses_array;
+                self.last_mesh_control = mesh_control;
+                self.last_mesh_regs = mesh_regs;
+                self.last_spec_state_gen = self.spec_state_gen;
+                self.last_spec_ubo_gen = cur_spec_ubo_gen;
+                self.last_has_draw_params = has_draw_params;
+                self.current_shader_spec_gen = spec_gen;
+                if let Some(t) = t_lk {
+                    self.diag_shader.lookup_ns +=
+                        u64::try_from(t.elapsed().as_nanos()).unwrap_or(0);
+                }
+                return;
+            }
+            let entry = self.shader_mru[hit_idx].take().expect("matched MRU slot");
+            (entry.program, entry.ubo_spec_stages)
+        } else {
+            let recent_ref = spec_gen.and_then(|generation| {
+                if vs_fs_only {
+                    self.program_cache.find_vs_fs_direct_with_ubo_spec::<R>(
+                        addresses_array[1],
+                        addresses_array[5],
+                        generation,
+                        deps.buffer_manager,
+                    )
+                } else if let Some(key) = &mesh_key {
+                    self.program_cache.find_mesh_with_ubo_spec::<R>(
+                        key,
+                        generation,
+                        deps.buffer_manager,
+                    )
+                } else {
+                    let addresses = ShaderAddresses {
+                        vertex_a: addresses_array[0],
+                        vertex_b: addresses_array[1],
+                        tess_control: addresses_array[2],
+                        tess_evaluation: addresses_array[3],
+                        geometry: addresses_array[4],
+                        fragment: addresses_array[5],
+                    };
+                    self.program_cache.find_with_ubo_spec::<R>(
+                        &addresses,
+                        generation,
+                        deps.buffer_manager,
+                    )
+                }
+            });
+
             if let Some((recent_prog, cached_ubo_spec, was_direct)) = recent_ref {
                 if diag_sh {
                     if was_direct {
@@ -9322,6 +9540,7 @@ where
                         self.last_spec_state_gen = self.spec_state_gen;
                         self.last_spec_ubo_gen = cur_spec_ubo_gen;
                         self.last_has_draw_params = has_draw_params;
+                        self.current_shader_spec_gen = spec_gen;
                         if let Some(t) = t_lk {
                             self.diag_shader.lookup_ns +=
                                 u64::try_from(t.elapsed().as_nanos()).unwrap_or(0);
@@ -9371,6 +9590,7 @@ where
                             self.last_spec_state_gen = self.spec_state_gen;
                             self.last_spec_ubo_gen = cur_spec_ubo_gen;
                             self.last_has_draw_params = has_draw_params;
+                            self.current_shader_spec_gen = spec_gen;
                             if let Some(t) = t_lk {
                                 self.diag_shader.lookup_ns +=
                                     u64::try_from(t.elapsed().as_nanos()).unwrap_or(0);
@@ -9421,6 +9641,9 @@ where
                             self.last_spec_state_gen = self.spec_state_gen;
                             self.last_spec_ubo_gen = cur_spec_ubo_gen;
                             self.last_has_draw_params = has_draw_params;
+                            self.current_shader_spec_gen = spec_gen;
+                        } else {
+                            self.current_shader_spec_gen = None;
                         }
                         if let Some(t) = t_lk {
                             self.diag_shader.lookup_ns +=
@@ -9430,7 +9653,8 @@ where
                     }
                     (gs, computed_ubo_spec)
                 }
-            };
+            }
+        };
         if let Some(t) = t_lk {
             self.diag_shader.lookup_ns += u64::try_from(t.elapsed().as_nanos()).unwrap_or(0);
         }
@@ -9472,6 +9696,7 @@ where
                 deps.buffer_manager
                     .force_transform_feedback_and_storage_buffers_dirty();
                 self.clear_gp_sb_snaps();
+                self.prev_gp_buf_layout_hash = (0, 0);
             }
 
             deps.buffer_manager.has_transform_feedback_outputs = summary.has_transform_feedback;
@@ -9500,8 +9725,20 @@ where
         }
         self.texture_handles_in_root_table = summary.texture_handles_in_root_table;
         let t_buf = diag_sh.then(std::time::Instant::now);
-        deps.buffer_manager
-            .set_graphics_program_buffer_bindings_precomputed(&gs);
+        let layout_hash = gs.gp_buf_bindings.layout_hash;
+        let bm_ptr = std::ptr::from_ref(deps.buffer_manager) as usize;
+        let cur_rebind_gen = deps.buffer_manager.rebind_generation();
+        let same_buf_bindings = layout_hash != (0, 0)
+            && self.prev_gp_buf_layout_hash == layout_hash
+            && self.prev_gp_buf_rebind_gen == cur_rebind_gen
+            && self.prev_gp_buf_bm_ptr == bm_ptr;
+        if !same_buf_bindings {
+            deps.buffer_manager
+                .set_graphics_program_buffer_bindings_precomputed(&gs);
+            self.prev_gp_buf_layout_hash = layout_hash;
+            self.prev_gp_buf_rebind_gen = cur_rebind_gen;
+            self.prev_gp_buf_bm_ptr = bm_ptr;
+        }
         if let Some(t) = t_buf {
             self.diag_shader.buf_ns += u64::try_from(t.elapsed().as_nanos()).unwrap_or(0);
         }
@@ -9557,8 +9794,26 @@ where
                 self.diag_shader.host_ns += u64::try_from(t.elapsed().as_nanos()).unwrap_or(0);
             }
         }
+        let old_shader = self.current_shader.replace(gs);
+        let old_spec_gen = self.current_shader_spec_gen;
+        let old_ubo_spec_stages = self.current_shader_ubo_spec_stages;
+        if let (Some(old_prog), Some(prev_spec_gen)) = (old_shader, old_spec_gen) {
+            let displaced = ShaderMruEntry {
+                addresses: self.last_shader_vas_all,
+                spec_gen: prev_spec_gen,
+                mesh_control: self.last_mesh_control,
+                mesh_regs: self.last_mesh_regs,
+                ubo_spec_stages: old_ubo_spec_stages,
+                program: old_prog,
+            };
+            if self.shader_mru[0].is_none() {
+                self.shader_mru[0] = Some(displaced);
+            } else {
+                self.shader_mru[1] = self.shader_mru[0].take();
+                self.shader_mru[0] = Some(displaced);
+            }
+        }
         self.current_shader_ubo_spec_stages = ubo_spec_stages;
-        self.current_shader = Some(gs);
         if use_lookup_cache {
             self.last_shader_vas_all = addresses_array;
             self.last_mesh_control = mesh_control;
@@ -9566,6 +9821,9 @@ where
             self.last_spec_state_gen = self.spec_state_gen;
             self.last_spec_ubo_gen = cur_spec_ubo_gen;
             self.last_has_draw_params = has_draw_params;
+            self.current_shader_spec_gen = spec_gen;
+        } else {
+            self.current_shader_spec_gen = None;
         }
     }
 
@@ -9699,6 +9957,7 @@ where
                     // looks for it again.
                     draw_state.shader_compiling = true;
                     self.current_shader = None;
+                    self.current_shader_spec_gen = None;
                     self.current_shader_ubo_spec_stages = 0;
                     self.last_spec_state_gen = 0;
                     self.update_tracker.force_dirty(SHADER_STATE_INDEX);
@@ -11014,11 +11273,15 @@ impl<'a> GraphicsCbufReader<'a> {
         cells[0].set(entry);
     }
 
-    /// Fused 2-way `persistent_pages` lookup combining exact way-0/way-1 checks,
-    /// inline `cached_pages` check (skipped completely when `filled == 0`), and
-    /// `CbufBackingTlb` fallback.
+    /// Fused 2-way `persistent_pages` + `CbufBackingTlb` lookup combining exact
+    /// way-0/way-1 checks, optional local `cached_pages` check, and single-fetch
+    /// `get_uniform_buffer_bounds` dynamic-CB / TLB resolution.
+    ///
+    /// When `CACHE_LOCAL` is `false` (used by `single_cb_host_window` /
+    /// `single_cb_host_window_at`, which consume the returned backing slice
+    /// directly), avoids mutating `cached_pages`.
     #[inline]
-    fn lookup_page_fast(
+    fn lookup_page_fast<const CACHE_LOCAL: bool>(
         &self,
         stage: usize,
         cbuf_slot: usize,
@@ -11029,7 +11292,6 @@ impl<'a> GraphicsCbufReader<'a> {
         let p_cells = self
             .persistent_pages
             .and_then(|persistent| persistent.get(p_base..p_base + PERSISTENT_CBUF_PAGE_WAYS));
-        let mut p_loaded: Option<(PersistentCbufPage, PersistentCbufPage, u64)> = None;
         if let Some(cells) = p_cells {
             let p0 = cells[0].get();
             let cur_slot_gen = self
@@ -11060,201 +11322,118 @@ impl<'a> GraphicsCbufReader<'a> {
                     host_ptr: p1.host_addr as *const u8,
                 });
             }
-            // Fast-check ring-buffer +256B advances within the same 4 KiB page
-            // across either way (`(mm_id, cpu_remap_gen)` was already validated
-            // by `PersistentCbufPageCache::sync_remap` before attaching
-            // `persistent_pages`). Returns the slice directly without rewriting
-            // `PersistentCbufPage` on every dynamic-CB ring step, using the
-            // 1-entry `(tag, last_sub_addr, last_sub_size)` cache to avoid
-            // repeated `BufferManager` bounds lookups within the same commit.
-            let stale_page = (p0.slot_gen != cur_slot_gen && p0.page_host_addr != 0)
-                || (p1.slot_gen != cur_slot_gen && p1.page_host_addr != 0);
-            if stale_page {
-                let (sub_addr, sub_size) = {
-                    let cached = self.last_slot_bounds.get();
-                    if cached.0 == tag {
-                        (cached.1, cached.2)
-                    } else if (self
+            // Check the 4-entry `cached_pages` before touching `BufferManager`
+            // bounds so alternating word reads across pages stay L1-resident.
+            if self.filled.get() != 0 {
+                if let Some(page) = self.lookup_cached_page(tag, byte_off) {
+                    return Some(page);
+                }
+            }
+            // Fused dynamic-CB / `CbufBackingTlb` resolution in ONE
+            // `get_uniform_buffer_bounds` call: checks `p0.cpu_va_page`,
+            // `p1.cpu_va_page`, AND `self.lookup_page_tlb(va_page)`.
+            let (sub_addr, sub_size) = {
+                let cached = self.last_slot_bounds.get();
+                if cached.0 == tag {
+                    (cached.1, cached.2)
+                } else if (self
+                    .buffer_manager
+                    .get_graphics_uniform_buffer_use_mask(stage)
+                    & (1u32 << cbuf_slot))
+                    != 0
+                {
+                    use ryujinx_memory::range::AddressRange as _;
+                    let bounds = self
                         .buffer_manager
-                        .get_graphics_uniform_buffer_use_mask(stage)
-                        & (1u32 << cbuf_slot))
-                        != 0
-                    {
-                        use ryujinx_memory::range::AddressRange as _;
-                        let bounds = self
-                            .buffer_manager
-                            .get_uniform_buffer_bounds(false, stage, cbuf_slot);
-                        if bounds.range.count() == 1 {
-                            let sub = bounds.range.get_sub_range(0);
-                            let addr = sub.address();
-                            let sz = sub.size();
-                            if addr == crate::memory::memory_manager::PTE_UNMAPPED {
-                                (crate::memory::memory_manager::PTE_UNMAPPED, 0)
-                            } else {
-                                self.last_slot_bounds.set((tag, addr, sz));
-                                (addr, sz)
-                            }
-                        } else {
+                        .get_uniform_buffer_bounds(false, stage, cbuf_slot);
+                    if bounds.range.count() == 1 {
+                        let sub = bounds.range.get_sub_range(0);
+                        let addr = sub.address();
+                        let sz = sub.size();
+                        if addr == crate::memory::memory_manager::PTE_UNMAPPED {
                             (crate::memory::memory_manager::PTE_UNMAPPED, 0)
+                        } else {
+                            self.last_slot_bounds.set((tag, addr, sz));
+                            (addr, sz)
                         }
                     } else {
                         (crate::memory::memory_manager::PTE_UNMAPPED, 0)
                     }
-                };
-                if sub_addr != crate::memory::memory_manager::PTE_UNMAPPED && byte_off < sub_size {
-                    let cpu_va = sub_addr.wrapping_add(byte_off);
-                    let va_page = cpu_va & !(CBUF_PAGE_SIZE - 1);
-                    let page_host_addr = if p0.page_host_addr != 0 && p0.cpu_va_page == va_page {
-                        p0.page_host_addr
+                } else {
+                    (crate::memory::memory_manager::PTE_UNMAPPED, 0)
+                }
+            };
+            if sub_addr != crate::memory::memory_manager::PTE_UNMAPPED && byte_off < sub_size {
+                let cpu_va = sub_addr.wrapping_add(byte_off);
+                let va_page = cpu_va & !(CBUF_PAGE_SIZE - 1);
+                let (page_host_addr, from_persistent_way) =
+                    if p0.page_host_addr != 0 && p0.cpu_va_page == va_page {
+                        (p0.page_host_addr, true)
                     } else if p1.page_host_addr != 0 && p1.cpu_va_page == va_page {
-                        p1.page_host_addr
+                        (p1.page_host_addr, true)
                     } else {
-                        0
-                    };
-                    if page_host_addr != 0 {
-                        let page_off = cpu_va & (CBUF_PAGE_SIZE - 1);
-                        let back = byte_off.min(page_off);
-                        let cbuf_min_off = byte_off - back;
-                        let start_page_off = cpu_va.wrapping_sub(back) & (CBUF_PAGE_SIZE - 1);
-                        let page_rem = CBUF_PAGE_SIZE - start_page_off;
-                        let cbuf_max_off = cbuf_min_off.saturating_add(page_rem).min(sub_size);
-                        let slice_len = cbuf_max_off - cbuf_min_off;
-                        if (4..=CBUF_PAGE_SIZE).contains(&slice_len)
-                            && (byte_off - cbuf_min_off) <= slice_len - 4
-                        {
-                            let max_delta = (slice_len - 4) as u32;
-                            let host_addr = page_host_addr.wrapping_add(start_page_off as usize);
-                            return Some(CachedCbufPage {
-                                tag,
-                                max_delta,
-                                cbuf_min_off,
-                                host_ptr: host_addr as *const u8,
-                            });
+                        let tlb_addr = self.lookup_page_tlb(va_page);
+                        if tlb_addr == 0 {
+                            return None;
                         }
+                        (tlb_addr, false)
+                    };
+                let page_off = cpu_va & (CBUF_PAGE_SIZE - 1);
+                let back = byte_off.min(page_off);
+                let cbuf_min_off = byte_off - back;
+                let start_page_off = cpu_va.wrapping_sub(back) & (CBUF_PAGE_SIZE - 1);
+                let page_rem = CBUF_PAGE_SIZE - start_page_off;
+                let cbuf_max_off = cbuf_min_off.saturating_add(page_rem).min(sub_size);
+                let slice_len = cbuf_max_off - cbuf_min_off;
+                if (4..=CBUF_PAGE_SIZE).contains(&slice_len)
+                    && (byte_off - cbuf_min_off) <= slice_len - 4
+                {
+                    let max_delta = (slice_len - 4) as u32;
+                    let host_addr = page_host_addr.wrapping_add(start_page_off as usize);
+                    let entry = CachedCbufPage {
+                        tag,
+                        max_delta,
+                        cbuf_min_off,
+                        host_ptr: host_addr as *const u8,
+                    };
+                    if CACHE_LOCAL {
+                        self.insert_cached_page(entry);
                     }
+                    if !from_persistent_way {
+                        Self::store_persistent_cells(
+                            cells,
+                            p0,
+                            PersistentCbufPage {
+                                slot_gen: cur_slot_gen,
+                                cbuf_min_off,
+                                max_delta,
+                                host_addr,
+                                cpu_va_page: va_page,
+                                page_host_addr,
+                            },
+                        );
+                    }
+                    return Some(entry);
                 }
             }
-            p_loaded = Some((p0, p1, cur_slot_gen));
+            return None;
         }
 
-        // Check the 4-entry `cached_pages` BEFORE `lookup_persistent_page_tlb_loaded`
-        // overwrites `persistent_pages` so alternating reads across pages stay
-        // L1-resident without thrashing.
         if self.filled.get() != 0 {
-            if let Some(page) = self.lookup_cached_page(tag, byte_off) {
-                return Some(page);
-            }
-        }
-
-        if let (Some(cells), Some((p0, p1, cur_slot_gen))) = (p_cells, p_loaded) {
-            return self.lookup_persistent_page_tlb_loaded(
-                stage,
-                cbuf_slot,
-                tag,
-                byte_off,
-                cells,
-                p0,
-                p1,
-                cur_slot_gen,
-            );
+            return self.lookup_cached_page(tag, byte_off);
         }
         None
     }
 
-    /// Page-keyed `CbufBackingTlb` fallback across +256B dynamic ring-buffer CB
-    /// advances or cross-page reads within the same commit (zero
-    /// `translate_to_backing_pa`), reusing the already-loaded `PersistentCbufPage`
-    /// ways and `cur_slot_gen` from [`Self::lookup_page_fast`].
     #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn lookup_persistent_page_tlb_loaded(
-        &self,
-        stage: usize,
-        cbuf_slot: usize,
-        tag: u16,
-        byte_off: u64,
-        cells: &[std::cell::Cell<PersistentCbufPage>],
-        p0: PersistentCbufPage,
-        p1: PersistentCbufPage,
-        cur_slot_gen: u64,
-    ) -> Option<CachedCbufPage> {
-        use ryujinx_memory::range::AddressRange as _;
-
-        if self
-            .buffer_manager
-            .get_graphics_uniform_buffer_use_mask(stage)
-            & (1u32 << cbuf_slot)
-            == 0
-        {
-            return None;
-        }
-        let bounds = self
-            .buffer_manager
-            .get_uniform_buffer_bounds(false, stage, cbuf_slot);
-        if bounds.range.count() != 1 {
-            return None;
-        }
-        let sub = bounds.range.get_sub_range(0);
-        let sub_addr = sub.address();
-        if sub_addr == crate::memory::memory_manager::PTE_UNMAPPED || byte_off >= sub.size() {
-            return None;
-        }
-        let cpu_va = sub_addr.wrapping_add(byte_off);
-        let va_page = cpu_va & !(CBUF_PAGE_SIZE - 1);
-        let page_host_addr = if p0.page_host_addr != 0 && p0.cpu_va_page == va_page {
-            p0.page_host_addr
-        } else if p1.page_host_addr != 0 && p1.cpu_va_page == va_page {
-            p1.page_host_addr
-        } else {
-            let addr = self.lookup_page_tlb(va_page);
-            if addr == 0 {
-                return None;
-            }
-            addr
-        };
-        let page_off = cpu_va & (CBUF_PAGE_SIZE - 1);
-        let back = byte_off.min(page_off);
-        let cbuf_min_off = byte_off - back;
-        let start_page_off = cpu_va.wrapping_sub(back) & (CBUF_PAGE_SIZE - 1);
-        let page_rem = CBUF_PAGE_SIZE - start_page_off;
-        let cbuf_max_off = cbuf_min_off.saturating_add(page_rem).min(sub.size());
-        let slice_len = cbuf_max_off - cbuf_min_off;
-        if !(4..=CBUF_PAGE_SIZE).contains(&slice_len) || (byte_off - cbuf_min_off) > slice_len - 4 {
-            return None;
-        }
-        let max_delta = (slice_len - 4) as u32;
-        let host_addr = page_host_addr.wrapping_add(start_page_off as usize);
-        let entry = CachedCbufPage {
-            tag,
-            max_delta,
-            cbuf_min_off,
-            host_ptr: host_addr as *const u8,
-        };
-        self.insert_cached_page(entry);
-        Self::store_persistent_cells(
-            cells,
-            p0,
-            PersistentCbufPage {
-                slot_gen: cur_slot_gen,
-                cbuf_min_off,
-                max_delta,
-                host_addr,
-                cpu_va_page: va_page,
-                page_host_addr,
-            },
-        );
-        Some(entry)
-    }
-
-    #[inline]
-    fn lookup_or_resolve_page(
+    fn lookup_or_resolve_page<const CACHE_LOCAL: bool>(
         &self,
         stage: usize,
         cbuf_slot: usize,
         tag: u16,
         byte_off: u64,
     ) -> Option<CachedCbufPage> {
-        if let Some(page) = self.lookup_page_fast(stage, cbuf_slot, tag, byte_off) {
+        if let Some(page) = self.lookup_page_fast::<CACHE_LOCAL>(stage, cbuf_slot, tag, byte_off) {
             return Some(page);
         }
         if self
@@ -11269,7 +11448,7 @@ impl<'a> GraphicsCbufReader<'a> {
         let bounds = self
             .buffer_manager
             .get_uniform_buffer_bounds(false, stage, cbuf_slot);
-        self.resolve_and_cache_page(
+        self.resolve_and_cache_page::<CACHE_LOCAL>(
             stage,
             cbuf_slot,
             tag,
@@ -11305,7 +11484,7 @@ impl<'a> GraphicsCbufReader<'a> {
         None
     }
 
-    fn resolve_and_cache_page(
+    fn resolve_and_cache_page<const CACHE_LOCAL: bool>(
         &self,
         stage: usize,
         cbuf_slot: usize,
@@ -11405,7 +11584,9 @@ impl<'a> GraphicsCbufReader<'a> {
                     cbuf_min_off,
                     host_ptr,
                 };
-                self.insert_cached_page(entry);
+                if CACHE_LOCAL {
+                    self.insert_cached_page(entry);
+                }
                 self.store_persistent_page(
                     stage,
                     cbuf_slot,
@@ -11441,7 +11622,7 @@ impl<'a> GraphicsCbufReader<'a> {
             .buffer_manager
             .get_uniform_buffer_bounds(false, stage, cbuf_slot);
         if let Some((backing_base, backing_size)) = self.backing_host() {
-            if let Some(entry) = self.resolve_and_cache_page(
+            if let Some(entry) = self.resolve_and_cache_page::<true>(
                 stage,
                 cbuf_slot,
                 tag,
@@ -11822,7 +12003,7 @@ impl crate::image::texture_bindings_manager::CbufWordReader for GraphicsCbufRead
         let min_off = u64::from(min_word as u32) * 4;
         let max_off = u64::from(max_word as u32) * 4;
         let tag = ((stage as u16) << 8) | (cbuf_slot_usize as u16);
-        let page = self.lookup_or_resolve_page(stage, cbuf_slot_usize, tag, min_off)?;
+        let page = self.lookup_or_resolve_page::<false>(stage, cbuf_slot_usize, tag, min_off)?;
         if min_off < page.cbuf_min_off
             || max_off < page.cbuf_min_off
             || ((page.host_ptr as usize) & 3) != 0
@@ -11881,7 +12062,7 @@ impl crate::image::texture_bindings_manager::CbufWordReader for GraphicsCbufRead
         let cbuf_slot_usize = cbuf_slot as usize;
         let byte_off = u64::try_from(word_off).ok()?.checked_mul(4)?;
         let tag = ((stage as u16) << 8) | (cbuf_slot_usize as u16);
-        let page = self.lookup_or_resolve_page(stage, cbuf_slot_usize, tag, byte_off)?;
+        let page = self.lookup_or_resolve_page::<false>(stage, cbuf_slot_usize, tag, byte_off)?;
         if byte_off < page.cbuf_min_off
             || ((page.host_ptr as usize) & 3) != 0
             || (page.cbuf_min_off & 3) != 0
@@ -11923,7 +12104,7 @@ impl crate::image::texture_bindings_manager::CbufWordReader for GraphicsCbufRead
         let byte_off = u64::from(word_offset as u32) * 4;
         let tag = ((stage as u16) << 8) | (cbuf_slot_usize as u16);
 
-        if let Some(page) = self.lookup_page_fast(stage, cbuf_slot_usize, tag, byte_off) {
+        if let Some(page) = self.lookup_page_fast::<true>(stage, cbuf_slot_usize, tag, byte_off) {
             let delta = (byte_off - page.cbuf_min_off) as usize;
             // SAFETY: `page` was validated with `delta <= max_delta = slice_len - 4`
             // inside the committed 4 KiB DRAM backing page.
@@ -12004,9 +12185,9 @@ impl crate::image::texture_bindings_manager::CbufWordReader for GraphicsCbufRead
                 }
                 let cbuf_slot_usize = cbuf_slot as usize;
                 let page = self
-                    .lookup_page_fast(stage, cbuf_slot_usize, tag, byte_off)
+                    .lookup_page_fast::<true>(stage, cbuf_slot_usize, tag, byte_off)
                     .or_else(|| {
-                        self.resolve_and_cache_page(
+                        self.resolve_and_cache_page::<true>(
                             stage,
                             cbuf_slot_usize,
                             tag,
@@ -12239,8 +12420,8 @@ fn refresh_cbuf_backing(
 
 /// Resolves a direct linear DRAM backing pointer for `[min_off, end_off)`
 /// inside a single-subrange constant buffer `[sub_addr, sub_addr + sub_size)`
-/// when the span fits inside a single 4 KiB backing page, reusing and
-/// populating `tlb`.
+/// when every spanned 4 KiB backing page is contiguous in linear DRAM,
+/// reusing and populating `tlb`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn resolve_sb_direct_span(
@@ -12253,38 +12434,67 @@ fn resolve_sb_direct_span(
     min_off: u64,
     end_off: u64,
 ) -> Option<*const u8> {
+    // Hardware constant buffers are at most 64 KiB (16 x 4 KiB pages).
+    const MAX_SPAN_PAGES: u64 = 16;
+
     if sub_addr == crate::memory::PTE_UNMAPPED || end_off <= min_off || end_off > sub_size {
         return None;
     }
     let span_len = end_off - min_off;
-    let pa_start = sub_addr.wrapping_add(min_off);
+    let pa_start = sub_addr.checked_add(min_off)?;
     let page_off = pa_start & (CBUF_PAGE_SIZE - 1);
-    if page_off.saturating_add(span_len) > CBUF_PAGE_SIZE {
+    let first_va_page = pa_start & !(CBUF_PAGE_SIZE - 1);
+    let resolve_page =
+        |va_page: u64, tlb: &mut [CbufBackingTlbEntry; CBUF_BACKING_TLB_LEN]| -> Option<usize> {
+            let slot = cbuf_backing_tlb_slot(va_page);
+            let entry = tlb[slot];
+            if entry.cpu_va_page == va_page && entry.page_host_addr != 0 {
+                return Some(entry.page_host_addr);
+            }
+            let page_pa = memory_manager.physical().translate_to_backing_pa(va_page)?;
+            if (page_pa & (CBUF_PAGE_SIZE - 1)) != 0 {
+                return None;
+            }
+            let page_pa_usize = usize::try_from(page_pa).ok()?;
+            let page_end = page_pa_usize.checked_add(CBUF_PAGE_SIZE as usize)?;
+            if page_end > backing_size {
+                return None;
+            }
+            let host_addr = backing_base.checked_add(page_pa_usize)?;
+            tlb[slot] = CbufBackingTlbEntry {
+                cpu_va_page: va_page,
+                page_host_addr: host_addr,
+            };
+            Some(host_addr)
+        };
+    let first_host_addr = resolve_page(first_va_page, tlb)?;
+    if page_off.saturating_add(span_len) <= CBUF_PAGE_SIZE {
+        return Some(first_host_addr.wrapping_add(page_off as usize) as *const u8);
+    }
+    let pa_end = pa_start.checked_add(span_len)?;
+    let last_va_page = (pa_end - 1) & !(CBUF_PAGE_SIZE - 1);
+    let num_pages = ((last_va_page - first_va_page) >> 12) + 1;
+    if num_pages > MAX_SPAN_PAGES {
         return None;
     }
-    let va_page = pa_start & !(CBUF_PAGE_SIZE - 1);
-    let slot = cbuf_backing_tlb_slot(va_page);
-    let entry = tlb[slot];
-    let page_host_addr = if entry.cpu_va_page == va_page && entry.page_host_addr != 0 {
-        entry.page_host_addr
-    } else {
-        let page_pa = memory_manager.physical().translate_to_backing_pa(va_page)?;
-        if (page_pa & (CBUF_PAGE_SIZE - 1)) != 0 {
+    for p in 1..num_pages {
+        let va_page = first_va_page.checked_add(p * CBUF_PAGE_SIZE)?;
+        let host_addr = resolve_page(va_page, tlb)?;
+        let expected = first_host_addr.checked_add((p as usize) * (CBUF_PAGE_SIZE as usize))?;
+        if host_addr != expected {
             return None;
         }
-        let page_pa_usize = usize::try_from(page_pa).ok()?;
-        let page_end = page_pa_usize.checked_add(CBUF_PAGE_SIZE as usize)?;
-        if page_end > backing_size {
-            return None;
-        }
-        let host_addr = backing_base.wrapping_add(page_pa_usize);
-        tlb[slot] = CbufBackingTlbEntry {
-            cpu_va_page: va_page,
-            page_host_addr: host_addr,
-        };
-        host_addr
-    };
-    Some(page_host_addr.wrapping_add(page_off as usize) as *const u8)
+    }
+    let host_start = first_host_addr.checked_add(page_off as usize)?;
+    let rel_backing = host_start.checked_sub(backing_base)?;
+    let span_usize = usize::try_from(span_len).ok()?;
+    if rel_backing
+        .checked_add(span_usize)
+        .is_none_or(|e| e > backing_size)
+    {
+        return None;
+    }
+    Some(host_start as *const u8)
 }
 
 /// Extracts `(sb_va, explicit_raw)` from a decoded [`SbDescriptor`] for

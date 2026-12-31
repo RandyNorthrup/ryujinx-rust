@@ -326,6 +326,23 @@ pub trait GuestContext {
         })
     }
 
+    /// Atomically reads a 4-byte-aligned 32-bit little-endian guest word with
+    /// `SeqCst` ordering for Dekker-paired `svcWaitForAddress` checks without
+    /// a redundant `MFENCE`/`DMB ISH` after `fetch_add(1, SeqCst)`.
+    /// Default fallback issues `fence(SeqCst)` before [`Self::atomic_load_u32`].
+    fn atomic_load_u32_seqcst(&self, address: u64) -> Option<u32> {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.atomic_load_u32(address)
+    }
+
+    /// Atomically reads an 8-byte-aligned 64-bit little-endian guest word with
+    /// `SeqCst` ordering (Horizon 19.0.0+ `WaitIfEqual64`).
+    /// Default fallback issues `fence(SeqCst)` before [`Self::atomic_load_u64`].
+    fn atomic_load_u64_seqcst(&self, address: u64) -> Option<u64> {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.atomic_load_u64(address)
+    }
+
     /// Atomically writes a 4-byte-aligned 32-bit little-endian guest word with
     /// `Release` ordering.
     fn atomic_store_u32(&mut self, address: u64, value: u32) -> bool {
@@ -1109,6 +1126,10 @@ pub struct SchedulerYieldHints {
     /// runnable thread eligible to migrate to core `c` with
     /// `prio <= selected_prio[c]` (`svcSleepThread(-1)` may rotate or pull work).
     pub eligible_yield_neg1: [bool; crate::constants::MAX_CPU_CORES_COUNT],
+    /// `true` iff core `c` has another runnable thread either scheduled on
+    /// core `c` (`scheduled_count(c) > 1`) or eligible to migrate onto core `c`
+    /// via Pass-2 idle-core load balancing if `selected[c]` blocks.
+    pub has_unselected_for_core: [bool; crate::constants::MAX_CPU_CORES_COUNT],
 }
 
 /// Snapshot of a thread's scheduling metadata passed into
@@ -1524,6 +1545,7 @@ impl KernelContext {
         let mut same_prio = [false; crate::constants::MAX_CPU_CORES_COUNT];
         let mut yield_to_any_noop = [false; crate::constants::MAX_CPU_CORES_COUNT];
         let mut eligible_yield_neg1 = [false; crate::constants::MAX_CPU_CORES_COUNT];
+        let mut has_unselected_for_core = [false; crate::constants::MAX_CPU_CORES_COUNT];
         if has_unselected {
             let mut tm = touched_mask;
             while tm != 0 {
@@ -1533,6 +1555,7 @@ impl KernelContext {
                     same_prio[c] = self.scheduler.queue().highest_scheduled_bucket_len(c) > 1;
                 }
             }
+            self.fill_has_unselected_for_core(cores, &mut has_unselected_for_core);
             if compute_yield_neg1 {
                 for (c, slot) in eligible_yield_neg1.iter_mut().enumerate().take(cores) {
                     *slot = if (touched_mask & (1u8 << c)) != 0 {
@@ -1570,7 +1593,64 @@ impl KernelContext {
             has_unselected,
             yield_to_any_noop,
             eligible_yield_neg1,
+            has_unselected_for_core,
         }
+    }
+
+    /// Populates `has_unselected_for_core[c]` across `0..cores` when at least
+    /// one runnable thread is unselected: `true` iff core `c` has another
+    /// scheduled runnable thread (`scheduled_count(c) > 1`) OR an eligible
+    /// suggested thread that Pass-2 idle-core load balancing would migrate onto
+    /// core `c` if `selected[c]` blocks.
+    fn fill_has_unselected_for_core(
+        &self,
+        cores: usize,
+        has_unselected_for_core: &mut [bool; crate::constants::MAX_CPU_CORES_COUNT],
+    ) {
+        let mut need_mask: u8 = 0;
+        for (c, slot) in has_unselected_for_core.iter_mut().enumerate().take(cores) {
+            if self.scheduler.queue().scheduled_count(c) > 1 {
+                *slot = true;
+            } else if self.scheduler.queue().has_suggested(c) {
+                need_mask |= 1u8 << c;
+            }
+        }
+        if need_mask == 0 {
+            return;
+        }
+        self.scheduler.queue().for_each_suggested_up_to_prio(
+            PRIORITIES_COUNT - 1,
+            |prio, s, core_mask| {
+                if prio < 2 {
+                    return true;
+                }
+                let mut cand_cores = (core_mask as u8) & need_mask;
+                if cand_cores == 0 {
+                    return true;
+                }
+                let Some(st) = self.threads.get(&s) else {
+                    return true;
+                };
+                if st.is_pinned {
+                    return true;
+                }
+                let can_supply = !st.active_core_valid
+                    || self.scheduler.current(st.active_core) != Some(s)
+                    || self.scheduler.queue().scheduled_count(st.active_core) > 1;
+                if !can_supply {
+                    return true;
+                }
+                while cand_cores != 0 {
+                    let c = cand_cores.trailing_zeros() as usize;
+                    cand_cores &= cand_cores - 1;
+                    if !self.core_has_pinned_for_process(st.owner_process_id, c) {
+                        has_unselected_for_core[c] = true;
+                        need_mask &= !(1u8 << c);
+                    }
+                }
+                need_mask != 0
+            },
+        );
     }
 
     /// Populates `eligible_yield_neg1[c]` for cores that do not already have a
@@ -6810,6 +6890,12 @@ impl<G: GuestContext> GuestContext for A32SvcAdapter<'_, G> {
     fn atomic_load_u64(&self, address: u64) -> Option<u64> {
         self.inner.atomic_load_u64(address)
     }
+    fn atomic_load_u32_seqcst(&self, address: u64) -> Option<u32> {
+        self.inner.atomic_load_u32_seqcst(address)
+    }
+    fn atomic_load_u64_seqcst(&self, address: u64) -> Option<u64> {
+        self.inner.atomic_load_u64_seqcst(address)
+    }
     fn atomic_store_u32(&mut self, address: u64, value: u32) -> bool {
         self.inner.atomic_store_u32(address, value)
     }
@@ -11350,6 +11436,8 @@ mod tests {
         assert!(!hints.has_unselected);
         assert!(!hints.same_prio[0]);
         assert!(hints.yield_to_any_noop[0]);
+        assert!(!hints.has_unselected_for_core[0]);
+        assert!(!hints.has_unselected_for_core[1]);
 
         // No-op cooperative yields (`0` and `-1`) must not mark any core dirty.
         kernel.yield_thread_with_mode(t0, 0);
@@ -11386,12 +11474,27 @@ mod tests {
         kernel.start_thread(t3);
         let (sel4, _) = kernel.select_scheduled_threads_dirty();
         assert_eq!(sel4[0], Some(t0));
-        assert!(kernel.scheduler_yield_hints(&sel4).same_prio[0]);
+        let hints4 = kernel.scheduler_yield_hints(&sel4);
+        assert!(hints4.same_prio[0]);
+        assert!(hints4.has_unselected_for_core[0]);
+        // `t0` has affinity `0b1111` and core 0 has `scheduled_count(0) > 1`, so
+        // if core 1/2/3 becomes idle Pass 2 can migrate `t0` onto it to let `t3` run.
+        assert!(hints4.has_unselected_for_core[1]);
 
         kernel.yield_thread_with_mode(t0, 0);
         assert_eq!(kernel.sched_dirty_cores(), 1u8 << 0);
         let (sel5, touched) = kernel.select_scheduled_threads_dirty();
         assert_eq!(touched, 1u8 << 0);
         assert_eq!(sel5[0], Some(t3));
+
+        // When `t0` and `t3` are both single-core-pinned to core 0, core 1..3
+        // cannot pull work from core 0, so `has_unselected_for_core[1]` is false
+        // while `has_unselected_for_core[0]` remains true.
+        kernel.threads.get_mut(&t0).unwrap().affinity_mask = 1u64 << 0;
+        kernel.scheduler.queue_mut().unsuggest_all(30, t0);
+        let hints5 = kernel.scheduler_yield_hints(&sel5);
+        assert!(hints5.has_unselected);
+        assert!(hints5.has_unselected_for_core[0]);
+        assert!(!hints5.has_unselected_for_core[1]);
     }
 }

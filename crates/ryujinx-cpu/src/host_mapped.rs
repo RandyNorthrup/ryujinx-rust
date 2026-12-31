@@ -90,6 +90,70 @@ impl AtomicBackingTable {
         }
     }
 
+    /// Records `pages` contiguous mappings
+    /// `start_va_page + i -> start_pa + i * PAGE_SIZE`, hoisting the L1 leaf
+    /// lookup/allocation once per `BACKING_L2_LEN` (4 MiB) leaf instead of per
+    /// 4 KiB page. Caller MUST hold `HostReservation::map_write_lock`.
+    fn set_contiguous_run_locked(&self, start_va_page: usize, start_pa: u64, pages: usize) {
+        let mut cur_page = start_va_page;
+        let mut cur_pa = start_pa;
+        let mut rem = pages;
+        while rem > 0 {
+            let l1_idx = cur_page >> BACKING_L2_BITS;
+            let Some(slot) = self.l1.get(l1_idx) else {
+                return;
+            };
+            let mut l2 = slot.load(Ordering::Relaxed);
+            if l2.is_null() {
+                let leaf = Box::new([const { AtomicU64::new(UNMAPPED_PA) }; BACKING_L2_LEN]);
+                l2 = Box::into_raw(leaf);
+                slot.store(l2, Ordering::Release);
+            }
+            let l2_off = cur_page & BACKING_L2_MASK;
+            let run = (BACKING_L2_LEN - l2_off).min(rem);
+            // SAFETY: `l2` is a live boxed L2 leaf, writers are serialized under
+            // `map_write_lock`, and `l2_off + run <= BACKING_L2_LEN`.
+            let slice = unsafe { &(&*l2)[l2_off..l2_off + run] };
+            for entry in slice {
+                entry.store(cur_pa, Ordering::Release);
+                cur_pa += PAGE_SIZE;
+            }
+            cur_page += run;
+            rem -= run;
+        }
+    }
+
+    /// Returns `true` if every page in `[start_page, start_page + count)` is
+    /// currently mapped (leaf-hoisted over `BACKING_L2_LEN` = 1024-page leaves).
+    fn are_all_pages_mapped(&self, start_page: usize, count: usize) -> bool {
+        let mut cur = start_page;
+        let Some(end) = start_page.checked_add(count) else {
+            return false;
+        };
+        while cur < end {
+            let l1_idx = cur >> BACKING_L2_BITS;
+            let l2_start = cur & BACKING_L2_MASK;
+            let chunk = (BACKING_L2_LEN - l2_start).min(end - cur);
+            let Some(slot) = self.l1.get(l1_idx) else {
+                return false;
+            };
+            let l2 = slot.load(Ordering::Acquire);
+            if l2.is_null() {
+                return false;
+            }
+            // SAFETY: `l2` is a live boxed L2 leaf until `Drop`.
+            let slice = unsafe { &(&*l2)[l2_start..l2_start + chunk] };
+            if slice
+                .iter()
+                .any(|entry| entry.load(Ordering::Acquire) == UNMAPPED_PA)
+            {
+                return false;
+            }
+            cur += chunk;
+        }
+        true
+    }
+
     /// Clear `va_page_idx`, returning the previous `pa` if it was mapped
     /// (caller MUST hold `HostReservation::map_write_lock`).
     #[inline]
@@ -156,6 +220,12 @@ impl Drop for AtomicBackingTable {
 type HostProt = libc::c_int;
 #[cfg(windows)]
 type HostProt = u32;
+
+/// Host protection constant for fully readable and writable (untracked) pages.
+#[cfg(unix)]
+const HOST_PROT_RW: HostProt = libc::PROT_READ | libc::PROT_WRITE;
+#[cfg(windows)]
+const HOST_PROT_RW: HostProt = windows_sys::Win32::System::Memory::PAGE_READWRITE;
 
 /// Two-bit protection tags stored per page in [`AtomicProtTable`].
 const PROT_TAG_RW: u64 = 0b00;
@@ -615,16 +685,26 @@ impl PageChunk {
         (self.live_mask[idx >> 6] & (1u64 << (idx & 63))) != 0
     }
 
+    /// Marks every page index in `lo..hi` as live using word-granular masks.
     #[inline]
-    const fn set_live(&mut self, idx: usize) -> bool {
-        let word = &mut self.live_mask[idx >> 6];
-        let bit = 1u64 << (idx & 63);
-        if (*word & bit) == 0 {
-            *word |= bit;
-            self.live_count += 1;
-            true
-        } else {
-            false
+    const fn set_live_range(&mut self, lo: usize, hi: usize) {
+        let mut cur = lo;
+        while cur < hi {
+            let word_idx = cur >> 6;
+            let bit_lo = cur & 63;
+            let next_word = (word_idx + 1) << 6;
+            let word_end = if hi < next_word { hi } else { next_word };
+            let bits = word_end - cur;
+            let mask = if bits == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << bits) - 1) << bit_lo
+            };
+            let word = &mut self.live_mask[word_idx];
+            let newly_set = (mask & !*word).count_ones() as u16;
+            *word |= mask;
+            self.live_count += newly_set;
+            cur = word_end;
         }
     }
 
@@ -679,12 +759,34 @@ impl<T: Copy + Default, const N: usize> SpanList<T, N> {
         }
     }
 
+    fn len(&self) -> usize {
+        self.inline_len + self.spilled.len()
+    }
+
     fn push(&mut self, item: T) {
         if self.inline_len < N {
             self.inline[self.inline_len] = item;
             self.inline_len += 1;
         } else {
             self.spilled.push(item);
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> T {
+        if idx < N {
+            self.inline[idx]
+        } else {
+            self.spilled[idx - N]
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, idx: usize) -> &mut T {
+        if idx < N {
+            &mut self.inline[idx]
+        } else {
+            &mut self.spilled[idx - N]
         }
     }
 
@@ -1239,6 +1341,9 @@ struct HostReservation {
     /// caches invalidate immediately on `svcMapMemory`/`svcUnmapMemory`.
     /// Always non-zero (`>= 1`).
     cpu_remap_gen: AtomicU64,
+    /// Lock-free fast-check indicating at least one mapping observer has been
+    /// registered (skips `OnceLock` + `Weak::upgrade` when no observers exist).
+    has_mapping_observers: AtomicBool,
     /// Lock-free primary mapping-change observer (`MemoryTracking::map`/`unmap`).
     primary_mapping_observer: OnceLock<Weak<MappingObserver>>,
     /// Overflow mapping-change observers registered beyond the primary slot.
@@ -1349,6 +1454,7 @@ impl HostReservation {
             kpa_table: AtomicBackingTable::new(size),
             map_write_lock: Mutex::new(()),
             cpu_remap_gen: AtomicU64::new(1),
+            has_mapping_observers: AtomicBool::new(false),
             primary_mapping_observer: OnceLock::new(),
             mapping_observers: Mutex::new(Vec::new()),
             has_extra_mapping_observers: AtomicBool::new(false),
@@ -1610,8 +1716,8 @@ impl HostReservation {
                 return self.map(va, page_list, permission);
             }
 
-            let mut chunks_to_create: SpanList<(u64, u64), 4> = SpanList::new();
-            let mut covered_chunks: SpanList<(u64, u64), 4> = SpanList::new();
+            let mut chunks_to_create: SpanList<(u64, u64, usize), 4> = SpanList::new();
+            let mut covered_chunks: SpanList<(u64, u64, u64), 4> = SpanList::new();
             let mut cursor = va;
             while cursor < va_end {
                 let cva = cursor & !(CHUNK_SIZE - 1);
@@ -1629,6 +1735,7 @@ impl HostReservation {
                         drop(state);
                         return self.map(va, page_list, permission);
                     }
+                    covered_chunks.push((cva, c_end, chunk.host_pa_base));
                 } else {
                     if c_end - cva != CHUNK_SIZE
                         || self.backing_table.has_any_mapped_in_pages(
@@ -1639,15 +1746,16 @@ impl HostReservation {
                         drop(state);
                         return self.map(va, page_list, permission);
                     }
-                    chunks_to_create.push((cva, CHUNK_SIZE));
+                    let covered_idx = covered_chunks.len();
+                    chunks_to_create.push((cva, CHUNK_SIZE, covered_idx));
+                    covered_chunks.push((cva, c_end, 0));
                 }
-                covered_chunks.push((cva, c_end));
                 cursor = sub_e;
             }
 
             // Materialize missing `1 MiB` `PROT_NONE` shared views.
             let mut newly_created: SpanList<u64, 4> = SpanList::new();
-            for (c_start, c_size) in chunks_to_create.iter() {
+            for (c_start, c_size, covered_idx) in chunks_to_create.iter() {
                 let mapped_host_pa = state.alloc_chunk_pa(c_size).and_then(|host_pa_base| {
                     let offset = libc::off_t::try_from(host_pa_base).ok()?;
                     // SAFETY: replaces the unmapped reserved hole `[base + c_start, +c_size)`
@@ -1672,37 +1780,35 @@ impl HostReservation {
                         Some(host_pa_base)
                     }
                 });
-                if mapped_host_pa.is_none() {
+                let Some(host_pa_base) = mapped_host_pa else {
                     self.rollback_unix_chunks_locked(&mut state, &newly_created);
                     drop(state);
                     return self.map(va, page_list, permission);
-                }
+                };
+                covered_chunks.get_mut(covered_idx).2 = host_pa_base;
                 newly_created.push(c_start);
             }
 
             // Single-pass leaf-hoisted check + insert into `kpa_to_host` BEFORE
-            // flipping protections or publishing page tables. On any duplicate
-            // KPA collision, roll back committed KPA runs and newly created
-            // chunks cleanly and fall back to `self.map(...)`.
+            // flipping protections or publishing page tables, reusing stack
+            // `covered_chunks` with zero redundant `BTreeMap` lookups.
             let kpa_inserted = {
-                let UnixMappingState {
-                    chunks,
-                    kpa_to_host,
-                    ..
-                } = &mut *state;
+                let kpa_to_host = &mut state.kpa_to_host;
                 let mut cur_va = va;
+                let mut chunk_idx = 0usize;
                 let mut committed_pages = 0u64;
                 let mut ok = true;
                 'insert: for node in page_list.nodes() {
                     let mut rem = node.pages_count;
                     let mut kpa = node.address;
                     while rem > 0 {
-                        let cva = cur_va & !(CHUNK_SIZE - 1);
-                        let chunk = chunks.get(&cva).expect("UnixChunk materialized for cur_va");
-                        let chunk_end = cva + chunk.size;
+                        while cur_va >= covered_chunks.get(chunk_idx).1 {
+                            chunk_idx += 1;
+                        }
+                        let (cva, chunk_end, host_pa_base) = covered_chunks.get(chunk_idx);
                         let pages_in_chunk = ((chunk_end - cur_va) / PAGE_SIZE).min(rem);
                         let start_idx = ((cur_va - cva) / PAGE_SIZE) as usize;
-                        let host_pa = chunk.host_pa_base + (start_idx as u64) * PAGE_SIZE;
+                        let host_pa = host_pa_base + (start_idx as u64) * PAGE_SIZE;
                         if !kpa_to_host.try_insert_if_vacant_run(kpa, host_pa, pages_in_chunk) {
                             ok = false;
                             break 'insert;
@@ -1733,40 +1839,37 @@ impl HostReservation {
             }
 
             // Flip protections on the newly mapped sub-range(s).
-            for (c_start, c_end) in covered_chunks.iter() {
+            for (c_start, c_end, _) in covered_chunks.iter() {
                 let sub_s = va.max(c_start);
                 let sub_e = va_end.min(c_end);
                 let _ = self.protect_span_locked(sub_s, sub_e, prot);
             }
 
-            // Record live bits and lock-free page tables with hoisted per-chunk lookup.
+            // Record live bits once per chunk and publish `backing_table` /
+            // `kpa_table` with hoisted L1 leaves.
             let _table_guard = self.map_write_lock.lock().expect("map_write_lock poisoned");
-            let UnixMappingState { chunks, .. } = &mut *state;
-            let mut cur_va = va;
+            for (cva, c_end, host_pa_base) in covered_chunks.iter() {
+                let sub_s = va.max(cva);
+                let sub_e = va_end.min(c_end);
+                let lo = ((sub_s - cva) / PAGE_SIZE) as usize;
+                let hi = ((sub_e - cva) / PAGE_SIZE) as usize;
+                let chunk = state
+                    .chunks
+                    .get_mut(&cva)
+                    .expect("UnixChunk materialized for covered_chunks entry");
+                chunk.set_live_range(lo, hi);
+                self.backing_table.set_contiguous_run_locked(
+                    (sub_s / PAGE_SIZE) as usize,
+                    host_pa_base + (sub_s - cva),
+                    hi - lo,
+                );
+            }
+            let mut cur_va_page = (va / PAGE_SIZE) as usize;
             for node in page_list.nodes() {
-                let mut rem = node.pages_count;
-                let mut kpa = node.address;
-                while rem > 0 {
-                    let cva = cur_va & !(CHUNK_SIZE - 1);
-                    let chunk = chunks
-                        .get_mut(&cva)
-                        .expect("UnixChunk materialized for cur_va");
-                    let chunk_end = cva + chunk.size;
-                    let pages_in_chunk = ((chunk_end - cur_va) / PAGE_SIZE).min(rem);
-                    let start_idx = ((cur_va - cva) / PAGE_SIZE) as usize;
-                    let mut host_pa = chunk.host_pa_base + (start_idx as u64) * PAGE_SIZE;
-                    let base_va_page = (cur_va / PAGE_SIZE) as usize;
-                    for p in 0..pages_in_chunk as usize {
-                        let va_page = base_va_page + p;
-                        chunk.set_live(start_idx + p);
-                        self.backing_table.set_page_locked(va_page, host_pa);
-                        self.kpa_table.set_page_locked(va_page, kpa);
-                        kpa += PAGE_SIZE;
-                        host_pa += PAGE_SIZE;
-                    }
-                    cur_va += pages_in_chunk * PAGE_SIZE;
-                    rem -= pages_in_chunk;
-                }
+                let pages = node.pages_count as usize;
+                self.kpa_table
+                    .set_contiguous_run_locked(cur_va_page, node.address, pages);
+                cur_va_page += pages;
             }
             self.cpu_remap_gen.fetch_add(1, Ordering::Release);
         }
@@ -2171,6 +2274,7 @@ impl HostReservation {
             kpa_table: AtomicBackingTable::new(size),
             map_write_lock: Mutex::new(()),
             cpu_remap_gen: AtomicU64::new(1),
+            has_mapping_observers: AtomicBool::new(false),
             primary_mapping_observer: OnceLock::new(),
             mapping_observers: Mutex::new(Vec::new()),
             has_extra_mapping_observers: AtomicBool::new(false),
@@ -2942,8 +3046,8 @@ impl HostReservation {
             // cover `[va, va_end)` on the stack (zero heap alloc for <= 4 chunks),
             // clamping preferred `1 MiB` slots to surrounding `64 KiB`-aligned
             // placeholder boundaries.
-            let mut chunks_to_create: SpanList<(u64, u64), 4> = SpanList::new();
-            let mut covered_chunks: SpanList<(u64, u64), 4> = SpanList::new();
+            let mut chunks_to_create: SpanList<(u64, u64, usize), 4> = SpanList::new();
+            let mut covered_chunks: SpanList<(u64, u64, u64), 4> = SpanList::new();
             let mut cursor = va;
             while cursor < va_end {
                 if let Some((cva, chunk)) = state.find_chunk(cursor) {
@@ -2960,7 +3064,7 @@ impl HostReservation {
                         drop(state);
                         return self.map(va, page_list, permission);
                     }
-                    covered_chunks.push((cva, c_end));
+                    covered_chunks.push((cva, c_end, chunk.host_pa_base));
                     cursor = sub_e;
                 } else {
                     let Some((&ph_start, &ph_seg)) = state.segments.range(..=cursor).next_back()
@@ -2991,53 +3095,48 @@ impl HostReservation {
                             && (c_start & (WIN_ALLOC_GRANULARITY - 1)) == 0
                             && (c_end & (WIN_ALLOC_GRANULARITY - 1)) == 0
                     );
-                    chunks_to_create.push((c_start, c_end - c_start));
-                    covered_chunks.push((c_start, c_end));
+                    let covered_idx = covered_chunks.len();
+                    chunks_to_create.push((c_start, c_end - c_start, covered_idx));
+                    covered_chunks.push((c_start, c_end, 0));
                     cursor = va_end.min(c_end);
                 }
             }
 
             // Materialize any missing chunk(s).
             let mut newly_created: SpanList<u64, 4> = SpanList::new();
-            for (c_start, c_size) in chunks_to_create.iter() {
-                if self
-                    .map_chunk_placeholder_locked(&mut state, c_start, c_size)
-                    .is_none()
-                {
+            for (c_start, c_size, covered_idx) in chunks_to_create.iter() {
+                let Some(host_pa_base) =
+                    self.map_chunk_placeholder_locked(&mut state, c_start, c_size)
+                else {
                     // Roll back any newly-created empty chunks before falling back.
                     self.rollback_win_chunks_locked(&mut state, &newly_created);
                     drop(state);
                     return self.map(va, page_list, permission);
-                }
+                };
+                covered_chunks.get_mut(covered_idx).2 = host_pa_base;
                 newly_created.push(c_start);
             }
 
             // Single-pass leaf-hoisted check + insert into `kpa_to_host` BEFORE
-            // flipping protections or publishing page tables. On any duplicate
-            // KPA collision, roll back committed KPA runs and newly created
-            // chunks cleanly and fall back to `self.map(...)`.
+            // flipping protections or publishing page tables, reusing stack
+            // `covered_chunks` with zero redundant `BTreeMap::range` lookups.
             let kpa_inserted = {
-                let WinMappingState {
-                    chunks,
-                    kpa_to_host,
-                    ..
-                } = &mut *state;
+                let kpa_to_host = &mut state.kpa_to_host;
                 let mut cur_va = va;
+                let mut chunk_idx = 0usize;
                 let mut committed_pages = 0u64;
                 let mut ok = true;
                 'insert: for node in page_list.nodes() {
                     let mut rem = node.pages_count;
                     let mut kpa = node.address;
                     while rem > 0 {
-                        let (&cva, chunk) = chunks
-                            .range(..=cur_va)
-                            .next_back()
-                            .filter(|(&cva, c)| cur_va < cva + c.size)
-                            .expect("chunk materialized for cur_va");
-                        let chunk_end = cva + chunk.size;
+                        while cur_va >= covered_chunks.get(chunk_idx).1 {
+                            chunk_idx += 1;
+                        }
+                        let (cva, chunk_end, host_pa_base) = covered_chunks.get(chunk_idx);
                         let pages_in_chunk = ((chunk_end - cur_va) / PAGE_SIZE).min(rem);
                         let start_idx = ((cur_va - cva) / PAGE_SIZE) as usize;
-                        let host_pa = chunk.host_pa_base + (start_idx as u64) * PAGE_SIZE;
+                        let host_pa = host_pa_base + (start_idx as u64) * PAGE_SIZE;
                         if !kpa_to_host.try_insert_if_vacant_run(kpa, host_pa, pages_in_chunk) {
                             ok = false;
                             break 'insert;
@@ -3067,47 +3166,42 @@ impl HostReservation {
                 return self.map(va, page_list, permission);
             }
 
-            // Flip protections on the live sub-range(s) inside the chunk(s).
-            for (c_start, c_end) in covered_chunks.iter() {
+            // Flip protections on the live sub-range(s) inside the chunk(s),
+            // leaving all unmapped VAs at `PAGE_NOACCESS`.
+            for (c_start, c_end, _) in covered_chunks.iter() {
                 let sub_s = va.max(c_start);
                 let sub_e = va_end.min(c_end);
                 self.settle_protection_locked(sub_s, sub_e, PAGE_NOACCESS, prot);
             }
 
-            // Record live bits and lock-free page tables with hoisted per-chunk
-            // `BTreeMap` lookup (one lookup per chunk instead of one per 4 KiB page).
+            // Record live bits once per chunk (reusing `covered_chunks`, zero
+            // `BTreeMap::range_mut` scans) and publish `backing_table` /
+            // `kpa_table` with L1 leaves hoisted once per 4 MiB leaf run.
             let _table_guard = self.map_write_lock.lock().expect("map_write_lock poisoned");
-            let WinMappingState { chunks, .. } = &mut *state;
-            let mut cur_va = va;
+            for (cva, c_end, host_pa_base) in covered_chunks.iter() {
+                let sub_s = va.max(cva);
+                let sub_e = va_end.min(c_end);
+                let lo = ((sub_s - cva) / PAGE_SIZE) as usize;
+                let hi = ((sub_e - cva) / PAGE_SIZE) as usize;
+                let chunk = state
+                    .chunks
+                    .get_mut(&cva)
+                    .expect("chunk materialized for covered_chunks entry");
+                chunk.set_live_range(lo, hi);
+                self.backing_table.set_contiguous_run_locked(
+                    (sub_s / PAGE_SIZE) as usize,
+                    host_pa_base + (sub_s - cva),
+                    hi - lo,
+                );
+            }
+            let mut cur_va_page = (va / PAGE_SIZE) as usize;
             for node in page_list.nodes() {
-                let mut rem = node.pages_count;
-                let mut kpa = node.address;
-                while rem > 0 {
-                    let (&cva, chunk) = chunks
-                        .range_mut(..=cur_va)
-                        .next_back()
-                        .filter(|&(&cva, ref c)| cur_va < cva + c.size)
-                        .expect("chunk materialized for cur_va");
-                    let chunk_end = cva + chunk.size;
-                    let pages_in_chunk = ((chunk_end - cur_va) / PAGE_SIZE).min(rem);
-                    let start_idx = ((cur_va - cva) / PAGE_SIZE) as usize;
-                    let mut host_pa = chunk.host_pa_base + (start_idx as u64) * PAGE_SIZE;
-                    let base_va_page = (cur_va / PAGE_SIZE) as usize;
-                    for p in 0..pages_in_chunk as usize {
-                        let va_page = base_va_page + p;
-                        chunk.set_live(start_idx + p);
-                        self.backing_table.set_page_locked(va_page, host_pa);
-                        self.kpa_table.set_page_locked(va_page, kpa);
-                        kpa += PAGE_SIZE;
-                        host_pa += PAGE_SIZE;
-                    }
-                    cur_va += pages_in_chunk * PAGE_SIZE;
-                    rem -= pages_in_chunk;
-                }
+                let pages = node.pages_count as usize;
+                self.kpa_table
+                    .set_contiguous_run_locked(cur_va_page, node.address, pages);
+                cur_va_page += pages;
             }
-            if total_len > 0 {
-                self.cpu_remap_gen.fetch_add(1, Ordering::Release);
-            }
+            self.cpu_remap_gen.fetch_add(1, Ordering::Release);
         }
 
         self.notify_mapping(va, total_len, true);
@@ -3432,6 +3526,7 @@ impl HostReservation {
             .set(Arc::downgrade(observer))
             .is_ok()
         {
+            self.has_mapping_observers.store(true, Ordering::Release);
             return;
         }
         let mut observers = self
@@ -3443,28 +3538,47 @@ impl HostReservation {
         drop(observers);
         self.has_extra_mapping_observers
             .store(true, Ordering::Release);
+        self.has_mapping_observers.store(true, Ordering::Release);
     }
 
     /// Notify registered observers of a mapping or permission change without
     /// holding any reservation lock (avoiding AB-BA inversions with
-    /// `MemoryTracking`). Uses a lock-free `OnceLock` primary slot on the hot
-    /// path (zero mutex lock, zero heap allocation).
+    /// `MemoryTracking`). Short-circuits on a single atomic load when no
+    /// observers are registered, and uses the lock-free `OnceLock` primary slot
+    /// on the hot path (zero mutex lock, zero heap allocation).
+    #[inline]
     fn notify_mapping(&self, va: u64, size: u64, mapped: bool) {
+        if size == 0 || !self.has_mapping_observers.load(Ordering::Acquire) {
+            return;
+        }
         if let Some(obs) = self.primary_mapping_observer.get().and_then(Weak::upgrade) {
             obs(va, size, mapped);
         }
         if !self.has_extra_mapping_observers.load(Ordering::Acquire) {
             return;
         }
+        self.notify_extra_mapping_observers(va, size, mapped);
+    }
+
+    fn notify_extra_mapping_observers(&self, va: u64, size: u64, mapped: bool) {
         let live: Vec<Arc<MappingObserver>> = {
-            let observers = self
+            let mut observers = self
                 .mapping_observers
                 .lock()
                 .expect("mapping_observers poisoned");
+            let mut upgraded = Vec::with_capacity(observers.len());
+            observers.retain(|w| {
+                w.upgrade().is_some_and(|obs| {
+                    upgraded.push(obs);
+                    true
+                })
+            });
             if observers.is_empty() {
-                return;
+                self.has_extra_mapping_observers
+                    .store(false, Ordering::Release);
             }
-            observers.iter().filter_map(Weak::upgrade).collect()
+            drop(observers);
+            upgraded
         };
         for obs in live {
             obs(va, size, mapped);
@@ -3964,6 +4078,48 @@ impl HostReservation {
             }
         }
     }
+
+    /// Invokes `writer` with a direct mutable slice over `[va, va + len)` ONLY
+    /// when every intersecting page is mapped in `backing_table` AND currently
+    /// carries host `READ | WRITE` protection in `prot_table` (neither
+    /// unmapped, nor write-tracked `RO`/`NONE`, nor mid-reprotect).
+    fn with_write_slice<R>(
+        &self,
+        va: u64,
+        len: usize,
+        writer: impl FnOnce(&mut [u8]) -> R,
+    ) -> Option<R> {
+        if len == 0 {
+            return Some(writer(&mut []));
+        }
+        let end = va.checked_add(u64::try_from(len).ok()?)?;
+        if end > self.size as u64 {
+            return None;
+        }
+        let page_start = va & !(PAGE_SIZE - 1);
+        let page_end = end.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1);
+        if page_end > self.size as u64 {
+            return None;
+        }
+        if !self
+            .prot_table
+            .is_range_prot(page_start, page_end, HOST_PROT_RW)
+        {
+            return None;
+        }
+        let start_page = (page_start / PAGE_SIZE) as usize;
+        let page_count = ((page_end - page_start) / PAGE_SIZE) as usize;
+        if !self
+            .backing_table
+            .are_all_pages_mapped(start_page, page_count)
+        {
+            return None;
+        }
+        // SAFETY: `[va, va + len)` lies entirely within the reservation and
+        // every intersecting page is mapped and currently host-RW.
+        let slice = unsafe { std::slice::from_raw_parts_mut(self.host_ptr(va), len) };
+        Some(writer(slice))
+    }
 }
 
 impl core::fmt::Debug for HostReservation {
@@ -4104,6 +4260,24 @@ impl GuestMemoryView {
     /// Write `data` at guest `va`; unmapped pages are skipped.
     pub fn write(&self, va: u64, data: &[u8]) {
         self.reservation.write_bytes(va, data);
+    }
+
+    /// Invokes `writer` with a direct mutable slice over guest memory
+    /// `[va, va + len)` ONLY when every intersecting page is mapped in the
+    /// reservation and currently carries host `READ | WRITE` protection
+    /// (neither unmapped nor write-tracked `RO`/`NONE`).
+    ///
+    /// Returns `None` if `[va, va + len)` is out of bounds, partially unmapped,
+    /// or write-tracked so the caller falls back to a scratch buffer +
+    /// [`Self::write`] and triggers normal write-tracking faults.
+    #[must_use]
+    pub fn with_write_slice<R>(
+        &self,
+        va: u64,
+        len: usize,
+        writer: impl FnOnce(&mut [u8]) -> R,
+    ) -> Option<R> {
+        self.reservation.with_write_slice(va, len, writer)
     }
 
     /// Lock-free atomic 32-bit acquire load at mapped 4-byte-aligned guest `va`.
@@ -6848,5 +7022,75 @@ mod tests {
         fast.remove_run(ovf_run_kpa, 5);
         assert!(fast.is_empty());
         assert_eq!(fast.len, 0);
+    }
+
+    #[test]
+    fn guest_memory_view_with_write_slice_respects_mapping_and_write_tracking() {
+        use ryujinx_memory::MemoryPermission;
+
+        let mut space = HostMappedAddressSpace::new(16);
+        let base = space.guest_base();
+        space
+            .map_heap(base, 4, KMemoryPermission::READ_AND_WRITE)
+            .expect("map 4 RW pages");
+        let view = space.memory_view();
+
+        // 1. Mapped RW range (spanning multiple pages at unaligned offset) succeeds.
+        let pattern: Vec<u8> = (0..0x2400usize).map(|i| (i * 13 + 5) as u8).collect();
+        let res = view.with_write_slice(base + 0x200, pattern.len(), |dst| {
+            dst.copy_from_slice(&pattern);
+            true
+        });
+        assert_eq!(res, Some(true));
+        let mut readback = vec![0u8; pattern.len()];
+        view.read(base + 0x200, &mut readback);
+        assert_eq!(readback, pattern);
+
+        // 2. Write-tracking (`READ`) on any intersecting page must reject direct slice.
+        assert!(view.reprotect(base + PAGE_SIZE, PAGE_SIZE, MemoryPermission::READ));
+        let mut called = false;
+        assert_eq!(
+            view.with_write_slice(base + 0x200, pattern.len(), |_| {
+                called = true;
+                true
+            }),
+            None
+        );
+        assert!(!called);
+
+        // 3. `NONE`-tracked interior page must also reject direct slice.
+        assert!(view.reprotect(base + PAGE_SIZE, PAGE_SIZE, MemoryPermission::NONE));
+        assert_eq!(
+            view.with_write_slice(base + 0x200, pattern.len(), |_| true),
+            None
+        );
+
+        // 4. Restoring `READ_WRITE` re-enables direct in-place slice writes.
+        assert!(view.reprotect(base + PAGE_SIZE, PAGE_SIZE, MemoryPermission::READ_WRITE));
+        assert_eq!(
+            view.with_write_slice(base + 0x200, pattern.len(), |dst| {
+                dst.fill(0x5A);
+                true
+            }),
+            Some(true)
+        );
+        view.read(base + 0x200, &mut readback);
+        assert!(readback.iter().all(|&b| b == 0x5A));
+
+        // 5. Partially unmapped range must reject direct slice.
+        assert_eq!(
+            view.with_write_slice(
+                base + 3 * PAGE_SIZE,
+                usize::try_from(2 * PAGE_SIZE).unwrap(),
+                |_| true
+            ),
+            None
+        );
+
+        // 6. Zero-length slice always succeeds cleanly.
+        assert_eq!(
+            view.with_write_slice(base, 0, |dst| dst.is_empty()),
+            Some(true)
+        );
     }
 }

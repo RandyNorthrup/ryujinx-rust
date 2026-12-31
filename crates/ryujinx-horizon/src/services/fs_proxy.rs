@@ -340,9 +340,12 @@ impl StorageObject {
         }
     }
 
-    /// Streams `len` bytes from `offset` straight into guest `dst_va` in
-    /// 1 MiB chunks using a reusable per-thread scratch buffer. Falls back to
-    /// [`ServiceReply::recv_data`] if `mem.write` is unsupported (`false`).
+    /// Streams `len` bytes from `offset` straight into guest `dst_va`, first
+    /// attempting a zero-copy in-place read via [`RequestMemory::with_write_slice`]
+    /// (bypassing the scratch copy when `[dst_va, dst_va + len)` is
+    /// page-contiguous and not write-tracked) and falling back to 1 MiB chunked
+    /// streaming through [`STORAGE_READ_SCRATCH`] + [`RequestMemory::write`]
+    /// (or [`ServiceReply::recv_data`] if `mem.write` returns `false`).
     fn read_streaming(
         &self,
         offset: u64,
@@ -354,6 +357,13 @@ impl StorageObject {
             Done,
             Error,
             Fallback(Vec<u8>),
+        }
+
+        if dst_va != 0
+            && mem.with_write_slice(dst_va, len, &mut |dst| self.data.read(offset, dst))
+                == Some(true)
+        {
+            return ServiceReply::ok_empty();
         }
 
         let outcome = STORAGE_READ_SCRATCH.with(|cell| {
@@ -1944,5 +1954,127 @@ mod tests {
         let fallback_reply = storage.dispatch_with_memory(&ctx, &[], Some(&ro_mem));
         assert_eq!(fallback_reply.result, 0);
         assert_eq!(fallback_reply.recv_data.as_slice(), &*payload);
+    }
+
+    #[test]
+    fn storage_object_reads_directly_into_guest_slice_and_falls_back_when_tracked() {
+        use crate::sf::hipc::HipcBufferDescriptor;
+        use crate::sf::service::{RequestMemory, ServiceContext};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone, Copy)]
+        enum SliceMode {
+            Direct,
+            TrackedNone,
+            RacingFail,
+        }
+
+        struct DirectSliceMem {
+            base: u64,
+            data: Mutex<Vec<u8>>,
+            mode: SliceMode,
+            slice_calls: AtomicUsize,
+            write_calls: AtomicUsize,
+        }
+
+        impl RequestMemory for DirectSliceMem {
+            fn read(&self, _address: u64, size: usize) -> Vec<u8> {
+                vec![0u8; size]
+            }
+
+            fn write(&self, address: u64, src: &[u8]) -> bool {
+                self.write_calls.fetch_add(1, Ordering::Relaxed);
+                let off = usize::try_from(address - self.base).unwrap();
+                let mut guard = self.data.lock();
+                guard[off..off + src.len()].copy_from_slice(src);
+                true
+            }
+
+            fn with_write_slice(
+                &self,
+                address: u64,
+                len: usize,
+                writer: &mut dyn FnMut(&mut [u8]) -> bool,
+            ) -> Option<bool> {
+                self.slice_calls.fetch_add(1, Ordering::Relaxed);
+                match self.mode {
+                    SliceMode::Direct => {
+                        let off = usize::try_from(address - self.base).unwrap();
+                        let mut guard = self.data.lock();
+                        Some(writer(&mut guard[off..off + len]))
+                    }
+                    SliceMode::TrackedNone => None,
+                    SliceMode::RacingFail => Some(false),
+                }
+            }
+        }
+
+        let payload_len = 128 * 1024;
+        let payload: Arc<[u8]> = Arc::from(
+            (0..payload_len)
+                .map(|i| u8::try_from((i * 17 + 3) & 0xFF).unwrap())
+                .collect::<Vec<u8>>(),
+        );
+        let mut storage = StorageObject::new(Arc::new(InMemoryStorage::new(Arc::clone(&payload))));
+        let dst_va = 0x20_0000u64;
+        let mut req = HipcMessage::default();
+        req.recv_buffers.push(HipcBufferDescriptor {
+            address: dst_va,
+            size: u64::try_from(payload_len).unwrap(),
+            mode: 0,
+        });
+        let mut args = [0u8; 16];
+        args[8..16].copy_from_slice(&u64::try_from(payload_len).unwrap().to_le_bytes());
+        let ctx = ServiceContext {
+            command_id: storage_command::READ,
+            input: &args,
+            request: &req,
+        };
+
+        // 1. Direct zero-copy slice write bypasses `STORAGE_READ_SCRATCH` + `mem.write`.
+        let direct = DirectSliceMem {
+            base: dst_va,
+            data: Mutex::new(vec![0u8; payload_len]),
+            mode: SliceMode::Direct,
+            slice_calls: AtomicUsize::new(0),
+            write_calls: AtomicUsize::new(0),
+        };
+        let r1 = storage.dispatch_with_memory(&ctx, &[], Some(&direct));
+        assert_eq!(r1.result, 0);
+        assert_eq!(r1.recv_data, [] as [u8; 0]);
+        assert_eq!(direct.slice_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(direct.write_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(direct.data.lock().as_slice(), &*payload);
+
+        // 2. Write-tracked range (`None`) falls back to scratch + `mem.write`.
+        let tracked = DirectSliceMem {
+            base: dst_va,
+            data: Mutex::new(vec![0u8; payload_len]),
+            mode: SliceMode::TrackedNone,
+            slice_calls: AtomicUsize::new(0),
+            write_calls: AtomicUsize::new(0),
+        };
+        let r2 = storage.dispatch_with_memory(&ctx, &[], Some(&tracked));
+        assert_eq!(r2.result, 0);
+        assert_eq!(r2.recv_data, [] as [u8; 0]);
+        assert_eq!(tracked.slice_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(tracked.write_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(tracked.data.lock().as_slice(), &*payload);
+
+        // 3. Direct slice read returning `Some(false)` (e.g. concurrent reprotect)
+        //    cleanly falls back to scratch + `mem.write` and succeeds.
+        let racing = DirectSliceMem {
+            base: dst_va,
+            data: Mutex::new(vec![0u8; payload_len]),
+            mode: SliceMode::RacingFail,
+            slice_calls: AtomicUsize::new(0),
+            write_calls: AtomicUsize::new(0),
+        };
+        let r3 = storage.dispatch_with_memory(&ctx, &[], Some(&racing));
+        assert_eq!(r3.result, 0);
+        assert_eq!(r3.recv_data, [] as [u8; 0]);
+        assert_eq!(racing.slice_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(racing.write_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(racing.data.lock().as_slice(), &*payload);
     }
 }

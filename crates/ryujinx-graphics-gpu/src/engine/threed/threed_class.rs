@@ -276,6 +276,64 @@ impl PbCleanEntry {
     };
 }
 
+/// Burst-local 2-page MRU clean-pushbuffer cache for `REG_ADVANCE`
+/// (`Main CB <-> Secondary/Indirect CB` alternation) with hoisted global
+/// generation validation so steady bursts skip per-entry 4M/64M bucket table
+/// lookups.
+#[derive(Clone, Copy)]
+struct BurstPbCleanCache {
+    entries: [PbCleanEntry; 2],
+    pages: [(u64, usize); 2],
+    remap_gen: u64,
+    buf_struct_gen: u64,
+    buf_removal_gen: u64,
+    tex_gen: u64,
+    non_strict_mask: u8,
+    validated: bool,
+}
+
+impl BurstPbCleanCache {
+    #[inline]
+    const fn new(pb0: PbCleanEntry, pb1: PbCleanEntry) -> Self {
+        Self {
+            entries: [pb0, pb1],
+            pages: [(u64::MAX, 0); 2],
+            remap_gen: u64::MAX,
+            buf_struct_gen: u64::MAX,
+            buf_removal_gen: u64::MAX,
+            tex_gen: u64::MAX,
+            non_strict_mask: 0,
+            validated: false,
+        }
+    }
+
+    #[inline]
+    fn record(&mut self, entry: PbCleanEntry) {
+        if entry.host_page_ptr == 0 {
+            return;
+        }
+        if self.entries[0].va_page == entry.va_page {
+            self.entries[0] = entry;
+        } else {
+            self.entries[1] = self.entries[0];
+            self.entries[0] = entry;
+        }
+        self.validated = false;
+    }
+
+    #[inline]
+    fn promote_hit(&mut self, page_idx: u8) -> bool {
+        if page_idx == 1 {
+            self.entries.swap(0, 1);
+            self.pages.swap(0, 1);
+            let b0 = self.non_strict_mask & 1;
+            let b1 = (self.non_strict_mask >> 1) & 1;
+            self.non_strict_mask = (b0 << 1) | b1;
+        }
+        self.entries[0].buf_slot == PB_STRICT_CLEAN_SLOT
+    }
+}
+
 /// Resolved clean-pushbuffer validation result handed back to `FifoEntryFeed`
 /// so 1-page, 2-page, and 3..=16-page lazy advances reuse pre-validated
 /// physical pages and linear-DRAM host pointers without double translation.
@@ -344,10 +402,13 @@ pub struct ThreeDClass<R: Renderer + 'static> {
     /// indirect draw HLE macros (`DrawElementsIndirect` /
     /// `DrawArraysIndirect` / `AmpereDrawMeshTasksIndirect`).
     indirect_page_cache: Box<[(u64, u64, u64); 64]>,
-    /// L0 single-entry clean pushbuffer page cache checked before hashing into
-    /// `pb_clean_pages` so consecutive advances within the same 4 KiB page
-    /// skip table probing.
+    /// L0 MRU pair of clean pushbuffer pages checked before hashing into
+    /// `pb_clean_pages` so consecutive advances within one 4 KiB page or
+    /// alternating between main and indirect/secondary pushbuffers skip table
+    /// probing.
     pb_clean_last: PbCleanEntry,
+    /// Second MRU clean pushbuffer page paired with `pb_clean_last`.
+    pb_clean_prev: PbCleanEntry,
     /// 1024-set × 2-way (2048-entry) clean pushbuffer page cache validated
     /// against `(remap_gen, buf_struct_gen/buf_removal_gen, tex_index_gen)`
     /// plus live `Buffer::is_modified` checks via `pb_unmod_bufs`.
@@ -977,6 +1038,7 @@ where
             guest_writes: Arc::default(),
             indirect_page_cache: Box::new([(u64::MAX, crate::memory::PTE_UNMAPPED, u64::MAX); 64]),
             pb_clean_last: PbCleanEntry::EMPTY,
+            pb_clean_prev: PbCleanEntry::EMPTY,
             pb_clean_pages: vec![[PbCleanEntry::EMPTY; 2]; PB_CLEAN_PAGE_CACHE_SETS]
                 .into_boxed_slice(),
             pb_unmod_bufs: [const { None }; PB_UNMOD_BUF_SLOTS],
@@ -1060,6 +1122,9 @@ where
         if self.pb_clean_last.va_page == va_page {
             return Some((self.pb_clean_last, 0));
         }
+        if self.pb_clean_prev.va_page == va_page {
+            return Some((self.pb_clean_prev, 1));
+        }
         let pair = &self.pb_clean_pages[Self::pb_clean_page_slot(va_page)];
         if pair[0].va_page == va_page {
             return Some((pair[0], 1));
@@ -1141,11 +1206,11 @@ where
             return None;
         }
         if src == 1 {
-            self.pb_clean_last = entry;
+            self.set_pb_clean_mru(entry);
         } else if src == 2 {
             let slot = Self::pb_clean_page_slot(va_page);
             self.pb_clean_pages[slot].swap(0, 1);
-            self.pb_clean_last = entry;
+            self.set_pb_clean_mru(entry);
         }
         Some(entry)
     }
@@ -1178,13 +1243,21 @@ where
             return false;
         }
         if src == 1 {
-            self.pb_clean_last = entry;
+            self.set_pb_clean_mru(entry);
         } else if src == 2 {
             let slot = Self::pb_clean_page_slot(va_page);
             self.pb_clean_pages[slot].swap(0, 1);
-            self.pb_clean_last = entry;
+            self.set_pb_clean_mru(entry);
         }
         true
+    }
+
+    #[inline]
+    fn set_pb_clean_mru(&mut self, entry: PbCleanEntry) {
+        if self.pb_clean_last.va_page != entry.va_page {
+            self.pb_clean_prev = self.pb_clean_last;
+        }
+        self.pb_clean_last = entry;
     }
 
     #[inline]
@@ -1196,13 +1269,175 @@ where
             pair[1] = pair[0];
             pair[0] = entry;
         }
-        self.pb_clean_last = entry;
+        self.set_pb_clean_mru(entry);
+    }
+
+    /// Validates the burst-local 2-page MRU [`BurstPbCleanCache`] for
+    /// single-call same-page fast advance.
+    ///
+    /// When `cb_updater` has no pending dirty data and the burst-hoisted global
+    /// generations (`mm.remap_generation()`, `bc.structure_generation()`,
+    /// `tex_cache.generation()`) are unchanged since the last validation, skips
+    /// per-entry `pending_may_overlap_page` and 4 MiB / 64 MiB bucket table
+    /// lookups completely (checking only `!buf.is_modified` if a validated
+    /// entry belongs to `pb_unmod_bufs`).
+    #[inline]
+    fn validate_pb_pair_for_advance<D: PacketDeps<R>>(
+        &mut self,
+        cache: &mut BurstPbCleanCache,
+        fast_deps: &mut D,
+    ) -> [(u64, usize); 2] {
+        if cache.entries[0].host_page_ptr == 0 && cache.entries[1].host_page_ptr == 0 {
+            return [(u64::MAX, 0); 2];
+        }
+        let has_pending_dirty = self.cb_updater.has_pending_dirty();
+        if !has_pending_dirty && cache.validated {
+            if let Some((mm, bc, tex_gen)) = fast_deps.fast_cache_gens() {
+                if mm.remap_generation() == cache.remap_gen
+                    && bc.structure_generation() == cache.buf_struct_gen
+                    && tex_gen == cache.tex_gen
+                {
+                    if cache.non_strict_mask == 0 {
+                        return cache.pages;
+                    }
+                    let buf_removal_gen = bc.removal_generation();
+                    if buf_removal_gen == cache.buf_removal_gen {
+                        let mut all_ok = true;
+                        if (cache.non_strict_mask & 1) != 0
+                            && !self.entry_buf_matches_pb_clean(
+                                cache.entries[0],
+                                bc,
+                                buf_removal_gen,
+                            )
+                        {
+                            all_ok = false;
+                        }
+                        if all_ok
+                            && (cache.non_strict_mask & 2) != 0
+                            && !self.entry_buf_matches_pb_clean(
+                                cache.entries[1],
+                                bc,
+                                buf_removal_gen,
+                            )
+                        {
+                            all_ok = false;
+                        }
+                        if all_ok {
+                            return cache.pages;
+                        }
+                    }
+                }
+            }
+            cache.validated = false;
+        }
+        self.validate_pb_pair_for_advance_slow(cache, fast_deps, has_pending_dirty)
+    }
+
+    #[inline]
+    fn validate_pb_pair_for_advance_slow<D: PacketDeps<R>>(
+        &mut self,
+        cache: &mut BurstPbCleanCache,
+        fast_deps: &mut D,
+        has_pending_dirty: bool,
+    ) -> [(u64, usize); 2] {
+        let mut pages = [(u64::MAX, 0usize); 2];
+        let mut non_strict_mask = 0u8;
+        let e0 = cache.entries[0];
+        let e1 = cache.entries[1];
+        let c0_ok = e0.host_page_ptr != 0
+            && (!has_pending_dirty
+                || !self
+                    .cb_updater
+                    .pending_may_overlap_page(e0.va_page, e0.pa_page));
+        let c1_ok = e1.host_page_ptr != 0
+            && e1.va_page != e0.va_page
+            && (!has_pending_dirty
+                || !self
+                    .cb_updater
+                    .pending_may_overlap_page(e1.va_page, e1.pa_page));
+        if !c0_ok && !c1_ok {
+            cache.validated = false;
+            return pages;
+        }
+        let first_pa = if c0_ok { e0.pa_page } else { e1.pa_page };
+        let Some((mm, bc, tex_gen_first)) = fast_deps.fast_pb_bucket_gens(first_pa) else {
+            cache.validated = false;
+            return pages;
+        };
+        let remap_gen = mm.remap_generation();
+        let need_removal = self.pb_unmod_bufs_next != 0
+            || (c0_ok && e0.buf_slot != PB_STRICT_CLEAN_SLOT)
+            || (c1_ok && e1.buf_slot != PB_STRICT_CLEAN_SLOT);
+        let buf_removal_gen = if need_removal {
+            let g = bc.removal_generation();
+            if self.pb_unmod_bufs_gen != g && self.pb_unmod_bufs_next != 0 {
+                self.pb_unmod_bufs.fill(None);
+                self.pb_unmod_bufs_gen = g;
+                self.pb_unmod_bufs_next = 0;
+            }
+            g
+        } else {
+            0
+        };
+        if c0_ok
+            && e0.remap_gen == remap_gen
+            && e0.tex_gen == tex_gen_first
+            && self.entry_buf_matches_pb_clean(e0, bc, buf_removal_gen)
+        {
+            pages[0] = (e0.va_page, e0.host_page_ptr);
+            if e0.buf_slot != PB_STRICT_CLEAN_SLOT {
+                non_strict_mask |= 1;
+            }
+        }
+        if c1_ok && e1.remap_gen == remap_gen {
+            let same_bucket = c0_ok && (e0.pa_page >> 26) == (e1.pa_page >> 26);
+            if !c0_ok || same_bucket {
+                if e1.tex_gen == tex_gen_first
+                    && self.entry_buf_matches_pb_clean(e1, bc, buf_removal_gen)
+                {
+                    pages[1] = (e1.va_page, e1.host_page_ptr);
+                    if e1.buf_slot != PB_STRICT_CLEAN_SLOT {
+                        non_strict_mask |= 2;
+                    }
+                }
+            } else if self.entry_buf_matches_pb_clean(e1, bc, buf_removal_gen) {
+                if let Some((_, _, tex_gen1)) = fast_deps.fast_pb_bucket_gens(e1.pa_page) {
+                    if e1.tex_gen == tex_gen1 {
+                        pages[1] = (e1.va_page, e1.host_page_ptr);
+                        if e1.buf_slot != PB_STRICT_CLEAN_SLOT {
+                            non_strict_mask |= 2;
+                        }
+                    }
+                }
+            }
+        }
+        if !has_pending_dirty && (pages[0].1 != 0 || pages[1].1 != 0) {
+            if let Some((mm_g, bc_g, global_tex_gen)) = fast_deps.fast_cache_gens() {
+                if mm_g.remap_generation() == remap_gen {
+                    cache.pages = pages;
+                    cache.remap_gen = remap_gen;
+                    cache.buf_struct_gen = bc_g.structure_generation();
+                    cache.buf_removal_gen = if non_strict_mask != 0 {
+                        bc_g.removal_generation()
+                    } else {
+                        0
+                    };
+                    cache.tex_gen = global_tex_gen;
+                    cache.non_strict_mask = non_strict_mask;
+                    cache.validated = true;
+                    return pages;
+                }
+            }
+        }
+        cache.validated = false;
+        pages
     }
 
     /// Re-validates the burst-hoisted [`PbCleanEntry`] against live bucket
     /// generations when `!cb_updater.pending_may_overlap_page(va_page, pa_page)`,
     /// returning `(va_page, host_page_ptr)` for single-call same-page fast
     /// advance or `(u64::MAX, 0)` on miss/invalidation.
+    #[cfg(test)]
     #[inline]
     fn validate_last_pb_clean_for_advance<D: PacketDeps<R>>(
         &mut self,
@@ -1285,11 +1520,11 @@ where
             return None;
         }
         if src == 1 {
-            self.pb_clean_last = entry;
+            self.set_pb_clean_mru(entry);
         } else if src == 2 {
             let slot = Self::pb_clean_page_slot(first_page);
             self.pb_clean_pages[slot].swap(0, 1);
-            self.pb_clean_last = entry;
+            self.set_pb_clean_mru(entry);
         }
         if diag {
             sub0_diag::record_pb_clean(true);
@@ -1360,7 +1595,7 @@ where
         if src1 == 2 && slot0 != slot1 {
             self.pb_clean_pages[slot1].swap(0, 1);
         }
-        self.pb_clean_last = entry1;
+        self.set_pb_clean_mru(entry1);
         if diag {
             sub0_diag::record_pb_clean(true);
             pb_clean_diag::record_hit(both_strict);
@@ -1477,7 +1712,7 @@ where
             }
         }
         let last_entry = entries[page_count - 1];
-        self.pb_clean_last = last_entry;
+        self.set_pb_clean_mru(last_entry);
         if diag {
             sub0_diag::record_pb_clean(true);
             pb_clean_diag::record_hit(all_strict);
@@ -1654,7 +1889,7 @@ where
             if i + 1 == page_count {
                 last_page_whole = whole_entry;
                 if let Some(last_e) = whole_entry {
-                    self.pb_clean_last = last_e;
+                    self.set_pb_clean_mru(last_e);
                 }
             }
         }
@@ -2834,8 +3069,6 @@ where
         fast_deps: &mut D,
         mut fifo_class: Option<&mut GPFifoClass>,
         can_inline_ubo_macros: bool,
-        fast_hle_table: &[MacroHleFunctionName; MACROS_COUNT],
-        pending_or_queued: u128,
         mode: SetMmeShadowRamControlMode,
         words: &[i32],
         mut index: usize,
@@ -3020,13 +3253,9 @@ where
                         break;
                     };
                     let macro_index = (method >> 1) & MACRO_INDEX_MASK;
-                    let hle_fn = fast_hle_table[macro_index];
-                    if matches!(hle_fn, MacroHleFunctionName::None)
-                        || (pending_or_queued != 0
-                            && (pending_or_queued & (1u128 << macro_index)) != 0)
-                    {
+                    let Some(hle_fn) = fc.try_peek_fast_sub0_hle(macro_index) else {
                         break;
-                    }
+                    };
                     let (arg0, advance) = match header.sec_op() {
                         SecOp::ImmdDataMethod => (header.immd_data(), 1usize),
                         SecOp::IncMethod | SecOp::NonIncMethod | SecOp::OneInc
@@ -3090,6 +3319,112 @@ where
         (index, ubo_pkts, hle_upd_cnt, hle_cbu_cnt)
     }
 
+    /// Tight run consumer for consecutive `AmpereBindUniformBuffer` inline HLE
+    /// packets (`OneInc` with `count >= 4`), hoisting `fast_deps.get()` across
+    /// the entire run and avoiding outer packet-loop re-dispatch overhead.
+    #[inline]
+    fn consume_ampere_ubo_bind_run<D: PacketDeps<R>>(
+        &mut self,
+        fast_deps: &mut D,
+        fc: &mut GPFifoClass,
+        shadow_mode: SetMmeShadowRamControlMode,
+        words: &[i32],
+        mut index: usize,
+        macro_index: usize,
+    ) -> (usize, u64) {
+        let (mm, bm, bc, _) = fast_deps.get();
+        let track_shadow = shadow_mode != SetMmeShadowRamControlMode::MethodPassthrough;
+        let is_replay = shadow_mode == SetMmeShadowRamControlMode::MethodReplay;
+        let words_len = words.len();
+        let mut pkts = 0u64;
+        while index < words_len {
+            // SAFETY: `index < words_len`.
+            let header = CompressedMethod {
+                method: unsafe { *words.get_unchecked(index) } as u32,
+            };
+            if header.method_subchannel() != 0 || header.sec_op() != SecOp::OneInc {
+                break;
+            }
+            let method = header.method_address() as usize;
+            if method < ENGINE_METHOD_END || (method & 1) != 0 {
+                break;
+            }
+            let cur_macro = (method >> 1) & MACRO_INDEX_MASK;
+            if cur_macro != macro_index
+                && fc.try_peek_fast_sub0_hle(cur_macro)
+                    != Some(MacroHleFunctionName::AmpereBindUniformBuffer)
+            {
+                break;
+            }
+            let count = header.method_count() as usize;
+            let end = index + 1 + count;
+            if count < 4 || end > words_len {
+                break;
+            }
+            // SAFETY: `count >= 4` and `index + 5 <= end <= words_len`.
+            let (mut r5, r4, r3, r2) = unsafe {
+                (
+                    *words.get_unchecked(index + 1) as u32,
+                    *words.get_unchecked(index + 2) as u32,
+                    *words.get_unchecked(index + 3) as u32,
+                    *words.get_unchecked(index + 4) as u32,
+                )
+            };
+            if (r5 as i32) >= 8 {
+                let shared = fc.mme2_shared_mut();
+                let r0_old = 0x520_u32.wrapping_add(r5);
+                let r1 = 0x480_u32 | ((r5 & 3) << 5) | ((r4 & 0xF) << 1);
+                r5 = shared.dram_read(r0_old);
+                shared.dram_write(r1, r3);
+                shared.dram_write(r1.wrapping_add(1), r2);
+            }
+            if (r5 as i32) < 0xF {
+                let stage = (r5 & 7) as usize;
+                let slot_raw = r4.wrapping_add(3);
+                let bind_val = 1 | ((slot_raw as i32) << 4);
+                let slot_idx = (slot_raw & 0x1F) as usize;
+                let size = (r2 >> 12) as i32;
+                let addr_high = r2 & 0xFF;
+                let addr_low = r3;
+                if is_replay || stage >= 5 {
+                    self.select_and_bind_uniform_buffer(
+                        stage, bind_val, size, addr_high, addr_low, mm, bm, bc,
+                    );
+                } else {
+                    let bind_method = UNIFORM_BUFFER_BIND_VERTEX_METHOD + stage * 8;
+                    let (regs_ptr, shadow_ptr, _) = self.state.window_pointers();
+                    // SAFETY: `UNIFORM_BUFFER_STATE_METHOD + 2` and `bind_method`
+                    // lie strictly inside `SHADOW_TRACKED_START_METHOD..ENGINE_METHOD_END`.
+                    unsafe {
+                        *regs_ptr.add(UNIFORM_BUFFER_STATE_METHOD) = size;
+                        *regs_ptr.add(UNIFORM_BUFFER_STATE_METHOD + 1) = addr_high as i32;
+                        *regs_ptr.add(UNIFORM_BUFFER_STATE_METHOD + 2) = addr_low as i32;
+                        *regs_ptr.add(bind_method) = bind_val;
+                        if track_shadow {
+                            *shadow_ptr.add(UNIFORM_BUFFER_STATE_METHOD) = size;
+                            *shadow_ptr.add(UNIFORM_BUFFER_STATE_METHOD + 1) = addr_high as i32;
+                            *shadow_ptr.add(UNIFORM_BUFFER_STATE_METHOD + 2) = addr_low as i32;
+                            *shadow_ptr.add(bind_method) = bind_val;
+                        }
+                    }
+                    let address = (u64::from(addr_high) << 32) | u64::from(addr_low);
+                    self.cb_updater.bind_stage_enabled_direct(
+                        stage,
+                        slot_idx,
+                        address,
+                        u64::from(size as u32),
+                        mm,
+                        bm,
+                        bc,
+                    );
+                }
+            }
+            index = end;
+            pkts += 1;
+        }
+        (index, pkts)
+    }
+
     /// Following an `AmpereUpdateUniformBufferState` or
     /// `AmpereUpdateUniformBufferStateCbu` inline HLE macro, immediately enters
     /// [`Self::consume_ubo_update_run`] when the next packet begins an inline
@@ -3101,8 +3436,6 @@ where
         fast_deps: &mut D,
         fc: &mut GPFifoClass,
         can_inline: bool,
-        fast_hle_table: &[MacroHleFunctionName; MACROS_COUNT],
-        pending_or_queued: u128,
         shadow_mode: SetMmeShadowRamControlMode,
         words: &[i32],
         index: &mut usize,
@@ -3144,8 +3477,6 @@ where
             fast_deps,
             Some(fc),
             can_inline,
-            fast_hle_table,
-            pending_or_queued,
             shadow_mode,
             words,
             *index,
@@ -4462,10 +4793,6 @@ where
         let mut shadow_mode = self.state.shadow_ram_control();
         let mut deferred_draws = self.has_deferred_draws();
         let mut can_inline_macros = allow_inline_macros && !deferred_draws && fifo_class.is_some();
-        let (mut fast_hle_table, mut pending_or_queued) = match fifo_class.as_deref() {
-            Some(fc) if allow_inline_macros => fc.fast_sub0_hle_snapshot(),
-            _ => ([MacroHleFunctionName::None; MACROS_COUNT], u128::MAX),
-        };
         let mut local_dirty = 0u64;
         let mut index = start_idx;
         let mut advanced_entries = 0usize;
@@ -4473,7 +4800,7 @@ where
         let mut released = false;
         let mut pending_split: Option<PendingSplit> = None;
         let mut split_head_buf = [0i32; MAX_STITCH_REST_WORDS];
-        let mut last_pb_clean = self.pb_clean_last;
+        let mut last_pb_clean = BurstPbCleanCache::new(self.pb_clean_last, self.pb_clean_prev);
 
         loop {
             let (base_gpu_va, words): (u64, &[i32]) = if let Some(init) = initial_words {
@@ -4595,12 +4922,9 @@ where
                 }
                 if sample {
                     let sampled_ns = hle_t0.map_or(0, |t| {
-                        let elapsed_ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                        if elapsed_ns > 2_000_000 {
-                            elapsed_ns
-                        } else {
-                            elapsed_ns.saturating_mul(64)
-                        }
+                        u64::try_from(t.elapsed().as_nanos())
+                            .unwrap_or(u64::MAX)
+                            .saturating_mul(64)
                     });
                     sub0_diag::record_inline_hle_fn_weighted(hle_fn, 64, sampled_ns);
                     sub0_diag::record_in_sub0_split_weighted(64, sampled_ns);
@@ -4619,12 +4943,6 @@ where
                     can_inline_macros,
                     allow_inline_macros && !deferred_draws && fifo_class.is_some()
                 );
-                #[cfg(debug_assertions)]
-                if let Some(fc) = fifo_class.as_deref().filter(|_| can_inline_macros) {
-                    let (live_tbl, live_mask) = fc.fast_sub0_hle_snapshot();
-                    debug_assert_eq!(fast_hle_table, live_tbl);
-                    debug_assert_eq!(pending_or_queued, live_mask);
-                }
                 let header = CompressedMethod {
                     method: header as u32,
                 };
@@ -4653,12 +4971,7 @@ where
                         .as_deref_mut()
                         .expect("can_inline_macros implies fifo_class");
                     let macro_index = (method >> 1) & MACRO_INDEX_MASK;
-                    let fast_hle = fast_hle_table[macro_index];
-                    if !matches!(fast_hle, MacroHleFunctionName::None)
-                        && (pending_or_queued == 0
-                            || (pending_or_queued & (1u128 << macro_index)) == 0)
-                    {
-                        let hle_fn = fast_hle;
+                    if let Some(hle_fn) = fc.try_peek_fast_sub0_hle(macro_index) {
                         let Some((arg0, rest_args, advance)) =
                             decode_inline_macro_packet_fast(header, words, index)
                         else {
@@ -4832,8 +5145,6 @@ where
                                     fast_deps,
                                     fc,
                                     can_inline_macros,
-                                    &fast_hle_table,
-                                    pending_or_queued,
                                     shadow_mode,
                                     words,
                                     &mut index,
@@ -4847,39 +5158,28 @@ where
                             MacroHleFunctionName::AmpereBindUniformBuffer
                                 if rest_args.len() >= 3 =>
                             {
-                                let mut r5 = arg0 as u32;
-                                let [a1, a2, a3] = [rest_args[0], rest_args[1], rest_args[2]];
-                                let r4 = a1 as u32;
-                                let r3 = a2 as u32;
-                                let r2 = a3 as u32;
-                                if (r5 as i32) >= 8 {
-                                    let shared = fc.mme2_shared_mut();
-                                    let r0_old = 0x520_u32.wrapping_add(r5);
-                                    let r1 = 0x480_u32 | ((r5 & 3) << 5) | ((r4 & 0xF) << 1);
-                                    r5 = shared.dram_read(r0_old);
-                                    shared.dram_write(r1, r3);
-                                    shared.dram_write(r1.wrapping_add(1), r2);
-                                }
-                                if (r5 as i32) < 0xF {
-                                    let stage = (r5 & 7) as usize;
-                                    let slot_raw = r4.wrapping_add(3);
-                                    let bind_val = 1 | ((slot_raw as i32) << 4);
-                                    let index = (slot_raw & 0x1F) as usize;
-                                    let (mm, bm, bc, _) = fast_deps.get();
-                                    self.select_and_bind_uniform_buffer_enabled_with_mode(
-                                        stage,
-                                        index,
-                                        bind_val,
-                                        (r2 >> 12) as i32,
-                                        r2 & 0xFF,
-                                        r3,
-                                        shadow_mode,
-                                        mm,
-                                        bm,
-                                        bc,
+                                let (next_idx, pkts) = self.consume_ampere_ubo_bind_run(
+                                    fast_deps,
+                                    fc,
+                                    shadow_mode,
+                                    words,
+                                    index,
+                                    macro_index,
+                                );
+                                if sample {
+                                    let sampled_ns = hle_t0.map_or(0, |t| {
+                                        u64::try_from(t.elapsed().as_nanos())
+                                            .unwrap_or(u64::MAX)
+                                            .saturating_mul(64)
+                                    });
+                                    let weighted = pkts.saturating_mul(64);
+                                    sub0_diag::record_inline_hle_fn_weighted(
+                                        hle_fn, weighted, sampled_ns,
                                     );
+                                    fc.record_inline_hle_diag_weighted(macro_index, weighted, 3);
                                 }
-                                true
+                                index = next_idx;
+                                continue;
                             }
                             MacroHleFunctionName::AmpereUpdateUniformBufferStateCbu => {
                                 let addr = fc.mme2_shared().dram_read(0x537);
@@ -4904,8 +5204,6 @@ where
                                     fast_deps,
                                     fc,
                                     can_inline_macros,
-                                    &fast_hle_table,
-                                    pending_or_queued,
                                     shadow_mode,
                                     words,
                                     &mut index,
@@ -5239,7 +5537,6 @@ where
                             }
                             deferred_draws = self.has_deferred_draws();
                             can_inline_macros = allow_inline_macros && !deferred_draws;
-                            (fast_hle_table, pending_or_queued) = fc.fast_sub0_hle_snapshot();
                             index += advance;
                             if blocked_acquire_ready() {
                                 released = true;
@@ -5310,16 +5607,21 @@ where
                                 if ran {
                                     deferred_draws = self.has_deferred_draws();
                                     can_inline_macros = allow_inline_macros && !deferred_draws;
-                                    (fast_hle_table, pending_or_queued) =
-                                        fc.fast_sub0_hle_snapshot();
                                     if sample {
+                                        let (snap_tbl, _) = fc.fast_sub0_hle_snapshot();
+                                        let sampled_fn =
+                                            if matches!(matched_fn, MacroHleFunctionName::None) {
+                                                snap_tbl[macro_index]
+                                            } else {
+                                                matched_fn
+                                            };
                                         let sampled_ns = hle_t0.map_or(0, |t| {
                                             u64::try_from(t.elapsed().as_nanos())
                                                 .unwrap_or(u64::MAX)
                                                 .saturating_mul(64)
                                         });
                                         sub0_diag::record_inline_hle_fn_weighted(
-                                            matched_fn, 64, sampled_ns,
+                                            sampled_fn, 64, sampled_ns,
                                         );
                                     }
                                     index += advance;
@@ -5362,8 +5664,6 @@ where
                             fast_deps,
                             fifo_class.as_deref_mut(),
                             can_inline_macros,
-                            &fast_hle_table,
-                            pending_or_queued,
                             shadow_mode,
                             words,
                             index,
@@ -6617,22 +6917,16 @@ where
                         (n & 63) == 0
                     })
                     .then(std::time::Instant::now);
-                    let (fast_va_page, fast_host_page) =
-                        self.validate_last_pb_clean_for_advance(last_pb_clean, fast_deps);
-                    let ok = match feed_ref.try_advance_sub0_step_same_page(
-                        false,
-                        0,
-                        fast_va_page,
-                        fast_host_page,
-                    ) {
+                    let fast_pages =
+                        self.validate_pb_pair_for_advance(&mut last_pb_clean, fast_deps);
+                    let ok = match feed_ref.try_advance_sub0_step_same_page(false, 0, fast_pages) {
                         Sub0AdvanceStep::Stop => false,
                         Sub0AdvanceStep::Advanced => true,
-                        Sub0AdvanceStep::AdvancedSamePage => {
+                        Sub0AdvanceStep::AdvancedSamePage(page_idx) => {
+                            let is_strict = last_pb_clean.promote_hit(page_idx);
                             if diag {
                                 sub0_diag::record_pb_clean(true);
-                                pb_clean_diag::record_hit(
-                                    last_pb_clean.buf_slot == PB_STRICT_CLEAN_SLOT,
-                                );
+                                pb_clean_diag::record_hit(is_strict);
                             }
                             true
                         }
@@ -6653,7 +6947,9 @@ where
                                     host,
                                     whole_page,
                                 }) => {
-                                    last_pb_clean = whole_page.unwrap_or(PbCleanEntry::EMPTY);
+                                    if let Some(entry) = whole_page {
+                                        last_pb_clean.record(entry);
+                                    }
                                     feed_ref.commit_advance_sub0_lazy(pa, host);
                                     true
                                 }
@@ -6664,7 +6960,9 @@ where
                                     host1,
                                     page1_whole,
                                 }) => {
-                                    last_pb_clean = page1_whole.unwrap_or(PbCleanEntry::EMPTY);
+                                    if let Some(entry) = page1_whole {
+                                        last_pb_clean.record(entry);
+                                    }
                                     feed_ref
                                         .commit_advance_sub0_lazy_two_page(pa0, host0, pa1, host1);
                                     true
@@ -6674,7 +6972,9 @@ where
                                     contiguous,
                                     last_page_whole,
                                 }) => {
-                                    last_pb_clean = last_page_whole.unwrap_or(PbCleanEntry::EMPTY);
+                                    if let Some(entry) = last_page_whole {
+                                        last_pb_clean.record(entry);
+                                    }
                                     feed_ref.commit_advance_sub0_lazy_multi_page(
                                         &multi_hosts[..usize::from(page_count)],
                                         contiguous,
@@ -6682,7 +6982,7 @@ where
                                     true
                                 }
                                 Some(PbCleanHit::Uncached) => {
-                                    last_pb_clean = PbCleanEntry::EMPTY;
+                                    last_pb_clean.validated = false;
                                     feed_ref
                                         .commit_advance_sub0_lazy(crate::memory::PTE_UNMAPPED, 0);
                                     true
@@ -6736,22 +7036,18 @@ where
                             self.flush_ubo_dirty(mm, bc);
                         }
                     }
-                    let (fast_va_page, fast_host_page) =
-                        self.validate_last_pb_clean_for_advance(last_pb_clean, fast_deps);
-                    let ok = match feed_ref.try_advance_sub0_step_same_page(
-                        skip_flush,
-                        rem,
-                        fast_va_page,
-                        fast_host_page,
-                    ) {
+                    let fast_pages =
+                        self.validate_pb_pair_for_advance(&mut last_pb_clean, fast_deps);
+                    let ok = match feed_ref
+                        .try_advance_sub0_step_same_page(skip_flush, rem, fast_pages)
+                    {
                         Sub0AdvanceStep::Stop => false,
                         Sub0AdvanceStep::Advanced => true,
-                        Sub0AdvanceStep::AdvancedSamePage => {
+                        Sub0AdvanceStep::AdvancedSamePage(page_idx) => {
+                            let is_strict = last_pb_clean.promote_hit(page_idx);
                             if diag {
                                 sub0_diag::record_pb_clean(true);
-                                pb_clean_diag::record_hit(
-                                    last_pb_clean.buf_slot == PB_STRICT_CLEAN_SLOT,
-                                );
+                                pb_clean_diag::record_hit(is_strict);
                             }
                             true
                         }
@@ -6772,7 +7068,9 @@ where
                                     host,
                                     whole_page,
                                 }) => {
-                                    last_pb_clean = whole_page.unwrap_or(PbCleanEntry::EMPTY);
+                                    if let Some(entry) = whole_page {
+                                        last_pb_clean.record(entry);
+                                    }
                                     feed_ref.commit_advance_sub0_lazy(pa, host);
                                     true
                                 }
@@ -6783,7 +7081,9 @@ where
                                     host1,
                                     page1_whole,
                                 }) => {
-                                    last_pb_clean = page1_whole.unwrap_or(PbCleanEntry::EMPTY);
+                                    if let Some(entry) = page1_whole {
+                                        last_pb_clean.record(entry);
+                                    }
                                     feed_ref
                                         .commit_advance_sub0_lazy_two_page(pa0, host0, pa1, host1);
                                     true
@@ -6793,7 +7093,9 @@ where
                                     contiguous,
                                     last_page_whole,
                                 }) => {
-                                    last_pb_clean = last_page_whole.unwrap_or(PbCleanEntry::EMPTY);
+                                    if let Some(entry) = last_page_whole {
+                                        last_pb_clean.record(entry);
+                                    }
                                     feed_ref.commit_advance_sub0_lazy_multi_page(
                                         &multi_hosts[..usize::from(page_count)],
                                         contiguous,
@@ -6801,7 +7103,7 @@ where
                                     true
                                 }
                                 Some(PbCleanHit::Uncached) => {
-                                    last_pb_clean = PbCleanEntry::EMPTY;
+                                    last_pb_clean.validated = false;
                                     feed_ref
                                         .commit_advance_sub0_lazy(crate::memory::PTE_UNMAPPED, 0);
                                     true
@@ -6831,6 +7133,10 @@ where
             }
         }
 
+        if advanced_entries > 0 {
+            self.pb_clean_last = last_pb_clean.entries[0];
+            self.pb_clean_prev = last_pb_clean.entries[1];
+        }
         Self::flush_local_dirty(&mut self.state_updater, local_dirty);
         if diag {
             HLE_SAMPLE.with(|c| c.set(hle_sample));

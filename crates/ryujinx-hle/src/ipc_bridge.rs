@@ -561,6 +561,15 @@ impl RequestMemory for ThreadedBridgeMemory<'_> {
         true
     }
 
+    fn with_write_slice(
+        &self,
+        address: u64,
+        len: usize,
+        writer: &mut dyn FnMut(&mut [u8]) -> bool,
+    ) -> Option<bool> {
+        self.memory.with_write_slice(address, len, writer)
+    }
+
     fn map_nro(
         &self,
         nro_addr: u64,

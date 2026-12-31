@@ -120,6 +120,15 @@ pub struct AudioRenderer {
     /// High-water mark of bytes in `output_scratch` that may be non-zero from
     /// a previous call (every byte at `output_scratch_dirty..` is guaranteed 0).
     output_scratch_dirty: usize,
+    /// Guest address of the most recent direct `RequestUpdate` output write
+    /// (`0` if none yet).
+    last_guest_out_va: u64,
+    /// Byte length of the guest output buffer at `last_guest_out_va` whose
+    /// trailing padding past `last_guest_out_written` is already zeroed.
+    last_guest_out_len: usize,
+    /// Number of leading bytes written to `last_guest_out_va` on the previous
+    /// `RequestUpdate` (used to skip re-copying unchanged trailing zeros).
+    last_guest_out_written: usize,
 }
 
 impl AdspState {
@@ -318,6 +327,9 @@ impl AudioRenderer {
             execution_mode: config.execution_mode,
             output_scratch: Vec::new(),
             output_scratch_dirty: 0,
+            last_guest_out_va: 0,
+            last_guest_out_len: 0,
+            last_guest_out_written: 0,
         }
     }
 
@@ -411,11 +423,33 @@ impl AudioRenderer {
             self.output_scratch_dirty = written;
 
             // Write straight into guest memory when a direct receive buffer is
-            // available (zero per-update `Vec` allocation); otherwise fall back
-            // to `ServiceReply::recv_data` for direct `dispatch` callers/tests.
+            // available (zero per-update `Vec` allocation). On the first write
+            // to a guest output buffer (or if its address/length grows), copy
+            // all `output_len` bytes to guarantee a zeroed tail; on repeated
+            // steady-state updates to the same `(out_va, output_len)`, skip
+            // re-copying unchanged zero padding past `max(written, prev_written)`.
             let wrote_direct = match (memory, out_buf) {
                 (Some(mem), Some((out_va, _))) if out_va != 0 && output_len > 0 => {
-                    mem.write(out_va, &self.output_scratch[..output_len])
+                    let same_clean_buf =
+                        out_va == self.last_guest_out_va && output_len <= self.last_guest_out_len;
+                    let write_len = if same_clean_buf {
+                        written.max(self.last_guest_out_written).min(output_len)
+                    } else {
+                        output_len
+                    };
+                    let ok = mem.write(out_va, &self.output_scratch[..write_len]);
+                    if ok {
+                        self.last_guest_out_va = out_va;
+                        if !same_clean_buf {
+                            self.last_guest_out_len = output_len;
+                        }
+                        self.last_guest_out_written = written;
+                    } else {
+                        self.last_guest_out_va = 0;
+                        self.last_guest_out_len = 0;
+                        self.last_guest_out_written = 0;
+                    }
+                    ok
                 }
                 _ => output_len == 0,
             };
@@ -2207,14 +2241,28 @@ mod tests {
             }
         }
 
-        let last_written = {
+        let mut guest_buf = vec![0xCCu8; 0x400];
+        let written_header_len = {
             let writes = mem.writes.lock();
             assert_eq!(writes.len(), 4);
-            for (addr, data) in &*writes {
+            // Frame 0 zeroes the full output buffer (`0x400`), clearing dirty guest tail.
+            assert_eq!(writes[0].0, 0x4000);
+            assert_eq!(writes[0].1.len(), 0x400);
+            let hdr_written =
+                usize::try_from(u32::from_le_bytes(writes[0].1[60..64].try_into().unwrap()))
+                    .unwrap();
+            assert!(hdr_written < 0x400, "test expects trailing zero padding");
+            // Subsequent frames to the same `(0x4000, 0x400)` buffer only write
+            // `0..written`, skipping the unchanged zero tail.
+            for (addr, data) in &writes[1..] {
                 assert_eq!(*addr, 0x4000);
-                assert_eq!(data.len(), 0x400);
+                assert_eq!(data.len(), hdr_written);
             }
-            writes[3].1.clone()
+            for (_, data) in &*writes {
+                guest_buf[..data.len()].copy_from_slice(data);
+            }
+            drop(writes);
+            hdr_written
         };
         // Direct-memory write must be bit-identical to fallback `dispatch` output.
         let mut fallback_renderer = voice_renderer(ExecutionMode::Manual, wave_memory(), &session);
@@ -2222,6 +2270,44 @@ mod tests {
             let _ = request_update(&mut fallback_renderer, frame);
         }
         let fallback = request_update(&mut fallback_renderer, 3);
-        assert_eq!(last_written, fallback);
+        assert_eq!(guest_buf, fallback);
+
+        // Switching to a fresh guest buffer VA resets tail tracking and zeroes
+        // the full `0x400`-byte buffer once before resuming partial writes.
+        let req_new = HipcMessage {
+            send_data: vec![voice_blob(4)],
+            recv_buffers: vec![buf(0x8000, 0x400)],
+            ..HipcMessage::default()
+        };
+        let reply_new = renderer.dispatch_with_memory(
+            &ServiceContext {
+                command_id: 4,
+                input: &[],
+                request: &req_new,
+            },
+            &[],
+            Some(&mem),
+        );
+        assert_eq!(reply_new.result, 0);
+        let req_new2 = HipcMessage {
+            send_data: vec![voice_blob(5)],
+            recv_buffers: vec![buf(0x8000, 0x400)],
+            ..HipcMessage::default()
+        };
+        let reply_new2 = renderer.dispatch_with_memory(
+            &ServiceContext {
+                command_id: 4,
+                input: &[],
+                request: &req_new2,
+            },
+            &[],
+            Some(&mem),
+        );
+        assert_eq!(reply_new2.result, 0);
+        let writes = mem.writes.lock();
+        assert_eq!(writes[4].0, 0x8000);
+        assert_eq!(writes[4].1.len(), 0x400);
+        assert_eq!(writes[5].0, 0x8000);
+        assert_eq!(writes[5].1.len(), written_header_len);
     }
 }

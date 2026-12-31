@@ -18,6 +18,31 @@ struct Waiter {
 /// the slow `waiters.lock()` check whenever `waiter_count != 0`.
 const MIN_THRESHOLD_FALLBACK: u32 = u32::MAX;
 
+/// Bit 32 of [`Syncpoint::publish_state`]: a value has been published at least once.
+const PUBLISH_HAS_VALUE: u64 = 1u64 << 32;
+/// Bit 33 of [`Syncpoint::publish_state`]: uncontended lock-free publisher owns the observer.
+const PUBLISH_BUSY: u64 = 1u64 << 33;
+/// Bit 34 of [`Syncpoint::publish_state`]: contended/forced `publish_lock` holder owns the observer.
+const PUBLISH_LOCKED: u64 = 1u64 << 34;
+/// Exclusivity mask in [`Syncpoint::publish_state`] preventing concurrent observer invocations.
+const PUBLISH_ACTIVE_MASK: u64 = PUBLISH_BUSY | PUBLISH_LOCKED;
+
+/// RAII guard restoring `publish_state` if an observer panics mid-publish.
+struct PublishGuard<'a> {
+    state: &'a AtomicU64,
+    rollback: u64,
+    committed: bool,
+}
+
+impl Drop for PublishGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.committed {
+            self.state.store(self.rollback, Ordering::Release);
+        }
+    }
+}
+
 /// A GPU hardware syncpoint.
 ///
 /// Tracks a monotonically incrementing value and fires callbacks when
@@ -41,7 +66,12 @@ pub struct Syncpoint {
     min_waiter_threshold: AtomicU32,
     /// Token of the next waiter. Never reused, unlike positions in `waiters`.
     next_token: AtomicU64,
-    /// Keeps values in order while they are published to an observer.
+    /// Packed monotonic publish state: bits `0..32` store the last published
+    /// `u32` value, bit 32 is [`PUBLISH_HAS_VALUE`], bit 33 is [`PUBLISH_BUSY`],
+    /// and bit 34 is [`PUBLISH_LOCKED`]. Allows uncontended single-writer
+    /// increments to publish without locking [`Self::publish_lock`].
+    publish_state: AtomicU64,
+    /// Slow-path mutex serializing contended or forced observer publications.
     publish_lock: Mutex<()>,
     /// Who made the last increments, see [`IncrementRun`].
     last_run: AtomicU64,
@@ -104,6 +134,7 @@ impl Syncpoint {
             waiter_count: AtomicUsize::new(0),
             min_waiter_threshold: AtomicU32::new(MIN_THRESHOLD_FALLBACK),
             next_token: AtomicU64::new(0),
+            publish_state: AtomicU64::new(0),
             publish_lock: Mutex::new(()),
             last_run: AtomicU64::new(0),
         }
@@ -241,6 +272,18 @@ impl Syncpoint {
         origin: SyncpointOrigin,
         publish: impl FnOnce(&Self),
     ) -> u32 {
+        self.increment_and_publish_value(origin, |sp, _| publish(sp))
+    }
+
+    /// [`Self::increment`] by `origin`, passing `(self, current)` to `publish`
+    /// after the value advanced and before any waiter is notified so
+    /// single-writer increments publish directly via [`Self::publish_value_hint`]
+    /// without acquiring [`Self::publish_lock`].
+    pub(super) fn increment_and_publish_value(
+        &self,
+        origin: SyncpointOrigin,
+        publish: impl FnOnce(&Self, u32),
+    ) -> u32 {
         // Ahead of the value, so that whoever sees that also sees who it is from.
         // Skip the RMW CAS completely on consecutive increments from the same
         // non-OTHER origin (`next == run`).
@@ -261,7 +304,7 @@ impl Syncpoint {
             }
         }
         let current = self.value.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-        publish(self);
+        publish(self, current);
 
         // Dekker fast-path: `value.fetch_add(1, SeqCst)` precedes these loads.
         // Skip locking `self.waiters` completely when zero waiters are
@@ -320,9 +363,95 @@ impl Syncpoint {
 
     /// Passes the current value to `observer`, never going back to an older one
     /// even if several threads increment the syncpoint at once.
+    #[cfg(test)]
+    #[inline]
     pub(super) fn publish_value(&self, observer: impl FnOnce(u32)) {
-        let _guard = self.publish_lock.lock();
-        observer(self.value());
+        self.publish_value_hint(self.value(), observer);
+    }
+
+    /// Lock-free single-writer publish path for a known incremented value `hint`
+    /// (falling back to [`Self::publish_value_slow`] only on multi-thread
+    /// contention), preserving strict observer mutual exclusion and wrap-aware
+    /// monotonicity.
+    #[inline]
+    pub(super) fn publish_value_hint(&self, hint: u32, observer: impl FnOnce(u32)) {
+        let state = self.publish_state.load(Ordering::Acquire);
+        if (state & PUBLISH_ACTIVE_MASK) == 0 {
+            if (state & PUBLISH_HAS_VALUE) != 0 && is_threshold_reached(state as u32, hint) {
+                return;
+            }
+            if self
+                .publish_state
+                .compare_exchange(
+                    state,
+                    state | PUBLISH_BUSY,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                let mut guard = PublishGuard {
+                    state: &self.publish_state,
+                    rollback: state,
+                    committed: false,
+                };
+                observer(hint);
+                self.publish_state
+                    .store(PUBLISH_HAS_VALUE | u64::from(hint), Ordering::Release);
+                guard.committed = true;
+                return;
+            }
+        }
+        self.publish_value_slow(false, observer);
+    }
+
+    /// Unconditionally passes the latest syncpoint value to `observer` under
+    /// [`Self::publish_lock`] (used when installing a new SHM observer so it
+    /// always receives the initial value even if unchanged).
+    pub(super) fn publish_value_forced(&self, observer: impl FnOnce(u32)) {
+        self.publish_value_slow(true, observer);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn publish_value_slow(&self, force: bool, observer: impl FnOnce(u32)) {
+        let _lock = self.publish_lock.lock();
+        let prev_state = loop {
+            let state = self.publish_state.load(Ordering::Acquire);
+            if (state & PUBLISH_BUSY) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if self
+                .publish_state
+                .compare_exchange_weak(
+                    state,
+                    state | PUBLISH_LOCKED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                break state;
+            }
+        };
+        let mut guard = PublishGuard {
+            state: &self.publish_state,
+            rollback: prev_state,
+            committed: false,
+        };
+        let current = self.value();
+        let already_published = !force
+            && (prev_state & PUBLISH_HAS_VALUE) != 0
+            && is_threshold_reached(prev_state as u32, current);
+        let next_state = if already_published {
+            prev_state
+        } else {
+            observer(current);
+            PUBLISH_HAS_VALUE | u64::from(current)
+        };
+        self.publish_state.store(next_state, Ordering::Release);
+        guard.committed = true;
     }
 
     /// Number of waiters that neither fired nor were unregistered.
@@ -335,6 +464,7 @@ impl Syncpoint {
     #[cfg(test)]
     pub(super) fn set_value(&self, value: u32) {
         self.value.store(value, Ordering::Release);
+        self.publish_state.store(0, Ordering::Release);
         self.min_waiter_threshold
             .store(MIN_THRESHOLD_FALLBACK, Ordering::SeqCst);
     }
@@ -619,5 +749,27 @@ mod tests {
         assert_eq!(mirror.load(Ordering::SeqCst), 2000);
         assert_eq!(far_fired.load(Ordering::SeqCst), 0);
         assert_eq!(sp.min_waiter_threshold.load(Ordering::SeqCst), 10_000);
+
+        // Uncontended single-writer `publish_value_hint` skips `publish_lock`
+        // completely (even if `publish_lock` is held externally!), skips stale
+        // hints, and forced publish always delivers the latest value.
+        let lf = Syncpoint::new(15);
+        lf.set_value(0xFFFF_FFFE);
+        let mut out = Vec::new();
+        {
+            let _held = lf.publish_lock.lock();
+            for _ in 0..4 {
+                lf.increment_and_publish_value(SyncpointOrigin::OTHER, |s, cur| {
+                    s.publish_value_hint(cur, |v| out.push(v));
+                });
+            }
+            // Stale hint (`0` when `2` is already published) is skipped lock-free.
+            lf.publish_value_hint(0, |v| out.push(v));
+        }
+        assert_eq!(out, vec![0xFFFF_FFFF, 0, 1, 2]);
+
+        let mut forced = None;
+        lf.publish_value_forced(|v| forced = Some(v));
+        assert_eq!(forced, Some(2));
     }
 }

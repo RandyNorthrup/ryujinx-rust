@@ -79,20 +79,41 @@ impl SynchronizationManager {
         }
     }
 
-    /// Reports the value of `syncpoint` to the observer, if there is one.
+    /// Reports the value of `syncpoint` to the observer, if there is one
+    /// (forced delivery for [`Self::set_shm_observer`]).
     #[inline]
     fn publish(&self, syncpoint: &Syncpoint) {
         match self.observer_state.load(Ordering::Acquire) {
             OBSERVER_NONE => {}
             OBSERVER_FAST => {
                 if let Some(observer) = self.fast_observer.get() {
-                    syncpoint.publish_value(|value| observer(syncpoint.id, value));
+                    syncpoint.publish_value_forced(|value| observer(syncpoint.id, value));
                 }
             }
             _ => {
                 let observer = self.shm_observer.read();
                 if let Some(observer) = observer.as_ref() {
-                    syncpoint.publish_value(|value| observer(syncpoint.id, value));
+                    syncpoint.publish_value_forced(|value| observer(syncpoint.id, value));
+                }
+            }
+        }
+    }
+
+    /// Reports an incremented syncpoint value `current` to the observer using
+    /// the lock-free monotonic single-writer fast path.
+    #[inline]
+    fn publish_incremented(&self, syncpoint: &Syncpoint, current: u32) {
+        match self.observer_state.load(Ordering::Acquire) {
+            OBSERVER_NONE => {}
+            OBSERVER_FAST => {
+                if let Some(observer) = self.fast_observer.get() {
+                    syncpoint.publish_value_hint(current, |value| observer(syncpoint.id, value));
+                }
+            }
+            _ => {
+                let observer = self.shm_observer.read();
+                if let Some(observer) = observer.as_ref() {
+                    syncpoint.publish_value_hint(current, |value| observer(syncpoint.id, value));
                 }
             }
         }
@@ -118,8 +139,9 @@ impl SynchronizationManager {
             (id as usize) < MAX_HARDWARE_SYNCPOINTS,
             "syncpoint id {id} out of range"
         );
-        self.syncpoints[id as usize]
-            .increment_and_publish(origin, |syncpoint| self.publish(syncpoint))
+        self.syncpoints[id as usize].increment_and_publish_value(origin, |syncpoint, current| {
+            self.publish_incremented(syncpoint, current);
+        })
     }
 
     /// Returns the last run of increments of the syncpoint with the given `id`.

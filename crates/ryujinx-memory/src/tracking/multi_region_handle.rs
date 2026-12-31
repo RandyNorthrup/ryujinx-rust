@@ -644,6 +644,14 @@ impl MultiRegionHandle {
         self.pre_action_tracking.fault_ring.disarm_gen()
     }
 
+    /// Monotonic counter incremented whenever any child page's bit in
+    /// `dirty_bitmap` transitions from `0` to `1`.
+    #[inline]
+    #[must_use]
+    pub fn dirty_bitmap_gen(&self) -> u64 {
+        self.dirty_bitmap.dirty_gen()
+    }
+
     /// Reads the `0..=4` child page indices whose `pre_action` was consumed by
     /// a CPU fault or host access since `saved_gen`.
     ///

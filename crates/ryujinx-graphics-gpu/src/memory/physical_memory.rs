@@ -14,7 +14,7 @@
 
 use std::cell::Cell;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 
 use parking_lot::RwLock;
 use ryujinx_memory::range::{AddressRange, HostMemoryRange, MultiRange};
@@ -364,6 +364,169 @@ impl UntrackedWriteWatch {
 }
 
 // ---------------------------------------------------------------------------
+// Direct host-DRAM report page cache
+// ---------------------------------------------------------------------------
+
+/// Monotonic per-[`PhysicalMemory`] instance ID for TLS `ReportPageCache` tagging.
+static NEXT_PHYSICAL_MEMORY_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Number of direct-mapped entries in the thread-local `ReportPageCache`
+/// (power of two; 64 entries cover 256 KiB of active report/semaphore pages).
+const REPORT_PAGE_CACHE_SIZE: usize = 64;
+
+/// Cached verified untracked report page mapping `(pm_id, pa_page)` at
+/// `(tracked_gen, remap_gen)` directly to its unprotected linear host DRAM
+/// page pointer (`host_page_ptr`).
+#[derive(Clone, Copy)]
+struct ReportPageCacheEntry {
+    pm_id: u64,
+    pa_page: u64,
+    tracked_gen: u64,
+    remap_gen: u64,
+    host_page_ptr: usize,
+}
+
+impl ReportPageCacheEntry {
+    const EMPTY: Self = Self {
+        pm_id: 0,
+        pa_page: u64::MAX,
+        tracked_gen: 0,
+        remap_gen: 0,
+        host_page_ptr: 0,
+    };
+
+    #[inline]
+    const fn matches(self, pm_id: u64, pa_page: u64, tracked_gen: u64, remap_gen: u64) -> bool {
+        self.pm_id == pm_id
+            && self.pa_page == pa_page
+            && self.tracked_gen == tracked_gen
+            && self.remap_gen == remap_gen
+            && self.host_page_ptr != 0
+    }
+}
+
+/// Thread-local cache of verified untracked report/semaphore page host DRAM
+/// pointers (1-entry MRU front + 64-entry direct-mapped table).
+struct ReportPageCache {
+    mru: Cell<ReportPageCacheEntry>,
+    entries: [Cell<ReportPageCacheEntry>; REPORT_PAGE_CACHE_SIZE],
+}
+
+impl ReportPageCache {
+    const fn new() -> Self {
+        Self {
+            mru: Cell::new(ReportPageCacheEntry::EMPTY),
+            entries: [const { Cell::new(ReportPageCacheEntry::EMPTY) }; REPORT_PAGE_CACHE_SIZE],
+        }
+    }
+
+    #[inline]
+    const fn slot_index(pa_page: u64) -> usize {
+        let page_idx = pa_page >> 12;
+        ((page_idx ^ (page_idx >> 6)) as usize) & (REPORT_PAGE_CACHE_SIZE - 1)
+    }
+
+    #[inline]
+    fn lookup(&self, pm_id: u64, pa_page: u64, tracked_gen: u64, remap_gen: u64) -> usize {
+        let mru = self.mru.get();
+        if mru.matches(pm_id, pa_page, tracked_gen, remap_gen) {
+            return mru.host_page_ptr;
+        }
+        let entry = self.entries[Self::slot_index(pa_page)].get();
+        if entry.matches(pm_id, pa_page, tracked_gen, remap_gen) {
+            self.mru.set(entry);
+            return entry.host_page_ptr;
+        }
+        0
+    }
+
+    #[inline]
+    fn insert(&self, entry: ReportPageCacheEntry) {
+        self.mru.set(entry);
+        self.entries[Self::slot_index(entry.pa_page)].set(entry);
+    }
+}
+
+thread_local! {
+    /// Per-thread cache of verified untracked report/semaphore host DRAM page pointers.
+    static REPORT_PAGE_CACHE: ReportPageCache = const { ReportPageCache::new() };
+}
+
+/// Writes `data` directly to a verified live host DRAM backing address using
+/// atomic stores so concurrent guest CPU threads polling report/semaphore
+/// memory observe release-ordered writes without Rust data-race UB.
+///
+/// # Safety
+/// `[dst_addr, dst_addr + data.len())` must lie within a live, writable,
+/// unprotected linear host DRAM backing page for the duration of this call.
+#[inline]
+unsafe fn write_report_bytes_direct(dst_addr: usize, data: &[u8]) {
+    let len = data.len();
+    if len == 4 && (dst_addr & 3) == 0 {
+        let val = u32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
+        // SAFETY: `dst_addr` is 4-byte aligned and valid for 4 writable bytes.
+        let slot = unsafe { &*(dst_addr as *const AtomicU32) };
+        slot.store(val, Ordering::Release);
+        return;
+    }
+    if len == 8 && (dst_addr & 7) == 0 {
+        let val = u64::from_ne_bytes([
+            data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
+        ]);
+        // SAFETY: `dst_addr` is 8-byte aligned and valid for 8 writable bytes.
+        let slot = unsafe { &*(dst_addr as *const AtomicU64) };
+        slot.store(val, Ordering::Release);
+        return;
+    }
+    if len == 16 && (dst_addr & 7) == 0 {
+        // Maxwell 16-byte report layout: `[payload_or_counter: u64, timestamp: u64]`.
+        // Store the timestamp first (`Relaxed`), then publish the low word with
+        // `Release` so guest polling the low word observes the completed timestamp.
+        let lo = u64::from_ne_bytes([
+            data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
+        ]);
+        let hi = u64::from_ne_bytes([
+            data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15],
+        ]);
+        // SAFETY: `dst_addr` is 8-byte aligned and valid for 16 writable bytes.
+        let slots = unsafe { std::slice::from_raw_parts(dst_addr as *const AtomicU64, 2) };
+        slots[1].store(hi, Ordering::Relaxed);
+        slots[0].store(lo, Ordering::Release);
+        return;
+    }
+    let mut offset = 0usize;
+    while offset < len && ((dst_addr + offset) & 7) != 0 {
+        // SAFETY: `dst_addr + offset` is within `[dst_addr, dst_addr + len)`.
+        let byte_slot = unsafe { &*((dst_addr + offset) as *const AtomicU8) };
+        byte_slot.store(data[offset], Ordering::Relaxed);
+        offset += 1;
+    }
+    while offset + 8 <= len {
+        let val = u64::from_ne_bytes([
+            data[offset],
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+            data[offset + 4],
+            data[offset + 5],
+            data[offset + 6],
+            data[offset + 7],
+        ]);
+        // SAFETY: `dst_addr + offset` is 8-byte aligned and valid for 8 writable bytes.
+        let word_slot = unsafe { &*((dst_addr + offset) as *const AtomicU64) };
+        word_slot.store(val, Ordering::Relaxed);
+        offset += 8;
+    }
+    while offset < len {
+        // SAFETY: `dst_addr + offset` is within `[dst_addr, dst_addr + len)`.
+        let byte_slot = unsafe { &*((dst_addr + offset) as *const AtomicU8) };
+        byte_slot.store(data[offset], Ordering::Relaxed);
+        offset += 1;
+    }
+    fence(Ordering::Release);
+}
+
+// ---------------------------------------------------------------------------
 // PhysicalMemory (non-generic)
 // ---------------------------------------------------------------------------
 
@@ -374,10 +537,15 @@ impl UntrackedWriteWatch {
 /// entire GPU subsystem (matching C# where `PhysicalMemory` holds an
 /// `IVirtualMemoryManagerTracked` interface reference).
 pub struct PhysicalMemory {
+    /// Unique monotonic ID for this instance (tags TLS `ReportPageCache`).
+    id: u64,
     /// CPU memory backend (type-erased).
     cpu_memory: Box<dyn CpuMemoryBackend>,
     /// Reference count for this physical memory instance.
     reference_count: AtomicI32,
+    /// Monotonic generation bumped whenever a new host tracking region is
+    /// registered via this [`PhysicalMemory`], invalidating `ReportPageCache`.
+    host_tracked_gen: AtomicU64,
     /// Untracked writes to guest code that is being tracked.
     code_writes: UntrackedWriteWatch,
 }
@@ -387,8 +555,10 @@ impl PhysicalMemory {
     #[must_use]
     pub fn new(cpu_memory: Box<dyn CpuMemoryBackend>) -> Self {
         Self {
+            id: NEXT_PHYSICAL_MEMORY_ID.fetch_add(1, Ordering::Relaxed),
             cpu_memory,
             reference_count: AtomicI32::new(1),
+            host_tracked_gen: AtomicU64::new(1),
             code_writes: UntrackedWriteWatch::new(),
         }
     }
@@ -700,16 +870,95 @@ impl PhysicalMemory {
         self.code_writes.note_write(address, data.len());
     }
 
-    /// Writes single-page report/semaphore data at `pa`, fusing the lock-free
-    /// host-tracked-page check and code-write watch skip into one call.
+    /// Resolves the page-aligned unprotected linear host DRAM pointer for
+    /// `pa_page`, returning `None` if linear backing is unavailable, unmapped,
+    /// unaligned, or out of bounds.
+    #[inline]
+    fn resolve_report_page_host_ptr(&self, pa_page: u64) -> Option<usize> {
+        let (base, backing_size) = self.cpu_memory.backing_host_info()?;
+        if base == 0 {
+            return None;
+        }
+        let backing_pa = self.cpu_memory.translate_to_backing_pa(pa_page)?;
+        if (backing_pa & PAGE_MASK) != 0 {
+            return None;
+        }
+        let backing_off = usize::try_from(backing_pa).ok()?;
+        let page_bytes = (PAGE_MASK as usize) + 1;
+        if backing_off.checked_add(page_bytes)? > backing_size {
+            return None;
+        }
+        base.checked_add(backing_off)
+    }
+
+    /// Writes single-page report/semaphore data at `pa`, using the thread-local
+    /// `ReportPageCache` to write directly into verified untracked host DRAM
+    /// (bypassing repeated `has_host_tracked_page` and `write_untracked`
+    /// virtual dispatches) while invalidating on `host_tracked_gen` or
+    /// `cpu_remap_generation` changes and preserving `code_writes` checks.
     #[inline]
     pub fn write_report_pa(&self, pa: u64, data: &[u8]) {
+        let len = data.len();
+        if len == 0 {
+            return;
+        }
+        let page_off = (pa & PAGE_MASK) as usize;
+        let single_page = page_off + len <= (PAGE_MASK as usize) + 1;
+        let tracked_gen = self.host_tracked_gen.load(Ordering::Acquire);
+        let remap_gen = if single_page {
+            self.cpu_memory.cpu_remap_generation()
+        } else {
+            0
+        };
+        if single_page && remap_gen != 0 {
+            let pa_page = pa & !PAGE_MASK;
+            let cached_ptr = REPORT_PAGE_CACHE
+                .with(|cache| cache.lookup(self.id, pa_page, tracked_gen, remap_gen));
+            if cached_ptr != 0 {
+                // SAFETY: `cached_ptr` was validated against `(self.id, pa_page,
+                // tracked_gen, remap_gen)` as a live, committed, untracked 4 KiB
+                // host DRAM backing page owned by `self.cpu_memory`, and
+                // `page_off + len <= 4096`.
+                unsafe { write_report_bytes_direct(cached_ptr + page_off, data) };
+                if self.code_writes.has_any_in_range(pa, len) {
+                    self.code_writes.note_write_locked(pa, len);
+                }
+                return;
+            }
+        }
         if self.has_host_tracked_page_fast(pa) {
             self.write_tracked_resource(pa, data);
         } else {
+            if single_page && remap_gen != 0 {
+                let pa_page = pa & !PAGE_MASK;
+                if let Some(host_page_ptr) = self.resolve_report_page_host_ptr(pa_page) {
+                    if self.cpu_memory.cpu_remap_generation() == remap_gen
+                        && self.host_tracked_gen.load(Ordering::Acquire) == tracked_gen
+                    {
+                        REPORT_PAGE_CACHE.with(|cache| {
+                            cache.insert(ReportPageCacheEntry {
+                                pm_id: self.id,
+                                pa_page,
+                                tracked_gen,
+                                remap_gen,
+                                host_page_ptr,
+                            });
+                        });
+                        // SAFETY: `host_page_ptr` is a live, committed,
+                        // page-aligned 4 KiB page inside `self.cpu_memory`'s
+                        // unprotected linear DRAM backing view, and
+                        // `page_off + len <= 4096`.
+                        unsafe { write_report_bytes_direct(host_page_ptr + page_off, data) };
+                        if self.code_writes.has_any_in_range(pa, len) {
+                            self.code_writes.note_write_locked(pa, len);
+                        }
+                        return;
+                    }
+                }
+            }
             self.cpu_memory.write_untracked(pa, data);
-            if self.code_writes.has_any_in_range(pa, data.len()) {
-                self.code_writes.note_write_locked(pa, data.len());
+            if self.code_writes.has_any_in_range(pa, len) {
+                self.code_writes.note_write_locked(pa, len);
             }
         }
     }
@@ -788,8 +1037,11 @@ impl PhysicalMemory {
         kind: ResourceKind,
         flags: RegionFlags,
     ) -> RegionHandle {
-        self.cpu_memory
-            .begin_tracking(address, size, kind as i32, flags)
+        let handle = self
+            .cpu_memory
+            .begin_tracking(address, size, kind as i32, flags);
+        self.host_tracked_gen.fetch_add(1, Ordering::AcqRel);
+        handle
     }
 
     /// Begins tracking a multi-range region.
@@ -812,6 +1064,9 @@ impl PhysicalMemory {
                 ));
             }
         }
+        if !handles.is_empty() {
+            self.host_tracked_gen.fetch_add(1, Ordering::AcqRel);
+        }
         handles
     }
 
@@ -825,14 +1080,16 @@ impl PhysicalMemory {
         handles: Option<Vec<RegionHandle>>,
         granularity: u64,
     ) -> MultiRegionHandle {
-        self.cpu_memory.begin_granular_tracking(
+        let handle = self.cpu_memory.begin_granular_tracking(
             address,
             size,
             handles,
             granularity,
             kind as i32,
             flags,
-        )
+        );
+        self.host_tracked_gen.fetch_add(1, Ordering::AcqRel);
+        handle
     }
 
     /// Begins smart granular tracking.
@@ -843,8 +1100,11 @@ impl PhysicalMemory {
         kind: ResourceKind,
         granularity: u64,
     ) -> SmartMultiRegionHandle {
-        self.cpu_memory
-            .begin_smart_granular_tracking(address, size, granularity, kind as i32)
+        let handle =
+            self.cpu_memory
+                .begin_smart_granular_tracking(address, size, granularity, kind as i32);
+        self.host_tracked_gen.fetch_add(1, Ordering::AcqRel);
+        handle
     }
 
     // -----------------------------------------------------------------------
@@ -1479,5 +1739,205 @@ pub(crate) mod tests {
         let count = |_: &[AtomicU64]| calls.set(calls.get() + 1);
         assert_eq!(make_pm(0x1000).with_backing_slice(0, 8, count), None);
         assert_eq!(calls.get(), 0, "no backing");
+    }
+
+    #[test]
+    fn write_report_pa_caches_direct_host_backing_and_invalidates_on_tracking_or_remap() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        struct DirectReportBackend {
+            backing: Box<[AtomicU64]>,
+            remap_gen: Arc<AtomicU64>,
+            tracked_page0: Arc<AtomicBool>,
+            has_tracked_calls: Arc<AtomicUsize>,
+            write_untracked_calls: Arc<AtomicUsize>,
+            signal_calls: Arc<AtomicUsize>,
+            tracking: ryujinx_memory::tracking::MemoryTracking,
+        }
+
+        impl DirectReportBackend {
+            fn read_bytes(&self, offset: usize, len: usize) -> Vec<u8> {
+                let mut out = vec![0u8; len];
+                for (i, dst) in out.iter_mut().enumerate() {
+                    let pos = offset + i;
+                    let word = self.backing[pos / 8].load(Ordering::Acquire);
+                    *dst = word.to_ne_bytes()[pos % 8];
+                }
+                out
+            }
+        }
+
+        impl CpuMemoryBackend for DirectReportBackend {
+            fn read(&self, va: u64, data: &mut [u8]) {
+                let bytes = self.read_bytes(va as usize, data.len());
+                data.copy_from_slice(&bytes);
+            }
+            fn write(&self, va: u64, data: &[u8]) {
+                self.write_untracked(va, data);
+            }
+            fn write_untracked(&self, va: u64, data: &[u8]) {
+                self.write_untracked_calls.fetch_add(1, Ordering::Relaxed);
+                let ptr = self.backing.as_ptr() as usize + va as usize;
+                // SAFETY: test-only in-bounds write into `self.backing`.
+                unsafe { write_report_bytes_direct(ptr, data) };
+            }
+            fn get_span(&self, va: u64, size: usize, _tracked: bool) -> Vec<u8> {
+                self.read_bytes(va as usize, size)
+            }
+            fn get_host_regions(&self, _va: u64, _size: u64) -> Vec<HostMemoryRange> {
+                Vec::new()
+            }
+            fn is_mapped(&self, va: u64) -> bool {
+                (va as usize) < self.backing.len() * 8
+            }
+            fn signal_memory_tracking(
+                &self,
+                _va: u64,
+                _size: u64,
+                _write: bool,
+                _precise: bool,
+                _exempt_id: Option<i32>,
+            ) {
+                self.signal_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            fn get_writable_region(
+                &self,
+                _va: u64,
+                _size: usize,
+                _tracked: bool,
+            ) -> WritableRegion {
+                unimplemented!("test")
+            }
+            fn write_with_redundancy_check(&self, _va: u64, _data: &[u8]) -> bool {
+                false
+            }
+            fn begin_tracking(
+                &self,
+                address: u64,
+                size: u64,
+                id: i32,
+                flags: RegionFlags,
+            ) -> RegionHandle {
+                if address < 0x1000 && address.saturating_add(size) > 0 {
+                    self.tracked_page0.store(true, Ordering::Release);
+                }
+                self.tracking.begin_tracking(address, size, id, flags)
+            }
+            fn begin_granular_tracking(
+                &self,
+                address: u64,
+                size: u64,
+                handles: Option<Vec<RegionHandle>>,
+                granularity: u64,
+                id: i32,
+                flags: RegionFlags,
+            ) -> MultiRegionHandle {
+                self.tracking.begin_granular_tracking(
+                    address,
+                    size,
+                    handles,
+                    granularity,
+                    id,
+                    flags,
+                )
+            }
+            fn begin_smart_granular_tracking(
+                &self,
+                address: u64,
+                size: u64,
+                granularity: u64,
+                id: i32,
+            ) -> SmartMultiRegionHandle {
+                self.tracking
+                    .begin_smart_granular_tracking(address, size, granularity, id)
+            }
+            fn backing_host_info(&self) -> Option<(usize, usize)> {
+                Some((self.backing.as_ptr() as usize, self.backing.len() * 8))
+            }
+            fn translate_to_backing_pa(&self, va: u64) -> Option<u64> {
+                ((va as usize) < self.backing.len() * 8).then_some(va)
+            }
+            fn cpu_remap_generation(&self) -> u64 {
+                self.remap_gen.load(Ordering::Acquire)
+            }
+            fn has_host_tracked_page(&self, va: u64) -> bool {
+                self.has_tracked_calls.fetch_add(1, Ordering::Relaxed);
+                (va >> 12) == 0 && self.tracked_page0.load(Ordering::Acquire)
+            }
+        }
+
+        let tracking = ryujinx_memory::tracking::MemoryTracking::new(
+            Box::new(NoopTrackableMemory),
+            4096,
+            false,
+        );
+        tracking.map(0, 0x3000);
+        let remap_gen = Arc::new(AtomicU64::new(1));
+        let tracked_page0 = Arc::new(AtomicBool::new(false));
+        let has_tracked_calls = Arc::new(AtomicUsize::new(0));
+        let write_untracked_calls = Arc::new(AtomicUsize::new(0));
+        let signal_calls = Arc::new(AtomicUsize::new(0));
+        let backend = DirectReportBackend {
+            backing: (0..(0x3000 / 8))
+                .map(|_| AtomicU64::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            remap_gen: Arc::clone(&remap_gen),
+            tracked_page0: Arc::clone(&tracked_page0),
+            has_tracked_calls: Arc::clone(&has_tracked_calls),
+            write_untracked_calls: Arc::clone(&write_untracked_calls),
+            signal_calls: Arc::clone(&signal_calls),
+            tracking,
+        };
+        let pm = PhysicalMemory::new(Box::new(backend));
+
+        // First write on page 0 misses TLS cache, verifies untracked once, caches
+        // host page pointer, and writes directly without `cpu_memory.write_untracked`.
+        let payload16: [u8; 16] = [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,
+            0xF0, 0x0F,
+        ];
+        pm.write_report_pa(0x100, &payload16);
+        assert_eq!(pm.get_span(0x100, 16, false), payload16);
+        assert_eq!(has_tracked_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(write_untracked_calls.load(Ordering::Relaxed), 0);
+
+        // Repeat writes (4B, 8B, 16B, and unaligned 5B) hit `ReportPageCache`
+        // with ZERO `has_host_tracked_page` and ZERO `write_untracked` calls.
+        pm.write_report_pa(0x120, &0xDEAD_BEEFu32.to_le_bytes());
+        pm.write_report_pa(0x128, &0x0123_4567_89AB_CDEFu64.to_le_bytes());
+        pm.write_report_pa(0x131, &[1, 2, 3, 4, 5]);
+        assert_eq!(pm.get_span(0x120, 4, false), 0xDEAD_BEEFu32.to_le_bytes());
+        assert_eq!(
+            pm.get_span(0x128, 8, false),
+            0x0123_4567_89AB_CDEFu64.to_le_bytes()
+        );
+        assert_eq!(pm.get_span(0x131, 5, false), [1, 2, 3, 4, 5]);
+        assert_eq!(has_tracked_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(write_untracked_calls.load(Ordering::Relaxed), 0);
+
+        // Bumping `cpu_remap_generation` invalidates the TLS entry and re-validates.
+        remap_gen.fetch_add(1, Ordering::AcqRel);
+        pm.write_report_pa(0x140, &0xCAFE_BABEu32.to_le_bytes());
+        assert_eq!(pm.get_span(0x140, 4, false), 0xCAFE_BABEu32.to_le_bytes());
+        assert_eq!(has_tracked_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(write_untracked_calls.load(Ordering::Relaxed), 0);
+
+        // Registering host tracking on page 0 bumps `host_tracked_gen` and forces
+        // subsequent writes to route through `write_tracked_resource` (signaling tracking).
+        let _handle = pm.begin_tracking(0, 0x1000, ResourceKind::Buffer, RegionFlags::NONE);
+        pm.write_report_pa(0x150, &0x55AA_1234u32.to_le_bytes());
+        assert_eq!(pm.get_span(0x150, 4, false), 0x55AA_1234u32.to_le_bytes());
+        assert_eq!(has_tracked_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(signal_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(write_untracked_calls.load(Ordering::Relaxed), 1);
+
+        // Cross-page write bypasses the single-page TLS cache and writes via fallback.
+        pm.write_report_pa(0x1FFC, &[0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07, 0x18]);
+        assert_eq!(
+            pm.get_span(0x1FFC, 8, false),
+            [0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07, 0x18]
+        );
     }
 }

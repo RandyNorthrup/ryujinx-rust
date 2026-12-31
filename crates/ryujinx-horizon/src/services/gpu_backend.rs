@@ -54,6 +54,24 @@ pub struct DisplayFrameRequest {
     pub flip_y: bool,
 }
 
+/// Direct per-channel GPFIFO submission handle bound to a GPU address space.
+///
+/// Returned by [`GpuChannelBackend::channel_submitter`] once a channel is bound
+/// so hot-path `SubmitGpfifo` / `SubmitGpfifoEx` ioctls submit straight to the
+/// channel's pre-interned processor and memory manager without per-call channel
+/// table locks, `HashMap` lookups, or `Arc` clones.
+pub trait GpuChannelSubmitter: Send + Sync + std::fmt::Debug {
+    /// Atomically submit one complete GPFIFO submission (`wait_words` ->
+    /// `entries` -> `increment_words` -> `signal_new_entries`) on this bound
+    /// channel.
+    fn submit_gpfifo_batch(
+        &self,
+        wait_words: Option<&[u32]>,
+        entries: &[u64],
+        increment_words: Option<&[u32]>,
+    );
+}
+
 /// Host-GPU operations the nv device files drive (see module docs).
 ///
 /// Channel and address-space ids are opaque tokens minted by the backend
@@ -85,6 +103,15 @@ pub trait GpuChannelBackend: Send + Sync + std::fmt::Debug {
     /// Bind `channel` to `as_id`'s memory manager (C# `Channel.BindMemory`
     /// from the as-gpu `BindChannel` ioctl).
     fn bind_channel(&self, channel: u64, as_id: u64);
+
+    /// Returns a direct submission handle for `channel` once bound to an
+    /// address space, allowing callers (`nvdrv`) to bypass per-submit channel
+    /// map locking and lookups. Returns `None` if `channel` is unbound or the
+    /// backend submits only through
+    /// [`submit_gpfifo_batch`](Self::submit_gpfifo_batch).
+    fn channel_submitter(&self, _channel: u64) -> Option<std::sync::Arc<dyn GpuChannelSubmitter>> {
+        None
+    }
 
     /// Queue raw GPFIFO entries (u64 `GpEntry` words) on the channel (C#
     /// `Channel.PushEntries` from `SubmitGpfifo`). Entries on an unbound

@@ -418,6 +418,11 @@ const CP_MAPPED_STAMP_MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// so they bypass redundant pool scans ahead of `set_compute_storage_buffer`.
 const CP_SB_NONCONTIG_SLOTS: usize = 256;
 
+/// Number of 2-way sets in [`ComputeClass::cp_sb_va_cache`] (512 entries),
+/// caching resolved physical spans and `Arc<MultiRange>`s for repeated 16-byte
+/// NVN compute SSBOs that miss `sb_snap_table` or `BufferManager::cp_sb_pool`.
+const CP_SB_VA_CACHE_SETS: usize = 256;
+
 /// Number of 2-way sets in the compute SSBO descriptor snapshot cache (`256` shaders).
 const SB_SNAP_SETS: usize = 128;
 
@@ -649,6 +654,110 @@ impl NonContigSbEntry {
 const fn cp_sb_noncontig_idx(sb_va: u64, raw_sz: u64) -> usize {
     let h = (sb_va ^ raw_sz.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     ((h >> 56) as usize) & (CP_SB_NONCONTIG_SLOTS - 1)
+}
+
+/// One cached resolved 16-byte NVN compute SSBO entry in
+/// [`ComputeClass::cp_sb_va_cache`].
+#[derive(Clone)]
+struct CpSbVaEntry {
+    sb_va: u64,
+    raw_sz: u64,
+    remap_gen: u64,
+    resolved_pa: u64,
+    resolved_aligned_size: u32,
+    resolved_cache_gen: u64,
+    resolved_pool_cslot: u16,
+    resolved_multi: Option<Arc<MultiRange>>,
+}
+
+impl CpSbVaEntry {
+    const EMPTY: Self = Self {
+        sb_va: 0,
+        raw_sz: 0,
+        remap_gen: u64::MAX,
+        resolved_pa: PTE_UNMAPPED,
+        resolved_aligned_size: 0,
+        resolved_cache_gen: u64::MAX,
+        resolved_pool_cslot: u16::MAX,
+        resolved_multi: None,
+    };
+}
+
+/// 2-way set index for [`ComputeClass::cp_sb_va_cache`].
+#[inline]
+const fn cp_sb_va_cache_set(sb_va: u64, raw_sz: u64) -> usize {
+    const { assert!(CP_SB_VA_CACHE_SETS == 256) };
+    let h = (sb_va ^ raw_sz.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (h >> 56) as usize
+}
+
+/// Looks up a repeated 16-byte NVN compute SSBO `(sb_va, raw_sz)` at
+/// `(remap_gen, cur_buf_gen)` in `cache`, promoting way-1 hits to way 0.
+#[inline]
+fn lookup_cp_sb_va_cache(
+    cache: &mut [[CpSbVaEntry; 2]; CP_SB_VA_CACHE_SETS],
+    sb_va: u64,
+    raw_sz: u64,
+    expected_aligned_sz: u32,
+    remap_gen: u64,
+    cur_buf_gen: u64,
+) -> Option<&CpSbVaEntry> {
+    let set = &mut cache[cp_sb_va_cache_set(sb_va, raw_sz)];
+    let matches = |e: &CpSbVaEntry| {
+        e.sb_va == sb_va
+            && e.raw_sz == raw_sz
+            && e.remap_gen == remap_gen
+            && e.resolved_cache_gen == cur_buf_gen
+            && ((e.resolved_pa != PTE_UNMAPPED
+                && expected_aligned_sz != 0
+                && e.resolved_aligned_size == expected_aligned_sz)
+                || e.resolved_multi.is_some())
+    };
+    if matches(&set[0]) {
+        return Some(&set[0]);
+    }
+    if matches(&set[1]) {
+        set.swap(0, 1);
+        return Some(&set[0]);
+    }
+    None
+}
+
+/// Records a resolved 16-byte NVN compute SSBO `(sb_va, raw_sz)` into way 0
+/// of `cache` (demoting the prior way 0 into way 1).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn insert_cp_sb_va_cache(
+    cache: &mut [[CpSbVaEntry; 2]; CP_SB_VA_CACHE_SETS],
+    sb_va: u64,
+    raw_sz: u64,
+    remap_gen: u64,
+    resolved_pa: u64,
+    resolved_aligned_size: u32,
+    resolved_cache_gen: u64,
+    resolved_pool_cslot: u16,
+    resolved_multi: Option<Arc<MultiRange>>,
+) {
+    if sb_va == 0 || raw_sz == 0 || (resolved_pa == PTE_UNMAPPED && resolved_multi.is_none()) {
+        return;
+    }
+    let set = &mut cache[cp_sb_va_cache_set(sb_va, raw_sz)];
+    let entry = CpSbVaEntry {
+        sb_va,
+        raw_sz,
+        remap_gen,
+        resolved_pa,
+        resolved_aligned_size,
+        resolved_cache_gen,
+        resolved_pool_cslot,
+        resolved_multi,
+    };
+    if set[0].sb_va == sb_va && set[0].raw_sz == raw_sz {
+        set[0] = entry;
+    } else {
+        let prev = std::mem::replace(&mut set[0], entry);
+        set[1] = prev;
+    }
 }
 
 /// Generation-validated 4 KiB page translation and buffer-cache overlap cache
@@ -1030,12 +1139,17 @@ pub struct ComputeClass<R: Renderer> {
     cp_ubo_bound_mask: u32,
     /// Per-slot last programmed `(gpu_va, size, remap_gen)` for Ampere `QMDv3`
     /// constant buffers (`0..8`), skipping `set_compute_uniform_buffer` on
-    /// unchanged slots while `cp_ubo_cache_buf_gen == BufferCache::removal_generation()`.
+    /// unchanged slots while `cp_ubo_slot_buf_gen[i] == BufferCache::removal_generation()`
+    /// or after live-buffer revalidation via `cp_ubo_slot_live[i]`.
     cp_ubo_slot_cache: [(u64, u64, u64); 8],
-    /// `BufferCache::removal_generation()` paired with `cp_ubo_slot_cache`,
-    /// invalidated on every buffer eviction/removal/merge so evicted compute
-    /// UBO handles are never served stale.
-    cp_ubo_cache_buf_gen: u64,
+    /// Per-slot `BufferCache::removal_generation()` paired with `cp_ubo_slot_cache`
+    /// so unrelated `BufferCache` removals revalidate live slots lazily instead
+    /// of wiping all 8 slots.
+    cp_ubo_slot_buf_gen: [u64; 8],
+    /// Weak handle + `(pa, size)` of the physical [`crate::memory::Buffer`]
+    /// backing each single-range `QMDv3` constant-buffer slot (`0..8`) for O(1)
+    /// live revalidation across unrelated `BufferCache::removal_generation` bumps.
+    cp_ubo_slot_live: [Option<(u64, u64, Weak<crate::memory::Buffer>)>; 8],
     /// Previously compiled Ampere `QMDv3` compute shaders keyed by `shader_gpu_va`,
     /// enabling lazy CB binding for verified code-unchanged cache hits.
     cp_known_shaders: HashMap<u64, CpKnownShader>,
@@ -1074,6 +1188,11 @@ pub struct ComputeClass<R: Renderer> {
     /// 256-slot direct-mapped cache tracking repeated multi-range 16-byte SSBOs
     /// to skip duplicate pool scans ahead of `set_compute_storage_buffer`.
     cp_sb_noncontig: Box<[NonContigSbEntry; CP_SB_NONCONTIG_SLOTS]>,
+    /// 256-set × 2-way (512-entry) resolved 16-byte NVN compute SSBO cache
+    /// holding contiguous `(pa, aligned_size, pool_cslot)` or `Arc<MultiRange>`
+    /// so repeated 16B SSBO descriptors bypassing `sb_snap_table` or evicted
+    /// from `BufferManager::cp_sb_pool` stay on the resolved fast path.
+    cp_sb_va_cache: Box<[[CpSbVaEntry; 2]; CP_SB_VA_CACHE_SETS]>,
     /// Address of the last `&BufferManager` observed by this `ComputeClass` so
     /// switching managers (e.g. in tests) invalidates cached UBO/SSBO shadows.
     last_bm_ptr: usize,
@@ -1156,7 +1275,8 @@ impl<R: Renderer + 'static> ComputeClass<R> {
             mapped_sizes: MappedSizeCache::new(),
             cp_ubo_bound_mask: 0,
             cp_ubo_slot_cache: [CP_UBO_SLOT_EMPTY; 8],
-            cp_ubo_cache_buf_gen: u64::MAX,
+            cp_ubo_slot_buf_gen: [u64::MAX; 8],
+            cp_ubo_slot_live: [const { None }; 8],
             cp_known_shaders: HashMap::new(),
             cached_backing_mm_id: 0,
             cached_backing_cpu_remap_gen: 0,
@@ -1178,6 +1298,13 @@ impl<R: Renderer + 'static> ComputeClass<R> {
             cp_contig_spans: [ContigSpan::EMPTY; CONTIG_SPAN_WAYS],
             cp_mapped_hash: Box::new([MAPPED_HASH_SET_EMPTY; CP_MAPPED_HASH_SETS]),
             cp_sb_noncontig: Box::new([NonContigSbEntry::EMPTY; CP_SB_NONCONTIG_SLOTS]),
+            cp_sb_va_cache: (0..CP_SB_VA_CACHE_SETS)
+                .map(|_| [CpSbVaEntry::EMPTY, CpSbVaEntry::EMPTY])
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+                .try_into()
+                .ok()
+                .expect("CP_SB_VA_CACHE_SETS"),
             last_bm_ptr: 0,
             last_cp_rebind_gen: u64::MAX,
             last_channel_rebind_gen: u64::MAX,
@@ -2106,10 +2233,20 @@ impl<R: Renderer + 'static> ComputeClass<R> {
 
     /// Binds one already-decoded compute storage buffer slot (`sb_va`, `chosen_size`,
     /// `explicit_raw_sz`), bypassing pool lookup / PTE walk when `s.resolved_cache_gen`
-    /// matches `self.cp_ssbo_cache_buf_gen` and otherwise refreshing `s`'s cached
-    /// physical span (returning `true` when `s` was updated).
-    fn bind_resolved_compute_sb_slot(
-        &mut self,
+    /// matches `*cp_ssbo_cache_buf_gen` and otherwise refreshing `s`'s cached
+    /// physical span in place (returning `true` when `s` was updated).
+    ///
+    /// Takes disjoint field borrows so callers can pass
+    /// `&mut self.sb_snap_table[set][way].slots[i]` directly with zero
+    /// `SbSnapSlot::clone()` / `Arc<MultiRange>` refcount traffic.
+    #[allow(clippy::too_many_arguments)]
+    fn bind_resolved_compute_sb_slot_parts(
+        cp_ssbo_cache_buf_gen: &mut u64,
+        cp_ssbo_slot_cache: &mut [(u64, u64, u64, BufferUsageFlags); TOTAL_CP_STORAGE_BUFFERS],
+        cp_ssbo_slot_size: &mut [u64; TOTAL_CP_STORAGE_BUFFERS],
+        cp_sb_noncontig: &mut [NonContigSbEntry; CP_SB_NONCONTIG_SLOTS],
+        cp_sb_va_cache: &mut [[CpSbVaEntry; 2]; CP_SB_VA_CACHE_SETS],
+        diag: &mut DispatchDiag,
         deps: &mut StateUpdaterDeps<'_, R>,
         capabilities: &ryujinx_graphics_gal::Capabilities,
         slot: usize,
@@ -2126,16 +2263,16 @@ impl<R: Renderer + 'static> ComputeClass<R> {
         let chosen_size = u64::from(s.chosen_size);
         let explicit_raw_sz = u64::from(s.explicit_raw_sz);
         let slot_key = (s.sb_va, explicit_raw_sz, remap_gen, flags);
-        if s.resolved_cache_gen == self.cp_ssbo_cache_buf_gen && s.sb_va != 0 && chosen_size > 0 {
+        if s.resolved_cache_gen == *cp_ssbo_cache_buf_gen && s.sb_va != 0 && chosen_size > 0 {
             if s.resolved_pa != PTE_UNMAPPED && s.resolved_aligned_size != 0 {
                 let aligned_size = u64::from(s.resolved_aligned_size);
-                self.diag.sb_pool_hits += 1;
+                diag.sb_pool_hits += 1;
                 deps.buffer_manager.touch_compute_sb_pool_slot(
                     slot,
                     s.resolved_pool_cslot,
                     s.resolved_pa,
                     aligned_size,
-                    self.cp_ssbo_cache_buf_gen,
+                    *cp_ssbo_cache_buf_gen,
                     cur_frame,
                 );
                 deps.buffer_manager.set_compute_storage_buffer_resolved(
@@ -2147,16 +2284,16 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                     aligned_size,
                     flags,
                     remap_gen,
-                    self.cp_ssbo_cache_buf_gen,
+                    *cp_ssbo_cache_buf_gen,
                 );
                 if slot < TOTAL_CP_STORAGE_BUFFERS {
-                    self.cp_ssbo_slot_cache[slot] = slot_key;
-                    self.cp_ssbo_slot_size[slot] = chosen_size;
+                    cp_ssbo_slot_cache[slot] = slot_key;
+                    cp_ssbo_slot_size[slot] = chosen_size;
                 }
                 return false;
             }
             if let Some(ref arc_range) = s.resolved_multi {
-                self.diag.sb_pool_hits += 1;
+                diag.sb_pool_hits += 1;
                 deps.buffer_manager
                     .set_compute_storage_buffer_multi_resolved(
                         capabilities,
@@ -2166,11 +2303,11 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                         arc_range,
                         flags,
                         remap_gen,
-                        self.cp_ssbo_cache_buf_gen,
+                        *cp_ssbo_cache_buf_gen,
                     );
                 if slot < TOTAL_CP_STORAGE_BUFFERS {
-                    self.cp_ssbo_slot_cache[slot] = slot_key;
-                    self.cp_ssbo_slot_size[slot] = chosen_size;
+                    cp_ssbo_slot_cache[slot] = slot_key;
+                    cp_ssbo_slot_size[slot] = chosen_size;
                 }
                 return false;
             }
@@ -2178,11 +2315,11 @@ impl<R: Renderer + 'static> ComputeClass<R> {
         let is_nvn_16b = explicit_raw_sz != 0 && chosen_size == explicit_raw_sz;
         let nc_idx = cp_sb_noncontig_idx(s.sb_va, explicit_raw_sz);
         let known_noncontig = is_nvn_16b && s.sb_va != 0 && {
-            let nc = self.cp_sb_noncontig[nc_idx];
+            let nc = cp_sb_noncontig[nc_idx];
             nc.va == s.sb_va
                 && nc.size == explicit_raw_sz
                 && nc.remap_gen == remap_gen
-                && nc.buf_gen == self.cp_ssbo_cache_buf_gen
+                && nc.buf_gen == *cp_ssbo_cache_buf_gen
                 && nc.misses >= 2
         };
         if !known_noncontig && s.sb_va != 0 && chosen_size > 0 {
@@ -2193,11 +2330,11 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                     s.sb_va,
                     chosen_size,
                     remap_gen,
-                    self.cp_ssbo_cache_buf_gen,
+                    *cp_ssbo_cache_buf_gen,
                     cur_frame,
                 )
             {
-                self.diag.sb_pool_hits += 1;
+                diag.sb_pool_hits += 1;
                 deps.buffer_manager.set_compute_storage_buffer_resolved(
                     capabilities,
                     slot,
@@ -2207,26 +2344,98 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                     aligned_size,
                     flags,
                     remap_gen,
-                    self.cp_ssbo_cache_buf_gen,
+                    *cp_ssbo_cache_buf_gen,
                 );
                 if let Ok(aligned_sz_u32) = u32::try_from(aligned_size) {
                     s.resolved_pa = aligned_pa;
                     s.resolved_aligned_size = aligned_sz_u32;
-                    s.resolved_cache_gen = self.cp_ssbo_cache_buf_gen;
+                    s.resolved_cache_gen = *cp_ssbo_cache_buf_gen;
                     s.resolved_pool_cslot = deps.buffer_manager.cp_sb_last_hit_cache_slot();
                     s.resolved_multi = None;
                 }
                 if slot < TOTAL_CP_STORAGE_BUFFERS {
-                    self.cp_ssbo_slot_cache[slot] = slot_key;
-                    self.cp_ssbo_slot_size[slot] = chosen_size;
+                    cp_ssbo_slot_cache[slot] = slot_key;
+                    cp_ssbo_slot_size[slot] = chosen_size;
                 }
                 return true;
             }
         }
+        if is_nvn_16b && s.sb_va != 0 {
+            let expected_aligned = explicit_raw_sz
+                .checked_add(s.sb_va & (sb_alignment - 1))
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            if let Some(cached) = lookup_cp_sb_va_cache(
+                cp_sb_va_cache,
+                s.sb_va,
+                explicit_raw_sz,
+                expected_aligned,
+                remap_gen,
+                *cp_ssbo_cache_buf_gen,
+            ) {
+                if cached.resolved_pa != PTE_UNMAPPED && cached.resolved_aligned_size != 0 {
+                    let aligned_size = u64::from(cached.resolved_aligned_size);
+                    diag.sb_pool_hits += 1;
+                    deps.buffer_manager.touch_compute_sb_pool_slot(
+                        slot,
+                        cached.resolved_pool_cslot,
+                        cached.resolved_pa,
+                        aligned_size,
+                        *cp_ssbo_cache_buf_gen,
+                        cur_frame,
+                    );
+                    deps.buffer_manager.set_compute_storage_buffer_resolved(
+                        capabilities,
+                        slot,
+                        s.sb_va,
+                        chosen_size,
+                        cached.resolved_pa,
+                        aligned_size,
+                        flags,
+                        remap_gen,
+                        *cp_ssbo_cache_buf_gen,
+                    );
+                    s.resolved_pa = cached.resolved_pa;
+                    s.resolved_aligned_size = cached.resolved_aligned_size;
+                    s.resolved_cache_gen = *cp_ssbo_cache_buf_gen;
+                    s.resolved_pool_cslot = cached.resolved_pool_cslot;
+                    s.resolved_multi = None;
+                    if slot < TOTAL_CP_STORAGE_BUFFERS {
+                        cp_ssbo_slot_cache[slot] = slot_key;
+                        cp_ssbo_slot_size[slot] = chosen_size;
+                    }
+                    return true;
+                }
+                if let Some(ref arc_range) = cached.resolved_multi {
+                    diag.sb_pool_hits += 1;
+                    deps.buffer_manager
+                        .set_compute_storage_buffer_multi_resolved(
+                            capabilities,
+                            slot,
+                            s.sb_va,
+                            chosen_size,
+                            arc_range,
+                            flags,
+                            remap_gen,
+                            *cp_ssbo_cache_buf_gen,
+                        );
+                    s.resolved_pa = PTE_UNMAPPED;
+                    s.resolved_aligned_size = 0;
+                    s.resolved_cache_gen = *cp_ssbo_cache_buf_gen;
+                    s.resolved_pool_cslot = u16::MAX;
+                    s.resolved_multi = Some(Arc::clone(arc_range));
+                    if slot < TOTAL_CP_STORAGE_BUFFERS {
+                        cp_ssbo_slot_cache[slot] = slot_key;
+                        cp_ssbo_slot_size[slot] = chosen_size;
+                    }
+                    return true;
+                }
+            }
+        }
         if is_nvn_16b {
-            self.diag.sb_slow_16b += 1;
+            diag.sb_slow_16b += 1;
         } else {
-            self.diag.sb_slow_raw += 1;
+            diag.sb_slow_raw += 1;
         }
         let is_multi_range = deps.buffer_manager.set_compute_storage_buffer(
             deps.buffer_cache,
@@ -2238,14 +2447,27 @@ impl<R: Renderer + 'static> ComputeClass<R> {
             flags,
         );
         let post_buf_gen = deps.buffer_cache.removal_generation();
-        if post_buf_gen != self.cp_ssbo_cache_buf_gen {
-            self.cp_ssbo_slot_cache = [CP_SSBO_SLOT_EMPTY; TOTAL_CP_STORAGE_BUFFERS];
-            self.cp_ssbo_slot_size = [0; TOTAL_CP_STORAGE_BUFFERS];
-            self.cp_ssbo_cache_buf_gen = post_buf_gen;
+        if post_buf_gen != *cp_ssbo_cache_buf_gen {
+            *cp_ssbo_slot_cache = [CP_SSBO_SLOT_EMPTY; TOTAL_CP_STORAGE_BUFFERS];
+            *cp_ssbo_slot_size = [0; TOTAL_CP_STORAGE_BUFFERS];
+            *cp_ssbo_cache_buf_gen = post_buf_gen;
         }
         let (r_pa, r_sz, r_cslot, r_multi) = deps
             .buffer_manager
             .capture_compute_sb_resolved(slot, post_buf_gen);
+        if is_nvn_16b && s.sb_va != 0 {
+            insert_cp_sb_va_cache(
+                cp_sb_va_cache,
+                s.sb_va,
+                explicit_raw_sz,
+                remap_gen,
+                r_pa,
+                r_sz,
+                post_buf_gen,
+                r_cslot,
+                r_multi.clone(),
+            );
+        }
         s.resolved_pa = r_pa;
         s.resolved_aligned_size = r_sz;
         s.resolved_cache_gen = if r_pa != PTE_UNMAPPED || r_multi.is_some() {
@@ -2259,7 +2481,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
         // non-contiguous (`range.count() > 1`), never when a contiguous buffer
         // merely missed/evicted from `cp_sb_pool`.
         if is_nvn_16b && is_multi_range && s.sb_va != 0 && !known_noncontig {
-            let e = &mut self.cp_sb_noncontig[nc_idx];
+            let e = &mut cp_sb_noncontig[nc_idx];
             if e.va == s.sb_va
                 && e.size == explicit_raw_sz
                 && e.remap_gen == remap_gen
@@ -2277,10 +2499,45 @@ impl<R: Renderer + 'static> ComputeClass<R> {
             }
         }
         if slot < TOTAL_CP_STORAGE_BUFFERS {
-            self.cp_ssbo_slot_cache[slot] = slot_key;
-            self.cp_ssbo_slot_size[slot] = chosen_size;
+            cp_ssbo_slot_cache[slot] = slot_key;
+            cp_ssbo_slot_size[slot] = chosen_size;
         }
         true
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn bind_resolved_compute_sb_slot(
+        &mut self,
+        deps: &mut StateUpdaterDeps<'_, R>,
+        capabilities: &ryujinx_graphics_gal::Capabilities,
+        slot: usize,
+        s: &mut SbSnapSlot,
+        flags: BufferUsageFlags,
+        sb_alignment: u64,
+        remap_gen: u64,
+        cur_frame: u64,
+    ) -> bool
+    where
+        R: 'static,
+        R::Program: 'static,
+    {
+        Self::bind_resolved_compute_sb_slot_parts(
+            &mut self.cp_ssbo_cache_buf_gen,
+            &mut self.cp_ssbo_slot_cache,
+            &mut self.cp_ssbo_slot_size,
+            &mut self.cp_sb_noncontig,
+            &mut self.cp_sb_va_cache,
+            &mut self.diag,
+            deps,
+            capabilities,
+            slot,
+            s,
+            flags,
+            sb_alignment,
+            remap_gen,
+            cur_frame,
+        )
     }
 
     /// Invalidates channel-local compute texture/pool caches whenever a
@@ -2298,10 +2555,15 @@ impl<R: Renderer + 'static> ComputeClass<R> {
         if self.last_bm_ptr != bm_ptr {
             self.last_bm_ptr = bm_ptr;
             self.cp_ubo_slot_cache = [CP_UBO_SLOT_EMPTY; 8];
-            self.cp_ubo_cache_buf_gen = u64::MAX;
+            self.cp_ubo_slot_buf_gen = [u64::MAX; 8];
+            self.cp_ubo_slot_live = [const { None }; 8];
             self.cp_ssbo_slot_cache = [CP_SSBO_SLOT_EMPTY; TOTAL_CP_STORAGE_BUFFERS];
             self.cp_ssbo_slot_size = [0; TOTAL_CP_STORAGE_BUFFERS];
             self.cp_ssbo_cache_buf_gen = u64::MAX;
+            for set in &mut *self.cp_sb_va_cache {
+                set[0] = CpSbVaEntry::EMPTY;
+                set[1] = CpSbVaEntry::EMPTY;
+            }
             self.last_bda_sync_key = None;
             self.last_bda_writes_raw = false;
             self.cp_known_shaders.clear();
@@ -2457,9 +2719,10 @@ impl<R: Renderer + 'static> ComputeClass<R> {
     /// buffer slots set in `slot_mask` (`0..8`), keeping `cp_ubo_bound_mask` and
     /// `cp_ubo_slot_cache` in exact sync with `BufferManager`.
     ///
-    /// Invalidates `cp_ubo_slot_cache` whenever `BufferCache::removal_generation`
-    /// changes (eviction, merge, or resize) so stale evicted compute UBO handles
-    /// are never bypassed.
+    /// When `BufferCache::removal_generation` advances, lazily revalidates
+    /// touched `cp_ubo_slot_cache` entries against their live physical
+    /// [`crate::memory::Buffer`] handles (`!is_disposed() && fully_contains`)
+    /// instead of wiping all 8 slots on any unrelated `BufferCache` removal.
     fn bind_qmd_v3_cb_mask(
         &mut self,
         deps: &mut StateUpdaterDeps<'_, R>,
@@ -2473,10 +2736,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
             return;
         }
         let mut cur_buf_gen = deps.buffer_cache.removal_generation();
-        if self.cp_ubo_cache_buf_gen != cur_buf_gen {
-            self.cp_ubo_slot_cache = [CP_UBO_SLOT_EMPTY; 8];
-            self.cp_ubo_cache_buf_gen = cur_buf_gen;
-        }
+        let cur_frame = deps.buffer_cache.frame_number();
         let mut ubo_epoch: Option<u64> = None;
         let mut rem = slot_mask;
         while rem != 0 {
@@ -2489,8 +2749,31 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                 self.cp_ubo_bound_mask |= bit;
                 let key = (va, sz, cb_remap_gen);
                 if self.cp_ubo_slot_cache[index] == key {
-                    self.diag.cb_slot_hits += 1;
-                    continue;
+                    if self.cp_ubo_slot_buf_gen[index] == cur_buf_gen {
+                        self.diag.cb_slot_hits += 1;
+                        continue;
+                    }
+                    let revalidated = if va == 0 || sz == 0 {
+                        true
+                    } else if let Some((pa, cached_sz, ref weak_buf)) = self.cp_ubo_slot_live[index]
+                    {
+                        cached_sz == sz
+                            && weak_buf.upgrade().is_some_and(|buf| {
+                                if !buf.is_disposed() && buf.fully_contains(pa, sz) {
+                                    buf.touch_used_frame(cur_frame);
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                    } else {
+                        false
+                    };
+                    if revalidated {
+                        self.cp_ubo_slot_buf_gen[index] = cur_buf_gen;
+                        self.diag.cb_slot_hits += 1;
+                        continue;
+                    }
                 }
                 self.diag.cb_slot_sets += 1;
                 let cur_ubo_epoch = ubo_epoch.unwrap_or_else(|| {
@@ -2508,13 +2791,31 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                         cur_buf_gen,
                         cur_ubo_epoch,
                     );
-                if post_gen != cur_buf_gen {
-                    self.cp_ubo_slot_cache = [CP_UBO_SLOT_EMPTY; 8];
-                    self.cp_ubo_cache_buf_gen = post_gen;
-                    cur_buf_gen = post_gen;
-                }
+                cur_buf_gen = post_gen;
                 ubo_epoch = Some(post_ubo_epoch);
                 self.cp_ubo_slot_cache[index] = key;
+                self.cp_ubo_slot_buf_gen[index] = post_gen;
+                self.cp_ubo_slot_live[index] = if va != 0 && sz != 0 {
+                    let bounds = deps
+                        .buffer_manager
+                        .get_uniform_buffer_bounds(true, 0, index);
+                    if bounds.range.count() == 1 {
+                        let sub = bounds.range.get_sub_range(0);
+                        let pa = sub.address();
+                        if pa != PTE_UNMAPPED && sub.size() == sz {
+                            deps.buffer_cache
+                                .find_buffer_arc(pa, sz)
+                                .filter(|b| b.fully_contains(pa, sz))
+                                .map(|b| (pa, sz, Arc::downgrade(&b)))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
             } else if (self.cp_ubo_bound_mask & bit) != 0 {
                 self.cp_ubo_bound_mask &= !bit;
                 self.diag.cb_slot_sets += 1;
@@ -2533,13 +2834,11 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                         cur_buf_gen,
                         cur_ubo_epoch,
                     );
-                if post_gen != cur_buf_gen {
-                    self.cp_ubo_slot_cache = [CP_UBO_SLOT_EMPTY; 8];
-                    self.cp_ubo_cache_buf_gen = post_gen;
-                    cur_buf_gen = post_gen;
-                }
+                cur_buf_gen = post_gen;
                 ubo_epoch = Some(post_ubo_epoch);
                 self.cp_ubo_slot_cache[index] = (0, 0, cb_remap_gen);
+                self.cp_ubo_slot_buf_gen[index] = post_gen;
+                self.cp_ubo_slot_live[index] = None;
             }
         }
     }
@@ -3462,13 +3761,14 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                                     if (cur_valid_mask & (1u16 << i)) == 0 {
                                         continue;
                                     }
-                                    let (sb_va, explicit_raw_sz) = {
-                                        let s = &self.sb_snap_table[hit_set_idx][0].slots[i];
-                                        (s.sb_va, s.explicit_raw_sz)
-                                    };
+                                    let s = &mut self.sb_snap_table[hit_set_idx][0].slots[i];
                                     let slot = usize::from(sb.slot);
-                                    let slot_key =
-                                        (sb_va, u64::from(explicit_raw_sz), remap_gen, sb.flags);
+                                    let slot_key = (
+                                        s.sb_va,
+                                        u64::from(s.explicit_raw_sz),
+                                        remap_gen,
+                                        sb.flags,
+                                    );
                                     if !has_dup_slot
                                         && slot < TOTAL_CP_STORAGE_BUFFERS
                                         && self.cp_ssbo_slot_cache[slot] == slot_key
@@ -3476,19 +3776,22 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                                         self.diag.sb_slot_hits += 1;
                                         continue;
                                     }
-                                    let mut s = self.sb_snap_table[hit_set_idx][0].slots[i].clone();
-                                    if self.bind_resolved_compute_sb_slot(
+                                    let _ = Self::bind_resolved_compute_sb_slot_parts(
+                                        &mut self.cp_ssbo_cache_buf_gen,
+                                        &mut self.cp_ssbo_slot_cache,
+                                        &mut self.cp_ssbo_slot_size,
+                                        &mut self.cp_sb_noncontig,
+                                        &mut self.cp_sb_va_cache,
+                                        &mut self.diag,
                                         deps,
                                         capabilities,
                                         slot,
-                                        &mut s,
+                                        s,
                                         sb.flags,
                                         sb_alignment,
                                         remap_gen,
                                         cur_frame,
-                                    ) {
-                                        self.sb_snap_table[hit_set_idx][0].slots[i] = s;
-                                    }
+                                    );
                                 }
                                 sb_snap_handled = true;
                             }
@@ -3531,8 +3834,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                                         continue;
                                     }
                                     if in_place_way && (diff_mask & desc_bit) == 0 {
-                                        let mut s =
-                                            self.sb_snap_table[base_set_idx][0].slots[i].clone();
+                                        let s = &mut self.sb_snap_table[base_set_idx][0].slots[i];
                                         let slot_key = (
                                             s.sb_va,
                                             u64::from(s.explicit_raw_sz),
@@ -3543,36 +3845,37 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                                             && slot < TOTAL_CP_STORAGE_BUFFERS
                                             && self.cp_ssbo_slot_cache[slot] == slot_key
                                         {
-                                            self.scratch_sb_slots[i] = s;
+                                            self.scratch_sb_slots[i] = s.clone();
                                             self.diag.sb_slot_hits += 1;
                                             continue;
                                         }
-                                        if self.bind_resolved_compute_sb_slot(
+                                        let _ = Self::bind_resolved_compute_sb_slot_parts(
+                                            &mut self.cp_ssbo_cache_buf_gen,
+                                            &mut self.cp_ssbo_slot_cache,
+                                            &mut self.cp_ssbo_slot_size,
+                                            &mut self.cp_sb_noncontig,
+                                            &mut self.cp_sb_va_cache,
+                                            &mut self.diag,
                                             deps,
                                             capabilities,
                                             slot,
-                                            &mut s,
+                                            s,
                                             sb.flags,
                                             sb_alignment,
                                             remap_gen,
                                             cur_frame,
-                                        ) {
-                                            self.sb_snap_table[base_set_idx][0].slots[i] =
-                                                s.clone();
-                                        }
-                                        self.scratch_sb_slots[i] = s;
+                                        );
+                                        self.scratch_sb_slots[i] = s.clone();
                                         continue;
                                     }
                                     let cur_desc_bytes = self.scratch_sb_descs[i];
                                     if !in_place_way {
                                         if let Some(w_idx) = partial_way {
-                                            let matched_slot = {
-                                                let w = &self.sb_snap_table[base_set_idx][w_idx];
-                                                ((w.valid_mask & desc_bit) != 0
-                                                    && cur_desc_bytes == w.descs[i])
-                                                    .then(|| w.slots[i].clone())
-                                            };
-                                            if let Some(mut s) = matched_slot {
+                                            let w = &mut self.sb_snap_table[base_set_idx][w_idx];
+                                            if (w.valid_mask & desc_bit) != 0
+                                                && cur_desc_bytes == w.descs[i]
+                                            {
+                                                let s = &mut w.slots[i];
                                                 let slot_key = (
                                                     s.sb_va,
                                                     u64::from(s.explicit_raw_sz),
@@ -3583,24 +3886,27 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                                                     && slot < TOTAL_CP_STORAGE_BUFFERS
                                                     && self.cp_ssbo_slot_cache[slot] == slot_key
                                                 {
-                                                    self.scratch_sb_slots[i] = s;
+                                                    self.scratch_sb_slots[i] = s.clone();
                                                     self.diag.sb_slot_hits += 1;
                                                     continue;
                                                 }
-                                                if self.bind_resolved_compute_sb_slot(
+                                                let _ = Self::bind_resolved_compute_sb_slot_parts(
+                                                    &mut self.cp_ssbo_cache_buf_gen,
+                                                    &mut self.cp_ssbo_slot_cache,
+                                                    &mut self.cp_ssbo_slot_size,
+                                                    &mut self.cp_sb_noncontig,
+                                                    &mut self.cp_sb_va_cache,
+                                                    &mut self.diag,
                                                     deps,
                                                     capabilities,
                                                     slot,
-                                                    &mut s,
+                                                    s,
                                                     sb.flags,
                                                     sb_alignment,
                                                     remap_gen,
                                                     cur_frame,
-                                                ) {
-                                                    self.sb_snap_table[base_set_idx][w_idx].slots
-                                                        [i] = s.clone();
-                                                }
-                                                self.scratch_sb_slots[i] = s;
+                                                );
+                                                self.scratch_sb_slots[i] = s.clone();
                                                 continue;
                                             }
                                         }
@@ -3792,73 +4098,185 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                                 // mapped-size checks: a hit proves `[sb_va, sb_va + raw_sz)`
                                 // is mapped, contiguous, and backed by a live `Buffer`,
                                 // skipping both `cp_mapped_hash` and translation.
-                                if candidate_nvn_16b && sb_va != 0 && !known_noncontig {
-                                    if let Some((aligned_pa, aligned_size, _)) =
-                                        deps.buffer_manager.try_lookup_compute_sb_pool_with_frame(
-                                            deps.memory_manager,
-                                            sb_alignment,
-                                            sb_va,
-                                            raw_sz,
-                                            remap_gen,
-                                            self.cp_ssbo_cache_buf_gen,
-                                            cur_frame,
-                                        )
-                                    {
-                                        self.diag.sb_pool_hits += 1;
-                                        if frame_dump {
-                                            eprintln!(
-                                                "[cs-sb] sh={shader_gpu_va:#x} slot={} cb=({cb_slot},off={:#x}) va={sb_va:#x} raw_sz={:#x} pad={:#x} chosen={raw_sz:#x}",
-                                                sb.slot,
-                                                sb.sb_cb_offset,
-                                                sb_desc.size as u32,
-                                                sb_desc.padding as u32
-                                            );
-                                        }
-                                        deps.buffer_manager.set_compute_storage_buffer_resolved(
-                                            capabilities,
-                                            slot,
-                                            sb_va,
-                                            raw_sz,
-                                            aligned_pa,
-                                            aligned_size,
-                                            sb.flags,
-                                            remap_gen,
-                                            self.cp_ssbo_cache_buf_gen,
-                                        );
-                                        if slot < TOTAL_CP_STORAGE_BUFFERS {
-                                            self.cp_ssbo_slot_cache[slot] = slot_key;
-                                            self.cp_ssbo_slot_size[slot] = raw_sz;
-                                        }
-                                        if use_desc_scratch {
-                                            let aligned_sz_u32 = u32::try_from(aligned_size).ok();
-                                            let new_slot = SbSnapSlot {
+                                if candidate_nvn_16b && sb_va != 0 {
+                                    if !known_noncontig {
+                                        if let Some((aligned_pa, aligned_size, _)) = deps
+                                            .buffer_manager
+                                            .try_lookup_compute_sb_pool_with_frame(
+                                                deps.memory_manager,
+                                                sb_alignment,
                                                 sb_va,
-                                                chosen_size: raw_sz as u32,
-                                                explicit_raw_sz: explicit_raw_sz as u32,
-                                                resolved_pa: if aligned_sz_u32.is_some() {
-                                                    aligned_pa
-                                                } else {
-                                                    PTE_UNMAPPED
-                                                },
-                                                resolved_aligned_size: aligned_sz_u32.unwrap_or(0),
-                                                resolved_cache_gen: if aligned_sz_u32.is_some() {
-                                                    self.cp_ssbo_cache_buf_gen
-                                                } else {
-                                                    u64::MAX
-                                                },
-                                                resolved_pool_cslot: deps
-                                                    .buffer_manager
-                                                    .cp_sb_last_hit_cache_slot(),
-                                                resolved_multi: None,
-                                            };
-                                            if in_place_way {
-                                                let w = &mut self.sb_snap_table[base_set_idx][0];
-                                                w.descs[i] = self.scratch_sb_descs[i];
-                                                w.slots[i] = new_slot.clone();
+                                                raw_sz,
+                                                remap_gen,
+                                                self.cp_ssbo_cache_buf_gen,
+                                                cur_frame,
+                                            )
+                                        {
+                                            self.diag.sb_pool_hits += 1;
+                                            if frame_dump {
+                                                eprintln!(
+                                                    "[cs-sb] sh={shader_gpu_va:#x} slot={} cb=({cb_slot},off={:#x}) va={sb_va:#x} raw_sz={:#x} pad={:#x} chosen={raw_sz:#x}",
+                                                    sb.slot,
+                                                    sb.sb_cb_offset,
+                                                    sb_desc.size as u32,
+                                                    sb_desc.padding as u32
+                                                );
                                             }
-                                            self.scratch_sb_slots[i] = new_slot;
+                                            deps.buffer_manager
+                                                .set_compute_storage_buffer_resolved(
+                                                    capabilities,
+                                                    slot,
+                                                    sb_va,
+                                                    raw_sz,
+                                                    aligned_pa,
+                                                    aligned_size,
+                                                    sb.flags,
+                                                    remap_gen,
+                                                    self.cp_ssbo_cache_buf_gen,
+                                                );
+                                            if slot < TOTAL_CP_STORAGE_BUFFERS {
+                                                self.cp_ssbo_slot_cache[slot] = slot_key;
+                                                self.cp_ssbo_slot_size[slot] = raw_sz;
+                                            }
+                                            if use_desc_scratch {
+                                                let aligned_sz_u32 =
+                                                    u32::try_from(aligned_size).ok();
+                                                let new_slot = SbSnapSlot {
+                                                    sb_va,
+                                                    chosen_size: raw_sz as u32,
+                                                    explicit_raw_sz: explicit_raw_sz as u32,
+                                                    resolved_pa: if aligned_sz_u32.is_some() {
+                                                        aligned_pa
+                                                    } else {
+                                                        PTE_UNMAPPED
+                                                    },
+                                                    resolved_aligned_size: aligned_sz_u32
+                                                        .unwrap_or(0),
+                                                    resolved_cache_gen: if aligned_sz_u32.is_some()
+                                                    {
+                                                        self.cp_ssbo_cache_buf_gen
+                                                    } else {
+                                                        u64::MAX
+                                                    },
+                                                    resolved_pool_cslot: deps
+                                                        .buffer_manager
+                                                        .cp_sb_last_hit_cache_slot(),
+                                                    resolved_multi: None,
+                                                };
+                                                if in_place_way {
+                                                    let w =
+                                                        &mut self.sb_snap_table[base_set_idx][0];
+                                                    w.descs[i] = self.scratch_sb_descs[i];
+                                                    w.slots[i] = new_slot.clone();
+                                                }
+                                                self.scratch_sb_slots[i] = new_slot;
+                                            }
+                                            continue;
                                         }
-                                        continue;
+                                    }
+                                    // Probe the 512-entry resolved 16B SSBO cache
+                                    // (covers both multi-range 16B SSBOs and contiguous
+                                    // buffers evicted/conflicted out of `cp_sb_pool`).
+                                    let expected_aligned = raw_sz
+                                        .checked_add(sb_va & (sb_alignment - 1))
+                                        .and_then(|v| u32::try_from(v).ok())
+                                        .unwrap_or(0);
+                                    if let Some(cached) = lookup_cp_sb_va_cache(
+                                        &mut self.cp_sb_va_cache,
+                                        sb_va,
+                                        raw_sz,
+                                        expected_aligned,
+                                        remap_gen,
+                                        self.cp_ssbo_cache_buf_gen,
+                                    ) {
+                                        let cached_pa = cached.resolved_pa;
+                                        let cached_aligned_sz = cached.resolved_aligned_size;
+                                        let cached_cslot = cached.resolved_pool_cslot;
+                                        let cached_multi = cached.resolved_multi.clone();
+                                        let mut hit_va_cache = false;
+                                        if cached_pa != PTE_UNMAPPED && cached_aligned_sz != 0 {
+                                            let aligned_size = u64::from(cached_aligned_sz);
+                                            self.diag.sb_pool_hits += 1;
+                                            if frame_dump {
+                                                eprintln!(
+                                                    "[cs-sb] sh={shader_gpu_va:#x} slot={} cb=({cb_slot},off={:#x}) va={sb_va:#x} raw_sz={:#x} pad={:#x} chosen={raw_sz:#x}",
+                                                    sb.slot,
+                                                    sb.sb_cb_offset,
+                                                    sb_desc.size as u32,
+                                                    sb_desc.padding as u32
+                                                );
+                                            }
+                                            deps.buffer_manager.touch_compute_sb_pool_slot(
+                                                slot,
+                                                cached_cslot,
+                                                cached_pa,
+                                                aligned_size,
+                                                self.cp_ssbo_cache_buf_gen,
+                                                cur_frame,
+                                            );
+                                            deps.buffer_manager
+                                                .set_compute_storage_buffer_resolved(
+                                                    capabilities,
+                                                    slot,
+                                                    sb_va,
+                                                    raw_sz,
+                                                    cached_pa,
+                                                    aligned_size,
+                                                    sb.flags,
+                                                    remap_gen,
+                                                    self.cp_ssbo_cache_buf_gen,
+                                                );
+                                            hit_va_cache = true;
+                                        } else if let Some(ref arc_range) = cached_multi {
+                                            self.diag.sb_pool_hits += 1;
+                                            if frame_dump {
+                                                eprintln!(
+                                                    "[cs-sb] sh={shader_gpu_va:#x} slot={} cb=({cb_slot},off={:#x}) va={sb_va:#x} raw_sz={:#x} pad={:#x} chosen={raw_sz:#x}",
+                                                    sb.slot,
+                                                    sb.sb_cb_offset,
+                                                    sb_desc.size as u32,
+                                                    sb_desc.padding as u32
+                                                );
+                                            }
+                                            deps.buffer_manager
+                                                .set_compute_storage_buffer_multi_resolved(
+                                                    capabilities,
+                                                    slot,
+                                                    sb_va,
+                                                    raw_sz,
+                                                    arc_range,
+                                                    sb.flags,
+                                                    remap_gen,
+                                                    self.cp_ssbo_cache_buf_gen,
+                                                );
+                                            hit_va_cache = true;
+                                        }
+                                        if hit_va_cache {
+                                            if slot < TOTAL_CP_STORAGE_BUFFERS {
+                                                self.cp_ssbo_slot_cache[slot] = slot_key;
+                                                self.cp_ssbo_slot_size[slot] = raw_sz;
+                                            }
+                                            if use_desc_scratch {
+                                                let new_slot = SbSnapSlot {
+                                                    sb_va,
+                                                    chosen_size: raw_sz as u32,
+                                                    explicit_raw_sz: explicit_raw_sz as u32,
+                                                    resolved_pa: cached_pa,
+                                                    resolved_aligned_size: cached_aligned_sz,
+                                                    resolved_cache_gen: self.cp_ssbo_cache_buf_gen,
+                                                    resolved_pool_cslot: cached_cslot,
+                                                    resolved_multi: cached_multi,
+                                                };
+                                                if in_place_way {
+                                                    let w =
+                                                        &mut self.sb_snap_table[base_set_idx][0];
+                                                    w.descs[i] = self.scratch_sb_descs[i];
+                                                    w.slots[i] = new_slot.clone();
+                                                }
+                                                self.scratch_sb_slots[i] = new_slot;
+                                            }
+                                            continue;
+                                        }
                                     }
                                 }
                                 let is_nvn_16b_ssbo = if known_noncontig {
@@ -4034,32 +4452,52 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                                     self.cp_ssbo_slot_size = [0; TOTAL_CP_STORAGE_BUFFERS];
                                     self.cp_ssbo_cache_buf_gen = post_buf_gen;
                                 }
-                                if use_desc_scratch {
-                                    let (r_pa, r_sz, r_cslot, r_multi) = deps
+                                if use_desc_scratch || (is_nvn_16b_ssbo && sb_va != 0) {
+                                    let (r_pa, r_sz, r_cslot, mut r_multi) = deps
                                         .buffer_manager
                                         .capture_compute_sb_resolved(slot, post_buf_gen);
-                                    let new_slot = SbSnapSlot {
-                                        sb_va,
-                                        chosen_size: size as u32,
-                                        explicit_raw_sz: explicit_raw_sz as u32,
-                                        resolved_pa: r_pa,
-                                        resolved_aligned_size: r_sz,
-                                        resolved_cache_gen: if r_pa != PTE_UNMAPPED
-                                            || r_multi.is_some()
-                                        {
-                                            post_buf_gen
+                                    if is_nvn_16b_ssbo && sb_va != 0 {
+                                        let cache_multi = if use_desc_scratch {
+                                            r_multi.clone()
                                         } else {
-                                            u64::MAX
-                                        },
-                                        resolved_pool_cslot: r_cslot,
-                                        resolved_multi: r_multi,
-                                    };
-                                    if in_place_way {
-                                        let w = &mut self.sb_snap_table[base_set_idx][0];
-                                        w.descs[i] = self.scratch_sb_descs[i];
-                                        w.slots[i] = new_slot.clone();
+                                            r_multi.take()
+                                        };
+                                        insert_cp_sb_va_cache(
+                                            &mut self.cp_sb_va_cache,
+                                            sb_va,
+                                            raw_sz,
+                                            remap_gen,
+                                            r_pa,
+                                            r_sz,
+                                            post_buf_gen,
+                                            r_cslot,
+                                            cache_multi,
+                                        );
                                     }
-                                    self.scratch_sb_slots[i] = new_slot;
+                                    if use_desc_scratch {
+                                        let new_slot = SbSnapSlot {
+                                            sb_va,
+                                            chosen_size: size as u32,
+                                            explicit_raw_sz: explicit_raw_sz as u32,
+                                            resolved_pa: r_pa,
+                                            resolved_aligned_size: r_sz,
+                                            resolved_cache_gen: if r_pa != PTE_UNMAPPED
+                                                || r_multi.is_some()
+                                            {
+                                                post_buf_gen
+                                            } else {
+                                                u64::MAX
+                                            },
+                                            resolved_pool_cslot: r_cslot,
+                                            resolved_multi: r_multi,
+                                        };
+                                        if in_place_way {
+                                            let w = &mut self.sb_snap_table[base_set_idx][0];
+                                            w.descs[i] = self.scratch_sb_descs[i];
+                                            w.slots[i] = new_slot.clone();
+                                        }
+                                        self.scratch_sb_slots[i] = new_slot;
+                                    }
                                 }
                                 if is_nvn_16b_ssbo
                                     && is_multi_range
@@ -4806,7 +5244,8 @@ impl<R: Renderer + 'static> ComputeClass<R> {
         };
 
         self.cp_ubo_slot_cache = [CP_UBO_SLOT_EMPTY; 8];
-        self.cp_ubo_cache_buf_gen = u64::MAX;
+        self.cp_ubo_slot_buf_gen = [u64::MAX; 8];
+        self.cp_ubo_slot_live = [const { None }; 8];
         bind_constant_buffers(&mut self.cp_ubo_bound_mask, deps, |index| {
             qmd.constant_buffer_valid(index).then(|| {
                 let gpu_va = u64::from(qmd.constant_buffer_addr_lower(index) as u32)

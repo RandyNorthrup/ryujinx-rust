@@ -37,6 +37,9 @@ pub struct ConcurrentBitmap {
     /// monotonic epoch and low 32 bits count clears currently in flight so
     /// [`Self::summary_word`] never observes a transient `0` dip.
     clear_state: AtomicU64,
+    /// Monotonic counter incremented whenever any bit transitions from `0` to
+    /// `1`, independent of whether the one-shot watcher is currently armed.
+    dirty_gen: AtomicU64,
     watcher: OnceLock<BitmapWatcher>,
     /// Whether to call `watcher` for the next bit that is set.
     armed: AtomicBool,
@@ -75,6 +78,7 @@ impl ConcurrentBitmap {
             masks,
             summary,
             clear_state: AtomicU64::new(0),
+            dirty_gen: AtomicU64::new(0),
             watcher: OnceLock::new(),
             armed: AtomicBool::new(false),
         }
@@ -266,7 +270,10 @@ impl ConcurrentBitmap {
         let word_mask = 1_i64 << word_bit;
 
         if value {
-            self.masks[word_index].fetch_or(word_mask, Ordering::SeqCst);
+            let prev = self.masks[word_index].fetch_or(word_mask, Ordering::SeqCst);
+            if (prev & word_mask) == 0 {
+                self.dirty_gen.fetch_add(1, Ordering::SeqCst);
+            }
             let sw = word_index >> WORD_SHIFT;
             let sb = 1_u64 << (word_index & WORD_MASK);
             if (self.summary[sw].load(Ordering::SeqCst) & sb) == 0 {
@@ -295,6 +302,13 @@ impl ConcurrentBitmap {
     #[must_use]
     pub fn read_word(&self, index: usize) -> i64 {
         self.masks[index].load(Ordering::Acquire)
+    }
+
+    /// Monotonic counter incremented whenever any bit transitions `0 -> 1`.
+    #[inline]
+    #[must_use]
+    pub fn dirty_gen(&self) -> u64 {
+        self.dirty_gen.load(Ordering::Acquire)
     }
 }
 

@@ -625,6 +625,10 @@ impl BdaPageTable {
                 && self.has_seen_writes_raw
                 && cur_frame.saturating_sub(self.last_writes_raw_frame)
                     <= WRITES_RAW_HYSTERESIS_FRAMES);
+        let overlay_policy = WritesRawOverlayPolicy {
+            writes_raw,
+            hysteresis_active: effective_writes_raw,
+        };
         let tex_evict_frame_ok = cur_frame == 0
             || self.host_slabs.len() >= TEX_EVICT_EMERGENCY_SLABS
             || cur_frame.saturating_sub(self.last_tex_evict_frame) >= TEX_EVICT_MIN_FRAMES;
@@ -633,7 +637,10 @@ impl BdaPageTable {
             && self.host_slabs.len() >= TEX_EVICT_SLAB_THRESHOLD
             && tex_evict_frame_ok
             && tex_gen.wrapping_sub(self.last_tex_gen) >= self.tex_evict_interval;
-        let promote_for_write = effective_writes_raw && self.has_unoverlaid_buffers;
+        // Only an actual `writes_raw` dispatch promotes unoverlaid pure-UBO
+        // buffers; during `!writes_raw` hysteresis frames, non-pure-UBO buffers
+        // are still overlaid immediately via `overlay_policy.needs_overlay(buf)`.
+        let promote_for_write = writes_raw && self.has_unoverlaid_buffers;
         let prune_slabs = self.is_slab_prune_due(cur_frame, promote_for_write);
         #[cfg(test)]
         {
@@ -877,7 +884,7 @@ impl BdaPageTable {
                         backing_size,
                         &self.host_slabs,
                         large_bl_slice,
-                        effective_writes_raw,
+                        overlay_policy,
                         &mut self.scratch_buffers,
                     );
                     if missing_slabs.len() >= PARALLEL_SLAB_IMPORT_MIN {
@@ -945,7 +952,7 @@ impl BdaPageTable {
                         &mut self.scratch_stamped,
                         &self.overlay_queue,
                         use_zero_copy,
-                        effective_writes_raw,
+                        overlay_policy,
                         &mut table.has_unoverlaid,
                         &mut table.unoverlaid_ranges,
                         &mut table.unoverlaid_overflow,
@@ -1098,7 +1105,7 @@ impl BdaPageTable {
                         &mut self.scratch_stamped,
                         &self.overlay_queue,
                         false,
-                        effective_writes_raw,
+                        overlay_policy,
                         &mut table.has_unoverlaid,
                         &mut table.unoverlaid_ranges,
                         &mut table.unoverlaid_overflow,
@@ -1208,10 +1215,7 @@ impl BdaPageTable {
                             let Some(table) = self.l2_tables.get_mut(&l0) else {
                                 continue;
                             };
-                            if effective_writes_raw
-                                && table.has_unoverlaid
-                                && table.unoverlaid_overflow
-                            {
+                            if writes_raw && table.has_unoverlaid && table.unoverlaid_overflow {
                                 let touched = rebuild_table_overlays(
                                     renderer,
                                     buffer_cache,
@@ -1221,7 +1225,7 @@ impl BdaPageTable {
                                     &mut self.scratch_stamped,
                                     &mut self.overlay_refs,
                                     &self.overlay_queue,
-                                    effective_writes_raw,
+                                    overlay_policy,
                                 );
                                 if touched {
                                     buf_l0_touched += 1;
@@ -1239,49 +1243,63 @@ impl BdaPageTable {
                                     && table.max_pa > d_min
                                     && table.min_pa < d_max
                             });
-                            if (!effective_writes_raw || !table.has_unoverlaid) && !overlaps_deltas
-                            {
+                            if (!writes_raw || !table.has_unoverlaid) && !overlaps_deltas {
                                 continue;
                             }
-                            let (touched, skipped_clean) =
-                                if effective_writes_raw && table.has_unoverlaid {
-                                    self.scratch_combined.clear();
-                                    if overlaps_deltas {
-                                        self.scratch_combined
-                                            .extend_from_slice(&self.scratch_deltas);
-                                    }
+                            let (touched, skipped_clean) = if writes_raw && table.has_unoverlaid {
+                                self.scratch_combined.clear();
+                                if overlaps_deltas {
                                     self.scratch_combined
-                                        .extend_from_slice(&table.unoverlaid_ranges);
-                                    merge_ranges(&mut self.scratch_combined);
-                                    table.has_unoverlaid = false;
-                                    table.unoverlaid_ranges.clear();
-                                    table.unoverlaid_overflow = false;
-                                    refresh_overlay_deltas(
-                                        renderer,
-                                        buffer_cache,
-                                        table,
-                                        &self.scratch_combined,
-                                        &mut self.scratch_l2,
-                                        &mut self.scratch_buffers,
-                                        &mut self.scratch_stamped,
-                                        &mut self.overlay_refs,
-                                        &self.overlay_queue,
-                                        effective_writes_raw,
-                                    )
-                                } else {
-                                    refresh_overlay_deltas(
-                                        renderer,
-                                        buffer_cache,
-                                        table,
-                                        &self.scratch_deltas,
-                                        &mut self.scratch_l2,
-                                        &mut self.scratch_buffers,
-                                        &mut self.scratch_stamped,
-                                        &mut self.overlay_refs,
-                                        &self.overlay_queue,
-                                        effective_writes_raw,
-                                    )
-                                };
+                                        .extend_from_slice(&self.scratch_deltas);
+                                }
+                                self.scratch_combined
+                                    .extend_from_slice(&table.unoverlaid_ranges);
+                                merge_ranges(&mut self.scratch_combined);
+                                table.has_unoverlaid = false;
+                                table.unoverlaid_ranges.clear();
+                                table.unoverlaid_overflow = false;
+                                refresh_overlay_deltas(
+                                    renderer,
+                                    buffer_cache,
+                                    table,
+                                    &self.scratch_combined,
+                                    &mut self.scratch_l2,
+                                    &mut self.scratch_buffers,
+                                    &mut self.scratch_stamped,
+                                    &mut self.overlay_refs,
+                                    &self.overlay_queue,
+                                    overlay_policy,
+                                )
+                            } else {
+                                let res = refresh_overlay_deltas(
+                                    renderer,
+                                    buffer_cache,
+                                    table,
+                                    &self.scratch_deltas,
+                                    &mut self.scratch_l2,
+                                    &mut self.scratch_buffers,
+                                    &mut self.scratch_stamped,
+                                    &mut self.overlay_refs,
+                                    &self.overlay_queue,
+                                    overlay_policy,
+                                );
+                                if !res.1 && table.has_unoverlaid && !table.unoverlaid_overflow {
+                                    table.unoverlaid_ranges.retain(|&(u_start, u_end)| {
+                                        let idx = self
+                                            .scratch_deltas
+                                            .partition_point(|&(_, d_end)| d_end <= u_start);
+                                        !self.scratch_deltas.get(idx).is_some_and(
+                                            |&(d_start, d_end)| {
+                                                d_start <= u_start && d_end >= u_end
+                                            },
+                                        )
+                                    });
+                                    if table.unoverlaid_ranges.is_empty() {
+                                        table.has_unoverlaid = false;
+                                    }
+                                }
+                                res
+                            };
                             if touched {
                                 buf_l0_touched += 1;
                             }
@@ -1307,7 +1325,7 @@ impl BdaPageTable {
                                 &mut self.scratch_stamped,
                                 &mut self.overlay_refs,
                                 &self.overlay_queue,
-                                effective_writes_raw,
+                                overlay_policy,
                             );
                             if touched {
                                 buf_l0_touched += 1;
@@ -1793,6 +1811,30 @@ fn back_holes(
     backed
 }
 
+/// Raw-write overlay policy for a [`BdaPageTable::sync`] pass.
+#[derive(Clone, Copy)]
+struct WritesRawOverlayPolicy {
+    /// True only when the current dispatch itself may write raw BDA addresses.
+    writes_raw: bool,
+    /// True when `writes_raw` or inside the `WRITES_RAW_HYSTERESIS_FRAMES` window.
+    hysteresis_active: bool,
+}
+
+impl WritesRawOverlayPolicy {
+    /// Returns whether `buf` must be overlaid on this pass.
+    ///
+    /// During `!writes_raw` hysteresis frames, pure-UBO-only streaming arenas
+    /// (`Buffer::is_bound_pure_ubo_only`) stay unoverlaid on zero-copy host
+    /// slabs instead of being pulled into `BdaDirtyQueue::tracked`, while an
+    /// actual `writes_raw` dispatch still overlays every buffer.
+    #[inline]
+    fn needs_overlay(self, buf: &Buffer) -> bool {
+        let buf_writes_raw =
+            self.writes_raw || (self.hysteresis_active && !buf.is_bound_pure_ubo_only());
+        buf.needs_bda_overlay(buf_writes_raw)
+    }
+}
+
 /// Stamps `BufferCache` physical buffer BDAs for `runs` into `dst_l2` (and
 /// optionally sets `dst_mask[idx] = 1` for covered pages), marking those buffers
 /// as BDA-exposed and adding them to `stamped`, once per run.
@@ -1800,7 +1842,8 @@ fn back_holes(
 /// Leaves out buffers that do not need it as long as `dst_l2` has host slab addresses
 /// for all of their pages, and has them reported to `queue` once they do. With
 /// `only_needed`, those addresses are yet to come, and such buffers are always left out.
-/// With `writes_raw`, all buffers need it. Sets `skipped_clean` if any was left out.
+/// With `overlay_policy.writes_raw`, all buffers need it. Sets `skipped_clean` if any
+/// was left out.
 fn stamp_buffer_overlays<R: Renderer>(
     renderer: &R,
     buffer_cache: &mut BufferCache,
@@ -1811,7 +1854,7 @@ fn stamp_buffer_overlays<R: Renderer>(
     stamped: &mut Vec<Arc<Buffer>>,
     queue: &Arc<BdaOverlayQueue>,
     only_needed: bool,
-    writes_raw: bool,
+    overlay_policy: WritesRawOverlayPolicy,
     skipped_clean: &mut bool,
     unoverlaid_ranges: &mut Vec<(u64, u64)>,
     unoverlaid_overflow: &mut bool,
@@ -1831,7 +1874,7 @@ fn stamp_buffer_overlays<R: Renderer>(
             let va_start = gpu_va + (ov_pa_start - cpu_va);
             let start_l1 = ((va_start >> 12) & 0x3FFF) as usize;
             let pages = ((ov_pa_end - ov_pa_start) >> 12) as usize;
-            if !buf.needs_bda_overlay(writes_raw) {
+            if !overlay_policy.needs_overlay(&buf) {
                 let is_mapped = dst_l2[start_l1..start_l1 + pages]
                     .iter()
                     .all(|&addr| addr != 0);
@@ -1875,7 +1918,7 @@ fn rebuild_table_overlays<R: Renderer>(
     scratch_stamped: &mut Vec<Arc<Buffer>>,
     overlay_refs: &mut OverlayRefs,
     overlay_queue: &Arc<BdaOverlayQueue>,
-    writes_raw: bool,
+    overlay_policy: WritesRawOverlayPolicy,
 ) -> bool {
     let might_overlap = table.min_pa < table.max_pa
         && buffer_cache.has_physical_buffer_overlap(table.min_pa, table.max_pa - table.min_pa);
@@ -1886,7 +1929,7 @@ fn rebuild_table_overlays<R: Renderer>(
         table.hides_slabs = false;
         return false;
     }
-    if !writes_raw && table.overlaid.is_empty() && might_overlap {
+    if !overlay_policy.writes_raw && table.overlaid.is_empty() && might_overlap {
         scratch_buffers.clear();
         let mut any_needs_overlay = false;
         'check_runs: for &(va_start, cpu_va, size, _) in &table.runs {
@@ -1897,7 +1940,7 @@ fn rebuild_table_overlays<R: Renderer>(
             buffer_cache.append_physical_buffer_overlaps_into(cpu_va, size, scratch_buffers);
             let run_end_pa = cpu_va.saturating_add(size);
             for buf in &scratch_buffers[before..] {
-                if buf.needs_bda_overlay(false) {
+                if overlay_policy.needs_overlay(buf) {
                     any_needs_overlay = true;
                     break 'check_runs;
                 }
@@ -1954,7 +1997,7 @@ fn rebuild_table_overlays<R: Renderer>(
             scratch_stamped,
             overlay_queue,
             false,
-            writes_raw,
+            overlay_policy,
             &mut table.has_unoverlaid,
             &mut table.unoverlaid_ranges,
             &mut table.unoverlaid_overflow,
@@ -1984,7 +2027,7 @@ fn refresh_overlay_deltas<R: Renderer>(
     stamped: &mut Vec<Arc<Buffer>>,
     overlay_refs: &mut OverlayRefs,
     queue: &Arc<BdaOverlayQueue>,
-    writes_raw: bool,
+    overlay_policy: WritesRawOverlayPolicy,
 ) -> (bool, bool) {
     // Only the deltas inside the table's bounding box are worth looking at.
     let first = deltas.partition_point(|&(_, end)| end <= table.min_pa);
@@ -2034,11 +2077,11 @@ fn refresh_overlay_deltas<R: Renderer>(
             // this delta: if every overlapping buffer is clean (non-divergent)
             // and backed by zero-copy host slabs, register divergence watchers
             // directly without copying `scratch_l2` or scanning L2 entries.
-            if !writes_raw && !has_existing_overlay {
+            if !overlay_policy.writes_raw && !has_existing_overlay {
                 buffer_cache.find_physical_buffer_overlaps_into(pa_start, len, overlaps);
                 let mut any_needs_overlay = false;
                 for buf in &*overlaps {
-                    if buf.needs_bda_overlay(false) {
+                    if overlay_policy.needs_overlay(buf) {
                         any_needs_overlay = true;
                         break;
                     }
@@ -2088,7 +2131,7 @@ fn refresh_overlay_deltas<R: Renderer>(
                 stamped,
                 queue,
                 false,
-                writes_raw,
+                overlay_policy,
                 &mut skipped_clean,
                 &mut table.unoverlaid_ranges,
                 &mut table.unoverlaid_overflow,
@@ -2165,11 +2208,11 @@ enum SlabImportOutcome {
 }
 
 /// Collects sorted, merged PA intervals in `table` that will be overlaid by
-/// `BufferCache` in Pass 1 (`buf.needs_bda_overlay(effective_writes_raw)`).
+/// `BufferCache` in Pass 1 (`overlay_policy.needs_overlay(buf)`).
 fn collect_overlaid_pa_ranges(
     table: &L2Table,
     buffer_cache: &BufferCache,
-    effective_writes_raw: bool,
+    overlay_policy: WritesRawOverlayPolicy,
     scratch_buffers: &mut Vec<Arc<Buffer>>,
     out: &mut Vec<(u64, u64)>,
 ) {
@@ -2186,7 +2229,7 @@ fn collect_overlaid_pa_ranges(
         buffer_cache.find_physical_buffer_overlaps_into(cpu_va, size, scratch_buffers);
         let run_end_pa = cpu_va.saturating_add(size);
         for buf in scratch_buffers.drain(..) {
-            if !buf.needs_bda_overlay(effective_writes_raw) {
+            if !overlay_policy.needs_overlay(&buf) {
                 continue;
             }
             let ov_start = buf.address().max(cpu_va);
@@ -2234,7 +2277,7 @@ fn collect_missing_host_slabs(
     backing_size: usize,
     host_slabs: &HashMap<usize, (BufferHandle, u64)>,
     large_bl_slice: &[(u64, u64)],
-    effective_writes_raw: bool,
+    overlay_policy: WritesRawOverlayPolicy,
     scratch_buffers: &mut Vec<Arc<Buffer>>,
 ) -> Vec<usize> {
     let mut missing: Vec<usize> = Vec::new();
@@ -2246,7 +2289,7 @@ fn collect_missing_host_slabs(
         collect_overlaid_pa_ranges(
             table,
             buffer_cache,
-            effective_writes_raw,
+            overlay_policy,
             scratch_buffers,
             &mut overlaid_pa,
         );
@@ -4418,5 +4461,69 @@ pub(crate) mod tests {
             }
         }
         table.dispose(&renderer);
+    }
+
+    #[test]
+    fn pure_ubo_buffers_skip_writes_raw_hysteresis_until_real_raw_write_or_divergence() {
+        let mut s = Scattered::new(6, 1);
+
+        // Arm the 8-frame `writes_raw` hysteresis window on frame 1.
+        s.advance_frames(1);
+        s.sync(true);
+        assert!(!s.table.has_unoverlaid_buffers);
+
+        // On frame 2 (inside hysteresis), create a bound pure-UBO buffer and
+        // sync read-only (`writes_raw = false`): it must stay unoverlaid on its
+        // zero-copy host slab (NOT pulled into `BdaDirtyQueue::tracked`).
+        s.advance_frames(1);
+        s.cache
+            .create_buffer(PA + PAGE_SIZE, PAGE_SIZE, BufferStage::None);
+        let ubo_buf = s.buffer(1);
+        ubo_buf.mark_bound_kind(crate::memory::buffer::BOUND_KIND_UBO);
+        assert!(ubo_buf.is_bound_pure_ubo_only());
+
+        s.sync(false);
+        assert!(s.table.has_unoverlaid_buffers);
+        assert!(!ubo_buf.is_bda_exposed());
+        assert_ne!(
+            address_at(&s.table, PAGE_SIZE),
+            device_address(ubo_buf.handle())
+        );
+
+        // A second read-only sync during hysteresis must NOT promote the
+        // unoverlaid pure-UBO buffer.
+        s.sync(false);
+        assert!(s.table.has_unoverlaid_buffers);
+        assert!(!ubo_buf.is_bda_exposed());
+
+        // An actual `writes_raw = true` dispatch MUST promote and overlay it so
+        // any raw-writing shader sees coherent buffer storage.
+        s.sync(true);
+        assert!(!s.table.has_unoverlaid_buffers);
+        assert!(ubo_buf.is_bda_exposed());
+        assert_eq!(
+            address_at(&s.table, PAGE_SIZE),
+            device_address(ubo_buf.handle())
+        );
+
+        // A second pure-UBO buffer created during hysteresis stays unoverlaid
+        // on read-only syncs, then immediately overlays once it diverges on GPU.
+        s.advance_frames(1);
+        s.cache
+            .create_buffer(PA + 2 * PAGE_SIZE, PAGE_SIZE, BufferStage::None);
+        let ubo_buf2 = s.buffer(2);
+        ubo_buf2.mark_bound_kind(crate::memory::buffer::BOUND_KIND_UBO);
+        s.sync(false);
+        assert!(s.table.has_unoverlaid_buffers);
+        assert!(!ubo_buf2.is_bda_exposed());
+
+        assert!(ubo_buf2.mark_gpu_divergent());
+        s.sync(false);
+        assert!(!s.table.has_unoverlaid_buffers);
+        assert!(ubo_buf2.is_bda_exposed());
+        assert_eq!(
+            address_at(&s.table, 2 * PAGE_SIZE),
+            device_address(ubo_buf2.handle())
+        );
     }
 }
