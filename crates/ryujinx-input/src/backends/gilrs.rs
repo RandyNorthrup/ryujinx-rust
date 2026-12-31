@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
@@ -206,14 +206,28 @@ impl Gamepad for GilrsGamepad {
     }
 }
 
+/// Maximum single-command rumble duration accepted from the guest (5 s).
+const MAX_RUMBLE_DURATION_MS: u32 = 5_000;
+
+/// Compute the clamped rumble duration and whether the command requests non-zero output.
+const fn clamped_rumble_duration_ms(cmd: &RumbleCommand) -> Option<u32> {
+    if cmd.duration_ms == 0 || (cmd.low_frequency <= 0.0 && cmd.high_frequency <= 0.0) {
+        None
+    } else if cmd.duration_ms > MAX_RUMBLE_DURATION_MS {
+        Some(MAX_RUMBLE_DURATION_MS)
+    } else {
+        Some(cmd.duration_ms)
+    }
+}
+
 /// Apply one force-feedback rumble command on the gilrs owner thread.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn apply_rumble(
     gilrs: &mut gilrs::Gilrs,
-    active_effects: &mut HashMap<gilrs::GamepadId, gilrs::ff::Effect>,
+    active_effects: &mut HashMap<gilrs::GamepadId, (gilrs::ff::Effect, Instant)>,
     cmd: &RumbleCommand,
 ) {
-    use gilrs::ff::{BaseEffect, BaseEffectType, EffectBuilder, Replay, Ticks};
+    use gilrs::ff::{BaseEffect, BaseEffectType, EffectBuilder, Repeat, Replay, Ticks};
 
     let target_id = gilrs
         .gamepads()
@@ -225,21 +239,31 @@ fn apply_rumble(
         return;
     };
 
-    if cmd.duration_ms == 0 || (cmd.low_frequency <= 0.0 && cmd.high_frequency <= 0.0) {
-        if let Some(prev) = active_effects.remove(&gid) {
-            let _ = prev.stop();
-        }
-        return;
+    // Always stop any previous effect before replacing or silencing so older
+    // finite/infinite effects can never linger on the gamepad.
+    if let Some((prev, _)) = active_effects.remove(&gid) {
+        let _ = prev.stop();
     }
 
-    let dur = Ticks::from_ms(cmd.duration_ms.min(5000));
+    let Some(duration_ms) = clamped_rumble_duration_ms(cmd) else {
+        return;
+    };
+
+    let dur = Ticks::from_ms(duration_ms);
     let strong = (cmd.low_frequency * f32::from(u16::MAX)) as u16;
     let weak = (cmd.high_frequency * f32::from(u16::MAX)) as u16;
+    if strong == 0 && weak == 0 {
+        return;
+    }
     let scheduling = Replay {
         play_for: dur,
         ..Replay::default()
     };
     let mut builder = EffectBuilder::new();
+    // `EffectBuilder::new()` defaults to `Repeat::Infinitely`; clamp to the
+    // requested duration so loading screens that stop refreshing rumble do not
+    // leave the motors running forever.
+    builder.repeat(Repeat::For(dur));
     if strong > 0 {
         builder.add_effect(BaseEffect {
             kind: BaseEffectType::Strong { magnitude: strong },
@@ -256,7 +280,24 @@ fn apply_rumble(
     }
     if let Ok(effect) = builder.gamepads(&[gid]).finish(gilrs) {
         if effect.play().is_ok() {
-            active_effects.insert(gid, effect);
+            let deadline = Instant::now() + Duration::from_millis(u64::from(duration_ms));
+            active_effects.insert(gid, (effect, deadline));
+        }
+    }
+}
+
+/// Stop and drop any active rumble effects whose host deadline has elapsed.
+fn expire_finished_rumbles(
+    active_effects: &mut HashMap<gilrs::GamepadId, (gilrs::ff::Effect, Instant)>,
+    now: Instant,
+) {
+    let expired: Vec<gilrs::GamepadId> = active_effects
+        .iter()
+        .filter_map(|(&gid, (_, deadline))| (now >= *deadline).then_some(gid))
+        .collect();
+    for gid in expired {
+        if let Some((effect, _)) = active_effects.remove(&gid) {
+            let _ = effect.stop();
         }
     }
 }
@@ -280,13 +321,15 @@ fn run_owner_thread(
         }
     };
 
-    let mut active_effects: HashMap<gilrs::GamepadId, gilrs::ff::Effect> = HashMap::new();
+    let mut active_effects: HashMap<gilrs::GamepadId, (gilrs::ff::Effect, Instant)> =
+        HashMap::new();
 
     while !stop.load(Ordering::Acquire) {
         while gilrs.next_event().is_some() {} // drain the event queue (updates state)
         while let Ok(cmd) = rumble_rx.try_recv() {
             apply_rumble(&mut gilrs, &mut active_effects, &cmd);
         }
+        expire_finished_rumbles(&mut active_effects, Instant::now());
         let trigger_threshold = state.lock().trigger_threshold;
         let mut cached = Vec::new();
         for (id, gamepad) in gilrs.gamepads() {
@@ -303,6 +346,10 @@ fn run_owner_thread(
         }
         state.lock().gamepads = cached;
         std::thread::sleep(POLL_INTERVAL);
+    }
+
+    for (_, (effect, _)) in active_effects.drain() {
+        let _ = effect.stop();
     }
 }
 
@@ -358,7 +405,9 @@ fn snapshot_of(gamepad: &gilrs::Gamepad<'_>, trigger_threshold: f32) -> GamepadS
 
 #[cfg(test)]
 mod tests {
-    use super::GilrsGamepadDriver;
+    use super::{
+        GilrsGamepadDriver, MAX_RUMBLE_DURATION_MS, RumbleCommand, clamped_rumble_duration_ms,
+    };
     use crate::driver::GamepadDriver;
 
     #[test]
@@ -370,5 +419,22 @@ mod tests {
             assert_eq!(driver.driver_name(), "gilrs");
             let _ = driver.gamepad_ids();
         }
+    }
+
+    #[test]
+    fn rumble_duration_stops_on_zero_and_clamps_upper_bound() {
+        let cmd = |low, high, ms| RumbleCommand {
+            gamepad_id: "0".to_owned(),
+            low_frequency: low,
+            high_frequency: high,
+            duration_ms: ms,
+        };
+        assert_eq!(clamped_rumble_duration_ms(&cmd(0.5, 0.5, 0)), None);
+        assert_eq!(clamped_rumble_duration_ms(&cmd(0.0, 0.0, 50)), None);
+        assert_eq!(clamped_rumble_duration_ms(&cmd(0.5, 0.0, 50)), Some(50));
+        assert_eq!(
+            clamped_rumble_duration_ms(&cmd(0.0, 1.0, 30_000)),
+            Some(MAX_RUMBLE_DURATION_MS)
+        );
     }
 }

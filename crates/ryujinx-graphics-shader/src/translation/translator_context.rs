@@ -279,6 +279,14 @@ impl TranslatorContext {
             true,
         );
 
+        if resource_manager.gp_passthrough_emulated_viewport_mask {
+            let user_vecs = (self.program.attribute_usage.passthrough_attributes
+                | self.program.attribute_usage.used_output_attributes)
+                .count_ones();
+            self.definitions
+                .expand_gp_passthrough_viewport_mask_vertices(user_vecs);
+        }
+
         self.translate_inner(
             code,
             &mut resource_manager,

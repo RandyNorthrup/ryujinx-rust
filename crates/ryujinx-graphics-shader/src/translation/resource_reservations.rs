@@ -300,7 +300,7 @@ fn fill_io_offset_map(
         && gpu_accessor.query_host_supports_viewport_index_vertex_tessellation()
     {
         offsets.insert(
-            IoDefinition::simple(storage_kind, IoVariable::VertexIndex),
+            IoDefinition::simple(storage_kind, IoVariable::ViewportIndex),
             offset,
         );
         offset += 1;

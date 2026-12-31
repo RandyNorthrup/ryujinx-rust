@@ -1610,6 +1610,117 @@ const fn compact_vol_gen(volatile_gen: u64) -> (u32, u32) {
     (epoch, low)
 }
 
+/// Capacity of [`SlotBloomRing`] (power of two).
+const SLOT_BLOOM_RING_LEN: usize = 64;
+
+const _: () = assert!(SLOT_BLOOM_RING_LEN.is_power_of_two());
+
+/// Compact 64-entry `(mod_seq, slot_bucket_mask)` ring recording which
+/// texture-pool slot buckets (`1u64 << (slot_id & 63)`) mutated at each
+/// `modified_sequence_number()` advance.
+///
+/// Enables O(1) bloom-filtered invalidation in `L15TexCache` and
+/// `SettledStageCache` when a single transient TIC slot mutates, while bulk
+/// invalidations record `u64::MAX` and ring overflow degrades conservatively
+/// to `None`.
+struct SlotBloomRing {
+    entries: [(i32, u64); SLOT_BLOOM_RING_LEN],
+    head: u8,
+    len: u8,
+    base_seq: i32,
+    latest_seq: i32,
+}
+
+impl SlotBloomRing {
+    #[inline]
+    const fn new(initial_seq: i32) -> Self {
+        Self {
+            entries: [(0, 0); SLOT_BLOOM_RING_LEN],
+            head: 0,
+            len: 0,
+            base_seq: initial_seq,
+            latest_seq: initial_seq,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, new_seq: i32, mask: u64) {
+        let eff_mask = if mask == 0 { u64::MAX } else { mask };
+        if new_seq < self.latest_seq {
+            // Sequence wrapped around; drop history so older queries return None.
+            self.head = 0;
+            self.len = 0;
+            self.base_seq = new_seq;
+            self.latest_seq = new_seq;
+            return;
+        }
+        if new_seq == self.latest_seq {
+            if self.len > 0 {
+                let last_idx = (usize::from(self.head) + usize::from(self.len) - 1)
+                    & (SLOT_BLOOM_RING_LEN - 1);
+                self.entries[last_idx].1 |= eff_mask;
+            }
+            return;
+        }
+        if usize::from(self.len) == SLOT_BLOOM_RING_LEN {
+            let head_idx = usize::from(self.head);
+            self.base_seq = self.entries[head_idx].0;
+            self.entries[head_idx] = (new_seq, eff_mask);
+            self.head = ((head_idx + 1) & (SLOT_BLOOM_RING_LEN - 1)) as u8;
+        } else {
+            let idx = (usize::from(self.head) + usize::from(self.len)) & (SLOT_BLOOM_RING_LEN - 1);
+            self.entries[idx] = (new_seq, eff_mask);
+            self.len += 1;
+        }
+        self.latest_seq = new_seq;
+    }
+
+    #[inline]
+    fn push_bulk(&mut self, new_seq: i32) {
+        self.push(new_seq, u64::MAX);
+    }
+
+    #[inline]
+    const fn reset_bulk(&mut self, seq: i32) {
+        self.head = 0;
+        self.len = 0;
+        self.base_seq = seq;
+        self.latest_seq = seq;
+    }
+
+    #[inline]
+    fn bloom_since(&self, old_seq: i32, cur_seq: i32) -> Option<u64> {
+        if old_seq == cur_seq {
+            return Some(0);
+        }
+        if old_seq == i32::MIN
+            || cur_seq < old_seq
+            || old_seq < self.base_seq
+            || cur_seq > self.latest_seq
+        {
+            return None;
+        }
+        let head = usize::from(self.head);
+        let mut bloom = 0u64;
+        let mut i = usize::from(self.len);
+        while i > 0 {
+            i -= 1;
+            let (seq, mask) = self.entries[(head + i) & (SLOT_BLOOM_RING_LEN - 1)];
+            if seq > cur_seq {
+                continue;
+            }
+            if seq <= old_seq {
+                break;
+            }
+            bloom |= mask;
+            if bloom == u64::MAX {
+                return Some(u64::MAX);
+            }
+        }
+        Some(bloom)
+    }
+}
+
 /// Maps guest texture-descriptor IDs to cached host textures, backed by the
 /// generic [`Pool`] (descriptor storage + write tracking). Corresponds to C#
 /// `TexturePool` (the cache-integrated half).
@@ -1672,6 +1783,9 @@ pub struct TexturePool<R: Renderer> {
     /// O(changed) instead of rescanning all 3,500+ textures across 6-10 descriptor
     /// arrays.
     direct_deltas: SlotDeltas,
+    /// Compact 64-entry `(mod_seq, slot_bucket_mask)` ring for bloom-filtered
+    /// `L15TexCache` and `SettledStageCache` invalidation.
+    slot_bloom: SlotBloomRing,
     /// Reused by [`Self::sync_with_cache`] for the textures that left their slot.
     sync_removed: Vec<(i32, Arc<Texture<R>>)>,
     /// Reused by [`Self::sync_with_cache`] for the removed textures that the
@@ -1802,6 +1916,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
             direct_dirty_any: false,
             direct_dirty_full_rebuild: true,
             direct_deltas: SlotDeltas::new(i32::MAX),
+            slot_bloom: SlotBloomRing::new(0),
             sync_removed: Vec::new(),
             sync_lift_batch: Vec::new(),
             direct_chunk_buf: Vec::new(),
@@ -2566,6 +2681,8 @@ impl<R: Renderer + 'static> TexturePool<R> {
                     *last_f = self.pool.context().frame_number() as u32;
                 }
                 self.pool.bump_modified_sequence();
+                self.slot_bloom
+                    .push(self.pool.modified_sequence_number(), 1u64 << (idx & 63));
             }
             did_change
         };
@@ -2801,6 +2918,20 @@ impl<R: Renderer + 'static> TexturePool<R> {
         self.pool.modified_sequence_number()
     }
 
+    /// Computes the 64-bit slot-bucket bloom mask (`1u64 << (slot_id & 63)`)
+    /// of all texture-pool slots mutated while `modified_sequence_number()`
+    /// advanced from `old_seq` to `cur_seq`.
+    ///
+    /// Returns `Some(0)` when `old_seq == cur_seq`, `Some(mask)` when all
+    /// sequence advances since `old_seq` fit within the 64-entry ring
+    /// (`Some(u64::MAX)` on bulk/whole-pool invalidations), or `None` when
+    /// `old_seq` predates the ring window (overflow or wrap-around).
+    #[inline]
+    #[must_use]
+    pub fn slot_bucket_bloom_since(&self, old_seq: i32, cur_seq: i32) -> Option<u64> {
+        self.slot_bloom.bloom_since(old_seq, cur_seq)
+    }
+
     /// Drain any cross-thread unmap/remap or overlap slot invalidations queued
     /// against this pool (mirrors C# `TexturePool.ProcessDereferenceQueue`).
     #[cold]
@@ -2822,6 +2953,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
         }
         let ids = self.invalidator.take_pending_disposed();
         let mut any_changed = false;
+        let mut changed_mask = 0u64;
         for id in ids {
             if !self.pool.is_valid_id(id) {
                 continue;
@@ -2845,11 +2977,14 @@ impl<R: Renderer + 'static> TexturePool<R> {
             }
             if slot_changed {
                 self.note_direct_dirty_slot(idx);
+                changed_mask |= 1u64 << (idx & 63);
                 any_changed = true;
             }
         }
         if any_changed {
             self.pool.bump_modified_sequence();
+            self.slot_bloom
+                .push(self.pool.modified_sequence_number(), changed_mask);
         }
     }
 
@@ -2860,16 +2995,24 @@ impl<R: Renderer + 'static> TexturePool<R> {
         let ids = self.invalidator.take_pending();
         let pool_addr = self.pool.address();
         let mut any_changed = false;
+        let mut changed_mask = 0u64;
         for id in ids {
             if !self.pool.is_valid_id(id) {
                 continue;
             }
             let idx = id as usize;
+            let word = idx >> 6;
+            let was_invalid =
+                word < self.invalid_map.len() && ((self.invalid_map[word] >> (idx & 63)) & 1) != 0;
             Self::clear_invalid_slot(&mut self.invalid_map, idx);
+            if was_invalid {
+                changed_mask |= 1u64 << (idx & 63);
+            }
             self.clear_page_hash(idx);
             if let Some(old) = self.pool.items_mut()[idx].take() {
                 self.slot_meta[idx] = PoolSlotHotMeta::RESET;
                 self.bump_slot_version(idx);
+                changed_mask |= 1u64 << (idx & 63);
                 any_changed = true;
                 TP_DROP_FORCED_CNT.fetch_add(1, AtomicOrdering::Relaxed);
                 self.note_direct_dirty_slot(idx);
@@ -2880,6 +3023,8 @@ impl<R: Renderer + 'static> TexturePool<R> {
         }
         if any_changed {
             self.pool.bump_modified_sequence();
+            self.slot_bloom
+                .push(self.pool.modified_sequence_number(), changed_mask);
         }
         disposed
     }
@@ -2903,6 +3048,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
         ids.dedup();
         let pool_addr = self.pool.address();
         let mut any_changed = false;
+        let mut changed_mask = 0u64;
         for id in ids {
             if !self.pool.is_valid_id(id) {
                 continue;
@@ -2921,6 +3067,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
             self.bump_slot_version(idx);
             Self::clear_invalid_slot(&mut self.invalid_map, idx);
             self.note_direct_dirty_slot(idx);
+            changed_mask |= 1u64 << (idx & 63);
             any_changed = true;
             if !tex.is_disposed() && tex.decrement_pool_reference(pool_addr, id) {
                 cache.remove_texture_from_cache(&tex);
@@ -2928,6 +3075,8 @@ impl<R: Renderer + 'static> TexturePool<R> {
         }
         if any_changed {
             self.pool.bump_modified_sequence();
+            self.slot_bloom
+                .push(self.pool.modified_sequence_number(), changed_mask);
         }
         any_changed
     }
@@ -3096,6 +3245,8 @@ impl<R: Renderer + 'static> TexturePool<R> {
             std::cell::RefCell::new(std::mem::take(&mut self.volatile_hasty_demotions));
         let precise_hit_pages: std::cell::RefCell<Vec<usize>> = std::cell::RefCell::new(Vec::new());
         let newly_volatile_promoted = std::cell::Cell::new(false);
+        let mod_seq_before = self.pool.modified_sequence_number();
+        let changed_slot_bloom = std::cell::Cell::new(0u64);
         let full_swept = self.pool.synchronize_memory_checked_with_volatile_range(
             volatile_gen,
             include_volatile,
@@ -3151,6 +3302,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
                     &mut direct_dirty_summary.borrow_mut(),
                     &direct_dirty_any,
                     direct_dirty_full_rebuild,
+                    &changed_slot_bloom,
                     Some((
                         &mut volatile_unchanged_sweeps.borrow_mut(),
                         &mut volatile_last_changed_frame.borrow_mut(),
@@ -3159,6 +3311,11 @@ impl<R: Renderer + 'static> TexturePool<R> {
                 )
             },
         );
+        let mod_seq_after = self.pool.modified_sequence_number();
+        if mod_seq_after != mod_seq_before {
+            self.slot_bloom
+                .push(mod_seq_after, changed_slot_bloom.get());
+        }
         self.invalid_map = invalid_map.into_inner();
         self.page_hashes = page_hashes.into_inner();
         self.full_page_hashes = full_page_hashes.into_inner();
@@ -3280,6 +3437,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
                     let pool_addr = self.pool.address();
                     let pool_end = pool_addr + self.pool.size();
                     let post_dirty_any = std::cell::Cell::new(self.direct_dirty_any);
+                    let post_changed_slot_bloom = std::cell::Cell::new(0u64);
                     let mut any_post_changed = false;
                     let mut run_addr = 0u64;
                     let mut run_size = 0u64;
@@ -3307,6 +3465,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
                                         &mut self.direct_dirty_summary,
                                         &post_dirty_any,
                                         self.direct_dirty_full_rebuild,
+                                        &post_changed_slot_bloom,
                                         None,
                                     );
                                 }
@@ -3332,12 +3491,17 @@ impl<R: Renderer + 'static> TexturePool<R> {
                             &mut self.direct_dirty_summary,
                             &post_dirty_any,
                             self.direct_dirty_full_rebuild,
+                            &post_changed_slot_bloom,
                             None,
                         );
                     }
                     self.direct_dirty_any = post_dirty_any.get();
                     if any_post_changed {
                         self.pool.bump_modified_sequence();
+                        self.slot_bloom.push(
+                            self.pool.modified_sequence_number(),
+                            post_changed_slot_bloom.get(),
+                        );
                     }
                     self.pool.finish_demote_volatile_pages(&demoted);
                     let demoted_stamp = if cur_frame_u32 == VOLATILE_FRAME_NONE {
@@ -3507,10 +3671,14 @@ impl<R: Renderer + 'static> TexturePool<R> {
         self.partially_mapped_slots = keep;
 
         if remap_changed {
+            let mut changed_mask = 0u64;
             for idx in changed_slots {
                 self.note_direct_dirty_slot(idx);
+                changed_mask |= 1u64 << (idx & 63);
             }
             self.pool.bump_modified_sequence();
+            self.slot_bloom
+                .push(self.pool.modified_sequence_number(), changed_mask);
             any_changed = true;
         }
         any_changed
@@ -4471,6 +4639,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
             if self.direct_populated_seq == cur_seq {
                 self.pool.bump_modified_sequence();
                 cur_seq = self.pool.modified_sequence_number();
+                self.slot_bloom.push_bulk(cur_seq);
             }
             let scan_limit = self.direct_populated_limit;
             let word_limit = scan_limit.div_ceil(64).min(self.direct_dirty_bitmap.len());
@@ -4647,6 +4816,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
         if self.direct_populated_seq == cur_seq && self.direct_populated_inv_gen != cur_inv_gen {
             self.pool.bump_modified_sequence();
             cur_seq = self.pool.modified_sequence_number();
+            self.slot_bloom.push_bulk(cur_seq);
         }
 
         let scan_limit = limit.max(self.direct_populated_limit);
@@ -4854,6 +5024,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
         direct_dirty_summary: &mut [u64],
         direct_dirty_any: &std::cell::Cell<bool>,
         direct_dirty_full_rebuild: bool,
+        changed_slot_bloom: &std::cell::Cell<u64>,
         mut volatile_sweep_state: Option<(&mut [u8], &mut [u32], u32)>,
     ) -> bool {
         const CHUNK_BYTES: usize = 4096;
@@ -4870,6 +5041,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
         let mut any_changed = false;
         let mut note_changed = |id: usize, mark_direct_dirty: bool| {
             any_changed = true;
+            changed_slot_bloom.set(changed_slot_bloom.get() | (1u64 << (id & 63)));
             if mark_direct_dirty && !direct_dirty_full_rebuild {
                 let word = id >> 6;
                 if let Some(bits) = direct_dirty_bitmap.get_mut(word) {
@@ -4935,6 +5107,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
                 return;
             }
             Self::clear_invalid_slot(invalid_map, id);
+            changed_slot_bloom.set(changed_slot_bloom.get() | (1u64 << (id & 63)));
             if direct_wanted_targets_mask == 0 {
                 if host_target == Target::TextureBuffer {
                     return;
@@ -5493,6 +5666,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
         self.clear_direct_dirty_all();
         self.direct_dirty_full_rebuild = true;
         self.direct_deltas.reset(i32::MAX);
+        self.slot_bloom.reset_bulk(i32::MAX);
         self.recent_descriptors.clear();
         self.slot_meta.fill(PoolSlotHotMeta::RESET);
         self.slot_versions.fill(0);
@@ -8552,6 +8726,7 @@ mod tests {
         pm.write_untracked(POOL + 3 * 0x20, &encode(desc_2d(VA_BASE + 0x1_8000)));
         let mut removed = Vec::new();
         let dirty_any = std::cell::Cell::new(false);
+        let changed_slot_bloom = std::cell::Cell::new(0u64);
         let changed = super::TexturePool::invalidate_range_impl(
             &mut pool.pool,
             &mut pool.invalid_map,
@@ -8568,9 +8743,11 @@ mod tests {
             &mut pool.direct_dirty_summary,
             &dirty_any,
             false,
+            &changed_slot_bloom,
             None,
         );
         assert!(changed);
+        assert_eq!(changed_slot_bloom.get(), 1u64 << 3);
         assert!(
             pool.volatile_shadows.has_page(0),
             "partial-range 32B shadow diff must preserve volatile_shadows page"
@@ -8684,5 +8861,101 @@ mod tests {
         assert!(!pool.is_invalid_slot(5));
         let after = pool.scan_populated_direct_ref(256, mask_2d, &mm, &mut cache);
         assert_eq!(after.iter().map(|(s, _)| *s).collect::<Vec<_>>(), [5]);
+    }
+
+    #[test]
+    fn wave_21_65_slot_bucket_bloom_ring_selective_bulk_and_overflow() {
+        use crate::gpu_context::tests::make_test_gpu_context;
+        use crate::image::texture_cache::TextureCache;
+        use crate::memory::physical_memory::tests::make_test_physical_memory;
+        use crate::memory::{MemoryManager, PteKind};
+        use std::sync::Arc;
+
+        const POOL: u64 = 0x1000;
+        const VA_BASE: u64 = 0x2000_0000;
+        let ctx = Arc::new(make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x8_0000));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&pm)));
+        mm.map(0x1_0000, VA_BASE, 0x4_0000, PteKind::Pitch);
+
+        let desc_2d = |va: u64| TextureDescriptor {
+            word0: 0x08 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16),
+            word1: va as u32,
+            word2: ((va >> 32) as u32) | (3 << 21),
+            word4: 7 | (1 << 23),
+            word5: 7,
+            ..make_descriptor()
+        };
+        let write_slot = |slot: u64, d: TextureDescriptor| {
+            let words = super::descriptor_words(&d);
+            pm.write(POOL + slot * 0x20, &words.map(u64::to_le_bytes).concat());
+            ctx.advance_sequence();
+        };
+
+        let mut pool = super::TexturePool::new(Arc::clone(&ctx), Arc::clone(&pm), POOL, 255);
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+
+        let seq0 = pool.modified_sequence_number();
+        assert_eq!(pool.slot_bucket_bloom_since(seq0, seq0), Some(0));
+        assert_eq!(pool.slot_bucket_bloom_since(i32::MIN, seq0), None);
+
+        // Populate slots 5 (bucket 5) and 70 (bucket 6), then mutate them one at a time.
+        write_slot(5, desc_2d(VA_BASE));
+        let seq1 = pool.check_modified(&mut cache);
+        assert!(seq1 > seq0);
+        let _ = pool.get(5, &mm, &mut cache).expect("slot 5");
+        assert_eq!(pool.slot_bucket_bloom_since(seq0, seq1), Some(1u64 << 5));
+        assert_eq!(pool.slot_bucket_bloom_since(seq1, seq1), Some(0));
+
+        write_slot(70, desc_2d(VA_BASE + 0x4000));
+        let seq2 = pool.check_modified(&mut cache);
+        assert!(seq2 > seq1);
+        let _ = pool.get(70, &mm, &mut cache).expect("slot 70");
+        assert_eq!(
+            pool.slot_bucket_bloom_since(seq1, seq2),
+            Some(1u64 << (70 % 64))
+        );
+        assert_eq!(
+            pool.slot_bucket_bloom_since(seq0, seq2),
+            Some((1u64 << 5) | (1u64 << (70 % 64)))
+        );
+
+        // Bulk invalidation must push `u64::MAX` into the ring so no stale slot slips through.
+        pool.pool.bump_modified_sequence();
+        let seq_bulk = pool.modified_sequence_number();
+        pool.slot_bloom.push_bulk(seq_bulk);
+        assert_eq!(pool.slot_bucket_bloom_since(seq2, seq_bulk), Some(u64::MAX));
+        assert_eq!(pool.slot_bucket_bloom_since(seq0, seq_bulk), Some(u64::MAX));
+        assert_eq!(pool.slot_bucket_bloom_since(seq_bulk, seq_bulk), Some(0));
+
+        // 64-entry ring retains the latest 64 advances and returns `None` on overflow.
+        let mut seqs = Vec::with_capacity(super::SLOT_BLOOM_RING_LEN + 2);
+        seqs.push(seq_bulk);
+        for i in 0..=super::SLOT_BLOOM_RING_LEN {
+            let slot = (i & 63) as u64;
+            pool.pool.bump_modified_sequence();
+            let s = pool.modified_sequence_number();
+            pool.slot_bloom.push(s, 1u64 << slot);
+            seqs.push(s);
+        }
+        let newest = *seqs.last().expect("newest seq");
+        assert_eq!(
+            pool.slot_bucket_bloom_since(seq_bulk, newest),
+            None,
+            "evicted old_seq beyond 64-entry ring must return None"
+        );
+        // `seqs[1]` is the exact sequence evicted on push #65; all 64 advances
+        // after `seqs[1]` remain in the ring.
+        assert_eq!(
+            pool.slot_bucket_bloom_since(seqs[1], newest),
+            Some(u64::MAX),
+            "64 most recent advances covering buckets 0..64 must union cleanly"
+        );
+        // Single latest advance isolates only bucket 0 (`64 & 63 == 0`).
+        assert_eq!(
+            pool.slot_bucket_bloom_since(seqs[super::SLOT_BLOOM_RING_LEN], newest),
+            Some(1u64 << (super::SLOT_BLOOM_RING_LEN & 63))
+        );
     }
 }

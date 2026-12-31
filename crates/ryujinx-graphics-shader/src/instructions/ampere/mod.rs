@@ -290,7 +290,22 @@ fn lookup_alu(op9: u16) -> Option<AmpereEntry> {
 }
 
 fn lookup(opcode: u16) -> Option<AmpereEntry> {
-    lookup_exact(opcode).or_else(|| lookup_alu(opcode & 0x1ff))
+    lookup_exact(opcode).or_else(|| {
+        let form = (opcode >> 9) & 7;
+        let entry = lookup_alu(opcode & 0x1ff)?;
+        let valid = if entry.uniform_guard {
+            matches!(form, 1 | 2 | 4)
+        } else {
+            form != 0
+        };
+        valid.then_some(entry)
+    })
+}
+
+/// Returns `true` if `opcode` decodes to a known Ampere instruction.
+#[must_use]
+pub(crate) fn is_valid_opcode(opcode: u16) -> bool {
+    lookup(opcode).is_some()
 }
 
 /// Decodes one 128-bit Ampere instruction into an [`InstOp`].
@@ -985,5 +1000,43 @@ mod tests {
         let entry = lookup_exact(0x95c).expect("0x95c must decode cleanly");
         assert_eq!(entry.name, InstName::Nop);
         assert!(!entry.writes_rd);
+    }
+
+    #[test]
+    fn ampere_alu_lookup_validates_form_and_rejects_0x68c() {
+        // `0x68c` has form 3 (`(0x68c >> 9) & 7 == 3`) and op9 `0x08c` (`UISETP`),
+        // which is invalid for uniform ALU (only forms 1, 2, 4 exist) and must
+        // not falsely alias onto `a_isetp`.
+        assert!(lookup(0x68c).is_none());
+        assert!(!is_valid_opcode(0x68c));
+        assert_eq!(get_op(0, 0x68c, 0).name, InstName::Invalid);
+
+        // Form 0 is never valid for either uniform or regular ALU ops.
+        assert!(lookup(0x08c).is_none());
+        assert!(lookup(0x00c).is_none());
+        assert!(lookup(0x010).is_none());
+
+        // Uniform ALU (`0x08c` `UISETP`) allows only forms 1, 2, 4.
+        for valid_form in [1u16, 2, 4] {
+            let opcode = (valid_form << 9) | 0x08c;
+            let entry = lookup(opcode).expect("valid uniform ALU form");
+            assert_eq!(entry.name, InstName::Isetp);
+            assert!(entry.uniform_guard);
+        }
+        for invalid_form in [0u16, 3, 5, 6, 7] {
+            let opcode = (invalid_form << 9) | 0x08c;
+            assert!(
+                lookup(opcode).is_none(),
+                "uniform ALU form {invalid_form} (0x{opcode:03x}) must be rejected"
+            );
+        }
+
+        // Non-uniform ALU (`0x00c` `ISETP`) allows forms 1..=7.
+        for valid_form in 1u16..=7 {
+            let opcode = (valid_form << 9) | 0x00c;
+            let entry = lookup(opcode).expect("valid non-uniform ALU form");
+            assert_eq!(entry.name, InstName::Isetp);
+            assert!(!entry.uniform_guard);
+        }
     }
 }

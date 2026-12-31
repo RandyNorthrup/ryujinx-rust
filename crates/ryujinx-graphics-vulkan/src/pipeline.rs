@@ -428,11 +428,16 @@ impl Eq for InlineTextureEntry {}
 /// Windows `igvk64.dll` inside `vkUpdateDescriptorSets` when its surface-state
 /// lookup returns slot `-1`.
 #[inline]
-const fn sampled_descriptor_layout(layout: vk::ImageLayout) -> vk::ImageLayout {
+const fn sampled_descriptor_layout(
+    layout: vk::ImageLayout,
+    aspect: vk::ImageAspectFlags,
+) -> vk::ImageLayout {
+    let is_depth_stencil = (aspect.as_raw()
+        & (vk::ImageAspectFlags::DEPTH.as_raw() | vk::ImageAspectFlags::STENCIL.as_raw()))
+        != 0;
     match layout {
-        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-        | vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
-        | vk::ImageLayout::GENERAL => layout,
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL | vk::ImageLayout::GENERAL => layout,
+        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL if is_depth_stencil => layout,
         _ => vk::ImageLayout::GENERAL,
     }
 }
@@ -451,7 +456,7 @@ impl InlineTextureEntry {
             .layout
             .as_ref()
             .map_or(vk::ImageLayout::GENERAL, |cell| cell.get());
-        let layout = sampled_descriptor_layout(raw);
+        let layout = sampled_descriptor_layout(raw, self.aspect);
         self.cached_layout.set((layout_gen, layout));
         layout
     }
@@ -2983,6 +2988,10 @@ struct ResolvedBindings {
     ubo_buckets: (u64, u64),
     ssbo_valid: bool,
     ssbo_has_mirror: bool,
+    /// Bitmask of SSBO bindings (`0..128`) currently bound to a staging mirror.
+    ssbo_mirrored_mask: u128,
+    /// True if any SSBO binding `>= 128` is currently bound to a staging mirror.
+    ssbo_mirrored_overflow: bool,
     fast_ssbo_gen: u64,
     fast_ssbo_mirror_gen: u64,
     /// `LayoutUsage::storage_buffers` the SSBO group was resolved for.
@@ -3152,6 +3161,39 @@ impl ResolvedBindings {
         }
     }
 
+    /// Returns whether any `STORAGE_BUFFER` binding referenced by `specs` is
+    /// currently backed by a transient staging mirror (making the resulting
+    /// Set 1 descriptor set unsafe to cache persistently across frames).
+    #[inline]
+    fn set1_uses_mirrored_ssbo(&self, specs: &[crate::pipeline_cache::BindingSpec]) -> bool {
+        if !self.ssbo_has_mirror {
+            return false;
+        }
+        let mask = self.ssbo_mirrored_mask;
+        let overflow = self.ssbo_mirrored_overflow;
+        if mask == 0 && !overflow {
+            return false;
+        }
+        specs.iter().any(|spec| {
+            if spec.descriptor_type() != vk::DescriptorType::STORAGE_BUFFER {
+                return false;
+            }
+            let start = spec.binding;
+            if start >= 128 {
+                return overflow;
+            }
+            let count = spec.count.max(1);
+            let avail = 128 - start;
+            let in_range = count.min(avail);
+            let range_mask = if in_range == 128 {
+                u128::MAX
+            } else {
+                ((1u128 << in_range) - 1) << start
+            };
+            (mask & range_mask) != 0 || (overflow && count > avail)
+        })
+    }
+
     fn invalidate_groups(&mut self) {
         self.ubo_valid = false;
         self.mark_ubo_dirty_all();
@@ -3165,6 +3207,8 @@ impl ResolvedBindings {
         self.ubo_mirrored_mask = 0;
         self.ubo_mirrored_overflow = false;
         self.ssbo_has_mirror = false;
+        self.ssbo_mirrored_mask = 0;
+        self.ssbo_mirrored_overflow = false;
         self.texel_has_mirror = false;
         if !self.mirrored_texels.is_empty() {
             self.mirrored_texels.clear();
@@ -7486,6 +7530,7 @@ impl VulkanPipelineCore {
         let mut stale_unused = changed & !usage & resolved.fast_ssbo_usage;
         if stale_unused != 0 {
             resolved.fast_ssbo_usage &= !stale_unused;
+            resolved.ssbo_mirrored_mask &= !stale_unused;
             while stale_unused != 0 {
                 let binding = stale_unused.trailing_zeros();
                 stale_unused &= stale_unused - 1;
@@ -7505,12 +7550,12 @@ impl VulkanPipelineCore {
         let mut to_resolve = (changed & usage) | missing;
         let mut buckets = 0u64;
         let mut has_sparse = false;
-        let mut has_mirror = false;
         let mut updated = false;
         while to_resolve != 0 {
             let binding = to_resolve.trailing_zeros();
             to_resolve &= to_resolve - 1;
-            let was_missing = (missing & (1u128 << binding)) != 0;
+            let bit = 1u128 << binding;
+            let was_missing = (missing & bit) != 0;
             let previous = resolved.ssbos.get(&binding).copied();
             let Some(range) = state.storage_buffers.get(&binding) else {
                 resolved.ssbos.remove(&binding);
@@ -7524,6 +7569,7 @@ impl VulkanPipelineCore {
                     &mut resolved.ssbo_written_bindings,
                     binding,
                 );
+                resolved.ssbo_mirrored_mask &= !bit;
                 updated |= previous.is_some() || was_missing;
                 continue;
             };
@@ -7562,9 +7608,13 @@ impl VulkanPipelineCore {
                             binding,
                         );
                     }
+                    if mirrored {
+                        resolved.ssbo_mirrored_mask |= bit;
+                    } else {
+                        resolved.ssbo_mirrored_mask &= !bit;
+                    }
                     buckets |= VulkanDevice::mirror_bucket_bit(range.handle);
                     has_sparse |= sparse;
-                    has_mirror |= mirrored;
                     // The size the guest declares does not show in the descriptor.
                     updated |= resolved.ssbos.get(&binding).copied() != previous;
                 }
@@ -7580,6 +7630,7 @@ impl VulkanPipelineCore {
                         &mut resolved.ssbo_written_bindings,
                         binding,
                     );
+                    resolved.ssbo_mirrored_mask &= !bit;
                     updated |= previous.is_some() || was_missing;
                 }
                 ResolvedBuffer::NeedsMirrorFlush => return None,
@@ -7589,12 +7640,7 @@ impl VulkanPipelineCore {
         if updated {
             resolved.ssbo_resolved_gen = resolved.ssbo_resolved_gen.wrapping_add(1);
         }
-        // Another binding may still read a composite, or none of them any longer.
-        has_mirror |= resolved.ssbo_has_mirror
-            && resolved.ssbo_used_bindings.iter().any(|binding| {
-                let cached = resolved.cached_ssbos.get(binding);
-                cached.is_some_and(|&(.., mirrored_epoch)| mirrored_epoch != 0)
-            });
+        let has_mirror = resolved.ssbo_mirrored_mask != 0 || resolved.ssbo_mirrored_overflow;
         Some((buckets, has_sparse, has_mirror))
     }
 
@@ -8432,6 +8478,8 @@ impl VulkanPipelineCore {
             if resolved.ssbo_has_mirror {
                 resolved.ssbo_valid = false;
                 resolved.ssbo_has_mirror = false;
+                resolved.ssbo_mirrored_mask = 0;
+                resolved.ssbo_mirrored_overflow = false;
             }
             if resolved.vb_has_mirror {
                 resolved.vb_valid = false;
@@ -8798,6 +8846,8 @@ impl VulkanPipelineCore {
                 None
             };
             resolved.ssbo_valid = false;
+            resolved.ssbo_mirrored_mask = 0;
+            resolved.ssbo_mirrored_overflow = false;
             resolved.ssbos.clear();
             resolved.ssbo_used.clear();
             resolved.ssbo_used_bindings.clear();
@@ -8807,7 +8857,8 @@ impl VulkanPipelineCore {
             resolved.ssbo_written_index.clear();
             let mut buckets = 0u64;
             let mut ssbo_has_sparse = false;
-            let mut ssbo_has_mirror = false;
+            let mut ssbo_mirrored_mask = 0u128;
+            let mut ssbo_mirrored_overflow = false;
             let mut next_ssbo_h = 0u64;
             let mut next_ssbo_n = 0u64;
             for (binding, range) in state.storage_buffers.iter() {
@@ -8853,7 +8904,13 @@ impl VulkanPipelineCore {
                             );
                         }
                         ssbo_has_sparse |= sparse;
-                        ssbo_has_mirror |= mirrored;
+                        if mirrored {
+                            if binding < 128 {
+                                ssbo_mirrored_mask |= 1u128 << binding;
+                            } else {
+                                ssbo_mirrored_overflow = true;
+                            }
+                        }
                     }
                     ResolvedBuffer::Unbound => {}
                     ResolvedBuffer::NeedsMirrorFlush => {
@@ -8877,7 +8934,9 @@ impl VulkanPipelineCore {
             resolved.fast_ssbo_mirror_gen = mirror_write_gen;
             resolved.fast_ssbo_usage = usage.storage_buffers;
             resolved.ssbo_has_sparse = ssbo_has_sparse;
-            resolved.ssbo_has_mirror = ssbo_has_mirror;
+            resolved.ssbo_mirrored_mask = ssbo_mirrored_mask;
+            resolved.ssbo_mirrored_overflow = ssbo_mirrored_overflow;
+            resolved.ssbo_has_mirror = ssbo_mirrored_mask != 0 || ssbo_mirrored_overflow;
         }
 
         // 1c. Texel-buffer & storage-texel-buffer backing stores (inline and
@@ -10176,6 +10235,9 @@ impl VulkanPipelineCore {
                 resolved,
             ) else {
                 resolved.ssbo_valid = false;
+                resolved.ssbo_has_mirror = false;
+                resolved.ssbo_mirrored_mask = 0;
+                resolved.ssbo_mirrored_overflow = false;
                 resolved.last_gfx_fast_key = None;
                 return false;
             };
@@ -10605,6 +10667,9 @@ impl VulkanPipelineCore {
                 resolved,
             ) else {
                 resolved.ssbo_valid = false;
+                resolved.ssbo_has_mirror = false;
+                resolved.ssbo_mirrored_mask = 0;
+                resolved.ssbo_mirrored_overflow = false;
                 resolved.last_comp_fast_key = None;
                 return false;
             };
@@ -14153,12 +14218,13 @@ impl VulkanPipelineCore {
             // mirrors, which may be reclaimed when their staging chunk retires.
             let is_persistent_uab_set =
                 is_image_set && update_after_bind && !set2_uses_mirrored_texel;
+            let set1_uses_mirrored_ssbo = set_idx == 1 && resolved.set1_uses_mirrored_ssbo(specs);
             let is_persistent_ssbo_set = !is_extra_set
                 && !use_push
                 && !update_after_bind
                 && set_idx == 1
                 // Cached sets must not outlive the staging memory of composites.
-                && !resolved.ssbo_has_mirror
+                && !set1_uses_mirrored_ssbo
                 && traits.kind == SetKind::Ssbos;
             let persistent_kind = if is_persistent_ssbo_set {
                 Some(PersistentSetKind::Ssbos)
@@ -29911,9 +29977,14 @@ mod tests {
             draws.iter().all(|&d| d == (0, true) || d == (1, false)),
             "{draws:?}"
         );
-        // A changed array needs another set.
+        // A changed array needs another set (fast path may reuse a zero-demand
+        // bindless ring slot without re-running `estimated_uab_descriptors`,
+        // while the general path runs 1 estimate — either way `later_sets` must
+        // not be kept).
         fill(1);
-        assert_eq!(draw(0), (1, false));
+        let (estimates, kept) = draw(0);
+        assert!(!kept, "changed array must not keep previous later_sets");
+        assert!(estimates <= 1, "unexpected UAB estimate count: {estimates}");
         device.flush_and_wait().expect("drain");
         buffers.clear(&device);
     }
@@ -32204,6 +32275,8 @@ mod tests {
             ib_valid: true,
             ubo_has_mirror: true,
             ssbo_has_mirror: true,
+            ssbo_mirrored_mask: 1u128 << 3,
+            ssbo_mirrored_overflow: true,
             vb_has_mirror: true,
             ib_has_mirror: true,
             vertex_buffers: vec![(1, vk::Buffer::from_raw(0x11), 64)],
@@ -32257,6 +32330,8 @@ mod tests {
         assert!(!resolved.ib_valid);
         assert!(!resolved.ubo_has_mirror);
         assert!(!resolved.ssbo_has_mirror);
+        assert_eq!(resolved.ssbo_mirrored_mask, 0);
+        assert!(!resolved.ssbo_mirrored_overflow);
         assert!(!resolved.vb_has_mirror);
         assert!(!resolved.ib_has_mirror);
         assert_eq!(resolved.vertex_buffers, [] as [(u32, vk::Buffer, u64); 0]);
@@ -33854,10 +33929,31 @@ mod tests {
         for legal in [
             vk::ImageLayout::GENERAL,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
         ] {
-            assert_eq!(sampled_descriptor_layout(legal), legal);
+            assert_eq!(
+                sampled_descriptor_layout(legal, vk::ImageAspectFlags::COLOR),
+                legal
+            );
+            assert_eq!(
+                sampled_descriptor_layout(legal, vk::ImageAspectFlags::DEPTH),
+                legal
+            );
         }
+        assert_eq!(
+            sampled_descriptor_layout(
+                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                vk::ImageAspectFlags::DEPTH,
+            ),
+            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+        );
+        assert_eq!(
+            sampled_descriptor_layout(
+                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                vk::ImageAspectFlags::COLOR,
+            ),
+            vk::ImageLayout::GENERAL,
+            "DEPTH_STENCIL_READ_ONLY_OPTIMAL on a color image must clamp to GENERAL"
+        );
         for illegal in [
             vk::ImageLayout::UNDEFINED,
             vk::ImageLayout::PREINITIALIZED,
@@ -33868,10 +33964,50 @@ mod tests {
             vk::ImageLayout::PRESENT_SRC_KHR,
         ] {
             assert_eq!(
-                sampled_descriptor_layout(illegal),
+                sampled_descriptor_layout(illegal, vk::ImageAspectFlags::COLOR),
                 vk::ImageLayout::GENERAL,
                 "non-sampled layout {illegal:?} must clamp to GENERAL for VkDescriptorImageInfo"
             );
         }
+    }
+
+    #[test]
+    fn set1_uses_mirrored_ssbo_only_matches_referenced_ssbo_bindings() {
+        use super::ResolvedBindings;
+        use crate::pipeline_cache::BindingSpec;
+        use ash::vk;
+
+        let stages = vk::ShaderStageFlags::FRAGMENT;
+        let ssbo = |binding, count| {
+            BindingSpec::new(binding, vk::DescriptorType::STORAGE_BUFFER, count, stages)
+        };
+        let ubo = |binding, count| {
+            BindingSpec::new(binding, vk::DescriptorType::UNIFORM_BUFFER, count, stages)
+        };
+
+        let mut resolved = ResolvedBindings {
+            ssbo_has_mirror: true,
+            ssbo_mirrored_mask: 1u128 << 5,
+            ssbo_mirrored_overflow: false,
+            ..ResolvedBindings::default()
+        };
+
+        // Unreferenced mirrored SSBO binding 5 must keep Set 1 persistent.
+        assert!(!resolved.set1_uses_mirrored_ssbo(&[ssbo(0, 1), ssbo(2, 3), ubo(5, 1)]));
+        // Direct hit on mirrored SSBO binding 5.
+        assert!(resolved.set1_uses_mirrored_ssbo(&[ssbo(0, 1), ssbo(5, 1)]));
+        // Array range overlapping mirrored SSBO binding 5 (bindings 3..7).
+        assert!(resolved.set1_uses_mirrored_ssbo(&[ssbo(3, 4)]));
+
+        // Overflow mirrored binding (`>= 128`) must not taint low bindings `< 128`.
+        resolved.ssbo_mirrored_mask = 0;
+        resolved.ssbo_mirrored_overflow = true;
+        assert!(!resolved.set1_uses_mirrored_ssbo(&[ssbo(0, 16)]));
+        assert!(resolved.set1_uses_mirrored_ssbo(&[ssbo(128, 1)]));
+        assert!(resolved.set1_uses_mirrored_ssbo(&[ssbo(127, 2)]));
+
+        // No active SSBO mirrors always returns `false`.
+        resolved.ssbo_has_mirror = false;
+        assert!(!resolved.set1_uses_mirrored_ssbo(&[ssbo(128, 1)]));
     }
 }

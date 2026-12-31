@@ -1123,8 +1123,10 @@ fn generate_native_hmma_spirv(
         .expect("or");
     let t8_p4 = context.module.bitwise_or(u32_ty, t8, c_4).expect("or");
 
-    let use_const_bcast = context.host_capabilities.subgroup_size > 0
-        && context.host_capabilities.subgroup_size <= 32;
+    // Constant-lane broadcasts read lanes `0..31`; only emit them when the host
+    // subgroup is exactly 32 lanes wide so SIMD16 hosts never broadcast from
+    // out-of-range lanes `16..31`.
+    let use_const_bcast = context.host_capabilities.subgroup_size == 32;
     let (t_bit0, t_bit1) = if use_const_bcast {
         let b0_v = context
             .module

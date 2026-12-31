@@ -258,10 +258,11 @@ fn budget_bytes() -> usize {
 }
 
 /// Budget for a host with `memory_gib` of RAM. Hosts tight on memory (Switch 2 titles
-/// map up to 12 GiB of guest RAM) give up little for the cache. With 16 GiB nominal,
-/// 1792 MiB keeps active biome ASTC textures and sparse tiles resident without thrashing
-/// while still leaving ample headroom for the OS, driver shader compiler, and guest RAM.
-/// From 24 GiB, the cache holds 2 GiB. A valid `override_mib` takes precedence.
+/// map up to 12 GiB of guest RAM alongside GPU driver staging/backing allocations) keep
+/// the decode cache compact so guest DRAM is never pushed into swap/zram: `192 MiB` on
+/// 8–14 GiB hosts (e.g. 12 GiB machines), `768 MiB` on 16 GiB nominal hosts, `1280 MiB`
+/// on 18–23 GiB hosts, and `2048 MiB` from 24 GiB upward. A valid `override_mib` takes
+/// precedence.
 fn budget_for(override_mib: Option<&str>, memory_gib: u64) -> usize {
     if let Some(mib) = override_mib.and_then(|v| v.trim().parse::<usize>().ok()) {
         return mib.saturating_mul(MIB);
@@ -269,9 +270,10 @@ fn budget_for(override_mib: Option<&str>, memory_gib: u64) -> usize {
     // Thresholds sit below the nominal size because firmware reserves some.
     match memory_gib {
         24.. => 2048 * MIB,
-        15..=23 => 1792 * MIB,
-        8..=14 => 512 * MIB,
-        _ => 256 * MIB,
+        18..=23 => 1280 * MIB,
+        15..=17 => 768 * MIB,
+        8..=14 => 192 * MIB,
+        _ => 128 * MIB,
     }
 }
 
@@ -428,11 +430,14 @@ mod tests {
 
     #[test]
     fn budget_follows_host_memory_unless_overridden() {
-        assert_eq!(budget_for(None, 7), 256 * MIB);
-        assert_eq!(budget_for(None, 8), 512 * MIB);
-        assert_eq!(budget_for(None, 14), 512 * MIB);
-        assert_eq!(budget_for(None, 15), 1792 * MIB, "16 GiB nominal");
-        assert_eq!(budget_for(None, 23), 1792 * MIB);
+        assert_eq!(budget_for(None, 7), 128 * MIB);
+        assert_eq!(budget_for(None, 8), 192 * MIB);
+        assert_eq!(budget_for(None, 11), 192 * MIB, "12 GiB nominal");
+        assert_eq!(budget_for(None, 14), 192 * MIB);
+        assert_eq!(budget_for(None, 15), 768 * MIB, "16 GiB nominal");
+        assert_eq!(budget_for(None, 17), 768 * MIB);
+        assert_eq!(budget_for(None, 18), 1280 * MIB);
+        assert_eq!(budget_for(None, 23), 1280 * MIB);
         assert_eq!(budget_for(None, 24), 2048 * MIB);
         assert_eq!(budget_for(None, 31), 2048 * MIB, "32 GiB nominal");
         assert_eq!(budget_for(None, 128), 2048 * MIB);
@@ -441,7 +446,7 @@ mod tests {
         assert_eq!(budget_for(Some(" 64 "), 128), 64 * MIB);
         assert_eq!(budget_for(Some("0"), 128), 0, "turned off");
         for invalid in ["", "-1", "1G"] {
-            assert_eq!(budget_for(Some(invalid), 16), 1792 * MIB);
+            assert_eq!(budget_for(Some(invalid), 16), 768 * MIB);
         }
     }
 

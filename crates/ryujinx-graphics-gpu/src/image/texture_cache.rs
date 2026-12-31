@@ -181,8 +181,25 @@ const TRIM_RETRY_FRAMES_SEVERE: u64 = 24;
 const SMALL_HEADROOM_MAX_BUDGET_MIB: u64 = 4608;
 /// Smallest render target for which room is made before creating it.
 const MIN_UPCOMING_TARGET_BYTES: u64 = 16 * 1024 * 1024;
-/// Largest VRAM budget for which ASTC textures are recompressed without being asked to.
+/// Largest VRAM budget for which ASTC textures are recompressed without being asked to
+/// before VRAM usage approaches saturation.
 const AUTO_RECOMPRESS_MAX_BUDGET_MIB: u64 = 5 * 1024;
+/// VRAM usage percentage above which large (`> 5 GiB`) GPUs also auto-recompress new ASTC
+/// textures to BC7 to prevent Switch 2 ASTC working sets from thrashing into host RAM.
+const LARGE_CARD_RECOMPRESS_TRIGGER_PCT: u64 = 80;
+/// Live VRAM spill bytes above which large (`> 5 GiB`) GPUs auto-recompress new ASTC textures.
+const LARGE_CARD_RECOMPRESS_SPILL_BYTES: u64 = 64 * 1024 * 1024;
+/// Single-texture uncompressed RGBA8 footprint above which an ASTC texture is immediately
+/// recompressed to BC7 on GPUs up to [`GIANT_ASTC_MAX_BUDGET_MIB`].
+const GIANT_ASTC_RGBA8_BYTES: u64 = 64 * 1024 * 1024;
+/// Single-texture BC7 footprint above which an `Astc5x5+` texture immediately drops mip 0
+/// on GPUs up to [`GIANT_ASTC_MAX_BUDGET_MIB`] (e.g. `1365x1365x90` `224 MiB -> 56 MiB`).
+const GIANT_ASTC_BC7_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum VRAM budget for proactive giant-ASTC BC7 recompression and mip-0 drop.
+const GIANT_ASTC_MAX_BUDGET_MIB: u64 = 16 * 1024;
+/// VRAM usage percentage above which ASTC mip-0 drop activates even on large cards or
+/// `Aggressive` VRAM mode to avoid spilling into host RAM / swap.
+const MIP_DROP_PRESSURE_TRIGGER_PCT: u64 = 75;
 /// Most of the VRAM held by the backend but not in use that counts as headroom. Large
 /// textures do not fit into the gaps, however many of them there are.
 const MAX_REUSABLE_VRAM_MIB: u64 = 256;
@@ -338,19 +355,67 @@ const fn is_severe_pressure(used_mib: u64, budget_mib: u64) -> bool {
     }
 }
 
-/// Whether ASTC textures should be recompressed to BC7 although the user did not
-/// enable it: on a small VRAM budget that is mostly used or already overflowed. Budgets
-/// up to [`SMALL_HEADROOM_MAX_BUDGET_MIB`] do not wait for that, because the textures
-/// created before keep their size and would fill most of the VRAM.
-const fn needs_auto_recompression(used_mib: u64, budget_mib: u64, spilled_bytes: u64) -> bool {
-    let percent = if budget_mib <= SMALL_HEADROOM_MAX_BUDGET_MIB {
-        0
+/// Estimate the host BC7 byte footprint of an ASTC texture (1 byte/texel, +1/3 for mipmaps).
+fn estimated_astc_bc7_bytes(info: &TextureInfo) -> u64 {
+    let base = u64::try_from(info.width.max(1))
+        .unwrap_or(1)
+        .saturating_mul(u64::try_from(info.height.max(1)).unwrap_or(1))
+        .saturating_mul(u64::try_from(info.get_slices().max(1)).unwrap_or(1));
+    if info.levels > 1 {
+        base.saturating_add(base / 3)
     } else {
-        70
+        base
+    }
+}
+
+/// Physical host RAM threshold (`<= 14 GiB`) below which Switch 2 (`Ampere`) titles
+/// trigger proactive ASTC BC7 recompression and mip-0 drop earlier (at
+/// [`TIGHT_HOST_RAM_PRESSURE_PCT`]) so guest DRAM + GPU driver backing allocations
+/// never push the host into swap/zram, without burning CPU cycles on titles whose
+/// working set fits comfortably in RAM and VRAM.
+const TIGHT_HOST_RAM_BYTES: u64 = 14 * 1024 * 1024 * 1024;
+/// Resident memory threshold (`58%`) for Switch 2 titles on `<= 14 GiB` hosts
+/// (e.g. `~6.7 GiB` on a `11.6 GiB` host — keeps `2–5 GiB` titles at full speed
+/// while catching `8–12 GiB` working sets before swap/zram thrashing).
+const TIGHT_HOST_RAM_PRESSURE_PCT: u64 = 58;
+/// Process resident memory percentage of physical host RAM above which ASTC BC7
+/// recompression and mip-0 drop activate proactively on larger hosts.
+const HOST_RAM_PRESSURE_PCT: u64 = 72;
+
+/// Whether host physical RAM constraints warrant ASTC BC7 recompression and mip-0 drop.
+const fn host_ram_triggers_astc_savings(
+    host_ram_bytes: u64,
+    resident_mib: u64,
+    is_ampere: bool,
+) -> bool {
+    if host_ram_bytes == 0 {
+        return false;
+    }
+    let host_ram_mib = host_ram_bytes / (1024 * 1024);
+    let trigger_pct = if is_ampere && host_ram_bytes <= TIGHT_HOST_RAM_BYTES {
+        TIGHT_HOST_RAM_PRESSURE_PCT
+    } else {
+        HOST_RAM_PRESSURE_PCT
     };
-    budget_mib > 0
-        && budget_mib <= AUTO_RECOMPRESS_MAX_BUDGET_MIB
-        && (spilled_bytes > 0 || used_mib * 100 >= budget_mib * percent)
+    host_ram_mib > 0 && resident_mib.saturating_mul(100) >= host_ram_mib.saturating_mul(trigger_pct)
+}
+
+/// Whether ASTC textures should be recompressed to BC7 although the user did not
+/// enable it: immediately on small budgets (`<= 4.5 GiB`), at 70% on medium budgets
+/// (`<= 5 GiB`), and on larger cards once VRAM is nearly full (`>= 80%`) or spilling
+/// significantly (`>= 64 MiB`), so Switch 2 ASTC working sets do not overflow into swap.
+const fn needs_auto_recompression(used_mib: u64, budget_mib: u64, spilled_bytes: u64) -> bool {
+    if budget_mib == 0 {
+        return false;
+    }
+    if budget_mib <= SMALL_HEADROOM_MAX_BUDGET_MIB {
+        return true;
+    }
+    if budget_mib <= AUTO_RECOMPRESS_MAX_BUDGET_MIB {
+        return spilled_bytes > 0 || used_mib * 100 >= budget_mib * 70;
+    }
+    spilled_bytes >= LARGE_CARD_RECOMPRESS_SPILL_BYTES
+        || used_mib * 100 >= budget_mib * LARGE_CARD_RECOMPRESS_TRIGGER_PCT
 }
 
 /// Whether `RYUJINX_NO_AUTO_RECOMPRESS=1` turns off automatic recompression.
@@ -827,6 +892,8 @@ pub struct TextureCache<R: Renderer> {
     /// Whether a small VRAM budget, or pressure on it, turned on recompression of new ASTC
     /// textures. Stays on for the session, as turning it off again would refill VRAM.
     auto_recompress: bool,
+    /// Total physical host RAM reported at [`Self::initialize`] (0 if unknown).
+    host_ram_bytes: u64,
 }
 
 impl<R: Renderer> TextureCache<R> {
@@ -860,6 +927,7 @@ impl<R: Renderer> TextureCache<R> {
             trim_exhausted: None,
             evictions: EvictionHistory::default(),
             auto_recompress: false,
+            host_ram_bytes: 0,
         }
     }
 
@@ -1455,19 +1523,32 @@ impl<R: Renderer> TextureCache<R> {
             texture.set_recompress_astc(overlap.recompresses_astc());
             return;
         }
-        if !self.auto_recompress && !auto_recompression_disabled() {
-            let renderer = self.context.renderer();
-            let (used_mib, budget_mib) = renderer.vram_usage_mib();
-            if needs_auto_recompression(used_mib, budget_mib, renderer.vram_spill_bytes()) {
-                self.auto_recompress = true;
-                tracing::info!(
-                    used_mib,
-                    budget_mib,
-                    "VRAM is limited; recompressing new ASTC textures to BC7"
-                );
-            }
+        let renderer = self.context.renderer();
+        let (used_mib, budget_mib) = renderer.vram_usage_mib();
+        let host_ram_pressure = host_ram_triggers_astc_savings(
+            self.host_ram_bytes,
+            ryujinx_common::system_interop::process_resident_memory_mib(),
+            self.context.is_ampere(),
+        );
+        if !self.auto_recompress
+            && !auto_recompression_disabled()
+            && (host_ram_pressure
+                || needs_auto_recompression(used_mib, budget_mib, renderer.vram_spill_bytes()))
+        {
+            self.auto_recompress = true;
+            tracing::info!(
+                used_mib,
+                budget_mib,
+                host_ram_pressure,
+                "VRAM or host RAM is limited; recompressing new ASTC textures to BC7"
+            );
         }
-        texture.set_recompress_astc(self.auto_recompress);
+        let giant_astc = !auto_recompression_disabled()
+            && budget_mib > 0
+            && budget_mib <= GIANT_ASTC_MAX_BUDGET_MIB
+            && estimated_astc_bc7_bytes(&texture.info()).saturating_mul(4)
+                >= GIANT_ASTC_RGBA8_BYTES;
+        texture.set_recompress_astc(self.auto_recompress || giant_astc);
     }
 
     /// Decide whether the host texture of a new ASTC texture goes without the first level,
@@ -1489,13 +1570,34 @@ impl<R: Renderer> TextureCache<R> {
             return;
         }
         let is_forced = mip_drop == Some(true);
+        let renderer = self.context.renderer();
+        let (used_mib, budget_mib) = renderer.vram_usage_mib();
+        let spilled_bytes = renderer.vram_spill_bytes();
+        let host_ram_pressure = host_ram_triggers_astc_savings(
+            self.host_ram_bytes,
+            ryujinx_common::system_interop::process_resident_memory_mib(),
+            self.context.is_ampere(),
+        );
+        let under_pressure = host_ram_pressure
+            || (budget_mib > 0
+                && (spilled_bytes > 0
+                    || used_mib.saturating_mul(100)
+                        >= budget_mib.saturating_mul(MIP_DROP_PRESSURE_TRIGGER_PCT)));
+        let info = texture.info();
+        let is_giant_astc = budget_mib > 0
+            && budget_mib <= GIANT_ASTC_MAX_BUDGET_MIB
+            && estimated_astc_bc7_bytes(&info) >= GIANT_ASTC_BC7_BYTES;
         let min_dim = match self.context.config().vram_usage_mode {
             VramUsageMode::Conservative => 256,
+            VramUsageMode::Balanced if is_forced || under_pressure => 256,
             VramUsageMode::Balanced => 512,
-            VramUsageMode::Aggressive | VramUsageMode::HighEnd if is_forced => 512,
+            VramUsageMode::Aggressive | VramUsageMode::HighEnd
+                if is_forced || under_pressure || is_giant_astc =>
+            {
+                512
+            }
             VramUsageMode::Aggressive | VramUsageMode::HighEnd => return,
         };
-        let info = texture.info();
         let format = info.format_info;
         let block_texels = u32::from(format.block_width) * u32::from(format.block_height);
         let min_dim = if block_texels < 36 {
@@ -1528,8 +1630,11 @@ impl<R: Renderer> TextureCache<R> {
             texture.set_dropped_mips(u8::from(is_dropped));
             return;
         }
-        let (_, budget_mib) = self.context.renderer().vram_usage_mib();
-        if is_forced || (budget_mib > 0 && budget_mib <= SMALL_HEADROOM_MAX_BUDGET_MIB) {
+        if is_forced
+            || (budget_mib > 0 && budget_mib <= SMALL_HEADROOM_MAX_BUDGET_MIB)
+            || under_pressure
+            || is_giant_astc
+        {
             texture.set_dropped_mips(1);
         }
     }
@@ -2066,6 +2171,7 @@ impl<R: Renderer> TextureCache<R> {
     ///
     /// Panics if GPU capabilities are unavailable (call after `set_gpu_thread`).
     pub fn initialize(&mut self, cpu_memory_size: u64) {
+        self.host_ram_bytes = cpu_memory_size;
         let maximum_gpu_memory = self.context.capabilities().maximum_gpu_memory;
         let mode = self.context.config().vram_usage_mode;
         let (_, live_budget_mib) = self.context.renderer().vram_usage_mib();
@@ -5231,8 +5337,41 @@ mod tests {
         assert!(needs_auto_recompression(3227, 4609, 0), "70% used");
         assert!(!needs_auto_recompression(3583, 5120, 0));
         assert!(needs_auto_recompression(3584, 5120, 0), "70% used");
-        assert!(!needs_auto_recompression(7900, 8000, 1), "large card");
+        // Large cards stay off during normal usage, but activate under >= 80% usage or >= 64 MiB spill.
+        assert!(
+            !needs_auto_recompression(6000, 8000, 1),
+            "large card normal"
+        );
+        assert!(
+            needs_auto_recompression(6400, 8000, 0),
+            "large card 80% used"
+        );
+        assert!(
+            needs_auto_recompression(4000, 11264, 64 * 1024 * 1024),
+            "large card significant spill"
+        );
         assert!(!needs_auto_recompression(0, 0, 0), "usage unknown");
+
+        // Tight physical host RAM (<= 14 GiB) triggers ASTC savings for Switch 2
+        // (Ampere) titles once RSS reaches 58% (avoiding CPU BC7 overhead on titles
+        // with small working sets), and >= 72% RSS triggers on any host.
+        let gib = 1024 * 1024 * 1024;
+        assert!(!super::host_ram_triggers_astc_savings(0, 8192, true));
+        assert!(!super::host_ram_triggers_astc_savings(12 * gib, 5000, true));
+        assert!(super::host_ram_triggers_astc_savings(12 * gib, 7200, true));
+        assert!(!super::host_ram_triggers_astc_savings(
+            12 * gib,
+            7200,
+            false
+        ));
+        assert!(super::host_ram_triggers_astc_savings(12 * gib, 9000, false));
+        assert!(!super::host_ram_triggers_astc_savings(16 * gib, 8000, true));
+        assert!(super::host_ram_triggers_astc_savings(16 * gib, 11800, true));
+        assert!(!super::host_ram_triggers_astc_savings(
+            32 * gib,
+            16000,
+            true
+        ));
     }
 
     #[test]

@@ -500,36 +500,39 @@ fn sync_mme_dma_read<R: Renderer + 'static>(
                 }
                 shared.flushed_pa_ranges.push((win_start, win_end));
                 did_gpu_flush = true;
-            } else if !buf.has_dirty() && cur_bda_epoch > 0 && buf.is_bda_exposed() && flush_bda() {
-                all_cpu_dirty_clean_gpu = false;
-                // Buffer may have been written via BDA (`PhysicalStorageBuffer64`)
-                // through `BdaPageTable`'s priority BufferCache overlay, which only
-                // holds exposed buffers. Flush a bounded window around `pa` once per
-                // BDA epoch so consecutive visibility reads share a GPU readback.
-                let (win_start, win_end) = mme_bda_flush_window(pa, end_pa, buf_start, buf_end);
-                if win_start < win_end {
-                    let t0 = diag.then(std::time::Instant::now);
-                    buf.flush(win_start, win_end - win_start, deps.context.sync_number());
-                    if let Some(t0) = t0 {
-                        let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                        let n = MME_DMA_BUF_FLUSH_CNT
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        MME_DMA_BUF_FLUSH_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
-                        crate::engine::mme::macro_hle::flush_range_diag::record(
-                            crate::engine::mme::macro_hle::flush_range_diag::Site::MmeDmaBda,
-                            ns,
-                        );
-                        if n < 12 {
-                            eprintln!(
-                                "[diag-mme-dma] bda_buf_flush #{n} va={gpu_va:#x} pa={pa:#x} len={byte_len} win={} bda_ep={cur_bda_epoch} dt={:.2}ms",
-                                win_end - win_start,
-                                ns as f64 / 1e6,
+            } else if !buf.has_dirty() && cur_bda_epoch > 0 && buf.is_bda_exposed() {
+                if flush_bda() {
+                    all_cpu_dirty_clean_gpu = false;
+                    // Buffer may have been written via BDA (`PhysicalStorageBuffer64`)
+                    // through `BdaPageTable`'s priority BufferCache overlay, which only
+                    // holds exposed buffers. Flush a bounded window around `pa` once per
+                    // BDA epoch so consecutive visibility reads share a GPU readback.
+                    let (win_start, win_end) = mme_bda_flush_window(pa, end_pa, buf_start, buf_end);
+                    if win_start < win_end {
+                        let t0 = diag.then(std::time::Instant::now);
+                        buf.flush(win_start, win_end - win_start, deps.context.sync_number());
+                        if let Some(t0) = t0 {
+                            let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                            let n = MME_DMA_BUF_FLUSH_CNT
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            MME_DMA_BUF_FLUSH_NS
+                                .fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+                            crate::engine::mme::macro_hle::flush_range_diag::record(
+                                crate::engine::mme::macro_hle::flush_range_diag::Site::MmeDmaBda,
+                                ns,
                             );
+                            if n < 12 {
+                                eprintln!(
+                                    "[diag-mme-dma] bda_buf_flush #{n} va={gpu_va:#x} pa={pa:#x} len={byte_len} win={} bda_ep={cur_bda_epoch} dt={:.2}ms",
+                                    win_end - win_start,
+                                    ns as f64 / 1e6,
+                                );
+                            }
                         }
+                        shared.flushed_pa_ranges.push((win_start, win_end));
+                        shared.flushed_bda_pa_ranges.push((win_start, win_end));
+                        did_gpu_flush = true;
                     }
-                    shared.flushed_pa_ranges.push((win_start, win_end));
-                    shared.flushed_bda_pa_ranges.push((win_start, win_end));
-                    did_gpu_flush = true;
                 }
             } else if !buf.has_dirty() {
                 all_cpu_dirty_clean_gpu = false;
@@ -582,7 +585,10 @@ fn sync_mme_dma_read<R: Renderer + 'static>(
             deps.context
                 .create_host_sync_if_needed(HostSyncFlags::FORCE | HostSyncFlags::STRICT);
         }
-        deps.context.renderer().wait_sync(sync_id);
+        let completed = deps.context.renderer().get_current_sync();
+        if sync_id != 0 && completed < sync_id {
+            deps.context.renderer().wait_sync(sync_id);
+        }
         if let Some(t0) = t0 {
             let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
             let n = MME_DMA_WAIT_SYNC_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

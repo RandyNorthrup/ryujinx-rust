@@ -380,6 +380,41 @@ fn force_no_astc() -> bool {
         .get_or_init(|| std::env::var_os("RYUJINX_FORCE_NO_ASTC").is_some_and(|value| value == "1"))
 }
 
+/// Returns `Some(32)` when `VK_EXT_subgroup_size_control` (or Vulkan 1.3 core)
+/// supports pinning compute shaders to Maxwell's 32-lane warp size with at least
+/// 1024 invocations per workgroup.
+///
+/// Skips forcing 32-lane compute subgroups on Intel's Windows Vulkan compiler
+/// (`igc64.dll`, `slow_compiler == true`) when the device's default `subgroup_size`
+/// is not already 32 (e.g. Intel Iris Xe SIMD16), because forcing SIMD32 triggers
+/// `STATUS_HEAP_CORRUPTION` (`0xC0000374`) inside `igc64.dll` on complex Switch 2
+/// compute shaders (e.g. Donkey Kong Bananza).
+#[inline]
+const fn select_compute_required_subgroup_size(
+    ssc_feature_avail: bool,
+    ssc_min_size: u32,
+    ssc_max_size: u32,
+    ssc_req_stages: vk::ShaderStageFlags,
+    ssc_max_wg_subgroups: u32,
+    subgroup_size: u32,
+    slow_compiler: bool,
+) -> Option<u32> {
+    if slow_compiler && subgroup_size != 32 {
+        return None;
+    }
+    let supports_compute = (ssc_req_stages.as_raw() & vk::ShaderStageFlags::COMPUTE.as_raw()) != 0;
+    if ssc_feature_avail
+        && ssc_min_size <= 32
+        && ssc_max_size >= 32
+        && supports_compute
+        && ssc_max_wg_subgroups.saturating_mul(32) >= 1024
+    {
+        Some(32)
+    } else {
+        None
+    }
+}
+
 /// Whether shaders are compiled by a driver that takes a lot of time and RAM for it: the
 /// `igc64.dll` of Intel's Windows driver.
 const fn has_slow_compiler(vendor_id: u32) -> bool {
@@ -2596,18 +2631,19 @@ impl VulkanDevice {
                 subgroup_ctrl_props.max_compute_workgroup_subgroups,
             )
         };
-        // Only pin compute subgroup size to 32 when the device's own reported
-        // `subgroup_size` is already 32 (so compute and graphics shaders share
-        // the exact same `shader_subgroup_size` reported to the translator;
-        // matches C# `VulkanRenderer.cs:818` and prevents Intel Xe SIMD8/16
-        // graphics shaders from mis-compiling with 32-lane shuffle math).
-        let compute_required_subgroup_size = (subgroup_size == 32
-            && ssc_feature_avail
-            && ssc_min_size <= 32
-            && ssc_max_size >= 32
-            && ssc_req_stages.contains(vk::ShaderStageFlags::COMPUTE)
-            && u64::from(ssc_max_wg_subgroups) * 32 >= 1024)
-            .then_some(32u32);
+        // Pin compute subgroup size to 32 whenever `VK_EXT_subgroup_size_control`
+        // (or Vulkan 1.3 core) supports 32-lane compute subgroups with at least
+        // 1024 invocations/workgroup, except on Intel Windows `igc64.dll` where
+        // forcing SIMD32 on a native SIMD16 device corrupts the driver heap.
+        let compute_required_subgroup_size = select_compute_required_subgroup_size(
+            ssc_feature_avail,
+            ssc_min_size,
+            ssc_max_size,
+            ssc_req_stages,
+            ssc_max_wg_subgroups,
+            subgroup_size,
+            slow_compiler,
+        );
         let subgroup_size_ctrl_supported = compute_required_subgroup_size.is_some();
         let compute_full_subgroups_supported =
             subgroup_size_ctrl_supported && compute_full_subgroups_avail;
@@ -7646,12 +7682,14 @@ impl VulkanDevice {
     /// concurrent `vkUpdateDescriptorSets` call on `gal-render` (which drops
     /// `live_handles` before invoking the driver while still holding `recorder`)
     /// can ever race with handle destruction.
+    #[allow(clippy::significant_drop_tightening)]
     pub(crate) fn destroy_retired_image_view(&self, view: vk::ImageView) {
         self.invalidate_view_framebuffers(view);
         let resource = crate::cb_pool::DeferredResource::ImageView(view);
-        let _rec = self.recorder.lock();
-        self.unregister_deferred_handle(&resource);
+        let mut rec = self.recorder.lock();
+        rec.invalidate_resource_handles(self, &resource);
         resource.destroy(self);
+        drop(rec);
     }
 
     /// Destroy `image` and free its memory at once, so that the next
@@ -16812,6 +16850,97 @@ mod tests {
 
     #[test]
     fn subgroup_capabilities_and_compute_warp_size_control() {
+        use super::select_compute_required_subgroup_size;
+        use ash::vk;
+
+        // Pure unit checks covering Intel Xe (Mesa ANV Linux `slow_compiler=false`
+        // pins 32; Intel Windows `igc64.dll` `slow_compiler=true` with native
+        // `subgroup_size=16` skips 32 to avoid heap corruption) and boundary cases.
+        assert_eq!(
+            select_compute_required_subgroup_size(
+                true,
+                8,
+                32,
+                vk::ShaderStageFlags::COMPUTE,
+                32,
+                16,
+                false,
+            ),
+            Some(32)
+        );
+        assert_eq!(
+            select_compute_required_subgroup_size(
+                true,
+                8,
+                32,
+                vk::ShaderStageFlags::COMPUTE,
+                32,
+                16,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            select_compute_required_subgroup_size(
+                true,
+                8,
+                32,
+                vk::ShaderStageFlags::COMPUTE,
+                32,
+                32,
+                true,
+            ),
+            Some(32)
+        );
+        assert_eq!(
+            select_compute_required_subgroup_size(
+                true,
+                8,
+                32,
+                vk::ShaderStageFlags::COMPUTE,
+                31,
+                32,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            select_compute_required_subgroup_size(
+                true,
+                8,
+                16,
+                vk::ShaderStageFlags::COMPUTE,
+                64,
+                16,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            select_compute_required_subgroup_size(
+                true,
+                8,
+                32,
+                vk::ShaderStageFlags::FRAGMENT,
+                64,
+                32,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            select_compute_required_subgroup_size(
+                false,
+                8,
+                32,
+                vk::ShaderStageFlags::COMPUTE,
+                64,
+                32,
+                false,
+            ),
+            None
+        );
+
         let Ok(dev) = VulkanDevice::new() else {
             eprintln!("skipping: Vulkan unavailable");
             return;
@@ -16823,14 +16952,15 @@ mod tests {
             "shader_subgroup_size must be a valid power of two, got {}",
             caps.shader_subgroup_size
         );
+        assert_eq!(
+            caps.shader_subgroup_size,
+            i32::try_from(dev.subgroup_size).unwrap_or(32),
+            "reported shader_subgroup_size must stay accurate for graphics stages"
+        );
         if let Some(req) = dev.compute_required_subgroup_size() {
             assert_eq!(
                 req, 32,
                 "compute required subgroup size must match Maxwell 32-lane warp"
-            );
-            assert_eq!(
-                caps.shader_subgroup_size, 32,
-                "reported shader_subgroup_size must match required compute warp size"
             );
         }
     }

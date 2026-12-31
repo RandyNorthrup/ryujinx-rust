@@ -1200,8 +1200,10 @@ impl BufferCache {
     /// withdraw any, however long ago a buffer was last used. The BDA page table has shaders
     /// use guest memory from the next draw on instead, or creates the buffer again.
     ///
-    /// The GPU must not write to them while they are compared. If it might, this waits for
-    /// it, but just once: there are no draws or dispatches in between two buffers.
+    /// The GPU must not write to them while they are compared. If in-flight BDA
+    /// writes have not retired yet (`!buf.are_bda_writes_completed()`), candidates
+    /// are skipped and deferred to a later frame rather than blocking the GPU-FE
+    /// thread on `ensure_sync_created(FORCE | STRICT)` + `wait_sync`.
     fn evict_unmodified_exposed_buffers(
         &mut self,
         target_bytes: u64,
@@ -1212,8 +1214,13 @@ impl BufferCache {
         let is_too_early = self.last_exposed_evict_frame.is_some_and(|frame| {
             cur_frame.saturating_sub(frame) < MIN_EXPOSED_EVICTION_INTERVAL_FRAMES
         });
-        // Either nothing completed yet, or the renderer cannot tell.
-        if is_too_early || self.renderer.get_current_sync() == 0 {
+        let completed_sync = self.renderer.get_current_sync();
+        // Either nothing completed yet, the renderer cannot tell, or in-flight BDA
+        // writes have not retired yet (defer eviction instead of stalling GPU-FE).
+        #[allow(clippy::cast_possible_wrap)]
+        let bda_writes_in_flight =
+            (completed_sync.wrapping_sub(self.context.last_bda_write_sync()) as i64) < 0;
+        if is_too_early || completed_sync == 0 || bda_writes_in_flight {
             return 0;
         }
         let candidates = self.idle_physical_buffers(min_idle_frames, min_buf_bytes, |b| {
@@ -1221,6 +1228,7 @@ impl BufferCache {
                 && b.is_bda_exposed()
                 && !b.has_pending_cpu_sync()
                 && !b.is_known_to_differ_from_guest()
+                && b.are_bda_writes_completed()
         });
         if candidates.is_empty() {
             return 0;
@@ -1237,11 +1245,11 @@ impl BufferCache {
                 break;
             }
             // There may be smaller ones that still fit.
-            if sz > compare_bytes_left {
+            if sz > compare_bytes_left || !buf.are_bda_writes_completed() {
                 continue;
             }
             compare_bytes_left -= sz;
-            if buf.host_equals_guest_memory_blocking() {
+            if buf.host_equals_guest_memory() {
                 self.evict_physical_buffer(&buf, sz);
                 evicted += 1;
             }
@@ -3810,26 +3818,26 @@ mod tests {
             find(cache, USED).unwrap().touch_used_frame(frame);
             cache.evict_idle_physical_buffers_with_limits(0, 100, SIZE, includes_exposed)
         };
-        // Not without pressure, or if there is no telling what the GPU is done with.
+        // Not without pressure, if there is no telling what the GPU is done with,
+        // or while BDA writes have not retired yet (deferred without blocking GPU-FE).
         renderer.current_sync.store(4, Ordering::Relaxed);
         assert_eq!(sweep(&mut cache, 200, false), 0);
         renderer.current_sync.store(0, Ordering::Relaxed);
         assert_eq!(sweep(&mut cache, 200, true), 0);
         assert_eq!(renderer.get_data_calls.load(Ordering::Relaxed), 0);
         renderer.current_sync.store(4, Ordering::Relaxed);
-        // Nor on a thread that cannot wait for it, which still counts as a sweep.
-        ctx.is_gpu_thread.store(false, Ordering::Relaxed);
         assert_eq!(sweep(&mut cache, 200, true), 0);
-        ctx.is_gpu_thread.store(true, Ordering::Relaxed);
-        assert_eq!(sweep(&mut cache, 229, true), 0);
         assert_eq!(renderer.get_data_calls.load(Ordering::Relaxed), 0);
         assert_eq!(waits(), [] as [u64; 0]);
         assert_eq!(cache.eviction_generation(), 0);
 
+        // Once the GPU retires the BDA write sync, eviction proceeds immediately on
+        // the next frame with zero blocking `wait_sync` calls.
+        renderer.current_sync.store(5, Ordering::Relaxed);
         let handles = UNMODIFIED.map(|address| find(&cache, address).unwrap().handle());
         let tracked = cache.bda_dirty_queue.tracked_len();
-        assert_eq!(sweep(&mut cache, 230, true), 2);
-        assert_eq!(waits(), [5], "once for all of them");
+        assert_eq!(sweep(&mut cache, 201, true), 2);
+        assert_eq!(waits(), [] as [u64; 0], "non-blocking exposed eviction");
         assert_eq!(cache.eviction_generation(), 1);
         assert_eq!(cache.physical_total_bytes, SIZE * 3);
         assert!(cache.bda_dirty_queue.tracked_len() <= tracked);
@@ -3846,7 +3854,8 @@ mod tests {
             [0xA5, 0x5A]
         );
 
-        // The GPU is done by now. What the guest wrote has to be uploaded first.
+        // Cooldown gates immediate re-sweeps; what the guest wrote has to be uploaded first.
+        assert_eq!(sweep(&mut cache, 230, true), 0);
         assert_eq!(sweep(&mut cache, 260, true), 0);
         cache.synchronize_bda_buffers(1);
         assert_eq!(sweep(&mut cache, 400, true), 1);

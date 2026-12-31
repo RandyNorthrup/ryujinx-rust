@@ -8016,9 +8016,11 @@ impl Buffer {
     /// pages (`<= 17` pages = `<= 64 KiB`).
     ///
     /// Runs a lock-free `hash_words_128` pre-check against `prev_tags` outside
-    /// `set_buffer_data_cpu_sync_with` when `streak == 2` (or `cand_len <= 4`
-    /// or `full_cover_pages.is_some()` when `!force_upload`), only entering
-    /// `BatchStream` for pages whose hash actually changed. When
+    /// `set_buffer_data_cpu_sync_with` when `streak == 2` (or
+    /// `full_cover_pages.is_some() && streak < 3`) when `!force_upload`, only
+    /// entering `BatchStream` for pages whose hash actually changed; active
+    /// `streak == 3` streaming pages read and hash once inside
+    /// `copy_and_hash_128`. When
     /// `full_cover_pages` is `Some((fc_first, fc_last))` (a multi-page UBO
     /// binding `<= 64 KiB` with `!is_modified`) and any candidate page
     /// changed, uploads `[fc_first..=fc_last]` as one contiguous full-cover
@@ -8067,7 +8069,7 @@ impl Buffer {
             prev_tags[idx] = prev_tag;
             if !force_upload && prev_tag != 0 && (page_len & 7) == 0 {
                 let cur_streak = Self::volatile_page_streak(pages[p].load(Ordering::Relaxed));
-                if cur_streak == 2 || cand_len <= 4 || full_cover_pages.is_some() {
+                if cur_streak == 2 || (full_cover_pages.is_some() && cur_streak < 3) {
                     precheck_mask |= 1u32 << idx;
                 }
             }

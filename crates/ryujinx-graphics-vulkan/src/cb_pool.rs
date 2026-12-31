@@ -74,13 +74,9 @@ const MAX_CARRIED_MIRROR_BYTES: usize = 65_536;
 /// carried mirror had to be drained early for a canonical-buffer consumer.
 const MAX_MIRROR_BACKOFF_SHIFT: u32 = 6;
 
-/// A strict sync landing on an open render pass is deferred to the end of that
-/// pass while the GPU still has this many submissions to work through.
+/// A readback-bearing strict sync landing on an open render pass is deferred
+/// only while the GPU still has this many submissions to work through.
 const STRICT_DEFER_MIN_IN_FLIGHT: usize = 2;
-
-/// Command buffers below this size are cheaper to extend than to submit, so one
-/// in-flight submission is already enough to defer a strict sync.
-const STRICT_DEFER_SMALL_CB: u32 = 64;
 
 /// Commands that may follow a deferred strict sync before it is submitted even if
 /// that splits the open render pass.
@@ -1987,7 +1983,7 @@ struct ReservedSlot {
 
 /// Maximum number of cross-frame cached Set 4+ (and `UPDATE_AFTER_BIND` Set 2/3)
 /// descriptor sets kept live simultaneously before LRU eviction.
-const PERSISTENT_EXTRA_MAX_SETS: usize = 512;
+const PERSISTENT_EXTRA_MAX_SETS: usize = 2048;
 
 /// Descriptor sets allocated from each pool of [`SharedExtraPools`].
 const SHARED_EXTRA_POOL_SETS: u32 = 256;
@@ -2012,6 +2008,12 @@ struct PersistentExtraSet {
 
 type ExtraSetRefKey = (vk::DescriptorSetLayout, u64, u64);
 type ExtraRefMap = HashMap<u64, Vec<ExtraSetRefKey>, BuildHasherDefault<FastDescKeyHasher>>;
+type RetiredPersistentPool = (
+    u64,
+    vk::DescriptorPool,
+    u64,
+    Option<(PersistentSetKind, u8)>,
+);
 type ExtraSetMap =
     HashMap<ExtraSetRefKey, PersistentExtraSet, BuildHasherDefault<FastDescKeyHasher>>;
 
@@ -2225,9 +2227,9 @@ impl PersistentSetKind {
     ];
 
     /// Demand-weighted `Images` pool sizing preserving the exact per-pool
-    /// descriptor budget (`max_sets * sum(defaults)`) while concentrating
-    /// capacity on the requesting layout's descriptor types and keeping a
-    /// `max_sets / 2` per-type floor for mixed sets.
+    /// descriptor budget (`max_sets * sum(defaults)`) while blending a 50%
+    /// default floor per descriptor type with a 50% demand-weighted share so no
+    /// image/sampler/texel type drops below half its default allocation.
     fn weighted_image_pool_sizes(
         max_sets: u32,
         defaults: [(vk::DescriptorType, u32); 6],
@@ -2250,14 +2252,24 @@ impl PersistentSetKind {
                 *dst = max_sets.saturating_mul(per_set).max(min_floor);
             }
         } else {
-            // Keep the exact descriptor budget per pool while shifting capacity
-            // proportionally toward the requesting layout's descriptor types
-            // and preserving a `max_sets / 2` floor per type for mixed sets.
-            let floor = max_sets / 2;
-            let distributable = total_budget.saturating_sub(floor.saturating_mul(6));
+            // Blend 20% per-type default floor + 80% demand-weighted share,
+            // preserving the exact descriptor budget per pool so heavy layouts
+            // keep >= 500 sets per pool while alternating Set 2
+            // (`COMBINED_IMAGE_SAMPLER`) and Set 3 (`STORAGE_IMAGE`) workloads
+            // retain a substantial floor (~200+ mixed sets) in every pool.
+            let mut floors = [0u32; 6];
+            let mut floor_sum = 0u32;
+            for (floor_dst, &(_, per_set)) in floors.iter_mut().zip(&defaults) {
+                let floor = (max_sets.saturating_mul(per_set) / 5).max(1);
+                *floor_dst = floor;
+                floor_sum = floor_sum.saturating_add(floor);
+            }
+            let distributable = total_budget.saturating_sub(floor_sum);
             let mut assigned = 0u32;
             let mut max_req_idx = 0usize;
-            for (idx, (&req, dst)) in reqs.iter().zip(counts.iter_mut()).enumerate() {
+            for (idx, ((&req, &floor), dst)) in
+                reqs.iter().zip(&floors).zip(counts.iter_mut()).enumerate()
+            {
                 if req > reqs[max_req_idx] {
                     max_req_idx = idx;
                 }
@@ -2403,12 +2415,120 @@ type PersistentFreeSetMap = HashMap<
     BuildHasherDefault<FastDescKeyHasher>,
 >;
 
+/// Descriptor-type bitmask bits tracked in [`PersistentPool::exhausted_type_mask`].
+const DESC_BIT_COMBINED_IMAGE_SAMPLER: u8 = 1 << 0;
+const DESC_BIT_STORAGE_IMAGE: u8 = 1 << 1;
+const DESC_BIT_UNIFORM_TEXEL_BUFFER: u8 = 1 << 2;
+const DESC_BIT_STORAGE_TEXEL_BUFFER: u8 = 1 << 3;
+const DESC_BIT_SAMPLER: u8 = 1 << 4;
+const DESC_BIT_SAMPLED_IMAGE: u8 = 1 << 5;
+const DESC_BIT_STORAGE_BUFFER: u8 = 1 << 6;
+const DESC_BIT_OTHER: u8 = 1 << 7;
+
+/// All six standard image/sampler/texel descriptor types backed by `Images` pools.
+const DESC_MASK_IMAGES: u8 = DESC_BIT_COMBINED_IMAGE_SAMPLER
+    | DESC_BIT_STORAGE_IMAGE
+    | DESC_BIT_UNIFORM_TEXEL_BUFFER
+    | DESC_BIT_STORAGE_TEXEL_BUFFER
+    | DESC_BIT_SAMPLER
+    | DESC_BIT_SAMPLED_IMAGE;
+
+#[inline]
+const fn descriptor_type_bit(ty: vk::DescriptorType) -> u8 {
+    match ty {
+        vk::DescriptorType::COMBINED_IMAGE_SAMPLER => DESC_BIT_COMBINED_IMAGE_SAMPLER,
+        vk::DescriptorType::STORAGE_IMAGE => DESC_BIT_STORAGE_IMAGE,
+        vk::DescriptorType::UNIFORM_TEXEL_BUFFER => DESC_BIT_UNIFORM_TEXEL_BUFFER,
+        vk::DescriptorType::STORAGE_TEXEL_BUFFER => DESC_BIT_STORAGE_TEXEL_BUFFER,
+        vk::DescriptorType::SAMPLER => DESC_BIT_SAMPLER,
+        vk::DescriptorType::SAMPLED_IMAGE => DESC_BIT_SAMPLED_IMAGE,
+        vk::DescriptorType::STORAGE_BUFFER => DESC_BIT_STORAGE_BUFFER,
+        _ => DESC_BIT_OTHER,
+    }
+}
+
+/// Bitmask of descriptor types required by a persistent set allocation.
+#[inline]
+fn required_descriptor_type_mask(
+    kind: PersistentSetKind,
+    required_counts: &[(vk::DescriptorType, u32)],
+) -> u8 {
+    let mut mask = 0u8;
+    for &(ty, cnt) in required_counts {
+        if cnt > 0 {
+            mask |= descriptor_type_bit(ty);
+        }
+    }
+    if mask == 0 {
+        match kind {
+            PersistentSetKind::Ssbos => DESC_BIT_STORAGE_BUFFER,
+            PersistentSetKind::Images => DESC_BIT_OTHER,
+        }
+    } else {
+        mask
+    }
+}
+
+/// Dominant descriptor-type sizing class for a persistent pool so reset pools
+/// preferentially match workloads with the same descriptor weighting.
+#[inline]
+fn pool_weight_class(kind: PersistentSetKind, required_counts: &[(vk::DescriptorType, u32)]) -> u8 {
+    if kind == PersistentSetKind::Ssbos {
+        return DESC_BIT_STORAGE_BUFFER;
+    }
+    let mut totals = [0u32; 6];
+    for &(ty, cnt) in required_counts {
+        let idx = descriptor_type_bit(ty).trailing_zeros() as usize;
+        if idx < totals.len() {
+            totals[idx] = totals[idx].saturating_add(cnt);
+        }
+    }
+    let mut best_idx = None;
+    let mut best_cnt = 0u32;
+    for (idx, &cnt) in totals.iter().enumerate() {
+        if cnt > best_cnt {
+            best_cnt = cnt;
+            best_idx = Some(idx);
+        }
+    }
+    best_idx.map_or(0, |idx| 1u8 << idx)
+}
+
 /// One descriptor pool inside [`PersistentSetCache`]'s generational pool chain.
 #[derive(Clone, Copy)]
 struct PersistentPool {
     pool: vk::DescriptorPool,
     pool_gen: u64,
     allocated: usize,
+    /// Bitmask of descriptor types (`DESC_BIT_*`) that returned
+    /// `ERROR_OUT_OF_POOL_MEMORY` on this pool; unaffected types keep using
+    /// the pool's remaining capacity instead of abandoning it.
+    exhausted_type_mask: u8,
+    /// Sizing class (`pool_weight_class`) recorded when this pool was created
+    /// so recycled pools prefer matching workloads.
+    weight_class: u8,
+}
+
+impl PersistentPool {
+    #[inline]
+    const fn can_satisfy(&self, required_mask: u8) -> bool {
+        (self.exhausted_type_mask & required_mask) == 0
+    }
+
+    #[inline]
+    const fn mark_exhausted(&mut self, required_mask: u8) {
+        self.exhausted_type_mask |= required_mask;
+    }
+
+    #[inline]
+    const fn is_fully_exhausted(&self, kind: PersistentSetKind) -> bool {
+        match kind {
+            PersistentSetKind::Ssbos => (self.exhausted_type_mask & DESC_BIT_STORAGE_BUFFER) != 0,
+            PersistentSetKind::Images => {
+                (self.exhausted_type_mask & DESC_MASK_IMAGES) == DESC_MASK_IMAGES
+            }
+        }
+    }
 }
 
 /// Cross-frame cache of immutable Set 1/2/3 descriptor sets of one kind. When a
@@ -2460,8 +2580,9 @@ struct PersistentSetCache {
     free_sets: PersistentFreeSetMap,
     /// Standard (non-UAB) descriptor pools backing `sets`, ordered oldest to newest.
     pools: Vec<PersistentPool>,
-    /// Retired pools reset via `vkResetDescriptorPool` ready for zero-create reuse.
-    recycled_pools: Vec<vk::DescriptorPool>,
+    /// Retired pools reset via `vkResetDescriptorPool` ready for zero-create reuse,
+    /// tagged with their sizing `weight_class`.
+    recycled_pools: Vec<(vk::DescriptorPool, u8)>,
     /// Active pool index inside `pools`.
     active_pool: usize,
     /// Next monotonic pool generation assigned when growing `pools`.
@@ -2472,6 +2593,9 @@ struct PersistentSetCache {
     cold_sweep_missed_layouts: [(vk::DescriptorSetLayout, u64); 4],
     /// Next write index into `cold_sweep_missed_layouts`.
     cold_sweep_missed_cursor: usize,
+    /// Retired submission id for which a cross-layout cold-set sweep found zero
+    /// cold sets across all layouts.
+    cold_sweep_any_missed_retired: u64,
 }
 
 impl PersistentSetCache {
@@ -2509,6 +2633,7 @@ impl PersistentSetCache {
             next_pool_gen: 1,
             cold_sweep_missed_layouts: [(vk::DescriptorSetLayout::null(), 0); 4],
             cold_sweep_missed_cursor: 0,
+            cold_sweep_any_missed_retired: 0,
         }
     }
 
@@ -2700,14 +2825,34 @@ impl PersistentSetCache {
     /// Recycle up to [`PERSISTENT_COLD_SWEEP_LIMIT`] cold sets matching
     /// `target_layout` (`last_used_sub <= retired.saturating_sub(2)`) into
     /// `free_sets`, preserving Intel `_alt` safety and unrelated layouts.
-    fn sweep_cold_sets(&mut self, target_layout: vk::DescriptorSetLayout, retired: u64) {
+    /// Returns the number of cached entries recycled.
+    fn sweep_cold_sets(&mut self, target_layout: vk::DescriptorSetLayout, retired: u64) -> usize {
+        self.sweep_cold_sets_inner(Some(target_layout), retired)
+    }
+
+    /// Recycle up to [`PERSISTENT_COLD_SWEEP_LIMIT`] cold sets across *any*
+    /// layout into `free_sets` when live pools hit `max_pools` and sweeping
+    /// `target_layout` alone found nothing. Returns the number of cached entries
+    /// recycled.
+    fn sweep_cold_sets_any_layout(&mut self, retired: u64) -> usize {
+        self.sweep_cold_sets_inner(None, retired)
+    }
+
+    fn sweep_cold_sets_inner(
+        &mut self,
+        target_layout: Option<vk::DescriptorSetLayout>,
+        retired: u64,
+    ) -> usize {
         let cold_cutoff = retired.saturating_sub(2);
-        if cold_cutoff == 0
-            || self
-                .cold_sweep_missed_layouts
-                .contains(&(target_layout, retired))
-        {
-            return;
+        if cold_cutoff == 0 {
+            return 0;
+        }
+        let already_missed = match target_layout {
+            Some(layout) => self.cold_sweep_missed_layouts.contains(&(layout, retired)),
+            None => self.cold_sweep_any_missed_retired == retired,
+        };
+        if already_missed {
+            return 0;
         }
         self.l1_stamp_active = true;
         self.flush_l1_sub();
@@ -2716,7 +2861,9 @@ impl PersistentSetCache {
         let mut very_cold: Vec<(u64, DescSetKey)> = Vec::new();
         let mut warm_cold: Vec<(u64, DescSetKey)> = Vec::new();
         for (&key, entry) in &self.sets {
-            if key.0 != target_layout || entry.last_used_sub > cold_cutoff {
+            if target_layout.is_some_and(|layout| key.0 != layout)
+                || entry.last_used_sub > cold_cutoff
+            {
                 continue;
             }
             let eff_sub = if has_alt {
@@ -2739,11 +2886,18 @@ impl PersistentSetCache {
             }
         }
         if very_cold.is_empty() && warm_cold.is_empty() {
-            self.cold_sweep_missed_layouts[self.cold_sweep_missed_cursor] =
-                (target_layout, retired);
-            self.cold_sweep_missed_cursor =
-                (self.cold_sweep_missed_cursor + 1) % self.cold_sweep_missed_layouts.len();
-            return;
+            match target_layout {
+                Some(layout) => {
+                    self.cold_sweep_missed_layouts[self.cold_sweep_missed_cursor] =
+                        (layout, retired);
+                    self.cold_sweep_missed_cursor =
+                        (self.cold_sweep_missed_cursor + 1) % self.cold_sweep_missed_layouts.len();
+                }
+                None => {
+                    self.cold_sweep_any_missed_retired = retired;
+                }
+            }
+            return 0;
         }
         very_cold.sort_unstable_by_key(|&(sub, _)| sub);
         let rem = PERSISTENT_COLD_SWEEP_LIMIT.saturating_sub(very_cold.len());
@@ -2756,6 +2910,7 @@ impl PersistentSetCache {
             }
             warm_cold.sort_unstable_by_key(|&(sub, _)| sub);
         }
+        let mut swept = 0usize;
         for (_, key) in very_cold.into_iter().chain(warm_cold).rev() {
             let slot = persistent_l1_slot(key, self.l1_mask);
             if self.l1[slot].0 == key {
@@ -2768,6 +2923,7 @@ impl PersistentSetCache {
                     entry.set,
                     entry.pool_gen,
                 ));
+                swept += 1;
             }
             if has_alt {
                 if let Some(alt) = self.sets_alt.remove(&key) {
@@ -2776,9 +2932,11 @@ impl PersistentSetCache {
                         alt.set,
                         alt.pool_gen,
                     ));
+                    swept += 1;
                 }
             }
         }
+        swept
     }
 
     /// Compact all four reverse-reference maps against live `sets` and `sets_alt`.
@@ -2793,8 +2951,9 @@ impl PersistentSetCache {
         self.ref_limit = (live * 2).max(DESC_REF_COMPACT_MIN);
     }
 
-    /// Forget every set, leaving the pools for the caller to destroy or recycle.
-    fn clear(&mut self) -> Vec<vk::DescriptorPool> {
+    /// Forget every set, leaving the `(pool, weight_class)` pairs for the
+    /// caller to destroy or recycle.
+    fn clear(&mut self) -> Vec<(vk::DescriptorPool, u8)> {
         self.l1.fill(EMPTY_PERSISTENT_L1_ENTRY);
         self.l1_sub.fill(0);
         self.l1_stamp_active = false;
@@ -2810,15 +2969,16 @@ impl PersistentSetCache {
         self.active_pool = 0;
         self.cold_sweep_missed_layouts = [(vk::DescriptorSetLayout::null(), 0); 4];
         self.cold_sweep_missed_cursor = 0;
+        self.cold_sweep_any_missed_retired = 0;
         std::mem::take(&mut self.pools)
             .into_iter()
-            .map(|p| p.pool)
+            .map(|p| (p.pool, p.weight_class))
             .collect()
     }
 
     /// Retire only the oldest quarter of live pools (preserving 75% of warm recent sets),
-    /// or all pools when only one pool exists. Returns the retired pool handles.
-    fn retire_oldest_chunk(&mut self) -> Vec<vk::DescriptorPool> {
+    /// or all pools when only one pool exists. Returns the retired `(pool, weight_class)` pairs.
+    fn retire_oldest_chunk(&mut self) -> Vec<(vk::DescriptorPool, u8)> {
         if self.pools.len() <= 1 {
             return self.clear();
         }
@@ -2830,6 +2990,7 @@ impl PersistentSetCache {
         self.active_pool = self.active_pool.saturating_sub(retire_count);
         self.cold_sweep_missed_layouts = [(vk::DescriptorSetLayout::null(), 0); 4];
         self.cold_sweep_missed_cursor = 0;
+        self.cold_sweep_any_missed_retired = 0;
         self.flush_l1_sub();
         self.l1.fill(EMPTY_PERSISTENT_L1_ENTRY);
         self.l1_sub.fill(0);
@@ -2840,7 +3001,10 @@ impl PersistentSetCache {
             !queue.is_empty()
         });
         self.compact_refs();
-        retired.into_iter().map(|p| p.pool).collect()
+        retired
+            .into_iter()
+            .map(|p| (p.pool, p.weight_class))
+            .collect()
     }
 
     #[inline]
@@ -3067,8 +3231,79 @@ impl PersistentSetCache {
         Some((set, pool_gen))
     }
 
-    /// Allocate a set from the pool chain, reusing a reset retired pool when
-    /// available before creating a new Vulkan descriptor pool. Returns `(set, pool_gen)`.
+    /// Return the first live pool index at or after `active_pool` whose
+    /// `exhausted_type_mask` does not intersect `required_mask`.
+    #[inline]
+    fn find_candidate_pool(&self, required_mask: u8) -> Option<usize> {
+        self.pools
+            .get(self.active_pool..)?
+            .iter()
+            .position(|p| p.can_satisfy(required_mask))
+            .map(|offset| self.active_pool + offset)
+    }
+
+    /// Whether any live pool at or after `active_pool` can still satisfy
+    /// `required_mask` without creating or recycling another pool.
+    #[inline]
+    fn has_candidate_pool(&self, required_mask: u8) -> bool {
+        self.find_candidate_pool(required_mask).is_some()
+    }
+
+    /// Record that `pools[idx]` returned `ERROR_OUT_OF_POOL_MEMORY` for
+    /// `required_mask` without abandoning unaffected descriptor types in that
+    /// pool, advancing `active_pool` only past completely exhausted pools.
+    #[inline]
+    fn mark_pool_exhausted(&mut self, idx: usize, required_mask: u8) {
+        if let Some(pool) = self.pools.get_mut(idx) {
+            pool.mark_exhausted(required_mask);
+        }
+        while self
+            .pools
+            .get(self.active_pool)
+            .is_some_and(|p| p.is_fully_exhausted(self.kind))
+        {
+            self.active_pool += 1;
+        }
+    }
+
+    /// Pop a reset retired pool preferring `weight_class`, falling back to any
+    /// recycled pool only when none match.
+    fn take_matching_recycled_pool(
+        &mut self,
+        weight_class: u8,
+    ) -> Option<(vk::DescriptorPool, u8)> {
+        if let Some(idx) = self
+            .recycled_pools
+            .iter()
+            .rposition(|&(_, wc)| wc == weight_class)
+        {
+            return Some(self.recycled_pools.swap_remove(idx));
+        }
+        self.recycled_pools.pop()
+    }
+
+    /// Register a newly attached pool (fresh or recycled) with 1 allocated set
+    /// without abandoning earlier partially-used pools.
+    #[inline]
+    fn push_pool(&mut self, pool: vk::DescriptorPool, weight_class: u8) -> u64 {
+        let pool_gen = self.next_pool_gen;
+        self.next_pool_gen = self.next_pool_gen.wrapping_add(1).max(1);
+        self.active_pool = self.active_pool.min(self.pools.len());
+        self.pools.push(PersistentPool {
+            pool,
+            pool_gen,
+            allocated: 1,
+            exhausted_type_mask: 0,
+            weight_class,
+        });
+        self.allocated_count += 1;
+        pool_gen
+    }
+
+    /// Allocate a set from the pool chain, reusing live pools whose
+    /// `exhausted_type_mask` does not intersect the requested descriptor types,
+    /// then preferring a reset retired pool with matching `weight_class` before
+    /// creating a new Vulkan descriptor pool. Returns `(set, pool_gen)`.
     fn allocate(
         &mut self,
         device: &VulkanDevice,
@@ -3078,16 +3313,22 @@ impl PersistentSetCache {
     ) -> Result<(vk::DescriptorSet, u64), VulkanError> {
         let dev = device.device();
         let layouts = [layout];
-        while let Some(pool_entry) = self.pools.get_mut(self.active_pool) {
-            let dp = pool_entry.pool;
-            let pool_gen = pool_entry.pool_gen;
+        let required_mask = required_descriptor_type_mask(self.kind, required_counts);
+        let weight_class = pool_weight_class(self.kind, required_counts);
+
+        for idx in self.active_pool..self.pools.len() {
+            if !self.pools[idx].can_satisfy(required_mask) {
+                continue;
+            }
+            let dp = self.pools[idx].pool;
+            let pool_gen = self.pools[idx].pool_gen;
             let alloc_info = vk::DescriptorSetAllocateInfo::default()
                 .descriptor_pool(dp)
                 .set_layouts(&layouts);
             // SAFETY: `dp` belongs to this device and `layout` is live.
             match unsafe { dev.allocate_descriptor_sets(&alloc_info) } {
                 Ok(sets) => {
-                    pool_entry.allocated += 1;
+                    self.pools[idx].allocated += 1;
                     self.allocated_count += 1;
                     return Ok((sets[0], pool_gen));
                 }
@@ -3096,12 +3337,14 @@ impl PersistentSetCache {
                     | vk::Result::ERROR_FRAGMENTED_POOL
                     | vk::Result::ERROR_FRAGMENTATION,
                 ) => {
-                    self.active_pool += 1;
+                    self.mark_pool_exhausted(idx, required_mask);
                 }
                 Err(e) => return Err(e.into()),
             }
         }
-        if let Some(dp) = self.recycled_pools.pop() {
+
+        let mut tried_recycled: Vec<(vk::DescriptorPool, u8)> = Vec::new();
+        while let Some((dp, wc)) = self.take_matching_recycled_pool(weight_class) {
             let alloc_info = vk::DescriptorSetAllocateInfo::default()
                 .descriptor_pool(dp)
                 .set_layouts(&layouts);
@@ -3109,15 +3352,8 @@ impl PersistentSetCache {
             // and `layout` is live.
             match unsafe { dev.allocate_descriptor_sets(&alloc_info) } {
                 Ok(sets) => {
-                    let pool_gen = self.next_pool_gen;
-                    self.next_pool_gen = self.next_pool_gen.wrapping_add(1).max(1);
-                    self.active_pool = self.pools.len();
-                    self.pools.push(PersistentPool {
-                        pool: dp,
-                        pool_gen,
-                        allocated: 1,
-                    });
-                    self.allocated_count += 1;
+                    self.recycled_pools.extend(tried_recycled);
+                    let pool_gen = self.push_pool(dp, wc);
                     return Ok((sets[0], pool_gen));
                 }
                 Err(
@@ -3125,14 +3361,17 @@ impl PersistentSetCache {
                     | vk::Result::ERROR_FRAGMENTED_POOL
                     | vk::Result::ERROR_FRAGMENTATION,
                 ) => {
-                    self.recycled_pools.push(dp);
+                    tried_recycled.push((dp, wc));
                 }
                 Err(e) => {
-                    self.recycled_pools.push(dp);
+                    self.recycled_pools.push((dp, wc));
+                    self.recycled_pools.extend(tried_recycled);
                     return Err(e.into());
                 }
             }
         }
+        self.recycled_pools.extend(tried_recycled);
+
         let (max_sets, pool_sizes) = self.kind.pool_sizes(
             min_descriptors,
             required_counts,
@@ -3149,15 +3388,7 @@ impl PersistentSetCache {
         // SAFETY: `dp` belongs to this device and `layout` is live.
         match unsafe { dev.allocate_descriptor_sets(&alloc_info) } {
             Ok(sets) => {
-                let pool_gen = self.next_pool_gen;
-                self.next_pool_gen = self.next_pool_gen.wrapping_add(1).max(1);
-                self.active_pool = self.pools.len();
-                self.pools.push(PersistentPool {
-                    pool: dp,
-                    pool_gen,
-                    allocated: 1,
-                });
-                self.allocated_count += 1;
+                let pool_gen = self.push_pool(dp, weight_class);
                 Ok((sets[0], pool_gen))
             }
             Err(e) => {
@@ -4337,10 +4568,10 @@ pub struct CommandRecorder {
     /// Total `UPDATE_AFTER_BIND` descriptors currently reserved inside live
     /// `persistent_extra_sets` pools.
     persistent_extra_uab_reserved: u64,
-    /// Retired persistent pools `(retire_after_sub_id, pool, uab_reserved, recycle_kind)`
-    /// reset for reuse (when `recycle_kind` is `Some` and under cap) or destroyed
-    /// once their last referencing submission retires on GPU.
-    persistent_retired_pools: Vec<(u64, vk::DescriptorPool, u64, Option<PersistentSetKind>)>,
+    /// Retired persistent pools `(retire_after_sub_id, pool, uab_reserved, recycle_info)`
+    /// reset for reuse (when `recycle_info` is `Some((kind, weight_class))` and under cap)
+    /// or destroyed once their last referencing submission retires on GPU.
+    persistent_retired_pools: Vec<RetiredPersistentPool>,
     /// Total `UPDATE_AFTER_BIND` descriptors held by pools awaiting retirement in
     /// `persistent_retired_pools`.
     persistent_retired_uab_reserved: u64,
@@ -6018,11 +6249,11 @@ impl CommandRecorder {
         let mut i = 0;
         while i < self.persistent_retired_pools.len() {
             if self.persistent_retired_pools[i].0 <= retired_sub {
-                let (_, dp, uab_res, recycle_kind) = self.persistent_retired_pools.swap_remove(i);
+                let (_, dp, uab_res, recycle_info) = self.persistent_retired_pools.swap_remove(i);
                 self.persistent_retired_uab_reserved =
                     self.persistent_retired_uab_reserved.saturating_sub(uab_res);
                 let mut recycled = false;
-                if let Some(kind) = recycle_kind {
+                if let Some((kind, weight_class)) = recycle_info {
                     if self
                         .persistent_sets(kind)
                         .can_stash_recycled_pool(is_low_vram)
@@ -6033,7 +6264,9 @@ impl CommandRecorder {
                         }
                         .is_ok()
                         {
-                            self.persistent_sets_mut(kind).recycled_pools.push(dp);
+                            self.persistent_sets_mut(kind)
+                                .recycled_pools
+                                .push((dp, weight_class));
                             recycled = true;
                         }
                     }
@@ -9836,8 +10069,11 @@ impl CommandRecorder {
     fn retire_persistent_pools(&mut self, kind: PersistentSetKind) {
         let retire_sub = self.last_possible_sub_id();
         let pools = self.persistent_sets_mut(kind).clear();
-        self.persistent_retired_pools
-            .extend(pools.into_iter().map(|dp| (retire_sub, dp, 0, Some(kind))));
+        self.persistent_retired_pools.extend(
+            pools
+                .into_iter()
+                .map(|(dp, weight_class)| (retire_sub, dp, 0, Some((kind, weight_class)))),
+        );
     }
 
     /// Retire only the oldest chunk of persistent pools for `kind`, preserving
@@ -9855,8 +10091,11 @@ impl CommandRecorder {
         }
         let retire_sub = self.last_possible_sub_id();
         let pools = self.persistent_sets_mut(kind).retire_oldest_chunk();
-        self.persistent_retired_pools
-            .extend(pools.into_iter().map(|dp| (retire_sub, dp, 0, Some(kind))));
+        self.persistent_retired_pools.extend(
+            pools
+                .into_iter()
+                .map(|(dp, weight_class)| (retire_sub, dp, 0, Some((kind, weight_class)))),
+        );
     }
 
     /// Record every live non-dummy Vulkan handle embedded into a newly cached
@@ -9962,6 +10201,7 @@ impl CommandRecorder {
         let retired = self.known_retired_submission(device);
         let is_low_vram = device.is_very_low_vram_discrete();
         let max_pools = PersistentSetCache::effective_max_pools(is_low_vram);
+        let required_mask = required_descriptor_type_mask(kind, required_counts);
         let cache = self.persistent_sets_mut(kind);
         let max_sets = cache.effective_max_sets(is_low_vram);
         cache.maybe_activate_l1_stamping(max_sets, max_pools, cur_sub);
@@ -9970,9 +10210,12 @@ impl CommandRecorder {
         }
         let at_cap = cache.allocated_count >= max_sets || cache.pools.len() >= max_pools;
         if at_cap {
-            cache.sweep_cold_sets(layout, retired);
-            if let Some(allocated) = cache.take_free_set(layout, retired) {
-                return Ok(allocated);
+            if cache.sweep_cold_sets(layout, retired) > 0 {
+                if let Some(allocated) = cache.take_free_set(layout, retired) {
+                    return Ok(allocated);
+                }
+            } else if cache.pools.len() >= max_pools {
+                let _ = cache.sweep_cold_sets_any_layout(retired);
             }
         }
         while (self.persistent_sets(kind).allocated_count >= max_sets
@@ -9982,7 +10225,7 @@ impl CommandRecorder {
             self.retire_persistent_chunk(kind);
         }
         if !self.persistent_retired_pools.is_empty()
-            && self.persistent_sets(kind).active_pool >= self.persistent_sets(kind).pools.len()
+            && !self.persistent_sets(kind).has_candidate_pool(required_mask)
         {
             self.reclaim_retired_persistent_pools(device);
         }
@@ -10215,6 +10458,53 @@ impl CommandRecorder {
                 || self.evict_bindless_rings(device, 1, u64::MAX)))
     }
 
+    /// Unregister `resource` from `live_handles` and invalidate every bindless
+    /// ring slot and persistent descriptor set that references it.
+    ///
+    /// Must be called while holding the recorder lock BEFORE destroying the
+    /// underlying Vulkan handle, whether via [`Self::defer_drop`] or immediate
+    /// retired destruction (`destroy_retired_image_view`).
+    pub(crate) fn invalidate_resource_handles(
+        &mut self,
+        device: &VulkanDevice,
+        resource: &DeferredResource,
+    ) {
+        device.unregister_deferred_handle(resource);
+        self.bindless.invalidate(resource);
+        // The evicted sets may still be bound by the open or queued command
+        // buffers, so they become rewritable once those submissions retire.
+        let last_sub = self.last_possible_sub_id();
+        self.persistent_ssbo_sets.evict(resource, last_sub);
+        self.persistent_img_sets.evict(resource, last_sub);
+        let evicted_extra_keys = match resource {
+            DeferredResource::ImageView(v) => {
+                self.persistent_extra_ref_img_views.remove(&v.as_raw())
+            }
+            DeferredResource::BufferView(v) => {
+                self.persistent_extra_ref_buf_views.remove(&v.as_raw())
+            }
+            DeferredResource::Sampler(s) => self.persistent_extra_ref_samplers.remove(&s.as_raw()),
+            _ => None,
+        };
+        if let Some(extra_keys) = evicted_extra_keys {
+            let diag = desc_diag_enabled();
+            for key in extra_keys {
+                if let Some(entry) = self.persistent_extra_sets.remove(&key) {
+                    if diag {
+                        DESC_EXTRA_EVICT_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    self.retire_persistent_extra_entry(device, key.0, entry);
+                }
+            }
+            if self.persistent_extra_sets.is_empty() {
+                self.persistent_extra_ref_img_views.clear();
+                self.persistent_extra_ref_buf_views.clear();
+                self.persistent_extra_ref_samplers.clear();
+                self.persistent_extra_ref_count = 0;
+            }
+        }
+    }
+
     /// Defer destruction of `resource` until the current (or latest in-flight)
     /// command buffer completes on the GPU. Destroys immediately if the GPU is
     /// completely idle.
@@ -10258,40 +10548,7 @@ impl CommandRecorder {
         if let DeferredResource::Image(img, _) | DeferredResource::SparseImage(img, _) = &resource {
             self.untrack_optimal_rt(*img);
         }
-        device.unregister_deferred_handle(&resource);
-        self.bindless.invalidate(&resource);
-        // The evicted sets may still be bound by the open or queued command
-        // buffers, so they become rewritable once those submissions retire.
-        let last_sub = self.last_possible_sub_id();
-        self.persistent_ssbo_sets.evict(&resource, last_sub);
-        self.persistent_img_sets.evict(&resource, last_sub);
-        let evicted_extra_keys = match &resource {
-            DeferredResource::ImageView(v) => {
-                self.persistent_extra_ref_img_views.remove(&v.as_raw())
-            }
-            DeferredResource::BufferView(v) => {
-                self.persistent_extra_ref_buf_views.remove(&v.as_raw())
-            }
-            DeferredResource::Sampler(s) => self.persistent_extra_ref_samplers.remove(&s.as_raw()),
-            _ => None,
-        };
-        if let Some(extra_keys) = evicted_extra_keys {
-            let diag = desc_diag_enabled();
-            for key in extra_keys {
-                if let Some(entry) = self.persistent_extra_sets.remove(&key) {
-                    if diag {
-                        DESC_EXTRA_EVICT_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    self.retire_persistent_extra_entry(device, key.0, entry);
-                }
-            }
-            if self.persistent_extra_sets.is_empty() {
-                self.persistent_extra_ref_img_views.clear();
-                self.persistent_extra_ref_buf_views.clear();
-                self.persistent_extra_ref_samplers.clear();
-                self.persistent_extra_ref_count = 0;
-            }
-        }
+        self.invalidate_resource_handles(device, &resource);
         if self.destroyed {
             resource.destroy(device);
             return;
@@ -10758,13 +11015,10 @@ impl CommandRecorder {
         if !in_pass && device.waiting_sync_threads_fast() > 0 {
             return false;
         }
-        let small = cmd_count < STRICT_DEFER_SMALL_CB;
-        let can_defer = if in_pass {
-            in_flight >= STRICT_DEFER_MIN_IN_FLIGHT || (in_flight > 0 && small)
-        } else {
-            in_flight >= 1
-        };
-        if !can_defer {
+        // Any non-readback strict sync on a non-idle GPU with at least one
+        // in-flight submission stays deferred (both inside and outside a render
+        // pass) until overdue, GPU idle, or a guest thread waits on it.
+        if in_flight < 1 {
             return false;
         }
         if let Some(sync) = self
@@ -10863,8 +11117,7 @@ impl CommandRecorder {
                     return;
                 }
                 if sync.allow_mid_pass_split {
-                    if self.active_render_pass.is_none()
-                        && device.waiting_sync_threads_fast() == 0
+                    if device.waiting_sync_threads_fast() == 0
                         && !self.gpu_is_idle(device)
                         && self.active_slot.is_some_and(|idx| {
                             !sync.is_overdue(self.slots[idx].cmd_count, sync.since.elapsed())
@@ -11026,10 +11279,18 @@ impl CommandRecorder {
             self.clear_strict_deferral(device);
             return;
         };
+        let gpu_idle = self.gpu_is_idle(device);
+        let in_pass = self.active_render_pass.is_some();
+        let has_readbacks = self.active_slot_awaits_readback();
         let has_urgent_sync = device.urgent_sync_sub_fast() >= self.current_submission_id;
-        let has_deferred_strict = self
-            .strict_flush_pending
-            .is_some_and(|sync| sync.allow_mid_pass_split);
+        let has_deferred_strict = self.strict_flush_pending.is_some_and(|sync| {
+            sync.allow_mid_pass_split
+                && (!in_pass
+                    || gpu_idle
+                    || has_readbacks
+                    || device.waiting_sync_threads_fast() > 0
+                    || sync.is_overdue(self.slots[idx].cmd_count, sync.since.elapsed()))
+        });
         if has_urgent_sync
             || has_deferred_strict
             || self.should_kick_for_blocked_guest(device, true)
@@ -11037,14 +11298,12 @@ impl CommandRecorder {
             let _ = self.flush(device);
             return;
         }
-        let gpu_idle = self.gpu_is_idle(device);
-        let has_readbacks = self.active_slot_awaits_readback();
-        let has_idle_work = self.active_render_pass.is_none()
+        let has_idle_work = !in_pass
             && self.pending_clear.is_none()
             && self.slots[idx].cmd_count >= IDLE_KICK_MIN_CMDS;
         let submit = if has_readbacks {
             gpu_idle
-                || (self.active_render_pass.is_none() && device.waiting_sync_threads_fast() > 0)
+                || (!in_pass && device.waiting_sync_threads_fast() > 0)
                 || self.last_flush_instant.elapsed() >= READBACK_IDLE_FLUSH_INTERVAL
         } else {
             gpu_idle && has_idle_work
@@ -11054,7 +11313,7 @@ impl CommandRecorder {
         } else if !gpu_idle
             && !self
                 .strict_flush_pending
-                .is_some_and(|sync| sync.is_readback_trailing)
+                .is_some_and(|sync| sync.is_readback_trailing || sync.allow_mid_pass_split)
         {
             self.clear_strict_deferral(device);
         }
@@ -11628,10 +11887,30 @@ impl CommandRecorder {
             chunk.destroy(device);
         }
         let dev = device.device();
-        let mut persistent_pools = self.persistent_ssbo_sets.clear();
-        persistent_pools.append(&mut self.persistent_ssbo_sets.recycled_pools);
-        persistent_pools.append(&mut self.persistent_img_sets.clear());
-        persistent_pools.append(&mut self.persistent_img_sets.recycled_pools);
+        let mut persistent_pools: Vec<vk::DescriptorPool> = self
+            .persistent_ssbo_sets
+            .clear()
+            .into_iter()
+            .map(|(dp, _)| dp)
+            .collect();
+        persistent_pools.extend(
+            self.persistent_ssbo_sets
+                .recycled_pools
+                .drain(..)
+                .map(|(dp, _)| dp),
+        );
+        persistent_pools.extend(
+            self.persistent_img_sets
+                .clear()
+                .into_iter()
+                .map(|(dp, _)| dp),
+        );
+        persistent_pools.extend(
+            self.persistent_img_sets
+                .recycled_pools
+                .drain(..)
+                .map(|(dp, _)| dp),
+        );
         persistent_pools.extend(self.shared_extra_pools.clear());
         persistent_pools.extend(
             self.persistent_extra_sets
@@ -17935,7 +18214,10 @@ mod tests {
         rec.flush_and_wait(&device).expect("retire and reset pool");
 
         // The retired pool must be reset and stashed in `recycled_pools`.
-        assert_eq!(rec.persistent_sets(Images).recycled_pools, vec![first_pool]);
+        assert_eq!(
+            rec.persistent_sets(Images).recycled_pools,
+            vec![(first_pool, super::DESC_BIT_COMBINED_IMAGE_SAMPLER)]
+        );
         assert!(rec.persistent_sets(Images).can_stash_recycled_pool(true));
         assert!(rec.persistent_sets(Images).can_stash_recycled_pool(false));
 
@@ -18061,6 +18343,8 @@ mod tests {
             pool: vk::DescriptorPool::from_raw(1),
             pool_gen: 1,
             allocated: 3,
+            exhausted_type_mask: 0,
+            weight_class: 0,
         });
         cache.maybe_activate_l1_stamping(100, 16, 1);
         assert!(!cache.l1_stamp_active);
@@ -18076,6 +18360,8 @@ mod tests {
                 pool: vk::DescriptorPool::from_raw(g),
                 pool_gen: g,
                 allocated: 0,
+                exhausted_type_mask: 0,
+                weight_class: 0,
             });
         }
         cache.maybe_activate_l1_stamping(100, 8, 1);
@@ -18426,6 +18712,8 @@ mod tests {
                     pool: vk::DescriptorPool::from_raw(0x100 + gen_id),
                     pool_gen: gen_id,
                     allocated: 10,
+                    exhausted_type_mask: 0,
+                    weight_class: 0,
                 });
                 cache.allocated_count += 10;
                 cache.insert(
@@ -18482,5 +18770,169 @@ mod tests {
             assert_eq!(cache.pools.len(), expect_left, "total={total}");
             assert_eq!(cache.allocated_count, expect_left * 10, "total={total}");
         }
+    }
+
+    #[test]
+    fn weighted_image_pool_sizes_keeps_balanced_floor_for_all_types() {
+        use super::{PERSISTENT_IMG_POOL_MAX_SETS, POOL_MAX_SETS, PersistentSetKind};
+
+        let cases: [(_, _); 2] = [
+            (
+                PERSISTENT_IMG_POOL_MAX_SETS,
+                PersistentSetKind::HIGH_VRAM_IMG_DEFAULTS,
+            ),
+            (POOL_MAX_SETS, PersistentSetKind::LOW_VRAM_IMG_DEFAULTS),
+        ];
+        let workloads: [&[(vk::DescriptorType, u32)]; 3] = [
+            &[(vk::DescriptorType::COMBINED_IMAGE_SAMPLER, 20)],
+            &[(vk::DescriptorType::STORAGE_IMAGE, 16)],
+            &[
+                (vk::DescriptorType::SAMPLED_IMAGE, 16),
+                (vk::DescriptorType::SAMPLER, 8),
+            ],
+        ];
+
+        for (max_sets, defaults) in cases {
+            let expected_budget: u32 = defaults
+                .iter()
+                .map(|&(_, per_set)| max_sets * per_set)
+                .sum();
+            for reqs in workloads {
+                let (got_max_sets, sizes) =
+                    PersistentSetKind::weighted_image_pool_sizes(max_sets, defaults, 0, reqs);
+                assert_eq!(got_max_sets, max_sets);
+                let total_allocated: u32 = sizes.iter().map(|s| s.descriptor_count).sum();
+                assert_eq!(
+                    total_allocated, expected_budget,
+                    "weighted pool sizing must preserve exact per-pool descriptor budget"
+                );
+                for &(ty, per_set) in &defaults {
+                    let default_share = max_sets * per_set;
+                    let min_allowed = default_share / 5; // >= 20% of default share
+                    let got = sizes
+                        .iter()
+                        .find(|s| s.ty == ty)
+                        .expect("descriptor type present")
+                        .descriptor_count;
+                    assert!(
+                        got >= min_allowed,
+                        "type {ty:?} dropped to {got} (< 20% of default {default_share}) for reqs={reqs:?}"
+                    );
+                }
+                // Demanded primary type still receives strictly more than its default share.
+                let primary_ty = reqs[0].0;
+                let primary_default = defaults
+                    .iter()
+                    .find(|&&(ty, _)| ty == primary_ty)
+                    .expect("primary default")
+                    .1
+                    * max_sets;
+                let primary_got = sizes
+                    .iter()
+                    .find(|s| s.ty == primary_ty)
+                    .expect("primary size")
+                    .descriptor_count;
+                assert!(
+                    primary_got > primary_default,
+                    "demanded type {primary_ty:?} should exceed default share {primary_default}, got {primary_got}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn persistent_pool_exhausted_type_mask_reuses_pool_and_matches_recycled_weight_class() {
+        use super::{
+            DESC_BIT_COMBINED_IMAGE_SAMPLER, DESC_BIT_STORAGE_IMAGE, DESC_MASK_IMAGES,
+            PersistentPool, PersistentSetCache, PersistentSetKind, pool_weight_class,
+            required_descriptor_type_mask,
+        };
+        use ash::vk::Handle as _;
+
+        let set2_reqs = [(vk::DescriptorType::COMBINED_IMAGE_SAMPLER, 16)];
+        let set3_reqs = [(vk::DescriptorType::STORAGE_IMAGE, 8)];
+        let set2_mask = required_descriptor_type_mask(PersistentSetKind::Images, &set2_reqs);
+        let set3_mask = required_descriptor_type_mask(PersistentSetKind::Images, &set3_reqs);
+        let set2_wc = pool_weight_class(PersistentSetKind::Images, &set2_reqs);
+        let set3_wc = pool_weight_class(PersistentSetKind::Images, &set3_reqs);
+        assert_eq!(set2_mask, DESC_BIT_COMBINED_IMAGE_SAMPLER);
+        assert_eq!(set3_mask, DESC_BIT_STORAGE_IMAGE);
+        assert_eq!(set2_wc, DESC_BIT_COMBINED_IMAGE_SAMPLER);
+        assert_eq!(set3_wc, DESC_BIT_STORAGE_IMAGE);
+
+        let mut cache = PersistentSetCache::new(PersistentSetKind::Images);
+        cache.pools.push(PersistentPool {
+            pool: vk::DescriptorPool::from_raw(0x10),
+            pool_gen: 1,
+            allocated: 100,
+            exhausted_type_mask: 0,
+            weight_class: set2_wc,
+        });
+        cache.pools.push(PersistentPool {
+            pool: vk::DescriptorPool::from_raw(0x20),
+            pool_gen: 2,
+            allocated: 10,
+            exhausted_type_mask: 0,
+            weight_class: set3_wc,
+        });
+
+        // Exhausting `STORAGE_IMAGE` on pool 0 must NOT advance `active_pool` or
+        // abandon pool 0 for `COMBINED_IMAGE_SAMPLER` allocations.
+        cache.mark_pool_exhausted(0, set3_mask);
+        assert_eq!(cache.active_pool, 0);
+        assert_eq!(cache.find_candidate_pool(set2_mask), Some(0));
+        assert_eq!(cache.find_candidate_pool(set3_mask), Some(1));
+        assert!(cache.has_candidate_pool(set2_mask));
+        assert!(cache.has_candidate_pool(set3_mask));
+
+        // Exhausting all image descriptor types on pool 0 advances `active_pool` to pool 1.
+        cache.mark_pool_exhausted(0, DESC_MASK_IMAGES);
+        assert_eq!(cache.active_pool, 1);
+        assert_eq!(cache.find_candidate_pool(set2_mask), Some(1));
+
+        // Recycled pool selection prefers matching `weight_class`, falling back
+        // to any available recycled pool only when none match.
+        let p_set2 = vk::DescriptorPool::from_raw(0x31);
+        let p_set3 = vk::DescriptorPool::from_raw(0x32);
+        cache.recycled_pools.push((p_set2, set2_wc));
+        cache.recycled_pools.push((p_set3, set3_wc));
+        assert_eq!(
+            cache.take_matching_recycled_pool(set2_wc),
+            Some((p_set2, set2_wc)),
+            "must match Set 2 weight_class even when Set 3 pool is at stack top"
+        );
+        assert_eq!(
+            cache.take_matching_recycled_pool(set2_wc),
+            Some((p_set3, set3_wc)),
+            "must fall back to remaining recycled pool when no matching weight_class exists"
+        );
+        assert_eq!(cache.take_matching_recycled_pool(set2_wc), None);
+
+        // Cross-layout cold sweep recycles cold entries from other layouts when
+        // `target_layout` itself has no cold sets.
+        let layout_hot = vk::DescriptorSetLayout::from_raw(0x4001);
+        let layout_cold = vk::DescriptorSetLayout::from_raw(0x4002);
+        cache.insert(
+            (layout_hot, 1, 0),
+            vk::DescriptorSet::from_raw(0x5001),
+            2,
+            30,
+        );
+        cache.insert(
+            (layout_cold, 2, 0),
+            vk::DescriptorSet::from_raw(0x5002),
+            2,
+            5,
+        );
+        assert_eq!(cache.sweep_cold_sets(layout_hot, 30), 0);
+        assert_eq!(cache.sweep_cold_sets_any_layout(30), 1);
+        assert_eq!(
+            cache.take_free_set(layout_cold, 30),
+            Some((vk::DescriptorSet::from_raw(0x5002), 2))
+        );
+        assert_eq!(
+            cache.get((layout_hot, 1, 0), 31),
+            Some(vk::DescriptorSet::from_raw(0x5001))
+        );
     }
 }

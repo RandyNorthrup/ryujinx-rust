@@ -256,6 +256,61 @@ impl ShaderDefinitions {
         }
     }
 
+    /// Computes the `(max_viewports_per_invocation, invocations)` budget plan for
+    /// software `gp_passthrough` `ViewportMask` emulation within Vulkan's baseline
+    /// `maxGeometryOutputVertices` (256), `maxGeometryTotalOutputComponents` (1024),
+    /// and `maxGeometryShaderInvocations` (32) limits.
+    #[must_use]
+    pub fn gp_passthrough_viewport_mask_plan(&self, user_vec_outputs: u32) -> (i32, i32) {
+        const MAX_VIEWPORTS: i32 = 16;
+        const MAX_GEOM_OUTPUT_VERTICES: i32 = 256;
+        const MAX_GEOM_TOTAL_OUTPUT_COMPONENTS: i32 = 1024;
+        // `gl_PerVertex` (`Position` [4] + `PointSize` [1] + `ClipDistance` [8] = 13)
+        // plus `ViewportIndex` (1) and `Layer` (1).
+        const BUILTIN_COMPONENTS_PER_VERTEX: i32 = 15;
+
+        let prim_verts = self
+            .graphics_state
+            .topology
+            .input_vertex_count_no_adjacency()
+            .max(1) as i32;
+        let comps_per_vertex = BUILTIN_COMPONENTS_PER_VERTEX
+            .saturating_add((user_vec_outputs as i32).saturating_mul(4));
+        let max_verts_by_comps = (MAX_GEOM_TOTAL_OUTPUT_COMPONENTS / comps_per_vertex.max(1))
+            .min(MAX_GEOM_OUTPUT_VERTICES);
+        let max_viewports_per_inv = (max_verts_by_comps / prim_verts).clamp(1, MAX_VIEWPORTS);
+        let invocations = (MAX_VIEWPORTS + max_viewports_per_inv - 1) / max_viewports_per_inv;
+        (max_viewports_per_inv, invocations)
+    }
+
+    /// Expands `max_output_vertices` (and, when 16 viewports exceed one
+    /// invocation's 1024-component output budget, `threads_per_input_primitive`)
+    /// for software `gp_passthrough` `ViewportMask` emulation.
+    ///
+    /// Returns `(max_viewports_per_invocation, split_across_invocations)`.
+    pub fn expand_gp_passthrough_viewport_mask_vertices(
+        &mut self,
+        user_vec_outputs: u32,
+    ) -> (i32, bool) {
+        let prim_verts = self
+            .graphics_state
+            .topology
+            .input_vertex_count_no_adjacency()
+            .max(1) as i32;
+        let (max_viewports_per_inv, invocations) =
+            self.gp_passthrough_viewport_mask_plan(user_vec_outputs);
+        self.max_output_vertices = self
+            .max_output_vertices
+            .max(max_viewports_per_inv.saturating_mul(prim_verts));
+        let split_across_invocations = if invocations > 1 && self.threads_per_input_primitive <= 1 {
+            self.threads_per_input_primitive = invocations;
+            true
+        } else {
+            false
+        };
+        (max_viewports_per_inv, split_across_invocations)
+    }
+
     // -- Forwarded graphics state properties --
 
     /// Tessellation clockwise winding.

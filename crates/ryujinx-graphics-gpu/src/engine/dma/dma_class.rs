@@ -260,7 +260,7 @@ impl<R: Renderer + 'static> DmaClass<R> {
 
         if let Some(syncpt_id) = crate::synchronization::try_decode_syncpt_shim(address) {
             self.context.create_host_sync_if_needed(
-                crate::synchronization::HostSyncFlags::STRICT_SYNCPOINT,
+                crate::engine::threed::semaphore_updater::syncpoint_sync_flags(),
             );
             self.context.renderer().update_counters();
             let resolved_gen = self.context.renderer().resolved_counter_generation();

@@ -595,11 +595,60 @@ pub fn generate_attribute_store(
         return;
     }
 
+    // When emulating geometry-shader passthrough in software (host lacks
+    // `VK_NV_geometry_shader_passthrough`), capture `ViewportMask`,
+    // `ViewportIndex`, and `Layer` into private shadow variables so
+    // `EmitterContext::prepare_for_return` can cull (`mask == 0`), broadcast
+    // multi-bit masks across set viewports, and re-emit per-vertex built-ins
+    // before every `OpEmitVertex` (SPIR-V §15.1).
+    if !is_per_patch && context.is_emulated_gp_passthrough() {
+        match entry.io_variable {
+            IoVariable::ViewportMask => {
+                context.store_gp_passthrough_viewport_mask(value);
+                return;
+            }
+            IoVariable::ViewportIndex => {
+                context.store_gp_passthrough_viewport_index(value);
+                return;
+            }
+            IoVariable::Layer => {
+                context.store_gp_passthrough_layer(value);
+                return;
+            }
+            _ => {}
+        }
+    }
+
     if !is_supported_by_host(
         context.gpu_accessor(),
         context.definitions.stage,
         entry.io_variable,
     ) {
+        // When `VK_NV_viewport_array2` is unavailable (Intel/AMD/MoltenVK),
+        // emulate single-bit `ViewportMask` (`1 << k`) via standard
+        // `ViewportIndex = max(findLSB(mask), 0)` whenever the host supports
+        // `ViewportIndex` in this stage (always in Geometry, or via
+        // `SPV_EXT_shader_viewport_index_layer` in Vertex/Tessellation).
+        let can_emulate_viewport_mask = entry.io_variable == IoVariable::ViewportMask
+            && !is_per_patch
+            && (context.definitions.stage == ShaderStage::Geometry
+                || (matches!(
+                    context.definitions.stage,
+                    ShaderStage::Vertex | ShaderStage::TessellationEvaluation
+                ) && context
+                    .gpu_accessor()
+                    .query_host_supports_viewport_index_vertex_tessellation()));
+        if can_emulate_viewport_mask {
+            let lsb = context.find_lsb(value);
+            let vp_idx = context.i_maximum_s32(lsb, emitter_context::const_val(0));
+            context.store_io(
+                StorageKind::Output,
+                IoVariable::ViewportIndex as i32,
+                None,
+                vp_idx,
+            );
+            return;
+        }
         context.log(&format!(
             "Attribute offset 0x{offset:X} ({:?}) is not supported by the host for stage {:?}.",
             entry.io_variable, context.definitions.stage
