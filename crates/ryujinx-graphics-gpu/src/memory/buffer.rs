@@ -22138,9 +22138,10 @@ pub(crate) mod tests {
 
     #[test]
     fn bda_parallel_finish_gpu_written_non_overlapping_cleared_and_excludes_overlap() {
-        // 72 volatile pages (>= BDA_PARALLEL_FINISH_MIN_PAGES = 64) in a single
-        // GPU-written pool buffer (sticky `has_modified_ranges == true`).
-        let pages = 72u64;
+        // 136 volatile pages (>= BDA_PARALLEL_FINISH_SMALL_HOST_MIN_PAGES = 128)
+        // in a single GPU-written pool buffer (sticky `has_modified_ranges == true`)
+        // so both standard and `<= 4`-core hosts exercise the parallel finish path.
+        let pages = 136u64;
         let f = HashedFixture::volatile(pages * PAGE_SIZE);
         f.has_backing.store(true, Ordering::Relaxed);
         let queue = f.expose();
@@ -22225,7 +22226,7 @@ pub(crate) mod tests {
         );
 
         // 4) Once modified ranges are cleared (`is_empty_fast() == true`, sticky
-        //    `has_modified_ranges` still `true`), a single 72-page buffer in
+        //    `has_modified_ranges` still `true`), a single 136-page buffer in
         //    read-only hash mode (`volatile_changes_likely == false`) takes the
         //    parallel finish path and submits zero-copy via `set_buffer_data_batch_cpu_sync_owned`.
         let ranges = f.buf.modified_ranges.get().expect("range list exists");
