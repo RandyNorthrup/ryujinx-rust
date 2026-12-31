@@ -905,14 +905,85 @@ pub fn total_physical_memory_bytes() -> u64 {
     }
 }
 
+/// Returns the host system's currently available physical RAM in bytes
+/// (`MemAvailable` from `/proc/meminfo` on Linux, `ullAvailPhys` from
+/// `GlobalMemoryStatusEx` on Windows, or `0` if unavailable).
+///
+/// Unlike [`process_resident_memory_mib`], this accounts for memory consumed
+/// by other processes, OS caches, `zram`, and unswappable GPU-driver pinned
+/// DMA allocations that do not appear in process `VmRSS`.
+#[must_use]
+pub fn available_physical_memory_bytes() -> u64 {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        #[link(name = "kernel32")]
+        #[allow(unsafe_code)]
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut status = MemoryStatusEx {
+            dw_length: u32::try_from(core::mem::size_of::<MemoryStatusEx>()).unwrap_or(0),
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        #[allow(unsafe_code)]
+        // SAFETY: `status.dw_length` is initialized to `size_of::<MemoryStatusEx>()`.
+        let ok = unsafe { GlobalMemoryStatusEx(&raw mut status) };
+        if ok != 0 {
+            return status.ull_avail_phys;
+        }
+        0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+            for line in meminfo.lines() {
+                if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                    if let Some(kib) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        return kib.saturating_mul(1024);
+                    }
+                }
+            }
+        }
+        0
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
     use super::{
-        HighResSleepTimer, TimerResolutionGuard, missing_nvidia_shader_cache_defaults,
-        process_resident_memory_mib, total_physical_memory_bytes,
+        HighResSleepTimer, TimerResolutionGuard, available_physical_memory_bytes,
+        missing_nvidia_shader_cache_defaults, process_resident_memory_mib,
+        total_physical_memory_bytes,
     };
     #[cfg(target_os = "linux")]
     use super::{NVIDIA_SHADER_CACHE_DEFAULTS, NVIDIA_SHADER_CACHE_PATH_ENV};
@@ -1179,5 +1250,21 @@ mod tests {
         );
         #[cfg(not(any(windows, target_os = "linux")))]
         let _ = bytes;
+    }
+
+    #[test]
+    fn available_physical_memory_reports_within_total() {
+        let total = total_physical_memory_bytes();
+        let avail = available_physical_memory_bytes();
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            assert!(avail > 0, "expected available host RAM > 0, got {avail}");
+            assert!(
+                avail <= total,
+                "expected available RAM ({avail}) <= total RAM ({total})"
+            );
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let _ = (total, avail);
     }
 }

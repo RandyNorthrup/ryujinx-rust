@@ -269,14 +269,9 @@ const PROACTIVE_DEMOTE_MAX_BYTES_PER_FRAME: u64 = 512 * 1024 * 1024;
 const PROACTIVE_DEMOTE_TRIGGER_PCT: u64 = 68;
 /// Proactive frame-boundary demotion target (% of VRAM budget).
 const PROACTIVE_DEMOTE_TARGET_PCT: u64 = 62;
-/// Higher proactive demotion trigger/target (% of VRAM budget) on tight host-RAM
-/// systems (`<= TIGHT_HOST_RAM_BYTES`, e.g. 11.6 GiB RAM + 11 GiB VRAM) so we
-/// stay below driver VRAM paging cliffs without filling host RAM/swap early.
-const TIGHT_RAM_PROACTIVE_DEMOTE_TRIGGER_PCT: u64 = 82;
-const TIGHT_RAM_PROACTIVE_DEMOTE_TARGET_PCT: u64 = 76;
 /// Minimum host RAM reserved free for the OS, GPU driver, and desktop when
-/// demoting textures into system memory (2.5 GiB or 25% of total RAM).
-const SYSRAM_DEMOTE_MIN_FREE_HOST_MIB: u64 = 2_560;
+/// demoting textures into system memory (3.0 GiB or 25% of total RAM).
+const SYSRAM_DEMOTE_MIN_FREE_HOST_MIB: u64 = 3_072;
 const SYSRAM_DEMOTE_FREE_HOST_PCT: u64 = 25;
 /// Hard ceiling on total live system-memory demoted textures by host RAM tier.
 const SYSRAM_DEMOTE_CAP_TIGHT_BYTES: u64 = 1_536 * 1024 * 1024;
@@ -284,12 +279,34 @@ const SYSRAM_DEMOTE_CAP_MEDIUM_BYTES: u64 = 2_560 * 1024 * 1024;
 const SYSRAM_DEMOTE_CAP_LARGE_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MEDIUM_HOST_RAM_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 
+/// Whether proactive VRAM -> system-memory demotion is safe for this host.
+///
+/// Disabled when total host RAM is tight (`<= 14 GiB`, e.g. an 11.6 GiB RAM +
+/// 11 GiB VRAM 1080 Ti host) or when GPU VRAM is already `>= 60%` of total
+/// host RAM: pinning unswappable DMA system RAM on such hosts risks Linux
+/// `zram`/swap livelock while ample VRAM already exists.
+const fn allow_proactive_sysram_demotion_for(host_ram_bytes: u64, vram_budget_mib: u64) -> bool {
+    if host_ram_bytes == 0 {
+        return true;
+    }
+    if host_ram_bytes <= TIGHT_HOST_RAM_BYTES {
+        return false;
+    }
+    let vram_bytes = vram_budget_mib.saturating_mul(1024 * 1024);
+    vram_bytes < host_ram_bytes / 100 * 60
+}
+
 /// Maximum additional bytes that may be demoted into host system memory without
 /// risking host RAM/swap exhaustion (e.g. an 11.6 GiB RAM / 11 GiB VRAM machine).
+///
+/// Uses BOTH real OS available physical RAM (`avail_host_ram_bytes`, which
+/// accounts for OS/desktop usage, `zram`, and unswappable GPU-driver pinned DMA
+/// slabs missing from `VmRSS`) and process RSS + tier caps.
 ///
 /// Returns `u64::MAX` when `host_ram_bytes == 0` (unknown / mock host in tests).
 const fn sysram_demotion_headroom_bytes(
     host_ram_bytes: u64,
+    avail_host_ram_bytes: u64,
     process_rss_mib: u64,
     live_sysram_bytes: u64,
 ) -> u64 {
@@ -303,6 +320,7 @@ const fn sysram_demotion_headroom_bytes(
     } else {
         SYSRAM_DEMOTE_MIN_FREE_HOST_MIB
     };
+    let reserve_bytes = reserve_mib.saturating_mul(1024 * 1024);
     let max_rss_mib = host_ram_mib.saturating_sub(reserve_mib);
     let rss_headroom = max_rss_mib
         .saturating_sub(process_rss_mib)
@@ -320,11 +338,20 @@ const fn sysram_demotion_headroom_bytes(
         }
     };
     let cap_headroom = total_cap.saturating_sub(live_sysram_bytes);
-    if rss_headroom < cap_headroom {
+    let mut headroom = if rss_headroom < cap_headroom {
         rss_headroom
     } else {
         cap_headroom
+    };
+    if avail_host_ram_bytes > 0 {
+        // Halve real OS available-RAM headroom to leave margin for
+        // `gpu-allocator` suballocator block granularity (up to 256 MiB slabs).
+        let avail_headroom = avail_host_ram_bytes.saturating_sub(reserve_bytes) / 2;
+        if avail_headroom < headroom {
+            headroom = avail_headroom;
+        }
     }
+    headroom
 }
 /// Mid-frame `make_room_at` demotion fallback trigger (% of VRAM budget).
 const MIDFRAME_DEMOTE_TRIGGER_PCT: u64 = 78;
@@ -1295,7 +1322,9 @@ impl<R: Renderer> TextureCache<R> {
         }
         super::texture::drain_retired_eviction_buffers(&self.context);
         let (resident_mib, budget_mib) = self.context.renderer().vram_usage_mib();
-        if budget_mib <= SMALL_HEADROOM_MAX_BUDGET_MIB {
+        if budget_mib <= SMALL_HEADROOM_MAX_BUDGET_MIB
+            || !allow_proactive_sysram_demotion_for(self.host_ram_bytes, budget_mib)
+        {
             return;
         }
         let cur_frame = self.context.frame_number();
@@ -1304,20 +1333,11 @@ impl<R: Renderer> TextureCache<R> {
             return;
         }
         let effective_used_mib = self.effective_used_mib(resident_mib, budget_mib, 0);
-        let tight_host = self.host_ram_bytes > 0 && self.host_ram_bytes <= TIGHT_HOST_RAM_BYTES;
-        let (trigger_pct, target_pct) = if tight_host {
-            (
-                TIGHT_RAM_PROACTIVE_DEMOTE_TRIGGER_PCT,
-                TIGHT_RAM_PROACTIVE_DEMOTE_TARGET_PCT,
-            )
-        } else {
-            (PROACTIVE_DEMOTE_TRIGGER_PCT, PROACTIVE_DEMOTE_TARGET_PCT)
-        };
-        let trigger_mib = budget_mib * trigger_pct / 100;
+        let trigger_mib = budget_mib * PROACTIVE_DEMOTE_TRIGGER_PCT / 100;
         if effective_used_mib <= trigger_mib {
             return;
         }
-        let target_mib = budget_mib * target_pct / 100;
+        let target_mib = budget_mib * PROACTIVE_DEMOTE_TARGET_PCT / 100;
         let raw_wanted = effective_used_mib
             .saturating_sub(target_mib)
             .saturating_mul(1024 * 1024);
@@ -1425,6 +1445,7 @@ impl<R: Renderer> TextureCache<R> {
             let uncounted_mib = effective_used_mib.saturating_sub(in_flight / (1024 * 1024));
             if self.context.capabilities().supports_system_memory_textures
                 && budget_mib > SMALL_HEADROOM_MAX_BUDGET_MIB
+                && allow_proactive_sysram_demotion_for(self.host_ram_bytes, budget_mib)
                 && uncounted_mib > budget_mib * MIDFRAME_DEMOTE_TRIGGER_PCT / 100
                 && !self.trim_exhausted.is_some_and(|(frame, exhausted)| {
                     cur_frame.saturating_sub(frame) < TRIM_RETRY_FRAMES
@@ -1729,6 +1750,7 @@ impl<R: Renderer> TextureCache<R> {
         }
         let sysram_headroom = sysram_demotion_headroom_bytes(
             self.host_ram_bytes,
+            ryujinx_common::system_interop::available_physical_memory_bytes(),
             ryujinx_common::system_interop::process_resident_memory_mib(),
             live_sysram_bytes,
         );
@@ -2015,7 +2037,10 @@ impl<R: Renderer> TextureCache<R> {
             self.evict_selected(&cold, cur_frame, EvictionCause::SamplerBudget);
             freed = evict_freed;
         }
-        if self.context.capabilities().supports_system_memory_textures && budget_mib > 0 {
+        if self.context.capabilities().supports_system_memory_textures
+            && budget_mib > 0
+            && allow_proactive_sysram_demotion_for(self.host_ram_bytes, budget_mib)
+        {
             let effective_used_mib = self.effective_used_mib(used_mib, budget_mib, 0);
             if effective_used_mib > budget_mib * SAMPLER_DEMOTE_TRIGGER_PCT / 100 {
                 self.settle_proactive_demote(cur_frame, used_mib);
@@ -8662,32 +8687,57 @@ mod tests {
         const MIB: u64 = 1024 * 1024;
         const GIB: u64 = 1024 * MIB;
 
-        // Unknown / mock host RAM imposes no cap.
-        assert_eq!(super::sysram_demotion_headroom_bytes(0, 9_000, 0), u64::MAX);
-
-        // 12 GiB host (e.g. 11.6 GiB 1080 Ti box): reserves 25% (3 GiB -> max RSS 9 GiB),
-        // and caps total live demoted sysram at 1.5 GiB.
+        // Unknown / mock host RAM imposes no cap and allows proactive demotion.
         assert_eq!(
-            super::sysram_demotion_headroom_bytes(12 * GIB, 6_000, 0),
+            super::sysram_demotion_headroom_bytes(0, 0, 9_000, 0),
+            u64::MAX
+        );
+        assert!(super::allow_proactive_sysram_demotion_for(0, 11_264));
+
+        // 12 GiB host (e.g. 11.6 GiB RAM + 11 GiB VRAM 1080 Ti box):
+        // proactive demotion is disabled, and real OS MemAvailable <= 3 GiB
+        // blocks even emergency demotion (0 headroom).
+        assert!(!super::allow_proactive_sysram_demotion_for(
+            12 * GIB,
+            11_264
+        ));
+        assert!(!super::allow_proactive_sysram_demotion_for(
+            16 * GIB,
+            11_264
+        ));
+        assert!(super::allow_proactive_sysram_demotion_for(32 * GIB, 11_264));
+        assert_eq!(
+            super::sysram_demotion_headroom_bytes(12 * GIB, 2_800 * MIB, 6_000, 0),
+            0
+        );
+        assert_eq!(
+            super::sysram_demotion_headroom_bytes(12 * GIB, 5 * GIB, 6_000, 0),
+            GIB
+        );
+        assert_eq!(
+            super::sysram_demotion_headroom_bytes(12 * GIB, 0, 6_000, 0),
             1_536 * MIB
         );
         assert_eq!(
-            super::sysram_demotion_headroom_bytes(12 * GIB, 8_700, 0),
+            super::sysram_demotion_headroom_bytes(12 * GIB, 0, 8_700, 0),
             (9 * 1024 - 8_700) * MIB
         );
-        assert_eq!(super::sysram_demotion_headroom_bytes(12 * GIB, 9_500, 0), 0);
         assert_eq!(
-            super::sysram_demotion_headroom_bytes(12 * GIB, 5_000, 1_536 * MIB),
+            super::sysram_demotion_headroom_bytes(12 * GIB, 0, 9_500, 0),
+            0
+        );
+        assert_eq!(
+            super::sysram_demotion_headroom_bytes(12 * GIB, 0, 5_000, 1_536 * MIB),
             0
         );
 
         // 16 GiB host caps live demoted sysram at 2.5 GiB; 32 GiB host caps at 8 GiB.
         assert_eq!(
-            super::sysram_demotion_headroom_bytes(16 * GIB, 6_000, 0),
+            super::sysram_demotion_headroom_bytes(16 * GIB, 12 * GIB, 6_000, 0),
             2_560 * MIB
         );
         assert_eq!(
-            super::sysram_demotion_headroom_bytes(32 * GIB, 8_000, 0),
+            super::sysram_demotion_headroom_bytes(32 * GIB, 26 * GIB, 8_000, 0),
             8 * GIB
         );
     }
