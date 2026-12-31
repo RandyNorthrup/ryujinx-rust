@@ -328,7 +328,9 @@ jobs:
             brew link --overwrite pkg-config opus zstd molten-vk || true
             FFMPEG_PREFIX="${BREW_PREFIX}/opt/ffmpeg@8"
             mkdir -p "${FFMPEG_PREFIX}" "${RUNNER_TEMP}/ffmpeg-src"
+            FFMPEG_SHA256="b072aed6871998cce9b36e7774033105ca29e33632be5b6347f3206898e0756a"
             curl -fsSL "https://ffmpeg.org/releases/ffmpeg-8.1.tar.xz" -o "${RUNNER_TEMP}/ffmpeg-8.1.tar.xz"
+            printf '%s  %s\n' "${FFMPEG_SHA256}" "${RUNNER_TEMP}/ffmpeg-8.1.tar.xz" | shasum -a 256 -c -
             tar -xJf "${RUNNER_TEMP}/ffmpeg-8.1.tar.xz" -C "${RUNNER_TEMP}/ffmpeg-src" --strip-components=1
             (
               cd "${RUNNER_TEMP}/ffmpeg-src"
