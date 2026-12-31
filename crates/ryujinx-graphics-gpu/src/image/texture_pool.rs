@@ -3001,7 +3001,13 @@ impl<R: Renderer + 'static> TexturePool<R> {
                 continue;
             }
             let idx = id as usize;
+            let word = idx >> 6;
+            let was_invalid =
+                word < self.invalid_map.len() && ((self.invalid_map[word] >> (idx & 63)) & 1) != 0;
             Self::clear_invalid_slot(&mut self.invalid_map, idx);
+            if was_invalid {
+                changed_mask |= 1u64 << (idx & 63);
+            }
             self.clear_page_hash(idx);
             if let Some(old) = self.pool.items_mut()[idx].take() {
                 self.slot_meta[idx] = PoolSlotHotMeta::RESET;

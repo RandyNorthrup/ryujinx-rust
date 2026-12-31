@@ -369,11 +369,17 @@ fn estimated_astc_bc7_bytes(info: &TextureInfo) -> u64 {
 }
 
 /// Physical host RAM threshold (`<= 14 GiB`) below which Switch 2 (`Ampere`) titles
-/// immediately enable ASTC BC7 recompression and mip-0 drop so guest DRAM + GPU driver
-/// backing allocations never push the host into swap/zram thrashing even on 8–12 GiB GPUs.
+/// trigger proactive ASTC BC7 recompression and mip-0 drop earlier (at
+/// [`TIGHT_HOST_RAM_PRESSURE_PCT`]) so guest DRAM + GPU driver backing allocations
+/// never push the host into swap/zram, without burning CPU cycles on titles whose
+/// working set fits comfortably in RAM and VRAM.
 const TIGHT_HOST_RAM_BYTES: u64 = 14 * 1024 * 1024 * 1024;
+/// Resident memory threshold (`58%`) for Switch 2 titles on `<= 14 GiB` hosts
+/// (e.g. `~6.7 GiB` on a `11.6 GiB` host — keeps `2–5 GiB` titles at full speed
+/// while catching `8–12 GiB` working sets before swap/zram thrashing).
+const TIGHT_HOST_RAM_PRESSURE_PCT: u64 = 58;
 /// Process resident memory percentage of physical host RAM above which ASTC BC7
-/// recompression and mip-0 drop activate proactively on any host.
+/// recompression and mip-0 drop activate proactively on larger hosts.
 const HOST_RAM_PRESSURE_PCT: u64 = 72;
 
 /// Whether host physical RAM constraints warrant ASTC BC7 recompression and mip-0 drop.
@@ -385,12 +391,13 @@ const fn host_ram_triggers_astc_savings(
     if host_ram_bytes == 0 {
         return false;
     }
-    if is_ampere && host_ram_bytes <= TIGHT_HOST_RAM_BYTES {
-        return true;
-    }
     let host_ram_mib = host_ram_bytes / (1024 * 1024);
-    host_ram_mib > 0
-        && resident_mib.saturating_mul(100) >= host_ram_mib.saturating_mul(HOST_RAM_PRESSURE_PCT)
+    let trigger_pct = if is_ampere && host_ram_bytes <= TIGHT_HOST_RAM_BYTES {
+        TIGHT_HOST_RAM_PRESSURE_PCT
+    } else {
+        HOST_RAM_PRESSURE_PCT
+    };
+    host_ram_mib > 0 && resident_mib.saturating_mul(100) >= host_ram_mib.saturating_mul(trigger_pct)
 }
 
 /// Whether ASTC textures should be recompressed to BC7 although the user did not
@@ -1582,6 +1589,7 @@ impl<R: Renderer> TextureCache<R> {
             && estimated_astc_bc7_bytes(&info) >= GIANT_ASTC_BC7_BYTES;
         let min_dim = match self.context.config().vram_usage_mode {
             VramUsageMode::Conservative => 256,
+            VramUsageMode::Balanced if is_forced || under_pressure => 256,
             VramUsageMode::Balanced => 512,
             VramUsageMode::Aggressive | VramUsageMode::HighEnd
                 if is_forced || under_pressure || is_giant_astc =>
@@ -5344,12 +5352,18 @@ mod tests {
         );
         assert!(!needs_auto_recompression(0, 0, 0), "usage unknown");
 
-        // Tight physical host RAM (<= 14 GiB) triggers ASTC savings immediately for
-        // Switch 2 (Ampere) titles, and high process RSS (>= 72%) triggers on any host.
+        // Tight physical host RAM (<= 14 GiB) triggers ASTC savings for Switch 2
+        // (Ampere) titles once RSS reaches 58% (avoiding CPU BC7 overhead on titles
+        // with small working sets), and >= 72% RSS triggers on any host.
         let gib = 1024 * 1024 * 1024;
         assert!(!super::host_ram_triggers_astc_savings(0, 8192, true));
-        assert!(super::host_ram_triggers_astc_savings(12 * gib, 500, true));
-        assert!(!super::host_ram_triggers_astc_savings(12 * gib, 500, false));
+        assert!(!super::host_ram_triggers_astc_savings(12 * gib, 5000, true));
+        assert!(super::host_ram_triggers_astc_savings(12 * gib, 7200, true));
+        assert!(!super::host_ram_triggers_astc_savings(
+            12 * gib,
+            7200,
+            false
+        ));
         assert!(super::host_ram_triggers_astc_savings(12 * gib, 9000, false));
         assert!(!super::host_ram_triggers_astc_savings(16 * gib, 8000, true));
         assert!(super::host_ram_triggers_astc_savings(16 * gib, 11800, true));

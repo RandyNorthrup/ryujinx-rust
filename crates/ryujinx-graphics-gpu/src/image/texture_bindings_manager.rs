@@ -12351,6 +12351,7 @@ impl<R: Renderer + 'static> SettledStageCache<R> {
             if self.way_hashes[aw] == target_hash && self.ways[aw].host_bound {
                 if let Some(mut prev) = self.ways[aw].source {
                     if prev.static_matches(src)
+                        && prev.remap_gen == src.remap_gen
                         && prev.texture_pool.2 != src.texture_pool.2
                         && (!pool_has_volatile || prev.pool_barrier_gen == src.pool_barrier_gen)
                     {
