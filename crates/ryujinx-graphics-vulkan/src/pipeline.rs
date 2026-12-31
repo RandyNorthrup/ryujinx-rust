@@ -415,6 +415,28 @@ impl PartialEq for InlineTextureEntry {
 
 impl Eq for InlineTextureEntry {}
 
+/// Clamp `layout` to a Vulkan-legal sampled descriptor layout
+/// (`VUID-VkDescriptorImageInfo-imageLayout-00344`).
+///
+/// Any texture actually sampled by the draw/dispatch has already been
+/// transitioned to `SHADER_READ_ONLY_OPTIMAL`, `DEPTH_STENCIL_READ_ONLY_OPTIMAL`,
+/// or `GENERAL`. Unreferenced bindings in the descriptor set layout (e.g. a
+/// fresh `UNDEFINED` texture or a prior color/depth attachment sitting in an
+/// unused array element) must still carry a valid sampled layout in
+/// `VkDescriptorImageInfo`; passing `UNDEFINED`, `COLOR_ATTACHMENT_OPTIMAL`,
+/// `DEPTH_STENCIL_ATTACHMENT_OPTIMAL`, or `TRANSFER_*_OPTIMAL` crashes Intel
+/// Windows `igvk64.dll` inside `vkUpdateDescriptorSets` when its surface-state
+/// lookup returns slot `-1`.
+#[inline]
+const fn sampled_descriptor_layout(layout: vk::ImageLayout) -> vk::ImageLayout {
+    match layout {
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        | vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+        | vk::ImageLayout::GENERAL => layout,
+        _ => vk::ImageLayout::GENERAL,
+    }
+}
+
 impl InlineTextureEntry {
     #[inline]
     fn current_layout(&self, layout_gen: u64) -> vk::ImageLayout {
@@ -425,10 +447,11 @@ impl InlineTextureEntry {
         if cached_gen == layout_gen && layout_gen != 0 {
             return cached_layout;
         }
-        let layout = self
+        let raw = self
             .layout
             .as_ref()
             .map_or(vk::ImageLayout::GENERAL, |cell| cell.get());
+        let layout = sampled_descriptor_layout(raw);
         self.cached_layout.set((layout_gen, layout));
         layout
     }
@@ -33821,5 +33844,34 @@ mod tests {
 
         drop(pipeline);
         buffers.clear(&device);
+    }
+
+    #[test]
+    fn sampled_descriptor_layout_clamps_non_sampled_layouts() {
+        use super::sampled_descriptor_layout;
+        use ash::vk;
+
+        for legal in [
+            vk::ImageLayout::GENERAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+        ] {
+            assert_eq!(sampled_descriptor_layout(legal), legal);
+        }
+        for illegal in [
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::PREINITIALIZED,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::ImageLayout::PRESENT_SRC_KHR,
+        ] {
+            assert_eq!(
+                sampled_descriptor_layout(illegal),
+                vk::ImageLayout::GENERAL,
+                "non-sampled layout {illegal:?} must clamp to GENERAL for VkDescriptorImageInfo"
+            );
+        }
     }
 }

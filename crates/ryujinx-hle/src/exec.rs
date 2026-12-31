@@ -1674,8 +1674,11 @@ const PARK_WAKING: u8 = 3;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostContentionTier {
     /// Fewer host hardware threads than guest virtual cores (`host_threads < guest_cores`,
-    /// e.g. 4C/4T running 6C Switch 2): zero spin burn across pre-kernel,
-    /// micro-spin, and `CoreSlot` handoffs; aggressive `svc=0x0b` sleep clamp.
+    /// e.g. 4C/4T running 6C Switch 2): credit-gated short pre-kernel handoff
+    /// spins and bounded `CoreSlot` handoffs to prevent `BS_PARKED_SHARD` /
+    /// `core_wait` storms on tight producer-consumer `0x34`/`0x35` loops, paired
+    /// with responsive `1..=7` yield + periodic `50 us` `svc=0x0b` backoff so
+    /// GPU/render threads are never starved without stalling worker barriers.
     ExtremeOversubscribed,
     /// Host hardware threads equal guest cores (`host_threads == guest_cores`,
     /// e.g. 6C/6T running 6C Switch 2, leaving zero spare cores for
@@ -1702,7 +1705,7 @@ const MICRO_SPIN_ITERS_ROOMY: u32 = 64;
 
 /// Bounded pre-kernel spin iterations (`BS_PRE_BLOCK -> BS_WOKEN_PRE` lock-free
 /// handoff in [`SyncTable`]) per [`HostContentionTier`].
-const PRE_KERNEL_SPIN_ITERS_EXTREME: u32 = 0;
+const PRE_KERNEL_SPIN_ITERS_EXTREME: u32 = 12;
 const PRE_KERNEL_SPIN_ITERS_SEVERE: u32 = 16;
 const PRE_KERNEL_SPIN_ITERS_TIGHT: u32 = 64;
 const PRE_KERNEL_SPIN_ITERS_ROOMY: u32 = 128;
@@ -1710,30 +1713,32 @@ const PRE_KERNEL_SPIN_ITERS_ROOMY: u32 = 128;
 /// One-shot extra pre-kernel spin iterations granted when a `WAIT_STATE_CONDVAR`
 /// waiter observes `0x1D` transition it to `WAIT_STATE_TRANSIT` /
 /// `WAIT_STATE_CONDVAR_MUTEX` (signalling an imminent `0x1B` handoff).
+const PRE_KERNEL_TRANSIT_BONUS_EXTREME: u32 = 24;
 const PRE_KERNEL_TRANSIT_BONUS_SEVERE: u32 = 32;
 const PRE_KERNEL_TRANSIT_BONUS_TIGHT_OR_ROOMY: u32 = 128;
 
 /// Initial and maximum values of the per-thread 2-bit saturating pre-kernel
-/// spin credit used on `SeverelyOversubscribed` hosts (`0` = genuine ms sleeper
-/// burns zero spin cycles).
+/// spin credit used on `ExtremeOversubscribed` and `SeverelyOversubscribed`
+/// hosts (`0` = genuine ms sleeper burns zero spin cycles).
 const PRE_SPIN_CREDIT_INIT: u8 = 2;
 const PRE_SPIN_CREDIT_MAX: u8 = 3;
 
 /// Attempts to claim a selected but still occupied virtual core before parking
 /// on it, scaled by [`HostContentionTier`].
-const CORE_HANDOFF_SPINS_EXTREME: u32 = 0;
+const CORE_HANDOFF_SPINS_EXTREME: u32 = 16;
 const CORE_HANDOFF_SPINS_SEVERE: u32 = 16;
 const CORE_HANDOFF_SPINS_TIGHT: u32 = 64;
 const CORE_HANDOFF_SPINS_ROOMY: u32 = 256;
 
 /// Cooperative host yields attempted after spinning and re-zeroing the outgoing
 /// owner's JIT counter during a contended `CoreSlot` handoff.
-const CORE_HANDOFF_YIELDS_EXTREME: u32 = 1;
+const CORE_HANDOFF_YIELDS_EXTREME: u32 = 2;
 const CORE_HANDOFF_YIELDS: u32 = 2;
 
 /// Spin count after which we re-zero the outgoing `CoreSlot` owner's JIT
 /// synchronization counter so it exits at its next back-edge while we keep
 /// spinning for a lock-free handoff.
+const CORE_HANDOFF_ZERO_OWNER_AT_SPIN_EXTREME: u32 = 8;
 const CORE_HANDOFF_ZERO_OWNER_AT_SPIN_SEVERE: u32 = 8;
 const CORE_HANDOFF_ZERO_OWNER_AT_SPIN_TIGHT: u32 = 16;
 const CORE_HANDOFF_ZERO_OWNER_AT_SPIN_ROOMY: u32 = 32;
@@ -1771,7 +1776,7 @@ impl HostContentionTier {
 
     const fn core_handoff_zero_owner_at_spin(self) -> u32 {
         match self {
-            Self::ExtremeOversubscribed => 0,
+            Self::ExtremeOversubscribed => CORE_HANDOFF_ZERO_OWNER_AT_SPIN_EXTREME,
             Self::SeverelyOversubscribed => CORE_HANDOFF_ZERO_OWNER_AT_SPIN_SEVERE,
             Self::TightlyMatched => CORE_HANDOFF_ZERO_OWNER_AT_SPIN_TIGHT,
             Self::Roomy => CORE_HANDOFF_ZERO_OWNER_AT_SPIN_ROOMY,
@@ -1789,8 +1794,7 @@ impl HostContentionTier {
 
     const fn micro_spin_iters_with_idle_core(self, prev_core_idle: bool) -> u32 {
         match self {
-            Self::ExtremeOversubscribed => 0,
-            Self::SeverelyOversubscribed => {
+            Self::ExtremeOversubscribed | Self::SeverelyOversubscribed => {
                 if prev_core_idle {
                     MICRO_SPIN_ITERS_SEVERE_IDLE
                 } else {
@@ -1822,7 +1826,13 @@ impl HostContentionTier {
 
     const fn pre_kernel_transit_bonus_iters(self, has_unselected_runnable: bool) -> u32 {
         match self {
-            Self::ExtremeOversubscribed => 0,
+            Self::ExtremeOversubscribed => {
+                if has_unselected_runnable {
+                    0
+                } else {
+                    PRE_KERNEL_TRANSIT_BONUS_EXTREME
+                }
+            }
             Self::SeverelyOversubscribed => {
                 if has_unselected_runnable {
                     0
@@ -2538,14 +2548,11 @@ fn host_thread_count() -> usize {
         .get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get))
 }
 
-/// Consecutive no-op yields that call `thread::yield_now()` (`1..=2`) on
-/// extremely oversubscribed hosts (`host_threads < guest_cores`).
-const NOOP_YIELD_EXTREME_YIELD_END: u32 = 2;
-/// Consecutive no-op yields that sleep `50 us` (`3..=9`) on extremely
-/// oversubscribed hosts before stepping up to `100 us` (`10..=15`) and clamping
-/// at `250 us` (`>= 16`).
-const NOOP_YIELD_EXTREME_SHORT_SLEEP_END: u32 = 9;
-const NOOP_YIELD_EXTREME_MED_SLEEP_END: u32 = 15;
+/// Consecutive no-op yields that call `thread::yield_now()` (`1..=7`) on
+/// extremely oversubscribed hosts (`host_threads < guest_cores`) before a
+/// single `50 us` sleep resets the streak (preserving sub-10 us average wakeup
+/// latency on 4C/4T worker spin-barriers while yielding every call to GPU/render).
+const NOOP_YIELD_EXTREME_YIELD_END: u32 = 7;
 /// Consecutive no-op yields that call `thread::yield_now()` (`1..=3`) on
 /// severely oversubscribed hosts (`host_threads == guest_cores`) before
 /// escalating monotonically to sleep backoff.
@@ -2562,12 +2569,8 @@ const NOOP_YIELD_YIELD_END: u32 = 48;
 /// Short high-resolution backoff sleep (`50 us`).
 const NOOP_YIELD_SLEEP: Duration = Duration::from_micros(50);
 /// Sustained high-resolution backoff sleep (`100 us`) for clamped no-op yield
-/// streaks on severely oversubscribed hosts (`>= 16`) and mid-tier extreme
-/// streaks (`10..=15`).
+/// streaks on severely oversubscribed hosts (`>= 16`).
 const NOOP_YIELD_SLEEP_LONG: Duration = Duration::from_micros(100);
-/// Clamped high-resolution backoff sleep (`250 us`) for sustained no-op yield
-/// streaks (`>= 16`) on extremely oversubscribed hosts (`host_threads < guest_cores`).
-const NOOP_YIELD_SLEEP_EXTREME: Duration = Duration::from_micros(250);
 
 /// Process-relative monotonic timestamp in nanoseconds (never `0`).
 fn monotonic_elapsed_ns() -> u64 {
@@ -2605,18 +2608,9 @@ fn advance_noop_yield_streak(
             if streak <= NOOP_YIELD_EXTREME_YIELD_END {
                 activity.noop_yields.store(streak, Ordering::Relaxed);
                 NoopYieldAction::Yield
-            } else if streak <= NOOP_YIELD_EXTREME_SHORT_SLEEP_END {
-                activity.noop_yields.store(streak, Ordering::Relaxed);
-                NoopYieldAction::Sleep(NOOP_YIELD_SLEEP)
-            } else if streak <= NOOP_YIELD_EXTREME_MED_SLEEP_END {
-                activity.noop_yields.store(streak, Ordering::Relaxed);
-                NoopYieldAction::Sleep(NOOP_YIELD_SLEEP_LONG)
             } else {
-                let clamped = NOOP_YIELD_EXTREME_MED_SLEEP_END + 1;
-                if prev < clamped {
-                    activity.noop_yields.store(clamped, Ordering::Relaxed);
-                }
-                NoopYieldAction::Sleep(NOOP_YIELD_SLEEP_EXTREME)
+                activity.noop_yields.store(0, Ordering::Relaxed);
+                NoopYieldAction::Sleep(NOOP_YIELD_SLEEP)
             }
         }
         HostContentionTier::SeverelyOversubscribed => {
@@ -8739,8 +8733,8 @@ fn service_sharded_sync_svc(
                 .load(Ordering::Relaxed);
             let tier = self.shared.host_contention_tier;
             let allowed = match tier {
-                HostContentionTier::ExtremeOversubscribed => false,
-                HostContentionTier::SeverelyOversubscribed => {
+                HostContentionTier::ExtremeOversubscribed
+                | HostContentionTier::SeverelyOversubscribed => {
                     !has_unselected && self.activity.pre_spin_credit.load(Ordering::Relaxed) != 0
                 }
                 HostContentionTier::TightlyMatched => {
@@ -12074,10 +12068,10 @@ mod tests {
         assert!(!warm.is_due(500 * second, 2047));
     }
 
-    /// Consecutive no-op yields escalate monotonically and clamp without
-    /// sawtooth-resetting on `Sleep`:
-    /// - `ExtremeOversubscribed` (`host_threads < guest_cores`): `1..=2` yield,
-    ///   `3..=9` sleep `50 us`, `10..=15` sleep `100 us`, `>= 16` clamp at `250 us`.
+    /// Consecutive no-op yields back off per tier:
+    /// - `ExtremeOversubscribed` (`host_threads < guest_cores`): `1..=7` yield,
+    ///   `8` sleeps `50 us` and resets to `0` (avoiding 100-250 us barrier stalls
+    ///   on 4C/4T while yielding every call to GPU/render threads).
     /// - `SeverelyOversubscribed` (`host_threads == guest_cores`): `1..=3` yield,
     ///   `4..=15` sleep `50 us`, `>= 16` clamp at `100 us`.
     /// - `TightlyMatched` and `Roomy`: `1..=8` spin, `9..=48` yield, `>= 49` clamp
@@ -12085,45 +12079,27 @@ mod tests {
     #[test]
     fn noop_yield_streak_escalates_monotonically_and_clamps() {
         use super::{
-            HostContentionTier, NOOP_YIELD_EXTREME_MED_SLEEP_END,
-            NOOP_YIELD_EXTREME_SHORT_SLEEP_END, NOOP_YIELD_EXTREME_YIELD_END,
-            NOOP_YIELD_SEVERE_SHORT_SLEEP_END, NOOP_YIELD_SEVERE_YIELD_END, NOOP_YIELD_SLEEP,
-            NOOP_YIELD_SLEEP_EXTREME, NOOP_YIELD_SLEEP_LONG, NOOP_YIELD_SPIN_END,
-            NOOP_YIELD_YIELD_END, NoopYieldAction, ThreadActivityState, advance_noop_yield_streak,
+            HostContentionTier, NOOP_YIELD_EXTREME_YIELD_END, NOOP_YIELD_SEVERE_SHORT_SLEEP_END,
+            NOOP_YIELD_SEVERE_YIELD_END, NOOP_YIELD_SLEEP, NOOP_YIELD_SLEEP_LONG,
+            NOOP_YIELD_SPIN_END, NOOP_YIELD_YIELD_END, NoopYieldAction, ThreadActivityState,
+            advance_noop_yield_streak,
         };
 
         let extreme = ThreadActivityState::new(0, true);
-        for step in 1..=NOOP_YIELD_EXTREME_YIELD_END {
-            assert_eq!(
-                advance_noop_yield_streak(&extreme, HostContentionTier::ExtremeOversubscribed),
-                NoopYieldAction::Yield,
-                "extreme yield {step} must yield immediately"
-            );
-        }
-        for step in (NOOP_YIELD_EXTREME_YIELD_END + 1)..=NOOP_YIELD_EXTREME_SHORT_SLEEP_END {
+        for cycle in 0..3 {
+            for step in 1..=NOOP_YIELD_EXTREME_YIELD_END {
+                assert_eq!(
+                    advance_noop_yield_streak(&extreme, HostContentionTier::ExtremeOversubscribed),
+                    NoopYieldAction::Yield,
+                    "extreme cycle {cycle} yield {step} must yield immediately"
+                );
+            }
             assert_eq!(
                 advance_noop_yield_streak(&extreme, HostContentionTier::ExtremeOversubscribed),
                 NoopYieldAction::Sleep(NOOP_YIELD_SLEEP),
-                "extreme yield {step} must sleep 50 us"
+                "extreme cycle {cycle} step 8 must sleep 50 us and reset"
             );
-        }
-        for step in (NOOP_YIELD_EXTREME_SHORT_SLEEP_END + 1)..=NOOP_YIELD_EXTREME_MED_SLEEP_END {
-            assert_eq!(
-                advance_noop_yield_streak(&extreme, HostContentionTier::ExtremeOversubscribed),
-                NoopYieldAction::Sleep(NOOP_YIELD_SLEEP_LONG),
-                "extreme yield {step} must sleep 100 us"
-            );
-        }
-        for extra in 0..8 {
-            assert_eq!(
-                advance_noop_yield_streak(&extreme, HostContentionTier::ExtremeOversubscribed),
-                NoopYieldAction::Sleep(NOOP_YIELD_SLEEP_EXTREME),
-                "extreme sustained yield +{extra} must clamp at 250 us sleep without sawtooth reset"
-            );
-            assert_eq!(
-                extreme.noop_yields.load(Ordering::Relaxed),
-                NOOP_YIELD_EXTREME_MED_SLEEP_END + 1
-            );
+            assert_eq!(extreme.noop_yields.load(Ordering::Relaxed), 0);
         }
 
         let severe = ThreadActivityState::new(0, true);
@@ -12642,15 +12618,15 @@ mod tests {
 
         assert_eq!(
             HostContentionTier::ExtremeOversubscribed.core_handoff_spins(),
-            0
+            16
         );
         assert_eq!(
             HostContentionTier::ExtremeOversubscribed.core_handoff_yields(),
-            1
+            2
         );
         assert_eq!(
             HostContentionTier::ExtremeOversubscribed.core_handoff_zero_owner_at_spin(),
-            0
+            8
         );
         assert_eq!(
             HostContentionTier::ExtremeOversubscribed.micro_spin_iters(),
@@ -13157,7 +13133,7 @@ mod tests {
 
         assert_eq!(
             HostContentionTier::ExtremeOversubscribed.micro_spin_iters_with_idle_core(true),
-            0
+            12
         );
         assert_eq!(
             HostContentionTier::ExtremeOversubscribed.micro_spin_iters_with_idle_core(false),
@@ -13169,11 +13145,11 @@ mod tests {
         );
         assert_eq!(
             HostContentionTier::ExtremeOversubscribed.pre_kernel_spin_iters(),
-            0
+            12
         );
         assert_eq!(
             HostContentionTier::ExtremeOversubscribed.pre_kernel_transit_bonus_iters(false),
-            0
+            24
         );
         assert_eq!(
             HostContentionTier::ExtremeOversubscribed.pre_kernel_transit_bonus_iters(true),

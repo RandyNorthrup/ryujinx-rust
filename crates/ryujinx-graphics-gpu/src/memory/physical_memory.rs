@@ -464,8 +464,9 @@ unsafe fn write_report_bytes_direct(dst_addr: usize, data: &[u8]) {
     let len = data.len();
     if len == 4 && (dst_addr & 3) == 0 {
         let val = u32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
-        // SAFETY: `dst_addr` is 4-byte aligned and valid for 4 writable bytes.
-        let slot = unsafe { &*(dst_addr as *const AtomicU32) };
+        let dst_ptr = std::ptr::with_exposed_provenance_mut::<u32>(dst_addr);
+        // SAFETY: `dst_ptr` is 4-byte aligned and valid for 4 writable bytes.
+        let slot = unsafe { AtomicU32::from_ptr(dst_ptr) };
         slot.store(val, Ordering::Release);
         return;
     }
@@ -473,8 +474,9 @@ unsafe fn write_report_bytes_direct(dst_addr: usize, data: &[u8]) {
         let val = u64::from_ne_bytes([
             data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
         ]);
-        // SAFETY: `dst_addr` is 8-byte aligned and valid for 8 writable bytes.
-        let slot = unsafe { &*(dst_addr as *const AtomicU64) };
+        let dst_ptr = std::ptr::with_exposed_provenance_mut::<u64>(dst_addr);
+        // SAFETY: `dst_ptr` is 8-byte aligned and valid for 8 writable bytes.
+        let slot = unsafe { AtomicU64::from_ptr(dst_ptr) };
         slot.store(val, Ordering::Release);
         return;
     }
@@ -488,16 +490,20 @@ unsafe fn write_report_bytes_direct(dst_addr: usize, data: &[u8]) {
         let hi = u64::from_ne_bytes([
             data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15],
         ]);
-        // SAFETY: `dst_addr` is 8-byte aligned and valid for 16 writable bytes.
-        let slots = unsafe { std::slice::from_raw_parts(dst_addr as *const AtomicU64, 2) };
-        slots[1].store(hi, Ordering::Relaxed);
-        slots[0].store(lo, Ordering::Release);
+        let lo_ptr = std::ptr::with_exposed_provenance_mut::<u64>(dst_addr);
+        let hi_ptr = std::ptr::with_exposed_provenance_mut::<u64>(dst_addr + 8);
+        // SAFETY: `lo_ptr` and `hi_ptr` are 8-byte aligned and valid for 8 writable bytes each.
+        let hi_slot = unsafe { AtomicU64::from_ptr(hi_ptr) };
+        let lo_slot = unsafe { AtomicU64::from_ptr(lo_ptr) };
+        hi_slot.store(hi, Ordering::Relaxed);
+        lo_slot.store(lo, Ordering::Release);
         return;
     }
+    let dst_ptr = std::ptr::with_exposed_provenance_mut::<u8>(dst_addr);
     let mut offset = 0usize;
     while offset < len && ((dst_addr + offset) & 7) != 0 {
-        // SAFETY: `dst_addr + offset` is within `[dst_addr, dst_addr + len)`.
-        let byte_slot = unsafe { &*((dst_addr + offset) as *const AtomicU8) };
+        // SAFETY: `dst_ptr.add(offset)` is within `[dst_addr, dst_addr + len)`.
+        let byte_slot = unsafe { AtomicU8::from_ptr(dst_ptr.add(offset)) };
         byte_slot.store(data[offset], Ordering::Relaxed);
         offset += 1;
     }
@@ -512,14 +518,15 @@ unsafe fn write_report_bytes_direct(dst_addr: usize, data: &[u8]) {
             data[offset + 6],
             data[offset + 7],
         ]);
-        // SAFETY: `dst_addr + offset` is 8-byte aligned and valid for 8 writable bytes.
-        let word_slot = unsafe { &*((dst_addr + offset) as *const AtomicU64) };
+        let word_ptr = std::ptr::with_exposed_provenance_mut::<u64>(dst_addr + offset);
+        // SAFETY: `word_ptr` is 8-byte aligned and valid for 8 writable bytes.
+        let word_slot = unsafe { AtomicU64::from_ptr(word_ptr) };
         word_slot.store(val, Ordering::Relaxed);
         offset += 8;
     }
     while offset < len {
-        // SAFETY: `dst_addr + offset` is within `[dst_addr, dst_addr + len)`.
-        let byte_slot = unsafe { &*((dst_addr + offset) as *const AtomicU8) };
+        // SAFETY: `dst_ptr.add(offset)` is within `[dst_addr, dst_addr + len)`.
+        let byte_slot = unsafe { AtomicU8::from_ptr(dst_ptr.add(offset)) };
         byte_slot.store(data[offset], Ordering::Relaxed);
         offset += 1;
     }

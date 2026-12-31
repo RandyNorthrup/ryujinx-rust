@@ -7641,9 +7641,15 @@ impl VulkanDevice {
 
     /// Destroy `view` at once. No GPU work that has not finished, no descriptor and no
     /// bound state may refer to it.
+    ///
+    /// Acquires `self.recorder` around unregister + `vkDestroyImageView` so no
+    /// concurrent `vkUpdateDescriptorSets` call on `gal-render` (which drops
+    /// `live_handles` before invoking the driver while still holding `recorder`)
+    /// can ever race with handle destruction.
     pub(crate) fn destroy_retired_image_view(&self, view: vk::ImageView) {
         self.invalidate_view_framebuffers(view);
         let resource = crate::cb_pool::DeferredResource::ImageView(view);
+        let _rec = self.recorder.lock();
         self.unregister_deferred_handle(&resource);
         resource.destroy(self);
     }

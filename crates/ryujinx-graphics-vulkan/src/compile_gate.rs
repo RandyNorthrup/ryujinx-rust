@@ -832,7 +832,7 @@ mod tests {
         parse_cpu_ticks, parse_mem_available, parse_mem_total, parse_private_memory,
         parse_resident_pages, parse_swap_used, private_memory_bytes, spare_threads,
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     use super::{available_memory_kib, process_rss_kib, total_host_ram_kib};
 
     const MOMENT: Duration = Duration::from_millis(1);
