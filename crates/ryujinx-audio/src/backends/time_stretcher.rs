@@ -15,14 +15,15 @@ use std::collections::VecDeque;
 
 /// Target buffered latency in milliseconds (healthy operating point).
 const TARGET_LATENCY_MS: f32 = 40.0;
-/// Lower bound of the unity-speed deadband (ms): kept comfortably above a full
-/// WSOLA synthesis window (`2 * WSOLA_HOP_MS = 12 ms`) so slow-down stretching
-/// activates while ample frames remain for seamless overlap-add.
-const DEADBAND_LOW_MS: f32 = 24.0;
+/// Lower bound of the unity-speed deadband (ms): Switch `AudioRenderer`
+/// normally queues 2-4 five-millisecond packets (10-20 ms) ahead of playback,
+/// so keeping the lower deadband at 10 ms ensures healthy games stay in
+/// bit-exact 1:1 passthrough instead of engaging WSOLA unnecessarily.
+const DEADBAND_LOW_MS: f32 = 10.0;
 /// Upper bound of the unity-speed deadband (ms).
-const DEADBAND_HIGH_MS: f32 = 85.0;
+const DEADBAND_HIGH_MS: f32 = 90.0;
 /// Maximum retained input backlog (ms); excess samples beyond this are dropped
-/// cleanly so audio never drifts seconds behind video.
+/// with a short crossfade so audio never drifts seconds behind video or clicks.
 const MAX_BACKLOG_MS: f32 = 220.0;
 /// Minimum allowed playback speed multiplier (slow-down floor).
 const MIN_RATIO: f32 = 0.50;
@@ -30,10 +31,13 @@ const MIN_RATIO: f32 = 0.50;
 const MAX_RATIO: f32 = 2.00;
 /// Exponential smoothing coefficient for speed ratio adjustments per callback.
 const RATIO_SMOOTH_ALPHA: f32 = 0.12;
-/// WSOLA synthesis hop size in milliseconds (`win = 2 * hop = 12 ms`).
-const WSOLA_HOP_MS: f32 = 6.0;
+/// WSOLA synthesis hop size in milliseconds (`win = 2 * hop = 36 ms`, spanning
+/// multiple pitch periods down to ~85 Hz to avoid metallic buzz on speech/music).
+const WSOLA_HOP_MS: f32 = 18.0;
 /// WSOLA search half-window in milliseconds for phase-coherent overlap matching.
-const WSOLA_SEARCH_MS: f32 = 4.0;
+const WSOLA_SEARCH_MS: f32 = 9.0;
+/// Short crossfade length (frames) used when trimming excess backlog.
+const TRIM_XFADE_FRAMES: usize = 128;
 
 /// Real-time adaptive WSOLA audio time-stretcher with zero-pop underrun decay
 /// and optional guest-to-host sample-rate adaptation.
@@ -65,6 +69,9 @@ pub struct AdaptiveTimeStretcher {
     /// True while `prev_tail` holds valid overlap-add state from WSOLA mode so
     /// transitions between unity passthrough and WSOLA crossfade seamlessly.
     wsola_active: bool,
+    /// Nominal frame offset inside `self.input` for the next Verhelst-Roelands
+    /// WSOLA analysis window (keeps average advance locked to `hop * ratio`).
+    wsola_nominal_off: usize,
 }
 
 impl AdaptiveTimeStretcher {
@@ -107,6 +114,7 @@ impl AdaptiveTimeStretcher {
             last_frame: [0.0; 8],
             work_in: Vec::with_capacity((win_frames + search_frames * 3) * channels),
             wsola_active: false,
+            wsola_nominal_off: 0,
         }
     }
 
@@ -120,6 +128,14 @@ impl AdaptiveTimeStretcher {
     #[must_use]
     pub fn buffered_input_frames(&self) -> usize {
         self.input.len() / self.channels
+    }
+
+    /// Total guest frames currently buffered across both the raw input queue
+    /// and pre-synthesized WSOLA output queue (prevents ratio oscillation when
+    /// a large synthesis hop moves frames from `input` into `ola_out`).
+    #[must_use]
+    pub fn total_buffered_frames(&self) -> usize {
+        (self.input.len() + self.ola_out.len()) / self.channels
     }
 
     /// Pushes interleaved guest `f32` samples into the stretcher.
@@ -143,8 +159,25 @@ impl AdaptiveTimeStretcher {
         }
         let target_frames = ((self.guest_rate as f32) * TARGET_LATENCY_MS / 1000.0) as usize;
         let drop_frames = cur_frames.saturating_sub(target_frames);
-        let drop_samples = (drop_frames * self.channels).min(self.input.len());
+        let ch = self.channels;
+        let remaining_frames = cur_frames.saturating_sub(drop_frames);
+        let xfade = TRIM_XFADE_FRAMES.min(drop_frames).min(remaining_frames);
+        if xfade > 0 {
+            for j in 0..xfade {
+                let phase = core::f32::consts::PI * (j as f32) / (xfade as f32);
+                let w_new = 0.5 * (1.0 - phase.cos());
+                let w_old = 1.0 - w_new;
+                for c in 0..ch {
+                    let old_s = self.input[j * ch + c];
+                    let dst_idx = (drop_frames + j) * ch + c;
+                    self.input[dst_idx] = self.input[dst_idx].mul_add(w_new, old_s * w_old);
+                }
+            }
+        }
+        let drop_samples = (drop_frames * ch).min(self.input.len());
         self.input.drain(..drop_samples);
+        self.wsola_active = false;
+        self.wsola_nominal_off = 0;
         drop_frames
     }
 
@@ -224,9 +257,16 @@ impl AdaptiveTimeStretcher {
         let mut consumed_guest_frames = 0usize;
         if unity_stretch {
             if self.wsola_active {
-                // Crossfade out of WSOLA using the stored `prev_tail` so exiting
-                // time-stretch back to 1:1 never jumps phase.
+                // Crossfade out of WSOLA using the stored `prev_tail` aligned
+                // to the current nominal offset so exiting time-stretch back
+                // to 1:1 never jumps phase.
                 let hop = self.hop_frames;
+                let avail_total = self.input.len() / ch;
+                let skip = self.wsola_nominal_off.min(avail_total);
+                if skip > 0 {
+                    self.input.drain(..skip * ch);
+                    consumed_guest_frames += skip;
+                }
                 let avail = (self.input.len() / ch).min(hop);
                 for j in 0..avail {
                     let w_in = self.hann[j];
@@ -240,6 +280,7 @@ impl AdaptiveTimeStretcher {
                 }
                 consumed_guest_frames += avail;
                 self.wsola_active = false;
+                self.wsola_nominal_off = 0;
             }
             while self.ola_out.len() / ch < needed_guest_frames {
                 if self.input.len() < ch {
@@ -312,9 +353,73 @@ impl AdaptiveTimeStretcher {
         consumed_guest_frames
     }
 
-    /// Synthesizes Hann-windowed WSOLA overlap-add hops into `self.ola_out`
-    /// until `self.ola_out` holds at least `target_frames` frames (or input is
-    /// exhausted), returning the number of guest input frames consumed.
+    /// Finds the relative frame offset in `0..=max_rel` within `self.work_in`
+    /// that maximizes normalized mono cross-correlation against `self.prev_tail`,
+    /// using a 4-sample coarse sweep followed by a 1-sample fine search.
+    fn find_best_wsola_offset(&self, nominal_rel: usize, max_rel: usize) -> usize {
+        let ch = self.channels;
+        let hop = self.hop_frames;
+        let mut tail_energy = 0.0f32;
+        for j in (0..hop).step_by(4) {
+            let mut a = 0.0f32;
+            let tb = j * ch;
+            for c in 0..ch {
+                a += self.prev_tail[tb + c];
+            }
+            tail_energy = a.mul_add(a, tail_energy);
+        }
+
+        let mut best_rel = nominal_rel.min(max_rel);
+        if max_rel == 0 || tail_energy <= 1e-10 {
+            return best_rel;
+        }
+
+        let score_offset = |rel: usize, step: usize| -> f32 {
+            let mut corr = 0.0f32;
+            let mut energy = 1e-9f32;
+            let mut j = 0usize;
+            while j < hop {
+                let mut a = 0.0f32;
+                let mut b = 0.0f32;
+                let tb = j * ch;
+                let wb = (rel + j) * ch;
+                for c in 0..ch {
+                    a += self.prev_tail[tb + c];
+                    b += self.work_in[wb + c];
+                }
+                corr = a.mul_add(b, corr);
+                energy = b.mul_add(b, energy);
+                j += step;
+            }
+            corr / energy.sqrt()
+        };
+
+        let mut best_score = f32::NEG_INFINITY;
+        let mut coarse_best = best_rel;
+        for rel in (0..=max_rel).step_by(4) {
+            let score = score_offset(rel, 4);
+            if score > best_score {
+                best_score = score;
+                coarse_best = rel;
+            }
+        }
+        let fine_lo = coarse_best.saturating_sub(3);
+        let fine_hi = (coarse_best + 3).min(max_rel);
+        best_score = f32::NEG_INFINITY;
+        for rel in fine_lo..=fine_hi {
+            let score = score_offset(rel, 2);
+            if score > best_score {
+                best_score = score;
+                best_rel = rel;
+            }
+        }
+        best_rel
+    }
+
+    /// Synthesizes Hann-windowed Verhelst-Roelands WSOLA overlap-add hops into
+    /// `self.ola_out` until `self.ola_out` holds at least `target_frames` frames
+    /// (or input is exhausted), returning the number of guest input frames
+    /// drained from `self.input`.
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -324,101 +429,106 @@ impl AdaptiveTimeStretcher {
         let ch = self.channels;
         let hop = self.hop_frames;
         let win = hop * 2;
-        let analysis_hop = (((hop as f32) * self.smoothed_ratio).round() as usize).max(16);
+        let search = self.search_frames;
+        let analysis_hop = (((hop as f32) * self.smoothed_ratio).round() as usize).max(32);
         let mut total_consumed = 0usize;
 
         while self.ola_out.len() / ch < target_frames {
             let avail_frames = self.input.len() / ch;
-            if avail_frames < win {
-                // Not enough frames for a full WSOLA window; crossfade `prev_tail`
-                // smoothly into whatever frames remain so there is never a hard jump.
-                if avail_frames > 0 && self.ola_out.is_empty() {
-                    if self.wsola_active {
-                        let fade = avail_frames.min(hop);
-                        for j in 0..fade {
-                            let weight_in = self.hann[j];
-                            let weight_prev = 1.0 - weight_in;
-                            let tail_base = j * ch;
-                            for c in 0..ch {
-                                let s_in = self.input.pop_front().unwrap_or(0.0);
-                                self.ola_out.push_back(s_in.mul_add(
-                                    weight_in,
-                                    self.prev_tail[tail_base + c] * weight_prev,
-                                ));
-                            }
-                        }
-                        for _ in fade..avail_frames {
-                            for _ in 0..ch {
-                                if let Some(s) = self.input.pop_front() {
-                                    self.ola_out.push_back(s);
-                                }
-                            }
-                        }
-                        self.wsola_active = false;
-                    } else {
+
+            // On fresh entry from unity passthrough, emit the leading `hop`
+            // frames directly into `ola_out` and capture `[hop..2*hop)` as
+            // `prev_tail`, advancing the nominal cursor to `analysis_hop`.
+            if !self.wsola_active {
+                if avail_frames < win {
+                    if avail_frames > 0 && self.ola_out.is_empty() {
                         for _ in 0..(avail_frames * ch) {
                             if let Some(s) = self.input.pop_front() {
                                 self.ola_out.push_back(s);
                             }
                         }
+                        total_consumed += avail_frames;
                     }
-                    total_consumed += avail_frames;
+                    break;
+                }
+                for i in 0..(hop * ch) {
+                    self.ola_out.push_back(self.input[i]);
+                }
+                for j in 0..hop {
+                    for c in 0..ch {
+                        self.prev_tail[j * ch + c] = self.input[(hop + j) * ch + c];
+                    }
+                }
+                let drain_frames = analysis_hop.saturating_sub(search).min(avail_frames);
+                if drain_frames > 0 {
+                    self.input.drain(..drain_frames * ch);
+                    total_consumed += drain_frames;
+                }
+                self.wsola_nominal_off = analysis_hop - drain_frames;
+                self.wsola_active = true;
+                continue;
+            }
+
+            let lo = self.wsola_nominal_off.saturating_sub(search);
+            if avail_frames < lo + win {
+                // Not enough frames for a full WSOLA hop right now. Wait for
+                // more guest audio if `ola_out` already has buffered output;
+                // only flush out of WSOLA on genuine underrun.
+                if avail_frames > 0 && self.ola_out.is_empty() {
+                    let skip = self.wsola_nominal_off.min(avail_frames);
+                    if skip > 0 {
+                        self.input.drain(..skip * ch);
+                        total_consumed += skip;
+                    }
+                    let rem = self.input.len() / ch;
+                    let fade = rem.min(hop);
+                    for j in 0..fade {
+                        let weight_in = self.hann[j];
+                        let weight_prev = 1.0 - weight_in;
+                        let tail_base = j * ch;
+                        for c in 0..ch {
+                            let s_in = self.input.pop_front().unwrap_or(0.0);
+                            self.ola_out.push_back(
+                                s_in.mul_add(
+                                    weight_in,
+                                    self.prev_tail[tail_base + c] * weight_prev,
+                                ),
+                            );
+                        }
+                    }
+                    for _ in fade..rem {
+                        for _ in 0..ch {
+                            if let Some(s) = self.input.pop_front() {
+                                self.ola_out.push_back(s);
+                            }
+                        }
+                    }
+                    total_consumed += rem;
+                    self.wsola_active = false;
+                    self.wsola_nominal_off = 0;
                 }
                 break;
             }
 
-            // On fresh entry from unity passthrough, prime `prev_tail` from the
-            // leading `hop` input frames rather than overlapping stale/zero history.
-            if !self.wsola_active {
-                for j in 0..hop {
-                    for c in 0..ch {
-                        self.prev_tail[j * ch + c] = self.input[j * ch + c];
-                    }
-                }
-                self.wsola_active = true;
-            }
-
-            let max_search = self.search_frames.min(avail_frames.saturating_sub(win));
-            let copy_frames = (win + max_search).min(avail_frames);
+            let hi = self
+                .wsola_nominal_off
+                .saturating_add(search)
+                .min(avail_frames - win);
+            let max_rel = hi - lo;
+            let copy_frames = max_rel + win;
             self.work_in.clear();
-            for i in 0..(copy_frames * ch) {
+            for i in (lo * ch)..((lo + copy_frames) * ch) {
                 self.work_in.push(self.input[i]);
             }
 
-            // Pick the offset in `0..=max_search` maximizing normalized waveform
-            // similarity against `prev_tail` using a mono downmix across ALL
-            // channels (so right-panned audio and center-channel speech match accurately).
-            let mut best_off = 0usize;
-            if max_search > 0 {
-                let mut best_score = f32::NEG_INFINITY;
-                for off in (0..=max_search).step_by(2) {
-                    let mut corr = 0.0f32;
-                    let mut energy = 1e-6f32;
-                    for j in (0..hop).step_by(2) {
-                        let mut a = 0.0f32;
-                        let mut b = 0.0f32;
-                        let tb = j * ch;
-                        let wb = (off + j) * ch;
-                        for c in 0..ch {
-                            a += self.prev_tail[tb + c];
-                            b += self.work_in[wb + c];
-                        }
-                        corr = a.mul_add(b, corr);
-                        energy = b.mul_add(b, energy);
-                    }
-                    let score = corr / energy.sqrt();
-                    if score > best_score {
-                        best_score = score;
-                        best_off = off;
-                    }
-                }
-            }
+            let best_rel =
+                self.find_best_wsola_offset(self.wsola_nominal_off.saturating_sub(lo), max_rel);
 
             // Overlap-add first half (`0..hop`) with `prev_tail` using Hann window.
             for j in 0..hop {
                 let weight_in = self.hann[j];
                 let weight_prev = 1.0 - weight_in;
-                let src_base = (best_off + j) * ch;
+                let src_base = (best_rel + j) * ch;
                 let tail_base = j * ch;
                 for c in 0..ch {
                     let sample = self.work_in[src_base + c]
@@ -429,23 +539,22 @@ impl AdaptiveTimeStretcher {
 
             // Save second half (`hop..win`) as the next hop's overlap tail.
             for j in 0..hop {
-                let src_base = (best_off + hop + j) * ch;
+                let src_base = (best_rel + hop + j) * ch;
                 let tail_base = j * ch;
                 for c in 0..ch {
                     self.prev_tail[tail_base + c] = self.work_in[src_base + c];
                 }
             }
 
-            // Advance input queue forward relative to the matched phase so slow-down
-            // hops never re-match the same pitch cycle into a metallic stutter.
-            let target_advance = if self.smoothed_ratio < 1.0 {
-                analysis_hop.max(best_off / 2 + analysis_hop / 2)
-            } else {
-                analysis_hop
-            };
-            let advance = target_advance.min(avail_frames);
-            self.input.drain(..advance * ch);
-            total_consumed += advance;
+            // Advance the nominal cursor by `analysis_hop` and discard input
+            // frames strictly before the next hop's search window.
+            let next_nom = self.wsola_nominal_off + analysis_hop;
+            let drain_frames = next_nom.saturating_sub(search).min(avail_frames);
+            if drain_frames > 0 {
+                self.input.drain(..drain_frames * ch);
+                total_consumed += drain_frames;
+            }
+            self.wsola_nominal_off = next_nom - drain_frames;
         }
 
         total_consumed
@@ -569,5 +678,59 @@ mod tests {
         assert!((out[0] - 0.8).abs() < 1e-4);
         assert!(out[4].abs() > 0.5 && out[4].abs() < 0.8);
         assert!(out[out.len() - 1].abs() < 1e-3);
+    }
+
+    #[test]
+    fn switch_15ms_normal_buffer_stays_bit_exact_passthrough() {
+        // Switch `AudioRenderer` normally queues 10-20 ms ahead of playback.
+        // At 15 ms (720 frames @ 48 kHz), WSOLA must stay inactive (ratio 1.0)
+        // so normal playback is 100% bit-exact without time-stretch coloration.
+        let mut st = AdaptiveTimeStretcher::new(48_000, 48_000, 2);
+        let src = sine_stereo(48_000, 720, 440.0);
+        st.push_input(&src);
+        for _ in 0..20 {
+            st.update_ratio(st.total_buffered_frames(), true);
+        }
+        assert!(
+            (st.current_ratio() - 1.0).abs() < 1e-4,
+            "15 ms buffer must stay unity passthrough, got {}",
+            st.current_ratio()
+        );
+        let mut out = vec![0.0f32; 480 * 2];
+        let consumed = st.process(&mut out, true);
+        assert_eq!(consumed, 480);
+        assert_eq!(&out[..], &src[..480 * 2]);
+    }
+
+    #[test]
+    fn wsola_slowdown_preserves_440hz_phase_continuity_without_clicks() {
+        // Stretching a 440 Hz stereo sine wave at ~0.75x must lock phase across
+        // every overlap-add hop with zero clicks (max sample-to-sample step
+        // stays close to the natural 440 Hz slope ~0.029).
+        let mut st = AdaptiveTimeStretcher::new(48_000, 48_000, 2);
+        let src = sine_stereo(48_000, 12_000, 440.0);
+        st.push_input(&src);
+        for _ in 0..20 {
+            st.update_ratio(240, true); // 5 ms -> ~0.75x ratio
+        }
+        assert!(st.current_ratio() < 0.80);
+
+        let mut out = vec![0.0f32; 6000 * 2];
+        let consumed = st.process(&mut out, true);
+        assert!(
+            consumed < 5200 && consumed > 3000,
+            "expected ~0.75x consumption for 6000 output frames, got {consumed}"
+        );
+        let mut max_delta = 0.0f32;
+        for f in 1..6000 {
+            let d = (out[f * 2] - out[(f - 1) * 2]).abs();
+            if d > max_delta {
+                max_delta = d;
+            }
+        }
+        assert!(
+            max_delta < 0.06,
+            "WSOLA overlap-add must stay phase-continuous without clicks, max_delta={max_delta}"
+        );
     }
 }

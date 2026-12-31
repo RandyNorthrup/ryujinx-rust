@@ -1677,12 +1677,18 @@ impl AudioRenderSystem {
             return Err(UpdateError::InvalidUpdateInfo);
         }
         for pool in &mut self.memory_pools {
-            let param = MemoryPoolInParameter::from_bytes(read(
-                input,
-                *in_off,
-                MemoryPoolInParameter::SIZE,
-            )?)
-            .ok_or(UpdateError::InvalidUpdateInfo)?;
+            let slice = read(input, *in_off, MemoryPoolInParameter::SIZE)?;
+            // Bit-exact fast-skip for steady-state pools: only `RequestDetach`
+            // (2) and `RequestAttach` (4) mutate state; all other valid states
+            // (`0|1|3|5|6`) are no-ops whose out-status is 16 zero bytes.
+            let raw_state = u32::from_le_bytes([slice[16], slice[17], slice[18], slice[19]]);
+            if matches!(raw_state, 0 | 1 | 3 | 5 | 6) {
+                writer.skip_zero(MEMORY_POOL_OUT_STATUS_SIZE)?;
+                *in_off += MemoryPoolInParameter::SIZE;
+                continue;
+            }
+            let param =
+                MemoryPoolInParameter::from_bytes(slice).ok_or(UpdateError::InvalidUpdateInfo)?;
             let status = pool.update(&param).ok_or(UpdateError::InvalidUpdateInfo)?;
             writer.put(&status.to_bytes())?;
             *in_off += MemoryPoolInParameter::SIZE;
@@ -1706,12 +1712,15 @@ impl AudioRenderSystem {
             return Err(UpdateError::InvalidUpdateInfo);
         }
         for resource in &mut self.voice_channel_resources {
-            *resource = VoiceChannelResourceInParameter::from_bytes(read(
-                input,
-                *in_off,
-                VoiceChannelResourceInParameter::SIZE,
-            )?)
-            .ok_or(UpdateError::InvalidUpdateInfo)?;
+            let slice = read(input, *in_off, VoiceChannelResourceInParameter::SIZE)?;
+            // Fast-skip unused voice channel resources (`is_used` at byte 100)
+            // so idle voice slots do not decode 24 `f32`s + copy 112 bytes.
+            if !resource.is_used && slice[100] == 0 {
+                *in_off += VoiceChannelResourceInParameter::SIZE;
+                continue;
+            }
+            *resource = VoiceChannelResourceInParameter::from_bytes(slice)
+                .ok_or(UpdateError::InvalidUpdateInfo)?;
             *in_off += VoiceChannelResourceInParameter::SIZE;
         }
         Ok(())
@@ -1841,6 +1850,27 @@ impl AudioRenderSystem {
         Ok(())
     }
 
+    /// Updates a single mix slot, fast-skipping unused sub-mixes (`is_used` at
+    /// byte 12 is 0) so inactive slots avoid decoding and double-copying the
+    /// 576-float (2304-byte) `mix_buffer_volume` matrix.
+    fn update_mix_slot(
+        mix_idx: usize,
+        mix: &mut MixServerState,
+        slice: &[u8],
+    ) -> Result<(), UpdateError> {
+        if mix_idx != 0 && !mix.is_used && slice[12] == 0 {
+            mix.buffer_count = u32::from_le_bytes([slice[8], slice[9], slice[10], slice[11]]);
+            mix.destination_mix_id =
+                i32::from_le_bytes([slice[2340], slice[2341], slice[2342], slice[2343]]);
+            mix.destination_splitter_id =
+                u32::from_le_bytes([slice[2344], slice[2345], slice[2346], slice[2347]]);
+            return Ok(());
+        }
+        let param = MixParameter::from_bytes(slice).ok_or(UpdateError::InvalidUpdateInfo)?;
+        mix.update(&param);
+        Ok(())
+    }
+
     /// Reads the mix section (no out-status).
     fn update_mixes(
         &mut self,
@@ -1865,13 +1895,13 @@ impl AudioRenderSystem {
             }
             *in_off += MIX_DIRTY_HEADER_SIZE;
             for _ in 0..mix_count {
-                let param = MixParameter::from_bytes(read(input, *in_off, MixParameter::SIZE)?)
-                    .ok_or(UpdateError::InvalidUpdateInfo)?;
-                let mix_idx = usize::try_from(param.mix_id)
+                let slice = read(input, *in_off, MixParameter::SIZE)?;
+                let mix_id = i32::from_le_bytes([slice[16], slice[17], slice[18], slice[19]]);
+                let mix_idx = usize::try_from(mix_id)
                     .ok()
                     .filter(|&id| id < self.mixes.len())
                     .ok_or(UpdateError::InvalidUpdateInfo)?;
-                self.mixes[mix_idx].update(&param);
+                Self::update_mix_slot(mix_idx, &mut self.mixes[mix_idx], slice)?;
                 *in_off += MixParameter::SIZE;
             }
             return Ok(());
@@ -1879,10 +1909,9 @@ impl AudioRenderSystem {
         if usize_from(in_header.mixes_size) != self.mixes.len() * MixParameter::SIZE {
             return Err(UpdateError::InvalidUpdateInfo);
         }
-        for mix in &mut self.mixes {
-            let param = MixParameter::from_bytes(read(input, *in_off, MixParameter::SIZE)?)
-                .ok_or(UpdateError::InvalidUpdateInfo)?;
-            mix.update(&param);
+        for (mix_idx, mix) in self.mixes.iter_mut().enumerate() {
+            let slice = read(input, *in_off, MixParameter::SIZE)?;
+            Self::update_mix_slot(mix_idx, mix, slice)?;
             *in_off += MixParameter::SIZE;
         }
         Ok(())
@@ -1902,74 +1931,74 @@ impl AudioRenderSystem {
             return Err(UpdateError::InvalidUpdateInfo);
         }
         for sink_slot in &mut self.sinks {
-            let param = SinkInParameter::from_bytes(read(input, *in_off, SinkInParameter::SIZE)?)
-                .ok_or(UpdateError::InvalidUpdateInfo)?;
-            let mut last_written = 0u32;
-            if param.is_used {
-                match param.sink_type {
-                    SinkType::Device => {
-                        let d = &param.specific_data;
-                        let input_count = usize_from(u32::from_le_bytes(
-                            d[0x100..0x104].try_into().unwrap_or([0; 4]),
-                        ))
-                        .min(6);
-                        let mut inputs = [0usize; 6];
-                        for (i, slot) in inputs.iter_mut().enumerate() {
-                            *slot = usize::from(d[0x104 + i]);
-                        }
-                        let downmix_enabled = d[0x10B] != 0;
-                        let mut downmix_coeff = DEFAULT_DOWNMIX_COEFF;
-                        for (i, coeff) in downmix_coeff.iter_mut().enumerate() {
-                            let off = 0x10C + i * 4;
-                            *coeff =
-                                f32::from_le_bytes(d[off..off + 4].try_into().unwrap_or([0; 4]));
-                        }
-                        *sink_slot = SinkServerState::Device {
-                            input_count,
-                            inputs,
-                            downmix_enabled,
-                            downmix_coeff,
-                        };
-                    }
-                    SinkType::CircularBuffer => {
-                        let d = &param.specific_data;
-                        let buffer_address =
-                            u64::from_le_bytes(d[0..8].try_into().unwrap_or([0; 8]));
-                        let buffer_size =
-                            u64::from(u32::from_le_bytes(d[8..12].try_into().unwrap_or([0; 4])));
-                        let input_count =
-                            usize_from(u32::from_le_bytes(d[12..16].try_into().unwrap_or([0; 4])))
-                                .min(6);
-                        let mut inputs = [0usize; 6];
-                        for (i, slot) in inputs.iter_mut().enumerate() {
-                            *slot = usize::from(d[28 + i]);
-                        }
-                        let prev_offset = match sink_slot {
-                            SinkServerState::CircularBuffer {
-                                buffer_address: prev_addr,
-                                buffer_size: prev_size,
-                                last_written_offset,
-                                ..
-                            } if *prev_addr == buffer_address && *prev_size == buffer_size => {
-                                *last_written_offset
-                            }
-                            _ => 0,
-                        };
-                        last_written = u32::try_from(prev_offset).unwrap_or(0);
-                        *sink_slot = SinkServerState::CircularBuffer {
-                            buffer_address,
-                            buffer_size,
-                            input_count,
-                            inputs,
-                            last_written_offset: prev_offset,
-                        };
-                    }
-                    SinkType::Invalid => {
-                        *sink_slot = SinkServerState::Invalid;
-                    }
-                }
-            } else {
+            let slice = read(input, *in_off, SinkInParameter::SIZE)?;
+            let sink_type = SinkType::from_u8(slice[0]).ok_or(UpdateError::InvalidUpdateInfo)?;
+            let is_used = slice[1] != 0;
+            if !is_used {
                 *sink_slot = SinkServerState::Invalid;
+                writer.skip_zero(SINK_OUT_STATUS_SIZE)?;
+                *in_off += SinkInParameter::SIZE;
+                continue;
+            }
+            let d = &slice[32..32 + 0x120];
+            let mut last_written = 0u32;
+            match sink_type {
+                SinkType::Device => {
+                    let input_count = usize_from(u32::from_le_bytes(
+                        d[0x100..0x104].try_into().unwrap_or([0; 4]),
+                    ))
+                    .min(6);
+                    let mut inputs = [0usize; 6];
+                    for (i, slot) in inputs.iter_mut().enumerate() {
+                        *slot = usize::from(d[0x104 + i]);
+                    }
+                    let downmix_enabled = d[0x10B] != 0;
+                    let mut downmix_coeff = DEFAULT_DOWNMIX_COEFF;
+                    for (i, coeff) in downmix_coeff.iter_mut().enumerate() {
+                        let off = 0x10C + i * 4;
+                        *coeff = f32::from_le_bytes(d[off..off + 4].try_into().unwrap_or([0; 4]));
+                    }
+                    *sink_slot = SinkServerState::Device {
+                        input_count,
+                        inputs,
+                        downmix_enabled,
+                        downmix_coeff,
+                    };
+                }
+                SinkType::CircularBuffer => {
+                    let buffer_address = u64::from_le_bytes(d[0..8].try_into().unwrap_or([0; 8]));
+                    let buffer_size =
+                        u64::from(u32::from_le_bytes(d[8..12].try_into().unwrap_or([0; 4])));
+                    let input_count =
+                        usize_from(u32::from_le_bytes(d[12..16].try_into().unwrap_or([0; 4])))
+                            .min(6);
+                    let mut inputs = [0usize; 6];
+                    for (i, slot) in inputs.iter_mut().enumerate() {
+                        *slot = usize::from(d[28 + i]);
+                    }
+                    let prev_offset = match sink_slot {
+                        SinkServerState::CircularBuffer {
+                            buffer_address: prev_addr,
+                            buffer_size: prev_size,
+                            last_written_offset,
+                            ..
+                        } if *prev_addr == buffer_address && *prev_size == buffer_size => {
+                            *last_written_offset
+                        }
+                        _ => 0,
+                    };
+                    last_written = u32::try_from(prev_offset).unwrap_or(0);
+                    *sink_slot = SinkServerState::CircularBuffer {
+                        buffer_address,
+                        buffer_size,
+                        input_count,
+                        inputs,
+                        last_written_offset: prev_offset,
+                    };
+                }
+                SinkType::Invalid => {
+                    *sink_slot = SinkServerState::Invalid;
+                }
             }
             let start = writer.skip_zero(SINK_OUT_STATUS_SIZE)?;
             writer.output[start..start + 4].copy_from_slice(&last_written.to_le_bytes());
@@ -2023,6 +2052,14 @@ impl AudioRenderSystem {
             buffer_offsets: &order.buffer_offsets,
         };
         for voice in &mut self.voices {
+            if !voice.is_playing()
+                && voice
+                    .pending_depop
+                    .iter()
+                    .all(|&amp| amp.abs() <= DEPOP_THRESHOLD)
+            {
+                continue;
+            }
             let region = usize::try_from(voice.mix_id)
                 .ok()
                 .and_then(|m| {

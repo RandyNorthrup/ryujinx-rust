@@ -312,11 +312,12 @@ impl ImageBacking {
     /// Mark the image or a view of it as given to code outside this module.
     #[inline]
     fn mark_handed_out(&self) {
-        use std::sync::atomic::Ordering::Relaxed;
-        // Set for every draw, so avoid writing to the shared cache line again. The
-        // last reference being dropped orders this store before the load in `Drop`.
-        if !self.handed_out.load(Relaxed) {
-            self.handed_out.store(true, Relaxed);
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        // Set for every draw, so avoid writing to the shared cache line again.
+        // Release/Acquire pairs with `can_destroy_now()` so a drop on another
+        // thread always observes the hand-out and defers through `recorder`.
+        if !self.handed_out.load(Acquire) {
+            self.handed_out.store(true, Release);
         }
     }
 
@@ -334,7 +335,7 @@ impl ImageBacking {
         !self
             .in_descriptor_array
             .load(std::sync::atomic::Ordering::Acquire)
-            && !self.handed_out.load(std::sync::atomic::Ordering::Relaxed)
+            && !self.handed_out.load(std::sync::atomic::Ordering::Acquire)
             && self.transfers_retired()
     }
 

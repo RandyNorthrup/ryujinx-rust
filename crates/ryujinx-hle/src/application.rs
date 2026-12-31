@@ -1381,15 +1381,32 @@ impl NupExtentCache {
         }
     }
 
+    fn touch_lru(&mut self, idx: usize) {
+        // Hot extents almost always sit near the MRU back of `order`; checking
+        // the trailing 8 entries in O(1) avoids O(N) scans + `VecDeque` shifts
+        // on repeated sequential reads into the same extent.
+        const LRU_HOT_TAIL: usize = 8;
+        if self
+            .order
+            .iter()
+            .rev()
+            .take(LRU_HOT_TAIL)
+            .any(|&k| k == idx)
+        {
+            return;
+        }
+        if let Some(pos) = self.order.iter().position(|&k| k == idx) {
+            self.order.remove(pos);
+            self.order.push_back(idx);
+        }
+    }
+
     fn get(&mut self, idx: usize) -> Option<Arc<CachedNupExtent>> {
         if let Some(hit) = self.disk_entries.get(&idx) {
             return Some(Arc::clone(hit));
         }
         let hit = self.ram_entries.get(&idx).map(Arc::clone)?;
-        if let Some(pos) = self.order.iter().position(|&k| k == idx) {
-            self.order.remove(pos);
-            self.order.push_back(idx);
-        }
+        self.touch_lru(idx);
         Some(hit)
     }
 
@@ -1416,10 +1433,7 @@ impl NupExtentCache {
                     return;
                 }
                 if self.ram_entries.contains_key(&idx) {
-                    if let Some(pos) = self.order.iter().position(|&k| k == idx) {
-                        self.order.remove(pos);
-                        self.order.push_back(idx);
-                    }
+                    self.touch_lru(idx);
                     return;
                 }
                 while self.total_ram_bytes.saturating_add(len) > self.max_ram_bytes {
@@ -1534,6 +1548,96 @@ impl NupPackageBacking {
     }
 }
 
+/// Process-unique monotonic ID generator for [`NupRomFsStorage`] instances so
+/// per-thread weak RAM-extent caches never alias across distinct storages.
+static NEXT_NUP_STORAGE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_nup_storage_id() -> u64 {
+    NEXT_NUP_STORAGE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Capacity of the per-thread weak cache for hot RAM-backed `.nup` extents.
+const NUP_TLS_RAM_CACHE_LEN: usize = 8;
+
+/// One slot in [`TlsNupRamCache`], holding only a [`std::sync::Weak`] so
+/// thread-local caching never pins evicted RAM extents or temp files past drop.
+struct TlsNupRamSlot {
+    storage_id: u64,
+    ext_idx: usize,
+    extent: std::sync::Weak<CachedNupExtent>,
+}
+
+struct TlsNupRamCache {
+    slots: [TlsNupRamSlot; NUP_TLS_RAM_CACHE_LEN],
+    next_evict: usize,
+}
+
+impl TlsNupRamCache {
+    const fn new() -> Self {
+        Self {
+            slots: [const {
+                TlsNupRamSlot {
+                    storage_id: 0,
+                    ext_idx: 0,
+                    extent: std::sync::Weak::new(),
+                }
+            }; NUP_TLS_RAM_CACHE_LEN],
+            next_evict: 0,
+        }
+    }
+
+    fn get(&mut self, storage_id: u64, ext_idx: usize) -> Option<Arc<CachedNupExtent>> {
+        for slot in &mut self.slots {
+            if slot.storage_id == storage_id && slot.ext_idx == ext_idx {
+                if let Some(hit) = slot.extent.upgrade() {
+                    return Some(hit);
+                }
+                slot.storage_id = 0;
+                return None;
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, storage_id: u64, ext_idx: usize, extent: &Arc<CachedNupExtent>) {
+        let mut empty_idx = None;
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if slot.storage_id == storage_id && slot.ext_idx == ext_idx {
+                slot.extent = Arc::downgrade(extent);
+                return;
+            }
+            if empty_idx.is_none() && slot.storage_id == 0 {
+                empty_idx = Some(i);
+            }
+        }
+        let target = empty_idx.unwrap_or_else(|| {
+            let idx = self.next_evict;
+            self.next_evict = (self.next_evict + 1) % NUP_TLS_RAM_CACHE_LEN;
+            idx
+        });
+        self.slots[target] = TlsNupRamSlot {
+            storage_id,
+            ext_idx,
+            extent: Arc::downgrade(extent),
+        };
+    }
+}
+
+thread_local! {
+    static NUP_TLS_RAM_CACHE: std::cell::RefCell<TlsNupRamCache> =
+        const { std::cell::RefCell::new(TlsNupRamCache::new()) };
+}
+
+fn tls_nup_ram_get(storage_id: u64, ext_idx: usize) -> Option<Arc<CachedNupExtent>> {
+    NUP_TLS_RAM_CACHE.with(|cell| cell.borrow_mut().get(storage_id, ext_idx))
+}
+
+fn tls_nup_ram_insert(storage_id: u64, ext_idx: usize, extent: &Arc<CachedNupExtent>) {
+    if matches!(extent.as_ref(), CachedNupExtent::Ram(_)) {
+        NUP_TLS_RAM_CACHE.with(|cell| cell.borrow_mut().insert(storage_id, ext_idx, extent));
+    }
+}
+
 /// On-demand virtual `RomFS` storage over a `.nup` container.
 ///
 /// Serves the synthesized `RomFS` header/hash/metadata tables directly from
@@ -1542,6 +1646,7 @@ impl NupPackageBacking {
 /// RAM LRU cache, and large compressed archives (`> 128 MiB`) through
 /// ephemeral OS-cached temp files.
 pub struct NupRomFsStorage {
+    storage_id: u64,
     location: NupRomFsLocation,
     backing: NupPackageBacking,
     /// Lock-free direct slot table for immutable disk-backed extents
@@ -1581,6 +1686,7 @@ impl NupRomFsStorage {
         let max_bytes = (total_ram / 32).clamp(256 * 1024 * 1024, 512 * 1024 * 1024);
         let disk_slots = Self::make_disk_slots(location.layout.extents.len());
         Self {
+            storage_id: next_nup_storage_id(),
             location,
             backing: NupPackageBacking::File {
                 pool: ReadFilePool::from_single(file),
@@ -1610,6 +1716,7 @@ impl NupRomFsStorage {
         let max_bytes = (total_ram / 32).clamp(256 * 1024 * 1024, 512 * 1024 * 1024);
         let disk_slots = Self::make_disk_slots(location.layout.extents.len());
         Ok(Self {
+            storage_id: next_nup_storage_id(),
             location,
             backing: NupPackageBacking::File {
                 pool,
@@ -1634,11 +1741,108 @@ impl NupRomFsStorage {
     ) -> Self {
         let disk_slots = Self::make_disk_slots(location.layout.extents.len());
         Self {
+            storage_id: next_nup_storage_id(),
             location,
             backing: NupPackageBacking::Memory(package),
             disk_slots,
             cache: parking_lot::Mutex::new(NupExtentCache::new(max_ram_bytes, disk_threshold)),
         }
+    }
+
+    fn read_compressed_extent(
+        &self,
+        ext_idx: usize,
+        ext: &ryujinx_libhac::package::VirtualRomFsExtent,
+        rel: u64,
+        dst: &mut [u8],
+    ) -> bool {
+        // Lock-free fast path for immutable disk-backed extents (large Switch 2
+        // `.pak`/`.ucas` archives): bypasses `self.cache.lock()` and avoids
+        // `Arc` refcount churn.
+        if let Some(disk_hit) = self.disk_slots.get(ext_idx).and_then(OnceLock::get) {
+            return disk_hit.read_at(rel, dst);
+        }
+        // Lock-free per-thread weak cache for hot RAM-backed compressed extents
+        // (keyed by `storage_id` so distinct storages never alias and `Weak`
+        // never pins evicted RAM past LRU eviction or drop).
+        if let Some(ram_hit) = tls_nup_ram_get(self.storage_id, ext_idx) {
+            return ram_hit.read_at(rel, dst);
+        }
+        let (hit_or_slot, disk_threshold, max_ram_bytes) = {
+            let mut cache = self.cache.lock();
+            let thresh = cache.disk_threshold;
+            let max_ram = cache.max_ram_bytes;
+            let res = cache
+                .get(ext_idx)
+                .map_or_else(|| Err(cache.acquire_inflight(ext_idx)), Ok);
+            drop(cache);
+            (res, thresh, max_ram)
+        };
+        let plain = match hit_or_slot {
+            Ok(hit) => hit,
+            Err(slot) => {
+                let mut slot_guard = slot.lock();
+                if let Some(hit) = slot_guard.as_ref() {
+                    Arc::clone(hit)
+                } else {
+                    let cached = if ext.size > disk_threshold {
+                        if let Some(mapped) = DiskCachedExtent::create_from_backing(
+                            &self.backing,
+                            ext.extent_offset,
+                            ext.extent_size,
+                            ext.size,
+                            ext.codec,
+                            &ext.sha256,
+                        ) {
+                            CachedNupExtent::Disk(mapped)
+                        } else if ext.size <= u64::try_from(max_ram_bytes).unwrap_or(u64::MAX) {
+                            let Some(dec) = self.backing.decompress_extent(
+                                ext.extent_offset,
+                                ext.extent_size,
+                                ext.size,
+                                ext.codec,
+                            ) else {
+                                self.cache.lock().cancel_inflight(ext_idx);
+                                return false;
+                            };
+                            CachedNupExtent::Ram(dec)
+                        } else {
+                            tracing::error!(
+                                ext_idx,
+                                uncompressed_size = ext.size,
+                                max_ram_bytes,
+                                "disk-backed NUP extent cache failed and extent exceeds RAM cache budget"
+                            );
+                            self.cache.lock().cancel_inflight(ext_idx);
+                            return false;
+                        }
+                    } else {
+                        let Some(dec) = self.backing.decompress_extent(
+                            ext.extent_offset,
+                            ext.extent_size,
+                            ext.size,
+                            ext.codec,
+                        ) else {
+                            self.cache.lock().cancel_inflight(ext_idx);
+                            return false;
+                        };
+                        CachedNupExtent::Ram(dec)
+                    };
+                    let arc = Arc::new(cached);
+                    if matches!(arc.as_ref(), CachedNupExtent::Disk(_)) {
+                        if let Some(disk_slot) = self.disk_slots.get(ext_idx) {
+                            let _ = disk_slot.set(Arc::clone(&arc));
+                        }
+                    }
+                    *slot_guard = Some(Arc::clone(&arc));
+                    drop(slot_guard);
+                    self.cache.lock().insert(ext_idx, Arc::clone(&arc));
+                    arc
+                }
+            }
+        };
+        tls_nup_ram_insert(self.storage_id, ext_idx, &plain);
+        plain.read_at(rel, dst)
     }
 }
 
@@ -1695,97 +1899,12 @@ impl DataStorage for NupRomFsStorage {
                             }
                         }
                         NupCodec::Zstd | NupCodec::Lz4Block => {
-                            // Lock-free fast path for immutable disk-backed extents
-                            // (large Switch 2 `.pak`/`.ucas` archives): bypasses
-                            // `self.cache.lock()` and avoids `Arc` refcount churn.
-                            if let Some(disk_hit) =
-                                self.disk_slots.get(ext_idx).and_then(OnceLock::get)
-                            {
-                                if !disk_hit.read_at(rel, &mut buf[dst_pos..dst_pos + take]) {
-                                    return false;
-                                }
-                                cur = cur.saturating_add(u64::try_from(take).unwrap_or(u64::MAX));
-                                dst_pos += take;
-                                continue;
-                            }
-                            let (hit_or_slot, disk_threshold, max_ram_bytes) = {
-                                let mut cache = self.cache.lock();
-                                let thresh = cache.disk_threshold;
-                                let max_ram = cache.max_ram_bytes;
-                                let res = cache
-                                    .get(ext_idx)
-                                    .map_or_else(|| Err(cache.acquire_inflight(ext_idx)), Ok);
-                                drop(cache);
-                                (res, thresh, max_ram)
-                            };
-                            let plain = match hit_or_slot {
-                                Ok(hit) => hit,
-                                Err(slot) => {
-                                    let mut slot_guard = slot.lock();
-                                    if let Some(hit) = slot_guard.as_ref() {
-                                        Arc::clone(hit)
-                                    } else {
-                                        let cached = if ext.size > disk_threshold {
-                                            if let Some(mapped) =
-                                                DiskCachedExtent::create_from_backing(
-                                                    &self.backing,
-                                                    ext.extent_offset,
-                                                    ext.extent_size,
-                                                    ext.size,
-                                                    ext.codec,
-                                                    &ext.sha256,
-                                                )
-                                            {
-                                                CachedNupExtent::Disk(mapped)
-                                            } else if ext.size
-                                                <= u64::try_from(max_ram_bytes).unwrap_or(u64::MAX)
-                                            {
-                                                let Some(dec) = self.backing.decompress_extent(
-                                                    ext.extent_offset,
-                                                    ext.extent_size,
-                                                    ext.size,
-                                                    ext.codec,
-                                                ) else {
-                                                    self.cache.lock().cancel_inflight(ext_idx);
-                                                    return false;
-                                                };
-                                                CachedNupExtent::Ram(dec)
-                                            } else {
-                                                tracing::error!(
-                                                    ext_idx,
-                                                    uncompressed_size = ext.size,
-                                                    max_ram_bytes,
-                                                    "disk-backed NUP extent cache failed and extent exceeds RAM cache budget"
-                                                );
-                                                self.cache.lock().cancel_inflight(ext_idx);
-                                                return false;
-                                            }
-                                        } else {
-                                            let Some(dec) = self.backing.decompress_extent(
-                                                ext.extent_offset,
-                                                ext.extent_size,
-                                                ext.size,
-                                                ext.codec,
-                                            ) else {
-                                                self.cache.lock().cancel_inflight(ext_idx);
-                                                return false;
-                                            };
-                                            CachedNupExtent::Ram(dec)
-                                        };
-                                        let arc = Arc::new(cached);
-                                        if matches!(arc.as_ref(), CachedNupExtent::Disk(_)) {
-                                            if let Some(disk_slot) = self.disk_slots.get(ext_idx) {
-                                                let _ = disk_slot.set(Arc::clone(&arc));
-                                            }
-                                        }
-                                        *slot_guard = Some(Arc::clone(&arc));
-                                        drop(slot_guard);
-                                        self.cache.lock().insert(ext_idx, Arc::clone(&arc));
-                                        arc
-                                    }
-                                }
-                            };
-                            if !plain.read_at(rel, &mut buf[dst_pos..dst_pos + take]) {
+                            if !self.read_compressed_extent(
+                                ext_idx,
+                                ext,
+                                rel,
+                                &mut buf[dst_pos..dst_pos + take],
+                            ) {
                                 return false;
                             }
                         }
@@ -3965,5 +4084,85 @@ mod tests {
                 assert_ne!(dir, std::path::Path::new("/tmp"));
             }
         }
+    }
+
+    #[test]
+    fn nup_ram_extent_tls_cache_isolates_storage_ids_and_respects_eviction() {
+        use super::{NupRomFsLocation, NupRomFsStorage};
+        use ryujinx_horizon::services::fs_proxy::DataStorage;
+        use ryujinx_libhac::package::{NupCodec, VirtualRomFsExtent, VirtualRomFsLayout};
+        use std::sync::Arc;
+
+        let make_zstd = |seed: u8| -> (Vec<u8>, Vec<u8>) {
+            let plain: Vec<u8> = (0..1024u32)
+                .map(|i| seed.wrapping_add(u8::try_from((i.wrapping_mul(13)) & 0xFF).unwrap()))
+                .collect();
+            let mut frame = Vec::with_capacity(4 + 1 + 2 + 3 + plain.len());
+            frame.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]);
+            frame.push(0x60);
+            frame.extend_from_slice(&u16::try_from(plain.len() - 256).unwrap().to_le_bytes());
+            let block_hdr: u32 = ((u32::try_from(plain.len()).unwrap()) << 3) | 1;
+            frame.extend_from_slice(&block_hdr.to_le_bytes()[..3]);
+            frame.extend_from_slice(&plain);
+            (plain, frame)
+        };
+
+        let (plain_a, frame_a) = make_zstd(0x10);
+        let (plain_b, frame_b) = make_zstd(0x70);
+        let make_storage = |frame: Vec<u8>| {
+            let extent = VirtualRomFsExtent {
+                virt_offset: 0x50,
+                size: 1024,
+                extent_offset: 0,
+                extent_size: u64::try_from(frame.len()).unwrap(),
+                codec: NupCodec::Zstd,
+                sha256: [0u8; 32],
+            };
+            let layout = VirtualRomFsLayout {
+                header_and_tables: vec![0; 0x50],
+                data_offset: 0x50,
+                total_size: 0x50 + 1024,
+                extents: vec![extent],
+            };
+            NupRomFsStorage::with_cache_limits(
+                NupRomFsLocation {
+                    layout: Arc::new(layout),
+                },
+                Arc::new(frame),
+                4096,
+                1024 * 1024,
+            )
+        };
+
+        let storage_a = make_storage(frame_a);
+        let storage_b = make_storage(frame_b);
+        assert_ne!(storage_a.storage_id, storage_b.storage_id);
+
+        // Warm TLS cache for `storage_a` ext 0, then verify `storage_b` ext 0
+        // never aliases `storage_a`'s cached bytes.
+        let mut out_a1 = [0u8; 256];
+        let mut out_a2 = [0u8; 256];
+        let mut out_b = [0u8; 256];
+        assert!(storage_a.read(0x50, &mut out_a1));
+        assert!(storage_a.read(0x50 + 128, &mut out_a2));
+        assert!(storage_b.read(0x50, &mut out_b));
+        assert_eq!(&out_a1[..], &plain_a[..256]);
+        assert_eq!(&out_a2[..], &plain_a[128..384]);
+        assert_eq!(&out_b[..], &plain_b[..256]);
+        assert!(super::tls_nup_ram_get(storage_a.storage_id, 0).is_some());
+
+        // Evicting `storage_a` ext 0 from the RAM LRU must immediately expire
+        // its `Weak` TLS slot without pinning RAM.
+        {
+            let mut cache = storage_a.cache.lock();
+            cache.ram_entries.clear();
+            cache.order.clear();
+            cache.total_ram_bytes = 0;
+        }
+        assert!(super::tls_nup_ram_get(storage_a.storage_id, 0).is_none());
+        // Re-reading transparently decompresses and repopulates the cache.
+        let mut out_a3 = [0u8; 256];
+        assert!(storage_a.read(0x50 + 256, &mut out_a3));
+        assert_eq!(&out_a3[..], &plain_a[256..512]);
     }
 }

@@ -235,12 +235,7 @@ impl HardwareOpusDecoder {
                 let consumed = u32::try_from(result.consumed).unwrap_or(0);
                 let samples = u32::try_from(result.samples).unwrap_or(0);
                 ServiceReply {
-                    recv_data: if ctx
-                        .request
-                        .recv_buffers
-                        .first()
-                        .is_none_or(|b| b.address == 0)
-                    {
+                    recv_data: if out_addr == 0 {
                         bytes.to_vec()
                     } else {
                         Vec::new()
@@ -1729,5 +1724,108 @@ mod tests {
             assert_eq!(u32::from_le_bytes(entry[16..20].try_into().unwrap()), 0);
             assert_ne!(u32::from_le_bytes(entry[20..24].try_into().unwrap()), 0);
         }
+    }
+
+    #[test]
+    fn decode_interleaved_avoids_double_copy_for_c_and_b_descriptors_and_falls_back_when_zero_addr()
+    {
+        use super::{DecoderKind, HardwareOpusDecoder};
+        use crate::sf::hipc::HipcRecvListDescriptor;
+        use crate::sf::service::{IpcService, ServiceContext};
+        use ryujinx_audio::codec::OpusDecoder;
+
+        let memory: Arc<dyn AudioMemoryManager> =
+            Arc::new(FlatMemory(Mutex::new(vec![0u8; 0x10_000])));
+
+        let mut encoder =
+            opus::Encoder::new(48_000, opus::Channels::Stereo, opus::Application::Audio).unwrap();
+        let pcm_in: Vec<i16> = (0..960 * 2)
+            .map(|i| {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+                let sample = (((i as f32) * 0.05).sin() * 10_000.0) as i16;
+                sample
+            })
+            .collect();
+        let mut packet = vec![0u8; 4000];
+        let n = encoder.encode(&pcm_in, &mut packet).unwrap();
+        let mut framed = Vec::with_capacity(8 + n);
+        framed.extend_from_slice(&u32::try_from(n).unwrap().to_be_bytes());
+        framed.extend_from_slice(&0u32.to_be_bytes());
+        framed.extend_from_slice(&packet[..n]);
+        memory.write(0x1000, &framed);
+
+        let out_size = 960 * 2 * 2u64;
+        let out_len = usize::try_from(out_size).unwrap();
+
+        // 1. Auto-select C recv-list descriptor (`recv_buffers` empty, `out_addr != 0`):
+        //    must write PCM directly to `memory` and return empty `recv_data`.
+        let mut dec_c = HardwareOpusDecoder::new(
+            DecoderKind::Single(OpusDecoder::new(48_000, 2).unwrap()),
+            Arc::clone(&memory),
+        );
+        let msg_c = HipcMessage {
+            kind: 4,
+            send_buffers: vec![buf(0x1000, u64::try_from(framed.len()).unwrap())],
+            recv_list: vec![HipcRecvListDescriptor {
+                address: 0x4000,
+                size: out_size,
+            }],
+            ..HipcMessage::default()
+        };
+        let reply_c = dec_c.dispatch(&ServiceContext {
+            command_id: 8,
+            input: &[0],
+            request: &msg_c,
+        });
+        assert_eq!(reply_c.result, 0);
+        assert!(
+            reply_c.recv_data.is_empty(),
+            "C-descriptor decode must not allocate duplicate recv_data when out_addr != 0"
+        );
+        let mut mem_c = vec![0u8; out_len];
+        memory.read(0x4000, &mut mem_c);
+        assert!(mem_c.iter().any(|&b| b != 0));
+
+        // 2. B recv-buffer descriptor (`out_addr != 0`): also writes directly and
+        //    leaves `recv_data` empty.
+        let mut dec_b = HardwareOpusDecoder::new(
+            DecoderKind::Single(OpusDecoder::new(48_000, 2).unwrap()),
+            Arc::clone(&memory),
+        );
+        let msg_b = HipcMessage {
+            kind: 4,
+            send_buffers: vec![buf(0x1000, u64::try_from(framed.len()).unwrap())],
+            recv_buffers: vec![buf(0x6000, out_size)],
+            ..HipcMessage::default()
+        };
+        let reply_b = dec_b.dispatch(&ServiceContext {
+            command_id: 8,
+            input: &[0],
+            request: &msg_b,
+        });
+        assert_eq!(reply_b.result, 0);
+        assert_eq!(reply_b.recv_data, [] as [u8; 0]);
+        let mut mem_b = vec![0u8; out_len];
+        memory.read(0x6000, &mut mem_b);
+        assert_eq!(mem_b, mem_c);
+
+        // 3. `out_addr == 0`: skips direct memory write and returns PCM in `recv_data`.
+        let mut dec_zero = HardwareOpusDecoder::new(
+            DecoderKind::Single(OpusDecoder::new(48_000, 2).unwrap()),
+            Arc::clone(&memory),
+        );
+        let msg_zero = HipcMessage {
+            kind: 4,
+            send_buffers: vec![buf(0x1000, u64::try_from(framed.len()).unwrap())],
+            recv_buffers: vec![buf(0, out_size)],
+            ..HipcMessage::default()
+        };
+        let reply_zero = dec_zero.dispatch(&ServiceContext {
+            command_id: 8,
+            input: &[0],
+            request: &msg_zero,
+        });
+        assert_eq!(reply_zero.result, 0);
+        assert_eq!(reply_zero.recv_data, mem_c);
     }
 }

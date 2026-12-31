@@ -240,36 +240,47 @@ pub fn select_image_format_and_usage(
         }
     };
 
-    let required = if format.is_depth_or_stencil() {
-        vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
+    let required_passes: &[vk::FormatFeatureFlags] = if format.is_depth_or_stencil() {
+        // Prefer depth/stencil candidates that also support `SAMPLED_IMAGE` so
+        // binding them to a `SAMPLED_IMAGE` descriptor never lacks `VK_IMAGE_USAGE_SAMPLED_BIT`.
+        &[
+            vk::FormatFeatureFlags::from_raw(
+                vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT.as_raw()
+                    | vk::FormatFeatureFlags::SAMPLED_IMAGE.as_raw(),
+            ),
+            vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT,
+        ]
     } else {
-        vk::FormatFeatureFlags::SAMPLED_IMAGE
+        &[vk::FormatFeatureFlags::SAMPLED_IMAGE]
     };
 
-    for &cand in candidates {
-        if cand == vk::Format::UNDEFINED {
-            continue;
-        }
-        // SAFETY: `physical_device` belongs to `instance`.
-        let props =
-            unsafe { instance.get_physical_device_format_properties(physical_device, cand) };
-        let feats = props.optimal_tiling_features;
-        if feats.contains(required) {
-            let mut usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
-            if feats.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
-                usage |= vk::ImageUsageFlags::SAMPLED;
+    for &required in required_passes {
+        for &cand in candidates {
+            if cand == vk::Format::UNDEFINED {
+                continue;
             }
-            if feats.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
-                usage |= vk::ImageUsageFlags::STORAGE;
+            // SAFETY: `physical_device` belongs to `instance`.
+            let props =
+                unsafe { instance.get_physical_device_format_properties(physical_device, cand) };
+            let feats = props.optimal_tiling_features;
+            if feats.contains(required) {
+                let mut usage =
+                    vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+                if feats.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
+                    usage |= vk::ImageUsageFlags::SAMPLED;
+                }
+                if feats.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
+                    usage |= vk::ImageUsageFlags::STORAGE;
+                }
+                if feats.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
+                    usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+                }
+                if feats.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT) {
+                    usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+                }
+                let aspect = aspect_for_vk_format(cand, format);
+                return (cand, usage, aspect);
             }
-            if feats.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
-                usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
-            }
-            if feats.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT) {
-                usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
-            }
-            let aspect = aspect_for_vk_format(cand, format);
-            return (cand, usage, aspect);
         }
     }
 

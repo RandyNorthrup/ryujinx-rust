@@ -98,6 +98,54 @@ pub struct DirectBackendHooks {
     pub finish_caches: Arc<dyn Fn() + Send + Sync>,
 }
 
+/// Optional per-thread `(on_enter, on_exit)` hooks invoked around blocking
+/// [`BackendRenderer::wait_sync`] calls on the calling thread.
+///
+/// Used by HLE guest CPU worker threads to lend their exclusive virtual core
+/// slot while blocked in a GPU sync wait (e.g. from a memory-protection trap /
+/// `Buffer::external_flush`) and immediately reclaim (or re-acquire) it before
+/// returning to guest execution.
+pub type GuestSyncWaitHooks = (fn() -> usize, fn(usize));
+
+thread_local! {
+    static GUEST_SYNC_WAIT_HOOKS: std::cell::Cell<Option<GuestSyncWaitHooks>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Registers (or clears when `None`) the calling thread's
+/// [`GuestSyncWaitHooks`] invoked around blocking
+/// [`BackendRenderer::wait_sync`] calls, returning the previous hooks.
+#[must_use]
+pub fn set_guest_sync_wait_hooks(hooks: Option<GuestSyncWaitHooks>) -> Option<GuestSyncWaitHooks> {
+    GUEST_SYNC_WAIT_HOOKS.with(|cell| cell.replace(hooks))
+}
+
+/// RAII guard invoking the calling thread's registered [`GuestSyncWaitHooks`]
+/// around blocking [`BackendRenderer::wait_sync`] calls, ensuring the exit
+/// hook runs strictly before returning (including on unwind).
+struct GuestSyncCoreLendGuard {
+    on_exit: Option<(fn(usize), usize)>,
+}
+
+impl GuestSyncCoreLendGuard {
+    #[inline]
+    fn enter() -> Self {
+        let on_exit = GUEST_SYNC_WAIT_HOOKS
+            .with(std::cell::Cell::get)
+            .map(|(on_enter, on_exit)| (on_exit, on_enter()));
+        Self { on_exit }
+    }
+}
+
+impl Drop for GuestSyncCoreLendGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some((on_exit, token)) = self.on_exit.take() {
+            on_exit(token);
+        }
+    }
+}
+
 /// RAII guard advertising an active guest [`BackendRenderer::wait_sync`] caller
 /// to the backend across both `BatchStream::wait_sync_created` and the GPU
 /// timeline wait, decrementing cleanly even on unwind.
@@ -842,6 +890,7 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
     }
 
     fn wait_sync(&self, id: u64) {
+        let _core_lend_guard = GuestSyncCoreLendGuard::enter();
         if let Some(ref hooks) = self.hooks {
             // Advertise this blocked guest thread BEFORE `wait_sync_created`
             // drains `BatchStream`, so `gal-render` stops deferring outside-pass
@@ -2296,5 +2345,89 @@ mod tests {
             stream_weak.upgrade().is_none(),
             "dropping ThreadedRenderer must not retain pooled Arc<BatchStream> cycles"
         );
+    }
+
+    #[test]
+    fn guest_sync_wait_hooks_fire_around_wait_sync_and_on_unwind() {
+        use std::cell::Cell;
+
+        thread_local! {
+            static ENTERED: Cell<usize> = const { Cell::new(0) };
+            static EXITED: Cell<usize> = const { Cell::new(0) };
+            static ACTIVE: Cell<usize> = const { Cell::new(0) };
+        }
+
+        fn on_enter() -> usize {
+            let n = ENTERED.with(|c| {
+                let next = c.get() + 1;
+                c.set(next);
+                next
+            });
+            ACTIVE.with(|c| c.set(c.get() + 1));
+            n
+        }
+
+        fn on_exit(token: usize) {
+            EXITED.with(|c| c.set(token));
+            ACTIVE.with(|c| c.set(c.get() - 1));
+        }
+
+        ENTERED.with(|c| c.set(0));
+        EXITED.with(|c| c.set(0));
+        ACTIVE.with(|c| c.set(0));
+
+        let log = Log::default();
+        let backend = stub(&log);
+        let observed_active = Arc::new(AtomicUsize::new(0));
+        let should_panic = Arc::new(AtomicBool::new(false));
+        let observed_in_wait = Arc::clone(&observed_active);
+        let panic_in_wait = Arc::clone(&should_panic);
+
+        let hooks = DirectBackendHooks {
+            wait_sync: Arc::new(move |_| {
+                observed_in_wait.store(ACTIVE.with(Cell::get), Ordering::Release);
+                assert!(!panic_in_wait.load(Ordering::Acquire), "simulated panic");
+            }),
+            note_guest_sync_waiter: Arc::new(|_| {}),
+            get_current_sync: Arc::new(|| 0),
+            background_action: Arc::new(|action, _| action()),
+            get_buffer_data_synced: Arc::new(|_, _, _| Vec::new()),
+            get_buffer_device_address: Arc::new(|_| Some(0)),
+            get_stream_buffer_mapped_ptr: Arc::new(|_| None),
+            vram_usage_mib: Arc::new(|| (0, 0)),
+            vram_spill_bytes: Arc::new(|| 0),
+            vram_suballocator_free_bytes: Arc::new(|| 4096),
+            is_foreground_pso_compiling: Arc::new(|| false),
+            has_ready_counters: Arc::new(|| true),
+            try_claim_counter_update: Arc::new(|| true),
+            resolved_counter_generation: Arc::new(|| u64::MAX),
+            flush_caches: Arc::new(|| {}),
+            begin_shutdown: Arc::new(|| {}),
+            finish_caches: Arc::new(|| {}),
+        };
+        let renderer = ThreadedRenderer::from_existing_with_hooks(backend, Some(hooks));
+
+        let prev = set_guest_sync_wait_hooks(Some((on_enter, on_exit)));
+        assert!(prev.is_none());
+
+        renderer.create_sync(1, true);
+        renderer.wait_sync(1);
+        assert_eq!(observed_active.load(Ordering::Acquire), 1);
+        assert_eq!(ENTERED.with(Cell::get), 1);
+        assert_eq!(EXITED.with(Cell::get), 1);
+        assert_eq!(ACTIVE.with(Cell::get), 0);
+
+        should_panic.store(true, Ordering::Release);
+        renderer.create_sync(2, true);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            renderer.wait_sync(2);
+        }));
+        assert!(caught.is_err());
+        assert_eq!(ENTERED.with(Cell::get), 2);
+        assert_eq!(EXITED.with(Cell::get), 2);
+        assert_eq!(ACTIVE.with(Cell::get), 0);
+
+        let cleared = set_guest_sync_wait_hooks(None);
+        assert!(cleared.is_some());
     }
 }

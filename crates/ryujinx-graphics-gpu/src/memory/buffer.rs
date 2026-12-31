@@ -1612,7 +1612,7 @@ pub fn global_fdg_tbo() -> u64 {
 static NEXT_BUFFER_UID: AtomicU64 = AtomicU64::new(1);
 
 /// Capacity of the lock-free UBO dirty range ring buffer.
-const UBO_DIRTY_RING_LEN: usize = 64;
+const UBO_DIRTY_RING_LEN: usize = 256;
 
 /// Monotonic sequence counter paired with `GLOBAL_FDG_UBO` (starts at `1` so
 /// writer sequence `s` corresponds to `GLOBAL_FDG_UBO` advancing `s -> s + 1`).
@@ -1648,7 +1648,7 @@ fn record_ubo_dirty_range(uid: u64, pa_start: u64, pa_end: u64) {
 /// Computes the 64-bit bloom mask (`1u64 << (uid & 63)`) of all `Buffer::uid`s
 /// that bumped `GLOBAL_FDG_UBO` in `[since_fdg, cur_fdg)`.
 ///
-/// Returns `Some(0)` when `cur_fdg == since_fdg`, `Some(mask)` when `<= 64`
+/// Returns `Some(0)` when `cur_fdg == since_fdg`, `Some(mask)` when `<= 256`
 /// clean entries exist in the ring with matching seqlock tags and no in-flight
 /// concurrent writer, or `None` to fall back to per-slot checks.
 #[inline]
@@ -1686,7 +1686,7 @@ pub(crate) fn ubo_dirty_uid_bloom_since(since_fdg: u64, cur_fdg: u64) -> Option<
 }
 
 /// Checks whether any `GLOBAL_FDG_UBO` bump in `(since_gen, cur_gen]` recorded
-/// in the lock-free 64-entry UBO dirty ring matched `uid` with a dirty range
+/// in the lock-free 256-entry UBO dirty ring matched `uid` with a dirty range
 /// overlapping `[pa_start, pa_end)`.
 ///
 /// Returns:
@@ -2917,10 +2917,11 @@ const BDA_PARALLEL_FINISH_MIN_PAGES: usize = 64;
 /// before waking [`BdaHashPool`] workers for parallel `finish`.
 const BDA_PARALLEL_FINISH_SMALL_HOST_MIN_PAGES: usize = 128;
 
-/// Maximum bound UBO size (`16 KiB`) on a `bda_exposed` buffer that expands
-/// partial mid-pass dirty/volatile uploads to one contiguous full-cover
-/// `set_buffer_data_cpu_sync` call so Vulkan mirror lookups hit full cover.
-const BDA_UBO_FULL_COVER_MAX_SIZE: u64 = 16_384;
+/// Maximum bound UBO size (`64 KiB`, the full Maxwell/Switch UBO limit) that
+/// expands partial mid-pass multi-page volatile uploads to one contiguous
+/// full-cover `set_buffer_data_cpu_sync` call (full 4 KiB pages) so Vulkan
+/// mirror lookups hit full cover instead of triggering `MirrorDrainCause::Uniform`.
+const UBO_FULL_COVER_MAX_SIZE: u64 = 65_536;
 
 /// Maximum disjoint page-aligned spans retained in [`BdaTrackedDirtySpans`]
 /// before collapsing to a single bounding box.
@@ -3704,7 +3705,16 @@ impl BdaDirtyQueue {
                             .modified_ranges
                             .get()
                             .is_some_and(|ranges| ranges.is_guest_stale(clamped_start, clamped_sz));
-                    if !guest_stale {
+                    let vol_verified = run.was_volatile && {
+                        let cur_cpu_gen = compact_cpu_gen(buf.context.guest_cpu_write_gen());
+                        cur_cpu_gen != 0
+                            && buf.is_volatile_run_verified_for_cpu_gen(
+                                clamped_start,
+                                clamped_sz,
+                                cur_cpu_gen,
+                            )
+                    };
+                    if !guest_stale && !vol_verified {
                         let page_count = (clamped_sz >> 12) as usize;
                         let has_hashes = buf.has_volatile_hashes.load(Ordering::Acquire);
                         let want_copy_and_hash = if run.was_volatile {
@@ -3976,9 +3986,12 @@ impl BdaDirtyQueue {
 
         let cur_bda_epoch = buf.context.bda_write_epoch();
         let may_have_bda_writes = buf.may_hold_bda_writes();
-        let fast_hashes = if chunk.was_volatile
-            && buf.volatile_fast_bda_epoch_hi.load(Ordering::Acquire) == (cur_bda_epoch >> 16)
-        {
+        // Match `finish_bda_tracked_parallel_check`: volatile BDA runs never
+        // honor `bda_write_epoch` (`honor_bda_epoch = !chunk.was_volatile && may_have_bda_writes`)
+        // so unrelated raw-writing dispatches do not force unchanged volatile
+        // pages to fall through to `copy_and_hash_128`.
+        let honor_bda_epoch = !chunk.was_volatile && may_have_bda_writes;
+        let fast_hashes = if chunk.was_volatile {
             buf.volatile_fast_hashes.get()
         } else {
             None
@@ -3998,7 +4011,7 @@ impl BdaDirtyQueue {
                 .map_or(0, |slot| slot.load(Ordering::Acquire));
             if fast_tag != 0 {
                 let (h0, h1) = hash_words_128(page_words);
-                if Buffer::fast_hash_tag_matches(fast_tag, h0, cur_bda_epoch, may_have_bda_writes) {
+                if Buffer::fast_hash_tag_matches(fast_tag, h0, cur_bda_epoch, honor_bda_epoch) {
                     lo[dst].store(h0, Ordering::Relaxed);
                     hi[dst].store(h1, Ordering::Relaxed);
                     ok[dst].store(1, Ordering::Relaxed);
@@ -4278,12 +4291,17 @@ impl BdaDirtyQueue {
         let t_find = diag.then(std::time::Instant::now);
         runs.clear();
         pending_demotions.clear();
+        let mut skipped_vol_bits = [0u64; BDA_SEARCH_BATCH.div_ceil(64)];
         let mut reprotects = ReprotectBatch::with_pending(std::mem::take(reprotect_scratch));
         for (index, (buffer, _)) in buffers.iter().enumerate() {
-            buffer.find_bda_tracked(sequence_number, search, &mut reprotects, &mut |run| {
+            if buffer.find_bda_tracked(sequence_number, search, &mut reprotects, &mut |run| {
                 runs.push((index, run));
-            });
+            }) {
+                skipped_vol_bits[index >> 6] |= 1u64 << (index & 63);
+            }
         }
+        let skipped_vol =
+            |index: usize| (skipped_vol_bits[index >> 6] & (1u64 << (index & 63))) != 0;
         // Guest writes are reported again from here on, so the pages may be read. This
         // also releases the tracking lock and recycles the pending-updates buffer.
         *reprotect_scratch = reprotects.into_pending();
@@ -4388,9 +4406,16 @@ impl BdaDirtyQueue {
             // and queue retention strictly sequentially on the GPU thread in
             // exact original order.
             for (index, (buffer, weak)) in buffers.iter_mut().enumerate() {
+                let skipped_verified = skipped_vol(index);
                 let (r_start, r_end) = finish_slices[index];
                 if r_start == r_end {
-                    if buffer.finish_bda_tracked(index, &[], None, pending_demotions) {
+                    if buffer.finish_bda_tracked(
+                        index,
+                        &[],
+                        None,
+                        skipped_verified,
+                        pending_demotions,
+                    ) {
                         kept.push(std::mem::take(weak));
                     }
                     continue;
@@ -4435,13 +4460,14 @@ impl BdaDirtyQueue {
                             );
                         }
                     }
+                    let any_vol = res.any_volatile | skipped_verified;
                     if !res.findings.is_empty() {
                         pending_demotions.push(PendingDemotion {
                             owner: index,
                             findings: std::mem::take(&mut res.findings),
-                            any_volatile: res.any_volatile,
+                            any_volatile: any_vol,
                         });
-                    } else if buffer.finalize_bda_tracked(false, res.any_volatile, false) {
+                    } else if buffer.finalize_bda_tracked(false, any_vol, false) {
                         kept.push(std::mem::take(weak));
                     }
                     res.reset_into(finish_copy_pool);
@@ -4449,7 +4475,13 @@ impl BdaDirtyQueue {
                     res.reset_into(finish_copy_pool);
                     let own = &runs[r_start..r_end];
                     let own_prehash = has_prehash.then_some((&*prehash, r_start));
-                    if buffer.finish_bda_tracked(index, own, own_prehash, pending_demotions) {
+                    if buffer.finish_bda_tracked(
+                        index,
+                        own,
+                        own_prehash,
+                        skipped_verified,
+                        pending_demotions,
+                    ) {
                         kept.push(std::mem::take(weak));
                     }
                 }
@@ -4471,7 +4503,13 @@ impl BdaDirtyQueue {
                     None
                 };
                 meta_offset += count;
-                if buffer.finish_bda_tracked(index, own, own_prehash, pending_demotions) {
+                if buffer.finish_bda_tracked(
+                    index,
+                    own,
+                    own_prehash,
+                    skipped_vol(index),
+                    pending_demotions,
+                ) {
                     kept.push(std::mem::take(weak));
                 }
             }
@@ -5213,20 +5251,20 @@ impl Buffer {
         let base_handles: Option<Vec<RegionHandle>> = None;
 
         let (memory_tracking_granular, memory_tracking) = if use_granular {
-            let granular = physical_memory.cpu_memory().begin_granular_tracking(
+            let granular = physical_memory.begin_granular_tracking(
                 address,
                 size,
+                ResourceKind::Buffer,
+                RegionFlags::UNALIGNED_ACCESS,
                 base_handles,
                 GRANULAR_BUFFER_THRESHOLD,
-                ResourceKind::Buffer as i32,
-                RegionFlags::UNALIGNED_ACCESS,
             );
             (Some(granular), None)
         } else {
-            let tracking = physical_memory.cpu_memory().begin_tracking(
+            let tracking = physical_memory.begin_tracking(
                 address,
                 size,
-                ResourceKind::Buffer as i32,
+                ResourceKind::Buffer,
                 RegionFlags::UNALIGNED_ACCESS,
             );
             (None, Some(tracking))
@@ -5452,6 +5490,25 @@ impl Buffer {
     #[must_use]
     pub fn granular_fdg(&self) -> u64 {
         self.granular_fdg.load(Ordering::Acquire)
+    }
+
+    /// Monotonic counter incremented by granular dirty-watch callbacks,
+    /// `force_dirty`, and `force_tracking_dirty`.
+    #[inline]
+    #[must_use]
+    pub fn dirty_watch_gen(&self) -> u64 {
+        self.dirty_watch_gen.load(Ordering::Acquire)
+    }
+
+    /// Monotonic counter incremented whenever any granular child page's bit in
+    /// `dirty_bitmap` transitions from `0` to `1` (or `0` for non-granular
+    /// buffers), independent of whether the one-shot dirty watcher is armed.
+    #[inline]
+    #[must_use]
+    pub fn granular_dirty_gen(&self) -> u64 {
+        self.memory_tracking_granular
+            .as_ref()
+            .map_or(0, MultiRegionHandle::dirty_bitmap_gen)
     }
 
     /// Monotonic counter incremented whenever a granular child handle's armed
@@ -5789,6 +5846,17 @@ impl Buffer {
             && !self.has_modified_ranges.load(Ordering::Acquire)
     }
 
+    /// Whether this buffer has been bound exclusively as a uniform buffer
+    /// (`bound_kinds == BOUND_KIND_UBO`) with zero non-UBO GPU writes or
+    /// active GPU-modified ranges.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_bound_pure_ubo_only(&self) -> bool {
+        self.bound_kinds.load(Ordering::Acquire) == BOUND_KIND_UBO
+            && !self.has_non_ubo_gpu_write.load(Ordering::Acquire)
+            && !self.has_modified_ranges.load(Ordering::Acquire)
+    }
+
     /// Whether this buffer (or one merged into it) has ever been written by
     /// anything beyond inline uniform buffer updates (e.g. GPU shader, DMA,
     /// `force_dirty`, or host-to-guest flush).
@@ -5964,6 +6032,10 @@ impl Buffer {
     /// Reports what write tracking has found since the last check to `report`, for
     /// [`BdaDirtyQueue::sync_tracked`].
     ///
+    /// Returns `true` when at least one volatile page was skipped because its
+    /// `volatile_page_verified_cpu_gen` stamp already matches `cur_cpu_gen`
+    /// (so `finalize_bda_tracked` knows the buffer still has live volatile pages).
+    ///
     /// Nothing may be read until `reprotects` was flushed. All of it then has to be
     /// passed to [`Self::finish_bda_tracked`].
     fn find_bda_tracked<'a>(
@@ -5972,9 +6044,9 @@ impl Buffer {
         search: u32,
         reprotects: &mut ReprotectBatch<'a>,
         report: &mut dyn FnMut(ModifiedRun),
-    ) {
+    ) -> bool {
         if !self.is_bda_exposed() {
-            return;
+            return false;
         }
         let last_search = self.bda_last_search.swap(search, Ordering::Relaxed);
         // How often a page is written is judged by the searches in between, rather than by
@@ -5988,7 +6060,7 @@ impl Buffer {
             }
         }
         if self.is_whole_buffer_clean_fast() {
-            return;
+            return false;
         }
         if !self.use_granular
             && (sequence_number == self.sequence_number.load(Ordering::Acquire)
@@ -5997,7 +6069,16 @@ impl Buffer {
                     .as_ref()
                     .is_some_and(RegionHandle::dirty_or_volatile))
         {
-            return;
+            return false;
+        }
+
+        let cur_cpu_gen = compact_cpu_gen(self.context.guest_cpu_write_gen());
+        if cur_cpu_gen != 0
+            && !self.use_granular
+            && self.is_non_granular_volatile_only()
+            && self.is_volatile_run_verified_for_cpu_gen(self.address, self.size(), cur_cpu_gen)
+        {
+            return true;
         }
 
         // This covers all of it, so there is nothing left for `sync_bda_dirty` to check.
@@ -6005,7 +6086,92 @@ impl Buffer {
         if self.has_bda_tracked_dirty.swap(false, Ordering::AcqRel) {
             self.bda_tracked_dirty.lock().clear();
         }
-        self.find_modified(self.address, self.size(), false, reprotects, report);
+        if cur_cpu_gen == 0 {
+            self.find_modified(self.address, self.size(), false, reprotects, report);
+            return false;
+        }
+        let pages_opt = self
+            .use_granular
+            .then(|| self.volatile_page_verified_cpu_gen.get())
+            .flatten();
+        if self.use_granular && pages_opt.is_none() {
+            self.find_modified(self.address, self.size(), false, reprotects, report);
+            return false;
+        }
+        let mut skipped_any_volatile = false;
+        let cur_gen_u64 = u64::from(cur_cpu_gen);
+        let buf_end = self.end_address();
+        let base_page = self.address >> 12;
+        self.find_modified(self.address, self.size(), false, reprotects, &mut |run| {
+            if !run.was_volatile {
+                report(run);
+                return;
+            }
+            if !self.use_granular {
+                if self.is_volatile_run_verified_for_cpu_gen(run.address, run.size, cur_cpu_gen) {
+                    skipped_any_volatile = true;
+                } else {
+                    report(run);
+                }
+                return;
+            }
+            let Some(pages) = pages_opt else {
+                report(run);
+                return;
+            };
+            if (self.address & PAGE_MASK) != 0 || (run.address & PAGE_MASK) != 0 {
+                report(run);
+                return;
+            }
+            let clamped_start = run.address.max(self.address);
+            let clamped_end = run.address.saturating_add(run.size).min(buf_end);
+            if clamped_end <= clamped_start {
+                return;
+            }
+            let first = ((clamped_start >> 12) - base_page) as usize;
+            let last = (((clamped_end - 1) >> 12) - base_page) as usize;
+            if last >= pages.len() {
+                report(run);
+                return;
+            }
+            // Split `run` around volatile pages already verified clean at
+            // `cur_cpu_gen` (with `VOLATILE_PAGE_CLEAN_BIT == 0` and zero
+            // overlapping inline dirty).
+            let mut emit_start: Option<u64> = None;
+            let mut emit_end = 0u64;
+            for p in first..=last {
+                let page_addr = self.address + (p as u64) * PAGE_SIZE;
+                let page_end = (page_addr + PAGE_SIZE).min(clamped_end);
+                let page_len = page_end - page_addr;
+                let val = pages[p].load(Ordering::Acquire);
+                let verified = (val & !Self::VOLATILE_META_MASK) == cur_gen_u64
+                    && (val & Self::VOLATILE_PAGE_CLEAN_BIT) == 0
+                    && !self.has_inline_dirty_overlapping(page_addr, page_len);
+                if verified {
+                    skipped_any_volatile = true;
+                    if let Some(start) = emit_start.take() {
+                        report(ModifiedRun {
+                            address: start,
+                            size: emit_end - start,
+                            was_volatile: true,
+                        });
+                    }
+                } else {
+                    if emit_start.is_none() {
+                        emit_start = Some(page_addr);
+                    }
+                    emit_end = page_end;
+                }
+            }
+            if let Some(start) = emit_start {
+                report(ModifiedRun {
+                    address: start,
+                    size: emit_end - start,
+                    was_volatile: true,
+                });
+            }
+        });
+        skipped_any_volatile
     }
 
     /// Uploads the `runs` reported by [`Self::find_bda_tracked`]. Returns whether
@@ -6022,6 +6188,7 @@ impl Buffer {
         owner: usize,
         own: &[(usize, ModifiedRun)],
         prehash: Option<(&PrehashScratch, usize)>,
+        skipped_verified_volatile: bool,
         pending_demotions: &mut Vec<PendingDemotion>,
     ) -> bool {
         if !self.is_bda_exposed() {
@@ -6029,11 +6196,11 @@ impl Buffer {
             return false;
         }
         if own.is_empty() {
-            return self.finalize_bda_tracked(true, false, false);
+            return self.finalize_bda_tracked(true, skipped_verified_volatile, false);
         }
         self.whole_clean_probe_seq
             .store(i32::MIN, Ordering::Release);
-        let mut any_volatile = false;
+        let mut any_volatile = skipped_verified_volatile;
         let findings = self.load_modified_collect_findings(false, |load| {
             for (local_idx, &(_, run)) in own.iter().enumerate() {
                 any_volatile |= run.was_volatile;
@@ -7120,6 +7287,42 @@ impl Buffer {
         }
     }
 
+    /// Returns `true` when every 4 KiB page overlapping
+    /// `[address, address + size)` is already stamped as verified non-clean
+    /// volatile for `cur_cpu_gen` (`!= 0`) with zero overlapping inline dirties.
+    #[inline]
+    fn is_volatile_run_verified_for_cpu_gen(
+        &self,
+        address: u64,
+        size: u64,
+        cur_cpu_gen: u32,
+    ) -> bool {
+        if cur_cpu_gen == 0 || size == 0 || self.has_inline_dirty_overlapping(address, size) {
+            return false;
+        }
+        let cur_gen_u64 = u64::from(cur_cpu_gen);
+        if self.use_granular {
+            let Some(pages) = self.volatile_page_verified_cpu_gen.get() else {
+                return false;
+            };
+            let Some((first, last)) = self.volatile_verified_page_bounds(address, size) else {
+                return false;
+            };
+            if last >= pages.len() {
+                return false;
+            }
+            pages[first..=last].iter().all(|page| {
+                let val = page.load(Ordering::Acquire);
+                (val & !Self::VOLATILE_META_MASK) == cur_gen_u64
+                    && (val & Self::VOLATILE_PAGE_CLEAN_BIT) == 0
+            })
+        } else {
+            let val = self.non_granular_verified_cpu_gen.load(Ordering::Acquire);
+            (val & !Self::VOLATILE_META_MASK) == cur_gen_u64
+                && (val & Self::VOLATILE_PAGE_CLEAN_BIT) == 0
+        }
+    }
+
     /// Stamps `cur_cpu_gen` (`!= 0`) onto every covered 4 KiB page of
     /// `[address, address + size)` when all overlapping dirty pages are
     /// volatile-only, preserving each page's packed 2-bit `change_streak`.
@@ -7817,9 +8020,10 @@ impl Buffer {
     /// or `full_cover_pages.is_some()` when `!force_upload`), only entering
     /// `BatchStream` for pages whose hash actually changed. When
     /// `full_cover_pages` is `Some((fc_first, fc_last))` (a multi-page UBO
-    /// binding `<= 16 KiB` on a `bda_exposed` buffer) and any candidate page
+    /// binding `<= 64 KiB` with `!is_modified`) and any candidate page
     /// changed, uploads `[fc_first..=fc_last]` as one contiguous full-cover
-    /// `set_buffer_data_cpu_sync` span so Vulkan mirror lookups hit full cover.
+    /// `set_buffer_data_cpu_sync` span (full 4 KiB pages) so Vulkan mirror
+    /// lookups hit full cover without breaking render passes.
     /// Unchanged pages decay `streak` immediately `3 -> 0`.
     ///
     /// Returns `uploaded_mask` (bit `idx` set when `cand_slice[idx]` changed
@@ -8298,7 +8502,7 @@ impl Buffer {
         }
         let fdg = self.force_dirty_gen.load(Ordering::Acquire);
         let gfdg = self.granular_fdg();
-        let bda_full_cover = self.is_bda_exposed() && size <= BDA_UBO_FULL_COVER_MAX_SIZE;
+        let bda_full_cover = self.is_bda_exposed() && size <= UBO_FULL_COVER_MAX_SIZE;
         let fallback = || {
             let did_upload = self.synchronize_memory_inner(address, size, true, false);
             if did_upload && bda_full_cover {
@@ -8615,8 +8819,8 @@ impl Buffer {
             return fallback();
         }
 
-        let full_cover_pages =
-            (bda_full_cover && first_page < last_page).then_some((first_page, last_page));
+        let full_cover_pages = (size <= UBO_FULL_COVER_MAX_SIZE && first_page < last_page)
+            .then_some((first_page, last_page));
 
         // Claim any overlapping inline dirty span whose pages are ALL covered
         // by `cand_slice ∪ check_slice` BEFORE reading guest RAM, so the
@@ -12514,19 +12718,22 @@ impl Buffer {
                             );
                         }
                     }
-                    let bound_lift_to_faulted_page = !self.is_gpu_write_idle()
+                    let active_gpu_written = !self.is_gpu_write_idle();
+                    let bound_lift_to_faulted_page = active_gpu_written
                         && !self.is_active_guest_readback()
                         && !self.is_written_beside_gpu_data();
+                    let active_readback_gpu_written =
+                        active_gpu_written && self.is_active_guest_readback();
                     let guest_write = guest_access.is_some_and(|a| a.write);
                     let buf_end = buf_addr.saturating_add(buf_size);
                     if removed_spans.is_empty() && !has_newer {
                         // An early write-back was faster, but left the protection to
-                        // the first access. Lift all clean pages immediately on
-                        // guest-readback / shared-page / idle buffers (or a bounded
-                        // coalesced window around the fault when other GPU ranges
-                        // remain live), while bounding lifts to the faulted page
-                        // (or one-time arm-ahead cleanup) on active non-readback
-                        // GPU scratch arenas.
+                        // the first access. For actively GPU-written buffers (including
+                        // active guest-readback buffers), lift ONLY the faulted page
+                        // (or one-time arm-ahead cleanup) to avoid speculative 320 KiB /
+                        // whole-buffer NONE -> READ -> NONE ping-pong; lift coalesced
+                        // windows or all clean pages once GPU-write-idle (or on pure
+                        // shared-page buffers).
                         let (lift_addr, lift_size) = if first_spurious_arm_ahead {
                             let lo = if b_hi > b_lo && aligned_addr < b_lo {
                                 aligned_addr
@@ -12540,7 +12747,7 @@ impl Buffer {
                                 .saturating_add(ARM_AHEAD_MAX_BYTES)
                                 .min(buf_end);
                             (lo, hi.saturating_sub(lo))
-                        } else if bound_lift_to_faulted_page {
+                        } else if bound_lift_to_faulted_page || active_readback_gpu_written {
                             (aligned_addr, aligned_size)
                         } else if ranges.has_ranges() {
                             let lo = aligned_addr.saturating_sub(64 * 1024).max(buf_addr);
@@ -13065,11 +13272,12 @@ impl Buffer {
 
     /// [`Self::write_back_current`] for a copy that just retired.
     ///
-    /// Skips lifting `NONE -> READ` while a newer GPU write is already
-    /// registered or armed on this buffer (`sync_action_registered` or
-    /// `armed_sync > sync_number + 1`), eliminating `NONE -> READ -> NONE`
-    /// TLB-shootdown ping-pong while still lifting active readback/shared-page
-    /// buffers immediately once the retired sync has no newer in-flight write.
+    /// Always performs the guest write-back, but skips the speculative
+    /// `NONE -> READ` lift while the buffer was already GPU-written in the
+    /// current frame (`last_gpu_write_frame >= cur_frame`, unless
+    /// `is_written_beside_gpu_data()`) OR a newer GPU write is already
+    /// registered/armed (`sync_action_registered` or `armed_sync > sync_number + 1`),
+    /// eliminating per-frame `NONE -> READ -> NONE` TLB-shootdown ping-pong.
     fn write_back_snapshot(
         &self,
         address: u64,
@@ -13077,7 +13285,11 @@ impl Buffer {
         sync_number: u64,
         snap_bda_epoch: u64,
     ) -> WriteBackOutcome {
-        let may_lift = !self.sync_action_registered.load(Ordering::Acquire)
+        let last_wr_frame = self.last_gpu_write_frame.load(Ordering::Relaxed);
+        let cur_frame = self.context.frame_number();
+        let not_written_this_frame = last_wr_frame == u64::MAX || last_wr_frame < cur_frame;
+        let may_lift = (not_written_this_frame || self.is_written_beside_gpu_data())
+            && !self.sync_action_registered.load(Ordering::Acquire)
             && self.armed_sync.load(Ordering::Acquire) <= sync_number + 1;
         self.write_back_current(address, data, sync_number, snap_bda_epoch, may_lift)
     }
@@ -16285,11 +16497,23 @@ pub(crate) mod tests {
         assert_eq!(f.guest(RESULT + RESULT_SIZE as u64, 1), [0]);
         assert!(!f.buf.is_modified(RESULT, RESULT_SIZE as u64));
 
-        // The guest gets it without waiting, all pages at once.
+        // The guest gets it without waiting; on an actively GPU-written frame,
+        // `external_flush` lifts ONLY the faulted page (`0x182`) to prevent
+        // `NONE -> READ -> NONE` ping-pong, and lifts the rest once idle.
         let waits = f.waits();
         f.phys
             .cpu_memory()
             .signal_memory_tracking(RESULT + 0x2000, 1, false, false, None);
+        assert_eq!(f.waits(), waits);
+        assert!(!f.is_armed(0x182));
+        assert!(pages.clone().filter(|&p| p != 0x182).all(|p| f.is_armed(p)));
+
+        f.ctx
+            .frame_number
+            .store(GPU_WRITE_IDLE_FRAMES, Ordering::Relaxed);
+        f.phys
+            .cpu_memory()
+            .signal_memory_tracking(RESULT, 1, false, false, None);
         assert_eq!(f.waits(), waits);
         assert!(!pages.into_iter().any(|page| f.is_armed(page)));
     }
@@ -16343,10 +16567,22 @@ pub(crate) mod tests {
         assert_eq!(f.reprotects(), reprotects);
         assert!((0..4).all(|page| f.is_armed(page)));
 
-        // One access is enough for all of the pages.
+        // On an actively GPU-written frame, reading page 0 lifts ONLY page 0
+        // (zero GPU waits); once GPU-write-idle, touching a sibling page lifts
+        // all remaining clean pages at once.
         assert_eq!(f.guest_read(), 9);
-        assert!(!(0..4).any(|page| f.is_armed(page)));
+        assert!(!f.is_armed(0));
+        assert!((1..4).all(|page| f.is_armed(page)));
         assert!(f.reprotects() > reprotects);
+        assert_eq!(f.waits(), waits);
+
+        f.ctx
+            .frame_number
+            .store(GPU_WRITE_IDLE_FRAMES, Ordering::Relaxed);
+        f.phys
+            .cpu_memory()
+            .signal_memory_tracking(0x2000, 1, false, false, None);
+        assert!(!(0..4).any(|page| f.is_armed(page)));
         assert_eq!(f.waits(), waits);
     }
 
@@ -16571,16 +16807,29 @@ pub(crate) mod tests {
             );
         }
         assert!(!f.buf.is_written_beside_gpu_data(), "it has results too");
-        let next_sync = f.ctx.sync_number();
-        write_back(next_sync);
+        // Retiring on the SAME frame the buffer was GPU-written writes back
+        // the data without lifting `NONE -> READ` (avoiding per-frame ping-pong).
+        let same_frame_sync = f.ctx.sync_number();
+        write_back(same_frame_sync);
+        assert!(f.is_armed(0));
+
+        // Once the frame advances past `last_gpu_write_frame`, retiring a
+        // snapshot with no newer GPU write lifts cleanly.
+        let next_frame_sync = f.ctx.sync_number();
+        f.record_gpu_write(0x1000, 0x800, next_frame_sync as u8);
+        f.ctx.run_sync_actions();
+        assert!(f.is_armed(0));
+        f.ctx.frame_number.fetch_add(1, Ordering::Relaxed);
+        f.renderer.retire(next_frame_sync);
+        assert_eq!(f.guest(0x1000, 0x800), [next_frame_sync as u8; 0x800]);
         assert!(!f.is_armed(0));
 
         // While sync `s_retired + 1` is still active on the buffer, retiring
         // `s_retired` drains page 0 into guest memory WITHOUT lifting
         // `NONE -> READ` (avoiding TLB-shootdown ping-pong on actively
-        // GPU-rewritten buffers). Once the final sync retires and the buffer
-        // becomes idle (`armed_sync <= sync + 1`), snapshot retirement lifts
-        // cleanly.
+        // GPU-rewritten buffers). Once the final sync retires on a later frame
+        // (`last_gpu_write_frame < cur_frame` and `armed_sync <= sync + 1`),
+        // snapshot retirement lifts cleanly.
         let s_retired = f.ctx.sync_number();
         f.record_gpu_write(0x1000, 0x800, 0x41);
         f.ctx.run_sync_actions();
@@ -16588,6 +16837,7 @@ pub(crate) mod tests {
         f.ctx.run_sync_actions();
         assert!(f.is_armed(0));
         assert!(f.is_armed(1));
+        f.ctx.frame_number.fetch_add(1, Ordering::Relaxed);
         f.renderer.retire(s_retired);
         assert_eq!(f.guest(0x1000, 0x800), [0x41; 0x800]);
         assert!(
@@ -20630,9 +20880,13 @@ pub(crate) mod tests {
             .signal_memory_tracking(0x3000, 1, false, false, None);
         assert!(!f.is_armed(2) && !f.is_armed(3));
 
-        // Part B: Active guest-readback buffer (`had_guest_readback == true`)
-        // lifts all clean/flushed pages immediately even on the same active
-        // frame so sequential guest reads do not suffer page-by-page fault storms.
+        // Part B: Active guest-readback buffer (`had_guest_readback == true`):
+        // - When `removed_spans` is empty (already retired) on an active
+        //   GPU-written frame, lifts ONLY the faulted page (avoiding speculative
+        //   320 KiB / whole-buffer `NONE -> READ -> NONE` ping-pong), lifting
+        //   all clean pages once GPU-write-idle.
+        // - When `removed_spans` is non-empty (synchronous un-gated flush),
+        //   lifts ONLY `removed_spans` immediately.
         let rb = DeviceBackedFixture::read_back(0x4000);
         rb.renderer.support_snapshots();
         rb.ctx.frame_number.store(10, Ordering::Relaxed);
@@ -20641,6 +20895,15 @@ pub(crate) mod tests {
         rb.renderer.retire(1);
         assert!((0..4).all(|p| rb.is_armed(p)));
         assert_eq!(rb.guest_read(), 0x66);
+        assert!(!rb.is_armed(0));
+        assert!((1..4).all(|p| rb.is_armed(p)));
+
+        rb.ctx
+            .frame_number
+            .store(10 + GPU_WRITE_IDLE_FRAMES, Ordering::Relaxed);
+        rb.phys
+            .cpu_memory()
+            .signal_memory_tracking(0x2000, 1, false, false, None);
         assert!((0..4).all(|p| !rb.is_armed(p)));
 
         rb.record_gpu_write(0x1000, 0x4000, 0x77);
@@ -21599,10 +21862,25 @@ pub(crate) mod tests {
         assert!(f.is_armed(83));
         assert!(f.is_armed(90));
 
-        // Guest read fault on already-written-back page 20 (`already_done`):
-        // lifts clean pages across `[20 - 16, 20 + 64)` = `[4..84)`, skips
-        // stale page 24, and leaves pages outside the bounded window (`< 4` and
-        // `>= 84`) armed.
+        // On an actively GPU-written frame (`!is_gpu_write_idle()`), a guest
+        // read fault on already-written-back page 10 lifts ONLY page 10 (never
+        // a speculative 320 KiB window).
+        let active_fault = 0x1000 + 10 * PAGE_SIZE;
+        f.phys
+            .cpu_memory()
+            .signal_memory_tracking(active_fault, 1, false, false, None);
+        assert_eq!(f.phys.get_span(active_fault, 1, false)[0], 5);
+        assert!(!f.is_armed(10), "active faulted page lifts");
+        assert!(f.is_armed(9), "active neighbor before stays armed");
+        assert!(f.is_armed(11), "active neighbor after stays armed");
+
+        // Once GPU-write-idle, a guest read fault on already-written-back
+        // page 20 (`already_done`) lifts clean pages across `[20 - 16, 20 + 64)`
+        // = `[4..84)`, skips stale page 24, and leaves pages outside the
+        // bounded window (`< 4` and `>= 84`) armed.
+        f.ctx
+            .frame_number
+            .store(GPU_WRITE_IDLE_FRAMES, Ordering::Relaxed);
         let fault_addr = 0x1000 + 20 * PAGE_SIZE;
         f.phys
             .cpu_memory()
@@ -22919,6 +23197,223 @@ pub(crate) mod tests {
         );
         assert_eq!(bda.host_data(0, 16), [0x12; 16]);
         assert_eq!(bda.host_data(PAGE_SIZE as i32, 16), [0x23; 16]);
+    }
+
+    #[test]
+    fn run_prehash_chunk_volatile_ignores_bda_write_epoch_bumps() {
+        let f = HashedFixture::volatile(0x2000);
+        f.has_backing.store(true, Ordering::Relaxed);
+        f.ctx.frame_number.store(2, Ordering::Relaxed);
+        let queue = Arc::new(BdaDirtyQueue::default());
+        assert!(f.buf.expose_to_bda(&queue));
+        f.ctx.bda_write_epoch.store(5, Ordering::Release);
+        assert!(f.buf.may_hold_bda_writes());
+
+        // Seed `volatile_fast_hashes` for pages 0 and 1 at epoch 5.
+        assert_eq!(
+            f.buf.synchronize_volatile_ubo_exact(0x1000, 0x2000, 1),
+            (true, true)
+        );
+        assert!(f.buf.volatile_fast_hashes.get().is_some());
+
+        // Bump `bda_write_epoch` across both low-16-bit and high-48-bit rollover
+        // without changing guest memory. `run_prehash_chunk` for volatile chunks
+        // must match the hash tag (`ok == 1`) and skip `copy_and_hash_128` (`ok == 2`).
+        let buffers = vec![(Arc::clone(&f.buf), Arc::downgrade(&f.buf))];
+        let lo = [AtomicU64::new(0), AtomicU64::new(0)];
+        let hi = [AtomicU64::new(0), AtomicU64::new(0)];
+        let ok = [AtomicU8::new(0), AtomicU8::new(0)];
+        let mut copy_buf = vec![0xCCu8; 2 * PAGE_SIZE as usize];
+        let chunk = PrehashChunk {
+            owner: 0,
+            start_addr: 0x1000,
+            page_count: 2,
+            out_offset: 0,
+            copy_byte_offset: 0,
+            was_volatile: true,
+        };
+
+        for epoch in [6u64, 0x2_0006u64] {
+            f.ctx.bda_write_epoch.store(epoch, Ordering::Release);
+            BdaDirtyQueue::run_prehash_chunk(
+                &buffers,
+                chunk,
+                &lo,
+                &hi,
+                &ok,
+                DisjointCopyBuf(copy_buf.as_mut_ptr()),
+                None,
+            );
+            assert_eq!(
+                ok[0].load(Ordering::Relaxed),
+                1,
+                "unchanged volatile page 0 must hit hash-only match at epoch {epoch:#x}"
+            );
+            assert_eq!(
+                ok[1].load(Ordering::Relaxed),
+                1,
+                "unchanged volatile page 1 must hit hash-only match at epoch {epoch:#x}"
+            );
+            assert!(
+                copy_buf.iter().all(|&b| b == 0xCC),
+                "unchanged volatile chunk must not memcpy into copy_buf at epoch {epoch:#x}"
+            );
+        }
+
+        // Mutating page 1 must still trigger `copy_and_hash_128` (`ok == 2`)
+        // on page 1 while leaving unchanged page 0 untouched (`ok == 1`).
+        f.phys.write_untracked(0x2000, &[0xAB; 16]);
+        BdaDirtyQueue::run_prehash_chunk(
+            &buffers,
+            chunk,
+            &lo,
+            &hi,
+            &ok,
+            DisjointCopyBuf(copy_buf.as_mut_ptr()),
+            None,
+        );
+        assert_eq!(ok[0].load(Ordering::Relaxed), 1);
+        assert_eq!(ok[1].load(Ordering::Relaxed), 2);
+        assert!(copy_buf[..PAGE_SIZE as usize].iter().all(|&b| b == 0xCC));
+        assert_eq!(
+            &copy_buf[PAGE_SIZE as usize..PAGE_SIZE as usize + 16],
+            &[0xAB; 16]
+        );
+    }
+
+    #[test]
+    fn bda_find_and_prehash_skip_volatile_pages_verified_for_cpu_gen() {
+        let f = HashedFixture::volatile(0x3000);
+        f.has_backing.store(true, Ordering::Relaxed);
+        f.ctx.frame_number.store(2, Ordering::Relaxed);
+        f.ctx.guest_cpu_write_gen.store(10, Ordering::Release);
+        let g10 = compact_cpu_gen(10);
+        let queue = Arc::new(BdaDirtyQueue::default());
+        assert!(f.buf.expose_to_bda(&queue));
+
+        // Verify pages 0 and 1 at `g10` (leaving page 2 unstamped).
+        assert_eq!(
+            f.buf.synchronize_volatile_ubo_exact(0x1000, 0x2000, g10),
+            (false, true)
+        );
+        assert!(
+            f.buf
+                .is_volatile_run_verified_for_cpu_gen(0x1000, 0x2000, g10)
+        );
+        assert!(
+            !f.buf
+                .is_volatile_run_verified_for_cpu_gen(0x1000, 0x3000, g10)
+        );
+
+        // `find_bda_tracked` skips verified volatile pages 0..2 and reports ONLY page 2.
+        let mut reported = Vec::new();
+        f.next_sequence();
+        let seq = f.ctx.sequence_number.load(Ordering::Relaxed);
+        let skipped = {
+            let mut reprotects = ReprotectBatch::new();
+            let skipped = f.buf.find_bda_tracked(seq, 1, &mut reprotects, &mut |run| {
+                reported.push((run.address, run.size, run.was_volatile));
+            });
+            reprotects.flush();
+            skipped
+        };
+        assert!(skipped);
+        assert_eq!(reported, [(0x3000, PAGE_SIZE, true)]);
+
+        // Stamp page 2 at `g10` as well: `sync_tracked` emits 0 uploads while
+        // keeping the buffer queued in `BdaDirtyQueue::tracked` for future gens.
+        assert_eq!(
+            f.buf.synchronize_volatile_ubo_exact(0x3000, PAGE_SIZE, g10),
+            (false, true)
+        );
+        f.next_sequence();
+        let seq = f.ctx.sequence_number.load(Ordering::Relaxed);
+        assert_eq!(f.uploads(|_| queue.sync_tracked(seq)), 0);
+        assert!(f.buf.bda_tracked_queued.load(Ordering::Acquire));
+
+        // `force_dirty` clears `volatile_page_verified_cpu_gen` on page 0 so
+        // `sync_tracked` uploads the fresh bytes immediately even at `g10`.
+        f.phys.write_untracked(0x1000, &[0x55; 16]);
+        f.buf.force_dirty(0x1000, 0x40);
+        assert!(
+            !f.buf
+                .is_volatile_run_verified_for_cpu_gen(0x1000, PAGE_SIZE, g10)
+        );
+        f.next_sequence();
+        let seq = f.ctx.sequence_number.load(Ordering::Relaxed);
+        assert_eq!(f.uploads(|_| queue.sync_tracked(seq)), 1);
+        assert_eq!(f.host_data(0, 16), [0x55; 16]);
+
+        // Re-stamp page 0 at `g10`, then mutate page 1 and advance `guest_cpu_write_gen`
+        // `10 -> 11`: `sync_tracked` detects and uploads page 1 cleanly.
+        let _ = f.buf.synchronize_volatile_ubo_exact(0x1000, PAGE_SIZE, g10);
+        f.phys.write_untracked(0x2000, &[0x66; 16]);
+        f.ctx.guest_cpu_write_gen.store(11, Ordering::Release);
+        f.next_sequence();
+        let seq = f.ctx.sequence_number.load(Ordering::Relaxed);
+        assert_eq!(f.uploads(|_| queue.sync_tracked(seq)), 1);
+        assert_eq!(f.host_data(PAGE_SIZE as i32, 16), [0x66; 16]);
+    }
+
+    #[test]
+    fn synchronize_volatile_ubo_full_cover_up_to_64kib_non_bda_and_bda() {
+        // 1) Non-BDA 64 KiB (16-page) volatile UBO: unchanged emits 0 uploads;
+        //    mutating only page 15 emits ONE contiguous full-cover upload across
+        //    all 16 full 4 KiB pages (no partial-cover render-pass break).
+        let f = HashedFixture::volatile(64 * 1024);
+        f.has_backing.store(true, Ordering::Relaxed);
+        f.ctx.frame_number.store(2, Ordering::Relaxed);
+        assert!(!f.buf.is_bda_exposed());
+        assert_eq!(
+            f.uploads(|buf| {
+                assert_eq!(
+                    buf.synchronize_volatile_ubo_exact_verified(0x1000, 64 * 1024, 1),
+                    (false, true)
+                );
+            }),
+            0
+        );
+        f.renderer.set_buffer_data(f.buf.handle(), 0, &[0xAA; 16]);
+        f.phys.write_untracked(0x1000 + 15 * PAGE_SIZE, &[0x77; 16]);
+        assert_eq!(
+            f.uploads(|buf| {
+                assert_eq!(
+                    buf.synchronize_volatile_ubo_exact_verified(0x1000, 64 * 1024, 2),
+                    (true, true)
+                );
+            }),
+            1
+        );
+        assert_eq!(f.host_data(0, 16), [1; 16]);
+        assert_eq!(f.host_data((15 * PAGE_SIZE) as i32, 16), [0x77; 16]);
+
+        // 2) Streaming (`streak >= 2`) non-BDA 32 KiB (8-page) UBO: mutating
+        //    only page 0 refreshes page 7 in the same single contiguous upload.
+        let s = HashedFixture::volatile(32 * 1024);
+        s.has_backing.store(true, Ordering::Relaxed);
+        s.ctx.frame_number.store(2, Ordering::Relaxed);
+        for (gen_idx, fill) in [(1u32, 0x31u8), (2, 0x32)] {
+            s.phys.write_untracked(0x1000, &[fill; 16]);
+            assert_eq!(
+                s.buf
+                    .synchronize_volatile_ubo_exact_verified(0x1000, 32 * 1024, gen_idx),
+                (true, true)
+            );
+        }
+        s.renderer
+            .set_buffer_data(s.buf.handle(), (7 * PAGE_SIZE) as i32, &[0xBB; 16]);
+        s.phys.write_untracked(0x1000, &[0x33; 16]);
+        assert_eq!(
+            s.uploads(|buf| {
+                assert_eq!(
+                    buf.synchronize_volatile_ubo_exact_verified(0x1000, 32 * 1024, 3),
+                    (true, true)
+                );
+            }),
+            1
+        );
+        assert_eq!(s.host_data(0, 16), [0x33; 16]);
+        assert_eq!(s.host_data((7 * PAGE_SIZE) as i32, 16), [8; 16]);
     }
 }
 

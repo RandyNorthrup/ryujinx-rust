@@ -111,6 +111,10 @@ const BLOOM_WORDS: usize = 256;
 const BLOOM_BITS: usize = BLOOM_WORDS * 64;
 /// Capacity of [`CounterCache::immediate_ready`] before setting the overflow flag.
 const IMMEDIATE_READY_QUEUE_CAP: usize = 2048;
+/// Maximum number of uniquely owned unresolved [`CounterEvent`] handles held
+/// in [`CounterCacheInner::deferred_recycle`] until the next backend sweep so
+/// in-flight render commands release inner slot references before `recycle()`.
+const DEFERRED_RECYCLE_CAP: usize = 256;
 /// Bit 63 tag emitted by `BatchStream` when `immediate_counter_generation()`
 /// packs independent 16-bit per-kind counters into lanes `0..4`.
 const PACKED_IMMEDIATE_TAG: u64 = 1u64 << 63;
@@ -261,6 +265,11 @@ struct CounterCacheInner {
     /// Conservative maximum GPU VA among live `Some(CounterEvent)` entries
     /// (`0` when empty; reset only when `live_events == 0`).
     max_live_va: u64,
+    /// Bounded freelist of uniquely owned (`Arc::strong_count == 1`) unresolved
+    /// counter events evicted by overwrite/cancel/unmap, deferred until the
+    /// next sweep (or cap overflow) so in-flight render commands finish before
+    /// `CounterEvent::recycle` attempts to return the allocation to its pool.
+    deferred_recycle: VecDeque<Arc<dyn CounterEvent>>,
 }
 
 impl CounterCacheInner {
@@ -274,6 +283,26 @@ impl CounterCacheInner {
             bloom_saturated: false,
             min_live_va: u64::MAX,
             max_live_va: 0,
+            deferred_recycle: VecDeque::new(),
+        }
+    }
+
+    /// Parks `ev` in [`Self::deferred_recycle`] when uniquely owned
+    /// (`Arc::strong_count == 1`) and still unresolved (`poll_result().is_none()`),
+    /// returning any handle that should be recycled immediately AFTER releasing
+    /// `CounterCache::items`.
+    #[inline]
+    fn defer_or_recycle(&mut self, ev: Arc<dyn CounterEvent>) -> Option<Arc<dyn CounterEvent>> {
+        if Arc::strong_count(&ev) == 1 && ev.poll_result().is_none() {
+            let evicted = if self.deferred_recycle.len() >= DEFERRED_RECYCLE_CAP {
+                self.deferred_recycle.pop_front()
+            } else {
+                None
+            };
+            self.deferred_recycle.push_back(ev);
+            evicted
+        } else {
+            Some(ev)
         }
     }
 
@@ -705,6 +734,9 @@ impl CounterCache {
             (true, false) => self.record_live_va_removed(&mut inner, gpu_va),
             (false, false) => {}
         }
+        if let Some(old) = old_to_recycle.take() {
+            old_to_recycle = inner.defer_or_recycle(old);
+        }
         drop(inner);
         if let Some(old) = old_to_recycle {
             old.recycle();
@@ -848,10 +880,11 @@ impl CounterCache {
         }
         if already_ready {
             self.immediate_ready.push(gpu_va);
-            self.last_flushed_counter_gen
-                .store(u64::MAX, Ordering::Release);
         }
         self.has_writebacks.store(true, Ordering::Release);
+        if let Some(old) = old_to_recycle.take() {
+            old_to_recycle = inner.defer_or_recycle(old);
+        }
         drop(inner);
         if let Some(old) = old_to_recycle {
             old.recycle();
@@ -917,6 +950,9 @@ impl CounterCache {
         if removed {
             self.record_live_va_removed(&mut inner, gpu_va);
         }
+        if let Some(old) = old_to_recycle.take() {
+            old_to_recycle = inner.defer_or_recycle(old);
+        }
         drop(inner);
         if let Some(old) = old_to_recycle {
             old.recycle();
@@ -965,6 +1001,9 @@ impl CounterCache {
         }
         if removed {
             self.record_live_va_removed(&mut inner, gpu_va);
+        }
+        if let Some(old) = old_to_recycle.take() {
+            old_to_recycle = inner.defer_or_recycle(old);
         }
         drop(inner);
         if let Some(old) = old_to_recycle {
@@ -1290,6 +1329,9 @@ impl CounterCache {
             }
         }
 
+        if !skip_fifo_phases && !inner.deferred_recycle.is_empty() {
+            to_drop.extend(inner.deferred_recycle.drain(..));
+        }
         if inner.pending_writebacks == 0 {
             self.has_writebacks.store(false, Ordering::Release);
         }
@@ -1449,8 +1491,24 @@ impl CounterCache {
         if removed_events != 0 {
             self.finish_batch_removals(&mut inner, removed_events);
         }
-        drop(inner);
+        let mut immediate_recycle: Vec<Arc<dyn CounterEvent>> = Vec::new();
         for ev in to_drop {
+            if let Some(now) = inner.defer_or_recycle(ev) {
+                immediate_recycle.push(now);
+            }
+        }
+        drop(inner);
+        for ev in immediate_recycle {
+            ev.recycle();
+        }
+    }
+}
+
+impl Drop for CounterCache {
+    fn drop(&mut self) {
+        let deferred: Vec<Arc<dyn CounterEvent>> =
+            self.items.get_mut().deferred_recycle.drain(..).collect();
+        for ev in deferred {
             ev.recycle();
         }
     }
@@ -2540,5 +2598,112 @@ mod tests {
             );
             assert!(inner.fifos.iter().all(|f| f.deque.is_empty()));
         }
+    }
+
+    #[test]
+    fn deferred_recycle_parks_unique_unresolved_evictions_and_preserves_flushed_gen() {
+        struct RecycleTrackingEvent {
+            invalid: AtomicBool,
+            ready: AtomicBool,
+            result: AtomicU64,
+            recycled: Arc<AtomicUsize>,
+        }
+        impl RecycleTrackingEvent {
+            fn new(recycled: Arc<AtomicUsize>, ready: bool, result: u64) -> Arc<Self> {
+                Arc::new(Self {
+                    invalid: AtomicBool::new(false),
+                    ready: AtomicBool::new(ready),
+                    result: AtomicU64::new(result),
+                    recycled,
+                })
+            }
+        }
+        impl CounterEvent for RecycleTrackingEvent {
+            fn invalid(&self) -> bool {
+                self.invalid.load(Ordering::Relaxed)
+            }
+            fn set_invalid(&self, value: bool) {
+                self.invalid.store(value, Ordering::Relaxed);
+            }
+            fn reserve_for_host_access(&self) -> bool {
+                false
+            }
+            fn flush(&self) {}
+            fn poll_result(&self) -> Option<u64> {
+                self.ready
+                    .load(Ordering::Acquire)
+                    .then(|| self.result.load(Ordering::Acquire))
+            }
+            fn recycle(self: Arc<Self>) {
+                self.recycled.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let cache = CounterCache::new();
+        let recycled = Arc::new(AtomicUsize::new(0));
+        let meta = CounterWritebackMeta {
+            ticks: 1,
+            pa: 0x2000,
+            remap_gen: 1,
+            kind_idx: COUNTER_KIND_SAMPLES_PASSED,
+        };
+
+        // Prime `last_flushed_counter_gen = 5`.
+        let keep = MockCounterEvent::new();
+        cache.register_with_writeback(0x1000, Arc::clone(&keep) as _, meta, false);
+        let mut ready = Vec::new();
+        cache.drain_resolved_writebacks(5, PACKED_IMMEDIATE_TAG, &mut ready);
+        assert_eq!(cache.last_flushed_counter_gen.load(Ordering::Acquire), 5);
+
+        // Registering a new counter with `check_ready = false` OR `check_ready = true`
+        // must NOT reset `last_flushed_counter_gen` to `u64::MAX`.
+        let unique_old = RecycleTrackingEvent::new(Arc::clone(&recycled), false, 0);
+        cache.register_with_writeback(0x2000, unique_old, meta, false);
+        assert_eq!(cache.last_flushed_counter_gen.load(Ordering::Acquire), 5);
+        let pre_ready = RecycleTrackingEvent::new(Arc::clone(&recycled), true, 77);
+        cache.register_with_writeback(0x3000, pre_ready, meta, true);
+        assert_eq!(cache.last_flushed_counter_gen.load(Ordering::Acquire), 5);
+
+        // Overwriting uniquely-owned unresolved `0x2000` defers its `recycle()`
+        // into `deferred_recycle` instead of recycling immediately.
+        let replacement = RecycleTrackingEvent::new(Arc::clone(&recycled), false, 0);
+        cache.register_with_writeback(0x2000, replacement, meta, false);
+        assert_eq!(recycled.load(Ordering::Relaxed), 0);
+        assert_eq!(cache.items.lock().deferred_recycle.len(), 1);
+
+        // Immediate-only sweep at unchanged `resolved_gen == 5` drains `0x3000`
+        // via Phase 0 (recycling `pre_ready`), leaving deferred `unique_old` parked.
+        ready.clear();
+        cache.drain_resolved_writebacks(5, PACKED_IMMEDIATE_TAG, &mut ready);
+        assert_eq!(ready.len(), 1);
+        assert_eq!((ready[0].gpu_va, ready[0].result), (0x3000, 77));
+        assert_eq!(recycled.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.items.lock().deferred_recycle.len(), 1);
+
+        // Next full sweep at bumped `resolved_gen == 6` drains and recycles `unique_old`.
+        ready.clear();
+        cache.drain_resolved_writebacks(6, PACKED_IMMEDIATE_TAG, &mut ready);
+        assert_eq!(recycled.load(Ordering::Relaxed), 2);
+        assert!(cache.items.lock().deferred_recycle.is_empty());
+
+        // Cap enforcement: overwriting `DEFERRED_RECYCLE_CAP + 4` unique
+        // unresolved events retains at most `DEFERRED_RECYCLE_CAP` entries and
+        // recycles the overflow immediately.
+        for i in 0..(DEFERRED_RECYCLE_CAP + 4) {
+            let ev = RecycleTrackingEvent::new(Arc::clone(&recycled), false, i as u64);
+            cache.add_or_update(0x4000, Some(ev));
+        }
+        assert_eq!(
+            cache.items.lock().deferred_recycle.len(),
+            DEFERRED_RECYCLE_CAP
+        );
+        assert_eq!(recycled.load(Ordering::Relaxed), 2 + 3);
+
+        // Dropping the cache recycles every remaining deferred event cleanly.
+        drop(cache);
+        assert_eq!(
+            recycled.load(Ordering::Relaxed),
+            2 + 3 + DEFERRED_RECYCLE_CAP
+        );
     }
 }

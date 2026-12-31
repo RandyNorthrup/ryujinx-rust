@@ -47,7 +47,9 @@ use ryujinx_graphics_gpu::synchronization::HostSyncFlags;
 pub use ryujinx_graphics_gpu::{GraphicsConfig, VramUsageMode};
 use ryujinx_graphics_opengl::GlRenderer;
 use ryujinx_graphics_vulkan::{VulkanRenderer, VulkanWindow};
-use ryujinx_horizon::services::gpu_backend::{DisplayFrameRequest, GpuChannelBackend};
+use ryujinx_horizon::services::gpu_backend::{
+    DisplayFrameRequest, GpuChannelBackend, GpuChannelSubmitter,
+};
 use ryujinx_horizon::services::syncpoints::GpuSyncpoints;
 
 use crate::gpu_memory::GuestCpuMemory;
@@ -416,13 +418,57 @@ pub fn start(view: GuestMemoryView) -> Arc<dyn GpuExecutorHandle> {
     start_with_backend(&choice, view).0
 }
 
-/// Bound channel processor state cached on [`ChannelSlot`] after
-/// `bind_channel`, including the pre-interned [`GPFifoDevice`] `processor_id`
-/// and GPU [`MemoryManager`] for lock-free hot GPFIFO submission.
-struct BoundChannel<R: Renderer + 'static> {
-    processor: Arc<ChannelProcessorContext<R>>,
+/// Direct per-channel GPFIFO submitter holding the pre-interned
+/// [`GPFifoDevice`] `processor_id` and bound [`MemoryManager`] so hot-path
+/// `SubmitGpfifoEx` submits with zero `RwLock`, `HashMap`, or `Arc::clone`
+/// overhead per call.
+struct DirectChannelSubmitter {
+    device: Arc<GPFifoDevice>,
     processor_id: u16,
     memory_manager: Arc<MemoryManager>,
+}
+
+impl std::fmt::Debug for DirectChannelSubmitter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectChannelSubmitter")
+            .field("processor_id", &self.processor_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GpuChannelSubmitter for DirectChannelSubmitter {
+    #[inline]
+    fn submit_gpfifo_batch(
+        &self,
+        wait_words: Option<&[u32]>,
+        entries: &[u64],
+        increment_words: Option<&[u32]>,
+    ) {
+        static GPU_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *GPU_TRACE.get_or_init(|| std::env::var_os("RYUJINX_GPU_TRACE").is_some()) {
+            for &raw in entries {
+                let va = (raw & 0xFFFF_FFFC) | (((raw >> 32) & 0xFF) << 32);
+                let words = (raw >> 42) & 0x1F_FFFF;
+                let mapped = self.memory_manager.is_mapped(va);
+                eprintln!("[gpu-trace] entry va={va:#x} words={words} mapped={mapped}");
+            }
+        }
+        self.device.submit_gpfifo_batch_by_id(
+            self.processor_id,
+            &self.memory_manager,
+            wait_words,
+            entries,
+            increment_words,
+        );
+    }
+}
+
+/// Bound channel processor state cached on [`ChannelSlot`] after
+/// `bind_channel`, including the direct [`DirectChannelSubmitter`] holding the
+/// pre-interned [`GPFifoDevice`] `processor_id` and GPU [`MemoryManager`].
+struct BoundChannel<R: Renderer + 'static> {
+    processor: Arc<ChannelProcessorContext<R>>,
+    submitter: Arc<DirectChannelSubmitter>,
 }
 
 /// One GPU channel: created at `/dev/nvhost-gpu` open, its processor context
@@ -909,13 +955,25 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
         let processor_dyn: Arc<dyn FifoProcessor> =
             Arc::clone(&processor) as Arc<dyn FifoProcessor>;
         let processor_id = self.device.intern_processor(&processor_dyn);
+        let submitter = Arc::new(DirectChannelSubmitter {
+            device: Arc::clone(&self.device),
+            processor_id,
+            memory_manager: manager,
+        });
         if let Some(slot) = self.channels.write().get_mut(&channel) {
             slot.bound = Some(BoundChannel {
                 processor,
-                processor_id,
-                memory_manager: manager,
+                submitter,
             });
         }
+    }
+
+    fn channel_submitter(&self, channel: u64) -> Option<Arc<dyn GpuChannelSubmitter>> {
+        self.channels
+            .read()
+            .get(&channel)
+            .and_then(|s| s.bound.as_ref())
+            .map(|b| Arc::clone(&b.submitter) as Arc<dyn GpuChannelSubmitter>)
     }
 
     fn push_entries(&self, channel: u64, entries: &[u64]) {
@@ -970,35 +1028,19 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
         entries: &[u64],
         increment_words: Option<&[u32]>,
     ) {
-        static GPU_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let bound = {
-            let channels = self.channels.read();
-            channels
-                .get(&channel)
-                .and_then(|s| s.bound.as_ref())
-                .map(|b| (b.processor_id, Arc::clone(&b.memory_manager)))
-        };
-        let Some((processor_id, mm)) = bound else {
+        let submitter = self
+            .channels
+            .read()
+            .get(&channel)
+            .and_then(|s| s.bound.as_ref())
+            .map(|b| Arc::clone(&b.submitter));
+        let Some(submitter) = submitter else {
             eprintln!(
                 "[gpu-exec] submit_gpfifo_batch on unbound channel {channel}; submission dropped"
             );
             return;
         };
-        if *GPU_TRACE.get_or_init(|| std::env::var_os("RYUJINX_GPU_TRACE").is_some()) {
-            for &raw in entries {
-                let va = (raw & 0xFFFF_FFFC) | (((raw >> 32) & 0xFF) << 32);
-                let words = (raw >> 42) & 0x1F_FFFF;
-                let mapped = mm.is_mapped(va);
-                eprintln!("[gpu-trace] entry va={va:#x} words={words} mapped={mapped}");
-            }
-        }
-        self.device.submit_gpfifo_batch_by_id(
-            processor_id,
-            &mm,
-            wait_words,
-            entries,
-            increment_words,
-        );
+        submitter.submit_gpfifo_batch(wait_words, entries, increment_words);
     }
 
     fn interrupt(&self) {

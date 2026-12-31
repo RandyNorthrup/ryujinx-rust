@@ -90,13 +90,18 @@ const STRICT_DEFER_MAX_COMMANDS: u32 = 192;
 const STRICT_DEFER_MAX_TIME: std::time::Duration = std::time::Duration::from_millis(4);
 
 /// Longest a strict sync carrying readback snapshots stays deferred while the GPU
-/// is busy and a render pass is open: too short to be noticed by whoever waits for the
-/// data. Outside of a render pass, it is not deferred at all.
-const READBACK_DEFER_MAX_TIME: std::time::Duration = std::time::Duration::from_micros(300);
+/// is busy (`in_flight >= 2`) and a small open render pass is active: too short
+/// to be noticed by whoever waits for the data. Outside of a render pass, when
+/// any guest thread waits, or when the GPU is lightly loaded, it is never deferred.
+const READBACK_DEFER_MAX_TIME: std::time::Duration = std::time::Duration::from_micros(150);
 
 /// Commands that may follow a deferred readback sync before it is submitted. Only
 /// further readback copies get to use them: the next draw or dispatch submits first.
-const READBACK_DEFER_MAX_COMMANDS: u32 = 32;
+const READBACK_DEFER_MAX_COMMANDS: u32 = 16;
+
+/// Command count at or above which an open render pass carrying readback
+/// snapshots submits immediately on a strict sync instead of coalescing mid-pass.
+const READBACK_SUBMIT_MIN_COMMANDS: u32 = 16;
 
 /// Readback snapshots nobody has asked for yet (no strict sync follows them) are
 /// left to the next submission on a busy GPU until this long after the last one.
@@ -8894,7 +8899,9 @@ impl CommandRecorder {
                 || device.urgent_sync_sub_fast() >= self.current_submission_id
                 || self.strict_flush_pending.is_some_and(|sync| {
                     (sync.allow_mid_pass_split || (sync.is_readback_trailing && !in_rp))
-                        && sync.is_overdue(count, sync.since.elapsed())
+                        && (count.saturating_sub(sync.cmd_count) >= sync.max_cmds
+                            || (count.trailing_zeros() >= 3
+                                && sync.since.elapsed() >= sync.max_time))
                 })
                 || count >= MAX_COMMANDS_IN_RENDER_PASS
                 || uab_over_cap
@@ -10696,11 +10703,14 @@ impl CommandRecorder {
     /// presentation submit the command buffer on demand, exactly as for
     /// non-strict syncs.
     ///
-    /// Someone is about to read what a command buffer with readback snapshots copies:
-    /// those are only made of buffers that the guest had to wait for before. Strict
-    /// syncs carrying pending readbacks are submitted right away, even inside an open
-    /// render pass on a busy GPU, as the readback pacer already rate-limits them and
-    /// deferring them causes `wait_sync` stalls.
+    /// Strict syncs carrying pending readbacks always submit immediately when
+    /// outside a render pass, when any guest thread is waiting on a sync, when
+    /// fewer than [`STRICT_DEFER_MIN_IN_FLIGHT`] submissions are in flight, or
+    /// when `cmd_count >= READBACK_SUBMIT_MIN_COMMANDS`. Only inside an open
+    /// render pass on a busy GPU (`in_flight >= 2`) with a small command buffer
+    /// (`cmd_count < 16`) and zero waiting guest threads may they coalesce under
+    /// tight bounds ([`READBACK_DEFER_MAX_COMMANDS`] / [`READBACK_DEFER_MAX_TIME`]),
+    /// tightening any earlier deferral deadline without ever pushing it back.
     fn try_defer_strict_flush(&mut self, device: &VulkanDevice) -> bool {
         let Some(idx) = self.active_slot else {
             return false;
@@ -10716,10 +10726,35 @@ impl CommandRecorder {
         }
         let in_flight = self.queued.len();
         let cmd_count = self.slots[idx].cmd_count;
-        if self.active_slot_awaits_readback() {
-            return false;
-        }
         let in_pass = self.active_render_pass.is_some();
+        if self.active_slot_awaits_readback() {
+            if !in_pass
+                || device.waiting_sync_threads_fast() > 0
+                || in_flight < STRICT_DEFER_MIN_IN_FLIGHT
+                || cmd_count >= READBACK_SUBMIT_MIN_COMMANDS
+            {
+                return false;
+            }
+            if let Some(sync) = self
+                .strict_flush_pending
+                .as_mut()
+                .filter(|sync| sync.allow_mid_pass_split)
+            {
+                let elapsed = sync.since.elapsed();
+                sync.tighten_for_readback(cmd_count, elapsed);
+                return !sync.is_overdue(cmd_count, elapsed);
+            }
+            self.strict_flush_pending = Some(StrictDeferral {
+                since: std::time::Instant::now(),
+                max_time: READBACK_DEFER_MAX_TIME,
+                max_cmds: READBACK_DEFER_MAX_COMMANDS,
+                cmd_count,
+                allow_mid_pass_split: true,
+                is_readback_trailing: false,
+            });
+            device.set_strict_flush_pending(true);
+            return true;
+        }
         if !in_pass && device.waiting_sync_threads_fast() > 0 {
             return false;
         }
@@ -12024,6 +12059,14 @@ impl PushedSet0 {
     #[inline]
     pub(crate) const fn state(&self) -> ((vk::DescriptorSetLayout, u64, u64), u32) {
         (self.tag, self.tagged_mask & self.valid_mask)
+    }
+
+    /// Mark `clean_mask` (previously verified bindings whose buffer ranges did
+    /// not change since the prior generation) as still verified under the
+    /// current tag.
+    #[inline]
+    pub(crate) const fn preserve_verified(&mut self, clean_mask: u32) {
+        self.tagged_mask |= clean_mask & self.valid_mask;
     }
 
     /// Forget the buffers, because something else was pushed.
@@ -13525,9 +13568,8 @@ mod tests {
                 return;
             };
 
-            // Inside an open render pass on a busy GPU, a strict sync carrying
-            // a readback submits immediately rather than deferring and causing
-            // `wait_sync` stalls.
+            // Inside an open render pass on a lightly loaded GPU (`in_flight == 1 < 2`),
+            // a strict sync carrying a readback submits immediately.
             pipeline.draw(3, 1, 0, 0);
             let sub_id = device.current_submission_id_fast();
             assert!(snapshot(2));
@@ -13539,9 +13581,11 @@ mod tests {
                 Some(sub_id)
             );
 
-            // A readback strict sync joining an ordinary deferred strict sync
-            // inside an open render pass also flushes immediately instead of
-            // keeping the readback waiting on the deferral window.
+            // With `in_flight >= 2` (`gate` + `sub_id` queued) and a small open
+            // render pass (`cmd_count < READBACK_SUBMIT_MIN_COMMANDS`), a readback
+            // strict sync joining an ordinary deferred strict sync tightens the
+            // deferral window (`READBACK_DEFER_MAX_COMMANDS` / `READBACK_DEFER_MAX_TIME`)
+            // and still submits immediately on the next draw.
             pipeline.draw(3, 1, 0, 0);
             let sub_id = device.current_submission_id_fast();
             sync(7);
@@ -13551,11 +13595,18 @@ mod tests {
             assert_eq!(device.current_submission_id_fast(), sub_id);
             assert!(snapshot(8));
             sync(8);
+            assert_eq!(device.current_submission_id_fast(), sub_id);
+            assert!(device.strict_flush_pending_fast());
+            let tightened = deferral();
+            assert_eq!(tightened.max_time, READBACK_DEFER_MAX_TIME);
+            assert!(tightened.max_cmds <= 1 + READBACK_DEFER_MAX_COMMANDS);
+            pipeline.draw(3, 1, 0, 0);
             assert_eq!(device.current_submission_id_fast(), sub_id + 1);
             assert!(!device.strict_flush_pending_fast());
+            device.recorder().end_render_pass(&device);
 
             // Outside an open render pass, a readback strict sync submits right
-            // away even on a busy GPU so waiting guests do not stall on it.
+            // away even on a busy GPU (`in_flight >= 2`) so waiting guests do not stall.
             let sub_id = device.current_submission_id_fast();
             assert!(snapshot(10));
             sync(10);
@@ -14987,9 +15038,9 @@ mod tests {
     fn cb_pool_budgets_and_strict_deferral_outside_rp_respect_caps() {
         use super::{
             MAX_COMMANDS_PER_CB, MAX_COMPUTE_WORK_WEIGHT_PER_CB, PERSISTENT_MAX_POOLS,
-            PERSISTENT_MAX_POOLS_LOW_VRAM, READBACK_TRAILING_DEFER_MAX_CMDS,
-            READBACK_TRAILING_DEFER_MAX_TIME, READBACK_TRAILING_FLUSH_CMDS,
-            STRICT_DEFER_MAX_COMMANDS, STRICT_DEFER_MAX_TIME,
+            PERSISTENT_MAX_POOLS_LOW_VRAM, READBACK_SUBMIT_MIN_COMMANDS,
+            READBACK_TRAILING_DEFER_MAX_CMDS, READBACK_TRAILING_DEFER_MAX_TIME,
+            READBACK_TRAILING_FLUSH_CMDS, STRICT_DEFER_MAX_COMMANDS, STRICT_DEFER_MAX_TIME,
         };
         assert_eq!(PERSISTENT_MAX_POOLS, 16);
         assert_eq!(PERSISTENT_MAX_POOLS_LOW_VRAM, 8);
@@ -15001,10 +15052,11 @@ mod tests {
             std::time::Duration::from_micros(1_000)
         );
         assert_eq!(IDLE_KICK_MIN_CMDS, 128);
-        assert_eq!(READBACK_DEFER_MAX_COMMANDS, 32);
+        assert_eq!(READBACK_DEFER_MAX_COMMANDS, 16);
+        assert_eq!(READBACK_SUBMIT_MIN_COMMANDS, 16);
         assert_eq!(
             READBACK_DEFER_MAX_TIME,
-            std::time::Duration::from_micros(300)
+            std::time::Duration::from_micros(150)
         );
         assert_eq!(
             READBACK_TRAILING_DEFER_MAX_TIME,
@@ -18194,9 +18246,12 @@ mod tests {
     }
 
     #[test]
-    fn strict_readback_sync_never_defers_inside_open_render_pass() {
+    #[allow(clippy::too_many_lines)]
+    fn smart_mid_pass_readback_coalescing_respects_coherence_guards() {
+        use super::READBACK_SUBMIT_MIN_COMMANDS;
         use crate::VulkanRenderer;
         use ryujinx_graphics_gal::{BackendRenderer, BufferAccess, Pipeline};
+        use std::time::{Duration, Instant};
 
         let Ok(renderer) = VulkanRenderer::new() else {
             eprintln!("skipping: Vulkan unavailable");
@@ -18209,6 +18264,24 @@ mod tests {
         let buf = renderer.create_buffer(4096, BufferAccess::DEFAULT);
         device.flush_and_wait().expect("drain setup");
 
+        // (a) Idle GPU (`in_flight == 0`): readback strict sync inside an open
+        // render pass MUST flush immediately.
+        pipeline.draw(3, 1, 0, 0);
+        let sub_idle = device.current_submission_id_fast();
+        assert!(renderer.snapshot_buffer_for_readback(buf, 0, 256, 700, Box::new(|_| {})));
+        {
+            let mut rec = device.recorder();
+            assert!(rec.has_active_render_pass());
+            assert!(
+                !rec.try_defer_strict_flush(&device),
+                "idle GPU must never defer a readback strict sync"
+            );
+            rec.create_sync(&device, 700, true);
+        }
+        assert_eq!(device.current_submission_id_fast(), sub_idle + 1);
+        assert!(!device.strict_flush_pending_fast());
+        device.flush_and_wait().expect("drain idle case");
+
         {
             let Some(_gate) = GpuGate::submit(&device) else {
                 eprintln!("skipping: no timeline semaphores");
@@ -18216,56 +18289,122 @@ mod tests {
                 return;
             };
 
-            // (a) Ordinary strict sync inside an open render pass with small
-            // `cmd_count` still defers while the GPU is busy.
+            // (b) Low GPU queue (`in_flight == 1 < 2`): readback strict sync inside
+            // an open render pass MUST flush immediately.
             pipeline.draw(3, 1, 0, 0);
-            {
-                let mut rec = device.recorder();
-                assert!(rec.has_active_render_pass());
-                assert!(rec.active_cmd_count() < 32);
-                assert!(
-                    rec.try_defer_strict_flush(&device),
-                    "non-readback strict sync inside open pass should defer"
-                );
-                rec.flush(&device).expect("flush baseline");
-            }
-
-            // (b) Snapshot readback inside an open render pass with small
-            // `cmd_count`: `try_defer_strict_flush` MUST return `false` and
-            // `create_sync(_, true)` MUST flush immediately.
-            pipeline.draw(3, 1, 0, 0);
-            let sub_snap = device.current_submission_id_fast();
+            let sub_low_q = device.current_submission_id_fast();
             assert!(renderer.snapshot_buffer_for_readback(buf, 0, 256, 701, Box::new(|_| {})));
             {
                 let mut rec = device.recorder();
                 assert!(rec.has_active_render_pass());
-                assert!(rec.active_cmd_count() < 32);
+                assert_eq!(rec.queued.len(), 1);
                 assert!(
                     !rec.try_defer_strict_flush(&device),
-                    "strict sync with pending readback snapshot must never defer"
+                    "in_flight < 2 must never defer a readback strict sync"
                 );
                 rec.create_sync(&device, 701, true);
             }
-            assert_eq!(device.current_submission_id_fast(), sub_snap + 1);
+            assert_eq!(device.current_submission_id_fast(), sub_low_q + 1);
             assert!(!device.strict_flush_pending_fast());
 
-            // (c) Direct readback inside an open render pass with small
-            // `cmd_count`: `try_defer_strict_flush` MUST return `false` and
-            // `create_sync(_, true)` MUST flush immediately.
+            // Now `queued.len() == 2` (`_gate` + `sub_low_q`).
+
+            // (c) Mid-pass busy GPU (`in_pass && in_flight >= 2 && cmd_count < 16 && waiting == 0`):
+            // tightly coalesces under `READBACK_DEFER_MAX_COMMANDS` / `READBACK_DEFER_MAX_TIME`,
+            // never pushes back an earlier readback deadline, and flushes on the next draw.
             pipeline.draw(3, 1, 0, 0);
-            let sub_direct = device.current_submission_id_fast();
+            let sub_coalesce = device.current_submission_id_fast();
+            assert!(renderer.snapshot_buffer_for_readback(buf, 0, 256, 702, Box::new(|_| {})));
             {
                 let mut rec = device.recorder();
                 assert!(rec.has_active_render_pass());
-                assert!(rec.active_cmd_count() < 32);
-                rec.note_direct_readback(&device, 702);
+                assert!(rec.queued.len() >= 2);
+                assert!(rec.active_cmd_count() < READBACK_SUBMIT_MIN_COMMANDS);
+                rec.create_sync(&device, 702, true);
+                let first = rec
+                    .strict_flush_pending
+                    .as_mut()
+                    .expect("mid-pass busy-GPU readback should tightly coalesce");
+                assert_eq!(first.max_cmds, READBACK_DEFER_MAX_COMMANDS);
+                assert_eq!(first.max_time, READBACK_DEFER_MAX_TIME);
+                assert!(first.allow_mid_pass_split);
+                // Anchor `since` in the future so a slow CI host cannot expire
+                // `READBACK_DEFER_MAX_TIME` before checking a second joining sync.
+                first.since = Instant::now() + Duration::from_secs(60);
+                let first_cmds = first.max_cmds;
+                let first_time = first.max_time;
+                // A second joining readback sync tightens or preserves the deadline
+                // without ever pushing it back.
+                rec.note_direct_readback(&device, 703);
+                rec.create_sync(&device, 703, true);
+                let second = rec
+                    .strict_flush_pending
+                    .expect("second readback coalesces in same tight window");
+                drop(rec);
+                assert!(second.max_cmds <= first_cmds);
+                assert!(second.max_time <= first_time);
+            }
+            assert_eq!(device.current_submission_id_fast(), sub_coalesce);
+            assert!(device.strict_flush_pending_fast());
+            // Next draw submits the coalesced readback CB immediately.
+            pipeline.draw(3, 1, 0, 0);
+            assert_eq!(device.current_submission_id_fast(), sub_coalesce + 1);
+            assert!(!device.strict_flush_pending_fast());
+
+            // (d) Waiting guest sync thread (`waiting_sync_threads_fast() > 0`):
+            // MUST flush immediately even inside an open pass with `in_flight >= 2`.
+            device.note_guest_sync_waiter(1);
+            let sub_waiter = device.current_submission_id_fast();
+            {
+                let mut rec = device.recorder();
+                assert!(rec.has_active_render_pass());
+                assert!(rec.queued.len() >= 2);
+                assert!(rec.active_cmd_count() < READBACK_SUBMIT_MIN_COMMANDS);
+                rec.note_direct_readback(&device, 704);
                 assert!(
                     !rec.try_defer_strict_flush(&device),
-                    "strict sync with direct readback must never defer"
+                    "waiting guest sync thread must never defer a readback strict sync"
                 );
-                rec.create_sync(&device, 702, true);
+                rec.create_sync(&device, 704, true);
             }
-            assert_eq!(device.current_submission_id_fast(), sub_direct + 1);
+            device.note_guest_sync_waiter(-1);
+            assert_eq!(device.current_submission_id_fast(), sub_waiter + 1);
+            assert!(!device.strict_flush_pending_fast());
+
+            // (e) `cmd_count >= READBACK_SUBMIT_MIN_COMMANDS`: MUST flush immediately
+            // even inside an open pass with `in_flight >= 2` and zero waiters.
+            pipeline.draw(3, 1, 0, 0);
+            let sub_big_cb = device.current_submission_id_fast();
+            {
+                let mut rec = device.recorder();
+                assert!(rec.has_active_render_pass());
+                let idx = rec.active_slot.expect("active");
+                rec.slots[idx].cmd_count = READBACK_SUBMIT_MIN_COMMANDS;
+                rec.note_direct_readback(&device, 705);
+                assert!(
+                    !rec.try_defer_strict_flush(&device),
+                    "cmd_count >= READBACK_SUBMIT_MIN_COMMANDS must flush immediately"
+                );
+                rec.create_sync(&device, 705, true);
+            }
+            assert_eq!(device.current_submission_id_fast(), sub_big_cb + 1);
+            assert!(!device.strict_flush_pending_fast());
+
+            // (f) Outside render pass (`!in_pass`): MUST flush immediately even
+            // with `in_flight >= 2`, `cmd_count < 16`, and zero waiters.
+            let sub_outside = device.current_submission_id_fast();
+            assert!(renderer.snapshot_buffer_for_readback(buf, 0, 256, 706, Box::new(|_| {})));
+            {
+                let mut rec = device.recorder();
+                assert!(!rec.has_active_render_pass());
+                assert!(rec.queued.len() >= 2);
+                assert!(
+                    !rec.try_defer_strict_flush(&device),
+                    "outside-pass readback strict sync must never defer"
+                );
+                rec.create_sync(&device, 706, true);
+            }
+            assert_eq!(device.current_submission_id_fast(), sub_outside + 1);
             assert!(!device.strict_flush_pending_fast());
         }
 

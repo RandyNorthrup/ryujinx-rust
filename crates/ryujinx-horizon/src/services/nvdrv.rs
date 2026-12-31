@@ -17,7 +17,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use super::gpu_address_space::{GpuAddressSpace, GpuMapping};
-use super::gpu_backend::GpuChannelBackend;
+use super::gpu_backend::{GpuChannelBackend, GpuChannelSubmitter};
 use super::guest_memory::GuestMemory;
 use super::host1x::{Host1xEffect, ReductionOp};
 use super::nvhost_gpu::GpuChannel;
@@ -107,6 +107,17 @@ impl AsGpuFile {
     }
 }
 
+/// Single-entry MRU cache of the active GPU channel submitter so hot-path
+/// `SubmitGpfifo` / `SubmitGpfifoEx` ioctls skip all `HashMap` lookups and
+/// backend channel-table locks.
+#[derive(Debug)]
+struct CachedSubmitChannel {
+    fd: u32,
+    device: NvDevice,
+    syncpoint_id: u32,
+    submitter: Arc<dyn GpuChannelSubmitter>,
+}
+
 /// The `nvdrv` session: fd table + the per-session GPU resources.
 #[derive(Debug)]
 pub struct NvDrv {
@@ -114,6 +125,11 @@ pub struct NvDrv {
     channels: HashMap<u32, GpuChannel>,
     /// fd -> GPU-executor channel id (the [`GpuChannelBackend`] path).
     backend_channels: HashMap<u32, u64>,
+    /// fd -> direct bound channel submitter (bypasses per-call `RwLock` +
+    /// `HashMap` + `Arc::clone` in `GpuExecutor::submit_gpfifo_batch`).
+    channel_submitters: HashMap<u32, Arc<dyn GpuChannelSubmitter>>,
+    /// Single-entry MRU submitter cache for the hot `SubmitGpfifoEx` channel.
+    last_submit_channel: Option<CachedSubmitChannel>,
     /// fd -> Host1x/NVDEC decoder context id (C# `NvHostChannelDeviceFile._contextId`).
     host1x_contexts: HashMap<u32, i64>,
     next_fd: u32,
@@ -237,7 +253,64 @@ impl RemapOpBuf {
         self.inline_len == 0
     }
 
+    fn last_mut(&mut self) -> Option<&mut PreparedRemapOp> {
+        self.spilled
+            .last_mut()
+            .or_else(|| (self.inline_len > 0).then(|| &mut self.inline[self.inline_len - 1]))
+    }
+
+    /// Appends `op`, coalescing adjacent contiguous `Unmap` runs and adjacent
+    /// contiguous identical-kind `Map` runs in-place before emitting GPU page
+    /// table updates (turning sparse 64 KiB tile batches into minimal
+    /// contiguous runs).
     fn push(&mut self, op: PreparedRemapOp) {
+        if let Some(prev) = self.last_mut() {
+            match (prev, op) {
+                (
+                    PreparedRemapOp::Unmap {
+                        gpu_va: prev_va,
+                        size: prev_size,
+                    },
+                    PreparedRemapOp::Unmap { gpu_va, size },
+                ) if prev_va.checked_add(*prev_size) == Some(gpu_va) => {
+                    if let Some(merged) = prev_size.checked_add(size) {
+                        *prev_size = merged;
+                        return;
+                    }
+                }
+                (
+                    PreparedRemapOp::Map {
+                        gpu_va: prev_va,
+                        mapping: prev_map,
+                        gpu_map: prev_gpu,
+                    },
+                    PreparedRemapOp::Map {
+                        gpu_va,
+                        mapping,
+                        gpu_map,
+                    },
+                ) if prev_va.checked_add(prev_map.size) == Some(gpu_va) => {
+                    let contiguous = match (*prev_gpu, gpu_map) {
+                        (Some((p_cpu, p_kind)), Some((n_cpu, n_kind))) => {
+                            p_kind == n_kind && p_cpu.checked_add(prev_map.size) == Some(n_cpu)
+                        }
+                        (None, None) => {
+                            prev_map.nvmap_handle == mapping.nvmap_handle
+                                && prev_map.buffer_offset.checked_add(prev_map.size)
+                                    == Some(mapping.buffer_offset)
+                        }
+                        _ => false,
+                    };
+                    if contiguous {
+                        if let Some(merged) = prev_map.size.checked_add(mapping.size) {
+                            prev_map.size = merged;
+                            return;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         if self.inline_len < self.inline.len() {
             self.inline[self.inline_len] = op;
             self.inline_len += 1;
@@ -335,6 +408,8 @@ impl NvDrv {
             fds: HashMap::new(),
             channels: HashMap::new(),
             backend_channels: HashMap::new(),
+            channel_submitters: HashMap::new(),
+            last_submit_channel: None,
             host1x_contexts: HashMap::new(),
             next_fd: 0,
             next_syncpoint: 1,
@@ -484,6 +559,14 @@ impl NvDrv {
             }
         }
         if let Some(channel) = self.channels.remove(&fd) {
+            self.channel_submitters.remove(&fd);
+            if self
+                .last_submit_channel
+                .as_ref()
+                .is_some_and(|cached| cached.fd == fd)
+            {
+                self.last_submit_channel = None;
+            }
             if let Some(backend_id) = self.backend_channels.remove(&fd) {
                 if let Some(gpu) = &self.gpu {
                     gpu.destroy_channel(backend_id);
@@ -517,16 +600,38 @@ impl NvDrv {
         memory: Option<&dyn RequestMemory>,
         inline_in: &[u8],
     ) -> u32 {
+        let nr = code & 0xFF;
+        // Zero-lookup hot path for `SubmitGpfifo` (`0x08`) / `SubmitGpfifoEx`
+        // (`0x1b`) on the active bound GPU channel.
+        if ((code >> 8) & 0xFF) == NV_HOST_MAGIC && matches!(nr, 0x08 | 0x1b) {
+            if let Some(cached) = &self.last_submit_channel {
+                if cached.fd == fd {
+                    let (hdr, trailing) = data.split_at_mut(data.len().min(24));
+                    let entries_bytes: &[u8] = if nr == 0x1b { inline_in } else { trailing };
+                    let submitter = &*cached.submitter;
+                    let result = submit_gpfifo_with(
+                        &self.host_syncpt,
+                        cached.syncpoint_id,
+                        hdr,
+                        entries_bytes,
+                        |wait_slice, entries, inc_slice| {
+                            submitter.submit_gpfifo_batch(wait_slice, entries, inc_slice);
+                        },
+                    );
+                    nv_trace(cached.device, nr, code, data, result);
+                    return result;
+                }
+            }
+        }
         let Some(&device) = self.fds.get(&fd) else {
             return nv_result::INVALID_INPUT;
         };
-        let nr = code & 0xFF;
         let result = match device {
             NvDevice::Map => self.nvmap_ioctl(nr, data),
             NvDevice::HostAsGpu => self.as_gpu_ioctl(fd, nr, data, None),
             NvDevice::HostCtrl => self.ctrl_ioctl(fd, nr, data),
             NvDevice::HostGpu | NvDevice::HostNvdec | NvDevice::HostVic => {
-                self.gpu_ioctl(fd, code, data, memory, inline_in)
+                self.gpu_ioctl(fd, device, code, data, memory, inline_in)
             }
             NvDevice::HostCtrlGpu => self.ctrl_gpu_ioctl(nr, data),
             NvDevice::HostTsgGpu => self.tsg_gpu_ioctl(nr, data),
@@ -534,6 +639,26 @@ impl NvDrv {
         };
         nv_trace(device, nr, code, data, result);
         result
+    }
+
+    /// Refreshes the cached direct submitter for `channel_fd` after `bind_channel`.
+    fn refresh_channel_submitter(&mut self, channel_fd: u32, backend_channel: u64) {
+        if self
+            .last_submit_channel
+            .as_ref()
+            .is_some_and(|cached| cached.fd == channel_fd)
+        {
+            self.last_submit_channel = None;
+        }
+        if let Some(submitter) = self
+            .gpu
+            .as_ref()
+            .and_then(|gpu| gpu.channel_submitter(backend_channel))
+        {
+            self.channel_submitters.insert(channel_fd, submitter);
+        } else {
+            self.channel_submitters.remove(&channel_fd);
+        }
     }
 
     /// Take the guest-memory writes accumulated by the most recent ioctl (the
@@ -1032,12 +1157,17 @@ impl NvDrv {
                 let channel_fd = read_u32(data, 0);
                 self.channel_as_fd.insert(channel_fd, fd);
                 let backend_id = self.as_spaces.get(&fd).and_then(|a| a.backend_id);
+                let mut bound_backend_channel = None;
                 if let (Some(gpu), Some(as_id)) = (&self.gpu, backend_id) {
                     if let Some(&backend_channel) = self.backend_channels.get(&channel_fd) {
                         gpu.bind_channel(backend_channel, as_id);
+                        bound_backend_channel = Some(backend_channel);
                     } else {
                         eprintln!("[nvdrv] BindChannel: fd {channel_fd} is not a GPU channel");
                     }
+                }
+                if let Some(backend_channel) = bound_backend_channel {
+                    self.refresh_channel_submitter(channel_fd, backend_channel);
                 }
                 nv_result::SUCCESS
             }
@@ -1095,14 +1225,19 @@ impl NvDrv {
                         as_file.space = GpuAddressSpace::new(0x0800_0000, 0xBF_F800_0000);
                     }
                 }
+                let mut rebound = Vec::new();
                 if let (Some(gpu), Some(shared_as)) = (&self.gpu, adopted_backend_as) {
                     for (&ch_fd, &bound_as_fd) in &self.channel_as_fd {
                         if bound_as_fd == fd {
                             if let Some(&backend_ch) = self.backend_channels.get(&ch_fd) {
                                 gpu.bind_channel(backend_ch, shared_as);
+                                rebound.push((ch_fd, backend_ch));
                             }
                         }
                     }
+                }
+                for (ch_fd, backend_ch) in rebound {
+                    self.refresh_channel_submitter(ch_fd, backend_ch);
                 }
                 nv_result::SUCCESS
             }
@@ -1170,7 +1305,7 @@ impl NvDrv {
                     for op in ops.iter() {
                         match *op {
                             PreparedRemapOp::Unmap { gpu_va, size } => {
-                                let _ = as_file.space.unmap(gpu_va);
+                                let _ = as_file.space.unmap_range(gpu_va, size);
                                 if let (Some(gpu), Some(as_id)) = (gpu, backend_id) {
                                     gpu.as_unmap(as_id, gpu_va, size);
                                 }
@@ -1180,6 +1315,7 @@ impl NvDrv {
                                 mapping,
                                 gpu_map,
                             } => {
+                                let _ = as_file.space.unmap_range(gpu_va, mapping.size);
                                 let _ = as_file.space.map_fixed(gpu_va, mapping);
                                 if let (Some(gpu), Some(as_id), Some((cpu_va, kind))) =
                                     (gpu, backend_id, gpu_map)
@@ -1216,7 +1352,9 @@ impl NvDrv {
                         ])) << shift;
 
                         if nvmap_handle == 0 {
-                            ops.push(PreparedRemapOp::Unmap { gpu_va, size });
+                            if size != 0 {
+                                ops.push(PreparedRemapOp::Unmap { gpu_va, size });
+                            }
                         } else {
                             let Some((allocated, backing_kind, backing_addr)) = nvmap_guard
                                 .get_or_insert_with(|| self.nvmap.lock())
@@ -1226,6 +1364,9 @@ impl NvDrv {
                                 result = nv_result::INVALID_INPUT;
                                 break;
                             };
+                            if size == 0 {
+                                continue;
+                            }
                             let gpu_map = allocated.then(|| {
                                 let eff_kind = if kind == 0xFF { backing_kind } else { kind };
                                 (backing_addr.wrapping_add(map_offset), eff_kind)
@@ -1250,7 +1391,7 @@ impl NvDrv {
                     for op in ops.iter() {
                         match *op {
                             PreparedRemapOp::Unmap { gpu_va, size } => {
-                                let _ = as_file.space.unmap(gpu_va);
+                                let _ = as_file.space.unmap_range(gpu_va, size);
                                 if let (Some(gpu), Some(as_id)) = (gpu, backend_id) {
                                     gpu.as_unmap(as_id, gpu_va, size);
                                 }
@@ -1260,6 +1401,7 @@ impl NvDrv {
                                 mapping,
                                 gpu_map,
                             } => {
+                                let _ = as_file.space.unmap_range(gpu_va, mapping.size);
                                 let _ = as_file.space.map_fixed(gpu_va, mapping);
                                 if let (Some(gpu), Some(as_id), Some((cpu_va, eff_kind))) =
                                     (gpu, backend_id, gpu_map)
@@ -1895,6 +2037,7 @@ impl NvDrv {
     fn gpu_ioctl(
         &mut self,
         fd: u32,
+        device: NvDevice,
         code: u32,
         data: &mut [u8],
         memory: Option<&dyn RequestMemory>,
@@ -1950,7 +2093,7 @@ impl NvDrv {
                     trailing
                 };
                 if self.gpu.is_some() {
-                    return self.submit_gpfifo_deferred(fd, data, entries_bytes);
+                    return self.submit_gpfifo_deferred(fd, device, data, entries_bytes);
                 }
                 // Legacy synchronous path: decode the pushbuffers' host1x sync
                 // methods inline and advance the fence immediately.
@@ -2232,94 +2375,49 @@ impl NvDrv {
     /// GPU looks for what the guest CPU wrote once for all of it. So the synthetic
     /// buffers must go right before and behind the entries, which have to be pushed
     /// even if there are none, all on the calling thread.
-    fn submit_gpfifo_deferred(&self, fd: u32, data: &mut [u8], entries_bytes: &[u8]) -> u32 {
-        const FENCE_WAIT: u32 = 1 << 0;
-        const FENCE_INCREMENT: u32 = 1 << 1;
-        const INCREMENT_WITH_VALUE: u32 = 1 << 8;
-        /// Submissions of up to this many entries are decoded without allocating.
-        const STACK_ENTRIES: usize = 64;
-
-        let flags = read_u32(data, 12);
-        let num_entries = read_u32(data, 8) as usize;
-        let in_fence_id = read_u32(data, 16);
-        let in_fence_value = read_u32(data, 20);
-
-        if flags & FENCE_WAIT != 0 && flags & INCREMENT_WITH_VALUE != 0 {
-            return nv_result::INVALID_INPUT;
-        }
+    fn submit_gpfifo_deferred(
+        &mut self,
+        fd: u32,
+        device: NvDevice,
+        data: &mut [u8],
+        entries_bytes: &[u8],
+    ) -> u32 {
         let (Some(&backend_channel), Some(channel)) =
             (self.backend_channels.get(&fd), self.channels.get(&fd))
         else {
             return nv_result::INVALID_INPUT;
         };
-        let gpu = self.gpu.as_ref().expect("deferred path requires a backend");
-
-        let wait_buf = if flags & FENCE_WAIT != 0 {
-            if in_fence_id as usize >= crate::services::syncpoints::MAX_SYNCPOINTS {
-                return nv_result::INVALID_INPUT;
-            }
-            if self
-                .host_syncpt
-                .is_syncpoint_expired(in_fence_id, in_fence_value)
-            {
-                None
-            } else {
-                Some(wait_command_buffer(in_fence_id, in_fence_value))
-            }
-        } else {
-            None
-        };
-
         let fence_id = channel.syncpoint_id();
-        let fence_value = if flags & (FENCE_INCREMENT | INCREMENT_WITH_VALUE) != 0 {
-            let mut count = if flags & FENCE_INCREMENT != 0 {
-                2u32
-            } else {
-                0
-            };
-            if flags & INCREMENT_WITH_VALUE != 0 {
-                count = count.wrapping_add(in_fence_value);
-            }
-            self.host_syncpt
-                .increment_syncpoint_max_ext(fence_id, i32::try_from(count).unwrap_or(i32::MAX))
-        } else {
-            self.host_syncpt.read_syncpoint_max_value(fence_id)
-        };
 
-        let inc_buf = if flags & FENCE_INCREMENT != 0 {
-            Some(increment_command_buffer(fence_id, flags))
-        } else {
-            None
-        };
-        let wait_slice = wait_buf.as_ref().map(<[u32; 4]>::as_slice);
-        let inc_slice = inc_buf.as_ref().map(|(buf, len)| &buf[..*len]);
-
-        // The buffer can hold fewer entries than the header declares.
-        let entries = entries_bytes
-            .chunks_exact(8)
-            .take(num_entries)
-            .map(|c| u64::from_le_bytes(c.try_into().expect("8 bytes")));
-        let count = entries.len();
-        if count <= STACK_ENTRIES {
-            let mut stack_entries = [0u64; STACK_ENTRIES];
-            for (slot, entry) in stack_entries.iter_mut().zip(entries) {
-                *slot = entry;
-            }
-            gpu.submit_gpfifo_batch(
-                backend_channel,
-                wait_slice,
-                &stack_entries[..count],
-                inc_slice,
+        if let Some(submitter) = self.channel_submitters.get(&fd).cloned() {
+            let result = submit_gpfifo_with(
+                &self.host_syncpt,
+                fence_id,
+                data,
+                entries_bytes,
+                |wait_slice, entries, inc_slice| {
+                    submitter.submit_gpfifo_batch(wait_slice, entries, inc_slice);
+                },
             );
-        } else {
-            let heap_entries: Vec<u64> = entries.collect();
-            gpu.submit_gpfifo_batch(backend_channel, wait_slice, &heap_entries, inc_slice);
+            self.last_submit_channel = Some(CachedSubmitChannel {
+                fd,
+                device,
+                syncpoint_id: fence_id,
+                submitter,
+            });
+            return result;
         }
 
-        write_u32(data, 12, 0);
-        write_u32(data, 16, fence_id);
-        write_u32(data, 20, fence_value);
-        nv_result::SUCCESS
+        let gpu = self.gpu.as_ref().expect("deferred path requires a backend");
+        submit_gpfifo_with(
+            &self.host_syncpt,
+            fence_id,
+            data,
+            entries_bytes,
+            |wait_slice, entries, inc_slice| {
+                gpu.submit_gpfifo_batch(backend_channel, wait_slice, entries, inc_slice);
+            },
+        )
     }
 
     /// Translate a GPU virtual address for `channel_fd` to the backing guest CPU
@@ -2579,6 +2677,90 @@ fn write_u64(data: &mut [u8], offset: usize, value: u64) {
     if let Some(slot) = data.get_mut(offset..offset + 8) {
         slot.copy_from_slice(&value.to_le_bytes());
     }
+}
+
+/// Shared `SubmitGpfifo` / `SubmitGpfifoEx` deferred-execution core: validates
+/// flags, updates `host_syncpt` max bookkeeping, decodes up to 64 GPFIFO
+/// entries on the stack (spilling to `Vec` only for larger batches), invokes
+/// `submit`, and writes back the channel fence.
+fn submit_gpfifo_with(
+    host_syncpt: &NvHostSyncpt,
+    fence_id: u32,
+    data: &mut [u8],
+    entries_bytes: &[u8],
+    submit: impl FnOnce(Option<&[u32]>, &[u64], Option<&[u32]>),
+) -> u32 {
+    const FENCE_WAIT: u32 = 1 << 0;
+    const FENCE_INCREMENT: u32 = 1 << 1;
+    const INCREMENT_WITH_VALUE: u32 = 1 << 8;
+    /// Submissions of up to this many entries are decoded without allocating.
+    const STACK_ENTRIES: usize = 64;
+
+    let flags = read_u32(data, 12);
+    let num_entries = read_u32(data, 8) as usize;
+    let in_fence_id = read_u32(data, 16);
+    let in_fence_value = read_u32(data, 20);
+
+    if flags & FENCE_WAIT != 0 && flags & INCREMENT_WITH_VALUE != 0 {
+        return nv_result::INVALID_INPUT;
+    }
+
+    let wait_buf = if flags & FENCE_WAIT != 0 {
+        if in_fence_id as usize >= crate::services::syncpoints::MAX_SYNCPOINTS {
+            return nv_result::INVALID_INPUT;
+        }
+        if host_syncpt.is_syncpoint_expired(in_fence_id, in_fence_value) {
+            None
+        } else {
+            Some(wait_command_buffer(in_fence_id, in_fence_value))
+        }
+    } else {
+        None
+    };
+
+    let fence_value = if flags & (FENCE_INCREMENT | INCREMENT_WITH_VALUE) != 0 {
+        let mut count = if flags & FENCE_INCREMENT != 0 {
+            2u32
+        } else {
+            0
+        };
+        if flags & INCREMENT_WITH_VALUE != 0 {
+            count = count.wrapping_add(in_fence_value);
+        }
+        host_syncpt.increment_syncpoint_max_ext(fence_id, i32::try_from(count).unwrap_or(i32::MAX))
+    } else {
+        host_syncpt.read_syncpoint_max_value(fence_id)
+    };
+
+    let inc_buf = if flags & FENCE_INCREMENT != 0 {
+        Some(increment_command_buffer(fence_id, flags))
+    } else {
+        None
+    };
+    let wait_slice = wait_buf.as_ref().map(<[u32; 4]>::as_slice);
+    let inc_slice = inc_buf.as_ref().map(|(buf, len)| &buf[..*len]);
+
+    // The buffer can hold fewer entries than the header declares.
+    let entries = entries_bytes
+        .chunks_exact(8)
+        .take(num_entries)
+        .map(|c| u64::from_le_bytes(c.try_into().expect("8 bytes")));
+    let count = entries.len();
+    if count <= STACK_ENTRIES {
+        let mut stack_entries = [0u64; STACK_ENTRIES];
+        for (slot, entry) in stack_entries.iter_mut().zip(entries) {
+            *slot = entry;
+        }
+        submit(wait_slice, &stack_entries[..count], inc_slice);
+    } else {
+        let heap_entries: Vec<u64> = entries.collect();
+        submit(wait_slice, &heap_entries, inc_slice);
+    }
+
+    write_u32(data, 12, 0);
+    write_u32(data, 16, fence_id);
+    write_u32(data, 20, fence_value);
+    nv_result::SUCCESS
 }
 
 /// The synthetic GPFIFO-class wait buffer `SubmitGpfifo` prepends for an
@@ -4585,5 +4767,340 @@ mod tests {
 
         nv.close(fd_movie);
         nv.close(fd_nvn);
+    }
+
+    #[test]
+    fn as_gpu_remap_0x0d_and_0x14_coalesce_contiguous_maps_and_unmaps() {
+        use crate::services::gpu_backend::GpuChannelBackend;
+        use std::sync::Mutex;
+
+        #[derive(Debug, Default)]
+        struct RecordingAsGpu {
+            ops: Mutex<Vec<String>>,
+        }
+        impl GpuChannelBackend for RecordingAsGpu {
+            fn create_channel(&self) -> u64 {
+                1
+            }
+            fn destroy_channel(&self, _: u64) {}
+            fn create_address_space(&self) -> u64 {
+                42
+            }
+            fn as_map(&self, as_id: u64, cpu_va: u64, gpu_va: u64, size: u64, kind: u8) {
+                self.ops.lock().unwrap().push(format!(
+                    "map:{as_id}:{cpu_va:#x}:{gpu_va:#x}:{size:#x}:{kind}"
+                ));
+            }
+            fn as_unmap(&self, as_id: u64, gpu_va: u64, size: u64) {
+                self.ops
+                    .lock()
+                    .unwrap()
+                    .push(format!("unmap:{as_id}:{gpu_va:#x}:{size:#x}"));
+            }
+            fn bind_channel(&self, _: u64, _: u64) {}
+            fn push_entries(&self, _: u64, _: &[u64]) {}
+            fn push_host_command_buffer(&self, _: u64, _: &[u32]) {}
+            fn signal_new_entries(&self) {}
+            fn interrupt(&self) {}
+        }
+
+        let gpu = Arc::new(RecordingAsGpu::default());
+        let mut nv = NvDrv::new().with_gpu(Arc::clone(&gpu) as Arc<dyn GpuChannelBackend>);
+        let map_fd = nv.open("/dev/nvmap").unwrap();
+        let as_fd = nv.open("/dev/nvhost-as-gpu").unwrap();
+
+        // Create & allocate a 1 MiB nvmap handle at CPU VA 0x2000_0000.
+        let mut create = [0u8; 32];
+        write_u32(&mut create, 0, 0x10_0000);
+        assert_eq!(
+            nv.ioctl(map_fd, 0xC008_0101, &mut create),
+            nv_result::SUCCESS
+        );
+        let handle = read_u32(&create, 4);
+        let mut alloc = [0u8; 40];
+        write_u32(&mut alloc, 0, handle);
+        write_u32(&mut alloc, 12, 0x1_0000);
+        write_u64(&mut alloc, 24, 0x2000_0000);
+        assert_eq!(
+            nv.ioctl(map_fd, 0xC020_0104, &mut alloc),
+            nv_result::SUCCESS
+        );
+
+        // 1. Switch 1 Remap (0x14, 20-byte entries, 64 KiB big pages):
+        //    - 3 contiguous unmaps at 0x10_0000..0x13_0000 -> 1 coalesced unmap
+        //    - 2 contiguous maps (kind 0xFE) at 0x10_0000..0x12_0000 -> 1 coalesced map
+        //    - 1 contiguous GPU VA map with DIFFERENT kind (0xDB) -> separate map
+        //    - 1 non-contiguous CPU VA map (kind 0xDB) -> separate map
+        let encode_14 = |kind: u16, h: u32, map_off_pages: u32, gpu_off_pages: u32, pages: u32| {
+            let mut e = [0u8; 20];
+            e[2..4].copy_from_slice(&kind.to_le_bytes());
+            e[4..8].copy_from_slice(&h.to_le_bytes());
+            e[8..12].copy_from_slice(&map_off_pages.to_le_bytes());
+            e[12..16].copy_from_slice(&gpu_off_pages.to_le_bytes());
+            e[16..20].copy_from_slice(&pages.to_le_bytes());
+            e
+        };
+        let mut batch14 = Vec::new();
+        batch14.extend_from_slice(&encode_14(0, 0, 0, 0x10, 1));
+        batch14.extend_from_slice(&encode_14(0, 0, 0, 0x11, 1));
+        batch14.extend_from_slice(&encode_14(0, 0, 0, 0x12, 1));
+        batch14.extend_from_slice(&encode_14(0xFE, handle, 0, 0x10, 1));
+        batch14.extend_from_slice(&encode_14(0xFE, handle, 1, 0x11, 1));
+        batch14.extend_from_slice(&encode_14(0xDB, handle, 2, 0x12, 1));
+        batch14.extend_from_slice(&encode_14(0xDB, handle, 5, 0x13, 1));
+        assert_eq!(nv.ioctl(as_fd, 0x4114, &mut batch14), nv_result::SUCCESS);
+        assert_eq!(
+            std::mem::take(&mut *gpu.ops.lock().unwrap()),
+            vec![
+                "unmap:42:0x100000:0x30000",
+                "map:42:0x20000000:0x100000:0x20000:254",
+                "map:42:0x20020000:0x120000:0x10000:219",
+                "map:42:0x20050000:0x130000:0x10000:219",
+            ]
+        );
+
+        // 2. Switch 2 Remap (0x0d, 40-byte entries, 64 KiB shift):
+        //    - 4 contiguous maps -> 1 coalesced map
+        //    - 2 contiguous unmaps + 1 gapped unmap -> 2 unmaps
+        let encode_s2_remap = |h: u32, mem_off_pages: u64, virt_off_pages: u64, num_pages: u64| {
+            let mut e = [0u8; 40];
+            e[8..12].copy_from_slice(&h.to_le_bytes());
+            e[16..24].copy_from_slice(&mem_off_pages.to_le_bytes());
+            e[24..32].copy_from_slice(&virt_off_pages.to_le_bytes());
+            e[32..40].copy_from_slice(&num_pages.to_le_bytes());
+            e
+        };
+        let mut s2_remap_batch = Vec::new();
+        for p in 0u64..4 {
+            s2_remap_batch.extend_from_slice(&encode_s2_remap(handle, p, 0x20 + p, 1));
+        }
+        s2_remap_batch.extend_from_slice(&encode_s2_remap(0, 0, 0x20, 1));
+        s2_remap_batch.extend_from_slice(&encode_s2_remap(0, 0, 0x21, 1));
+        s2_remap_batch.extend_from_slice(&encode_s2_remap(0, 0, 0x23, 1));
+        assert_eq!(
+            nv.ioctl(as_fd, 0x410d, &mut s2_remap_batch),
+            nv_result::SUCCESS
+        );
+        assert_eq!(
+            std::mem::take(&mut *gpu.ops.lock().unwrap()),
+            vec![
+                "map:42:0x20000000:0x200000:0x40000:0",
+                "unmap:42:0x200000:0x20000",
+                "unmap:42:0x230000:0x10000",
+            ]
+        );
+    }
+
+    #[test]
+    fn as_gpu_remap_in_range_partial_and_coalesced_unmaps_update_space() {
+        let mut nv = NvDrv::new();
+        let map_fd = nv.open("/dev/nvmap").unwrap();
+        let as_fd = nv.open("/dev/nvhost-as-gpu").unwrap();
+
+        let mut create = [0u8; 32];
+        write_u32(&mut create, 0, 0x10_0000);
+        assert_eq!(
+            nv.ioctl(map_fd, 0xC008_0101, &mut create),
+            nv_result::SUCCESS
+        );
+        let handle = read_u32(&create, 4);
+        let mut alloc = [0u8; 40];
+        write_u32(&mut alloc, 0, handle);
+        write_u32(&mut alloc, 12, 0x1_0000);
+        write_u64(&mut alloc, 24, 0x2000_0000);
+        assert_eq!(
+            nv.ioctl(map_fd, 0xC020_0104, &mut alloc),
+            nv_result::SUCCESS
+        );
+
+        let encode_14 = |kind: u16, h: u32, map_off_pages: u32, gpu_off_pages: u32, pages: u32| {
+            let mut e = [0u8; 20];
+            e[2..4].copy_from_slice(&kind.to_le_bytes());
+            e[4..8].copy_from_slice(&h.to_le_bytes());
+            e[8..12].copy_from_slice(&map_off_pages.to_le_bytes());
+            e[12..16].copy_from_slice(&gpu_off_pages.to_le_bytes());
+            e[16..20].copy_from_slice(&pages.to_le_bytes());
+            e
+        };
+        let encode_s2_remap = |h: u32, mem_off_pages: u64, virt_off_pages: u64, num_pages: u64| {
+            let mut e = [0u8; 40];
+            e[8..12].copy_from_slice(&h.to_le_bytes());
+            e[16..24].copy_from_slice(&mem_off_pages.to_le_bytes());
+            e[24..32].copy_from_slice(&virt_off_pages.to_le_bytes());
+            e[32..40].copy_from_slice(&num_pages.to_le_bytes());
+            e
+        };
+
+        // In-range mappings (`>= 0x1_0000_0000`, i.e. 64 KiB page index `>= 0x1_0000`):
+        // verify software address-space registry stays exact across partial unmaps of
+        // coalesced maps AND coalesced unmaps of separately-mapped adjacent regions.
+        let mut s2_in_range = Vec::new();
+        for p in 0u64..4 {
+            s2_in_range.extend_from_slice(&encode_s2_remap(handle, p, 0x1_0020 + p, 1));
+        }
+        s2_in_range.extend_from_slice(&encode_s2_remap(0, 0, 0x1_0020, 1));
+        s2_in_range.extend_from_slice(&encode_s2_remap(0, 0, 0x1_0021, 1));
+        s2_in_range.extend_from_slice(&encode_s2_remap(0, 0, 0x1_0023, 1));
+        assert_eq!(
+            nv.ioctl(as_fd, 0x410d, &mut s2_in_range),
+            nv_result::SUCCESS
+        );
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x1_0020_0000), None);
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x1_0021_0000), None);
+        assert_eq!(
+            nv.translate_gpu_for(as_fd, 0x1_0022_0000),
+            Some(0x2002_0000)
+        );
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x1_0023_0000), None);
+
+        for p in 0u32..3 {
+            let mut single = encode_14(0xFE, handle, p, 0x1_0040 + p, 1).to_vec();
+            assert_eq!(nv.ioctl(as_fd, 0x4114, &mut single), nv_result::SUCCESS);
+        }
+        let mut s1_unmap_batch = Vec::new();
+        for p in 0u32..3 {
+            s1_unmap_batch.extend_from_slice(&encode_14(0, 0, 0, 0x1_0040 + p, 1));
+        }
+        assert_eq!(
+            nv.ioctl(as_fd, 0x4114, &mut s1_unmap_batch),
+            nv_result::SUCCESS
+        );
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x1_0040_0000), None);
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x1_0041_0000), None);
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x1_0042_0000), None);
+
+        for p in 0u64..3 {
+            let mut single = encode_s2_remap(handle, p, 0x1_0050 + p, 1).to_vec();
+            assert_eq!(nv.ioctl(as_fd, 0x410d, &mut single), nv_result::SUCCESS);
+        }
+        let mut s2_unmap_batch = Vec::new();
+        for p in 0u64..3 {
+            s2_unmap_batch.extend_from_slice(&encode_s2_remap(0, 0, 0x1_0050 + p, 1));
+        }
+        assert_eq!(
+            nv.ioctl(as_fd, 0x410d, &mut s2_unmap_batch),
+            nv_result::SUCCESS
+        );
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x1_0050_0000), None);
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x1_0051_0000), None);
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x1_0052_0000), None);
+    }
+
+    #[test]
+    fn submit_gpfifo_ex_uses_cached_direct_submitter_and_invalidates_on_rebind_and_close() {
+        use crate::services::gpu_backend::{GpuChannelBackend, GpuChannelSubmitter};
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        type SubmitCallLog = Arc<Mutex<Vec<(u32, Vec<u64>)>>>;
+
+        #[derive(Debug)]
+        struct RecordingSubmitter {
+            tag: u32,
+            calls: SubmitCallLog,
+        }
+        impl GpuChannelSubmitter for RecordingSubmitter {
+            fn submit_gpfifo_batch(
+                &self,
+                _wait_words: Option<&[u32]>,
+                entries: &[u64],
+                _increment_words: Option<&[u32]>,
+            ) {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((self.tag, entries.to_vec()));
+            }
+        }
+
+        #[derive(Debug)]
+        struct DirectBackend {
+            next_tag: AtomicUsize,
+            bound_tag: Mutex<u32>,
+            direct_calls: SubmitCallLog,
+            fallback_calls: AtomicUsize,
+        }
+        impl GpuChannelBackend for DirectBackend {
+            fn create_channel(&self) -> u64 {
+                9
+            }
+            fn destroy_channel(&self, _: u64) {}
+            fn create_address_space(&self) -> u64 {
+                1
+            }
+            fn as_map(&self, _: u64, _: u64, _: u64, _: u64, _: u8) {}
+            fn as_unmap(&self, _: u64, _: u64, _: u64) {}
+            fn bind_channel(&self, _: u64, _: u64) {
+                let tag = u32::try_from(self.next_tag.fetch_add(1, Ordering::Relaxed) + 1).unwrap();
+                *self.bound_tag.lock().unwrap() = tag;
+            }
+            fn channel_submitter(&self, _channel: u64) -> Option<Arc<dyn GpuChannelSubmitter>> {
+                let tag = *self.bound_tag.lock().unwrap();
+                (tag != 0).then(|| {
+                    Arc::new(RecordingSubmitter {
+                        tag,
+                        calls: Arc::clone(&self.direct_calls),
+                    }) as Arc<dyn GpuChannelSubmitter>
+                })
+            }
+            fn push_entries(&self, _: u64, _: &[u64]) {}
+            fn push_host_command_buffer(&self, _: u64, _: &[u32]) {}
+            fn signal_new_entries(&self) {}
+            fn submit_gpfifo_batch(&self, _: u64, _: Option<&[u32]>, _: &[u64], _: Option<&[u32]>) {
+                self.fallback_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            fn interrupt(&self) {}
+        }
+
+        let gpu = Arc::new(DirectBackend {
+            next_tag: AtomicUsize::new(0),
+            bound_tag: Mutex::new(0),
+            direct_calls: Arc::new(Mutex::new(Vec::new())),
+            fallback_calls: AtomicUsize::new(0),
+        });
+        let mut nv = NvDrv::new().with_gpu(Arc::clone(&gpu) as Arc<dyn GpuChannelBackend>);
+        let as_fd = nv.open("/dev/nvhost-as-gpu").unwrap();
+        let ch_fd = nv.open("/dev/nvhost-gpu").unwrap();
+
+        let mut bind = [0u8; 4];
+        write_u32(&mut bind, 0, ch_fd);
+        assert_eq!(nv.ioctl(as_fd, 0x4101, &mut bind), nv_result::SUCCESS);
+
+        // Two consecutive SubmitGpfifoEx calls: first populates MRU cache, second hits it.
+        let entry1 = 0x1122_3344_5566_7788u64.to_le_bytes();
+        let entry2 = 0x8877_6655_4433_2211u64.to_le_bytes();
+        let mut hdr = [0u8; 24];
+        write_u32(&mut hdr, 8, 1);
+        assert_eq!(
+            nv.ioctl_with_memory(ch_fd, 0xC018_481B, &mut hdr, None, &entry1),
+            nv_result::SUCCESS
+        );
+        assert_eq!(
+            nv.ioctl_with_memory(ch_fd, 0xC018_481B, &mut hdr, None, &entry2),
+            nv_result::SUCCESS
+        );
+
+        // Re-binding channel invalidates the MRU cache and swaps in tag 2.
+        assert_eq!(nv.ioctl(as_fd, 0x4101, &mut bind), nv_result::SUCCESS);
+        assert_eq!(
+            nv.ioctl_with_memory(ch_fd, 0xC018_481B, &mut hdr, None, &entry1),
+            nv_result::SUCCESS
+        );
+        assert_eq!(gpu.fallback_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            *gpu.direct_calls.lock().unwrap(),
+            vec![
+                (1, vec![0x1122_3344_5566_7788]),
+                (1, vec![0x8877_6655_4433_2211]),
+                (2, vec![0x1122_3344_5566_7788]),
+            ]
+        );
+
+        // Closing the channel invalidates the MRU cache so subsequent ioctls fail.
+        nv.close(ch_fd);
+        assert_eq!(
+            nv.ioctl_with_memory(ch_fd, 0xC018_481B, &mut hdr, None, &entry1),
+            nv_result::INVALID_INPUT
+        );
     }
 }

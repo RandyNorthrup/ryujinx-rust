@@ -300,6 +300,7 @@ impl WritableBlock for GuestWritableBlock {
 
 /// Raise a tracking event (C# `MemoryManagerHostMapped.SignalMemoryTracking`).
 fn signal(inner: &Inner, va: u64, size: u64, write: bool, precise: bool, exempt_id: Option<i32>) {
+    let _fault_core_scope = crate::exec::GuestFaultCoreScope::enter();
     if precise {
         if inner.tracking.has_host_region(va, size) {
             let _ = inner
@@ -334,6 +335,7 @@ fn signal(inner: &Inner, va: u64, size: u64, write: bool, precise: bool, exempt_
 /// range since, and that data is newer. Faults of guest code do not get here, as
 /// only the faulting address is known for them.
 fn signal_overwrite(inner: &Inner, va: u64, size: u64) {
+    let _fault_core_scope = crate::exec::GuestFaultCoreScope::enter();
     let end = va.saturating_add(size);
     let mut start = va;
     while start < end {
@@ -450,6 +452,10 @@ impl GuestCpuMemory {
         let consult_inner = Arc::clone(&inner);
         let consult: Arc<ryujinx_cpu::guest_fault::TrackingConsult> =
             Arc::new(move |va, size, write| {
+                // Defer core reacquisition if a GPU `wait_sync` lends the core
+                // inside `UnlockedPreAction::run`, so `FlightGuard` always
+                // drops and wakes sibling waiters before reacquiring the core.
+                let _fault_core_scope = crate::exec::GuestFaultCoreScope::enter();
                 // Fault-driven events are guest-originated (C# passes
                 // `guest: true` from the signal handler path).
                 consult_inner

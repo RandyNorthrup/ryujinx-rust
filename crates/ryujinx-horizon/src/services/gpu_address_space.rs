@@ -258,6 +258,101 @@ impl GpuAddressSpace {
         Ok(mapping)
     }
 
+    /// Remove or trim every mapping overlapping `[gpu_va, gpu_va + size)`,
+    /// reclaiming auto-allocated spans for fully removed entries and preserving
+    /// any prefix/suffix portions outside the unmapped span.
+    ///
+    /// Used when coalesced `/dev/nvhost-as-gpu` `Remap` (`0x0d` / `0x14`)
+    /// unmaps or overwrites span multiple separately-mapped regions or subranges
+    /// of a larger mapping so no stale entries remain in the software registry.
+    pub fn unmap_range(&mut self, gpu_va: u64, size: u64) -> usize {
+        if size == 0 {
+            return 0;
+        }
+        let end = gpu_va.saturating_add(size);
+        let mut removed = 0usize;
+
+        // 1. Check for a mapping starting strictly before `gpu_va` that extends
+        //    into `[gpu_va, end)`.
+        let prev_overlap =
+            self.mappings
+                .range(..gpu_va)
+                .next_back()
+                .and_then(|(&start, &mapping)| {
+                    let map_end = start.saturating_add(mapping.size);
+                    (map_end > gpu_va).then_some((start, mapping, map_end))
+                });
+        if let Some((start, mut mapping, map_end)) = prev_overlap {
+            let prefix_len = gpu_va - start;
+            mapping.size = prefix_len;
+            self.mappings.insert(start, mapping);
+            if map_end > end {
+                let suffix_off = end - start;
+                self.mappings.insert(
+                    end,
+                    GpuMapping {
+                        nvmap_handle: mapping.nvmap_handle,
+                        buffer_offset: mapping.buffer_offset.saturating_add(suffix_off),
+                        size: map_end - end,
+                    },
+                );
+            }
+            if let Some(alloc_size) = self.auto_allocs.remove(&start) {
+                let alloc_end = start.saturating_add(alloc_size);
+                self.auto_allocs.insert(start, prefix_len);
+                let free_end = end.min(alloc_end);
+                if free_end > gpu_va {
+                    let _ = self.free_space(gpu_va, free_end - gpu_va);
+                }
+                if map_end > end && alloc_end > end {
+                    self.auto_allocs.insert(end, alloc_end - end);
+                } else if alloc_end > free_end {
+                    let _ = self.free_space(free_end, alloc_end - free_end);
+                }
+            }
+            removed += 1;
+        }
+
+        // 2. Remove every mapping starting inside `[gpu_va, end)`, preserving
+        //    any tail that extends past `end` (and keeping its `auto_allocs`
+        //    span reserved so later `map_auto` calls cannot overlap it).
+        if self.mappings.range(gpu_va..end).next().is_some() {
+            let keys: Vec<u64> = self
+                .mappings
+                .range(gpu_va..end)
+                .map(|(&start, _)| start)
+                .collect();
+            for key in keys {
+                if let Some(mapping) = self.mappings.remove(&key) {
+                    removed += 1;
+                    let map_end = key.saturating_add(mapping.size);
+                    let has_suffix = map_end > end;
+                    if has_suffix {
+                        let suffix_off = end - key;
+                        self.mappings.insert(
+                            end,
+                            GpuMapping {
+                                nvmap_handle: mapping.nvmap_handle,
+                                buffer_offset: mapping.buffer_offset.saturating_add(suffix_off),
+                                size: map_end - end,
+                            },
+                        );
+                    }
+                    if let Some(alloc_size) = self.auto_allocs.remove(&key) {
+                        let alloc_end = key.saturating_add(alloc_size);
+                        if has_suffix && alloc_end > end {
+                            let _ = self.free_space(key, end - key);
+                            self.auto_allocs.insert(end, alloc_end - end);
+                        } else {
+                            let _ = self.free_space(key, alloc_size);
+                        }
+                    }
+                }
+            }
+        }
+        removed
+    }
+
     /// Resolve a GPU VA to its mapping (the handle + byte offset within it),
     /// accounting for an offset into a mapped region.
     #[must_use]
@@ -425,5 +520,56 @@ mod tests {
             )
             .expect("128 KiB aligned map");
         assert_eq!(big128 % 0x20000, 0);
+    }
+
+    #[test]
+    fn unmap_range_splitting_auto_alloc_preserves_live_suffix_from_reuse() {
+        let mut space = GpuAddressSpace::new(0x1_0000_0000, 0x10_0000);
+        // Auto-map 4 pages at `[0x1_0000_0000, 0x1_0000_4000)`.
+        let base = space
+            .map_auto(GpuMapping {
+                nvmap_handle: 7,
+                buffer_offset: 0,
+                size: 0x4000,
+            })
+            .expect("auto map");
+        assert_eq!(base, 0x1_0000_0000);
+
+        // Punch the middle page `[+0x1000, +0x2000)`: prefix `[0, 0x1000)` and
+        // suffix `[0x2000, 0x4000)` must remain mapped and protected from reuse.
+        assert_eq!(space.unmap_range(base + 0x1000, 0x1000), 1);
+        assert_eq!(space.translate(base), Some((7, 0)));
+        assert_eq!(space.translate(base + 0x1000), None);
+        assert_eq!(space.translate(base + 0x2000), Some((7, 0x2000)));
+
+        // Re-allocating 0x2000 must NOT overlap the live suffix at `[+0x2000, +0x4000)`.
+        let next = space
+            .map_auto(GpuMapping {
+                nvmap_handle: 8,
+                buffer_offset: 0,
+                size: 0x2000,
+            })
+            .expect("second auto map");
+        assert!(
+            next >= base + 0x4000,
+            "new auto allocation {next:#x} overlapped surviving suffix"
+        );
+
+        // Unmapping the prefix of the surviving suffix (`[+0x2000, +0x3000)`)
+        // must also keep `[+0x3000, +0x4000)` reserved against reuse.
+        assert_eq!(space.unmap_range(base + 0x2000, 0x1000), 1);
+        assert_eq!(space.translate(base + 0x2000), None);
+        assert_eq!(space.translate(base + 0x3000), Some((7, 0x3000)));
+        let reused = space
+            .map_auto(GpuMapping {
+                nvmap_handle: 9,
+                buffer_offset: 0,
+                size: 0x2000,
+            })
+            .expect("third auto map");
+        assert!(
+            reused + 0x2000 <= base + 0x3000 || reused >= base + 0x4000,
+            "third auto allocation {reused:#x} overlapped surviving tail"
+        );
     }
 }

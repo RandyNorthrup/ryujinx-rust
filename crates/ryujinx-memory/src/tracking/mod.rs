@@ -1002,13 +1002,20 @@ thread_local! {
 }
 
 /// Maximum gap (in guest pages) of already-`NONE` tracked guest pages that
-/// [`normalize_guest_reprotects`] merges between two adjacent `NONE` spans.
-const MAX_NONE_MERGE_GAP_PAGES: u64 = 4;
+/// [`normalize_guest_reprotects`] merges between two adjacent `NONE` spans
+/// (`16` pages = `64 KiB`).
+const MAX_NONE_MERGE_GAP_PAGES: u64 = 16;
+
+/// `1 MiB` (`1 << 20`) chunk shift (`WinChunk` on Windows, `UnixChunk` on
+/// Linux): gap-bridged `NONE` merges stay strictly inside a single chunk so a
+/// merged span never crosses a `WinChunk` boundary.
+const NONE_MERGE_CHUNK_SHIFT: u32 = 20;
 
 /// Appends `(seg_start, seg_len, perm, guest)` into `out[out_start..]`,
 /// coalescing adjacent identical-permission spans and merging two guest `NONE`
-/// spans separated by at most [`MAX_NONE_MERGE_GAP_PAGES`] pages whose current
-/// guest protection is already `NONE`.
+/// spans within the same `1 MiB` chunk separated by at most
+/// [`MAX_NONE_MERGE_GAP_PAGES`] pages whose current guest protection is already
+/// `NONE`.
 fn push_normalized_reprotect(
     tracking: &MemoryTrackingInner,
     out: &mut Vec<PendingReprotect>,
@@ -1025,8 +1032,12 @@ fn push_normalized_reprotect(
             return;
         }
         let max_gap = MAX_NONE_MERGE_GAP_PAGES.saturating_mul(tracking.page_size as u64);
+        let merged_end = seg_start.saturating_add(seg_len);
+        let same_chunk = (last.0 >> NONE_MERGE_CHUNK_SHIFT)
+            == (merged_end.saturating_sub(1) >> NONE_MERGE_CHUNK_SHIFT);
         if guest
             && perm == MemoryPermission::NONE
+            && same_chunk
             && seg_start > last_end
             && seg_start - last_end <= max_gap
             && tracking.guest_range_has_permission(
@@ -1035,7 +1046,7 @@ fn push_normalized_reprotect(
                 MemoryPermission::NONE,
             )
         {
-            last.1 = seg_start.saturating_add(seg_len) - last.0;
+            last.1 = merged_end - last.0;
             return;
         }
     }
@@ -5732,21 +5743,32 @@ mod tests {
     }
 
     #[test]
-    fn normalize_guest_reprotects_merges_none_across_up_to_4_already_none_gap_pages() {
+    fn normalize_guest_reprotects_merges_none_across_up_to_16_already_none_gap_pages() {
         let (tracking, _mock) = make_tracking();
-        // Track 12 consecutive pages (`0x1_0000..0x1_C000`):
-        // - pages 1..=4 (`0x1_1000..0x1_5000`) armed to `NONE` (4-page `NONE` gap)
-        // - pages 6..=10 (`0x1_6000..0x1_B000`) armed to `NONE` (5-page `NONE` gap)
-        // - page 0 (`0x1_0000`), page 5 (`0x1_5000`), page 11 (`0x1_B000`) left at `READ`
-        let handles: Vec<_> = (0u64..12)
+        // Track 36 consecutive pages (`0x1_0000..0x3_4000`):
+        // - pages 1..=16 (`0x1_1000..0x2_1000`) armed to `NONE` (16-page `NONE` gap)
+        // - pages 18..=34 (`0x2_2000..0x3_3000`) armed to `NONE` (17-page `NONE` gap)
+        // - page 0 (`0x1_0000`), page 17 (`0x2_1000`), page 35 (`0x3_3000`) left at `READ`
+        let handles: Vec<_> = (0u64..36)
             .map(|p| tracking.begin_tracking(0x1_0000 + p * 0x1000, 0x1000, 1, RegionFlags::NONE))
             .collect();
         for h in &handles {
             h.reprotect(false);
         }
-        for idx in [1usize, 2, 3, 4, 6, 7, 8, 9, 10] {
+        for idx in (1usize..=16).chain(18usize..=34) {
             handles[idx].register_action(Box::new(|_, _| {}));
         }
+
+        // Also track 3 pages straddling a 1 MiB (`0x10_0000`) `WinChunk` boundary
+        // with the middle page (`0x0F_F000`) armed to `NONE`.
+        let boundary_handles: Vec<_> = [0x0F_E000u64, 0x0F_F000, 0x10_0000]
+            .into_iter()
+            .map(|addr| tracking.begin_tracking(addr, 0x1000, 2, RegionFlags::NONE))
+            .collect();
+        for h in &boundary_handles {
+            h.reprotect(false);
+        }
+        boundary_handles[1].register_action(Box::new(|_, _| {}));
 
         let mut endpoints = Vec::new();
         let mut heap = BinaryHeap::new();
@@ -5755,29 +5777,33 @@ mod tests {
         {
             let _lock = tracking.inner().tracking_lock.lock();
 
-            // 1. Gap of 4 already-`NONE` pages (`0x1_1000..0x1_5000`) merges into 1 span.
-            let group_4 = [
+            // 1. Gap of 16 already-`NONE` pages (`0x1_1000..0x2_1000`, 64 KiB) merges into 1 span.
+            let group_16 = [
                 (0x1_0000, 0x1_1000, MemoryPermission::NONE, true, 0),
-                (0x1_5000, 0x1_6000, MemoryPermission::NONE, true, 1),
+                (0x2_1000, 0x2_2000, MemoryPermission::NONE, true, 1),
             ];
             normalize_guest_reprotects(
                 tracking.inner(),
-                &group_4,
+                &group_16,
                 &mut endpoints,
                 &mut heap,
                 &mut out,
             );
-            assert_eq!(out, vec![(0x1_0000, 0x6000, MemoryPermission::NONE, true)]);
+            assert_eq!(
+                out,
+                vec![(0x1_0000, 0x1_2000, MemoryPermission::NONE, true)]
+            );
 
-            // 2. Gap of 5 already-`NONE` pages (`0x1_6000..0x1_B000`) exceeds 4-page cap: stays 2 spans.
+            // 2. Gap of 17 already-`NONE` pages (`0x2_2000..0x3_3000`, 68 KiB) exceeds
+            //    the 16-page cap: stays 2 spans.
             out.clear();
-            let group_5 = [
-                (0x1_5000, 0x1_6000, MemoryPermission::NONE, true, 0),
-                (0x1_B000, 0x1_C000, MemoryPermission::NONE, true, 1),
+            let group_17 = [
+                (0x2_1000, 0x2_2000, MemoryPermission::NONE, true, 0),
+                (0x3_3000, 0x3_4000, MemoryPermission::NONE, true, 1),
             ];
             normalize_guest_reprotects(
                 tracking.inner(),
-                &group_5,
+                &group_17,
                 &mut endpoints,
                 &mut heap,
                 &mut out,
@@ -5785,16 +5811,16 @@ mod tests {
             assert_eq!(
                 out,
                 vec![
-                    (0x1_5000, 0x1000, MemoryPermission::NONE, true),
-                    (0x1_B000, 0x1000, MemoryPermission::NONE, true),
+                    (0x2_1000, 0x1000, MemoryPermission::NONE, true),
+                    (0x3_3000, 0x1000, MemoryPermission::NONE, true),
                 ]
             );
 
-            // 3. Gap containing a non-`NONE` (`READ`) page (`0x1_5000`) must NOT merge.
+            // 3. Gap containing a non-`NONE` (`READ`) page (`0x2_1000`) must NOT merge.
             out.clear();
             let group_read_gap = [
-                (0x1_4000, 0x1_5000, MemoryPermission::NONE, true, 0),
-                (0x1_6000, 0x1_7000, MemoryPermission::NONE, true, 1),
+                (0x2_0000, 0x2_1000, MemoryPermission::NONE, true, 0),
+                (0x2_2000, 0x2_3000, MemoryPermission::NONE, true, 1),
             ];
             normalize_guest_reprotects(
                 tracking.inner(),
@@ -5806,8 +5832,8 @@ mod tests {
             assert_eq!(
                 out,
                 vec![
-                    (0x1_4000, 0x1000, MemoryPermission::NONE, true),
-                    (0x1_6000, 0x1000, MemoryPermission::NONE, true),
+                    (0x2_0000, 0x1000, MemoryPermission::NONE, true),
+                    (0x2_2000, 0x1000, MemoryPermission::NONE, true),
                 ]
             );
 
@@ -5847,7 +5873,30 @@ mod tests {
                     (0x1_2000, 0x1000, MemoryPermission::NONE, false),
                 ]
             );
+
+            // 6. Never bridge across a 1 MiB (`0x10_0000`) `WinChunk` boundary even
+            //    for a 1-page already-`NONE` gap.
+            out.clear();
+            let group_boundary = [
+                (0x0F_E000, 0x0F_F000, MemoryPermission::NONE, true, 0),
+                (0x10_0000, 0x10_1000, MemoryPermission::NONE, true, 1),
+            ];
+            normalize_guest_reprotects(
+                tracking.inner(),
+                &group_boundary,
+                &mut endpoints,
+                &mut heap,
+                &mut out,
+            );
+            assert_eq!(
+                out,
+                vec![
+                    (0x0F_E000, 0x1000, MemoryPermission::NONE, true),
+                    (0x10_0000, 0x1000, MemoryPermission::NONE, true),
+                ]
+            );
         }
+        drop(boundary_handles);
         drop(handles);
     }
 }

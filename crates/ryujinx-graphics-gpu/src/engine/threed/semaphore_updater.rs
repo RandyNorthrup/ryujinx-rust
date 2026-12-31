@@ -469,7 +469,6 @@ struct LiveCounterDrainStamp {
     mm_id: u64,
     resolved_gen: u64,
     immediate_gen: u64,
-    insert_gen: u64,
     remap_gen: u64,
 }
 
@@ -478,23 +477,26 @@ impl LiveCounterDrainStamp {
         mm_id: u64::MAX,
         resolved_gen: u64::MAX,
         immediate_gen: u64::MAX,
-        insert_gen: u64::MAX,
         remap_gen: u64::MAX,
     };
 }
 
-/// Returns `true` when at least one of `(mm_id, resolved_gen, immediate_gen,
-/// insert_gen, remap_gen)` advanced since the last live-counter drain on this
-/// thread, or when the backend reports `u64::MAX` (generation tracking
-/// disabled), letting `increment_syncpoint` skip
+/// Returns `true` when `has_immediate_ready` is set, at least one of
+/// `(mm_id, resolved_gen, immediate_gen, remap_gen)` advanced since the last
+/// live-counter drain on this thread, or the backend reports `u64::MAX`
+/// (generation tracking disabled), letting `increment_syncpoint` skip
 /// [`flush_counter_writebacks_to_journal`] in O(1) when nothing changed.
+///
+/// Newly inserted unresolved GPU queries bump `event_insert_gen()` without
+/// resolving older queries; pre-resolved inserts push into `immediate_ready`,
+/// so `event_insert_gen()` is intentionally omitted here.
 #[inline]
 fn should_drain_live_counter_writebacks(
     mm_id: u64,
     resolved_gen: u64,
     immediate_gen: u64,
-    insert_gen: u64,
     remap_gen: u64,
+    has_immediate_ready: bool,
 ) -> bool {
     if resolved_gen == u64::MAX || immediate_gen == u64::MAX {
         return true;
@@ -514,9 +516,9 @@ fn should_drain_live_counter_writebacks(
         let cell = &stamps[slot];
         let cur = cell.get();
         if cur.mm_id == mm_id
+            && !has_immediate_ready
             && cur.resolved_gen == resolved_gen
             && cur.immediate_gen == immediate_gen
-            && cur.insert_gen == insert_gen
             && cur.remap_gen == remap_gen
         {
             false
@@ -525,7 +527,6 @@ fn should_drain_live_counter_writebacks(
                 mm_id,
                 resolved_gen,
                 immediate_gen,
-                insert_gen,
                 remap_gen,
             });
             true
@@ -700,12 +701,14 @@ pub fn increment_syncpoint<R: Renderer>(
         if let (Some(ts), Some(te)) = (t1, t_after_upd) {
             upd_ns = u64::try_from(te.saturating_duration_since(ts).as_nanos()).unwrap_or(u64::MAX);
         }
+        let notifier = counter_cache.immediate_ready_notifier();
+        let has_immediate_ready = !notifier.is_empty() || notifier.has_overflow();
         if should_drain_live_counter_writebacks(
             memory_manager.id(),
             resolved_gen,
             immediate_gen,
-            counter_cache.event_insert_gen(),
             memory_manager.remap_generation(),
+            has_immediate_ready,
         ) {
             flush_counter_writebacks_to_journal(
                 memory_manager,
@@ -922,7 +925,9 @@ fn release_semaphore<R: Renderer>(
     }
     let diag = sem_diag::enabled();
     let t0 = diag.then(std::time::Instant::now);
-    context.create_host_sync_if_needed(HostSyncFlags::NONE);
+    if context.has_pending_sync() || context.has_buffer_migrations() {
+        context.create_host_sync_if_needed(HostSyncFlags::NONE);
+    }
     let sync_ns = t0.map_or(0, |t| {
         u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX)
     });
@@ -1217,7 +1222,9 @@ fn write_ampere_release<R: Renderer>(
 ) {
     let diag = sem_diag::enabled();
     let t0 = diag.then(std::time::Instant::now);
-    context.create_host_sync_if_needed(HostSyncFlags::NONE);
+    if context.has_pending_sync() || context.has_buffer_migrations() {
+        context.create_host_sync_if_needed(HostSyncFlags::NONE);
+    }
     let sync_ns = t0.map_or(0, |t| {
         u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX)
     });
@@ -1900,37 +1907,39 @@ mod tests {
         let mm_b = 0x7700_0002u64;
 
         // First observation drains; identical tuple skips in O(1).
-        assert!(should_drain_live_counter_writebacks(mm_a, 10, 2, 1, 5));
-        assert!(!should_drain_live_counter_writebacks(mm_a, 10, 2, 1, 5));
+        assert!(should_drain_live_counter_writebacks(mm_a, 10, 2, 5, false));
+        assert!(!should_drain_live_counter_writebacks(mm_a, 10, 2, 5, false));
 
-        // Advancing any of `(resolved_gen, immediate_gen, insert_gen, remap_gen)` triggers drain once.
-        assert!(should_drain_live_counter_writebacks(mm_a, 11, 2, 1, 5));
-        assert!(!should_drain_live_counter_writebacks(mm_a, 11, 2, 1, 5));
-        assert!(should_drain_live_counter_writebacks(mm_a, 11, 3, 1, 5));
-        assert!(!should_drain_live_counter_writebacks(mm_a, 11, 3, 1, 5));
-        assert!(should_drain_live_counter_writebacks(mm_a, 11, 3, 2, 5));
-        assert!(!should_drain_live_counter_writebacks(mm_a, 11, 3, 2, 5));
-        assert!(should_drain_live_counter_writebacks(mm_a, 11, 3, 2, 6));
-        assert!(!should_drain_live_counter_writebacks(mm_a, 11, 3, 2, 6));
+        // Advancing any of `(resolved_gen, immediate_gen, remap_gen)` triggers drain once.
+        assert!(should_drain_live_counter_writebacks(mm_a, 11, 2, 5, false));
+        assert!(!should_drain_live_counter_writebacks(mm_a, 11, 2, 5, false));
+        assert!(should_drain_live_counter_writebacks(mm_a, 11, 3, 5, false));
+        assert!(!should_drain_live_counter_writebacks(mm_a, 11, 3, 5, false));
+        assert!(should_drain_live_counter_writebacks(mm_a, 11, 3, 6, false));
+        assert!(!should_drain_live_counter_writebacks(mm_a, 11, 3, 6, false));
+
+        // Non-empty `immediate_ready` always drains, then skips once drained.
+        assert!(should_drain_live_counter_writebacks(mm_a, 11, 3, 6, true));
+        assert!(!should_drain_live_counter_writebacks(mm_a, 11, 3, 6, false));
 
         // Distinct `mm_id` in another slot does not evict `mm_a`.
-        assert!(should_drain_live_counter_writebacks(mm_b, 1, 1, 1, 1));
-        assert!(!should_drain_live_counter_writebacks(mm_a, 11, 3, 2, 6));
+        assert!(should_drain_live_counter_writebacks(mm_b, 1, 1, 1, false));
+        assert!(!should_drain_live_counter_writebacks(mm_a, 11, 3, 6, false));
 
         // `u64::MAX` (non-generation backends) always drains.
         assert!(should_drain_live_counter_writebacks(
             mm_a,
             u64::MAX,
             3,
-            2,
-            6
+            6,
+            false,
         ));
         assert!(should_drain_live_counter_writebacks(
             mm_a,
             11,
             u64::MAX,
-            2,
-            6
+            6,
+            false,
         ));
     }
 }
