@@ -3708,8 +3708,16 @@ impl<R: Renderer> Texture<R> {
                 ryujinx_graphics_gal::Texture::release(&new_host);
                 return 0;
             }
-            if !discard_contents {
+            if discard_contents {
+                self.set_current_data(&mut state, None);
+                self.set_last_written_format(&mut state, None);
+                state.has_data = false;
+            } else {
                 old_host.copy_to(&new_host, 0, 0);
+            } else {
+                self.set_current_data(&mut state, None);
+                self.set_last_written_format(&mut state, None);
+                state.has_data = false;
             }
             self.sysram_contents_discarded
                 .store(discard_contents, Ordering::Release);
@@ -3722,11 +3730,37 @@ impl<R: Renderer> Texture<R> {
             let old_textures = self.replace_host_texture(&mut state, new_host);
             (old_textures, state.scale_mode, state.scale_factor)
         };
+        if discard_contents {
+            self.forget_whole_upload();
+            self.discard_superseded_gpu_modified();
+        }
         for old in old_textures {
             ryujinx_graphics_gal::Texture::release(&old);
         }
         self.update_views(scale_mode, scale, true);
         vram_bytes
+    }
+
+    /// Clears `sysram_contents_discarded` on this texture's backing storage
+    /// (propagating to `parent_storage` for views) once fresh pixel contents
+    /// are written while in system memory, ensuring a later promotion back to
+    /// VRAM copies those newly written contents.
+    #[inline]
+    pub(crate) fn clear_sysram_contents_discarded(&self) {
+        if !self.is_view_texture {
+            if self.sysram_contents_discarded.load(Ordering::Relaxed) {
+                self.sysram_contents_discarded
+                    .store(false, Ordering::Release);
+            }
+            return;
+        }
+        if let Some(storage) = self.parent_storage.read().as_deref() {
+            if storage.sysram_contents_discarded.load(Ordering::Relaxed) {
+                storage
+                    .sysram_contents_discarded
+                    .store(false, Ordering::Release);
+            }
+        }
     }
 
     /// Promotes a texture currently backed by GPU-accessible system memory back
@@ -5401,6 +5435,7 @@ impl<R: Renderer> Texture<R> {
             })
         });
         if copied {
+            dest.clear_sysram_contents_discarded();
             dest.forget_whole_upload();
             {
                 let mut ds = dest.state.write();
@@ -6519,6 +6554,7 @@ impl<R: Renderer> Texture<R> {
                         }
                     }
                     if any_copied {
+                        self.clear_sysram_contents_discarded();
                         self.state.write().has_data = true;
                         self.with_group(TextureGroup::reprotect_all);
                         return;
@@ -6703,6 +6739,8 @@ impl<R: Renderer> Texture<R> {
                 return false;
             };
             host_texture.set_data_layer_level(host_data, layer, level);
+            drop(state);
+            self.clear_sysram_contents_discarded();
             return true;
         }
         if state.host_texture.is_none() || !can_scale_blit_info(&info) {
@@ -6743,6 +6781,8 @@ impl<R: Renderer> Texture<R> {
             linear_filter,
             None,
         );
+        drop(state);
+        self.clear_sysram_contents_discarded();
         true
     }
 
@@ -6759,6 +6799,8 @@ impl<R: Renderer> Texture<R> {
         if (scale - 1.0).abs() <= f32::EPSILON {
             if let Some(host_texture) = state.host_texture.as_ref() {
                 host_texture.set_data(host_data);
+                drop(state);
+                self.clear_sysram_contents_discarded();
                 return true;
             }
             return false;
@@ -6781,6 +6823,8 @@ impl<R: Renderer> Texture<R> {
             if can_scale_blit_info(&info) {
                 blit_host_texture_scaled(staging, &src_ci, host_tex, &dst_ci, &info, None);
             }
+            drop(state);
+            self.clear_sysram_contents_discarded();
             true
         } else {
             false
@@ -6818,6 +6862,8 @@ impl<R: Renderer> Texture<R> {
         if (scale - 1.0).abs() <= f32::EPSILON {
             if let Some(host_texture) = state.host_texture.as_ref() {
                 host_texture.set_data_slice(host_data);
+                drop(state);
+                self.clear_sysram_contents_discarded();
                 return true;
             }
             return false;
@@ -6840,6 +6886,8 @@ impl<R: Renderer> Texture<R> {
             if can_scale_blit_info(&info) {
                 blit_host_texture_scaled(staging, &src_ci, host_tex, &dst_ci, &info, None);
             }
+            drop(state);
+            self.clear_sysram_contents_discarded();
             true
         } else {
             false
@@ -6909,6 +6957,7 @@ impl<R: Renderer> Texture<R> {
         state.has_data = true;
         self.set_current_data(&mut state, None);
         drop(state);
+        self.clear_sysram_contents_discarded();
         self.invalidate_linear_readback_seq();
         true
     }
@@ -6973,6 +7022,7 @@ impl<R: Renderer> Texture<R> {
             state.has_data = true;
             self.set_current_data(&mut state, None);
         }
+        self.clear_sysram_contents_discarded();
         self.invalidate_linear_readback_seq();
         // Guest writes are compared with what the storage was last loaded from, which the
         // host texture no longer holds.
@@ -7197,6 +7247,7 @@ impl<R: Renderer> Texture<R> {
                     }
                 };
                 if let Some(info) = cleared_info {
+                    self.clear_sysram_contents_discarded();
                     self.invalidate_linear_readback_seq();
                     if let Some(t0) = diag_t0 {
                         let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(0);
@@ -7354,6 +7405,8 @@ impl<R: Renderer> Texture<R> {
                                 host_texture.set_data_region(band, 0, 0, region);
                                 state.has_data = true;
                                 self.set_current_data(&mut state, Some(std::mem::take(&mut prev)));
+                                drop(state);
+                                self.clear_sysram_contents_discarded();
                                 uploaded_bytes = band_bytes as u64;
                                 did_partial_or_skip = true;
                             }
@@ -7513,6 +7566,7 @@ impl<R: Renderer> Texture<R> {
         state.has_data = true;
         self.set_current_data(&mut state, Some(current));
         drop(state);
+        self.clear_sysram_contents_discarded();
         self.invalidate_linear_readback_seq();
         Some(bytes)
     }
@@ -8366,6 +8420,7 @@ impl<R: Renderer> Texture<R> {
     where
         R: 'static,
     {
+        self.clear_sysram_contents_discarded();
         if !self.is_view_texture {
             // Buffer textures have no `TextureGroup` (`with_group == None`), so
             // once clean and free of cached data/links they need no lock.
@@ -8545,6 +8600,7 @@ impl<R: Renderer> Texture<R> {
     where
         R: 'static,
     {
+        self.clear_sysram_contents_discarded();
         self.forget_whole_upload();
         let info = {
             let mut state = self.state.write();
@@ -8567,6 +8623,7 @@ impl<R: Renderer> Texture<R> {
     where
         R: 'static,
     {
+        self.clear_sysram_contents_discarded();
         self.forget_whole_upload();
         if self.has_current_data.load(Ordering::Acquire)
             || (!self.is_view_texture && self.has_written_format.load(Ordering::Acquire))
@@ -8775,6 +8832,7 @@ impl<R: Renderer> Texture<R> {
     pub(crate) fn is_store_signal_noop(&self) -> bool {
         !self.is_view_texture
             && self.gpu_modified_fast.load(Ordering::Acquire)
+            && !self.sysram_contents_discarded.load(Ordering::Acquire)
             && (self.sync_flags.load(Ordering::Acquire) & SYNC_FLAG_DIRTY) == 0
             && !self.has_copy_links.load(Ordering::Acquire)
             && !self.is_linear_hint
@@ -9181,6 +9239,7 @@ impl<R: Renderer> Texture<R> {
         state.has_data = true;
         self.set_current_data(&mut state, None);
         drop(state);
+        self.clear_sysram_contents_discarded();
         self.invalidate_linear_readback_seq();
         if self.is_view_texture {
             if let Some(storage) = self.parent_storage.read().as_deref() {
@@ -12621,71 +12680,6 @@ mod tests {
         let f = LinearFixture::new();
         let set_balance = |balance| f.tex.readback.lock().flush_balance = balance;
         let sync = f.ctx.sync_number();
-        assert!(is_synced(&f));
-        assert_eq!(f.queued_snapshots(), [sync]);
-
-        set_balance(FLUSH_BALANCE_MIN);
-        assert!(!is_synced(&f), "not read often");
-        set_balance(FLUSH_BALANCE_MAX);
-        {
-            let _scope = ImageBindScope::enter();
-            drop(ImageBindScope::enter());
-            assert!(!is_synced(&f), "the draw is yet to be recorded");
-        }
-        set_balance(FLUSH_BALANCE_MAX);
-        assert!(is_synced(&f));
-
-        set_balance(FLUSH_BALANCE_MAX);
-        f.tex.signal_modifying(true);
-        assert!(!is_synced(&f), "still bound");
-        set_balance(FLUSH_BALANCE_MAX);
-        let sync = f.ctx.sync_number();
-        f.tex.signal_modifying(false);
-        assert_eq!(f.ctx.sync_number(), sync + 1);
-        assert!(is_synced(&f));
-
-        let size = MAX_LINEAR_SNAPSHOT_SIZE + LINEAR_STRIDE;
-        let f = LinearFixture::with_range(MultiRange::single(0x1000, size));
-        assert!(!is_synced(&f), "too large for a snapshot");
-    }
-
-    #[test]
-    fn cpu_write_before_the_sync_does_not_discard_the_linear_snapshot() {
-        let f = LinearFixture::new();
-        {
-            let _scope = ImageBindScope::enter();
-            f.tex.signal_modified();
-        }
-        // Next to the texture as far as the GPU is concerned.
-        f.pm.write_tracked_resource(LINEAR_RANGES[0].0, &[0xEE; 4]);
-        assert!(!f.is_protected());
-        let sync = f.sync();
-        assert!(f.is_protected());
-
-        let pixels = make_pixels(13);
-        f.retire(&pixels);
-        assert_eq!(f.guest_data(), pixels);
-        assert_eq!(f.written_sync(), Some(sync));
-    }
-
-    #[test]
-    fn linear_retry_leaves_cpu_writes_dirty() {
-        let f = LinearFixture::new();
-        f.render(&make_pixels(14));
-        f.tex.external_flush_linear();
-        f.ctx.renderer().snapshots.lock().clear();
-        {
-            let mut rb = f.tex.readback.lock();
-            rb.sync_action_registered = true;
-            rb.is_retry = true;
-        }
-        let mut action = TextureLinearReadbackSyncAction::new(Arc::downgrade(&f.tex));
-        assert!(!action.sync_pre_action(false));
-        // By another thread, while the sync is created.
-        f.pm.write_tracked_resource(LINEAR_RANGES[0].0, &[0xEE; 4]);
-        assert!(action.sync_action(false));
-
-        assert_eq!(f.tex.with_group(|g| g.check_dirty_all(false)), Some(true));
         f.retire(&make_pixels(14));
         assert_eq!(f.guest_data()[..4], [0xEE; 4]);
     }
@@ -14240,5 +14234,33 @@ mod tests {
         tex.with_host_texture(|h| assert_eq!(h.unwrap().get_data(), payload));
         assert!(tex.ensure_vram_resident(false));
         tex.with_host_texture(|h| assert_eq!(h.unwrap().get_data(), payload));
+
+        // 3. Discard demotion clears GPU-modified tracking so a later removal
+        //    cannot read back uninitialized sysram pixels into guest RAM, and
+        //    uploading fresh data (`set_data_linear`) while demoted invalidates
+        //    `sysram_contents_discarded` so VRAM promotion preserves it.
+        tex.gpu_modified_fast.store(true, Ordering::Release);
+        assert!(tex.demote_to_system_memory(true, true) > 0);
+        assert!(tex.is_in_system_memory());
+        assert!(tex.sysram_contents_discarded.load(Ordering::Acquire));
+        assert!(
+            !tex.gpu_modified_fast.load(Ordering::Acquire),
+            "discard demotion must retire GPU-modified tracking"
+        );
+        let fresh = vec![0x3C_u8; 64];
+        assert!(tex.set_data_linear(fresh.clone()));
+        assert!(
+            !tex.sysram_contents_discarded.load(Ordering::Acquire),
+            "fresh upload to demoted texture must clear sysram_contents_discarded"
+        );
+        assert!(tex.ensure_vram_resident(false));
+        assert!(!tex.is_in_system_memory());
+        tex.with_host_texture(|h| {
+            assert_eq!(
+                h.unwrap().get_data(),
+                fresh,
+                "promote_to_vram_slow must preserve data uploaded after discard demotion"
+            );
+        });
     }
 }

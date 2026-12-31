@@ -1465,10 +1465,11 @@ mod tests {
         rt.invoke(|_| {});
         let entries = log.lock().expect("drop log");
         assert_eq!(entries.len(), 6, "all 6 backend resources dropped");
-        for (kind, tid) in entries.iter() {
+        for &(kind, tid) in entries.iter() {
             assert_eq!(
-                *tid, render_tid,
-                "{kind} must drop on the render thread, not the caller thread"
+                (kind, tid),
+                (kind, render_tid),
+                "backend resource must drop on the render thread, not the caller thread"
             );
         }
     }

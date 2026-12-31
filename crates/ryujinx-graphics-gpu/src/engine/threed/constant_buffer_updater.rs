@@ -1309,28 +1309,28 @@ impl ConstantBufferUpdater {
     /// skipping stores on full-chunk matches.
     ///
     /// # Safety
-    /// The CPU must support AVX2, `ptr_addr` must be 4-byte aligned, and
-    /// `[ptr_addr, ptr_addr + data.len() * 4)` must lie inside a live
-    /// single-page slice of the linear DRAM backing view.
+    /// The CPU must support AVX2, and `dst.len() >= data.len()`.
     #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
     #[target_feature(enable = "avx2")]
     #[allow(clippy::cast_ptr_alignment)]
-    unsafe fn compare_and_store_words_le_avx2(ptr_addr: usize, data: &[i32]) -> bool {
+    unsafe fn compare_and_store_words_le_avx2(
+        dst: &[std::sync::atomic::AtomicU32],
+        data: &[i32],
+    ) -> bool {
         use std::arch::x86_64::{
             __m256i, _mm256_cmpeq_epi32, _mm256_loadu_si256, _mm256_movemask_epi8,
             _mm256_storeu_si256,
         };
 
-        let len = data.len();
-        let mut cur_ptr = ptr_addr;
+        let len = data.len().min(dst.len());
         let mut idx = 0usize;
         let mut changed = false;
 
         while idx + 8 <= len {
-            // SAFETY: Caller verified AVX2 and single-page bounds for `len * 4` bytes;
-            // `idx + 8 <= len` keeps both 32-byte unaligned pointer ops strictly in bounds.
+            // SAFETY: Caller verified AVX2 and `dst.len() >= len`; `idx + 8 <= len`
+            // keeps both 32-byte unaligned pointer ops strictly in bounds.
             unsafe {
-                let dst_ptr = cur_ptr as *mut __m256i;
+                let dst_ptr = dst.as_ptr().add(idx).cast::<__m256i>().cast_mut();
                 let src_ptr = data.as_ptr().add(idx).cast::<__m256i>();
                 let cur_v = _mm256_loadu_si256(dst_ptr);
                 let want_v = _mm256_loadu_si256(src_ptr);
@@ -1340,32 +1340,31 @@ impl ConstantBufferUpdater {
                     changed = true;
                 }
             }
-            cur_ptr += 32;
             idx += 8;
         }
 
-        let rem = &data[idx..];
+        let rem = &data[idx..len];
+        let rem_dst = &dst[idx..len];
         if !rem.is_empty() {
-            let rest = if cur_ptr.trailing_zeros() >= 3 {
-                rem
+            let (rest_dst, rest) = if (rem_dst.as_ptr() as usize).trailing_zeros() >= 3 {
+                (rem_dst, rem)
             } else {
-                // SAFETY: `cur_ptr` is 4-byte aligned and within bounds.
-                let slot = unsafe { &*(cur_ptr as *const std::sync::atomic::AtomicU32) };
+                let slot = &rem_dst[0];
                 let want = rem[0] as u32;
                 if slot.load(std::sync::atomic::Ordering::Relaxed) != want {
                     slot.store(want, std::sync::atomic::Ordering::Relaxed);
                     changed = true;
                 }
-                cur_ptr += 4;
-                &rem[1..]
+                (&rem_dst[1..], &rem[1..])
             };
             let pairs = rest.len() / 2;
             if pairs != 0 {
                 let (pair_src, tail_src) = rest.split_at(pairs * 2);
-                // SAFETY: `cur_ptr` is 8-byte aligned and `pairs * 8` bytes lie in bounds.
+                // SAFETY: `rest_dst.as_ptr()` is 8-byte aligned and `pairs * 2`
+                // `AtomicU32` elements (`pairs * 8` bytes) lie inside `rest_dst`.
                 let dst64 = unsafe {
                     std::slice::from_raw_parts(
-                        cur_ptr as *const std::sync::atomic::AtomicU64,
+                        rest_dst.as_ptr().cast::<std::sync::atomic::AtomicU64>(),
                         pairs,
                     )
                 };
@@ -1377,9 +1376,7 @@ impl ConstantBufferUpdater {
                     }
                 }
                 if let Some(&last) = tail_src.first() {
-                    let tail_ptr = cur_ptr + pairs * 8;
-                    // SAFETY: `tail_ptr` is 4-byte aligned and within bounds.
-                    let slot = unsafe { &*(tail_ptr as *const std::sync::atomic::AtomicU32) };
+                    let slot = &rest_dst[pairs * 2];
                     let want = last as u32;
                     if slot.load(std::sync::atomic::Ordering::Relaxed) != want {
                         slot.store(want, std::sync::atomic::Ordering::Relaxed);
@@ -1387,8 +1384,7 @@ impl ConstantBufferUpdater {
                     }
                 }
             } else if let Some(&last) = rest.first() {
-                // SAFETY: `cur_ptr` is 4-byte aligned and within bounds.
-                let slot = unsafe { &*(cur_ptr as *const std::sync::atomic::AtomicU32) };
+                let slot = &rest_dst[0];
                 let want = last as u32;
                 if slot.load(std::sync::atomic::Ordering::Relaxed) != want {
                     slot.store(want, std::sync::atomic::Ordering::Relaxed);
@@ -1399,25 +1395,20 @@ impl ConstantBufferUpdater {
         changed
     }
 
-    /// Compares `data` against 4-byte-aligned linear-DRAM backing memory at
-    /// `ptr_addr` using AVX2 for `len >= 8` (32+ bytes) on x86-64 or relaxed
+    /// Compares `data` against 4-byte-aligned linear-DRAM backing memory in
+    /// `dst` using AVX2 for `len >= 8` (32+ bytes) on x86-64 or relaxed
     /// atomics (64-bit aligned pairs on little-endian when `data.len() >= 2`),
     /// skipping stores on match and returning whether any word changed.
-    ///
-    /// # Safety
-    /// Caller must ensure `ptr_addr` is 4-byte aligned and
-    /// `[ptr_addr, ptr_addr + data.len() * 4)` lies inside a live single-page
-    /// slice of the linear DRAM backing view.
     #[inline(always)]
-    #[allow(clippy::inline_always)]
-    unsafe fn compare_and_store_words_le(ptr_addr: usize, data: &[i32]) -> bool {
-        let len = data.len();
+    #[allow(clippy::inline_always, clippy::cast_ptr_alignment)]
+    fn compare_and_store_words_le(dst: &[std::sync::atomic::AtomicU32], data: &[i32]) -> bool {
+        debug_assert_eq!(dst.len(), data.len());
+        let len = data.len().min(dst.len());
         if len == 0 {
             return false;
         }
         if len == 1 {
-            // SAFETY: `ptr_addr` is 4-byte aligned and covers 4 bytes.
-            let slot = unsafe { &*(ptr_addr as *const std::sync::atomic::AtomicU32) };
+            let slot = &dst[0];
             let want = (data[0] as u32).to_le();
             if slot.load(std::sync::atomic::Ordering::Relaxed) == want {
                 return false;
@@ -1427,35 +1418,31 @@ impl ConstantBufferUpdater {
         }
         #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
         if len >= 8 && has_avx2() {
-            // SAFETY: `has_avx2()` verified AVX2 support; caller guarantees
-            // 4-byte alignment and single-page bounds for `len * 4` bytes.
-            return unsafe { Self::compare_and_store_words_le_avx2(ptr_addr, data) };
+            // SAFETY: `has_avx2()` verified AVX2 support and `dst.len() >= len`.
+            return unsafe { Self::compare_and_store_words_le_avx2(&dst[..len], &data[..len]) };
         }
         #[cfg(target_endian = "little")]
         if len >= 2 {
-            let mut cur_ptr = ptr_addr;
             let mut changed = false;
-            let rest = if cur_ptr.trailing_zeros() >= 3 {
-                data
+            let (rest_dst, rest) = if (dst.as_ptr() as usize).trailing_zeros() >= 3 {
+                (&dst[..len], &data[..len])
             } else {
-                // SAFETY: `cur_ptr` is 4-byte aligned and within bounds.
-                let slot = unsafe { &*(cur_ptr as *const std::sync::atomic::AtomicU32) };
+                let slot = &dst[0];
                 let want = data[0] as u32;
                 if slot.load(std::sync::atomic::Ordering::Relaxed) != want {
                     slot.store(want, std::sync::atomic::Ordering::Relaxed);
                     changed = true;
                 }
-                cur_ptr += 4;
-                &data[1..]
+                (&dst[1..len], &data[1..len])
             };
             let pairs = rest.len() / 2;
             if pairs != 0 {
                 let (pair_src, tail_src) = rest.split_at(pairs * 2);
-                // SAFETY: `cur_ptr` is 8-byte aligned and `pairs * 8` bytes lie
-                // inside the caller-validated backing slice.
+                // SAFETY: `rest_dst.as_ptr()` is 8-byte aligned and `pairs * 2`
+                // `AtomicU32` elements (`pairs * 8` bytes) lie inside `rest_dst`.
                 let dst64 = unsafe {
                     std::slice::from_raw_parts(
-                        cur_ptr as *const std::sync::atomic::AtomicU64,
+                        rest_dst.as_ptr().cast::<std::sync::atomic::AtomicU64>(),
                         pairs,
                     )
                 };
@@ -1467,9 +1454,7 @@ impl ConstantBufferUpdater {
                     }
                 }
                 if let Some(&last) = tail_src.first() {
-                    let tail_ptr = cur_ptr + pairs * 8;
-                    // SAFETY: `tail_ptr` is 4-byte aligned and within bounds.
-                    let slot = unsafe { &*(tail_ptr as *const std::sync::atomic::AtomicU32) };
+                    let slot = &rest_dst[pairs * 2];
                     let want = last as u32;
                     if slot.load(std::sync::atomic::Ordering::Relaxed) != want {
                         slot.store(want, std::sync::atomic::Ordering::Relaxed);
@@ -1479,8 +1464,7 @@ impl ConstantBufferUpdater {
                 return changed;
             }
             if let Some(&last) = rest.first() {
-                // SAFETY: `cur_ptr` is 4-byte aligned and within bounds.
-                let slot = unsafe { &*(cur_ptr as *const std::sync::atomic::AtomicU32) };
+                let slot = &rest_dst[0];
                 let want = last as u32;
                 if slot.load(std::sync::atomic::Ordering::Relaxed) != want {
                     slot.store(want, std::sync::atomic::Ordering::Relaxed);
@@ -1489,12 +1473,8 @@ impl ConstantBufferUpdater {
             }
             return changed;
         }
-        // SAFETY: Same alignment and page bounds (`off + len * 4 <= 0x1000`).
-        let dst = unsafe {
-            std::slice::from_raw_parts(ptr_addr as *const std::sync::atomic::AtomicU32, len)
-        };
         let mut any = false;
-        for (slot, &w) in dst.iter().zip(data) {
+        for (slot, &w) in dst[..len].iter().zip(&data[..len]) {
             let want = (w as u32).to_le();
             if slot.load(std::sync::atomic::Ordering::Relaxed) != want {
                 slot.store(want, std::sync::atomic::Ordering::Relaxed);
@@ -1601,11 +1581,14 @@ impl ConstantBufferUpdater {
         let sample = diag && self.diag_local.next_is_sample();
         let t_write = sample.then(std::time::Instant::now);
         let off = (address & 0xFFF) as usize;
-        let ptr_addr = host_page_ptr + off;
+        let word_off = off >> 2;
         // SAFETY: `host_page_ptr` was validated 4-byte aligned with a full
         // 4 KiB page inside the linear DRAM backing view, `off` is 4-byte
-        // aligned, and `off + len * 4 <= 0x1000`.
-        let changed = unsafe { Self::compare_and_store_words_le(ptr_addr, data) };
+        // aligned, and `word_off + len <= 0x400`.
+        let page = unsafe {
+            std::slice::from_raw_parts(host_page_ptr as *const std::sync::atomic::AtomicU32, 0x400)
+        };
+        let changed = Self::compare_and_store_words_le(&page[word_off..word_off + len], data);
         if let Some(t) = t_write {
             ubo_diag::record_write_ns_sampled(
                 u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -1744,35 +1727,48 @@ impl ConstantBufferUpdater {
         if !page_no_mod && buffer_cache.is_range_modified(pa, byte_len_u64) {
             return None;
         }
-        let ptr_addr = if cached_host_page_ptr == 0 {
+        let dst = if cached_host_page_ptr == 0 {
             let mm_id = memory_manager.id();
             if *backing_mm_id != mm_id {
                 *backing_mm_id = mm_id;
                 *backing_host = memory_manager.physical().backing_host_info();
             }
             let (base, backing_size) = (*backing_host)?;
-            if base == 0 {
+            if base == 0 || (base & 3) != 0 {
                 return None;
             }
             let backing_pa = memory_manager.physical().translate_to_backing_pa(pa)?;
             let offset = usize::try_from(backing_pa).ok()?;
-            if offset.checked_add(byte_len)? > backing_size {
+            if (offset & 3) != 0 || offset.checked_add(byte_len)? > backing_size {
                 return None;
             }
-            let addr = base.checked_add(offset)?;
-            if (addr & 3) != 0 {
-                return None;
-            }
-            addr
+            let word_off = offset >> 2;
+            // SAFETY: `base` is 4-byte aligned and covers `backing_size` bytes
+            // inside the mapped unprotected linear DRAM backing view alive for
+            // the lifetime of `memory_manager`. Concurrent guest CPU accesses
+            // use relaxed atomics on the same DRAM backing.
+            let backing = unsafe {
+                std::slice::from_raw_parts(
+                    base as *const std::sync::atomic::AtomicU32,
+                    backing_size >> 2,
+                )
+            };
+            &backing[word_off..word_off + words.len()]
         } else {
-            cached_host_page_ptr + ((pa & 0xFFF) as usize)
+            let word_off = ((pa & 0xFFF) as usize) >> 2;
+            // SAFETY: `cached_host_page_ptr` was validated 4-byte aligned with a
+            // full 4 KiB page inside the mapped unprotected linear DRAM backing
+            // view alive for the lifetime of `memory_manager`. Concurrent guest
+            // CPU accesses use relaxed atomics on the same DRAM backing.
+            let page = unsafe {
+                std::slice::from_raw_parts(
+                    cached_host_page_ptr as *const std::sync::atomic::AtomicU32,
+                    0x400,
+                )
+            };
+            &page[word_off..word_off + words.len()]
         };
-        // SAFETY: `ptr_addr` is 4-byte aligned, `[ptr_addr .. ptr_addr + byte_len)`
-        // lies inside the mapped unprotected linear DRAM backing view alive for
-        // the lifetime of `memory_manager`, and `[pa .. pa + byte_len)` stays
-        // within a single 4 KiB page. Concurrent guest CPU accesses use relaxed
-        // atomics on the same DRAM backing.
-        let changed = unsafe { Self::compare_and_store_words_le(ptr_addr, words) };
+        let changed = Self::compare_and_store_words_le(dst, words);
         if let Some(t) = t_write {
             ubo_diag::record_write_ns_sampled(
                 u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),

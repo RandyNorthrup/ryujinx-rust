@@ -12794,48 +12794,17 @@ impl Buffer {
                 };
                 let buf_addr = self.address;
                 let buf_size = self.size();
-                let buf_end = buf_addr.saturating_add(buf_size);
-                // When a guest read hits an ALREADY-COMPLETED modified range on
-                // a 4 KiB page that also holds a newer in-flight sibling, drain
-                // ONLY the completed hit span with zero GPU wait (keeping the
-                // newer sibling range intact and protected so future accesses
-                // to it still trap). Waiting faults coalesce the 4 KiB page in
-                // one wait instead of splitting into multiple waits.
-                let earlier_hit_span = guest_access
-                    .filter(|access| !access.write && !beside_gpu_data)
-                    .and_then(|access| {
-                        let hit_start = access.address.max(buf_addr);
-                        let hit_end = access
-                            .address
-                            .saturating_add(access.size.max(1))
-                            .min(buf_end);
-                        if hit_start >= hit_end {
-                            return None;
-                        }
-                        let probe_start = aligned_addr.max(buf_addr);
-                        let probe_end = aligned_addr.saturating_add(aligned_size).min(buf_end);
-                        if probe_start >= probe_end {
-                            return None;
-                        }
-                        let completed_sync = renderer.get_current_sync();
-                        match ranges.probe_subpage_state(
-                            probe_start,
-                            probe_end - probe_start,
-                            hit_start,
-                            hit_end,
-                            completed_sync,
-                        ) {
-                            SubPageRangeState::HitCompletedOnDirtyPage => {
-                                Some((hit_start, hit_end - hit_start))
-                            }
-                            _ => None,
-                        }
-                    });
-                let (flush_addr, flush_size) =
-                    earlier_hit_span.unwrap_or((aligned_addr, aligned_size));
+                // Normal page-fault path (`MemoryTracking::virtual_memory_event`
+                // lifts protection for the entire 4 KiB page once this callback
+                // returns): flush the full page-aligned span so any sibling
+                // modified ranges on the same page are flushed before protection
+                // is lifted. Exact-range zero-wait draining for
+                // `HitCompletedOnDirtyPage` runs exclusively in
+                // `subpage_drain_hit_read_unlocked`, which keeps `PROT_NONE`
+                // armed on the page.
                 let (removed_spans, has_newer) = ranges.wait_for_and_flush_ranges_coalesced(
-                    flush_addr,
-                    flush_size,
+                    aligned_addr,
+                    aligned_size,
                     coalesce_bytes,
                     current_sync,
                     &|sync| {
@@ -12860,10 +12829,6 @@ impl Buffer {
                         // the renderer cannot tell.
                         let completed_sync = renderer.get_current_sync();
                         if completed_sync != 0 && completed_sync.wrapping_sub(sync) as i64 >= 0 {
-                            if diag && earlier_hit_span.is_some() {
-                                EXT_FLUSH_HIT_COMPLETED_ON_DIRTY_PAGE
-                                    .fetch_add(1, Ordering::Relaxed);
-                            }
                             return;
                         }
                         let cause = if let Some(access) = guest_access {
