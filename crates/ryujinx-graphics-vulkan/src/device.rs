@@ -382,8 +382,13 @@ fn force_no_astc() -> bool {
 
 /// Returns `Some(32)` when `VK_EXT_subgroup_size_control` (or Vulkan 1.3 core)
 /// supports pinning compute shaders to Maxwell's 32-lane warp size with at least
-/// 1024 invocations per workgroup, even if the device's default graphics
-/// `subgroup_size` is 16 (e.g. Intel Xe).
+/// 1024 invocations per workgroup.
+///
+/// Skips forcing 32-lane compute subgroups on Intel's Windows Vulkan compiler
+/// (`igc64.dll`, `slow_compiler == true`) when the device's default `subgroup_size`
+/// is not already 32 (e.g. Intel Iris Xe SIMD16), because forcing SIMD32 triggers
+/// `STATUS_HEAP_CORRUPTION` (`0xC0000374`) inside `igc64.dll` on complex Switch 2
+/// compute shaders (e.g. Donkey Kong Bananza).
 #[inline]
 const fn select_compute_required_subgroup_size(
     ssc_feature_avail: bool,
@@ -391,7 +396,12 @@ const fn select_compute_required_subgroup_size(
     ssc_max_size: u32,
     ssc_req_stages: vk::ShaderStageFlags,
     ssc_max_wg_subgroups: u32,
+    subgroup_size: u32,
+    slow_compiler: bool,
 ) -> Option<u32> {
+    if slow_compiler && subgroup_size != 32 {
+        return None;
+    }
     let supports_compute = (ssc_req_stages.as_raw() & vk::ShaderStageFlags::COMPUTE.as_raw()) != 0;
     if ssc_feature_avail
         && ssc_min_size <= 32
@@ -2623,15 +2633,16 @@ impl VulkanDevice {
         };
         // Pin compute subgroup size to 32 whenever `VK_EXT_subgroup_size_control`
         // (or Vulkan 1.3 core) supports 32-lane compute subgroups with at least
-        // 1024 invocations/workgroup, even if the device's default `subgroup_size`
-        // (kept accurate in `caps.shader_subgroup_size` for graphics stages) is 16
-        // (e.g. Intel Xe).
+        // 1024 invocations/workgroup, except on Intel Windows `igc64.dll` where
+        // forcing SIMD32 on a native SIMD16 device corrupts the driver heap.
         let compute_required_subgroup_size = select_compute_required_subgroup_size(
             ssc_feature_avail,
             ssc_min_size,
             ssc_max_size,
             ssc_req_stages,
             ssc_max_wg_subgroups,
+            subgroup_size,
+            slow_compiler,
         );
         let subgroup_size_ctrl_supported = compute_required_subgroup_size.is_some();
         let compute_full_subgroups_supported =
@@ -16842,26 +16853,91 @@ mod tests {
         use super::select_compute_required_subgroup_size;
         use ash::vk;
 
-        // Pure unit checks covering Intel Xe (default graphics `subgroup_size == 16`,
-        // `min_subgroup_size == 8`, `max_subgroup_size == 32`) as well as boundary cases.
+        // Pure unit checks covering Intel Xe (Mesa ANV Linux `slow_compiler=false`
+        // pins 32; Intel Windows `igc64.dll` `slow_compiler=true` with native
+        // `subgroup_size=16` skips 32 to avoid heap corruption) and boundary cases.
         assert_eq!(
-            select_compute_required_subgroup_size(true, 8, 32, vk::ShaderStageFlags::COMPUTE, 32),
+            select_compute_required_subgroup_size(
+                true,
+                8,
+                32,
+                vk::ShaderStageFlags::COMPUTE,
+                32,
+                16,
+                false,
+            ),
             Some(32)
         );
         assert_eq!(
-            select_compute_required_subgroup_size(true, 8, 32, vk::ShaderStageFlags::COMPUTE, 31),
+            select_compute_required_subgroup_size(
+                true,
+                8,
+                32,
+                vk::ShaderStageFlags::COMPUTE,
+                32,
+                16,
+                true,
+            ),
             None
         );
         assert_eq!(
-            select_compute_required_subgroup_size(true, 8, 16, vk::ShaderStageFlags::COMPUTE, 64),
+            select_compute_required_subgroup_size(
+                true,
+                8,
+                32,
+                vk::ShaderStageFlags::COMPUTE,
+                32,
+                32,
+                true,
+            ),
+            Some(32)
+        );
+        assert_eq!(
+            select_compute_required_subgroup_size(
+                true,
+                8,
+                32,
+                vk::ShaderStageFlags::COMPUTE,
+                31,
+                32,
+                false,
+            ),
             None
         );
         assert_eq!(
-            select_compute_required_subgroup_size(true, 8, 32, vk::ShaderStageFlags::FRAGMENT, 64),
+            select_compute_required_subgroup_size(
+                true,
+                8,
+                16,
+                vk::ShaderStageFlags::COMPUTE,
+                64,
+                16,
+                false,
+            ),
             None
         );
         assert_eq!(
-            select_compute_required_subgroup_size(false, 8, 32, vk::ShaderStageFlags::COMPUTE, 64),
+            select_compute_required_subgroup_size(
+                true,
+                8,
+                32,
+                vk::ShaderStageFlags::FRAGMENT,
+                64,
+                32,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            select_compute_required_subgroup_size(
+                false,
+                8,
+                32,
+                vk::ShaderStageFlags::COMPUTE,
+                64,
+                32,
+                false,
+            ),
             None
         );
 

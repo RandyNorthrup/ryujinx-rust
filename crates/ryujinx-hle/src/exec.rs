@@ -7868,24 +7868,17 @@ fn service_threaded_svc(
                 let address = mask_addr(ctx.get_x(0));
                 let sig_type = (ctx.get_x(1) & 0xFFFF_FFFF) as u32;
                 let expected = (ctx.get_x(2) & 0xFFFF_FFFF) as u32;
-                match try_fast_signal_to_address(
+                if let FastSignalOutcome::Handled(code) = try_fast_signal_to_address(
                     &shared.memory_view,
                     &shared.arbiter_bucket_counts,
                     address,
                     sig_type,
                     expected,
                 ) {
-                    FastSignalOutcome::Handled(code) => {
-                        ctx.set_x(0, code);
-                        zero_a32_tail_regs(ctx, shared.is_64bit, 1);
-                        record_fast_svc();
-                        return;
-                    }
-                    FastSignalOutcome::Fallthrough(next_sig_type) => {
-                        if next_sig_type != sig_type {
-                            ctx.set_x(1, u64::from(next_sig_type));
-                        }
-                    }
+                    ctx.set_x(0, code);
+                    zero_a32_tail_regs(ctx, shared.is_64bit, 1);
+                    record_fast_svc();
+                    return;
                 }
             }
             ryujinx_kernel::kernel::svc::SIGNAL_PROCESS_WIDE_KEY
@@ -10376,21 +10369,26 @@ fn acquire_occupied_core_slot(
     acquired
 }
 
-/// Outcome of the lock-free `svcSignalToAddress` (`0x35`) idle fast path.
+/// Outcome of the lock-free `svcSignalToAddress` (`0x35`) fast path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FastSignalOutcome {
     /// Handled lock-free with Horizon result `code` (write to `X0` and return).
     Handled(u64),
-    /// Contended or unmapped: fall through to [`SyncTable::arbiter_signal`]
-    /// using the returned `sig_type` (`0` if an idle CAS already succeeded
-    /// while a waiter arrived concurrently).
-    Fallthrough(u32),
+    /// Fall through to [`SyncTable::arbiter_signal`] under the `SyncShard`
+    /// mutex without modifying guest memory or guest registers.
+    Fallthrough,
 }
 
-/// Lock-free Dekker-safe idle fast path for `svcSignalToAddress` (`0x35`):
-/// handles `Signal` (`0`), `SignalAndIncrementIfEqual` (`1`), and idle
-/// `SignalAndModifyByWaitingCountIfEqual` (`2`, where `waiting == 0` gives
-/// addend `+1`) without acquiring any `SyncShard` or `KernelContext`.
+/// Lock-free Dekker-safe fast path for `svcSignalToAddress` (`0x35`):
+/// - `Signal` (`0`): returns `Handled(0)` when `arbiter_bucket_counts[bucket]`
+///   stays zero across a full `SeqCst` Dekker fence.
+/// - `SignalAndIncrementIfEqual` (`1`) and `SignalAndModifyByWaitingCountIfEqual`
+///   (`2`): only performs a read-only mismatch rejection (`Handled(INVALID_STATE)`),
+///   which is linearizable at the atomic load without mutating `*address`. Any
+///   matching `*address == expected` MUST fall through to `SyncTable::arbiter_signal`
+///   so the guest memory update and waiter dequeue happen atomically under the
+///   `SyncShard` lock (avoiding `nn::os::LightEvent` phantom extra wakeups and
+///   stranded waiters when a waiter arrives concurrently).
 fn try_fast_signal_to_address(
     memory_view: &ryujinx_cpu::GuestMemoryView,
     arbiter_bucket_counts: &[AtomicU32; ARBITER_BUCKETS],
@@ -10399,7 +10397,7 @@ fn try_fast_signal_to_address(
     expected: u32,
 ) -> FastSignalOutcome {
     if address % 4 != 0 {
-        return FastSignalOutcome::Fallthrough(sig_type);
+        return FastSignalOutcome::Fallthrough;
     }
     let bucket = ryujinx_kernel::threading::address_arbiter::arbiter_bucket_index(address);
     match sig_type {
@@ -10415,49 +10413,29 @@ fn try_fast_signal_to_address(
                     return FastSignalOutcome::Handled(0);
                 }
             }
-            FastSignalOutcome::Fallthrough(0)
+            FastSignalOutcome::Fallthrough
         }
         1 | 2 => {
-            // `SignalAndIncrementIfEqual` (`1`) and idle
-            // `SignalAndModifyByWaitingCountIfEqual` (`2`, where `waiting == 0`
-            // has addend `+1`): Dekker-safe lock-free CAS when no waiters are
-            // registered on `bucket`. When `bucket != 0`, fall directly into
-            // `SyncTable::arbiter_signal` without a wasted speculative guest
-            // CAS (and so `sig_type == 2` computes the exact waiting-count
-            // addend under the shard lock).
-            if arbiter_bucket_counts[bucket].load(Ordering::Relaxed) == 0 {
-                match memory_view.atomic_compare_exchange_u32(
-                    address,
-                    expected,
-                    expected.wrapping_add(1),
-                ) {
-                    Some(Ok(_)) => {
-                        // Pairs with `arbiter_wait`'s
-                        // `fetch_add(SeqCst) + fence(SeqCst)` before reading
-                        // `*address`.
-                        std::sync::atomic::fence(Ordering::SeqCst);
-                        if arbiter_bucket_counts[bucket].load(Ordering::SeqCst) == 0 {
-                            return FastSignalOutcome::Handled(0);
-                        }
-                        // A waiter arrived concurrently; the `+1` increment
-                        // already succeeded, so fall through to `SyncTable` as
-                        // `Signal` (`0`).
-                        return FastSignalOutcome::Fallthrough(0);
-                    }
-                    Some(Err(_)) => {
-                        let code = u64::from(u32::from_ne_bytes(
-                            ryujinx_horizon_common::kernel_result::INVALID_STATE
-                                .error_code()
-                                .to_ne_bytes(),
-                        ));
-                        return FastSignalOutcome::Handled(code);
-                    }
-                    None => {}
-                }
+            // Linearizable read-only mismatch fast path: if `*address != expected`
+            // right now, `SignalAndIncrementIfEqual` /
+            // `SignalAndModifyByWaitingCountIfEqual` can return `INVALID_STATE`
+            // without touching guest memory or acquiring `SyncShard`. When
+            // `*address == expected`, fall through to `SyncTable::arbiter_signal`
+            // so the memory update and waiter wakeup are strictly atomic.
+            if memory_view
+                .atomic_load_u32(address)
+                .is_some_and(|cur| cur != expected)
+            {
+                let code = u64::from(u32::from_ne_bytes(
+                    ryujinx_horizon_common::kernel_result::INVALID_STATE
+                        .error_code()
+                        .to_ne_bytes(),
+                ));
+                return FastSignalOutcome::Handled(code);
             }
-            FastSignalOutcome::Fallthrough(sig_type)
+            FastSignalOutcome::Fallthrough
         }
-        _ => FastSignalOutcome::Fallthrough(sig_type),
+        _ => FastSignalOutcome::Fallthrough,
     }
 }
 
@@ -13420,11 +13398,11 @@ mod tests {
         assert_eq!(act.park_state.load(Ordering::SeqCst), PARK_WAKING);
     }
 
-    /// Lock-free idle fast path for `svcSignalToAddress` (`sig_type == 2`,
-    /// `SignalAndModifyByWaitingCountIfEqual`): increments by `+1` when
-    /// `bucket == 0` and `*addr == expected`, returns `INVALID_STATE` on value
-    /// mismatch without locking, and falls through unchanged (`Fallthrough(2)`)
-    /// when waiters exist on `bucket`.
+    /// Lock-free fast path for `svcSignalToAddress` (`sig_type == 1 | 2`):
+    /// returns `INVALID_STATE` on value mismatch without mutating guest memory
+    /// or locking, and ALWAYS falls through without mutating guest memory when
+    /// `*addr == expected` (even when `bucket == 0`) so `SyncTable::arbiter_signal`
+    /// atomically updates `*addr` and dequeues waiters under the shard lock.
     #[test]
     fn signal_to_address_sig_type_2_lock_free_idle_fast_path() {
         use super::{ARBITER_BUCKETS, FastSignalOutcome, try_fast_signal_to_address};
@@ -13446,36 +13424,42 @@ mod tests {
                 .to_ne_bytes(),
         ));
 
-        // 1. Idle (`bucket == 0`) with matching value: CAS `5 -> 6`, `Handled(0)`.
-        assert!(view.atomic_store_u32(addr, 5));
+        // 1. Matching value (`bucket == 0`): must fall through WITHOUT
+        //    speculatively mutating guest memory for both `sig_type == 1` and `2`.
+        assert!(view.atomic_store_u32(addr, 1));
+        for sig_type in [1u32, 2u32] {
+            assert_eq!(
+                try_fast_signal_to_address(&view, &buckets, addr, sig_type, 1),
+                FastSignalOutcome::Fallthrough
+            );
+            assert_eq!(view.atomic_load_u32(addr), Some(1));
+        }
+
+        // 2. Mismatched value (`bucket == 0` or `!= 0`): `Handled(INVALID_STATE)`, untouched.
+        for sig_type in [1u32, 2u32] {
+            assert_eq!(
+                try_fast_signal_to_address(&view, &buckets, addr, sig_type, 5),
+                FastSignalOutcome::Handled(invalid_state)
+            );
+            assert_eq!(view.atomic_load_u32(addr), Some(1));
+        }
+
+        // 3. `sig_type == 0` (`Signal`): `Handled(0)` when idle, `Fallthrough` when contended.
         assert_eq!(
-            try_fast_signal_to_address(&view, &buckets, addr, 2, 5),
+            try_fast_signal_to_address(&view, &buckets, addr, 0, 0),
             FastSignalOutcome::Handled(0)
         );
-        assert_eq!(view.atomic_load_u32(addr), Some(6));
-
-        // 2. Idle (`bucket == 0`) with mismatched value: `Handled(INVALID_STATE)`, untouched.
-        assert_eq!(
-            try_fast_signal_to_address(&view, &buckets, addr, 2, 5),
-            FastSignalOutcome::Handled(invalid_state)
-        );
-        assert_eq!(view.atomic_load_u32(addr), Some(6));
-
-        // 3. Contended (`bucket != 0`): falls through as `sig_type == 2` without
-        // mutating guest memory so `SyncTable::arbiter_signal` applies the
-        // exact waiting-count addend under the shard lock.
         buckets[bucket].store(1, Ordering::SeqCst);
         assert_eq!(
-            try_fast_signal_to_address(&view, &buckets, addr, 2, 6),
-            FastSignalOutcome::Fallthrough(2)
+            try_fast_signal_to_address(&view, &buckets, addr, 0, 0),
+            FastSignalOutcome::Fallthrough
         );
-        assert_eq!(view.atomic_load_u32(addr), Some(6));
 
         // 4. Unaligned address falls through unchanged for `INVALID_ADDRESS`.
         buckets[bucket].store(0, Ordering::SeqCst);
         assert_eq!(
-            try_fast_signal_to_address(&view, &buckets, addr + 2, 2, 6),
-            FastSignalOutcome::Fallthrough(2)
+            try_fast_signal_to_address(&view, &buckets, addr + 2, 2, 1),
+            FastSignalOutcome::Fallthrough
         );
     }
 

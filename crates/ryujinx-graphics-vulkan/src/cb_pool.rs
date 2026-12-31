@@ -74,13 +74,9 @@ const MAX_CARRIED_MIRROR_BYTES: usize = 65_536;
 /// carried mirror had to be drained early for a canonical-buffer consumer.
 const MAX_MIRROR_BACKOFF_SHIFT: u32 = 6;
 
-/// A strict sync landing on an open render pass is deferred to the end of that
-/// pass while the GPU still has this many submissions to work through.
+/// A readback-bearing strict sync landing on an open render pass is deferred
+/// only while the GPU still has this many submissions to work through.
 const STRICT_DEFER_MIN_IN_FLIGHT: usize = 2;
-
-/// Command buffers below this size are cheaper to extend than to submit, so one
-/// in-flight submission is already enough to defer a strict sync.
-const STRICT_DEFER_SMALL_CB: u32 = 64;
 
 /// Commands that may follow a deferred strict sync before it is submitted even if
 /// that splits the open render pass.
@@ -11019,13 +11015,10 @@ impl CommandRecorder {
         if !in_pass && device.waiting_sync_threads_fast() > 0 {
             return false;
         }
-        let small = cmd_count < STRICT_DEFER_SMALL_CB;
-        let can_defer = if in_pass {
-            in_flight >= STRICT_DEFER_MIN_IN_FLIGHT || (in_flight > 0 && small)
-        } else {
-            in_flight >= 1
-        };
-        if !can_defer {
+        // Any non-readback strict sync on a non-idle GPU with at least one
+        // in-flight submission stays deferred (both inside and outside a render
+        // pass) until overdue, GPU idle, or a guest thread waits on it.
+        if in_flight < 1 {
             return false;
         }
         if let Some(sync) = self
@@ -11124,8 +11117,7 @@ impl CommandRecorder {
                     return;
                 }
                 if sync.allow_mid_pass_split {
-                    if self.active_render_pass.is_none()
-                        && device.waiting_sync_threads_fast() == 0
+                    if device.waiting_sync_threads_fast() == 0
                         && !self.gpu_is_idle(device)
                         && self.active_slot.is_some_and(|idx| {
                             !sync.is_overdue(self.slots[idx].cmd_count, sync.since.elapsed())
@@ -11287,10 +11279,18 @@ impl CommandRecorder {
             self.clear_strict_deferral(device);
             return;
         };
+        let gpu_idle = self.gpu_is_idle(device);
+        let in_pass = self.active_render_pass.is_some();
+        let has_readbacks = self.active_slot_awaits_readback();
         let has_urgent_sync = device.urgent_sync_sub_fast() >= self.current_submission_id;
-        let has_deferred_strict = self
-            .strict_flush_pending
-            .is_some_and(|sync| sync.allow_mid_pass_split);
+        let has_deferred_strict = self.strict_flush_pending.is_some_and(|sync| {
+            sync.allow_mid_pass_split
+                && (!in_pass
+                    || gpu_idle
+                    || has_readbacks
+                    || device.waiting_sync_threads_fast() > 0
+                    || sync.is_overdue(self.slots[idx].cmd_count, sync.since.elapsed()))
+        });
         if has_urgent_sync
             || has_deferred_strict
             || self.should_kick_for_blocked_guest(device, true)
@@ -11298,15 +11298,15 @@ impl CommandRecorder {
             let _ = self.flush(device);
             return;
         }
-        let gpu_idle = self.gpu_is_idle(device);
-        let has_readbacks = self.active_slot_awaits_readback();
-        let has_idle_work = self.active_render_pass.is_none()
+        let has_idle_work = !in_pass
             && self.pending_clear.is_none()
             && self.slots[idx].cmd_count >= IDLE_KICK_MIN_CMDS;
         let submit = if has_readbacks {
             gpu_idle
-                || (self.active_render_pass.is_none() && device.waiting_sync_threads_fast() > 0)
-                || self.last_flush_instant.elapsed() >= READBACK_IDLE_FLUSH_INTERVAL
+                || (!in_pass
+                    && (device.waiting_sync_threads_fast() > 0
+                        || self.last_flush_instant.elapsed() >= READBACK_IDLE_FLUSH_INTERVAL))
+                || (in_pass && self.last_flush_instant.elapsed() >= STRICT_DEFER_MAX_TIME)
         } else {
             gpu_idle && has_idle_work
         };
