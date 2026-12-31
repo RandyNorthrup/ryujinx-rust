@@ -187,25 +187,25 @@ Tested side-by-side on **two distinct GPUs & operating systems**:
 1. **`neodesk` (Linux — NeoDesk OS)**: Intel Core i5-8400 · 15 GiB RAM · **NVIDIA GeForce GTX 1650 (4 GiB VRAM)** · 144 Hz display · Vulkan 1.4 (`VK_NV_viewport_array2`, `neodesk_01..04`)
 2. **`MINI-DT` (Windows 11)**: Intel Core i9-12900HK · 31.8 GiB RAM · **Intel Iris Xe Integrated GPU (96 EU)** · Vulkan 1.4 (`GPL` + `EDS1/2` + `VK_EXT_conditional_rendering`)
 
-| Switch 2 Title (`Ounce` `.nup`) | Status | NVIDIA GTX 1650 (4 GiB Linux) — Native 4K | Intel Iris Xe (iGPU Win11) — Native 4K | Notes (Honest Bottleneck / Fixes) |
+| Switch 2 Title (`Ounce` `.nup`) | Status | NVIDIA Desktop Linux (GTX 1650 4 GiB / 1080 Ti) — Native 4K | Intel Iris Xe (iGPU Win11) | Notes (Honest Bottleneck / Waves 21.65–21.66 Fixes) |
 |---|---|---:|---:|---|
-| **SMB Wonder – S2 Edition** (`2.0.0`) | **Playable** | **`69.74 FPS`** (`12.62 ms` p50, `1,127 MiB` VRAM) | `32.75 FPS` (`29.20 ms` p50) | Exceeds 60 Hz native 4K on GTX 1650; 100% save + live `dmnt:cht` |
-| **Donkey Kong Bananza** (`3.2.0`) | **Playable** | `18.63 FPS` (`22.54 FPS` @ 1620p, `2,017 MB` RAM) | **`65.83 FPS`** (`14.68 ms` p50, `44.57` 1% low) | Exceeds 60 Hz at native 4K on Iris Xe; 0 OOMs on 4 GiB |
-| **Yoshi & Mysterious Book** (`1.2.0`) | **Playable** | **`57.90 FPS`** (`17.16 ms` p50, **`3.58 ms` jit**) | `18.10 FPS` (`46.47 FPS` @ 1080p) | Near-locked 60 FPS native 4K on GTX 1650 (`--auto-tune` `-1.1 GiB` VRAM) |
-| **Fast Fusion** (`1.0.0`) | **Playable** | **`49.70 FPS`** (`19.71 ms` p50, **`5.04 ms` jit**) | `20.60 FPS` (`36.68 FPS` @ 1080p) | Deferred-lighting NaN fixed (`39.12` 1% low at 4K) |
-| **Zelda: Ocarina of Time S2** (`1.2.0`) | **Playable** | **`48.73 FPS`** (`12.92 ms` p50, `780 MiB` VRAM) | `19.95 FPS` (`54.89 FPS` @ 1440p) | `77.4 FPS` median pacing at native 4K on GTX 1650 |
-| **Pokémon Pokopia** (`2.0.1`) | **Playable** | **`41.96 FPS`** (**`1.97 ms` jit**, `37.16` 1% low) | `16.55 FPS` (`56.50 FPS` @ 1080p) | Ultra-smooth `1.97 ms` jitter at native 4K |
-| **Hyrule Warriors: AoI** (`1.0.3`) | **Playable** | **`37.08 FPS`** (`25.90 ms` p50, `13.12 ms` jit) | **`33.99 FPS`** (`29.24 ms` p50, `9.90 ms` jit) | Spotless volumetric lighting & grass on both GPUs |
-| **Orbitals** (`1.0.5`) | **Playable** | **`32.44 FPS`** (`29.02 ms` p50, `7.61 ms` jit) | `6.51 FPS` (`29.88 FPS` @ 1080p) | Linux `/tmp` tmpfs stall fixed (`0 → 2,995` frames) |
-| **Switch 2 Welcome Tour** (`1.1.1`) | **Playable** | **`30.44 FPS`** (`14.97 ms` p50 = **`66.8` med**) | `11.47 FPS` | Joy-Con 2 Optical Mouse (`F12`) & GameChat verified |
-| **Star Fox (Switch 2)** (`1.2.0`) | **Playable** | **`30.36 FPS`** (`31.75 ms` p50, **`0` spill**) | `12.99 FPS` (`19.47 FPS` @ 1080p) | Zero VRAM spill on 4 GiB GTX 1650 (Wave 4 warm `29.45 FPS`) |
-| **Fire Emblem: Fortune's Weave** (`1.1.1`) | **Playable** | **`29.81 FPS`** (`libdav1d` AV1, `0` OOM) | **`26.39 FPS`** (`39.33 FPS` @ 1080p) | AV1 GSV decode + crisp dialogue/tactical 3D |
-| **Splatoon Raiders** (`1.1.0`) | **Playable** | **`27.59 FPS`** (`30.37 ms` p50) | `10.82 FPS` (`29.40 FPS` upscaled 4K) | 10-bit sRGB→Linear solarization fixed |
-| **Mario Tennis Fever** (`1.1.1`) | **Playable** | **`26.24 FPS`** (`36.06 ms` p50, `0` blowout) | `8.40 FPS` (`32.96 FPS` @ 720p) | `VK_NV_viewport_array2` + frame eviction fixed blowout |
-| **Zelda: Tears of the Kingdom S2** (`1.4.3`) | **Playable** | **`21.55 FPS`** (**`2.69×`** v0.4.0, `2,965 MB` RAM) | `5.99 FPS` (`25.31 FPS` / `51.7` med @ 1440p) | Wave 4 RT/texture pool + AVX2 BC7 (`-68%` RAM, `0` OOM) |
-| **Kirby Air Riders** (`1.3.3`) | **Playable** | **`20.92 FPS`** (`18.0 ms` p50 = **`55.6` med**, `rc=0`) | `11.91 FPS` (Floria Fields 4K live) | Shutdown hang fixed (`rc=0`); non-blocking LTO cache drain |
-| **Mario Kart World** (`1.8.0`) | **Playable** | **`11.42 FPS`** (`+61%` frames, `-58%` compute) | `2.83 FPS` (`22.89 FPS` @ 1440p; exposure bug on Iris Xe) | `guest_write_journal` + native `0x3b` HLE; spotless 4K on NVIDIA |
-| **Switch Sports Resort** (`1.1.0`) | **Playable** | `7.74 FPS` (`0` OOM) | **`9.15 FPS`** (`55.25 ms` p50) | 6-axis IMU motion controls + Wuhu Island 4K |
+| **SMB Wonder – S2 Edition** (`2.0.0`) | **Playable** | **`89.41 FPS`** (`10.05 ms` p50, `959 MiB` VRAM, GTX 1650) | `32.75 FPS` (4K) | Exceeds 60 Hz native 4K on 4 GiB GTX 1650; 0 OOMs/clips/NaNs |
+| **Fast Fusion** (`1.0.0`) | **Playable** | **`79.42 FPS`** (`12.42 ms` p50, **`62.04` 1% low**, GTX 1650) | `36.68 FPS` (1080p) / `20.60` (4K) | Exceeds 60 Hz 1% low at native 4K |
+| **Zelda: Ocarina of Time S2** (`1.2.0`) | **Playable** | **`62.72 FPS`** (`10.37 ms` p50, `1,606 MB` RAM, 1080 Ti) | `54.89 FPS` (1440p) / `19.95` (4K) | Spotless Kokiri Forest (zero shadow boxes on Iris Xe w/ Wave 21.65) |
+| **Switch 2 Welcome Tour** (`1.1.1`) | **Playable** | **`61.10 FPS`** (`14.93 ms` p50, **`41.95` 1% low**, GTX 1650) | `11.47 FPS` (4K) | P0 `LightEvent` CAS race fix; Joy-Con 2 Optical Mouse (`F12`) verified |
+| **Splatoon Raiders** (`1.1.0`) | **Playable** | **`60.30 FPS`** (`16.25 ms` p50, **`44.56` 1% low**, GTX 1650) | `29.40 FPS` (upscaled 4K) | Exceeds 60 Hz native 4K on 4 GiB GTX 1650 |
+| **Switch Sports Resort** (`1.1.0`) | **Playable** | **`50.26 FPS`** (`19.75 ms` p50, **`44.48` 1% low**, 1080 Ti) | `9.15 FPS` (4K) | FFmpeg VP9 fix (`0` errors); `49.98 FPS` (`23.32 ms` p99) P0 re-verify |
+| **Hyrule Warriors: AoI** (`1.0.3`) | **Playable** | **`48.96 FPS`** (`19.79 ms` p50, `2,258 MiB` VRAM, GTX 1650) | **`33.99 FPS`** (4K) | Spotless volumetric lighting & grass on both GPUs |
+| **Fire Emblem: Fortune's Weave** (`1.1.1`) | **Playable** | **`46.93 FPS`** (`20.02 ms` p50, `2,564 MiB` VRAM, GTX 1650) | `39.33 FPS` (1080p) / `26.39` (4K) | `libdav1d` AV1 cutscenes + crisp 4K tactical 3D |
+| **Pokémon Pokopia** (`2.0.1`) | **Playable** | **`43.66 FPS`** (`22.30 ms` p50, `1,587 MiB` VRAM, GTX 1650) | `56.50 FPS` (1080p) / `16.55` (4K) | Ultra-smooth frame pacing at native 4K |
+| **Mario Tennis Fever** (`1.1.1`) | **Playable** | **`36.43 FPS`** (**+45.3%**, `25.73 ms` p50, GTX 1650) | **`36.12 FPS`** (720p) | Wave 21.65: zero shadow boxes, zero white bloom on Iris Xe & NVIDIA |
+| **Donkey Kong Bananza** (`3.2.0`) | **Playable** | **`34.38 FPS`** (**+19.3%**, `25.55 ms` p50, `1,357 MiB` VRAM, GTX 1650) | `65.83 FPS` (v0.5.0; Iris Xe `igc64` crash tracked) | Wave 21.66 sync deferral clears 30 FPS floor at full native 4K on 4 GiB |
+| **Zelda: Tears of the Kingdom S2** (`1.4.3`) | **Playable** | **`32.80 FPS`** (`28.15 ms` p50, `3,015 MiB` VRAM, 1080 Ti) | `25.31 FPS` (1440p) | Clears 30 FPS floor at native 4K (`21.55 FPS` on 4 GiB GTX 1650) |
+| **Star Fox (Switch 2)** (`1.2.0`) | **Playable** | **`29.83 FPS`** (`31.52 ms` p50 = `31.7` med, GTX 1650) | `19.47 FPS` (1080p) | P0 `LightEvent` + P1 `cb_pool` fixes eliminate Campaign Mission 1 hangs/crashes |
+| **Mario Kart World** (`1.8.0`) | **Playable** | **`29.69 FPS`** highway / `16.89 FPS` Crown City (1080 Ti) | `22.89 FPS` (1440p; exposure bug on Iris Xe) | Spotless 4K render on NVIDIA; CPU/readback bound on 4C/4T |
+| **Yoshi & Mysterious Book** (`1.2.0`) | **Playable** | **`31.58 FPS`** Wildwoods book (1080 Ti; `57.90` v0.5.0 GTX 1650) | `46.47 FPS` (1080p) | Ampere `BRX` fix eliminates red/cyan/purple page flashes & invisible Yoshis |
+| **Orbitals** (`1.0.5`) | **Playable** | **`18.27 FPS`** (1080 Ti 4C/4T; `32.44` v0.5.0 GTX 1650) | `29.88 FPS` (1080p) | Wave 21.66 `-38%` `rpe[fls]`; remaining CPU/readback gap tracked in Issue #17 |
+| **Kirby Air Riders** (`1.3.3`) | **Playable** | **`20.92 FPS`** (`16.79 ms` p50 = `59.6` med, warming cache, GTX 1650) | `11.91 FPS` (4K) | `7,525` shaders warming (~68%+ cached); Floria Fields spotless 4K |
 
 ### Switch 1 Flagship Live 3D In-Game Certification (1080p Docked + Native 4K Spot-Checks on Intel Iris Xe)
 
@@ -250,7 +250,7 @@ Measured sequentially on the identical i9-12900HK + Intel Iris Xe system (`1× D
 
 ### 1. Download a Release (Stable or Nightly)
 
-- **Stable Releases (`v*.*.*`)**: Download the latest certified **Linux (`x86_64`)** or **Windows (`x86_64`)** release from [GitHub Releases (Latest)](https://github.com/RandyNorthrup/ryujinx-rust/releases/latest) or [Forgejo Releases](https://git.switchemu.dev/RandyNorthrup/ryujinx-rust/releases). New stable tags are cut only after full multi-GPU & compatibility floor gates pass.
+- **Stable Releases (`v*.*.*`)**: Download the latest certified **Linux (`x86_64`)** or **Windows (`x86_64`)** release from [GitHub Releases (Latest)](https://github.com/RandyNorthrup/ryujinx-rust/releases/latest) or [Forgejo Releases](https://git.switchemu.dev/RandyNorthrup/ryujinx-rust/releases). New stable tags are cut only after full multi-GPU & compatibility floor gates pass ([Issue #17](https://github.com/RandyNorthrup/ryujinx-rust/issues/17) & [Issue #18](https://github.com/RandyNorthrup/ryujinx-rust/issues/18)).
 - **Nightly Pre-Releases (`nightly` branch)**: Automated rolling pre-release builds synced from `main` after CI passes (`.github/workflows/nightly.yml`), available for **Linux (`x86_64`)**, **Windows (`x86_64`)**, and **macOS (`arm64` & `x86_64` via MoltenVK, experimental)** at [GitHub Nightly Pre-Release](https://github.com/RandyNorthrup/ryujinx-rust/releases/tag/nightly) (also mirrored to [Forgejo](https://git.switchemu.dev/RandyNorthrup/ryujinx-rust/releases)). Use Nightly to test the latest Switch 1 & Switch 2 optimizations before the next stable release is cut. (The built-in `--check-update` / `--self-update` updater tracks stable releases only and never silently upgrades stable installs to nightly.)
 
 Verify checksums + Sigstore build provenance for either channel:
