@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
+use byteorder::{ByteOrder, LittleEndian};
 use parking_lot::Mutex;
 use ryujinx_audio::codec::{
     CodecError, DecodeResult, OpusDecoder, OpusMultiStreamDecoder, is_valid_channel_count,
@@ -41,17 +42,17 @@ const MULTISTREAM_MAPPING_OFFSET_EX: usize = 24;
 
 /// Converts interleaved PCM16 samples into little-endian bytes inside a
 /// persistent reusable scratch buffer (zero heap allocations after warmup).
+///
+/// Uses [`ByteOrder::write_i16_into`] (`LittleEndian`), which lowers to a bulk
+/// copy on little-endian hosts without sample-by-sample pushing or `unsafe` code.
 fn write_pcm_le<'a>(out_bytes_buf: &'a mut Vec<u8>, pcm: &[i16]) -> &'a [u8] {
     let byte_len = pcm.len().saturating_mul(2);
     if out_bytes_buf.len() < byte_len {
         out_bytes_buf.resize(byte_len, 0);
     }
-    for (dst, &sample) in out_bytes_buf[..byte_len].chunks_exact_mut(2).zip(pcm) {
-        let le = sample.to_le_bytes();
-        dst[0] = le[0];
-        dst[1] = le[1];
-    }
-    &out_bytes_buf[..byte_len]
+    let dst = &mut out_bytes_buf[..byte_len];
+    LittleEndian::write_i16_into(pcm, dst);
+    dst
 }
 
 mod rc {

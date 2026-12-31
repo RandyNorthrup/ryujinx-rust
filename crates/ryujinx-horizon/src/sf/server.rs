@@ -11,8 +11,10 @@
 //!
 //! Mirrors C# `Ryujinx.Horizon.Sm` (`ServiceManager`) + `ServerManager`.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Instant;
 
 use parking_lot::{Mutex as PlMutex, MutexGuard as PlMutexGuard, RwLock as PlRwLock};
@@ -78,6 +80,106 @@ impl ServiceCell {
             Self::Concurrent,
         )
     }
+
+    fn downgrade(&self) -> WeakServiceCell {
+        match self {
+            Self::Locked(cell) => WeakServiceCell::Locked(Arc::downgrade(cell)),
+            Self::Concurrent(svc) => WeakServiceCell::Concurrent(Arc::downgrade(svc)),
+        }
+    }
+}
+
+/// Non-owning counterpart of [`ServiceCell`] stored in the per-thread lookup
+/// cache so closing a session drops the underlying [`IpcService`] immediately.
+enum WeakServiceCell {
+    Locked(Weak<PlMutex<Box<dyn IpcService>>>),
+    Concurrent(Weak<dyn ConcurrentIpcService>),
+}
+
+impl WeakServiceCell {
+    fn upgrade(&self) -> Option<ServiceCell> {
+        match self {
+            Self::Locked(cell) => cell.upgrade().map(ServiceCell::Locked),
+            Self::Concurrent(svc) => svc.upgrade().map(ServiceCell::Concurrent),
+        }
+    }
+}
+
+/// Monotonic unique ID assigned to each [`ServerManager`] instance so entries
+/// in the thread-local lookup cache never alias across managers.
+static NEXT_SERVER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Number of direct-mapped slots in the per-thread [`ServiceCell`] lookup cache.
+const TLS_SERVICE_CACHE_SLOTS: usize = 8;
+
+/// One slot in the thread-local direct-mapped [`ServiceCell`] cache.
+struct TlsServiceCacheEntry {
+    server_id: u64,
+    topology_gen: u64,
+    handle: u32,
+    /// `0` for direct sessions; positive domain object id (`>= 1`) for domain objects.
+    domain_obj_id: i32,
+    /// `None` for direct sessions; `Some(domain_id)` for domain objects.
+    domain_id: Option<u64>,
+    cell: WeakServiceCell,
+}
+
+thread_local! {
+    static TLS_SERVICE_CACHE: RefCell<[Option<TlsServiceCacheEntry>; TLS_SERVICE_CACHE_SLOTS]> =
+        const { RefCell::new([const { None }; TLS_SERVICE_CACHE_SLOTS]) };
+}
+
+#[inline]
+const fn tls_cache_slot(handle: u32, domain_obj_id: i32) -> usize {
+    let obj = u32::from_ne_bytes(domain_obj_id.to_ne_bytes());
+    let mixed = handle.wrapping_mul(0x9E37_79B9) ^ obj.wrapping_mul(0x85EB_CA6B);
+    ((mixed ^ (mixed >> 16)) as usize) & (TLS_SERVICE_CACHE_SLOTS - 1)
+}
+
+#[inline]
+fn tls_cache_lookup(
+    server_id: u64,
+    topology_gen: u64,
+    handle: u32,
+    domain_obj_id: i32,
+) -> Option<(Option<u64>, ServiceCell)> {
+    let idx = tls_cache_slot(handle, domain_obj_id);
+    TLS_SERVICE_CACHE.with(|cache| {
+        let slots = cache.borrow();
+        let entry = slots[idx].as_ref()?;
+        if entry.server_id == server_id
+            && entry.topology_gen == topology_gen
+            && entry.handle == handle
+            && entry.domain_obj_id == domain_obj_id
+        {
+            entry.cell.upgrade().map(|cell| (entry.domain_id, cell))
+        } else {
+            None
+        }
+    })
+}
+
+#[inline]
+fn tls_cache_store(
+    server_id: u64,
+    topology_gen: u64,
+    handle: u32,
+    domain_obj_id: i32,
+    domain_id: Option<u64>,
+    cell: WeakServiceCell,
+) {
+    let idx = tls_cache_slot(handle, domain_obj_id);
+    let entry = TlsServiceCacheEntry {
+        server_id,
+        topology_gen,
+        handle,
+        domain_obj_id,
+        domain_id,
+        cell,
+    };
+    TLS_SERVICE_CACHE.with(|cache| {
+        cache.borrow_mut()[idx] = Some(entry);
+    });
 }
 
 /// A reference-counted slot storing a live [`ServiceCell`] or [`Domain`].
@@ -836,11 +938,22 @@ enum ResolvedTarget {
 /// services (`audren:u`, `fsp-srv`, `hwopus`, `nvdrv`/`gsv`, `vi`) execute
 /// concurrently across all guest cores without a global IPC bottleneck.
 pub struct ServerManager {
+    /// Unique identifier for this manager (keys the thread-local lookup cache).
+    server_id: u64,
+    /// Bumped under `self.registry.write()` whenever a session or domain closes
+    /// or converts to a domain, and in [`Drop`], invalidating stale TLS entries.
+    topology_gen: AtomicU64,
     registry: PlRwLock<ServerRegistry>,
     /// Host-side per-tick hooks (the C# frontend's `AppHost.UpdateFrame` work:
     /// input polling into the hid shared memory). The executor runs
     /// [`Self::tick_hooks`] periodically while the guest runs.
     tick_hooks: TickHooks,
+}
+
+impl Drop for ServerManager {
+    fn drop(&mut self) {
+        self.bump_topology_gen();
+    }
 }
 
 impl Default for ServerManager {
@@ -910,9 +1023,16 @@ impl ServerManager {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            server_id: NEXT_SERVER_ID.fetch_add(1, Ordering::Relaxed),
+            topology_gen: AtomicU64::new(1),
             registry: PlRwLock::new(ServerRegistry::new()),
             tick_hooks: TickHooks::default(),
         }
+    }
+
+    #[inline]
+    fn bump_topology_gen(&self) {
+        self.topology_gen.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Registers a host-side per-tick hook (see the `tick_hooks` field).
@@ -992,6 +1112,7 @@ impl ServerManager {
             .get_mut()
             .services
             .insert(service_name(name), ServiceCell::new(service));
+        self.bump_topology_gen();
     }
 
     /// Register a per-session factory under `name`. Each `sm.GetServiceHandle`
@@ -1188,15 +1309,7 @@ impl ServerManager {
         // Refcounted objects/domains stay alive while any clone or domain copy
         // still references them and are dropped when the last handle closes.
         if message.kind == HIPC_CLOSE_COMMAND {
-            let released = {
-                let mut reg = self.registry.write();
-                let (closed, released) = reg.close_session(handle);
-                if closed {
-                    reg.closed_by_ipc.insert(handle);
-                }
-                released
-            };
-            drop(released);
+            self.close_ipc_session_shared(handle);
             return Ok(ProcessReply::reply_only(encode_reply_packet(
                 message.kind,
                 &ServiceReply::ok_empty(),
@@ -1218,107 +1331,185 @@ impl ServerManager {
         // reply to carry matching `X` descriptors (see [`reply_pointer_statics`]).
         let reply_statics = reply_pointer_statics(message);
 
-        let resolved = {
-            let reg = self.registry.read();
-            let session_ref = *reg
-                .sessions
-                .get(&handle)
-                .ok_or(ServerError::UnknownHandle)?;
-            match session_ref {
-                SessionRef::Named(name) => {
-                    let target = reg
-                        .services
-                        .get(&name)
-                        .cloned()
-                        .ok_or(ServerError::UnknownService)?;
-                    let in_objects = reg.resolve_in_objects(&message.move_handles);
-                    ResolvedTarget::Direct { target, in_objects }
-                }
-                SessionRef::Object(slot_id) => {
-                    let target = reg
-                        .object_slots
-                        .get(&slot_id)
-                        .map(|slot| slot.value.clone())
-                        .ok_or(ServerError::UnknownHandle)?;
-                    let in_objects = reg.resolve_in_objects(&message.move_handles);
-                    ResolvedTarget::Direct { target, in_objects }
-                }
-                SessionRef::Domain(domain_id) => {
-                    let Some(header) = DomainInHeader::parse(&message.raw_data) else {
-                        return Ok(domain_status_reply(
-                            message.kind,
-                            ResultModule::SF_INVALID_HEADER_SIZE,
-                            reply_statics,
-                        ));
-                    };
-                    let domain_slot = reg
-                        .domain_slots
-                        .get(&domain_id)
-                        .ok_or(ServerError::UnknownHandle)?;
-                    match header.request_type {
-                        domain_request::CLOSE => ResolvedTarget::DomainClose {
-                            domain_id,
-                            object_id: header.object_id,
-                        },
-                        domain_request::SEND_MESSAGE => {
-                            let data_end = DOMAIN_HEADER_SIZE + header.data_size;
-                            let Some(id_bytes) = message
-                                .raw_data
-                                .get(data_end..data_end + header.in_object_count * 4)
-                            else {
-                                return Ok(domain_status_reply(
-                                    message.kind,
-                                    ResultModule::SF_INVALID_HEADER_SIZE,
-                                    reply_statics,
-                                ));
-                            };
-                            let Some(target_obj) =
-                                domain_slot.value.objects.get(&header.object_id).copied()
-                            else {
-                                return Ok(domain_status_reply(
-                                    message.kind,
-                                    ResultModule::SF_TARGET_NOT_FOUND,
-                                    reply_statics,
-                                ));
-                            };
-                            let target = match target_obj {
-                                DomainObject::Named(name) => reg
-                                    .services
-                                    .get(&name)
-                                    .cloned()
-                                    .ok_or(ServerError::UnknownService)?,
-                                DomainObject::Object(slot_id) => reg
-                                    .object_slots
-                                    .get(&slot_id)
-                                    .map(|slot| slot.value.clone())
-                                    .ok_or(ServerError::UnknownHandle)?,
-                            };
-                            let in_objects = if header.in_object_count == 0 {
-                                Vec::new()
-                            } else {
-                                let in_ids: Vec<i32> = id_bytes
-                                    .chunks_exact(4)
-                                    .map(|id| i32::from_le_bytes([id[0], id[1], id[2], id[3]]))
-                                    .collect();
-                                reg.resolve_domain_in_objects(&domain_slot.value, &in_ids)
-                            };
-                            ResolvedTarget::DomainSend {
-                                domain_id,
-                                data_end,
-                                target,
-                                in_objects,
-                            }
-                        }
-                        _ => {
+        // Fast path: check the per-thread Weak `ServiceCell` cache BEFORE
+        // acquiring `self.registry.read()` so hot repeated IPC calls skip the
+        // `RwLock` and `HashMap` lookups completely.
+        let topo_gen = self.topology_gen.load(Ordering::Acquire);
+        let cached_target = if message.move_handles.is_empty() {
+            tls_cache_lookup(self.server_id, topo_gen, handle, 0).and_then(|(domain_id, target)| {
+                domain_id.is_none().then_some(ResolvedTarget::Direct {
+                    target,
+                    in_objects: Vec::new(),
+                })
+            })
+        } else {
+            None
+        }
+        .or_else(|| {
+            let header = DomainInHeader::parse(&message.raw_data)?;
+            if header.request_type != domain_request::SEND_MESSAGE
+                || header.in_object_count != 0
+                || header.object_id <= 0
+            {
+                return None;
+            }
+            let data_end = DOMAIN_HEADER_SIZE + header.data_size;
+            if data_end > message.raw_data.len() {
+                return None;
+            }
+            tls_cache_lookup(self.server_id, topo_gen, handle, header.object_id).and_then(
+                |(domain_id, target)| {
+                    domain_id.map(|domain_id| ResolvedTarget::DomainSend {
+                        domain_id,
+                        data_end,
+                        target,
+                        in_objects: Vec::new(),
+                    })
+                },
+            )
+        });
+
+        let resolved = if let Some(cached) = cached_target {
+            cached
+        } else {
+            let (resolved, cache_meta) = {
+                let reg = self.registry.read();
+                let reg_topo_gen = self.topology_gen.load(Ordering::Acquire);
+                let session_ref = *reg
+                    .sessions
+                    .get(&handle)
+                    .ok_or(ServerError::UnknownHandle)?;
+                match session_ref {
+                    SessionRef::Named(name) => {
+                        let target = reg
+                            .services
+                            .get(&name)
+                            .cloned()
+                            .ok_or(ServerError::UnknownService)?;
+                        let in_objects = reg.resolve_in_objects(&message.move_handles);
+                        (
+                            ResolvedTarget::Direct { target, in_objects },
+                            Some((reg_topo_gen, 0, None)),
+                        )
+                    }
+                    SessionRef::Object(slot_id) => {
+                        let target = reg
+                            .object_slots
+                            .get(&slot_id)
+                            .map(|slot| slot.value.clone())
+                            .ok_or(ServerError::UnknownHandle)?;
+                        let in_objects = reg.resolve_in_objects(&message.move_handles);
+                        (
+                            ResolvedTarget::Direct { target, in_objects },
+                            Some((reg_topo_gen, 0, None)),
+                        )
+                    }
+                    SessionRef::Domain(domain_id) => {
+                        let Some(header) = DomainInHeader::parse(&message.raw_data) else {
                             return Ok(domain_status_reply(
                                 message.kind,
-                                ResultModule::SF_INVALID_IN_HEADER,
+                                ResultModule::SF_INVALID_HEADER_SIZE,
                                 reply_statics,
                             ));
+                        };
+                        let domain_slot = reg
+                            .domain_slots
+                            .get(&domain_id)
+                            .ok_or(ServerError::UnknownHandle)?;
+                        match header.request_type {
+                            domain_request::CLOSE => (
+                                ResolvedTarget::DomainClose {
+                                    domain_id,
+                                    object_id: header.object_id,
+                                },
+                                None,
+                            ),
+                            domain_request::SEND_MESSAGE => {
+                                let data_end = DOMAIN_HEADER_SIZE + header.data_size;
+                                let Some(id_bytes) = message
+                                    .raw_data
+                                    .get(data_end..data_end + header.in_object_count * 4)
+                                else {
+                                    return Ok(domain_status_reply(
+                                        message.kind,
+                                        ResultModule::SF_INVALID_HEADER_SIZE,
+                                        reply_statics,
+                                    ));
+                                };
+                                let Some(target_obj) =
+                                    domain_slot.value.objects.get(&header.object_id).copied()
+                                else {
+                                    return Ok(domain_status_reply(
+                                        message.kind,
+                                        ResultModule::SF_TARGET_NOT_FOUND,
+                                        reply_statics,
+                                    ));
+                                };
+                                let target = match target_obj {
+                                    DomainObject::Named(name) => {
+                                        reg.services
+                                            .get(&name)
+                                            .cloned()
+                                            .ok_or(ServerError::UnknownService)?
+                                    }
+                                    DomainObject::Object(slot_id) => reg
+                                        .object_slots
+                                        .get(&slot_id)
+                                        .map(|slot| slot.value.clone())
+                                        .ok_or(ServerError::UnknownHandle)?,
+                                };
+                                let in_objects = if header.in_object_count == 0 {
+                                    Vec::new()
+                                } else {
+                                    let in_ids: Vec<i32> = id_bytes
+                                        .chunks_exact(4)
+                                        .map(|id| i32::from_le_bytes([id[0], id[1], id[2], id[3]]))
+                                        .collect();
+                                    reg.resolve_domain_in_objects(&domain_slot.value, &in_ids)
+                                };
+                                let meta = (header.object_id > 0).then_some((
+                                    reg_topo_gen,
+                                    header.object_id,
+                                    Some(domain_id),
+                                ));
+                                (
+                                    ResolvedTarget::DomainSend {
+                                        domain_id,
+                                        data_end,
+                                        target,
+                                        in_objects,
+                                    },
+                                    meta,
+                                )
+                            }
+                            _ => {
+                                return Ok(domain_status_reply(
+                                    message.kind,
+                                    ResultModule::SF_INVALID_IN_HEADER,
+                                    reply_statics,
+                                ));
+                            }
                         }
                     }
                 }
+            };
+            if let Some((entry_gen, obj_id, domain_id)) = cache_meta {
+                match &resolved {
+                    ResolvedTarget::Direct { target, .. }
+                    | ResolvedTarget::DomainSend { target, .. } => {
+                        tls_cache_store(
+                            self.server_id,
+                            entry_gen,
+                            handle,
+                            obj_id,
+                            domain_id,
+                            target.downgrade(),
+                        );
+                    }
+                    ResolvedTarget::DomainClose { .. } => {}
+                }
             }
+            resolved
         };
 
         match resolved {
@@ -1376,6 +1567,9 @@ impl ServerManager {
                         .value
                         .objects
                         .remove(&object_id);
+                    if removed.is_some() {
+                        self.bump_topology_gen();
+                    }
                     if let Some(DomainObject::Object(obj_id)) = removed {
                         reg.release_object_slot(obj_id)
                     } else {
@@ -1452,10 +1646,35 @@ impl ServerManager {
         }
     }
 
+    /// Closes a session handle on an incoming IPC `Close` command while keeping
+    /// `bump_topology_gen()` linearizable under the registry write lock.
+    #[allow(clippy::significant_drop_tightening)]
+    fn close_ipc_session_shared(&self, handle: u32) {
+        let released = {
+            let mut reg = self.registry.write();
+            let (closed, released) = reg.close_session(handle);
+            if closed {
+                reg.closed_by_ipc.insert(handle);
+                self.bump_topology_gen();
+            }
+            released
+        };
+        drop(released);
+    }
+
     /// Closes a session handle (the guest's `CloseSession` or `svcCloseHandle`).
-    #[allow(clippy::needless_pass_by_ref_mut)]
+    #[allow(clippy::needless_pass_by_ref_mut, clippy::significant_drop_tightening)]
     pub fn close_object(&mut self, handle: u32) {
-        let released = self.registry.write().close_session(handle).1;
+        let released = {
+            let mut reg = self.registry.write();
+            let (closed, released) = reg.close_session(handle);
+            if closed {
+                // Publish generation while still holding `reg` so concurrent TLS
+                // readers cannot cache a stale handle past close.
+                self.bump_topology_gen();
+            }
+            released
+        };
         drop(released);
     }
 
@@ -1469,6 +1688,9 @@ impl ServerManager {
         let (closed, released) = {
             let mut reg = self.registry.write();
             let (closed_live, released) = reg.close_session(handle);
+            if closed_live {
+                self.bump_topology_gen();
+            }
             let closed = closed_live || reg.closed_by_ipc.remove(&handle);
             drop(reg);
             (closed, released)
@@ -1686,6 +1908,7 @@ impl ServerManager {
     /// Service `ConvertCurrentObjectToDomain`: promote the session at `handle` to
     /// a domain whose object id 1 is the object the handle currently refers to
     /// (a named service or a refcounted object slot), and return that id.
+    #[allow(clippy::significant_drop_tightening)]
     fn convert_to_domain_shared(&self, handle: u32, kind: u16) -> ReplyPacket {
         {
             let mut reg = self.registry.write();
@@ -1710,6 +1933,9 @@ impl ServerManager {
             // the new domain's object id 1 (refcount stays balanced).
             let domain_id = reg.alloc_domain_slot(Domain::new(domain_obj));
             reg.sessions.insert(handle, SessionRef::Domain(domain_id));
+            // Publish generation under `reg` write lock before readers can observe
+            // the promoted domain handle.
+            self.bump_topology_gen();
         }
         // The reserved object id (always 1) is the reply's i32 output.
         encode_reply_packet(kind, &ServiceReply::ok_inline(&1i32.to_le_bytes()))
@@ -3026,5 +3252,211 @@ mod tests {
 
         ta.join().expect("thread A");
         tb.join().expect("thread B");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn tls_weak_cache_hit_immediate_drop_and_topology_invalidation() {
+        use super::{
+            DOMAIN_HEADER_SIZE, HIPC_CLOSE_COMMAND, ResultModule, ServerError, domain_request,
+            tls_cache_lookup,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropFlagService {
+            tag: u32,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for DropFlagService {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+        impl crate::sf::service::IpcService for DropFlagService {
+            fn dispatch(&mut self, _ctx: &ServiceContext) -> ServiceReply {
+                ServiceReply::ok_u32(self.tag)
+            }
+        }
+
+        let dropped_a = Arc::new(AtomicBool::new(false));
+        let dropped_a_clone = Arc::clone(&dropped_a);
+        let dropped_dom = Arc::new(AtomicBool::new(false));
+        let dropped_dom_clone = Arc::clone(&dropped_dom);
+
+        let mut server = ServerManager::new();
+        server.register_service_factory(
+            "drop_a",
+            Box::new(move || {
+                Box::new(DropFlagService {
+                    tag: 0xAA,
+                    dropped: Arc::clone(&dropped_a_clone),
+                })
+            }),
+        );
+        server.register_service_factory(
+            "drop_dom",
+            Box::new(move || {
+                Box::new(DropFlagService {
+                    tag: 0xDD,
+                    dropped: Arc::clone(&dropped_dom_clone),
+                })
+            }),
+        );
+        server.register_service(
+            "named_s",
+            Box::new(FnService(|_ctx: &ServiceContext| {
+                ServiceReply::ok_u32(0x55)
+            })),
+        );
+
+        // 1) Direct session: warm TLS cache, prove cache hit skips `self.registry.read()`
+        //    by holding `self.registry.write()` across the cached dispatch.
+        let h_a = open(&mut server, "drop_a");
+        let gen0 = server.topology_gen.load(Ordering::Acquire);
+        let r1 = server.process_shared(h_a, &req(1, &[])).expect("warm miss");
+        assert_eq!(
+            u32::from_le_bytes(
+                HipcMessage::parse(&r1).unwrap().raw_data[16..20]
+                    .try_into()
+                    .unwrap()
+            ),
+            0xAA
+        );
+        assert!(
+            tls_cache_lookup(server.server_id, gen0, h_a, 0).is_some(),
+            "TLS cache populated on miss"
+        );
+        {
+            let _write_guard = server.registry.write();
+            let r2 = server
+                .process_shared(h_a, &req(1, &[]))
+                .expect("TLS hit must bypass registry.read()");
+            assert_eq!(
+                u32::from_le_bytes(
+                    HipcMessage::parse(&r2).unwrap().raw_data[16..20]
+                        .try_into()
+                        .unwrap()
+                ),
+                0xAA
+            );
+        }
+        assert!(!dropped_a.load(Ordering::Acquire));
+
+        // 2) Immediate drop on `close_session_handle` (TLS cache holds only `Weak`)
+        //    + `topology_gen` bump invalidates stale lookup.
+        assert!(server.close_session_handle(h_a));
+        assert!(
+            dropped_a.load(Ordering::Acquire),
+            "closed service must drop immediately despite TLS cache entry"
+        );
+        let gen1 = server.topology_gen.load(Ordering::Acquire);
+        assert!(gen1 > gen0, "close_session_handle bumps topology_gen");
+        assert!(tls_cache_lookup(server.server_id, gen1, h_a, 0).is_none());
+        assert!(tls_cache_lookup(server.server_id, gen0, h_a, 0).is_none());
+        assert!(matches!(
+            server.process_shared(h_a, &req(1, &[])),
+            Err(ServerError::UnknownHandle)
+        ));
+
+        // 3) Singleton `Named` service (strong `Arc` remains in `reg.services`):
+        //    IPC `Close` bumps `topology_gen` so closed handle cannot stale-hit.
+        let h_named = open(&mut server, "named_s");
+        let _ = server
+            .process_shared(h_named, &req(1, &[]))
+            .expect("warm named");
+        let gen_before_ipc_close = server.topology_gen.load(Ordering::Acquire);
+        let close_pkt = HipcMessage {
+            kind: HIPC_CLOSE_COMMAND,
+            ..HipcMessage::default()
+        }
+        .encode();
+        let _ = server
+            .process_shared(h_named, &close_pkt)
+            .expect("ipc close");
+        assert!(server.topology_gen.load(Ordering::Acquire) > gen_before_ipc_close);
+        assert!(matches!(
+            server.process_shared(h_named, &req(1, &[])),
+            Err(ServerError::UnknownHandle)
+        ));
+
+        // 4) `ConvertCurrentObjectToDomain` bumps `topology_gen`, domain object hits TLS
+        //    cache without `registry.read()`, and `DomainClose` drops & invalidates it.
+        let h_dom = open(&mut server, "drop_dom");
+        let _ = server
+            .process_shared(h_dom, &req(1, &[]))
+            .expect("warm direct");
+        let gen_before_conv = server.topology_gen.load(Ordering::Acquire);
+        let _ = server
+            .process(h_dom, &control_req(0))
+            .expect("convert to domain");
+        let gen_after_conv = server.topology_gen.load(Ordering::Acquire);
+        assert!(gen_after_conv > gen_before_conv);
+
+        let build_domain_send = |obj_id: i32| {
+            let inner = cmif::build_request(1, &[]);
+            let mut raw = vec![0u8; DOMAIN_HEADER_SIZE];
+            raw[0] = domain_request::SEND_MESSAGE;
+            raw[2..4].copy_from_slice(&u16::try_from(inner.len()).unwrap().to_le_bytes());
+            raw[4..8].copy_from_slice(&obj_id.to_le_bytes());
+            raw.extend_from_slice(&inner);
+            HipcMessage {
+                kind: 4,
+                raw_data: raw,
+                ..HipcMessage::default()
+            }
+            .encode()
+        };
+
+        let dom_req = build_domain_send(1);
+        let dr1 = server.process_shared(h_dom, &dom_req).expect("warm domain");
+        assert_eq!(
+            u32::from_le_bytes(
+                HipcMessage::parse(&dr1).unwrap().raw_data[32..36]
+                    .try_into()
+                    .unwrap()
+            ),
+            0xDD
+        );
+        {
+            let _write_guard = server.registry.write();
+            let dr2 = server
+                .process_shared(h_dom, &dom_req)
+                .expect("domain TLS hit must bypass registry.read()");
+            assert_eq!(
+                u32::from_le_bytes(
+                    HipcMessage::parse(&dr2).unwrap().raw_data[32..36]
+                        .try_into()
+                        .unwrap()
+                ),
+                0xDD
+            );
+        }
+
+        let mut close_dom_raw = vec![0u8; DOMAIN_HEADER_SIZE];
+        close_dom_raw[0] = domain_request::CLOSE;
+        close_dom_raw[4..8].copy_from_slice(&1i32.to_le_bytes());
+        let close_dom_pkt = HipcMessage {
+            kind: 4,
+            raw_data: close_dom_raw,
+            ..HipcMessage::default()
+        }
+        .encode();
+        let _ = server
+            .process_shared(h_dom, &close_dom_pkt)
+            .expect("domain close");
+        assert!(
+            dropped_dom.load(Ordering::Acquire),
+            "domain-closed object must drop immediately"
+        );
+        assert!(server.topology_gen.load(Ordering::Acquire) > gen_after_conv);
+        let after_close =
+            HipcMessage::parse(&server.process_shared(h_dom, &dom_req).unwrap()).unwrap();
+        assert_eq!(
+            CmifOutHeader::parse(&after_close.raw_data[DOMAIN_HEADER_SIZE..])
+                .unwrap()
+                .result,
+            ResultModule::SF_TARGET_NOT_FOUND
+        );
     }
 }

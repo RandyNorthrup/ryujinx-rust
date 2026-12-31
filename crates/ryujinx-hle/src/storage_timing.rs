@@ -16,6 +16,8 @@
 use std::cell::Cell;
 use std::sync::Mutex;
 
+use ryujinx_common::performance_counter::PerformanceCounter;
+
 /// Bytes per second that the emulated medium delivers.
 ///
 /// This is about what a Switch 2 game card reaches according to press reports, as
@@ -35,19 +37,57 @@ const MIN_DELAY_NS: u64 = 250_000;
 const READ_AHEAD_NS: u64 = 500_000;
 
 thread_local! {
-    static READ_BYTES: Cell<u64> = const { Cell::new(0) };
+    /// `(bytes_read, first_read_ns)` accumulated on this thread for the current
+    /// request. `first_read_ns` is captured lazily on the first non-zero
+    /// [`note_read`] so non-storage IPCs execute zero clock reads.
+    static READ_STATE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
 }
 
 /// Records that the request being served on this thread read `len` bytes of game data.
 pub fn note_read(len: usize) {
     let len = u64::try_from(len).unwrap_or(u64::MAX);
-    READ_BYTES.with(|bytes| bytes.set(bytes.get().saturating_add(len)));
+    if len == 0 {
+        return;
+    }
+    READ_STATE.with(|state| {
+        let (bytes, first_ns) = state.get();
+        let start_ns = if bytes == 0 {
+            PerformanceCounter::guest_elapsed_nanoseconds()
+        } else {
+            first_ns
+        };
+        state.set((bytes.saturating_add(len), start_ns));
+    });
+}
+
+/// Clears any per-thread storage read accounting recorded prior to a request.
+pub fn clear_read_bytes() {
+    READ_STATE.with(|state| {
+        if state.get().0 != 0 {
+            state.set((0, 0));
+        }
+    });
 }
 
 /// Takes what [`note_read`] recorded on this thread since the last call.
 #[must_use]
 pub fn take_read_bytes() -> u64 {
-    READ_BYTES.with(Cell::take)
+    READ_STATE.with(|state| state.replace((0, 0)).0)
+}
+
+/// Takes `(bytes, first_read_ns)` recorded on this thread since the last call,
+/// returning `None` when zero bytes were read so callers skip all clock reads
+/// on non-storage IPCs.
+#[must_use]
+pub fn take_read_span() -> Option<(u64, u64)> {
+    READ_STATE.with(|state| {
+        let (bytes, first_ns) = state.get();
+        if bytes == 0 {
+            return None;
+        }
+        state.set((0, 0));
+        Some((bytes, first_ns))
+    })
 }
 
 /// The emulated medium, which serves one read after the other.
@@ -198,5 +238,26 @@ mod tests {
         let medium = StorageTiming::new(1);
         assert_eq!(medium.reply_delay(MS, 0, u64::MAX), u64::MAX);
         assert_eq!(medium.reply_delay(MS, 0, u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn take_read_span_is_none_without_reads_and_captures_first_read_time() {
+        clear_read_bytes();
+        assert_eq!(take_read_span(), None);
+        note_read(0);
+        assert_eq!(take_read_span(), None);
+
+        let before = PerformanceCounter::guest_elapsed_nanoseconds();
+        note_read(512);
+        note_read(256);
+        let after = PerformanceCounter::guest_elapsed_nanoseconds();
+
+        let (bytes, first_ns) = take_read_span().expect("recorded reads");
+        assert_eq!(bytes, 768);
+        assert!(
+            (before..=after).contains(&first_ns),
+            "first_read_ns={first_ns} outside [{before}, {after}]"
+        );
+        assert_eq!(take_read_span(), None);
     }
 }

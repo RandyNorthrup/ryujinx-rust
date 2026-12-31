@@ -1001,10 +1001,54 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
+/// Maximum gap (in guest pages) of already-`NONE` tracked guest pages that
+/// [`normalize_guest_reprotects`] merges between two adjacent `NONE` spans.
+const MAX_NONE_MERGE_GAP_PAGES: u64 = 4;
+
+/// Appends `(seg_start, seg_len, perm, guest)` into `out[out_start..]`,
+/// coalescing adjacent identical-permission spans and merging two guest `NONE`
+/// spans separated by at most [`MAX_NONE_MERGE_GAP_PAGES`] pages whose current
+/// guest protection is already `NONE`.
+fn push_normalized_reprotect(
+    tracking: &MemoryTrackingInner,
+    out: &mut Vec<PendingReprotect>,
+    out_start: usize,
+    seg_start: u64,
+    seg_len: u64,
+    perm: MemoryPermission,
+    guest: bool,
+) {
+    if let Some(last) = out[out_start..].last_mut().filter(|last| last.2 == perm) {
+        let last_end = last.0.saturating_add(last.1);
+        if last_end == seg_start {
+            last.1 = last.1.saturating_add(seg_len);
+            return;
+        }
+        let max_gap = MAX_NONE_MERGE_GAP_PAGES.saturating_mul(tracking.page_size as u64);
+        if guest
+            && perm == MemoryPermission::NONE
+            && seg_start > last_end
+            && seg_start - last_end <= max_gap
+            && tracking.guest_range_has_permission(
+                last_end,
+                seg_start - last_end,
+                MemoryPermission::NONE,
+            )
+        {
+            last.1 = seg_start.saturating_add(seg_len) - last.0;
+            return;
+        }
+    }
+    out.push((seg_start, seg_len, perm, guest));
+}
+
 /// Normalizes a single-`guest` slice of `(start, end, perm, guest, ord)` spans
 /// (sorted by `(start, ord)`, all with `start < end`) into strictly disjoint,
-/// ascending runs preserving exact chronological last-write-wins semantics.
+/// ascending runs preserving exact chronological last-write-wins semantics,
+/// merging guest `NONE` runs separated by at most [`MAX_NONE_MERGE_GAP_PAGES`]
+/// pages whose current guest protection is already `NONE`.
 fn normalize_guest_reprotects(
+    tracking: &MemoryTrackingInner,
     group: &[TaggedReprotect],
     endpoints: &mut Vec<u64>,
     heap: &mut BinaryHeap<ActiveReprotectSpan>,
@@ -1022,9 +1066,10 @@ fn normalize_guest_reprotects(
         }
         max_end = end;
     }
+    let out_start = out.len();
     if !has_overlap {
         for &(start, end, perm, guest, _) in group {
-            out.push((start, end - start, perm, guest));
+            push_normalized_reprotect(tracking, out, out_start, start, end - start, perm, guest);
         }
         return;
     }
@@ -1041,7 +1086,6 @@ fn normalize_guest_reprotects(
     heap.clear();
     let guest = group[0].3;
     let mut entry_idx = 0usize;
-    let out_start = out.len();
     for window in endpoints.windows(2) {
         let seg_start = window[0];
         let seg_end = window[1];
@@ -1054,14 +1098,15 @@ fn normalize_guest_reprotects(
             heap.pop();
         }
         if let Some(&top) = heap.peek() {
-            let seg_len = seg_end - seg_start;
-            if let Some(last) = out[out_start..].last_mut() {
-                if last.2 == top.perm && last.0.saturating_add(last.1) == seg_start {
-                    last.1 = last.1.saturating_add(seg_len);
-                    continue;
-                }
-            }
-            out.push((seg_start, seg_len, top.perm, guest));
+            push_normalized_reprotect(
+                tracking,
+                out,
+                out_start,
+                seg_start,
+                seg_end - seg_start,
+                top.perm,
+                guest,
+            );
         }
     }
     heap.clear();
@@ -1193,12 +1238,14 @@ fn apply_batched_reprotects(tracking: &MemoryTrackingInner, pending: &mut [Pendi
         .sort_unstable_by_key(|&(start, _, _, guest, ord)| (guest, start, ord));
     let guest_split = scratch.tagged.partition_point(|e| !e.3);
     normalize_guest_reprotects(
+        tracking,
         &scratch.tagged[..guest_split],
         &mut scratch.endpoints,
         &mut scratch.heap,
         &mut scratch.out,
     );
     normalize_guest_reprotects(
+        tracking,
         &scratch.tagged[guest_split..],
         &mut scratch.endpoints,
         &mut scratch.heap,
@@ -5680,6 +5727,126 @@ mod tests {
             // Calling again when `start_idx..` has no `READ` is a fast no-op.
             batch.strip_redundant_reads_from(batch.pending.len() - 1);
             assert_eq!(batch.pending.len(), 3);
+        }
+        drop(handles);
+    }
+
+    #[test]
+    fn normalize_guest_reprotects_merges_none_across_up_to_4_already_none_gap_pages() {
+        let (tracking, _mock) = make_tracking();
+        // Track 12 consecutive pages (`0x1_0000..0x1_C000`):
+        // - pages 1..=4 (`0x1_1000..0x1_5000`) armed to `NONE` (4-page `NONE` gap)
+        // - pages 6..=10 (`0x1_6000..0x1_B000`) armed to `NONE` (5-page `NONE` gap)
+        // - page 0 (`0x1_0000`), page 5 (`0x1_5000`), page 11 (`0x1_B000`) left at `READ`
+        let handles: Vec<_> = (0u64..12)
+            .map(|p| tracking.begin_tracking(0x1_0000 + p * 0x1000, 0x1000, 1, RegionFlags::NONE))
+            .collect();
+        for h in &handles {
+            h.reprotect(false);
+        }
+        for idx in [1usize, 2, 3, 4, 6, 7, 8, 9, 10] {
+            handles[idx].register_action(Box::new(|_, _| {}));
+        }
+
+        let mut endpoints = Vec::new();
+        let mut heap = BinaryHeap::new();
+        let mut out = Vec::new();
+
+        {
+            let _lock = tracking.inner().tracking_lock.lock();
+
+            // 1. Gap of 4 already-`NONE` pages (`0x1_1000..0x1_5000`) merges into 1 span.
+            let group_4 = [
+                (0x1_0000, 0x1_1000, MemoryPermission::NONE, true, 0),
+                (0x1_5000, 0x1_6000, MemoryPermission::NONE, true, 1),
+            ];
+            normalize_guest_reprotects(
+                tracking.inner(),
+                &group_4,
+                &mut endpoints,
+                &mut heap,
+                &mut out,
+            );
+            assert_eq!(out, vec![(0x1_0000, 0x6000, MemoryPermission::NONE, true)]);
+
+            // 2. Gap of 5 already-`NONE` pages (`0x1_6000..0x1_B000`) exceeds 4-page cap: stays 2 spans.
+            out.clear();
+            let group_5 = [
+                (0x1_5000, 0x1_6000, MemoryPermission::NONE, true, 0),
+                (0x1_B000, 0x1_C000, MemoryPermission::NONE, true, 1),
+            ];
+            normalize_guest_reprotects(
+                tracking.inner(),
+                &group_5,
+                &mut endpoints,
+                &mut heap,
+                &mut out,
+            );
+            assert_eq!(
+                out,
+                vec![
+                    (0x1_5000, 0x1000, MemoryPermission::NONE, true),
+                    (0x1_B000, 0x1000, MemoryPermission::NONE, true),
+                ]
+            );
+
+            // 3. Gap containing a non-`NONE` (`READ`) page (`0x1_5000`) must NOT merge.
+            out.clear();
+            let group_read_gap = [
+                (0x1_4000, 0x1_5000, MemoryPermission::NONE, true, 0),
+                (0x1_6000, 0x1_7000, MemoryPermission::NONE, true, 1),
+            ];
+            normalize_guest_reprotects(
+                tracking.inner(),
+                &group_read_gap,
+                &mut endpoints,
+                &mut heap,
+                &mut out,
+            );
+            assert_eq!(
+                out,
+                vec![
+                    (0x1_4000, 0x1000, MemoryPermission::NONE, true),
+                    (0x1_6000, 0x1000, MemoryPermission::NONE, true),
+                ]
+            );
+
+            // 4. Overlapping input + 2-page already-`NONE` gap merges cleanly in sweep path.
+            out.clear();
+            let group_overlap = [
+                (0x1_0000, 0x1_2000, MemoryPermission::NONE, true, 0),
+                (0x1_1000, 0x1_2000, MemoryPermission::NONE, true, 1),
+                (0x1_4000, 0x1_5000, MemoryPermission::NONE, true, 2),
+            ];
+            normalize_guest_reprotects(
+                tracking.inner(),
+                &group_overlap,
+                &mut endpoints,
+                &mut heap,
+                &mut out,
+            );
+            assert_eq!(out, vec![(0x1_0000, 0x5000, MemoryPermission::NONE, true)]);
+
+            // 5. Host (`guest == false`) `NONE` spans never bridge across guest `NONE` gaps.
+            out.clear();
+            let group_host = [
+                (0x1_0000, 0x1_1000, MemoryPermission::NONE, false, 0),
+                (0x1_2000, 0x1_3000, MemoryPermission::NONE, false, 1),
+            ];
+            normalize_guest_reprotects(
+                tracking.inner(),
+                &group_host,
+                &mut endpoints,
+                &mut heap,
+                &mut out,
+            );
+            assert_eq!(
+                out,
+                vec![
+                    (0x1_0000, 0x1000, MemoryPermission::NONE, false),
+                    (0x1_2000, 0x1000, MemoryPermission::NONE, false),
+                ]
+            );
         }
         drop(handles);
     }

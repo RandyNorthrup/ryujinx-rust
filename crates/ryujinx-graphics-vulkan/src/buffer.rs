@@ -387,18 +387,22 @@ fn push_composite_part(
     plan.push((start, stop, source));
 }
 
-/// Whether `len` bytes are worth compositing from the sources in `plan`, given whether
-/// the CPU caches what it reads from the mapped buffer.
-fn is_composite_affordable(
-    len: usize,
-    is_host_cached: bool,
-    plan: &[(usize, usize, CompositeSource)],
-) -> bool {
-    len <= MAX_UNCACHED_COMPOSITE_BYTES
-        || is_host_cached
-        || !plan
-            .iter()
-            .any(|&(_, _, source)| source == CompositeSource::Mapped)
+/// Whether `plan` is worth compositing given whether the CPU caches what it reads from
+/// the mapped buffer. Uncached reads from [`CompositeSource::Mapped`] are capped at
+/// [`MAX_UNCACHED_COMPOSITE_BYTES`], while [`CompositeSource::Mirror`],
+/// [`CompositeSource::Shadow`], and [`CompositeSource::Prologue`] slices are allowed
+/// up to [`MAX_COMPOSITE_BYTES`].
+fn is_composite_affordable(is_host_cached: bool, plan: &[(usize, usize, CompositeSource)]) -> bool {
+    if is_host_cached {
+        return true;
+    }
+    let mapped_bytes: usize = plan
+        .iter()
+        .filter(|&&(_, _, source)| source == CompositeSource::Mapped)
+        .fold(0usize, |acc, &(start, stop, _)| {
+            acc.saturating_add(stop.saturating_sub(start))
+        });
+    mapped_bytes <= MAX_UNCACHED_COMPOSITE_BYTES
 }
 
 /// Page granularity for lazy sparse CPU shadows enabling zero-split mid-pass
@@ -2286,7 +2290,7 @@ impl VulkanBuffer {
         raw: RawWrites,
         start: usize,
         end: usize,
-        total_len: usize,
+        mapped_bytes: &mut usize,
         plan: &mut Vec<(usize, usize, CompositeSource)>,
     ) -> Option<()> {
         let unmapped = self.is_unmapped_vram();
@@ -2310,9 +2314,11 @@ impl VulkanBuffer {
             {
                 CompositeSource::Shadow
             } else if !unmapped
-                && (self.is_host_cached || total_len <= MAX_UNCACHED_COMPOSITE_BYTES)
+                && (self.is_host_cached
+                    || mapped_bytes.saturating_add(len) <= MAX_UNCACHED_COMPOSITE_BYTES)
                 && self.is_settled(retired, raw, pos, len)
             {
+                *mapped_bytes = mapped_bytes.saturating_add(len);
                 CompositeSource::Mapped
             } else if self.is_untouched_since_prologue(sub_id, retired, raw, pos, len) {
                 CompositeSource::Prologue
@@ -2366,6 +2372,7 @@ impl VulkanBuffer {
             plan.push((offset, end, CompositeSource::Shadow));
         }
         let mut pos = if plan.is_empty() { offset } else { end };
+        let mut mapped_bytes = 0usize;
         while pos < end {
             let mirror = self.first_overlapping_mirror(pos, end - pos);
             let stop = match mirror {
@@ -2378,13 +2385,21 @@ impl VulkanBuffer {
                 }
                 next => {
                     let stop = next.map_or(end, |m| m.offset);
-                    self.plan_composite_gap(sub_id, retired, raw, pos, stop, len, &mut plan)?;
+                    self.plan_composite_gap(
+                        sub_id,
+                        retired,
+                        raw,
+                        pos,
+                        stop,
+                        &mut mapped_bytes,
+                        &mut plan,
+                    )?;
                     stop
                 }
             };
             pos = stop;
         }
-        if !is_composite_affordable(len, self.is_host_cached, &plan) {
+        if !is_composite_affordable(self.is_host_cached, &plan) {
             return None;
         }
 
@@ -8680,17 +8695,60 @@ mod tests {
         };
 
         let mirror = CompositeSource::Mirror(ash::vk::Buffer::null(), 0);
+        let mapped = CompositeSource::Mapped;
         let is_affordable = |len: usize, is_host_cached: bool, rest: CompositeSource| {
             let plan = [(0, 64, mirror), (64, len, rest)];
-            is_composite_affordable(len, is_host_cached, &plan)
+            is_composite_affordable(is_host_cached, &plan)
         };
         for rest in [mirror, CompositeSource::Shadow, CompositeSource::Prologue] {
             assert!(is_affordable(MAX_COMPOSITE_BYTES, false, rest));
         }
-        let mapped = CompositeSource::Mapped;
-        assert!(is_affordable(MAX_UNCACHED_COMPOSITE_BYTES, false, mapped));
+
+        // Uncached composites cap ONLY actual `CompositeSource::Mapped` gap bytes
+        // against `MAX_UNCACHED_COMPOSITE_BYTES` (8_192), allowing 32 KiB composites
+        // whose non-mapped regions come from `Mirror`/`Shadow`/`Prologue`.
+        let total_32k = 32_768usize;
+        let exact_mapped_32k = [
+            (0, total_32k - MAX_UNCACHED_COMPOSITE_BYTES, mirror),
+            (total_32k - MAX_UNCACHED_COMPOSITE_BYTES, total_32k, mapped),
+        ];
+        assert!(is_composite_affordable(false, &exact_mapped_32k));
+
+        let split_mapped_32k = [
+            (0, 4_096, mapped),
+            (4_096, 16_384, mirror),
+            (16_384, 24_576, CompositeSource::Shadow),
+            (24_576, 28_672, CompositeSource::Prologue),
+            (28_672, 32_768, mapped),
+        ];
+        assert!(is_composite_affordable(false, &split_mapped_32k));
+
+        let over_mapped_32k = [
+            (0, total_32k - MAX_UNCACHED_COMPOSITE_BYTES - 1, mirror),
+            (
+                total_32k - MAX_UNCACHED_COMPOSITE_BYTES - 1,
+                total_32k,
+                mapped,
+            ),
+        ];
+        assert!(!is_composite_affordable(false, &over_mapped_32k));
+        assert!(is_composite_affordable(true, &over_mapped_32k));
+
+        let split_over_32k = [
+            (0, 4_096, mapped),
+            (4_096, 28_671, mirror),
+            (28_671, 32_768, mapped),
+        ];
+        assert!(!is_composite_affordable(false, &split_over_32k));
+        assert!(is_composite_affordable(true, &split_over_32k));
+
+        assert!(is_affordable(
+            64 + MAX_UNCACHED_COMPOSITE_BYTES,
+            false,
+            mapped
+        ));
         assert!(!is_affordable(
-            MAX_UNCACHED_COMPOSITE_BYTES + 1,
+            64 + MAX_UNCACHED_COMPOSITE_BYTES + 1,
             false,
             mapped
         ));

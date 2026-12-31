@@ -717,6 +717,10 @@ impl<R: Renderer + 'static> DmaClass<R> {
                                             }
                                         });
                                         if copied {
+                                            // `Buffer::signal_modified` already retires prior
+                                            // completed syncs on buffers with `had_guest_wait()`;
+                                            // any future eager DMA readback snapshot hook can
+                                            // attach here once `Buffer` exposes a public query.
                                             dst_buf.signal_modified(
                                                 dst_addr,
                                                 copy_bytes,
@@ -787,8 +791,125 @@ impl<R: Renderer + 'static> DmaClass<R> {
             }
         }
 
-        // The texture level that the copy fills. Its data only has to be uploaded.
         let row_bytes = x_count.saturating_mul(src_bpp);
+
+        // GPU-side partial / sub-rect block-linear texture-to-texture copy fast path:
+        // handles `!complete_source || !complete_dest` (partial `src_region_x/y`,
+        // `dst_region_x/y`, `x_count`, `y_count`, or mip/array slices on matching-format
+        // compatible cached textures) via `Texture::copy_slice_region_to` without
+        // stalling on CPU readback or invalidating the destination texture.
+        if (!complete_source || !complete_dest)
+            && !src_linear
+            && !dst_linear
+            && is_identity_remap
+            && x_count > 0
+            && y_count > 0
+            && src_size > 0
+            && dst_size > 0
+        {
+            if let Some((ref mut buffer_cache, ref mut texture_cache)) = caches {
+                let src_rect = DmaSubrect {
+                    surface_width: src.width.saturating_mul(src_bpp),
+                    gob_blocks_in_y: src_gob_y,
+                    gob_blocks_in_z: src_gob_z,
+                    x: src_region_x.saturating_mul(src_bpp),
+                    y: src_region_y,
+                    width: row_bytes,
+                    height: y_count,
+                };
+                let dst_rect = DmaSubrect {
+                    surface_width: dst.width.saturating_mul(dst_bpp),
+                    gob_blocks_in_y: dst_gob_y,
+                    gob_blocks_in_z: dst_gob_z,
+                    x: dst_region_x.saturating_mul(dst_bpp),
+                    y: dst_region_y,
+                    width: row_bytes,
+                    height: y_count,
+                };
+                let src_slice_va = slice_start_va(src_gpu_va, &src_calculator);
+                let dst_slice_va = slice_start_va(dst_gpu_va, &dst_calculator);
+                if let (
+                    Some((source, src_layer, src_level)),
+                    Some((target, dst_layer, dst_level)),
+                ) = (
+                    texture_cache.find_texture_for_dma_subrect(mm, src_slice_va, &src_rect),
+                    texture_cache.find_texture_for_dma_subrect(mm, dst_slice_va, &dst_rect),
+                ) {
+                    let s_fmt = source.info().format_info;
+                    let d_fmt = target.info().format_info;
+                    let tex_bpp = i32::from(s_fmt.bytes_per_pixel).max(1);
+                    let dst_in_buffer = target.range().ranges().iter().any(|sub| {
+                        sub.address() != PTE_UNMAPPED
+                            && buffer_cache.is_range_modified(sub.address(), sub.size())
+                    });
+                    if !Arc::ptr_eq(&source.storage_texture(), &target.storage_texture())
+                        && s_fmt.format == d_fmt.format
+                        && src_rect.x % tex_bpp == 0
+                        && dst_rect.x % tex_bpp == 0
+                        && row_bytes % tex_bpp == 0
+                        && target.is_restorable()
+                        && !dst_in_buffer
+                        && is_only_newer_copy(
+                            mm,
+                            &source,
+                            src_slice_va,
+                            (src_start_va, src_size as u64),
+                            buffer_cache,
+                            texture_cache,
+                        )
+                        && is_only_newer_copy(
+                            mm,
+                            &target,
+                            dst_slice_va,
+                            (dst_start_va, dst_size as u64),
+                            buffer_cache,
+                            texture_cache,
+                        )
+                    {
+                        source.synchronize_memory();
+                        target.synchronize_memory();
+                        let src_tex_rect = Rectangle::new(
+                            src_rect.x / tex_bpp,
+                            src_rect.y,
+                            row_bytes / tex_bpp,
+                            y_count,
+                        );
+                        let dst_tex_rect = Rectangle::new(
+                            dst_rect.x / tex_bpp,
+                            dst_rect.y,
+                            row_bytes / tex_bpp,
+                            y_count,
+                        );
+                        if source.copy_slice_region_to(
+                            &target,
+                            src_layer,
+                            src_level,
+                            src_tex_rect,
+                            dst_layer,
+                            dst_level,
+                            dst_tex_rect,
+                        ) {
+                            invalidate_gpu_va_buffers(
+                                mm,
+                                dst_start_va,
+                                dst_size as u64,
+                                buffer_cache,
+                                texture_cache,
+                                &self.guest_writes,
+                            );
+                            target.signal_modified();
+                            let storage = target.storage_texture();
+                            if storage.cache_node().is_none() {
+                                texture_cache.lift(&storage);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        // The texture level that the copy fills. Its data only has to be uploaded.
         // Linear rows may have any amount of padding, as they are read one by one.
         let is_readable_source = complete_source
             || (src_linear && x_count > 0 && y_count > 0 && src_stride >= row_bytes);
@@ -815,23 +936,89 @@ impl<R: Renderer + 'static> DmaClass<R> {
             _ => None,
         };
 
-        // GPU-side linear buffer -> block-linear texture copy. The data is in a host
-        // buffer already, and reading it back just to upload it would stall the GPU.
-        if src_linear && !dst_linear && src_stride >= row_bytes {
-            if let (Some((target, level)), Some((buffer_cache, texture_cache))) =
-                (&upload, &mut caches)
-            {
-                if copy_modified_buffer_to_texture(
-                    mm,
-                    src_start_va,
-                    src_size as u64,
-                    src_stride,
-                    target,
-                    *level,
-                    buffer_cache,
-                    texture_cache,
-                ) {
-                    return;
+        // GPU-side linear buffer -> block-linear texture copy (whole level or
+        // array/cubemap layer slice). The data is in a host buffer already, and
+        // reading it back just to upload it would stall the GPU.
+        if src_linear
+            && !dst_linear
+            && is_identity_remap
+            && x_count > 0
+            && y_count > 0
+            && src_stride >= row_bytes
+        {
+            if let Some((ref mut buffer_cache, ref mut texture_cache)) = caches {
+                if let Some((target, level)) = &upload {
+                    if copy_modified_buffer_to_texture(
+                        mm,
+                        src_start_va,
+                        src_size as u64,
+                        src_stride,
+                        target,
+                        0,
+                        *level,
+                        buffer_cache,
+                        texture_cache,
+                    ) {
+                        return;
+                    }
+                } else if dst_region_x == 0 && dst_region_y == 0 && src_size > 0 && dst_size > 0 {
+                    let src_pa = mm.translate(src_start_va);
+                    if src_pa != PTE_UNMAPPED
+                        && buffer_cache.is_range_modified(src_pa, src_size as u64)
+                    {
+                        let dst_surface = DmaSubrect {
+                            surface_width: dst.width.saturating_mul(dst_bpp),
+                            gob_blocks_in_y: dst_gob_y,
+                            gob_blocks_in_z: dst_gob_z,
+                            x: 0,
+                            y: 0,
+                            width: row_bytes,
+                            height: y_count,
+                        };
+                        let dst_slice_va = slice_start_va(dst_gpu_va, &dst_calculator);
+                        if let Some((target, dst_layer, dst_level)) = find_whole_slice(
+                            mm,
+                            dst_slice_va,
+                            &dst_surface,
+                            dst_size as u64,
+                            buffer_cache,
+                            texture_cache,
+                        ) {
+                            let dst_in_buffer = target.range().ranges().iter().any(|sub| {
+                                sub.address() != PTE_UNMAPPED
+                                    && buffer_cache.is_range_modified(sub.address(), sub.size())
+                            });
+                            if target.is_restorable()
+                                && !target.has_deferred_copies()
+                                && !dst_in_buffer
+                                && copy_modified_buffer_to_texture(
+                                    mm,
+                                    src_start_va,
+                                    src_size as u64,
+                                    src_stride,
+                                    &target,
+                                    dst_layer,
+                                    dst_level,
+                                    buffer_cache,
+                                    texture_cache,
+                                )
+                            {
+                                invalidate_gpu_va_buffers(
+                                    mm,
+                                    dst_start_va,
+                                    dst_size as u64,
+                                    buffer_cache,
+                                    texture_cache,
+                                    &self.guest_writes,
+                                );
+                                let storage = target.storage_texture();
+                                if storage.cache_node().is_none() {
+                                    texture_cache.lift(&storage);
+                                }
+                                return;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -884,15 +1071,171 @@ impl<R: Renderer + 'static> DmaClass<R> {
             .as_ref()
             .map(|(target, _)| target)
             .filter(|target| tightly_packed_linear && has_single_level_and_layer(&target.info()));
-        let is_repeated = whole_target.and_then(|target| {
-            mm.with_backing_slice(src_start_va, src_len, |words| {
-                target.is_repeated_upload(crate::memory::buffer::sample_words_128(words), || {
-                    crate::memory::buffer::hash_words_128(words)
-                })
-            })
-        });
-        if is_repeated == Some(true) {
-            return;
+
+        // Zero-copy linear DRAM backing upload for tightly packed single-level
+        // textures: reads directly from guest backing without copying through
+        // `DMA_SRC_SCRATCH` when `[src_start_va, src_start_va + src_len)` is
+        // physically contiguous.
+        let mut is_repeated: Option<bool> = None;
+        if let Some((target, _)) = upload
+            .as_ref()
+            .filter(|(t, _)| tightly_packed_linear && t.info().levels == 1 && caches.is_some())
+        {
+            let mut zero_copy_done = false;
+            let mut repeated = false;
+            let backed = mm.with_backing_slice(src_start_va, src_len, |words| {
+                let mut computed_hash: Option<(u64, u64)> = None;
+                if let Some(wt) = whole_target {
+                    if wt.is_repeated_upload(crate::memory::buffer::sample_words_128(words), || {
+                        let h = crate::memory::buffer::hash_words_128(words);
+                        computed_hash = Some(h);
+                        h
+                    }) {
+                        repeated = true;
+                        return;
+                    }
+                }
+                let content = whole_target
+                    .filter(|wt| wt.wants_whole_upload_hash())
+                    .map(|_| {
+                        computed_hash
+                            .unwrap_or_else(|| crate::memory::buffer::hash_words_128(words))
+                    });
+                prepare_upload(target);
+                // SAFETY: `words` is a committed linear DRAM backing slice of
+                // `std::mem::size_of_val(words)` bytes whose byte layout
+                // matches `[u8]`, and guest DMA source memory is read-only
+                // until `release_semaphore` runs after `dma_copy`.
+                let backing_bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        words.as_ptr().cast::<u8>(),
+                        std::mem::size_of_val(words),
+                    )
+                };
+                if target.set_data_linear_slice(backing_bytes) {
+                    target.signal_modified();
+                    if let Some(content) = content {
+                        target.note_whole_upload(content);
+                    }
+                    zero_copy_done = true;
+                }
+            });
+            if backed.is_some() {
+                if repeated {
+                    return;
+                }
+                if zero_copy_done {
+                    if let Some(t0) = dma_diag_t0 {
+                        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        if ms > 2.0 {
+                            static DMA_SD_ZC_CNT: std::sync::atomic::AtomicU32 =
+                                std::sync::atomic::AtomicU32::new(0);
+                            if DMA_SD_ZC_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16
+                            {
+                                eprintln!(
+                                    "[diag-dma2d] path=set_data_zc slow={ms:.1}ms fl_src=({fl_src_buf_ms:.1}b,{fl_src_tex_ms:.1}t) src={src_gpu_va:#x}(lin={src_linear},{}x{},r={src_region_x},{src_region_y},{src_region_z},gy={src_gob_y},gz={src_gob_z}) dst={dst_gpu_va:#x}(lin={dst_linear},{}x{},r={dst_region_x},{dst_region_y},{dst_region_z},gy={dst_gob_y},gz={dst_gob_z}) cnt=({x_count}x{y_count}) bpp=({src_bpp},{dst_bpp}) src_sz={src_size} dst_sz={dst_size}",
+                                    src.width, src.height, dst.width, dst.height,
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
+                is_repeated = Some(false);
+            }
+        }
+
+        // Zero-copy linear-backing subrect upload: when uploading a partial
+        // linear subrect into a restorable block-linear texture, extract ONLY
+        // `row_bytes * y_count` directly from contiguous linear DRAM backing
+        // without copying all `src_len` (including stride padding) into
+        // `DMA_SRC_SCRATCH`.
+        let written_bytes = (x_count.max(0) as usize)
+            .saturating_mul(dst_bpp as usize)
+            .saturating_mul(y_count.max(0) as usize);
+        // Otherwise, the bytes in between have to be kept.
+        let writes_whole_texels = if is_identity_remap {
+            matches!(src_bpp, 1 | 2 | 3 | 4 | 8 | 12 | 16)
+        } else {
+            writes_all_components(state, src_components, dst_components)
+        };
+        let mut narrow_dst_range: Option<(u64, i32, usize, bool)> = None;
+        if upload.is_none()
+            && src_linear
+            && !dst_linear
+            && !complete_dest
+            && is_identity_remap
+            && writes_whole_texels
+            && x_count > 0
+            && y_count > 0
+            && src_stride >= row_bytes
+            && (src_start_va & 7) == 0
+            && src_len > 0
+        {
+            if let Some((ref mut buffer_cache, ref mut texture_cache)) = caches {
+                let rect = DmaSubrect {
+                    surface_width: dst.width.saturating_mul(dst_bpp),
+                    gob_blocks_in_y: dst_gob_y,
+                    gob_blocks_in_z: dst_gob_z,
+                    x: dst_region_x.saturating_mul(dst_bpp),
+                    y: dst_region_y,
+                    width: row_bytes,
+                    height: y_count,
+                };
+                let dst_slice_va = slice_start_va(dst_gpu_va, &dst_calculator);
+                if let Some((target, layer, level)) =
+                    texture_cache.find_texture_for_dma_subrect(mm, dst_slice_va, &rect)
+                {
+                    if target.is_restorable() {
+                        let (sub_va, _, sub_len, _) = *narrow_dst_range.get_or_insert_with(|| {
+                            compute_narrow_dst_range(
+                                dst_start_va,
+                                dst_base_offset,
+                                dst_size,
+                                dst_linear,
+                                complete_dest,
+                                is_identity_remap,
+                                writes_whole_texels,
+                                written_bytes,
+                                dst_region_x,
+                                dst_region_y,
+                                x_count,
+                                y_count,
+                                &dst_calculator,
+                            )
+                        });
+                        if upload_subrect_from_backing(
+                            mm,
+                            src_start_va,
+                            src_len,
+                            src_stride,
+                            &target,
+                            layer,
+                            level,
+                            dst_slice_va,
+                            &rect,
+                            (sub_va, sub_len as u64),
+                            buffer_cache,
+                            texture_cache,
+                        ) {
+                            invalidate_gpu_va_buffers(
+                                mm,
+                                sub_va,
+                                sub_len as u64,
+                                buffer_cache,
+                                texture_cache,
+                                &self.guest_writes,
+                            );
+                            target.signal_modified();
+                            let storage = target.storage_texture();
+                            if storage.cache_node().is_none() {
+                                texture_cache.lift(&storage);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
         }
 
         // Read guest source bytes into a reusable pre-faulted thread-local
@@ -1068,56 +1411,24 @@ impl<R: Renderer + 'static> DmaClass<R> {
         // invalidating megabytes of untouched GOB rows (e.g. a 256 KiB band inside a
         // 4 MiB texture) and skips guest readback altogether when the slice is 100%
         // overwritten. Copies of whole surfaces without any padding do not even need that.
-        let mut sub_dst_start_va = dst_start_va;
-        let mut sub_dst_base_offset = dst_base_offset;
-        let mut sub_dst_len = dst_size as usize;
-        let written_bytes = (x_count.max(0) as usize)
-            .saturating_mul(dst_bpp as usize)
-            .saturating_mul(y_count.max(0) as usize);
-        // Otherwise, the bytes in between have to be kept.
-        let writes_whole_texels = if is_identity_remap {
-            matches!(src_bpp, 1 | 2 | 3 | 4 | 8 | 12 | 16)
-        } else {
-            writes_all_components(state, src_components, dst_components)
-        };
-        let mut skip_dst_readback = !dst_linear
-            && complete_dest
-            && is_identity_remap
-            && writes_whole_texels
-            && written_bytes > 0
-            && written_bytes == sub_dst_len;
-        if !skip_dst_readback && !dst_linear && written_bytes > 0 && dst_size > 16_384 {
-            let mut probe = dst_calculator.clone();
-            let mut min_rel = usize::MAX;
-            let mut max_rel = 0usize;
-            let x_end = dst_region_x + x_count - 1;
-            let full_len = dst_size as usize;
-            for y in 0..y_count {
-                probe.set_y(dst_region_y + y);
-                let lo = probe.get_offset(dst_region_x) - dst_base_offset;
-                let hi = probe.get_offset(x_end) - dst_base_offset;
-                if lo >= 0 && hi >= 0 {
-                    let lo_gob = (lo as usize) & !511;
-                    let hi_gob = (((hi as usize) & !511) + 512).min(full_len);
-                    if lo_gob < min_rel {
-                        min_rel = lo_gob;
-                    }
-                    if hi_gob > max_rel {
-                        max_rel = hi_gob;
-                    }
-                } else {
-                    min_rel = 0;
-                    max_rel = full_len;
-                    break;
-                }
-            }
-            if min_rel < max_rel && max_rel <= full_len {
-                sub_dst_start_va = dst_start_va.wrapping_add(min_rel as u64);
-                sub_dst_base_offset = dst_base_offset + (min_rel as i32);
-                sub_dst_len = max_rel - min_rel;
-                skip_dst_readback = writes_whole_texels && written_bytes == sub_dst_len;
-            }
-        }
+        let (sub_dst_start_va, sub_dst_base_offset, sub_dst_len, skip_dst_readback) =
+            narrow_dst_range.unwrap_or_else(|| {
+                compute_narrow_dst_range(
+                    dst_start_va,
+                    dst_base_offset,
+                    dst_size,
+                    dst_linear,
+                    complete_dest,
+                    is_identity_remap,
+                    writes_whole_texels,
+                    written_bytes,
+                    dst_region_x,
+                    dst_region_y,
+                    x_count,
+                    y_count,
+                    &dst_calculator,
+                )
+            });
 
         // Upload only the texels that the copy replaces, if a texture has the destination.
         // Invalidating it instead would load all of it from guest memory again, after
@@ -1678,14 +1989,16 @@ fn copy_buffer_ranges(buffer_cache: &mut BufferCache, src: &MultiRange, dst: &Mu
     }
 }
 
-/// GPU-side copy of linear data at a GPU VA to a level of `target`, if the data is in a
-/// host buffer that the GPU wrote to. Returns whether it was copied.
+/// GPU-side copy of linear data at a GPU VA to `(layer, level)` of `target`, if the
+/// data is in a host buffer that the GPU wrote to. Returns whether it was copied.
+#[allow(clippy::too_many_arguments)]
 fn copy_modified_buffer_to_texture<R: Renderer + 'static>(
     mm: &crate::memory::MemoryManager,
     src_va: u64,
     size: u64,
     stride: i32,
     target: &Texture<R>,
+    layer: i32,
     level: i32,
     buffer_cache: &mut BufferCache,
     texture_cache: &TextureCache<R>,
@@ -1714,9 +2027,183 @@ fn copy_modified_buffer_to_texture<R: Renderer + 'static>(
         return false;
     }
     prepare_upload(target);
-    target.copy_from_buffer(src, 0, level, stride);
+    target.copy_from_buffer(src, layer, level, stride);
     target.signal_modified();
     true
+}
+
+/// Computes the narrowed destination byte span `[sub_va, sub_va + sub_len)` for
+/// partial block-linear writes and whether the entire narrowed span is overwritten.
+#[allow(clippy::too_many_arguments)]
+fn compute_narrow_dst_range(
+    dst_start_va: u64,
+    dst_base_offset: i32,
+    dst_size: i32,
+    dst_linear: bool,
+    complete_dest: bool,
+    is_identity_remap: bool,
+    writes_whole_texels: bool,
+    written_bytes: usize,
+    dst_region_x: i32,
+    dst_region_y: i32,
+    x_count: i32,
+    y_count: i32,
+    dst_calculator: &OffsetCalculator,
+) -> (u64, i32, usize, bool) {
+    let mut sub_dst_start_va = dst_start_va;
+    let mut sub_dst_base_offset = dst_base_offset;
+    let mut sub_dst_len = dst_size as usize;
+    let mut skip_dst_readback = !dst_linear
+        && complete_dest
+        && is_identity_remap
+        && writes_whole_texels
+        && written_bytes > 0
+        && written_bytes == sub_dst_len;
+    if !skip_dst_readback && !dst_linear && written_bytes > 0 && dst_size > 16_384 {
+        let mut probe = dst_calculator.clone();
+        let mut min_rel = usize::MAX;
+        let mut max_rel = 0usize;
+        let x_end = dst_region_x + x_count - 1;
+        let full_len = dst_size as usize;
+        for y in 0..y_count {
+            probe.set_y(dst_region_y + y);
+            let lo = probe.get_offset(dst_region_x) - dst_base_offset;
+            let hi = probe.get_offset(x_end) - dst_base_offset;
+            if lo >= 0 && hi >= 0 {
+                let lo_gob = (lo as usize) & !511;
+                let hi_gob = (((hi as usize) & !511) + 512).min(full_len);
+                if lo_gob < min_rel {
+                    min_rel = lo_gob;
+                }
+                if hi_gob > max_rel {
+                    max_rel = hi_gob;
+                }
+            } else {
+                min_rel = 0;
+                max_rel = full_len;
+                break;
+            }
+        }
+        if min_rel < max_rel && max_rel <= full_len {
+            sub_dst_start_va = dst_start_va.wrapping_add(min_rel as u64);
+            sub_dst_base_offset = dst_base_offset + (min_rel as i32);
+            sub_dst_len = max_rel - min_rel;
+            skip_dst_readback = writes_whole_texels && written_bytes == sub_dst_len;
+        }
+    }
+    (
+        sub_dst_start_va,
+        sub_dst_base_offset,
+        sub_dst_len,
+        skip_dst_readback,
+    )
+}
+
+/// Appends `[byte_start..byte_start + len)` from relaxed `AtomicU64` linear
+/// guest DRAM backing words into `out`.
+#[inline]
+fn append_bytes_from_atomic_words(
+    out: &mut Vec<u8>,
+    words: &[std::sync::atomic::AtomicU64],
+    byte_start: usize,
+    len: usize,
+) -> bool {
+    let Some(byte_end) = byte_start.checked_add(len) else {
+        return false;
+    };
+    if byte_end > words.len().saturating_mul(8) {
+        return false;
+    }
+    let mut cur = byte_start;
+    let lead = cur & 7;
+    if lead != 0 {
+        let take = (8 - lead).min(byte_end - cur);
+        let w = words[cur >> 3]
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .to_ne_bytes();
+        out.extend_from_slice(&w[lead..lead + take]);
+        cur += take;
+    }
+    let full_end = byte_end & !7;
+    while cur < full_end {
+        let w = words[cur >> 3]
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .to_ne_bytes();
+        out.extend_from_slice(&w);
+        cur += 8;
+    }
+    if cur < byte_end {
+        let rem = byte_end - cur;
+        let w = words[cur >> 3]
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .to_ne_bytes();
+        out.extend_from_slice(&w[..rem]);
+    }
+    true
+}
+
+/// Zero-copy backing counterpart of [`upload_subrect`] for restorable targets:
+/// extracts only `rect.width * rect.height` bytes straight from linear DRAM
+/// backing via `MemoryManager::with_backing_slice`, skipping `DMA_SRC_SCRATCH`.
+#[allow(clippy::too_many_arguments)]
+fn upload_subrect_from_backing<R: Renderer>(
+    mm: &crate::memory::MemoryManager,
+    src_start_va: u64,
+    src_len: usize,
+    stride: i32,
+    target: &Arc<Texture<R>>,
+    layer: i32,
+    level: i32,
+    slice_va: u64,
+    rect: &DmaSubrect,
+    written: (u64, u64),
+    buffer_cache: &BufferCache,
+    texture_cache: &TextureCache<R>,
+) -> bool {
+    let bytes_per_pixel = i32::from(target.info().format_info.bytes_per_pixel).max(1);
+    let is_in_buffer = target.range().ranges().iter().any(|sub| {
+        sub.address() != PTE_UNMAPPED && buffer_cache.is_range_modified(sub.address(), sub.size())
+    });
+    if rect.x % bytes_per_pixel != 0
+        || rect.width % bytes_per_pixel != 0
+        || is_in_buffer
+        || !is_only_newer_copy(mm, target, slice_va, written, buffer_cache, texture_cache)
+    {
+        return false;
+    }
+
+    let row_bytes = rect.width as usize;
+    let rows = rect.height as usize;
+    let stride_u = stride as usize;
+    // Rounding `src_len` up to 8 bytes when `(src_start_va & 7) == 0` never
+    // crosses a 4 KiB page boundary because `4096 % 8 == 0`.
+    let backing_len = align_up(src_len, 8);
+    let Some(data) = mm
+        .with_backing_slice(src_start_va, backing_len, |words| {
+            let mut data = Vec::with_capacity(row_bytes.saturating_mul(rows));
+            for y in 0..rows {
+                let row_off = y.saturating_mul(stride_u);
+                if row_off.saturating_add(row_bytes) > src_len
+                    || !append_bytes_from_atomic_words(&mut data, words, row_off, row_bytes)
+                {
+                    return None;
+                }
+            }
+            Some(data)
+        })
+        .flatten()
+    else {
+        return false;
+    };
+
+    target.synchronize_memory();
+    let region = Rectangle::new(
+        rect.x / bytes_per_pixel,
+        rect.y,
+        rect.width / bytes_per_pixel,
+        rect.height,
+    );
+    target.set_data_linear_region(data, layer, level, region)
 }
 
 /// GPU VA of the first texel of the slice that `calculator` is set to.
@@ -2119,32 +2606,41 @@ fn copy_typed<T: Copy>(
     }
 }
 
-/// Distances between the 16-byte runs that make up 64 bytes of a texture row, and
-/// from there to the next 64 bytes.
+/// Distances between the 16-byte GOB sectors that make up 64 bytes of a texture
+/// row, forward sector-to-sector deltas, and distance to the next 64 bytes.
 ///
 /// The X and Y coordinates contribute to an offset independently of each other, so
-/// these hold wherever the X coordinate is a multiple of 64 bytes.
+/// these hold wherever the X coordinate is aligned to 16-byte sectors (for `steps`)
+/// or 64-byte GOB rows (for `runs`/`next`).
 struct RowRuns {
-    /// Distance of each run from the first one, in ascending order.
+    /// Distance of each 16-byte sector from the first one, in ascending order.
     runs: [usize; 4],
-    /// Distance to the first run of the next 64 bytes.
+    /// Forward delta from 16-byte sector `k` to sector `(k + 1) & 3` (wrapping
+    /// from sector 3 into sector 0 of the next 64-byte GOB row).
+    steps: [usize; 4],
+    /// Distance to the first sector of the next 64 bytes.
     next: usize,
 }
 
 impl RowRuns {
     /// Bytes of a row covered by the runs.
     const ROW_BYTES: i32 = 64;
-    /// Bytes per run.
+    /// Bytes per 16-byte GOB sector run.
     const RUN_BYTES: usize = 16;
 
     fn new(params: &TextureParams) -> Self {
         let origin = params.calculator.get_offset(0);
         let distance =
             |byte_x: i32| (params.calculator.get_offset(byte_x / params.bpp) - origin) as usize;
-        Self {
-            runs: [0, distance(16), distance(32), distance(48)],
-            next: distance(Self::ROW_BYTES),
-        }
+        let runs = [0, distance(16), distance(32), distance(48)];
+        let next = distance(Self::ROW_BYTES);
+        let steps = [
+            runs[1] - runs[0],
+            runs[2] - runs[1],
+            runs[3] - runs[2],
+            next - runs[3],
+        ];
+        Self { runs, steps, next }
     }
 
     /// Bytes between the start of the first run and the end of the last one.
@@ -2154,7 +2650,8 @@ impl RowRuns {
 }
 
 /// Copies between textures of the same power-of-two bytes per pixel (up to 16), at
-/// least one of them block-linear, in runs that are contiguous in both of them.
+/// least one of them block-linear, in 64-byte GOB-row runs and 16-byte GOB sectors
+/// that are contiguous in both layouts.
 fn copy_rows(
     dst_span: &mut [u8],
     src_span: &[u8],
@@ -2164,6 +2661,7 @@ fn copy_rows(
     y_count: i32,
 ) {
     let bpp = src.bpp;
+    let bpp_shift = bpp.trailing_zeros();
     let row_bytes = x_count * bpp;
     let (src_runs, dst_runs) = (RowRuns::new(src), RowRuns::new(dst));
     let mut src_calc = src.calculator.clone();
@@ -2177,6 +2675,7 @@ fn copy_rows(
             (params.region_x * bpp + x) & (RowRuns::ROW_BYTES - 1)
         }
     };
+    let run_bytes = RowRuns::RUN_BYTES as i32;
 
     for y in 0..y_count {
         src_calc.set_y(src.region_y + y);
@@ -2185,9 +2684,9 @@ fn copy_rows(
         let mut x = 0;
         while x < row_bytes {
             let mut src_offset =
-                (src_calc.get_offset(src.region_x + x / bpp) - src.base_offset) as usize;
+                (src_calc.get_offset(src.region_x + (x >> bpp_shift)) - src.base_offset) as usize;
             let mut dst_offset =
-                (dst_calc.get_offset(dst.region_x + x / bpp) - dst.base_offset) as usize;
+                (dst_calc.get_offset(dst.region_x + (x >> bpp_shift)) - dst.base_offset) as usize;
             let (src_phase, dst_phase) = (phase(src, x), phase(dst, x));
 
             if src_phase == 0 && dst_phase == 0 {
@@ -2212,10 +2711,40 @@ fn copy_rows(
                 }
             }
 
-            let run_bytes = RowRuns::RUN_BYTES as i32;
+            // 16-byte GOB-sector-vectorized loop when both source and destination
+            // are aligned to 16-byte sectors (including mod-64-misaligned block-linear
+            // regions and unaligned-start rows after their leading partial sector):
+            // steps sector-by-sector via precomputed `RowRuns::steps` without calling
+            // `OffsetCalculator::get_offset(x)` per sector or per texel.
+            if (src_phase & (run_bytes - 1)) == 0
+                && (dst_phase & (run_bytes - 1)) == 0
+                && row_bytes - x >= run_bytes
+            {
+                let mut s_slot = (src_phase >> 4) as usize;
+                let mut d_slot = (dst_phase >> 4) as usize;
+                let start = x;
+                while row_bytes - x >= run_bytes {
+                    let (Some(from), Some(to)) = (
+                        src_span.get(src_offset..src_offset.saturating_add(RowRuns::RUN_BYTES)),
+                        dst_span.get_mut(dst_offset..dst_offset.saturating_add(RowRuns::RUN_BYTES)),
+                    ) else {
+                        break;
+                    };
+                    to.copy_from_slice(from);
+                    src_offset += src_runs.steps[s_slot];
+                    dst_offset += dst_runs.steps[d_slot];
+                    s_slot = (s_slot + 1) & 3;
+                    d_slot = (d_slot + 1) & 3;
+                    x += run_bytes;
+                }
+                if x != start {
+                    continue;
+                }
+            }
+
             let len = (row_bytes - x)
-                .min(run_bytes - src_phase % run_bytes)
-                .min(run_bytes - dst_phase % run_bytes);
+                .min(run_bytes - (src_phase & (run_bytes - 1)))
+                .min(run_bytes - (dst_phase & (run_bytes - 1)));
             if let (Some(from), Some(to)) = (
                 src_span.get(src_offset..src_offset.saturating_add(len as usize)),
                 dst_span.get_mut(dst_offset..dst_offset.saturating_add(len as usize)),
@@ -2733,6 +3262,134 @@ mod tests {
     }
 
     #[test]
+    fn copy_typed_16b_gob_sector_vectorized_parity_all_bpps_and_unaligned_regions() {
+        const WIDTH_BYTES: i32 = 384;
+        const HEIGHT: i32 = 32;
+
+        fn verify_bpp<T: Copy>(ampere_gob: bool) {
+            let bpp = size_of::<T>() as i32;
+            let width = WIDTH_BYTES / bpp;
+            let sec = 16 / bpp;
+            let full_data: Vec<u8> = (0..(WIDTH_BYTES * HEIGHT) as usize)
+                .map(|i| ((i * 13 + i / 97) ^ 0x5A) as u8)
+                .collect();
+
+            // Cover: whole rows, mod-64-misaligned 16B-sector-aligned starts,
+            // non-zero unaligned region_x/region_y, and unaligned x_count values.
+            let cases = [
+                (0, 0, width, 19),
+                (0, sec, width - sec, 17),
+                (sec, 2 * sec, width - 2 * sec, 15),
+                (3 * sec, sec, width - 3 * sec, 13),
+                (1, 0, (width - 1).min(17), 11),
+                (0, 1, (width - 1).min(15), 11),
+                (1, 1, (width - 1).min(63), 9),
+                (1, 3, (width - 3).min(65), 9),
+                (sec + 1, 2 * sec + 1, (width - 2 * sec - 1).min(31), 7),
+                (3, 1, 1, 5),
+                (2, 5, (width - 5).min(3), 5),
+                (
+                    7i32.min(width - 1),
+                    2i32.min(width - 1),
+                    (width - 7).clamp(1, 7),
+                    5,
+                ),
+            ];
+
+            for (src_linear, dst_linear) in [(true, false), (false, true), (false, false)] {
+                for &(src_x, dst_x, x_count, y_count) in &cases {
+                    if src_x + x_count > width || dst_x + x_count > width || x_count <= 0 {
+                        continue;
+                    }
+                    let src_calc = OffsetCalculator::new_with_order(
+                        width,
+                        HEIGHT,
+                        WIDTH_BYTES,
+                        src_linear,
+                        2,
+                        1,
+                        bpp,
+                        ampere_gob,
+                    );
+                    let dst_calc = OffsetCalculator::new_with_order(
+                        width,
+                        HEIGHT,
+                        WIDTH_BYTES,
+                        dst_linear,
+                        4,
+                        1,
+                        bpp,
+                        ampere_gob,
+                    );
+                    let src_y = if src_linear { 0 } else { 2 };
+                    let dst_y = if dst_linear { 0 } else { 5 };
+                    let (src_base, src_size) =
+                        src_calc.get_rectangle_range_z(src_x, src_y, 0, x_count, y_count);
+                    let (dst_base, dst_size) =
+                        dst_calc.get_rectangle_range_z(dst_x, dst_y, 0, x_count, y_count);
+                    let src_slice = &full_data[src_base as usize..(src_base + src_size) as usize];
+
+                    let src_params = TextureParams {
+                        region_x: src_x,
+                        region_y: src_y,
+                        base_offset: src_base,
+                        bpp,
+                        linear: src_linear,
+                        calculator: src_calc.clone(),
+                    };
+                    let dst_params = TextureParams {
+                        region_x: dst_x,
+                        region_y: dst_y,
+                        base_offset: dst_base,
+                        bpp,
+                        linear: dst_linear,
+                        calculator: dst_calc.clone(),
+                    };
+
+                    // Scalar per-texel reference using `OffsetCalculator::get_offset`.
+                    let mut expected = vec![0xCCu8; dst_size as usize];
+                    let mut s_ref = src_calc;
+                    let mut d_ref = dst_calc;
+                    for y in 0..y_count {
+                        s_ref.set_y(src_y + y);
+                        d_ref.set_y(dst_y + y);
+                        for x in 0..x_count {
+                            let s_off = (s_ref.get_offset(src_x + x) - src_base) as usize;
+                            let d_off = (d_ref.get_offset(dst_x + x) - dst_base) as usize;
+                            expected[d_off..d_off + bpp as usize]
+                                .copy_from_slice(&src_slice[s_off..s_off + bpp as usize]);
+                        }
+                    }
+
+                    let mut actual = vec![0xCCu8; dst_size as usize];
+                    copy_typed::<T>(
+                        &mut actual,
+                        src_slice,
+                        &dst_params,
+                        &src_params,
+                        x_count,
+                        y_count,
+                    );
+                    assert_eq!(
+                        actual, expected,
+                        "16B sector parity mismatch: bpp={bpp} ampere={ampere_gob} \
+                         linear=({src_linear},{dst_linear}) src_x={src_x} dst_x={dst_x} \
+                         x_count={x_count} y_count={y_count} base=({src_base},{dst_base})"
+                    );
+                }
+            }
+        }
+
+        for ampere_gob in [false, true] {
+            verify_bpp::<u8>(ampere_gob);
+            verify_bpp::<u16>(ampere_gob);
+            verify_bpp::<u32>(ampere_gob);
+            verify_bpp::<u64>(ampere_gob);
+            verify_bpp::<u128>(ampere_gob);
+        }
+    }
+
+    #[test]
     fn scratch_buffers_are_reused_across_growing_sizes() {
         let capacity = |len: usize| {
             let scratch = DmaScratch::take(&DMA_SRC_SCRATCH, len);
@@ -3112,8 +3769,9 @@ mod tests {
             values.into_iter().map(|value| f.copy(value)).collect()
         }
 
-        /// Nothing of a picture is copied unless it is uploaded, and it is copied once if
-        /// it is.
+        /// Zero-copy uploads from contiguous linear backing avoid copying through
+        /// `DMA_SRC_SCRATCH` for both repeated and new pictures; without linear
+        /// backing, the fallback copies through `DMA_SRC_SCRATCH`.
         #[test]
         fn repeated_pictures_are_compared_in_place() {
             use std::sync::atomic::Ordering::Relaxed;
@@ -3124,7 +3782,7 @@ mod tests {
                 let before = memory.bytes_read.load(Relaxed);
                 let uploaded = f.copy(value);
                 let bytes = memory.bytes_read.load(Relaxed) - before;
-                assert_eq!(bytes, if uploaded { SIZE as u64 } else { 0 });
+                assert_eq!(bytes, 0, "contiguous backing must upload zero-copy");
                 uploaded
             };
             assert!(copied(1));
@@ -3940,6 +4598,127 @@ mod tests {
             assert!(f.guest_data(DST, TEXELS * 2) == [7, 5].repeat(TEXELS));
         }
 
+        #[test]
+        fn dma_subrect_texture_to_texture_uses_gpu_copy_slice_region() {
+            const SRC_TEX: u64 = 0x2000;
+            const DST_TEX: u64 = 0x6000;
+            const BPP: i32 = 4;
+            let rgba8 = FormatInfo::new(Format::R8G8B8A8Unorm, 1, 1, BPP as u8, 4);
+            let mut f = Fixture::new();
+            let src_info = TextureInfo {
+                gob_blocks_in_y: 2,
+                ..info(SRC_TEX, 32, 32, rgba8)
+            };
+            let dst_info = TextureInfo {
+                gob_blocks_in_y: 2,
+                ..info(DST_TEX, 32, 32, rgba8)
+            };
+            let source = f.add_texture(src_info);
+            let target = f.add_texture(dst_info);
+            source.signal_modified();
+
+            let state = f.engine.state.state_mut();
+            state.offset_in_lower = SRC_TEX as u32;
+            state.offset_out_lower = DST_TEX as u32;
+            state.set_src_block_size = 2i32.ilog2() << 4;
+            state.set_dst_block_size = 2i32.ilog2() << 4;
+            state.set_src_width = (32 * BPP) as u32;
+            state.set_src_height = 32;
+            state.set_src_depth = 1;
+            state.set_dst_width = (32 * BPP) as u32;
+            state.set_dst_height = 32;
+            state.set_dst_depth = 1;
+            state.set_src_origin = ((4 * BPP) as u32) | (6u32 << 16);
+            state.set_dst_origin = ((8 * BPP) as u32) | (10u32 << 16);
+            state.line_length_in = (12 * BPP) as u32;
+            state.line_count = 9;
+
+            f.launch(CopyFlags::empty());
+            assert_eq!(
+                take_calls(&target),
+                [DataCall::CopyToRegion(
+                    ryujinx_graphics_gal::Extents2D::new(4, 6, 16, 15),
+                    ryujinx_graphics_gal::Extents2D::new(8, 10, 20, 19),
+                )]
+            );
+            assert!(target.is_gpu_modified());
+            assert_eq!(f.buffer_reads(), 0);
+        }
+
+        #[test]
+        fn dma_modified_linear_buffer_to_array_layer_uses_gpu_copy_from_buffer() {
+            let mut f = Fixture::new();
+            let array_info = TextureInfo {
+                target: Target::Texture2DArray,
+                depth_or_layers: 2,
+                ..info(DST, WIDTH, HEIGHT, r8())
+            };
+            let target = f.add_texture(array_info);
+            let src = f.write_on_gpu(SRC, &picture(SIZE));
+
+            let state = f.engine.state.state_mut();
+            state.offset_in_lower = SRC as u32;
+            state.offset_out_lower = DST as u32;
+            state.pitch_in = WIDTH as u32;
+            state.line_length_in = WIDTH as u32;
+            state.line_count = HEIGHT as u32;
+            state.set_dst_width = WIDTH as u32;
+            state.set_dst_height = HEIGHT as u32;
+            state.set_dst_depth = 2;
+            state.set_dst_layer = 1;
+            f.launch(CopyFlags::SRC_LINEAR);
+
+            assert_eq!(
+                take_calls(&target),
+                [DataCall::CopyFromBufferLayer(src, 1, 0, WIDTH)]
+            );
+            assert!(target.is_gpu_modified());
+            assert_eq!(f.buffer_reads(), 0);
+        }
+
+        #[test]
+        fn dma_partial_subrect_upload_reads_zero_copy_from_contiguous_backing() {
+            const BPP: i32 = 4;
+            const PITCH: i32 = 64;
+            let rgba8 = FormatInfo::new(Format::R8G8B8A8Unorm, 1, 1, BPP as u8, 4);
+            let mut f = Fixture::new();
+            let target = f.add_texture(TextureInfo {
+                gob_blocks_in_y: 2,
+                ..info(DST, 32, 32, rgba8)
+            });
+            let region = Rectangle::new(2, 3, 7, 5);
+            let rows = picture((PITCH * region.height) as usize);
+            let row_bytes = (region.width * BPP) as usize;
+            let tight_rows: Vec<u8> = rows
+                .chunks(PITCH as usize)
+                .flat_map(|row| &row[..row_bytes])
+                .copied()
+                .collect();
+            f.memory.phys.write_untracked(SRC, &rows);
+
+            let rect = DmaSubrect {
+                surface_width: 32 * BPP,
+                gob_blocks_in_y: 2,
+                gob_blocks_in_z: 1,
+                x: region.x * BPP,
+                y: region.y,
+                width: region.width * BPP,
+                height: region.height,
+            };
+            let before = f.memory.bytes_read.load(Ordering::Relaxed);
+            f.copy_to_subrect(DST, 32, &rect, PITCH);
+            let bytes_read = f.memory.bytes_read.load(Ordering::Relaxed) - before;
+            assert_eq!(
+                bytes_read, 0,
+                "contiguous linear backing subrect upload must bypass DMA_SRC_SCRATCH"
+            );
+            assert_eq!(
+                take_calls(&target),
+                [DataCall::SetRegion(0, 0, region, tight_rows)]
+            );
+            assert!(target.is_gpu_modified());
+        }
+
         /// A renderer that keeps track of how its textures get their data.
         pub(super) mod recording {
             use std::sync::{Arc, Mutex};
@@ -3963,10 +4742,14 @@ mod tests {
                 Set(Vec<u8>),
                 /// Level and data.
                 SetLevel(i32, Vec<u8>),
-                /// Buffer, level and stride.
+                /// Buffer, level and stride (layer 0).
                 CopyFromBuffer(BufferRange, i32, i32),
+                /// Buffer, non-zero layer, level and stride.
+                CopyFromBufferLayer(BufferRange, i32, i32, i32),
                 /// Buffer, layer, level and stride.
                 CopyToBuffer(BufferRange, i32, i32, i32),
+                /// Source and destination extents for a 1:1 GPU sub-rect copy.
+                CopyToRegion(Extents2D, Extents2D),
                 /// Layer, level, region and data.
                 SetRegion(i32, i32, Rectangle<i32>, Vec<u8>),
             }
@@ -4017,11 +4800,12 @@ mod tests {
                 }
                 fn copy_to_region(
                     &self,
-                    _dest: &Self,
-                    _src_region: Extents2D,
-                    _dst_region: Extents2D,
+                    dest: &Self,
+                    src_region: Extents2D,
+                    dst_region: Extents2D,
                     _linear_filter: bool,
                 ) {
+                    dest.record(DataCall::CopyToRegion(src_region, dst_region));
                 }
                 fn copy_to_buffer(&self, range: BufferRange, layer: i32, level: i32, stride: i32) {
                     self.record(DataCall::CopyToBuffer(range, layer, level, stride));
@@ -4032,11 +4816,15 @@ mod tests {
                 fn copy_from_buffer(
                     &self,
                     src: BufferRange,
-                    _layer: i32,
+                    layer: i32,
                     level: i32,
                     row_stride: i32,
                 ) {
-                    self.record(DataCall::CopyFromBuffer(src, level, row_stride));
+                    if layer == 0 {
+                        self.record(DataCall::CopyFromBuffer(src, level, row_stride));
+                    } else {
+                        self.record(DataCall::CopyFromBufferLayer(src, layer, level, row_stride));
+                    }
                 }
                 fn create_view(
                     &self,

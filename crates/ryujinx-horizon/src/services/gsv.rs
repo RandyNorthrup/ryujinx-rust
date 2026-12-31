@@ -1589,6 +1589,10 @@ pub struct GsvDisplaySession {
     /// Keys of `events` bound to the display `VSync` by `Display::261`. Those are
     /// pulsed by the display manager only, never as release events.
     vsync_event_keys: HashSet<u32>,
+    /// Cached snapshot of release events (every entry in `events` not bound to
+    /// `VSync`), rebuilt only when events or `VSync` bindings change so
+    /// `Display::228`/`229` clones a single `Arc` instead of allocating a `Vec`.
+    cached_release_events: Arc<[ServiceEvent]>,
     /// Per-layer swapchain slot count (`Display::201` -> `layer_handle -> slot_count`).
     /// Drives the released-slot bitmask returned by `Display::212` and `Display::228`/`229`.
     layer_slots: HashMap<u64, u32>,
@@ -1613,6 +1617,7 @@ impl GsvDisplaySession {
             state,
             events: HashMap::new(),
             vsync_event_keys: HashSet::new(),
+            cached_release_events: Arc::from([] as [ServiceEvent; 0]),
             layer_slots: HashMap::new(),
             layer_last_tick: HashMap::new(),
             timestamps: Arc::new(Mutex::new(HashMap::new())),
@@ -1632,17 +1637,19 @@ impl GsvDisplaySession {
         (1u64 << slots) - 1
     }
 
-    /// The display/layer events that report released frames: all but those bound
-    /// to the display `VSync`.
-    fn release_events(&self) -> impl Iterator<Item = &ServiceEvent> {
-        self.events
+    /// Rebuilds the cached snapshot of display/layer release events (all events
+    /// not bound to the display `VSync`).
+    fn rebuild_release_events(&mut self) {
+        self.cached_release_events = self
+            .events
             .iter()
             .filter(|(key, _)| !self.vsync_event_keys.contains(key))
-            .map(|(_, ev)| ev)
+            .map(|(_, ev)| ev.clone())
+            .collect();
     }
 
     fn signal_release_events(&self) {
-        for ev in self.release_events() {
+        for ev in &*self.cached_release_events {
             ev.signal();
         }
     }
@@ -1681,7 +1688,18 @@ impl IpcService for GsvDisplaySession {
             // 11 / 31 Acquire display/layer event -> handle<move> Event.
             11 | 31 => {
                 let slot = read_u32(ctx.input, 0).unwrap_or(0) | (ctx.command_id << 16);
-                let ev = self.events.entry(slot).or_default().clone();
+                let mut inserted = false;
+                let ev = self
+                    .events
+                    .entry(slot)
+                    .or_insert_with(|| {
+                        inserted = true;
+                        ServiceEvent::default()
+                    })
+                    .clone();
+                if inserted {
+                    self.rebuild_release_events();
+                }
                 // Pre-signal release/display events so initial frame acquisition progresses.
                 ev.signal();
                 self.pending_move_events.push(ev);
@@ -1716,9 +1734,21 @@ impl IpcService for GsvDisplaySession {
             261 => {
                 let slot = read_u32(ctx.input, 8).unwrap_or(0);
                 let key = slot | (31 << 16);
-                let ev = self.events.entry(key).or_default().clone();
-                if self.vsync_event_keys.insert(key) {
+                let mut inserted = false;
+                let ev = self
+                    .events
+                    .entry(key)
+                    .or_insert_with(|| {
+                        inserted = true;
+                        ServiceEvent::default()
+                    })
+                    .clone();
+                let bound_vsync = self.vsync_event_keys.insert(key);
+                if bound_vsync {
                     self.displays.lock().register_vsync_listener(ev);
+                }
+                if inserted || bound_vsync {
+                    self.rebuild_release_events();
                 }
                 ServiceReply::ok(vec![])
             }
@@ -1875,8 +1905,7 @@ impl IpcService for GsvDisplaySession {
                 // Runs once the frame has been presented, or right away if it cannot be.
                 let complete_frame: Arc<dyn Fn() + Send + Sync> = {
                     let timestamps = Arc::clone(&self.timestamps);
-                    let release_events: Vec<ServiceEvent> =
-                        self.release_events().cloned().collect();
+                    let release_events = Arc::clone(&self.cached_release_events);
                     // Weak: the display manager owns the GPU backend, which holds
                     // this callback until it presents the frame.
                     let displays = Arc::downgrade(&self.displays);
@@ -1884,7 +1913,7 @@ impl IpcService for GsvDisplaySession {
                         if let Some((slot, generation)) = recorder_slot {
                             Self::complete_timestamp_slot(&timestamps, slot, generation);
                         }
-                        for ev in &release_events {
+                        for ev in &*release_events {
                             ev.signal();
                         }
                         if let Some(displays) = displays.upgrade() {
@@ -1919,11 +1948,6 @@ impl IpcService for GsvDisplaySession {
                             flip_x: false,
                             flip_y: false,
                         };
-                        // Wake GPU thread to drain all prior queued pushbuffers
-                        // before presenting this frame (do NOT call `interrupt()`,
-                        // which would abort `dispatch_calls` mid-frame and present
-                        // the swapchain buffer before its blit executes).
-                        gpu.signal_new_entries();
 
                         // Switch 2 `Display::229` carries an acquire GPU syncpoint fence at
                         // `word[20]` (`off=80`, encoded as `!id`) and `word[22..24]`
@@ -1953,6 +1977,13 @@ impl IpcService for GsvDisplaySession {
                                 .as_ref()
                                 .and_then(|b| b.syncpoints.as_ref()),
                         ) {
+                            // When the acquire fence is not yet expired, `submit_gpfifo_batch`
+                            // has already woken the GPU thread to reach `thresh32`, and the
+                            // callback below calls `interrupt()` (which signals the GPU) once
+                            // reached. Only pre-signal when the fence is already satisfied.
+                            if syncpoints.read(sp_id).is_none_or(|v| v >= thresh32) {
+                                gpu.signal_new_entries();
+                            }
                             let gpu_cb = Arc::clone(gpu);
                             syncpoints.register_callback(
                                 sp_id,
@@ -1972,12 +2003,18 @@ impl IpcService for GsvDisplaySession {
                                     }
                                 }),
                             );
-                        } else if gpu.enqueue_display_frame(frame_req, Arc::clone(&complete_frame))
-                        {
-                            gpu.signal_frame_ready();
-                            gpu.signal_new_entries();
                         } else {
-                            complete_frame();
+                            // Wake GPU thread to drain all prior queued pushbuffers
+                            // before presenting this unfenced frame (do NOT call `interrupt()`,
+                            // which would abort `dispatch_calls` mid-frame and present
+                            // the swapchain buffer before its blit executes).
+                            gpu.signal_new_entries();
+                            if gpu.enqueue_display_frame(frame_req, Arc::clone(&complete_frame)) {
+                                gpu.signal_frame_ready();
+                                gpu.signal_new_entries();
+                            } else {
+                                complete_frame();
+                            }
                         }
                     } else {
                         complete_frame();
@@ -1985,9 +2022,9 @@ impl IpcService for GsvDisplaySession {
                 } else {
                     complete_frame();
                 }
-                let mut out = vec![0u8; 24];
+                let mut out = [0u8; 24];
                 out[0..8].copy_from_slice(&mask.to_le_bytes());
-                let mut reply = ServiceReply::ok(out);
+                let mut reply = ServiceReply::ok_inline(&out);
                 // The compositor never sees this frame, so hold the guest thread back
                 // here (off-core) if it is ahead of the refresh rate.
                 let last_tick = self.layer_last_tick.entry(layer_handle).or_insert(None);
@@ -4618,8 +4655,12 @@ mod tests {
             let input = layer_present_input(layer_handle);
             let reply = session.dispatch(&syncpt_ctx(command_id, &input, &empty_req));
             assert_eq!(reply.result, 0);
-            assert_eq!(reply.output.len(), 24);
-            assert_eq!(reply.output[..8], 7u64.to_le_bytes(), "released slots");
+            assert_eq!(reply.output_bytes().len(), 24);
+            assert_eq!(
+                reply.output_bytes()[..8],
+                7u64.to_le_bytes(),
+                "released slots"
+            );
             presented += 1;
             assert_eq!(gpu.presents.lock().len(), presented, "enqueued first");
             assert_eq!(reply.defer_sleep_ns > 0, reply.defer_wait_event.is_some());

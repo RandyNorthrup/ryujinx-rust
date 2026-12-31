@@ -29,10 +29,10 @@ use crate::renderer::parameter::voice::{
 };
 use crate::renderer::parameter::{
     AudioRendererConfiguration, BiquadFilterParameter2, EffectInParameter, EffectOutStatus,
-    EffectType, MemoryPoolInParameter, MixParameter, SampleFormat, SampleRateConversionQuality,
-    SinkInParameter, SinkType, UpdateDataHeader, VoiceChannelResourceInParameter, VoiceInParameter,
-    WaveBufferInternal, compressor_parameters, delay_parameters, limiter_parameters,
-    reverb_parameter,
+    EffectState, EffectType, MemoryPoolInParameter, MixParameter, SampleFormat,
+    SampleRateConversionQuality, SinkInParameter, SinkType, UpdateDataHeader,
+    VoiceChannelResourceInParameter, VoiceInParameter, WaveBufferInternal, compressor_parameters,
+    delay_parameters, limiter_parameters, reverb_parameter,
 };
 use crate::renderer::server::behaviour::BehaviourInfo;
 use crate::renderer::server::splitter::{DestinationLayout, SplitterContext};
@@ -54,6 +54,45 @@ const MEMORY_POOL_OUT_STATUS_SIZE: usize = 16;
 const VOICE_OUT_STATUS_SIZE: usize = 16;
 /// Wire size of a version-1 effect out-status.
 const EFFECT_OUT_STATUS_SIZE: usize = 16;
+/// Pre-encoded V1 out-status for a disabled effect slot.
+const DISABLED_EFFECT_OUT_V1: [u8; EFFECT_OUT_STATUS_SIZE] = EffectOutStatus {
+    state: EffectState::Disabled,
+}
+.to_bytes();
+/// Pre-encoded V2 out-status for a disabled effect slot.
+const DISABLED_EFFECT_OUT_V2: [u8; EffectOutStatus::SIZE_V2] = EffectOutStatus {
+    state: EffectState::Disabled,
+}
+.to_bytes_v2();
+
+/// Returns `true` if any of the four serialized `WaveBufferInternal` slots in
+/// `slice` (starting at `wb_base`) would be latched into `voice.wave_buffers`
+/// by [`VoiceServerState::update`].
+#[inline]
+fn has_unlatched_wave_buffer(
+    slice: &[u8],
+    wb_base: usize,
+    valid: [bool; WAVE_BUFFER_COUNT],
+) -> bool {
+    for (i, &already_valid) in valid.iter().enumerate() {
+        if already_valid {
+            continue;
+        }
+        let wb = wb_base + i * WaveBufferInternal::SIZE;
+        // `WaveBufferInternal` offsets: [0..8] address, [8..16] size,
+        // [25] is_end_of_stream, [26] sent_to_server.
+        if slice[wb + 26] != 0 {
+            continue;
+        }
+        if slice[wb + 25] != 0 {
+            return true;
+        }
+        if slice[wb..wb + 8] != [0u8; 8] && slice[wb + 8..wb + 16] != [0u8; 8] {
+            return true;
+        }
+    }
+    false
+}
 /// Wire size of `MixInParameterDirtyOnlyUpdate` header (REV7+).
 const MIX_DIRTY_HEADER_SIZE: usize = 32;
 /// Wire size of a sink out-status.
@@ -1282,8 +1321,8 @@ struct OutputWriter<'a> {
 }
 
 impl OutputWriter<'_> {
-    /// Reserves `len` zeroed bytes (a written-zero out-status), or errors if the
-    /// output is too small.
+    /// Reserves `len` bytes without zeroing (for callers that immediately
+    /// overwrite the full slice), or errors if the output is too small.
     fn skip(&mut self, len: usize) -> Result<usize, UpdateError> {
         let start = self.offset;
         let end = start
@@ -1293,6 +1332,14 @@ impl OutputWriter<'_> {
             return Err(UpdateError::InvalidUpdateInfo);
         }
         self.offset = end;
+        Ok(start)
+    }
+
+    /// Reserves and zeroes `len` bytes (so reused non-zero scratch buffers
+    /// produce bit-exact output), or errors if the output is too small.
+    fn skip_zero(&mut self, len: usize) -> Result<usize, UpdateError> {
+        let start = self.skip(len)?;
+        self.output[start..start + len].fill(0);
         Ok(start)
     }
 
@@ -1680,16 +1727,38 @@ impl AudioRenderSystem {
         out_header: &mut UpdateDataHeader,
     ) -> Result<(), UpdateError> {
         let use_v2 = self.behaviour.is_biquad_filter_parameter_float_supported();
-        let elem_size = if use_v2 {
-            VoiceInParameter::SIZE_V2
+        let (elem_size, wb_base, reset_drop_off, flush_count_off) = if use_v2 {
+            (VoiceInParameter::SIZE_V2, 120usize, 368usize, 369usize)
         } else {
-            VoiceInParameter::SIZE
+            (VoiceInParameter::SIZE, 96usize, 344usize, 345usize)
         };
         if usize_from(in_header.voices_size) != self.voice_count * elem_size {
             return Err(UpdateError::InvalidUpdateInfo);
         }
         for voice in &mut self.voices {
             let slice = read(input, *in_off, elem_size)?;
+            // Bit-exact fast-skip for idle voice slots: avoids deserializing
+            // 368/392 bytes and converting biquads when `voice.update` would
+            // produce no state transition and the exact same `VoiceOutStatus`.
+            // Verified offsets (`VoiceInParameter::from_bytes` / `from_bytes_v2`):
+            //   [8] = is_new, [9] = in_use, [10] = play_state,
+            //   [wb_base + i*56] = wave_buffers[i],
+            //   [reset_drop_off] = reset_voice_drop_flag,
+            //   [flush_count_off] = flush_wave_buffer_count.
+            let is_new = slice[8] != 0;
+            let in_use = slice[9] != 0;
+            if !in_use
+                && !is_new
+                && !voice.in_use
+                && slice[10] == voice.play_state.to_u8()
+                && slice[flush_count_off] == 0
+                && (!voice.voice_drop_flag || slice[reset_drop_off] == 0)
+                && !has_unlatched_wave_buffer(slice, wb_base, voice.wave_buffer_valid)
+            {
+                writer.put(&voice.out_status().to_bytes())?;
+                *in_off += elem_size;
+                continue;
+            }
             let param = if use_v2 {
                 VoiceInParameter::from_bytes_v2(slice)
             } else {
@@ -1724,9 +1793,41 @@ impl AudioRenderSystem {
             EFFECT_OUT_STATUS_SIZE
         };
         for effect in &mut self.effects {
+            let slice = read(input, *in_off, EffectInParameter::SIZE)?;
+            // Bit-exact fast-skip for idle non-auxiliary effects: validates
+            // `effect_type` ([0]), inspects `is_new` ([1]) and `is_enabled` ([2]),
+            // keeps `mix_id` ([4..8]) / `processing_order` ([24..28]) in sync,
+            // and skips copying/comparing the 160-byte `specific_data` payload.
+            // `AuxiliaryBuffer`/`CaptureBuffer` still run the full path because
+            // `apply_mix_effects` resets their guest ring headers when disabled.
+            let effect_type =
+                EffectType::from_u8(slice[0]).ok_or(UpdateError::InvalidUpdateInfo)?;
+            let is_new = slice[1] != 0;
+            let is_enabled = slice[2] != 0;
+            if !is_enabled
+                && !is_new
+                && !effect.is_active()
+                && !effect.is_enabled
+                && !effect.is_new
+                && effect.effect_type == effect_type
+                && !matches!(
+                    effect_type,
+                    EffectType::AuxiliaryBuffer | EffectType::CaptureBuffer
+                )
+            {
+                effect.mix_id = i32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]);
+                effect.processing_order =
+                    u32::from_le_bytes([slice[24], slice[25], slice[26], slice[27]]);
+                if use_v2 {
+                    writer.put(&DISABLED_EFFECT_OUT_V2)?;
+                } else {
+                    writer.put(&DISABLED_EFFECT_OUT_V1)?;
+                }
+                *in_off += EffectInParameter::SIZE;
+                continue;
+            }
             let param =
-                EffectInParameter::from_bytes(read(input, *in_off, EffectInParameter::SIZE)?)
-                    .ok_or(UpdateError::InvalidUpdateInfo)?;
+                EffectInParameter::from_bytes(slice).ok_or(UpdateError::InvalidUpdateInfo)?;
             effect.update(&param);
             if use_v2 {
                 writer.put(&effect.out_status().to_bytes_v2())?;
@@ -1870,7 +1971,7 @@ impl AudioRenderSystem {
             } else {
                 *sink_slot = SinkServerState::Invalid;
             }
-            let start = writer.skip(SINK_OUT_STATUS_SIZE)?;
+            let start = writer.skip_zero(SINK_OUT_STATUS_SIZE)?;
             writer.output[start..start + 4].copy_from_slice(&last_written.to_le_bytes());
             *in_off += SinkInParameter::SIZE;
         }
@@ -2189,18 +2290,18 @@ impl AudioRenderSystem {
         }
         read(input, *in_off, PERFORMANCE_SIZE)?;
         *in_off += PERFORMANCE_SIZE;
-        writer.skip(PERFORMANCE_SIZE)?; // PerformanceOutStatus (history-size 0)
+        writer.skip_zero(PERFORMANCE_SIZE)?; // PerformanceOutStatus (history-size 0)
         out_header.performance_buffer_size = u32_from(PERFORMANCE_SIZE);
         out_header.total_size += out_header.performance_buffer_size;
 
         // Error info (no errors reported).
-        writer.skip(BEHAVIOUR_ERROR_INFO_SIZE)?;
+        writer.skip_zero(BEHAVIOUR_ERROR_INFO_SIZE)?;
         out_header.behaviour_size = u32_from(BEHAVIOUR_ERROR_INFO_SIZE);
         out_header.total_size += out_header.behaviour_size;
 
         // Renderer info (REV5+).
         if self.behaviour.is_elapsed_frame_count_supported() {
-            let start = writer.skip(RENDERER_INFO_SIZE)?;
+            let start = writer.skip_zero(RENDERER_INFO_SIZE)?;
             writer.output[start..start + 8]
                 .copy_from_slice(&self.elapsed_frame_count.to_le_bytes());
             out_header.render_info_size = u32_from(RENDERER_INFO_SIZE);
@@ -4655,5 +4756,242 @@ mod tests {
         assert_eq!(order.effects_of(0), [5, 1]);
         assert_eq!(order.effects_of(1), [2, 0, 4]);
         assert_eq!(order.effects_of(2), [] as [usize; 0]);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn inactive_voice_and_effect_fast_skip_matches_full_update_bit_for_bit() {
+        let u = |v: usize| u32::try_from(v).unwrap();
+        for rev in [8i32, 15i32] {
+            let revision = BehaviourInfo::revision_magic(rev);
+            let mut info = BehaviourInfo::new();
+            info.set_user_revision(revision);
+            let voice_v2 = info.is_biquad_filter_parameter_float_supported();
+            let effect_v2 = info.is_effect_info_version2_supported();
+            let dirty_mix = info.is_mix_in_parameter_dirty_only_update_supported();
+
+            let cfg = AudioRendererConfiguration {
+                voice_count: 6,
+                effect_count: 4,
+                sink_count: 1,
+                revision,
+                ..config()
+            };
+            let mut system = AudioRenderSystem::new(&cfg);
+            let mut ref_voices = vec![VoiceServerState::default(); 6];
+            let mut ref_effects = vec![EffectServerState::default(); 4];
+
+            // Pre-seed non-trivial states on select inactive slots to exercise
+            // drop-flag reset, stopped-idle, and wave-buffer latching edge cases.
+            system.voices[1].played_sample_count = 1234;
+            system.voices[1].played_wave_buffers_count = 2;
+            system.voices[1].voice_drop_flag = true;
+            ref_voices[1] = system.voices[1].clone();
+
+            system.voices[2].play_state = PlayState::Stop;
+            system.voices[2].played_wave_buffers_count = 5;
+            ref_voices[2] = system.voices[2].clone();
+
+            system.effects[1].effect_type = EffectType::Delay;
+            system.effects[1].mix_id = 0;
+            ref_effects[1] = system.effects[1].clone();
+
+            let build_blob = |voices: &[VoiceInParameter], effects: &[EffectInParameter]| {
+                let pool_count = 4 + 6 * 4;
+                let voice_elem = if voice_v2 {
+                    VoiceInParameter::SIZE_V2
+                } else {
+                    VoiceInParameter::SIZE
+                };
+                let mut hdr = UpdateDataHeader::new(revision);
+                hdr.behaviour_size = 16;
+                hdr.memory_pools_size = u(pool_count * MemoryPoolInParameter::SIZE);
+                hdr.voice_resources_size = u(6 * VoiceChannelResourceInParameter::SIZE);
+                hdr.voices_size = u(6 * voice_elem);
+                hdr.effects_size = u(4 * EffectInParameter::SIZE);
+                hdr.mixes_size = u(if dirty_mix {
+                    32 + MixParameter::SIZE
+                } else {
+                    MixParameter::SIZE
+                });
+                hdr.sinks_size = u(SinkInParameter::SIZE);
+                hdr.performance_buffer_size = 16;
+
+                let mut blob = Vec::new();
+                blob.extend_from_slice(&hdr.to_bytes());
+                let mut behaviour = [0u8; 16];
+                behaviour[0..4].copy_from_slice(&revision.to_le_bytes());
+                blob.extend_from_slice(&behaviour);
+                for _ in 0..pool_count {
+                    blob.extend_from_slice(&MemoryPoolInParameter::default().to_bytes());
+                }
+                for _ in 0..6 {
+                    blob.extend_from_slice(&VoiceChannelResourceInParameter::default().to_bytes());
+                }
+                for v in voices {
+                    if voice_v2 {
+                        blob.extend_from_slice(&v.to_bytes_v2());
+                    } else {
+                        blob.extend_from_slice(&v.to_bytes());
+                    }
+                }
+                for e in effects {
+                    blob.extend_from_slice(&e.to_bytes());
+                }
+                if dirty_mix {
+                    let mut mix_hdr = [0u8; 32];
+                    mix_hdr[4..8].copy_from_slice(&1u32.to_le_bytes());
+                    blob.extend_from_slice(&mix_hdr);
+                }
+                blob.extend_from_slice(
+                    &MixParameter {
+                        is_used: true,
+                        volume: 1.0,
+                        sample_rate: 48000,
+                        buffer_count: 2,
+                        mix_id: 0,
+                        destination_mix_id: -1,
+                        destination_splitter_id: u32::MAX,
+                        ..MixParameter::default()
+                    }
+                    .to_bytes(),
+                );
+                blob.extend_from_slice(&SinkInParameter::default().to_bytes());
+                blob.extend_from_slice(&[0u8; 16]);
+                let total = u(blob.len());
+                blob[60..64].copy_from_slice(&total.to_le_bytes());
+                blob
+            };
+
+            let voice_out_offset = UpdateDataHeader::SIZE + (4 + 6 * 4) * 16;
+            let effect_out_offset = voice_out_offset + 6 * VoiceOutStatus::SIZE;
+            let effect_out_elem = if effect_v2 {
+                crate::renderer::parameter::EffectOutStatus::SIZE_V2
+            } else {
+                crate::renderer::parameter::EffectOutStatus::SIZE
+            };
+
+            // Frame 0: mix of completely idle (0, 2), idle with reset_voice_drop_flag (1),
+            // idle receiving a wave buffer (3), active voice (4), idle stopped (5);
+            // effects: idle Invalid (0), disabled Delay (1), disabled Aux (2), active Reverb (3).
+            let mut v_frame0 = vec![VoiceInParameter::default(); 6];
+            v_frame0[1].reset_voice_drop_flag = true;
+            v_frame0[2].play_state = PlayState::Stop;
+            v_frame0[3].wave_buffers[0] = WaveBufferInternal {
+                address: 0x4000,
+                size: 0x200,
+                ..WaveBufferInternal::default()
+            };
+            v_frame0[4] = VoiceInParameter {
+                in_use: true,
+                is_new: true,
+                play_state: PlayState::Start,
+                sample_format: SampleFormat::PcmInt16,
+                sample_rate: 48000,
+                channel_count: 2,
+                volume: 0.75,
+                pitch: 1.0,
+                mix_id: 0,
+                ..VoiceInParameter::default()
+            };
+            v_frame0[5].play_state = PlayState::Stop;
+
+            let mut e_frame0 = vec![EffectInParameter::default(); 4];
+            e_frame0[1].effect_type = EffectType::Delay;
+            e_frame0[1].mix_id = 0;
+            e_frame0[2].effect_type = EffectType::AuxiliaryBuffer;
+            e_frame0[2].specific_data[64..72].copy_from_slice(&0x9000u64.to_le_bytes());
+            e_frame0[3].effect_type = EffectType::Reverb;
+            e_frame0[3].is_enabled = true;
+            e_frame0[3].is_new = true;
+
+            // Frame 1: voice 0 transitions from fast-skipped idle -> active; voice 4 stays active;
+            // voice 1 stays idle after drop-flag reset; voice 2 & 5 stay stopped-idle.
+            let mut v_frame1 = v_frame0.clone();
+            v_frame1[0] = VoiceInParameter {
+                in_use: true,
+                is_new: true,
+                play_state: PlayState::Start,
+                sample_format: SampleFormat::PcmInt16,
+                sample_rate: 48000,
+                channel_count: 1,
+                volume: 0.5,
+                pitch: 1.0,
+                mix_id: 0,
+                ..VoiceInParameter::default()
+            };
+            v_frame1[1].reset_voice_drop_flag = false;
+            v_frame1[3].wave_buffers[0].sent_to_server = true;
+            v_frame1[4].is_new = false;
+
+            let mut e_frame1 = e_frame0.clone();
+            e_frame1[3].is_new = false;
+
+            for (frame_idx, (voices, effects)) in [(v_frame0, e_frame0), (v_frame1, e_frame1)]
+                .into_iter()
+                .enumerate()
+            {
+                let blob = build_blob(&voices, &effects);
+                // Poison the output buffer to also prove `update()` writes every byte
+                // cleanly with `skip_zero` (safe for reused scratch buffers).
+                let mut out_dirty = vec![0xAAu8; 4096];
+                let mut out_clean = vec![0u8; 4096];
+                let mut system_clean = system.clone();
+
+                system.update(&blob, &mut out_dirty).expect("update dirty");
+                system_clean
+                    .update(&blob, &mut out_clean)
+                    .expect("update clean");
+                let total_out =
+                    usize::try_from(u32::from_le_bytes(out_dirty[60..64].try_into().unwrap()))
+                        .unwrap();
+                assert_eq!(
+                    out_dirty[..total_out],
+                    out_clean[..total_out],
+                    "rev={rev} frame={frame_idx}: dirty scratch must match zeroed buffer"
+                );
+
+                // Compare every voice and effect out-status byte-for-byte against
+                // unconditional full deserialization + `update()`.
+                for (i, v) in voices.iter().enumerate() {
+                    let parsed = if voice_v2 {
+                        VoiceInParameter::from_bytes_v2(&v.to_bytes_v2()).unwrap()
+                    } else {
+                        VoiceInParameter::from_bytes(&v.to_bytes()).unwrap()
+                    };
+                    ref_voices[i].update(&parsed);
+                    let expected = ref_voices[i].out_status().to_bytes();
+                    let off = voice_out_offset + i * VoiceOutStatus::SIZE;
+                    assert_eq!(
+                        &out_dirty[off..off + VoiceOutStatus::SIZE],
+                        expected.as_slice(),
+                        "rev={rev} frame={frame_idx} voice={i}"
+                    );
+                }
+                for (i, e) in effects.iter().enumerate() {
+                    let parsed = EffectInParameter::from_bytes(&e.to_bytes()).unwrap();
+                    ref_effects[i].update(&parsed);
+                    let off = effect_out_offset + i * effect_out_elem;
+                    if effect_v2 {
+                        assert_eq!(
+                            &out_dirty[off..off + effect_out_elem],
+                            ref_effects[i].out_status().to_bytes_v2().as_slice(),
+                            "rev={rev} frame={frame_idx} effect={i}"
+                        );
+                    } else {
+                        assert_eq!(
+                            &out_dirty[off..off + effect_out_elem],
+                            ref_effects[i].out_status().to_bytes().as_slice(),
+                            "rev={rev} frame={frame_idx} effect={i}"
+                        );
+                    }
+                }
+                // Disabled AuxiliaryBuffer still preserved its guest ring address.
+                assert_eq!(
+                    system.effects[2].specific_data,
+                    ref_effects[2].specific_data
+                );
+            }
+        }
     }
 }

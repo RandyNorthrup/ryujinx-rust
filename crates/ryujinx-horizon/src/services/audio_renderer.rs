@@ -45,7 +45,7 @@ const OUTPUT_CHANNEL_COUNT: usize = 2;
 
 use crate::services::{INVALID_REQUEST, UNKNOWN_COMMAND};
 use crate::sf::event::ServiceEvent;
-use crate::sf::service::{IpcService, ServiceContext, ServiceReply};
+use crate::sf::service::{IpcService, RequestMemory, ServiceContext, ServiceReply};
 
 mod rc {
     use crate::services::result;
@@ -114,6 +114,12 @@ pub struct AudioRenderer {
     active_flag: Arc<AtomicBool>,
     pending_events: Vec<ServiceEvent>,
     execution_mode: ExecutionMode,
+    /// Reusable receive-buffer scratch for `RequestUpdate` (avoids per-call
+    /// heap allocation + zero-fill across 70K+ updates).
+    output_scratch: Vec<u8>,
+    /// High-water mark of bytes in `output_scratch` that may be non-zero from
+    /// a previous call (every byte at `output_scratch_dirty..` is guaranteed 0).
+    output_scratch_dirty: usize,
 }
 
 impl AdspState {
@@ -133,9 +139,12 @@ impl AdspState {
     }
 
     /// Renders one frame (executing sinks, 5.1->stereo downmix, and upsampling)
-    /// and, if playback is active, queues its interleaved PCM16 output to the
-    /// device session.
-    fn render_frame(&mut self) {
+    /// and, if playback is active, encodes its interleaved PCM16 output into an
+    /// [`AudioBuffer`] paired with a cloned session handle so the caller can
+    /// push to the host audio driver outside the render mutex.
+    fn render_and_prepare_output(
+        &mut self,
+    ) -> Option<(Arc<dyn HardwareDeviceSession>, AudioBuffer)> {
         self.system.render_device_output(self.memory.as_ref());
         if tracing::enabled!(tracing::Level::DEBUG) && self.next_buffer_tag % 500 == 0 {
             let active_voices: Vec<_> = self
@@ -203,48 +212,68 @@ impl AdspState {
                 "AudioRenderer frame snapshot"
             );
         }
-        self.push_output();
-    }
-
-    /// Encodes the last rendered frame as stereo PCM16 (see
-    /// [`write_stereo_pcm16`]) and queues it on the output session.
-    fn push_output(&mut self) {
-        let Some(session) = &self.session else {
-            return;
-        };
+        let session = Arc::clone(self.session.as_ref()?);
         let mix = self.system.device_output();
         if mix.is_empty() {
-            return;
+            return None;
         }
         let mut data = std::mem::take(&mut self.pcm_scratch);
         write_stereo_pcm16(mix, &mut data);
         self.next_buffer_tag += 1;
         // `data_pointer` is a non-zero sentinel so the session uses the host-side
         // `data` directly instead of reading guest memory.
-        let mut buffer = AudioBuffer {
+        let buffer = AudioBuffer {
             buffer_tag: self.next_buffer_tag,
             data_pointer: 1,
             data_size: u64::try_from(data.len()).unwrap_or(0),
             played_timestamp: 0,
             data,
         };
-        session.register_buffer(&mut buffer);
-        self.pcm_scratch = session.queue_buffer_reclaim(buffer);
+        Some((session, buffer))
+    }
+
+    /// Renders one frame and, if playback is active, queues its interleaved
+    /// PCM16 output to the device session inline.
+    fn render_frame(&mut self) {
+        if let Some((session, mut buffer)) = self.render_and_prepare_output() {
+            session.register_buffer(&mut buffer);
+            self.pcm_scratch = session.queue_buffer_reclaim(buffer);
+        }
     }
 }
 
 /// The body of the `ryujinx-adsp` thread: renders each frame `RequestUpdate`
-/// hands over until the renderer closes. The state stays locked while a frame
-/// renders and is released only while waiting for the next one.
+/// hands over until the renderer closes. The state mutex is released while
+/// queuing the rendered buffer to the host audio driver so callers waiting on
+/// [`AudioRenderer::idle`] park cleanly on the condvar; `render_pending` stays
+/// `true` until the push finishes so strict frame ordering and `pcm_scratch`
+/// reuse are preserved.
 fn run_adsp(adsp: &(Mutex<AdspState>, Condvar)) {
-    let (state, signal) = adsp;
-    let mut state = state.lock();
+    let (mutex, signal) = adsp;
+    let mut state = mutex.lock();
     loop {
         if state.render_pending {
             // Clear the flag even if the frame panics; otherwise the next command
             // and the join on drop would wait forever.
-            if catch_unwind(AssertUnwindSafe(|| state.render_frame())).is_err() {
-                tracing::error!("AudioRenderer frame panicked and was dropped");
+            let pending_push = catch_unwind(AssertUnwindSafe(|| state.render_and_prepare_output()))
+                .unwrap_or_else(|_| {
+                    tracing::error!("AudioRenderer frame panicked and was dropped");
+                    None
+                });
+            if let Some((session, mut buffer)) = pending_push {
+                drop(state);
+                let reclaimed = catch_unwind(AssertUnwindSafe(|| {
+                    session.register_buffer(&mut buffer);
+                    session.queue_buffer_reclaim(buffer)
+                }));
+                drop(session);
+                state = mutex.lock();
+                match reclaimed {
+                    Ok(buf) => state.pcm_scratch = buf,
+                    Err(_) => {
+                        tracing::error!("AudioRenderer output push panicked and was dropped");
+                    }
+                }
             }
             state.render_pending = false;
             signal.notify_all();
@@ -287,6 +316,8 @@ impl AudioRenderer {
             active_flag,
             pending_events: Vec::new(),
             execution_mode: config.execution_mode,
+            output_scratch: Vec::new(),
+            output_scratch_dirty: 0,
         }
     }
 
@@ -320,46 +351,87 @@ impl AudioRenderer {
     ///
     /// The frame itself renders on the worker after this returns; only the
     /// previous one, if still running, is waited for.
-    fn request_update(&self, ctx: &ServiceContext) -> ServiceReply {
+    fn request_update(
+        &mut self,
+        ctx: &ServiceContext,
+        memory: Option<&dyn RequestMemory>,
+    ) -> ServiceReply {
         // The input blob is the first send buffer, resolved from real guest memory
         // by the CPU<->service bridge (`send_data`) -- like every other buffer-taking
         // service. `AdspState::memory` is the audio-output backing (the unbound
         // `NullAudioMemory` placeholder host-side), NOT the IPC buffers, so reading
         // the blob from it yielded zeros and rejected every update (`InvalidUpdateInfo`).
         let input = ctx.request.send_data.first().map_or(&[][..], Vec::as_slice);
-        let output_len = ctx
-            .request
-            .out_buffer(0)
-            .map_or(0, |(_, size)| usize::try_from(size).unwrap_or(0));
-        let mut output = vec![0u8; output_len];
+        let out_buf = ctx.request.out_buffer(0);
+        let output_len = out_buf.map_or(0, |(_, size)| usize::try_from(size).unwrap_or(0));
+        let mut output_scratch = std::mem::take(&mut self.output_scratch);
+        if output_scratch.len() < output_len {
+            output_scratch.resize(output_len, 0);
+        }
 
         let mut state = self.idle();
-        match state.system.update(input, &mut output) {
-            Ok(()) => {
-                // Only render automatically when started AND in Auto execution mode
-                // (Manual mode renders explicitly via cmd 11 `ExecuteAudioRenderer`;
-                // rendering unconditionally caused double-speed audio in Manual mode
-                // and stray renders while Stopped).
-                if state.system.is_active() && self.execution_mode == ExecutionMode::Auto {
-                    if self.worker.is_some() {
-                        state.render_pending = true;
-                        drop(state);
-                        self.adsp.1.notify_all();
-                    } else {
-                        state.render_frame();
-                        drop(state);
-                    }
+        let update_res = state
+            .system
+            .update(input, &mut output_scratch[..output_len]);
+        if update_res.is_ok() {
+            // Only render automatically when started AND in Auto execution mode
+            // (Manual mode renders explicitly via cmd 11 `ExecuteAudioRenderer`;
+            // rendering unconditionally caused double-speed audio in Manual mode
+            // and stray renders while Stopped).
+            if state.system.is_active() && self.execution_mode == ExecutionMode::Auto {
+                if self.worker.is_some() {
+                    state.render_pending = true;
+                    drop(state);
+                    self.adsp.1.notify_all();
+                } else {
+                    state.render_frame();
+                    drop(state);
                 }
-                // The reply blob goes back through the bridge into the guest's
-                // receive buffer. The system event is driven on `Start` and on
-                // each 5 ms renderer tick so guest audio threads pace properly
-                // instead of spinning at 0 ms.
+            } else {
+                drop(state);
+            }
+            self.output_scratch = output_scratch;
+            // `system.update` overwrites every byte in `0..written`; clear any
+            // stale tail only if a previous call dirtied past `written`.
+            let written = if output_len >= 64 {
+                usize::try_from(u32::from_le_bytes([
+                    self.output_scratch[60],
+                    self.output_scratch[61],
+                    self.output_scratch[62],
+                    self.output_scratch[63],
+                ]))
+                .unwrap_or(output_len)
+                .min(output_len)
+            } else {
+                output_len
+            };
+            if self.output_scratch_dirty > written {
+                self.output_scratch[written..self.output_scratch_dirty].fill(0);
+            }
+            self.output_scratch_dirty = written;
+
+            // Write straight into guest memory when a direct receive buffer is
+            // available (zero per-update `Vec` allocation); otherwise fall back
+            // to `ServiceReply::recv_data` for direct `dispatch` callers/tests.
+            let wrote_direct = match (memory, out_buf) {
+                (Some(mem), Some((out_va, _))) if out_va != 0 && output_len > 0 => {
+                    mem.write(out_va, &self.output_scratch[..output_len])
+                }
+                _ => output_len == 0,
+            };
+            if wrote_direct {
+                ServiceReply::ok_empty()
+            } else {
                 ServiceReply {
-                    recv_data: output,
-                    ..ServiceReply::ok(vec![])
+                    recv_data: self.output_scratch[..output_len].to_vec(),
+                    ..ServiceReply::ok_empty()
                 }
             }
-            Err(_) => ServiceReply::err(rc::INVALID_UPDATE_INFO),
+        } else {
+            drop(state);
+            self.output_scratch = output_scratch;
+            self.output_scratch_dirty = self.output_scratch_dirty.max(output_len);
+            ServiceReply::err(rc::INVALID_UPDATE_INFO)
         }
     }
 
@@ -409,10 +481,11 @@ impl AudioRenderer {
             session.stop();
         }
     }
-}
-
-impl IpcService for AudioRenderer {
-    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+    fn dispatch_inner(
+        &mut self,
+        ctx: &ServiceContext,
+        memory: Option<&dyn RequestMemory>,
+    ) -> ServiceReply {
         match ctx.command_id {
             // GetSampleRate.
             0 => ServiceReply::ok(self.idle().system.sample_rate().to_le_bytes().to_vec()),
@@ -432,7 +505,7 @@ impl IpcService for AudioRenderer {
                 ServiceReply::ok(state.to_le_bytes().to_vec())
             }
             // RequestUpdate / RequestUpdateAuto.
-            4 | 10 => self.request_update(ctx),
+            4 | 10 => self.request_update(ctx, memory),
             // Start.
             5 => {
                 self.start();
@@ -475,6 +548,21 @@ impl IpcService for AudioRenderer {
             13 => ServiceReply::ok(self.idle().voice_drop_parameter.to_le_bytes().to_vec()),
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
+    }
+}
+
+impl IpcService for AudioRenderer {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        self.dispatch_inner(ctx, None)
+    }
+
+    fn dispatch_with_memory(
+        &mut self,
+        ctx: &ServiceContext,
+        _in_objects: &[&dyn IpcService],
+        memory: Option<&dyn RequestMemory>,
+    ) -> ServiceReply {
+        self.dispatch_inner(ctx, memory)
     }
 
     fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
@@ -2063,5 +2151,77 @@ mod tests {
             assert_eq!(neg, -out);
             prev = out;
         }
+    }
+
+    #[test]
+    fn request_update_with_memory_reuses_scratch_and_writes_guest_directly() {
+        use crate::sf::service::RequestMemory;
+
+        struct RecordingRequestMem {
+            writes: Mutex<Vec<(u64, Vec<u8>)>>,
+        }
+        impl RequestMemory for RecordingRequestMem {
+            fn read(&self, _address: u64, size: usize) -> Vec<u8> {
+                vec![0u8; size]
+            }
+            fn write(&self, address: u64, data: &[u8]) -> bool {
+                self.writes.lock().push((address, data.to_vec()));
+                true
+            }
+        }
+
+        let session = Arc::new(RecordingSession::default());
+        let mut renderer = voice_renderer(ExecutionMode::Manual, wave_memory(), &session);
+        let mem = RecordingRequestMem {
+            writes: Mutex::new(Vec::new()),
+        };
+
+        let mut expected_ptr = 0usize;
+        let mut expected_cap = 0usize;
+        for frame in 0..4u16 {
+            let req = HipcMessage {
+                send_data: vec![voice_blob(frame)],
+                recv_buffers: vec![buf(0x4000, 0x400)],
+                ..HipcMessage::default()
+            };
+            let reply = renderer.dispatch_with_memory(
+                &ServiceContext {
+                    command_id: 4,
+                    input: &[],
+                    request: &req,
+                },
+                &[],
+                Some(&mem),
+            );
+            assert_eq!(reply.result, 0);
+            assert!(
+                reply.recv_data.is_empty(),
+                "direct memory write must leave recv_data empty"
+            );
+            if frame == 0 {
+                expected_ptr = renderer.output_scratch.as_ptr().addr();
+                expected_cap = renderer.output_scratch.capacity();
+            } else {
+                assert_eq!(renderer.output_scratch.as_ptr().addr(), expected_ptr);
+                assert_eq!(renderer.output_scratch.capacity(), expected_cap);
+            }
+        }
+
+        let last_written = {
+            let writes = mem.writes.lock();
+            assert_eq!(writes.len(), 4);
+            for (addr, data) in &*writes {
+                assert_eq!(*addr, 0x4000);
+                assert_eq!(data.len(), 0x400);
+            }
+            writes[3].1.clone()
+        };
+        // Direct-memory write must be bit-identical to fallback `dispatch` output.
+        let mut fallback_renderer = voice_renderer(ExecutionMode::Manual, wave_memory(), &session);
+        for frame in 0..3u16 {
+            let _ = request_update(&mut fallback_renderer, frame);
+        }
+        let fallback = request_update(&mut fallback_renderer, 3);
+        assert_eq!(last_written, fallback);
     }
 }

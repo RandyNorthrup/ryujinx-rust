@@ -200,26 +200,101 @@ mod ctrl_event_state {
     pub const CANCELLED: u8 = 3;
 }
 
+/// Pre-resolved `/dev/nvhost-as-gpu` remap operation (`0x0d` / `0x14`),
+/// prepared under a single `nvmap` lock before touching GPU address spaces.
+#[derive(Clone, Copy)]
+enum PreparedRemapOp {
+    Unmap {
+        gpu_va: u64,
+        size: u64,
+    },
+    Map {
+        gpu_va: u64,
+        mapping: GpuMapping,
+        /// `(cpu_va, effective_kind)` when the backing `nvmap` handle is allocated.
+        gpu_map: Option<(u64, u8)>,
+    },
+}
+
+/// Stack-backed remap buffer (inline up to 16 entries, spilling to `Vec` only
+/// for larger batches) to avoid per-ioctl heap allocations on the hot path.
+struct RemapOpBuf {
+    inline: [PreparedRemapOp; 16],
+    inline_len: usize,
+    spilled: Vec<PreparedRemapOp>,
+}
+
+impl RemapOpBuf {
+    const fn new() -> Self {
+        Self {
+            inline: [PreparedRemapOp::Unmap { gpu_va: 0, size: 0 }; 16],
+            inline_len: 0,
+            spilled: Vec::new(),
+        }
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.inline_len == 0
+    }
+
+    fn push(&mut self, op: PreparedRemapOp) {
+        if self.inline_len < self.inline.len() {
+            self.inline[self.inline_len] = op;
+            self.inline_len += 1;
+        } else {
+            self.spilled.push(op);
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &PreparedRemapOp> {
+        self.inline[..self.inline_len].iter().chain(&self.spilled)
+    }
+}
+
+/// Shared GPU-callback state for one [`CtrlEvent`] slot, grouped behind a
+/// single `Arc` so arming a fence wait performs one atomic refcount bump
+/// instead of four.
+#[derive(Debug)]
+struct CtrlEventShared {
+    /// The `ctrl_event_state` machine, shared with the GPU-thread callback.
+    state: AtomicU8,
+    /// Monotonic waiter generation so stale GPU callbacks from a cancelled or
+    /// superseded fence are ignored (mirrors C# `waiterInformation != _waiterInformation`).
+    waiter_gen: AtomicU64,
+    /// Set by the GPU callback when a wait succeeds so `failing_count` resets
+    /// on the next CPU-side touch (mirrors C# `NvHostEvent.ResetFailingState`).
+    gpu_signaled_reset: AtomicBool,
+    /// The guest-visible event (C# `NvHostEvent.Event`).
+    event: ServiceEvent,
+}
+
+impl Default for CtrlEventShared {
+    fn default() -> Self {
+        Self {
+            state: AtomicU8::new(ctrl_event_state::AVAILABLE),
+            waiter_gen: AtomicU64::new(0),
+            gpu_signaled_reset: AtomicBool::new(false),
+            event: ServiceEvent::new(),
+        }
+    }
+}
+
 /// One `/dev/nvhost-ctrl` syncpoint event slot -- the C# `NvHostEvent`.
 ///
-/// The `state` is shared (`Arc`) with the armed syncpoint callback, which runs
-/// on the GPU thread: it flips `WAITING -> SIGNALED` and signals `event`, the
-/// same `ServiceEvent` `QueryEvent` handed the guest. Divergence from C#: the
-/// per-slot `KEvent` persists across `EventRegister` cycles instead of being
-/// recreated (a stale guest handle stays valid -- a benign superset; C#
-/// closes and re-creates the handle).
+/// The `shared` block is shared (`Arc`) with the armed syncpoint callback,
+/// which runs on the GPU thread: it flips `WAITING -> SIGNALED` and signals
+/// `event`, the same `ServiceEvent` `QueryEvent` handed the guest. Divergence
+/// from C#: the per-slot `KEvent` persists across `EventRegister` cycles
+/// instead of being recreated (a stale guest handle stays valid -- a benign
+/// superset; C# closes and re-creates the handle).
 #[derive(Debug)]
 struct CtrlEvent {
     /// `true` between `EventRegister` and `EventUnregister` (C# non-null slot).
     registered: bool,
-    /// The `ctrl_event_state` machine, shared with the GPU-thread callback.
-    state: Arc<AtomicU8>,
     /// The armed fence (C# `NvHostEvent.Fence`), checked by `QueryEvent`.
     fence_id: u32,
     /// The armed fence threshold.
     fence_value: u32,
-    /// The guest-visible event (C# `NvHostEvent.Event`).
-    event: ServiceEvent,
     /// The registered syncpoint waiter, for cancellation
     /// (C# `_waiterInformation`).
     waiter: Option<crate::services::syncpoints::WaiterHandle>,
@@ -228,27 +303,20 @@ struct CtrlEvent {
     failing_count: u32,
     /// The fence of the last cancelled wait (C# `_previousFailingFence`).
     previous_failing_fence: (u32, u32),
-    /// Monotonic waiter generation so stale GPU callbacks from a cancelled or
-    /// superseded fence are ignored (mirrors C# `waiterInformation != _waiterInformation`).
-    waiter_gen: Arc<AtomicU64>,
-    /// Set by the GPU callback when a wait succeeds so `failing_count` resets
-    /// on the next CPU-side touch (mirrors C# `NvHostEvent.ResetFailingState`).
-    gpu_signaled_reset: Arc<AtomicBool>,
+    /// Callback-shared atomics and guest-visible event behind a single `Arc`.
+    shared: Arc<CtrlEventShared>,
 }
 
 impl Default for CtrlEvent {
     fn default() -> Self {
         Self {
             registered: false,
-            state: Arc::new(AtomicU8::new(ctrl_event_state::AVAILABLE)),
             fence_id: 0,
             fence_value: 0,
-            event: ServiceEvent::new(),
             waiter: None,
             failing_count: 0,
             previous_failing_fence: (u32::MAX, 0),
-            waiter_gen: Arc::new(AtomicU64::new(0)),
-            gpu_signaled_reset: Arc::new(AtomicBool::new(false)),
+            shared: Arc::new(CtrlEventShared::default()),
         }
     }
 }
@@ -396,8 +464,9 @@ impl NvDrv {
         self.channel_as_fd.remove(&fd);
         if let Some(mut events) = self.ctrl_events.remove(&fd) {
             for slot in &mut events {
-                slot.waiter_gen.fetch_add(1, Ordering::AcqRel);
+                slot.shared.waiter_gen.fetch_add(1, Ordering::AcqRel);
                 let old_state = slot
+                    .shared
                     .state
                     .swap(ctrl_event_state::CANCELLED, Ordering::AcqRel);
                 if let Some(handle) = slot.waiter.take() {
@@ -406,7 +475,7 @@ impl NvDrv {
                             .unregister_callback(slot.fence_id as usize, handle);
                     }
                 }
-                slot.event.clear();
+                slot.shared.event.clear();
             }
         }
         if let Some(ctx_id) = self.host1x_contexts.remove(&fd) {
@@ -1050,39 +1119,75 @@ impl NvDrv {
             // [S2] NVGPU_AS_IOCTL_REMAP (0x0d): 40-byte Switch 2 remap entries.
             0x0d => {
                 const S2_REMAP_SIZE: usize = 40;
-                let as_file = self.as_spaces.get_mut(&fd).expect("as_gpu fd");
-                let page_shift = as_file.big_page_shift;
-                let backend_id = as_file.backend_id;
-                let mut ops = Vec::new();
-                for chunk in data.chunks_exact(S2_REMAP_SIZE) {
-                    let mem_handle = read_u32(chunk, 8);
-                    let mem_off_pages = read_u64(chunk, 16);
-                    let virt_off_pages = read_u64(chunk, 24);
-                    let num_pages = read_u64(chunk, 32);
-                    let gpu_va = virt_off_pages << page_shift;
-                    let size = num_pages << page_shift;
-                    let buf_off = mem_off_pages << page_shift;
-                    ops.push((mem_handle, gpu_va, buf_off, size));
-                }
-                for (mem_handle, gpu_va, buf_off, size) in ops {
-                    if size == 0 {
-                        continue;
-                    }
-                    if mem_handle == 0 {
-                        let as_file = self.as_spaces.get_mut(&fd).expect("as_gpu fd");
-                        let _ = as_file.space.unmap(gpu_va);
-                        if let (Some(gpu), Some(as_id)) = (&self.gpu, backend_id) {
-                            gpu.as_unmap(as_id, gpu_va, size);
+                let (page_shift, backend_id) = {
+                    let as_file = self.as_spaces.get(&fd).expect("as_gpu fd");
+                    (as_file.big_page_shift, as_file.backend_id)
+                };
+                let need_gpu_map = self.gpu.is_some() && backend_id.is_some();
+                let mut ops = RemapOpBuf::new();
+                {
+                    let mut nvmap_guard = None;
+                    for chunk in data.chunks_exact(S2_REMAP_SIZE) {
+                        let mem_handle = read_u32(chunk, 8);
+                        let mem_off_pages = read_u64(chunk, 16);
+                        let virt_off_pages = read_u64(chunk, 24);
+                        let num_pages = read_u64(chunk, 32);
+                        let gpu_va = virt_off_pages << page_shift;
+                        let size = num_pages << page_shift;
+                        if size == 0 {
+                            continue;
                         }
-                    } else {
-                        let mapping = GpuMapping {
-                            nvmap_handle: mem_handle,
-                            buffer_offset: buf_off,
-                            size,
-                        };
-                        let as_file = self.as_spaces.get_mut(&fd).expect("as_gpu fd");
-                        let _ = as_file.space.map_fixed(gpu_va, mapping);
-                        self.mirror_map_to_gpu(backend_id, gpu_va, &mapping, &[]);
+                        if mem_handle == 0 {
+                            ops.push(PreparedRemapOp::Unmap { gpu_va, size });
+                        } else {
+                            let buf_off = mem_off_pages << page_shift;
+                            let gpu_map = if need_gpu_map {
+                                let nvmap = nvmap_guard.get_or_insert_with(|| self.nvmap.lock());
+                                nvmap.get(mem_handle).and_then(|backing| {
+                                    backing
+                                        .allocated
+                                        .then_some((backing.address.wrapping_add(buf_off), 0u8))
+                                })
+                            } else {
+                                None
+                            };
+                            ops.push(PreparedRemapOp::Map {
+                                gpu_va,
+                                mapping: GpuMapping {
+                                    nvmap_handle: mem_handle,
+                                    buffer_offset: buf_off,
+                                    size,
+                                },
+                                gpu_map,
+                            });
+                        }
+                    }
+                    drop(nvmap_guard);
+                }
+                if !ops.is_empty() {
+                    let as_file = self.as_spaces.get_mut(&fd).expect("as_gpu fd");
+                    let gpu = self.gpu.as_deref();
+                    for op in ops.iter() {
+                        match *op {
+                            PreparedRemapOp::Unmap { gpu_va, size } => {
+                                let _ = as_file.space.unmap(gpu_va);
+                                if let (Some(gpu), Some(as_id)) = (gpu, backend_id) {
+                                    gpu.as_unmap(as_id, gpu_va, size);
+                                }
+                            }
+                            PreparedRemapOp::Map {
+                                gpu_va,
+                                mapping,
+                                gpu_map,
+                            } => {
+                                let _ = as_file.space.map_fixed(gpu_va, mapping);
+                                if let (Some(gpu), Some(as_id), Some((cpu_va, kind))) =
+                                    (gpu, backend_id, gpu_map)
+                                {
+                                    gpu.as_map(as_id, cpu_va, gpu_va, mapping.size, kind);
+                                }
+                            }
+                        }
                     }
                 }
                 nv_result::SUCCESS
@@ -1091,47 +1196,81 @@ impl NvDrv {
             // s32 nvmap_handle, u32 map_offset, u32 gpu_offset, u32 pages }.
             0x14 => {
                 let shift = self.as_spaces.get(&fd).map_or(16, |a| a.big_page_shift);
-                for entry in data.chunks_exact(20) {
-                    let kind = u8::try_from(u16::from_le_bytes([entry[2], entry[3]]) & 0xFF)
-                        .expect("masked to byte");
-                    let nvmap_handle = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
-                    let map_offset = u64::from(u32::from_le_bytes([
-                        entry[8], entry[9], entry[10], entry[11],
-                    ])) << shift;
-                    let gpu_va = u64::from(u32::from_le_bytes([
-                        entry[12], entry[13], entry[14], entry[15],
-                    ])) << shift;
-                    let size = u64::from(u32::from_le_bytes([
-                        entry[16], entry[17], entry[18], entry[19],
-                    ])) << shift;
+                let mut ops = RemapOpBuf::new();
+                let mut result = nv_result::SUCCESS;
+                {
+                    let mut nvmap_guard = None;
+                    for entry in data.chunks_exact(20) {
+                        let kind = u8::try_from(u16::from_le_bytes([entry[2], entry[3]]) & 0xFF)
+                            .expect("masked to byte");
+                        let nvmap_handle =
+                            u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
+                        let map_offset = u64::from(u32::from_le_bytes([
+                            entry[8], entry[9], entry[10], entry[11],
+                        ])) << shift;
+                        let gpu_va = u64::from(u32::from_le_bytes([
+                            entry[12], entry[13], entry[14], entry[15],
+                        ])) << shift;
+                        let size = u64::from(u32::from_le_bytes([
+                            entry[16], entry[17], entry[18], entry[19],
+                        ])) << shift;
 
-                    let as_file = self.as_spaces.get_mut(&fd).expect("as_gpu fd");
-                    if nvmap_handle == 0 {
-                        let _ = as_file.space.unmap(gpu_va);
-                        if let (Some(gpu), Some(as_id)) = (&self.gpu, as_file.backend_id) {
-                            gpu.as_unmap(as_id, gpu_va, size);
+                        if nvmap_handle == 0 {
+                            ops.push(PreparedRemapOp::Unmap { gpu_va, size });
+                        } else {
+                            let Some((allocated, backing_kind, backing_addr)) = nvmap_guard
+                                .get_or_insert_with(|| self.nvmap.lock())
+                                .get(nvmap_handle)
+                                .map(|b| (b.allocated, b.kind, b.address))
+                            else {
+                                result = nv_result::INVALID_INPUT;
+                                break;
+                            };
+                            let gpu_map = allocated.then(|| {
+                                let eff_kind = if kind == 0xFF { backing_kind } else { kind };
+                                (backing_addr.wrapping_add(map_offset), eff_kind)
+                            });
+                            ops.push(PreparedRemapOp::Map {
+                                gpu_va,
+                                mapping: GpuMapping {
+                                    nvmap_handle,
+                                    buffer_offset: map_offset,
+                                    size,
+                                },
+                                gpu_map,
+                            });
                         }
-                    } else {
-                        let backing = self.nvmap.lock().get(nvmap_handle).cloned();
-                        let Some(backing) = backing else {
-                            return nv_result::INVALID_INPUT;
-                        };
-                        let mapping = GpuMapping {
-                            nvmap_handle,
-                            buffer_offset: map_offset,
-                            size,
-                        };
-                        let _ = as_file.space.map_fixed(gpu_va, mapping);
-                        if backing.allocated {
-                            if let (Some(gpu), Some(as_id)) = (&self.gpu, as_file.backend_id) {
-                                let eff_kind = if kind == 0xFF { backing.kind } else { kind };
-                                let cpu_va = backing.address.wrapping_add(map_offset);
-                                gpu.as_map(as_id, cpu_va, gpu_va, size, eff_kind);
+                    }
+                    drop(nvmap_guard);
+                }
+                if !ops.is_empty() {
+                    let as_file = self.as_spaces.get_mut(&fd).expect("as_gpu fd");
+                    let backend_id = as_file.backend_id;
+                    let gpu = self.gpu.as_deref();
+                    for op in ops.iter() {
+                        match *op {
+                            PreparedRemapOp::Unmap { gpu_va, size } => {
+                                let _ = as_file.space.unmap(gpu_va);
+                                if let (Some(gpu), Some(as_id)) = (gpu, backend_id) {
+                                    gpu.as_unmap(as_id, gpu_va, size);
+                                }
+                            }
+                            PreparedRemapOp::Map {
+                                gpu_va,
+                                mapping,
+                                gpu_map,
+                            } => {
+                                let _ = as_file.space.map_fixed(gpu_va, mapping);
+                                if let (Some(gpu), Some(as_id), Some((cpu_va, eff_kind))) =
+                                    (gpu, backend_id, gpu_map)
+                                {
+                                    gpu.as_map(as_id, cpu_va, gpu_va, mapping.size, eff_kind);
+                                }
                             }
                         }
                     }
                 }
-                nv_result::SUCCESS
+                result
             }
             _ => nv_result::NOT_SUPPORTED,
         }
@@ -1246,15 +1385,18 @@ impl NvDrv {
                         .and_then(|ev| ev.get_mut(user_event_id))
                     {
                         slot.registered = true;
-                        slot.state
+                        slot.shared
+                            .state
                             .store(ctrl_event_state::AVAILABLE, Ordering::Release);
                         slot.fence_id = 0;
                         slot.fence_value = 0;
                         slot.failing_count = 0;
                         slot.previous_failing_fence = (u32::MAX, 0);
-                        slot.waiter_gen.fetch_add(1, Ordering::AcqRel);
-                        slot.gpu_signaled_reset.store(false, Ordering::Release);
-                        slot.event.clear();
+                        slot.shared.waiter_gen.fetch_add(1, Ordering::AcqRel);
+                        slot.shared
+                            .gpu_signaled_reset
+                            .store(false, Ordering::Release);
+                        slot.shared.event.clear();
                     }
                 }
                 result
@@ -1438,7 +1580,7 @@ impl NvDrv {
             else {
                 return nv_result::INVALID_INPUT;
             };
-            let state = slot_ref.state.load(Ordering::Acquire);
+            let state = slot_ref.shared.state.load(Ordering::Acquire);
             if !matches!(
                 state,
                 ctrl_event_state::AVAILABLE
@@ -1450,7 +1592,11 @@ impl NvDrv {
 
             // If the previous wait on this slot was signaled by the GPU, reset the
             // consecutive-failure counter (mirrors C# `GpuSignaled -> ResetFailingState`).
-            if slot_ref.gpu_signaled_reset.swap(false, Ordering::AcqRel) {
+            if slot_ref
+                .shared
+                .gpu_signaled_reset
+                .swap(false, Ordering::AcqRel)
+            {
                 slot_ref.failing_count = 0;
                 slot_ref.previous_failing_fence = (u32::MAX, 0);
             }
@@ -1476,38 +1622,35 @@ impl NvDrv {
                 slot_ref.failing_count = 0;
                 slot_ref.previous_failing_fence = (u32::MAX, 0);
                 slot_ref
+                    .shared
                     .state
                     .store(ctrl_event_state::SIGNALED, Ordering::Release);
-                slot_ref.event.signal();
+                slot_ref.shared.event.signal();
             }
             write_u32(data, 12, thresh);
             return nv_result::SUCCESS;
         }
-        let (event, state, waiter_gen, generation, signaled_reset) = {
+        let (shared, generation) = {
             let slot_ref = &mut self.ctrl_events.get_mut(&fd).expect("ctrl_events")[slot];
             slot_ref.fence_id = id;
             slot_ref.fence_value = thresh;
             slot_ref.waiter = None;
             // Clear any leftover signal from a prior completed wait before
             // registering the new syncpoint callback.
-            slot_ref.event.clear();
-            let generation = slot_ref.waiter_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            slot_ref.shared.event.clear();
+            let generation = slot_ref.shared.waiter_gen.fetch_add(1, Ordering::AcqRel) + 1;
             slot_ref
+                .shared
                 .state
                 .store(ctrl_event_state::WAITING, Ordering::Release);
-            (
-                slot_ref.event.clone(),
-                Arc::clone(&slot_ref.state),
-                Arc::clone(&slot_ref.waiter_gen),
-                generation,
-                Arc::clone(&slot_ref.gpu_signaled_reset),
-            )
+            (Arc::clone(&slot_ref.shared), generation)
         };
         let callback = Box::new(move || {
-            if waiter_gen.load(Ordering::Acquire) != generation {
+            if shared.waiter_gen.load(Ordering::Acquire) != generation {
                 return;
             }
-            if state
+            if shared
+                .state
                 .compare_exchange(
                     ctrl_event_state::WAITING,
                     ctrl_event_state::SIGNALED,
@@ -1516,8 +1659,8 @@ impl NvDrv {
                 )
                 .is_ok()
             {
-                signaled_reset.store(true, Ordering::Release);
-                event.signal();
+                shared.gpu_signaled_reset.store(true, Ordering::Release);
+                shared.event.signal();
             }
         });
         let waiter = self
@@ -1554,7 +1697,7 @@ impl NvDrv {
         let mut first_unregistered = None;
         for (index, slot) in events.iter().enumerate() {
             if slot.registered {
-                let state = slot.state.load(Ordering::Acquire);
+                let state = slot.shared.state.load(Ordering::Acquire);
                 if matches!(
                     state,
                     ctrl_event_state::AVAILABLE
@@ -1573,9 +1716,10 @@ impl NvDrv {
         if let Some(index) = first_unregistered {
             let slot = &mut events[index];
             slot.registered = true;
-            slot.state
+            slot.shared
+                .state
                 .store(ctrl_event_state::AVAILABLE, Ordering::Release);
-            slot.event.clear();
+            slot.shared.event.clear();
             return Some(index);
         }
         last_free
@@ -1593,11 +1737,16 @@ impl NvDrv {
         else {
             return;
         };
-        slot_ref.waiter_gen.fetch_add(1, Ordering::AcqRel);
+        slot_ref.shared.waiter_gen.fetch_add(1, Ordering::AcqRel);
         let old_state = slot_ref
+            .shared
             .state
             .swap(ctrl_event_state::CANCELLED, Ordering::AcqRel);
-        if slot_ref.gpu_signaled_reset.swap(false, Ordering::AcqRel) {
+        if slot_ref
+            .shared
+            .gpu_signaled_reset
+            .swap(false, Ordering::AcqRel)
+        {
             slot_ref.failing_count = 0;
             slot_ref.previous_failing_fence = (u32::MAX, 0);
         }
@@ -1614,7 +1763,7 @@ impl NvDrv {
                 }
             }
         }
-        slot_ref.event.clear();
+        slot_ref.shared.event.clear();
     }
 
     /// `EventUnregister`'s body (shared with register/kill): an out-of-range
@@ -1631,12 +1780,12 @@ impl NvDrv {
         if !slot.registered {
             return nv_result::SUCCESS;
         }
-        match slot.state.load(Ordering::Acquire) {
+        match slot.shared.state.load(Ordering::Acquire) {
             ctrl_event_state::AVAILABLE
             | ctrl_event_state::SIGNALED
             | ctrl_event_state::CANCELLED => {
                 slot.registered = false;
-                slot.event.clear();
+                slot.shared.event.clear();
                 nv_result::SUCCESS
             }
             _ => nv_result::BUSY,
@@ -1660,19 +1809,19 @@ impl NvDrv {
         slot_ref.fence_id = id;
         slot_ref.fence_value = thresh;
         slot_ref.waiter = None;
-        slot_ref.event.clear();
-        let generation = slot_ref.waiter_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        slot_ref.shared.event.clear();
+        let generation = slot_ref.shared.waiter_gen.fetch_add(1, Ordering::AcqRel) + 1;
         slot_ref
+            .shared
             .state
             .store(ctrl_event_state::SIGNALED, Ordering::Release);
-        let event = slot_ref.event.clone();
-        let waiter_gen = Arc::clone(&slot_ref.waiter_gen);
+        let shared = Arc::clone(&slot_ref.shared);
 
         let reached = ServiceEvent::new();
         let signal = reached.clone();
         let callback = Box::new(move || {
-            if waiter_gen.load(Ordering::Acquire) == generation {
-                event.signal();
+            if shared.waiter_gen.load(Ordering::Acquire) == generation {
+                shared.event.signal();
             }
             signal.signal();
         });
@@ -1723,7 +1872,7 @@ impl NvDrv {
             (event_id & 0xFF, event_id >> 4)
         };
         let slot = self.ctrl_events.get(&fd)?.get(slot as usize)?;
-        (slot.registered && slot.fence_id == syncpoint_id).then(|| slot.event.clone())
+        (slot.registered && slot.fence_id == syncpoint_id).then(|| slot.shared.event.clone())
     }
 
     /// Whether `fd` names the `/dev/nvhost-ctrl` device (its `QueryEvent`
