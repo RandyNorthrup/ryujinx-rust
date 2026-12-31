@@ -3714,10 +3714,6 @@ impl<R: Renderer> Texture<R> {
                 state.has_data = false;
             } else {
                 old_host.copy_to(&new_host, 0, 0);
-            } else {
-                self.set_current_data(&mut state, None);
-                self.set_last_written_format(&mut state, None);
-                state.has_data = false;
             }
             self.sysram_contents_discarded
                 .store(discard_contents, Ordering::Release);
@@ -12680,6 +12676,71 @@ mod tests {
         let f = LinearFixture::new();
         let set_balance = |balance| f.tex.readback.lock().flush_balance = balance;
         let sync = f.ctx.sync_number();
+        assert!(is_synced(&f));
+        assert_eq!(f.queued_snapshots(), [sync]);
+
+        set_balance(FLUSH_BALANCE_MIN);
+        assert!(!is_synced(&f), "not read often");
+        set_balance(FLUSH_BALANCE_MAX);
+        {
+            let _scope = ImageBindScope::enter();
+            drop(ImageBindScope::enter());
+            assert!(!is_synced(&f), "the draw is yet to be recorded");
+        }
+        set_balance(FLUSH_BALANCE_MAX);
+        assert!(is_synced(&f));
+
+        set_balance(FLUSH_BALANCE_MAX);
+        f.tex.signal_modifying(true);
+        assert!(!is_synced(&f), "still bound");
+        set_balance(FLUSH_BALANCE_MAX);
+        let sync = f.ctx.sync_number();
+        f.tex.signal_modifying(false);
+        assert_eq!(f.ctx.sync_number(), sync + 1);
+        assert!(is_synced(&f));
+
+        let size = MAX_LINEAR_SNAPSHOT_SIZE + LINEAR_STRIDE;
+        let f = LinearFixture::with_range(MultiRange::single(0x1000, size));
+        assert!(!is_synced(&f), "too large for a snapshot");
+    }
+
+    #[test]
+    fn cpu_write_before_the_sync_does_not_discard_the_linear_snapshot() {
+        let f = LinearFixture::new();
+        {
+            let _scope = ImageBindScope::enter();
+            f.tex.signal_modified();
+        }
+        // Next to the texture as far as the GPU is concerned.
+        f.pm.write_tracked_resource(LINEAR_RANGES[0].0, &[0xEE; 4]);
+        assert!(!f.is_protected());
+        let sync = f.sync();
+        assert!(f.is_protected());
+
+        let pixels = make_pixels(13);
+        f.retire(&pixels);
+        assert_eq!(f.guest_data(), pixels);
+        assert_eq!(f.written_sync(), Some(sync));
+    }
+
+    #[test]
+    fn linear_retry_leaves_cpu_writes_dirty() {
+        let f = LinearFixture::new();
+        f.render(&make_pixels(14));
+        f.tex.external_flush_linear();
+        f.ctx.renderer().snapshots.lock().clear();
+        {
+            let mut rb = f.tex.readback.lock();
+            rb.sync_action_registered = true;
+            rb.is_retry = true;
+        }
+        let mut action = TextureLinearReadbackSyncAction::new(Arc::downgrade(&f.tex));
+        assert!(!action.sync_pre_action(false));
+        // By another thread, while the sync is created.
+        f.pm.write_tracked_resource(LINEAR_RANGES[0].0, &[0xEE; 4]);
+        assert!(action.sync_action(false));
+
+        assert_eq!(f.tex.with_group(|g| g.check_dirty_all(false)), Some(true));
         f.retire(&make_pixels(14));
         assert_eq!(f.guest_data()[..4], [0xEE; 4]);
     }
