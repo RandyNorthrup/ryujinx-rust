@@ -12,7 +12,7 @@
 //! `ffmpeg_next::ffi` so teardown always uses `avcodec_free_context` (`FFmpeg`
 //! 5/6/7/8 compatible, avoiding the removed `avcodec_close` symbol in `FFmpeg` 8).
 
-use std::ffi::{c_int, c_void};
+use std::ffi::{CStr, c_int, c_void};
 use std::ptr;
 use std::sync::Mutex;
 
@@ -144,6 +144,19 @@ pub struct FfmpegDecoder {
     direct_decode: Option<AvCodecDecodeFn>,
 }
 
+/// Canonical libavcodec decoder name for `codec_id`, avoiding numeric
+/// `AVCodecID` enum-drift mismatches when runtime `libavcodec` is a newer
+/// major/minor release than the build-time headers.
+const fn canonical_decoder_name(codec_id: ffmpeg::codec::Id) -> Option<&'static CStr> {
+    match codec_id {
+        ffmpeg::codec::Id::H264 => Some(c"h264"),
+        ffmpeg::codec::Id::VP8 => Some(c"vp8"),
+        ffmpeg::codec::Id::VP9 => Some(c"vp9"),
+        ffmpeg::codec::Id::HEVC => Some(c"hevc"),
+        _ => None,
+    }
+}
+
 impl FfmpegDecoder {
     /// Opens a libavcodec decoder for `codec_id`. `codec_name` is used only for
     /// error messages.
@@ -155,10 +168,22 @@ impl FfmpegDecoder {
     pub fn new(codec_id: ffmpeg::codec::Id, codec_name: &str) -> Result<Self, FfmpegError> {
         ffmpeg::init().map_err(|e| FfmpegError::Unavailable(format!("{codec_name}: {e}")))?;
 
-        let raw_id: ffi::AVCodecID = codec_id.into();
-        // SAFETY: `avcodec_find_decoder` returns a static immutable `AVCodec`
-        // descriptor or null when unsupported.
-        let codec = unsafe { ffi::avcodec_find_decoder(raw_id) };
+        // Prefer lookup by canonical decoder name so numeric `AVCodecID` enum
+        // shifts across libavcodec versions never open the wrong codec (e.g.
+        // `aic` instead of `vp9`).
+        let mut codec = canonical_decoder_name(codec_id)
+            // SAFETY: `name.as_ptr()` is a static NUL-terminated ASCII string;
+            // `avcodec_find_decoder_by_name` returns a static immutable
+            // `AVCodec` descriptor or null.
+            .map_or(ptr::null(), |name| unsafe {
+                ffi::avcodec_find_decoder_by_name(name.as_ptr())
+            });
+        if codec.is_null() {
+            let raw_id: ffi::AVCodecID = codec_id.into();
+            // SAFETY: `avcodec_find_decoder` returns a static immutable `AVCodec`
+            // descriptor or null when unsupported.
+            codec = unsafe { ffi::avcodec_find_decoder(raw_id) };
+        }
         if codec.is_null() {
             return Err(FfmpegError::Unavailable(format!(
                 "{codec_name}: decoder not found"

@@ -7646,12 +7646,14 @@ impl VulkanDevice {
     /// concurrent `vkUpdateDescriptorSets` call on `gal-render` (which drops
     /// `live_handles` before invoking the driver while still holding `recorder`)
     /// can ever race with handle destruction.
+    #[allow(clippy::significant_drop_tightening)]
     pub(crate) fn destroy_retired_image_view(&self, view: vk::ImageView) {
         self.invalidate_view_framebuffers(view);
         let resource = crate::cb_pool::DeferredResource::ImageView(view);
-        let _rec = self.recorder.lock();
-        self.unregister_deferred_handle(&resource);
+        let mut rec = self.recorder.lock();
+        rec.invalidate_resource_handles(self, &resource);
         resource.destroy(self);
+        drop(rec);
     }
 
     /// Destroy `image` and free its memory at once, so that the next

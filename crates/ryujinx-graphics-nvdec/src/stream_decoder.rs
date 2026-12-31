@@ -10,6 +10,7 @@
 //! timestamps directly to `VideoDecoderSession::Decode` and reads back
 //! pitch-linear NV12 planes (`Y` followed by page-aligned interleaved `UV`).
 
+use std::ffi::CStr;
 use std::ptr;
 use std::sync::Mutex;
 
@@ -54,6 +55,19 @@ impl StreamCodec {
             Self::Hevc => "HEVC",
             Self::Vp9 => "VP9",
             Self::Av1 => "AV1",
+        }
+    }
+
+    /// Canonical libavcodec decoder name(s) tried before numeric `AVCodecID`,
+    /// preventing ABI enum-drift mismatches across `FFmpeg` major releases (e.g.
+    /// `FFmpeg` 8.1 `AV_CODEC_ID_VP9 == 167` opening `aic` on `FFmpeg` 9.1).
+    const fn decoder_names(self) -> &'static [&'static CStr] {
+        match self {
+            Self::H264 => &[c"h264"],
+            Self::Vp8 => &[c"vp8"],
+            Self::Hevc => &[c"hevc"],
+            Self::Vp9 => &[c"vp9"],
+            Self::Av1 => &[c"libdav1d", c"av1"],
         }
     }
 }
@@ -135,14 +149,17 @@ impl StreamDecoder {
         // SAFETY: `avcodec_find_decoder_by_name` / `avcodec_find_decoder`
         // return a static immutable `AVCodec` descriptor or null if unsupported.
         let av_codec = unsafe {
-            let preferred = match codec {
-                StreamCodec::Av1 => ffi::avcodec_find_decoder_by_name(c"libdav1d".as_ptr()),
-                _ => ptr::null(),
-            };
-            if preferred.is_null() {
+            let mut found = ptr::null();
+            for decoder_name in codec.decoder_names() {
+                found = ffi::avcodec_find_decoder_by_name(decoder_name.as_ptr());
+                if !found.is_null() {
+                    break;
+                }
+            }
+            if found.is_null() {
                 ffi::avcodec_find_decoder(codec.av_codec_id())
             } else {
-                preferred
+                found
             }
         };
         if av_codec.is_null() {

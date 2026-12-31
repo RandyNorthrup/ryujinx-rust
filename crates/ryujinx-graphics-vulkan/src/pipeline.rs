@@ -428,11 +428,16 @@ impl Eq for InlineTextureEntry {}
 /// Windows `igvk64.dll` inside `vkUpdateDescriptorSets` when its surface-state
 /// lookup returns slot `-1`.
 #[inline]
-const fn sampled_descriptor_layout(layout: vk::ImageLayout) -> vk::ImageLayout {
+const fn sampled_descriptor_layout(
+    layout: vk::ImageLayout,
+    aspect: vk::ImageAspectFlags,
+) -> vk::ImageLayout {
+    let is_depth_stencil = (aspect.as_raw()
+        & (vk::ImageAspectFlags::DEPTH.as_raw() | vk::ImageAspectFlags::STENCIL.as_raw()))
+        != 0;
     match layout {
-        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-        | vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
-        | vk::ImageLayout::GENERAL => layout,
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL | vk::ImageLayout::GENERAL => layout,
+        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL if is_depth_stencil => layout,
         _ => vk::ImageLayout::GENERAL,
     }
 }
@@ -451,7 +456,7 @@ impl InlineTextureEntry {
             .layout
             .as_ref()
             .map_or(vk::ImageLayout::GENERAL, |cell| cell.get());
-        let layout = sampled_descriptor_layout(raw);
+        let layout = sampled_descriptor_layout(raw, self.aspect);
         self.cached_layout.set((layout_gen, layout));
         layout
     }
@@ -33854,10 +33859,31 @@ mod tests {
         for legal in [
             vk::ImageLayout::GENERAL,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
         ] {
-            assert_eq!(sampled_descriptor_layout(legal), legal);
+            assert_eq!(
+                sampled_descriptor_layout(legal, vk::ImageAspectFlags::COLOR),
+                legal
+            );
+            assert_eq!(
+                sampled_descriptor_layout(legal, vk::ImageAspectFlags::DEPTH),
+                legal
+            );
         }
+        assert_eq!(
+            sampled_descriptor_layout(
+                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                vk::ImageAspectFlags::DEPTH,
+            ),
+            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+        );
+        assert_eq!(
+            sampled_descriptor_layout(
+                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                vk::ImageAspectFlags::COLOR,
+            ),
+            vk::ImageLayout::GENERAL,
+            "DEPTH_STENCIL_READ_ONLY_OPTIMAL on a color image must clamp to GENERAL"
+        );
         for illegal in [
             vk::ImageLayout::UNDEFINED,
             vk::ImageLayout::PREINITIALIZED,
@@ -33868,7 +33894,7 @@ mod tests {
             vk::ImageLayout::PRESENT_SRC_KHR,
         ] {
             assert_eq!(
-                sampled_descriptor_layout(illegal),
+                sampled_descriptor_layout(illegal, vk::ImageAspectFlags::COLOR),
                 vk::ImageLayout::GENERAL,
                 "non-sampled layout {illegal:?} must clamp to GENERAL for VkDescriptorImageInfo"
             );

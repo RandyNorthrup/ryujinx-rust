@@ -600,6 +600,31 @@ pub fn generate_attribute_store(
         context.definitions.stage,
         entry.io_variable,
     ) {
+        // When `VK_NV_viewport_array2` is unavailable (Intel/AMD/MoltenVK),
+        // emulate single-bit `ViewportMask` (`1 << k`) via standard
+        // `ViewportIndex = max(findLSB(mask), 0)` whenever the host supports
+        // `ViewportIndex` in this stage (always in Geometry, or via
+        // `SPV_EXT_shader_viewport_index_layer` in Vertex/Tessellation).
+        let can_emulate_viewport_mask = entry.io_variable == IoVariable::ViewportMask
+            && !is_per_patch
+            && (context.definitions.stage == ShaderStage::Geometry
+                || (matches!(
+                    context.definitions.stage,
+                    ShaderStage::Vertex | ShaderStage::TessellationEvaluation
+                ) && context
+                    .gpu_accessor()
+                    .query_host_supports_viewport_index_vertex_tessellation()));
+        if can_emulate_viewport_mask {
+            let lsb = context.find_lsb(value);
+            let vp_idx = context.i_maximum_s32(lsb, emitter_context::const_val(0));
+            context.store_io(
+                StorageKind::Output,
+                IoVariable::ViewportIndex as i32,
+                None,
+                vp_idx,
+            );
+            return;
+        }
         context.log(&format!(
             "Attribute offset 0x{offset:X} ({:?}) is not supported by the host for stage {:?}.",
             entry.io_variable, context.definitions.stage

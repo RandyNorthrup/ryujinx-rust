@@ -10215,6 +10215,53 @@ impl CommandRecorder {
                 || self.evict_bindless_rings(device, 1, u64::MAX)))
     }
 
+    /// Unregister `resource` from `live_handles` and invalidate every bindless
+    /// ring slot and persistent descriptor set that references it.
+    ///
+    /// Must be called while holding the recorder lock BEFORE destroying the
+    /// underlying Vulkan handle, whether via [`Self::defer_drop`] or immediate
+    /// retired destruction (`destroy_retired_image_view`).
+    pub(crate) fn invalidate_resource_handles(
+        &mut self,
+        device: &VulkanDevice,
+        resource: &DeferredResource,
+    ) {
+        device.unregister_deferred_handle(resource);
+        self.bindless.invalidate(resource);
+        // The evicted sets may still be bound by the open or queued command
+        // buffers, so they become rewritable once those submissions retire.
+        let last_sub = self.last_possible_sub_id();
+        self.persistent_ssbo_sets.evict(resource, last_sub);
+        self.persistent_img_sets.evict(resource, last_sub);
+        let evicted_extra_keys = match resource {
+            DeferredResource::ImageView(v) => {
+                self.persistent_extra_ref_img_views.remove(&v.as_raw())
+            }
+            DeferredResource::BufferView(v) => {
+                self.persistent_extra_ref_buf_views.remove(&v.as_raw())
+            }
+            DeferredResource::Sampler(s) => self.persistent_extra_ref_samplers.remove(&s.as_raw()),
+            _ => None,
+        };
+        if let Some(extra_keys) = evicted_extra_keys {
+            let diag = desc_diag_enabled();
+            for key in extra_keys {
+                if let Some(entry) = self.persistent_extra_sets.remove(&key) {
+                    if diag {
+                        DESC_EXTRA_EVICT_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    self.retire_persistent_extra_entry(device, key.0, entry);
+                }
+            }
+            if self.persistent_extra_sets.is_empty() {
+                self.persistent_extra_ref_img_views.clear();
+                self.persistent_extra_ref_buf_views.clear();
+                self.persistent_extra_ref_samplers.clear();
+                self.persistent_extra_ref_count = 0;
+            }
+        }
+    }
+
     /// Defer destruction of `resource` until the current (or latest in-flight)
     /// command buffer completes on the GPU. Destroys immediately if the GPU is
     /// completely idle.
@@ -10258,40 +10305,7 @@ impl CommandRecorder {
         if let DeferredResource::Image(img, _) | DeferredResource::SparseImage(img, _) = &resource {
             self.untrack_optimal_rt(*img);
         }
-        device.unregister_deferred_handle(&resource);
-        self.bindless.invalidate(&resource);
-        // The evicted sets may still be bound by the open or queued command
-        // buffers, so they become rewritable once those submissions retire.
-        let last_sub = self.last_possible_sub_id();
-        self.persistent_ssbo_sets.evict(&resource, last_sub);
-        self.persistent_img_sets.evict(&resource, last_sub);
-        let evicted_extra_keys = match &resource {
-            DeferredResource::ImageView(v) => {
-                self.persistent_extra_ref_img_views.remove(&v.as_raw())
-            }
-            DeferredResource::BufferView(v) => {
-                self.persistent_extra_ref_buf_views.remove(&v.as_raw())
-            }
-            DeferredResource::Sampler(s) => self.persistent_extra_ref_samplers.remove(&s.as_raw()),
-            _ => None,
-        };
-        if let Some(extra_keys) = evicted_extra_keys {
-            let diag = desc_diag_enabled();
-            for key in extra_keys {
-                if let Some(entry) = self.persistent_extra_sets.remove(&key) {
-                    if diag {
-                        DESC_EXTRA_EVICT_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    self.retire_persistent_extra_entry(device, key.0, entry);
-                }
-            }
-            if self.persistent_extra_sets.is_empty() {
-                self.persistent_extra_ref_img_views.clear();
-                self.persistent_extra_ref_buf_views.clear();
-                self.persistent_extra_ref_samplers.clear();
-                self.persistent_extra_ref_count = 0;
-            }
-        }
+        self.invalidate_resource_handles(device, &resource);
         if self.destroyed {
             resource.destroy(device);
             return;
