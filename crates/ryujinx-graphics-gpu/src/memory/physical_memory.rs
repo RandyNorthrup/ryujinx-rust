@@ -658,6 +658,22 @@ impl PhysicalMemory {
         size: usize,
         f: F,
     ) -> BackingSliceOutcome<R> {
+        self.with_backing_slice_with_hole_guard(address, size, true, f)
+    }
+
+    /// Like [`Self::with_backing_slice_checked`], allowing callers that have
+    /// already verified the range is hole-free at the current
+    /// `cpu_remap_generation` to pass `check_holes = false` and skip per-call
+    /// `lseek(SEEK_HOLE)` syscalls on Linux.
+    pub fn with_backing_slice_with_hole_guard<R, F: FnOnce(&[AtomicU64]) -> R>(
+        &self,
+        address: u64,
+        size: usize,
+        check_holes: bool,
+        f: F,
+    ) -> BackingSliceOutcome<R> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = check_holes;
         const WORD_SIZE: usize = std::mem::size_of::<AtomicU64>();
 
         let Some((base, backing_size)) = self.cpu_memory.backing_host_info() else {
@@ -699,7 +715,10 @@ impl PhysicalMemory {
         // For multi-page reads (`>= 16 KiB`), bail out to the `pread`-backed
         // `read_bytes` fallback whenever the range contains any sparse hole.
         #[cfg(target_os = "linux")]
-        if size >= 16 * 1024 && self.cpu_memory.backing_range_has_hole(backing_start, size) {
+        if check_holes
+            && size >= 16 * 1024
+            && self.cpu_memory.backing_range_has_hole(backing_start, size)
+        {
             return BackingSliceOutcome::SparseHole;
         }
         let words = (base + offset) as *const AtomicU64;
