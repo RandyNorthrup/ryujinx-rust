@@ -4889,51 +4889,84 @@ mod tests {
                 "unmap:42:0x230000:0x10000",
             ]
         );
-        // Verify software address-space registry stays exact across partial
-        // unmaps of the coalesced 4-page mapping (`0x22_0000` survives;
-        // `0x20_0000`, `0x21_0000`, `0x23_0000` are unmapped).
-        assert_eq!(nv.translate_gpu_for(as_fd, 0x20_0000), None);
-        assert_eq!(nv.translate_gpu_for(as_fd, 0x21_0000), None);
-        assert_eq!(nv.translate_gpu_for(as_fd, 0x22_0000), Some(0x2002_0000));
-        assert_eq!(nv.translate_gpu_for(as_fd, 0x23_0000), None);
+        // 3. In-range mappings (`>= 0x1_0000_0000`, i.e. 64 KiB page index
+        //    `>= 0x1_0000`): verify software address-space registry stays exact
+        //    across partial unmaps of coalesced maps AND coalesced unmaps of
+        //    separately-mapped adjacent regions via both `0x14` and `0x0d`.
+        let mut s2_in_range = Vec::new();
+        for p in 0u64..4 {
+            s2_in_range.extend_from_slice(&encode_s2_remap(handle, p, 0x1_0020 + p, 1));
+        }
+        s2_in_range.extend_from_slice(&encode_s2_remap(0, 0, 0x1_0020, 1));
+        s2_in_range.extend_from_slice(&encode_s2_remap(0, 0, 0x1_0021, 1));
+        s2_in_range.extend_from_slice(&encode_s2_remap(0, 0, 0x1_0023, 1));
+        assert_eq!(
+            nv.ioctl(as_fd, 0x410d, &mut s2_in_range),
+            nv_result::SUCCESS
+        );
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x1_0020_0000), None);
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x1_0021_0000), None);
+        assert_eq!(
+            nv.translate_gpu_for(as_fd, 0x1_0022_0000),
+            Some(0x2002_0000)
+        );
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x1_0023_0000), None);
 
-        // 3. Separately mapped adjacent regions unmapped together via coalesced
-        //    `0x14` / `0x0d` must ALL be removed from the software registry
-        //    (no stale entries left at subsequent addresses).
         for p in 0u32..3 {
-            let mut single = encode_14(0xFE, handle, p, 0x40 + p, 1).to_vec();
+            let mut single = encode_14(0xFE, handle, p, 0x1_0040 + p, 1).to_vec();
             assert_eq!(nv.ioctl(as_fd, 0x4114, &mut single), nv_result::SUCCESS);
         }
-        assert_eq!(nv.translate_gpu_for(as_fd, 0x40_0000), Some(0x2000_0000));
-        assert_eq!(nv.translate_gpu_for(as_fd, 0x41_0000), Some(0x2001_0000));
-        assert_eq!(nv.translate_gpu_for(as_fd, 0x42_0000), Some(0x2002_0000));
+        assert_eq!(
+            nv.translate_gpu_for(as_fd, 0x1_0040_0000),
+            Some(0x2000_0000)
+        );
+        assert_eq!(
+            nv.translate_gpu_for(as_fd, 0x1_0041_0000),
+            Some(0x2001_0000)
+        );
+        assert_eq!(
+            nv.translate_gpu_for(as_fd, 0x1_0042_0000),
+            Some(0x2002_0000)
+        );
         let mut s1_unmap_batch = Vec::new();
         for p in 0u32..3 {
-            s1_unmap_batch.extend_from_slice(&encode_14(0, 0, 0, 0x40 + p, 1));
+            s1_unmap_batch.extend_from_slice(&encode_14(0, 0, 0, 0x1_0040 + p, 1));
         }
         assert_eq!(
             nv.ioctl(as_fd, 0x4114, &mut s1_unmap_batch),
             nv_result::SUCCESS
         );
-        assert_eq!(nv.translate_gpu_for(as_fd, 0x40_0000), None);
-        assert_eq!(nv.translate_gpu_for(as_fd, 0x41_0000), None);
-        assert_eq!(nv.translate_gpu_for(as_fd, 0x42_0000), None);
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x1_0040_0000), None);
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x1_0041_0000), None);
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x1_0042_0000), None);
 
         for p in 0u64..3 {
-            let mut single = encode_s2_remap(handle, p, 0x50 + p, 1).to_vec();
+            let mut single = encode_s2_remap(handle, p, 0x1_0050 + p, 1).to_vec();
             assert_eq!(nv.ioctl(as_fd, 0x410d, &mut single), nv_result::SUCCESS);
         }
+        assert_eq!(
+            nv.translate_gpu_for(as_fd, 0x1_0050_0000),
+            Some(0x2000_0000)
+        );
+        assert_eq!(
+            nv.translate_gpu_for(as_fd, 0x1_0051_0000),
+            Some(0x2001_0000)
+        );
+        assert_eq!(
+            nv.translate_gpu_for(as_fd, 0x1_0052_0000),
+            Some(0x2002_0000)
+        );
         let mut s2_unmap_batch = Vec::new();
         for p in 0u64..3 {
-            s2_unmap_batch.extend_from_slice(&encode_s2_remap(0, 0, 0x50 + p, 1));
+            s2_unmap_batch.extend_from_slice(&encode_s2_remap(0, 0, 0x1_0050 + p, 1));
         }
         assert_eq!(
             nv.ioctl(as_fd, 0x410d, &mut s2_unmap_batch),
             nv_result::SUCCESS
         );
-        assert_eq!(nv.translate_gpu_for(as_fd, 0x50_0000), None);
-        assert_eq!(nv.translate_gpu_for(as_fd, 0x51_0000), None);
-        assert_eq!(nv.translate_gpu_for(as_fd, 0x52_0000), None);
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x1_0050_0000), None);
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x1_0051_0000), None);
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x1_0052_0000), None);
     }
 
     #[test]
