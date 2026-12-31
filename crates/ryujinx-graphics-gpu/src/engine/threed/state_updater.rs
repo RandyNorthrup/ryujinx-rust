@@ -164,12 +164,32 @@ pub(crate) mod draw_diag {
     pub const UPDATE_TOTAL: usize = 11;
 
     const STAGE_COUNT: usize = 12;
+    /// Single-sample durations exceeding 20 ms (e.g. one-time cold `tex_arr[full]`
+    /// or cold PSO compile) are added at 1x actual duration instead of 64x so a
+    /// one-time cold-init spike cannot inject phantom seconds into totals.
+    const OUTLIER_THRESHOLD_NS: u64 = 20_000_000;
 
     static ENABLED: OnceLock<bool> = OnceLock::new();
     static STAGE_CALLS: [AtomicU64; STAGE_COUNT] = [const { AtomicU64::new(0) }; STAGE_COUNT];
     static STAGE_NS: [AtomicU64; STAGE_COUNT] = [const { AtomicU64::new(0) }; STAGE_COUNT];
+    static OUTLIER_CNT: [AtomicU64; STAGE_COUNT] = [const { AtomicU64::new(0) }; STAGE_COUNT];
+    static OUTLIER_NS: [AtomicU64; STAGE_COUNT] = [const { AtomicU64::new(0) }; STAGE_COUNT];
     static GP_SB_SNAP_HITS: AtomicU64 = AtomicU64::new(0);
     static GP_SB_SNAP_MISSES: AtomicU64 = AtomicU64::new(0);
+
+    /// Scales a 1-in-64 sampled duration `ns` by `64x` for normal draws, or
+    /// keeps `1x` actual `ns` when `ns > OUTLIER_THRESHOLD_NS` (recording it in
+    /// `OUTLIER_CNT` / `OUTLIER_NS`).
+    #[inline]
+    pub(super) fn scale_sampled_ns(stage: usize, ns: u64) -> u64 {
+        if ns > OUTLIER_THRESHOLD_NS {
+            OUTLIER_CNT[stage].fetch_add(1, Ordering::Relaxed);
+            OUTLIER_NS[stage].fetch_add(ns, Ordering::Relaxed);
+            ns
+        } else {
+            ns.saturating_mul(64)
+        }
+    }
 
     /// Returns `true` when `RYUJINX_DIAG_STATS` is enabled in the environment.
     #[inline]
@@ -177,30 +197,33 @@ pub(crate) mod draw_diag {
         *ENABLED.get_or_init(|| std::env::var_os("RYUJINX_DIAG_STATS").is_some())
     }
 
-    /// Starts a 1-in-64 sampled timer for `stage` when diagnostics are enabled.
+    /// Starts a 1-in-64 sampled timer for `stage` when diagnostics are enabled
+    /// (offset to call #31 so call #0's cold init is never amplified 64x).
     #[inline]
     pub fn sample_start(stage: usize) -> Option<Instant> {
         if !enabled() {
             return None;
         }
         let n = STAGE_CALLS[stage].fetch_add(1, Ordering::Relaxed);
-        ((n & 63) == 0).then(Instant::now)
+        ((n & 63) == 31).then(Instant::now)
     }
 
-    /// Records a sampled timer started by [`sample_start`], scaling by 64x.
+    /// Records a sampled timer started by [`sample_start`], scaling normal
+    /// samples by 64x and cold outliers (> 20 ms) by 1x.
     #[inline]
     pub fn sample_end(stage: usize, t0: Option<Instant>) {
         if let Some(t0) = t0 {
             let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            STAGE_NS[stage].fetch_add(ns.saturating_mul(64), Ordering::Relaxed);
+            STAGE_NS[stage].fetch_add(scale_sampled_ns(stage, ns), Ordering::Relaxed);
         }
     }
 
-    /// Records an already-sampled 1-in-64 draw duration `ns` for `stage`.
+    /// Records an already-sampled 1-in-64 draw duration `ns` for `stage`,
+    /// scaling normal samples by 64x and cold outliers (> 20 ms) by 1x.
     #[inline]
     pub fn record_sampled_ns(stage: usize, ns: u64) {
         STAGE_CALLS[stage].fetch_add(64, Ordering::Relaxed);
-        STAGE_NS[stage].fetch_add(ns.saturating_mul(64), Ordering::Relaxed);
+        STAGE_NS[stage].fetch_add(scale_sampled_ns(stage, ns), Ordering::Relaxed);
     }
 
     /// Records a 1-in-64 sampled timer started at `t0` for `stage`.
@@ -247,8 +270,12 @@ pub(crate) mod draw_diag {
         let update_other = update_total.saturating_sub(accounted);
         let sb_hits = GP_SB_SNAP_HITS.load(Ordering::Relaxed);
         let sb_misses = GP_SB_SNAP_MISSES.load(Ordering::Relaxed);
+        let ctex_out_cnt = OUTLIER_CNT[CTEX].load(Ordering::Relaxed);
+        let ctex_out_ms = OUTLIER_NS[CTEX].load(Ordering::Relaxed) as f64 / 1e6;
+        let total_out_cnt = OUTLIER_CNT[UPDATE_TOTAL].load(Ordering::Relaxed);
+        let total_out_ms = OUTLIER_NS[UPDATE_TOTAL].load(Ordering::Relaxed) as f64 / 1e6;
         eprintln!(
-            "[diag-draw-break] draws={draws} gal_draws={gal_draws} | ind_resolve={:.1}ms flush_ubo={:.1}ms rt_spec={:.1}ms groups={:.1}ms ssbo={:.1}ms ctex={:.1}ms resolve_ubo={:.1}ms cbuf={:.1}ms post_spec={:.1}ms bda={:.1}ms gal_draw={:.1}ms | update_total={:.1}ms update_other={:.1}ms | gp_sb_snap={sb_hits}/{sb_misses}",
+            "[diag-draw-break] draws={draws} gal_draws={gal_draws} | ind_resolve={:.1}ms flush_ubo={:.1}ms rt_spec={:.1}ms groups={:.1}ms ssbo={:.1}ms ctex={:.1}ms resolve_ubo={:.1}ms cbuf={:.1}ms post_spec={:.1}ms bda={:.1}ms gal_draw={:.1}ms | update_total={:.1}ms update_other={:.1}ms | gp_sb_snap={sb_hits}/{sb_misses} | outliers=ctex:{ctex_out_cnt}({ctex_out_ms:.1}ms),total:{total_out_cnt}({total_out_ms:.1}ms)",
             ms(IND_RESOLVE),
             ms(FLUSH_UBO),
             ms(RT_SPEC),
@@ -3632,7 +3659,7 @@ where
             is_ampere: false,
             last_shader_vas: (0, 0),
             last_res_scale_bits: 0.0f32.to_bits(),
-            diag_draw_sample: 0,
+            diag_draw_sample: 31,
             diag_group_ns: [0; STATE_GROUP_COUNT],
             diag_group_calls: [0; STATE_GROUP_COUNT],
             diag_rt: Box::default(),
@@ -19777,5 +19804,32 @@ mod tests {
         fx.updater.note_register_writes();
         assert!(fx.updater.rare_shader_regs_dirty);
         assert!(fx.updater.is_group_dirty(SHADER_STATE_INDEX));
+    }
+
+    #[test]
+    fn draw_diag_avoids_draw0_amplification_and_caps_cold_outliers() {
+        let fx = make_fx();
+        // Draw #0 starts at sample index 31 so `(31 & 63) != 0` and one-time
+        // Draw #0 cold initialization is never deterministically amplified 64x.
+        assert_eq!(fx.updater.diag_draw_sample, 31);
+        assert_ne!(fx.updater.diag_draw_sample & 63, 0);
+
+        // Normal draws (<= 20 ms) scale 64x; cold outliers (> 20 ms) keep 1x.
+        assert_eq!(
+            draw_diag::scale_sampled_ns(draw_diag::CTEX, 100_000),
+            6_400_000
+        );
+        assert_eq!(
+            draw_diag::scale_sampled_ns(draw_diag::CTEX, 20_000_000),
+            20_000_000 * 64
+        );
+        assert_eq!(
+            draw_diag::scale_sampled_ns(draw_diag::CTEX, 25_000_000),
+            25_000_000
+        );
+        assert_eq!(
+            draw_diag::scale_sampled_ns(draw_diag::UPDATE_TOTAL, 2_000_000_000),
+            2_000_000_000
+        );
     }
 }

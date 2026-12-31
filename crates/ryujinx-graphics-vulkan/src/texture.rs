@@ -790,6 +790,9 @@ struct ImageCreation {
     omits_storage: bool,
     /// See [`VulkanDevice::create_image_2d_with_hint`].
     is_sampler_hint: bool,
+    /// Whether to route the image into GPU-accessible non-`DEVICE_LOCAL`
+    /// system memory instead of VRAM.
+    prefer_system_memory: bool,
 }
 
 impl ImageCreation {
@@ -801,6 +804,7 @@ impl ImageCreation {
             allowed_view_formats: &[],
             omits_storage: false,
             is_sampler_hint: false,
+            prefer_system_memory: false,
         }
     }
 
@@ -1371,6 +1375,7 @@ impl VulkanTexture {
         }
         let mut creation = ImageCreation::new(usage, flags);
         creation.is_sampler_hint = is_sampler_hint;
+        creation.prefer_system_memory = caps.prefer_system_memory;
         if aspect == vk::ImageAspectFlags::COLOR && !vk_format_is_compressed(vk_format) {
             creation = creation.for_compression(
                 vk_format,
@@ -1420,6 +1425,7 @@ impl VulkanTexture {
             let caps = TextureHostCaps {
                 force_storage_usage: true,
                 force_unrestricted_mutable: true,
+                prefer_system_memory: false,
             };
             Self::from_create_info_with_caps(device, info, false, caps)
         };
@@ -1801,6 +1807,7 @@ impl VulkanTexture {
             flags,
             creation.allowed_view_formats,
             creation.is_sampler_hint,
+            creation.prefer_system_memory,
         )?;
         let byte_weight =
             (vk_format_image_byte_size(vk_format, width, height) as u64) * u64::from(layers);
@@ -3262,6 +3269,15 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         self.backing
             .as_ref()
             .is_none_or(|backing| backing.allowed_view_formats.is_empty())
+    }
+
+    fn is_system_memory(&self) -> bool {
+        self.backing.as_ref().is_some_and(|b| {
+            b.allocation.as_ref().is_some_and(|a| {
+                !a.memory_properties()
+                    .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            })
+        })
     }
 
     fn supports_clear_zero(&self) -> bool {
@@ -4770,6 +4786,7 @@ mod tests {
     const ALL_CAPS: TextureHostCaps = TextureHostCaps {
         force_storage_usage: true,
         force_unrestricted_mutable: true,
+        prefer_system_memory: false,
     };
 
     /// A texture that copies between sample counts and views of other format classes work on.

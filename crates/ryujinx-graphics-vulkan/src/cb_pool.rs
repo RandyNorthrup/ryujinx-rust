@@ -11088,9 +11088,7 @@ impl CommandRecorder {
     ///
     /// A strict sync that waits for a readback is submitted before any draw, even one
     /// that stays in the open render pass: the guest would have to wait for the draw,
-    /// and those after it, to get its data. A non-strict readback trailing deferral
-    /// also splits an open pass once a guest thread is waiting or the deferral is
-    /// overdue.
+    /// and those after it, to get its data.
     pub(crate) fn flush_strict_sync_before_draw(
         &mut self,
         device: &VulkanDevice,
@@ -11116,14 +11114,7 @@ impl CommandRecorder {
                     .active_render_pass
                     .is_some_and(|active| active.is_same_attachments(target));
                 if stays_open {
-                    let trailing_readback_due = sync.is_readback_trailing
-                        && (device.waiting_sync_threads_fast() > 0
-                            || self.active_slot.is_some_and(|idx| {
-                                sync.is_overdue(self.slots[idx].cmd_count, sync.since.elapsed())
-                            }));
-                    if !trailing_readback_due {
-                        return;
-                    }
+                    return;
                 }
                 if sync.allow_mid_pass_split {
                     if device.waiting_sync_threads_fast() == 0
@@ -11138,9 +11129,7 @@ impl CommandRecorder {
                     // Starting a new render pass (whether leaving an existing
                     // pass or entering one from outside) submits the already-
                     // synced readback CB first so the readback is never buried
-                    // behind a brand-new graphics pass on the GPU queue; an
-                    // open pass that reached here already passed the waiting or
-                    // overdue check above.
+                    // behind a brand-new graphics pass on the GPU queue.
                 } else if !self.gpu_is_idle(device) {
                     // The GPU got other work since the kick was armed.
                     self.clear_strict_deferral(device);
@@ -11279,9 +11268,9 @@ impl CommandRecorder {
     ///   sync and the GPU is idle or about to be. If a render pass is open, the GPU must
     ///   be idle: whatever comes next may depend on that thread.
     /// - Submits unsubmitted readback snapshots without a strict sync if the GPU is
-    ///   idle, a guest thread is waiting on a sync (even inside an open render pass),
-    ///   or the last submission was [`READBACK_IDLE_FLUSH_INTERVAL`] ago, so
-    ///   snapshots the readback pacer held back do not each become a submission.
+    ///   idle, a guest thread is waiting on a sync outside an open render pass, or
+    ///   the last submission was [`READBACK_IDLE_FLUSH_INTERVAL`] ago, so snapshots
+    ///   the readback pacer held back do not each become a submission.
     /// - Otherwise submits [`IDLE_KICK_MIN_CMDS`] or more commands to an idle GPU,
     ///   but never splits an open render pass or a pending clear waiting to fuse.
     ///   An early kick armed inside a pass keeps waiting for the pass to end, and is
@@ -11315,7 +11304,7 @@ impl CommandRecorder {
             && self.slots[idx].cmd_count >= IDLE_KICK_MIN_CMDS;
         let submit = if has_readbacks {
             gpu_idle
-                || device.waiting_sync_threads_fast() > 0
+                || (!in_pass && device.waiting_sync_threads_fast() > 0)
                 || self.last_flush_instant.elapsed() >= READBACK_IDLE_FLUSH_INTERVAL
         } else {
             gpu_idle && has_idle_work
@@ -18951,7 +18940,10 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn in_pass_readback_wakes_waiting_guest_and_preserves_strict_deferrals() {
-        use super::{READBACK_MAX_RETIRED_SLICES, READBACK_TRAILING_DEFER_MAX_CMDS};
+        use super::{
+            GUEST_STALL_KICK_MIN_CMDS, READBACK_MAX_RETIRED_SLICES,
+            READBACK_TRAILING_DEFER_MAX_CMDS,
+        };
         use ryujinx_graphics_gal::Pipeline;
         use std::time::{Duration, Instant};
 
@@ -18973,9 +18965,10 @@ mod tests {
                 return;
             };
 
-            // (1) Anti-hang invariant (`70cfa82bc`): skipping a busy open render pass
-            // in `flush_deferred_readback_or_strict` must preserve `allow_mid_pass_split`
-            // so `strict_flush_idle_timeout` stays armed and can never strand a sync.
+            // (1) Wave 21.66 anti-hang invariant (`70cfa82bc`): skipping a busy open
+            // render pass in `flush_deferred_readback_or_strict` must preserve BOTH
+            // `allow_mid_pass_split` and `is_readback_trailing` so
+            // `strict_flush_idle_timeout` stays armed and can never strand a sync.
             pipeline.draw(3, 1, 0, 0);
             {
                 let mut rec = device.recorder();
@@ -19004,11 +18997,17 @@ mod tests {
             }
 
             // (2) With an in-pass readback and `is_readback_trailing` armed:
-            // - 0 waiting guest threads: does not flush early and preserves `is_readback_trailing`.
-            // - >= 1 waiting guest thread: flushes immediately even inside the busy open pass.
+            // - Inside a busy open render pass, neither 0 waiters nor an unrelated
+            //   guest waiter (`waiting_sync_threads_fast() > 0` for an older sync
+            //   `K < current_submission_id`) splits the pass, and
+            //   `is_readback_trailing` remains preserved.
+            // - Once outside the render pass (`!in_pass`), `has_readbacks` with
+            //   `waiting_sync_threads_fast() > 0` flushes cleanly even when
+            //   `active_cmd_count() < GUEST_STALL_KICK_MIN_CMDS`.
             {
                 let mut rec = device.recorder();
                 assert!(rec.has_active_render_pass());
+                assert!(rec.active_cmd_count() < GUEST_STALL_KICK_MIN_CMDS);
                 let sub_before = rec.current_submission_id();
                 rec.note_direct_readback(&device, 800);
                 rec.create_sync(&device, 800, false);
@@ -19036,44 +19035,83 @@ mod tests {
                 drop(waiting);
                 assert_eq!(
                     rec.current_submission_id(),
-                    sub_before + 1,
-                    "has_readbacks + waiting_sync_threads_fast() > 0 must flush even inside an open pass"
+                    sub_before,
+                    "unrelated waiting thread must not split a busy open pass for has_readbacks"
                 );
+                assert!(rec.has_active_render_pass());
+                assert!(
+                    rec.strict_flush_pending
+                        .is_some_and(|sync| sync.is_readback_trailing),
+                    "is_readback_trailing must remain armed when skipping a busy open pass with unrelated waiter"
+                );
+                assert!(device.strict_flush_pending_fast());
+
+                // Closing the render pass puts us in `!in_pass`: 0 waiters still
+                // holds back, and `waiting_sync_threads_fast() > 0` flushes cleanly.
+                rec.end_render_pass(&device);
                 assert!(!rec.has_active_render_pass());
+                assert!(rec.active_cmd_count() < GUEST_STALL_KICK_MIN_CMDS);
+
+                rec.flush_deferred_readback_or_strict(&device);
+                assert_eq!(rec.current_submission_id(), sub_before);
+                assert!(
+                    rec.strict_flush_pending
+                        .is_some_and(|sync| sync.is_readback_trailing)
+                );
+
+                let waiting = device.enter_sync_wait();
+                rec.flush_deferred_readback_or_strict(&device);
+                drop(waiting);
+                assert_eq!(
+                    rec.current_submission_id(),
+                    sub_before + 1,
+                    "has_readbacks && !in_pass && waiting_sync_threads_fast() > 0 must flush cleanly"
+                );
                 drop(rec);
                 assert!(!device.active_slot_has_readbacks_fast());
                 assert!(!device.strict_flush_pending_fast());
             }
 
-            // (3) Even without `strict_flush_pending`, an in-pass readback flushes in
-            // `flush_deferred_readback_or_strict` as soon as a guest thread waits.
+            // (3) Even without `strict_flush_pending`, an in-pass readback does not
+            // split a busy open pass for an unrelated waiter, and flushes cleanly once
+            // outside the render pass when `waiting_sync_threads_fast() > 0`.
             pipeline.draw(3, 1, 0, 0);
             {
                 let mut rec = device.recorder();
                 assert!(rec.has_active_render_pass());
+                assert!(rec.active_cmd_count() < GUEST_STALL_KICK_MIN_CMDS);
                 let sub_before = rec.current_submission_id();
                 rec.note_direct_readback(&device, 801);
                 assert!(rec.strict_flush_pending.is_none());
                 rec.last_flush_instant = Instant::now() + Duration::from_secs(60);
 
+                let waiting = device.enter_sync_wait();
                 rec.flush_deferred_readback_or_strict(&device);
+                drop(waiting);
                 assert_eq!(rec.current_submission_id(), sub_before);
                 assert!(rec.has_active_render_pass());
+
+                rec.end_render_pass(&device);
+                assert!(!rec.has_active_render_pass());
 
                 let waiting = device.enter_sync_wait();
                 rec.flush_deferred_readback_or_strict(&device);
                 drop(waiting);
-                assert_eq!(rec.current_submission_id(), sub_before + 1);
-                assert!(!rec.has_active_render_pass());
+                assert_eq!(
+                    rec.current_submission_id(),
+                    sub_before + 1,
+                    "outside-pass readback without strict_flush_pending must flush for waiting thread"
+                );
                 drop(rec);
                 assert!(!device.active_slot_has_readbacks_fast());
             }
 
             // (4) `flush_strict_sync_before_draw` with `is_readback_trailing` and
             // `stays_open == true` (drawing to the same render target):
-            // - stays coalesced while 0 waiters and not overdue (preserving `is_readback_trailing`)
-            // - splits and flushes cleanly when a guest thread is waiting
-            // - splits and flushes cleanly when overdue
+            // - stays coalesced while 0 waiters and not overdue
+            // - stays coalesced even when an unrelated thread waits on an older sync
+            // - stays coalesced even when overdue (by command count and/or wall time)
+            // - wakes immediately when an urgent sync waiter targets `current_submission_id`
             pipeline.draw(3, 1, 0, 0);
             let sub_draw = device.current_submission_id_fast();
             {
@@ -19106,29 +19144,50 @@ mod tests {
             drop(waiting);
             assert_eq!(
                 device.current_submission_id_fast(),
-                sub_draw + 1,
-                "waiting guest thread must split open pass for is_readback_trailing before draw"
+                sub_draw,
+                "unrelated waiting guest thread must not split open pass for is_readback_trailing"
             );
-            assert!(!device.strict_flush_pending_fast());
+            assert!(
+                device
+                    .recorder()
+                    .strict_flush_pending
+                    .is_some_and(|sync| sync.is_readback_trailing)
+            );
             assert!(device.recorder().has_active_render_pass());
 
-            let sub_overdue = device.current_submission_id_fast();
             {
                 let mut rec = device.recorder();
-                assert!(rec.has_active_render_pass());
-                rec.note_direct_readback(&device, 803);
-                rec.create_sync(&device, 803, false);
                 if let Some(sync) = rec.strict_flush_pending.as_mut() {
-                    sync.since = Instant::now() + Duration::from_secs(60);
+                    sync.since = Instant::now()
+                        .checked_sub(Duration::from_secs(1))
+                        .unwrap_or_else(Instant::now);
                 }
                 let idx = rec.active_slot.expect("active");
                 rec.slots[idx].cmd_count += READBACK_TRAILING_DEFER_MAX_CMDS;
             }
+            let waiting = device.enter_sync_wait();
+            pipeline.draw(3, 1, 0, 0);
+            drop(waiting);
+            assert_eq!(
+                device.current_submission_id_fast(),
+                sub_draw,
+                "overdue is_readback_trailing must stay coalesced while stays_open == true"
+            );
+            assert!(
+                device
+                    .recorder()
+                    .strict_flush_pending
+                    .is_some_and(|sync| sync.is_readback_trailing)
+            );
+            assert!(device.recorder().has_active_render_pass());
+
+            // A real waiter targeting `current_submission_id` wakes via `urgent_sync_sub`.
+            device.request_urgent_sync_flush(sub_draw);
             pipeline.draw(3, 1, 0, 0);
             assert_eq!(
                 device.current_submission_id_fast(),
-                sub_overdue + 1,
-                "overdue is_readback_trailing must split open pass before draw"
+                sub_draw + 1,
+                "urgent waiter on current_submission_id must still flush before draw"
             );
             assert!(!device.strict_flush_pending_fast());
             assert!(device.recorder().has_active_render_pass());

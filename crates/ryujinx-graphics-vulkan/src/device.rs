@@ -6940,6 +6940,7 @@ impl VulkanDevice {
         dedicated: gpu_allocator::vulkan::AllocationScheme,
         fallback_location: Option<gpu_allocator::MemoryLocation>,
         proactive_routable: bool,
+        prefer_system_memory: bool,
     ) -> Result<crate::memory::Allocation, VulkanError> {
         let mut alloc = self.allocate_resilient_inner(
             name,
@@ -6949,6 +6950,7 @@ impl VulkanDevice {
             dedicated,
             fallback_location,
             proactive_routable,
+            prefer_system_memory,
         )?;
         if name == "texture"
             && proactive_routable
@@ -6975,6 +6977,7 @@ impl VulkanDevice {
         dedicated: gpu_allocator::vulkan::AllocationScheme,
         fallback_location: Option<gpu_allocator::MemoryLocation>,
         proactive_routable: bool,
+        prefer_system_memory: bool,
     ) -> Result<crate::memory::Allocation, VulkanError> {
         use gpu_allocator::vulkan::{AllocationCreateDesc, AllocationScheme};
 
@@ -7060,6 +7063,41 @@ impl VulkanDevice {
         } else {
             0
         };
+        // Explicit Layer-2 in-place demotion to GPU-accessible system RAM
+        // (valid for `VK_IMAGE_TILING_OPTIMAL` on discrete NVIDIA/AMD GPUs).
+        // Share suballocator blocks below `dedicated_threshold` so demoting
+        // 1,500+ cold RTs frees both VRAM and `VkDeviceMemory` slots under
+        // `maxMemoryAllocationCount == 4096`, and track as routed (never
+        // spilled) so `vram_spill_bytes()` stays 0.
+        if prefer_system_memory && spill_bits != 0 {
+            let mut sys_reqs = requirements;
+            sys_reqs.memory_type_bits = spill_bits;
+            let sys_alloc = if requirements.size < dedicated_threshold {
+                try_alloc(
+                    sys_reqs,
+                    gpu_allocator::MemoryLocation::Unknown,
+                    AllocationScheme::GpuAllocatorManaged,
+                )
+                .or_else(|_| try_alloc(sys_reqs, gpu_allocator::MemoryLocation::Unknown, dedicated))
+            } else {
+                try_alloc(sys_reqs, gpu_allocator::MemoryLocation::Unknown, dedicated)
+            };
+            if let Ok(alloc) = sys_alloc {
+                let (cnt, live_bytes) = self.record_routed_allocation(&alloc);
+                if cnt == 1 {
+                    let (used_mib, budget_mib) = self.vram_usage_mib();
+                    tracing::info!(
+                        name,
+                        req_bytes = requirements.size,
+                        used_mib,
+                        budget_mib,
+                        live_routed_mib = live_bytes / (1024 * 1024),
+                        "demoting cold texture to GPU-accessible system memory"
+                    );
+                }
+                return Ok(alloc);
+            }
+        }
         if !is_high_prio_rt
             && name == "texture"
             && spill_bits != 0
@@ -8241,6 +8279,7 @@ impl VulkanDevice {
         caps.supports_buffer_device_address = self.buffer_device_address_supported();
         caps.supports_sparse_buffer = self.sparse_buffer_supported();
         caps.supports_sparse_image_2d = self.sparse_image_2d_supported();
+        caps.supports_system_memory_textures = self.non_device_local_type_mask != 0;
         // Descriptor set indices matching C# `PipelineBase` (sets 0..3, extra at 4+).
         caps.uniform_buffer_set_index = 0;
         caps.storage_buffer_set_index = 1;
@@ -10623,13 +10662,15 @@ impl VulkanDevice {
             flags,
             &[],
             false,
+            false,
         )
     }
 
     /// Like [`Self::create_image_2d`]. If `flags` have `MUTABLE_FORMAT`, `view_formats` are
     /// all the formats of its views, or empty if they can have any compatible format.
     /// `is_sampler_hint` tells that the image is created to be sampled, even if `usage`
-    /// would allow drawing to it.
+    /// would allow drawing to it. When `prefer_system_memory` is `true`, discrete GPUs
+    /// allocate directly from GPU-accessible non-`DEVICE_LOCAL` system RAM.
     ///
     /// # Errors
     ///
@@ -10649,6 +10690,7 @@ impl VulkanDevice {
         flags: vk::ImageCreateFlags,
         view_formats: &[vk::Format],
         is_sampler_hint: bool,
+        prefer_system_memory: bool,
     ) -> Result<(vk::Image, crate::memory::Allocation), VulkanError> {
         use gpu_allocator::MemoryLocation;
         use gpu_allocator::vulkan::AllocationScheme;
@@ -10729,6 +10771,7 @@ impl VulkanDevice {
                 layers,
                 is_sampler_hint,
             ),
+            prefer_system_memory,
         ) {
             Ok(alloc) => alloc,
             Err(e) => {
@@ -13915,6 +13958,7 @@ impl VulkanDevice {
             dedicated_scheme,
             fallback,
             false,
+            false,
         ) {
             Ok(alloc) => alloc,
             Err(e) => {
@@ -16161,6 +16205,7 @@ mod tests {
                 vk::ImageCreateFlags::empty(),
                 &[],
                 is_sampler_hint,
+                false,
             )
             .expect("image")
         };
@@ -16299,6 +16344,7 @@ mod tests {
                 vk::ImageCreateFlags::empty(),
                 &[],
                 true,
+                false,
             )
             .expect("image")
         };

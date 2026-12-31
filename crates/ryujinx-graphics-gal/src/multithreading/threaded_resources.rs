@@ -168,6 +168,10 @@ impl<R: BackendRenderer + 'static> Texture for ThreadedTexture<R> {
         self.inner().has_unrestricted_views()
     }
 
+    fn is_system_memory(&self) -> bool {
+        self.inner().is_system_memory()
+    }
+
     fn supports_clear_zero(&self) -> bool {
         self.inner().supports_clear_zero()
     }

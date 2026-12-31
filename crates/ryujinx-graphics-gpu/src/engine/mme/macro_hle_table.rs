@@ -468,6 +468,7 @@ mod tests {
             supports_5bit_component_format: false,
             supports_sparse_buffer: false,
             supports_sparse_image_2d: false,
+            supports_system_memory_textures: false,
             supports_blend_equation_advanced: false,
             supports_fragment_shader_interlock: false,
             supports_fragment_shader_ordering_intel: false,

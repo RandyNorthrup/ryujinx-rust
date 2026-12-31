@@ -1294,6 +1294,12 @@ pub trait Texture: Send + Sync {
     fn has_unrestricted_views(&self) -> bool {
         true
     }
+    /// Whether this texture's backing image resides in GPU-accessible
+    /// non-`DEVICE_LOCAL` system memory rather than dedicated GPU VRAM. Must be
+    /// cheap and safe to call from any thread.
+    fn is_system_memory(&self) -> bool {
+        false
+    }
     /// Copy entire texture to another.
     fn copy_to(&self, dest: &Self, first_layer: i32, first_level: i32);
     /// Copy specific layer/level.

@@ -4788,17 +4788,11 @@ pub struct Buffer {
     buffer_inherited: AtomicBool,
     /// Reference count.
     reference_count: AtomicI32,
-    /// Bitmask of active inline dirty slots (`0..INLINE_DIRTY_MAX_SPANS`; `0` = none,
-    /// read lock-free on the hot path).
-    dirty_mask: AtomicU8,
-    /// Seqlock generation guarding multi-slot reads/writes of `dirty_mask`,
-    /// `dirty_starts`, and `dirty_ends` (odd while a writer mutates, even when quiescent).
-    dirty_seq: AtomicU64,
-    /// Start addresses of up to [`INLINE_DIRTY_MAX_SPANS`] disjoint inline dirty spans.
-    dirty_starts: [AtomicU64; INLINE_DIRTY_MAX_SPANS],
-    /// Exclusive end addresses of up to [`INLINE_DIRTY_MAX_SPANS`] disjoint inline dirty spans.
-    dirty_ends: [AtomicU64; INLINE_DIRTY_MAX_SPANS],
-    /// Serializes multi-field updates to `(dirty_mask, dirty_seq, dirty_starts, dirty_ends)`.
+    /// Start of known-dirty region (`NO_DIRTY` when none; read lock-free on the hot path).
+    dirty_start: AtomicU64,
+    /// End of known-dirty region.
+    dirty_end: AtomicU64,
+    /// Serializes multi-field updates to `(dirty_start, dirty_end)`.
     dirty_lock: Mutex<()>,
     /// Span `(start, end)` around what [`Self::force_dirty`] left to memory tracking, as
     /// it was too far from the known-dirty region.
@@ -4807,7 +4801,7 @@ pub struct Buffer {
     /// [`BufferManager`] per-slot caches detect inline UBO/precise dirties in O(1).
     force_dirty_gen: AtomicU64,
     /// Latest `force_dirty_gen` for which every pending inline dirty span has
-    /// finished uploading to the host buffer (`dirty_mask == 0` and
+    /// finished uploading to the host buffer (`dirty_start == NO_DIRTY` and
     /// `in_flight_inline_uploads == 0`), allowing sibling slots sharing the
     /// same UBO arena to skip re-syncing on Pass 1 in O(1).
     synced_fdg: AtomicU64,
@@ -4971,33 +4965,8 @@ pub struct Buffer {
     self_weak: Weak<Self>,
 }
 
-/// Maximum disjoint inline dirty spans tracked per [`Buffer`] before spilling
-/// to `far_dirty` and [`Buffer::force_tracking_dirty`].
-const INLINE_DIRTY_MAX_SPANS: usize = 8;
-
-/// Stack-allocated list of inline dirty spans claimed ahead of a full-page
-/// volatile upload by [`Buffer::try_claim_inline_dirty_covered`].
-struct ClaimedInlineDirties {
-    spans: [(u64, u64); INLINE_DIRTY_MAX_SPANS],
-    len: usize,
-}
-
-impl ClaimedInlineDirties {
-    const EMPTY: Self = Self {
-        spans: [(0, 0); INLINE_DIRTY_MAX_SPANS],
-        len: 0,
-    };
-
-    #[inline]
-    const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    #[inline]
-    fn as_slice(&self) -> &[(u64, u64)] {
-        &self.spans[..self.len]
-    }
-}
+// Dirty sentinel: u64::MAX means "no dirty region".
+const NO_DIRTY: u64 = u64::MAX;
 
 /// Most guest memory that is read into the per-thread scratch buffer at once.
 const MAX_SYNC_SCRATCH_SIZE: usize = 1024 * 1024;
@@ -5451,10 +5420,8 @@ impl Buffer {
                 host_backed: AtomicBool::new(host_backed),
                 buffer_inherited: AtomicBool::new(false),
                 reference_count: AtomicI32::new(1),
-                dirty_mask: AtomicU8::new(0),
-                dirty_seq: AtomicU64::new(0),
-                dirty_starts: [const { AtomicU64::new(0) }; INLINE_DIRTY_MAX_SPANS],
-                dirty_ends: [const { AtomicU64::new(0) }; INLINE_DIRTY_MAX_SPANS],
+                dirty_start: AtomicU64::new(NO_DIRTY),
+                dirty_end: AtomicU64::new(NO_DIRTY),
                 dirty_lock: Mutex::new(()),
                 far_dirty: Mutex::new(None),
                 force_dirty_gen: AtomicU64::new(0),
@@ -6839,7 +6806,7 @@ impl Buffer {
     /// stays in `BdaDirtyQueue::tracked` after all modified runs (and any
     /// demotion re-checks) have been uploaded.
     fn finalize_bda_tracked(&self, own_empty: bool, any_volatile: bool, any_demoted: bool) -> bool {
-        if self.dirty_mask.load(Ordering::Acquire) != 0 {
+        if self.dirty_start.load(Ordering::Acquire) != NO_DIRTY {
             self.sync_inline_dirty_only(self.address, self.size());
         }
         // When at least one volatile run was seen and no page was demoted,
@@ -6852,7 +6819,7 @@ impl Buffer {
         self.bda_tracked_queued.store(false, Ordering::SeqCst);
         if own_empty
             && self.use_granular
-            && self.dirty_mask.load(Ordering::SeqCst) == 0
+            && self.dirty_start.load(Ordering::SeqCst) == NO_DIRTY
             && self.clean_at_watch_gen.load(Ordering::Acquire)
                 == self.dirty_watch_gen.load(Ordering::SeqCst)
         {
@@ -6862,7 +6829,7 @@ impl Buffer {
         if self.watch_tracked_dirty() {
             if self.use_granular
                 && self.dirty_watch_gen.load(Ordering::SeqCst) == gen_before
-                && self.dirty_mask.load(Ordering::SeqCst) == 0
+                && self.dirty_start.load(Ordering::SeqCst) == NO_DIRTY
             {
                 self.clean_at_watch_gen.store(gen_before, Ordering::Release);
             }
@@ -7058,7 +7025,7 @@ impl Buffer {
     #[inline]
     #[must_use]
     pub fn whole_and_bitmap_clean_fast(&self) -> (bool, bool) {
-        let no_inline_dirty = self.dirty_mask.load(Ordering::Acquire) == 0;
+        let no_inline_dirty = self.dirty_start.load(Ordering::Acquire) == NO_DIRTY;
         if self.use_granular {
             let cur_gen = self.dirty_watch_gen.load(Ordering::Acquire);
             let bitmap_clean = self.clean_at_watch_gen.load(Ordering::Acquire) == cur_gen;
@@ -7092,7 +7059,7 @@ impl Buffer {
     #[inline]
     #[must_use]
     pub fn is_whole_buffer_clean_fast(&self) -> bool {
-        if self.dirty_mask.load(Ordering::Acquire) != 0 {
+        if self.dirty_start.load(Ordering::Acquire) != NO_DIRTY {
             return false;
         }
         if self.use_granular {
@@ -7114,7 +7081,7 @@ impl Buffer {
     #[inline]
     #[must_use]
     pub fn try_mark_whole_clean_for_seq(&self, ctx_seq: i32, max_scan_bytes: u64) -> bool {
-        if self.dirty_mask.load(Ordering::Acquire) != 0 {
+        if self.dirty_start.load(Ordering::Acquire) != NO_DIRTY {
             return false;
         }
         if !self.use_granular {
@@ -7140,7 +7107,7 @@ impl Buffer {
         let gen_before = self.dirty_watch_gen.load(Ordering::SeqCst);
         if granular.watch_dirty() {
             if self.dirty_watch_gen.load(Ordering::SeqCst) == gen_before
-                && self.dirty_mask.load(Ordering::SeqCst) == 0
+                && self.dirty_start.load(Ordering::SeqCst) == NO_DIRTY
             {
                 self.clean_at_watch_gen.store(gen_before, Ordering::Release);
                 return true;
@@ -7179,7 +7146,7 @@ impl Buffer {
         if self.is_whole_buffer_clean_fast() {
             return false;
         }
-        if self.dirty_mask.load(Ordering::Acquire) != 0 {
+        if self.dirty_start.load(Ordering::Acquire) != NO_DIRTY {
             return true;
         }
         if self.use_granular {
@@ -7303,38 +7270,18 @@ impl Buffer {
         self.has_inline_dirty_overlapping(address, size)
     }
 
-    /// Lock-free check for whether any active inline dirty span in this buffer's
-    /// inline dirty ring overlaps `[address, address + size)`.
+    /// Lock-free check for whether this buffer's coalesced inline dirty span
+    /// `[dirty_start, dirty_end)` overlaps `[address, address + size)`.
     #[inline]
     #[must_use]
     pub fn has_inline_dirty_overlapping(&self, address: u64, size: u64) -> bool {
-        if size == 0 || self.dirty_mask.load(Ordering::Acquire) == 0 {
+        if size == 0 {
             return false;
         }
-        let end = address.saturating_add(size);
-        loop {
-            let seq1 = self.dirty_seq.load(Ordering::Acquire);
-            if (seq1 & 1) != 0 {
-                std::hint::spin_loop();
-                continue;
-            }
-            let mut mask = self.dirty_mask.load(Ordering::Relaxed);
-            let mut hit = false;
-            while mask != 0 {
-                let idx = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let s = self.dirty_starts[idx].load(Ordering::Relaxed);
-                let e = self.dirty_ends[idx].load(Ordering::Relaxed);
-                if end > s && address < e {
-                    hit = true;
-                    break;
-                }
-            }
-            std::sync::atomic::fence(Ordering::Acquire);
-            if self.dirty_seq.load(Ordering::Relaxed) == seq1 {
-                return hit;
-            }
-        }
+        let dirty_start = self.dirty_start.load(Ordering::Acquire);
+        dirty_start != NO_DIRTY
+            && address.saturating_add(size) > dirty_start
+            && address < self.dirty_end.load(Ordering::Acquire)
     }
 
     /// Inclusive `(first_page, last_page)` indices into
@@ -8103,9 +8050,7 @@ impl Buffer {
             }
             drop(vh);
             if !spans.is_empty() {
-                let changed_pages: usize =
-                    spans.iter().map(|s| s.2.div_ceil(PAGE_SIZE as usize)).sum();
-                if let Some((fc_first, fc_last)) = full_cover_pages.filter(|_| changed_pages >= 2) {
+                if let Some((fc_first, fc_last)) = full_cover_pages {
                     let fc_start = self.address + (fc_first as u64) * PAGE_SIZE;
                     let fc_end = (self.address + ((fc_last + 1) as u64) * PAGE_SIZE).min(buf_end);
                     let fc_len = fc_end.saturating_sub(fc_start);
@@ -8162,56 +8107,40 @@ impl Buffer {
             && granular.is_range_volatile_only_fast(sync_start, sync_len)
     }
 
-    /// Atomically claims every active inline dirty span in the inline dirty
-    /// ring for which `covers(dirty_start, dirty_end)` confirms the full-page
-    /// pass will read and upload every byte of that span (eliminating inline +
-    /// full-page double uploads).
+    /// Atomically claims `dirty_start..dirty_end` ahead of a full-page volatile
+    /// upload when `covers(dirty_start, dirty_end)` confirms the full-page pass
+    /// will read and upload every byte of that inline dirty span (eliminating
+    /// inline + full-page double uploads).
     #[inline]
     fn try_claim_inline_dirty_covered(
         &self,
-        mut covers: impl FnMut(u64, u64) -> bool,
-    ) -> ClaimedInlineDirties {
-        if self.dirty_mask.load(Ordering::Acquire) == 0 {
-            return ClaimedInlineDirties::EMPTY;
+        covers: impl FnOnce(u64, u64) -> bool,
+    ) -> Option<(u64, u64)> {
+        if self.dirty_start.load(Ordering::Acquire) == NO_DIRTY {
+            return None;
         }
         let _guard = self.dirty_lock.lock();
-        let mask = self.dirty_mask.load(Ordering::Relaxed);
-        if mask == 0 {
-            return ClaimedInlineDirties::EMPTY;
+        let dirty_start = self.dirty_start.load(Ordering::Relaxed);
+        if dirty_start == NO_DIRTY {
+            return None;
         }
-        let mut claimed = ClaimedInlineDirties::EMPTY;
-        let mut rem_mask = mask;
-        let mut m = mask;
-        while m != 0 {
-            let idx = m.trailing_zeros() as usize;
-            m &= m - 1;
-            let s = self.dirty_starts[idx].load(Ordering::Relaxed);
-            let e = self.dirty_ends[idx].load(Ordering::Relaxed);
-            if covers(s, e) {
-                claimed.spans[claimed.len] = (s, e);
-                claimed.len += 1;
-                rem_mask &= !(1u8 << idx);
-            }
+        let dirty_end = self.dirty_end.load(Ordering::Relaxed);
+        if !covers(dirty_start, dirty_end) {
+            return None;
         }
-        if claimed.len != 0 {
-            self.in_flight_inline_uploads.fetch_add(1, Ordering::AcqRel);
-            let seq = self.dirty_seq.load(Ordering::Relaxed);
-            self.dirty_seq.store(seq.wrapping_add(1), Ordering::Relaxed);
-            std::sync::atomic::fence(Ordering::Release);
-            self.dirty_mask.store(rem_mask, Ordering::Release);
-            self.dirty_seq.store(seq.wrapping_add(2), Ordering::Release);
-        }
-        claimed
+        self.in_flight_inline_uploads.fetch_add(1, Ordering::AcqRel);
+        self.dirty_start.store(NO_DIRTY, Ordering::Release);
+        Some((dirty_start, dirty_end))
     }
 
-    /// Completes inline dirty span(s) claimed by
+    /// Completes an inline dirty span claimed by
     /// [`Self::try_claim_inline_dirty_covered`], publishing `synced_fdg = fdg`
-    /// when no further inline dirties remain pending.
+    /// when no further inline dirties arrived concurrently.
     #[inline]
     fn release_claimed_inline_dirty(&self, fdg: u64) {
         let prev = self.in_flight_inline_uploads.fetch_sub(1, Ordering::AcqRel);
         if prev == 1
-            && self.dirty_mask.load(Ordering::Acquire) == 0
+            && self.dirty_start.load(Ordering::Acquire) == NO_DIRTY
             && self.force_dirty_gen.load(Ordering::Acquire) == fdg
         {
             self.synced_fdg.store(fdg, Ordering::Release);
@@ -8246,7 +8175,7 @@ impl Buffer {
         gfdg: u64,
         cur_bda_epoch: u64,
         may_have_bda_writes: bool,
-        claimed_spans: &[(u64, u64)],
+        claimed_pages: Option<(usize, usize)>,
         has_unclaimed_inline: bool,
         full_cover_pages: Option<(usize, usize)>,
     ) -> u32 {
@@ -8264,10 +8193,7 @@ impl Buffer {
         for (idx, &p) in active_cands.iter().enumerate() {
             let page_base = self.address + (p as u64) * PAGE_SIZE;
             let page_len = (buf_end - page_base).min(PAGE_SIZE);
-            let page_end = page_base + page_len;
-            let force_upload = claimed_spans
-                .iter()
-                .any(|&(ds, de)| page_end > ds && page_base < de)
+            let force_upload = claimed_pages.is_some_and(|(df, dl)| p >= df && p <= dl)
                 || (has_unclaimed_inline && self.has_inline_dirty_overlapping(page_base, page_len));
             if force_upload {
                 force_upload_mask |= 1u32 << idx;
@@ -8368,7 +8294,7 @@ impl Buffer {
         let mut span_count_out = 0usize;
 
         if upload_cands_len != 0 {
-            if let Some((fc_first, fc_last)) = full_cover_pages.filter(|_| upload_cands_len >= 2) {
+            if let Some((fc_first, fc_last)) = full_cover_pages {
                 let fc_start = self.address + (fc_first as u64) * PAGE_SIZE;
                 let fc_end = (self.address + ((fc_last + 1) as u64) * PAGE_SIZE).min(buf_end);
                 let fc_len = (fc_end - fc_start) as usize;
@@ -8798,7 +8724,7 @@ impl Buffer {
             let claimed_inline = self.try_claim_inline_dirty_covered(|d_start, d_end| {
                 d_start >= self.address && d_end <= buf_end
             });
-            for &(d_start, d_end) in claimed_inline.as_slice() {
+            if let Some((d_start, d_end)) = claimed_inline {
                 self.invalidate_volatile_hashes_range(d_start, d_end - d_start);
             }
             let can_stamp_ng = || {
@@ -8825,7 +8751,7 @@ impl Buffer {
                 );
                 (unchanged_pages < checked_pages, findings)
             };
-            if !claimed_inline.is_empty() {
+            if claimed_inline.is_some() {
                 self.release_claimed_inline_dirty(fdg);
             }
             if self.has_inline_dirty_overlapping(self.address, buf_size) {
@@ -9030,14 +8956,12 @@ impl Buffer {
             return fallback();
         }
 
-        let full_cover_pages = (size <= UBO_FULL_COVER_MAX_SIZE
-            && first_page < last_page
-            && cand_slice.len() + check_slice.len() >= 2)
+        let full_cover_pages = (size <= UBO_FULL_COVER_MAX_SIZE && first_page < last_page)
             .then_some((first_page, last_page));
 
-        // Claim any overlapping inline dirty spans whose pages are ALL covered
+        // Claim any overlapping inline dirty span whose pages are ALL covered
         // by `cand_slice ∪ check_slice` BEFORE reading guest RAM, so the
-        // single-pass full-page upload carries the inline writes in one upload
+        // single-pass full-page upload carries the inline write in one upload
         // (zero double upload). Any straddling or concurrent inline dirty is
         // flushed below.
         let claimed_inline = if has_inline_dirty {
@@ -9053,14 +8977,15 @@ impl Buffer {
                 (d_first..=d_last).all(|dp| cand_slice.contains(&dp) || check_slice.contains(&dp))
             })
         } else {
-            ClaimedInlineDirties::EMPTY
+            None
         };
-        for &(d_start, d_end) in claimed_inline.as_slice() {
+        let claimed_pages = if let Some((d_start, d_end)) = claimed_inline {
             self.invalidate_volatile_hashes_range(d_start, d_end - d_start);
-        }
-        let has_unclaimed_inline = has_inline_dirty
-            && (claimed_inline.is_empty()
-                || self.has_inline_dirty_overlapping(sync_start, sync_len));
+            self.volatile_verified_page_bounds(d_start, d_end - d_start)
+        } else {
+            None
+        };
+        let has_unclaimed_inline = has_inline_dirty && claimed_inline.is_none();
 
         // Fast pure-streaming path: all unverified dirty pages have
         // `streak >= 2` -> ONE hoisted `with_backing_slice` pass calling
@@ -9075,12 +9000,12 @@ impl Buffer {
                 gfdg,
                 cur_bda_epoch,
                 may_have_bda_writes,
-                claimed_inline.as_slice(),
+                claimed_pages,
                 has_unclaimed_inline,
                 full_cover_pages,
             );
             let mut uploaded = uploaded_mask != 0;
-            if !claimed_inline.is_empty() {
+            if claimed_inline.is_some() {
                 self.release_claimed_inline_dirty(fdg);
             }
             let fdg_same = self.force_dirty_gen.load(Ordering::Acquire) == fdg;
@@ -9160,7 +9085,7 @@ impl Buffer {
                 gfdg,
                 cur_bda_epoch,
                 may_have_bda_writes,
-                claimed_inline.as_slice(),
+                claimed_pages,
                 has_unclaimed_inline,
                 full_cover_pages,
             )
@@ -9168,7 +9093,7 @@ impl Buffer {
         let streamed_any = uploaded_mask != 0;
         let (hashed_any, findings) =
             self.check_and_upload_volatile_ubo_pages(check_slice, pages, buf_end, full_cover_pages);
-        if !claimed_inline.is_empty() {
+        if claimed_inline.is_some() {
             self.release_claimed_inline_dirty(fdg);
         }
         let fdg_same = self.force_dirty_gen.load(Ordering::Acquire) == fdg;
@@ -11068,16 +10993,16 @@ impl Buffer {
         let _ = self.sync_inline_dirty_with_fdg(address, size, fdg);
     }
 
-    /// Flush any active inline dirty spans overlapping `[address, address + size)`
-    /// and publish `synced_fdg = fdg` once the uploads finish with zero remaining
-    /// pending inline dirties.
+    /// Flush any coalesced inline `dirty_start..dirty_end` span overlapping
+    /// `[address, address + size)` and publish `synced_fdg = fdg` once the
+    /// upload finishes with zero remaining pending inline dirties.
     ///
     /// Returns `(did_upload, inline_clean)`.
     #[inline]
     pub fn sync_inline_dirty_with_fdg(&self, address: u64, size: u64, fdg: u64) -> (bool, bool) {
-        if self.dirty_mask.load(Ordering::Acquire) == 0 {
+        if self.dirty_start.load(Ordering::Acquire) == NO_DIRTY {
             if self.in_flight_inline_uploads.load(Ordering::Acquire) == 0
-                && self.dirty_mask.load(Ordering::Acquire) == 0
+                && self.dirty_start.load(Ordering::Acquire) == NO_DIRTY
                 && self.force_dirty_gen.load(Ordering::Acquire) == fdg
                 && self.synced_fdg.load(Ordering::Relaxed) != fdg
             {
@@ -11085,17 +11010,13 @@ impl Buffer {
             }
             return (false, true);
         }
-        if size == 0 {
-            return (false, false);
-        }
-        let mut taken = [(0u64, 0u64); INLINE_DIRTY_MAX_SPANS];
-        let taken_len = {
+        let maybe_range = {
             let _guard = self.dirty_lock.lock();
-            let mask = self.dirty_mask.load(Ordering::Relaxed);
-            if mask == 0 {
+            let dirty_start = self.dirty_start.load(Ordering::Relaxed);
+            if dirty_start == NO_DIRTY {
                 drop(_guard);
                 if self.in_flight_inline_uploads.load(Ordering::Acquire) == 0
-                    && self.dirty_mask.load(Ordering::Acquire) == 0
+                    && self.dirty_start.load(Ordering::Acquire) == NO_DIRTY
                     && self.force_dirty_gen.load(Ordering::Acquire) == fdg
                     && self.synced_fdg.load(Ordering::Relaxed) != fdg
                 {
@@ -11103,41 +11024,21 @@ impl Buffer {
                 }
                 return (false, true);
             }
-            let end = address.saturating_add(size);
-            let mut count = 0usize;
-            let mut rem_mask = mask;
-            let mut m = mask;
-            while m != 0 {
-                let idx = m.trailing_zeros() as usize;
-                m &= m - 1;
-                let s = self.dirty_starts[idx].load(Ordering::Relaxed);
-                let e = self.dirty_ends[idx].load(Ordering::Relaxed);
-                if end > s && address < e {
-                    taken[count] = (s, e);
-                    count += 1;
-                    rem_mask &= !(1u8 << idx);
-                }
-            }
-            if count != 0 {
+            let dirty_end = self.dirty_end.load(Ordering::Relaxed);
+            let end = address + size;
+            if end > dirty_start && address < dirty_end {
                 self.in_flight_inline_uploads.fetch_add(1, Ordering::AcqRel);
-                let seq = self.dirty_seq.load(Ordering::Relaxed);
-                self.dirty_seq.store(seq.wrapping_add(1), Ordering::Relaxed);
-                std::sync::atomic::fence(Ordering::Release);
-                self.dirty_mask.store(rem_mask, Ordering::Release);
-                self.dirty_seq.store(seq.wrapping_add(2), Ordering::Release);
+                self.dirty_start.store(NO_DIRTY, Ordering::Release);
+                Some((dirty_start, dirty_end))
+            } else {
+                None
             }
-            count
         };
-        if taken_len == 0 {
+        let Some((dirty_start, dirty_end)) = maybe_range else {
             return (false, false);
-        }
-        let ranges = if self.has_modified_ranges.load(Ordering::Acquire) {
-            self.modified_ranges.get()
-        } else {
-            None
         };
-        for &(dirty_start, dirty_end) in &taken[..taken_len] {
-            if let Some(ranges) = ranges {
+        if self.has_modified_ranges.load(Ordering::Acquire) {
+            if let Some(ranges) = self.modified_ranges.get() {
                 let load_fn = |addr: u64, sz: u64| {
                     self.load_region(addr, sz, false);
                 };
@@ -11145,9 +11046,11 @@ impl Buffer {
             } else {
                 self.load_region(dirty_start, dirty_end - dirty_start, false);
             }
+        } else {
+            self.load_region(dirty_start, dirty_end - dirty_start, false);
         }
         let prev_in_flight = self.in_flight_inline_uploads.fetch_sub(1, Ordering::AcqRel);
-        let inline_clean = self.dirty_mask.load(Ordering::Acquire) == 0;
+        let inline_clean = self.dirty_start.load(Ordering::Acquire) == NO_DIRTY;
         if prev_in_flight == 1
             && inline_clean
             && self.force_dirty_gen.load(Ordering::Acquire) == fdg
@@ -12407,63 +12310,33 @@ impl Buffer {
     #[inline]
     #[must_use]
     pub fn has_dirty(&self) -> bool {
-        self.dirty_mask.load(Ordering::Acquire) != 0
+        self.dirty_start.load(Ordering::Acquire) != NO_DIRTY
     }
 
-    /// Clear any inline dirty spans overlapping `[address, address + size)`.
+    /// Clear the dirty range that overlaps with the given region.
     ///
     /// Returns whether any of the region may have been marked by [`Self::force_dirty`].
     fn clear_dirty(&self, address: u64, size: u64) -> bool {
-        let end = address.saturating_add(size);
+        let end = address + size;
         let mut was_forced = self.clear_far_dirty(address, end);
-        if size == 0 || self.dirty_mask.load(Ordering::Acquire) == 0 {
+        if self.dirty_start.load(Ordering::Acquire) == NO_DIRTY {
             return was_forced;
         }
         let _guard = self.dirty_lock.lock();
-        let mask = self.dirty_mask.load(Ordering::Relaxed);
-        if mask == 0 {
-            return was_forced;
-        }
-        let mut any_overlap = false;
-        let mut m = mask;
-        while m != 0 {
-            let idx = m.trailing_zeros() as usize;
-            m &= m - 1;
-            let s = self.dirty_starts[idx].load(Ordering::Relaxed);
-            let e = self.dirty_ends[idx].load(Ordering::Relaxed);
-            if end > s && address < e {
-                any_overlap = true;
-                break;
-            }
-        }
-        if !any_overlap {
-            return was_forced;
-        }
-        was_forced = true;
-        let mut new_mask = mask;
-        let seq = self.dirty_seq.load(Ordering::Relaxed);
-        self.dirty_seq.store(seq.wrapping_add(1), Ordering::Relaxed);
-        std::sync::atomic::fence(Ordering::Release);
-        let mut m = mask;
-        while m != 0 {
-            let idx = m.trailing_zeros() as usize;
-            m &= m - 1;
-            let s = self.dirty_starts[idx].load(Ordering::Relaxed);
-            let e = self.dirty_ends[idx].load(Ordering::Relaxed);
-            if end > s && address < e {
-                if address <= s {
-                    if end < e {
-                        self.dirty_starts[idx].store(end, Ordering::Relaxed);
-                    } else {
-                        new_mask &= !(1u8 << idx);
-                    }
-                } else if end >= e {
-                    self.dirty_ends[idx].store(address, Ordering::Relaxed);
+        let dirty_start = self.dirty_start.load(Ordering::Relaxed);
+        if dirty_start != NO_DIRTY {
+            let dirty_end = self.dirty_end.load(Ordering::Relaxed);
+
+            if end > dirty_start && address < dirty_end {
+                was_forced = true;
+                if address <= dirty_start {
+                    let new_start = if end < dirty_end { end } else { NO_DIRTY };
+                    self.dirty_start.store(new_start, Ordering::Release);
+                } else if end >= dirty_end {
+                    self.dirty_end.store(address, Ordering::Release);
                 }
             }
         }
-        self.dirty_mask.store(new_mask, Ordering::Release);
-        self.dirty_seq.store(seq.wrapping_add(2), Ordering::Release);
         was_forced
     }
 
@@ -12520,67 +12393,29 @@ impl Buffer {
     /// `far_dirty`, `MultiRegionHandle::seq`, `bda_tracked_dirty`,
     /// `BdaDirtyQueue`) — never acquires `tracking_lock` or blocks on GPU waits.
     fn mark_dirty_without_clear(&self, m_address: u64, m_size: u64) {
-        if m_size == 0 {
-            self.publish_force_dirty_range(m_address, m_address);
-            return;
-        }
-        let end = m_address.saturating_add(m_size);
+        let end = m_address + m_size;
         let need_tracking_dirty = {
             let _guard = self.dirty_lock.lock();
-            let mask = self.dirty_mask.load(Ordering::Relaxed);
-            // Coalesce `[m_address, end)` with any active slot(s) within `PAGE_SIZE`,
-            // transitively merging bridged slots so active slots remain disjoint by `>= PAGE_SIZE`.
-            let mut merged_start = m_address;
-            let mut merged_end = end;
-            let mut keep_idx: Option<usize> = None;
-            let mut absorbed_mask = 0u8;
-            loop {
-                let mut grew = false;
-                let mut m = mask & !absorbed_mask;
-                while m != 0 {
-                    let idx = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    let s = self.dirty_starts[idx].load(Ordering::Relaxed);
-                    let e = self.dirty_ends[idx].load(Ordering::Relaxed);
-                    if merged_start < e.saturating_add(PAGE_SIZE)
-                        && s < merged_end.saturating_add(PAGE_SIZE)
-                    {
-                        merged_start = merged_start.min(s);
-                        merged_end = merged_end.max(e);
-                        absorbed_mask |= 1u8 << idx;
-                        if keep_idx.is_none() {
-                            keep_idx = Some(idx);
-                        }
-                        grew = true;
-                    }
-                }
-                if !grew {
-                    break;
-                }
-            }
-            if let Some(slot) = keep_idx {
-                let new_mask = (mask & !absorbed_mask) | (1u8 << slot);
-                let seq = self.dirty_seq.load(Ordering::Relaxed);
-                self.dirty_seq.store(seq.wrapping_add(1), Ordering::Relaxed);
-                std::sync::atomic::fence(Ordering::Release);
-                self.dirty_starts[slot].store(merged_start, Ordering::Relaxed);
-                self.dirty_ends[slot].store(merged_end, Ordering::Relaxed);
-                self.dirty_mask.store(new_mask, Ordering::Release);
-                self.dirty_seq.store(seq.wrapping_add(2), Ordering::Release);
-                false
-            } else if mask != u8::MAX {
-                let slot = (!mask).trailing_zeros() as usize;
-                let new_mask = mask | (1u8 << slot);
-                let seq = self.dirty_seq.load(Ordering::Relaxed);
-                self.dirty_seq.store(seq.wrapping_add(1), Ordering::Relaxed);
-                std::sync::atomic::fence(Ordering::Release);
-                self.dirty_starts[slot].store(m_address, Ordering::Relaxed);
-                self.dirty_ends[slot].store(end, Ordering::Relaxed);
-                self.dirty_mask.store(new_mask, Ordering::Release);
-                self.dirty_seq.store(seq.wrapping_add(2), Ordering::Release);
+            let dirty_start = self.dirty_start.load(Ordering::Relaxed);
+
+            if dirty_start == NO_DIRTY {
+                self.dirty_end.store(end, Ordering::Relaxed);
+                self.dirty_start.store(m_address, Ordering::Release);
                 false
             } else {
-                true
+                let dirty_end = self.dirty_end.load(Ordering::Relaxed);
+
+                // If more than a page away, force tracking dirty instead.
+                if (m_address as i64 - dirty_end as i64) >= PAGE_SIZE as i64
+                    || (dirty_start as i64 - end as i64) >= PAGE_SIZE as i64
+                {
+                    true
+                } else {
+                    self.dirty_end.store(dirty_end.max(end), Ordering::Relaxed);
+                    self.dirty_start
+                        .store(dirty_start.min(m_address), Ordering::Release);
+                    false
+                }
             }
         };
         if need_tracking_dirty {
@@ -12598,7 +12433,7 @@ impl Buffer {
                 self.has_bda_tracked_dirty.store(true, Ordering::Release);
             }
         } else {
-            // Write landed cleanly inside the inline dirty ring: preserve
+            // Write landed cleanly inside `dirty_start..dirty_end`: preserve
             // `cur_cpu_gen` and `VOLATILE_STREAK_MASK` while clearing fast
             // hashes and marking `VOLATILE_HASH_CLEARED_BIT` once so repeated
             // inline UBO updates skip `volatile_page_hashes.lock()` and
@@ -12960,11 +12795,12 @@ impl Buffer {
                 let buf_addr = self.address;
                 let buf_size = self.size();
                 let buf_end = buf_addr.saturating_add(buf_size);
-                // When a guest read hits a modified range whose max sync is
-                // strictly older than a newer in-flight sibling on the same
-                // 4 KiB page, drain/wait ONLY up to the hit span's sync
-                // (keeping the newer sibling range intact and protected so
-                // future accesses to it still trap).
+                // When a guest read hits an ALREADY-COMPLETED modified range on
+                // a 4 KiB page that also holds a newer in-flight sibling, drain
+                // ONLY the completed hit span with zero GPU wait (keeping the
+                // newer sibling range intact and protected so future accesses
+                // to it still trap). Waiting faults coalesce the 4 KiB page in
+                // one wait instead of splitting into multiple waits.
                 let earlier_hit_span = guest_access
                     .filter(|access| !access.write && !beside_gpu_data)
                     .and_then(|access| {
@@ -12989,8 +12825,7 @@ impl Buffer {
                             hit_end,
                             completed_sync,
                         ) {
-                            SubPageRangeState::HitCompletedOnDirtyPage
-                            | SubPageRangeState::HitEarlierSyncOnDirtyPage => {
+                            SubPageRangeState::HitCompletedOnDirtyPage => {
                                 Some((hit_start, hit_end - hit_start))
                             }
                             _ => None,
@@ -13054,9 +12889,6 @@ impl Buffer {
                         renderer.wait_sync(sync);
                         if let Some(t0) = t0 {
                             let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                            if earlier_hit_span.is_some() {
-                                EXT_FLUSH_HIT_SHORTER_SYNC.fetch_add(1, Ordering::Relaxed);
-                            }
                             let n = EXT_FLUSH_WAIT_CNT.fetch_add(1, Ordering::Relaxed);
                             EXT_FLUSH_WAIT_NS.fetch_add(ns, Ordering::Relaxed);
                             EXT_FLUSH_KIND_CNT[kind].fetch_add(1, Ordering::Relaxed);
@@ -13419,22 +13251,12 @@ impl Buffer {
             }
             return;
         }
-        let sealed_bda_epoch = self.bda_epoch_of_sync(completed_sync);
-        let bda_epoch = if may_lift {
-            let last_sig = self.last_signal_bda_epoch.load(Ordering::Acquire);
-            // `write_back_current` is not going to accept the data, so there is no point in
-            // reading it. As in there, writes after the completed sync do not matter.
-            if self.may_have_bda_writes_since_at(last_sig, sealed_bda_epoch) {
-                return;
-            }
-            last_sig
-        } else {
-            // `get_buffer_data_synced` reads post-`completed_sync` host memory
-            // (which already includes all GPU + BDA writes `<= completed_sync`),
-            // and `!may_lift` keeps pages `PROT_NONE` so any post-`completed_sync`
-            // BDA write remains trapped.
-            sealed_bda_epoch
-        };
+        let bda_epoch = self.last_signal_bda_epoch.load(Ordering::Acquire);
+        // `write_back_current` is not going to accept the data, so there is no point in
+        // reading it. As in there, writes after the completed sync do not matter.
+        if self.may_have_bda_writes_since_at(bda_epoch, self.bda_epoch_of_sync(completed_sync)) {
+            return;
+        }
         let raw_spans = ranges.completed_spans(address, size, completed_sync);
         if raw_spans.is_empty() {
             if whole_buffer {
@@ -13694,9 +13516,7 @@ impl Buffer {
         let last_wr_frame = self.last_gpu_write_frame.load(Ordering::Relaxed);
         let cur_frame = self.context.frame_number();
         let not_written_this_frame = last_wr_frame == u64::MAX || last_wr_frame < cur_frame;
-        let may_lift = (not_written_this_frame
-            || self.is_written_beside_gpu_data()
-            || self.had_guest_shared_page_wait.load(Ordering::Acquire))
+        let may_lift = (not_written_this_frame || self.is_written_beside_gpu_data())
             && !self.sync_action_registered.load(Ordering::Acquire)
             && self.armed_sync.load(Ordering::Acquire) <= sync_number + 1;
         self.write_back_current(address, data, sync_number, snap_bda_epoch, may_lift)
@@ -13951,24 +13771,13 @@ impl Buffer {
             }
         }
 
-        // Inherit inline dirty spans.
-        let (from_dirties, from_dirty_len) = {
+        // Inherit dirty region.
+        let from_dirty = {
             let _guard = from.dirty_lock.lock();
-            let mut spans = [(0u64, 0u64); INLINE_DIRTY_MAX_SPANS];
-            let mut len = 0usize;
-            let mut m = from.dirty_mask.load(Ordering::Relaxed);
-            while m != 0 {
-                let idx = m.trailing_zeros() as usize;
-                m &= m - 1;
-                spans[len] = (
-                    from.dirty_starts[idx].load(Ordering::Relaxed),
-                    from.dirty_ends[idx].load(Ordering::Relaxed),
-                );
-                len += 1;
-            }
-            (spans, len)
+            let s = from.dirty_start.load(Ordering::Relaxed);
+            (s != NO_DIRTY).then(|| (s, from.dirty_end.load(Ordering::Relaxed)))
         };
-        for &(from_dirty_start, from_dirty_end) in &from_dirties[..from_dirty_len] {
+        if let Some((from_dirty_start, from_dirty_end)) = from_dirty {
             // Whether that was an engine is inherited upon creation.
             self.force_dirty_inner(from_dirty_start, from_dirty_end - from_dirty_start);
         }
@@ -16121,17 +15930,8 @@ pub(crate) mod tests {
 
         f.ctx.bda_write_epoch.store(6, Ordering::Release);
         f.renderer.retire(2);
-        // `may_lift = true` still refuses to drain/lift after an untracked BDA epoch advance.
-        f.buf.write_back_retired(0x1000, 0x1000, true);
-        assert_eq!(f.guest(0x1000, 0x1000), [2; 0x1000]);
-        assert!(f.is_armed(0));
-
-        // `signal_modified` passes `may_lift = false`: reading post-`completed_sync`
-        // host memory drains retired sync 2 (`[3; 0x1000]`) before sync 3 overwrites
-        // it while keeping page 0 `PROT_NONE`, so subsequent guest reads still see `4`.
         f.record_gpu_write(0x1000, 0x1000, 4);
-        assert_eq!(f.guest(0x1000, 0x1000), [3; 0x1000]);
-        assert!(f.is_armed(0));
+        assert_eq!(f.guest(0x1000, 0x1000), [2; 0x1000]);
         f.ctx.run_sync_actions();
         assert_eq!(f.guest_read(), 4);
     }
@@ -17235,16 +17035,14 @@ pub(crate) mod tests {
             );
         }
         assert!(!f.buf.is_written_beside_gpu_data(), "it has results too");
-        // With `had_guest_shared_page_wait` latched and no newer GPU write
-        // registered or armed (`!sync_action_registered && armed_sync <= sync + 1`),
-        // retiring on the same frame lifts page 0 immediately so shared-page
-        // CPU accesses do not stall on a redundant fault.
+        // Retiring on the SAME frame the buffer was GPU-written writes back
+        // the data without lifting `NONE -> READ` (avoiding per-frame ping-pong).
         let same_frame_sync = f.ctx.sync_number();
         write_back(same_frame_sync);
-        assert!(!f.is_armed(0));
+        assert!(f.is_armed(0));
 
         // Once the frame advances past `last_gpu_write_frame`, retiring a
-        // snapshot with no newer GPU write also lifts cleanly.
+        // snapshot with no newer GPU write lifts cleanly.
         let next_frame_sync = f.ctx.sync_number();
         f.record_gpu_write(0x1000, 0x800, next_frame_sync as u8);
         f.ctx.run_sync_actions();
@@ -18102,9 +17900,8 @@ pub(crate) mod tests {
     fn buffer_force_dirty() {
         let (buf, _renderer, _ctx) = make_test_buffer(0x1000, 0x1000);
         buf.force_dirty(0x1000, 0x100);
-        assert_eq!(buf.dirty_mask.load(Ordering::Acquire), 1);
-        assert_eq!(buf.dirty_starts[0].load(Ordering::Acquire), 0x1000);
-        assert_eq!(buf.dirty_ends[0].load(Ordering::Acquire), 0x1100);
+        assert_eq!(buf.dirty_start.load(Ordering::Acquire), 0x1000);
+        assert_eq!(buf.dirty_end.load(Ordering::Acquire), 0x1100);
     }
 
     #[test]
@@ -18113,9 +17910,8 @@ pub(crate) mod tests {
         buf.force_dirty(0x1000, 0x100);
         buf.force_dirty(0x1100, 0x100);
         // Adjacent within page -- should merge.
-        assert_eq!(buf.dirty_mask.load(Ordering::Acquire), 1);
-        assert_eq!(buf.dirty_starts[0].load(Ordering::Acquire), 0x1000);
-        assert_eq!(buf.dirty_ends[0].load(Ordering::Acquire), 0x1200);
+        assert_eq!(buf.dirty_start.load(Ordering::Acquire), 0x1000);
+        assert_eq!(buf.dirty_end.load(Ordering::Acquire), 0x1200);
     }
 
     #[test]
@@ -23448,65 +23244,55 @@ pub(crate) mod tests {
         spans.insert_clamped(ninth + 4, ninth + 8, buf_start, buf_end);
         assert_eq!(spans.as_slice(), &[(buf_start, buf_start + 29 * PAGE_SIZE)]);
 
-        // 2) End-to-end on a 24-page BDA-exposed buffer: fill all 8 inline dirty
-        //    ring slots on even pages (0, 2, ..., 14), then issue two spilled
-        //    far-dirty writes on page 18 and page 22 — they must record disjoint
-        //    tracked spans without widening across clean pages 19..22.
-        let f = HashedFixture::new(24 * PAGE_SIZE, 1);
+        // 2) End-to-end on a 16-page BDA-exposed buffer: inline write on page 0
+        //    + two far-dirty writes on page 4 and page 12 must record disjoint
+        //    tracked spans without widening across clean pages 5..12.
+        let f = HashedFixture::new(16 * PAGE_SIZE, 1);
         let queue = Arc::new(BdaDirtyQueue::default());
         assert!(f.buf.expose_to_bda(&queue));
-        for slot in 0..INLINE_DIRTY_MAX_SPANS {
-            let addr = 0x1000 + (slot as u64) * 2 * PAGE_SIZE + 4;
-            f.phys.write_untracked(addr, &[0xA0 + slot as u8; 4]);
-            f.buf.force_dirty(addr, 4);
-        }
-        assert!(f.buf.bda_tracked_dirty.lock().is_empty());
+        f.phys.write_untracked(0x1004, &[0xA0; 4]);
+        f.buf.force_dirty(0x1004, 4);
         f.phys
-            .write_untracked(0x1000 + 18 * PAGE_SIZE + 8, &[0xB2; 4]);
-        f.buf.force_dirty(0x1000 + 18 * PAGE_SIZE + 8, 4);
+            .write_untracked(0x1000 + 4 * PAGE_SIZE + 8, &[0xA4; 4]);
+        f.buf.force_dirty(0x1000 + 4 * PAGE_SIZE + 8, 4);
         f.phys
-            .write_untracked(0x1000 + 22 * PAGE_SIZE + 8, &[0xB6; 4]);
-        f.buf.force_dirty(0x1000 + 22 * PAGE_SIZE + 8, 4);
+            .write_untracked(0x1000 + 12 * PAGE_SIZE + 8, &[0xAC; 4]);
+        f.buf.force_dirty(0x1000 + 12 * PAGE_SIZE + 8, 4);
         assert_eq!(
             f.buf.bda_tracked_dirty.lock().as_slice(),
             &[
-                (0x1000 + 18 * PAGE_SIZE, 0x1000 + 19 * PAGE_SIZE),
-                (0x1000 + 22 * PAGE_SIZE, 0x1000 + 23 * PAGE_SIZE),
+                (0x1000 + 4 * PAGE_SIZE, 0x1000 + 5 * PAGE_SIZE),
+                (0x1000 + 12 * PAGE_SIZE, 0x1000 + 13 * PAGE_SIZE),
             ],
             "disjoint far-dirty BDA spans must not widen across unrelated clean pages"
         );
-        // Dirty page 20 via raw guest RAM only (not force_dirty'd and not tracked);
-        // draining must sync ONLY the disjoint spans + inline slots without
-        // scanning unrelated page 20.
+        // Dirty page 8 via raw guest RAM only (not force_dirty'd and not tracked);
+        // draining must sync ONLY the disjoint spans + inline page 0 without
+        // scanning unrelated page 8.
         f.next_sequence();
         queue.drain();
         assert!(f.buf.bda_tracked_dirty.lock().is_empty());
         assert_eq!(f.host_data(4, 4), [0xA0; 4]);
-        assert_eq!(f.host_data((18 * PAGE_SIZE + 8) as i32, 4), [0xB2; 4]);
-        assert_eq!(f.host_data((22 * PAGE_SIZE + 8) as i32, 4), [0xB6; 4]);
+        assert_eq!(f.host_data((4 * PAGE_SIZE + 8) as i32, 4), [0xA4; 4]);
+        assert_eq!(f.host_data((12 * PAGE_SIZE + 8) as i32, 4), [0xAC; 4]);
 
         // 3) Coalesced `BdaDirtyQueue::drain()` with >= 2 buffers having tracked
         //    dirty spans uploads both cleanly via a shared `ReprotectBatch`.
-        let f2 = HashedFixture::new(20 * PAGE_SIZE, 2);
+        let f2 = HashedFixture::new(8 * PAGE_SIZE, 2);
         assert!(f2.buf.expose_to_bda(&queue));
-        for slot in 0..INLINE_DIRTY_MAX_SPANS {
-            let off = (slot as u64) * 2 * PAGE_SIZE + 8;
-            f.phys.write_untracked(0x1000 + off, &[0xB0; 4]);
-            f.buf.force_dirty(0x1000 + off, 4);
-            f2.phys.write_untracked(0x1000 + off, &[0xC0; 4]);
-            f2.buf.force_dirty(0x1000 + off, 4);
-        }
-        f.phys.write_untracked(0x1000 + 18 * PAGE_SIZE, &[0xB6; 4]);
-        f.buf.force_dirty(0x1000 + 18 * PAGE_SIZE, 4);
-        f2.phys.write_untracked(0x1000 + 18 * PAGE_SIZE, &[0xC5; 4]);
-        f2.buf.force_dirty(0x1000 + 18 * PAGE_SIZE, 4);
-        assert!(!f.buf.bda_tracked_dirty.lock().is_empty());
-        assert!(!f2.buf.bda_tracked_dirty.lock().is_empty());
+        f.phys.write_untracked(0x1008, &[0xB0; 4]);
+        f.buf.force_dirty(0x1008, 4);
+        f.phys.write_untracked(0x1000 + 6 * PAGE_SIZE, &[0xB6; 4]);
+        f.buf.force_dirty(0x1000 + 6 * PAGE_SIZE, 4);
+        f2.phys.write_untracked(0x1008, &[0xC0; 4]);
+        f2.buf.force_dirty(0x1008, 4);
+        f2.phys.write_untracked(0x1000 + 5 * PAGE_SIZE, &[0xC5; 4]);
+        f2.buf.force_dirty(0x1000 + 5 * PAGE_SIZE, 4);
         f.next_sequence();
         f2.next_sequence();
         queue.drain();
-        assert_eq!(f.host_data((18 * PAGE_SIZE) as i32, 4), [0xB6; 4]);
-        assert_eq!(f2.host_data((18 * PAGE_SIZE) as i32, 4), [0xC5; 4]);
+        assert_eq!(f.host_data((6 * PAGE_SIZE) as i32, 4), [0xB6; 4]);
+        assert_eq!(f2.host_data((5 * PAGE_SIZE) as i32, 4), [0xC5; 4]);
     }
 
     #[test]
@@ -23613,75 +23399,44 @@ pub(crate) mod tests {
         );
         assert_eq!(f.host_data(0xE00, 0x200), [0xEE; 0x200]);
 
-        // 2) Multi-page UBO (`sync_sz = 0x3000 <= 64 KiB`) on a `bda_exposed`
-        //    buffer: when only 1 page changed, uploads ONLY that single 4 KiB
-        //    page (avoiding full-span re-upload of untouched pages); when >= 2
-        //    pages changed, uploads ONE contiguous full-cover span covering
-        //    `[0x1000, 0x4000)` including untouched middle page 1!
-        let bda = HashedFixture::volatile(0x3000);
+        // 2) F6.1: multi-page UBO (`sync_sz = 0x2000 <= 16_384`) on a `bda_exposed`
+        //    buffer uploads ONE contiguous full-cover span covering `[0x1000, 0x3000)`
+        //    even when only page 1 changed!
+        let bda = HashedFixture::volatile(0x2000);
         bda.has_backing.store(true, Ordering::Relaxed);
         bda.ctx.frame_number.store(2, Ordering::Relaxed);
         let queue = Arc::new(BdaDirtyQueue::default());
         assert!(bda.buf.expose_to_bda(&queue));
-        // Seed all 3 pages (streak 0 -> 1 -> 2).
+        // Seed both pages (streak 0 -> 1 -> 2).
         bda.phys.write_untracked(0x1000, &[0x11; 16]);
         bda.phys.write_untracked(0x2000, &[0x21; 16]);
-        bda.phys.write_untracked(0x3000, &[0x31; 16]);
         assert_eq!(
-            bda.buf.synchronize_volatile_ubo_exact(0x1000, 0x3000, 1),
+            bda.buf.synchronize_volatile_ubo_exact(0x1000, 0x2000, 1),
             (true, true)
         );
         bda.phys.write_untracked(0x1000, &[0x12; 16]);
         bda.phys.write_untracked(0x2000, &[0x22; 16]);
-        bda.phys.write_untracked(0x3000, &[0x32; 16]);
         assert_eq!(
-            bda.buf.synchronize_volatile_ubo_exact(0x1000, 0x3000, 2),
+            bda.buf.synchronize_volatile_ubo_exact(0x1000, 0x2000, 2),
             (true, true)
         );
-        // Single changed page (`page 2`): leaves host sentinel on untouched page 1.
+        // Mutate ONLY page 1 (`0x2000`) while page 0 (`0x1000`) is unchanged;
+        // overwrite host page 0 with a sentinel to prove full-cover upload
+        // refreshes BOTH pages in ONE contiguous `set_buffer_data_cpu_sync` call.
         bda.renderer
-            .set_buffer_data(bda.buf.handle(), PAGE_SIZE as i32, &[0xAA; 16]);
-        bda.phys.write_untracked(0x3000, &[0x33; 16]);
+            .set_buffer_data(bda.buf.handle(), 0, &[0xAA; 16]);
+        bda.phys.write_untracked(0x2000, &[0x23; 16]);
         assert_eq!(
             bda.uploads(|buf| {
                 assert_eq!(
-                    buf.synchronize_volatile_ubo_exact(0x1000, 0x3000, 3),
+                    buf.synchronize_volatile_ubo_exact(0x1000, 0x2000, 3),
                     (true, true)
                 );
             }),
             1
         );
-        assert_eq!(bda.host_data(PAGE_SIZE as i32, 16), [0xAA; 16]);
-        assert_eq!(bda.host_data((2 * PAGE_SIZE) as i32, 16), [0x33; 16]);
-
-        // Re-promote `page 0` to `streak >= 2` (it decayed `2 -> 0` when unchanged
-        // at gen 3), then mutate BOTH streaming pages (`page 0` and `page 2`) to
-        // verify ONE contiguous full-cover upload refreshes untouched middle `page 1`!
-        for (gen_idx, p0, p2) in [(4u32, 0x13u8, 0x34u8), (5, 0x14, 0x35)] {
-            bda.phys.write_untracked(0x1000, &[p0; 16]);
-            bda.phys.write_untracked(0x3000, &[p2; 16]);
-            assert_eq!(
-                bda.buf
-                    .synchronize_volatile_ubo_exact(0x1000, 0x3000, gen_idx),
-                (true, true)
-            );
-        }
-        bda.renderer
-            .set_buffer_data(bda.buf.handle(), PAGE_SIZE as i32, &[0xBB; 16]);
-        bda.phys.write_untracked(0x1000, &[0x15; 16]);
-        bda.phys.write_untracked(0x3000, &[0x36; 16]);
-        assert_eq!(
-            bda.uploads(|buf| {
-                assert_eq!(
-                    buf.synchronize_volatile_ubo_exact(0x1000, 0x3000, 6),
-                    (true, true)
-                );
-            }),
-            1
-        );
-        assert_eq!(bda.host_data(0, 16), [0x15; 16]);
-        assert_eq!(bda.host_data(PAGE_SIZE as i32, 16), [0x22; 16]);
-        assert_eq!(bda.host_data((2 * PAGE_SIZE) as i32, 16), [0x36; 16]);
+        assert_eq!(bda.host_data(0, 16), [0x12; 16]);
+        assert_eq!(bda.host_data(PAGE_SIZE as i32, 16), [0x23; 16]);
     }
 
     #[test]
@@ -23843,10 +23598,8 @@ pub(crate) mod tests {
     #[test]
     fn synchronize_volatile_ubo_full_cover_up_to_64kib_non_bda_and_bda() {
         // 1) Non-BDA 64 KiB (16-page) volatile UBO: unchanged emits 0 uploads;
-        //    mutating ONLY page 15 avoids a 64 KiB full-cover upload (leaving
-        //    untouched page 0 sentinel undisturbed); mutating >= 2 pages
-        //    (pages 1 and 15) emits ONE contiguous full-cover upload across all
-        //    16 full 4 KiB pages.
+        //    mutating only page 15 emits ONE contiguous full-cover upload across
+        //    all 16 full 4 KiB pages (no partial-cover render-pass break).
         let f = HashedFixture::volatile(64 * 1024);
         f.has_backing.store(true, Ordering::Relaxed);
         f.ctx.frame_number.store(2, Ordering::Relaxed);
@@ -23871,37 +23624,16 @@ pub(crate) mod tests {
             }),
             1
         );
-        assert_eq!(
-            f.host_data(0, 16),
-            [0xAA; 16],
-            "single changed page must avoid full-cover 64 KiB upload"
-        );
+        assert_eq!(f.host_data(0, 16), [1; 16]);
         assert_eq!(f.host_data((15 * PAGE_SIZE) as i32, 16), [0x77; 16]);
 
-        f.phys.write_untracked(0x1000 + PAGE_SIZE, &[0x66; 16]);
-        f.phys.write_untracked(0x1000 + 15 * PAGE_SIZE, &[0x78; 16]);
-        assert_eq!(
-            f.uploads(|buf| {
-                assert_eq!(
-                    buf.synchronize_volatile_ubo_exact_verified(0x1000, 64 * 1024, 3),
-                    (true, true)
-                );
-            }),
-            1
-        );
-        assert_eq!(f.host_data(0, 16), [1; 16]);
-        assert_eq!(f.host_data(PAGE_SIZE as i32, 16), [0x66; 16]);
-        assert_eq!(f.host_data((15 * PAGE_SIZE) as i32, 16), [0x78; 16]);
-
         // 2) Streaming (`streak >= 2`) non-BDA 32 KiB (8-page) UBO: mutating
-        //    only 1 page avoids full-cover upload; mutating 2 streaming pages
-        //    (pages 0 and 6) refreshes untouched page 7 in ONE contiguous upload.
+        //    only page 0 refreshes page 7 in the same single contiguous upload.
         let s = HashedFixture::volatile(32 * 1024);
         s.has_backing.store(true, Ordering::Relaxed);
         s.ctx.frame_number.store(2, Ordering::Relaxed);
         for (gen_idx, fill) in [(1u32, 0x31u8), (2, 0x32)] {
             s.phys.write_untracked(0x1000, &[fill; 16]);
-            s.phys.write_untracked(0x1000 + 6 * PAGE_SIZE, &[fill; 16]);
             assert_eq!(
                 s.buf
                     .synchronize_volatile_ubo_exact_verified(0x1000, 32 * 1024, gen_idx),
@@ -23921,77 +23653,11 @@ pub(crate) mod tests {
             1
         );
         assert_eq!(s.host_data(0, 16), [0x33; 16]);
-        assert_eq!(
-            s.host_data((7 * PAGE_SIZE) as i32, 16),
-            [0xBB; 16],
-            "single changed streaming page must avoid full-cover 32 KiB upload"
-        );
-
-        // Re-promote page 6 from `streak = 0 -> 1 -> 2` alongside page 0, then
-        // mutate both streaming pages and verify ONE contiguous full-cover upload.
-        for (gen_idx, p0, p6) in [(4u32, 0x34u8, 0x64u8), (5, 0x35, 0x65)] {
-            s.phys.write_untracked(0x1000, &[p0; 16]);
-            s.phys.write_untracked(0x1000 + 6 * PAGE_SIZE, &[p6; 16]);
-            assert_eq!(
-                s.buf
-                    .synchronize_volatile_ubo_exact_verified(0x1000, 32 * 1024, gen_idx),
-                (true, true)
-            );
-        }
-        s.renderer
-            .set_buffer_data(s.buf.handle(), (7 * PAGE_SIZE) as i32, &[0xCC; 16]);
-        s.phys.write_untracked(0x1000, &[0x36; 16]);
-        s.phys.write_untracked(0x1000 + 6 * PAGE_SIZE, &[0x66; 16]);
-        assert_eq!(
-            s.uploads(|buf| {
-                assert_eq!(
-                    buf.synchronize_volatile_ubo_exact_verified(0x1000, 32 * 1024, 6),
-                    (true, true)
-                );
-            }),
-            1
-        );
-        assert_eq!(s.host_data(0, 16), [0x36; 16]);
-        assert_eq!(s.host_data((6 * PAGE_SIZE) as i32, 16), [0x66; 16]);
         assert_eq!(s.host_data((7 * PAGE_SIZE) as i32, 16), [8; 16]);
     }
 
     #[test]
-    fn write_back_retired_at_not_lifting_drains_under_bda_epoch_advance() {
-        let f = DeviceBackedFixture::small_read_back();
-        f.buf.host_backed.store(true, Ordering::Release);
-        assert!(f.buf.expose_to_bda(&Arc::new(BdaDirtyQueue::default())));
-
-        // Record a GPU write at sync 1 while `bda_write_epoch == 0`.
-        f.record_gpu_write(0x1000, 0x100, 0x5A);
-        f.ctx.run_sync_actions();
-        assert!(f.is_armed(0));
-        assert_eq!(f.buf.last_signal_bda_epoch.load(Ordering::Acquire), 0);
-
-        // Simulate a BDA shader write advancing `bda_write_epoch` past `last_signal_bda_epoch`,
-        // then retire sync 1.
-        f.ctx.bda_write_epoch.store(7, Ordering::Release);
-        f.renderer.current_sync.store(1, Ordering::Relaxed);
-        assert!(
-            f.buf
-                .may_have_bda_writes_since_at(0, f.buf.bda_epoch_of_sync(1))
-        );
-
-        // `may_lift = true` remains conservative and skips under BDA epoch advance.
-        f.buf.write_back_retired_at(0x1000, 0x100, true, 1);
-        assert!(f.buf.is_modified(0x1000, 0x100));
-        assert!(f.is_armed(0));
-
-        // `may_lift = false` reads post-`completed_sync` host memory directly and
-        // drains sync 1's retired bytes into guest RAM while keeping page 0 `PROT_NONE`.
-        f.buf.write_back_retired_at(0x1000, 0x100, false, 1);
-        assert!(!f.buf.is_modified(0x1000, 0x100));
-        assert_eq!(f.guest(0x1000, 0x100), [0x5A; 0x100]);
-        assert!(f.is_armed(0));
-    }
-
-    #[test]
-    fn external_flush_guest_read_earlier_sync_avoids_sibling_inflight_stall() {
+    fn external_flush_guest_read_completed_hit_avoids_sibling_inflight_stall() {
         // Case 1: Slot A (`0x1000..0x1040`) completed at sync 1, Slot B (`0x1100..0x1140`)
         // still in flight at sync 2 on the same 4 KiB page. A guest read hitting Slot A
         // through `external_flush` drains Slot A with ZERO GPU waits while leaving Slot B
@@ -24025,8 +23691,8 @@ pub(crate) mod tests {
         );
 
         // Case 2: Slot A at sync 1 is NOT yet completed (`current_sync == 0`), while
-        // sibling Slot B is at sync 2. A guest read hitting Slot A waits ONLY for sync 1,
-        // never for sibling Slot B's newer sync 2.
+        // sibling Slot B is at sync 2. A waiting guest read coalesces the full 4 KiB
+        // page in ONE wait (`sync 2`) instead of splitting into 2 waits.
         let f2 = DeviceBackedFixture::new(0x4000);
         f2.ctx.run_sync_actions();
         f2.record_gpu_write(0x1000, 0x40, 0x51);
@@ -24035,93 +23701,10 @@ pub(crate) mod tests {
         f2.ctx.run_sync_actions();
         assert_eq!(f2.guest_read(), 0x51);
         assert_eq!(f2.waits(), 1);
-        assert_eq!(f2.buf.last_external_flush_sync.load(Ordering::Acquire), 1);
+        assert_eq!(f2.buf.last_external_flush_sync.load(Ordering::Acquire), 2);
         assert!(!f2.buf.is_modified(0x1000, 0x40));
-        assert!(f2.buf.is_modified(0x1100, 0x40));
-        assert!(f2.buf.sync_action_registered.load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn inline_dirty_ring_holds_disjoint_ubo_spans_without_force_tracking_dirty() {
-        let f = HashedFixture::volatile(18 * PAGE_SIZE);
-        f.has_backing.store(true, Ordering::Relaxed);
-        let g1 = compact_cpu_gen(1);
-        f.ctx.guest_cpu_write_gen.store(1, Ordering::Release);
-
-        // Stamp all 18 volatile pages verified at `g1`.
-        f.buf
-            .mark_range_volatile_verified_for_cpu_gen(0x1000, 18 * PAGE_SIZE, g1);
-        let gfdg_before = f.buf.granular_fdg();
-
-        // Write `INLINE_DIRTY_MAX_SPANS` (8) disjoint 64-byte inline UBO spans
-        // separated by >= 8 KiB (`2 * PAGE_SIZE`). None may spill to
-        // `force_tracking_dirty`, bump `granular_fdg`, or wipe `volatile_page_verified_cpu_gen`.
-        for i in 0..INLINE_DIRTY_MAX_SPANS {
-            let addr = 0x1000 + (i as u64) * 2 * PAGE_SIZE + 0x40;
-            f.phys.write_untracked(addr, &[0xA0 + i as u8; 64]);
-            f.buf.force_dirty_ubo_inline(addr, 64);
-        }
-        assert_eq!(
-            f.buf.granular_fdg(),
-            gfdg_before,
-            "8 disjoint inline UBO spans must NOT spill to force_tracking_dirty"
-        );
-        assert!(f.buf.far_dirty.lock().is_none());
-        for i in 0..INLINE_DIRTY_MAX_SPANS {
-            let page_addr = 0x1000 + (i as u64) * 2 * PAGE_SIZE;
-            assert!(
-                f.buf
-                    .is_range_volatile_verified_ignoring_inline(page_addr, PAGE_SIZE, g1),
-                "page {} must retain its verified cpu_gen stamp",
-                i * 2
-            );
-            assert!(f.buf.has_inline_dirty_overlapping(page_addr + 0x40, 64));
-            assert!(
-                !f.buf
-                    .has_inline_dirty_overlapping(page_addr + PAGE_SIZE, 64)
-            );
-        }
-
-        // Flushing one span leaves the remaining 7 spans intact and uploads only 64 B.
-        let fdg = f.buf.force_dirty_gen();
-        let (up0, clean0) = f.buf.sync_inline_dirty_with_fdg(0x1000 + 0x40, 64, fdg);
-        assert!(up0);
-        assert!(!clean0);
-        assert_eq!(f.host_data(0x40, 64), [0xA0; 64]);
-        assert!(!f.buf.has_inline_dirty_overlapping(0x1000, PAGE_SIZE));
-        assert!(
-            f.buf
-                .has_inline_dirty_overlapping(0x1000 + 2 * PAGE_SIZE + 0x40, 64)
-        );
-
-        // Refill the freed slot so all 8 slots are occupied again, then write a 9th
-        // disjoint span (`page 16`, >= 4 KiB past slot 7 on page 14) and confirm it
-        // spills cleanly to `far_dirty` + `force_tracking_dirty`.
-        f.buf.force_dirty_ubo_inline(0x1000 + 0x40, 64);
-        assert_eq!(f.buf.granular_fdg(), gfdg_before);
-        let addr_9th = 0x1000 + 16 * PAGE_SIZE + 0x40;
-        f.phys.write_untracked(addr_9th, &[0xEE; 64]);
-        f.buf.force_dirty_ubo_inline(addr_9th, 64);
-        assert!(f.buf.granular_fdg() > gfdg_before);
-        assert!(!f.buf.is_range_volatile_verified_ignoring_inline(
-            0x1000 + 16 * PAGE_SIZE,
-            PAGE_SIZE,
-            g1
-        ));
-        assert_eq!(*f.buf.far_dirty.lock(), Some((addr_9th, addr_9th + 64)));
-
-        // Drain all remaining inline spans and confirm `dirty_mask == 0`.
-        let fdg_end = f.buf.force_dirty_gen();
-        let (up_all, clean_all) = f
-            .buf
-            .sync_inline_dirty_with_fdg(0x1000, 18 * PAGE_SIZE, fdg_end);
-        assert!(up_all);
-        assert!(clean_all);
-        assert!(!f.buf.has_dirty());
-        for i in 1..INLINE_DIRTY_MAX_SPANS {
-            let off = ((i as u64) * 2 * PAGE_SIZE + 0x40) as i32;
-            assert_eq!(f.host_data(off, 64), [0xA0 + i as u8; 64]);
-        }
+        assert!(!f2.buf.is_modified(0x1100, 0x40));
+        assert_eq!(f2.guest(0x1100, 0x40), [0x77; 0x40]);
     }
 
     #[test]

@@ -206,7 +206,7 @@ fn eviction_score<R: Renderer>(
     policy: EvictionPolicy,
     is_superseded: bool,
 ) -> Option<u64> {
-    let bytes = texture.cache_accounting_size();
+    let bytes = texture.vram_accounting_size();
     let age = cur_frame.saturating_sub(texture.last_used_frame());
     let modified = texture.is_gpu_modified();
     let min_age = if modified && is_superseded {
@@ -221,7 +221,8 @@ fn eviction_score<R: Renderer>(
     {
         return None;
     }
-    let direct_pinned = texture.is_direct_bindless_pinned();
+    let direct_pinned =
+        texture.is_direct_bindless_pinned() && texture.has_live_pool_owner_in_family();
     if direct_pinned {
         let min_idle = policy.direct_bindless_min_idle?;
         let required = min_idle << texture.eviction_reloads().min(2);
@@ -350,7 +351,7 @@ pub(crate) fn select_coldest_with_policy<'a, R: Renderer + 'a>(
         if selected_bytes >= wanted_bytes {
             break;
         }
-        let bytes = texture.cache_accounting_size();
+        let bytes = texture.vram_accounting_size();
         if needs_readback {
             // A single larger texture still has to be evictable.
             if flush_count >= policy.max_flush_count
@@ -1656,6 +1657,7 @@ mod tests {
         let bound = make_used_texture(make_info(), 64 * MIB, 0);
         bound.signal_modifying(true);
         let bindless = make_used_texture(make_info(), 64 * MIB, 0);
+        bindless.increment_pool_reference(0x1000, 0, 0x1000, std::sync::Weak::new());
         bindless.inc_direct_bindless_ref();
         let all = [&bound, &bindless];
         let (selected, _) = select_coldest(all.into_iter(), u64::MAX, 1_000, &SPILLING);
@@ -2079,7 +2081,9 @@ mod tests {
             "superseded modified pooled RT must be evictable under STANDARD policy"
         );
 
-        // Direct-bindless pinning still protects even a superseded pooled RT under STANDARD.
+        // Direct-bindless pinning with a live pool owner still protects even a
+        // superseded pooled RT under STANDARD.
+        pooled_rt.increment_pool_reference(0x1000, 0, 0x1000, std::sync::Weak::new());
         pooled_rt.inc_direct_bindless_ref();
         assert_eq!(
             super::eviction_score(
@@ -2093,6 +2097,7 @@ mod tests {
             "direct-bindless pin must still block eviction under STANDARD policy"
         );
         pooled_rt.dec_direct_bindless_ref();
+        pooled_rt.clear_pool_owners_for(0x1000);
 
         // Actively bound guard still protects a superseded pooled RT under STANDARD.
         pooled_rt.signal_modifying(true);
@@ -2121,5 +2126,89 @@ mod tests {
         );
         assert_eq!(selected.len(), 1);
         assert_eq!(bytes, 8 * MIB);
+    }
+
+    #[test]
+    fn orphaned_direct_bindless_ref_without_live_pool_owner_unpins_for_eviction() {
+        let mut big_info = make_info();
+        big_info.width = 2048;
+        big_info.height = 2048;
+        let tex = make_used_texture(big_info, 16 * MIB, 0);
+        tex.create_default_host_texture();
+        tex.inc_direct_bindless_ref();
+        assert!(tex.is_direct_bindless_pinned());
+        assert!(!tex.has_live_pool_owner_in_family());
+
+        // Without any live pool owner in the family, a stale `direct_bindless_refs > 0`
+        // must NOT pin the texture against eviction under `SPILL` or `STANDARD`.
+        for policy in [
+            super::EvictionPolicy::STANDARD,
+            super::EvictionPolicy::SPILL,
+        ] {
+            let (selected, bytes) = super::select_coldest_with_policy(
+                [&tex].into_iter(),
+                u64::MAX,
+                1_000,
+                std::slice::from_ref(&SPILLING),
+                false,
+                policy,
+                |_| false,
+            );
+            assert_eq!(
+                selected.len(),
+                1,
+                "stale direct_bindless_refs without a live pool owner must allow eviction"
+            );
+            assert_eq!(bytes, 16 * MIB);
+        }
+
+        // Adding a live pool owner on a child view restores `has_live_pool_owner_in_family()`
+        // and re-pins the storage texture under `SPILL`.
+        let view = tex
+            .create_view(
+                big_info,
+                SizeInfo::new_linear((16 * MIB) as i32),
+                MultiRange::single(0x1000, 0x1000),
+                0,
+                0,
+            )
+            .expect("create view");
+        view.increment_pool_reference(0x2000, 3, 0x1000, std::sync::Weak::new());
+        assert!(tex.has_live_pool_owner_in_family());
+        let (pinned, _) = super::select_coldest_with_policy(
+            [&tex].into_iter(),
+            u64::MAX,
+            1_000,
+            std::slice::from_ref(&SPILLING),
+            false,
+            super::EvictionPolicy::SPILL,
+            |_| false,
+        );
+        assert!(
+            pinned.is_empty(),
+            "live child-view pool owner must keep storage texture direct-bindless pinned"
+        );
+
+        // Clearing the pool owner unpins it again; demoting to system memory drops
+        // `vram_accounting_size()` to 0 so VRAM eviction skips it.
+        view.clear_pool_owners_for(0x2000);
+        assert!(!tex.has_live_pool_owner_in_family());
+        let freed = tex.demote_to_system_memory(true, false);
+        assert_eq!(freed, 16 * MIB);
+        assert!(tex.is_in_system_memory());
+        assert_eq!(tex.vram_accounting_size(), 0);
+        let (demoted_sel, _) = super::select_coldest_with_policy(
+            [&tex].into_iter(),
+            u64::MAX,
+            1_000,
+            std::slice::from_ref(&SPILLING),
+            false,
+            super::EvictionPolicy::SPILL,
+            |_| false,
+        );
+        assert!(
+            demoted_sel.is_empty(),
+            "already-demoted system-RAM textures have 0 VRAM size and must not be evicted for VRAM"
+        );
     }
 }

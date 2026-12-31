@@ -318,6 +318,19 @@ impl Module {
             .type_struct(member_types.as_ref().iter().copied())
     }
 
+    /// `OpTypeStruct` with a guaranteed fresh, non-deduplicated result ID.
+    ///
+    /// Unlike [`Self::type_struct`], this never reuses an existing struct with
+    /// identical member types.  Use this for `Block`, `BufferBlock`, or
+    /// `gl_PerVertex` structs whose decorations (`Block`, `BuiltIn`,
+    /// `PassthroughNV`, `XfbBuffer`, `Offset`, etc.) must not collide or
+    /// duplicate across distinct interface blocks.
+    pub fn type_struct_unique(&mut self, member_types: impl AsRef<[Word]>) -> Word {
+        let id = self.builder.id();
+        self.builder
+            .type_struct_id(Some(id), member_types.as_ref().iter().copied())
+    }
+
     /// `OpTypePointer`
     pub fn type_pointer(
         &mut self,
@@ -2423,5 +2436,37 @@ impl Default for Module {
     /// Creates a module targeting SPIR-V 1.5.
     fn default() -> Self {
         Self::new(1, 5)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn type_struct_unique_allocates_distinct_ids_for_identical_members() {
+        let mut m = Module::new(1, 3);
+        let f32_ty = m.type_float(32);
+        let v4_ty = m.type_vector(f32_ty, 4);
+
+        let s1 = m.type_struct_unique([v4_ty, f32_ty]);
+        let s2 = m.type_struct_unique([v4_ty, f32_ty]);
+        assert_ne!(
+            s1, s2,
+            "type_struct_unique must allocate distinct IDs for identical member lists"
+        );
+
+        let words = m.generate_words();
+        let mut struct_ids = Vec::new();
+        let mut i = 5;
+        while i < words.len() {
+            let op = words[i] & 0xFFFF;
+            let len = (words[i] >> 16) as usize;
+            if op == spirv::Op::TypeStruct as u32 {
+                struct_ids.push(words[i + 1]);
+            }
+            i += len;
+        }
+        assert_eq!(struct_ids, vec![s1, s2]);
     }
 }

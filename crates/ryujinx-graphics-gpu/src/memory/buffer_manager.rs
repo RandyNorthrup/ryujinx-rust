@@ -1956,9 +1956,10 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
     }
 
     /// Implementation of [`Self::try_resolve_clean_with_flags`] accepting an
-    /// optional same-draw 8-entry [`DrawVolPageCache`] so sibling graphics
-    /// stages binding different offsets on the same 4 KiB volatile UBO pages
-    /// skip redundant `volatile_verified_ignoring_inline_span` atomic walks.
+    /// optional persistent 32-entry direct-mapped [`DrawVolPageCache`] so
+    /// consecutive draws and sibling graphics stages binding different offsets
+    /// on the same 4 KiB volatile UBO pages skip redundant
+    /// `volatile_verified_ignoring_inline_span` atomic walks.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn try_resolve_clean_with_vol_cache(
@@ -2102,6 +2103,10 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                 if !no_vdeps {
                     return Err(Self::P2_WHY_VDEPS);
                 }
+                // Classify granular ranges in one pass so clean UBOs skip
+                // `DrawVolPageCache` and `volatile_verified_ignoring_inline_span`,
+                // and volatile ranges skip a duplicate `is_range_volatile_only_fast`
+                // bitmap scan.
                 let is_granular = buf.is_granular();
                 let page_inline_clean = |b: &Buffer| -> bool {
                     if !is_granular {
@@ -2117,36 +2122,21 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                         & !CONTIGUOUS_PAGE_MASK;
                     !b.has_inline_dirty_overlapping(p_start, p_end.saturating_sub(p_start))
                 };
-                // Probe the persistent `(buf_uid, page_base, cur_cpu_gen, gfdg)`
-                // volatile page cache BEFORE `classify_granular_range_fast` and
-                // `volatile_verified_ignoring_inline_span` so consecutive draws
-                // in the same `cur_cpu_gen` skip all bitmap/page atomic walks.
-                let pre_cached_vol = single_vol_page.is_some_and(|page_base| {
-                    draw_vol_pages
-                        .as_deref()
-                        .and_then(|c| c.lookup(self.cached_buf_uid, page_base, cur_cpu_gen, gfdg))
-                        == Some(true)
-                });
-                let (granular_clean, non_gran_clean, gran_class, fast_clean) = if pre_cached_vol {
-                    (false, false, None, false)
+                let granular_clean = is_granular && buf.is_granular_bitmap_clean_fast();
+                let non_gran_clean = !is_granular && buf.is_non_granular_clean_fast();
+                let mut gran_class = None;
+                let fast_clean = if granular_clean
+                    || non_gran_clean
+                    || ((sync_covered || whole_buf_clean) && gfdg_same)
+                    || sync_sz == 0
+                {
+                    true
+                } else if is_granular {
+                    let cls = buf.classify_granular_range_fast(addr, sync_sz);
+                    gran_class = Some(cls);
+                    matches!(cls, RangeDirtyClass::Clean)
                 } else {
-                    let gc = is_granular && buf.is_granular_bitmap_clean_fast();
-                    let ngc = !is_granular && buf.is_non_granular_clean_fast();
-                    let mut cls_opt = None;
-                    let fc = if gc
-                        || ngc
-                        || ((sync_covered || whole_buf_clean) && gfdg_same)
-                        || sync_sz == 0
-                    {
-                        true
-                    } else if is_granular {
-                        let cls = buf.classify_granular_range_fast(addr, sync_sz);
-                        cls_opt = Some(cls);
-                        matches!(cls, RangeDirtyClass::Clean)
-                    } else {
-                        false
-                    };
-                    (gc, ngc, cls_opt, fc)
+                    false
                 };
                 if fast_clean && (granular_clean || non_gran_clean) && !buf.has_dirty() {
                     if !aligned && ryujinx_common::performance_counter::perf_prof::enabled() {
@@ -2193,9 +2183,19 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                 if !fast_clean && bound_kind == BOUND_KIND_UBO && cur_cpu_gen != 0 {
                     // Volatile-only UBO pages (granular or non-granular) already
                     // verified on `Buffer` for `cur_cpu_gen` cannot contain new
-                    // CPU writes across GPU-internal sequence advances.
-                    let (volatile_cpu_gen_verified, vol_span_all_volatile) = if pre_cached_vol {
-                        (true, true)
+                    // CPU writes across GPU-internal sequence advances. Probe
+                    // the persistent direct-mapped volatile page cache first so
+                    // consecutive draws and sibling stages on the same 4 KiB
+                    // page skip atomic walks.
+                    let cached_vol = single_vol_page.and_then(|page_base| {
+                        draw_vol_pages.as_deref().and_then(|c| {
+                            c.lookup(self.cached_buf_uid, page_base, cur_cpu_gen, gfdg)
+                        })
+                    });
+                    let (volatile_cpu_gen_verified, vol_span_all_volatile) = if let Some(all_vol) =
+                        cached_vol
+                    {
+                        (true, all_vol)
                     } else {
                         let res =
                             buf.volatile_verified_ignoring_inline_span(addr, sync_sz, cur_cpu_gen);
@@ -2449,45 +2449,40 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                 return Err(Self::P2_WHY_VDEPS);
             }
             let is_granular = buf.is_granular();
-            let buf_uid = buf.uid();
-            let pre_cached_vol = single_vol_page.is_some_and(|page_base| {
-                draw_vol_pages
-                    .as_deref()
-                    .and_then(|c| c.lookup(buf_uid, page_base, cur_cpu_gen, gfdg))
-                    == Some(true)
-            });
-            let (granular_clean, non_gran_clean, gran_class, fast_clean) = if pre_cached_vol {
-                (false, false, None, false)
+            let granular_clean = is_granular && buf.is_granular_bitmap_clean_fast();
+            let non_gran_clean = !is_granular && buf.is_non_granular_clean_fast();
+            let mut gran_class = None;
+            let fast_clean = if granular_clean || non_gran_clean || sync_sz == 0 {
+                true
+            } else if is_granular {
+                let cls = buf.classify_granular_range_fast(addr, sync_sz);
+                gran_class = Some(cls);
+                matches!(cls, RangeDirtyClass::Clean)
             } else {
-                let gc = is_granular && buf.is_granular_bitmap_clean_fast();
-                let ngc = !is_granular && buf.is_non_granular_clean_fast();
-                let mut cls_opt = None;
-                let fc = if gc || ngc || sync_sz == 0 {
-                    true
-                } else if is_granular {
-                    let cls = buf.classify_granular_range_fast(addr, sync_sz);
-                    cls_opt = Some(cls);
-                    matches!(cls, RangeDirtyClass::Clean)
-                } else {
-                    false
-                };
-                (gc, ngc, cls_opt, fc)
+                false
             };
             if !fast_clean && bound_kind == BOUND_KIND_UBO && cur_cpu_gen != 0 {
-                let (volatile_cpu_gen_verified, vol_span_all_volatile) = if pre_cached_vol {
-                    (true, true)
-                } else {
-                    let res =
-                        buf.volatile_verified_ignoring_inline_span(addr, sync_sz, cur_cpu_gen);
-                    if res.0 && res.1 {
-                        if let (Some(page_base), Some(cache)) =
-                            (single_vol_page, draw_vol_pages.as_deref_mut())
-                        {
-                            cache.insert(buf_uid, page_base, cur_cpu_gen, gfdg, true);
+                let buf_uid = buf.uid();
+                let cached_vol = single_vol_page.and_then(|page_base| {
+                    draw_vol_pages
+                        .as_deref()
+                        .and_then(|c| c.lookup(buf_uid, page_base, cur_cpu_gen, gfdg))
+                });
+                let (volatile_cpu_gen_verified, vol_span_all_volatile) =
+                    if let Some(all_vol) = cached_vol {
+                        (true, all_vol)
+                    } else {
+                        let res =
+                            buf.volatile_verified_ignoring_inline_span(addr, sync_sz, cur_cpu_gen);
+                        if res.0 && res.1 {
+                            if let (Some(page_base), Some(cache)) =
+                                (single_vol_page, draw_vol_pages.as_deref_mut())
+                            {
+                                cache.insert(buf_uid, page_base, cur_cpu_gen, gfdg, true);
+                            }
                         }
-                    }
-                    res
-                };
+                        res
+                    };
                 if volatile_cpu_gen_verified {
                     buf.mark_bound_kind(bound_kind);
                     let (did_inline_upload, inline_clean) =
@@ -2584,7 +2579,7 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                     buf.synchronize_volatile_ubo_exact_verified(addr, sync_sz, cur_cpu_gen);
                 if all_vol {
                     if let (Some(page_base), Some(cache)) = (single_vol_page, draw_vol_pages) {
-                        cache.insert(buf_uid, page_base, cur_cpu_gen, gfdg, true);
+                        cache.insert(buf.uid(), page_base, cur_cpu_gen, gfdg, true);
                     }
                 }
                 (u, !buf.has_dirty(), true, all_vol)
@@ -5256,32 +5251,50 @@ const CLEAN_IB_WAYS: usize = 16;
 /// Number of per-`(stage, slot)` MRU ways in [`BufferManager::gp_ubo_pools`].
 const GP_UBO_POOL_WAYS: usize = 4;
 
-/// Capacity of the persistent [`DrawVolPageCache`] ring on [`BufferManager`].
+/// Capacity of the persistent direct-mapped [`DrawVolPageCache`] on [`BufferManager`].
 const DRAW_VOL_PAGE_CACHE_LEN: usize = 32;
 
-/// 32-entry persistent ring cache of 4 KiB volatile UBO pages already verified
-/// for `(buf_uid, page_base, cur_cpu_gen, gfdg)` across consecutive draws on
-/// [`BufferManager`], skipping redundant `classify_granular_range_fast` and
-/// `volatile_verified_ignoring_inline_span` atomic walks whenever `cur_cpu_gen`
-/// and `gfdg` match.
+const _: () = assert!(DRAW_VOL_PAGE_CACHE_LEN == 32);
+
+/// Single direct-mapped slot in [`DrawVolPageCache`].
+#[derive(Clone, Copy)]
+struct DrawVolPageEntry {
+    buf_uid: u64,
+    page_base: u64,
+    gfdg: u64,
+    cpu_gen: u32,
+    all_volatile: bool,
+}
+
+impl DrawVolPageEntry {
+    const EMPTY: Self = Self {
+        buf_uid: 0,
+        page_base: 0,
+        gfdg: 0,
+        cpu_gen: 0,
+        all_volatile: false,
+    };
+}
+
+/// 32-entry persistent direct-mapped O(1) cache of 4 KiB volatile UBO pages
+/// already verified for `(buf_uid, page_base, cur_cpu_gen, gfdg)` across
+/// consecutive draws on [`BufferManager`], skipping redundant
+/// `volatile_verified_ignoring_inline_span` atomic walks whenever
+/// `cur_cpu_gen` and `gfdg` match.
 #[derive(Clone, Copy)]
 struct DrawVolPageCache {
-    /// `(buf_uid, page_base, gfdg)` entries valid at `cpu_gen`.
-    entries: [(u64, u64, u64); DRAW_VOL_PAGE_CACHE_LEN],
-    all_volatile: [bool; DRAW_VOL_PAGE_CACHE_LEN],
-    cpu_gen: u32,
-    len: usize,
-    next: usize,
+    entries: [DrawVolPageEntry; DRAW_VOL_PAGE_CACHE_LEN],
 }
 
 impl DrawVolPageCache {
     const EMPTY: Self = Self {
-        entries: [(0, 0, 0); DRAW_VOL_PAGE_CACHE_LEN],
-        all_volatile: [false; DRAW_VOL_PAGE_CACHE_LEN],
-        cpu_gen: 0,
-        len: 0,
-        next: 0,
+        entries: [DrawVolPageEntry::EMPTY; DRAW_VOL_PAGE_CACHE_LEN],
     };
+
+    #[inline]
+    const fn slot_index(buf_uid: u64, page_base: u64) -> usize {
+        ((buf_uid ^ (page_base >> 12)) as usize) & 31
+    }
 
     #[inline]
     const fn lookup(
@@ -5291,18 +5304,20 @@ impl DrawVolPageCache {
         cur_cpu_gen: u32,
         gfdg: u64,
     ) -> Option<bool> {
-        if buf_uid == 0 || cur_cpu_gen == 0 || self.cpu_gen != cur_cpu_gen {
+        if buf_uid == 0 || cur_cpu_gen == 0 {
             return None;
         }
-        let mut i = 0usize;
-        while i < self.len {
-            let (u, p, g) = self.entries[i];
-            if u == buf_uid && p == page_base && g == gfdg {
-                return Some(self.all_volatile[i]);
-            }
-            i += 1;
+        let slot = Self::slot_index(buf_uid, page_base);
+        let e = self.entries[slot];
+        if e.buf_uid == buf_uid
+            && e.page_base == page_base
+            && e.cpu_gen == cur_cpu_gen
+            && e.gfdg == gfdg
+        {
+            Some(e.all_volatile)
+        } else {
+            None
         }
-        None
     }
 
     #[inline]
@@ -5317,36 +5332,24 @@ impl DrawVolPageCache {
         if buf_uid == 0 || cur_cpu_gen == 0 {
             return;
         }
-        if self.cpu_gen != cur_cpu_gen {
-            self.cpu_gen = cur_cpu_gen;
-            self.len = 0;
-            self.next = 0;
-        }
-        let mut i = 0usize;
-        while i < self.len {
-            let (u, p, g) = self.entries[i];
-            if u == buf_uid && p == page_base {
-                if g == gfdg {
-                    self.all_volatile[i] |= all_vol;
-                } else {
-                    self.entries[i] = (buf_uid, page_base, gfdg);
-                    self.all_volatile[i] = all_vol;
-                }
-                return;
-            }
-            i += 1;
-        }
-        let idx = if self.len < DRAW_VOL_PAGE_CACHE_LEN {
-            let slot = self.len;
-            self.len += 1;
-            slot
+        let slot = Self::slot_index(buf_uid, page_base);
+        let prev = self.entries[slot];
+        let merged_all_vol = if prev.buf_uid == buf_uid
+            && prev.page_base == page_base
+            && prev.cpu_gen == cur_cpu_gen
+            && prev.gfdg == gfdg
+        {
+            prev.all_volatile | all_vol
         } else {
-            let slot = self.next;
-            self.next = (slot + 1) & (DRAW_VOL_PAGE_CACHE_LEN - 1);
-            slot
+            all_vol
         };
-        self.entries[idx] = (buf_uid, page_base, gfdg);
-        self.all_volatile[idx] = all_vol;
+        self.entries[slot] = DrawVolPageEntry {
+            buf_uid,
+            page_base,
+            gfdg,
+            cpu_gen: cur_cpu_gen,
+            all_volatile: merged_all_vol,
+        };
     }
 }
 
@@ -8312,8 +8315,8 @@ pub struct BufferManager {
     last_synced_cpu_gen: u32,
     /// Compact `guest_cpu_write_gen` tag last synchronized for compute UBOs.
     last_cp_ubo_cpu_gen: u32,
-    /// Persistent 32-entry cross-draw ring cache of verified 4 KiB volatile UBO
-    /// pages keyed by `(buf_uid, page_base, cur_cpu_gen, gfdg)`.
+    /// Persistent 32-entry direct-mapped O(1) cross-draw cache of verified
+    /// 4 KiB volatile UBO pages keyed by `(buf_uid, page_base, cur_cpu_gen, gfdg)`.
     draw_vol_pages: DrawVolPageCache,
     /// Per-channel IB / VB / lazy-UBO hit-rate counters (`RYUJINX_DIAG_STATS=1`).
     diag_ib_vb: IbVbUboDiag,
@@ -28388,7 +28391,7 @@ mod tests {
     }
 
     #[test]
-    fn draw_vol_page_cache_persists_32_pages_and_invalidates_on_cpu_gen_or_gfdg() {
+    fn draw_vol_page_cache_direct_mapped_32_slots_and_auto_invalidation() {
         let mut cache = DrawVolPageCache::EMPTY;
         for i in 0u64..DRAW_VOL_PAGE_CACHE_LEN as u64 {
             cache.insert(1, 0x1000 + i * 0x1000, 7, 10, (i & 1) == 0);
@@ -28398,11 +28401,12 @@ mod tests {
                 cache.lookup(1, 0x1000 + i * 0x1000, 7, 10),
                 Some((i & 1) == 0)
             );
-            // Mismatched `gfdg` or `cur_cpu_gen` automatically misses.
+            // Mismatched `gfdg` or `cur_cpu_gen` automatically misses in O(1).
             assert_eq!(cache.lookup(1, 0x1000 + i * 0x1000, 7, 11), None);
             assert_eq!(cache.lookup(1, 0x1000 + i * 0x1000, 8, 10), None);
         }
-        // Inserting a 33rd distinct page evicts only slot 0 (FIFO).
+        // Inserting a 33rd consecutive page collides only with its direct-mapped
+        // slot (`0x1000`, since `(1 ^ 33) & 31 == (1 ^ 1) & 31 == 0`).
         let extra = 0x1000 + (DRAW_VOL_PAGE_CACHE_LEN as u64) * 0x1000;
         cache.insert(1, extra, 7, 10, true);
         assert_eq!(cache.lookup(1, 0x1000, 7, 10), None);
@@ -28413,16 +28417,25 @@ mod tests {
                 Some((i & 1) == 0)
             );
         }
-        // Updating an existing `(buf_uid, page_base)` with a newer `gfdg` updates
-        // in place without evicting other entries.
-        cache.insert(1, 0x2000, 7, 11, true);
+        // Updating an existing `(buf_uid, page_base)` with a newer `gfdg` overwrites
+        // its direct-mapped slot in place without evicting other entries.
+        cache.insert(1, 0x2000, 7, 11, false);
         assert_eq!(cache.lookup(1, 0x2000, 7, 10), None);
+        assert_eq!(cache.lookup(1, 0x2000, 7, 11), Some(false));
+        // Re-inserting the same key ORs `all_volatile` in place.
+        cache.insert(1, 0x2000, 7, 11, true);
         assert_eq!(cache.lookup(1, 0x2000, 7, 11), Some(true));
         assert_eq!(cache.lookup(1, extra, 7, 10), Some(true));
-        // Inserting under a new `cur_cpu_gen` resets the ring cleanly in O(1).
+        // Inserting under a new `cur_cpu_gen` updates that slot in O(1); other
+        // slots stamped at older `cur_cpu_gen` auto-miss when queried at `8`.
         cache.insert(1, 0x1000, 8, 10, true);
         assert_eq!(cache.lookup(1, extra, 7, 10), None);
         assert_eq!(cache.lookup(1, 0x1000, 8, 10), Some(true));
+        assert_eq!(cache.lookup(1, 0x2000, 8, 11), None);
+        // Different `buf_uid` on the same `page_base` hashes to a distinct slot.
+        cache.insert(2, 0x1000, 8, 10, true);
+        assert_eq!(cache.lookup(1, 0x1000, 8, 10), Some(true));
+        assert_eq!(cache.lookup(2, 0x1000, 8, 10), Some(true));
     }
 
     #[test]

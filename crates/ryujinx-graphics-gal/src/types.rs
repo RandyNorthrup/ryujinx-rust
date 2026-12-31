@@ -502,6 +502,10 @@ pub struct TextureHostCaps {
     pub force_storage_usage: bool,
     /// Its views can have any format with texels of the same size.
     pub force_unrestricted_mutable: bool,
+    /// Prefer allocating the backing image in GPU-accessible system memory
+    /// rather than `DEVICE_LOCAL` VRAM (used for in-place demotion of cold
+    /// textures).
+    pub prefer_system_memory: bool,
 }
 
 impl TextureCreateInfo {
@@ -776,6 +780,9 @@ pub struct Capabilities {
     pub supports_5bit_component_format: bool,
     pub supports_sparse_buffer: bool,
     pub supports_sparse_image_2d: bool,
+    /// Whether the backend can allocate `OPTIMAL` textures in GPU-accessible
+    /// non-`DEVICE_LOCAL` system memory (e.g. discrete NVIDIA/AMD GPUs).
+    pub supports_system_memory_textures: bool,
 
     // Feature support
     pub supports_blend_equation_advanced: bool,

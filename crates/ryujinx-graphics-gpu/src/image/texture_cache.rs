@@ -55,9 +55,20 @@ static SAMPLER_RESOLVE_NEW: AtomicU64 = AtomicU64::new(0);
 /// Evictions and evicted bytes by [`EvictionCause`].
 static EVICTIONS: [(AtomicU64, AtomicU64); 5] =
     [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 5];
+/// Layer-2 in-place system-RAM demotions `(count, freed_vram_bytes)`.
+static DEMOTED_SYSRAM: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
 
 /// Textures that were loaded again soon after they were evicted.
 static RELOADS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns and resets `(count, freed_vram_bytes)` for Layer-2 in-place
+/// system-RAM demotions (`[diag-tp-why]` / `[diag-tex]`).
+pub(crate) fn take_demoted_sysram_stats() -> (u64, u64) {
+    (
+        DEMOTED_SYSRAM.0.swap(0, AtomicOrdering::Relaxed),
+        DEMOTED_SYSRAM.1.swap(0, AtomicOrdering::Relaxed),
+    )
+}
 
 /// Returns and resets the number of textures that were evicted by mistake, judging by
 /// how soon they were loaded again.
@@ -209,6 +220,46 @@ const SMALL_MAX_REUSABLE_VRAM_MIB: u64 = 128;
 /// textures over their own budget are evicted. That is before the headroom is used up, as
 /// there would be nothing left for them to do otherwise.
 const SMALL_SAMPLER_TRIGGER_PCT: u64 = 75;
+
+/// Minimum VRAM size of a `direct_bindless_pinned` texture eligible for Layer-2
+/// in-place system-RAM demotion.
+const DEMOTE_MIN_BYTES: u64 = 256 * 1024;
+/// Idle frames before a superseded `direct_bindless_pinned` texture is
+/// zero-copy demoted in-place to system RAM.
+const DEMOTE_SUPERSEDED_IDLE_FRAMES: u64 = 16;
+/// Idle frames before a cold non-sampler or depth/float RT `db=1` texture is
+/// demoted in-place to system RAM under `Headroom`, `Severe`, and `Spill`.
+const DEMOTE_RT_IDLE_HEADROOM: u64 = 180;
+const DEMOTE_RT_IDLE_SEVERE: u64 = 90;
+const DEMOTE_RT_IDLE_SPILL: u64 = 60;
+/// Idle frames before a cold sampled/ASTC `db=1` texture is demoted in-place
+/// to system RAM under `Headroom`, `Severe`, and `Spill`.
+const DEMOTE_SAMPLED_IDLE_HEADROOM: u64 = 360;
+const DEMOTE_SAMPLED_IDLE_SEVERE: u64 = 240;
+const DEMOTE_SAMPLED_IDLE_SPILL: u64 = 180;
+/// Maximum `db=1` textures demoted in one trim pass.
+const DEMOTE_MAX_COUNT_PER_TRIM: usize = 64;
+/// Maximum `DEVICE_LOCAL` VRAM bytes demoted in one trim pass.
+const DEMOTE_MAX_BYTES_PER_TRIM: u64 = 256 * 1024 * 1024;
+
+/// Whether `format` is a depth/stencil or floating-point render-target format
+/// (prioritized ahead of sampled/ASTC textures for Layer-2 system-RAM demotion).
+const fn is_depth_or_float_rt_format(format: Format) -> bool {
+    format.is_depth_or_stencil()
+        || matches!(
+            format,
+            Format::R16Float
+                | Format::R32Float
+                | Format::R16G16Float
+                | Format::R32G32Float
+                | Format::R16G16B16Float
+                | Format::R32G32B32Float
+                | Format::R16G16B16A16Float
+                | Format::R32G32B32A32Float
+                | Format::R11G11B10Float
+                | Format::R9G9B9E5Float
+        )
+}
 
 /// Idle times required by VRAM pressure. ASTC textures get far longer because loading
 /// them again means decoding them on the CPU.
@@ -1284,7 +1335,121 @@ impl<R: Renderer> TextureCache<R> {
         );
         EvictionStep::Scan.finish(start);
         self.evict_selected(&cold, cur_frame, cause);
-        freed.saturating_add(bytes)
+        freed = freed.saturating_add(bytes);
+        if freed < wanted
+            && matches!(
+                cause,
+                EvictionCause::Headroom | EvictionCause::Severe | EvictionCause::Spill
+            )
+            && self.context.capabilities().supports_system_memory_textures
+        {
+            freed = freed.saturating_add(self.demote_cold_direct_bindless(
+                wanted - freed,
+                cur_frame,
+                cause,
+            ));
+        }
+        freed
+    }
+
+    /// Layer-2 in-place VRAM pressure relief: migrates cold `direct_bindless_pinned`
+    /// textures from `DEVICE_LOCAL` VRAM into GPU-accessible system memory without
+    /// disposing them or removing them from `TexturePool` slots (zero
+    /// `scan_populated_direct_ref_presynced` reload storm).
+    fn demote_cold_direct_bindless(
+        &mut self,
+        wanted: u64,
+        cur_frame: u64,
+        cause: EvictionCause,
+    ) -> u64 {
+        if wanted == 0 || !self.context.capabilities().supports_system_memory_textures {
+            return 0;
+        }
+        let (rt_min_age, sampled_min_age) = match cause {
+            EvictionCause::Headroom => (DEMOTE_RT_IDLE_HEADROOM, DEMOTE_SAMPLED_IDLE_HEADROOM),
+            EvictionCause::Severe => (DEMOTE_RT_IDLE_SEVERE, DEMOTE_SAMPLED_IDLE_SEVERE),
+            EvictionCause::Spill => (DEMOTE_RT_IDLE_SPILL, DEMOTE_SAMPLED_IDLE_SPILL),
+            EvictionCause::SamplerBudget | EvictionCause::Reclaim => return 0,
+        };
+        self.adopt_orphans();
+        self.purge_untracked_entries();
+        let pooled: Vec<_> = self
+            .sampler_lru
+            .iter()
+            .filter_map(|(weak, _)| weak.upgrade())
+            .collect();
+
+        // Priority tier: superseded first (0), then RTs (1), non-ASTC sampled (2), ASTC (3).
+        let mut candidates: Vec<((u8, std::cmp::Reverse<u64>), bool, u64, Arc<Texture<R>>)> =
+            Vec::new();
+        for tex in self.cache.iter().chain(&pooled) {
+            if tex.is_view()
+                || tex.is_disposed()
+                || tex.is_buffer_texture()
+                || tex.is_sparse_virtual()
+                || tex.is_actively_bound()
+                || tex.is_in_system_memory()
+                || !tex.is_direct_bindless_pinned()
+            {
+                continue;
+            }
+            let vram_bytes = tex.vram_accounting_size();
+            if vram_bytes < DEMOTE_MIN_BYTES {
+                continue;
+            }
+            let age = cur_frame.saturating_sub(tex.last_used_frame());
+            let is_superseded = self.is_superseded_by_newer_texture(tex);
+            let is_rt = !tex.is_sampler_owned()
+                || is_depth_or_float_rt_format(tex.info().format_info.format);
+            let min_age = if is_superseded {
+                DEMOTE_SUPERSEDED_IDLE_FRAMES
+            } else if is_rt {
+                rt_min_age
+            } else {
+                sampled_min_age
+            };
+            if age < min_age {
+                continue;
+            }
+            let tier = if is_superseded {
+                0
+            } else if is_rt {
+                1
+            } else if !tex.is_astc() {
+                2
+            } else {
+                3
+            };
+            let score = vram_bytes.saturating_mul(age);
+            candidates.push((
+                (tier, std::cmp::Reverse(score)),
+                is_superseded,
+                vram_bytes,
+                Arc::clone(tex),
+            ));
+        }
+        candidates.sort_unstable_by_key(|&(order, _, _, _)| order);
+
+        let mut demoted_bytes = 0u64;
+        let mut demoted_count = 0usize;
+        for (_, is_superseded, vram_bytes, tex) in candidates {
+            if demoted_bytes >= wanted || demoted_count >= DEMOTE_MAX_COUNT_PER_TRIM {
+                break;
+            }
+            if demoted_count > 0
+                && demoted_bytes.saturating_add(vram_bytes) > DEMOTE_MAX_BYTES_PER_TRIM
+            {
+                continue;
+            }
+            let freed = tex.demote_to_system_memory(is_superseded, is_superseded);
+            if freed > 0 {
+                demoted_bytes = demoted_bytes.saturating_add(freed);
+                demoted_count += 1;
+                DEMOTED_SYSRAM.0.fetch_add(1, AtomicOrdering::Relaxed);
+                DEMOTED_SYSRAM.1.fetch_add(freed, AtomicOrdering::Relaxed);
+            }
+        }
+        demoted_bytes
     }
 
     /// Returns `true` iff every mapped physical sub-range of `range` is covered
@@ -2416,8 +2581,10 @@ impl<R: Renderer> TextureCache<R> {
         let mut total_cnt = 0usize;
         let mut sparse_cnt = 0usize;
         let mut direct_bindless_cnt = 0usize;
+        let mut sysram_cnt = 0usize;
         let mut total_guest = 0u64;
         let mut total_host = 0u64;
+        let mut total_sysram = 0u64;
         let mut by_fmt: std::collections::HashMap<String, (usize, u64)> =
             std::collections::HashMap::new();
         let mut largest: Vec<(u64, String)> = Vec::new();
@@ -2439,6 +2606,10 @@ impl<R: Renderer> TextureCache<R> {
             }
             if tex.is_direct_bindless_pinned() {
                 direct_bindless_cnt += 1;
+            }
+            if tex.is_in_system_memory() {
+                sysram_cnt += 1;
+                total_sysram = total_sysram.saturating_add(host_bytes);
             }
             let info = tex.info();
             let fmt_key = format!("{:?}", info.format_info.format);
@@ -2481,10 +2652,14 @@ impl<R: Renderer> TextureCache<R> {
             .collect();
         largest.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
         let top_str: Vec<String> = largest.into_iter().take(12).map(|(_, s)| s).collect();
+        let (demote_cnt, demote_bytes) = take_demoted_sysram_stats();
         eprintln!(
-            "[diag-tex] live={total_cnt} (sparse={sparse_cnt} db={direct_bindless_cnt}) guest={}MiB host={}MiB | auto_del={}/{}MiB | samp_lru={}({}MiB/{}MiB) | fmts=[{}] | top=[{}]",
+            "[diag-tex] live={total_cnt} (sparse={sparse_cnt} db={direct_bindless_cnt} sysram={sysram_cnt}/{}MiB) guest={}MiB host={}MiB sysram={}MiB demote={demote_cnt}({}MiB) | auto_del={}/{}MiB | samp_lru={}({}MiB/{}MiB) | fmts=[{}] | top=[{}]",
+            total_sysram / (1024 * 1024),
             total_guest / (1024 * 1024),
             total_host / (1024 * 1024),
+            total_sysram / (1024 * 1024),
+            demote_bytes / (1024 * 1024),
             self.cache.total_size() / (1024 * 1024),
             self.cache.max_cache_memory_usage() / (1024 * 1024),
             self.sampler_lru.len(),
@@ -2881,6 +3056,7 @@ impl<R: Renderer> TextureCache<R> {
         let init_caps = TextureHostCaps {
             force_storage_usage: for_storage,
             force_unrestricted_mutable: false,
+            prefer_system_memory: false,
         };
         let discard = flags.contains(TextureSearchFlags::DISCARD_DATA);
         let is_direct_bindless = flags.contains(TextureSearchFlags::FOR_DIRECT_BINDLESS);
@@ -7461,11 +7637,13 @@ mod tests {
         let mut h = PressureHarness::new(3294, 3294, 128 * MIB);
 
         let bindless_clean = h.insert_pooled(0x1000, 16);
+        bindless_clean.increment_pool_reference(0x9000, 1, 0x1000, std::sync::Weak::new());
         bindless_clean.inc_direct_bindless_ref();
         bindless_clean.touch_used_frame(0);
 
         let bindless_mod = h.make_rgba8(0x2000, 16);
         bindless_mod.signal_modified();
+        bindless_mod.increment_pool_reference(0x9000, 2, 0x2000, std::sync::Weak::new());
         bindless_mod.inc_direct_bindless_ref();
         bindless_mod.touch_used_frame(0);
         h.cache.track_pooled(&bindless_mod);
@@ -7534,5 +7712,324 @@ mod tests {
         assert_eq!(bindless_mod.invalidated_sequence(), 0);
         assert!(!bindless_clean.is_disposed());
         assert!(!bindless_mod.is_disposed());
+    }
+
+    struct SysramMockRenderer {
+        inner: crate::gpu_context::tests::MockRenderer,
+    }
+
+    impl ryujinx_graphics_gal::BackendRenderer for SysramMockRenderer {
+        type Pipeline =
+            <crate::gpu_context::tests::MockRenderer as ryujinx_graphics_gal::BackendRenderer>::Pipeline;
+        type Window =
+            <crate::gpu_context::tests::MockRenderer as ryujinx_graphics_gal::BackendRenderer>::Window;
+        type Texture =
+            <crate::gpu_context::tests::MockRenderer as ryujinx_graphics_gal::BackendRenderer>::Texture;
+        type Program =
+            <crate::gpu_context::tests::MockRenderer as ryujinx_graphics_gal::BackendRenderer>::Program;
+        type Sampler =
+            <crate::gpu_context::tests::MockRenderer as ryujinx_graphics_gal::BackendRenderer>::Sampler;
+        type CounterEvent =
+            <crate::gpu_context::tests::MockRenderer as ryujinx_graphics_gal::BackendRenderer>::CounterEvent;
+        type ImageArray =
+            <crate::gpu_context::tests::MockRenderer as ryujinx_graphics_gal::BackendRenderer>::ImageArray;
+        type TextureArray =
+            <crate::gpu_context::tests::MockRenderer as ryujinx_graphics_gal::BackendRenderer>::TextureArray;
+        type InterruptAction =
+            <crate::gpu_context::tests::MockRenderer as ryujinx_graphics_gal::BackendRenderer>::InterruptAction;
+
+        fn prefer_threading(&self) -> bool {
+            self.inner.prefer_threading()
+        }
+        fn pipeline(&self) -> &Self::Pipeline {
+            self.inner.pipeline()
+        }
+        fn window(&self) -> &Self::Window {
+            self.inner.window()
+        }
+        fn program_count(&self) -> u32 {
+            self.inner.program_count()
+        }
+        fn initialize(&mut self, log_level: ryujinx_graphics_gal::GraphicsDebugLevel) {
+            self.inner.initialize(log_level);
+        }
+        fn background_context_action(
+            &self,
+            action: Box<dyn FnOnce() + Send>,
+            always_background: bool,
+        ) {
+            self.inner
+                .background_context_action(action, always_background);
+        }
+        fn create_buffer(
+            &self,
+            size: i32,
+            access: ryujinx_graphics_gal::BufferAccess,
+        ) -> ryujinx_graphics_gal::BufferHandle {
+            self.inner.create_buffer(size, access)
+        }
+        fn create_buffer_from_host(
+            &self,
+            pointer: *const u8,
+            size: i32,
+        ) -> ryujinx_graphics_gal::BufferHandle {
+            self.inner.create_buffer_from_host(pointer, size)
+        }
+        fn create_buffer_sparse(
+            &self,
+            storage_buffers: &[ryujinx_graphics_gal::BufferRange],
+        ) -> ryujinx_graphics_gal::BufferHandle {
+            self.inner.create_buffer_sparse(storage_buffers)
+        }
+        fn create_image_array(&self, size: i32, is_buffer: bool) -> Self::ImageArray {
+            self.inner.create_image_array(size, is_buffer)
+        }
+        fn create_program(
+            &self,
+            shaders: &[ryujinx_graphics_gal::ShaderSource],
+            info: ryujinx_graphics_gal::ShaderInfo,
+        ) -> Self::Program {
+            self.inner.create_program(shaders, info)
+        }
+        fn create_sampler(&self, info: ryujinx_graphics_gal::SamplerCreateInfo) -> Self::Sampler {
+            self.inner.create_sampler(info)
+        }
+        fn create_texture(&self, info: ryujinx_graphics_gal::TextureCreateInfo) -> Self::Texture {
+            self.inner.create_texture(info)
+        }
+        fn create_texture_with_caps(
+            &self,
+            info: ryujinx_graphics_gal::TextureCreateInfo,
+            is_sampled: bool,
+            caps: ryujinx_graphics_gal::TextureHostCaps,
+        ) -> Self::Texture {
+            self.inner.create_texture_with_caps(info, is_sampled, caps)
+        }
+        fn create_texture_array(&self, size: i32, is_buffer: bool) -> Self::TextureArray {
+            self.inner.create_texture_array(size, is_buffer)
+        }
+        fn prepare_host_mapping(&self, address: usize, size: u64) -> bool {
+            self.inner.prepare_host_mapping(address, size)
+        }
+        fn create_sync(&self, id: u64, strict: bool) {
+            self.inner.create_sync(id, strict);
+        }
+        fn delete_buffer(&self, buffer: ryujinx_graphics_gal::BufferHandle) {
+            self.inner.delete_buffer(buffer);
+        }
+        fn get_buffer_data(
+            &self,
+            buffer: ryujinx_graphics_gal::BufferHandle,
+            offset: i32,
+            size: i32,
+        ) -> Vec<u8> {
+            self.inner.get_buffer_data(buffer, offset, size)
+        }
+        fn get_capabilities(&self) -> ryujinx_graphics_gal::Capabilities {
+            ryujinx_graphics_gal::Capabilities {
+                supports_system_memory_textures: true,
+                ..self.inner.get_capabilities()
+            }
+        }
+        fn get_current_sync(&self) -> u64 {
+            self.inner.get_current_sync()
+        }
+        fn get_hardware_info(&self) -> ryujinx_graphics_gal::HardwareInfo {
+            self.inner.get_hardware_info()
+        }
+        fn load_program_binary(
+            &self,
+            program_binary: &[u8],
+            has_fragment_shader: bool,
+            info: ryujinx_graphics_gal::ShaderInfo,
+        ) -> Self::Program {
+            self.inner
+                .load_program_binary(program_binary, has_fragment_shader, info)
+        }
+        fn set_buffer_data(
+            &self,
+            buffer: ryujinx_graphics_gal::BufferHandle,
+            offset: i32,
+            data: &[u8],
+        ) {
+            self.inner.set_buffer_data(buffer, offset, data);
+        }
+        fn update_counters(&self) {
+            self.inner.update_counters();
+        }
+        fn pre_frame(&self) {
+            self.inner.pre_frame();
+        }
+        fn report_counter(
+            &self,
+            counter_type: ryujinx_graphics_gal::CounterType,
+            divisor: f32,
+            host_reserved: bool,
+        ) -> Self::CounterEvent {
+            self.inner
+                .report_counter(counter_type, divisor, host_reserved)
+        }
+        fn reset_counter(&self, counter_type: ryujinx_graphics_gal::CounterType) {
+            self.inner.reset_counter(counter_type);
+        }
+        fn wait_sync(&self, id: u64) {
+            self.inner.wait_sync(id);
+        }
+        fn set_interrupt_action(&self, action: Box<Self::InterruptAction>) {
+            self.inner.set_interrupt_action(action);
+        }
+        fn screenshot(&self) -> Option<ryujinx_graphics_gal::ScreenCaptureImageInfo> {
+            self.inner.screenshot()
+        }
+    }
+
+    #[test]
+    fn demote_cold_direct_bindless_moves_superseded_and_cold_rts_in_place_and_promotes_back() {
+        use ryujinx_graphics_gal::Texture as GalTexture;
+        const MIB: u64 = 1024 * 1024;
+
+        let renderer = SysramMockRenderer {
+            inner: crate::gpu_context::tests::MockRenderer::new(),
+        };
+        let ctx = Arc::new(crate::gpu_context::GpuContext::new(
+            renderer,
+            crate::graphics_config::GraphicsConfig::default(),
+            ryujinx_common::configuration::DirtyHacks::default(),
+        ));
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x10_0000));
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+
+        let make_rt = |cache: &mut TextureCache<SysramMockRenderer>,
+                       address: u64,
+                       fmt: FormatInfo,
+                       scale_mode: TextureScaleMode| {
+            let width = 1024;
+            let height = 256;
+            let size_bytes =
+                u64::try_from(width * height * i32::from(fmt.bytes_per_pixel)).unwrap();
+            let mut tex_info = info(width, height, 1, Target::Texture2D, fmt);
+            tex_info.gpu_address = address;
+            let tex = Texture::new(
+                Arc::clone(&ctx),
+                Arc::clone(&pm),
+                tex_info,
+                SizeInfo::new_linear(size_bytes as i32),
+                MultiRange::single(address, 0x1000),
+                scale_mode,
+            );
+            tex.create_default_host_texture();
+            tex.initialize_group(false, false);
+            cache.add_to_index(&tex);
+            tex
+        };
+
+        // 1. Superseded scaled `db=1` RGBA16F RT (1 MiB at 1x -> 4 MiB at 2x).
+        let rgba16f = FormatInfo::new(Format::R16G16B16A16Float, 1, 1, 8, 4);
+        let superseded_rt = make_rt(&mut cache, 0x1000, rgba16f, TextureScaleMode::Eligible);
+        superseded_rt.set_scale(2.0);
+        assert_eq!(superseded_rt.scale_factor(), 2.0);
+        assert_eq!(superseded_rt.vram_accounting_size(), 8 * MIB);
+        superseded_rt.with_host_texture(|h| h.unwrap().set_data(vec![0xAA; 64]));
+        superseded_rt.signal_modified();
+        superseded_rt.increment_pool_reference(0x8000, 1, 0x1000, std::sync::Weak::new());
+        superseded_rt.inc_direct_bindless_ref();
+        superseded_rt.touch_used_frame(0);
+        cache.track_pooled(&superseded_rt);
+
+        let newer_at_1000 = make_rt(&mut cache, 0x1000, rgba16f, TextureScaleMode::Undesired);
+        newer_at_1000.signal_modified();
+        cache.lift(&newer_at_1000);
+
+        // 2. Cold live `db=1` D32Float RT (1 MiB) with sentinel pixel payload.
+        let d32f = FormatInfo::new(Format::D32Float, 1, 1, 4, 1);
+        let cold_depth_rt = make_rt(&mut cache, 0x3000, d32f, TextureScaleMode::Undesired);
+        let payload = vec![0x5A_u8; 128];
+        cold_depth_rt.with_host_texture(|h| h.unwrap().set_data(payload.clone()));
+        cold_depth_rt.signal_modified();
+        cold_depth_rt.increment_pool_reference(0x8000, 2, 0x3000, std::sync::Weak::new());
+        cold_depth_rt.inc_direct_bindless_ref();
+        cold_depth_rt.touch_used_frame(0);
+        cache.track_pooled(&cold_depth_rt);
+        assert_eq!(cold_depth_rt.vram_accounting_size(), MIB);
+
+        // At frame 15 (< 16), neither texture qualifies for demotion.
+        newer_at_1000.touch_used_frame(15);
+        let freed_15 = cache.trim_cold_textures(
+            u64::MAX,
+            15,
+            &[super::SPILL_PRESSURE_LIMITS],
+            EvictionCause::Spill,
+            false,
+        );
+        assert_eq!(freed_15, 0);
+        assert!(!superseded_rt.is_in_system_memory());
+        assert!(!cold_depth_rt.is_in_system_memory());
+
+        // At frame 16, ONLY `superseded_rt` demotes (zero-copy, downscaled to 1x),
+        // without disposing or removing from pools; `cold_depth_rt` waits until 60.
+        newer_at_1000.touch_used_frame(16);
+        let freed_16 = cache.trim_cold_textures(
+            u64::MAX,
+            16,
+            &[super::SPILL_PRESSURE_LIMITS],
+            EvictionCause::Spill,
+            false,
+        );
+        assert_eq!(freed_16, 8 * MIB);
+        assert!(superseded_rt.is_in_system_memory());
+        assert_eq!(superseded_rt.vram_accounting_size(), 0);
+        assert!(!superseded_rt.is_disposed());
+        assert!(superseded_rt.has_live_pool_owner_in_family());
+        assert_eq!(superseded_rt.scale_factor(), 1.0);
+        assert_eq!(superseded_rt.scale_mode(), TextureScaleMode::Eligible);
+        // Zero-copy check: dead data was NOT copied into the replacement image.
+        superseded_rt.with_host_texture(|h| assert_eq!(h.unwrap().get_data(), Vec::<u8>::new()));
+        assert!(!cold_depth_rt.is_in_system_memory());
+
+        // At frame 59 (< 60), `cold_depth_rt` still stays in VRAM (and `superseded_rt`
+        // is already in system memory so it is not demoted again).
+        newer_at_1000.touch_used_frame(59);
+        let freed_59 = cache.trim_cold_textures(
+            u64::MAX,
+            59,
+            &[super::SPILL_PRESSURE_LIMITS],
+            EvictionCause::Spill,
+            false,
+        );
+        assert_eq!(freed_59, 0);
+        assert!(!cold_depth_rt.is_in_system_memory());
+
+        // At frame 60, `cold_depth_rt` demotes in-place to system memory WITH
+        // GPU-to-GPU copy preserving its exact contents, without disposal or pool removal.
+        newer_at_1000.touch_used_frame(60);
+        let freed_60 = cache.trim_cold_textures(
+            u64::MAX,
+            60,
+            &[super::SPILL_PRESSURE_LIMITS],
+            EvictionCause::Spill,
+            false,
+        );
+        assert_eq!(freed_60, MIB);
+        assert!(cold_depth_rt.is_in_system_memory());
+        assert_eq!(cold_depth_rt.vram_accounting_size(), 0);
+        assert!(!cold_depth_rt.is_disposed());
+        assert!(cold_depth_rt.has_live_pool_owner_in_family());
+        cold_depth_rt.with_host_texture(|h| assert_eq!(h.unwrap().get_data(), payload));
+
+        // Promoting back via `ensure_vram_resident(false)` restores DEVICE_LOCAL
+        // VRAM residency and preserves contents; subsequent calls are lock-free no-ops.
+        assert!(cold_depth_rt.ensure_vram_resident(false));
+        assert!(!cold_depth_rt.is_in_system_memory());
+        assert_eq!(cold_depth_rt.vram_accounting_size(), MIB);
+        cold_depth_rt.with_host_texture(|h| assert_eq!(h.unwrap().get_data(), payload));
+        assert!(!cold_depth_rt.ensure_vram_resident(false));
+
+        // Re-binding a demoted RT through `TextureManager` promotes it back to VRAM.
+        let mut mgr = crate::image::texture_manager::TextureManager::<SysramMockRenderer>::new();
+        assert!(superseded_rt.is_in_system_memory());
+        let _ = mgr.set_render_target_color(0, Some(Arc::clone(&superseded_rt)), 1.0);
+        assert!(!superseded_rt.is_in_system_memory());
+        assert_eq!(superseded_rt.vram_accounting_size(), 2 * MIB);
     }
 }
