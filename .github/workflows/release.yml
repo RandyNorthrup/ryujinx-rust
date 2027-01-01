@@ -40,13 +40,14 @@ jobs:
           cargo build --release --locked -p ryujinx-shader-tools --bin switchemu-shader-tools
       - name: Package release archive (with desktop icons) & SPDX 2.3 SBOM
         run: |
-          mkdir -p dist stage/share/applications stage/share/mime/packages
+          mkdir -p dist stage/share/applications stage/share/mime/packages stage/share/icons
           cp target/release/switchemu target/release/switchemu-shader-tools LICENSE stage/
           cp assets/packaging/linux/install-desktop.sh stage/
           chmod +x stage/install-desktop.sh
           cp assets/packaging/linux/SwitchEmu.desktop stage/share/applications/
           cp assets/packaging/linux/mime/SwitchEmu.xml stage/share/mime/packages/
-          cp -r assets/icons/hicolor stage/share/icons/
+          cp -r assets/icons/hicolor stage/share/icons/hicolor
+          test -f stage/share/icons/hicolor/256x256/apps/SwitchEmu.png
           tar -czf dist/switchemu-linux-x86_64.tar.gz -C stage .
           python3 - <<'PY'
           import datetime, json, tomllib

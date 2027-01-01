@@ -1302,17 +1302,7 @@ pub struct ComputeClass<R: Renderer> {
     /// Whether a channel switch occurred since this channel last published
     /// `last_bda_l1_addr` to the shared `SupportBufferUpdater`.
     bda_l1_needs_rebind: bool,
-    /// Last wall-clock instant `semaphore_updater::note_polled_results()` was
-    /// armed for a `cs.uses_global_bda_write` dispatch (rate-limits redundant
-    /// per-dispatch forced strict syncpoints inside rapid compute bursts).
-    last_bda_polled_instant: Option<std::time::Instant>,
-    /// Frame number paired with `last_bda_polled_instant`.
-    last_bda_polled_frame: u64,
-    /// Context sync number when `note_polled_results()` was last armed.
-    last_bda_polled_sync: u64,
-    /// Number of consecutive `cs.uses_global_bda_write` dispatches whose
-    /// `note_polled_results()` arm was coalesced inside the 500 us window.
-    bda_polled_suppressed: u32,
+
     /// Last wall-clock instant a CPU-visible `QMDv3` semaphore release fired a
     /// readback `create_host_sync_if_needed(HostSyncFlags::NONE)`.
     last_rel_readback_instant: Option<std::time::Instant>,
@@ -1424,10 +1414,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
             last_bda_unoverlaid_gen: 0,
             last_bda_l1_addr: 0,
             bda_l1_needs_rebind: false,
-            last_bda_polled_instant: None,
-            last_bda_polled_frame: u64::MAX,
-            last_bda_polled_sync: u64::MAX,
-            bda_polled_suppressed: 0,
+
             last_rel_readback_instant: None,
             last_rel_readback_frame: u64::MAX,
             last_rel_readback_sync: u64::MAX,
@@ -1438,34 +1425,14 @@ impl<R: Renderer + 'static> ComputeClass<R> {
         }
     }
 
-    /// Rate-limits `semaphore_updater::note_polled_results()` on rapid
-    /// back-to-back `cs.uses_global_bda_write` dispatches within a single frame
-    /// (500 us or 16 dispatches), avoiding forced per-dispatch `STRICT_SYNCPOINT`
-    /// command-buffer splits while always arming on frame changes, elapsed
-    /// window, or burst boundaries.
+    /// Arms `semaphore_updater::note_polled_results()` for a
+    /// `cs.uses_global_bda_write` dispatch, coalescing only while the previous
+    /// notification is still pending so every dispatch following a consumed
+    /// syncpoint immediately re-arms submission for guest-polled BDA results.
     #[inline]
-    fn note_bda_polled_results(&mut self, context: &GpuContext<R>) {
-        const BDA_POLLED_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_micros(500);
-        const BDA_POLLED_MAX_SUPPRESSED: u32 = 15;
-
-        let cur_frame = context.frame_number();
-        let cur_sync = context.sync_number();
-        if cur_sync == self.last_bda_polled_sync && self.last_bda_polled_instant.is_some() {
-            return;
-        }
-        let should_arm = cur_frame != self.last_bda_polled_frame
-            || self.bda_polled_suppressed >= BDA_POLLED_MAX_SUPPRESSED
-            || self
-                .last_bda_polled_instant
-                .is_none_or(|t| t.elapsed() >= BDA_POLLED_MIN_INTERVAL);
-        if should_arm {
+    fn note_bda_polled_results() {
+        if !semaphore_updater::has_pending_polled_results() {
             semaphore_updater::note_polled_results();
-            self.last_bda_polled_instant = Some(std::time::Instant::now());
-            self.last_bda_polled_frame = cur_frame;
-            self.last_bda_polled_sync = cur_sync;
-            self.bda_polled_suppressed = 0;
-        } else {
-            self.bda_polled_suppressed = self.bda_polled_suppressed.saturating_add(1);
         }
     }
 
@@ -5486,7 +5453,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                         }
                     }
                     deps.context.bump_bda_write_epoch();
-                    self.note_bda_polled_results(deps.context);
+                    Self::note_bda_polled_results();
                 } else if has_writable_ssbo {
                     deps.context.bump_gpu_write_epoch();
                 }
@@ -5927,7 +5894,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                 }
             }
             deps.context.bump_bda_write_epoch();
-            self.note_bda_polled_results(deps.context);
+            Self::note_bda_polled_results();
         } else if has_writable_ssbo {
             deps.context.bump_gpu_write_epoch();
         }

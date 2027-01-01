@@ -1227,11 +1227,16 @@ struct BufferViewCache {
         u64,
         std::collections::HashMap<BufferViewSubKey, (vk::BufferView, u32)>,
     >,
+    /// Active reference count of live `VulkanTexture` instances pinning each
+    /// cached `VkBufferView` (`view.as_raw() -> count`). Pinned views are never
+    /// evicted by [`Self::evict_cold`], so bound texel/bindless descriptors
+    /// keep their live handles for the full lifetime of the texture.
+    pins: std::collections::HashMap<u64, u32>,
     total_views: usize,
 }
 
 impl BufferViewCache {
-    fn get_touch(
+    fn get_touch_pin(
         &mut self,
         buffer: vk::Buffer,
         key: BufferViewSubKey,
@@ -1239,7 +1244,38 @@ impl BufferViewCache {
     ) -> Option<vk::BufferView> {
         let (view, last_used) = self.by_buffer.get_mut(&buffer.as_raw())?.get_mut(&key)?;
         *last_used = cur_frame;
-        Some(*view)
+        let v = *view;
+        let count = self.pins.entry(v.as_raw()).or_insert(0);
+        *count = count.saturating_add(1);
+        Some(v)
+    }
+
+    fn insert_pinned(
+        &mut self,
+        buffer: vk::Buffer,
+        key: BufferViewSubKey,
+        view: vk::BufferView,
+        cur_frame: u32,
+    ) {
+        self.by_buffer
+            .entry(buffer.as_raw())
+            .or_default()
+            .insert(key, (view, cur_frame));
+        let count = self.pins.entry(view.as_raw()).or_insert(0);
+        *count = count.saturating_add(1);
+        self.total_views += 1;
+    }
+
+    fn unpin(&mut self, view: vk::BufferView) {
+        let raw = view.as_raw();
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.pins.entry(raw) {
+            let next = e.get().saturating_sub(1);
+            if next == 0 {
+                e.remove();
+            } else {
+                *e.get_mut() = next;
+            }
+        }
     }
 
     fn has_capacity_for(
@@ -1257,9 +1293,10 @@ impl BufferViewCache {
                 .is_none_or(|per_buf| per_buf.len() < max_per_buffer)
     }
 
-    /// Evicts a bounded batch of cold cached `VkBufferView` handles whose
-    /// `last_used_frame + 4 < cur_frame` when either the per-buffer or global
-    /// cache cap is reached, returning the evicted handles for deferred drop.
+    /// Evicts a bounded batch of cold, unpinned cached `VkBufferView` handles
+    /// whose `last_used_frame + 4 < cur_frame` when either the per-buffer or
+    /// global cache cap is reached, returning the evicted handles for deferred
+    /// drop. Views pinned by any live `VulkanTexture` are never evicted.
     fn evict_cold(
         &mut self,
         buffer: vk::Buffer,
@@ -1271,9 +1308,10 @@ impl BufferViewCache {
             buffer_view_cache_limits(is_very_low_vram_discrete, is_low_vram);
         let is_cold =
             |last_used: u32| cur_frame.saturating_sub(last_used) > BUFFER_VIEW_COLD_EVICT_FRAMES;
+        let pins = &self.pins;
         let mut evicted = Vec::new();
 
-        // 1. Evict cold views from `buffer` first if the per-buffer cap is hit.
+        // 1. Evict cold unpinned views from `buffer` first if per-buffer cap is hit.
         let per_buf_target = (max_per_buffer / 8).clamp(64, 1024);
         if let Some(per_buf) = self
             .by_buffer
@@ -1282,7 +1320,10 @@ impl BufferViewCache {
         {
             let mut removed = 0usize;
             per_buf.retain(|_, &mut (view, last_used)| {
-                if removed < per_buf_target && is_cold(last_used) {
+                if removed < per_buf_target
+                    && is_cold(last_used)
+                    && !pins.contains_key(&view.as_raw())
+                {
                     evicted.push(view);
                     removed += 1;
                     false
@@ -1296,14 +1337,17 @@ impl BufferViewCache {
             }
         }
 
-        // 2. Evict cold views globally if the device-wide cap is still hit.
+        // 2. Evict cold unpinned views globally if the device-wide cap is still hit.
         if self.total_views >= max_total {
             let global_target = (max_total / 8).clamp(64, 2048);
             let mut removed = 0usize;
             self.by_buffer.retain(|_, per_buf| {
                 if removed < global_target {
                     per_buf.retain(|_, &mut (view, last_used)| {
-                        if removed < global_target && is_cold(last_used) {
+                        if removed < global_target
+                            && is_cold(last_used)
+                            && !pins.contains_key(&view.as_raw())
+                        {
                             evicted.push(view);
                             removed += 1;
                             false
@@ -1325,11 +1369,18 @@ impl BufferViewCache {
             return Vec::new();
         };
         self.total_views = self.total_views.saturating_sub(views.len());
-        views.into_values().map(|(view, _)| view).collect()
+        views
+            .into_values()
+            .map(|(view, _)| {
+                self.pins.remove(&view.as_raw());
+                view
+            })
+            .collect()
     }
 
     fn drain_all(&mut self) -> Vec<vk::BufferView> {
         self.total_views = 0;
+        self.pins.clear();
         self.by_buffer
             .drain()
             .flat_map(|(_, views)| views.into_values().map(|(view, _)| view))
@@ -14125,7 +14176,7 @@ impl VulkanDevice {
         let key = (format, offset, aligned_range);
         let (existing, can_cache, evicted) = {
             let mut cache = self.buffer_view_cache.lock();
-            let res = cache.get_touch(buffer, key, cur_frame).map_or_else(
+            let res = cache.get_touch_pin(buffer, key, cur_frame).map_or_else(
                 || {
                     let evicted = if cache.has_capacity_for(buffer, is_very_low_vram, is_low_vram) {
                         Vec::new()
@@ -14161,16 +14212,11 @@ impl VulkanDevice {
         let mut duplicate = false;
         let result = {
             let mut cache = self.buffer_view_cache.lock();
-            let res = cache.get_touch(buffer, key, cur_frame).map_or_else(
+            let res = cache.get_touch_pin(buffer, key, cur_frame).map_or_else(
                 || {
                     self.live_handles.lock().buffer_views.insert(view.as_raw());
                     if cache.has_capacity_for(buffer, is_very_low_vram, is_low_vram) {
-                        cache
-                            .by_buffer
-                            .entry(buffer.as_raw())
-                            .or_default()
-                            .insert(key, (view, cur_frame));
-                        cache.total_views += 1;
+                        cache.insert_pinned(buffer, key, view, cur_frame);
                         (view, true)
                     } else {
                         (view, false)
@@ -14206,6 +14252,14 @@ impl VulkanDevice {
         self.recorder
             .lock()
             .get_or_create_staging_mirror_view(self, buffer, offset, range, format)
+    }
+
+    /// Release one live-texture pin on a cached `VkBufferView` so it becomes
+    /// eligible for cold LRU eviction once no live texture references it.
+    pub(crate) fn release_cached_buffer_view(&self, view: vk::BufferView) {
+        if view != vk::BufferView::null() {
+            self.buffer_view_cache.lock().unpin(view);
+        }
     }
 
     /// Remove and return all cached `VkBufferView` handles owned by `buffer`.
@@ -18150,15 +18204,17 @@ mod tests {
         cache.total_views = 2_048;
         assert!(!cache.has_capacity_for(buf, true, true));
 
-        // Touch view #0 on frame 10 so it becomes hot before eviction on frame 12.
+        // Touch & pin view #0 on frame 10, and pin cold view #1 (still frame 1)
+        // to simulate a long-lived bound texel view whose `last_used` is old.
         let hot_key = (vk::Format::R32G32B32A32_SFLOAT, 0, 16);
         assert_eq!(
-            cache.get_touch(buf, hot_key, 10),
+            cache.get_touch_pin(buf, hot_key, 10),
             Some(vk::BufferView::from_raw(1))
         );
+        cache.pins.insert(2, 1);
 
-        // On frame 12: views from frame 1 (`12 - 1 = 11 > 4`) are cold, while
-        // frame 10 views (`12 - 10 = 2 <= 4`) are hot and MUST stay cached.
+        // On frame 12: unpinned views from frame 1 (`12 - 1 = 11 > 4`) are cold,
+        // while frame 10 views (`12 - 10 = 2 <= 4`) and pinned view #1 MUST stay.
         let evicted = cache.evict_cold(buf, 12, true, true);
         assert_eq!(evicted.len(), 256, "bounded 1/8 batch evicted");
         assert_eq!(cache.total_views, 2_048 - 256);
@@ -18166,6 +18222,10 @@ mod tests {
         assert!(
             !evicted.contains(&vk::BufferView::from_raw(1)),
             "touched view must not be evicted"
+        );
+        assert!(
+            !evicted.contains(&vk::BufferView::from_raw(2)),
+            "pinned cold view must not be evicted while bound"
         );
         for i in 1_900..2_048u64 {
             assert!(

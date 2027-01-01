@@ -435,6 +435,14 @@ pub(crate) fn note_polled_results() {
     POLLED_RESULTS.note();
 }
 
+/// Returns `true` when [`note_polled_results`] is already armed for the next
+/// syncpoint increment (allowing callers to skip redundant atomic writes while
+/// guaranteeing re-arming immediately after a syncpoint consumes the flag).
+#[inline]
+pub(crate) fn has_pending_polled_results() -> bool {
+    POLLED_RESULTS.0.load(Ordering::Relaxed)
+}
+
 /// Flags to create the host sync of a syncpoint increment with.
 ///
 /// The increment itself does not wait for the GPU, and neither does anyone waiting

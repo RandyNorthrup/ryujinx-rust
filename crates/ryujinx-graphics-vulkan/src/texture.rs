@@ -2371,7 +2371,7 @@ impl VulkanTexture {
         else {
             return fallback;
         };
-        let (result, drop_unused) = {
+        let (result, drop_unused, unpin_unused) = {
             let mut guard = self.buffer_view.lock().expect("buffer-view lock");
             if guard.0 == vk::BufferView::null() {
                 guard.0 = new_view;
@@ -2380,14 +2380,16 @@ impl VulkanTexture {
                 guard.3 = range;
                 guard.4 = handle;
                 guard.5 = is_cached;
-                ((new_view, handle, offset, range), false)
+                ((new_view, handle, offset, range), false, false)
             } else {
-                ((guard.0, guard.4, guard.2, guard.3), !is_cached)
+                ((guard.0, guard.4, guard.2, guard.3), !is_cached, is_cached)
             }
         };
         if drop_unused {
             self.device
                 .defer_drop(crate::cb_pool::DeferredResource::BufferView(new_view), 0);
+        } else if unpin_unused {
+            self.device.release_cached_buffer_view(new_view);
         }
         result
     }
@@ -5039,8 +5041,12 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
                 drop(slot);
                 (prev.0, prev.5)
             };
-            if old != vk::BufferView::null() && !old_cached && old != view {
-                self.device.defer_drop(DeferredResource::BufferView(old), 0);
+            if old != vk::BufferView::null() {
+                if old_cached {
+                    self.device.release_cached_buffer_view(old);
+                } else if old != view {
+                    self.device.defer_drop(DeferredResource::BufferView(old), 0);
+                }
             }
         }
     }
@@ -5049,9 +5055,13 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
 impl Drop for VulkanTexture {
     fn drop(&mut self) {
         let (view, _, _, _, _, is_cached) = *self.buffer_view.get_mut().expect("buffer-view lock");
-        if view != vk::BufferView::null() && !is_cached {
-            self.device
-                .defer_drop(DeferredResource::BufferView(view), 0);
+        if view != vk::BufferView::null() {
+            if is_cached {
+                self.device.release_cached_buffer_view(view);
+            } else {
+                self.device
+                    .defer_drop(DeferredResource::BufferView(view), 0);
+            }
         }
         // Views cached on the image outlive this texture; only overflow views
         // created past `MAX_CACHED_VIEWS` are owned here.

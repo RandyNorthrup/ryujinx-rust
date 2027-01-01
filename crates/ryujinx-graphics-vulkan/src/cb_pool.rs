@@ -15074,14 +15074,14 @@ mod tests {
         use super::{PersistentSetCache, PersistentSetKind};
 
         assert_eq!(PersistentSetCache::new(Ssbos).max_sets, 131_072);
-        assert_eq!(PersistentSetCache::new(Images).max_sets, 131_072);
+        assert_eq!(PersistentSetCache::new(Images).max_sets, 262_144);
         assert_eq!(
             PersistentSetCache::new(Ssbos).effective_max_sets(false, false),
             131_072
         );
         assert_eq!(
             PersistentSetCache::new(Images).effective_max_sets(false, false),
-            131_072
+            262_144
         );
         assert_eq!(
             PersistentSetCache::new(Ssbos).effective_max_sets(false, true),

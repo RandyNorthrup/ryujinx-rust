@@ -1475,7 +1475,12 @@ impl BufferCache {
                 continue;
             }
             compare_bytes_left -= sz;
-            if buf.host_equals_guest_memory() {
+            let eq = if buf.are_bda_writes_completed() {
+                buf.host_equals_guest_memory()
+            } else {
+                buf.host_equals_guest_memory_blocking()
+            };
+            if eq {
                 self.evict_physical_buffer(&buf, sz);
                 evicted += 1;
             }
@@ -1608,7 +1613,11 @@ impl BufferCache {
                 }
                 vram_compare_bytes_left -= sz;
                 let t0 = std::time::Instant::now();
-                let eq = buf.host_equals_guest_memory();
+                let eq = if buf.are_bda_writes_completed() {
+                    buf.host_equals_guest_memory()
+                } else {
+                    buf.host_equals_guest_memory_blocking()
+                };
                 vram_sync_reads += 1;
                 vram_sync_ns = vram_sync_ns
                     .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
@@ -1621,7 +1630,12 @@ impl BufferCache {
                     continue;
                 }
                 host_compare_bytes_left -= sz;
-                if buf.host_equals_guest_memory() {
+                let eq = if buf.are_bda_writes_completed() {
+                    buf.host_equals_guest_memory()
+                } else {
+                    buf.host_equals_guest_memory_blocking()
+                };
+                if eq {
                     self.evict_physical_buffer(&buf, sz);
                     evicted += 1;
                 }
@@ -5386,10 +5400,24 @@ mod tests {
         assert_eq!(cache.trim_stale_exposed_bda_buffers(), 0);
         assert_eq!(cache.buffer_count(), 4);
 
-        // At frame 301 (300 idle frames since frame 1): ONLY `STALE_CLEAN` is
-        // withdrawn & evicted even while `last_bda_write_sync` is in flight.
+        // At frame 301 when `last_bda_write_sync` (500) cannot be created or
+        // waited (`is_gpu_thread == false` and `sync_number == 5 <= 500`): MUST
+        // refuse to evict so pending BDA writes cannot be dropped.
+        ctx.is_gpu_thread.store(false, Ordering::Relaxed);
         ctx.frame_number.store(301, Ordering::Relaxed);
+        assert_eq!(cache.trim_stale_exposed_bda_buffers(), 0);
+        assert_eq!(cache.buffer_count(), 4);
+
+        // Once on the GPU thread (so sync 500 can be created & waited), trimming
+        // on the next eligible window waits for sync 500 before comparing &
+        // withdrawing ONLY `STALE_CLEAN`.
+        ctx.is_gpu_thread.store(true, Ordering::Relaxed);
+        ctx.frame_number.store(331, Ordering::Relaxed);
         assert_eq!(cache.trim_stale_exposed_bda_buffers(), 1);
+        assert!(
+            renderer.waits.lock().unwrap().contains(&500),
+            "must wait for outstanding BDA write sync 500 before evicting"
+        );
         assert!(cache.find_buffer_arc(STALE_CLEAN, SIZE).is_none());
         assert_eq!(stale_ref.strong_count(), 0);
         assert_eq!(cache.buffer_count(), 3);

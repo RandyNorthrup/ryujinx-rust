@@ -1382,6 +1382,9 @@ impl VulkanSwapchain {
         source_layout_cell: &ImageLayoutCell,
         post_layout: vk::ImageLayout,
         src_extent: vk::Extent2D,
+        base_level: u32,
+        base_layer: u32,
+        is_3d: bool,
     ) -> Result<bool, VulkanError> {
         let source_layout = source_layout_cell.get();
         if source_layout == vk::ImageLayout::UNDEFINED {
@@ -1405,21 +1408,32 @@ impl VulkanSwapchain {
         let dev = self.device.device();
         let src_w = i32::try_from(src_extent.width.max(1)).unwrap_or(1);
         let src_h = i32::try_from(src_extent.height.max(1)).unwrap_or(1);
+        let src_layer = if is_3d { 0 } else { base_layer };
+        let src_z0 = if is_3d {
+            i32::try_from(base_layer).unwrap_or(0)
+        } else {
+            0
+        };
+        let src_z1 = src_z0.saturating_add(1);
         let dst_w = i32::try_from(PROBE_WIDTH).unwrap_or(32);
         let dst_h = i32::try_from(PROBE_HEIGHT).unwrap_or(18);
         let blit = vk::ImageBlit {
             src_subresource: vk::ImageSubresourceLayers {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
-                mip_level: 0,
-                base_array_layer: 0,
+                mip_level: base_level,
+                base_array_layer: src_layer,
                 layer_count: 1,
             },
             src_offsets: [
-                vk::Offset3D { x: 0, y: 0, z: 0 },
+                vk::Offset3D {
+                    x: 0,
+                    y: 0,
+                    z: src_z0,
+                },
                 vk::Offset3D {
                     x: src_w,
                     y: src_h,
-                    z: 1,
+                    z: src_z1,
                 },
             ],
             dst_subresource: vk::ImageSubresourceLayers {
@@ -1453,7 +1467,7 @@ impl VulkanSwapchain {
         self.device.one_time_submit(|cmd| {
             // SAFETY: single-threaded recording on a valid one-time command buffer.
             unsafe {
-                barrier(
+                barrier_all_subresources(
                     dev,
                     cmd,
                     source,
@@ -1490,7 +1504,7 @@ impl VulkanSwapchain {
                     probe_buf,
                     &[copy],
                 );
-                barrier(
+                barrier_all_subresources(
                     dev,
                     cmd,
                     source,
@@ -2644,6 +2658,60 @@ fn buffer_copy(extent: vk::Extent2D) -> vk::BufferImageCopy {
             height: extent.height,
             depth: 1,
         })
+}
+
+/// Record a conservative color-image layout transition across all mip levels
+/// and array layers of `image` (`ALL_COMMANDS` stages), keeping whole-image
+/// [`ImageLayoutCell`] tracking consistent even when presenting/probing a
+/// non-zero mip or array-layer view.
+///
+/// # Safety
+///
+/// `cmd` must be a recording command buffer on `device`, and `image` valid.
+unsafe fn barrier_all_subresources(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    image: vk::Image,
+    old: vk::ImageLayout,
+    new: vk::ImageLayout,
+) {
+    let (src_stage, src_access) = if old == vk::ImageLayout::UNDEFINED {
+        (
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::AccessFlags::empty(),
+        )
+    } else {
+        (
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::AccessFlags::MEMORY_WRITE,
+        )
+    };
+    let barrier = vk::ImageMemoryBarrier::default()
+        .old_layout(old)
+        .new_layout(new)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(
+            vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .level_count(vk::REMAINING_MIP_LEVELS)
+                .layer_count(vk::REMAINING_ARRAY_LAYERS),
+        )
+        .src_access_mask(src_access)
+        .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+    // SAFETY: per the contract, `cmd` is recording on `device`.
+    unsafe {
+        device.cmd_pipeline_barrier(
+            cmd,
+            src_stage,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[barrier],
+        );
+    }
 }
 
 /// Record a conservative color-image layout transition (`ALL_COMMANDS` stages).

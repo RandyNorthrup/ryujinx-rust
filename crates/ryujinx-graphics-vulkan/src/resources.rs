@@ -2482,6 +2482,9 @@ impl VulkanWindow {
                     post_aa.layout_cell(),
                     post_aa.upload_target_layout(),
                     src_extent,
+                    post_aa.base_level(),
+                    post_aa.base_layer(),
+                    post_aa.is_3d_image(),
                 ) {
                     Ok(true) => {
                         dismiss = true;
